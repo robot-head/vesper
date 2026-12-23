@@ -1154,6 +1154,7 @@ _FIELD_TESTS = """test {
             capture_from: if capture { 1 } else { 0 },
             closed_ghost: false,
             captures: 0,
+            ghost_reads: false,
         };
         let empty = local_read(in read_guard, in read_consume, 99, inout state, 0, cross_read(7), context, pass);
         if empty.bits != 0 || state.loop_floor != 0 { return false; }
@@ -1190,6 +1191,22 @@ _FIELD_TESTS = """test {
     fn test_method_read_exclusive() -> bool { read_probe(MODE_CONTENDED_BIT, TyPass::Inout, false, false, false, false, MODE_CONTENDED_BIT, 2) }
     fn test_method_read_ghost() -> bool { read_probe(0, TyPass::In, false, true, false, false, 0, 3) }
     fn test_method_read_effect() -> bool { read_probe(OWNED, TyPass::Sink, false, false, true, false, OWNED, 4) }
+    fn test_method_read_ghost_test() -> bool {
+        let mut s = ReadState {
+            locals: ChunkSeq::new[Local](),
+            stack: ChunkSeq::new[u64](),
+            error: Option::None,
+            loop_floor: 0,
+            usage: ChunkSeq::new[Obligation](),
+            capture_from: 0,
+            closed_ghost: false,
+            captures: 0,
+            ghost_reads: true,
+        };
+        local_bind(inout s, 99, 5, plain(99, 0), true, false);
+        let v = local_read(in read_guard, in read_consume, 99, inout s, 0, cross_read(7), false, TyPass::In);
+        match s.error { None => v.bits == 0, Some(_) => false, }
+    }
 
     fn usage_probe(moved: bool, pass: u8, capture: bool, repeated: bool, unknown: bool, expected: bool) -> bool {
         let mut s = ReadState {
@@ -1201,6 +1218,7 @@ _FIELD_TESTS = """test {
             capture_from: if capture { 2 } else { 0 },
             closed_ghost: false,
             captures: 0,
+            ghost_reads: false,
         };
         if active_guard(in s, 1) { return false; }
         local_bind(inout s, 99, 3, plain(99, MODE_LINEAR_BIT | MODE_LIFO_BIT), false, false);
@@ -1287,7 +1305,7 @@ _METHOD_TESTS = [
     "test_method_read_pop",
     "test_method_read_exclusive",
     "test_method_read_ghost",
-    "test_method_read_effect",
+    "test_method_read_effect", "test_method_read_ghost_test",
     "test_method_usage_move",
     "test_method_usage_capture",
     "test_method_usage_repeat",
@@ -1892,7 +1910,7 @@ def _crossing_input(ctx, root):
     state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
     builtins = ctx.std.fs.read_to_string(root + "/" + _MODAL_BUILTINS)
     calls = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
-    fail = _checker_piece(state, "pub fn fail(", "pub fn plain(")
+    fail = _checker_piece(state, "pub fn fail(", "pub fn leak(")
     fail = _arena_bind(fail, "inout s.{error}: Flow", "inout error: Option[GateDiagnostic]")
     fail = fail.replace("s.error", "error")
     queries = "in scoped: fn(u32, u32) -> u64, in annotation: fn(u32) -> u64, caller_generics: u32, missing: u32,"
@@ -1963,7 +1981,7 @@ def _argument_input(ctx, root, ast):
     visit = _checker_piece(calls, "        let proof = marked(", "        if id == none() {")
     visit = _arena_bind(visit, "marked(in a, arg.expr, GHOST_ARG_OPERATOR)", "marked(in read, arg.expr, marker)")
     visit = visit.replace("erased(in a,", "erased(in annotation,")
-    visit = _arena_bind(visit, "fail(inout s, GateReason::GhostLeak, expr_at(in a, arg.expr))", "reject(inout s, GateReason::GhostLeak, read(arg.expr))")
+    visit = _arena_bind(visit, "leak(inout s, expr_at(in a, arg.expr))", "reject(inout s, GateReason::GhostLeak, read(arg.expr))")
     visit = _arena_bind(visit, "visit(in a, in g, inout s,", "step(inout s,")
     parts.extend([
         marked, erased, _checker_piece(transfer, "pub fn proof_argument(", "pub fn runtime_leak("),
@@ -1981,7 +1999,7 @@ def _local_input(ctx, root):
     usage = ctx.std.fs.read_to_string(root + "/" + _MODAL_USAGE)
     ghost = ctx.std.fs.read_to_string(root + "/" + _GENERATED["GhostCorrespondence"].source)
     flow = _checker_piece(state, "pub struct Flow {", "pub fn fail(")
-    fields = ["locals", "stack", "error", "loop_floor", "usage", "capture_from", "closed_ghost", "captures"]
+    fields = ["locals", "stack", "error", "loop_floor", "usage", "capture_from", "closed_ghost", "captures", "ghost_reads"]
     parts = [
         _checker_piece(usage, "pub copy struct Obligation {", "pub fn acquire("),
         "pub struct ReadState {",
@@ -1997,6 +2015,9 @@ def _local_input(ctx, root):
     bind = _arena_bind(bind, "s.{locals, stack, usage}: Flow,", "s: ReadState, missing: u32,")
     bind = _arena_bind(bind, "pub fn bind(", "pub fn local_bind(")
     parts.append(_arena_bind(bind, "none()", "missing"))
+    leak = _checker_piece(state, "pub fn leak(", "pub fn plain(")
+    leak = _arena_bind(leak, "inout s.{error, ghost_reads}: Flow", "inout s: ReadState")
+    parts.append(_arena_bind(leak, "fail(inout s,", "fail(inout s.error,"))
     marker = "pub fn read(inout s: Flow,"
     _require(state.count(marker) == 1, "Missing local read")
     args = "pub fn local_read(in active: fn(in ReadState, u64) -> bool, in consume: fn(inout ReadState, u64, ExprNode, u8), missing: u32, inout s: ReadState,"
@@ -12722,6 +12743,29 @@ def _arena_families(ctx, root):
     families[_TRANSFER_PROOFS] = transfer
     return families
 
+# The modal proofs import the parser proofs. Those need the lookup extraction
+# and the interner proofs, and nothing extracted for the arena check.
+def _compile_parser_inputs(ctx, root, artifacts, modules, vesper, wasmtime):
+    tool = wasmtime if wasmtime else vesper
+    prefix = ["run", "--dir", ".", vesper] if wasmtime else []
+    lookup = _lookup_extraction(ctx, root, artifacts, tool, prefix)
+    ctx.std.fs.write(artifacts + "/" + _LOOKUP_LEAN, "import Std\n" + lookup)
+    modules[_LOOKUP_MODULE] = struct(tree = artifacts, relative = _LOOKUP_LEAN, imports = [])
+    families = _arena_families(ctx, root)
+    for name in [_INTERNER_PROOFS, _PARSER_PROOFS]:
+        imports = _arena_proof_imports(name, [])
+        header = ["import " + dep for dep in imports]
+        _write_arena_family(ctx, root, artifacts, modules, name, header, families[name], imports)
+
+def _write_arena_family(ctx, root, artifacts, modules, name, parts, sources, imports):
+    if name == _PARSER_PROOFS:
+        parts.append(string_view(ctx, root))
+    parts.extend(sources)
+    _require(name not in modules, "Duplicate arena proof module " + name)
+    ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
+    modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
+    return parts
+
 def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
     families = {}
     for module, source in [(_LOOKUP_MODULE, _LOOKUP_LEAN), (_RESUME_MODULE, _RESUME_LEAN)]:
@@ -12730,24 +12774,18 @@ def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
     for name, sources in _arena_families(ctx, root).items():
         imports = _arena_proof_imports(name, proof.imports)
         if name == _ARENA_MODULE_NAME:
-            parts = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
+            header = ["import " + _INTERNER_PROOFS, ctx.std.fs.read_to_string(root + "/" + spec.proof)]
         else:
-            parts = ["import " + dep for dep in imports]
-        if name == _PARSER_PROOFS:
-            parts.append(string_view(ctx, root))
-        parts.extend(sources)
-        families[name] = parts
-        _require(name not in modules, "Duplicate arena proof module " + name)
-        ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
-        modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
+            header = ["import " + dep for dep in imports]
+        families[name] = _write_arena_family(ctx, root, artifacts, modules, name, header, sources, imports)
     return _proof_owners(families, audits[_ARENA_MODULE_NAME])
 
-# `aspect manuscript verify` leaves these two checks out while their
-# extractions and proofs lag the compiler sources. Every run says so, on
+# `aspect manuscript verify` leaves this check out while its extractions and
+# proofs lag the compiler sources. Every run says so, on
 # stderr and in the result, so that it cannot be read as a full pass. The
 # manuscript marks the same proofs as not checked. The other evidence tasks
 # require every check.
-_SKIPPED_CHECKS = [_ARENA_MODULE_NAME, _MODAL_MODULE_NAME]
+_SKIPPED_CHECKS = [_ARENA_MODULE_NAME]
 _SKIPPED_CHECKS_ISSUE = "https://github.com/robot-head/vesper/issues/9622"
 _SKIPPED_CHECKS_NOTICE = "SKIPPED, NOT CHECKED: %s. This is not a full verification. See %s\n"
 _GITHUB_WARNING = "::warning title=Partial manuscript verification::"
@@ -12782,6 +12820,8 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None, skipped =
     for name in skipped:
         audits.pop(name)
     checked = [name for name in _GENERATED if name not in skipped]
+    if _ARENA_MODULE_NAME in skipped and _MODAL_MODULE_NAME in checked:
+        _compile_parser_inputs(ctx, root, artifacts, modules, vesper, wasmtime)
     for name in checked:
         spec = _GENERATED[name]
         generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec)
@@ -13380,14 +13420,14 @@ def _test(ctx):
     _require(_published_blocks(blocks, listings) == ["other", listings[0]], "Rendered blocks must preserve audited Lean text")
     error, _ = catch(_published_blocks, blocks + [{"lean": True, "text": "-- illustrative/Extra.lean"}], listings)
     _require(error != None and "Published Lean blocks" in str(error), "An extra rendered Lean listing must fail")
-    _require(_SKIPPED_CHECKS == [_ARENA_MODULE_NAME, _MODAL_MODULE_NAME], "Only the two known checks may be skipped")
+    _require(_SKIPPED_CHECKS == [_ARENA_MODULE_NAME], "Only the one known check may be skipped")
     unchecked = _unchecked_modules(_SKIPPED_CHECKS)
-    _require(sorted(unchecked.keys()) == sorted(_ARENA_PROOFS.keys() + [_MODAL_MODULE_NAME]) and
+    _require(sorted(unchecked.keys()) == sorted(_ARENA_PROOFS.keys()) and
              [name for name in _GENERATED if name in unchecked] ==
              [name for name in _GENERATED if name in _SKIPPED_CHECKS], "A skipped check covers another module")
     _require(_skipped_theorems([
-        {"module": _MODAL_MODULE_NAME, "theorems": ["one", "two"]},
-        {"module": _MODAL_MODULE_NAME, "theorems": ["one"]},
+        {"module": _ARENA_MODULE_NAME, "theorems": ["one", "two"]},
+        {"module": _ARENA_MODULE_NAME, "theorems": ["one"]},
         {"module": "Other", "theorems": ["three"]},
     ], _SKIPPED_CHECKS) == 2, "Incorrect skipped theorem count")
     matrix = [{"module": "Example", "theorems": ["actual"]}, {"module": "Other", "theorems": ["Other.checked"]}]
