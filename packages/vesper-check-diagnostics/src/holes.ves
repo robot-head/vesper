@@ -651,6 +651,39 @@ fn put_call(
     text.push_str(in ")");
 }
 
+// The `fill_ctor` calls of a module, by the expression that makes each, and
+// the constructors whose fill function is declared, by name.
+struct Fills {
+    calls: ChunkSeq[u32],
+    declared: ChunkSeq[u32],
+}
+
+fn fills_of(in a: Ast) -> Fills {
+    let mut calls = ChunkSeq::new[u32]();
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind != X_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, x.a);
+        if callee.kind == X_NAME && is_name(in a, callee.a, FILL_CTOR) {
+            calls.push(wrapping_u32(i));
+        }
+    }
+    Fills { calls, declared: ChunkSeq::new[u32]() }
+}
+
+// Records `ctor` as filled, and says whether this is its first fill.
+fn first_fill(inout declared: ChunkSeq[u32], ctor: u32) -> bool {
+    for i in 0..declared.len() {
+        if declared.try_get(i) == Option::Some(ctor) {
+            return false;
+        }
+    }
+    declared.push(ctor);
+    true
+}
+
 // The module `source` with its holes declared, when it uses them.
 pub fn expand_holes(in source: Str) -> HoleExpansion {
     if !may_use_holes(in source) {
@@ -667,18 +700,7 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     if let Option::Some((start, end)) = named_intrinsic(in a) {
         return refused(in INTRINSIC_NAMED, start, end);
     }
-    // The `fill_ctor` calls, by the expression that makes each.
-    let mut calls = ChunkSeq::new[u32]();
-    for i in 0..a.exprs.len() {
-        let x = expr_at(in a, wrapping_u32(i));
-        if x.kind != X_CALL {
-            continue;
-        }
-        let callee = expr_at(in a, x.a);
-        if callee.kind == X_NAME && is_name(in a, callee.a, FILL_CTOR) {
-            calls.push(wrapping_u32(i));
-        }
-    }
+    let mut fills = fills_of(in a);
     let mut text = String::new();
     let mut declarations = String::new();
     let allocates = declares_allocation(in a);
@@ -687,14 +709,13 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
     if fallible {
         declarations.push_str(in holes_fallible_source());
     }
-    let mut filled = ChunkSeq::new[u32]();
     let mut copied: u64 = 0;
     // In source order: each round takes the first call not yet copied past.
-    for _ in 0..calls.len() {
+    for _ in 0..fills.calls.len() {
         let mut next: u32 = none();
         let mut at: u64 = source.len();
-        for i in 0..calls.len() {
-            let id = calls.try_get(i).unwrap_or(none());
+        for i in 0..fills.calls.len() {
+            let id = fills.calls.try_get(i).unwrap_or(none());
             let start = widen_u64(expr_at(in a, id).start);
             if start >= copied && start < at {
                 next = id;
@@ -728,17 +749,10 @@ pub fn expand_holes(in source: Str) -> HoleExpansion {
         if !is_box && constructor_of(in a, in ctor.as_str()).is_none() {
             return refused(in NOT_A_CONSTRUCTOR, start, end);
         }
-        let mut seen = false;
-        for i in 0..filled.len() {
-            if filled.try_get(i) == Option::Some(ctor_expr.a) {
-                seen = true;
-            }
-        }
-        if !seen {
-            filled.push(ctor_expr.a);
-            if put_fill_function(inout declarations, in a, in ctor.as_str(), allocates).is_none() {
-                return refused(in UNSUPPORTED_FIELD, start, end);
-            }
+        if first_fill(inout fills.declared, ctor_expr.a)
+            && put_fill_function(inout declarations, in a, in ctor.as_str(), allocates).is_none()
+        {
+            return refused(in UNSUPPORTED_FIELD, start, end);
         }
         text.push_str(in source[copied..start]);
         put_call(
