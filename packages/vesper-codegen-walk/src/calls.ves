@@ -21,6 +21,7 @@
 // count and the call words (an instance without a lowered graph has no
 // calls); or `REFUSED` where the Rust compile stops before the walk.
 
+use @vesper-std/core::pipeline::pipe_at;
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types, default_type, substitute};
@@ -53,6 +54,7 @@ use @vesper/codegen-calls::instances::{
     Found,
     IVars,
     Syms,
+    bound_value,
     boxed_object,
     capability_only,
     concrete,
@@ -70,6 +72,7 @@ use @vesper/codegen-calls::instances::{
     program_facts,
     specialized,
     syms_new,
+    value_taking,
     vtable,
 };
 use @vesper/place-ir::{FnRow, Program, read_program_sized};
@@ -859,7 +862,7 @@ fn inline_call_word(
         return NO_CALLEE;
     }
     let handler_inline = handler_inline_row(in t, in names, k, f.row);
-    let fn_inline = inline_function_param(inout t, in names, in wd, in f);
+    let fn_inline = inline_function_param(inout t, in names, in wd, k, in f);
     // A function that returns a closure has its tag for a result (#6716).
     if t.node(f.result).kind != TyKind::Fn
         && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
@@ -880,7 +883,7 @@ fn inline_call_word(
             && (scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
                 || (t.node(param.ty).kind != TyKind::Fn
                     && plain_aggregate(inout ls, inout t, inout names, in wd, param.ty))
-                || (fn_inline && handle_type(inout t, k, param.ty)));
+                || ((handler_inline || fn_inline) && handle_type(inout t, k, param.ty)));
         // The data a worker loop, handled effect helper or function with a
         // function parameter hands on stays in the caller's storage and is
         // passed by address (#7144).
@@ -906,6 +909,14 @@ fn inline_call_word(
             && (k.is_integer(node.name) || k.is_float(node.name) || node.name == k.bool_)
             && p.path(p.op(add(at, ARG_PATH))).n == 0
             && is_local(in locals, root);
+        // A handled effect helper's `inout` sequence is the caller's local.
+        let lent_sequence = handler_inline
+            && pass == PASS_INOUT
+            && widen_u64(param.pass) == PASS_INOUT
+            && handle_type(inout t, k, param.ty)
+            && root != 0
+            && p.path(p.op(add(at, ARG_PATH))).n == 0
+            && is_local(in locals, root);
         let lent_slice = pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
             && slice_type(in t, b, param.ty)
@@ -924,6 +935,7 @@ fn inline_call_word(
             && !handler_sink
             && !handler_inout
             && !lent_scalar
+            && !lent_sequence
             && !lent_slice
             && !viewed_slice
             && !function_in
@@ -1015,6 +1027,12 @@ fn closure_scalar_type(
     scalar(in t, in names, in d, k, d.fn_info(NONE32), ty, inout err) != V_NONE
 }
 
+// Whether a closure call's argument passed as `arg` suits a parameter
+// taken as `param`.
+fn closure_argument_pass(arg: u64, param: u64) -> bool {
+    arg == param && (arg == PASS_IN || arg == PASS_SINK)
+}
+
 // `Codegen::closure_call_word`: the word of the call (operands `a`) of the
 // closure literal at instruction `x`, from its graph's header. A closure
 // whose captures and scalar `in` parameters are scalars, with a scalar result,
@@ -1061,7 +1079,9 @@ fn closure_call_word(
         }
         if j >= captured {
             let at = add(add(a, CALL_ARGS_AT), (j -% captured) *% ARG_WORDS);
-            if pass != PASS_IN || p.op(at) != PASS_IN {
+            // A scalar taken `sink` is a copy, so it passes as one
+            // taken `in` does.
+            if !closure_argument_pass(p.op(at), pass) {
                 return NO_CALLEE;
             }
         }
@@ -1176,12 +1196,14 @@ fn plain_call(
     // variable that takes a function value (#7144); only the JIT hands it to
     // the pool, and Stage 2 has no JIT.
     let worker_loop = callee == b.parallel_for && row.tail != 0;
-    let inline_row = inline_expanded(inout t, in names, in wd, k, in f) || worker_loop;
+    // A function compiled to take function values as records is called.
+    let taking = value_taking(inout t, in wd, in d, in f);
+    let inline_row = (!taking && inline_expanded(inout t, in names, in wd, k, in f)) || worker_loop;
     // A row variable stays in the instance's row; only a callee expanded
     // for its function values may keep it.
     let open_row = t.row(f.row).tail != 0
         && !worker_loop
-        && !inline_function_param(inout t, in names, in wd, in f);
+        && !inline_function_param(inout t, in names, in wd, k, in f);
     if capability != 0
         || (!capability_only(in t, in names, k, info.row) && !fails && !inline_row)
         || open_row
@@ -1306,7 +1328,7 @@ fn plain_call(
     } else {
         0
     };
-    if specialized(inout t, in names, in wd, k, in f)
+    if (!taking && specialized(inout t, in names, in wd, k, in f))
         || uses_caller_slot(in d, info)
         || function_value_instance(inout t, in names, in wd, in d, k, info)
     {
@@ -1331,6 +1353,7 @@ fn plain_call(
             && !(widen_u64(param.pass) == PASS_INOUT && handle_type(inout t, k, param.ty))
             && !(widen_u64(param.pass) == PASS_SINK && handle_type(inout t, k, param.ty))
             && !(widen_u64(param.pass) == PASS_SINK && string_type(in t, b, param.ty))
+            && !(taking && t.node(param.ty).kind == TyKind::Fn)
         {
             return NO_CALLEE;
         }
@@ -1578,6 +1601,12 @@ fn trampoline_word(
     if target == 0 {
         return NO_CALLEE;
     }
+    trampoline_of(in t, inout names, in task, target)
+}
+
+// The callee word of a foreign call that hands C the function `target`
+// (name + 1), or `NO_CALLEE` for a function that has no instance.
+fn trampoline_of(in t: Types, inout names: Names, in task: Task, target: u64) -> u64 {
     let none = ivars_new();
     let key = instance_key(inout names, in t, n32(target -% 1), in none);
     let i = task.instance(key);
@@ -1614,7 +1643,14 @@ fn graph_calls(
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
             let inst = p.inst(ii);
-            if inst.op != Op::Call {
+            // A call through a parameter a `$fn:` key binds is a call of
+            // the bound function (generic.ves plans it as one).
+            let target = if inst.op == Op::Indirect && vars.len() != 0 {
+                bound_value(inout names, in t, in p, fi, in vars, p.op(inst.a))
+            } else {
+                NONE32
+            };
+            if inst.op != Op::Call && target == NONE32 {
                 continue;
             }
             let bound = bound_args(in d, in p, in t, f, in locals, inst.a);
@@ -1649,7 +1685,11 @@ fn graph_calls(
                 inst.s0,
                 inst.s1,
                 inst.a,
-                NO_TARGET,
+                if target == NONE32 {
+                    NO_TARGET
+                } else {
+                    inc(w(target))
+                },
                 bound,
             ));
             n = inc(n);
@@ -1669,6 +1709,15 @@ fn graph_calls(
         // A call in an inlined generic callee's graph is resolved under that
         // callee's instance (`call_function_into`'s `generic_vars`).
         let site_vars = site_instance_vars(inout t, in names, in d, in p, in nested, j, in vars);
+        // A foreign call's target is the function it hands C, which the
+        // inlining call may have bound, not a function it calls.
+        let foreign = inst.op == Op::Call
+            && names.has_prefix(n32(p.op(inst.a)), in FOREIGN_EFFECT_PREFIX.as_bytes());
+        let handed = nested.try_get(inc(at)).unwrap_or(NO_TARGET);
+        if foreign && handed != NO_TARGET {
+            o.push(trampoline_of(in t, inout names, in task, handed));
+            continue;
+        }
         o.push(plain_call(
             inout ls,
             inout t,
@@ -2094,8 +2143,7 @@ fn vtable_slots(
     }
     let actual = match header_value_type(in p, f, p.op(add(add(a, CALL_ARGS_AT), 1))) {
         Option::Some(v) => {
-            let substituted = substitute(inout t, v, in subst);
-            default_type(inout t, substituted)
+            substitute(inout t, v, in subst) |> default_type(inout t, _)
         },
         Option::None => return,
     };
