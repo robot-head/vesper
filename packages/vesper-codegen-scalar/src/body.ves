@@ -954,9 +954,10 @@ pub const INST_DISPATCH: u64 = 163;
 // argument its position, its value, what it names (`RECORD_CLOSURE` with the literal's
 // instruction, or `RECORD_FUNCTION` with the function's name), its capture
 // count, its parameter count, each parameter's name (captures first, a written
-// one marked `CAPTURE_LENT`), each one's lane, the result's lane and a
-// closure's graph as a nested graph, or for a function, whose record calls
-// it, the count and tags of its `Fail`s; then the call itself.
+// one marked `CAPTURE_LENT`), each one's lane, the result's lane, a
+// closure's graph as a nested graph and the count and tags of its `Fail`s
+// (a function, whose record calls it, has only the latter); then the call
+// itself.
 pub const INST_FN_ARGS: u64 = 167;
 // A call through a function value's record: a function value parameter of a
 // `value_taking` function, or one read from a struct field. The operands are
@@ -3662,9 +3663,11 @@ impl Gen {
         if node.kind != TyKind::Fn || widen_u64(node.n) > ch.params.len() {
             return false;
         }
-        // A closure's record code is given no handlers.
-        let row = self.ctx.types.row(node.r2);
-        if row.n != 0 || row.tail != 0 {
+        // A closure's record code is given no handlers: its `Fail`s are its
+        // own, which it hands back as a named function's record does.
+        let mut fails = self.take_words();
+        let (plain_row, _) = self.body_header_effects(ty, false, false, inout fails);
+        if !plain_row || !self.body_fail_row(node.r2) {
             return false;
         }
         let own = widen_u64(node.n);
@@ -3688,10 +3691,15 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let op = self.program.inst(add(row.i0, ii)).op;
+                // A raise is the one call that needs no callee word, so the
+                // only one a stored closure's graph may hold.
+                let raise = op == Op::Call
+                    && n32(self.program.op(self.program.inst(add(row.i0, ii)).a))
+                        == self.ops.fail_raise;
                 if op == Op::Closure
                     || op == Op::Handle
                     || op == Op::Try
-                    || (op == Op::Call && stored)
+                    || (op == Op::Call && stored && !raise)
                 {
                     return false;
                 }
@@ -3712,19 +3720,39 @@ impl Gen {
             records.push(self.body_lane(n32(u64_at(in ch.pty, k))));
         }
         records.push(self.body_lane(ch.result));
+        // The graph raises to the record code's own exits: the enclosing
+        // graph's `Fail`s and handlers are not in scope where it is called.
+        let mut top = self.body_header(f);
+        top.fails.clear();
+        top.fails.extend(in fails.as_slice());
         let mut inner = ChunkSeq::new[u64]();
         swap(inout inner, inout self.fn_env);
         let mut outer = ChunkSeq::new[u64]();
         swap(inout outer, inout self.record_names);
+        let mut handlers = ChunkSeq::new[u64]();
+        swap(inout handlers, inout self.hstack);
+        // The walk lists no calls for a stored closure's graph, so its raises
+        // mark no call slot.
+        let listed = builtin_calls.len();
         let planned = self.body_nested(
             fi,
             self.handle_base,
-            in h,
+            in top,
             inout builtin_calls,
             inout records,
         );
+        if stored {
+            builtin_calls.truncate(listed);
+        }
+        swap(inout handlers, inout self.hstack);
         swap(inout outer, inout self.record_names);
         swap(inout inner, inout self.fn_env);
+        // Then the tag of each of the closure's `Fail`s.
+        records.push(fails.len());
+        for k in 0..fails.len() {
+            records.push(self.body_fail_code(u64_at(in fails, k)));
+        }
+        self.recycle_words(sink fails);
         planned
     }
 
@@ -3765,6 +3793,21 @@ impl Gen {
         records.push(ch.fails.len());
         for k in 0..ch.fails.len() {
             records.push(self.body_fail_code(u64_at(in ch.fails, k)));
+        }
+        true
+    }
+
+    // Whether row `row` is closed and names only unlabelled `Fail`s.
+    fn body_fail_row(in self, row: u32) -> bool {
+        let r = self.ctx.types.row(row);
+        if r.tail != 0 {
+            return false;
+        }
+        for k in 0..widen_u64(r.n) {
+            let effect = self.ctx.types.effect_at(add(widen_u64(r.a), k));
+            if effect.name != self.ops.fail_ || effect.n != 1 || effect.label != 0 {
+                return false;
+            }
         }
         true
     }
