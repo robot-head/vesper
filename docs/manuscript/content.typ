@@ -8918,7 +8918,7 @@ theorem verify_quote_enforces_supply_chain_and_tcb (c : Claims) (p : Policy) (e 
     [#link(<ch-32>)[Chapter 35]], [Vesper Warp (Kernel-Bypass QUIC/TCP)], [`@vesper/warp` (`packages/vesper-warp*`, `.vsys` `AF_XDP`/`mmap`, thin `vesper-crypto-sys` shim): linear `UmemFrame`, zero-copy QUIC 1-RTT, EDT wheel, verified BBRv3],
     [#link(<ch-33>)[Chapter 36]], [Vesper Prism (HTTP/2/3 & WebSockets)], [`@vesper/prism` (`packages/vesper-prism`, `packages/vesper-prism-h3`, self-hosted Vesper): `Responder[HeadersPending]`, lexical middleware, shard radix router],
     [#link(<ch-34>)[Chapter 37]], [Vesper Chorus (Consensus & RDMA)], [`@vesper/chorus` (`packages/vesper-chorus`, self-hosted Vesper): dual `Session` channels, RDMA `MrSlice`, `@choreography` EPP],
-    [#link(<ch-35>)[Chapter 38]], [Vesper Quarry (Hermetic SQL & Storage)], [`@vesper/quarry` (`crates/vesper-quarry/vesper`, self-hosted Vesper): WASI `@sql`, slotted `wire struct` pages, linear `PagePin`, AoSoA scans],
+    [#link(<ch-35>)[Chapter 38]], [Vesper Quarry (Hermetic SQL & Storage)], [`@vesper/quarry` (`packages/vesper-quarry`, self-hosted Vesper): WASI `@sql`, slotted `wire struct` pages, linear `PagePin`, AoSoA scans],
     [#link(<ch-36>)[Chapter 39]], [Vesper Flux (DBSP Stream Processing)], [`@vesper/flux` (`packages/vesper-flux`, self-hosted Vesper): AoSoA Z-Set tiles, `FrontierTicket` watermarks, bilinear joins],
   ),
   kind: table,
@@ -9980,7 +9980,7 @@ theorem election_safety (bs : Ballots) (c₁ c₂ : Nat)
 <ch-35>
 #chapter-deck[SQL Checks, Page Layouts, Buffer-Pool Ownership, and Vectorized Queries]
 
-*Vesper Quarry* (`@vesper/quarry`, self-hosted in `crates/vesper-quarry/vesper`) covers transactional storage, vectorized queries, and compile-time SQL checking. It supplies the storage design behind the `WriteTxn` example in #link(<ch-1>)[Chapter 1] and the `TenantDb` capability in #link(<ch-33>)[Chapter 36]. Mechanisms include offline WASI `@sql` checks, linear `PagePin` ownership, `io_uring` `O_DIRECT` I/O, e-graph query optimization, and SIMD execution over tiled collections. Storage and concurrency correctness require the additional conditions noted below.
+*Vesper Quarry* (`@vesper/quarry`, self-hosted in `packages/vesper-quarry`) covers transactional storage, vectorized queries, and compile-time SQL checking. It supplies the storage design behind the `WriteTxn` example in #link(<ch-1>)[Chapter 1] and the `TenantDb` capability in #link(<ch-33>)[Chapter 36]. Mechanisms include offline WASI `@sql` checks, linear `PagePin` ownership, `io_uring` `O_DIRECT` I/O, e-graph query optimization, and SIMD execution over tiled collections. Storage and concurrency correctness require the additional conditions noted below.
 
 === 38.1 Compile-Time SQL, Buffer-Pool Pin Conservation, and AoSoA Guarantees
 <ch-35-1>
@@ -10115,7 +10115,7 @@ theorem fetch_org_revenue_tenant_isolated
 
 === 38.5 Self-Hosted SQL Catalog and Relational Optimizer Core (`@vesper/quarry`)
 <ch-35-5>
-`@vesper/quarry` (`crates/vesper-quarry/vesper`) implements the hermetic DDL migration replayer (`HermeticCatalog`, inferring exact `LEFT`/`RIGHT`/`FULL OUTER JOIN` column nullability inside `@vesper/loom-host`), relational algebra rewrite passes (predicate pushdown into `PaxTableScan` SIMD column filters and projection pruning via `@vesper/egraph`), 16 KiB slotted B+Tree and PAX page codecs with CRC32C verification, and the NO-STEAL Snapshot Isolation WAL manager.
+`@vesper/quarry` (`packages/vesper-quarry`) implements the hermetic DDL migration replayer (`ddl_apply`, with `prepare` inferring exact `LEFT`/`RIGHT`/`FULL OUTER JOIN` column nullability inside `@vesper/loom-host`), relational algebra rewrite passes (predicate pushdown into `PaxTableScan` SIMD column filters and projection pruning via `@vesper/egraph`), 16 KiB slotted B+Tree and PAX page codecs with CRC32C verification, and the NO-STEAL Snapshot Isolation WAL manager.
 
 
 == 39. Vesper Flux: Differential Stream Processing and DBSP Z-Sets
