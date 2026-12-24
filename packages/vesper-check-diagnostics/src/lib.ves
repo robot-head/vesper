@@ -84,6 +84,7 @@ use @vesper/ast::generators::{generator_shells, has_push_shells, push_shells_vie
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
     RegionError,
+    formals as region_formals,
     passes_region_argument,
     region_argument_message,
     region_source_shift,
@@ -1559,6 +1560,36 @@ fn spells_region_label(in body: Slice[u8], in ck: Ck, at: u64, count: u64) -> bo
     false
 }
 
+// Whether the call record at `at` of `ck.region_calls` passes every function
+// named `wanted` its own region parameters, in order. Instantiating such a
+// call renames nothing, so it captures nothing.
+fn passes_own_regions(in a: Ast, in ck: Ck, in wanted: Slice[u8], at: u64, count: u64) -> bool {
+    let mut found = false;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
+            let name = name_text(in a, f.name);
+            if !same_bytes(in name.as_bytes(), in wanted) {
+                continue;
+            }
+            let params = region_formals(in a, f);
+            if params.len() != count {
+                return false;
+            }
+            for k in 0..count {
+                let label = u32_at(in ck.region_calls, (at +% REGION_CALL_HEADER) +% k);
+                let mut spelled = ChunkSeq::new[u8]();
+                ck.ctx.names.write(label -% 1, inout spelled);
+                let param = name_text(in a, params.try_get(k).unwrap_or(NONE32));
+                if !same_bytes(in param.as_bytes(), in spelled.as_slice()) {
+                    return false;
+                }
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 // Whether a call that passes regions (`f[a: Region](..)`) names a region that
 // its callee's source spells: `Specializer::instantiate` rejects such an
 // argument as captured when the callee keeps a label or binds a value of that
@@ -1592,6 +1623,10 @@ fn region_capture_with_buffers(
         let count = widen_u64(u32_at(in ck.region_calls, at +% REGION_CALL_COUNT));
         let mut wanted = ChunkSeq::new[u8]();
         ck.ctx.names.write(callee, inout wanted);
+        if passes_own_regions(in a, in ck, in wanted.as_slice(), at, count) {
+            at = (at +% REGION_CALL_HEADER) +% count;
+            continue;
+        }
         seen.clear();
         pending.clear();
         for i in 0..a.fns.len() {
