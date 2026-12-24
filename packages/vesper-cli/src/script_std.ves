@@ -9,7 +9,6 @@
 // dependencies of a script with no fence); the front end of that build is
 // the check. Whatever does not build is a decline.
 use @vesper-std/sugar::guard;
-use @vesper-std/env::{current_dir_bytes, current_exe_bytes, var_bytes};
 use @vesper-std/fs::{IoError, is_file_path, remove_file};
 use @vesper-std/process::{
     arg_bytes,
@@ -36,6 +35,7 @@ use @vesper/driver-front::host::{
     host_session_new,
 };
 use @vesper/driver-front::load::{GraphRead, read_graph};
+use @vesper/std-path::{exe, standard_path};
 use super::frontmatter::{Front, contains, starts_with, trim_bounds};
 use super::script_diagnostics::script_package_error;
 use super::script_lock::name_before;
@@ -54,11 +54,6 @@ const LIBRARY_ENV: Str = "env";
 const LIBRARY_FS: Str = "fs";
 const LIBRARY_PROCESS: Str = "process";
 const LIBRARY_SCRIPT: Str = "script";
-const STD_OVERRIDE: Str = "VESPER_STD_PATH";
-const SOURCE_CHECKOUT: Str = "CARGO_MANIFEST_DIR";
-const STD_DIRECTORY: Str = "packages/vesper-std";
-const STD_INSTALLED: Str = "share/vesper/std";
-const LIBRARY_MANIFEST: Str = "Loom.toml";
 const BUILD_COMMAND: Str = "build";
 const OUTPUT_FLAG: Str = "-o";
 const EXECUTABLE_SUFFIX: Str = ".exe";
@@ -68,7 +63,6 @@ const EXECUTABLE_SUFFIX: Str = ".exe";
 const DEPENDENCY_OPEN: Str = " = { version = \"^0.1\", path = \"";
 const DEPENDENCY_CLOSE: Str = "\" }\n";
 const NAME_QUOTE: u8 = 34;
-const SEPARATOR: u8 = 47;
 const BACKSLASH: u8 = 92;
 const DASH: u8 = 45;
 const UNDERSCORE: u8 = 95;
@@ -110,8 +104,6 @@ const MANIFEST_PACKAGE: Str = "[package]\nname = \"@script/root\"\nversion = \"0
 const MANIFEST_DEPENDENCIES: Str = "\n[dependencies]\n";
 const MANIFEST_CEILING_CLOSE: Str = "]\n";
 const LIST_SEPARATOR: Str = ", ";
-// How far up a directory chain the library search goes.
-const MAX_ANCESTORS: u64 = 64;
 
 // The standard libraries a source imports: the scripting ones the launcher
 // resolves by name, and whether it names any other `@vesper-std/` package.
@@ -198,10 +190,6 @@ fn push_str(inout target: ChunkSeq[u8], in text: Str) {
     target.extend(in text.as_bytes());
 }
 
-fn is_absolute(in path: Slice[u8]) -> bool {
-    path.len() > 0 && path.try_get(0).unwrap_or(0) == SEPARATOR
-}
-
 fn plain_path(in path: Slice[u8]) -> bool {
     for i in 0..path.len() {
         let c = path.try_get(i).unwrap_or(0);
@@ -210,139 +198,6 @@ fn plain_path(in path: Slice[u8]) -> bool {
         }
     }
     true
-}
-
-// `base/part/part`.
-fn joined3(in base: Slice[u8], in a: Str, in b: Str) -> ChunkSeq[u8] {
-    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    path.extend(in base);
-    path.push(SEPARATOR);
-    push_str(inout path, in a);
-    path.push(SEPARATOR);
-    push_str(inout path, in b);
-    path
-}
-
-fn library_in(in base: Slice[u8], in layout: Str, in library: Str) -> Option[ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
-    let dir = joined3(in base, in layout, in library);
-    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    manifest.extend(in dir.as_slice());
-    manifest.push(SEPARATOR);
-    push_str(inout manifest, in LIBRARY_MANIFEST);
-    if is_file_path(in manifest.as_slice()) {
-        return Option::Some(dir);
-    }
-    Option::None
-}
-
-// `library` under `base` in the checkout or installed layout.
-fn library_under(in base: Slice[u8], in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    match library_in(in base, in STD_DIRECTORY, in library) {
-        Option::Some(dir) => return Option::Some(dir),
-        Option::None => (),
-    }
-    library_in(in base, in STD_INSTALLED, in library)
-}
-
-// `library` under `start` or any directory above it.
-fn library_above(in start: Slice[u8], in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let mut current: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    current.extend(in start);
-    for _step in 0..MAX_ANCESTORS {
-        match library_under(in current.as_slice(), in library) {
-            Option::Some(dir) => return Option::Some(dir),
-            Option::None => (),
-        }
-        let mut cut: u64 = 0;
-        let mut has_cut = false;
-        for i in 0..current.len() {
-            if current.as_slice().try_get(i).unwrap_or(0) == SEPARATOR {
-                cut = i;
-                has_cut = true;
-            }
-        }
-        if !has_cut || current.len() <= 1 {
-            break;
-        }
-        let mut parent: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if cut == 0 {
-            parent.push(SEPARATOR);
-        } else {
-            let path = current.as_slice();
-            parent.extend(in path[0..cut]);
-        }
-        current = parent;
-    }
-    Option::None
-}
-
-fn cwd() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
-    handle Fail[IoError] in {
-        Option::Some(current_dir_bytes())
-    } with {
-        return v => v,
-        raise(_e, _) => Option::None,
-    }
-}
-
-fn exe() -> Option[ChunkSeq[u8]] eff [NativeEnv] {
-    handle Fail[IoError] in {
-        Option::Some(current_exe_bytes())
-    } with {
-        return v => v,
-        raise(_e, _) => Option::None,
-    }
-}
-
-// `standard_path`: `VESPER_STD_PATH/LIBRARY`, else the first library found
-// above the executable, in the source checkout, or above the working
-// directory. Absolute, or None when it cannot be found.
-fn standard_path(in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
-    match var_bytes(in STD_OVERRIDE) {
-        Option::Some(base) => {
-            let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            if !is_absolute(in base.as_slice()) {
-                match cwd() {
-                    Option::Some(here) => {
-                        dir.extend(in here.as_slice());
-                        dir.push(SEPARATOR);
-                    },
-                    Option::None => return Option::None,
-                }
-            }
-            dir.extend(in base.as_slice());
-            dir.push(SEPARATOR);
-            push_str(inout dir, in library);
-            let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            manifest.extend(in dir.as_slice());
-            manifest.push(SEPARATOR);
-            push_str(inout manifest, in LIBRARY_MANIFEST);
-            if is_file_path(in manifest.as_slice()) {
-                return Option::Some(dir);
-            }
-            return Option::None;
-        },
-        Option::None => (),
-    }
-    match exe() {
-        Option::Some(path) => match library_above(in path.as_slice(), in library) {
-            Option::Some(dir) => return Option::Some(dir),
-            Option::None => (),
-        },
-        Option::None => (),
-    }
-    match var_bytes(in SOURCE_CHECKOUT) {
-        Option::Some(base) => match library_under(in base.as_slice(), in library) {
-            Option::Some(dir) => return Option::Some(dir),
-            Option::None => (),
-        },
-        Option::None => (),
-    }
-    match cwd() {
-        Option::Some(here) => library_above(in here.as_slice(), in library),
-        Option::None => Option::None,
-    }
 }
 
 // One dependency line of the scratch manifest, or false when the library
