@@ -96,3 +96,8 @@ effectful function fields, names Lean cannot spell) is refused with an
 error; the first error ends the extraction. So is a function with a
 `decreases` clause that has a loop or returns before its tail expression,
 or that is mutually recursive with a function without one.
+
+A call that lends a `Slice` `inout` is written back into the sequence the
+slice views when the argument is a `ChunkSeq`, a range of one, or a `Slice`
+parameter. Any other slice argument is refused, as are slices of fixed arrays
+and writes through `try_set` on a slice.
