@@ -528,6 +528,82 @@ fn raw_conversions() -> u64 eff [Ffi[os]] {
     0
 }
 
+// An `Option` of a resource is one word, whose `None` is a value no handle of
+// the resource takes: -1 for a `Descriptor`, 0 for a `Stream`.
+affine struct Kept {
+    descriptor: Option[Descriptor],
+    stream: Option[Stream],
+}
+
+// -1 when nothing is kept.
+fn kept_number(in kept: Kept) -> i32 {
+    match kept.descriptor {
+        Option::Some(descriptor) => descriptor.as_raw(),
+        Option::None => -1,
+    }
+}
+
+fn is_present[T](in value: Option[T]) -> bool {
+    match value {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn copy_of(in descriptor: Descriptor) -> Option[Descriptor] eff [Ffi[os]] {
+    let copy: Descriptor = duplicate(in descriptor)?;
+    Option::Some(copy)
+}
+
+// The number of the descriptor a `Kept` holds until it goes, or -1.
+fn keeps_descriptor() -> i32 eff [Ffi[os]] {
+    let first: Descriptor = match borrow(STDERR_FILENO) {
+        Option::Some(descriptor) => descriptor,
+        Option::None => return -1,
+    };
+    let kept = Kept { descriptor: copy_of(in first), stream: Option::None };
+    if is_present(in kept.stream) || !is_present(in kept.descriptor) {
+        return -1;
+    }
+    kept_number(in kept)
+}
+
+fn optional_resources() -> u64 eff [Ffi[os]] {
+    let null: CStr = match c_str(in "/dev/null".as_bytes()) {
+        Option::Some(text) => text,
+        Option::None => return 160,
+    };
+    let empty = Kept { descriptor: Option::None, stream: Option::None };
+    if kept_number(in empty) != -1 || is_present(in empty.descriptor) {
+        return 161;
+    }
+    let free = next_descriptor(in null);
+    if keeps_descriptor() < 0 {
+        return 162;
+    }
+    // Dropping the `Kept` closed the descriptor in its field.
+    if next_descriptor(in null) != free {
+        return 163;
+    }
+    // A sequence gives a resource back in an `Option`, and `None` when empty.
+    let mut streams = ChunkSeq::new[Stream]();
+    streams.push(assumed_scratch());
+    match streams.pop() {
+        Option::Some(stream) => if shut(sink stream) != 0 {
+            return 164;
+        },
+        Option::None => return 165,
+    }
+    match streams.pop() {
+        Option::Some(stream) => {
+            let _ = shut(sink stream);
+            return 166;
+        },
+        Option::None => (),
+    }
+    0
+}
+
 // `F_DUPFD`, and a descriptor number above any the process holds.
 const F_DUPFD: i32 = 0;
 const HIGH_DESCRIPTOR: i32 = 200;
@@ -794,6 +870,10 @@ pub fn main() -> u64 eff [Ffi[os]] {
     let raw_code = raw_conversions();
     if raw_code != 0 {
         return raw_code;
+    }
+    let optional_code = optional_resources();
+    if optional_code != 0 {
+        return optional_code;
     }
     let variadic_code = variadics();
     if variadic_code != 0 {
