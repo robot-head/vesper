@@ -99,7 +99,51 @@ fn main() -&gt; i64 {
   </svg>
   <figcaption>Excluding <a href="#sentinel-packed"><code>u64::MAX</code></a> via refinement gives <code>@sentinel_packed</code> a verified niche for <code>None</code>, cutting <a href="#sentinel-packed"><code>Option[MemoRow]</code></a> from 16 bytes to 8 bytes.</figcaption>
 </figure>
-<p>If the refinement predicate over <code>u8</code>, <code>u16</code>, <code>u32</code>, or <code>u64</code> leaves no free witness value for <code>None</code>, the compiler rejects the attribute at compile time with <code>E0227</code>. Native sequences store narrow <code>@sentinel_packed</code> options at their underlying 1-, 2-, or 4-byte alias stride rather than padding every element to 8 bytes.</p>
+<p>If the refinement predicate over <code>u8</code>, <code>u16</code>, <code>u32</code>, or <code>u64</code> leaves no free witness value for <code>None</code>, the compiler rejects the attribute at compile time with <code>E0227</code>. When stored inside a <code>ChunkSeq</code>, narrow <code>@sentinel_packed</code> aliases pack at their underlying 1-, 2-, or 4-byte alias stride (<a href="#narrow-packed-example"><code>ChunkSeq[Option[PackedByte]]</code></a> at 1 byte per slot, <code>u16</code> aliases at 2 bytes, and <code>u32</code> aliases at 4 bytes)—fitting 64 optional byte slots into one 64-byte cache line without tag overhead:</p>
+<pre data-file="narrow_packed_options.ves" id="narrow-packed-example"><code>@sentinel_packed
+type PackedByte = {
+    v: u8 | v != u8::MAX
+};
+
+fn slot_or_none(v: u8) -&gt; Option[PackedByte] {
+    if v != u8::MAX {
+        Option::Some(v)
+    } else {
+        Option::None
+    }
+}
+
+fn main() -&gt; u64 {
+    let mut table: ChunkSeq[Option[PackedByte]] = ChunkSeq::new();
+    table.resize(4, slot_or_none(u8::MAX));
+    let _ = table.try_set(0, slot_or_none(14_u8));
+    let _ = table.try_set(2, slot_or_none(28_u8));
+    let mut sum: u64 = 0;
+    for i in 0..table.len() {
+        match table.try_get(i) {
+            Option::Some(Option::Some(b)) =&gt; {
+                sum +%= widen_u64(b);
+            },
+            _ =&gt; {},
+        }
+    }
+    sum
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="Narrow @sentinel_packed Option stride inside ChunkSeq buffers across u8, u16, and u32 aliases">
+    <text x="18" y="34" class="d-mono-sm d-ink-teal">Option[PackedByte] (1 B)</text>
+    <rect x="206" y="14" width="110" height="30" rx="5" class="d-teal"/><text x="261" y="33" class="d-mono-sm d-ink-teal" text-anchor="middle">0x0E Some(14)</text>
+    <rect x="320" y="14" width="110" height="30" rx="5" class="d-accent"/><text x="375" y="33" class="d-mono-sm d-ink-accent" text-anchor="middle">0xFF None</text>
+    <rect x="434" y="14" width="110" height="30" rx="5" class="d-teal"/><text x="489" y="33" class="d-mono-sm d-ink-teal" text-anchor="middle">0x1C Some(28)</text>
+    <rect x="548" y="14" width="112" height="30" rx="5" class="d-accent"/><text x="604" y="33" class="d-mono-sm d-ink-accent" text-anchor="middle">0xFF None</text>
+    <text x="18" y="76" class="d-mono-sm d-ink-blue">u16 / u32 packed stride</text>
+    <rect x="206" y="56" width="224" height="30" rx="5" class="d-blue"/><text x="318" y="75" class="d-mono-sm d-ink-blue" text-anchor="middle">u16 alias: 2 B / slot (0xFFFF = None)</text>
+    <rect x="434" y="56" width="226" height="30" rx="5" class="d-purple"/><text x="547" y="75" class="d-mono-sm d-ink-purple" text-anchor="middle">u32 alias: 4 B / slot (u32::MAX = None)</text>
+    <text x="206" y="112" class="d-muted">64-byte cache line holds 64 Option[u8] slots, 32 Option[u16] slots, or 16 Option[u32] slots with zero tag bytes.</text>
+  </svg>
+  <figcaption><code>ChunkSeq</code> preserves the 1-, 2-, and 4-byte width of narrow <code>@sentinel_packed</code> aliases instead of widening elements to word pairs.</figcaption>
+</figure>
 
 <h2 id="repr-enums">Closed representation enums and @sentinel single-word payloads</h2>
 <p>While open scalar value enums (<code>enum WireKind: _</code>) act as named integer constants that require a wildcard arm when matched as integers, a <strong>closed representation enum</strong> (<code>enum Name: repr T</code> over an integer kind <code>T</code>) defines a distinct, exhaustively matched algebraic type with checked boundary conversions:</p>
@@ -287,28 +331,54 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Forcing a <code>lazy</code> constructor reverses pointers along the <a href="#lazy-example"><code>!Box</code></a> spine in constant stack space and updates the heap cell in place.</figcaption>
 </figure>
+<p>Forcing does not require consuming ownership: matching an <code>inout</code> parameter, mutable local, or struct field—or writing <code>match inout</code>—forces the <code>lazy</code> variant in place and writes the strict result back into the borrowed slot so subsequent reads and mutations reuse the materialized value (rejecting overlapping borrows with <code>E0301</code> and refusing forcing through a shared <code>in</code> borrow):</p>
+<pre data-file="lazy_forced_in_place.ves" id="lazy-inout-example"><code>enum Count {
+    Done,
+    Next(u64, Box[Count]),
+    lazy From(first: u64, until: u64) =&gt; if first == until {
+        Count::Done
+    } else {
+        Count::Next(first, Box::new(Count::From(first +% 1, until)))
+    },
+}
+
+fn peek_head(inout count: Count) -&gt; u64 {
+    match count {
+        Count::Done =&gt; 0,
+        Count::Next(n, _) =&gt; n,
+    }
+}
+
+fn retag_head(inout count: Count, next_head: u64) {
+    match inout count {
+        Count::Done =&gt; {},
+        Count::Next(first, _) =&gt; {
+            first = next_head;
+        },
+    }
+}
+</code></pre>
 
 <h2 id="destination-holes">First-class linear destination holes and fallible construction</h2>
 <p>Difference lists, splay-tree partitions, and breadth-first tree builders construct top-down parent nodes before their child fields exist. A <strong>destination hole</strong> (<code>Hole[T]</code>, <a href="docs/chapter-04.html#ch-4-4">Chapter 4.4</a>) represents one unwritten slot as an unforgeable (<code>E0413</code>), age-graded <code>linear</code> value:</p>
 <ul>
   <li><code>open_hole</code> (or <code>reuse_hole</code> inside <code>@fip</code> functions) opens a block with a root <code>Hole[T]</code> that cannot escape the block’s return type or effect row.</li>
   <li><code>fill_ctor</code> writes a variant, struct, tuple, or <code>Box</code> tag into a hole and splits it into a tuple of child holes (such as <a href="#holes-example"><code>(head, tail)</code></a> for <a href="#holes-example"><code>List::Cons</code></a> and <a href="#holes-example"><code>(next,)</code></a> for <code>Box</code>), while <code>fill_leaf</code> moves a finished value into a slot.</li>
-  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>), dropping already-initialized non-linear fields cleanly while making it impossible to return <code>Ok</code> with an unfilled slot.</li>
+  <li>For fallible builders, <code>try_open_hole</code> returns <code>Result[T, E]</code>; error branches consume every remaining hole into a linear <code>Abandoned[E]</code> token via <code>abandon</code> (plus <a href="#destination-holes"><code>abandon_more</code></a> and <a href="#destination-holes"><code>abandon_filled</code></a>). Native builds (<code>vesper build</code>), <code>vesper run</code>, and <a href="interop.html#targets"><code>wasm32-wasip2</code></a> execute destination holes directly—walking the root’s drop tree on <code>Err</code> so already-written fields and nested <code>Box</code> subtrees release cleanly once while unwritten holes are skipped:</li>
 </ul>
 <pre data-file="destination_holes.ves" id="holes-example"><code>enum List {
     Nil,
     Cons(i64, Box[List]),
 }
 
-fn append_one(sink end: Hole[List], x: i64) -&gt; Hole[List] eff [Alloc] {
+fn append_one(sink end: Hole[List], x: i64) -&gt; Hole[List] {
     let (head, tail) = fill_ctor(sink end, List::Cons);
     fill_leaf(sink head, x);
     let (next,) = fill_ctor(sink tail, Box);
     next
 }
 
-fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -&gt; Result[(), Abandoned[i64]]
-    eff [Alloc] {
+fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -&gt; Result[(), Abandoned[i64]] {
     if x &gt;= n {
         fill_ctor(sink end, List::Nil);
         Result::Ok(())
@@ -320,7 +390,7 @@ fn append_below(sink end: Hole[List], x: i64, n: i64, limit: i64) -&gt; Result[(
     }
 }
 
-fn range_below(n: i64, limit: i64) -&gt; Result[List, i64] eff [Alloc] {
+fn range_below(n: i64, limit: i64) -&gt; Result[List, i64] {
     try_open_hole[List, i64](|sink d| append_below(sink d, 0, n, limit))
 }
 </code></pre>
