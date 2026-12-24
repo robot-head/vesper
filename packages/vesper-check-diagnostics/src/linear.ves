@@ -52,7 +52,7 @@ use @vesper/check-core-typing::methods::{
     shared_view_base,
 };
 use @vesper/check-core-typing::moves::{moves_exact, moves_find, moves_len, moves_names};
-use @vesper/check-core-typing::opfacts::place_base;
+use @vesper/check-core-typing::opfacts::{array_element, place_base};
 use @vesper/check-core-typing::regions::{region_declared, watermark_label};
 use @vesper/check-core-typing::vectors::is_isa_profile_handler;
 use @vesper/check-data::drain::{
@@ -622,45 +622,55 @@ fn is_callee(in ck: Ck, e: u32) -> bool {
 // the root that is not followed by a diverging field path, or whose field
 // is a method receiver, counts as touching.
 pub fn loop_place_touched(inout ck: Ck, e: u32, start: u64, end: u64) -> bool {
-    let mut path = take_vector[u32](inout ck.work.ids);
-    let checked = loop_place_touched_with_buffers(in ck, e, start, end, inout path);
-    return_vector[u32](inout ck.work.ids, sink path);
-    checked
+    let (at, _) = loop_place_touch(inout ck, e, 0, start, end);
+    at != NONE32
 }
 
-fn loop_place_touched_with_buffers(
+// The next expression of the body, from index `from`, that touches the place
+// `e`, and the index to search on from; NONE32 when none is left.
+pub fn loop_place_touch(inout ck: Ck, e: u32, from: u64, start: u64, end: u64) -> (u32, u64) {
+    let mut path = take_vector[u32](inout ck.work.ids);
+    let found = loop_place_touch_with_buffers(in ck, e, from, start, end, inout path);
+    return_vector[u32](inout ck.work.ids, sink path);
+    found
+}
+
+fn loop_place_touch_with_buffers(
     in ck: Ck,
     e: u32,
+    from: u64,
     start: u64,
     end: u64,
     inout path: ChunkSeq[u32],
-) -> bool {
+) -> (u32, u64) {
     let root = place_of(in ck, e, inout path);
     if root == NONE32 {
-        return names_inside(in ck, place_root(in ck, e), start, end);
+        if from == 0 && names_inside(in ck, place_root(in ck, e), start, end) {
+            return (e, ck.exs.len());
+        }
+        return (NONE32, ck.exs.len());
     }
-    for i in 0..ck.exs.len() {
-        let occurrence = ck.ex(wrapping_u32(i));
-        if occurrence.kind != E_NAME
-            || occurrence.x != root
-            || occurrence.start < start
-            || occurrence.end > end
-        {
+    // Only the body's expressions: every `for` over a place asks this.
+    let mut i = ck.next_inside(from, start, end);
+    while i < ck.exs.len() {
+        let mut at = wrapping_u32(i);
+        i = ck.next_inside(i +% 1, start, end);
+        let occurrence = ck.ex(at);
+        if occurrence.kind != E_NAME || occurrence.x != root {
             continue;
         }
-        let mut at = wrapping_u32(i);
         let mut depth: u64 = 0;
         loop {
             if depth >= path.len() {
-                return true;
+                return (at, i);
             }
             let parent = match field_parent(in ck, at) {
                 Option::Some(found) => found,
-                Option::None => return true,
+                Option::None => return (at, i),
             };
             if ck.ex(parent).y != u32_at(in path, depth) {
                 if is_callee(in ck, parent) {
-                    return true;
+                    return (at, i);
                 }
                 break;
             }
@@ -668,7 +678,7 @@ fn loop_place_touched_with_buffers(
             depth = depth +% 1;
         }
     }
-    false
+    (NONE32, ck.exs.len())
 }
 
 // Whether the lent loop `e` iterates a sequence place (not a slice binding
@@ -2542,11 +2552,14 @@ fn region_call(inout ck: Ck, inout st: Proof, ex: Ex, callee: Ex) {
     st.args = st.args -% 1;
 }
 
-// Whether `method` of a `ChunkSeq` receiver lends it and cannot abort by
-// itself (a failing push is a `P` row of its own).
+// Whether `method` of a `ChunkSeq` or array receiver lends it and cannot
+// abort by itself (a failing push is a `P` row of its own).
 fn lent_seq_method(in ck: Ck, receiver: u32, method: u32) -> bool {
     if receiver == NONE32 {
         return false;
+    }
+    if array_element(in ck, receiver) != NONE32 && name_is(in ck, method, SEQ_LEN) {
+        return true;
     }
     let node = ck.ctx.types.node(receiver);
     node.kind == TyKind::Named
