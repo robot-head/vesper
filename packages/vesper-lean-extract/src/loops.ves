@@ -19,7 +19,7 @@
 
 use @vesper/check-data::types::Types;
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
-use @vesper/place-ir::{BlockRow, Program};
+use @vesper/place-ir::{BlockRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Term};
 use self::arithmetic::int_kind;
 use self::build::B;
@@ -451,14 +451,20 @@ fn written_by(
     defs
 }
 
-// Whether function `target` calls itself, directly or through the functions
-// and closures it names.
-fn recurses(in program: Program, in fns: Fns, in fn_by_name: ChunkSeq[u32], target: u64) -> bool {
+// Whether function `from` calls `target`, directly or through the functions
+// and closures it names. A function calls itself when it reaches itself.
+fn reaches(
+    in program: Program,
+    in fns: Fns,
+    in fn_by_name: ChunkSeq[u32],
+    from: u64,
+    target: u64,
+) -> bool {
     let mut seen = flags(program.fn_count());
-    let _ = seen.try_set(target, true);
+    let _ = seen.try_set(from, true);
     // Functions are marked as they are queued, so each is queued once.
     let mut pending = zeros(program.fn_count());
-    let _ = pending.try_set(0, target);
+    let _ = pending.try_set(0, from);
     let mut queued: u64 = 1;
     let mut at: u64 = 0;
     while at < queued {
@@ -468,26 +474,10 @@ fn recurses(in program: Program, in fns: Fns, in fn_by_name: ChunkSeq[u32], targ
             let block = program.block(add(row.b0, k));
             for j in 0..block.ic {
                 let inst = program.inst(add(block.i0, j));
-                let mut callee: u32 = NONE32;
-                if inst.op == Op::Call {
-                    let sig = fns.find(n32(program.op(inst.a)));
-                    if sig != NONE32 {
-                        callee = fns.sig(w(sig)).name;
-                    }
-                } else if inst.op == Op::Closure {
-                    let closure = fns.closure(row.name, w(inst.dest));
-                    if closure != NONE32 {
-                        callee = fns.closure_at(w(closure)).lifted;
-                    }
-                }
-                if callee == NONE32 {
+                let next = called(in program, in fns, in fn_by_name, row.name, inst);
+                if next == NONE64 {
                     continue;
                 }
-                let entry = u32_at(in fn_by_name, w(callee));
-                if entry == 0 {
-                    continue;
-                }
-                let next = w(entry -% 1);
                 if next == target {
                     return true;
                 }
@@ -496,6 +486,64 @@ fn recurses(in program: Program, in fns: Fns, in fn_by_name: ChunkSeq[u32], targ
                     let _ = pending.try_set(queued, next);
                     queued = inc(queued);
                 }
+            }
+        }
+    }
+    false
+}
+
+// The program function that `inst` of the function named `caller` calls or
+// makes a closure of, or `NONE64`.
+fn called(
+    in program: Program,
+    in fns: Fns,
+    in fn_by_name: ChunkSeq[u32],
+    caller: u32,
+    inst: InstRow,
+) -> u64 {
+    let mut callee: u32 = NONE32;
+    if inst.op == Op::Call {
+        let sig = fns.find(n32(program.op(inst.a)));
+        if sig != NONE32 {
+            callee = fns.sig(w(sig)).name;
+        }
+    } else if inst.op == Op::Closure {
+        let closure = fns.closure(caller, w(inst.dest));
+        if closure != NONE32 {
+            callee = fns.closure_at(w(closure)).lifted;
+        }
+    }
+    if callee == NONE32 {
+        return NONE64;
+    }
+    let entry = u32_at(in fn_by_name, w(callee));
+    if entry == 0 {
+        return NONE64;
+    }
+    w(entry -% 1)
+}
+
+// Whether a block of `region` leads back into function `target`.
+fn calls_back(
+    in program: Program,
+    in fns: Fns,
+    in fn_by_name: ChunkSeq[u32],
+    in func: Fun,
+    in region: Slice[bool],
+    target: u64,
+) -> bool {
+    for k in 0..func.row.bc {
+        if !region.try_get(k).unwrap_or(false) {
+            continue;
+        }
+        let block = func.block(in program, k);
+        for j in 0..block.ic {
+            let inst = program.inst(add(block.i0, j));
+            let next = called(in program, in fns, in fn_by_name, func.row.name, inst);
+            if next != NONE64
+                && (next == target || reaches(in program, in fns, in fn_by_name, next, target))
+            {
+                return true;
             }
         }
     }
@@ -689,9 +737,12 @@ pub fn loop_plan(
     let mut plan = empty_plan();
     let row = program.function(func_index);
     let written = measures.loops_of(row.name);
-    if written.is_empty() || recurses(in program, in fns, in fn_by_name, func_index) {
+    if written.is_empty() {
         return plan;
     }
+    // The blocks of a function that calls itself are `partial`, so each of its
+    // loops takes a function of its own to have a `termination_by`.
+    let cyclic = reaches(in program, in fns, in fn_by_name, func_index, func_index);
     let func = fun(in program, in fns, func_index);
     let count = func.row.bc;
     let edges = edges_of(in program, in func, in reachable.as_slice());
@@ -780,12 +831,26 @@ pub fn loop_plan(
             for k in 0..count {
                 let _ = region.try_set(k, holds(in bodies.as_slice(), ordinal, count, k));
             }
-            let exit = if nested {
+            // A loop that leads back into the function stays in its cycle.
+            if cyclic
+                && calls_back(
+                    in program,
+                    in fns,
+                    in fn_by_name,
+                    in func,
+                    in region.as_slice(),
+                    func_index,
+                )
+            {
+                continue;
+            }
+            let returning = nested || cyclic;
+            let exit = if returning {
                 join_of(in program, in func, in arms, in edges, header, inout region)
             } else {
                 NONE64
             };
-            if nested
+            if returning
                 && (exit == NONE64
                     || !entered_by_jumps(
                         in program,
@@ -851,7 +916,7 @@ pub fn loop_plan(
                     let _ = plan.inlined.try_set(k, true);
                 }
             }
-            if nested {
+            if returning {
                 let _ = plan.exits.try_set(header, inc(exit));
                 let defs = written_by(
                     in program,
