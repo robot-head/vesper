@@ -48,19 +48,17 @@ the scan's order pairs and conflict flags with checker state; registration and
 release of loans from typed scrutinees; source elaboration and mechanized
 correspondence for mutating (`inout`) and consuming (`sink`) lent closure
 capture sets (`[T-LentAbs]`), boxed generic adapter captures (`E0324`), sparse
-0-CFA caller-provided closure environments, destination holes
-(`[T-HoleOpen]`, `[T-HoleFill]`, `[T-HoleLeaf]`,
-[#9646](https://github.com/robot-head/vesper/issues/9646)), and defunctionalized `lazy` enum forcing with Schorr-Waite
-pointer reversal; proof that every receiver and operand form enters the scan;
-deriving expression rows from the parser with stable slot resolution, layout
-and access coverage; and relating every source loan and control-flow join to
+0-CFA caller-provided closure environments, and defunctionalized `lazy` enum
+forcing with Schorr-Waite pointer reversal; proof that every receiver and
+operand form enters the scan; deriving expression rows from the parser with
+stable slot resolution, layout and access coverage; and relating every source loan and control-flow join to
 actual byte offsets and machine bounds. One explicit mutable view can still
 update two sibling fields. `LoanCoverage` models
 element-range loans, subranges and a two-way join apart from the compiler.
 `DecisionCorrespondence` covers the checker's extracted range tests; how it
 finds the endpoints is open. `FunctionalBehavior`
 proves facts about small models of capture scaling and destination holes,
-apart from the checker. Functions in
+written apart from the checker. Functions in
 `@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
 `@vesper/check-dyn` (type substitution for function objects) and
 `@vesper/check-fip` (hole ages) state these rules with their own tests, and the
@@ -91,6 +89,19 @@ captures any other value that owns memory, and one bound to a local that
 captures such a value (#9486).
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
+
+For destination holes (`[T-HoleOpen]`, `[T-HoleFill]`, `[T-HoleLeaf]`,
+`[T-Abandon]`), `LinearCorrespondence` proves that a walk which asks Stage 2's
+extracted whole-use and debt checks about each hole operation accepts exactly
+the traces that the hole model accepts, where no leaf value carries a hole.
+Stage 2's native ownership walk calls those checks. Unproved: that the hole
+operations consume and introduce the bindings that walk states by hand,
+including one token collecting several holes through `abandon_more`; that the
+ownership walk reaches every operation, in execution order; that the separate
+walk of `vesper check` makes the same decisions; that no `linear` value leaves
+a hole block and no leaf value carries a hole, which other type rules refuse;
+the sorts and field types the operations are
+checked against; and the release of what a failed block wrote.
 
 **Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
 strict one with a function for its body, and a `match` whose first arm names a
@@ -139,6 +150,11 @@ dependent-heap calls and integration with linear handler state are open. The
 handler-evidence slot model is proved; the actual allocation, aliasing and
 unwind sequences on each target are not checked. The native prototype needs a
 parking clock at each required depth.
+
+**Handlers in native builds.** A native build gives an operation to the
+innermost handler of its effect in the compiled code. It refuses a call that
+passes a closure written under a handler to a function that handles the same
+effect around a call of that closure, which `vesper run` executes (#10188).
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
@@ -241,10 +257,7 @@ snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
 beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
 shared block. Its `par_map`, `par_filter` and `par_reduce` split a snapshot by
 index into at most eight parts, not by `split` and `concat` of the tree, and take
-pure functions with no effect row. The native build does not compile a generic
-function that takes a function value and is recursive, or whose type argument
-only a closure literal decides
-([#9918](https://github.com/robot-head/vesper/issues/9918)). Also open are
+pure functions with no effect row. Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
@@ -341,10 +354,8 @@ releases its registry dependencies can reach and writes them to a catalog, from
 which `vesper resolve --catalog` selects and records a `releases` row per
 package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-- `vesper resolve`, `check`, `run`, `jit`, `build` and `emit` do not reach a
-  registry. The last five reject a dependency without `path` (`E0115`).
-- `vesper fetch` downloads and unpacks the source of each release `Loom.lock`
-  holds, and no command builds from it.
+- `vesper fetch` writes its own copy of each locked source into the workspace.
+  It makes no copy-on-write reflink to the content store.
 - `vesper-fetch` is not among the tools the compiler ships, and it builds on
   Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
   Windows bindings.
