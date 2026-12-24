@@ -1,7 +1,7 @@
 // @vesper/cas-fs (Windows, #6883, part of #6808): the store's file
 // system calls, one system operation each, over @vesper-std/fs's Windows
-// layer (`sys::os`, Win32 `kernel32`) and `CasSys` (cas-windows-x86_64.vsys:
-// `LockFileEx` and the clock). src/lib.ves is the same interface over the C
+// layer (`sys::os`, Win32 `kernel32`) and `self::sys::cas` (`LockFileEx` and
+// the clock). src/lib.ves is the same interface over the C
 // library; the two must keep the same public names, constants and types
 // because @vesper/cas-store's src/store.ves uses them unchanged.
 //
@@ -36,6 +36,7 @@ use @vesper-std/fs::{
 };
 use @vesper-std/fs::sys::os as os;
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_start, list_dir_path};
+use self::sys::cas::{FileTime, LOCKFILE_EXCLUSIVE_LOCK, Overlapped, lock_file_ex, system_time};
 
 pub const KIND_NOT_FOUND: u64 = 1;
 pub const KIND_EXISTS: u64 = 3;
@@ -180,8 +181,8 @@ fn wide_text_of(in path: Slice[u8], inout err: u64) -> Option[CWStr] eff [Ffi[St
 // since the Unix epoch.
 pub fn cfs_unique_parts() -> (u64, u64, u64) eff [Ffi[StdFs], Ffi[CasSys]] {
     let pid = widen_u64(os::get_current_process_id());
-    let mut ft = FileTime { low: 0, high: 0 };
-    let _ = CasSys::GetSystemTimePreciseAsFileTime(inout ft);
+    let mut ft = FileTime::zeroed();
+    system_time(inout ft);
     let ticks = wrapping_shl_u64(widen_u64(ft.high), 32) +% widen_u64(ft.low);
     let mut nanos: u64 = 0;
     if ticks >= FILETIME_UNIX_EPOCH_TICKS {
@@ -344,25 +345,21 @@ pub fn cfs_open_lock(in path: Slice[u8], inout stage: u64, inout err: u64) -> Op
         return none;
     }
     stage = 1;
-    let mut overlapped = Overlapped {
-        internal: 0,
-        internal_high: 0,
-        offset: 0,
-        offset_high: 0,
-        event: 0,
-    };
-    let (ok, e) = CasSys::LockFileEx(
+    let mut overlapped = Overlapped::zeroed();
+    match lock_file_ex(
         h,
-        CasSys::LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_EXCLUSIVE_LOCK,
         0,
         LOCK_ALL_BYTES,
         LOCK_ALL_BYTES,
         inout overlapped,
-    );
-    if ok == 0 {
-        err = word_of_os(e);
-        let _ = os::close_handle(h);
-        return none;
+    ) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            err = word_of_os(os_code(e));
+            let _ = os::close_handle(h);
+            return none;
+        },
     }
     err = 0;
     Option::Some(StoreFile { raw: h })

@@ -1,6 +1,6 @@
 // @vesper/cas-fs (Linux and macOS): the store's file system calls, one system
 // operation each, in Vesper over @vesper-std/fs's `sys` layer, its C library
-// module `sys::os` and `CasSys`. @vesper/cas-store runs on them.
+// module `sys::os` and `self::sys::cas`. @vesper/cas-store runs on them.
 //
 // Errors: a failing call writes an error word to `err`, as @vesper-std/fs
 // does: the kind in the low 8 bits (`KIND_NOT_FOUND`, `KIND_EXISTS`, the
@@ -28,6 +28,23 @@ use @vesper-std/fs::sys::{
     os_sync,
     os_sync_dir,
     os_write,
+};
+use self::sys::cas::{
+    AT_FDCWD,
+    CLOCK_REALTIME,
+    EINVAL,
+    ENOSYS,
+    EOPNOTSUPP,
+    EPERM,
+    FICLONE,
+    LOCK_EX,
+    RENAME_NOREPLACE,
+    Timespec,
+    clock_gettime,
+    flock,
+    ioctl,
+    link,
+    renameat2,
 };
 
 pub const KIND_NOT_FOUND: u64 = 1;
@@ -118,12 +135,11 @@ pub fn cfs_sep() -> u8 { 47 }
 // since the Unix epoch.
 pub fn cfs_unique_parts() -> (u64, u64, u64) eff [Ffi[StdFs], Ffi[CasSys]] {
     let pid = widen_u64(wrapping_u32(os::getpid()));
-    let mut ts = Timespec { sec: 0, nsec: 0 };
-    let (r, _e) = CasSys::clock_gettime(CasSys::CLOCK_REALTIME, inout ts);
-    let mut nanos: u64 = 0;
-    if r == 0 {
-        nanos = (wrapping_u64(ts.sec) *% NANOS_PER_SECOND) +% wrapping_u64(ts.nsec);
-    }
+    let mut ts = Timespec::zeroed();
+    let nanos = match clock_gettime(CLOCK_REALTIME, inout ts) {
+        Result::Ok(_) => (wrapping_u64(ts.tv_sec) *% NANOS_PER_SECOND) +% wrapping_u64(ts.tv_nsec),
+        Result::Err(_) => 0,
+    };
     (pid, 0, nanos)
 }
 
@@ -276,11 +292,13 @@ pub fn cfs_open_lock(in path: Slice[u8], inout stage: u64, inout err: u64) -> Op
         return none;
     }
     stage = 1;
-    let (r, e) = CasSys::flock(fd, CasSys::LOCK_EX);
-    if r < 0 {
-        err = os_error_word(e);
-        os_close(fd);
-        return none;
+    match flock(fd, LOCK_EX) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            os_close(fd);
+            return none;
+        },
     }
     err = 0;
     Option::Some(StoreFile { fd })
@@ -360,7 +378,7 @@ pub fn cfs_close(f: StoreFile) eff [Ffi[StdFs]] {
 
 // Whether `e` says the file system lacks the primitive (`is_unsupported`).
 fn is_unsupported(e: u32) -> bool {
-    e == CasSys::EINVAL || e == CasSys::ENOSYS || e == CasSys::EOPNOTSUPP
+    e == EINVAL || e == ENOSYS || e == EOPNOTSUPP
 }
 
 // `fsutil::publish_noreplace` (`dir` false) or `publish_dir_noreplace`:
@@ -371,28 +389,31 @@ fn is_unsupported(e: u32) -> bool {
 pub fn cfs_publish(in staged: Slice[u8], in dest: Slice[u8], dir: bool, inout err: u64) -> u32
     eff [Ffi[StdFs], Ffi[CasSys]] {
     err = 0;
-    match CasSys::renameat2(
-        CasSys::AT_FDCWD,
-        in staged,
-        CasSys::AT_FDCWD,
-        in dest,
-        CasSys::RENAME_NOREPLACE,
-    ) {
-        Result::Ok((r, e)) => {
-            if r == 0 {
-                return PUBLISHED;
-            }
-            if e == EEXIST {
-                return EXISTS;
-            }
-            if !is_unsupported(e) {
-                err = os_error_word(e);
-                return FAILED;
-            }
-        },
-        Result::Err(_) => {
+    let from = match c_str(in staged) {
+        Option::Some(path) => path,
+        Option::None => {
             err = WORD_BAD_PATH;
             return FAILED;
+        },
+    };
+    let to = match c_str(in dest) {
+        Option::Some(path) => path,
+        Option::None => {
+            err = WORD_BAD_PATH;
+            return FAILED;
+        },
+    };
+    match renameat2(AT_FDCWD, in from, AT_FDCWD, in to, RENAME_NOREPLACE) {
+        Result::Ok(_) => return PUBLISHED,
+        Result::Err(e) => {
+            let code = os_code(e);
+            if code == EEXIST {
+                return EXISTS;
+            }
+            if !is_unsupported(code) {
+                err = os_error_word(code);
+                return FAILED;
+            }
         },
     }
     if dir {
@@ -408,27 +429,24 @@ pub fn cfs_publish(in staged: Slice[u8], in dest: Slice[u8], dir: bool, inout er
         }
         return PUBLISHED;
     }
-    match CasSys::link(in staged, in dest) {
-        Result::Ok((r, e)) => {
-            if r == 0 {
-                if os_remove_file(in staged, inout err) != 0 {
-                    return FAILED;
-                }
-                return PUBLISHED;
+    match link(in from, in to) {
+        Result::Ok(_) => {
+            if os_remove_file(in staged, inout err) != 0 {
+                return FAILED;
             }
-            if e == EEXIST {
+            PUBLISHED
+        },
+        Result::Err(e) => {
+            let code = os_code(e);
+            if code == EEXIST {
                 return EXISTS;
             }
-            if is_unsupported(e) || e == CasSys::EPERM {
+            if is_unsupported(code) || code == EPERM {
                 // `std` says why: no RENAME_NOREPLACE and no hard links.
                 err = KIND_UNSUPPORTED;
                 return FAILED;
             }
-            err = os_error_word(e);
-            FAILED
-        },
-        Result::Err(_) => {
-            err = WORD_BAD_PATH;
+            err = os_error_word(code);
             FAILED
         },
     }
@@ -490,10 +508,12 @@ pub fn cfs_reflink(in src: Slice[u8], in dst: Slice[u8], inout err: u64) -> u32
         return 1;
     }
     let mut failed = false;
-    let (r, e) = CasSys::ioctl(to, CasSys::FICLONE, widen_i64(from));
-    if r < 0 {
-        err = os_error_word(e);
-        failed = true;
+    match ioctl(to, FICLONE, from) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            err = os_error_word(os_code(e));
+            failed = true;
+        },
     }
     if !failed {
         let mut st = os::Stat::zeroed();
