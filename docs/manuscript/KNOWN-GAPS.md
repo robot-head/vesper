@@ -80,13 +80,23 @@ that only one module declares, and a module that declares or imports one of the
 hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
 it a function resets the heap only when no argument can hold a hole or a
 callback and it performs no effect but `Fail` and host effects. A `reuse_hole`
-or `open_hole` body, like any closure written at a call for a `sink` function
-parameter, may capture a `Box` or a value that holds one. A native build takes
-such a closure only when the function that receives it cannot fail and calls it,
-or passes it on to a function that does, before it branches, since a closure
-that is never called would not free what it owns. It refuses a closure that
-captures any other value that owns memory, and one bound to a local that
-captures such a value (#9486).
+or `open_hole` body may capture a `Box` or a value that holds one; a native
+build refuses one that captures any other value that owns memory (#9486).
+
+**Closures in native builds.** A native build expands a closure in the function
+that receives it, or, where it cannot, compiles a copy of that function with the
+closure built in. It copies only a function without type parameters that calls
+its function parameter or passes it on to such a function, and that holds no
+closure or handler of its own. It does this for a closure literal written at the
+call, or bound by a `let` that the call alone reads, where no `handle` or closure
+separates the two and nothing writes a `copy` variable the closure captures. It
+refuses any other call with a closure it cannot expand, such as a call through
+a function value, or a generic function given a closure that captures a struct,
+and it refuses a value that is a named function on one path and a closure on
+another. A function that can call itself and takes a second function is not
+copied: it takes only a lent closure that captures scalars it reads, with scalar
+arguments and result and no effect (#9681).
+
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
@@ -105,14 +115,17 @@ checked against; and the release of what a failed block wrote.
 
 **Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
 strict one with a function for its body, and a `match` whose first arm names a
-variant of the enum forces its scrutinee first. A force takes constant stack
+variant of the enum forces its scrutinee first, as do `if let`, `while let` and
+`let else` with such a pattern. A force takes constant stack
 where one lazy value is another's body, and where a body is a `match` of its
 `!` child: that child is forced before the body runs, with the variants that
 wait for it on a heap list, where Section 13.4 reverses pointers in place. A
-body that forces a lazy value anywhere else recurses. An owned scrutinee is
+body that forces a lazy value anywhere else recurses; one that instead returns
+another lazy variant, whose body starts with that `match`, takes constant
+stack. An owned scrutinee is
 consumed. A place lent `inout`, and the operand of `match inout`, is forced by
-moving the value out and writing the result back. `if let`, a forcing match
-through a shared borrow and a nested pattern of such an enum are refused.
+moving the value out and writing the result back. A forcing match through a
+shared borrow and a nested pattern of such an enum are refused.
 There is no lock on the cell: the exclusive loan keeps other code out. An enum
 with lazy variants cannot be `pub` or derive traits. A body may allocate, where
 Section 13.4 admits only an empty or `Div` row.
@@ -150,6 +163,11 @@ dependent-heap calls and integration with linear handler state are open. The
 handler-evidence slot model is proved; the actual allocation, aliasing and
 unwind sequences on each target are not checked. The native prototype needs a
 parking clock at each required depth.
+
+**Handlers in native builds.** A native build gives an operation to the
+innermost handler of its effect in the compiled code. It refuses a call that
+passes a closure written under a handler to a function that handles the same
+effect around a call of that closure, which `vesper run` executes (#10188).
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
@@ -273,11 +291,10 @@ by field path, and the explicit capture clause is not parsed. A generic adapter 
 lent to the function that builds it only in a single-file program, where the
 struct is bound by a `let` and only its fields are used; a use of the adapter
 itself is refused (`E0324`), and an adapter cannot hold a closure that
-captures a handler capability. `vesper build` refuses a struct that holds
-a function value in a field. It also refuses a lent closure that
-writes a captured field or aggregate, one that writes from inside another lent
-closure, and a writing closure passed through a function value, all of which
-`vesper run` executes. `FunctionalBehavior` proves properties of
+captures a handler capability. `vesper build` holds in a plain
+`fn` struct field a closure that captures at most three words, each a number or
+`bool` it only reads; a `Box[dyn Fn(..)]` field holds any closure.
+`FunctionalBehavior` proves properties of
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
@@ -349,10 +366,8 @@ releases its registry dependencies can reach and writes them to a catalog, from
 which `vesper resolve --catalog` selects and records a `releases` row per
 package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-- `vesper resolve`, `check`, `run`, `jit`, `build` and `emit` do not reach a
-  registry. The last five reject a dependency without `path` (`E0115`).
-- `vesper fetch` downloads and unpacks the source of each release `Loom.lock`
-  holds, and no command builds from it.
+- `vesper fetch` writes its own copy of each locked source into the workspace.
+  It makes no copy-on-write reflink to the content store.
 - `vesper-fetch` is not among the tools the compiler ships, and it builds on
   Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
   Windows bindings.
@@ -363,15 +378,20 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - Requests are HTTP/1.1, one at a time.
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
+- A registry is written only by `@vesper/loom-publish`, a library that holds it
+  in memory and signs with seeds its caller supplies, for tests. It takes a
+  release's interface from its caller instead of exporting it from the
+  uploaded archive, and it neither yanks nor tombstones a release.
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
-replay and attestation gates apply to one source file only, and a package with
-`.vsys` libraries, generators or traits has no interface export. There is no
-OIDC or WebAuthn exchange, no `vesper login`, `yank`, `owner` or `add` command,
-no registry service and no `[L-RegPublish]` implementation.
-`@vesper/loom-tuf`, `@vesper/loom-quorum`, `@vesper/loom-admission` and
-`@vesper/tool-publish` have no Lean refinement proofs.
+replay and attestation gates apply to one source file only. A signature that
+holds a constant expression is not written, so a package that exports one cannot
+pass the gate after its first release. There is no OIDC or WebAuthn exchange, no
+`vesper login`, `yank`, `owner` or `add` command, no registry service and no
+`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+`@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
+proofs.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
