@@ -382,6 +382,9 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   published release that meets each dependency, without backtracking. A release
   whose interface the compiler cannot export is refused, among them one that
   depends on `@vesper-std/sugar`. Nothing yanks or tombstones a release.
+- `@vesper/loom-local` keeps such a registry in a directory and serves it over
+  plain HTTP on the loopback address, with fixed public test seeds. It runs on
+  Linux and macOS, takes one publisher at a time and authenticates nobody.
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean

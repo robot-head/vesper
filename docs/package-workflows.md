@@ -64,6 +64,25 @@ Packing fails on a symbolic link or special file that is not left out, on a path
 
 `@vesper/loom-vpkg` also reads archives. `decode` accepts only the canonical form, and `unpack_into` writes it into a directory that does not exist yet, leaving nothing behind on failure. Neither one checks the `source_id`: the caller compares it with the one it expects.
 
+## A test registry in a directory
+
+`@vesper/loom-local` keeps a registry in a directory and serves it to the same machine, so that `vesper fetch` can be tried against published releases. Its signing seeds are fixed and public: anyone can sign what it signs, so it is for testing only.
+
+```sh
+vesper build packages/vesper-loom-local -o loom-local --link-search <crypto> --link-search <warp-keys>
+loom-local init /tmp/registry
+loom-local publish /tmp/registry path/to/package
+loom-local serve /tmp/registry --port 8787
+```
+
+The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
+
+- `init` makes an empty registry.
+- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`.
+- `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
+
+The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. It refuses a release whose interface the compiler cannot export, among them a package that depends on `@vesper-std/sugar`.
+
 ## Offline resolution
 
 ```sh
