@@ -798,6 +798,9 @@ pub copy struct CheckedFunction {
 // Expressions are in postorder, and generated spans can be out of source
 // order. These bounds reject entire blocks without assuming monotonicity.
 const EXPR_BLOCK_SIZE: u64 = 128;
+// The expressions of a group of blocks, whose bounds reject all of them.
+const EXPR_GROUP_BLOCKS: u64 = 128;
+const EXPR_GROUP_SIZE: u64 = EXPR_BLOCK_SIZE * EXPR_GROUP_BLOCKS;
 
 pub copy struct ExprBounds {
     min_start: u64,
@@ -823,6 +826,7 @@ pub struct Ck {
     field_parents: IdSlots,
     callee_calls: IdSlots,
     ex_bounds: ChunkSeq[ExprBounds],
+    ex_group_bounds: ChunkSeq[ExprBounds],
     kids: ChunkSeq[u32],
     field_names: ChunkSeq[u32],
     stmts: ChunkSeq[Stmt],
@@ -1204,6 +1208,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         field_parents: copy_ids(in ck.field_parents),
         callee_calls: copy_ids(in ck.callee_calls),
         ex_bounds: expr_bounds_rows_clone(in ck.ex_bounds.as_slice()),
+        ex_group_bounds: expr_bounds_rows_clone(in ck.ex_group_bounds.as_slice()),
         kids: copy_seq[u32](in ck.kids),
         field_names: copy_seq[u32](in ck.field_names),
         stmts: stmt_rows_clone(in ck.stmts.as_slice()),
@@ -1680,6 +1685,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         field_parents: empty_ids(0),
         callee_calls: empty_ids(0),
         ex_bounds: ChunkSeq::new[ExprBounds](),
+        ex_group_bounds: ChunkSeq::new[ExprBounds](),
         kids: ChunkSeq::new[u32](),
         field_names: ChunkSeq::new[u32](),
         stmts: ChunkSeq::new[Stmt](),
@@ -1861,14 +1867,17 @@ impl Ck {
             if at >= self.exs.len() {
                 break;
             }
+            if at % EXPR_GROUP_SIZE == 0 {
+                if let Option::Some(bounds) = self.ex_group_bounds.try_get(at / EXPR_GROUP_SIZE) {
+                    if bounds_reject(bounds, lo, hi, enclosing) {
+                        at = add(at, EXPR_GROUP_SIZE);
+                        continue;
+                    }
+                }
+            }
             if at % EXPR_BLOCK_SIZE == 0 {
                 if let Option::Some(bounds) = self.ex_bounds.try_get(at / EXPR_BLOCK_SIZE) {
-                    let skip = if enclosing {
-                        bounds.min_start > lo || bounds.max_end < hi
-                    } else {
-                        bounds.max_start < lo || bounds.min_end > hi
-                    };
-                    if skip {
+                    if bounds_reject(bounds, lo, hi, enclosing) {
                         at = add(at, EXPR_BLOCK_SIZE);
                         continue;
                     }
@@ -2073,9 +2082,43 @@ fn index_uses(inout ck: Ck) {
     }
 }
 
+// Whether no expression within `bounds` encloses `lo..hi`, or without
+// `enclosing`, is inside it.
+fn bounds_reject(bounds: ExprBounds, lo: u64, hi: u64, enclosing: bool) -> bool {
+    if enclosing {
+        bounds.min_start > lo || bounds.max_end < hi
+    } else {
+        bounds.max_start < lo || bounds.min_end > hi
+    }
+}
+
+// Extends the bounds of block `block`, the last one or the one after it, by
+// the expression at `start..end`.
+fn extend_bounds(inout rows: ChunkSeq[ExprBounds], block: u64, start: u64, end: u64) {
+    if let Option::Some(bounds) = rows.try_get(block) {
+        let mut updated = bounds;
+        if start < updated.min_start {
+            updated.min_start = start;
+        }
+        if end > updated.max_end {
+            updated.max_end = end;
+        }
+        if start > updated.max_start {
+            updated.max_start = start;
+        }
+        if end < updated.min_end {
+            updated.min_end = end;
+        }
+        let _ = rows.try_set(block, updated);
+    } else {
+        rows.push(ExprBounds { min_start: start, max_end: end, max_start: start, min_end: end });
+    }
+}
+
 fn push_ex(
     inout ck.{
         ex_bounds,
+        ex_group_bounds,
         ex_sites,
         ex_types,
         exs,
@@ -2087,30 +2130,8 @@ fn push_ex(
     ex: Ex,
 ) -> u32 {
     let id = n32(ck.exs.len());
-    let block = w(id) / EXPR_BLOCK_SIZE;
-    if let Option::Some(bounds) = ck.ex_bounds.try_get(block) {
-        let mut updated = bounds;
-        if ex.start < updated.min_start {
-            updated.min_start = ex.start;
-        }
-        if ex.end > updated.max_end {
-            updated.max_end = ex.end;
-        }
-        if ex.start > updated.max_start {
-            updated.max_start = ex.start;
-        }
-        if ex.end < updated.min_end {
-            updated.min_end = ex.end;
-        }
-        let _ = ck.ex_bounds.try_set(block, updated);
-    } else {
-        ck.ex_bounds.push(ExprBounds {
-            min_start: ex.start,
-            max_end: ex.end,
-            max_start: ex.start,
-            min_end: ex.end,
-        });
-    }
+    extend_bounds(inout ck.ex_bounds, w(id) / EXPR_BLOCK_SIZE, ex.start, ex.end);
+    extend_bounds(inout ck.ex_group_bounds, w(id) / EXPR_GROUP_SIZE, ex.start, ex.end);
     ck.exs.push(ex);
     ck.ex_types.push(NONE32);
     push_id(inout ck.field_base_types, Option::None);
