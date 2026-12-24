@@ -149,7 +149,8 @@ const R_SITE_SEQUENCE: u32 = 32;
 const R_SITE_FIELD: u32 = 33;
 const R_SITE_REBIND: u32 = 34;
 const R_SITE_COLD: u32 = 35;
-const REASONS: u64 = 36;
+const R_SITE_ARRAY_VIEW: u32 = 36;
+const REASONS: u64 = 37;
 
 // Site rules: smallest cold side worth a call, and what the call adds.
 const MIN_COLD: u64 = 16;
@@ -2169,6 +2170,43 @@ fn raises_untyped(in prog: Prog, fun_index: u32) -> bool {
     false
 }
 
+// The instruction of `func` that defines `value`.
+fn defining_inst(in prog: Prog, func: Fun, value: u32) -> Option[Inst] {
+    for block in 0..w(func.block_count) {
+        let block_row = prog.block(func, block);
+        for k in 0..w(block_row.inst_count) {
+            let inst = prog.inst_of(block_row, k);
+            if inst.dest == value {
+                return Option::Some(inst);
+            }
+        }
+    }
+    Option::None
+}
+
+// Whether `value` of `func` is an interval of a fixed array, or an interval
+// of such an interval.
+fn views_fixed_array(in prog: Prog, func: Fun, value: u32) -> bool {
+    let mut at = value;
+    loop {
+        let inst = match defining_inst(in prog, func, at) {
+            Option::Some(found) => found,
+            Option::None => return false,
+        };
+        if inst.op != O_SEQ {
+            return false;
+        }
+        // The sliced value is the first argument, after their count.
+        let sliced = n32(prog.op(inc(w(inst.ops_at))));
+        let ty = prog.value_ty(func, w(sliced));
+        if !prog.has(ty, F_SLICE) {
+            return prog.has(ty, F_AGGREGATE) && !prog.has(ty, F_SEQUENCE);
+        }
+        at = sliced;
+    }
+    false
+}
+
 // `site_bindings`: the bindings for a call, or why it stays a call.
 fn site_bindings(
     inout scratch.{bound, generics, replaced}: InlineScratch,
@@ -2226,6 +2264,12 @@ fn site_bindings(
         let aggregate = prog.has(ty, F_AGGREGATE);
         let sequence = prog.has(ty, F_SEQUENCE);
         if prog.has(ty, F_SLICE) {
+            // Native code writes a view of a fixed array's narrow elements to
+            // a copy, which goes back after the call that takes the view. Such
+            // a call has to stay one (#10353).
+            if param.pass != TyPass::In && views_fixed_array(in prog, caller, value) {
+                return R_SITE_ARRAY_VIEW;
+            }
             let same = local
                 && prog.op(inc(place_at)) == 0
                 && prog.local_ty(caller, n32(prog.op(place_at))) == ty;
