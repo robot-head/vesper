@@ -256,12 +256,24 @@ function formatTypeTokens(toks) {
 }
 
 class Parser {
-  constructor(tokens, sugarDecls = [], verifyNotes = []) {
+  constructor(tokens, sugarDecls = [], verifyNotes = [], expandedSource = null, expansionSites = []) {
     this.tokens = tokens;
     this.pos = 0;
     this.allowStruct = true;
     this.sugarDecls = sugarDecls;
     this.verifyNotes = verifyNotes;
+    this.expandedSource = expandedSource;
+    this.expansionSites = expansionSites;
+  }
+
+  stampMeta(node, startTok) {
+    if (node && typeof node === "object" && startTok) {
+      if (!node.expLine) node.expLine = startTok.expLine || node.line || startTok.line || 1;
+      if (node.expansionId === undefined) node.expansionId = startTok.expansionId || null;
+      if (node.sugarName === undefined) node.sugarName = startTok.sugarName || null;
+      if (node.sugarCallLine === undefined) node.sugarCallLine = startTok.sugarCallLine || null;
+    }
+    return node;
   }
 
   peek(offset = 0) { return this.tokens[this.pos + offset]; }
@@ -387,7 +399,7 @@ class Parser {
         eff = this.ident();
       }
     }
-    if (this.eat('where')) {
+    if (this.at('where') || this.at('ensures') || this.at('decreases')) {
       while (!this.eof() && !this.at('{') && !this.at(';')) {
         if (this.at('(') || this.at('[')) this.skipBalancedGroup();
         else this.pos++;
@@ -445,7 +457,7 @@ class Parser {
         else this.pos++;
       }
     }
-    return { items, sugarDecls: this.sugarDecls, verifyNotes: this.verifyNotes };
+    return { items, sugarDecls: this.sugarDecls, verifyNotes: this.verifyNotes, expandedSource: this.expandedSource, expansionSites: this.expansionSites };
   }
 
   parseUse(line) {
@@ -472,14 +484,16 @@ class Parser {
     return { kind: 'const', name, ty, expr, isPub, line };
   }
 
-  parseTypeAlias(line, isPub) {
+  parseTypeAlias(line, isPub, attrs = []) {
     this.expect('type');
     const name = this.ident();
     const generics = this.skipOptionalGenerics();
     let target = '';
-    if (this.eat('=')) target = this.parseTypeString(new Set([';']));
+    if (this.eat('=')) {
+      target = this.at('{') ? formatTypeTokens(this.skipBalancedGroup()) : this.parseTypeString(new Set([';']));
+    }
     this.eat(';');
-    return { kind: 'type_alias', name, generics, target, isPub, line };
+    return { kind: 'type_alias', name, generics, target, attrs, isPub, line };
   }
 
   parseStruct(line, attrs, mode, tiled, isPub) {
@@ -696,7 +710,7 @@ class Parser {
     const generics = this.skipOptionalGenerics();
     const params = this.parseParams();
     let retType = '()';
-    if (this.eat('->')) retType = this.parseTypeString(new Set(['{', ';', 'where', 'eff_clause']));
+    if (this.eat('->')) retType = this.parseTypeString(new Set(['{', ';', 'where', 'ensures', 'decreases', 'eff_clause']));
     const eff = this.skipEffAndWhere();
     let body = null;
     if (this.at('{')) body = this.parseBlock();
@@ -710,6 +724,7 @@ class Parser {
       isRealtime: attrs.some(a => a.name === 'realtime'),
       isTest: attrs.some(a => a.name === 'test'),
       line,
+      expLine: this.tokens[Math.max(0, this.pos - 1)]?.expLine || line,
     };
   }
 
@@ -874,7 +889,13 @@ class Parser {
   }
 
   parseStmtOrTail() {
+    const res = this._parseStmtOrTailInner();
+    return res;
+  }
+
+  _parseStmtOrTailInner() {
     this.parseAttrs();
+    const startTok = this.peek();
     const line = this.line();
     if (this.eat('let')) {
       const isMut = this.eat('mut');
@@ -892,7 +913,7 @@ class Parser {
         if (this.eat('else')) elseBlock = this.parseBlock();
       }
       this.eat(';');
-      return { stmt: { kind: 'let', isMut: isMut || isMut2, isGhost, pat, ty, init, isUninit, elseBlock, line } };
+      return { stmt: this.stampMeta({ kind: 'let', isMut: isMut || isMut2, isGhost, pat, ty, init, isUninit, elseBlock, line }, startTok) };
     }
     if (this.eat('defer')) {
       const expr = this.at('{') ? this.parseBlock() : this.parseExpr();
@@ -906,9 +927,9 @@ class Parser {
     }
     const expr = this.parseExpr();
     const blockLike = ['if', 'if_let', 'match', 'while', 'while_let', 'for', 'loop', 'block', 'region', 'handle', 'with_model'].includes(expr.kind);
-    if (this.eat(';')) return { stmt: { kind: 'expr', expr, semi: true, line: expr.line } };
+    if (this.eat(';')) return { stmt: this.stampMeta({ kind: 'expr', expr, semi: true, line: expr.line }, startTok) };
     if (this.at('}')) return { isTail: true, expr };
-    if (blockLike) return { stmt: { kind: 'expr', expr, semi: false, line: expr.line } };
+    if (blockLike) return { stmt: this.stampMeta({ kind: 'expr', expr, semi: false, line: expr.line }, startTok) };
     return { isTail: true, expr };
   }
 
@@ -1028,6 +1049,11 @@ class Parser {
   }
 
   parseExpr() {
+    const startTok = this.peek();
+    return this.stampMeta(this._parseExprInner(), startTok);
+  }
+
+  _parseExprInner() {
     const line = this.line();
     if (this.eat('return')) {
       if (this.at(';') || this.at('}') || this.at(',')) return { kind: 'return', expr: null, line };
@@ -1360,7 +1386,7 @@ class Parser {
 
 export function parseVesper(source) {
   const raw = tokenize(source);
-  const { tokens, sugarDecls } = extractAndExpandSugar(raw);
-  const parser = new Parser(tokens, sugarDecls, raw.verifyNotes || []);
+  const { tokens, sugarDecls, expandedSource, expansionSites } = extractAndExpandSugar(raw);
+  const parser = new Parser(tokens, sugarDecls, raw.verifyNotes || [], expandedSource, expansionSites);
   return parser.parseProgram();
 }

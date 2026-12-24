@@ -1081,3 +1081,167 @@ fn main() -&gt; u64 {
   </svg>
   <figcaption>Demand-driven <code>lazy</code> forcing, mask-bounded total division, and pointer-only <code>Box</code> swaps compose with zero unhandled failure effects.</figcaption>
 </figure>
+
+<h2 id="packed-box-calibrator">14. In-place telemetry calibrator: Option ? lookup + let ... else owned moves + Box(inout) rewrite</h2>
+<p>Our fourteenth architecture composes three zero-overhead ownership features into a single telemetry stage: <strong>effect-free <code>?</code> lookup</strong> over a gain table (<a href="#packed-calibrator-example"><code>ChunkSeq[u64]</code></a>), <strong>owned <code>let ... else</code> packet extraction</strong> with disjoint field projection, and an <strong>in-place <a href="#packed-calibrator-example"><code>Box(inout held)</code></a> variant rewrite</strong> that flips <a href="#packed-calibrator-example"><code>ProbeState::Raw</code></a> to <a href="#packed-calibrator-example"><code>ProbeState::Calibrated</code></a> without reallocating its heap cell:</p>
+<pre data-file="in_place_telemetry_lut.ves" id="packed-calibrator-example" data-output="42"><code>enum ProbeState {
+    Raw(u64),
+    Calibrated(u64),
+}
+
+struct SensorPacket {
+    gains: ChunkSeq[u64],
+    cell: Box[ProbeState],
+}
+
+fn active_gain(in lut: ChunkSeq[u64]) -&gt; Option[u64] {
+    let idx = lut.try_get(0)?;
+    lut.try_get(idx)
+}
+
+fn calibrate_in_place(inout slot: Box[ProbeState], gain: u64) {
+    match slot {
+        Box(inout held) =&gt; {
+            let scaled = match held {
+                ProbeState::Raw(sample) =&gt; (sample *% 5) / 2 +% gain,
+                ProbeState::Calibrated(done) =&gt; done,
+            };
+            held = ProbeState::Calibrated(scaled);
+        },
+    }
+}
+
+fn next_packet(ready: bool) -&gt; Option[SensorPacket] {
+    if !ready {
+        return Option::None;
+    }
+    let mut lut = ChunkSeq::new[u64]();
+    lut.push(1);
+    lut.push(12);
+    Option::Some(SensorPacket { gains: lut, cell: Box::new(ProbeState::Raw(12)) })
+}
+
+fn main() -&gt; u64 {
+    let Option::Some(pkt) = next_packet(true) else {
+        return 0;
+    };
+    let gain = active_gain(in pkt.gains) ?? 0;
+    let mut target = pkt.cell;
+    calibrate_in_place(inout target, gain);
+    let Box(final_state) = target;
+    match final_state {
+        ProbeState::Raw(_) =&gt; 0,
+        ProbeState::Calibrated(v) =&gt; v,
+    }
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="Gain LUT with Option ? lookup feeding fixed-point scaling and in-place Box(inout held) ProbeState rewrite">
+    <rect x="14" y="18" width="202" height="96" rx="7" class="d-teal" />
+    <text x="115" y="42" text-anchor="middle" class="d-title">1. Option ? LUT</text>
+    <text x="115" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">[1, 12] -&gt; Some(12)</text>
+    <text x="115" y="88" text-anchor="middle" class="d-muted">let ... else owned unpack</text>
+    <line x1="216" y1="66" x2="246" y2="66" class="d-line-amber" />
+    <polygon points="246,66 238,62 238,70" class="d-head-amber" />
+    <rect x="248" y="18" width="202" height="96" rx="7" class="d-amber" />
+    <text x="349" y="42" text-anchor="middle" class="d-title">2. Fixed-point scale</text>
+    <text x="349" y="66" text-anchor="middle" class="d-mono-sm d-ink-amber">(12 * 5) / 2 + 12 = 42</text>
+    <text x="349" y="88" text-anchor="middle" class="d-muted">disjoint field projection</text>
+    <line x1="450" y1="66" x2="480" y2="66" class="d-line-accent" />
+    <polygon points="480,66 472,62 472,70" class="d-head-accent" />
+    <rect x="482" y="18" width="184" height="96" rx="7" class="d-accent" />
+    <text x="574" y="42" text-anchor="middle" class="d-title">3. Box(inout) rewrite</text>
+    <text x="574" y="66" text-anchor="middle" class="d-mono-sm d-ink-accent">Raw(12) -&gt; Calibrated(42)</text>
+    <text x="574" y="88" text-anchor="middle" class="d-muted">same Box#1 · 0 reallocs</text>
+  </svg>
+  <figcaption>Effect-free <code>?</code> lookup, owned <code>let ... else</code> extraction, and an in-place <a href="#packed-calibrator-example"><code>Box(inout held)</code></a> variant rewrite settle without heap reallocation.</figcaption>
+</figure>
+
+<h2 id="wave-164-pipeline">15. Audited delta pipeline: optional-group sugar + 2-byte ChunkSeq[i16] + eff [] decreases fold + call-site fn-field handlers</h2>
+<p>Our fifteenth architecture unites five language and layout guarantees in one end-to-end pipeline: an <strong>optional-group <a href="traits.html#kleene-fragments"><code>$(,)?</code></a> <code>sugar</code> constructor</strong> accepting trailing commas into a <strong>2-byte packed <a href="data.html#narrow-seq-widths-example"><code>ChunkSeq[i16]</code></a></strong>, a <strong>zero-heap <code>eff []</code> recursive fold</strong> with a <strong><code>decreases</code> termination measure</strong>, a <strong>delimited struct literal</strong> inside an <code>if</code> header, and a <strong>function-typed struct field (<a href="#wave-164-example"><code>fn(i64) -&gt; i64 eff [Audit]</code></a>)</strong> whose two calls route dynamically to distinct enclosing <code>handle</code> blocks:</p>
+<pre data-file="telemetry_pipeline_164.ves" id="wave-164-example" data-output="42"><code>effect Audit {
+    fn tag(v: i64) -&gt; i64;
+}
+
+copy struct Gate {
+    floor: i64,
+}
+
+struct AuditHook {
+    send: fn(i64) -&gt; i64 eff [Audit],
+}
+
+sugar delta_seq: expr {
+    rule (
+        delta_seq {
+            $($v:expr),* $(,)?
+        }
+    ) =&gt; {
+        {
+            let mut s = ChunkSeq::new[i16]();
+            $(s.push($v);)* s
+        }
+    }
+}
+
+fn fold_tail(in items: Slice[i16], left: u64, acc: i64) -&gt; i64 eff [] decreases left {
+    if left == 0 {
+        acc
+    } else {
+        let next = left -% 1;
+        let sample = widen_i64(items.try_get(next) ?? 0_i16);
+        fold_tail(in items, next, acc +% sample)
+    }
+}
+
+fn run_stage() -&gt; i64 eff [Audit] {
+    let deltas = delta_seq {
+        -6_i16,
+        14_i16,
+        8_i16,
+    };
+    let sum = fold_tail(in deltas.as_slice(), deltas.len(), 0);
+    let hook = AuditHook { send: |x: i64| Audit::tag(x) };
+    let boosted = if (Gate { floor: 12 }).floor &lt;= sum {
+        handle Audit in {
+            (hook.send)(sum)
+        } with {
+            return v =&gt; v,
+            tag(x, resume) =&gt; resume(x *% 2),
+        }
+    } else {
+        0
+    };
+    boosted +% (hook.send)(4)
+}
+
+fn main() -&gt; i64 {
+    handle Audit in {
+        run_stage()
+    } with {
+        return v =&gt; v,
+        tag(x, resume) =&gt; resume(x +% 6),
+    }
+}
+</code></pre>
+<figure class="diagram">
+  <svg viewBox="0 0 680 132" role="img" aria-label="Optional-group sugar building a 2-byte ChunkSeq[i16], folded under eff [] and decreases left, and routed through a stored fn field to inner and outer Audit handlers">
+    <rect x="12" y="18" width="204" height="96" rx="7" class="d-teal" />
+    <text x="114" y="42" text-anchor="middle" class="d-title">1. $(,)? Sugar + 2-B Seq</text>
+    <text x="114" y="66" text-anchor="middle" class="d-mono-sm d-ink-teal">[-6_i16, 14_i16, 8_i16,]</text>
+    <text x="114" y="88" text-anchor="middle" class="d-muted">2 B/elem ChunkSeq[i16]</text>
+    <line x1="216" y1="66" x2="244" y2="66" class="d-line-purple" />
+    <polygon points="244,66 236,62 236,70" class="d-head-purple" />
+    <rect x="246" y="18" width="194" height="96" rx="7" class="d-purple" />
+    <text x="343" y="42" text-anchor="middle" class="d-title">2. eff [] + decreases</text>
+    <text x="343" y="66" text-anchor="middle" class="d-mono-sm d-ink-purple">fold_tail -&gt; sum = 16</text>
+    <text x="343" y="88" text-anchor="middle" class="d-muted">0 heap allocs · Gate(12) &lt;= 16</text>
+    <line x1="440" y1="66" x2="468" y2="66" class="d-line-amber" />
+    <polygon points="468,66 460,62 460,70" class="d-head-amber" />
+    <rect x="470" y="18" width="198" height="96" rx="7" class="d-amber" />
+    <text x="569" y="42" text-anchor="middle" class="d-title">3. Call-Site fn Field</text>
+    <text x="569" y="66" text-anchor="middle" class="d-mono-sm d-ink-amber">inner (*2): 32 + outer (+6): 10</text>
+    <text x="569" y="88" text-anchor="middle" class="d-muted">(hook.send) · total = 42</text>
+  </svg>
+  <figcaption>Trailing-comma <code>sugar</code>, 2-byte <a href="data.html#narrow-seq-widths-example"><code>ChunkSeq[i16]</code></a> storage, a zero-heap <code>eff []</code> + <code>decreases</code> fold, and call-site effect handling on <a href="#wave-164-example"><code>(hook.send)(...)</code></a> compose cleanly.</figcaption>
+</figure>
