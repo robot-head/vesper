@@ -700,6 +700,8 @@ const SWAP_LOCAL: u64 = 0;
 const SWAP_FIELD: u64 = 1;
 // A narrow element view's local: the form's tag, the local, its stride.
 const SWAP_VIEW: u64 = 2;
+// A scalar local, read and written as its own variable.
+const SWAP_SCALAR: u64 = 3;
 // `extend_ascii_lowercase` of a `ChunkSeq[u8]` (#4621): the form, the
 // receiver's local, whether the source is a `ChunkSeq`, then the receiver
 // field's offsets (as `SEQ_EXTEND`'s).
@@ -714,6 +716,10 @@ const SEQ_STR_CLEAR: u64 = 69;
 // the place as `body_swap_place` writes it; the new handle is the second
 // operand.
 const SEQ_REPLACE: u64 = 70;
+// `swap` and `replace` of scalars, at least one a local with no home of its own:
+// the lane and kind, then each place's tag and local or root.
+const SEQ_SWAP_SCALARS: u64 = 92;
+const SEQ_REPLACE_SCALAR: u64 = 93;
 const REPLACE_LABEL: Str = "Replace";
 const REPLACE_OPERANDS: u64 = 2;
 const STR_CLEAR_LABEL: Str = "Str(Clear)";
@@ -9392,14 +9398,34 @@ impl Gen {
             if swap_struct && (size == 0 || size % WORD_BYTES != 0) {
                 return false;
             }
+            let start = extra.len();
             extra.push(SEQ_SWAP);
+            let mut placed = true;
             for k in 0..SWAP_OPERANDS {
-                if !self.body_swap_place(in h, i, k, inout extra) {
-                    return false;
-                }
+                placed = placed && self.body_swap_place(in h, i, k, inout extra);
             }
-            extra.push(size);
-            return true;
+            if placed {
+                extra.push(size);
+                return true;
+            }
+            if !word {
+                return false;
+            }
+            // An integer local with no home is swapped as a scalar.
+            extra.truncate(start);
+        }
+        if kept == 0
+            && n == SWAP_OPERANDS
+            && self.ctx.names.spells(label, in SWAP_LABEL.as_bytes())
+        {
+            return self.body_scalar_place_op(
+                in h,
+                i,
+                receiver,
+                SEQ_SWAP_SCALARS,
+                SWAP_OPERANDS,
+                inout extra,
+            );
         }
         if (handle || swap_struct)
             && n == REPLACE_OPERANDS
@@ -9433,12 +9459,26 @@ impl Gen {
                 || path.n != 0
                 || (!self.body_integer_field(receiver) && lane != LANE_F32 && lane != LANE_F64)
             {
-                return false;
+                return self.body_scalar_place_op(
+                    in h,
+                    i,
+                    receiver,
+                    SEQ_REPLACE_SCALAR,
+                    1,
+                    inout extra,
+                );
             }
             let l = self.body_local(in h, root -% 1);
             let stride = self.body_view_stride(l);
             if l == NONE64 || stride == 0 {
-                return false;
+                return self.body_scalar_place_op(
+                    in h,
+                    i,
+                    receiver,
+                    SEQ_REPLACE_SCALAR,
+                    1,
+                    inout extra,
+                );
             }
             extra.push(SEQ_REPLACE);
             if stride == STRIDE_WORD {
@@ -12272,6 +12312,65 @@ impl Gen {
         extra.push(SWAP_FIELD);
         extra.push(l);
         self.body_path_offsets(local_ty, p, inout extra)
+    }
+
+    // `swap` or `replace` (`form`) of `places` places that hold a scalar of type
+    // `t`: a local's variable, or a field of a struct in memory.
+    fn body_scalar_place_op(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        t: u32,
+        form: u64,
+        places: u64,
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let ty = default_type(inout self.ctx.types, t);
+        let node = self.ctx.types.node(ty);
+        let lane = self.body_lane(ty);
+        let kind = self.body_kind(ty);
+        let one_value = lane == LANE_I64
+            || lane == LANE_F32
+            || lane == LANE_F64
+            || lane == LANE_I128;
+        if node.kind != TyKind::Named
+            || node.n != 0
+            || !self.ctx.world.k.is_scalar(node.name)
+            || !one_value
+            || kind == NONE64
+        {
+            return false;
+        }
+        extra.push(form);
+        extra.push(lane);
+        extra.push(kind);
+        for k in 0..places {
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+            let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+            let p = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
+            if root == 0 {
+                return false;
+            }
+            let l = self.body_local(in h, root -% 1);
+            if l == NONE64 {
+                return false;
+            }
+            let local_ty = self.body_local_type(in h, l);
+            if self.program.path(p).n == 0 {
+                extra.push(SWAP_SCALAR);
+                extra.push(l);
+                continue;
+            }
+            if self.body_lane(local_ty) != LANE_PRODUCT {
+                return false;
+            }
+            extra.push(SWAP_FIELD);
+            extra.push(l);
+            if !self.body_path_offsets(local_ty, p, inout extra) {
+                return false;
+            }
+        }
+        true
     }
 
     // Root of the place receiving the grown sequence handle.
