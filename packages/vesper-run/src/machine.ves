@@ -681,6 +681,7 @@ pub struct M {
     // well-known symbols
     ok_sym: u32,
     err_sym: u32,
+    shared_sym: u32,
     zero_sym: u32,
     dot_sym: u32,
     // The resource observer (`observe_begin`), off unless a caller turns it on.
@@ -865,6 +866,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         const_vals: ChunkSeq::new[Val](),
         ok_sym: 0,
         err_sym: 0,
+        shared_sym: 0,
         zero_sym: 0,
         dot_sym: 0,
         obs: obs_new(),
@@ -3032,6 +3034,7 @@ pub fn load(
         none_sym,
         ok_sym,
         overflow_sym,
+        shared_sym,
         params,
         raise_sym,
         region_sym,
@@ -3045,6 +3048,7 @@ pub fn load(
 ) {
     machine.ok_sym = machine.ctx.names.intern(in "Ok".as_bytes());
     machine.err_sym = machine.ctx.names.intern(in "Err".as_bytes());
+    machine.shared_sym = machine.ctx.names.intern(in "Shared".as_bytes());
     machine.zero_sym = machine.ctx.names.intern(in "0".as_bytes());
     machine.some_sym = machine.ctx.names.intern(in "Some".as_bytes());
     machine.none_sym = machine.ctx.names.intern(in "None".as_bytes());
@@ -3360,6 +3364,10 @@ pub fn scan(inout machine: M) {
         };
         work = fn_info.pending_next;
         let fn_row = machine.program.function(func_index);
+        if atomic_code(in machine, func_index) == AT_SHARED_REFUSED {
+            decline(inout machine, "a call of ", fn_info.name);
+            return;
+        }
         // Header types: parameters, result, effects aside, values.
         let mut cursor = fn_row.ha;
         let param_count = machine.program.op(cursor);
@@ -5811,6 +5819,30 @@ pub const AT_HOLE_FIELD: u64 = 13;
 pub const AT_HOLE_BLANK: u64 = 14;
 
 fn hole_call(inout machine: M, code: u64) {
+// The operations of a `Shared[A]` handle (preludes/shared.ves). A handle is
+// the index of the block's row in `heap`, which is only ever appended to, so
+// clones share the row and an address stays good for the whole run.
+pub const AT_SHARED_NEW: u64 = 32;
+pub const AT_SHARED_CLONE: u64 = 33;
+pub const AT_SHARED_PTR_EQ: u64 = 34;
+// An operation the evaluator refuses: it drops no handles, so it has no count
+// to give, and it starts no C threads to carry a raw handle to.
+pub const AT_SHARED_REFUSED: u64 = 35;
+
+fn shared_call(inout machine: M, code: u64) {
+    let handle = val_at(in machine.arg_vals, 0);
+    machine.ret_value = if code == AT_SHARED_NEW {
+        let kid_start = machine.kids.len();
+        push_kid(inout machine, machine.zero_sym, handle);
+        make(inout machine, T_DATA, machine.shared_sym, kid_start)
+    } else if code == AT_SHARED_PTR_EQ {
+        bool_val(handle.payload == val_at(in machine.arg_vals, 1).payload)
+    } else {
+        handle
+    };
+    machine.control = C_RET;
+}
+
     let result = if code == AT_HOLE_ROOT {
         let slot = machine.kids.len();
         push_kid(inout machine, machine.zero_sym, unit());
@@ -5860,6 +5892,10 @@ fn atomic_code(in machine: M, func_index: u64) -> u64 {
 // into the suspended caller.
 fn atomic_call(inout machine: M, code: u64) {
     if code >= AT_HOLE_ROOT {
+    if code >= AT_SHARED_NEW {
+        shared_call(inout machine, code);
+        return;
+    }
         hole_call(inout machine, code);
         return;
     }
