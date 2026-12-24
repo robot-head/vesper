@@ -1015,7 +1015,7 @@ fn calls_input_from_lowered(
     let foreign = !lw.foreign.order.is_empty();
     let libraries = called_libraries(in lw.low.program, in lw.low.ctx.names);
     let native_entry = !library && !object_walk && !verified && lw.low.native_scalar_handlers;
-    let effect_types = effect_types(inout lw, native_entry);
+    let effect_types = effect_types(inout lw, native_entry, true);
     drop_callee_types(inout lw);
     put_names(inout o, in lw.low.ctx.names);
     put_types(inout o, in lw.low.ctx.types);
@@ -1411,7 +1411,8 @@ fn names_effect(in lw: Lowered, in effect: Str) -> bool {
             Option::Some(f) => f.effects,
             Option::None => continue,
         };
-        let row = lw.low.ctx.types.row(effects);
+        let id = function_row(in lw.low.ctx.types, lw.low.native_effect_row_limit, fi, effects);
+        let row = lw.low.ctx.types.row(id);
         for i in 0..widen_u64(row.n) {
             if lw.low.ctx.types.effect_at((widen_u64(row.a) +% i)).name == wanted {
                 return true;
@@ -1483,10 +1484,32 @@ fn entry_has_pulse_session(in lw: Lowered, in roots: Slice[u8]) -> bool {
 const FOREIGN_EFFECT: Str = "Ffi$";
 const TRACE_EFFECT: Str = "Trace";
 
-// A closed row without its `Alloc` entries that have no operations: the
-// process supplies the heap, so they ask nothing of a caller, whatever else
-// the row holds.
-fn without_heap(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id: u32) -> u32 {
+// Whether `e` is an unlabelled effect with no operations: the builtin
+// `Alloc`, whose heap the process supplies, or a source marker.
+fn operation_free(in lw.{low.ast, low.ctx.names}: Lowered, e: EffNode) -> bool {
+    if e.n != 0 || e.label != 0 {
+        return false;
+    }
+    let heap = lw.low.ctx.names.spells(e.name, in ALLOC_EFFECT.as_bytes());
+    let index = lw.low.ast.effect_index(e.name);
+    if index == NONE64 {
+        return heap;
+    }
+    let decl = lw.low.ast.effect_decl(index);
+    decl.name == e.name
+        && decl.op_count == 0
+        && (heap
+            || (!decl.linear && decl.generic_count == 0
+                && !lw.low.ctx.names.has_prefix(e.name, in FOREIGN_EFFECT.as_bytes())
+                && !lw.low.ctx.names.spells(e.name, in TRACE_EFFECT.as_bytes())))
+}
+
+// A closed row without its operation-free effects, which ask nothing of a
+// caller, whatever else the row holds.
+fn without_operation_free(
+    inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered,
+    id: u32,
+) -> u32 {
     let row = lw.low.ctx.types.row(id);
     if row.tail != 0 || row.n == 0 {
         return id;
@@ -1495,11 +1518,8 @@ fn without_heap(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id: u
     let mut kept = ChunkSeq::new[EffNode]();
     for i in 0..widen_u64(row.n) {
         let e = lw.low.ctx.types.effect_at(add(widen_u64(row.a), i));
-        if e.n == 0 && e.label == 0 && lw.low.ctx.names.spells(e.name, in ALLOC_EFFECT.as_bytes()) {
-            let index = lw.low.ast.effect_index(e.name);
-            if index == NONE64 || lw.low.ast.effect_decl(index).op_count == 0 {
-                continue;
-            }
+        if operation_free(in lw, e) {
+            continue;
         }
         let start = n32(args.len());
         for j in 0..widen_u64(e.n) {
@@ -1518,73 +1538,50 @@ fn without_heap(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id: u
     result
 }
 
-fn native_call_row(inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered, id: u32) -> u32 {
-    let row = lw.low.ctx.types.row(id);
-    if row.tail != 0 || row.n == 0 {
-        return id;
+// The effect row id of IR AST function `fi`, whose `effects` operand is
+// `effects`. A declared function holds the row id until calls-input
+// preparation. A closure, handler body or clause that lowering lifted out of
+// one (at or past `declared`, when `declared` is not 0) holds its Row type.
+fn function_row(in types: Types, declared: u64, fi: u64, effects: u32) -> u32 {
+    if is_lifted(declared, fi) {
+        types.node(effects).r2
+    } else {
+        effects
     }
-    let mut failure = NO_NAME;
-    let mut marker = false;
-    for i in 0..widen_u64(row.n) {
-        let e = lw.low.ctx.types.effect_at(add(widen_u64(row.a), i));
-        if e.label != 0 {
-            return id;
-        }
-        if lw.low.ctx.names.spells(e.name, in FAIL_NAME.as_bytes()) {
-            if e.n != 1 || failure != NO_NAME {
-                return id;
-            }
-            failure = e.a;
-            continue;
-        }
-        let index = lw.low.ast.effect_index(e.name);
-        if e.n != 0
-            || index == NONE64
-            || lw.low.ctx.names.has_prefix(e.name, in FOREIGN_EFFECT.as_bytes())
-            || lw.low.ctx.names.spells(e.name, in TRACE_EFFECT.as_bytes())
-        {
-            return id;
-        }
-        let decl = lw.low.ast.effect_decl(index);
-        if decl.name != e.name || decl.linear || decl.generic_count != 0 || decl.op_count != 0 {
-            return id;
-        }
-        marker = true;
-    }
-    if !marker {
-        return id;
-    }
-    if failure == NO_NAME {
-        return lw.low.ctx.types.empty_row;
-    }
-    let mut args = take_vector[u32](inout lw.low.ctx.types.work.ids);
-    args.push(u32_at(in lw.low.ctx.types.items, widen_u64(failure)));
-    let mut kept = ChunkSeq::new[EffNode]();
-    let name = lw.low.ctx.names.lookup(in FAIL_NAME.as_bytes());
-    kept.push(EffNode { name, label: 0, a: 0, n: 1 });
-    let row = lw.low.ctx.types.mk_row(in kept, in args, 0);
-    return_vector[u32](inout lw.low.ctx.types.work.ids, sink args);
-    row
+}
+
+fn is_lifted(declared: u64, fi: u64) -> bool {
+    declared != 0 && fi >= declared
 }
 
 // Stage 2's function rows hold their effects as a row of the type table,
 // where the encoder writes a Row type: the Row type of each function's
 // row (by IR AST function), also put in the program header of the
-// function lowered from it.
+// function lowered from it. A lifted graph is expanded where it is used, so
+// with `strip_lifted` its effects without operations are dropped as a native
+// entry's are.
 fn effect_types(
-    inout lw.{low.ast, low.ctx.names, low.ctx.types, low.program}: Lowered,
+    inout lw.{
+        low.ast,
+        low.ctx.names,
+        low.ctx.types,
+        low.program,
+        low.native_effect_row_limit
+    }: Lowered,
     native_entry: bool,
+    strip_lifted: bool,
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut by_name = take_vector[u32](inout lw.low.ctx.types.work.ids);
+    let declared = lw.low.native_effect_row_limit;
     for fi in 0..lw.low.ast.fns.len() {
-        let (name, row) = match lw.low.ast.fns.try_get(fi) {
+        let (name, effects) = match lw.low.ast.fns.try_get(fi) {
             Option::Some(f) => (f.name, f.effects),
             Option::None => (0, 0),
         };
-        let abi = if native_entry {
-            let row = without_heap(inout lw, row);
-            native_call_row(inout lw, row)
+        let row = function_row(in lw.low.ctx.types, declared, fi, effects);
+        let abi = if native_entry || (strip_lifted && is_lifted(declared, fi)) {
+            without_operation_free(inout lw, row)
         } else {
             row
         };
@@ -1621,7 +1618,7 @@ fn effect_types(
 pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[u8] {
     let mut lw = checked;
     let views = element_view_sites(in lw);
-    let rows = effect_types(inout lw, false);
+    let rows = effect_types(inout lw, false, false);
     guard let Option::Some(facts) = replay_facts(inout lw, in os) else {
         return ChunkSeq::new[u8]();
     };
@@ -1705,7 +1702,8 @@ fn replay_signatures(in lw: Lowered, in rows: ChunkSeq[u32], inout proof: ChunkS
         let ty = u32_at(in rows, i);
         if !proof_symbol(inout proof, in lw.low.ctx.names, f.name)
             || lw.low.ctx.types.kind(ty) != TyKind::Row
-            || lw.low.ctx.types.node(ty).r2 != f.effects
+            || lw.low.ctx.types.node(ty).r2
+                != function_row(in lw.low.ctx.types, lw.low.native_effect_row_limit, i, f.effects)
             || !proof_type(inout proof, in lw.low.ctx.types, in lw.low.ctx.names, ty)
         {
             return false;
