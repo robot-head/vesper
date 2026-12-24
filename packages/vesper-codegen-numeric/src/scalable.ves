@@ -1,10 +1,11 @@
-// Scalable vectors (`VVec[Sve2, u8]` and `VVec[Rvv1, u8]`) for the body plans.
-// A vector is a pointer to a slot of as many bytes as the request has lanes,
-// and a mask one to a bitmap of a bit for each, in words. The lanes of one
-// register are read at run time, and no mask has a bit set at or past them. Lane
-// operations call the SVE and RVV machine code of `@vesper/simd-code`,
-// defined as local functions of the object; mask operations are integer code on
-// the bitmap words.
+// Scalable vectors (`VVec[Sve2, T]` and `VVec[Rvv1, T]`) for the body plans.
+// A vector is a pointer to a slot of its type's bytes, and a mask one to a
+// bitmap, in words. The lanes of one register are read at run time, and no mask
+// has a bit set for a lane at or past them. An SVE predicate has a bit for each
+// byte, so there lane `i` of a mask is bit `i` times the lane's width; on RVV it
+// is bit `i`. Lane operations call the SVE and RVV machine code of
+// `@vesper/simd-code`, defined as local functions of the object; mask operations
+// are integer code on the bitmap words.
 use @vesper/cranelift-native::api::{
     Builder,
     FuncId,
@@ -21,6 +22,7 @@ use @vesper/cranelift-native::api::{
     import_function,
     ins_band,
     ins_band_imm,
+    ins_bitcast,
     ins_bor,
     ins_bxor,
     ins_call1,
@@ -29,6 +31,8 @@ use @vesper/cranelift-native::api::{
     ins_icmp,
     ins_icmp_imm,
     ins_iconst,
+    ins_imul_imm,
+    ins_ireduce,
     ins_ishl,
     ins_isub,
     ins_load,
@@ -36,6 +40,7 @@ use @vesper/cranelift-native::api::{
     ins_select,
     ins_store,
     ins_trapz,
+    ins_udiv,
     ins_uextend,
     ins_umax,
     ins_umin,
@@ -48,8 +53,12 @@ use @vesper/cranelift-native::api::{
     sig_param,
     sig_return,
     trap_user,
+    ty_f32,
+    ty_f64,
+    ty_i32,
     ty_i64,
     vals1,
+    vals2,
     vals3,
     value_of_word,
 };
@@ -60,74 +69,79 @@ use @vesper/simd-code::{
     HWCAP_RVV,
     HWCAP_SVE,
     INSTRUCTION_BYTES,
-    Layout,
-    RVV_ADD,
-    RVV_AND,
-    RVV_MAX,
-    RVV_MIN,
-    RVV_OR,
-    RVV_REDUCE_ADD,
-    RVV_REDUCE_AND,
-    RVV_REDUCE_MAX,
-    RVV_REDUCE_MIN,
-    RVV_REDUCE_OR,
-    RVV_REDUCE_XOR,
-    RVV_SATURATING_ADD,
-    RVV_SATURATING_SUB,
-    RVV_SHL,
-    RVV_SHR,
-    RVV_SUB,
-    RVV_XOR,
-    SVE_ADD,
-    SVE_AND,
-    SVE_MAX,
-    SVE_MIN,
-    SVE_OR,
-    SVE_REDUCE_ADD,
-    SVE_REDUCE_AND,
-    SVE_REDUCE_MAX,
-    SVE_REDUCE_MIN,
-    SVE_REDUCE_OR,
-    SVE_REDUCE_XOR,
-    SVE_SATURATING_ADD,
-    SVE_SATURATING_SUB,
-    SVE_SHL,
-    SVE_SHR,
-    SVE_SUB,
-    SVE_XOR,
+    code_bytes,
     rvv_code,
-    rvv_pair,
-    rvv_reduce,
-    rvv_select,
     sve_code,
-    sve_pair,
-    sve_reduce,
-    sve_select,
 };
+use @vesper/simd-code::lanes::{
+    Lane,
+    OP_ABS,
+    OP_ADD,
+    OP_AND,
+    OP_COMPARE_EQ,
+    OP_COMPARE_LE,
+    OP_COMPARE_LT,
+    OP_DIV,
+    OP_LOAD_MASKED,
+    OP_LOAD_STRIDED,
+    OP_MAX,
+    OP_MIN,
+    OP_MUL,
+    OP_MUL_ADD,
+    OP_NEG,
+    OP_OR,
+    OP_REDUCE_ADD,
+    OP_REDUCE_AND,
+    OP_REDUCE_MAX,
+    OP_REDUCE_MIN,
+    OP_REDUCE_OR,
+    OP_REDUCE_XOR,
+    OP_SATURATING_ADD,
+    OP_SATURATING_SUB,
+    OP_SELECT,
+    OP_SHL,
+    OP_SHR,
+    OP_SPLAT,
+    OP_SQRT,
+    OP_STORE_MASKED,
+    OP_STORE_STRIDED,
+    OP_SUB,
+    OP_XOR,
+};
+use @vesper/simd-code::rvv::rvv_function;
+use @vesper/simd-code::sve::sve_function;
 use super::rt::vals4;
 use super::shapes::{
     B_ADD,
     B_AND,
+    B_DIV,
     B_MAX,
     B_MIN,
+    B_MUL,
     B_OR,
     B_SATURATING_ADD,
     B_SATURATING_SUB,
     B_SUB,
     B_XOR,
+    C_FROM_BITS,
+    C_TO_BITS,
     I_ACTIVE,
     I_BINARY,
     I_COMPARE,
+    I_CONVERT,
     I_MASK_ALL,
     I_MASK_ANY,
     I_MASK_BINARY,
     I_MASK_COUNT,
     I_MASK_NOT,
+    I_MUL_ADD,
+    I_NONE,
     I_NOT,
     I_REDUCE,
     I_SELECT,
     I_SHIFT,
     I_SPLAT,
+    I_UNARY,
     P_RVV1,
     P_SVE2,
     RD_ADD,
@@ -137,6 +151,15 @@ use super::shapes::{
     RD_OR,
     RD_XOR,
     SH_SHL,
+    U_ABS,
+    U_NEG,
+    U_SQRT,
+    elem_bits,
+    elem_bits_elem,
+    elem_is_float,
+    elem_is_signed,
+    elem_mask,
+    elem_name,
     family_of,
     op_of,
 };
@@ -149,19 +172,25 @@ pub const SCALABLE_RVV1: u64 = 2;
 // The request words before the constants: intrinsic, element, lanes and the
 // constant count (`numeric::VECTOR`'s).
 const REQUEST_INTRINSIC: u64 = 0;
+const REQUEST_ELEM: u64 = 1;
 const REQUEST_LANES: u64 = 2;
 const REQUEST_CONSTANTS: u64 = 3;
 const REQUEST_HEADER_WORDS: u64 = 4;
 
+const BYTE_BITS: u64 = 8;
 const WORD_BYTES: u64 = 8;
 const WORD_BITS: u64 = 64;
+const F32_BYTES: u64 = 4;
 const ALL_ONES: i64 = -1;
-const BYTE_MASK: i64 = 255;
-// A shift of a `u8` lane takes its amount modulo the lane's bits.
-const SHIFT_AMOUNT_MASK: i64 = 7;
-// The `vtype` of an RVV register group of one register: e8, m1, tail and mask
-// undisturbed. The SVE functions ignore it.
-const RVV_VTYPE_M1: i64 = 0;
+// Every fourth and every eighth bit of a mask word: the lanes of an SVE
+// predicate of four-byte and of eight-byte lanes.
+const WORD_LANE_BITS: i64 = 0x1111111111111111;
+const WIDE_LANE_BITS: i64 = 0x0101010101010101;
+// The `vtype` of an RVV register group of one register, tail and mask
+// undisturbed: e8, e32 and e64. The SVE functions ignore it.
+const RVV_VTYPE_E8: i64 = 0x00;
+const RVV_VTYPE_E32: i64 = 0x10;
+const RVV_VTYPE_E64: i64 = 0x18;
 // The trap of code that no run reaches: a scalable operation in an object for a
 // target without that instruction set, where `Isa::supported` answers false.
 const UNREACHABLE_TRAP: u32 = 1;
@@ -170,6 +199,8 @@ const PLAIN: u32 = 0;
 
 const SVE_PREFIX: Str = "vesper$sve$";
 const RVV_PREFIX: Str = "vesper$rvv$";
+const BYTES_NAME: Str = "bytes";
+const NAME_JOIN: Str = "_";
 const GETAUXVAL: Str = "getauxval";
 
 // The comparisons, in `CmpOp` order.
@@ -182,209 +213,105 @@ const CM_GT: u32 = 4;
 const MO_AND: u32 = 0;
 const MO_OR: u32 = 1;
 
-// The functions of the machine code a plan calls: those of the code
-// `@vesper/simd-host` maps, the selection, the lane operations from ROUTINE_XOR
-// and the reductions from ROUTINE_REDUCE_XOR.
-const ROUTINE_BYTES: u32 = 0;
-const ROUTINE_SPLAT: u32 = 1;
-const ROUTINE_LOAD_MASKED: u32 = 2;
-const ROUTINE_STORE_MASKED: u32 = 3;
-const ROUTINE_COMPARE_EQ: u32 = 4;
-const ROUTINE_COMPARE_LT: u32 = 5;
-const ROUTINE_SELECT: u32 = 6;
-const ROUTINE_XOR: u32 = 7;
-const ROUTINE_AND: u32 = 8;
-const ROUTINE_OR: u32 = 9;
-const ROUTINE_ADD: u32 = 10;
-const ROUTINE_SUB: u32 = 11;
-const ROUTINE_MIN: u32 = 12;
-const ROUTINE_MAX: u32 = 13;
-const ROUTINE_SATURATING_ADD: u32 = 14;
-const ROUTINE_SATURATING_SUB: u32 = 15;
-const ROUTINE_SHL: u32 = 16;
-const ROUTINE_SHR: u32 = 17;
-const ROUTINE_REDUCE_XOR: u32 = 18;
-const ROUTINE_REDUCE_ADD: u32 = 19;
-const ROUTINE_REDUCE_AND: u32 = 20;
-const ROUTINE_REDUCE_OR: u32 = 21;
-const ROUTINE_REDUCE_MIN: u32 = 22;
-const ROUTINE_REDUCE_MAX: u32 = 23;
-
-fn routine_name(routine: u32) -> Str {
-    if routine == ROUTINE_BYTES {
-        "bytes"
-    } else if routine == ROUTINE_SPLAT {
+fn op_name(op: u32) -> Str {
+    if op == OP_SPLAT {
         "splat"
-    } else if routine == ROUTINE_LOAD_MASKED {
+    } else if op == OP_LOAD_MASKED {
         "load_masked"
-    } else if routine == ROUTINE_STORE_MASKED {
+    } else if op == OP_STORE_MASKED {
         "store_masked"
-    } else if routine == ROUTINE_COMPARE_EQ {
+    } else if op == OP_LOAD_STRIDED {
+        "load_strided"
+    } else if op == OP_STORE_STRIDED {
+        "store_strided"
+    } else if op == OP_COMPARE_EQ {
         "compare_eq"
-    } else if routine == ROUTINE_COMPARE_LT {
+    } else if op == OP_COMPARE_LT {
         "compare_lt"
-    } else if routine == ROUTINE_SELECT {
+    } else if op == OP_COMPARE_LE {
+        "compare_le"
+    } else if op == OP_SELECT {
         "select"
-    } else if routine == ROUTINE_XOR {
-        "xor"
-    } else if routine == ROUTINE_AND {
-        "and"
-    } else if routine == ROUTINE_OR {
-        "or"
-    } else if routine == ROUTINE_ADD {
+    } else if op == OP_ADD {
         "add"
-    } else if routine == ROUTINE_SUB {
+    } else if op == OP_SUB {
         "sub"
-    } else if routine == ROUTINE_MIN {
+    } else if op == OP_MUL {
+        "mul"
+    } else if op == OP_DIV {
+        "div"
+    } else if op == OP_MIN {
         "min"
-    } else if routine == ROUTINE_MAX {
+    } else if op == OP_MAX {
         "max"
-    } else if routine == ROUTINE_SATURATING_ADD {
+    } else if op == OP_AND {
+        "and"
+    } else if op == OP_OR {
+        "or"
+    } else if op == OP_XOR {
+        "xor"
+    } else if op == OP_SATURATING_ADD {
         "saturating_add"
-    } else if routine == ROUTINE_SATURATING_SUB {
+    } else if op == OP_SATURATING_SUB {
         "saturating_sub"
-    } else if routine == ROUTINE_SHL {
+    } else if op == OP_SHL {
         "shl"
-    } else if routine == ROUTINE_SHR {
+    } else if op == OP_SHR {
         "shr"
-    } else if routine == ROUTINE_REDUCE_XOR {
-        "reduce_xor"
-    } else if routine == ROUTINE_REDUCE_ADD {
+    } else if op == OP_SQRT {
+        "sqrt"
+    } else if op == OP_ABS {
+        "abs"
+    } else if op == OP_NEG {
+        "neg"
+    } else if op == OP_MUL_ADD {
+        "mul_add"
+    } else if op == OP_REDUCE_ADD {
         "reduce_add"
-    } else if routine == ROUTINE_REDUCE_AND {
+    } else if op == OP_REDUCE_XOR {
+        "reduce_xor"
+    } else if op == OP_REDUCE_AND {
         "reduce_and"
-    } else if routine == ROUTINE_REDUCE_OR {
+    } else if op == OP_REDUCE_OR {
         "reduce_or"
-    } else if routine == ROUTINE_REDUCE_MIN {
+    } else if op == OP_REDUCE_MIN {
         "reduce_min"
     } else {
         "reduce_max"
     }
 }
 
-// The operation word of a lane operation or a reduction.
-fn sve_operation(routine: u32) -> u32 {
-    if routine == ROUTINE_XOR {
-        SVE_XOR
-    } else if routine == ROUTINE_AND {
-        SVE_AND
-    } else if routine == ROUTINE_OR {
-        SVE_OR
-    } else if routine == ROUTINE_ADD {
-        SVE_ADD
-    } else if routine == ROUTINE_SUB {
-        SVE_SUB
-    } else if routine == ROUTINE_MIN {
-        SVE_MIN
-    } else if routine == ROUTINE_MAX {
-        SVE_MAX
-    } else if routine == ROUTINE_SATURATING_ADD {
-        SVE_SATURATING_ADD
-    } else if routine == ROUTINE_SATURATING_SUB {
-        SVE_SATURATING_SUB
-    } else if routine == ROUTINE_SHL {
-        SVE_SHL
-    } else if routine == ROUTINE_SHR {
-        SVE_SHR
-    } else if routine == ROUTINE_REDUCE_XOR {
-        SVE_REDUCE_XOR
-    } else if routine == ROUTINE_REDUCE_ADD {
-        SVE_REDUCE_ADD
-    } else if routine == ROUTINE_REDUCE_AND {
-        SVE_REDUCE_AND
-    } else if routine == ROUTINE_REDUCE_OR {
-        SVE_REDUCE_OR
-    } else if routine == ROUTINE_REDUCE_MIN {
-        SVE_REDUCE_MIN
+// An instruction set, a lane type and the lanes its vector type holds.
+copy struct Unit {
+    isa: u64,
+    elem: u32,
+    capacity: u64,
+}
+
+// A lane's width in bytes.
+fn lane_width(unit: Unit) -> u64 {
+    widen_u64(elem_bits(unit.elem)) / BYTE_BITS
+}
+
+fn slot_bytes(unit: Unit) -> u64 {
+    unit.capacity *% lane_width(unit)
+}
+
+fn mask_words(unit: Unit) -> u64 {
+    slot_bytes(unit) / WORD_BITS
+}
+
+// The bits of a mask from one lane to the next.
+fn mask_stride(unit: Unit) -> u64 {
+    if unit.isa == SCALABLE_SVE2 {
+        lane_width(unit)
     } else {
-        SVE_REDUCE_MAX
+        1
     }
 }
 
-fn rvv_operation(routine: u32) -> u32 {
-    if routine == ROUTINE_XOR {
-        RVV_XOR
-    } else if routine == ROUTINE_AND {
-        RVV_AND
-    } else if routine == ROUTINE_OR {
-        RVV_OR
-    } else if routine == ROUTINE_ADD {
-        RVV_ADD
-    } else if routine == ROUTINE_SUB {
-        RVV_SUB
-    } else if routine == ROUTINE_MIN {
-        RVV_MIN
-    } else if routine == ROUTINE_MAX {
-        RVV_MAX
-    } else if routine == ROUTINE_SATURATING_ADD {
-        RVV_SATURATING_ADD
-    } else if routine == ROUTINE_SATURATING_SUB {
-        RVV_SATURATING_SUB
-    } else if routine == ROUTINE_SHL {
-        RVV_SHL
-    } else if routine == ROUTINE_SHR {
-        RVV_SHR
-    } else if routine == ROUTINE_REDUCE_XOR {
-        RVV_REDUCE_XOR
-    } else if routine == ROUTINE_REDUCE_ADD {
-        RVV_REDUCE_ADD
-    } else if routine == ROUTINE_REDUCE_AND {
-        RVV_REDUCE_AND
-    } else if routine == ROUTINE_REDUCE_OR {
-        RVV_REDUCE_OR
-    } else if routine == ROUTINE_REDUCE_MIN {
-        RVV_REDUCE_MIN
-    } else {
-        RVV_REDUCE_MAX
-    }
-}
-
-// The first word of `routine` and the one past its last, for those of the
-// mapped code: where the next function of the code starts.
-fn mapped_words(in layout: Layout, routine: u32) -> (u64, u64) {
-    if routine == ROUTINE_BYTES {
-        (layout.bytes_at, layout.while_lt_at)
-    } else if routine == ROUTINE_SPLAT {
-        (layout.splat_at, layout.load_masked_at)
-    } else if routine == ROUTINE_LOAD_MASKED {
-        (layout.load_masked_at, layout.store_masked_at)
-    } else if routine == ROUTINE_STORE_MASKED {
-        (layout.store_masked_at, layout.compare_eq_at)
-    } else if routine == ROUTINE_COMPARE_EQ {
-        (layout.compare_eq_at, layout.compare_lt_at)
-    } else {
-        (layout.compare_lt_at, layout.xor_at)
-    }
-}
-
-// The machine code of `routine` of the instruction set `isa`.
-fn routine_code(isa: u64, routine: u32) -> ChunkSeq[u8] {
-    let rvv = isa == SCALABLE_RVV1;
-    if routine == ROUTINE_SELECT {
-        if rvv { rvv_select() } else { sve_select() }
-    } else if routine >= ROUTINE_REDUCE_XOR {
-        if rvv {
-            rvv_reduce(rvv_operation(routine))
-        } else {
-            sve_reduce(sve_operation(routine))
-        }
-    } else if routine >= ROUTINE_XOR {
-        if rvv {
-            rvv_pair(rvv_operation(routine))
-        } else {
-            sve_pair(sve_operation(routine))
-        }
-    } else {
-        let (code, layout) = if rvv { rvv_code() } else { sve_code() };
-        let (from, to) = mapped_words(in layout, routine);
-        let mut part = ChunkSeq::new[u8]();
-        part.extend(in code.as_slice()[(from *% INSTRUCTION_BYTES)..(to *% INSTRUCTION_BYTES)]);
-        part
-    }
-}
-
-// The function of the object that holds `routine`, defined on its first use.
-fn routine_function(inout module: Module, isa: u64, routine: u32, params: u64) -> FuncId {
+// The name of the object's function for `suffix` of the instruction set `isa`.
+fn function_name(isa: u64, in suffix: Str) -> ChunkSeq[u8] {
     let prefix = if isa == SCALABLE_RVV1 {
         RVV_PREFIX
     } else {
@@ -392,54 +319,119 @@ fn routine_function(inout module: Module, isa: u64, routine: u32, params: u64) -
     };
     let mut name = ChunkSeq::new[u8]();
     name.extend(in prefix.as_bytes());
-    let suffix = routine_name(routine);
     name.extend(in suffix.as_bytes());
+    name
+}
+
+// Declare the local function `name` of `params` integer arguments and define it
+// as `code`.
+fn define_code(
+    inout module.{config.cc, raw}: Module,
+    in name: ChunkSeq[u8],
+    params: u64,
+    in code: ChunkSeq[u8],
+) -> FuncId {
+    let sig = sig_new(inout module, call_conv_default());
+    for _ in 0..params {
+        sig_param(inout module, sig, ty_i64());
+    }
+    sig_return(inout module, sig, ty_i64());
+    let function = declare_function(inout module, name.as_slice(), linkage_local(), sig);
+    let relocs = ChunkSeq::new[u64]();
+    // A refused definition is the module's error, which writing the object
+    // reports.
+    let _ = define_function_bytes(
+        inout module,
+        function,
+        INSTRUCTION_BYTES,
+        in code.as_slice(),
+        in relocs.as_slice(),
+    );
+    function
+}
+
+// The function of `op` on the unit's lanes, defined on its first use.
+fn lane_function(inout module: Module, unit: Unit, op: u32, params: u64) -> FuncId {
+    let mut name = function_name(unit.isa, op_name(op));
+    name.extend(in NAME_JOIN.as_bytes());
+    let elem = elem_name(unit.elem);
+    name.extend(in elem.as_bytes());
     match module_get_function(in module, name.as_slice()) {
         Option::Some(found) => found,
         Option::None => {
-            let sig = sig_new(inout module, call_conv_default());
-            for _ in 0..params {
-                sig_param(inout module, sig, ty_i64());
-            }
-            sig_return(inout module, sig, ty_i64());
-            let function = declare_function(inout module, name.as_slice(), linkage_local(), sig);
-            let code = routine_code(isa, routine);
-            let relocs = ChunkSeq::new[u64]();
-            // A refused definition is the module's error, which writing the
-            // object reports.
-            let _ = define_function_bytes(
-                inout module,
-                function,
-                INSTRUCTION_BYTES,
-                in code.as_slice(),
-                in relocs.as_slice(),
-            );
-            function
+            let lane = Lane {
+                bytes: lane_width(unit),
+                float: elem_is_float(unit.elem),
+                signed: elem_is_signed(unit.elem),
+            };
+            let words = if unit.isa == SCALABLE_RVV1 {
+                rvv_function(lane, op)
+            } else {
+                sve_function(lane, op)
+            };
+            // Only lanes that have `op` get here: the checker and
+            // `scalable_lane_supported` refuse the others.
+            let code = match words {
+                Option::Some(found) => code_bytes(in found),
+                Option::None => ChunkSeq::new[u8](),
+            };
+            define_code(inout module, in name, params, in code)
         },
     }
 }
 
-// Call `routine` with `args`, its parameters.
-fn call_routine(
+// The function that answers the bytes of a register: the first of the mapped
+// code, up to where the second starts.
+fn bytes_function(inout module: Module, isa: u64) -> FuncId {
+    let name = function_name(isa, BYTES_NAME);
+    match module_get_function(in module, name.as_slice()) {
+        Option::Some(found) => found,
+        Option::None => {
+            let (mapped, layout) = if isa == SCALABLE_RVV1 {
+                rvv_code()
+            } else {
+                sve_code()
+            };
+            let from = layout.bytes_at *% INSTRUCTION_BYTES;
+            let to = layout.while_lt_at *% INSTRUCTION_BYTES;
+            let mut code = ChunkSeq::new[u8]();
+            code.extend(in mapped.as_slice()[from..to]);
+            define_code(inout module, in name, 0, in code)
+        },
+    }
+}
+
+fn call_function(
     inout builder.{raw}: Builder,
-    inout module: Module,
-    isa: u64,
-    routine: u32,
+    in module: Module,
+    function: FuncId,
     in args: ChunkSeq[u32],
 ) -> Value {
-    let function = routine_function(inout module, isa, routine, args.len());
     let reference = import_function(inout builder, in module, function);
     ins_call1(inout builder, reference, in args.as_slice())
 }
 
-// The instruction set of an operation and the lanes its vector type holds.
-copy struct Unit {
-    isa: u64,
-    capacity: u64,
-}
-
-fn mask_words(unit: Unit) -> u64 {
-    unit.capacity / WORD_BITS
+// Call the function of `op` with `args`, its parameters before the `vtype`.
+fn call_lane(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    unit: Unit,
+    op: u32,
+    sink args: ChunkSeq[u32],
+) -> Value {
+    let width = lane_width(unit);
+    let vtype = if width == F32_BYTES {
+        RVV_VTYPE_E32
+    } else if width == WORD_BYTES {
+        RVV_VTYPE_E64
+    } else {
+        RVV_VTYPE_E8
+    };
+    let mut all = args;
+    let last = iconst(inout builder, vtype);
+    all.push(last.id);
+    let function = lane_function(inout module, unit, op, all.len());
+    call_function(inout builder, in module, function, in all)
 }
 
 fn vals5(a: Value, b: Value, c: Value, d: Value, e: Value) -> ChunkSeq[u32] {
@@ -448,22 +440,48 @@ fn vals5(a: Value, b: Value, c: Value, d: Value, e: Value) -> ChunkSeq[u32] {
     values
 }
 
-fn vals6(a: Value, b: Value, c: Value, d: Value, e: Value, f: Value) -> ChunkSeq[u32] {
-    let mut values = vals5(a, b, c, d, e);
-    values.push(f.id);
-    values
-}
-
 fn iconst(inout builder.{raw}: Builder, value: i64) -> Value {
     ins_iconst(inout builder, ty_i64(), value)
 }
 
-// The lanes of one register: its bytes, at most those of the type.
+// The integer register that holds a scalar of the lane type.
+fn raw_bits(inout builder.{raw}: Builder, unit: Unit, value: Value) -> Value {
+    if !elem_is_float(unit.elem) {
+        value
+    } else if lane_width(unit) == F32_BYTES {
+        let bits = ins_bitcast(inout builder, ty_i32(), value);
+        ins_uextend(inout builder, ty_i64(), bits)
+    } else {
+        ins_bitcast(inout builder, ty_i64(), value)
+    }
+}
+
+// The lane in the low bits of the integer register `bits`, as a scalar of the
+// lane type.
+fn lane_scalar(inout builder.{raw}: Builder, unit: Unit, bits: Value) -> Value {
+    if elem_is_float(unit.elem) {
+        if lane_width(unit) == F32_BYTES {
+            let low = ins_ireduce(inout builder, ty_i32(), bits);
+            ins_bitcast(inout builder, ty_f32(), low)
+        } else {
+            ins_bitcast(inout builder, ty_f64(), bits)
+        }
+    } else if lane_width(unit) == WORD_BYTES {
+        bits
+    } else {
+        ins_band_imm(inout builder, bits, wrapping_i64(elem_mask(unit.elem)))
+    }
+}
+
+// The lanes of one register: those of its bytes, at most the type's.
 fn register_lanes(inout builder.{raw}: Builder, inout module: Module, unit: Unit) -> Value {
+    let function = bytes_function(inout module, unit.isa);
     let args = ChunkSeq::new[u32]();
-    let bytes = call_routine(inout builder, inout module, unit.isa, ROUTINE_BYTES, in args);
-    let limit = iconst(inout builder, wrapping_i64(unit.capacity));
-    ins_umin(inout builder, bytes, limit)
+    let bytes = call_function(inout builder, in module, function, in args);
+    let limit = iconst(inout builder, wrapping_i64(slot_bytes(unit)));
+    let held = ins_umin(inout builder, bytes, limit);
+    let width = iconst(inout builder, wrapping_i64(lane_width(unit)));
+    ins_udiv(inout builder, held, width)
 }
 
 fn load_word(inout builder.{raw}: Builder, at: Value, i: u64) -> Value {
@@ -475,9 +493,11 @@ fn store_word(inout builder.{raw}: Builder, at: Value, i: u64, word: Value) {
 }
 
 // Word `i` of the mask whose first `count` lanes are active.
-fn prefix_word(inout builder.{raw}: Builder, count: Value, i: u64) -> Value {
+fn prefix_word(inout builder.{raw}: Builder, unit: Unit, count: Value, i: u64) -> Value {
+    let stride = mask_stride(unit);
+    let bits = ins_imul_imm(inout builder, count, wrapping_i64(stride));
     let base = iconst(inout builder, wrapping_i64((i *% WORD_BITS)));
-    let past = ins_umax(inout builder, count, base);
+    let past = ins_umax(inout builder, bits, base);
     let left = ins_isub(inout builder, past, base);
     let width = iconst(inout builder, wrapping_i64(WORD_BITS));
     let full = ins_icmp(inout builder, cc_uge(), left, width);
@@ -485,7 +505,14 @@ fn prefix_word(inout builder.{raw}: Builder, count: Value, i: u64) -> Value {
     let bit = ins_ishl(inout builder, one, left);
     let part = ins_iadd_imm(inout builder, bit, ALL_ONES);
     let ones = iconst(inout builder, ALL_ONES);
-    ins_select(inout builder, full, ones, part)
+    let below = ins_select(inout builder, full, ones, part);
+    if stride == 1 {
+        below
+    } else if stride == F32_BYTES {
+        ins_band_imm(inout builder, below, WORD_LANE_BITS)
+    } else {
+        ins_band_imm(inout builder, below, WIDE_LANE_BITS)
+    }
 }
 
 fn mask_slot(inout builder.{raw}: Builder, in module: Module, unit: Unit) -> Value {
@@ -494,14 +521,14 @@ fn mask_slot(inout builder.{raw}: Builder, in module: Module, unit: Unit) -> Val
 }
 
 fn vector_slot(inout builder.{raw}: Builder, in module: Module, unit: Unit) -> Value {
-    vx_alloc(inout builder, in module, wrapping_u32(unit.capacity), false)
+    vx_alloc(inout builder, in module, wrapping_u32(slot_bytes(unit)), false)
 }
 
 // The mask of the first `count` lanes.
 fn prefix_mask(inout builder.{raw}: Builder, in module: Module, unit: Unit, count: Value) -> Value {
     let made = mask_slot(inout builder, in module, unit);
     for i in 0..mask_words(unit) {
-        let word = prefix_word(inout builder, count, i);
+        let word = prefix_word(inout builder, unit, count, i);
         store_word(inout builder, made, i, word);
     }
     made
@@ -518,13 +545,14 @@ fn clipped_mask(
     let made = mask_slot(inout builder, in module, unit);
     for i in 0..mask_words(unit) {
         let set = load_word(inout builder, bits, i);
-        let inside = prefix_word(inout builder, count, i);
+        let inside = prefix_word(inout builder, unit, count, i);
         let word = ins_band(inout builder, set, inside);
         store_word(inout builder, made, i, word);
     }
     made
 }
 
+// `value` is the integer register that holds the lane.
 fn splat(
     inout builder.{raw}: Builder,
     inout module: Module,
@@ -533,30 +561,29 @@ fn splat(
     lanes: Value,
 ) -> Value {
     let made = vector_slot(inout builder, in module, unit);
-    let vtype = iconst(inout builder, RVV_VTYPE_M1);
-    let args = vals4(value, lanes, made, vtype);
-    let _ = call_routine(inout builder, inout module, unit.isa, ROUTINE_SPLAT, in args);
+    let args = vals3(value, lanes, made);
+    let _ = call_lane(inout builder, inout module, unit, OP_SPLAT, sink args);
     made
 }
 
-// `routine(lanes, left, right, out, vtype)`.
-fn call_pair(
+// A new vector from `op` on the lanes of `left` and `right`.
+fn pair(
     inout builder.{raw}: Builder,
     inout module: Module,
-    isa: u64,
-    routine: u32,
+    unit: Unit,
+    op: u32,
     lanes: Value,
     left: Value,
     right: Value,
-    made: Value,
-) {
-    let vtype = iconst(inout builder, RVV_VTYPE_M1);
-    let args = vals5(lanes, left, right, made, vtype);
-    let _ = call_routine(inout builder, inout module, isa, routine, in args);
+) -> Value {
+    let made = vector_slot(inout builder, in module, unit);
+    let args = vals4(lanes, left, right, made);
+    let _ = call_lane(inout builder, inout module, unit, op, sink args);
+    made
 }
 
-// `==` and `<` are the machine's; `!=`, `<=` and `>=` are the lanes where the
-// opposite one does not hold, and `>` is `<` with the operands exchanged.
+// `==` and `<` are the machine's, and `<=` for floats; `>` and `>=` exchange the
+// operands. The others are the lanes where the opposite one does not hold.
 fn compare(
     inout builder.{raw}: Builder,
     inout module: Module,
@@ -566,23 +593,34 @@ fn compare(
     left: Value,
     right: Value,
 ) -> Value {
-    let made = mask_slot(inout builder, in module, unit);
-    let routine = if op == CM_EQ || op == CM_NE {
-        ROUTINE_COMPARE_EQ
+    let float = elem_is_float(unit.elem);
+    let (lane_op, exchanged, negated) = if op == CM_EQ {
+        (OP_COMPARE_EQ, false, false)
+    } else if op == CM_NE {
+        (OP_COMPARE_EQ, false, true)
+    } else if op == CM_LT {
+        (OP_COMPARE_LT, false, false)
+    } else if op == CM_GT {
+        (OP_COMPARE_LT, true, false)
+    } else if float {
+        (OP_COMPARE_LE, op != CM_LE, false)
     } else {
-        ROUTINE_COMPARE_LT
+        (OP_COMPARE_LT, op == CM_LE, true)
     };
-    let exchanged = op == CM_GT || op == CM_LE;
+    let made = mask_slot(inout builder, in module, unit);
     let first = if exchanged { right } else { left };
     let second = if exchanged { left } else { right };
-    call_pair(inout builder, inout module, unit.isa, routine, lanes, first, second, made);
-    if op != CM_EQ && op != CM_LT && op != CM_GT {
-        for i in 0..mask_words(unit) {
-            let held = load_word(inout builder, made, i);
-            let inside = prefix_word(inout builder, lanes, i);
-            let word = ins_bxor(inout builder, held, inside);
-            store_word(inout builder, made, i, word);
+    let args = vals4(lanes, first, second, made);
+    let _ = call_lane(inout builder, inout module, unit, lane_op, sink args);
+    // RVV may leave anything in the bits past the lanes it compares.
+    for i in 0..mask_words(unit) {
+        let held = load_word(inout builder, made, i);
+        let inside = prefix_word(inout builder, unit, lanes, i);
+        let mut word = ins_band(inout builder, held, inside);
+        if negated {
+            word = ins_bxor(inout builder, word, inside);
         }
+        store_word(inout builder, made, i, word);
     }
     made
 }
@@ -621,7 +659,7 @@ fn mask_not(
     let made = mask_slot(inout builder, in module, unit);
     for i in 0..mask_words(unit) {
         let held = load_word(inout builder, bits, i);
-        let inside = prefix_word(inout builder, lanes, i);
+        let inside = prefix_word(inout builder, unit, lanes, i);
         let word = ins_bxor(inout builder, held, inside);
         store_word(inout builder, made, i, word);
     }
@@ -651,7 +689,7 @@ fn mask_test(
     for i in 0..mask_words(unit) {
         let held = load_word(inout builder, bits, i);
         let word = if all {
-            let inside = prefix_word(inout builder, lanes, i);
+            let inside = prefix_word(inout builder, unit, lanes, i);
             ins_bxor(inout builder, held, inside)
         } else {
             held
@@ -673,52 +711,77 @@ fn has_isa(in module: Module, isa: u64) -> bool {
     isa_triple_arch(in module) == arch
 }
 
-// The result of an operation that no run reaches.
-fn unreachable_result(inout builder.{raw}: Builder, in module: Module, unit: Unit) -> Value {
+// The result of an operation that no run reaches, of the type `family` answers.
+fn unreachable_result(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    unit: Unit,
+    family: u32,
+) -> Value {
     let zero = iconst(inout builder, 0);
     ins_trapz(inout builder, zero, trap_user(UNREACHABLE_TRAP));
-    vx_alloc(inout builder, in module, wrapping_u32(unit.capacity), true)
+    if family == I_REDUCE {
+        lane_scalar(inout builder, unit, zero)
+    } else {
+        vx_alloc(inout builder, in module, wrapping_u32(slot_bytes(unit)), true)
+    }
 }
 
-// The lane operation of a binary operation, or `None` for one a `u8` vector
-// does not have.
-fn binary_routine(op: u32) -> Option[u32] {
+// The lane operation of a binary operation, or `None` for one this file does
+// not know.
+fn binary_op(op: u32) -> Option[u32] {
     if op == B_ADD {
-        Option::Some(ROUTINE_ADD)
+        Option::Some(OP_ADD)
     } else if op == B_SUB {
-        Option::Some(ROUTINE_SUB)
+        Option::Some(OP_SUB)
+    } else if op == B_MUL {
+        Option::Some(OP_MUL)
+    } else if op == B_DIV {
+        Option::Some(OP_DIV)
     } else if op == B_MIN {
-        Option::Some(ROUTINE_MIN)
+        Option::Some(OP_MIN)
     } else if op == B_MAX {
-        Option::Some(ROUTINE_MAX)
+        Option::Some(OP_MAX)
     } else if op == B_AND {
-        Option::Some(ROUTINE_AND)
+        Option::Some(OP_AND)
     } else if op == B_OR {
-        Option::Some(ROUTINE_OR)
+        Option::Some(OP_OR)
     } else if op == B_XOR {
-        Option::Some(ROUTINE_XOR)
+        Option::Some(OP_XOR)
     } else if op == B_SATURATING_ADD {
-        Option::Some(ROUTINE_SATURATING_ADD)
+        Option::Some(OP_SATURATING_ADD)
     } else if op == B_SATURATING_SUB {
-        Option::Some(ROUTINE_SATURATING_SUB)
+        Option::Some(OP_SATURATING_SUB)
     } else {
         Option::None
     }
 }
 
-fn reduce_routine(op: u32) -> Option[u32] {
+fn unary_op(op: u32) -> Option[u32] {
+    if op == U_SQRT {
+        Option::Some(OP_SQRT)
+    } else if op == U_ABS {
+        Option::Some(OP_ABS)
+    } else if op == U_NEG {
+        Option::Some(OP_NEG)
+    } else {
+        Option::None
+    }
+}
+
+fn reduce_op(op: u32) -> Option[u32] {
     if op == RD_ADD {
-        Option::Some(ROUTINE_REDUCE_ADD)
+        Option::Some(OP_REDUCE_ADD)
     } else if op == RD_XOR {
-        Option::Some(ROUTINE_REDUCE_XOR)
+        Option::Some(OP_REDUCE_XOR)
     } else if op == RD_OR {
-        Option::Some(ROUTINE_REDUCE_OR)
+        Option::Some(OP_REDUCE_OR)
     } else if op == RD_AND {
-        Option::Some(ROUTINE_REDUCE_AND)
+        Option::Some(OP_REDUCE_AND)
     } else if op == RD_MIN {
-        Option::Some(ROUTINE_REDUCE_MIN)
+        Option::Some(OP_REDUCE_MIN)
     } else if op == RD_MAX {
-        Option::Some(ROUTINE_REDUCE_MAX)
+        Option::Some(OP_REDUCE_MAX)
     } else {
         Option::None
     }
@@ -735,8 +798,9 @@ pub fn scalable_lane_op(
 ) -> Option[Value] {
     let intrinsic = wrapping_u32(request.try_get(REQUEST_INTRINSIC).unwrap_or(0));
     let first = REQUEST_HEADER_WORDS +% request.try_get(REQUEST_CONSTANTS).unwrap_or(0);
+    let elem = wrapping_u32(request.try_get(REQUEST_ELEM).unwrap_or(0));
     let capacity = request.try_get(REQUEST_LANES).unwrap_or(0);
-    let unit = Unit { isa, capacity };
+    let unit = Unit { isa, elem, capacity };
     let count = request.len();
     if count <= first {
         return Option::None;
@@ -753,12 +817,13 @@ pub fn scalable_lane_op(
     if binary && count <= first +% 1 {
         return Option::None;
     }
-    if family == I_SELECT && count <= first +% 2 {
+    let ternary = family == I_SELECT || family == I_MUL_ADD;
+    if ternary && count <= first +% 2 {
         return Option::None;
     }
     let c = value_of_word(request.try_get(first +% 2).unwrap_or(0));
     if !has_isa(in module, isa) {
-        return Option::Some(unreachable_result(inout builder, in module, unit));
+        return Option::Some(unreachable_result(inout builder, in module, unit, family));
     }
     // The mask operations that need no lane count.
     if family == I_MASK_BINARY {
@@ -769,7 +834,8 @@ pub fn scalable_lane_op(
     }
     let lanes = register_lanes(inout builder, inout module, unit);
     let result = if family == I_SPLAT {
-        splat(inout builder, inout module, unit, a, lanes)
+        let bits = raw_bits(inout builder, unit, a);
+        splat(inout builder, inout module, unit, bits, lanes)
     } else if family == I_ACTIVE {
         // Lanes `0..min(lanes, total - offset)`, none past `total`.
         let skipped = ins_umin(inout builder, a, b);
@@ -779,49 +845,57 @@ pub fn scalable_lane_op(
     } else if family == I_COMPARE {
         compare(inout builder, inout module, unit, op, lanes, a, b)
     } else if family == I_BINARY {
-        match binary_routine(op) {
-            Option::Some(routine) => {
-                let made = vector_slot(inout builder, in module, unit);
-                call_pair(inout builder, inout module, isa, routine, lanes, a, b, made);
-                made
+        match binary_op(op) {
+            Option::Some(lane_op) => {
+                pair(inout builder, inout module, unit, lane_op, lanes, a, b)
             },
             Option::None => return Option::None,
         }
     } else if family == I_SHIFT {
-        let amount = ins_band_imm(inout builder, b, SHIFT_AMOUNT_MASK);
+        let mask = widen_u64(elem_bits(elem)) -% 1;
+        let amount = ins_band_imm(inout builder, b, wrapping_i64(mask));
         let amounts = splat(inout builder, inout module, unit, amount, lanes);
-        let routine = if op == SH_SHL {
-            ROUTINE_SHL
-        } else {
-            ROUTINE_SHR
-        };
+        let lane_op = if op == SH_SHL { OP_SHL } else { OP_SHR };
+        pair(inout builder, inout module, unit, lane_op, lanes, a, amounts)
+    } else if family == I_UNARY {
+        match unary_op(op) {
+            Option::Some(lane_op) => {
+                let made = vector_slot(inout builder, in module, unit);
+                let args = vals3(lanes, a, made);
+                let _ = call_lane(inout builder, inout module, unit, lane_op, sink args);
+                made
+            },
+            Option::None => return Option::None,
+        }
+    } else if family == I_MUL_ADD {
         let made = vector_slot(inout builder, in module, unit);
-        call_pair(inout builder, inout module, isa, routine, lanes, a, amounts, made);
+        let args = vals5(lanes, a, b, c, made);
+        let _ = call_lane(inout builder, inout module, unit, OP_MUL_ADD, sink args);
         made
+    } else if family == I_CONVERT && (op == C_TO_BITS || op == C_FROM_BITS) {
+        // The same bytes as unsigned lanes, or from them: a copy.
+        let copied = Unit { isa, elem: elem_bits_elem(elem), capacity };
+        pair(inout builder, inout module, copied, OP_OR, lanes, a, a)
     } else if family == I_SELECT {
         let made = vector_slot(inout builder, in module, unit);
-        let vtype = iconst(inout builder, RVV_VTYPE_M1);
-        let args = vals6(lanes, a, b, c, made, vtype);
-        let _ = call_routine(inout builder, inout module, isa, ROUTINE_SELECT, in args);
+        let args = vals5(lanes, a, b, c, made);
+        let _ = call_lane(inout builder, inout module, unit, OP_SELECT, sink args);
         made
     } else if family == I_NOT {
-        let ones = iconst(inout builder, BYTE_MASK);
+        let ones = iconst(inout builder, ALL_ONES);
         let all = splat(inout builder, inout module, unit, ones, lanes);
-        let made = vector_slot(inout builder, in module, unit);
-        call_pair(inout builder, inout module, isa, ROUTINE_XOR, lanes, a, all, made);
-        made
+        pair(inout builder, inout module, unit, OP_XOR, lanes, a, all)
     } else if family == I_MASK_NOT {
         mask_not(inout builder, in module, unit, a, lanes)
     } else if family == I_MASK_ANY || family == I_MASK_ALL {
         mask_test(inout builder, unit, a, lanes, family == I_MASK_ALL)
     } else if family == I_REDUCE {
-        match reduce_routine(op) {
-            Option::Some(routine) => {
-                let vtype = iconst(inout builder, RVV_VTYPE_M1);
-                let args = vals3(lanes, a, vtype);
-                let value = call_routine(inout builder, inout module, isa, routine, in args);
+        match reduce_op(op) {
+            Option::Some(lane_op) => {
+                let args = vals2(lanes, a);
+                let bits = call_lane(inout builder, inout module, unit, lane_op, sink args);
                 // RVV sign-extends the lane into the register.
-                ins_band_imm(inout builder, value, BYTE_MASK)
+                lane_scalar(inout builder, unit, bits)
             },
             Option::None => return Option::None,
         }
@@ -831,14 +905,17 @@ pub fn scalable_lane_op(
     Option::Some(result)
 }
 
-// A predicated load or store of the bytes of a view: `capacity` is the lanes of
-// the vector type, `base` the view's first byte, `at` and `len` the access index
-// and the view's length, `mask` the predicate, `payload` the fill byte of a load or the stored vector. A lane at
-// or past the end of the view is inactive, and an inactive lane is never read
-// or written.
+// A predicated load or store of the lanes of a view: `capacity` is the lanes of
+// the vector type, `stride` the bytes from one element to the next, `base` the
+// view's first element, `at` and `len` the access index and the view's length,
+// `mask` the predicate, `payload` the fill value of a load or the stored vector.
+// A lane at or past the end of the view is inactive, and an inactive lane is
+// never read or written.
 pub fn scalable_slice_io(
     isa: u64,
+    elem: u32,
     capacity: u32,
+    stride: u64,
     inout builder.{raw}: Builder,
     inout module: Module,
     store: bool,
@@ -848,25 +925,38 @@ pub fn scalable_slice_io(
     mask: Value,
     payload: Value,
 ) -> Value {
-    let unit = Unit { isa, capacity: widen_u64(capacity) };
+    let unit = Unit { isa, elem, capacity: widen_u64(capacity) };
     if !has_isa(in module, isa) {
-        return unreachable_result(inout builder, in module, unit);
+        return unreachable_result(inout builder, in module, unit, I_NONE);
     }
     let lanes = register_lanes(inout builder, inout module, unit);
     let skipped = ins_umin(inout builder, at, len);
     let available = ins_isub(inout builder, len, skipped);
     let limit = ins_umin(inout builder, available, lanes);
     let active = clipped_mask(inout builder, in module, unit, mask, limit);
-    let start = ins_iadd(inout builder, base, at);
-    let vtype = iconst(inout builder, RVV_VTYPE_M1);
+    let offset = ins_imul_imm(inout builder, at, wrapping_i64(stride));
+    let start = ins_iadd(inout builder, base, offset);
+    // `f32` elements of a sequence lie eight bytes apart.
+    let strided = stride != lane_width(unit);
     if store {
-        let args = vals5(start, active, lanes, payload, vtype);
-        let _ = call_routine(inout builder, inout module, isa, ROUTINE_STORE_MASKED, in args);
+        let op = if strided {
+            OP_STORE_STRIDED
+        } else {
+            OP_STORE_MASKED
+        };
+        let args = vals4(start, active, lanes, payload);
+        let _ = call_lane(inout builder, inout module, unit, op, sink args);
         iconst(inout builder, 0)
     } else {
+        let op = if strided {
+            OP_LOAD_STRIDED
+        } else {
+            OP_LOAD_MASKED
+        };
+        let fill = raw_bits(inout builder, unit, payload);
         let made = vector_slot(inout builder, in module, unit);
-        let args = vals6(start, active, payload, lanes, made, vtype);
-        let _ = call_routine(inout builder, inout module, isa, ROUTINE_LOAD_MASKED, in args);
+        let args = vals5(start, active, fill, lanes, made);
+        let _ = call_lane(inout builder, inout module, unit, op, sink args);
         made
     }
 }
