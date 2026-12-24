@@ -156,15 +156,16 @@ fn handled_around(in l: L, slot: Slot, row: u32, inout seen: ChunkSeq[Slot]) -> 
     NONE32
 }
 
-// The closure literal `value` is, or names through a `let` of `f`; or NONE.
-fn closure_value(in l: L, in nodes: ChunkSeq[u64], value: u64) -> u64 {
-    let ex = l.ast.ex(value);
-    if ex.kind == X_CLOSURE {
-        return value;
-    }
-    if ex.kind != X_NAME {
-        return NONE64;
-    }
+// A closure literal and the one name a `let` binds it to.
+copy struct NamedClosure {
+    name: u32,
+    literal: u64,
+}
+
+// The closures the `let`s among `nodes` bind, in order. Few `let`s bind one,
+// so the names of a pattern are collected only for those.
+fn named_closures(in l: L, in nodes: ChunkSeq[u64]) -> ChunkSeq[NamedClosure] {
+    let mut found = ChunkSeq::new[NamedClosure]();
     for n in 0..nodes.len() {
         let block = l.ast.ex(u64_at(in nodes, n));
         if block.kind != X_BLOCK {
@@ -175,14 +176,33 @@ fn closure_value(in l: L, in nodes: ChunkSeq[u64], value: u64) -> u64 {
             if l.ast.x(item) != LET_ITEM {
                 continue;
             }
+            let literal = l.ast.x(add(item, 2));
+            if l.ast.ex(literal).kind != X_CLOSURE {
+                continue;
+            }
             let mut state = free_names_new();
             free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
-            let bound = l.ast.x(add(item, 2));
-            if state.bound_trail.len() == 1
-                && u32_at(in state.bound_trail, 0) == n32(ex.a)
-                && l.ast.ex(bound).kind == X_CLOSURE
-            {
-                return bound;
+            if state.bound_trail.len() == 1 {
+                found.push(NamedClosure { name: u32_at(in state.bound_trail, 0), literal });
+            }
+        }
+    }
+    found
+}
+
+// The closure literal `value` is, or names through one of `closures`; or NONE.
+fn closure_value(in l: L, in closures: Slice[NamedClosure], value: u64) -> u64 {
+    let ex = l.ast.ex(value);
+    if ex.kind == X_CLOSURE {
+        return value;
+    }
+    if ex.kind != X_NAME {
+        return NONE64;
+    }
+    for i in 0..closures.len() {
+        if let Option::Some(closure) = closures.try_get(i) {
+            if closure.name == n32(ex.a) {
+                return closure.literal;
             }
         }
     }
@@ -194,13 +214,14 @@ fn closure_value(in l: L, in nodes: ChunkSeq[u64], value: u64) -> u64 {
 // itself declares: the closure's operation belongs to an outer handler.
 fn captured_in(in l: L, f: FnR) -> Option[CapturedCall] {
     let nodes = nodes_of(in l.ast, f.body);
+    let closures = named_closures(in l, in nodes);
     for n in 0..nodes.len() {
         let call = l.ast.ex(u64_at(in nodes, n));
         if call.kind != X_CALL {
             continue;
         }
         for i in 0..call.n {
-            let literal = closure_value(in l, in nodes, argument(in l.ast, call, i));
+            let literal = closure_value(in l, in closures.as_slice(), argument(in l.ast, call, i));
             if literal == NONE64 {
                 continue;
             }
