@@ -388,7 +388,6 @@ use @vesper/front::kinds::{
 };
 use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kind};
 use @vesper/test-runner::attrs::extract_token_attrs;
-use @vesper/test-runner::discover::toks;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
     impl_method_shares,
@@ -6459,57 +6458,115 @@ fn next_visible(in source: Slice[u8], from: u64) -> u64 {
     at
 }
 
-// Whether an `eff` of `header` may start an empty row: whitespace alone, or a
-// comment, stands between it, a `[` and a `]`. Most headers name an effect, so
-// this spares them the lexer.
-fn empty_row_text(in header: Slice[u8]) -> bool {
+// Where an `eff` of `header` at or after `from` may start an empty row:
+// whitespace alone, or a comment, stands between it, a `[` and a `]`. Most
+// headers name an effect, so this spares them the lexer.
+fn empty_row_text(in header: Slice[u8], from: u64) -> Option[u64] {
     let keyword = EFFECT_KEYWORD.as_bytes().len();
-    let mut at = 0u64;
+    let mut at = from;
     loop {
         if at >= header.len() {
-            return false;
+            return Option::None;
         }
         if !starts_with_at(in header, at, EFFECT_KEYWORD) {
             at = at +% 1;
             continue;
         }
-        at = at +% keyword;
-        let open = next_visible(in header, at);
+        let after = at +% keyword;
+        let open = next_visible(in header, after);
         let inside = next_visible(in header, open +% 1);
         if byte_at(in header, open) == SLASH_BYTE
             || (byte_at(in header, open) == OPEN_BRACKET_BYTE
                 && (byte_at(in header, inside) == CLOSE_BRACKET_BYTE
                     || byte_at(in header, inside) == SLASH_BYTE))
         {
-            return true;
+            return Option::Some(at);
         }
+        at = after;
     }
 }
+
+// Every `empty_row_text` of `source`, first to last.
+fn empty_row_texts(in source: Slice[u8]) -> ChunkSeq[u64] {
+    let mut found = ChunkSeq::new[u64]();
+    let mut from: u64 = 0;
+    while let Option::Some(at) = empty_row_text(in source, from) {
+        found.push(at);
+        from = at +% 1;
+    }
+    found
+}
+
+// Whether one of `texts` (`empty_row_texts`) lies in `start..end`.
+fn holds_empty_row_text(in texts: Slice[u64], start: u64, end: u64) -> bool {
+    let mut low: u64 = 0;
+    let mut high = texts.len();
+    while low < high {
+        let middle = low +% ((high -% low) / 2);
+        if texts.try_get(middle).unwrap_or(NONE64) < start {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    texts.try_get(low).unwrap_or(NONE64) < end
+}
+
+// How much of a header is lexed first. A generated function can span most of
+// its source, and the row is settled near the start.
+const HEADER_LEX_BYTES: u64 = 8192;
+// The tokens at the end of a cut header that the cut may have changed: the end
+// of the source and what stands before it.
+const CUT_TOKENS: u64 = 4;
 
 // Whether a function header writes `eff []` itself. The AST normalizes an
 // omitted row and an explicit eff [] to the same value, so this reads the
 // source. Ignore parameter and type argument lists. Each unparenthesized
 // function in the result type consumes its own row before the outer row.
 pub fn empty_effect_row(in header: Slice[u8]) -> bool {
-    if !empty_row_text(in header) {
+    if empty_row_text(in header, 0).is_none() {
         return false;
     }
-    let tokens = toks(in header);
+    let mut limit = HEADER_LEX_BYTES;
+    while limit < header.len() {
+        let mut errors = lex_diags_new();
+        let tokens = lex_raw(in header[0..limit], inout errors);
+        if tokens.limited {
+            // The lexer stops here in the whole header too.
+            return empty_row(in tokens, tokens.kind.len()).unwrap_or(false);
+        }
+        // The cut may change the last tokens, and one left open is an error.
+        if errors.code.is_empty() && tokens.kind.len() > CUT_TOKENS {
+            if let Option::Some(empty) = empty_row(in tokens, tokens.kind.len() -% CUT_TOKENS) {
+                return empty;
+            }
+        }
+        limit = limit *% 2;
+    }
+    let mut errors = lex_diags_new();
+    let tokens = lex_raw(in header, inout errors);
+    empty_row(in tokens, tokens.kind.len()).unwrap_or(false)
+}
+
+// `empty_effect_row` over the first `count` tokens, or None where they do not
+// settle it.
+fn empty_row(in tokens: Tokens, count: u64) -> Option[bool] {
     let mut depth = 0u64;
     let mut result = false;
     let mut callbacks = 0u64;
     let mut outer_row = false;
     let mut opened = false;
-    for kind in tokens.kind.as_slice() {
+    for i in 0..count {
+        let kind = token_kind(in tokens, i);
         if trivia_kind(kind) {
             continue;
         }
         if opened {
-            return kind == k_r_bracket();
+            return Option::Some(kind == k_r_bracket());
         }
         if outer_row {
             if kind != k_l_bracket() {
-                return false;
+                return Option::Some(false);
             }
             opened = true;
         } else if kind == k_l_paren() || kind == k_l_bracket() {
@@ -6530,7 +6587,7 @@ pub fn empty_effect_row(in header: Slice[u8]) -> bool {
             }
         }
     }
-    false
+    Option::None
 }
 
 // The declaration offsets of the `@fip` functions.
@@ -6575,6 +6632,7 @@ fn capped_starts(in a: Ast, in ranges: Slice[u64]) -> ChunkSeq[u64] {
 fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let mut starts = zero_alloc_tests(in source);
     let src = source.as_bytes();
+    let texts = empty_row_texts(in src);
     for f in a.fns.items.as_slice() {
         // `@fip` functions reuse consumed `Box` cells under `vesper-check-fip`
         // rather than performing fresh heap allocations.
@@ -6583,7 +6641,11 @@ fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
         }
         let start = w(f.start);
         let end = w(expr_at(in a, f.body).start);
-        if start < end && end <= src.len() && empty_effect_row(in src[start..end]) {
+        if start < end
+            && end <= src.len()
+            && holds_empty_row_text(in texts.as_slice(), start, end)
+            && empty_effect_row(in src[start..end])
+        {
             starts.push(start);
         }
     }
