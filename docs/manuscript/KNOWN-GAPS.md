@@ -300,9 +300,11 @@ them. `@vesper/lean-extract` and `@vesper/sugar`
 borrow rules apply to it under their own codes. `@vesper/ir-check` validates
 ownership in the program as lowered (`E0410`). A native build re-checks linear
 balance after the optimizer's rewrites (`E0414`, `@vesper/place-ir::balance`):
-it compares the functions whose semantic tokens balance before and after, so
-it reports only an imbalance that a rewrite introduces. `vesper run`, `jit`
-and `emit` only forward scalar reads and are not re-checked.
+it refuses a program in which more functions fail to balance after the
+rewrites than before. The re-check follows only values a function owns, so it
+does not follow `in` and `inout` parameters, or the parameters of closure and
+handler bodies. `vesper run`, `jit` and `emit` only forward scalar reads and
+are not re-checked.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
 (`RewriteCheckerNotWired`). The sequential extractor model is not
