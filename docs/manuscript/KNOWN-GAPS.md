@@ -339,12 +339,14 @@ inclusion, reads a C2SP checkpoint or witness cosignature, or applies
 packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
 `effective_capabilities` or `provenance`.
 
-No tool uploads a package, and the release gates of `vesper publish` apply to one
-source file only. There is no OIDC or WebAuthn exchange, no `vesper login`,
-`yank`, `owner` or `add` command, no registry service and no `[L-RegPublish]`
-implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
-`@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
-proofs.
+No tool uploads a package. For a package directory `vesper publish` runs the
+check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
+replay and attestation gates apply to one source file only, and a package with
+`.vsys` libraries, generators or traits has no interface export. There is no
+OIDC or WebAuthn exchange, no `vesper login`, `yank`, `owner` or `add` command,
+no registry service and no `[L-RegPublish]` implementation.
+`@vesper/loom-tuf`, `@vesper/loom-quorum`, `@vesper/loom-admission` and
+`@vesper/tool-publish` have no Lean refinement proofs.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
