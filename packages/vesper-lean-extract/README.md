@@ -33,8 +33,10 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    without effects. Where the row can abort, the definitions report the
    `inout` parameters to the caller's `$sync` before each statement that may,
    so a handler sees the writes made so far. A `handle`, a closure, a call
-   through a function value or a call that passes `inout` to a function with
-   effects is refused in such a function. A generator's loops are `partial`.
+   through a function value is refused in such a function. A call that lends an
+   `inout` parameter on to a function with effects passes a `$sync` that stores
+   the callee's report and reports the caller's parameters in turn. A
+   generator's loops are `partial`.
 
    In a function that calls itself the block definitions are `partial`, so
    a measured loop there becomes a definition of its own, as a held loop
