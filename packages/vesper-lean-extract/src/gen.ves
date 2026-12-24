@@ -212,6 +212,7 @@ use self::tm::{
     let_instance,
     let_local,
     let_pattern,
+    list_literal,
     lref,
     match_stmt2,
     match_term,
@@ -274,7 +275,7 @@ const WIDEN_PREFIX: Str = "widen_";
 const WRAPPING_PREFIX: Str = "wrapping_";
 const SATURATING_PREFIX: Str = "saturating$";
 
-const INOUT_SLICE: Str = "Lean extraction writes an inout Slice argument back only into a ChunkSeq, a range of one, or a Slice parameter";
+const INOUT_SLICE: Str = "Lean extraction writes an inout Slice argument back only into a ChunkSeq or a fixed array, a range of one, or a Slice parameter";
 const MUTABLE_VIEW_REFUSAL: Str = "Lean extraction only supports replacing a ChunkSeq element through a mutable view";
 const OPTION_SOME_CTOR: Str = "Option::Some";
 const OPTION_NONE_CTOR: Str = "Option::None";
@@ -3334,15 +3335,31 @@ fn index_expr(
         exprs.push(base);
         exprs.push(ctx.ast.x(index, 1));
         exprs.push(ctx.ast.x(index, 2));
-        let extracted_value = seq_op(
-            inout builder,
-            inout types,
-            in ctx,
-            inout gen,
-            Q_SUB_SLICE,
-            in exprs,
-            inout r#out,
-        );
+        let base_ty = place_ty(in ctx, in gen, base);
+        let extracted_value = if is_tuple(in types, base_ty) {
+            let values = operands(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                in exprs.as_slice(),
+                inout r#out,
+            );
+            let elements = array_elements(inout builder, in types, get(in values, 0), base_ty);
+            let start = to_nat(inout builder, get(in values, 1));
+            let stop = to_nat(inout builder, get(in values, 2));
+            gapp3(inout builder, in "Array", in "extract", elements, start, stop)
+        } else {
+            seq_op(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                Q_SUB_SLICE,
+                in exprs,
+                inout r#out,
+            )
+        };
         return_vector[u64](inout builder.work.words, sink exprs);
         return extracted_value;
     }
@@ -3418,6 +3435,41 @@ fn inout_range(in gen: G, arg: u64) -> u64 {
     NONE64
 }
 
+// A fixed array is a tuple here. Its elements as a sequence, to take slices of.
+fn array_elements(inout builder: B, in types: Types, value: T, ty: u32) -> T {
+    let arity = types.arity(ty);
+    let mut parts = empty();
+    for i in 0..arity {
+        let part = tuple_get(inout builder, value, i, arity);
+        parts.push(part);
+    }
+    let list = list_literal(inout builder, in parts);
+    gapp1(inout builder, in "List", in "toArray", list)
+}
+
+// The fixed array of type `ty` holding `elements`, with `old` where they end
+// short.
+fn array_holding(inout builder: B, in types: Types, elements: T, old: T, ty: u32) -> T {
+    let arity = types.arity(ty);
+    let mut parts = empty();
+    for i in 0..arity {
+        let position = nat_u64(inout builder, i);
+        let kept = tuple_get(inout builder, old, i, arity);
+        let part = gapp3(inout builder, in "Array", in "getD", elements, position, kept);
+        parts.push(part);
+    }
+    tuple(inout builder, in parts)
+}
+
+// The type of the place `place`: a local's declared type, else the checked one.
+fn place_ty(in ctx: Y, in gen: G, place: u64) -> u32 {
+    if ctx.ast.kind(place) == X_NAME && gen.has(ctx.ast.xs(place, 0)) {
+        gen.local(gen.find(ctx.ast.xs(place, 0))).ty
+    } else {
+        type_of(in ctx, place)
+    }
+}
+
 // The place the `inout` argument `arg` writes: the base of a range.
 fn lent_place(in ctx: Y, in gen: G, arg: u64) -> u64 {
     if inout_range(in gen, arg) != NONE64 {
@@ -3483,20 +3535,32 @@ fn lent_range(
     let start = to_nat(inout builder, lo_ref);
     let hi_ref = lref(inout builder, hi);
     let stop = to_nat(inout builder, hi_ref);
-    gapp3(inout builder, in "Array", in "extract", get(in values, 0), start, stop)
+    let base_ty = place_ty(in ctx, in gen, ctx.ast.x(expr_id, 0));
+    let elements = if is_tuple(in types, base_ty) {
+        array_elements(inout builder, in types, get(in values, 0), base_ty)
+    } else {
+        get(in values, 0)
+    };
+    gapp3(inout builder, in "Array", in "extract", elements, start, stop)
 }
 
 // Whether the value of an `inout` Slice argument can be written back into
-// `place`: the place is a sequence, or a Slice parameter of the function. A
-// Slice bound any other way views a sequence this model would leave unchanged,
-// and a fixed array is a tuple here.
-fn writable_slice_place(in builder: B, in types: Types, in ctx: Y, in gen: G, place: u64) -> bool {
+// `place`: the place is a sequence, a Slice parameter of the function, or a
+// fixed array lent as a range. A Slice bound any other way views a sequence
+// this model would leave unchanged.
+fn writable_slice_place(
+    in builder: B,
+    in types: Types,
+    in ctx: Y,
+    in gen: G,
+    place: u64,
+    ranged: bool,
+) -> bool {
     let kind = ctx.ast.kind(place);
-    let ty = if kind == X_NAME && gen.has(ctx.ast.xs(place, 0)) {
-        gen.local(gen.find(ctx.ast.xs(place, 0))).ty
-    } else {
-        type_of(in ctx, place)
-    };
+    let ty = place_ty(in ctx, in gen, place);
+    if is_tuple(in types, ty) {
+        return ranged;
+    }
     if ty == NONE32 {
         return false;
     }
@@ -3537,7 +3601,17 @@ fn spliced(
     }
     let local = gen.local(local_index);
     let current = lref(inout builder, gen.cur(local.id));
-    let held = get_path(inout builder, inout types, in ctx, current, local.ty, in path, 0);
+    let stored = get_path(inout builder, inout types, in ctx, current, local.ty, in path, 0);
+    let mut stored_ty = local.ty;
+    for i in 0..path.len() {
+        stored_ty = field_type(inout types, in builder, in ctx, stored_ty, sym_at(in path, i));
+    }
+    let fixed = is_tuple(in types, stored_ty);
+    let held = if fixed {
+        array_elements(inout builder, in types, stored, stored_ty)
+    } else {
+        stored
+    };
     let zero = nat_u64(inout builder, 0);
     let lo_ref = lref(inout builder, entry.lo);
     let start = to_nat(inout builder, lo_ref);
@@ -3547,7 +3621,12 @@ fn spliced(
     let end = size(inout builder, held);
     let suffix = gapp3(inout builder, in "Array", in "extract", held, stop, end);
     let lent = gapp2(inout builder, in "Array", in "append", prefix, value);
-    gapp2(inout builder, in "Array", in "append", lent, suffix)
+    let whole = gapp2(inout builder, in "Array", in "append", lent, suffix);
+    if fixed {
+        array_holding(inout builder, in types, whole, stored, stored_ty)
+    } else {
+        whole
+    }
 }
 
 // ----- sequences -----------------------------------------------------------------
@@ -4298,6 +4377,16 @@ fn call(
                     inout r#out,
                 );
             }
+        }
+    }
+    if callee_kind == X_FIELD
+        && args.len() == 0
+        && spells(in builder, ctx.ast.xs(callee, 1), in "len")
+    {
+        let receiver_ty = place_ty(in ctx, in gen, ctx.ast.x(callee, 0));
+        if is_tuple(in types, receiver_ty) {
+            let length = nat_u64(inout builder, types.arity(receiver_ty));
+            return gapp1(inout builder, in "Nat", in "toUInt64", length);
         }
     }
     if callee_kind != X_NAME {
@@ -5273,7 +5362,7 @@ fn assign_states(
         }
         let param_ty = substitute(inout types, borrowed.ty, in vars);
         if is_slice(in builder, in types, param_ty)
-            && !writable_slice_place(in builder, in types, in ctx, in gen, place)
+            && !writable_slice_place(in builder, in types, in ctx, in gen, place, lent != NONE64)
         {
             builder.fail(in INOUT_SLICE);
             return;
