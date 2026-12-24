@@ -1474,6 +1474,8 @@ const FOREIGN_PARAM_FUNCTION: u64 = 16;
 const FOREIGN_PARAM_ENV_FUNCTION: u64 = 19;
 const FOREIGN_PARAM_USERDATA: u64 = 20;
 const FOREIGN_PARAM_OWNED_ENV_FUNCTION: u64 = 22;
+const FOREIGN_PARAM_KEPT_ENV_FUNCTION: u64 = 23;
+const FOREIGN_PARAM_DESTROY: u64 = 24;
 // The words of one entry of `record_codes`.
 const RECORD_CODE_WORDS: u64 = 2;
 // Or-ed into a callback signature word of a float: the width is below it.
@@ -4340,6 +4342,7 @@ impl Body {
                 work.args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_ENV_FUNCTION
                 || form == FOREIGN_PARAM_OWNED_ENV_FUNCTION
+                || form == FOREIGN_PARAM_KEPT_ENV_FUNCTION
             {
                 let context = w.next();
                 let trampoline = self.context_trampoline(
@@ -4356,6 +4359,13 @@ impl Body {
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 work.args.push(trampoline.id);
+            } else if form == FOREIGN_PARAM_DESTROY {
+                // A kept callback's record is one heap block, so the C
+                // library's `free` releases it.
+                let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+                let address = ins_func_addr(inout b, module_pointer_type(in m), free);
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                work.args.push(address.id);
             } else if form == FOREIGN_PARAM_USERDATA {
                 // The record of the function argument at `scalar`.
                 if scalar >= work.temps.len() {
@@ -11878,6 +11888,7 @@ impl Body {
                     graph_at,
                     codes_at,
                     stride,
+                    owned,
                 )
             };
             if code.id == invalid() {
@@ -11888,13 +11899,9 @@ impl Body {
                 self.record_codes.push(widen_u64(code.id));
             }
             let record = if owned {
-                let mut cells: u64 = 0;
-                for k in 0..captured {
-                    if (w.arg(names_at +% k) & CAPTURE_LENT) != 0 {
-                        cells = cells +% 1;
-                    }
-                }
-                let made = self.heap_record(inout b, inout m, size +% (cells *% RECORD_STRIDE));
+                // Each capture has a cell after the record's words, so a call
+                // writes where the next one reads.
+                let made = self.heap_record(inout b, inout m, size +% (captured *% RECORD_STRIDE));
                 if is_invalid(made) {
                     return false;
                 }
@@ -11903,8 +11910,6 @@ impl Body {
                 let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
                 ins_stack_addr(inout b, module_pointer_type(in m), slot, 0)
             };
-            // The next lent capture's cell of a record on the heap.
-            let mut cell = size;
             let code_ref = m.import_function(inout b, code);
             let address = ins_func_addr(inout b, module_pointer_type(in m), code_ref);
             ins_store(inout b, PLAIN, address, record, 0);
@@ -11917,36 +11922,41 @@ impl Body {
             }
             for k in 0..captured {
                 let at = wrapping_i32((k +% 1) *% stride);
-                if (w.arg(names_at +% k) & CAPTURE_LENT) != 0 {
+                let lent = (w.arg(names_at +% k) & CAPTURE_LENT) != 0;
+                let word = if lent {
                     let var = Var {
                         id: wrapping_u32(at64(
                             in self.closures.as_slice(),
                             (creation +% CLOSURE_RECORD_HEAD) +% k,
                         )),
                     };
-                    let current = use_var(inout b, var);
-                    // C runs after the call returns, so what it writes
-                    // stays in the record.
-                    if owned {
-                        let own = ins_iadd_imm(inout b, record, wrapping_i64(cell));
-                        ins_store(inout b, PLAIN, current, own, 0);
-                        ins_store(inout b, PLAIN, own, record, at);
-                        cell = cell +% RECORD_STRIDE;
-                        continue;
-                    }
+                    use_var(inout b, var)
+                } else {
+                    self.closure_capture(inout b, site, creation, k, true)
+                };
+                // C runs after the call returns, so what it writes stays in
+                // the record.
+                if owned {
+                    let own = ins_iadd_imm(
+                        inout b,
+                        record,
+                        wrapping_i64(size +% (k *% RECORD_STRIDE)),
+                    );
+                    ins_store(inout b, PLAIN, word, own, 0);
+                    ins_store(inout b, PLAIN, own, record, at);
+                } else if lent {
                     let copy_slot = create_stack_slot(
                         inout b,
                         wrapping_u32(RECORD_STRIDE),
                         RECORD_ALIGN_SHIFT,
                     );
                     let copy = ins_stack_addr(inout b, module_pointer_type(in m), copy_slot, 0);
-                    ins_store(inout b, PLAIN, current, copy, 0);
+                    ins_store(inout b, PLAIN, word, copy, 0);
                     ins_store(inout b, PLAIN, copy, record, at);
                     records.push(creation);
                     indexes.push(k);
                     copies.push(copy.id);
                 } else {
-                    let word = self.closure_capture(inout b, site, creation, k, true);
                     ins_store(inout b, PLAIN, word, record, at);
                 }
             }
@@ -12113,6 +12123,7 @@ impl Body {
         graph_at: u64,
         codes_at: u64,
         stride: u64,
+        owned: bool,
     ) -> FuncId {
         let sig = sig_new(inout m, call_conv_default());
         sig_param(inout m, sig, ty_i64());
@@ -12184,9 +12195,9 @@ impl Body {
             let name = w.arg(names_at +% k);
             let ty = lane_type(w.arg(lanes_at +% k));
             let at = wrapping_i32((k +% 1) *% stride);
-            if (name & CAPTURE_LENT) != 0 {
-                // The variable is the caller's copy, written as a local whose
-                // address is taken is.
+            if owned || (name & CAPTURE_LENT) != 0 {
+                // The variable is the caller's copy, or the record's own,
+                // written as a local whose address is taken is.
                 let copy = ins_load(inout h, ty_i64(), PLAIN, data, at);
                 let pointer = declare_var(inout h, ty_i64());
                 def_var(inout h, pointer, copy);
