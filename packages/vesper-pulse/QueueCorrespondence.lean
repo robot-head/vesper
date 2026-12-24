@@ -976,14 +976,14 @@ noncomputable def parseTable (bodies : List (List String)) : Option Bool := do
     "d.requests.try_set(j,", "uring_request_at(in", "d.requests.as_slice(),", "j", "+%", "1));", "}",
     "let", "_popped", "=", "d.requests.pop();", "let", "interrupted", "=", "uring_u64_remove(inout",
     "d.cancel_requested,", "r.id.bits)", "&&", "res", "==", "(0", "-%",
-    "wrapping_i32(PulseSys::EINTR_ERR));", "let", "(ok,", "bytes,", "errno)", "=", "if",
-    "interrupted", "{", "(false,", "0,", "PulseSys::ECANCELED_ERR)", "}", "else", "if", "res", "<",
+    "wrapping_i32(EINTR_ERR));", "let", "(ok,", "bytes,", "errno)", "=", "if",
+    "interrupted", "{", "(false,", "0,", "ECANCELED_ERR)", "}", "else", "if", "res", "<",
     "0", "{", "(false,", "0,", "wrapping_u32(0", "-%", "widen_i64(res)))", "}", "else", "if",
     "wrapping_u64(widen_i64(res))", ">", "r.len", "{", "(false,", "0,", "io_error_invalid_length())",
     "}", "else", "{", "(true,", "wrapping_u64(widen_i64(res)),", "0)", "};", "let", "keep", "=",
     "if", "ok", "&&", "is_read(r.op)", "{", "bytes", "}", "else", "{", "r.len", "};", "let", "at",
     "=", "r#out.data.len();", "r#out.data.resize(at", "+%", "keep,", "0);", "if", "keep", ">", "0",
-    "{", "let", "_", "=", "PulseSys::get_bytes(r.buf,", "inout", "r#out.data[at..(at", "+%",
+    "{", "let", "_", "=", "get_bytes(r.buf,", "inout", "r#out.data[at..(at", "+%",
     "keep)]);", "}", "uring_release_buffer(inout", "d,", "r.buf);",
     "r#out.completions.push(IoCompletion", "{", "id:", "r.id,", "token:", "r.token,", "op:",
     "r.op,", "ok,", "bytes,", "errno,", "start:", "at,", "len:", "keep,", "});", "0"]
@@ -1633,7 +1633,7 @@ def parseReturn (bodies : List (List String)) : Option ReturnPath := do
     "let" :: "_" :: "=" :: "swap_stacks(ctx" :: "+%" :: "AT_SCHEDULER_SP," :: "read_word(ctx" ::
     "+%" :: "AT_SAVED_SP)," :: "ctx" :: "+%" :: "AT_RESUME);" :: "let" :: "mut" :: "after" ::
     "=" :: "record;" :: "if" :: "record.retired" :: "!=" :: "0" :: "{" ::
-    "FiberSys::free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
+    "free(record.retired);" :: "after.retired" :: "=" :: "0;" :: "}" :: "if" ::
     "read_half(ctx" :: "+%" :: "AT_STATE)" :: "==" :: "STATE_PARKED" :: "{" :: "after.phase" ::
     "=" :: "PHASE_PARKED;" :: "after.parks" :: "=" :: "after.parks" :: "+%" :: "1;" :: "let" ::
     "_" :: "=" :: "fibers.records.try_set(index_of(record.handle)," :: "after);" :: "return" ::
