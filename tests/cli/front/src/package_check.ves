@@ -1,6 +1,6 @@
-// `vesper check` of packages written in the scratch directory that hold a
-// generator: the checker reads the whole package, the loops that consume the
-// generator included.
+// `vesper check` of packages written in the scratch directory. A package that
+// holds a generator is read whole, the loops that consume it included, and a
+// `for` loop over a list may not move its element out.
 use @vesper-std/fs::{IoError, create_dir_all, write};
 
 use self::run::{Context, problem, spawn};
@@ -10,7 +10,7 @@ const SCRATCH_DIRECTORY: Str = "package-check";
 const SOURCE_DIRECTORY: Str = "src";
 const ROOT_SOURCE: Str = "src/main.ves";
 const MANIFEST: Str = "Loom.toml";
-const CHECK_MANIFEST: Str = "[package]\nname = \"@test/generator-check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const CHECK_MANIFEST: Str = "[package]\nname = \"@test/package-check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 
 // A generator with a borrowed parameter: the build expands it at the loops
 // that consume it.
@@ -24,7 +24,17 @@ const CONSUME_DIVIDING: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq
 const CONSUME_MUTATING: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(3);\n    for item in items(values) {\n        values.push(item);\n    }\n    0\n}\n";
 const MISTYPED: Str = "fn main() -> u64 {\n    let wrong: bool = 1u64;\n    0\n}\n";
 
+// Lists of values that own memory, for the loops below.
+const OWNERS: Str = "struct Holder { s: String }\nfn text() -> String {\n    let mut s = String::new();\n    s.push_str(in \"owned text\");\n    s\n}\nfn texts() -> ChunkSeq[String] {\n    let mut list = ChunkSeq::new[String]();\n    list.push(text());\n    list\n}\nfn take(sink s: String) -> u64 { s.len() }\n";
+// Loops that only read the element, or own what they move.
+const READS: Str = "fn main() -> u64 {\n    let mut list = texts();\n    let mut total: u64 = 0;\n    for v in list {\n        total = total +% v.len();\n    }\n    for v in texts() {\n        total = total +% v.len();\n    }\n    while list.len() > 0 {\n        if let Option::Some(v) = list.pop() {\n            total = total +% take(sink v);\n        }\n    }\n    total\n}\n";
+const MOVES_INTO_STRUCT: Str = "fn main() -> u64 {\n    let list = texts();\n    let mut holder = Holder { s: text() };\n    for v in list {\n        holder = Holder { s: v };\n    }\n    holder.s.len()\n}\n";
+const MOVES_INTO_LOCAL: Str = "fn main() -> u64 {\n    let list = texts();\n    let mut last = text();\n    for v in list {\n        last = v;\n    }\n    last.len()\n}\n";
+const MOVES_BY_MATCH: Str = "fn main() -> u64 {\n    let list = texts();\n    let mut total: u64 = 0;\n    for v in list {\n        match v {\n            s => { total = total +% take(sink s); },\n        }\n    }\n    total\n}\n";
+const MOVES_FROM_TEMPORARY: Str = "fn main() -> u64 {\n    let mut total: u64 = 0;\n    for v in texts() {\n        total = total +% take(sink v);\n    }\n    total\n}\n";
+
 const TYPE_MISMATCH: Str = "E0200";
+const MOVE_OF_BORROWED: Str = "E0305";
 const UNHANDLED_EFFECT: Str = "E0401";
 const BORROWED_SOURCE_CHANGED: Str = "E0301";
 const CHECKED: Str = "checked ";
@@ -32,8 +42,9 @@ const NO_CODE: Str = "";
 
 struct Case {
     name: Str,
-    generator: Str,
-    consumer: Str,
+    // The source is these two texts, one after the other.
+    declarations: Str,
+    main: Str,
     // The diagnostic `check` reports, or `NO_CODE` for a package it passes.
     code: Str,
 }
@@ -49,7 +60,7 @@ fn check(inout context: Context, in directory: Str, in case: Case)
     let manifest = under(in package.as_str(), in MANIFEST);
     write(in manifest.as_str(), in CHECK_MANIFEST.as_bytes());
     let root = under(in package.as_str(), in ROOT_SOURCE);
-    let source = join(in case.generator, in case.consumer);
+    let source = join(in case.declarations, in case.main);
     write(in root.as_str(), in source.as_bytes());
     let mut args = ChunkSeq::new[String]();
     args.push(owned(in "check"));
@@ -80,47 +91,72 @@ fn check(inout context: Context, in directory: Str, in case: Case)
     }
 }
 
-pub fn check_package_generators(inout context: Context)
+pub fn check_packages(inout context: Context)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     create_dir_all(in directory.as_str());
     let mut cases = ChunkSeq::new[Case]();
-    cases.push(Case { name: "borrowed", generator: BORROWED, consumer: CONSUME, code: NO_CODE });
+    cases.push(Case { name: "borrowed", declarations: BORROWED, main: CONSUME, code: NO_CODE });
     cases.push(Case {
         name: "borrowed-beside-error",
-        generator: BORROWED,
-        consumer: MISTYPED,
+        declarations: BORROWED,
+        main: MISTYPED,
         code: TYPE_MISMATCH,
     });
     cases.push(Case {
         name: "borrowed-consumer",
-        generator: BORROWED,
-        consumer: CONSUME_DIVIDING,
+        declarations: BORROWED,
+        main: CONSUME_DIVIDING,
         code: UNHANDLED_EFFECT,
     });
     cases.push(Case {
         name: "borrowed-body",
-        generator: INDEXED,
-        consumer: CONSUME,
+        declarations: INDEXED,
+        main: CONSUME,
         code: UNHANDLED_EFFECT,
     });
     cases.push(Case {
         name: "borrowed-mistyped-body",
-        generator: MISTYPED_BODY,
-        consumer: CONSUME,
+        declarations: MISTYPED_BODY,
+        main: CONSUME,
         code: TYPE_MISMATCH,
     });
     cases.push(Case {
         name: "borrowed-source-changed",
-        generator: BORROWED,
-        consumer: CONSUME_MUTATING,
+        declarations: BORROWED,
+        main: CONSUME_MUTATING,
         code: BORROWED_SOURCE_CHANGED,
     });
     cases.push(Case {
         name: "deferred-beside-error",
-        generator: DEFERRED,
-        consumer: MISTYPED,
+        declarations: DEFERRED,
+        main: MISTYPED,
         code: TYPE_MISMATCH,
+    });
+    cases.push(Case { name: "loop-reads", declarations: OWNERS, main: READS, code: NO_CODE });
+    cases.push(Case {
+        name: "loop-moves-into-struct",
+        declarations: OWNERS,
+        main: MOVES_INTO_STRUCT,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "loop-moves-into-local",
+        declarations: OWNERS,
+        main: MOVES_INTO_LOCAL,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "loop-moves-by-match",
+        declarations: OWNERS,
+        main: MOVES_BY_MATCH,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "loop-moves-from-temporary",
+        declarations: OWNERS,
+        main: MOVES_FROM_TEMPORARY,
+        code: MOVE_OF_BORROWED,
     });
     for i in 0..cases.len() {
         if let Option::Some(case) = cases.try_get(i) {
