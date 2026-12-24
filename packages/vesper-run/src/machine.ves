@@ -49,7 +49,7 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{Adt, constructor};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/ffi-lowering::{S, s_new};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, PATTERN_HEAD_WORDS, Program, pattern_end};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use @vesper/serde::dragon::{Shortest, put_shortest, shortest, shortest_f32, shortest_len};
 use self::OUT_OF_FUEL;
@@ -3151,29 +3151,7 @@ fn fn_index(in machine: M, sym: u32) -> u64 {
 
 // The end of the pattern at operand `at`.
 fn pat_end(in machine: M, at: u64) -> u64 {
-    let kind = machine.program.op(at);
-    let body_at = add(at, 3);
-    if kind == widen_u64(Pat::Bind) {
-        inc(body_at)
-    } else if kind == widen_u64(Pat::Literal) {
-        add(body_at, 3)
-    } else if kind == widen_u64(Pat::Tuple) {
-        let n = machine.program.op(body_at);
-        let mut sub_at = inc(body_at);
-        for i in 0..n {
-            sub_at = pat_end(in machine, sub_at);
-        }
-        sub_at
-    } else if kind == widen_u64(Pat::Constructor) {
-        let n = machine.program.op(add(body_at, 2));
-        let mut sub_at = add(body_at, 3);
-        for i in 0..n {
-            sub_at = pat_end(in machine, inc(sub_at));
-        }
-        sub_at
-    } else {
-        body_at
-    }
+    pattern_end(in machine.program, at)
 }
 
 // Declines a literal the machine has no value for: a byte string in a
@@ -3193,11 +3171,25 @@ fn scan_literal(inout machine.{ctx.names, declined, message, program}: M, at: u6
     }
 }
 
+// Declines a range whose end at `at` is no integer literal.
+fn scan_range_end(inout machine: M, at: u64) {
+    let literal = machine.program.op(add(at, PATTERN_HEAD_WORDS));
+    if machine.program.op(at) != widen_u64(Pat::Literal)
+        || (literal != widen_u64(Lit::Int) && literal != widen_u64(Lit::WideInt))
+    {
+        decline(inout machine, "a range that does not end at integers", NONE32);
+    }
+}
+
 fn scan_pattern(inout machine: M, at: u64) {
     let kind = machine.program.op(at);
     let body_at = add(at, 3);
     if kind == widen_u64(Pat::Literal) {
         scan_literal(inout machine, body_at, false);
+    } else if kind == widen_u64(Pat::Range) {
+        let first_at = inc(body_at);
+        scan_range_end(inout machine, first_at);
+        scan_range_end(inout machine, pat_end(in machine, first_at));
     } else if kind == widen_u64(Pat::Tuple) {
         let n = machine.program.op(body_at);
         let mut sub_at = inc(body_at);
@@ -4341,6 +4333,34 @@ fn literal_matches(in machine: M, at: u64, value: Val) -> bool {
     false
 }
 
+// Whether integer `value` is below the integer literal words `at` (kind, lo,
+// hi), or equal to it.
+fn below_literal(in machine: M, at: u64, value: Val, or_equal: bool) -> bool {
+    let lo = machine.program.op(inc(at));
+    let hi = machine.program.op(add(at, 2));
+    let literal = wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo);
+    let literal_negative = machine.program.op(at) == widen_u64(Lit::Int) && (hi >> 63) == 1;
+    let negative = exact_negative(in machine, value);
+    if negative != literal_negative {
+        return negative;
+    }
+    let pattern = exact_pattern(in machine, value);
+    pattern < literal || (or_equal && pattern == literal)
+}
+
+// Whether integer `value` is in the range whose words after its head start at
+// `body_at` (`RANGE_BODY_WORDS`).
+fn range_matches(in machine: M, body_at: u64, value: Val) -> bool {
+    if !is_wide_kind(value.tag) && value.tag > K_I32 {
+        return false;
+    }
+    let inclusive = machine.program.op(body_at) != 0;
+    let first_at = inc(body_at);
+    let last_at = pat_end(in machine, first_at);
+    !below_literal(in machine, add(first_at, PATTERN_HEAD_WORDS), value, false)
+        && below_literal(in machine, add(last_at, PATTERN_HEAD_WORDS), value, inclusive)
+}
+
 fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
     let kind = machine.program.op(at);
     let body_at = add(at, 3);
@@ -4352,6 +4372,9 @@ fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
             probe_pattern(inout machine, at, body_at, value);
         }
         return literal_matches(in machine, body_at, value);
+    }
+    if kind == widen_u64(Pat::Range) {
+        return range_matches(in machine, body_at, value);
     }
     if kind == widen_u64(Pat::Tuple) {
         if value.tag != T_TUPLE {
