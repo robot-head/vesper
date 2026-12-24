@@ -67,7 +67,7 @@ use @vesper/codegen-seq::{
     SHAPE_TEXT,
 };
 use @vesper/place-ir::{FnRow, InstRow, Program};
-use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, RANGE_BODY_WORDS, Tag, Term};
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 use super::{
     APPEND_BUFFER_FORGET,
@@ -703,6 +703,8 @@ const SWAP_LOCAL: u64 = 0;
 const SWAP_FIELD: u64 = 1;
 // A narrow element view's local: the form's tag, the local, its stride.
 const SWAP_VIEW: u64 = 2;
+// A scalar local, read and written as its own variable.
+const SWAP_SCALAR: u64 = 3;
 // `extend_ascii_lowercase` of a `ChunkSeq[u8]` (#4621): the form, the
 // receiver's local, whether the source is a `ChunkSeq`, then the receiver
 // field's offsets (as `SEQ_EXTEND`'s).
@@ -717,6 +719,10 @@ const SEQ_STR_CLEAR: u64 = 69;
 // the place as `body_swap_place` writes it; the new handle is the second
 // operand.
 const SEQ_REPLACE: u64 = 70;
+// `swap` and `replace` of scalars, at least one a local with no home of its own:
+// the lane and kind, then each place's tag and local or root.
+const SEQ_SWAP_SCALARS: u64 = 92;
+const SEQ_REPLACE_SCALAR: u64 = 93;
 const REPLACE_LABEL: Str = "Replace";
 const REPLACE_OPERANDS: u64 = 2;
 const STR_CLEAR_LABEL: Str = "Str(Clear)";
@@ -1334,6 +1340,17 @@ pub const PNODE_PLACE: u64 = 11;
 // `PNODE_FIELDS` has them. The condition reads the one word, which differs
 // from every sentinel. A sentinel variant is a `PNODE_TAG` of its word.
 pub const PNODE_PAYLOAD: u64 = 12;
+// An integer range the value is tested against: its `RANGE_*` flags, then the
+// low and high words of its first value and of its last.
+pub const PNODE_RANGE: u64 = 13;
+// A 128-bit integer literal the value is compared with: its low and high words.
+pub const PNODE_WIDE: u64 = 14;
+// The values compare as signed ones.
+pub const RANGE_SIGNED: u64 = 1;
+// The last value is outside the range.
+pub const RANGE_EXCLUSIVE: u64 = 2;
+// The values have 128 bits.
+pub const RANGE_WIDE: u64 = 4;
 // Set in the lane word of a field (or of a box) whose binding is a place: the
 // emitter hands the binding the field's address rather than its value.
 pub const LANE_PLACE: u64 = 256;
@@ -1465,6 +1482,8 @@ pub const WRITE_VALUE: u64 = 2;
 const PAT_WILD_WORDS: u64 = 3;
 const PAT_BIND_WORDS: u64 = 4;
 const PAT_LIT_WORDS: u64 = 6;
+// A range pattern's ends, each a literal pattern.
+const RANGE_ENDS: u64 = 2;
 // A tuple pattern's words: kind, span, count, then its parts; a
 // constructor's: kind, span, name, the named flag, count, then (field,
 // part) pairs.
@@ -5882,12 +5901,31 @@ impl Gen {
                 return add(p, PAT_LIT_WORDS);
             }
             let lkind = self.program.op(add(p, PAT_LIT_KIND_OFFSET));
-            if (lkind != Lit::Int && lkind != Lit::Bool) || self.body_lane(t) != LANE_I64 {
+            let lane = self.body_lane(t);
+            if (lkind == Lit::Int || lkind == Lit::WideInt) && lane == LANE_I128 {
+                o.push(PNODE_WIDE);
+                o.push(self.program.op(add(p, PAT_LIT_LO_OFFSET)));
+                o.push(self.program.op(add(p, PAT_LIT_HI_OFFSET)));
+                return add(p, PAT_LIT_WORDS);
+            }
+            if (lkind != Lit::Int && lkind != Lit::Bool) || lane != LANE_I64 {
                 return NONE64;
             }
             o.push(PNODE_INT);
             o.push(self.program.op(add(p, PAT_LIT_LO_OFFSET)));
             return add(p, PAT_LIT_WORDS);
+        }
+        if pkind == Pat::Range {
+            let after = add(add(p, PAT_WILD_WORDS), RANGE_BODY_WORDS);
+            if bind {
+                o.push(PNODE_NONE);
+                return after;
+            }
+            return if self.body_range(p, t, inout o) {
+                after
+            } else {
+                NONE64
+            };
         }
         let boxed = self.body_is_box(t);
         if pkind == Pat::Constructor && boxed {
@@ -6428,19 +6466,30 @@ impl Gen {
             extra.push(stated);
             // A whole `inout` sequence parameter assigned frees the handle
             // it held first (`drop_replaced`), where `replace_drops` says it
-            // holds one; elements that own something stay with the walk.
+            // holds one. Elements that own something are dropped before it.
             let mut free_old = WRITE_KEEP_OLD;
+            let mut drop_tree = self.take_words();
             let held_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
-            if self.body_inout_root(in h, widen_u64(n32(place))) && self.body_seq_type(held_ty) {
+            if self.body_inout_root(in h, widen_u64(n32(place)))
+                && self.body_seq_type(held_ty)
+                && (!self.enums.has_temporaries() || self.body_replaced(i))
+            {
                 let elem = default_type(inout self.ctx.types, self.ctx.types.arg(held_ty, 0));
-                if type_needs_drop(inout self.ctx, elem) {
-                    return false;
-                }
-                if !self.enums.has_temporaries() || self.body_replaced(i) {
+                if !type_needs_drop(inout self.ctx, elem) {
                     free_old = WRITE_FREE_OLD;
+                } else if self.body_seq_slot_tree(held_ty, inout drop_tree) {
+                    free_old = WRITE_DROP_TREE;
+                } else {
+                    self.recycle_words(sink drop_tree);
+                    return false;
                 }
             }
             extra.push(free_old);
+            if free_old == WRITE_DROP_TREE {
+                extra.push(drop_tree.len());
+                extra.extend(in drop_tree.as_slice());
+            }
+            self.recycle_words(sink drop_tree);
             return true;
         }
         let local_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
@@ -7773,6 +7822,7 @@ impl Gen {
             if writable
                 && pat != Pat::Wild
                 && pat != Pat::Literal
+                && pat != Pat::Range
                 && pat != Pat::Tuple
                 && pat != Pat::Constructor
             {
@@ -7899,6 +7949,13 @@ impl Gen {
                 let sty = default_type(inout self.ctx.types, scrutinee);
                 let text = lkind == Lit::String && vlane == LANE_PRODUCT && self.is_text(sty);
                 if !text && (lkind == Lit::String || vlane == 0 || vlane > LANE_I128) {
+                    return false;
+                }
+                extra.push(NO_LOCAL);
+            } else if pat == Pat::Range {
+                // An arm's range over an integer binds nothing, as a literal.
+                let vlane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0))));
+                if vlane != LANE_I64 && vlane != LANE_I128 {
                     return false;
                 }
                 extra.push(NO_LOCAL);
@@ -9375,14 +9432,34 @@ impl Gen {
             if swap_struct && (size == 0 || size % WORD_BYTES != 0) {
                 return false;
             }
+            let start = extra.len();
             extra.push(SEQ_SWAP);
+            let mut placed = true;
             for k in 0..SWAP_OPERANDS {
-                if !self.body_swap_place(in h, i, k, inout extra) {
-                    return false;
-                }
+                placed = placed && self.body_swap_place(in h, i, k, inout extra);
             }
-            extra.push(size);
-            return true;
+            if placed {
+                extra.push(size);
+                return true;
+            }
+            if !word {
+                return false;
+            }
+            // An integer local with no home is swapped as a scalar.
+            extra.truncate(start);
+        }
+        if kept == 0
+            && n == SWAP_OPERANDS
+            && self.ctx.names.spells(label, in SWAP_LABEL.as_bytes())
+        {
+            return self.body_scalar_place_op(
+                in h,
+                i,
+                receiver,
+                SEQ_SWAP_SCALARS,
+                SWAP_OPERANDS,
+                inout extra,
+            );
         }
         if (handle || swap_struct)
             && n == REPLACE_OPERANDS
@@ -9416,12 +9493,26 @@ impl Gen {
                 || path.n != 0
                 || (!self.body_integer_field(receiver) && lane != LANE_F32 && lane != LANE_F64)
             {
-                return false;
+                return self.body_scalar_place_op(
+                    in h,
+                    i,
+                    receiver,
+                    SEQ_REPLACE_SCALAR,
+                    1,
+                    inout extra,
+                );
             }
             let l = self.body_local(in h, root -% 1);
             let stride = self.body_view_stride(l);
             if l == NONE64 || stride == 0 {
-                return false;
+                return self.body_scalar_place_op(
+                    in h,
+                    i,
+                    receiver,
+                    SEQ_REPLACE_SCALAR,
+                    1,
+                    inout extra,
+                );
             }
             extra.push(SEQ_REPLACE);
             if stride == STRIDE_WORD {
@@ -10668,14 +10759,15 @@ impl Gen {
                     akind = MATCH_TRUE;
                     p = add(p, PAT_TUPLE_WORDS);
                 } else {
-                    if !((pkind == Pat::Tuple || pkind == Pat::Constructor)
-                        && (vlane == LANE_PRODUCT || (pkind == Pat::Constructor && vbox)))
+                    if pkind != Pat::Range
+                        && !((pkind == Pat::Tuple || pkind == Pat::Constructor)
+                            && (vlane == LANE_PRODUCT || (pkind == Pat::Constructor && vbox)))
                     {
                         return false;
                     }
-                    // A struct or tuple pattern (#2654): its target, then
-                    // its nodes.
-                    if vbox {
+                    // A struct or tuple pattern (#2654), or a range: its
+                    // target, then its nodes.
+                    if vbox && pkind == Pat::Constructor {
                         let held = inc(add(p, PAT_CTOR_WORDS));
                         nested_arm = nested_arm || self.program.op(held) != Pat::Bind;
                     }
@@ -12271,6 +12363,65 @@ impl Gen {
         self.body_path_offsets(local_ty, p, inout extra)
     }
 
+    // `swap` or `replace` (`form`) of `places` places that hold a scalar of type
+    // `t`: a local's variable, or a field of a struct in memory.
+    fn body_scalar_place_op(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        t: u32,
+        form: u64,
+        places: u64,
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let ty = default_type(inout self.ctx.types, t);
+        let node = self.ctx.types.node(ty);
+        let lane = self.body_lane(ty);
+        let kind = self.body_kind(ty);
+        let one_value = lane == LANE_I64
+            || lane == LANE_F32
+            || lane == LANE_F64
+            || lane == LANE_I128;
+        if node.kind != TyKind::Named
+            || node.n != 0
+            || !self.ctx.world.k.is_scalar(node.name)
+            || !one_value
+            || kind == NONE64
+        {
+            return false;
+        }
+        extra.push(form);
+        extra.push(lane);
+        extra.push(kind);
+        for k in 0..places {
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+            let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+            let p = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
+            if root == 0 {
+                return false;
+            }
+            let l = self.body_local(in h, root -% 1);
+            if l == NONE64 {
+                return false;
+            }
+            let local_ty = self.body_local_type(in h, l);
+            if self.program.path(p).n == 0 {
+                extra.push(SWAP_SCALAR);
+                extra.push(l);
+                continue;
+            }
+            if self.body_lane(local_ty) != LANE_PRODUCT {
+                return false;
+            }
+            extra.push(SWAP_FIELD);
+            extra.push(l);
+            if !self.body_path_offsets(local_ty, p, inout extra) {
+                return false;
+            }
+        }
+        true
+    }
+
     // Root of the place receiving the grown sequence handle.
     fn body_receiver_local(in self, in h: Header, i: InstRow) -> u64 {
         let at = add(i.a, CALL_ARGS);
@@ -12770,6 +12921,9 @@ impl Gen {
         if kind == Pat::Literal {
             return add(i, PAT_LIT_WORDS);
         }
+        if kind == Pat::Range {
+            return add(add(i, PAT_WILD_WORDS), RANGE_BODY_WORDS);
+        }
         if kind == Pat::Tuple {
             let n = self.program.op(add(i, PAT_TUPLE_COUNT_OFFSET));
             let mut j = add(i, PAT_TUPLE_WORDS);
@@ -12793,6 +12947,43 @@ impl Gen {
             return j;
         }
         add(i, PAT_WILD_WORDS)
+    }
+
+    // The `PNODE_RANGE` of the range pattern at `p` over an integer of type
+    // `t`; false for another type or an end that is no integer literal.
+    fn body_range(inout self, p: u64, t: u32, inout o: ChunkSeq[u64]) -> bool {
+        let ty = default_type(inout self.ctx.types, t);
+        let lane = self.body_lane(ty);
+        let int_kind = self.kind_of(ty);
+        if int_kind == 0 || (lane != LANE_I64 && lane != LANE_I128) {
+            return false;
+        }
+        let mut flags = if kind_unsigned(int_kind) {
+            0
+        } else {
+            RANGE_SIGNED
+        };
+        let inclusive_at = add(p, PAT_WILD_WORDS);
+        if self.program.op(inclusive_at) == 0 {
+            flags = flags | RANGE_EXCLUSIVE;
+        }
+        if lane == LANE_I128 {
+            flags = flags | RANGE_WIDE;
+        }
+        o.push(PNODE_RANGE);
+        o.push(flags);
+        for k in 0..RANGE_ENDS {
+            let end = add(inc(inclusive_at), k *% PAT_LIT_WORDS);
+            let lkind = self.program.op(add(end, PAT_LIT_KIND_OFFSET));
+            if self.program.op(end) != Pat::Literal
+                || (lkind != Lit::Int && lkind != Lit::WideInt)
+            {
+                return false;
+            }
+            o.push(self.program.op(add(end, PAT_LIT_LO_OFFSET)));
+            o.push(self.program.op(add(end, PAT_LIT_HI_OFFSET)));
+        }
+        true
     }
 
     // Whether `f`'s effect row is empty (`register_locals`' pure callee):

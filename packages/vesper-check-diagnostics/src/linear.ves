@@ -126,6 +126,7 @@ const PAT_FALSE: u8 = 3;
 const PAT_LIT: u8 = 4;
 const PAT_TUPLE: u8 = 5;
 const PAT_CTOR: u8 = 6;
+const PAT_RANGE: u8 = 7;
 
 // Passes.
 const P_IN: u8 = 0;
@@ -200,7 +201,7 @@ copy struct Bound {
     ty: u32,
     lin: u8,
     drop: u8,
-    // A known scalar local or a scalar parameter passed by value or shared borrow.
+    // A local copy value, or a parameter of one passed by value or shared borrow.
     capture_copy: bool,
     owned: bool,
     consumed: bool,
@@ -3080,6 +3081,11 @@ pub fn is_shared_type(in ck: Ck, ty: u32) -> bool {
         && node.name == ck.ctx.world.k.shared
 }
 
+// Whether a pattern of `kind` compares the value and binds nothing.
+fn tests_a_value(kind: u8) -> bool {
+    kind == PAT_TRUE || kind == PAT_FALSE || kind == PAT_LIT || kind == PAT_RANGE
+}
+
 fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool, owned: bool) {
     let p = ck.pats.pat(pat);
     let lin = if may_lin {
@@ -3179,18 +3185,21 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
             }
             bind_pattern(inout ck, inout st, kid, sub, may, owned);
         }
-    } else if p.kind != PAT_TRUE && p.kind != PAT_FALSE && p.kind != PAT_LIT {
+    } else if !tests_a_value(p.kind) {
         st.ok = false;
     }
 }
 
-// Records that the binding at `at`, if `pat` is a plain name that added it,
-// holds its own copy of a scalar, which a stateful handler clause may capture.
-fn mark_copy(in ck: Ck, inout st: Proof, pat: u32, at: u64) {
-    if ck.pats.pat(pat).kind == PAT_BIND && at < st.binds.len() {
-        let mut b = bound_at(in st, at);
-        b.capture_copy = true;
-        set_bound(inout st, at, b);
+// Records which of the bindings from `first` on, those one pattern added, hold
+// their own copy of a value that a stateful handler clause may capture: every
+// one whose type is copied whole, destructured or not.
+fn mark_copies(in ck: Ck, inout st: Proof, first: u64) {
+    for i in first..st.binds.len() {
+        let mut b = bound_at(in st, i);
+        if snapshots(in ck, b.ty, b.start) {
+            b.capture_copy = true;
+            set_bound(inout st, i, b);
+        }
     }
 }
 
@@ -3236,11 +3245,9 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
                 b.fill = fill;
                 set_bound(inout st, next, b);
             }
-            // A direct scalar let stores a copy, including a read from a
-            // borrowed scalar. Destructured patterns may bind element views.
-            if known_scalar(in ck, ty) {
-                mark_copy(in ck, inout st, s.pat, next);
-            }
+            // A let of a copy value stores a copy, including a read from a
+            // borrowed one.
+            mark_copies(in ck, inout st, next);
         } else {
             walk(inout ck, inout st, s.value, true);
             let ty = ex_type(in ck, s.value);
@@ -3347,7 +3354,7 @@ fn guard_read(in ck: Ck, e: u32) -> bool {
     }
     if x.kind == E_NAME || x.kind == E_FIELD {
         let ty = ex_type(in ck, e);
-        return (known_scalar(in ck, ty) || guard_copy_value(in ck, ty, x.start))
+        return (known_scalar(in ck, ty) || copy_value(in ck, ty, x.start))
             && @vesper/check-core-typing::opfacts::place_root(in ck, e) != NONE32;
     }
     if x.kind != E_CALL || x.m != 0 {
@@ -3373,9 +3380,9 @@ fn guard_read(in ck: Ck, e: u32) -> bool {
         && @vesper/check-core-typing::opfacts::place_root(in ck, callee.x) != NONE32
 }
 
-// Whether a guard may read a value of type `ty` at `at`: a `copy` struct or
-// enum (an `Option[u64]` field, say) is read by copy like a scalar.
-fn guard_copy_value(in ck: Ck, ty: u32, at: u64) -> bool {
+// Whether a value of type `ty` at `at` is read by copy like a scalar: a `copy`
+// struct or enum (an `Option[u64]` field, say).
+fn copy_value(in ck: Ck, ty: u32, at: u64) -> bool {
     ty != NONE32 && !is_infer(in ck, ty) && mode_at(in ck, ty, at) == TyMode::Copy
 }
 
@@ -3385,7 +3392,7 @@ fn guard_constructor_read(in ck: Ck, e: u32, call: Ex, callee: Ex) -> bool {
     if call.y != 0
         || callee.kind != E_NAME
         || ctor_of(in ck, callee.y, callee.z) == NONE64
-        || !guard_copy_value(in ck, ex_type(in ck, e), call.start)
+        || !copy_value(in ck, ex_type(in ck, e), call.start)
     {
         return false;
     }
@@ -3449,12 +3456,12 @@ fn views_element(in ck: Ck, scrutinee: Ex) -> bool {
 
 fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     let scrutinee = ck.ex(ex.x);
-    if scrutinee.kind == E_INDEX {
+    let scrutinee_ty = ex_type(in ck, ex.x);
+    if scrutinee.kind == E_INDEX && !copy_value(in ck, scrutinee_ty, scrutinee.start) {
         // An element view (`element_view_scrutinee`).
         st.ok = false;
         return;
     }
-    let scrutinee_ty = ex_type(in ck, ex.x);
     // `borrowed_scrutinee`: a place of a borrowed binding that is not copy.
     let root = place_root(in ck, ex.x);
     let at = if root == NONE32 {
@@ -3490,15 +3497,16 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         st.branch_floor = floor;
         let next = st.binds.len();
         bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed && !view);
-        if known_scalar(in ck, scrutinee_ty) {
-            mark_copy(in ck, inout st, arm.pat, next);
-        }
+        mark_copies(in ck, inout st, next);
         if popped != NONE32 && is_none_pattern(in ck, arm.pat) {
             set_fill(inout st, popped, FILL_EMPTY);
         }
         st.branches = st.branches +% 1;
         // The synthetic if and its empty else have no type. Check the
-        // actual condition and only join the returning arm's bindings.
+        // actual condition and only join the returning arm's bindings. The
+        // walk refuses a guard that consumes a binding, and `guard_findings`
+        // reports one that writes or moves any other (E0215). Arms that
+        // borrow an element also need both to read only.
         let guarded = match_guard(in ck, arm.body);
         let body = if guarded == NONE32 {
             arm.body
@@ -3507,8 +3515,7 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
             let ty = ex_type(in ck, condition);
             if ty == NONE32
                 || ck.ctx.types.name(ty) != ck.ctx.world.k.bool_
-                || !guard_read(in ck, condition)
-                || (view && !guard_read(in ck, guarded))
+                || (view && !(guard_read(in ck, condition) && guard_read(in ck, guarded)))
             {
                 st.ok = false;
                 return;
@@ -3589,9 +3596,17 @@ fn loop_body(
         };
         let next = st.binds.len();
         bind_pattern(inout ck, inout st, pat, item, items, true);
-        // A range yields integers.
-        if ex.kind == E_FOR && ck.ex(ex.x).kind == E_RANGE {
-            mark_copy(in ck, inout st, pat, next);
+        mark_copies(in ck, inout st, next);
+        // A plain name holds the element at the type core typing bound it at.
+        let recorded = u32_at(in ck.facts.pat_types, widen_u64(pat));
+        if recorded != 0
+            && ck.pats.pat(pat).kind == PAT_BIND
+            && next < st.binds.len()
+            && snapshots(in ck, recorded -% 1, ex.start)
+        {
+            let mut element = bound_at(in st, next);
+            element.capture_copy = true;
+            set_bound(inout st, next, element);
         }
     }
     walk(inout ck, inout st, body, true);
@@ -3812,6 +3827,11 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
         if inner.start < ex.start || inner.end > ex.end {
             continue;
         }
+        // The type of a `for` loop's range has no declaration, so it has no
+        // mode either. It holds two integers.
+        if inner.kind == E_RANGE {
+            continue;
+        }
         let ty = ex_type(in ck, wrapping_u32(i));
         if ty != NONE32 && lin_of(in ck, st.scope, ty) != LIN_NO {
             linear = true;
@@ -3985,7 +4005,7 @@ pub fn pattern_binds(in ck: Ck, pat: u32, name: u32) -> bool {
 // constructor of such patterns (`Event::Done`, `(_, 0)`).
 pub fn pattern_binds_nothing(in ck: Ck, pat: u32) -> bool {
     let p = ck.pats.pat(pat);
-    if p.kind == PAT_WILD || p.kind == PAT_TRUE || p.kind == PAT_FALSE || p.kind == PAT_LIT {
+    if p.kind == PAT_WILD || tests_a_value(p.kind) {
         return true;
     }
     if p.kind != PAT_TUPLE && p.kind != PAT_CTOR {
@@ -4092,8 +4112,8 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
                 && ck.ctx.types.node(recorded -% 1).name == HANDLER_CONTINUATION;
             let next = st.binds.len();
             bind_pattern(inout ck, inout st, pat, ty, may_lin || continuation, pass == P_SINK);
-            if pass != P_INOUT && known_scalar(in ck, ty) {
-                mark_copy(in ck, inout st, pat, next);
+            if pass != P_INOUT {
+                mark_copies(in ck, inout st, next);
             }
         }
     }
@@ -4112,6 +4132,14 @@ fn copy_function_type(in ck: Ck, ty: u32) -> bool {
     }
     let node = ck.ctx.types.node(ty);
     node.kind == TyKind::Fn && node.mode == TyMode::Copy
+}
+
+// Whether a stateful handler clause may capture a value of type `ty` at `at`:
+// it holds its own copy, which no view of another value is.
+fn snapshots(in ck: Ck, ty: u32, at: u64) -> bool {
+    known_scalar(in ck, ty)
+        || copy_function_type(in ck, ty)
+        || (copy_value(in ck, ty, at) && !is_seq_or_slice(in ck, ty) && !is_text(in ck, ty))
 }
 
 pub fn known_scalar(in ck: Ck, ty: u32) -> bool {
@@ -4912,7 +4940,7 @@ fn proof_run(
             lin,
             drop,
             capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
-                && (known_scalar(in ck, p.ty) || copy_function_type(in ck, p.ty)),
+                && snapshots(in ck, p.ty, p.start),
             owned: p.pass == P_SINK,
             consumed: false,
             start: p.start,

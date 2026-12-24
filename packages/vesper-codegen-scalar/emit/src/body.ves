@@ -669,6 +669,8 @@ const OPTION_RESULT_WORDS: u64 = 2;
 const SWAP_LOCAL: u64 = 0;
 // A narrow element view's local (`SWAP_VIEW`): the local, then its stride.
 const SWAP_VIEW: u64 = 2;
+// A scalar local, read and written as its own variable.
+const SWAP_SCALAR: u64 = 3;
 const NARROW_ADDRESS: u64 = 1;
 const NARROW_STRIDE: u64 = 2;
 const NARROW_WORDS: u64 = 3;
@@ -682,6 +684,10 @@ const SEQ_POP_MEMORY: u64 = 68;
 const SEQ_STR_CLEAR: u64 = 69;
 // `replace` of a `ChunkSeq` or `Box` place: the plan's place tag and local or root.
 const SEQ_REPLACE: u64 = 70;
+// `swap` and `replace` of scalars (`codegen_scalar::body`): the lane and kind,
+// then each place's tag and local or root.
+const SEQ_SWAP_SCALARS: u64 = 92;
+const SEQ_REPLACE_SCALAR: u64 = 93;
 // `sum_be16` of a byte slice or sequence: the view's bytes summed as
 // big-endian 16-bit words (`sum_be16`).
 const SEQ_SUM_BE16: u64 = 71;
@@ -1227,6 +1233,14 @@ const PNODE_PLACE: u64 = 11;
 // The payload variant of a packed sentinel enum (@vesper/codegen-scalar
 // `PNODE_PAYLOAD`).
 const PNODE_PAYLOAD: u64 = 12;
+// An integer range (@vesper/codegen-scalar `PNODE_RANGE`): its flags, then the
+// low and high words of its first and last values.
+const PNODE_RANGE: u64 = 13;
+const RANGE_SIGNED: u64 = 1;
+const RANGE_EXCLUSIVE: u64 = 2;
+const RANGE_WIDE: u64 = 4;
+// A 128-bit literal (@vesper/codegen-scalar `PNODE_WIDE`).
+const PNODE_WIDE: u64 = 14;
 // Set in a field's or a box's lane word when its binding is a place: the
 // pattern hands over the address rather than the loaded value.
 const LANE_PLACE: u64 = 256;
@@ -2029,6 +2043,12 @@ fn register_words(size: u64) -> u64 {
 
 fn var_at(in s: ChunkSeq[u32], i: u64) -> Var {
     Var { id: at32(in s.as_slice(), i) }
+}
+
+// Where `swap` and `replace` find a scalar: a local, or a field's address.
+copy enum ScalarPlace {
+    ScalarLocal(u64),
+    ScalarField(Value),
 }
 
 fn lane_type(lane: u64) -> Ty {
@@ -3598,6 +3618,28 @@ impl Body {
         if node == PNODE_INT {
             let lit = w.next();
             return ins_icmp_imm(inout b, cc_eq(), v, wrapping_i64(lit));
+        }
+        if node == PNODE_WIDE {
+            let lo = w.next();
+            let hi = w.next();
+            let lit = wide_const(inout b, lo, hi);
+            return ins_icmp(inout b, cc_eq(), v, lit);
+        }
+        if node == PNODE_RANGE {
+            let flags = w.next();
+            let signed = (flags & RANGE_SIGNED) != 0;
+            let wide = (flags & RANGE_WIDE) != 0;
+            let not_below = if signed { cc_sge() } else { cc_uge() };
+            let not_above = if (flags & RANGE_EXCLUSIVE) != 0 {
+                if signed { cc_slt() } else { cc_ult() }
+            } else if signed {
+                cc_sle()
+            } else {
+                cc_ule()
+            };
+            let from_first = range_end(inout b, inout w, v, not_below, wide);
+            let to_last = range_end(inout b, inout w, v, not_above, wide);
+            return ins_band(inout b, from_first, to_last);
         }
         if node == PNODE_TAG || node == PNODE_NICHE || node == PNODE_PAYLOAD {
             // An enum constructor: its tag word compared, then (with
@@ -6229,6 +6271,25 @@ impl Body {
         if form == SEQ_SWAP {
             return self.seq_swap(inout b, in m, inout w);
         }
+        if form == SEQ_SWAP_SCALARS {
+            let ty = lane_type(w.next());
+            let kind = w.next();
+            let a = self.scalar_place(inout b, inout w);
+            let other = self.scalar_place(inout b, inout w);
+            let old = self.load_scalar(inout b, a, ty);
+            let new = self.load_scalar(inout b, other, ty);
+            self.store_scalar(inout b, a, new, kind);
+            self.store_scalar(inout b, other, old, kind);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        if form == SEQ_REPLACE_SCALAR {
+            let ty = lane_type(w.next());
+            let kind = w.next();
+            let place = self.scalar_place(inout b, inout w);
+            let old = self.load_scalar(inout b, place, ty);
+            self.store_scalar(inout b, place, y, kind);
+            return old;
+        }
         if form == SEQ_REPLACE || form == SEQ_REPLACE_PRODUCT {
             let size = if form == SEQ_REPLACE_PRODUCT {
                 w.next()
@@ -7446,6 +7507,41 @@ impl Body {
             return (Value { id: invalid() }, l);
         }
         (use_var(inout b, Var { id: address }), l)
+    }
+
+    // The next place of `SEQ_SWAP_SCALARS` or `SEQ_REPLACE_SCALAR`.
+    fn scalar_place(inout self, inout b.{raw}: Builder, inout w: Words) -> ScalarPlace {
+        let tag = w.next();
+        let l = w.next();
+        if tag == SWAP_SCALAR {
+            ScalarPlace::ScalarLocal(l)
+        } else {
+            ScalarPlace::ScalarField(self.place(inout b, inout w, l))
+        }
+    }
+
+    fn load_scalar(inout self, inout b.{raw}: Builder, place: ScalarPlace, ty: Ty) -> Value {
+        match place {
+            ScalarPlace::ScalarLocal(l) => self.use_local(inout b, l),
+            ScalarPlace::ScalarField(address) => ins_load(inout b, ty, PLAIN, address, 0),
+        }
+    }
+
+    fn store_scalar(
+        inout self,
+        inout b.{raw}: Builder,
+        place: ScalarPlace,
+        value: Value,
+        kind: u64,
+    ) {
+        let value = body_coerce(inout b, value, kind, self.optimize);
+        match place {
+            ScalarPlace::ScalarLocal(l) => {
+                self.def_local(inout b, l, value);
+                self.store_local(inout b, l, value);
+            },
+            ScalarPlace::ScalarField(address) => ins_store(inout b, PLAIN, value, address, 0),
+        }
     }
 
     // `seq_place_primitive` returns the old value before installing its
@@ -8724,6 +8820,13 @@ impl Body {
             let temp_kind = w.next();
             let stated = w.next();
             let free_old = w.next();
+            let mut drop_tree = checkout(inout self.free_words);
+            if free_old == WRITE_DROP_TREE {
+                let tree_len = w.next();
+                for _ in 0..tree_len {
+                    drop_tree.push(w.next());
+                }
+            }
             // Assigning a whole drop slot frees what it held
             // (`seq_drop_overwrite`).
             let dropped = self.drop_slot_of(local);
@@ -8731,9 +8834,10 @@ impl Body {
                 self.drop_free(inout b, inout m, dropped);
             }
             // An `inout` sequence parameter frees the handle its address
-            // holds (`drop_replaced`), unless an inlined call binds it to the
-            // caller's drop slot, which the free above already covered.
-            if free_old == WRITE_FREE_OLD && dropped == NO_LOCAL {
+            // holds (`drop_replaced`), and first the elements that own
+            // something, unless an inlined call binds it to the caller's drop
+            // slot, which the free above already covered.
+            if (free_old == WRITE_FREE_OLD || free_old == WRITE_DROP_TREE) && dropped == NO_LOCAL {
                 self.ensure_runtime(inout m);
                 // The handle is read through the slot's address alone, as
                 // `drop_replaced` does: reading the local's variable too
@@ -8745,8 +8849,20 @@ impl Body {
                     let pointer = use_var(inout b, Var { id: address });
                     ins_load(inout b, ty_i64(), PLAIN, pointer, 0)
                 };
-                seq_free(inout self.call_args, inout b, inout m, held);
+                if free_old == WRITE_FREE_OLD {
+                    seq_free(inout self.call_args, inout b, inout m, held);
+                } else {
+                    let mut pos: u64 = 0;
+                    emit_drop_tree_words(
+                        in drop_tree.as_slice(),
+                        inout pos,
+                        inout b,
+                        inout m,
+                        held,
+                    );
+                }
             }
+            recycle(inout self.free_words, sink drop_tree);
             let t = temp(inout b, x);
             let value = body_operand(inout b, t, temp_kind, self.optimize);
             self.def_local(inout b, local, value);
@@ -13674,6 +13790,17 @@ impl Body {
         }
         false
     }
+}
+
+// Whether `v` stands in relation `cc` to a range's next end, two words.
+fn range_end(inout b: Builder, inout w: Words, v: Value, cc: u32, wide: bool) -> Value {
+    let lo = w.next();
+    let hi = w.next();
+    if wide {
+        let end = wide_const(inout b, lo, hi);
+        return ins_icmp(inout b, cc, v, end);
+    }
+    ins_icmp_imm(inout b, cc, v, wrapping_i64(lo))
 }
 
 // `seq::aot_runtime::defined`.

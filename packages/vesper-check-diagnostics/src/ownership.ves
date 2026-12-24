@@ -195,6 +195,12 @@ const P_IN: u8 = 0;
 const P_INOUT: u8 = 1;
 const P_SINK: u8 = 2;
 
+// Whether `write` is in the scrutinee of `m`, which runs before any arm.
+fn in_scrutinee(in ck: Ck, m: Ex, write: Write) -> bool {
+    let value = ck.ex(m.x);
+    write.start >= value.start && write.end <= value.end
+}
+
 // The guard's environment is discarded before the successful arm runs.
 // A write or move of an existing binding therefore gives one E0215 for
 // the guard. Resolve by declaration site: a variable introduced inside the
@@ -240,7 +246,7 @@ fn guard_findings(
                     && nested.end >= write.end
                     && (nested.kind == E_CLOSURE
                         || nested.kind == E_HANDLE
-                        || nested.kind == E_MATCH)
+                        || (nested.kind == E_MATCH && !in_scrutinee(in ck, nested, write)))
                 {
                     return false;
                 }
@@ -5654,6 +5660,41 @@ fn argument_start(in ck: Ck, call: Ex, moved: Ex) -> u64 {
     moved.start
 }
 
+// Whether the callee of `call`, or an argument before the one that holds the
+// move `e`, may still lend the binding when the move runs. An argument that
+// computes a value from the binding (`f(s.len(), sink s)`) lends it no longer.
+fn lent_before(in ck: Ck, call: Ex, root: u32, site: u64, moved: Ex, e: u32) -> bool {
+    let until = argument_start(in ck, call, moved);
+    let mut from = call.start;
+    for i in 0..widen_u64(call.n) {
+        let arg = arg_at(in ck, widen_u64(call.a) +% i);
+        if widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(arg.expr);
+        if x.start < from || x.end > until || lends_after(in ck, arg.expr) {
+            continue;
+        }
+        if names_binding_overlapping(in ck, root, site, from, x.start, moved, e) {
+            return true;
+        }
+        from = x.end;
+    }
+    names_binding_overlapping(in ck, root, site, from, until, moved, e)
+}
+
+// Whether the argument `e` may borrow a binding it names until its call
+// returns: a place, a view, a function value, or one of unknown type.
+fn lends_after(in ck: Ck, e: u32) -> bool {
+    let ty = ex_type(in ck, e);
+    place_root(in ck, e) != NONE32
+        || ty == NONE32
+        || ck.ctx.types.kind(ty) == TyKind::Infer
+        || ck.ctx.types.kind(ty) == TyKind::Fn
+        || is_slice(in ck, ty)
+        || is_str(in ck, ty)
+}
+
 fn move_blocked(
     in ck: Ck,
     e: u32,
@@ -5691,15 +5732,7 @@ fn move_blocked(
         // that one of the call's arguments declares for itself.
         if around.kind == E_CALL
             && !bound_inside(in ck, root, site, around.start, around.end)
-            && (names_binding_overlapping(
-                in ck,
-                root,
-                site,
-                around.start,
-                argument_start(in ck, around, moved),
-                moved,
-                e,
-            )
+            && (lent_before(in ck, around, root, site, moved, e)
                 || captured_later(in ck, root, around.start, moved.start))
         {
             return true;
@@ -6951,7 +6984,9 @@ pub fn maybe_ownership_error(
             mark(inout borrowed, ex.x);
         }
     }
-    // Moves of values that are not `copy`.
+    // Moves of values that are not `copy`. `taken` holds those of a `match`
+    // whose arms bind part of the value.
+    let mut taken: ChunkSeq[Write] = ChunkSeq::new[Write]();
     let mut scrutinees: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
     let mut returns: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
     let mut inert: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
@@ -7142,7 +7177,19 @@ pub fn maybe_ownership_error(
         )
             || borrowed_view(in ck, root, site)
             || arm_binder_borrowed(in ck, in user, in spans, root, site, ex.start, true);
-        if !matched && !proven {
+        if matched && !proven && !marked(in inert, e) {
+            // The arms take what they bind, which matters to a guard.
+            taken.push(Write {
+                root,
+                receiver_call: NONE32,
+                start: ex.start,
+                end: ex.end,
+                moved: true,
+                site,
+                assumed: false,
+                projection: NONE64,
+            });
+        } else if !matched && !proven {
             writes.push(Write {
                 root,
                 receiver_call: NONE32,
@@ -7285,7 +7332,8 @@ pub fn maybe_ownership_error(
             }
         }
     }
-    if !guard_findings(in ck, in writes, inout found) {
+    taken.extend(in writes.as_slice());
+    if !guard_findings(in ck, in taken, inout found) {
         return OWNERSHIP_MATCH;
     }
     // The loop-place findings joined `found` since the first check.
