@@ -167,6 +167,23 @@ fn loader(in suffix: Slice[u8], inout result: ChunkSeq[u8]) {
     result.extend(in "]\n    @errno(when = ret.is_none());\n".as_bytes());
 }
 
+// The `fn load_<command>` that resolves an extension command, which
+// libvulkan does not export, through the device or the instance.
+fn proc_loader(in command: Slice[u8], instance: bool, inout result: ChunkSeq[u8]) {
+    if instance {
+        result.extend(in "@link_name(\"vkGetInstanceProcAddr\")\nfn load_".as_bytes());
+        result.extend(in command);
+        result.extend(in "(instance: u64, in name: CStr) -> Option[Pfn".as_bytes());
+    } else {
+        result.extend(in "@link_name(\"vkGetDeviceProcAddr\")\nfn load_".as_bytes());
+        result.extend(in command);
+        result.extend(in "(device: u64, in name: CStr) -> Option[Pfn".as_bytes());
+    }
+    let prefix = VK_PREFIX_LENGTH;
+    result.extend(in command[prefix..command.len()]);
+    result.extend(in "]\n    @errno(when = ret.is_none());\n".as_bytes());
+}
+
 fn command(
     in xml: Slice[u8],
     start: u64,
@@ -199,30 +216,15 @@ fn command(
         in xml[first..last],
         in "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
     );
-    if compute {
+    // An entry point's type starts with a capital: `Pfn` and the command
+    // without its `vk`.
+    let loaded = compute || device_proc || instance_proc;
+    if loaded {
         result.extend(in "fnptr Pfn".as_bytes());
-    } else if device_proc || instance_proc {
-        if instance_proc {
-            result.extend(in "    @link_name(\"vkGetInstanceProcAddr\")\n    fn load_".as_bytes());
-        } else {
-            result.extend(in "    @link_name(\"vkGetDeviceProcAddr\")\n    fn load_".as_bytes());
-        }
-        result.extend(in xml[first..last]);
-        if instance_proc {
-            result.extend(
-                in "(instance: u64, nocapture in name: CStr) -> ForeignVal[NonNull[".as_bytes()
-            );
-        } else {
-            result.extend(
-                in "(device: u64, nocapture in name: CStr) -> ForeignVal[NonNull[".as_bytes()
-            );
-        }
-        result.extend(in xml[first..last]);
-        result.extend(in "]];\n    callback ".as_bytes());
     } else {
-        result.extend(in "    fn ".as_bytes());
+        result.extend(in "fn ".as_bytes());
     }
-    let prefix = if compute { VK_PREFIX_LENGTH } else { 0 };
+    let prefix = if loaded { VK_PREFIX_LENGTH } else { 0 };
     result.extend(in xml[first +% prefix..last]);
     result.extend(in "(".as_bytes());
     let mut pos = last;
@@ -288,27 +290,19 @@ fn command(
         comma = true;
         pos = limit;
     }
-    if compute {
-        if same(in xml[t..end], in VK_RESULT) {
-            result.extend(in ") -> i32;\n".as_bytes());
-        } else if same(in xml[t..end], in DEVICE_ADDRESS) {
-            result.extend(in ") -> u64;\n".as_bytes());
-        } else if same(in xml[t..end], in VOID) {
-            result.extend(in ");\n".as_bytes());
-        } else {
-            return false;
-        }
-        loader(in xml[first +% VK_PREFIX_LENGTH..last], inout result);
-    } else if same(in xml[t..end], in VK_RESULT) {
-        result.extend(in ") -> ForeignVal[i32];\n".as_bytes());
+    if same(in xml[t..end], in VK_RESULT) {
+        result.extend(in ") -> i32;\n".as_bytes());
     } else if same(in xml[t..end], in DEVICE_ADDRESS) {
-        result.extend(in ") -> ForeignVal[u64];\n".as_bytes());
-    } else if device_proc && same(in xml[t..end], in VOID) {
-        result.extend(in ") -> ForeignVal[Unit];\n".as_bytes());
+        result.extend(in ") -> u64;\n".as_bytes());
     } else if same(in xml[t..end], in VOID) {
         result.extend(in ");\n".as_bytes());
     } else {
         return false;
+    }
+    if compute {
+        loader(in xml[first +% VK_PREFIX_LENGTH..last], inout result);
+    } else if device_proc || instance_proc {
+        proc_loader(in xml[first..last], instance_proc, inout result);
     }
     true
 }
@@ -369,20 +363,13 @@ fn generate(in xml: Slice[u8], profile: u32, inout result: ChunkSeq[u8]) -> bool
                 .as_bytes()
         );
         if profile == PROFILE_DEVICE {
-            result.extend(in "sys library IgnisVk (\n".as_bytes());
+            result.extend(in "sys module ignis_vk capability IgnisVk;\n".as_bytes());
         } else if profile == PROFILE_PRESENTATION {
-            result.extend(in "sys library IgnisWsi (\n".as_bytes());
+            result.extend(in "sys module ignis_wsi capability IgnisWsi;\n".as_bytes());
         } else {
-            result.extend(in "sys library Wsi (\n".as_bytes());
+            result.extend(in "sys module wsi capability Wsi;\n".as_bytes());
         }
-        result.extend(
-            in "    target = \"@TARGET@\", abi = \"@ABI@\", link = \"dynamic\", name = \"vulkan\",\n"
-                .as_bytes()
-        );
-        result.extend(
-            in "    artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\"\n) {\n"
-                .as_bytes()
-        );
+        result.extend(in "\nlink system \"vulkan\";\n\n".as_bytes());
     }
     let count = selected(in "".as_bytes(), profile);
     let mut seen = ChunkSeq::new[u8]();
@@ -415,10 +402,6 @@ fn generate(in xml: Slice[u8], profile: u32, inout result: ChunkSeq[u8]) -> bool
             found = found +% 1;
         }
         pos = end +% length(in COMMAND_END);
-    }
-    // The `sys library` blocks of the other profiles close with a brace.
-    if !compute {
-        result.extend(in "}\n".as_bytes());
     }
     found != 0 && found == count
 }
