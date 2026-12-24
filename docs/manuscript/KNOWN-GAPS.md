@@ -326,8 +326,7 @@ sparse index, checks a registry countersignature, verifies transparency-log
 inclusion, reads a C2SP checkpoint or witness cosignature, or applies
 `[L-RegAdmit]`. `Loom.lock` records selected manifests and features, system
 packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
-`effective_capabilities` or `provenance`. `@vesper/loom-tuf` fetches over plain
-HTTP only, so it cannot reach an `https` registry.
+`effective_capabilities` or `provenance`.
 
 `vesper publish` is an offline gate over one source file: it builds no `.vpkg`
 archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
