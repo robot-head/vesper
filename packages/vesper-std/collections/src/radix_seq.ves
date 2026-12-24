@@ -413,4 +413,96 @@ test {
             && seq.get(index) == original
             && seq.snapshot_get(after, index) == changed
     }
+
+    // One edit of a sequence. Runs are long enough to add a level, and
+    // positions are taken modulo the length.
+    @derive(Arbitrary)
+    enum SeqEdit {
+        SeqPush(u16),
+        SeqPop(u16),
+        SeqSet(u16, u64),
+        // Keep a snapshot of the contents.
+        SeqFreeze,
+        // Go back to the kept snapshot.
+        SeqThaw,
+        SeqClear,
+    }
+
+    const RUN_ELEMENTS: u64 = 600;
+
+    fn holds(in seq: RadixSeq[u64], s: SeqSnapshot, in model: ChunkSeq[u64]) -> bool {
+        if snapshot_len(s) != model.len() {
+            return false;
+        }
+        for i in 0..model.len() {
+            if seq.snapshot_get(s, i) != model.try_get(i) {
+                return false;
+            }
+        }
+        seq.snapshot_get(s, model.len()) == Option::None
+    }
+
+    fn copy_model(in model: ChunkSeq[u64]) -> ChunkSeq[u64] {
+        let mut copy = ChunkSeq::new[u64]();
+        copy.extend(in model.as_slice());
+        copy
+    }
+
+    // Any edits leave the sequence with the elements of a plain one, and the
+    // kept snapshot with those it was taken with.
+    @fuzz_prop
+    fn prop_edits_match_a_plain_sequence(in edits: ChunkSeq[SeqEdit]) -> bool {
+        let mut seq = radix_seq_new[u64]();
+        let mut model = ChunkSeq::new[u64]();
+        let mut kept = seq.freeze();
+        let mut kept_model = ChunkSeq::new[u64]();
+        let mut next: u64 = 0;
+        for i in 0..edits.len() {
+            match edits.try_get(i) {
+                Option::Some(edit) => match edit {
+                    SeqEdit::SeqPush(count) => {
+                        for _ in 0..(widen_u64(count) % RUN_ELEMENTS) {
+                            seq.push(next);
+                            model.push(next);
+                            next = next +% 1;
+                        }
+                    },
+                    SeqEdit::SeqPop(count) => {
+                        for _ in 0..(widen_u64(count) % RUN_ELEMENTS) {
+                            if seq.pop() != model.pop() {
+                                return false;
+                            }
+                        }
+                    },
+                    SeqEdit::SeqSet(raw, value) => {
+                        let len = model.len();
+                        let at = if len == 0 { 0 } else { widen_u64(raw) % len };
+                        if seq.set(at, value) != model.try_set(at, value) {
+                            return false;
+                        }
+                    },
+                    SeqEdit::SeqFreeze => {
+                        kept = seq.freeze();
+                        kept_model = copy_model(in model);
+                    },
+                    SeqEdit::SeqThaw => {
+                        seq.thaw(kept);
+                        model = copy_model(in kept_model);
+                    },
+                    SeqEdit::SeqClear => {
+                        seq.clear();
+                        model.clear();
+                    },
+                },
+                Option::None => {},
+            }
+            if seq.len() != model.len()
+                || !holds(in seq, seq.view(), in model)
+                || !holds(in seq, kept, in kept_model)
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
