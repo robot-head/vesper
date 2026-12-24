@@ -3276,10 +3276,10 @@ export_lean4_specs = ["src/wal_txn.ves"]
 
 ```toml
 [embed]
-STREAMING = "../vesper-std/core/preludes/streaming.ves"
+BUILTIN_TRAITS = "../vesper-std/core/preludes/builtin_traits.ves"
 ```
 
-The package's modules import each constant from the module `self::embed`, as in `use self::embed::STREAMING;`. It is a `pub const` of type `Str` holding the file's text, and packages that depend on this one cannot import it. A name is an upper-case constant name and a path is relative. The build fails when an entry is neither, a file cannot be read, or the package has its own module named `embed`.
+The package's modules import each constant from the module `self::embed`, as in `use self::embed::BUILTIN_TRAITS;`. It is a `pub const` of type `Str` holding the file's text, and packages that depend on this one cannot import it. A name is an upper-case constant name and a path is relative. The build fails when an entry is neither, a file cannot be read, or the package has its own module named `embed`.
 
 *Modules and imports (implemented in `packages/vesper-check-names-packages`, porting `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. Each module sees its own top-level declarations and the items it imports. A `UseDecl` names a package, a module path, and one item or a braced list of items, each optionally renamed with `as`. After `@`, adjacent components in `@scope::name` identify the `@scope/name` entry in `[dependencies]`; source also accepts `@scope/name` with the same package identity. Use `self` for the importing package. A path that starts with `sys::` names a module of the importing package's `sys` tree, so `use sys::os::{AT_FDCWD};` and `use self::sys::os::{AT_FDCWD};` import the same constant of the module that `[vsys.os]` mounts.
 
