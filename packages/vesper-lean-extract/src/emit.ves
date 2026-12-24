@@ -53,6 +53,7 @@ use self::build::{
     K_DEF,
     K_MEASURED,
     K_PARTIAL,
+    K_UNCHECKED,
     MONAD_PARAM,
     OP_ADD,
     OP_BIT_AND,
@@ -99,6 +100,7 @@ use self::build::{
     T_TUPLE,
     T_UNARY,
     T_UPDATE,
+    T_WRITTEN,
     U_BOOL_NOT,
     U_NEG,
     put_decimal,
@@ -160,6 +162,10 @@ pub const BYTE_STRING_REFUSAL: Str = "byte strings are unsupported in Lean extra
 pub const BYTE_STRING_PATTERN_REFUSAL: Str = "byte string pattern";
 // The name of a branch's condition hypothesis, which no source name spells.
 const BRANCH_HYPOTHESIS: Str = "_$branch";
+// The hypothesis that a measured loop's invariant holds.
+const INVARIANT_HYPOTHESIS: Str = "_$invariant";
+// Marks the `partial` copy of a measured loop's header.
+const UNCHECKED_SUFFIX: Str = "$unchecked";
 const GENERATOR_EXHAUST_SUFFIX: Str = "::$generator_exhaust";
 const IDLE_ASSERTION_ERROR: Str = "generator continuation is not idle";
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
@@ -209,6 +215,8 @@ pub struct S {
     frame_slot: u64,
     // the loops written with a termination proof
     plan: LoopPlan,
+    // the loop header whose calls name its unchecked copy, or NONE64
+    unchecked: u64,
 }
 
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -299,6 +307,9 @@ fn block_sym(inout builder.{names}: B, in emitter: S, block_index: u64) -> u32 {
     builder.names.write(emitter.func.row.name, inout spelling);
     put(inout spelling, in "_");
     put_decimal(inout spelling, block_index);
+    if emitter.unchecked == block_index {
+        put(inout spelling, in UNCHECKED_SUFFIX);
+    }
     if emitter.fuel {
         put(inout spelling, in CFG_FUEL);
     }
@@ -3073,13 +3084,25 @@ fn block_definition(
     inout builder: B,
     inout types: Types,
     in env: X,
-    in emitter: S,
+    inout emitter: S,
     block_index: u64,
 ) {
     let name = block_sym(inout builder, in emitter, block_index);
-    let term = emitter.plan.term_of(block_index);
+    let copy = emitter.unchecked == block_index;
+    let term = if copy {
+        0
+    } else {
+        emitter.plan.term_of(block_index)
+    };
+    let condition = if term == 0 {
+        0
+    } else {
+        emitter.plan.condition_of(block_index)
+    };
     builder.w(D_DEF);
-    if term != 0 {
+    if copy {
+        builder.w(K_UNCHECKED);
+    } else if term != 0 {
         builder.w(K_MEASURED);
         builder.sym(n32(term -% 1));
     } else {
@@ -3115,7 +3138,22 @@ fn block_definition(
     if !emitter.monadic {
         global_app(inout builder, in "Id", in "run");
     }
-    block_body(inout builder, inout types, in env, in emitter, block_index, term != 0);
+    if condition == 0 {
+        block_body(inout builder, inout types, in env, in emitter, block_index, term != 0);
+    } else {
+        // `do if _$invariant : c then body else unchecked`
+        builder.w(T_DO);
+        builder.w(0);
+        builder.w(T_IF_PROOF);
+        let hypothesis = builder.intern(in INVARIANT_HYPOTHESIS);
+        builder.ident(hypothesis);
+        builder.w(T_WRITTEN);
+        builder.sym(n32(condition -% 1));
+        block_body(inout builder, inout types, in env, in emitter, block_index, true);
+        emitter.unchecked = block_index;
+        jump_block(inout builder, in env, in emitter, block_index, NONE64);
+        emitter.unchecked = NONE64;
+    }
     builder.check(name, in "name");
     result_check(inout builder, in types, in env, in emitter.func);
 }
@@ -3254,7 +3292,7 @@ pub fn extract(
             in env.measures,
         )
     };
-    let emitter = S {
+    let mut emitter = S {
         func,
         fuel,
         live,
@@ -3266,10 +3304,17 @@ pub fn extract(
         sync,
         frame_slot,
         plan,
+        unchecked: NONE64,
     };
     for k in 0..emitter.func.row.bc {
         if reachable.try_get(k).unwrap_or(false) && !emitter.plan.is_inlined(k) {
-            block_definition(inout builder, inout types, in env, in emitter, k);
+            if emitter.plan.condition_of(k) != 0 {
+                emitter.unchecked = k;
+                block_definition(inout builder, inout types, in env, inout emitter, k);
+                emitter.unchecked = NONE64;
+                count = inc(count);
+            }
+            block_definition(inout builder, inout types, in env, inout emitter, k);
             count = inc(count);
         }
     }
