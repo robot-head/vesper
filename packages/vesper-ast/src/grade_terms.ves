@@ -1,4 +1,6 @@
-// Nonnegative affine costs over immutable unsigned parameters. Each term's
+// Nonnegative affine costs over immutable unsigned parameters and the lengths
+// of snapshot parameters. A length has no largest value, so a bound admits it
+// only with a coefficient at least as large as the inferred one. Each term's
 // slopes are an immutable range in the inference arena. Ordering by parameter
 // position is independent of the symbols used by callers and callees.
 use self::{
@@ -11,11 +13,14 @@ use self::{
     type_name,
     none,
     EX_NAME,
+    EX_CALL,
+    EX_FIELD,
     EX_BINARY,
     EX_LITERAL,
     LIT_INT,
 };
 use @vesper-std/intern::symbol_from_id;
+use @vesper/check-data::names::{SEQ_LEN, SEQ_SNAP};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{inc, w};
 use self::contracts::spells;
@@ -234,6 +239,39 @@ pub fn peak(in a: Ast, in p: Proof, params: u32, x: Cost) -> Option[u64] {
     excess(in a, in p, params, x, constant(0))
 }
 
+// Whether the scalar part of `x` fits a word at every value of its parameters.
+pub fn fits(in a: Ast, inout p: Proof, params: u32, x: Cost) -> bool {
+    let mut scalar = x;
+    for i in 0..x.len {
+        if let Option::Some(param) = a.params.at(w(list_at(in a, params, i))) {
+            if snapshot(in a, param) {
+                scalar = at_zero(inout p, scalar, i);
+            }
+        }
+    }
+    peak(in a, in p, params, scalar).is_some()
+}
+
+// A snapshot the function cannot replace, so its length is one number.
+pub fn snapshot(in a: Ast, param: ParamNode) -> bool {
+    param.pass != TyPass::Inout && spells(in a, type_name(in a, param.ty), in SEQ_SNAP)
+}
+
+// The position among `params` of the snapshot that the expression `id` names.
+pub fn snapshot_param(in a: Ast, params: u32, id: u32) -> Option[u64] {
+    let e = expr_at(in a, id);
+    if e.kind != EX_NAME {
+        return Option::None;
+    }
+    for i in 0..list_len(in a, params) {
+        let param = a.params.at(w(list_at(in a, params, i)))?;
+        if param.name == e.a && snapshot(in a, param) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
 pub fn term_in_scope(
     in a: Ast,
     inout p: Proof,
@@ -281,8 +319,16 @@ pub fn term_in_scope(
         } else {
             return Option::None;
         };
-        let _ = peak(in a, in p, params, v)?;
+        if !fits(in a, inout p, params, v) {
+            return Option::None;
+        }
         return Option::Some(v);
+    } else if e.kind == EX_CALL && list_len(in a, e.c) == 0 {
+        let callee = expr_at(in a, e.a);
+        if callee.kind == EX_FIELD && spells(in a, callee.b, in SEQ_LEN) {
+            let index = snapshot_param(in a, params, callee.a)?;
+            return Option::Some(variable(inout p, index));
+        }
     }
     Option::None
 }

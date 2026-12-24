@@ -274,7 +274,10 @@ pure functions with no effect row. Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
-`split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),
+`split_out` (the grade inference follows `Pulse::scope` and `par_reduce` only),
+a `par_reduce` span bound below the snapshot's whole length, grades for
+`par_reduce` with a combining function that is not a closure literal or on a
+snapshot that is not a parameter,
 and parts of function-object coercion after monomorphization. The checker
 copies a generic function that lowers a closure to `dyn` once for each list of
 type arguments it is called with, and refuses the closure (`E0633`) where the
