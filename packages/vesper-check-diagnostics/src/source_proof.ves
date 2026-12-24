@@ -91,7 +91,7 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::PACKED_OPTION_ARGS;
-use @vesper/sundance::refine::DEFAULT_PROOF_BUDGET;
+use @vesper/sundance::refine::{DEFAULT_PROOF_BUDGET, PRODUCT_PROOF_BUDGET};
 use @vesper/sundance::terms::{
     Context,
     DEFAULT_INPUT_BITS,
@@ -103,6 +103,7 @@ use @vesper/sundance::terms::{
     PROVED,
     REFUTED,
     Term,
+    UNPROVED,
     assume_under,
     binary,
     bit_not,
@@ -1971,16 +1972,42 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64, id: u32) -> Val {
     };
     // Prove definedness BEFORE adding it to the continuing path. A proof
     // of the postcondition alone cannot discharge an overflow effect.
+    let mut total = false;
     if id != none() && (op == Op::TermAdd || op == Op::TermSub || op == Op::TermMul) {
         let goal = from_literal(in p.ctx, result.defined, truth(in p.ctx));
-        let total = prove_qualifier(inout p, guard, in goal).unwrap_or(false);
+        total = prove_defined(inout p, guard, in goal);
         p.arithmetic.push(ArithmeticProof { id, total });
     }
-    if !assume_defined(inout p, guard, result.defined) {
+    // A proven operation has no path that aborts, so assuming it defined would
+    // only add its overflow circuit to every later query.
+    if !total && !assume_defined(inout p, guard, result.defined) {
         return unknown();
     }
     let plain = term(result.kind, sink result.bits, truth(in p.ctx));
     intern(inout p, in plain)
+}
+
+// Whether checked arithmetic cannot abort on the paths where `reach` holds. A
+// circuit that multiplies two words is larger than a qualifier query's budget
+// covers, so it gets a second search under the obligation budget.
+fn prove_defined(
+    inout p.{ctx, declined, fuel, proofs}: Prover,
+    reach: u64,
+    in goal: Term,
+) -> bool {
+    match prove_qualifier(inout p, reach, in goal) {
+        Option::Some(total) => total,
+        Option::None =>
+            p.ctx.products
+                && prove_under_within(
+                    inout p.ctx,
+                    reach,
+                    in goal,
+                    MAX_QUERY_GATES,
+                    DEFAULT_PROOF_BUDGET,
+                )
+                    == PROVED,
+    }
 }
 
 // Checked arithmetic is assumed defined on the path that continues. The paths
@@ -4470,13 +4497,22 @@ fn check(
         };
         return assume_under(inout p.ctx, reach, fact);
     }
-    let verdict = prove_under_within(
+    let mut verdict = prove_under_within(
         inout p.ctx,
         reach,
         in goal,
         MAX_QUERY_GATES,
         DEFAULT_PROOF_BUDGET,
     );
+    if verdict == UNPROVED && p.ctx.products {
+        verdict = prove_under_within(
+            inout p.ctx,
+            reach,
+            in goal,
+            MAX_QUERY_GATES,
+            PRODUCT_PROOF_BUDGET,
+        );
+    }
     if verdict == PROVED {
         return true;
     }
