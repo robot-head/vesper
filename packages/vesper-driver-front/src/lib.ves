@@ -50,7 +50,6 @@ use self::host::{
     HostSession,
     dh_adopt_inline_imports,
     dh_adopt_standalone_imports,
-    dh_build_needs_package_check,
     dh_check_libraries,
     dh_close,
     dh_front_begin,
@@ -932,28 +931,20 @@ const BUILD_ENTRY: Str = "main";
 // The targets whose package builds do not run through this check: a bare-metal
 // image and eBPF are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
-// Why a package with `.vsys` libraries is built without a verdict (#9249).
-const UNCHECKED_LIBRARIES: Str = "vesper: warning: the check declined this package with system libraries; building it unchecked";
-
 // What the check before a package's build found.
 pub enum BuildCheck {
-    // The build goes on: the package is clean, is not for this check, or is
-    // one the check declines.
+    // The build goes on: the package is clean, or is not for this check.
     BuildProceeds,
-    // The check reported errors: the exit code.
+    // The check reported errors or declined the package: the exit code.
     BuildFails(i64),
-    // The check of a package with `.vsys` libraries needs the Stage 2 front,
-    // which the CLI runs: why this check declined it.
-    BuildNeedsStage2(ChunkSeq[u8]),
 }
 
 // The whole-program check that runs before a package's executable or
 // component is built, over the sources the build's target selects:
 // `BuildFails` when the check reported errors (the same diagnostics `vesper
 // check` prints), `BuildProceeds` when the package is clean or is not for this
-// check (a library, another target, a load error or a program Stage 2's checker
-// declines: the build answers those itself). A package with `.vsys` imports
-// that the check declines is built with a warning. A program that `check`
+// check (a library, another target or a load error: the build answers those
+// itself). A package the check declines fails the build. A program that `check`
 // rejects, such as an unhandled `Fail` in `main`, is reported here rather than
 // refused by the backend.
 //
@@ -1006,21 +997,16 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
         if r > 0 {
             found = BuildCheck::BuildFails(count_error(r, in "semantic error(s)"));
         } else if r != 0 {
-            let why = text(in s);
-            if dh_build_needs_package_check(in s) {
-                found = BuildCheck::BuildNeedsStage2(why);
-            } else {
-                // A declined package still builds; the warning says so.
-                warn_unchecked_build(in why.as_slice());
-            }
+            found = BuildCheck::BuildFails(pass_failed(in s, r));
         }
         dh_close(in s);
         return found;
     }
     let r = check(inout s);
     if is_failure(r) {
+        let code = pass_failed(in s, r);
         dh_close(in s);
-        return BuildCheck::BuildProceeds;
+        return BuildCheck::BuildFails(code);
     }
     let mut found = BuildCheck::BuildProceeds;
     if r > 0 {
@@ -1029,19 +1015,6 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
     }
     dh_close(in s);
     found
-}
-
-// The warning for a package with libraries that no check answers, then the
-// decline, which says why when asked (`VESPER_DECLINE_WHY`).
-pub fn warn_unchecked_build(in why: Slice[u8]) eff [Ffi[StdFs]] {
-    let line = fmt{
-        new;
-        write_str(in UNCHECKED_LIBRARIES),
-        write_str(in "\nvesper: "),
-        write_bytes(in why),
-        write_str(in "\n")
-    };
-    print(stderr_stream(), in line.as_slice());
 }
 
 // `vesper emit --emit interface` of the checked input. An explicit
