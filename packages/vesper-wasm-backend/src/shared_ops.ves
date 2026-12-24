@@ -21,9 +21,11 @@ const SHARED_CLONE: u64 = 2;
 const SHARED_PTR_EQ: u64 = 3;
 const APPEND_ITEMS: u64 = 4;
 const APPEND_FORGET: u64 = 5;
-// `strong_count`, `into_raw` and `from_raw` read or carry a reference count,
-// which a Wasm block does not have.
+// `strong_count` reads a reference count, which a Wasm block does not have.
 const SHARED_COUNTED: u64 = 6;
+// A handle's word is the block's address, so these give it back unchanged.
+const SHARED_INTO_RAW: u64 = 7;
+const SHARED_FROM_RAW: u64 = 8;
 // A `Shared` block: the variant tag, then the value.
 const SHARED_BLOCK_BYTES: u64 = 16;
 const SHARED_VALUE_OFFSET: u64 = 8;
@@ -62,11 +64,12 @@ impl L {
             APPEND_ITEMS
         } else if self.ctx.names.spells(callee, in "AppendBuffer::raw_forget".as_bytes()) {
             APPEND_FORGET
-        } else if self.ctx.names.spells(callee, in "Shared::strong_count".as_bytes())
-            || self.ctx.names.spells(callee, in "Shared::into_raw".as_bytes())
-            || self.ctx.names.spells(callee, in "Shared::from_raw".as_bytes())
-        {
+        } else if self.ctx.names.spells(callee, in "Shared::strong_count".as_bytes()) {
             SHARED_COUNTED
+        } else if self.ctx.names.spells(callee, in "Shared::into_raw".as_bytes()) {
+            SHARED_INTO_RAW
+        } else if self.ctx.names.spells(callee, in "Shared::from_raw".as_bytes()) {
+            SHARED_FROM_RAW
         } else {
             0
         };
@@ -168,14 +171,20 @@ impl L {
         bytes
     }
 
-    // How the module's appends keep elements that live in blocks of their
-    // own: `module_arenas` when each has a bounded size, which an arena can
-    // hold, and `module_appends`, which resets no heap mark, otherwise. A
-    // threaded module's allocator is not the plain bump pointer the copy uses.
-    pub fn plan_appends(inout self) eff [Fail[WErr]] {
+    // What heap marks cannot see. `into_raw` hides a block's address in an
+    // integer, so a module that calls it sets `module_pins`, which resets no
+    // mark. An appended element that lives in blocks of its own sets
+    // `module_arenas` when it has a bounded size, which an arena can hold, and
+    // `module_pins` otherwise. A threaded module's allocator is not the plain
+    // bump pointer the copy uses.
+    pub fn plan_shared(inout self) eff [Fail[WErr]] {
         for i in 0..self.plan.insts.len() {
             let inst = self.plan.inst(i);
-            if self.shared_code(inst.base) != APPEND_ITEMS {
+            let code = self.shared_code(inst.base);
+            if code == SHARED_INTO_RAW {
+                self.module_pins = true;
+            }
+            if code != APPEND_ITEMS {
                 continue;
             }
             let (_passes, params) = self.params_of(inst.key);
@@ -185,7 +194,7 @@ impl L {
                 let element = self.ctx.types.arg(items, 0);
                 let bytes = self.copy_bytes(element, 0);
                 if bytes == UNBOUNDED || bytes != 0 && self.ctx.facts.threads != 0 {
-                    self.module_appends = true;
+                    self.module_pins = true;
                 } else if bytes != 0 {
                     self.module_arenas = true;
                 }
@@ -197,7 +206,7 @@ impl L {
     // append buffer function `name`, when that is the function being lowered.
     fn arena_bytes(inout self, seq: u32, name: Str) -> u64 eff [Fail[WErr]] {
         if !self.module_arenas
-            || self.module_appends
+            || self.module_pins
             || !self.ctx.names.spells(self.cur_fn.inst.base, in name.as_bytes())
         {
             return 0;
@@ -286,7 +295,7 @@ impl L {
             self.store(block, 0, tag);
             self.store(block, SHARED_VALUE_OFFSET, value);
             self.set_value(dest_val, block);
-        } else if code == SHARED_CLONE {
+        } else if code == SHARED_CLONE || code == SHARED_INTO_RAW || code == SHARED_FROM_RAW {
             let handle = self.seq_val(operands, 0);
             let dest = self.dest(dest_val);
             self.cur_fn.code.get(handle);
