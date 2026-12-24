@@ -94,7 +94,10 @@ call, or bound by a `let` that the call alone reads, where no `handle` or closur
 separates the two and nothing writes a `copy` variable the closure captures. It
 refuses any other call with a closure it cannot expand, such as a generic
 function given a closure that captures a struct, and it refuses a value that is
-a named function on one path and a closure on another (#9681).
+a named function on one path and a closure on another. A function that can call
+itself and takes a second function is not copied: it takes only a lent closure
+that captures scalars it reads, with scalar arguments and result and no effect
+(#9681).
 
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
