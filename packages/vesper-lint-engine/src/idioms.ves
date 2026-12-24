@@ -63,6 +63,7 @@ use @vesper/front::kinds::{
     k_match,
     k_minus,
     k_r_paren,
+    k_semi,
     k_suffixed_int,
     k_whitespace,
 };
@@ -1137,18 +1138,22 @@ fn scan_surface(
                 }
             },
             _ => {
-                match (bool_return_tail(in ast, e.b), bool_return_tail(in ast, e.c)) {
-                    (Option::Some(left), Option::Some(right)) if left != right => {
-                        add_finding(
-                            inout r#out,
-                            BOOLEAN_IF,
-                            fi,
-                            widen_u64(e.start),
-                            widen_u64(e.end),
-                            VARIANT_BOOLEAN_RETURN_IF,
-                        );
-                    },
-                    _ => (),
+                let boolean_return = match (
+                    bool_return_tail(in ast, e.b),
+                    bool_return_tail(in ast, e.c),
+                ) {
+                    (Option::Some(left), Option::Some(right)) => left != right,
+                    _ => false,
+                };
+                if boolean_return {
+                    add_finding(
+                        inout r#out,
+                        BOOLEAN_IF,
+                        fi,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        VARIANT_BOOLEAN_RETURN_IF,
+                    );
                 }
                 if e.c == none() {
                     let then_block = expr_at(in ast, e.b);
@@ -1173,7 +1178,10 @@ fn scan_surface(
                     }
                 } else {
                     let t1 = unwrap_trivial_block(in ast, e.b);
-                    if diverges(in ast, e.b, 0) && expr_at(in ast, e.c).kind == EX_BLOCK {
+                    if !boolean_return
+                        && diverges(in ast, e.b, 0)
+                        && expr_at(in ast, e.c).kind == EX_BLOCK
+                    {
                         add_finding(
                             inout r#out,
                             BOOLEAN_IF,
@@ -2057,7 +2065,13 @@ pub fn idiom_boolean_replacement(
             if !yes && group {
                 result.extend(in ")".as_bytes());
             }
-            result.extend(in ";".as_bytes());
+            let mut next = token_at(in tokens, finding.end);
+            while next < tokens.kind.len() && trivia(token_kind(in tokens, next)) {
+                next = next +% 1;
+            }
+            if token_kind(in tokens, next) != k_semi() {
+                result.extend(in ";".as_bytes());
+            }
         } else if e.kind != EX_IF {
             continue;
         } else if finding.variant == VARIANT_COLLAPSIBLE_IF {
@@ -3699,6 +3713,29 @@ test {
                 in "if (a) && (b) { return 1; }",
             )
             && count_code(in non_bool, BOOLEAN_IF) == 0
+    }
+
+    fn test_l0621_boolean_match_and_return() -> bool {
+        let both = run_idioms(
+            in "fn f(c: bool) -> bool { if c { return true; } else { return false; } }"
+        );
+        count_code(in both, BOOLEAN_IF) == 1
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> bool { if c { return true; } else { return false; } }",
+                in "return c;",
+            )
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> bool { if c { return false; } else { return true; }; }",
+                in "return !c",
+            )
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> bool { match c { true => true, false => false } }",
+                in "(c)",
+            )
+            && boolean_fix_matches(
+                in "fn f(a: u64) -> bool { match a == 1 { true => false, false => true } }",
+                in "(!(a == 1))",
+            )
     }
 
     fn test_l0621_single_arm_and_guard() -> bool {
