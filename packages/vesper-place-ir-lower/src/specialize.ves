@@ -352,6 +352,17 @@ fn row_within(in l: L, inner: u32, outer: u32) -> bool {
     true
 }
 
+// How many of the parameters of function `fi` take a function.
+fn function_params(in l: L, fi: u64) -> u64 {
+    let mut count: u64 = 0;
+    for k in 0..l.ast.function(fi).param_count {
+        if function_param(in l, fi, k) {
+            count = inc(count);
+        }
+    }
+    count
+}
+
 // Whether the record a function that calls itself takes can stand for a
 // closure of the function type `ty`: its arguments and result are scalars, the
 // result possibly `()`, and a call performs no effect.
@@ -402,12 +413,25 @@ fn pass_literal(inout a: Ast, id: u64, k: u64, literal: u64) {
 }
 
 // Whether the native build handles the closure in its callee `fi` as it is,
-// so that no copy is needed. `lent` says the callee borrows it. A function that
-// calls itself takes a record of the closure's captures instead of expanding
-// it, which holds lent scalars only.
-fn expands(inout l: L, fi: u64, in target: Target, lent: bool) -> bool {
-    let recurses = recursive(inout l, fi);
-    if recurses && (!lent || !fits_record(in l, target.ty)) {
+// so that no copy is needed. `lent` says the callee borrows it, and `followed`
+// names the functions it passes the closure through.
+fn expands(inout l: L, fi: u64, in followed: Slice[Visit], in target: Target, lent: bool) -> bool {
+    let mut recurses = recursive(inout l, fi);
+    for i in 0..followed.len() {
+        match followed.try_get(i) {
+            Option::Some(row) => {
+                if !recurses {
+                    recurses = recursive(inout l, row.function);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    // A function that calls itself cannot expand a closure. One with a second
+    // function parameter may pass the two round, and its copies would call each
+    // other, which a native build does not compile: it takes a record of lent
+    // scalar captures instead.
+    if recurses && (!lent || function_params(in l, fi) < 2 || !fits_record(in l, target.ty)) {
         return false;
     }
     for i in 0..target.captures.len() {
@@ -1020,7 +1044,9 @@ fn specialize_argument(inout l: L, from: FnR, id: u64, k: u64, in locals: ChunkS
         captures,
         made: ChunkSeq::new[Made](),
     };
-    if expands(inout l, callee, in target, lent) {
+    let mut seen = ChunkSeq::new[Visit]();
+    let forwards = forwards_only(inout l, callee, k, inout seen);
+    if expands(inout l, callee, in seen.as_slice(), in target, lent) {
         if statement.block != NONE64 {
             // The native build takes a closure written as the argument.
             pass_literal(inout l.ast, id, k, value);
@@ -1032,8 +1058,7 @@ fn specialize_argument(inout l: L, from: FnR, id: u64, k: u64, in locals: ChunkS
     if !row_within(in l, row, f.effects) {
         return;
     }
-    let mut seen = ChunkSeq::new[Visit]();
-    if !forwards_only(inout l, callee, k, inout seen) {
+    if !forwards {
         return;
     }
     lift(inout l.ast, in l.ctx.types, in target, from);
