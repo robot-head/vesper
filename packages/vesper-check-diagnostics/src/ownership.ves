@@ -906,6 +906,95 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
     false
 }
 
+// Whether the lent element `e` is the scrutinee of a `match` whose arms only
+// read what they bind: the patterns bind views of the element, which the arms
+// copy or pass `in`, so the match moves nothing out of it.
+fn lent_match_read(inout ck: Ck, e: u32) -> bool {
+    for j in 0..ck.exs.len() {
+        if ck.ex_kind(wrapping_u32(j)) != E_MATCH {
+            continue;
+        }
+        let m = ck.ex(wrapping_u32(j));
+        if m.kind != E_MATCH || m.x != e || m.y == MATCH_WRITABLE_FLAG {
+            continue;
+        }
+        return arms_read_only(inout ck, m);
+    }
+    false
+}
+
+// Whether the name expression `e` is the variable of a `for` that lends its
+// elements, inside that loop's body.
+fn lent_loop_var(inout ck: Ck, e: u32) -> bool {
+    let occurrence = ck.ex(e);
+    if occurrence.kind != E_NAME {
+        return false;
+    }
+    let site = ex_site(in ck, e);
+    for i in 0..ck.exs.len() {
+        if ck.ex_kind(wrapping_u32(i)) != E_FOR {
+            continue;
+        }
+        let each = ck.ex(wrapping_u32(i));
+        if each.kind != E_FOR
+            || ck.pats.pat(each.y).kind != PAT_BIND
+            || !lent_iter(in ck, each.x, each.y)
+        {
+            continue;
+        }
+        let binding = match ck.pat_extras.try_get(widen_u64(each.y)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let body = ck.ex(each.z);
+        if binding.name == occurrence.x
+            && (site == NONE64 || site == binding.start)
+            && occurrence.start >= body.start
+            && occurrence.end <= body.end
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether every use of a name a pattern of the `match` binds, in that arm's
+// body, is of a copy value or a borrowed position.
+fn arms_read_only(inout ck: Ck, m: Ex) -> bool {
+    for a in 0..widen_u64(m.n) {
+        let arm = match ck.arms.try_get(widen_u64(m.a) +% a) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let body = ck.ex(arm.body);
+        for i in 0..ck.exs.len() {
+            if ck.ex_kind(wrapping_u32(i)) != E_NAME {
+                continue;
+            }
+            let occurrence = ck.ex(wrapping_u32(i));
+            if occurrence.kind != E_NAME
+                || occurrence.start < body.start
+                || occurrence.end > body.end
+            {
+                continue;
+            }
+            if !pattern_binds_at(in ck, arm.pat, occurrence.x, ex_site(in ck, wrapping_u32(i))) {
+                continue;
+            }
+            let ty = ex_type(in ck, wrapping_u32(i));
+            if ty == NONE32 {
+                return false;
+            }
+            if mode_at(in ck, ty, occurrence.start) != TyMode::Copy
+                && !borrowed_position(inout ck, wrapping_u32(i))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // The complete place moved to a local binding. A field read has a
 // type on the last projection, not necessarily on the root expression.
 fn lent_initializer(in ck: Ck, root: u32) -> u32 {
@@ -982,7 +1071,9 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind
         if moved {
             return false;
         }
-        if !borrowed_position(inout ck, wrapping_u32(i)) {
+        if !borrowed_position(inout ck, wrapping_u32(i))
+            && !lent_match_read(inout ck, wrapping_u32(i))
+        {
             let index = wrapping_u32(i);
             let site = ex_site(in ck, index);
             if (site != NONE64 && site != binding.start)
@@ -4985,6 +5076,11 @@ pub fn maybe_ownership_error(
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_MATCH {
             mark(inout scrutinees, ex.x);
+            // A lent loop element matched by arms that only read its payload
+            // is borrowed, not moved.
+            if lent_loop_var(inout ck, ex.x) && arms_read_only(inout ck, ex) {
+                mark(inout borrowed, ex.x);
+            }
         } else if ex.kind == E_RETURN && ex.y != 0 {
             mark_return_operands(in ck, inout returns, ex.x);
         }
