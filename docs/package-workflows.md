@@ -81,7 +81,7 @@ The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fe
 - `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
-The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. It refuses a release whose interface the compiler cannot export, among them a package that depends on `@vesper-std/sugar`.
+The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. It refuses a release whose interface the compiler cannot export.
 
 ## Offline resolution
 
