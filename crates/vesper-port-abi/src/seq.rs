@@ -48,6 +48,7 @@ fn native<T: Abi + 'static>() -> bool {
         || id == TypeId::of::<i64>()
         || id == TypeId::of::<usize>()
         || id == TypeId::of::<isize>()
+        || id == TypeId::of::<f32>()
         || id == TypeId::of::<f64>();
     builtin && core::mem::size_of::<T>() == T::STRIDE
 }
@@ -81,9 +82,6 @@ pub unsafe fn read_elem<T: Abi>(data: *const u8, i: usize) -> T {
             BYTE_STRIDE => T::get(&[u64::from(*at)]),
             HALF_STRIDE => T::get(&[u64::from(at.cast::<u16>().read_unaligned())]),
             QUARTER_STRIDE => T::get(&[u64::from(at.cast::<u32>().read_unaligned())]),
-            // Only the low half of the slot was written (little-endian
-            // targets put it first); never read the other four bytes.
-            WORD_BYTES if T::LOW_HALF => T::get(&[u64::from(at.cast::<u32>().read())]),
             _ => T::get(core::slice::from_raw_parts(at.cast::<u64>(), T::WORDS)),
         }
     }
@@ -731,6 +729,7 @@ mod tests {
     #[test]
     fn only_builtin_scalars_are_lent_in_place() {
         assert!(native::<u64>() && native::<u8>() && native::<u32>() && native::<f64>());
+        assert!(native::<f32>());
         assert!(!native::<bool>() && !native::<i32>() && !native::<(u64,)>());
     }
 
