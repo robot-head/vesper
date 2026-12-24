@@ -403,7 +403,8 @@ SugarAtom      ::= LowerIdent | Keyword | Punct | SugarHole
                  | '(' SugarAtom* ')' | '[' SugarAtom* ']' | '{' SugarAtom* '}' ;
 SugarHole      ::= HolePass? '$' LowerIdent ':' HoleSort
                  | '$' '..' LowerIdent ':' ( 'stmts' | 'scope' | 'args' | 'items' | 'pats' )
-                 | '$' '(' SugarAtom+ ')' Punct? ( '*' | '+' ) ;   (* repetition *)
+                 | '$' '(' SugarAtom+ ')' Punct? ( '*' | '+' )     (* repetition *)
+                 | '$' '(' SugarAtom+ ')' '?' ;                    (* optional group; no SugarHole inside *)
 HolePass       ::= 'in' | 'inout' | 'out' | 'sink' ;   (* omitted defaults to 'in' *)
 HoleSort       ::= 'ident' | 'pat' | 'ty' | 'expr' | 'expr_syntax' | 'tag_value'
                  | 'place' | 'block' | 'scope' ;
