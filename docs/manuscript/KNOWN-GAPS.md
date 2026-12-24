@@ -73,8 +73,10 @@ captures no `linear` value. `vesper run` and `vesper build`, native and
 `wasm32-wasip2`, execute the holes. In a package, `fill_ctor` of a constructor
 another module declares needs the types of its fields imported and a type name
 that only one module declares, and a module that declares or imports one of the
-hole names uses no holes. A Wasm module that uses holes is unoptimized and
-reclaims no heap. `reuse_hole` is missing.
+hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
+it a function resets the heap only when no argument can hold a hole or a
+callback and it performs no effect but `Fail` and host effects. `reuse_hole` is
+missing.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
