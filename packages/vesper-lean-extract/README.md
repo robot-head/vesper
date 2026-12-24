@@ -110,7 +110,9 @@ error; the first error ends the extraction. So is a function with a
 or that is mutually recursive with a function without one.
 
 A call that lends a `Slice` `inout` is written back into the sequence the
-slice views when the argument is a `ChunkSeq`, a range of one, or a `Slice`
-parameter. Any other slice argument is refused, as are slices of fixed arrays.
+slice views when the argument is a `ChunkSeq` or a fixed array, a range of
+one, or a `Slice` parameter. Any other slice argument is refused. A fixed
+array is a tuple in the model, so a slice of one is an `Array` holding its
+elements and a write-back rebuilds the tuple.
 A write through `try_set` on a slice is modeled in a function without effects
 and refused in one with them.
