@@ -689,8 +689,10 @@ const SUB_SLICE_LABEL: Str = "SubSlice";
 // `s[lo..hi]` of a `String` or `Str` (`StrOp::SubStr`, reached through
 // `SeqOp::SubSlice`): `str_sub_str`, which also faults off a char boundary.
 const SEQ_STR_SUB_STR: u64 = 65;
-// `swap(inout a, inout b)` of two `ChunkSeq` places (#4621): the form, then
-// each place as `body_swap_place` writes it.
+// `swap(inout a, inout b)` of two places holding a handle (a `ChunkSeq` or a
+// `Box`), two 8-byte integer element views or two structs (#4621): the form,
+// then each place as `body_swap_place` writes it, then the bytes of a struct
+// (0 for one word).
 const SEQ_SWAP: u64 = 66;
 const SWAP_LABEL: Str = "Swap";
 const SWAP_OPERANDS: u64 = 2;
@@ -708,8 +710,9 @@ const SEQ_POP_MEMORY: u64 = 68;
 
 // `String::clear`: the length word set to zero, as `str_op`'s `Clear`.
 const SEQ_STR_CLEAR: u64 = 69;
-// `replace(inout place, value)` of a `ChunkSeq` place: the form, then the
-// place as `body_swap_place` writes it; the new handle is the second operand.
+// `replace(inout place, value)` of a `ChunkSeq` or `Box` place: the form, then
+// the place as `body_swap_place` writes it; the new handle is the second
+// operand.
 const SEQ_REPLACE: u64 = 70;
 const REPLACE_LABEL: Str = "Replace";
 const REPLACE_OPERANDS: u64 = 2;
@@ -988,14 +991,19 @@ pub const INST_DISPATCH: u64 = 163;
 // A call that passes a function value to a function compiled to take one as a
 // record's address (`value_taking`). The words are a count, then for each such
 // argument its position, its value, what it names (`RECORD_CLOSURE` with the literal's
-// instruction, or `RECORD_FUNCTION` with 0), its capture count, its parameter
-// count, each parameter's name (captures first, a written one marked
-// `CAPTURE_LENT`), each one's lane, the result's lane and its graph as a
-// nested graph; then the call itself.
+// instruction, or `RECORD_FUNCTION` with the function's name), its capture
+// count, its parameter count, each parameter's name (captures first, a written
+// one marked `CAPTURE_LENT`), each one's lane, the result's lane, a
+// closure's graph as a nested graph and the count and tags of its `Fail`s
+// (a function, whose record calls it, has only the latter); then the call
+// itself.
 pub const INST_FN_ARGS: u64 = 167;
-// A call of a function value parameter of a `value_taking` function: the
-// operands are the value, a record's address, and the arguments. The one word
-// is the result's lane.
+// A call through a function value's record: a function value parameter of a
+// `value_taking` function, or one read from a struct field. The operands are
+// the value, the record's address, and the arguments. The words are the
+// result's lane, then the `inout` argument words of `INST_INOUT_CALL`, a
+// result storage size of 0 and the value's `Fail`s: their count, each one's
+// tag and, when there are any, how each is raised again.
 pub const INST_VALUE_CALL: u64 = 166;
 // An `Op::Data` of a struct that takes function values: each is a record of
 // `FN_FIELD_WORDS` words, the code's address and then the captured words, and
@@ -1122,7 +1130,7 @@ pub const WRITE_DROP_TREE: u64 = 2;
 // operand kind, followed by the raise descriptor when checked.
 pub const INST_RANGE_CAST: u64 = 132;
 // The byte between the parts of a dotted place name.
-const PLACE_DOT: u8 = 46;
+pub const PLACE_DOT: u8 = 46;
 
 // Sub-operations of `INST_FLOAT_UNARY` and 1-arg `CB_FLOAT_UNARY`.
 const FUN_FNEG: u64 = 1;
@@ -1440,15 +1448,15 @@ pub const STORE_AGGREGATE: u64 = 65536;
 
 // `Op::Data`'s operands: a header of name and count, then one
 // (field name, value) pair per field.
-const DATA_HEADER_WORDS: u64 = 2;
-const DATA_PAIR_WORDS: u64 = 2;
+pub const DATA_HEADER_WORDS: u64 = 2;
+pub const DATA_PAIR_WORDS: u64 = 2;
 // An `Op::Handle` row's alias count word, and the words of each alias pair
 // (nested name, the local it names): handlers.ves `HANDLE_ALIASES`.
 const HANDLE_ALIAS_COUNT: u64 = 3;
 const HANDLE_ALIAS_WORDS: u64 = 2;
 
 // `Op::Write`'s words: the place, the assignment operator, then the value.
-const WRITE_VALUE: u64 = 2;
+pub const WRITE_VALUE: u64 = 2;
 
 // Pattern word counts and table bitfields.
 const PAT_WILD_WORDS: u64 = 3;
@@ -2981,8 +2989,9 @@ impl Gen {
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
-            // A handled effect helper's `inout` sequence is the caller's local.
-            let sequence_inout = handler_inline
+            // The `inout` sequence of a callee expanded for its handler effects or
+            // its function parameter is the caller's local.
+            let sequence_inout = (handler_inline || fn_inline)
                 && pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_sequence(param_def)
@@ -3054,10 +3063,19 @@ impl Gen {
             self.site_inst,
             fi,
         );
+        let mut records = ChunkSeq::new[u64]();
+        for k in 0..n {
+            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+            if self.record_field_value(in h, self.program.op(inc(at))) {
+                records.push(u64_at(in ch.params, k));
+            }
+        }
         let outer_lane = self.fn_lane;
-        self.fn_lane = outer_lane || has_function;
+        self.fn_lane = outer_lane || has_function || !records.is_empty();
         swap(inout inner, inout self.fn_env);
+        swap(inout records, inout self.record_names);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        swap(inout records, inout self.record_names);
         swap(inout inner, inout self.fn_env);
         self.fn_lane = outer_lane;
         planned
@@ -3281,8 +3299,8 @@ impl Gen {
     }
 
     // Whether value `v` of the graph being planned is a function a struct
-    // field holds, read from it or through a local bound once to such a read:
-    // a record's address.
+    // field holds, read from it, through a local bound once to such a read or
+    // through a parameter an inlined call passed one to: a record's address.
     fn record_field_value(inout self, in h: Header, v: u64) -> bool {
         if !self.function_typed(in h, v) {
             return false;
@@ -3304,8 +3322,22 @@ impl Gen {
         if path.n != 0 {
             return self.struct_field_name(self.program.path_name(path_id, path.n -% 1));
         }
+        if self.body_record_name(f, self.program.op(i.a)) {
+            return true;
+        }
         let once = bound_once(in self.program, f, self.program.op(i.a));
         once != NONE64 && once != v && self.record_field_value(in h, once)
+    }
+
+    // Whether `name` is a parameter `record_names` lists, which graph `f`
+    // does not bind again.
+    fn body_record_name(in self, f: FnRow, name: u64) -> bool {
+        for k in 0..self.record_names.len() {
+            if u64_at(in self.record_names, k) == name {
+                return bound_once(in self.program, f, name) == NONE64;
+            }
+        }
+        false
     }
 
     // Whether `l` is the layout of a struct field of `fn` type.
@@ -3454,14 +3486,31 @@ impl Gen {
             return 0;
         }
         let mut count: u64 = 0;
+        // Each record's graph takes the call slots after the one before's.
+        let first = self.handle_base;
+        let mut base = first;
         for k in 0..self.program.op(inc(i.a)) {
             let pair = add(add(i.a, DATA_HEADER_WORDS), k *% DATA_PAIR_WORDS);
             let value = self.program.op(inc(pair));
             if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
                 continue;
             }
-            if !self.body_stored_record(in h, value, inout builtin_calls, inout records) {
+            let target = static_function_in(
+                in self.program,
+                in self.inline_by_name,
+                in self.fn_by_name,
+                self.fi,
+                in self.fn_env,
+                value,
+            );
+            self.handle_base = base;
+            let ok = self.body_stored_record(in h, value, inout builtin_calls, inout records);
+            self.handle_base = first;
+            if !ok {
                 return NONE64;
+            }
+            if target >= CLOSURE_TARGET {
+                base = add(base, self.closure_call_count(target));
             }
             count = inc(count);
         }
@@ -3505,8 +3554,9 @@ impl Gen {
         if field { value } else { NONE64 }
     }
 
-    // The operands of `INST_VALUE_CALL` and its word: the function value, then
-    // the scalar arguments, taken `in`, of a call with a scalar result.
+    // The operands of `INST_VALUE_CALL` and its words: the function value,
+    // then the arguments, after the result's lane as `body_inout_args` lists
+    // them, for a result that is a scalar or a sequence.
     fn body_value_call(
         inout self,
         in h: Header,
@@ -3514,20 +3564,40 @@ impl Gen {
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
-        if !self.body_scalar_type(i.ty) || !self.body_operand(in h, i.a, inout ops) {
+        if !self.body_value_type(i.ty) || !self.body_operand(in h, i.a, inout ops) {
             return false;
         }
-        for k in 0..self.program.op(inc(i.a)) {
-            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-            if self.program.op(at) != PASS_IN || !self.body_operand(in h, inc(at), inout ops) {
-                return false;
-            }
-            let ty = n32(u64_at(in h.vty, u64_at(in ops, inc(k))));
-            if !self.body_scalar_type(ty) {
+        let n = self.program.op(inc(i.a));
+        for k in 0..n {
+            if self.program.op(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)) == PASS_SINK {
                 return false;
             }
         }
+        let callee_ty = default_type(
+            inout self.ctx.types,
+            n32(u64_at(in h.vty, u64_at(in ops, 0))),
+        );
+        let row = self.ctx.types.node(callee_ty).r2;
+        let mut fails = self.take_words();
+        let (plain, _) = self.body_header_effects(callee_ty, false, false, inout fails);
+        if !plain || !self.body_record_row(row) {
+            return false;
+        }
         extra.push(self.body_lane(i.ty));
+        if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
+            return false;
+        }
+        // No result storage: the result is one word.
+        extra.push(0);
+        // The type's `Fail`s: the tag of each, then how each is raised again.
+        extra.push(fails.len());
+        for k in 0..fails.len() {
+            extra.push(self.body_fail_code(u64_at(in fails, k)));
+        }
+        if !fails.is_empty() && !self.body_reraise(in h, in fails, inout extra) {
+            return false;
+        }
+        self.recycle_words(sink fails);
         true
     }
 
@@ -3599,11 +3669,13 @@ impl Gen {
         count
     }
 
-    // What the function value `v` names and the graph its record's code runs:
-    // the entry of `INST_FN_ARGS` after the value. Every capture, parameter and
-    // result is a scalar, and the graph holds no closure, handler or `?`. The
-    // calls of a closure passed to a call are listed with the caller's; those
-    // of a `stored` one are not, so it has none.
+    // What the function value `v` names and the code its record holds: the
+    // entry of `INST_FN_ARGS` after the value. A named function is called
+    // (`body_function_record`). A closure's graph is the record's code: every
+    // capture, parameter and result is a scalar, and the graph holds no
+    // closure, handler or `?`. Its calls take the slots from `handle_base`,
+    // listed with those of the instruction that passes or stores it. A struct
+    // holds only scalar captures of a `stored` one.
     fn body_record(
         inout self,
         in h: Header,
@@ -3639,27 +3711,23 @@ impl Gen {
         }
         let f = self.program.function(fi);
         let ch = self.body_header(f);
-        let mut own = ch.params.len();
-        if closure {
-            let inst = self.program.inst(x);
-            let ty = default_type(inout self.ctx.types, inst.ty);
-            let node = self.ctx.types.node(ty);
-            if node.kind != TyKind::Fn || widen_u64(node.n) > own {
-                return false;
-            }
-            // A record's code is given no handlers.
-            let row = self.ctx.types.row(node.r2);
-            if row.n != 0 || row.tail != 0 {
-                return false;
-            }
-            own = widen_u64(node.n);
-        } else {
-            let effects = function_effects(in self.program, in self.ctx, f);
-            let row = self.ctx.types.row(effects);
-            if row.n != 0 || row.tail != 0 {
-                return false;
-            }
+        if !closure {
+            return self.body_function_record(f, in ch, n32(target -% 1), inout records);
         }
+        let inst = self.program.inst(x);
+        let ty = default_type(inout self.ctx.types, inst.ty);
+        let node = self.ctx.types.node(ty);
+        if node.kind != TyKind::Fn || widen_u64(node.n) > ch.params.len() {
+            return false;
+        }
+        // A closure's record code is given no handlers: its `Fail`s are its
+        // own, which it hands back as a named function's record does.
+        let mut fails = self.take_words();
+        let (plain_row, _) = self.body_header_effects(ty, false, false, inout fails);
+        if !plain_row || !self.body_fail_row(node.r2) {
+            return false;
+        }
+        let own = widen_u64(node.n);
         let captured = ch.params.len() -% own;
         if stored && !self.body_held_captures(in ch, captured) {
             self.why = why_of(WHY_HELD_CAPTURE, 0);
@@ -3680,23 +3748,12 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let op = self.program.inst(add(row.i0, ii)).op;
-                // A named function's own calls are not listed either.
-                if op == Op::Closure
-                    || op == Op::Handle
-                    || op == Op::Try
-                    || (op == Op::Call && (!closure || stored))
-                {
+                if op == Op::Closure || op == Op::Handle || op == Op::Try {
                     return false;
                 }
             }
         }
-        records.push(
-            if closure {
-                RECORD_CLOSURE
-            } else {
-                RECORD_FUNCTION
-            }
-        );
+        records.push(RECORD_CLOSURE);
         records.push(x);
         records.push(captured);
         records.push(own);
@@ -3711,17 +3768,158 @@ impl Gen {
             records.push(self.body_lane(n32(u64_at(in ch.pty, k))));
         }
         records.push(self.body_lane(ch.result));
+        // The graph raises to the record code's own exits: the enclosing
+        // graph's `Fail`s and handlers are not in scope where it is called.
+        let mut top = self.body_header(f);
+        top.fails.clear();
+        top.fails.extend(in fails.as_slice());
         let mut inner = ChunkSeq::new[u64]();
         swap(inout inner, inout self.fn_env);
+        let mut outer = ChunkSeq::new[u64]();
+        swap(inout outer, inout self.record_names);
+        let mut handlers = ChunkSeq::new[u64]();
+        swap(inout handlers, inout self.hstack);
         let planned = self.body_nested(
             fi,
             self.handle_base,
-            in h,
+            in top,
             inout builtin_calls,
             inout records,
         );
+        swap(inout handlers, inout self.hstack);
+        swap(inout outer, inout self.record_names);
         swap(inout inner, inout self.fn_env);
+        // Then the tag of each of the closure's `Fail`s.
+        records.push(fails.len());
+        for k in 0..fails.len() {
+            records.push(self.body_fail_code(u64_at(in fails, k)));
+        }
+        self.recycle_words(sink fails);
         planned
+    }
+
+    // The record of the function named `name`, whose header is `ch`: its code
+    // calls the compiled function, so only the values it is called with and
+    // returns have to be ones a call through a record passes. Its graph is
+    // empty.
+    fn body_function_record(
+        inout self,
+        f: FnRow,
+        in ch: Header,
+        name: u32,
+        inout records: ChunkSeq[u64],
+    ) -> bool {
+        let row = function_effects(in self.program, in self.ctx, f);
+        if !ch.plain || !self.body_record_row(row) || !self.body_value_type(ch.result) {
+            return false;
+        }
+        let mut lanes = self.take_words();
+        for k in 0..ch.params.len() {
+            let lane = self.body_param_lane(n32(u64_at(in ch.pty, k)), u64_at(in ch.ppass, k));
+            if lane == 0 {
+                return false;
+            }
+            lanes.push(lane);
+        }
+        records.push(RECORD_FUNCTION);
+        records.push(widen_u64(name));
+        records.push(0);
+        records.push(ch.params.len());
+        for k in 0..ch.params.len() {
+            records.push(u64_at(in ch.params, k));
+        }
+        records.extend(in lanes.as_slice());
+        self.recycle_words(sink lanes);
+        records.push(self.body_lane(ch.result));
+        // In place of a graph, the tag of each of the function's `Fail`s.
+        records.push(ch.fails.len());
+        for k in 0..ch.fails.len() {
+            records.push(self.body_fail_code(u64_at(in ch.fails, k)));
+        }
+        true
+    }
+
+    // Whether row `row` is closed and names only unlabelled `Fail`s.
+    fn body_fail_row(in self, row: u32) -> bool {
+        let r = self.ctx.types.row(row);
+        if r.tail != 0 {
+            return false;
+        }
+        for k in 0..widen_u64(r.n) {
+            let effect = self.ctx.types.effect_at(add(widen_u64(r.a), k));
+            if effect.name != self.ops.fail_ || effect.n != 1 || effect.label != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Whether a call through a function value's record can pass on the
+    // effects of row `row`: unlabelled `Fail`s, and effects the compiled
+    // function takes nothing for, which no handler in scope takes.
+    fn body_record_row(in self, row: u32) -> bool {
+        let r = self.ctx.types.row(row);
+        if r.tail != 0 {
+            return false;
+        }
+        for k in 0..widen_u64(r.n) {
+            let effect = self.ctx.types.effect_at(add(widen_u64(r.a), k));
+            let fails = effect.name == self.ops.fail_ && effect.n == 1 && effect.label == 0;
+            let passive = effect.n == 0
+                && !self.effect_in_scope(effect.name)
+                && !self.is_session_effect(effect.name);
+            if !fails && !passive {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The tag a call through a record gives a failure of the `Fail` instance
+    // `instance`: a hash of the error type's name, so that a record's code
+    // and a call agree whatever order their rows list their errors in. Never
+    // 0, the tag of no failure.
+    fn body_fail_code(in self, instance: u64) -> u64 {
+        let text = self.body_type_text(n32(instance & FAIL_NAME_MASK));
+        let mut hash = FNV_OFFSET;
+        for k in 0..text.len() {
+            match text.try_get(k) {
+                Option::Some(byte) => {
+                    hash = (hash ^ widen_u64(byte)) *% FNV_PRIME;
+                },
+                Option::None => {},
+            }
+        }
+        if hash == 0 { 1 } else { hash }
+    }
+
+    fn body_type_text(in self, t: u32) -> ChunkSeq[u8] {
+        let mut text = ChunkSeq::new[u8]();
+        display(in self.ctx.types, in self.ctx.names, t, inout text);
+        text
+    }
+
+    // The lane in which a call through a record passes a parameter of type
+    // `t` taken `pass`: an `inout` one or a struct is the address of its
+    // storage. 0 for one such a call does not pass.
+    fn body_param_lane(inout self, t: u32, pass: u64) -> u64 {
+        let d = default_type(inout self.ctx.types, t);
+        let value = self.body_value_type(d);
+        let aggregate = !value && self.body_lane(d) == LANE_PRODUCT && !self.body_is_slice(d);
+        if (pass != PASS_IN && pass != PASS_INOUT) || (!value && !aggregate) {
+            0
+        } else if aggregate || pass == PASS_INOUT {
+            LANE_I64
+        } else {
+            self.body_lane(d)
+        }
+    }
+
+    // Whether a call through a record passes a value of type `t`: a register
+    // scalar, or a sequence as its header's handle.
+    fn body_value_type(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        self.body_scalar_type(d) || self.body_is_sequence(d)
     }
 
     // Whether the instruction being planned is an indirect call of a closure
@@ -5490,7 +5688,8 @@ impl Gen {
 
     // A `Box(x)` pattern over a box of type `t` (`bind_ir`,
     // `pattern_condition`): PNODE_BOX, the bytes a bound aggregate is
-    // copied to fresh storage (0 for a word), the inner lane, then the
+    // copied to fresh storage (0 for a word), the inner lane (with
+    // `LANE_PLACE` when the binding is a word of the box itself), then the
     // inner node. A `Shared` holds a binding or `_`; a `Box` holds a
     // binding, a literal, a tuple or a constructor. The words after `p`'s
     // end, or NONE64.
@@ -5533,13 +5732,13 @@ impl Gen {
         if lane != LANE_I64 && lane != LANE_PRODUCT {
             return NONE64;
         }
-        // A `match inout` through a box stays with the walk: its arms'
-        // names would be the box's own storage (§4.3).
-        if place {
+        // Under `Box(inout x)` or `match inout`, the arm's names are the
+        // box's own storage (§4.3), so an aggregate is not copied out.
+        if place && shared {
             return NONE64;
         }
         let mut copy: u64 = 0;
-        if lane == LANE_PRODUCT {
+        if lane == LANE_PRODUCT && !place {
             copy = self.body_product_size(inner);
             if copy == 0 || copy % WORD_BYTES != 0 {
                 return NONE64;
@@ -5575,9 +5774,17 @@ impl Gen {
                 }
             }
         }
+        // A box whose storage is written through is one the scrutinee keeps.
+        if place && binding != NONE64 && node != PNODE_BORROWED_BOX {
+            return NONE64;
+        }
         o.push(node);
         o.push(copy);
-        o.push(lane);
+        if place && binding != NONE64 && lane != LANE_PRODUCT {
+            o.push(lane | LANE_PLACE);
+        } else {
+            o.push(lane);
+        }
         let outer = self.consumed_box;
         self.consumed_box = binding != NONE64 && node == PNODE_BOX;
         let after = self.body_pattern(in h, sub, inner, binding, false, false, place, inout o);
@@ -8025,8 +8232,9 @@ impl Gen {
         } else if i.op == Op::Indirect && self.site_target != 0 {
             // `invoke_tag` with one target (#5717): a direct call of the
             // function, in a dispatch block. Its arguments are scalars read
-            // `in`, and it writes no stored result. A target that fails is
-            // called as a `fail_only` callee is, its failure raised again.
+            // `in` or lent `inout` as a direct call lends them, and it writes
+            // no stored result. A target that fails is called as a
+            // `fail_only` callee is, its failure raised again.
             kind = INST_CALL;
             indirect = true;
             callee_value = self.body_value(in h, self.program.op(i.a));
@@ -8054,9 +8262,6 @@ impl Gen {
             let product = self.body_lane(i.ty) == LANE_PRODUCT;
             extra.push(call);
             if self.body_has_inout(i, n) {
-                if may_fail {
-                    return false;
-                }
                 kind = INST_INOUT_CALL;
                 if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                     return false;
@@ -8356,6 +8561,7 @@ impl Gen {
                 && kind != INST_SESSION_PARK
                 && kind != INST_RESUME
                 && kind != INST_CLOSURE_CALL
+                && kind != INST_VALUE_CALL
                 && kind != INST_DISPATCH
                 && kind != INST_ATOMIC
                 && kind != INST_SHARED
@@ -8814,10 +9020,17 @@ impl Gen {
             let (word_stride, word_lane) = self.body_loaded_elem(receiver, true);
             let mut stride = word_stride;
             let mut lane = word_lane;
+            // A view of a `Box` element names the word holding its block's
+            // address. A `Box[dyn]` is not one word.
+            let view = u64_at(in self.fused, add(fused, FUSED_VIEW)) != 0;
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            if stride == 0 && view && self.is_box(elem) && !self.body_box_dyn(elem) {
+                stride = STRIDE_WORD;
+                lane = LANE_I64;
+            }
             if stride == 0 {
                 // A struct or tuple element: the arm's
                 // bind copies it (`seq_load_elem`).
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
                 if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
@@ -9134,13 +9347,17 @@ impl Gen {
             return self.body_receiver_steps(in h, i, l, inout extra);
         }
         let swap_struct = !slice && !chunk && self.body_lane(receiver) == LANE_PRODUCT;
+        // A `Box` place holds one word, its handle, as a sequence's does.
+        let handle = chunk || self.is_box(receiver);
+        // An 8-byte integer element is swapped through its two views.
+        let word = self.body_integer_field(receiver);
         if n == SWAP_OPERANDS
-            && (chunk || swap_struct)
+            && (handle || swap_struct || word)
             && self.ctx.names.spells(label, in SWAP_LABEL.as_bytes())
         {
             // `swap(inout a, inout b)` of two places (`seq_place_primitive`):
-            // sequence handles, or structs exchanged as bytes; each place a
-            // local or a field of one.
+            // sequence or box handles, 8-byte integer elements, or structs
+            // exchanged as bytes; each place a local or a field of one.
             if kept != 0 {
                 return false;
             }
@@ -9161,7 +9378,7 @@ impl Gen {
             extra.push(size);
             return true;
         }
-        if (chunk || swap_struct)
+        if (handle || swap_struct)
             && n == REPLACE_OPERANDS
             && self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
         {
@@ -9704,8 +9921,9 @@ impl Gen {
             | (receiver << SEQ_WHY_RECEIVER_SHIFT)
     }
 
-    // Whether value `v` is an argument a direct call of a program function
-    // borrows with `pass` (#2829): a struct or slice place, lent its address.
+    // Whether value `v` is an argument a direct call of a program function,
+    // or a call of a function value, borrows with `pass` (#2829): a struct or
+    // slice place, lent its address.
     // A value nothing uses is lent to no one: the inliner substitutes the
     // callee's `inout` parameter with the place and leaves its read dead.
     fn body_call_lends(in self, v: u64, pass: u64) -> bool {
@@ -9720,7 +9938,10 @@ impl Gen {
             for ii in 0..row.ic {
                 let at = add(row.i0, ii);
                 let i = self.program.inst(at);
-                if i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))).is_none() {
+                // A call through a function value lends as a direct one does.
+                let lends = i.op == Op::Indirect
+                    || (i.op == Op::Call && self.foreign.row(n32(self.program.op(i.a))).is_none());
+                if lends {
                     for k in 0..self.program.op(inc(i.a)) {
                         let arg_at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
                         if self.program.op(arg_at) == pass && self.program.op(inc(arg_at)) == v {
@@ -11879,18 +12100,44 @@ impl Gen {
                 {
                     return false;
                 }
-                if i.op == Op::Closure {
-                    let aliases = inc(i.a);
-                    for j in 0..self.program.op(aliases) {
-                        let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
-                        if self.program.op(inc(at)) == name {
-                            return false;
-                        }
-                    }
+                if i.op == Op::Closure && self.body_captures(add(row.i0, ii), name) {
+                    return false;
                 }
             }
         }
         true
+    }
+
+    // Whether the closure that instruction `x` makes captures the local `name`
+    // of its caller. The instruction's alias pairs name every local in scope,
+    // so the captures are its graph's leading parameters.
+    fn body_captures(inout self, x: u64, name: u64) -> bool {
+        let i = self.program.inst(x);
+        let graph = closure_graph_of(in self.program, in self.ctx.names, x);
+        if graph == NONE64 || graph >= self.program.fn_count() {
+            return true;
+        }
+        let header = self.body_header(self.program.function(graph));
+        let ty = default_type(inout self.ctx.types, i.ty);
+        let node = self.ctx.types.node(ty);
+        if node.kind != TyKind::Fn || widen_u64(node.n) > header.params.len() {
+            return true;
+        }
+        let aliases = inc(i.a);
+        for k in 0..(header.params.len() -% widen_u64(node.n)) {
+            let captured = u64_at(in header.params, k);
+            let mut outer = captured;
+            for j in 0..self.program.op(aliases) {
+                let at = add(inc(aliases), j *% ALIAS_PAIR_WORDS);
+                if self.program.op(at) == captured {
+                    outer = self.program.op(inc(at));
+                }
+            }
+            if outer == name {
+                return true;
+            }
+        }
+        false
     }
 
     // Whether graph `f` assigns to the local `name` or a field of it, which
@@ -11985,7 +12232,10 @@ impl Gen {
                 extra.push(0);
                 return true;
             }
-            if !self.body_seq_type(local_ty) {
+            if !self.body_seq_type(local_ty)
+                && !self.body_is_box(local_ty)
+                && self.body_view_stride(l) != STRIDE_WORD
+            {
                 return false;
             }
             extra.push(SWAP_LOCAL);
@@ -13691,6 +13941,7 @@ impl Gen {
         self.fi = fi;
         let f = self.program.function(fi);
         self.fn_env = ChunkSeq::new[u64]();
+        self.record_names = ChunkSeq::new[u64]();
         self.fn_lane = false;
         let h = self.body_header(f);
         self.denorm = h.denorm;
