@@ -1,0 +1,693 @@
+// Algebraic random-access and durable block/file storage (`linear effect Storage`),
+// linear `StorageFile` token, and deterministic crash-consistency `MemoryStorage`
+// handler with power-loss rollback and fault injection.
+use self::{
+    IoError,
+    already_exists,
+    copy_bytes,
+    eq_bytes,
+    invalid_input,
+    io_error,
+    is_a_directory,
+    not_a_directory,
+    not_found,
+    other,
+    permission_denied,
+    unexpected_eof,
+    unsupported,
+    write_zero,
+};
+
+const DIRECT_ALIGNMENT_BYTES: u64 = 4096;
+const DIRECT_ALIGNMENT_MASK: u64 = 4095;
+
+pub copy struct StorageOpenFlags {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub create_new: bool,
+    pub truncate: bool,
+    pub direct: bool,
+}
+
+impl Eq for StorageOpenFlags {}
+
+pub fn storage_open_read() -> StorageOpenFlags {
+    StorageOpenFlags {
+        read: true,
+        write: false,
+        create: false,
+        create_new: false,
+        truncate: false,
+        direct: false,
+    }
+}
+
+pub fn storage_open_rw_create() -> StorageOpenFlags {
+    StorageOpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        create_new: false,
+        truncate: false,
+        direct: false,
+    }
+}
+
+pub fn storage_open_direct_rw(create: bool) -> StorageOpenFlags {
+    StorageOpenFlags {
+        read: true,
+        write: true,
+        create,
+        create_new: false,
+        truncate: false,
+        direct: true,
+    }
+}
+
+pub linear struct StorageFile {
+    token: u64,
+}
+
+pub fn storage_file_from_token(token: u64) -> StorageFile {
+    StorageFile { token }
+}
+
+pub fn storage_file_token(in file: StorageFile) -> u64 {
+    file.token
+}
+
+pub fn storage_file_consume(sink file: StorageFile) -> u64 {
+    let StorageFile { token } = file;
+    token
+}
+
+pub linear effect Storage {
+    fn open(in path: Slice[u8], flags: StorageOpenFlags) -> Result[StorageFile, IoError];
+    fn open_dir(in path: Slice[u8]) -> Result[StorageFile, IoError];
+    fn close(sink file: StorageFile) -> Result[Unit, IoError];
+    fn read_at(inout file: StorageFile, offset: u64, inout dst: Slice[u8]) -> Result[u64, IoError];
+    fn write_at(inout file: StorageFile, offset: u64, in src: Slice[u8]) -> Result[u64, IoError];
+    fn sync_all(inout file: StorageFile) -> Result[Unit, IoError];
+    fn sync_data(inout file: StorageFile) -> Result[Unit, IoError];
+    fn set_len(inout file: StorageFile, size: u64) -> Result[Unit, IoError];
+    fn length(in file: StorageFile) -> Result[u64, IoError];
+    fn try_lock_exclusive(inout file: StorageFile) -> Result[bool, IoError];
+    fn make_dir(in path: Slice[u8]) -> Result[Unit, IoError];
+    fn remove(in path: Slice[u8]) -> Result[Unit, IoError];
+    fn direct_io_available() -> bool;
+    fn syncs_directories() -> bool;
+}
+
+pub fn storage_read_exact_at(
+    inout file: StorageFile,
+    offset: u64,
+    inout dst: Slice[u8],
+) eff [Storage, Fail[IoError]] {
+    let total = dst.len();
+    let mut done: u64 = 0;
+    while done < total {
+        match Storage::read_at(inout file, offset +% done, inout dst[done..total]) {
+            Result::Ok(got) => {
+                if got == 0 {
+                    return Fail::raise(io_error(unexpected_eof(), 0));
+                }
+                done = done +% got;
+            },
+            Result::Err(e) => return Fail::raise(e),
+        }
+    }
+}
+
+pub fn storage_write_all_at(
+    inout file: StorageFile,
+    offset: u64,
+    in src: Slice[u8],
+) eff [Storage, Fail[IoError]] {
+    let total = src.len();
+    let mut done: u64 = 0;
+    while done < total {
+        match Storage::write_at(inout file, offset +% done, in src[done..total]) {
+            Result::Ok(wrote) => {
+                if wrote == 0 {
+                    return Fail::raise(io_error(write_zero(), 0));
+                }
+                done = done +% wrote;
+            },
+            Result::Err(e) => return Fail::raise(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `MemoryStorage` handler with durable/working crash snapshots.
+
+struct MemStorageEntry {
+    active: bool,
+    durable_exists: bool,
+    is_dir: bool,
+    path: ChunkSeq[u8],
+    working: ChunkSeq[u8],
+    durable: ChunkSeq[u8],
+    locked_by: Option[u64],
+}
+
+struct MemStorageHandle {
+    active: bool,
+    entry_index: u64,
+    can_read: bool,
+    can_write: bool,
+    direct: bool,
+    is_dir: bool,
+}
+
+pub struct MemoryStorage {
+    entries: ChunkSeq[MemStorageEntry],
+    handles: ChunkSeq[MemStorageHandle],
+    direct_supported: bool,
+    dir_sync_supported: bool,
+    fault_countdown: Option[u64],
+}
+
+pub fn memory_storage_new() -> MemoryStorage {
+    MemoryStorage {
+        entries: ChunkSeq::new[MemStorageEntry](),
+        handles: ChunkSeq::new[MemStorageHandle](),
+        direct_supported: true,
+        dir_sync_supported: true,
+        fault_countdown: Option::None,
+    }
+}
+
+pub fn memory_storage_set_direct(inout store: MemoryStorage, enabled: bool) {
+    store.direct_supported = enabled;
+}
+
+pub fn memory_storage_inject_fault_after(inout store: MemoryStorage, ops_before_fault: u64) {
+    store.fault_countdown = Option::Some(ops_before_fault);
+}
+
+pub fn memory_storage_clear_faults(inout store: MemoryStorage) {
+    store.fault_countdown = Option::None;
+}
+
+// Simulate sudden power loss: close all open descriptors, release file locks,
+// and roll every file back to its last `sync_all` / `sync_data` snapshot.
+pub fn memory_storage_simulate_crash(inout store: MemoryStorage) {
+    for i in 0..store.handles.len() {
+        if let Option::Some(h) = store.handles.try_get_mut(i) {
+            h.active = false;
+        }
+    }
+    for i in 0..store.entries.len() {
+        if let Option::Some(entry) = store.entries.try_get_mut(i) {
+            entry.locked_by = Option::None;
+            if entry.durable_exists {
+                entry.active = true;
+                if !entry.is_dir {
+                    entry.working = copy_bytes(in entry.durable.as_slice());
+                }
+            } else {
+                entry.active = false;
+                entry.working.clear();
+            }
+        }
+    }
+}
+
+pub fn memory_storage_durable_bytes(
+    in store: MemoryStorage,
+    in path: Str,
+) -> Option[ChunkSeq[u8]] {
+    let pb = path.as_bytes();
+    for i in 0..store.entries.len() {
+        if let Option::Some(entry) = store.entries.try_get(i) {
+            if entry.durable_exists && !entry.is_dir && eq_bytes(in entry.path.as_slice(), in pb) {
+                return Option::Some(copy_bytes(in entry.durable.as_slice()));
+            }
+        }
+    }
+    Option::None
+}
+
+fn check_fault(inout store: MemoryStorage) -> Option[IoError] {
+    match store.fault_countdown {
+        Option::Some(remaining) => {
+            if remaining == 0 {
+                return Option::Some(io_error(other(), 0));
+            }
+            store.fault_countdown = Option::Some(remaining -% 1);
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn find_storage_entry(in store: MemoryStorage, in path: Slice[u8]) -> Option[u64] {
+    for i in 0..store.entries.len() {
+        if let Option::Some(entry) = store.entries.try_get(i) {
+            if entry.active && eq_bytes(in entry.path.as_slice(), in path) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn is_direct_aligned(offset: u64, len: u64) -> bool {
+    (offset & DIRECT_ALIGNMENT_MASK) == 0
+        && len >= DIRECT_ALIGNMENT_BYTES
+        && (len & DIRECT_ALIGNMENT_MASK) == 0
+}
+
+fn mem_storage_open(
+    inout store: MemoryStorage,
+    in path: Slice[u8],
+    flags: StorageOpenFlags,
+) -> Result[StorageFile, IoError] {
+    if path.is_empty() || (!flags.read && !flags.write) {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if flags.direct && !store.direct_supported {
+        return Result::Err(io_error(unsupported(), 0));
+    }
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    let entry_idx = match find_storage_entry(in store, in path) {
+        Option::Some(idx) => {
+            if let Option::Some(existing) = store.entries.try_get_mut(idx) {
+                if existing.is_dir {
+                    return Result::Err(io_error(is_a_directory(), 0));
+                }
+                if flags.create_new {
+                    return Result::Err(io_error(already_exists(), 0));
+                }
+                if flags.truncate {
+                    if !flags.write {
+                        return Result::Err(io_error(permission_denied(), 0));
+                    }
+                    existing.working.clear();
+                }
+            }
+            idx
+        },
+        Option::None => {
+            if !flags.create && !flags.create_new {
+                return Result::Err(io_error(not_found(), 0));
+            }
+            let idx = store.entries.len();
+            store.entries.push(MemStorageEntry {
+                active: true,
+                durable_exists: false,
+                is_dir: false,
+                path: copy_bytes(in path),
+                working: ChunkSeq::new[u8](),
+                durable: ChunkSeq::new[u8](),
+                locked_by: Option::None,
+            });
+            idx
+        },
+    };
+    let token = store.handles.len();
+    store.handles.push(MemStorageHandle {
+        active: true,
+        entry_index: entry_idx,
+        can_read: flags.read,
+        can_write: flags.write,
+        direct: flags.direct,
+        is_dir: false,
+    });
+    Result::Ok(storage_file_from_token(token))
+}
+
+fn mem_storage_open_dir(
+    inout store: MemoryStorage,
+    in path: Slice[u8],
+) -> Result[StorageFile, IoError] {
+    if path.is_empty() {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let Option::Some(idx) = find_storage_entry(in store, in path) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if let Option::Some(entry) = store.entries.try_get(idx) {
+        if !entry.is_dir {
+            return Result::Err(io_error(not_a_directory(), 0));
+        }
+    }
+    let token = store.handles.len();
+    store.handles.push(MemStorageHandle {
+        active: true,
+        entry_index: idx,
+        can_read: true,
+        can_write: false,
+        direct: false,
+        is_dir: true,
+    });
+    Result::Ok(storage_file_from_token(token))
+}
+
+fn mem_storage_close(inout store: MemoryStorage, sink file: StorageFile) -> Result[Unit, IoError] {
+    let slot_id = storage_file_consume(sink file);
+    let mut entry_to_unlock: Option[u64] = Option::None;
+    match store.handles.try_get_mut(slot_id) {
+        Option::Some(h) => {
+            if !h.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            h.active = false;
+            entry_to_unlock = Option::Some(h.entry_index);
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    }
+    if let Option::Some(eidx) = entry_to_unlock {
+        if let Option::Some(entry) = store.entries.try_get_mut(eidx) {
+            if entry.locked_by == Option::Some(slot_id) {
+                entry.locked_by = Option::None;
+            }
+        }
+    }
+    Result::Ok(())
+}
+
+fn mem_storage_read_at(
+    inout store: MemoryStorage,
+    inout file: StorageFile,
+    offset: u64,
+    inout dst: Slice[u8],
+) -> Result[u64, IoError] {
+    let slot_id = storage_file_token(in file);
+    let (entry_idx, direct) = match store.handles.try_get(slot_id) {
+        Option::Some(h) => {
+            if !h.active || h.is_dir || !h.can_read {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            (h.entry_index, h.direct)
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    if direct && !is_direct_aligned(offset, dst.len()) {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    match store.entries.try_get(entry_idx) {
+        Option::Some(entry) => {
+            if offset >= entry.working.len() {
+                return Result::Ok(0);
+            }
+            let avail = entry.working.len() -% offset;
+            let count = if avail < dst.len() { avail } else { dst.len() };
+            for i in 0..count {
+                let b = entry.working.try_get(offset +% i).unwrap_or(0);
+                let _ = dst.try_set(i, b);
+            }
+            Result::Ok(count)
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn mem_storage_write_at(
+    inout store: MemoryStorage,
+    inout file: StorageFile,
+    offset: u64,
+    in src: Slice[u8],
+) -> Result[u64, IoError] {
+    let slot_id = storage_file_token(in file);
+    let (entry_idx, direct) = match store.handles.try_get(slot_id) {
+        Option::Some(h) => {
+            if !h.active || h.is_dir || !h.can_write {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            (h.entry_index, h.direct)
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if src.is_empty() {
+        return Result::Ok(0);
+    }
+    if direct && !is_direct_aligned(offset, src.len()) {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    match store.entries.try_get_mut(entry_idx) {
+        Option::Some(entry) => {
+            let end = offset +% src.len();
+            if end > entry.working.len() {
+                entry.working.resize(end, 0);
+            }
+            for i in 0..src.len() {
+                let _ = entry.working.try_set(offset +% i, src.try_get(i).unwrap_or(0));
+            }
+            Result::Ok(src.len())
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn mem_storage_sync(
+    inout store: MemoryStorage,
+    inout file: StorageFile,
+) -> Result[Unit, IoError] {
+    let slot_id = storage_file_token(in file);
+    let (entry_idx, is_dir) = match store.handles.try_get(slot_id) {
+        Option::Some(h) => {
+            if !h.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            (h.entry_index, h.is_dir)
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    if is_dir {
+        for i in 0..store.entries.len() {
+            if let Option::Some(entry) = store.entries.try_get_mut(i) {
+                if entry.active {
+                    entry.durable_exists = true;
+                }
+            }
+        }
+        return Result::Ok(());
+    }
+    match store.entries.try_get_mut(entry_idx) {
+        Option::Some(entry) => {
+            entry.durable_exists = true;
+            entry.durable = copy_bytes(in entry.working.as_slice());
+            Result::Ok(())
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn mem_storage_set_len(
+    inout store: MemoryStorage,
+    inout file: StorageFile,
+    size: u64,
+) -> Result[Unit, IoError] {
+    let slot_id = storage_file_token(in file);
+    let entry_idx = match store.handles.try_get(slot_id) {
+        Option::Some(h) => {
+            if !h.active || h.is_dir || !h.can_write {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            h.entry_index
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    match store.entries.try_get_mut(entry_idx) {
+        Option::Some(entry) => {
+            if size < entry.working.len() {
+                entry.working.truncate(size);
+            } else if size > entry.working.len() {
+                entry.working.resize(size, 0);
+            }
+            Result::Ok(())
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn mem_storage_length(in store: MemoryStorage, in file: StorageFile) -> Result[u64, IoError] {
+    let slot_id = storage_file_token(in file);
+    let entry_idx = match store.handles.try_get(slot_id) {
+        Option::Some(h) => {
+            if !h.active || h.is_dir {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            h.entry_index
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match store.entries.try_get(entry_idx) {
+        Option::Some(entry) => Result::Ok(entry.working.len()),
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn mem_storage_lock(
+    inout store: MemoryStorage,
+    inout file: StorageFile,
+) -> Result[bool, IoError] {
+    let slot_id = storage_file_token(in file);
+    let entry_idx = match store.handles.try_get(slot_id) {
+        Option::Some(h) => {
+            if !h.active || h.is_dir {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            h.entry_index
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match store.entries.try_get_mut(entry_idx) {
+        Option::Some(entry) => match entry.locked_by {
+            Option::None => {
+                entry.locked_by = Option::Some(slot_id);
+                Result::Ok(true)
+            },
+            Option::Some(holder) => Result::Ok(holder == slot_id),
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn mem_storage_make_dir(inout store: MemoryStorage, in path: Slice[u8]) -> Result[Unit, IoError] {
+    if path.is_empty() {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    if let Option::Some(idx) = find_storage_entry(in store, in path) {
+        return match store.entries.try_get(idx) {
+            Option::Some(entry) => {
+                if entry.is_dir {
+                    Result::Ok(())
+                } else {
+                    Result::Err(io_error(already_exists(), 0))
+                }
+            },
+            Option::None => Result::Ok(()),
+        };
+    }
+    store.entries.push(MemStorageEntry {
+        active: true,
+        durable_exists: true,
+        is_dir: true,
+        path: copy_bytes(in path),
+        working: ChunkSeq::new[u8](),
+        durable: ChunkSeq::new[u8](),
+        locked_by: Option::None,
+    });
+    Result::Ok(())
+}
+
+fn mem_storage_remove(inout store: MemoryStorage, in path: Slice[u8]) -> Result[Unit, IoError] {
+    if path.is_empty() {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    let Option::Some(idx) = find_storage_entry(in store, in path) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if let Option::Some(entry) = store.entries.try_get_mut(idx) {
+        entry.active = false;
+        entry.durable_exists = false;
+        entry.working.clear();
+        entry.durable.clear();
+    }
+    Result::Ok(())
+}
+
+pub fn with_memory_storage[T: mod affine, e: eff](
+    sink initial: MemoryStorage,
+    inout task: fn() -> T eff [Storage, e],
+) -> (T, MemoryStorage) eff [e] {
+    handle Storage state store = initial in {
+        task()
+    } with {
+        return (value, store) => (value, store),
+        open(path, flags, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_open(inout next, in path, flags);
+            resume(res, sink next)
+        },
+        open_dir(path, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_open_dir(inout next, in path);
+            resume(res, sink next)
+        },
+        close(file, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_close(inout next, sink file);
+            resume(res, sink next)
+        },
+        read_at(file, offset, dst, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_read_at(inout next, inout file, offset, inout dst);
+            resume(res, sink next)
+        },
+        write_at(file, offset, src, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_write_at(inout next, inout file, offset, in src);
+            resume(res, sink next)
+        },
+        sync_all(file, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_sync(inout next, inout file);
+            resume(res, sink next)
+        },
+        sync_data(file, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_sync(inout next, inout file);
+            resume(res, sink next)
+        },
+        set_len(file, size, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_set_len(inout next, inout file, size);
+            resume(res, sink next)
+        },
+        length(file, store, resume) => {
+            let res = mem_storage_length(in store, in file);
+            resume(res, sink store)
+        },
+        try_lock_exclusive(file, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_lock(inout next, inout file);
+            resume(res, sink next)
+        },
+        make_dir(path, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_make_dir(inout next, in path);
+            resume(res, sink next)
+        },
+        remove(path, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_remove(inout next, in path);
+            resume(res, sink next)
+        },
+        direct_io_available(store, resume) => {
+            let ok = store.direct_supported;
+            resume(ok, sink store)
+        },
+        syncs_directories(store, resume) => {
+            let ok = store.dir_sync_supported;
+            resume(ok, sink store)
+        },
+    }
+}

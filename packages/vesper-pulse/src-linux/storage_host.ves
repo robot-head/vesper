@@ -1,0 +1,395 @@
+// Default `Ffi[PulseSys]` handler for `@vesper-std/io::Storage` (Linux).
+use @vesper/ffi::{OsError, c_str};
+use @vesper-std/io::{
+    IoError,
+    Storage,
+    StorageFile,
+    StorageOpenFlags,
+    addr_in_use,
+    already_exists,
+    broken_pipe,
+    connection_refused,
+    connection_reset,
+    directory_not_empty,
+    interrupted,
+    invalid_input,
+    io_error,
+    is_a_directory,
+    not_a_directory,
+    not_found,
+    other,
+    out_of_memory,
+    permission_denied,
+    storage_file_consume,
+    storage_file_from_token,
+    storage_file_token,
+    timed_out,
+    would_block,
+};
+use self::HostPulse;
+use self::sys::pulse_sys::{
+    EAGAIN_ERR,
+    EINTR_ERR,
+    ENOMEM_ERR,
+    EPERM_ERR,
+    ETIMEDOUT_ERR,
+    LOCK_EX_NB,
+    O_CLOEXEC,
+    O_CREAT,
+    O_DIRECT,
+    O_DIRECTORY,
+    O_EXCL,
+    O_RDONLY,
+    O_RDWR,
+    O_TRUNC,
+    O_WRONLY,
+    SEEK_END,
+    c_close,
+    c_mkdir,
+    c_open,
+    c_unlink,
+    fdatasync,
+    flock,
+    fsync,
+    ftruncate,
+    lseek,
+    pread,
+    pwrite,
+};
+
+const CLOSED_FD: i32 = -1;
+const DEFAULT_FILE_MODE: i64 = 438;
+const DEFAULT_DIR_MODE: u32 = 511;
+
+const ERRNO_ENOENT: u32 = 2;
+const ERRNO_EACCES: u32 = 13;
+const ERRNO_EEXIST: u32 = 17;
+const ERRNO_ENOTDIR: u32 = 20;
+const ERRNO_EISDIR: u32 = 21;
+const ERRNO_EINVAL: u32 = 22;
+const ERRNO_EPIPE: u32 = 32;
+const ERRNO_ENOTEMPTY: u32 = 39;
+const ERRNO_EADDRINUSE: u32 = 98;
+const ERRNO_ECONNRESET: u32 = 104;
+const ERRNO_ECONNREFUSED: u32 = 111;
+
+pub fn os_err_code(err: OsError) -> u32 {
+    wrapping_u32(widen_i64(err.code))
+}
+
+pub fn map_linux_errno(code: u32) -> IoError {
+    let kind = if code == ERRNO_ENOENT {
+        not_found()
+    } else if code == EPERM_ERR || code == ERRNO_EACCES {
+        permission_denied()
+    } else if code == ERRNO_EEXIST {
+        already_exists()
+    } else if code == ERRNO_ENOTDIR {
+        not_a_directory()
+    } else if code == ERRNO_EISDIR {
+        is_a_directory()
+    } else if code == ERRNO_ENOTEMPTY {
+        directory_not_empty()
+    } else if code == ERRNO_EINVAL {
+        invalid_input()
+    } else if code == EINTR_ERR {
+        interrupted()
+    } else if code == ENOMEM_ERR {
+        out_of_memory()
+    } else if code == ERRNO_EPIPE {
+        broken_pipe()
+    } else if code == EAGAIN_ERR {
+        would_block()
+    } else if code == ETIMEDOUT_ERR {
+        timed_out()
+    } else if code == ERRNO_EADDRINUSE {
+        addr_in_use()
+    } else if code == ERRNO_ECONNRESET {
+        connection_reset()
+    } else if code == ERRNO_ECONNREFUSED {
+        connection_refused()
+    } else {
+        other()
+    };
+    io_error(kind, code)
+}
+
+struct PulseStorageTable {
+    fds: ChunkSeq[i32],
+}
+
+fn close_fd_quiet(fd: i32) eff [HostPulse] {
+    if fd >= 0 {
+        let _ = c_close(fd);
+    }
+}
+
+fn storage_table_close_all(sink table: PulseStorageTable) eff [HostPulse] {
+    let PulseStorageTable { fds } = table;
+    for i in 0..fds.len() {
+        close_fd_quiet(fds.try_get(i).unwrap_or(CLOSED_FD));
+    }
+}
+
+fn pulse_storage_open(
+    inout table: PulseStorageTable,
+    in path: Slice[u8],
+    flags: StorageOpenFlags,
+) -> Result[StorageFile, IoError] eff [HostPulse] {
+    if (!flags.read && !flags.write) || path.is_empty() {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let Option::Some(name) = c_str(in path) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let mut oflags: i32 = if flags.read && flags.write {
+        O_RDWR
+    } else if flags.write {
+        O_WRONLY
+    } else {
+        O_RDONLY
+    };
+    if flags.create || flags.create_new {
+        oflags = oflags | O_CREAT;
+    }
+    if flags.create_new {
+        oflags = oflags | O_EXCL;
+    }
+    if flags.truncate {
+        oflags = oflags | O_TRUNC;
+    }
+    if flags.direct {
+        oflags = oflags | O_DIRECT;
+    }
+    match c_open(in name, oflags | O_CLOEXEC, DEFAULT_FILE_MODE) {
+        Result::Ok(fd) => {
+            let token = table.fds.len();
+            table.fds.push(fd);
+            Result::Ok(storage_file_from_token(token))
+        },
+        Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
+    }
+}
+
+fn pulse_storage_open_dir(
+    inout table: PulseStorageTable,
+    in path: Slice[u8],
+) -> Result[StorageFile, IoError] eff [HostPulse] {
+    let Option::Some(name) = c_str(in path) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    match c_open(in name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) {
+        Result::Ok(fd) => {
+            let token = table.fds.len();
+            table.fds.push(fd);
+            Result::Ok(storage_file_from_token(token))
+        },
+        Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
+    }
+}
+
+fn pulse_storage_close(inout table: PulseStorageTable, sink file: StorageFile) -> Result[Unit, IoError]
+    eff [HostPulse] {
+    let slot = storage_file_consume(sink file);
+    let fd = table.fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let _ = table.fds.try_set(slot, CLOSED_FD);
+    match c_close(fd) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
+    }
+}
+
+fn pulse_storage_read_at(
+    in table: PulseStorageTable,
+    inout file: StorageFile,
+    offset: u64,
+    inout dst: Slice[u8],
+) -> Result[u64, IoError] eff [HostPulse] {
+    let fd = table.fds.try_get(storage_file_token(in file)).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    loop {
+        match pread(fd, inout dst, wrapping_i64(offset)) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR {
+                    return Result::Err(map_linux_errno(code));
+                }
+            },
+        }
+    }
+}
+
+fn pulse_storage_write_at(
+    in table: PulseStorageTable,
+    inout file: StorageFile,
+    offset: u64,
+    in src: Slice[u8],
+) -> Result[u64, IoError] eff [HostPulse] {
+    let fd = table.fds.try_get(storage_file_token(in file)).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if src.is_empty() {
+        return Result::Ok(0);
+    }
+    loop {
+        match pwrite(fd, in src, wrapping_i64(offset)) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR {
+                    return Result::Err(map_linux_errno(code));
+                }
+            },
+        }
+    }
+}
+
+fn pulse_storage_sync(
+    in table: PulseStorageTable,
+    inout file: StorageFile,
+    data_only: bool,
+) -> Result[Unit, IoError] eff [HostPulse] {
+    let fd = table.fds.try_get(storage_file_token(in file)).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    loop {
+        let res = if data_only { fdatasync(fd) } else { fsync(fd) };
+        match res {
+            Result::Ok(_) => return Result::Ok(()),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR {
+                    return Result::Err(map_linux_errno(code));
+                }
+            },
+        }
+    }
+}
+
+pub fn with_pulse_storage[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Storage, e],
+) -> T eff [HostPulse, e] {
+    let initial = PulseStorageTable { fds: ChunkSeq::new[i32]() };
+    handle Storage state table = initial in {
+        task()
+    } with {
+        return (value, table) => {
+            storage_table_close_all(sink table);
+            value
+        },
+        open(path, flags, table, resume) => {
+            let mut next = table;
+            let res = pulse_storage_open(inout next, in path, flags);
+            resume(res, sink next)
+        },
+        open_dir(path, table, resume) => {
+            let mut next = table;
+            let res = pulse_storage_open_dir(inout next, in path);
+            resume(res, sink next)
+        },
+        close(file, table, resume) => {
+            let mut next = table;
+            let res = pulse_storage_close(inout next, sink file);
+            resume(res, sink next)
+        },
+        read_at(file, offset, dst, table, resume) => {
+            let res = pulse_storage_read_at(in table, inout file, offset, inout dst);
+            resume(res, sink table)
+        },
+        write_at(file, offset, src, table, resume) => {
+            let res = pulse_storage_write_at(in table, inout file, offset, in src);
+            resume(res, sink table)
+        },
+        sync_all(file, table, resume) => {
+            let res = pulse_storage_sync(in table, inout file, false);
+            resume(res, sink table)
+        },
+        sync_data(file, table, resume) => {
+            let res = pulse_storage_sync(in table, inout file, true);
+            resume(res, sink table)
+        },
+        set_len(file, size, table, resume) => {
+            let fd = table.fds.try_get(storage_file_token(in file)).unwrap_or(CLOSED_FD);
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                match ftruncate(fd, wrapping_i64(size)) {
+                    Result::Ok(_) => Result::Ok(()),
+                    Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
+                }
+            };
+            resume(res, sink table)
+        },
+        length(file, table, resume) => {
+            let fd = table.fds.try_get(storage_file_token(in file)).unwrap_or(CLOSED_FD);
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                match lseek(fd, 0, SEEK_END) {
+                    Result::Ok(n) => Result::Ok(wrapping_u64(n)),
+                    Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
+                }
+            };
+            resume(res, sink table)
+        },
+        try_lock_exclusive(file, table, resume) => {
+            let fd = table.fds.try_get(storage_file_token(in file)).unwrap_or(CLOSED_FD);
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                match flock(fd, LOCK_EX_NB) {
+                    Result::Ok(_) => Result::Ok(true),
+                    Result::Err(e) => {
+                        let code = os_err_code(e);
+                        if code == EAGAIN_ERR {
+                            Result::Ok(false)
+                        } else {
+                            Result::Err(map_linux_errno(code))
+                        }
+                    },
+                }
+            };
+            resume(res, sink table)
+        },
+        make_dir(path, table, resume) => {
+            let res = match c_str(in path) {
+                Option::Some(name) => match c_mkdir(in name, DEFAULT_DIR_MODE) {
+                    Result::Ok(_) => Result::Ok(()),
+                    Result::Err(e) => {
+                        let code = os_err_code(e);
+                        if code == ERRNO_EEXIST || code == ERRNO_EISDIR {
+                            Result::Ok(())
+                        } else {
+                            Result::Err(map_linux_errno(code))
+                        }
+                    },
+                },
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        remove(path, table, resume) => {
+            let res = match c_str(in path) {
+                Option::Some(name) => match c_unlink(in name) {
+                    Result::Ok(_) => Result::Ok(()),
+                    Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
+                },
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        direct_io_available(table, resume) => resume(true, sink table),
+        syncs_directories(table, resume) => resume(true, sink table),
+    }
+}

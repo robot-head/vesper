@@ -1,0 +1,675 @@
+// Algebraic child-process execution (`linear effect Process`), pure command
+// builder (`ProcCommand`), linear `ProcChild` token, and deterministic
+// `MockProcess` handler.
+use self::{
+    ExitStatus,
+    IoError,
+    Output,
+    copy_bytes,
+    eq_bytes,
+    invalid_input,
+    io_error,
+    program_not_found,
+};
+
+const STREAM_STDIN: u32 = 0;
+const STREAM_STDOUT: u32 = 1;
+const STREAM_STDERR: u32 = 2;
+
+const MODE_INHERIT: u32 = 0;
+const MODE_CAPTURE: u32 = 1;
+const MODE_NULL: u32 = 2;
+const MODE_PIPE: u32 = 3;
+
+const ENV_OP_REMOVE: u8 = 0;
+const ENV_OP_SET: u8 = 1;
+const ASCII_NUL: u8 = 0;
+const ASCII_EQUALS: u8 = 61;
+const KILL_SIGNAL: u32 = 9;
+
+pub fn stdin_stream() -> u32 { STREAM_STDIN }
+
+pub fn stdout_stream() -> u32 { STREAM_STDOUT }
+
+pub fn stderr_stream() -> u32 { STREAM_STDERR }
+
+pub fn inherit() -> u32 { MODE_INHERIT }
+
+pub fn capture() -> u32 { MODE_CAPTURE }
+
+pub fn null() -> u32 { MODE_NULL }
+
+pub fn piped() -> u32 { MODE_PIPE }
+
+// Consumed inspection payload for host `StdProcess` handlers.
+pub struct CommandParts {
+    pub program: ChunkSeq[u8],
+    pub arg0: ChunkSeq[u8],
+    pub args: ChunkSeq[ChunkSeq[u8]],
+    pub keys: ChunkSeq[u8],
+    pub key_ends: ChunkSeq[u64],
+    pub values: ChunkSeq[u8],
+    pub value_ends: ChunkSeq[u64],
+    pub ops: ChunkSeq[u8],
+    pub clear_env: bool,
+    pub dir: ChunkSeq[u8],
+    pub has_dir: bool,
+    pub has_nul: bool,
+    pub stdin: u32,
+    pub stdout: u32,
+    pub stderr: u32,
+    pub group: bool,
+    pub hide_window: bool,
+    pub limit: u64,
+}
+
+// Pure linear command specification: spawned or discarded exactly once.
+pub linear struct ProcCommand {
+    program: ChunkSeq[u8],
+    arg0: ChunkSeq[u8],
+    args: ChunkSeq[ChunkSeq[u8]],
+    keys: ChunkSeq[u8],
+    key_ends: ChunkSeq[u64],
+    values: ChunkSeq[u8],
+    value_ends: ChunkSeq[u64],
+    ops: ChunkSeq[u8],
+    clear_env: bool,
+    dir: ChunkSeq[u8],
+    has_dir: bool,
+    has_nul: bool,
+    stdin: u32,
+    stdout: u32,
+    stderr: u32,
+    group: bool,
+    hide_win: bool,
+    limit: u64,
+}
+
+pub linear struct ProcChild {
+    token: u64,
+}
+
+pub fn proc_child_from_token(token: u64) -> ProcChild {
+    ProcChild { token }
+}
+
+pub fn proc_child_token(in child: ProcChild) -> u64 {
+    child.token
+}
+
+pub fn proc_child_consume(sink child: ProcChild) -> u64 {
+    let ProcChild { token } = child;
+    token
+}
+
+fn contains_byte(in s: Slice[u8], target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.try_get(i).unwrap_or(0) == target {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn command(in program: Str) -> ProcCommand {
+    command_path(in program.as_bytes())
+}
+
+pub fn command_path(in program: Slice[u8]) -> ProcCommand {
+    command_arg0(in program, in program)
+}
+
+pub fn command_arg0(in program: Slice[u8], in arg0: Slice[u8]) -> ProcCommand {
+    let bad = program.is_empty()
+        || arg0.is_empty()
+        || contains_byte(in program, ASCII_NUL)
+        || contains_byte(in arg0, ASCII_NUL);
+    ProcCommand {
+        program: copy_bytes(in program),
+        arg0: copy_bytes(in arg0),
+        args: ChunkSeq::new[ChunkSeq[u8]](),
+        keys: ChunkSeq::new[u8](),
+        key_ends: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[u8](),
+        value_ends: ChunkSeq::new[u64](),
+        ops: ChunkSeq::new[u8](),
+        clear_env: false,
+        dir: ChunkSeq::new[u8](),
+        has_dir: false,
+        has_nul: bad,
+        stdin: MODE_INHERIT,
+        stdout: MODE_INHERIT,
+        stderr: MODE_INHERIT,
+        group: false,
+        hide_win: false,
+        limit: 0,
+    }
+}
+
+pub fn arg(inout c.{args, has_nul}: ProcCommand, in a: Str) {
+    arg_bytes(inout c, in a.as_bytes());
+}
+
+pub fn arg_bytes(inout c.{args, has_nul}: ProcCommand, in a: Slice[u8]) {
+    if contains_byte(in a, ASCII_NUL) {
+        c.has_nul = true;
+    }
+    c.args.push(copy_bytes(in a));
+}
+
+pub fn env(
+    inout c.{has_nul, key_ends, keys, ops, value_ends, values}: ProcCommand,
+    in key: Str,
+    in value: Str,
+) {
+    env_bytes(inout c, in key.as_bytes(), in value.as_bytes());
+}
+
+pub fn env_bytes(
+    inout c.{has_nul, key_ends, keys, ops, value_ends, values}: ProcCommand,
+    in key: Slice[u8],
+    in value: Slice[u8],
+) {
+    if key.is_empty()
+        || contains_byte(in key, ASCII_NUL)
+        || contains_byte(in key, ASCII_EQUALS)
+        || contains_byte(in value, ASCII_NUL)
+    {
+        c.has_nul = true;
+    }
+    c.keys.extend(in key);
+    c.key_ends.push(c.keys.len());
+    c.values.extend(in value);
+    c.value_ends.push(c.values.len());
+    c.ops.push(ENV_OP_SET);
+}
+
+pub fn env_remove(
+    inout c.{has_nul, key_ends, keys, ops, value_ends, values}: ProcCommand,
+    in key: Str,
+) {
+    let k = key.as_bytes();
+    if k.is_empty() || contains_byte(in k, ASCII_NUL) || contains_byte(in k, ASCII_EQUALS) {
+        c.has_nul = true;
+    }
+    c.keys.extend(in k);
+    c.key_ends.push(c.keys.len());
+    c.value_ends.push(c.values.len());
+    c.ops.push(ENV_OP_REMOVE);
+}
+
+pub fn env_clear(inout c.{clear_env, key_ends, keys, ops, value_ends, values}: ProcCommand) {
+    c.clear_env = true;
+    c.keys.truncate(0);
+    c.key_ends.truncate(0);
+    c.values.truncate(0);
+    c.value_ends.truncate(0);
+    c.ops.truncate(0);
+}
+
+pub fn cwd(inout c.{dir, has_dir, has_nul}: ProcCommand, in dir: Str) {
+    let d = dir.as_bytes();
+    if d.is_empty() || contains_byte(in d, ASCII_NUL) {
+        c.has_nul = true;
+    }
+    c.dir = copy_bytes(in d);
+    c.has_dir = true;
+}
+
+pub fn stdio(inout c.{stderr, stdin, stdout}: ProcCommand, stream: u32, mode: u32) {
+    if stream == STREAM_STDIN {
+        c.stdin = mode;
+    } else if stream == STREAM_STDOUT {
+        c.stdout = mode;
+    } else if stream == STREAM_STDERR {
+        c.stderr = mode;
+    }
+}
+
+pub fn pipe_input(inout c.{stdin}: ProcCommand) -> bool {
+    c.stdin = MODE_PIPE;
+    true
+}
+
+pub fn process_group(inout c.{group}: ProcCommand) {
+    c.group = true;
+}
+
+pub fn hide_window(inout c.{hide_win}: ProcCommand) {
+    c.hide_win = true;
+}
+
+pub fn capture_limit(inout c.{limit}: ProcCommand, bytes: u64) {
+    c.limit = bytes;
+}
+
+impl ProcCommand {
+    pub fn pipe_input(inout self.{stdin}) -> bool {
+        self.stdin = MODE_PIPE;
+        true
+    }
+
+    pub fn process_group(inout self.{group}) {
+        self.group = true;
+    }
+
+    pub fn hide_window(inout self.{hide_win}) {
+        self.hide_win = true;
+    }
+
+    pub fn capture_limit(inout self.{limit}, bytes: u64) {
+        self.limit = bytes;
+    }
+}
+
+pub fn discard(sink c: ProcCommand) {
+    let ProcCommand {
+        program: _,
+        arg0: _,
+        args: _,
+        keys: _,
+        key_ends: _,
+        values: _,
+        value_ends: _,
+        ops: _,
+        clear_env: _,
+        dir: _,
+        has_dir: _,
+        has_nul: _,
+        stdin: _,
+        stdout: _,
+        stderr: _,
+        group: _,
+        hide_win: _,
+        limit: _,
+    } = c;
+}
+
+pub fn command_into_parts(sink c: ProcCommand) -> CommandParts {
+    let ProcCommand {
+        program,
+        arg0,
+        args,
+        keys,
+        key_ends,
+        values,
+        value_ends,
+        ops,
+        clear_env,
+        dir,
+        has_dir,
+        has_nul,
+        stdin,
+        stdout,
+        stderr,
+        group,
+        hide_win,
+        limit,
+    } = c;
+    CommandParts {
+        program,
+        arg0,
+        args,
+        keys,
+        key_ends,
+        values,
+        value_ends,
+        ops,
+        clear_env,
+        dir,
+        has_dir,
+        has_nul,
+        stdin,
+        stdout,
+        stderr,
+        group,
+        hide_window: hide_win,
+        limit,
+    }
+}
+
+pub linear effect Process {
+    fn spawn(sink cmd: ProcCommand) -> Result[ProcChild, IoError];
+    fn spawn_stdout_to(sink cmd: ProcCommand, in destination: Slice[u8]) -> Result[ProcChild, IoError];
+    fn send_input(inout child: ProcChild, in bytes: Slice[u8], timeout_ms: u64) -> Result[u64, IoError];
+    fn close_input(inout child: ProcChild) -> Unit;
+    fn wait(inout child: ProcChild) -> Result[ExitStatus, IoError];
+    fn wait_timeout(inout child: ProcChild, timeout_ms: u64) -> Result[Option[ExitStatus], IoError];
+    fn kill_tree(inout child: ProcChild) -> Result[ExitStatus, IoError];
+    fn take_captured(inout child: ProcChild) -> (ChunkSeq[u8], ChunkSeq[u8], bool);
+    fn child_id(in child: ProcChild) -> u64;
+    fn release(sink child: ProcChild) -> Unit;
+}
+
+pub fn output(sink cmd: ProcCommand) -> Output eff [Process, Fail[IoError]] {
+    let mut c = cmd;
+    stdio(inout c, STREAM_STDOUT, MODE_CAPTURE);
+    stdio(inout c, STREAM_STDERR, MODE_CAPTURE);
+    let mut child = match Process::spawn(sink c) {
+        Result::Ok(ch) => ch,
+        Result::Err(e) => return Fail::raise(e),
+    };
+    let waited = Process::wait(inout child);
+    let (out_bytes, err_bytes, _cut) = Process::take_captured(inout child);
+    Process::release(sink child);
+    match waited {
+        Result::Ok(status) => Output { status, stdout: out_bytes, stderr: err_bytes },
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `MockProcess` handler for hermetic tests.
+
+struct MockRule {
+    program: ChunkSeq[u8],
+    exit_code: i64,
+    stdout: ChunkSeq[u8],
+    stderr: ChunkSeq[u8],
+}
+
+struct MockChildSlot {
+    active: bool,
+    pid: u64,
+    status: ExitStatus,
+    stdin_buf: ChunkSeq[u8],
+    input_closed: bool,
+    stdout: ChunkSeq[u8],
+    stderr: ChunkSeq[u8],
+    truncated: bool,
+}
+
+pub struct MockProcess {
+    rules: ChunkSeq[MockRule],
+    children: ChunkSeq[MockChildSlot],
+    next_pid: u64,
+    spawned: u64,
+}
+
+pub fn mock_process_new() -> MockProcess {
+    MockProcess {
+        rules: ChunkSeq::new[MockRule](),
+        children: ChunkSeq::new[MockChildSlot](),
+        next_pid: 100,
+        spawned: 0,
+    }
+}
+
+pub fn mock_process_expect(
+    inout mock: MockProcess,
+    in program: Str,
+    exit_code: i64,
+    in stdout_data: Slice[u8],
+    in stderr_data: Slice[u8],
+) {
+    mock.rules.push(MockRule {
+        program: copy_bytes(in program.as_bytes()),
+        exit_code,
+        stdout: copy_bytes(in stdout_data),
+        stderr: copy_bytes(in stderr_data),
+    });
+}
+
+pub fn mock_process_spawned_count(in mock: MockProcess) -> u64 {
+    mock.spawned
+}
+
+fn mock_spawn(inout mock: MockProcess, sink cmd: ProcCommand) -> Result[ProcChild, IoError] {
+    let parts = command_into_parts(sink cmd);
+    if parts.has_nul {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let mut matched: Option[u64] = Option::None;
+    for i in 0..mock.rules.len() {
+        if let Option::Some(rule) = mock.rules.try_get(i) {
+            if eq_bytes(in rule.program.as_slice(), in parts.program.as_slice()) {
+                matched = Option::Some(i);
+                break;
+            }
+        }
+    }
+    let Option::Some(rule_idx) = matched else {
+        return Result::Err(io_error(program_not_found(), 0));
+    };
+    let (code, raw_out, raw_err) = match mock.rules.try_get(rule_idx) {
+        Option::Some(r) => (
+            r.exit_code,
+            copy_bytes(in r.stdout.as_slice()),
+            copy_bytes(in r.stderr.as_slice()),
+        ),
+        Option::None => return Result::Err(io_error(program_not_found(), 0)),
+    };
+    let mut out_bytes = if parts.stdout == MODE_CAPTURE {
+        raw_out
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let mut err_bytes = if parts.stderr == MODE_CAPTURE {
+        raw_err
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let mut truncated = false;
+    if parts.limit > 0 {
+        if out_bytes.len() > parts.limit {
+            out_bytes.truncate(parts.limit);
+            truncated = true;
+        }
+        if err_bytes.len() > parts.limit {
+            err_bytes.truncate(parts.limit);
+            truncated = true;
+        }
+    }
+    let pid = mock.next_pid;
+    mock.next_pid = mock.next_pid +% 1;
+    mock.spawned = mock.spawned +% 1;
+    let token = mock.children.len();
+    mock.children.push(MockChildSlot {
+        active: true,
+        pid,
+        status: ExitStatus { code, signal: 0, exited: true },
+        stdin_buf: ChunkSeq::new[u8](),
+        input_closed: parts.stdin != MODE_PIPE,
+        stdout: out_bytes,
+        stderr: err_bytes,
+        truncated,
+    });
+    Result::Ok(proc_child_from_token(token))
+}
+
+fn mock_send_input(
+    inout mock: MockProcess,
+    inout child: ProcChild,
+    in bytes: Slice[u8],
+) -> Result[u64, IoError] {
+    let slot_id = proc_child_token(in child);
+    if let Option::Some(slot) = mock.children.try_get(slot_id) {
+        if !slot.active || slot.input_closed {
+            return Result::Err(io_error(invalid_input(), 0));
+        }
+        let mut next_in = copy_bytes(in slot.stdin_buf.as_slice());
+        next_in.extend(in bytes);
+        let updated = MockChildSlot {
+            active: true,
+            pid: slot.pid,
+            status: slot.status,
+            stdin_buf: next_in,
+            input_closed: false,
+            stdout: copy_bytes(in slot.stdout.as_slice()),
+            stderr: copy_bytes(in slot.stderr.as_slice()),
+            truncated: slot.truncated,
+        };
+        let _ = mock.children.try_set(slot_id, sink updated);
+        return Result::Ok(bytes.len());
+    }
+    Result::Err(io_error(invalid_input(), 0))
+}
+
+fn mock_close_input(inout mock: MockProcess, inout child: ProcChild) {
+    let slot_id = proc_child_token(in child);
+    if let Option::Some(slot) = mock.children.try_get(slot_id) {
+        if slot.active {
+            let updated = MockChildSlot {
+                active: true,
+                pid: slot.pid,
+                status: slot.status,
+                stdin_buf: copy_bytes(in slot.stdin_buf.as_slice()),
+                input_closed: true,
+                stdout: copy_bytes(in slot.stdout.as_slice()),
+                stderr: copy_bytes(in slot.stderr.as_slice()),
+                truncated: slot.truncated,
+            };
+            let _ = mock.children.try_set(slot_id, sink updated);
+        }
+    }
+}
+
+fn mock_wait(in mock: MockProcess, in child: ProcChild) -> Result[ExitStatus, IoError] {
+    let slot_id = proc_child_token(in child);
+    match mock.children.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                Result::Ok(slot.status)
+            }
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+fn mock_kill(inout mock: MockProcess, inout child: ProcChild) -> Result[ExitStatus, IoError] {
+    let slot_id = proc_child_token(in child);
+    if let Option::Some(slot) = mock.children.try_get(slot_id) {
+        if !slot.active {
+            return Result::Err(io_error(invalid_input(), 0));
+        }
+        let killed = ExitStatus { code: 0, signal: KILL_SIGNAL, exited: false };
+        let updated = MockChildSlot {
+            active: true,
+            pid: slot.pid,
+            status: killed,
+            stdin_buf: copy_bytes(in slot.stdin_buf.as_slice()),
+            input_closed: true,
+            stdout: copy_bytes(in slot.stdout.as_slice()),
+            stderr: copy_bytes(in slot.stderr.as_slice()),
+            truncated: slot.truncated,
+        };
+        let _ = mock.children.try_set(slot_id, sink updated);
+        return Result::Ok(killed);
+    }
+    Result::Err(io_error(invalid_input(), 0))
+}
+
+fn mock_take_captured(
+    inout mock: MockProcess,
+    inout child: ProcChild,
+) -> (ChunkSeq[u8], ChunkSeq[u8], bool) {
+    let slot_id = proc_child_token(in child);
+    if let Option::Some(slot) = mock.children.try_get(slot_id) {
+        if slot.active {
+            let out_bytes = copy_bytes(in slot.stdout.as_slice());
+            let err_bytes = copy_bytes(in slot.stderr.as_slice());
+            let cut = slot.truncated;
+            let cleared = MockChildSlot {
+                active: true,
+                pid: slot.pid,
+                status: slot.status,
+                stdin_buf: copy_bytes(in slot.stdin_buf.as_slice()),
+                input_closed: slot.input_closed,
+                stdout: ChunkSeq::new[u8](),
+                stderr: ChunkSeq::new[u8](),
+                truncated: cut,
+            };
+            let _ = mock.children.try_set(slot_id, sink cleared);
+            return (out_bytes, err_bytes, cut);
+        }
+    }
+    (ChunkSeq::new[u8](), ChunkSeq::new[u8](), false)
+}
+
+fn mock_child_id(in mock: MockProcess, in child: ProcChild) -> u64 {
+    let slot_id = proc_child_token(in child);
+    match mock.children.try_get(slot_id) {
+        Option::Some(slot) => if slot.active { slot.pid } else { 0 },
+        Option::None => 0,
+    }
+}
+
+fn mock_release(inout mock: MockProcess, sink child: ProcChild) {
+    let slot_id = proc_child_consume(sink child);
+    if slot_id < mock.children.len() {
+        let closed = MockChildSlot {
+            active: false,
+            pid: 0,
+            status: ExitStatus { code: 0, signal: 0, exited: true },
+            stdin_buf: ChunkSeq::new[u8](),
+            input_closed: true,
+            stdout: ChunkSeq::new[u8](),
+            stderr: ChunkSeq::new[u8](),
+            truncated: false,
+        };
+        let _ = mock.children.try_set(slot_id, sink closed);
+    }
+}
+
+pub fn with_mock_process[T: mod affine, e: eff](
+    sink initial: MockProcess,
+    inout task: fn() -> T eff [Process, e],
+) -> (T, MockProcess) eff [e] {
+    handle Process state mock = initial in {
+        task()
+    } with {
+        return (value, mock) => (value, mock),
+        spawn(cmd, mock, resume) => {
+            let mut next = mock;
+            let res = mock_spawn(inout next, sink cmd);
+            resume(res, sink next)
+        },
+        spawn_stdout_to(cmd, _dst, mock, resume) => {
+            let mut next = mock;
+            let res = mock_spawn(inout next, sink cmd);
+            resume(res, sink next)
+        },
+        send_input(child, bytes, _ms, mock, resume) => {
+            let mut next = mock;
+            let res = mock_send_input(inout next, inout child, in bytes);
+            resume(res, sink next)
+        },
+        close_input(child, mock, resume) => {
+            let mut next = mock;
+            mock_close_input(inout next, inout child);
+            resume((), sink next)
+        },
+        wait(child, mock, resume) => {
+            let res = mock_wait(in mock, in child);
+            resume(res, sink mock)
+        },
+        wait_timeout(child, _ms, mock, resume) => {
+            let res = match mock_wait(in mock, in child) {
+                Result::Ok(s) => Result::Ok(Option::Some(s)),
+                Result::Err(e) => Result::Err(e),
+            };
+            resume(res, sink mock)
+        },
+        kill_tree(child, mock, resume) => {
+            let mut next = mock;
+            let res = mock_kill(inout next, inout child);
+            resume(res, sink next)
+        },
+        take_captured(child, mock, resume) => {
+            let mut next = mock;
+            let out = mock_take_captured(inout next, inout child);
+            resume(out, sink next)
+        },
+        child_id(child, mock, resume) => {
+            let id = mock_child_id(in mock, in child);
+            resume(id, sink mock)
+        },
+        release(child, mock, resume) => {
+            let mut next = mock;
+            mock_release(inout next, sink child);
+            resume((), sink next)
+        },
+    }
+}

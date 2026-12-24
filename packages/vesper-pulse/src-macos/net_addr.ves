@@ -1,0 +1,222 @@
+// Darwin `sockaddr_in` / `sockaddr_in6` and `getaddrinfo` helpers for
+// `with_pulse_net` (macOS).
+use @vesper/ffi::c_str;
+use @vesper-std/io::{
+    IoError,
+    SocketAddr,
+    addr_family_v6,
+    invalid_input,
+    io_error,
+    not_found,
+    socket_addr_from_v6_slice,
+    socket_addr_v4,
+    socket_addr_v4_octets,
+    socket_addr_v6_octets,
+};
+use self::HostPulse;
+use self::sys::pulse_sys::{
+    AF_INET,
+    AF_INET6,
+    AI_ADDR_AT,
+    PulseAddrHints,
+    PulseSockAddr,
+    SOCK_STREAM,
+    freeaddrinfo,
+    get_bytes,
+    getaddrinfo,
+};
+
+pub const SOCKADDR_V4_LEN: u32 = 16;
+pub const SOCKADDR_V6_LEN: u32 = 28;
+const ADDRINFO_BYTES: u64 = 48;
+const AI_NEXT_AT: u64 = 40;
+const WORD_BYTES: u64 = 8;
+
+const SHIFT_8: u32 = 8;
+const SHIFT_16: u32 = 16;
+const SHIFT_24: u32 = 24;
+const BYTE_MASK_U16: u16 = 255;
+const BYTE_MASK_U32: u32 = 255;
+
+fn bswap16(v: u16) -> u16 {
+    wrapping_shl_u16(v & BYTE_MASK_U16, SHIFT_8) | wrapping_shr_u16(v, SHIFT_8)
+}
+
+fn pack_le_u32(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    widen_u32(b0)
+        | wrapping_shl_u32(widen_u32(b1), SHIFT_8)
+        | wrapping_shl_u32(widen_u32(b2), SHIFT_16)
+        | wrapping_shl_u32(widen_u32(b3), SHIFT_24)
+}
+
+fn unpack_le_u32(word: u32, inout dst: ChunkSeq[u8]) {
+    dst.push(wrapping_u8(word & BYTE_MASK_U32));
+    dst.push(wrapping_u8(wrapping_shr_u32(word, SHIFT_8) & BYTE_MASK_U32));
+    dst.push(wrapping_u8(wrapping_shr_u32(word, SHIFT_16) & BYTE_MASK_U32));
+    dst.push(wrapping_u8(wrapping_shr_u32(word, SHIFT_24) & BYTE_MASK_U32));
+}
+
+fn darwin_head(len: u32, family: i32) -> u16 {
+    wrapping_u16(len & BYTE_MASK_U32)
+        | wrapping_shl_u16(wrapping_u16(widen_u32(family) & BYTE_MASK_U32), SHIFT_8)
+}
+
+pub fn empty_raw_sockaddr() -> PulseSockAddr {
+    PulseSockAddr {
+        head: 0,
+        port: 0,
+        ipv4_or_flow: 0,
+        first: 0,
+        second: 0,
+        third: 0,
+        fourth: 0,
+        scope_id: 0,
+    }
+}
+
+pub fn encode_sockaddr(addr: SocketAddr) -> (PulseSockAddr, u32) {
+    if addr.family == addr_family_v6() {
+        let octets = socket_addr_v6_octets(addr);
+        let raw = PulseSockAddr {
+            head: darwin_head(SOCKADDR_V6_LEN, AF_INET6),
+            port: bswap16(addr.port),
+            ipv4_or_flow: addr.flowinfo,
+            first: pack_le_u32(
+                octets.try_get(0).unwrap_or(0),
+                octets.try_get(1).unwrap_or(0),
+                octets.try_get(2).unwrap_or(0),
+                octets.try_get(3).unwrap_or(0),
+            ),
+            second: pack_le_u32(
+                octets.try_get(4).unwrap_or(0),
+                octets.try_get(5).unwrap_or(0),
+                octets.try_get(6).unwrap_or(0),
+                octets.try_get(7).unwrap_or(0),
+            ),
+            third: pack_le_u32(
+                octets.try_get(8).unwrap_or(0),
+                octets.try_get(9).unwrap_or(0),
+                octets.try_get(10).unwrap_or(0),
+                octets.try_get(11).unwrap_or(0),
+            ),
+            fourth: pack_le_u32(
+                octets.try_get(12).unwrap_or(0),
+                octets.try_get(13).unwrap_or(0),
+                octets.try_get(14).unwrap_or(0),
+                octets.try_get(15).unwrap_or(0),
+            ),
+            scope_id: addr.scope_id,
+        };
+        return (raw, SOCKADDR_V6_LEN);
+    }
+    let (a, b, c, d) = socket_addr_v4_octets(addr);
+    let raw = PulseSockAddr {
+        head: darwin_head(SOCKADDR_V4_LEN, AF_INET),
+        port: bswap16(addr.port),
+        ipv4_or_flow: pack_le_u32(a, b, c, d),
+        first: 0,
+        second: 0,
+        third: 0,
+        fourth: 0,
+        scope_id: 0,
+    };
+    (raw, SOCKADDR_V4_LEN)
+}
+
+pub fn decode_sockaddr(in raw: PulseSockAddr) -> Option[SocketAddr] {
+    let fam = widen_i32(wrapping_shr_u16(raw.head, SHIFT_8));
+    let port = bswap16(raw.port);
+    if fam == AF_INET {
+        let ip = raw.ipv4_or_flow;
+        return Option::Some(socket_addr_v4(
+            wrapping_u8(ip & BYTE_MASK_U32),
+            wrapping_u8(wrapping_shr_u32(ip, SHIFT_8) & BYTE_MASK_U32),
+            wrapping_u8(wrapping_shr_u32(ip, SHIFT_16) & BYTE_MASK_U32),
+            wrapping_u8(wrapping_shr_u32(ip, SHIFT_24) & BYTE_MASK_U32),
+            port,
+        ));
+    }
+    if fam == AF_INET6 {
+        let mut bytes = ChunkSeq::with_capacity[u8](16);
+        unpack_le_u32(raw.first, inout bytes);
+        unpack_le_u32(raw.second, inout bytes);
+        unpack_le_u32(raw.third, inout bytes);
+        unpack_le_u32(raw.fourth, inout bytes);
+        return socket_addr_from_v6_slice(in bytes.as_slice(), port, raw.ipv4_or_flow, raw.scope_id);
+    }
+    Option::None
+}
+
+fn read_le_u64(in bytes: Slice[u8], start: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let b = widen_u64(bytes.try_get(start +% i).unwrap_or(0));
+        word = word | wrapping_shl_u64(b, wrapping_u32(i *% 8));
+    }
+    word
+}
+
+fn decode_addr_at(ptr: u64, port_override: u16) -> Option[SocketAddr] eff [HostPulse] {
+    if ptr == 0 {
+        return Option::None;
+    }
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(widen_u64(SOCKADDR_V6_LEN), 0);
+    get_bytes(ptr, inout buf.as_slice_mut());
+    let fam = widen_i32(buf.try_get(1).unwrap_or(0));
+    if fam == AF_INET {
+        return Option::Some(socket_addr_v4(
+            buf.try_get(4).unwrap_or(0),
+            buf.try_get(5).unwrap_or(0),
+            buf.try_get(6).unwrap_or(0),
+            buf.try_get(7).unwrap_or(0),
+            port_override,
+        ));
+    }
+    if fam == AF_INET6 {
+        return socket_addr_from_v6_slice(in buf[8..24], port_override, 0, 0);
+    }
+    Option::None
+}
+
+pub fn host_resolve(in host: Str, port: u16) -> Result[ChunkSeq[SocketAddr], IoError]
+    eff [HostPulse] {
+    let Option::Some(node) = c_str(in host.as_bytes()) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(service) = c_str(in "".as_bytes()) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let hints = PulseAddrHints {
+        w0: wrapping_shl_u64(widen_u64(wrapping_u32(SOCK_STREAM)), 32),
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+    };
+    let mut head: u64 = 0;
+    match getaddrinfo(in node, in service, in hints, inout head) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return Result::Err(io_error(not_found(), 0)),
+    }
+    let mut out_addrs = ChunkSeq::new[SocketAddr]();
+    let mut cur = head;
+    let mut node_bytes = ChunkSeq::new[u8]();
+    node_bytes.resize(ADDRINFO_BYTES, 0);
+    while cur != 0 {
+        get_bytes(cur, inout node_bytes.as_slice_mut());
+        let addr_ptr = read_le_u64(in node_bytes.as_slice(), AI_ADDR_AT);
+        if let Option::Some(decoded) = decode_addr_at(addr_ptr, port) {
+            out_addrs.push(decoded);
+        }
+        cur = read_le_u64(in node_bytes.as_slice(), AI_NEXT_AT);
+    }
+    if head != 0 {
+        freeaddrinfo(head);
+    }
+    if out_addrs.is_empty() {
+        return Result::Err(io_error(not_found(), 0));
+    }
+    Result::Ok(out_addrs)
+}

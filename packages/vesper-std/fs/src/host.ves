@@ -1,0 +1,644 @@
+// Default `Ffi[StdFs]` handlers for `@vesper-std/io::Stdio` and `Fs` (Unix).
+use @vesper-std/io::{
+    DirEntries,
+    DirEntry,
+    FileId as IoFileId,
+    FileReader,
+    FileWriter,
+    Fs,
+    IoError as EffIoError,
+    Metadata as IoMetadata,
+    Opened as IoOpened,
+    Stdio,
+    WriteOpenMode,
+    dir_entries_consume,
+    dir_entries_from_token,
+    dir_entries_token,
+    file_reader_consume,
+    file_reader_from_token,
+    file_reader_token,
+    file_writer_consume,
+    file_writer_from_token,
+    file_writer_token,
+    invalid_input as eff_invalid_input,
+    io_error,
+};
+use self::{
+    HostFs,
+    IoError as HostIoError,
+    canonicalize_path,
+    copy,
+    create_dir,
+    create_dir_all_path,
+    create_dir_mode,
+    error_of,
+    interrupted,
+    is_executable_path,
+    metadata_path,
+    read_nofollow_limit,
+    remove_dir,
+    remove_dir_all,
+    remove_file,
+    rename_path,
+    set_permissions,
+    symlink_metadata_path,
+    write_stderr,
+    write_stdout,
+};
+use self::sys::{
+    os_close,
+    os_create_private,
+    os_open,
+    os_read,
+    os_set_file_perm,
+    os_sync,
+    os_sync_dir,
+    os_write,
+};
+use self::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+
+const STDIN_FD: i32 = 0;
+const STDOUT_FD: i32 = 1;
+const STDERR_FD: i32 = 2;
+const CLOSED_FD: i32 = -1;
+
+const OPEN_MODE_READ: u32 = 0;
+const OPEN_MODE_TRUNCATE: u32 = 1;
+const OPEN_MODE_CREATE_NEW: u32 = 2;
+const OPEN_MODE_APPEND: u32 = 3;
+
+fn map_err(e: HostIoError) -> EffIoError {
+    io_error(e.kind, e.os)
+}
+
+fn map_word(word: u64) -> EffIoError {
+    map_err(error_of(word))
+}
+
+// ---------------------------------------------------------------------------
+// `Stdio` host handler.
+
+fn host_read_stdin(inout dst: Slice[u8]) -> Result[u64, EffIoError] eff [HostFs] {
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    loop {
+        let (n, e) = StdFs::read(STDIN_FD, inout dst);
+        if n >= 0 {
+            return Result::Ok(wrapping_u64(n));
+        }
+        let mapped = map_word(self::sys::os_error_word(e));
+        if mapped.kind != interrupted() {
+            return Result::Err(mapped);
+        }
+    }
+}
+
+fn host_write_out(in src: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs] {
+    handle Fail[HostIoError] in {
+        write_stdout(in src);
+        let ok: Result[Unit, EffIoError] = Result::Ok(());
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_write_err(in src: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs] {
+    handle Fail[HostIoError] in {
+        write_stderr(in src);
+        let ok: Result[Unit, EffIoError] = Result::Ok(());
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+pub fn with_host_stdio[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Stdio, e],
+) -> T eff [HostFs, e] {
+    handle Stdio in {
+        task()
+    } with {
+        return v => v,
+        read_stdin(dst, resume) => resume(host_read_stdin(inout dst)),
+        write_stdout(src, resume) => resume(host_write_out(in src)),
+        write_stderr(src, resume) => resume(host_write_err(in src)),
+        flush_stdout(resume) => resume(Result::Ok(())),
+        stdin_is_tty(resume) => resume(StdFs::isatty(STDIN_FD) != 0),
+        stdout_is_tty(resume) => resume(StdFs::isatty(STDOUT_FD) != 0),
+        stderr_is_tty(resume) => resume(StdFs::isatty(STDERR_FD) != 0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `Fs` host handler.
+
+struct HostDirSlot {
+    active: bool,
+    entries: Entries,
+    at: u64,
+}
+
+struct HostFsTable {
+    reader_fds: ChunkSeq[i32],
+    writer_fds: ChunkSeq[i32],
+    dirs: ChunkSeq[HostDirSlot],
+}
+
+fn host_table_new() -> HostFsTable {
+    HostFsTable {
+        reader_fds: ChunkSeq::new[i32](),
+        writer_fds: ChunkSeq::new[i32](),
+        dirs: ChunkSeq::new[HostDirSlot](),
+    }
+}
+
+fn host_table_close_remaining(sink table: HostFsTable) eff [HostFs] {
+    let HostFsTable { reader_fds, writer_fds, dirs: _ } = table;
+    for i in 0..reader_fds.len() {
+        let fd = reader_fds.try_get(i).unwrap_or(CLOSED_FD);
+        if fd >= 0 {
+            os_close(fd);
+        }
+    }
+    for i in 0..writer_fds.len() {
+        let fd = writer_fds.try_get(i).unwrap_or(CLOSED_FD);
+        if fd >= 0 {
+            os_close(fd);
+        }
+    }
+}
+
+fn host_open_reader(inout table: HostFsTable, in path: Slice[u8]) -> Result[FileReader, EffIoError]
+    eff [HostFs] {
+    let mut err: u64 = 0;
+    let fd = os_open(in path, OPEN_MODE_READ, inout err);
+    if fd < 0 {
+        return Result::Err(map_word(err));
+    }
+    let token = table.reader_fds.len();
+    table.reader_fds.push(fd);
+    Result::Ok(file_reader_from_token(token))
+}
+
+fn host_read_chunk(
+    inout table: HostFsTable,
+    inout reader: FileReader,
+    inout dst: Slice[u8],
+) -> Result[u64, EffIoError] eff [HostFs] {
+    let slot = file_reader_token(in reader);
+    let fd = table.reader_fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(dst.len(), 0);
+    let mut err: u64 = 0;
+    let got = os_read(fd, inout scratch, 0, inout err);
+    if err != 0 {
+        os_close(fd);
+        let _ = table.reader_fds.try_set(slot, CLOSED_FD);
+        return Result::Err(map_word(err));
+    }
+    let count = if got < dst.len() { got } else { dst.len() };
+    for i in 0..count {
+        let _ = dst.try_set(i, scratch.try_get(i).unwrap_or(0));
+    }
+    Result::Ok(count)
+}
+
+fn host_close_reader(inout table: HostFsTable, sink reader: FileReader) eff [HostFs] {
+    let slot = file_reader_consume(sink reader);
+    let fd = table.reader_fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd >= 0 {
+        os_close(fd);
+        let _ = table.reader_fds.try_set(slot, CLOSED_FD);
+    }
+}
+
+fn host_open_writer(
+    inout table: HostFsTable,
+    in path: Slice[u8],
+    mode: WriteOpenMode,
+) -> Result[FileWriter, EffIoError] eff [HostFs] {
+    let mut err: u64 = 0;
+    let fd = match mode {
+        WriteOpenMode::Truncate => os_open(in path, OPEN_MODE_TRUNCATE, inout err),
+        WriteOpenMode::Append => os_open(in path, OPEN_MODE_APPEND, inout err),
+        WriteOpenMode::CreateNew => os_open(in path, OPEN_MODE_CREATE_NEW, inout err),
+        WriteOpenMode::CreatePrivate => os_create_private(in path, inout err),
+    };
+    if fd < 0 {
+        return Result::Err(map_word(err));
+    }
+    let token = table.writer_fds.len();
+    table.writer_fds.push(fd);
+    Result::Ok(file_writer_from_token(token))
+}
+
+fn host_write_all(
+    in table: HostFsTable,
+    inout writer: FileWriter,
+    in src: Slice[u8],
+) -> Result[Unit, EffIoError] eff [HostFs] {
+    let slot = file_writer_token(in writer);
+    let fd = table.writer_fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    let mut err: u64 = 0;
+    if os_write(fd, in src, inout err) != 0 {
+        return Result::Err(map_word(err));
+    }
+    Result::Ok(())
+}
+
+fn host_set_writer_perm(
+    in table: HostFsTable,
+    inout writer: FileWriter,
+    perm: u32,
+) -> Result[Unit, EffIoError] eff [HostFs] {
+    let slot = file_writer_token(in writer);
+    let fd = table.writer_fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    let mut err: u64 = 0;
+    if os_set_file_perm(fd, perm, inout err) != 0 {
+        return Result::Err(map_word(err));
+    }
+    Result::Ok(())
+}
+
+fn host_sync_writer(in table: HostFsTable, inout writer: FileWriter) -> Result[Unit, EffIoError]
+    eff [HostFs] {
+    let slot = file_writer_token(in writer);
+    let fd = table.writer_fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    let mut err: u64 = 0;
+    if os_sync(fd, inout err) != 0 {
+        return Result::Err(map_word(err));
+    }
+    Result::Ok(())
+}
+
+fn host_close_writer(inout table: HostFsTable, sink writer: FileWriter) -> Result[Unit, EffIoError]
+    eff [HostFs] {
+    let slot = file_writer_consume(sink writer);
+    let fd = table.writer_fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    os_close(fd);
+    let _ = table.writer_fds.try_set(slot, CLOSED_FD);
+    Result::Ok(())
+}
+
+fn host_read_nofollow(in path: Slice[u8], limit: u64) -> Result[IoOpened, EffIoError] eff [HostFs] {
+    handle Fail[HostIoError] in {
+        let opened = read_nofollow_limit(in path, limit);
+        let id = IoFileId {
+            regular: opened.id.regular,
+            size: opened.id.size,
+            mtime_s: opened.id.mtime_s,
+            mtime_ns: opened.id.mtime_ns,
+            dev: opened.id.dev,
+            ino: opened.id.ino,
+            perm: opened.id.perm,
+        };
+        let ok: Result[IoOpened, EffIoError] = Result::Ok(IoOpened { bytes: opened.bytes, id });
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_sync_dir(in path: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs] {
+    let mut err: u64 = 0;
+    if os_sync_dir(in path, inout err) != 0 {
+        return Result::Err(map_word(err));
+    }
+    Result::Ok(())
+}
+
+fn empty_walk_entries() -> Entries {
+    Entries {
+        bytes: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[u32](),
+    }
+}
+
+fn copy_walk_entries(in src: Entries) -> Entries {
+    let mut bytes = ChunkSeq::with_capacity[u8](src.bytes.len());
+    bytes.extend(in src.bytes.as_slice());
+    let mut ends = ChunkSeq::with_capacity[u64](src.ends.len());
+    ends.extend(in src.ends.as_slice());
+    let mut kinds = ChunkSeq::with_capacity[u32](src.kinds.len());
+    kinds.extend(in src.kinds.as_slice());
+    Entries { bytes, ends, kinds }
+}
+
+fn host_read_dir(inout table: HostFsTable, in path: Slice[u8]) -> Result[DirEntries, EffIoError]
+    eff [HostFs] {
+    let listed = handle Fail[HostIoError] in {
+        let e = list_dir_path(in path);
+        let ok: Result[Entries, EffIoError] = Result::Ok(e);
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    };
+    match listed {
+        Result::Ok(entries) => {
+            let token = table.dirs.len();
+            table.dirs.push(HostDirSlot { active: true, entries, at: 0 });
+            Result::Ok(dir_entries_from_token(token))
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn host_next_entry(
+    inout table: HostFsTable,
+    inout handle_ref: DirEntries,
+) -> Result[Option[DirEntry], EffIoError] {
+    let slot_id = dir_entries_token(in handle_ref);
+    let (item, next_at) = match table.dirs.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(eff_invalid_input(), 0));
+            }
+            if slot.at >= entry_count(in slot.entries) {
+                return Result::Ok(Option::None);
+            }
+            let a = entry_start(in slot.entries, slot.at);
+            let b = entry_end(in slot.entries, slot.at);
+            let mut name = ChunkSeq::with_capacity[u8](b -% a);
+            name.extend(in slot.entries.bytes[a..b]);
+            let kind = entry_kind(in slot.entries, slot.at);
+            (DirEntry { name, kind }, slot.at +% 1)
+        },
+        Option::None => return Result::Err(io_error(eff_invalid_input(), 0)),
+    };
+    if let Option::Some(slot) = table.dirs.try_get(slot_id) {
+        let updated = HostDirSlot {
+            active: true,
+            entries: copy_walk_entries(in slot.entries),
+            at: next_at,
+        };
+        let _ = table.dirs.try_set(slot_id, sink updated);
+    }
+    Result::Ok(Option::Some(item))
+}
+
+fn host_close_dir(inout table: HostFsTable, sink handle_val: DirEntries) {
+    let slot_id = dir_entries_consume(sink handle_val);
+    if slot_id < table.dirs.len() {
+        let closed = HostDirSlot { active: false, entries: empty_walk_entries(), at: 0 };
+        let _ = table.dirs.try_set(slot_id, sink closed);
+    }
+}
+
+fn host_metadata(in path: Slice[u8], follow: bool) -> Result[IoMetadata, EffIoError] eff [HostFs] {
+    handle Fail[HostIoError] in {
+        let m = if follow { metadata_path(in path) } else { symlink_metadata_path(in path) };
+        let ok: Result[IoMetadata, EffIoError] = Result::Ok(IoMetadata {
+            size: m.size,
+            mtime_s: m.mtime_s,
+            mtime_ns: m.mtime_ns,
+            kind: m.kind,
+            mode: m.mode,
+        });
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_canonicalize(in path: Slice[u8]) -> Result[ChunkSeq[u8], EffIoError] eff [HostFs] {
+    handle Fail[HostIoError] in {
+        let c = canonicalize_path(in path);
+        let ok: Result[ChunkSeq[u8], EffIoError] = Result::Ok(c);
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_create_dir(in path: Slice[u8], recursive: bool, mode: Option[u32]) -> Result[Unit, EffIoError]
+    eff [HostFs] {
+    if recursive {
+        return handle Fail[HostIoError] in {
+            create_dir_all_path(in path);
+            let ok: Result[Unit, EffIoError] = Result::Ok(());
+            ok
+        } with {
+            return v => v,
+            raise(e, _) => Result::Err(map_err(e)),
+        };
+    }
+    let Option::Some(text) = String::from_utf8(in path) else {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    };
+    handle Fail[HostIoError] in {
+        match mode {
+            Option::Some(m) => create_dir_mode(in text.as_str(), m),
+            Option::None => create_dir(in text.as_str()),
+        };
+        let ok: Result[Unit, EffIoError] = Result::Ok(());
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_remove_file(in path: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs] {
+    let mut err: u64 = 0;
+    if self::sys::os_remove_file(in path, inout err) != 0 {
+        return Result::Err(map_word(err));
+    }
+    Result::Ok(())
+}
+
+fn host_remove_dir(in path: Slice[u8], recursive: bool) -> Result[Unit, EffIoError] eff [HostFs] {
+    let Option::Some(text) = String::from_utf8(in path) else {
+        let mut err: u64 = 0;
+        if self::sys::os_remove_dir(in path, recursive, inout err) != 0 {
+            return Result::Err(map_word(err));
+        }
+        return Result::Ok(());
+    };
+    handle Fail[HostIoError] in {
+        if recursive {
+            remove_dir_all(in text.as_str());
+        } else {
+            remove_dir(in text.as_str());
+        }
+        let ok: Result[Unit, EffIoError] = Result::Ok(());
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_rename(in from: Slice[u8], in to: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs] {
+    handle Fail[HostIoError] in {
+        rename_path(in from, in to);
+        let ok: Result[Unit, EffIoError] = Result::Ok(());
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_copy(in from: Slice[u8], in to: Slice[u8]) -> Result[u64, EffIoError] eff [HostFs] {
+    let (Option::Some(src_str), Option::Some(dst_str)) = (
+        String::from_utf8(in from),
+        String::from_utf8(in to),
+    ) else {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    };
+    handle Fail[HostIoError] in {
+        let n = copy(in src_str.as_str(), in dst_str.as_str());
+        let ok: Result[u64, EffIoError] = Result::Ok(n);
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+fn host_set_permissions(in path: Slice[u8], mode: u32) -> Result[Unit, EffIoError] eff [HostFs] {
+    let Option::Some(text) = String::from_utf8(in path) else {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    };
+    handle Fail[HostIoError] in {
+        set_permissions(in text.as_str(), mode);
+        let ok: Result[Unit, EffIoError] = Result::Ok(());
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    }
+}
+
+pub fn with_host_fs[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Fs, e],
+) -> T eff [HostFs, e] {
+    handle Fs state table = host_table_new() in {
+        task()
+    } with {
+        return (value, table) => {
+            host_table_close_remaining(sink table);
+            value
+        },
+        open_reader(path, table, resume) => {
+            let mut next = table;
+            let res = host_open_reader(inout next, in path);
+            resume(res, sink next)
+        },
+        read_chunk(reader, dst, table, resume) => {
+            let mut next = table;
+            let res = host_read_chunk(inout next, inout reader, inout dst);
+            resume(res, sink next)
+        },
+        close_reader(reader, table, resume) => {
+            let mut next = table;
+            host_close_reader(inout next, sink reader);
+            resume((), sink next)
+        },
+        open_writer(path, mode, table, resume) => {
+            let mut next = table;
+            let res = host_open_writer(inout next, in path, mode);
+            resume(res, sink next)
+        },
+        write_all(writer, src, table, resume) => {
+            let res = host_write_all(in table, inout writer, in src);
+            resume(res, sink table)
+        },
+        set_writer_perm(writer, perm, table, resume) => {
+            let res = host_set_writer_perm(in table, inout writer, perm);
+            resume(res, sink table)
+        },
+        sync_writer(writer, table, resume) => {
+            let res = host_sync_writer(in table, inout writer);
+            resume(res, sink table)
+        },
+        close_writer(writer, table, resume) => {
+            let mut next = table;
+            let res = host_close_writer(inout next, sink writer);
+            resume(res, sink next)
+        },
+        read_nofollow_limit(path, limit, table, resume) => {
+            let res = host_read_nofollow(in path, limit);
+            resume(res, sink table)
+        },
+        sync_dir(path, table, resume) => {
+            let res = host_sync_dir(in path);
+            resume(res, sink table)
+        },
+        read_dir(path, table, resume) => {
+            let mut next = table;
+            let res = host_read_dir(inout next, in path);
+            resume(res, sink next)
+        },
+        next_entry(entries, table, resume) => {
+            let mut next = table;
+            let res = host_next_entry(inout next, inout entries);
+            resume(res, sink next)
+        },
+        close_dir(entries, table, resume) => {
+            let mut next = table;
+            host_close_dir(inout next, sink entries);
+            resume((), sink next)
+        },
+        metadata(path, follow, table, resume) => {
+            let res = host_metadata(in path, follow);
+            resume(res, sink table)
+        },
+        canonicalize(path, table, resume) => {
+            let res = host_canonicalize(in path);
+            resume(res, sink table)
+        },
+        is_executable(path, table, resume) => resume(is_executable_path(in path), sink table),
+        create_dir(path, rec, mode, table, resume) => {
+            let res = host_create_dir(in path, rec, mode);
+            resume(res, sink table)
+        },
+        remove_file(path, table, resume) => {
+            let res = host_remove_file(in path);
+            resume(res, sink table)
+        },
+        remove_dir(path, rec, table, resume) => {
+            let res = host_remove_dir(in path, rec);
+            resume(res, sink table)
+        },
+        rename(from, to, table, resume) => {
+            let res = host_rename(in from, in to);
+            resume(res, sink table)
+        },
+        copy_file(from, to, table, resume) => {
+            let res = host_copy(in from, in to);
+            resume(res, sink table)
+        },
+        set_permissions(path, mode, table, resume) => {
+            let res = host_set_permissions(in path, mode);
+            resume(res, sink table)
+        },
+    }
+}

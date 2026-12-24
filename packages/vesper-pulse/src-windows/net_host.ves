@@ -1,0 +1,825 @@
+// Default `Ffi[PulseSys]` handler for `@vesper-std/io::Net` (Windows).
+use @vesper-std/core::pulse::Async;
+use @vesper-std/io::{
+    IoError,
+    Net,
+    ShutdownHow,
+    SocketAddr,
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    addr_family_v4,
+    addr_family_v6,
+    invalid_input,
+    io_error,
+    socket_addr_v4,
+    tcp_listener_consume,
+    tcp_listener_from_token,
+    tcp_listener_token,
+    tcp_stream_consume,
+    tcp_stream_from_token,
+    tcp_stream_token,
+    udp_socket_consume,
+    udp_socket_from_token,
+    udp_socket_token,
+};
+use self::HostPulse;
+use self::net_wsa::{
+    AF_INET6_WIN,
+    AF_INET_WIN,
+    FIONBIO_CMD,
+    INVALID_SOCKET_WIN,
+    IPPROTO_TCP_WIN,
+    SOCKADDR_BUF_BYTES,
+    SOCKADDR_V6_LEN,
+    SOCK_DGRAM_WIN,
+    SOCK_STREAM_WIN,
+    SOL_SOCKET_WIN,
+    SO_ERROR_WIN,
+    SO_REUSEADDR_WIN,
+    TCP_NODELAY_WIN,
+    WSAPOLLIN_EVENTS,
+    WSAPOLLOUT_EVENTS,
+    WSA_EINTR_CODE,
+    WSA_EWOULDBLOCK_CODE,
+    WsaApi,
+    alloc_zeroed,
+    free_block,
+    load_wsa_api,
+    pack_sockaddr_bytes,
+    unload_wsa_api,
+    unpack_sockaddr_bytes,
+    wsa_resolve,
+};
+use self::storage_host::map_win32_code;
+use self::sys::pulse_sys::{get_bytes, get_half, put_bytes, put_half, put_word};
+
+const DEFAULT_BACKLOG: i32 = 128;
+const INT_BYTES: u64 = 4;
+const WORD_BYTES: u64 = 8;
+const WSAPOLLFD_BYTES: u64 = 16;
+const POLL_STEP_MS: i32 = 5;
+const SD_RECEIVE: i32 = 0;
+const SD_SEND: i32 = 1;
+const SD_BOTH: i32 = 2;
+const MAX_TRANSFER_CHUNK: u64 = 1073741824;
+
+struct PulseNetTable {
+    wsa: Option[WsaApi],
+    listeners: ChunkSeq[u64],
+    streams: ChunkSeq[u64],
+    udps: ChunkSeq[u64],
+}
+
+fn net_table_new() -> PulseNetTable {
+    PulseNetTable {
+        wsa: Option::None,
+        listeners: ChunkSeq::new[u64](),
+        streams: ChunkSeq::new[u64](),
+        udps: ChunkSeq::new[u64](),
+    }
+}
+
+fn ensure_wsa(inout table: PulseNetTable) -> Result[Unit, IoError] eff [HostPulse] {
+    if table.wsa.is_some() {
+        return Result::Ok(());
+    }
+    match load_wsa_api() {
+        Result::Ok(api) => {
+            table.wsa = Option::Some(api);
+            Result::Ok(())
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn last_wsa_err(in api: WsaApi) -> IoError eff [HostPulse] {
+    map_win32_code(wrapping_u32(api.fn_last_error.call()))
+}
+
+fn last_wsa_code(in api: WsaApi) -> u32 eff [HostPulse] {
+    wrapping_u32(api.fn_last_error.call())
+}
+
+fn close_sock_quiet(in api: WsaApi, sock: u64) eff [HostPulse] {
+    if sock != INVALID_SOCKET_WIN {
+        let _ = api.fn_closesocket.call(sock);
+    }
+}
+
+fn net_table_close_all(sink table: PulseNetTable) eff [HostPulse] {
+    let PulseNetTable { wsa, listeners, streams, udps } = table;
+    if let Option::Some(api) = wsa {
+        for i in 0..listeners.len() {
+            close_sock_quiet(in api, listeners.try_get(i).unwrap_or(INVALID_SOCKET_WIN));
+        }
+        for i in 0..streams.len() {
+            close_sock_quiet(in api, streams.try_get(i).unwrap_or(INVALID_SOCKET_WIN));
+        }
+        for i in 0..udps.len() {
+            close_sock_quiet(in api, udps.try_get(i).unwrap_or(INVALID_SOCKET_WIN));
+        }
+        unload_wsa_api(in api);
+    }
+}
+
+fn set_nonblocking(in api: WsaApi, sock: u64) -> Result[Unit, IoError] eff [HostPulse] {
+    let cell = alloc_zeroed(INT_BYTES)?;
+    let one: u32 = 1;
+    put_half(cell, in one, INT_BYTES);
+    let rc = api.fn_ioctlsocket.call(sock, FIONBIO_CMD, cell);
+    free_block(cell);
+    if rc != 0 {
+        return Result::Err(last_wsa_err(in api));
+    }
+    Result::Ok(())
+}
+
+fn set_int_opt(
+    in api: WsaApi,
+    sock: u64,
+    level: i32,
+    opt: i32,
+    val: u32,
+) -> Result[Unit, IoError] eff [HostPulse] {
+    let cell = alloc_zeroed(INT_BYTES)?;
+    put_half(cell, in val, INT_BYTES);
+    let rc = api.fn_setsockopt.call(sock, level, opt, cell, wrapping_i32(INT_BYTES));
+    free_block(cell);
+    if rc != 0 {
+        return Result::Err(last_wsa_err(in api));
+    }
+    Result::Ok(())
+}
+
+fn wait_sock_ready(
+    in api: WsaApi,
+    sock: u64,
+    events: u64,
+) -> Result[Unit, IoError] eff [HostPulse, Async] {
+    let pfd_ptr = alloc_zeroed(WSAPOLLFD_BYTES)?;
+    loop {
+        Async::yield_now();
+        put_word(pfd_ptr, in sock, WORD_BYTES);
+        put_word(pfd_ptr +% WORD_BYTES, in events, WORD_BYTES);
+        let rc = api.fn_poll.call(pfd_ptr, 1, POLL_STEP_MS);
+        if rc > 0 {
+            free_block(pfd_ptr);
+            return Result::Ok(());
+        }
+        if rc < 0 {
+            let code = last_wsa_code(in api);
+            if code != WSA_EINTR_CODE {
+                free_block(pfd_ptr);
+                return Result::Err(map_win32_code(code));
+            }
+        }
+    }
+}
+
+fn open_nb_sock(in api: WsaApi, addr: SocketAddr, kind: i32) -> Result[u64, IoError]
+    eff [HostPulse] {
+    let domain = if addr.family == addr_family_v6() {
+        AF_INET6_WIN
+    } else if addr.family == addr_family_v4() {
+        AF_INET_WIN
+    } else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let sock = api.fn_socket.call(domain, kind, 0);
+    if sock == INVALID_SOCKET_WIN {
+        return Result::Err(last_wsa_err(in api));
+    }
+    match set_nonblocking(in api, sock) {
+        Result::Ok(_) => Result::Ok(sock),
+        Result::Err(e) => {
+            close_sock_quiet(in api, sock);
+            Result::Err(e)
+        },
+    }
+}
+
+fn query_sock_addr(in api: WsaApi, sock: u64, peer: bool) -> Result[SocketAddr, IoError]
+    eff [HostPulse] {
+    if sock == INVALID_SOCKET_WIN {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let addr_ptr = alloc_zeroed(SOCKADDR_BUF_BYTES)?;
+    let len_ptr = match alloc_zeroed(INT_BYTES) {
+        Result::Ok(p) => p,
+        Result::Err(e) => {
+            free_block(addr_ptr);
+            return Result::Err(e);
+        },
+    };
+    let init_len = wrapping_u32(SOCKADDR_V6_LEN);
+    put_half(len_ptr, in init_len, INT_BYTES);
+    let rc = if peer {
+        api.fn_getpeername.call(sock, addr_ptr, len_ptr)
+    } else {
+        api.fn_getsockname.call(sock, addr_ptr, len_ptr)
+    };
+    free_block(len_ptr);
+    if rc != 0 {
+        free_block(addr_ptr);
+        return Result::Err(last_wsa_err(in api));
+    }
+    let mut raw = ChunkSeq::new[u8]();
+    raw.resize(SOCKADDR_BUF_BYTES, 0);
+    get_bytes(inout raw.as_slice_mut(), addr_ptr, SOCKADDR_BUF_BYTES);
+    free_block(addr_ptr);
+    match unpack_sockaddr_bytes(in raw.as_slice(), Option::None) {
+        Option::Some(a) => Result::Ok(a),
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+fn call_addr_op(in api: WsaApi, sock: u64, addr: SocketAddr, is_bind: bool) -> i32
+    eff [HostPulse] {
+    let (bytes, addr_len) = pack_sockaddr_bytes(addr);
+    let ptr = match alloc_zeroed(SOCKADDR_BUF_BYTES) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return -1,
+    };
+    put_bytes(ptr, in bytes.as_slice());
+    let rc = if is_bind {
+        api.fn_bind.call(sock, ptr, addr_len)
+    } else {
+        api.fn_connect.call(sock, ptr, addr_len)
+    };
+    free_block(ptr);
+    rc
+}
+
+fn win_tcp_bind(inout table: PulseNetTable, addr: SocketAddr) -> Result[TcpListener, IoError]
+    eff [HostPulse] {
+    ensure_wsa(inout table)?;
+    let sock = match table.wsa {
+        Option::Some(ref_api) => {
+            let s = open_nb_sock(in ref_api, addr, SOCK_STREAM_WIN)?;
+            let _ = set_int_opt(in ref_api, s, SOL_SOCKET_WIN, SO_REUSEADDR_WIN, 1);
+            if call_addr_op(in ref_api, s, addr, true) != 0 {
+                let err = last_wsa_err(in ref_api);
+                close_sock_quiet(in ref_api, s);
+                return Result::Err(err);
+            }
+            if ref_api.fn_listen.call(s, DEFAULT_BACKLOG) != 0 {
+                let err = last_wsa_err(in ref_api);
+                close_sock_quiet(in ref_api, s);
+                return Result::Err(err);
+            }
+            s
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    let token = table.listeners.len();
+    table.listeners.push(sock);
+    Result::Ok(tcp_listener_from_token(token))
+}
+
+fn win_tcp_accept(
+    inout table: PulseNetTable,
+    inout listener: TcpListener,
+) -> Result[(TcpStream, SocketAddr), IoError] eff [HostPulse, Async] {
+    let lsock = table.listeners.try_get(tcp_listener_token(in listener)).unwrap_or(INVALID_SOCKET_WIN);
+    if lsock == INVALID_SOCKET_WIN {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let (csock, peer) = match table.wsa {
+        Option::Some(ref_api) => {
+            let addr_ptr = alloc_zeroed(SOCKADDR_BUF_BYTES)?;
+            let len_ptr = match alloc_zeroed(INT_BYTES) {
+                Result::Ok(p) => p,
+                Result::Err(e) => {
+                    free_block(addr_ptr);
+                    return Result::Err(e);
+                },
+            };
+            loop {
+                let init_len = wrapping_u32(SOCKADDR_V6_LEN);
+                put_half(len_ptr, in init_len, INT_BYTES);
+                let s = ref_api.fn_accept.call(lsock, addr_ptr, len_ptr);
+                if s != INVALID_SOCKET_WIN {
+                    let _ = set_nonblocking(in ref_api, s);
+                    let mut raw = ChunkSeq::new[u8]();
+                    raw.resize(SOCKADDR_BUF_BYTES, 0);
+                    get_bytes(inout raw.as_slice_mut(), addr_ptr, SOCKADDR_BUF_BYTES);
+                    free_block(len_ptr);
+                    free_block(addr_ptr);
+                    let p = unpack_sockaddr_bytes(in raw.as_slice(), Option::None)
+                        .unwrap_or(socket_addr_v4(0, 0, 0, 0, 0));
+                    break (s, p);
+                }
+                let code = last_wsa_code(in ref_api);
+                if code == WSA_EINTR_CODE {
+                    continue;
+                }
+                if code == WSA_EWOULDBLOCK_CODE {
+                    match wait_sock_ready(in ref_api, lsock, WSAPOLLIN_EVENTS) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => {
+                            free_block(len_ptr);
+                            free_block(addr_ptr);
+                            return Result::Err(we);
+                        },
+                    }
+                }
+                free_block(len_ptr);
+                free_block(addr_ptr);
+                return Result::Err(map_win32_code(code));
+            }
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    let token = table.streams.len();
+    table.streams.push(csock);
+    Result::Ok((tcp_stream_from_token(token), peer))
+}
+
+fn win_tcp_connect(
+    inout table: PulseNetTable,
+    addr: SocketAddr,
+) -> Result[TcpStream, IoError] eff [HostPulse, Async] {
+    ensure_wsa(inout table)?;
+    let sock = match table.wsa {
+        Option::Some(ref_api) => {
+            let s = open_nb_sock(in ref_api, addr, SOCK_STREAM_WIN)?;
+            if call_addr_op(in ref_api, s, addr, false) != 0 {
+                let code = last_wsa_code(in ref_api);
+                if code != WSA_EWOULDBLOCK_CODE && code != WSA_EINTR_CODE {
+                    close_sock_quiet(in ref_api, s);
+                    return Result::Err(map_win32_code(code));
+                }
+                match wait_sock_ready(in ref_api, s, WSAPOLLOUT_EVENTS) {
+                    Result::Ok(_) => {},
+                    Result::Err(we) => {
+                        close_sock_quiet(in ref_api, s);
+                        return Result::Err(we);
+                    },
+                }
+                let opt_ptr = match alloc_zeroed(INT_BYTES) {
+                    Result::Ok(p) => p,
+                    Result::Err(e) => {
+                        close_sock_quiet(in ref_api, s);
+                        return Result::Err(e);
+                    },
+                };
+                let len_ptr = match alloc_zeroed(INT_BYTES) {
+                    Result::Ok(p) => p,
+                    Result::Err(e) => {
+                        free_block(opt_ptr);
+                        close_sock_quiet(in ref_api, s);
+                        return Result::Err(e);
+                    },
+                };
+                let opt_len = wrapping_u32(INT_BYTES);
+                put_half(len_ptr, in opt_len, INT_BYTES);
+                let grc = ref_api.fn_getsockopt.call(s, SOL_SOCKET_WIN, SO_ERROR_WIN, opt_ptr, len_ptr);
+                let mut so_err: u32 = 0;
+                get_half(inout so_err, opt_ptr, INT_BYTES);
+                free_block(len_ptr);
+                free_block(opt_ptr);
+                if grc != 0 {
+                    let err = last_wsa_err(in ref_api);
+                    close_sock_quiet(in ref_api, s);
+                    return Result::Err(err);
+                }
+                if so_err != 0 {
+                    close_sock_quiet(in ref_api, s);
+                    return Result::Err(map_win32_code(so_err));
+                }
+            }
+            s
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    let token = table.streams.len();
+    table.streams.push(sock);
+    Result::Ok(tcp_stream_from_token(token))
+}
+
+fn win_sock_read(in api: WsaApi, sock: u64, inout dst: Slice[u8]) -> Result[u64, IoError]
+    eff [HostPulse, Async] {
+    if sock == INVALID_SOCKET_WIN {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    let step = if dst.len() > MAX_TRANSFER_CHUNK { MAX_TRANSFER_CHUNK } else { dst.len() };
+    let buf_ptr = alloc_zeroed(step)?;
+    loop {
+        let rc = api.fn_recv.call(sock, buf_ptr, wrapping_i32(step), 0);
+        if rc >= 0 {
+            let count = wrapping_u64(rc);
+            if count > 0 {
+                get_bytes(inout dst[0..count], buf_ptr, count);
+            }
+            free_block(buf_ptr);
+            return Result::Ok(count);
+        }
+        let code = last_wsa_code(in api);
+        if code == WSA_EINTR_CODE {
+            continue;
+        }
+        if code == WSA_EWOULDBLOCK_CODE {
+            match wait_sock_ready(in api, sock, WSAPOLLIN_EVENTS) {
+                Result::Ok(_) => continue,
+                Result::Err(we) => {
+                    free_block(buf_ptr);
+                    return Result::Err(we);
+                },
+            }
+        }
+        free_block(buf_ptr);
+        return Result::Err(map_win32_code(code));
+    }
+}
+
+fn win_sock_write(in api: WsaApi, sock: u64, in src: Slice[u8]) -> Result[u64, IoError]
+    eff [HostPulse, Async] {
+    if sock == INVALID_SOCKET_WIN {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if src.is_empty() {
+        return Result::Ok(0);
+    }
+    let step = if src.len() > MAX_TRANSFER_CHUNK { MAX_TRANSFER_CHUNK } else { src.len() };
+    let buf_ptr = alloc_zeroed(step)?;
+    put_bytes(buf_ptr, in src[0..step]);
+    loop {
+        let rc = api.fn_send.call(sock, buf_ptr, wrapping_i32(step), 0);
+        if rc >= 0 {
+            free_block(buf_ptr);
+            return Result::Ok(wrapping_u64(rc));
+        }
+        let code = last_wsa_code(in api);
+        if code == WSA_EINTR_CODE {
+            continue;
+        }
+        if code == WSA_EWOULDBLOCK_CODE {
+            match wait_sock_ready(in api, sock, WSAPOLLOUT_EVENTS) {
+                Result::Ok(_) => continue,
+                Result::Err(we) => {
+                    free_block(buf_ptr);
+                    return Result::Err(we);
+                },
+            }
+        }
+        free_block(buf_ptr);
+        return Result::Err(map_win32_code(code));
+    }
+}
+
+fn win_udp_bind(inout table: PulseNetTable, addr: SocketAddr) -> Result[UdpSocket, IoError]
+    eff [HostPulse] {
+    ensure_wsa(inout table)?;
+    let sock = match table.wsa {
+        Option::Some(ref_api) => {
+            let s = open_nb_sock(in ref_api, addr, SOCK_DGRAM_WIN)?;
+            if call_addr_op(in ref_api, s, addr, true) != 0 {
+                let err = last_wsa_err(in ref_api);
+                close_sock_quiet(in ref_api, s);
+                return Result::Err(err);
+            }
+            s
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    let token = table.udps.len();
+    table.udps.push(sock);
+    Result::Ok(udp_socket_from_token(token))
+}
+
+fn win_udp_send_to(
+    in api: WsaApi,
+    sock: u64,
+    in src: Slice[u8],
+    target: SocketAddr,
+) -> Result[u64, IoError] eff [HostPulse, Async] {
+    if sock == INVALID_SOCKET_WIN {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let step = if src.len() > MAX_TRANSFER_CHUNK { MAX_TRANSFER_CHUNK } else { src.len() };
+    let buf_ptr = alloc_zeroed(if step == 0 { 1 } else { step })?;
+    if step > 0 {
+        put_bytes(buf_ptr, in src[0..step]);
+    }
+    let (addr_bytes, addr_len) = pack_sockaddr_bytes(target);
+    let addr_ptr = match alloc_zeroed(SOCKADDR_BUF_BYTES) {
+        Result::Ok(p) => p,
+        Result::Err(e) => {
+            free_block(buf_ptr);
+            return Result::Err(e);
+        },
+    };
+    put_bytes(addr_ptr, in addr_bytes.as_slice());
+    loop {
+        let rc = api.fn_sendto.call(sock, buf_ptr, wrapping_i32(step), 0, addr_ptr, addr_len);
+        if rc >= 0 {
+            free_block(addr_ptr);
+            free_block(buf_ptr);
+            return Result::Ok(wrapping_u64(rc));
+        }
+        let code = last_wsa_code(in api);
+        if code == WSA_EINTR_CODE {
+            continue;
+        }
+        if code == WSA_EWOULDBLOCK_CODE {
+            match wait_sock_ready(in api, sock, WSAPOLLOUT_EVENTS) {
+                Result::Ok(_) => continue,
+                Result::Err(we) => {
+                    free_block(addr_ptr);
+                    free_block(buf_ptr);
+                    return Result::Err(we);
+                },
+            }
+        }
+        free_block(addr_ptr);
+        free_block(buf_ptr);
+        return Result::Err(map_win32_code(code));
+    }
+}
+
+fn win_udp_recv_from(
+    in api: WsaApi,
+    sock: u64,
+    inout dst: Slice[u8],
+) -> Result[(u64, SocketAddr), IoError] eff [HostPulse, Async] {
+    if sock == INVALID_SOCKET_WIN {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let step = if dst.len() > MAX_TRANSFER_CHUNK { MAX_TRANSFER_CHUNK } else { dst.len() };
+    let buf_ptr = alloc_zeroed(if step == 0 { 1 } else { step })?;
+    let addr_ptr = match alloc_zeroed(SOCKADDR_BUF_BYTES) {
+        Result::Ok(p) => p,
+        Result::Err(e) => {
+            free_block(buf_ptr);
+            return Result::Err(e);
+        },
+    };
+    let len_ptr = match alloc_zeroed(INT_BYTES) {
+        Result::Ok(p) => p,
+        Result::Err(e) => {
+            free_block(addr_ptr);
+            free_block(buf_ptr);
+            return Result::Err(e);
+        },
+    };
+    loop {
+        let init_len = wrapping_u32(SOCKADDR_V6_LEN);
+        put_half(len_ptr, in init_len, INT_BYTES);
+        let rc = api.fn_recvfrom.call(sock, buf_ptr, wrapping_i32(step), 0, addr_ptr, len_ptr);
+        if rc >= 0 {
+            let count = wrapping_u64(rc);
+            if count > 0 && step > 0 {
+                get_bytes(inout dst[0..count], buf_ptr, count);
+            }
+            let mut raw = ChunkSeq::new[u8]();
+            raw.resize(SOCKADDR_BUF_BYTES, 0);
+            get_bytes(inout raw.as_slice_mut(), addr_ptr, SOCKADDR_BUF_BYTES);
+            free_block(len_ptr);
+            free_block(addr_ptr);
+            free_block(buf_ptr);
+            let from = unpack_sockaddr_bytes(in raw.as_slice(), Option::None)
+                .unwrap_or(socket_addr_v4(0, 0, 0, 0, 0));
+            return Result::Ok((count, from));
+        }
+        let code = last_wsa_code(in api);
+        if code == WSA_EINTR_CODE {
+            continue;
+        }
+        if code == WSA_EWOULDBLOCK_CODE {
+            match wait_sock_ready(in api, sock, WSAPOLLIN_EVENTS) {
+                Result::Ok(_) => continue,
+                Result::Err(we) => {
+                    free_block(len_ptr);
+                    free_block(addr_ptr);
+                    free_block(buf_ptr);
+                    return Result::Err(we);
+                },
+            }
+        }
+        free_block(len_ptr);
+        free_block(addr_ptr);
+        free_block(buf_ptr);
+        return Result::Err(map_win32_code(code));
+    }
+}
+
+pub fn with_pulse_net[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Net, e],
+) -> T eff [HostPulse, Async, e] {
+    handle Net state table = net_table_new() in {
+        task()
+    } with {
+        return (value, table) => {
+            net_table_close_all(sink table);
+            value
+        },
+        resolve(host, port, table, resume) => {
+            let mut next = table;
+            let res = match ensure_wsa(inout next) {
+                Result::Ok(_) => match next.wsa {
+                    Option::Some(ref_api) => wsa_resolve(in ref_api, in host, port),
+                    Option::None => Result::Err(io_error(invalid_input(), 0)),
+                },
+                Result::Err(e) => Result::Err(e),
+            };
+            resume(res, sink next)
+        },
+        tcp_bind(addr, table, resume) => {
+            let mut next = table;
+            let res = win_tcp_bind(inout next, addr);
+            resume(res, sink next)
+        },
+        tcp_local_addr(listener, table, resume) => {
+            let s = table.listeners.try_get(tcp_listener_token(in listener)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => query_sock_addr(in ref_api, s, false),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        tcp_accept(listener, table, resume) => {
+            let mut next = table;
+            let res = win_tcp_accept(inout next, inout listener);
+            resume(res, sink next)
+        },
+        tcp_close_listener(listener, table, resume) => {
+            let mut next = table;
+            let slot = tcp_listener_consume(sink listener);
+            let s = next.listeners.try_get(slot).unwrap_or(INVALID_SOCKET_WIN);
+            if let Option::Some(ref_api) = next.wsa {
+                close_sock_quiet(in ref_api, s);
+            }
+            let _ = next.listeners.try_set(slot, INVALID_SOCKET_WIN);
+            resume((), sink next)
+        },
+        tcp_connect(addr, table, resume) => {
+            let mut next = table;
+            let res = win_tcp_connect(inout next, addr);
+            resume(res, sink next)
+        },
+        tcp_stream_local_addr(stream, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => query_sock_addr(in ref_api, s, false),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        tcp_stream_peer_addr(stream, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => query_sock_addr(in ref_api, s, true),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        tcp_read(stream, dst, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => win_sock_read(in ref_api, s, inout dst),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        tcp_write(stream, src, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => win_sock_write(in ref_api, s, in src),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        tcp_set_nodelay(stream, nodelay, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let val: u32 = if nodelay { 1 } else { 0 };
+            let res = match table.wsa {
+                Option::Some(ref_api) => {
+                    if s == INVALID_SOCKET_WIN {
+                        Result::Err(io_error(invalid_input(), 0))
+                    } else {
+                        set_int_opt(in ref_api, s, IPPROTO_TCP_WIN, TCP_NODELAY_WIN, val)
+                    }
+                },
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        tcp_shutdown(stream, how, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let mode = match how {
+                ShutdownHow::Read => SD_RECEIVE,
+                ShutdownHow::Write => SD_SEND,
+                ShutdownHow::Both => SD_BOTH,
+            };
+            let res = match table.wsa {
+                Option::Some(ref_api) => {
+                    if s == INVALID_SOCKET_WIN {
+                        Result::Err(io_error(invalid_input(), 0))
+                    } else if ref_api.fn_shutdown.call(s, mode) != 0 {
+                        Result::Err(last_wsa_err(in ref_api))
+                    } else {
+                        Result::Ok(())
+                    }
+                },
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        tcp_close(stream, table, resume) => {
+            let mut next = table;
+            let slot = tcp_stream_consume(sink stream);
+            let s = next.streams.try_get(slot).unwrap_or(INVALID_SOCKET_WIN);
+            if let Option::Some(ref_api) = next.wsa {
+                close_sock_quiet(in ref_api, s);
+            }
+            let _ = next.streams.try_set(slot, INVALID_SOCKET_WIN);
+            resume((), sink next)
+        },
+        udp_bind(addr, table, resume) => {
+            let mut next = table;
+            let res = win_udp_bind(inout next, addr);
+            resume(res, sink next)
+        },
+        udp_local_addr(sock, table, resume) => {
+            let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => query_sock_addr(in ref_api, s, false),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        udp_connect(sock, peer, table, resume) => {
+            let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => {
+                    if s == INVALID_SOCKET_WIN {
+                        Result::Err(io_error(invalid_input(), 0))
+                    } else if call_addr_op(in ref_api, s, peer, false) != 0 {
+                        Result::Err(last_wsa_err(in ref_api))
+                    } else {
+                        Result::Ok(())
+                    }
+                },
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        udp_send_to(sock, src, target, table, resume) => {
+            let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => win_udp_send_to(in ref_api, s, in src, target),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        udp_recv_from(sock, dst, table, resume) => {
+            let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => win_udp_recv_from(in ref_api, s, inout dst),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        udp_send(sock, src, table, resume) => {
+            let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => win_sock_write(in ref_api, s, in src),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        udp_recv(sock, dst, table, resume) => {
+            let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => win_sock_read(in ref_api, s, inout dst),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        udp_close(sock, table, resume) => {
+            let mut next = table;
+            let slot = udp_socket_consume(sink sock);
+            let s = next.udps.try_get(slot).unwrap_or(INVALID_SOCKET_WIN);
+            if let Option::Some(ref_api) = next.wsa {
+                close_sock_quiet(in ref_api, s);
+            }
+            let _ = next.udps.try_set(slot, INVALID_SOCKET_WIN);
+            resume((), sink next)
+        },
+    }
+}
+
+pub fn with_blocking_pulse_net[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Net, e],
+) -> T eff [HostPulse, e] {
+    handle Async in {
+        with_pulse_net(inout task)
+    } with {
+        return value => value,
+        yield_now(resume) => resume(()),
+    }
+}
