@@ -827,6 +827,8 @@ pub struct Ck {
     callee_calls: IdSlots,
     ex_bounds: ChunkSeq[ExprBounds],
     ex_group_bounds: ChunkSeq[ExprBounds],
+    // Built once typing is done (`index_uses`).
+    pages: ExprPages,
     kids: ChunkSeq[u32],
     field_names: ChunkSeq[u32],
     stmts: ChunkSeq[Stmt],
@@ -1209,6 +1211,11 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         callee_calls: copy_ids(in ck.callee_calls),
         ex_bounds: expr_bounds_rows_clone(in ck.ex_bounds.as_slice()),
         ex_group_bounds: expr_bounds_rows_clone(in ck.ex_group_bounds.as_slice()),
+        pages: ExprPages {
+            heads: copy_seq[u32](in ck.pages.heads),
+            ids: copy_seq[u32](in ck.pages.ids),
+            links: copy_seq[u32](in ck.pages.links),
+        },
         kids: copy_seq[u32](in ck.kids),
         field_names: copy_seq[u32](in ck.field_names),
         stmts: stmt_rows_clone(in ck.stmts.as_slice()),
@@ -1686,6 +1693,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         callee_calls: empty_ids(0),
         ex_bounds: ChunkSeq::new[ExprBounds](),
         ex_group_bounds: ChunkSeq::new[ExprBounds](),
+        pages: expr_pages_new(),
         kids: ChunkSeq::new[u32](),
         field_names: ChunkSeq::new[u32](),
         stmts: ChunkSeq::new[Stmt](),
@@ -1857,8 +1865,45 @@ impl Ck {
         self.next_span(from, lo, hi, false)
     }
 
+    // Where the walk of the expressions around a span that starts at `lo`
+    // begins.
+    pub fn first_around(in self, lo: u64) -> u32 {
+        let page = source_page(lo);
+        if page < self.pages.heads.len() {
+            u32_at(in self.pages.heads, page)
+        } else {
+            NONE32
+        }
+    }
+
+    // The next expression that encloses `lo..hi`, in expression order, or
+    // NONE32.
+    pub fn next_around(in self, inout link: u32, lo: u64, hi: u64) -> u32 {
+        while link != NONE32 {
+            let id = u32_at(in self.pages.ids, w(link));
+            link = u32_at(in self.pages.links, w(link));
+            if self.ex_start(id) <= lo && self.ex_end(id) >= hi {
+                return id;
+            }
+        }
+        NONE32
+    }
+
+    // The next expression from `from` on that encloses lo..hi, or exs.len().
     pub fn next_enclosing(in self, from: u64, lo: u64, hi: u64) -> u64 {
-        self.next_span(from, lo, hi, true)
+        if self.pages.heads.is_empty() {
+            return self.next_span(from, lo, hi, true);
+        }
+        let mut link = self.first_around(lo);
+        loop {
+            let id = self.next_around(inout link, lo, hi);
+            if id == NONE32 {
+                return self.exs.len();
+            }
+            if w(id) >= from {
+                return w(id);
+            }
+        }
     }
 
     fn next_span(in self, from: u64, lo: u64, hi: u64, enclosing: bool) -> u64 {
@@ -2080,6 +2125,50 @@ fn index_uses(inout ck: Ck) {
         }
         push_id(inout ck.name_previous, previous);
     }
+    ck.pages = index_pages(in ck.exs.as_slice());
+}
+
+// The expressions that reach each source page, first to last: `heads` holds
+// the first link of a page, and a link has an expression and the next link.
+pub struct ExprPages {
+    heads: ChunkSeq[u32],
+    ids: ChunkSeq[u32],
+    links: ChunkSeq[u32],
+}
+
+fn expr_pages_new() -> ExprPages {
+    ExprPages {
+        heads: ChunkSeq::new[u32](),
+        ids: ChunkSeq::new[u32](),
+        links: ChunkSeq::new[u32](),
+    }
+}
+
+fn index_pages(in exs: Slice[Ex]) -> ExprPages {
+    let mut pages = expr_pages_new();
+    let mut id = exs.len();
+    while id > 0 {
+        id = id -% 1;
+        let (start, end) = match exs.try_get(id) {
+            Option::Some(ex) => (ex.start, ex.end),
+            Option::None => continue,
+        };
+        if end < start {
+            continue;
+        }
+        // The page of its end too: an empty span there is inside it.
+        let limit = inc(source_page(end));
+        for _ in pages.heads.len()..limit {
+            pages.heads.push(NONE32);
+        }
+        for page in source_page(start)..limit {
+            let link = n32(pages.links.len());
+            pages.links.push(u32_at(in pages.heads, page));
+            pages.ids.push(n32(id));
+            let _ = pages.heads.try_set(page, link);
+        }
+    }
+    pages
 }
 
 // Whether no expression within `bounds` encloses `lo..hi`, or without
