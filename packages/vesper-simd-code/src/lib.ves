@@ -1,9 +1,11 @@
 // @vesper/simd-code: the machine code of the scalable vector operations, one
-// function each, for AArch64 SVE and RISC-V Vector 1.0. `@vesper/simd-host` maps
-// and calls it, and the compiler defines the functions it calls in the objects
-// it emits. Every function follows the C calling convention of its architecture and ignores the
-// arguments it does not take. The words are the GNU assembler's encodings of
-// the instructions beside them.
+// function each, for AArch64 SVE and RISC-V Vector 1.0. The compiler defines the
+// functions it calls (`sve_function`, `rvv_function`) in the objects it emits,
+// and `@vesper/simd-host` maps and calls those of `u8` lanes (`sve_code`,
+// `rvv_code`).
+// Every function follows the C calling convention of its architecture and
+// ignores the arguments it does not take. The words are the GNU assembler's
+// encodings of the instructions beside them.
 
 // Linux's auxiliary vector: the entries holding the CPU's capabilities, and
 // their bits for SVE, SVE2 and the RISC-V `V` extension.
@@ -15,6 +17,26 @@ pub const HWCAP_RVV: u64 = 0x200000;
 
 pub const INSTRUCTION_BYTES: u64 = 4;
 const BYTE_BITS: u64 = 8;
+// The word the second function of each mapped code starts at.
+const SVE_WHILE_LT_AT: u64 = 2;
+const RVV_WHILE_LT_AT: u64 = 2;
+
+use self::lanes::{
+    Lane,
+    OP_ADD,
+    OP_AND,
+    OP_COMPARE_EQ,
+    OP_COMPARE_LT,
+    OP_LOAD_MASKED,
+    OP_OR,
+    OP_REDUCE_XOR,
+    OP_SPLAT,
+    OP_STORE_MASKED,
+    OP_XOR,
+    byte_lane,
+};
+use self::rvv::rvv_function;
+use self::sve::sve_function;
 
 // Where each function starts, in instruction words.
 pub copy struct Layout {
@@ -33,103 +55,16 @@ pub copy struct Layout {
     pub scan_at: u64,
 }
 
-// The operation of a function `sve_pair` makes: `z0 = z0 op z1`, on the lanes of
-// `p1` where the instruction is predicated.
-pub const SVE_ADD: u32 = 0x04210000; // add z0.b, z0.b, z1.b
-pub const SVE_SUB: u32 = 0x04210400; // sub z0.b, z0.b, z1.b
-pub const SVE_XOR: u32 = 0x04a13000; // eor z0.d, z0.d, z1.d
-pub const SVE_AND: u32 = 0x04213000; // and z0.d, z0.d, z1.d
-pub const SVE_OR: u32 = 0x04613000; // orr z0.d, z0.d, z1.d
-pub const SVE_MIN: u32 = 0x040b0420; // umin z0.b, p1/m, z0.b, z1.b
-pub const SVE_MAX: u32 = 0x04090420; // umax z0.b, p1/m, z0.b, z1.b
-pub const SVE_SATURATING_ADD: u32 = 0x04211400; // uqadd z0.b, z0.b, z1.b
-pub const SVE_SATURATING_SUB: u32 = 0x04211c00; // uqsub z0.b, z0.b, z1.b
-pub const SVE_SHL: u32 = 0x04138420; // lsl z0.b, p1/m, z0.b, z1.b
-pub const SVE_SHR: u32 = 0x04118420; // lsr z0.b, p1/m, z0.b, z1.b
-
-// The operation of a function `sve_reduce` makes: the lanes of `z0` under `p1`
-// into the low byte of `v1`.
-pub const SVE_REDUCE_XOR: u32 = 0x04192401; // eorv b1, p1, z0.b
-pub const SVE_REDUCE_ADD: u32 = 0x04012401; // uaddv d1, p1, z0.b
-pub const SVE_REDUCE_AND: u32 = 0x041a2401; // andv b1, p1, z0.b
-pub const SVE_REDUCE_OR: u32 = 0x04182401; // orv b1, p1, z0.b
-pub const SVE_REDUCE_MIN: u32 = 0x040b2401; // uminv b1, p1, z0.b
-pub const SVE_REDUCE_MAX: u32 = 0x04092401; // umaxv b1, p1, z0.b
-
-// `pair(lanes, left, right, out, vtype)`: around the operation.
-const SVE_PAIR_LOAD: [u32; 3] = [
-    0x25201fe1, // whilelo p1.b, xzr, x0
-    0xa400a420, // ld1b {z0.b}, p1/z, [x1]
-    0xa400a441, // ld1b {z1.b}, p1/z, [x2]
-];
-const SVE_PAIR_STORE: [u32; 2] = [
-    0xe400e460, // st1b {z0.b}, p1, [x3]
-    0xd65f03c0, // ret
-];
-// `reduce(lanes, vector, vtype)`: around the operation.
-const SVE_REDUCE_LOAD: [u32; 2] = [
-    0x25201fe1, // whilelo p1.b, xzr, x0
-    0xa400a420, // ld1b {z0.b}, p1/z, [x1]
-];
-const SVE_REDUCE_MOVE: [u32; 2] = [
-    0x0e013c20, // umov w0, v1.b[0]
-    0xd65f03c0, // ret
-];
-// `select(lanes, mask, left, right, out, vtype)`.
-const SVE_SELECT: [u32; 7] = [
-    0x25201fe1, // whilelo p1.b, xzr, x0
-    0x85800020, // ldr p0, [x1]
-    0xa400a440, // ld1b {z0.b}, p1/z, [x2]
-    0xa400a461, // ld1b {z1.b}, p1/z, [x3]
-    0x0521c000, // sel z0.b, p0, z0.b, z1.b
-    0xe400e480, // st1b {z0.b}, p1, [x4]
-    0xd65f03c0, // ret
-];
-
-// SVE (`.arch armv8-a+sve`). `v0` and `b1` to `b3` are the low parts of `z0` to
-// `z3`.
-const SVE_HEAD: [u32; 35] = [
+// The first functions and the last of the mapped code: those only
+// `@vesper/simd-host` calls (`rdvl`, a predicate and the scanner). The scanner
+// takes the `vtype` of its register group on RVV.
+const SVE_START: [u32; 5] = [
     // bytes
     0x0420e3e0, // cntb x0
     0xd65f03c0, // ret
     // while_lt
     0x25201fe0, // whilelo p0.b, xzr, x0
     0xe5800020, // str p0, [x1]
-    0xd65f03c0, // ret
-    // splat
-    0x25211fe0, // whilelo p0.b, xzr, x1
-    0x05203800, // mov z0.b, w0
-    0xe400e040, // st1b {z0.b}, p0, [x2]
-    0xd65f03c0, // ret
-    // load_masked
-    0x85800020, // ldr p0, [x1]
-    0x25231fe1, // whilelo p1.b, xzr, x3
-    0x25014400, // and p0.b, p1/z, p0.b, p1.b
-    0x05203841, // mov z1.b, w2
-    0xa400a000, // ld1b {z0.b}, p0/z, [x0]
-    0x0521c000, // sel z0.b, p0, z0.b, z1.b
-    0xe400e480, // st1b {z0.b}, p1, [x4]
-    0xd65f03c0, // ret
-    // store_masked
-    0x85800020, // ldr p0, [x1]
-    0x25221fe1, // whilelo p1.b, xzr, x2
-    0x25014400, // and p0.b, p1/z, p0.b, p1.b
-    0xa400a460, // ld1b {z0.b}, p1/z, [x3]
-    0xe400e000, // st1b {z0.b}, p0, [x0]
-    0xd65f03c0, // ret
-    // compare_eq
-    0x25201fe1, // whilelo p1.b, xzr, x0
-    0xa400a420, // ld1b {z0.b}, p1/z, [x1]
-    0xa400a441, // ld1b {z1.b}, p1/z, [x2]
-    0x2401a400, // cmpeq p0.b, p1/z, z0.b, z1.b
-    0xe5800060, // str p0, [x3]
-    0xd65f03c0, // ret
-    // compare_lt
-    0x25201fe1, // whilelo p1.b, xzr, x0
-    0xa400a420, // ld1b {z0.b}, p1/z, [x1]
-    0xa400a441, // ld1b {z1.b}, p1/z, [x2]
-    0x24000430, // cmphi p0.b, p1/z, z1.b, z0.b
-    0xe5800060, // str p0, [x3]
     0xd65f03c0, // ret
 ];
 const SVE_SCAN: [u32; 18] = [
@@ -153,83 +88,7 @@ const SVE_SCAN: [u32; 18] = [
     0x39002066, // strb w6, [x3, #8]
     0xd65f03c0, // ret
 ];
-// Where each function of the SVE code starts, in words.
-fn sve_layout() -> Layout {
-    Layout {
-        bytes_at: 0,
-        while_lt_at: 2,
-        splat_at: 5,
-        load_masked_at: 9,
-        store_masked_at: 17,
-        compare_eq_at: 23,
-        compare_lt_at: 29,
-        xor_at: 35,
-        and_at: 41,
-        or_at: 47,
-        add_at: 53,
-        reduce_xor_at: 59,
-        scan_at: 64,
-    }
-}
-
-// The operation of a function `rvv_pair` makes: `v8 = v8 op v16`.
-pub const RVV_ADD: u32 = 0x02880457; // vadd.vv v8,v8,v16
-pub const RVV_SUB: u32 = 0x0a880457; // vsub.vv v8,v8,v16
-pub const RVV_XOR: u32 = 0x2e880457; // vxor.vv v8,v8,v16
-pub const RVV_AND: u32 = 0x26880457; // vand.vv v8,v8,v16
-pub const RVV_OR: u32 = 0x2a880457; // vor.vv v8,v8,v16
-pub const RVV_MIN: u32 = 0x12880457; // vminu.vv v8,v8,v16
-pub const RVV_MAX: u32 = 0x1a880457; // vmaxu.vv v8,v8,v16
-pub const RVV_SATURATING_ADD: u32 = 0x82880457; // vsaddu.vv v8,v8,v16
-pub const RVV_SATURATING_SUB: u32 = 0x8a880457; // vssubu.vv v8,v8,v16
-pub const RVV_SHL: u32 = 0x96880457; // vsll.vv v8,v8,v16
-pub const RVV_SHR: u32 = 0xa2880457; // vsrl.vv v8,v8,v16
-
-// The operation of a function `rvv_reduce` makes: the lanes of `v8` into the
-// first lane of `v16`, which holds zero. The minimum, maximum and conjunction
-// start from the first lane of `v8` instead.
-pub const RVV_REDUCE_XOR: u32 = 0x0e882857; // vredxor.vs v16,v8,v16
-pub const RVV_REDUCE_ADD: u32 = 0x02882857; // vredsum.vs v16,v8,v16
-pub const RVV_REDUCE_OR: u32 = 0x0a882857; // vredor.vs v16,v8,v16
-pub const RVV_REDUCE_AND: u32 = 0x06842857; // vredand.vs v16,v8,v8
-pub const RVV_REDUCE_MIN: u32 = 0x12842857; // vredminu.vs v16,v8,v8
-pub const RVV_REDUCE_MAX: u32 = 0x1a842857; // vredmaxu.vs v16,v8,v8
-
-// `pair(lanes, left, right, out, vtype)`: around the operation.
-const RVV_PAIR_LOAD: [u32; 3] = [
-    0x80e57057, // vsetvl zero,a0,a4
-    0x02058407, // vle8.v v8,(a1)
-    0x02060807, // vle8.v v16,(a2)
-];
-const RVV_PAIR_STORE: [u32; 2] = [
-    0x02068427, // vse8.v v8,(a3)
-    0x00008067, // ret
-];
-// `reduce(lanes, vector, vtype)`: around the operation.
-const RVV_REDUCE_LOAD: [u32; 3] = [
-    0x80c57057, // vsetvl zero,a0,a2
-    0x02058407, // vle8.v v8,(a1)
-    0x42006857, // vmv.s.x v16,zero
-];
-const RVV_REDUCE_MOVE: [u32; 2] = [
-    0x43002557, // vmv.x.s a0,v16
-    0x00008067, // ret
-];
-// `select(lanes, mask, left, right, out, vtype)`.
-const RVV_SELECT: [u32; 7] = [
-    0x80f57057, // vsetvl zero,a0,a5
-    0x02b58007, // vlm.v v0,(a1)
-    0x02068407, // vle8.v v8,(a3)
-    0x02060807, // vle8.v v16,(a2)
-    0x5c880457, // vmerge.vvm v8,v8,v16,v0
-    0x02070427, // vse8.v v8,(a4)
-    0x00008067, // ret
-];
-
-// RVV 1.0 (`.option arch, rv64gcv`, no compressed instructions). Every function
-// takes the `vtype` of its register group as its last argument: e8,
-// tail-undisturbed and mask-undisturbed, so only `vlmul` is set.
-const RVV_HEAD: [u32; 35] = [
+const RVV_START: [u32; 8] = [
     // bytes
     0xc2202573, // csrr a0,vlenb
     0x00008067, // ret
@@ -239,38 +98,6 @@ const RVV_HEAD: [u32; 35] = [
     0xfff50513, // addi a0,a0,-1
     0x72854057, // vmsleu.vx v0,v8,a0
     0x02b58027, // vsm.v v0,(a1)
-    0x00008067, // ret
-    // splat
-    0x80d5f057, // vsetvl zero,a1,a3
-    0x5e054457, // vmv.v.x v8,a0
-    0x02060427, // vse8.v v8,(a2)
-    0x00008067, // ret
-    // load_masked
-    0x80f6f057, // vsetvl zero,a3,a5
-    0x02b58007, // vlm.v v0,(a1)
-    0x5e064457, // vmv.v.x v8,a2
-    0x00050407, // vle8.v v8,(a0),v0.t
-    0x02070427, // vse8.v v8,(a4)
-    0x00008067, // ret
-    // store_masked
-    0x80e67057, // vsetvl zero,a2,a4
-    0x02b58007, // vlm.v v0,(a1)
-    0x02068407, // vle8.v v8,(a3)
-    0x00050427, // vse8.v v8,(a0),v0.t
-    0x00008067, // ret
-    // compare_eq
-    0x80e57057, // vsetvl zero,a0,a4
-    0x02058407, // vle8.v v8,(a1)
-    0x02060807, // vle8.v v16,(a2)
-    0x62880057, // vmseq.vv v0,v8,v16
-    0x02b68027, // vsm.v v0,(a3)
-    0x00008067, // ret
-    // compare_lt
-    0x80e57057, // vsetvl zero,a0,a4
-    0x02058407, // vle8.v v8,(a1)
-    0x02060807, // vle8.v v16,(a2)
-    0x6a880057, // vmsltu.vv v0,v8,v16
-    0x02b68027, // vsm.v v0,(a3)
     0x00008067, // ret
 ];
 const RVV_SCAN: [u32; 20] = [
@@ -296,24 +123,6 @@ const RVV_SCAN: [u32; 20] = [
     0x00668423, // sb t1,8(a3)
     0x00008067, // ret
 ];
-// Where each function of the RVV code starts, in words.
-fn rvv_layout() -> Layout {
-    Layout {
-        bytes_at: 0,
-        while_lt_at: 2,
-        splat_at: 8,
-        load_masked_at: 12,
-        store_masked_at: 18,
-        compare_eq_at: 23,
-        compare_lt_at: 29,
-        xor_at: 35,
-        and_at: 41,
-        or_at: 47,
-        add_at: 53,
-        reduce_xor_at: 59,
-        scan_at: 65,
-    }
-}
 
 fn push_word(inout code: ChunkSeq[u8], word: u32) {
     // Little-endian, as both architectures fetch instructions.
@@ -322,131 +131,88 @@ fn push_word(inout code: ChunkSeq[u8], word: u32) {
     }
 }
 
-fn put_sve_pair(inout code: ChunkSeq[u8], op: u32) {
-    let load = SVE_PAIR_LOAD;
-    for i in 0..load.len() {
-        push_word(inout code, load[i]);
-    }
-    push_word(inout code, op);
-    let store = SVE_PAIR_STORE;
-    for i in 0..store.len() {
-        push_word(inout code, store[i]);
-    }
-}
-
-fn put_sve_reduce(inout code: ChunkSeq[u8], op: u32) {
-    let load = SVE_REDUCE_LOAD;
-    for i in 0..load.len() {
-        push_word(inout code, load[i]);
-    }
-    push_word(inout code, op);
-    let answer = SVE_REDUCE_MOVE;
-    for i in 0..answer.len() {
-        push_word(inout code, answer[i]);
-    }
-}
-
-fn put_rvv_pair(inout code: ChunkSeq[u8], op: u32) {
-    let load = RVV_PAIR_LOAD;
-    for i in 0..load.len() {
-        push_word(inout code, load[i]);
-    }
-    push_word(inout code, op);
-    let store = RVV_PAIR_STORE;
-    for i in 0..store.len() {
-        push_word(inout code, store[i]);
-    }
-}
-
-fn put_rvv_reduce(inout code: ChunkSeq[u8], op: u32) {
-    let load = RVV_REDUCE_LOAD;
-    for i in 0..load.len() {
-        push_word(inout code, load[i]);
-    }
-    push_word(inout code, op);
-    let answer = RVV_REDUCE_MOVE;
-    for i in 0..answer.len() {
-        push_word(inout code, answer[i]);
-    }
-}
-
-// The function whose lane operation is `op`, an `SVE_` operation.
-pub fn sve_pair(op: u32) -> ChunkSeq[u8] {
+// The bytes of instruction words.
+pub fn code_bytes(in words: ChunkSeq[u32]) -> ChunkSeq[u8] {
     let mut code = ChunkSeq::new[u8]();
-    put_sve_pair(inout code, op);
-    code
-}
-
-pub fn sve_reduce(op: u32) -> ChunkSeq[u8] {
-    let mut code = ChunkSeq::new[u8]();
-    put_sve_reduce(inout code, op);
-    code
-}
-
-pub fn sve_select() -> ChunkSeq[u8] {
-    let mut code = ChunkSeq::new[u8]();
-    let words = SVE_SELECT;
     for i in 0..words.len() {
-        push_word(inout code, words[i]);
+        push_word(inout code, words.try_get(i).unwrap_or(0));
     }
     code
 }
 
-// The function whose lane operation is `op`, an `RVV_` operation.
-pub fn rvv_pair(op: u32) -> ChunkSeq[u8] {
-    let mut code = ChunkSeq::new[u8]();
-    put_rvv_pair(inout code, op);
-    code
-}
-
-pub fn rvv_reduce(op: u32) -> ChunkSeq[u8] {
-    let mut code = ChunkSeq::new[u8]();
-    put_rvv_reduce(inout code, op);
-    code
-}
-
-pub fn rvv_select() -> ChunkSeq[u8] {
-    let mut code = ChunkSeq::new[u8]();
-    let words = RVV_SELECT;
-    for i in 0..words.len() {
-        push_word(inout code, words[i]);
+// Append the function of `op` on byte lanes, and answer the word it starts at.
+fn put(inout code: ChunkSeq[u8], rvv: bool, op: u32) -> u64 {
+    let at = code.len() / INSTRUCTION_BYTES;
+    let lane = byte_lane();
+    let function = if rvv {
+        rvv_function(lane, op)
+    } else {
+        sve_function(lane, op)
+    };
+    match function {
+        Option::Some(words) => {
+            let bytes = code_bytes(in words);
+            code.extend(in bytes.as_slice());
+        },
+        Option::None => (),
     }
-    code
+    at
+}
+
+// The functions after the first ones, up to the scanner, and where each starts.
+fn put_byte_functions(inout code: ChunkSeq[u8], rvv: bool, while_lt_at: u64) -> Layout {
+    let splat_at = put(inout code, rvv, OP_SPLAT);
+    let load_masked_at = put(inout code, rvv, OP_LOAD_MASKED);
+    let store_masked_at = put(inout code, rvv, OP_STORE_MASKED);
+    let compare_eq_at = put(inout code, rvv, OP_COMPARE_EQ);
+    let compare_lt_at = put(inout code, rvv, OP_COMPARE_LT);
+    let xor_at = put(inout code, rvv, OP_XOR);
+    let and_at = put(inout code, rvv, OP_AND);
+    let or_at = put(inout code, rvv, OP_OR);
+    let add_at = put(inout code, rvv, OP_ADD);
+    let reduce_xor_at = put(inout code, rvv, OP_REDUCE_XOR);
+    Layout {
+        bytes_at: 0,
+        while_lt_at,
+        splat_at,
+        load_masked_at,
+        store_masked_at,
+        compare_eq_at,
+        compare_lt_at,
+        xor_at,
+        and_at,
+        or_at,
+        add_at,
+        reduce_xor_at,
+        scan_at: code.len() / INSTRUCTION_BYTES,
+    }
 }
 
 // The code of an instruction set as bytes, and where its functions start.
 pub fn sve_code() -> (ChunkSeq[u8], Layout) {
     let mut code = ChunkSeq::new[u8]();
-    let head = SVE_HEAD;
-    for i in 0..head.len() {
-        push_word(inout code, head[i]);
+    let start = SVE_START;
+    for i in 0..start.len() {
+        push_word(inout code, start[i]);
     }
-    put_sve_pair(inout code, SVE_XOR);
-    put_sve_pair(inout code, SVE_AND);
-    put_sve_pair(inout code, SVE_OR);
-    put_sve_pair(inout code, SVE_ADD);
-    put_sve_reduce(inout code, SVE_REDUCE_XOR);
+    let layout = put_byte_functions(inout code, false, SVE_WHILE_LT_AT);
     let scan = SVE_SCAN;
     for i in 0..scan.len() {
         push_word(inout code, scan[i]);
     }
-    (code, sve_layout())
+    (code, layout)
 }
 
 pub fn rvv_code() -> (ChunkSeq[u8], Layout) {
     let mut code = ChunkSeq::new[u8]();
-    let head = RVV_HEAD;
-    for i in 0..head.len() {
-        push_word(inout code, head[i]);
+    let start = RVV_START;
+    for i in 0..start.len() {
+        push_word(inout code, start[i]);
     }
-    put_rvv_pair(inout code, RVV_XOR);
-    put_rvv_pair(inout code, RVV_AND);
-    put_rvv_pair(inout code, RVV_OR);
-    put_rvv_pair(inout code, RVV_ADD);
-    put_rvv_reduce(inout code, RVV_REDUCE_XOR);
+    let layout = put_byte_functions(inout code, true, RVV_WHILE_LT_AT);
     let scan = RVV_SCAN;
     for i in 0..scan.len() {
         push_word(inout code, scan[i]);
     }
-    (code, rvv_layout())
+    (code, layout)
 }
