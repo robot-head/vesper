@@ -3504,6 +3504,9 @@ impl Gen {
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> u64 {
+        if self.foreign.row(n32(self.program.op(i.a))).is_some() {
+            return self.body_callback_records(in h, i, inout builtin_calls, inout records);
+        }
         let callee = self.body_function(n32(self.program.op(i.a)));
         if callee == NONE64
             || !value_taking(
@@ -3533,33 +3536,89 @@ impl Gen {
             if self.value_parameter(in h, value) || self.record_field_value(in h, value) {
                 continue;
             }
-            let v = self.body_value(in h, value);
-            if v == NONE64 {
-                return NONE64;
-            }
-            records.push(k);
-            records.push(v);
-            let target = static_function_in(
-                in self.program,
-                in self.inline_by_name,
-                in self.fn_by_name,
-                self.fi,
-                in self.fn_env,
+            if !self.body_argument_record(
+                in h,
+                k,
                 value,
-            );
-            let outer_base = self.handle_base;
-            self.handle_base = base;
-            let ok = self.body_record(in h, value, false, inout builtin_calls, inout records);
-            self.handle_base = outer_base;
-            if !ok {
+                inout base,
+                inout builtin_calls,
+                inout records,
+            ) {
                 return NONE64;
-            }
-            if target >= CLOSURE_TARGET {
-                base = add(base, self.closure_call_count(target));
             }
             count = inc(count);
         }
         count
+    }
+
+    // The entries of `INST_FN_ARGS` for the foreign call `i`: a record of each
+    // function value C is given a context for.
+    fn body_callback_records(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> u64 {
+        let mut count: u64 = 0;
+        let mut base = self.handle_base;
+        for k in 0..self.program.op(inc(i.a)) {
+            if !self.body_context_function(n32(self.program.op(i.a)), k) {
+                continue;
+            }
+            let value = self.program.op(inc(add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS)));
+            if self.value_parameter(in h, value) || self.record_field_value(in h, value) {
+                return NONE64;
+            }
+            if !self.body_argument_record(
+                in h,
+                k,
+                value,
+                inout base,
+                inout builtin_calls,
+                inout records,
+            ) {
+                return NONE64;
+            }
+            count = inc(count);
+        }
+        count
+    }
+
+    // Appends the `INST_FN_ARGS` entry of the function value `value`, argument
+    // `k` of a call. Each record's graph takes the call slots from `base`,
+    // after the one before's.
+    fn body_argument_record(
+        inout self,
+        in h: Header,
+        k: u64,
+        value: u64,
+        inout base: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout records: ChunkSeq[u64],
+    ) -> bool {
+        let v = self.body_value(in h, value);
+        if v == NONE64 {
+            return false;
+        }
+        records.push(k);
+        records.push(v);
+        let target = static_function_in(
+            in self.program,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            self.fi,
+            in self.fn_env,
+            value,
+        );
+        let outer_base = self.handle_base;
+        self.handle_base = base;
+        let ok = self.body_record(in h, value, false, inout builtin_calls, inout records);
+        self.handle_base = outer_base;
+        if ok && target >= CLOSURE_TARGET {
+            base = add(base, self.closure_call_count(target));
+        }
+        ok
     }
 
     // What the function value `v` names and the graph its record's code runs:
@@ -3611,15 +3670,13 @@ impl Gen {
                 return false;
             }
             // A record's code is given no handlers.
-            let row = self.ctx.types.row(node.r2);
-            if row.n != 0 || row.tail != 0 {
+            if !self.body_capability_row(node.r2) {
                 return false;
             }
             own = widen_u64(node.n);
         } else {
             let effects = function_effects(in self.program, in self.ctx, f);
-            let row = self.ctx.types.row(effects);
-            if row.n != 0 || row.tail != 0 {
+            if !self.body_capability_row(effects) {
                 return false;
             }
         }
@@ -3685,6 +3742,24 @@ impl Gen {
         );
         swap(inout inner, inout self.fn_env);
         planned
+    }
+
+    // Whether the effect row `effects` holds only capabilities, which pass
+    // nothing to the code that performs them.
+    fn body_capability_row(in self.{ctx.types, ctx.names, ops}, effects: u32) -> bool {
+        let row = self.ctx.types.row(effects);
+        if row.tail != 0 {
+            return false;
+        }
+        for k in 0..widen_u64(row.n) {
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            let library = eff.n == 0
+                && self.ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes());
+            if !library && eff.name != self.ops.realtime {
+                return false;
+            }
+        }
+        true
     }
 
     // Whether the instruction being planned is an indirect call of a closure
