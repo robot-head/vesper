@@ -8,6 +8,8 @@
 // payloads, effectful arrows and the like export as `unsupported`, as the
 // Rust exporter does.
 use @vesper-std/fmt::{write_u64};
+// The mark of a record that adds an export (`unrepresented_exports`).
+use @vesper/check-collect::EXPORT_ADDED;
 // The world's declaration stream and its readers (world.ves, #2024).
 use self::world::{
     byte_at,
@@ -41,12 +43,20 @@ const EFFECT_PATH: Str = "::effect::";
 const DIGIT_ZERO: u64 = 48;
 const DIGIT_NINE: u64 = 57;
 const DECIMAL_RADIX: u64 = 10;
+// A `.vsys` library's capability in the lowered module, and as it is written.
+const LOWERED_FFI: Str = "Ffi$";
+const FFI_OPEN: Str = "Ffi[";
+const FFI_CLOSE: u8 = b']';
+// The length of the `::` between a package and an export's kind.
+const PATH_LENGTH: u64 = 2;
 
 const E_ADT: u64 = 0;
 const E_EFFECT: u64 = 1;
 const E_TRAIT: u64 = 2;
 const E_CONFORMANCE: u64 = 3;
 const E_FUNCTION: u64 = 4;
+// An export the schema cannot describe, added from the caller's records.
+const E_UNREPRESENTED: u64 = 5;
 
 // ---------------------------------------------------------- the stream
 
@@ -307,8 +317,24 @@ fn resumption_name(linear: bool) -> Str {
 }
 
 // `Exporter::id`: `<package>::<kind>::<name>`, builtins under `std/core`.
+// Whether name `b[s..s + l]` starts with `prefix`.
+fn holds_prefix(in b: Slice[u8], s: u64, l: u64, in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    l >= p.len() && cmp_bytes(in b, s, p.len(), in p, 0, p.len()) == 0
+}
+
 fn put_id(inout r#out: ChunkSeq[u8], in b: Slice[u8], in x: X, in kind: Str, s: u64, l: u64) {
     let k = kind.as_bytes();
+    // A `.vsys` library's capability, `Ffi$Module` in the lowered module, is
+    // written `Ffi[Module]` under the builtin package.
+    if holds_prefix(in b, s, l, in LOWERED_FFI) {
+        r#out.extend(in BUILTIN_PACKAGE.as_bytes());
+        r#out.extend(in EFFECT_PATH.as_bytes());
+        r#out.extend(in FFI_OPEN.as_bytes());
+        r#out.extend(in b[(s +% LOWERED_FFI.as_bytes().len())..(s +% l)]);
+        r#out.push(FFI_CLOSE);
+        return;
+    }
     let ty = cmp_bytes(in k, 0, k.len(), in "type".as_bytes(), 0, 4) == 0;
     let effect = cmp_bytes(in k, 0, k.len(), in "effect".as_bytes(), 0, 6) == 0;
     let builtin = (ty
@@ -1373,13 +1399,23 @@ fn function_decl(inout j: J, in b: Slice[u8], in x: X, p: u64) {
 // `serde_json::to_vec_pretty(&interface::export(world, package))` of the
 // session's world encoding.
 pub fn interface_json(in b: Slice[u8]) -> ChunkSeq[u8] {
-    interface_render(in b, in "".as_bytes(), in "".as_bytes(), false)
+    interface_render(in b, in "".as_bytes(), in "".as_bytes(), in "".as_bytes(), false)
 }
 
 // Keep the same versioned interface and type environment as emit, filtering
 // its declarations to the names the package resolver exports and their methods.
 pub fn public_interface(in b: Slice[u8], in publics: Slice[u8]) -> ChunkSeq[u8] {
-    interface_render(in b, in publics, in "".as_bytes(), true)
+    interface_render(in b, in publics, in "".as_bytes(), in "".as_bytes(), true)
+}
+
+// `public_interface` with the exports the schema cannot describe
+// (@vesper/check-collect `unrepresented_exports`) marked as unsupported.
+pub fn marked_interface(
+    in b: Slice[u8],
+    in publics: Slice[u8],
+    in marks: Slice[u8],
+) -> ChunkSeq[u8] {
+    interface_render(in b, in publics, in "".as_bytes(), in marks, true)
 }
 
 // The script lock's interface projections (`world_interface_inputs`): per
@@ -1393,7 +1429,7 @@ pub fn interface_projections(
     in publics: Slice[u8],
     in deps: Slice[u8],
 ) -> ChunkSeq[u8] {
-    interface_render(in b, in publics, in deps, false)
+    interface_render(in b, in publics, in deps, in "".as_bytes(), false)
 }
 
 // The end of the NUL-terminated record of `t` that starts at `from`.
@@ -1489,6 +1525,7 @@ fn interface_render(
     in b: Slice[u8],
     in publics: Slice[u8],
     in deps: Slice[u8],
+    in marks: Slice[u8],
     public_only: bool,
 ) -> ChunkSeq[u8] {
     let mut p: u64 = 0;
@@ -1584,10 +1621,30 @@ fn interface_render(
     j.r#out.push(50);
     key(inout j, "exports");
     begin_object(inout j);
+    let mut pool = pool;
+    let mut starts = starts;
+    let mut lens = lens;
+    let mut kinds = kinds;
+    let mut at = at;
+    let mut aux = aux;
+    add_marked(
+        in b,
+        in x,
+        in publics,
+        in marks,
+        inout pool,
+        inout starts,
+        inout lens,
+        inout kinds,
+        inout at,
+        inout aux,
+    );
     let order = map_order(in pool.as_slice(), in starts, in lens);
     for k in 0..order.len() {
         let e = word(in order.as_slice(), k);
+        // An added export was chosen as public already.
         if public_only
+            && word(in kinds.as_slice(), e) != E_UNREPRESENTED
             && !dependency_declares(
                 in publics,
                 in "".as_bytes(),
@@ -1605,6 +1662,20 @@ fn interface_render(
             word(in starts.as_slice(), e),
             word(in lens.as_slice(), e),
         );
+        if word(in kinds.as_slice(), e) == E_UNREPRESENTED {
+            unsupported_bytes(
+                inout j,
+                in marks[word(in at.as_slice(), e)..word(in aux.as_slice(), e)],
+            );
+            continue;
+        }
+        let start = word(in starts.as_slice(), e);
+        let item = start +% x.pkg_len +% PATH_LENGTH;
+        let end = start +% word(in lens.as_slice(), e);
+        if let Option::Some(mark) = mark_of(in marks, in pool.as_slice(), item, end -% item) {
+            unsupported_bytes(inout j, in marks[mark.reason..mark.reason_end]);
+            continue;
+        }
         put_declaration(
             inout j,
             in b,
@@ -1699,6 +1770,92 @@ fn external_types(inout j: J, in b: Slice[u8], in x: X, in publics: Slice[u8]) {
         put_decimal(inout j.r#out, word(in x.adt_generics.as_slice(), a));
         member(inout j, "mode", mode_name(word(in x.adt_mode.as_slice(), a)));
         end_object(inout j);
+    }
+}
+
+// A record of `marks`: whether it adds an export, the ranges of its
+// `kind::name` and its reason, and where the next record starts.
+copy struct Mark {
+    added: bool,
+    name: u64,
+    name_end: u64,
+    reason: u64,
+    reason_end: u64,
+    next: u64,
+}
+
+fn mark_at(in marks: Slice[u8], from: u64) -> Mark {
+    let added = byte_at(in marks, from) == wrapping_u64(EXPORT_ADDED);
+    let name = from +% 1;
+    let name_end = record_end(in marks, name);
+    let reason = name_end +% 1;
+    let reason_end = record_end(in marks, reason);
+    Mark { added, name, name_end, reason, reason_end, next: reason_end +% 1 }
+}
+
+// The record of `marks` that replaces export `t[s..s + l]`.
+fn mark_of(in marks: Slice[u8], in t: Slice[u8], s: u64, l: u64) -> Option[Mark] {
+    let mut at: u64 = 0;
+    while at < marks.len() {
+        let mark = mark_at(in marks, at);
+        if !mark.added
+            && (mark.name_end -% mark.name) == l
+            && cmp_bytes(in marks, mark.name, l, in t, s, l) == 0
+        {
+            return Option::Some(mark);
+        }
+        at = mark.next;
+    }
+    Option::None
+}
+
+// Appends the added records of `marks` whose item the package exports: a
+// trait or model it declares publicly, or a conformance of a public type or
+// trait. Each is written as its mark gives it.
+fn add_marked(
+    in b: Slice[u8],
+    in x: X,
+    in publics: Slice[u8],
+    in marks: Slice[u8],
+    inout pool: ChunkSeq[u8],
+    inout starts: ChunkSeq[u64],
+    inout lens: ChunkSeq[u64],
+    inout kinds: ChunkSeq[u64],
+    inout at: ChunkSeq[u64],
+    inout aux: ChunkSeq[u64],
+) {
+    let mut from: u64 = 0;
+    while from < marks.len() {
+        let mark = mark_at(in marks, from);
+        from = mark.next;
+        if !mark.added {
+            continue;
+        }
+        let name = mark.name;
+        let name_end = mark.name_end;
+        let first = colons(in marks, name, name_end) +% PATH_LENGTH;
+        let second = colons(in marks, first, name_end);
+        let public = is_export(in publics, in "".as_bytes(), in marks, first, second -% first)
+            || (second < name_end
+                && is_export(
+                    in publics,
+                    in "".as_bytes(),
+                    in marks,
+                    second +% PATH_LENGTH,
+                    name_end -% (second +% PATH_LENGTH),
+                ));
+        if !public {
+            continue;
+        }
+        let start = pool.len();
+        pool.extend(in b[x.pkg_start..(x.pkg_start +% x.pkg_len)]);
+        pool.extend(in "::".as_bytes());
+        pool.extend(in marks[name..name_end]);
+        starts.push(start);
+        lens.push(pool.len() -% start);
+        kinds.push(E_UNREPRESENTED);
+        at.push(mark.reason);
+        aux.push(mark.reason_end);
     }
 }
 

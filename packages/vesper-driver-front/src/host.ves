@@ -19,9 +19,11 @@ use @vesper/check-collect::{
     checked_declarations,
     decls_bytes_of,
     has_generator,
+    interface_declarations_of,
     name_text,
     typing_declined,
     typing_declined_with_lowered_generators,
+    unrepresented_exports,
 };
 use @vesper/check-collect::widths::width_source;
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -160,7 +162,7 @@ use super::{
     value,
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
-use super::interface::{interface_projections, public_interface};
+use super::interface::{interface_projections, marked_interface};
 use super::ir::{IrStatus, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
@@ -980,24 +982,36 @@ pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 
 }
 
 fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSeq[u8]] {
-    let text = match session_text(in s) {
-        Option::Some(t) => t,
-        Option::None => return Option::None,
+    // A package with `.vsys` libraries exports the module they lower to, as
+    // the check reads it.
+    let (text, parsed) = if s.vsys {
+        match library_lowering(in s) {
+            Lowering::LowerModule(text, module) => (text, module),
+            _ => return Option::None,
+        }
+    } else {
+        let text = match session_text(in s) {
+            Option::Some(t) => t,
+            Option::None => return Option::None,
+        };
+        let parsed = match session_ast(in s, in text.as_str()) {
+            Option::Some(a) => a,
+            Option::None => return Option::None,
+        };
+        (text, parsed)
     };
-    let parsed = match session_ast(in s, in text.as_str()) {
-        Option::Some(a) => a,
-        Option::None => return Option::None,
-    };
-    if has_generator(in parsed) {
-        return Option::None;
-    }
-    let d = match decls_bytes_of(in text.as_str(), sink parsed) {
+    let marks = unrepresented_exports(in parsed);
+    let d = match interface_declarations_of(in text.as_str(), sink parsed) {
         Option::Some(d) => d,
         Option::None => return Option::None,
     };
     let w = world_of(sink d);
     let input = interface_stream(in w, in package);
-    let joined = public_interface(in input.as_slice(), in s.root_public.as_slice());
+    let joined = marked_interface(
+        in input.as_slice(),
+        in s.root_public.as_slice(),
+        in marks.as_slice(),
+    );
     Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
 }
 
@@ -1069,16 +1083,31 @@ fn written_names(in json: Slice[u8], in package: Slice[u8], in pairs: Slice[u8])
         if name_end <= name_at {
             continue;
         }
-        let (shown, shown_end) = match shown_of(in pairs, in json[name_at..name_end]) {
-            Option::Some(range) => range,
-            Option::None => continue,
-        };
-        let owner_end = separator_at(in pairs[0..shown_end], shown);
-        r#out.extend(in pairs[shown..owner_end]);
-        r#out.extend(in PATH_SEPARATOR.as_bytes());
-        r#out.extend(in json[kind_at..kind_end]);
-        r#out.extend(in pairs[owner_end..shown_end]);
+        match shown_of(in pairs, in json[name_at..name_end]) {
+            Option::Some((shown, shown_end)) => {
+                let owner_end = separator_at(in pairs[0..shown_end], shown);
+                r#out.extend(in pairs[shown..owner_end]);
+                r#out.extend(in PATH_SEPARATOR.as_bytes());
+                r#out.extend(in json[kind_at..kind_end]);
+                r#out.extend(in pairs[owner_end..shown_end]);
+            },
+            Option::None => r#out.extend(in json[at..name_end]),
+        }
         at = name_end;
+        // A conformance's key names a second item, the trait.
+        while holds_at(in json, at, in PATH_SEPARATOR.as_bytes()) {
+            let from = at +% PATH_SEPARATOR.len();
+            let mut to = from;
+            while name_byte(in json, to) {
+                to = to +% 1;
+            }
+            r#out.extend(in PATH_SEPARATOR.as_bytes());
+            match shown_of(in pairs, in json[from..to]) {
+                Option::Some((shown, shown_end)) => r#out.extend(in pairs[shown..shown_end]),
+                Option::None => r#out.extend(in json[from..to]),
+            }
+            at = to;
+        }
     }
     r#out
 }
