@@ -1,7 +1,8 @@
 // Checks `@vesper/simd-host`'s vector operations on the running CPU against
 // `@vesper/simd::vvec`, the portable reference, at every register group and
 // with inputs that end at a guard page, and the source kernels of
-// src/kernel.ves, src/operations.ves and src/arithmetic.ves against scalar loops.
+// src/kernel.ves, src/operations.ves, src/arithmetic.ves, src/integers.ves and
+// src/floats.ves against scalar loops.
 use self::kernel::{ABSENT, CHECKSUM_RADIX, mark_rvv, mark_sve};
 use @vesper/simd-host::{
     Lmul,
@@ -32,6 +33,8 @@ use @vesper/simd::vvec::{
     store_masked,
 };
 use self::arithmetic::{RESULTS, TALLY_PASSTHRU, tally_rvv, tally_sve};
+use self::floats::{check_f32, check_f64};
+use self::integers::{AGREE, check_i64, check_u32, check_u64};
 use self::operations::{fold, mix_rvv, mix_sve};
 
 const EXIT_FAILED: u64 = 1;
@@ -53,6 +56,11 @@ const NEEDLE: u8 = 3;
 const OPERAND: u8 = 100;
 const BYTE_MAX: u8 = 255;
 const BYTE_SHIFTS: u64 = 8;
+// The kernels of the wider lanes run at lengths that pass two of the longest
+// register.
+const LANE_LENGTHS: u64 = 200;
+const WORD_LANE_BYTES: u64 = 4;
+const WIDE_LANE_BYTES: u64 = 8;
 const REPLACEMENT: u8 = 0xee;
 const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
@@ -535,6 +543,27 @@ fn check_tally(isa: u32, width: u64, in data: Slice[u8], n: u64) -> bool eff [Ff
     true
 }
 
+// Report a check of src/integers.ves or src/floats.ves that answers `outcome`.
+fn agreed(in what: Str, outcome: u64, n: u64) -> bool eff [Ffi[ReplayLibc]] {
+    outcome == AGREE || fail(in what, outcome, n)
+}
+
+// The kernels of the wider lanes of `isa`, whose register holds `bytes`.
+fn wide_lanes(isa: u32, bytes: u64) -> bool eff [Ffi[ReplayLibc]] {
+    let sve = isa == SVE;
+    let words = bytes / WORD_LANE_BYTES;
+    let wides = bytes / WIDE_LANE_BYTES;
+    let mut ok = true;
+    for n in 0..LANE_LENGTHS {
+        ok = agreed(in "u32 lanes", check_u32(sve, words, n, n), n) && ok;
+        ok = agreed(in "u64 lanes", check_u64(sve, wides, n, n), n) && ok;
+        ok = agreed(in "i64 lanes", check_i64(sve, wides, n, n), n) && ok;
+        ok = agreed(in "f32 lanes", check_f32(sve, words, n, n), n) && ok;
+        ok = agreed(in "f64 lanes", check_f64(sve, wides, n, n), n) && ok;
+    }
+    ok
+}
+
 // The source kernels of `isa` at every length, and ending at a guard page. A CPU
 // without the scalable profile answers `ABSENT`.
 fn kernels(isa: u32, inout state: u64) -> bool eff [Ffi[ExecMemory], Ffi[HostC], Ffi[ReplayLibc]] {
@@ -552,6 +581,7 @@ fn kernels(isa: u32, inout state: u64) -> bool eff [Ffi[ExecMemory], Ffi[HostC],
         ok = check_mix(isa, width, in source.as_slice(), n) && ok;
         ok = check_tally(isa, width, in source.as_slice(), n) && ok;
     }
+    ok = wide_lanes(isa, width) && ok;
     let mut buffer = random_bytes(inout state, PAGE *% 3);
     let base = ReplayLibc::address_of(in buffer.as_slice(), 0);
     let page = PAGE *% 2 -% (base % PAGE);
