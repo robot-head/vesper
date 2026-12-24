@@ -151,6 +151,11 @@ handler-evidence slot model is proved; the actual allocation, aliasing and
 unwind sequences on each target are not checked. The native prototype needs a
 parking clock at each required depth.
 
+**Handlers in native builds.** A native build gives an operation to the
+innermost handler of its effect in the compiled code. It refuses a call that
+passes a closure written under a handler to a function that handles the same
+effect around a call of that closure, which `vesper run` executes (#10188).
+
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
 translation to circuits and a proof of source encoding are open.
