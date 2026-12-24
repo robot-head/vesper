@@ -1872,14 +1872,46 @@ fn owned_value(in lc: Lc, in a: Ast, id: u64) -> bool {
     i == NONE64 || binding(in lc, i).owned
 }
 
-// Whether `id` is a place inside a lent loop element.
-fn lent_place(in lc: Lc, in a: Ast, id: u64) -> bool {
-    let root = place_root(in a, id);
-    if root == NONE32 {
-        return false;
+// The lent loop element that `id` names a part of, through fields and
+// indexes, or NONE64.
+fn lent_binding(in lc: Lc, in a: Ast, id: u64) -> u64 {
+    let mut cur = id;
+    loop {
+        let e = a.ex(cur);
+        if e.kind == X_NAME {
+            let i = find(in lc, n32(e.a));
+            return if i != NONE64 && binding(in lc, i).lent {
+                i
+            } else {
+                NONE64
+            };
+        }
+        if e.kind != X_FIELD && e.kind != X_INDEX {
+            return NONE64;
+        }
+        cur = e.a;
     }
-    let i = find(in lc, root);
-    i != NONE64 && binding(in lc, i).lent
+}
+
+// A part of a lent loop element taken by value: the sequence drops the
+// whole element, so a part that owns memory would be freed twice.
+fn check_lent_part(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+    let i = lent_binding(in lc, in a, id);
+    let e = a.ex(id);
+    // An interval is a view, which owns nothing.
+    if i == NONE64 || (e.kind == X_INDEX && a.ex(e.b).kind == X_RANGE) {
+        return;
+    }
+    let ty = c.world.expr_type(e.s0, e.s1);
+    if ty == NONE32
+        || mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Copy
+    {
+        return;
+    }
+    let mut b = binding(in lc, i);
+    b.s0 = e.s0;
+    b.s1 = e.s1;
+    report(inout lc, LinearCode::BorrowedElement, b);
 }
 
 // Every binding a subtree names stops being checked (a construct the walk
@@ -2472,6 +2504,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             return;
         }
         walk_place_base(inout c, inout lc, in a, e.a);
+        if moving {
+            check_lent_part(in c, inout lc, in a, id);
+        }
         if moving
             && root != NONE32
             && (strict_linear_resource(in c, inout lc, ty)
@@ -2487,6 +2522,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             && strict_linear_item(in c, inout lc, c.world.expr_type(e.s0, e.s1))
         {
             report_stream_control(inout lc, LinearCode::StreamExit, e);
+        }
+        if k == X_INDEX && moving {
+            check_lent_part(in c, inout lc, in a, id);
         }
         check_borrowed_temporary(in c, inout lc, in a, e.a);
         if k == X_INDEX {
@@ -2658,7 +2696,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         merge(inout lc, inout joined, then_dead, n);
     } else if k == X_MATCH {
         let owned = owned_value(in lc, in a, e.a);
-        let lent_value = lent_place(in lc, in a, e.a);
+        let lent_value = lent_binding(in lc, in a, e.a) != NONE64;
         let value = a.ex(e.a);
         let value_ty = c.world.expr_type(value.s0, value.s1);
         let linear = generator_resource(in c, in lc, value_ty);
