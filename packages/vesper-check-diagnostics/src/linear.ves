@@ -201,7 +201,7 @@ copy struct Bound {
     ty: u32,
     lin: u8,
     drop: u8,
-    // A known scalar local or a scalar parameter passed by value or shared borrow.
+    // A local copy value, or a parameter of one passed by value or shared borrow.
     capture_copy: bool,
     owned: bool,
     consumed: bool,
@@ -3190,13 +3190,16 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
     }
 }
 
-// Records that the binding at `at`, if `pat` is a plain name that added it,
-// holds its own copy of a value that a stateful handler clause may capture.
-fn mark_copy(in ck: Ck, inout st: Proof, pat: u32, at: u64) {
-    if ck.pats.pat(pat).kind == PAT_BIND && at < st.binds.len() {
-        let mut b = bound_at(in st, at);
-        b.capture_copy = true;
-        set_bound(inout st, at, b);
+// Records which of the bindings from `first` on, those one pattern added, hold
+// their own copy of a value that a stateful handler clause may capture: every
+// one whose type is copied whole, destructured or not.
+fn mark_copies(in ck: Ck, inout st: Proof, first: u64) {
+    for i in first..st.binds.len() {
+        let mut b = bound_at(in st, i);
+        if snapshots(in ck, b.ty, b.start) {
+            b.capture_copy = true;
+            set_bound(inout st, i, b);
+        }
     }
 }
 
@@ -3242,12 +3245,9 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
                 b.fill = fill;
                 set_bound(inout st, next, b);
             }
-            // A direct let of a copy value stores a copy, including a read
-            // from a borrowed one. Destructured patterns may bind element
-            // views.
-            if snapshots(in ck, ty, ck.ex(s.value).start) {
-                mark_copy(in ck, inout st, s.pat, next);
-            }
+            // A let of a copy value stores a copy, including a read from a
+            // borrowed one.
+            mark_copies(in ck, inout st, next);
         } else {
             walk(inout ck, inout st, s.value, true);
             let ty = ex_type(in ck, s.value);
@@ -3497,9 +3497,7 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         st.branch_floor = floor;
         let next = st.binds.len();
         bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed && !view);
-        if snapshots(in ck, scrutinee_ty, scrutinee.start) {
-            mark_copy(in ck, inout st, arm.pat, next);
-        }
+        mark_copies(in ck, inout st, next);
         if popped != NONE32 && is_none_pattern(in ck, arm.pat) {
             set_fill(inout st, popped, FILL_EMPTY);
         }
@@ -3598,9 +3596,17 @@ fn loop_body(
         };
         let next = st.binds.len();
         bind_pattern(inout ck, inout st, pat, item, items, true);
-        // A range yields integers.
-        if ex.kind == E_FOR && ck.ex(ex.x).kind == E_RANGE {
-            mark_copy(in ck, inout st, pat, next);
+        mark_copies(in ck, inout st, next);
+        // A plain name holds the element at the type core typing bound it at.
+        let recorded = u32_at(in ck.facts.pat_types, widen_u64(pat));
+        if recorded != 0
+            && ck.pats.pat(pat).kind == PAT_BIND
+            && next < st.binds.len()
+            && snapshots(in ck, recorded -% 1, ex.start)
+        {
+            let mut element = bound_at(in st, next);
+            element.capture_copy = true;
+            set_bound(inout st, next, element);
         }
     }
     walk(inout ck, inout st, body, true);
@@ -4106,8 +4112,8 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
                 && ck.ctx.types.node(recorded -% 1).name == HANDLER_CONTINUATION;
             let next = st.binds.len();
             bind_pattern(inout ck, inout st, pat, ty, may_lin || continuation, pass == P_SINK);
-            if pass != P_INOUT && snapshots(in ck, ty, body.start) {
-                mark_copy(in ck, inout st, pat, next);
+            if pass != P_INOUT {
+                mark_copies(in ck, inout st, next);
             }
         }
     }
