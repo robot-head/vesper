@@ -35,7 +35,14 @@ self-hosted bootstrap:
    the native object for `@vesper/cli`; the host C toolchain links it
    (`//:vesper_shipped_stage2`).
 3. `//:vesper_shipped` adds the `vesper-<tool>` programs (also written in
-   Vesper, under `packages/vesper-tool-*`) beside the CLI.
+   Vesper, under `packages/vesper-tool-*`) and the standard library
+   (`share/vesper/std`) beside the CLI.
+
+The compiler reads parts of its standard library while it compiles, so copy
+`share/vesper/std` along with `vesper`. It looks in `$VESPER_STD_PATH` when
+that is set. Otherwise it looks for `share/vesper/std`, or a source checkout's
+`packages/vesper-std`, above the executable, the working directory and the
+program's package.
 
 The shipped build is large: its object phase needs about 20 GiB of memory,
 and Bazel reserves 24 GiB for it. `vesper doc` documents files and packages; see the

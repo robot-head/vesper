@@ -22,8 +22,9 @@ bazel test --test_tag_filters=clippy //...        # Clippy only
 bazel run @rules_rust//:rustfmt                   # reformat every Rust target
 ```
 
-`//:vesper_shipped` is the Stage 2-built `@vesper/cli` with its tools and the
-receipt checker beside it. `//:vesper_shipped_compiler` is the same compiler
+`//:vesper_shipped` is the Stage 2-built `@vesper/cli` with its tools, its
+standard library (`shipped/share/vesper/std`) and the receipt checker beside
+it. `//:vesper_shipped_compiler` is the same compiler
 without the tools; it builds the tools and the port objects. Every compiler
 stage (the Stage 2 bootstrap, the port and executable builders, the WASI
 command and the CLI) is built from the packages in the working tree with the
