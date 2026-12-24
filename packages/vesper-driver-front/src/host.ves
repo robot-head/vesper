@@ -37,11 +37,17 @@ use @vesper/check-diagnostics::callbacks::callback_source;
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
-use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
+use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes, holds_hole_slots};
 use @vesper/check-diagnostics::lent_state::lent_state_source;
-use @vesper/check-diagnostics::match_writes::{MatchWrites, has_writable_match, match_writes_source};
+use @vesper/check-diagnostics::match_writes::{
+    MatchWrites,
+    UNMODELLED_WRITES,
+    has_writable_match,
+    match_writes_source,
+};
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
+use @vesper/check-diagnostics::profiles::drop_profile_bounds;
 use @vesper/check-diagnostics::source_contracts::contract_erased;
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
@@ -78,6 +84,7 @@ use @vesper/driver::{
     cmd_check,
     cmd_jit,
     exclusive,
+    native_output,
     parse,
     parsed_ok,
     slot_entry,
@@ -289,6 +296,8 @@ pub struct HostSession {
     // package with `.vsys` libraries (`exclusive`) was given.
     command: u32,
     exclusive: bool,
+    // The command hands the source to the native backend (`native_output`).
+    native: bool,
     // The load reports no diagnostics itself: an engine that loads a
     // package (@vesper/test-engine) words them its own way.
     quiet: bool,
@@ -334,6 +343,7 @@ pub fn host_session_new() -> HostSession {
         vsys_target: VSYS_REFERENCE_TARGET,
         inline_vsys: ChunkSeq::new[ChunkSeq[u8]](),
         command: 0,
+        native: false,
         exclusive: false,
         quiet: false,
         first: ChunkSeq::new[u8](),
@@ -460,7 +470,8 @@ impl HostSession {
             fuel,
             include_tests,
             ir_optimize,
-            json
+            json,
+            native
         },
         in record: Slice[u8],
     ) -> bool eff [Ffi[StdEnv]] {
@@ -486,7 +497,8 @@ pub fn dh_open_args(
         fuel,
         include_tests,
         ir_optimize,
-        json
+        json,
+        native
     }: HostSession,
     in args: Args,
 ) -> bool {
@@ -506,6 +518,7 @@ pub fn dh_open_args(
     s.fuel = o.fuel;
     s.command = o.command;
     s.exclusive = exclusive(in o);
+    s.native = native_output(in o);
     true
 }
 
@@ -720,7 +733,7 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
             Option::Some(t) => t,
             Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
         };
-        let parsed = if !s.expansion.is_empty() {
+        let mut parsed = if !s.expansion.is_empty() {
             lower_source(in text.as_str()).ast
         } else {
             match session_ast(in s, in text.as_str()) {
@@ -728,6 +741,11 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
                 Option::None => return declined(inout s, WHY_WORLD_NO_DECLARATIONS),
             }
         };
+        // The native paths read only the entry signature here, and the
+        // backend specializes `IsaProfile` kernels itself.
+        if s.native {
+            drop_profile_bounds(inout parsed);
+        }
         if has_generator(in parsed) {
             // The native build reads only the entry signature here. The
             // package backend lowers and checks the generator bodies.
@@ -1144,7 +1162,7 @@ fn lowering_module_of(
         let text = match match_writes_source(in text.as_str()) {
             MatchWrites::Unwritten => text,
             MatchWrites::Explicit(explicit) => explicit,
-            MatchWrites::Unmodelled => return Lowering::LowerDeclined,
+            MatchWrites::Unmodelled => return Lowering::LowerFailed(unmodelled_writes()),
         };
         let text = match callback_source(in text.as_str()) {
             Option::Some(modelled) => modelled,
@@ -1174,7 +1192,10 @@ fn lowering_module_of(
         }
     }
     let mut rewritten = false;
-    let parsed = if s.ast_optimize && (project_runtime || !has_modal(in parsed)) {
+    let parsed = if s.ast_optimize
+        && (project_runtime || !has_modal(in parsed))
+        && !holds_hole_slots(in parsed)
+    {
         let (optimized, changed) = match optimized_ast_of(
             in text.as_str(),
             sink parsed,
@@ -1229,6 +1250,12 @@ fn lowering_module_of(
             Lowering::LowerFailed(message)
         },
     }
+}
+
+fn unmodelled_writes() -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in UNMODELLED_WRITES.as_bytes());
+    message
 }
 
 // The pass's failure with `message` as the session's text.
@@ -1295,7 +1322,10 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     let generators = has_generator(in parsed);
     // The extraction copies the value a `match inout` arm binds, so a write
     // that is not spelled out would be lost: refuse it.
-    if (generators && s.vsys) || has_writable_match(in parsed) {
+    if has_writable_match(in parsed) {
+        return lowering_failed(inout s, in unmodelled_writes());
+    }
+    if generators && s.vsys {
         return declined(inout s, WHY_LEAN_LOWERING_DECLINED);
     }
     // A linear generator's frame holds its owned values in `Option` captures
@@ -1642,6 +1672,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
             },
         },
     };
+    holes = holes || holds_hole_slots(in parsed);
     // The collected world gives the entry's error; a module it declines (an
     // unused trait, say) gives it from the lowering below.
     // Generator frames are absent from the declaration collector. Check
@@ -2385,6 +2416,9 @@ copy enum GraphText {
     CompilerSource,
     CompilerJoined,
     CompilerModules,
+    // The ranges of `JoinedSource` that belong to the packages whose
+    // `capability_ceiling` omits `Alloc`, as start and end words.
+    CappedRanges,
 }
 
 // Stage 2 compiler input has no driver envelope. Keep module indices for
@@ -2422,6 +2456,26 @@ fn compiler_override(
         && byte_at(in path, end) == GRAPH_PATH_SEPARATOR
         && path[0..directory.len()].eq(in directory)
         && path[start..end].eq(in package_name)
+}
+
+// The `capped` ranges `checked_all_for_graph` takes.
+fn capped_ranges(in graph: Slice[u8]) -> ChunkSeq[u64] {
+    let bytes = graph_text(in graph, GraphText::CappedRanges);
+    let mut ranges = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        ranges.push(read_word(in bytes.as_slice(), inout at));
+    }
+    ranges
+}
+
+const MOUNTED_MODULE_SUFFIX: Str = ".vsys";
+
+// Whether a module's file is a mounted `[vsys.<name>]` module, whose path is
+// the `.vsys` file: lint reads no such file as Vesper source.
+fn is_mounted_module(in path: Slice[u8]) -> bool {
+    let suffix = MOUNTED_MODULE_SUFFIX.as_bytes();
+    path.len() >= suffix.len() && path[path.len() -% suffix.len()..path.len()].eq(in suffix)
 }
 
 // The text of every file of the graph the session kept, from the input's
@@ -2488,7 +2542,9 @@ fn graph_text_for(
         if kind == GraphText::CompilerModules && module_file < files && package < packages {
             let lo = table.try_get(row).unwrap_or(0);
             let hi = table.try_get(row +% 1).unwrap_or(0);
-            if input[lo..hi].eq(in GENERATED_PRELUDE_FILE.as_bytes()) {
+            if input[lo..hi].eq(in GENERATED_PRELUDE_FILE.as_bytes())
+                || is_mounted_module(in input[lo..hi])
+            {
                 continue;
             }
             if package != 0 {
@@ -2521,13 +2577,18 @@ fn graph_text_for(
     }
     if kind == GraphText::RootModules {
         let mut paths = ChunkSeq::new[u8]();
-        put_u64(inout paths, root_files.len());
+        put_u64(inout paths, 0);
+        let mut listed: u64 = 0;
         for i in 0..root_files.len() {
             let row = root_files.try_get(i).unwrap_or(0) *% GRAPH_FILE_ROW;
             let start = table.try_get(row).unwrap_or(0);
             let end = table.try_get(row +% 1).unwrap_or(0);
-            put_len_bytes(inout paths, in graph[start..end]);
+            if !is_mounted_module(in graph[start..end]) {
+                put_len_bytes(inout paths, in graph[start..end]);
+                listed = listed +% 1;
+            }
         }
+        let _ = paths.try_write_u64_le(0, listed);
         return paths;
     }
     if kind == GraphText::CompilerJoined {
@@ -2630,6 +2691,31 @@ fn graph_text_for(
     }
     let mut result = ChunkSeq::new[u8]();
     if inspect_root {
+        return result;
+    }
+    if kind == GraphText::CappedRanges {
+        let mut marked = ChunkSeq::new[bool]();
+        marked.resize(files, false);
+        // A graph built without the trailing list caps no file.
+        if tail < graph.len() {
+            let capped = read_word(in graph, inout tail);
+            for _ in 0..capped {
+                let _ = marked.try_set(read_word(in graph, inout tail), true);
+            }
+        }
+        // `JoinedSource` holds each file's text and a line feed.
+        let mut offset: u64 = 0;
+        for f in 0..files {
+            let row = f *% GRAPH_FILE_ROW;
+            let start = table.try_get(row +% GRAPH_TEXT_START).unwrap_or(0);
+            let end = table.try_get(row +% GRAPH_TEXT_END).unwrap_or(0);
+            let next = offset +% (end -% start);
+            if marked.try_get(f) == Option::Some(true) {
+                put_u64(inout result, offset);
+                put_u64(inout result, next);
+            }
+            offset = next +% 1;
+        }
         return result;
     }
     if kind == GraphText::ExpandedFiles {
@@ -2735,12 +2821,14 @@ fn check_package(
         return declined(inout s, WHY_PACKAGE_TESTS_INCLUDED);
     }
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
-    check_joined_package(inout s, in joined.as_slice())
+    let capped = capped_ranges(in s.graph.as_slice());
+    check_joined_package(inout s, in joined.as_slice(), in capped)
 }
 
 fn check_joined_package(
     inout s.{count, explain, fields, text, merged, retry_package_check}: HostSession,
     in joined: Slice[u8],
+    in capped: ChunkSeq[u64],
 ) -> i64 {
     let text = match String::from_utf8(in joined) {
         Option::Some(t) => t,
@@ -2748,7 +2836,8 @@ fn check_joined_package(
     };
     let mut retry = false;
     let fields = match s.merged.try_get(0) {
-        Option::Some(merged) => checked_all_for_graph(in text.as_str(), in merged, inout retry),
+        Option::Some(merged) =>
+            checked_all_for_graph(in text.as_str(), in merged, in capped.as_slice(), inout retry),
         Option::None => return declined_text(inout s.text, s.explain, in WHY_PACKAGE_NOT_MERGED),
     };
     match fields {
@@ -2883,6 +2972,16 @@ pub fn dh_retry_package_check(in s: HostSession) -> bool {
         && !s.exclusive
 }
 
+// The same for the check before `vesper build`, whose CLI runs the full front
+// itself.
+pub fn dh_build_needs_package_check(in s: HostSession) -> bool {
+    s.retry_package_check
+        && s.packaged
+        && s.command == cmd_build()
+        && !s.include_tests
+        && !s.exclusive
+}
+
 // A standalone file above the seed's aggregate budget still passes the
 // ordinary checker before a compiler report. It has no package imports;
 // `libraries` are the ones its own directives declare.
@@ -2902,7 +3001,13 @@ pub fn dh_lint_standalone_graph(
         return libraries_check_clean(in libraries, in text.as_str(), in lowered.ast);
     }
     let mut retry = false;
-    match checked_all_for_graph(in text.as_str(), in lowered.ast, inout retry) {
+    let capped = ChunkSeq::new[u64]();
+    match checked_all_for_graph(
+        in text.as_str(),
+        in lowered.ast,
+        in capped.as_slice(),
+        inout retry,
+    ) {
         CheckedFields::Fields(count, _fields) => count == 0,
         CheckedFields::Declined(_reason) => retry,
     }
@@ -2927,7 +3032,8 @@ fn libraries_check_clean(
         _ => return false,
     };
     let mut retry = false;
-    match checked_all_for_graph(in source, in lowered, inout retry) {
+    let capped = ChunkSeq::new[u64]();
+    match checked_all_for_graph(in source, in lowered, in capped.as_slice(), inout retry) {
         CheckedFields::Fields(count, _fields) => count == 0,
         CheckedFields::Declined(_reason) => false,
     }
@@ -2948,9 +3054,15 @@ fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
         Option::None => return LintGraphCheck::LintGraphInvalid,
     };
     let mut retry = false;
+    let capped = capped_ranges(in s.graph.as_slice());
     match s.merged.try_get(0) {
         Option::Some(merged) =>
-            match checked_all_for_graph(in text.as_str(), in merged, inout retry)
+            match checked_all_for_graph(
+                in text.as_str(),
+                in merged,
+                in capped.as_slice(),
+                inout retry,
+            )
         {
             CheckedFields::Fields(count, _fields) => if count == 0 {
                 LintGraphCheck::LintGraphClean
@@ -3559,7 +3671,8 @@ fn check_libraries(
         },
     };
     let mut retry = false;
-    match checked_all_for_graph(in source.as_str(), in lowered, inout retry) {
+    let capped = capped_ranges(in s.graph.as_slice());
+    match checked_all_for_graph(in source.as_str(), in lowered, in capped.as_slice(), inout retry) {
         CheckedFields::Fields(count, fields) => {
             if count != 0 {
                 s.count = count;
@@ -3624,7 +3737,8 @@ fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: A
             return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code),
     };
     let mut retry = false;
-    match checked_all_for_graph(in source, in lowered, inout retry) {
+    let capped = ChunkSeq::new[u64]();
+    match checked_all_for_graph(in source, in lowered, in capped.as_slice(), inout retry) {
         CheckedFields::Fields(count, fields) => {
             if count == 0 && !s.expansion.is_empty() {
                 s.source = expanded_source(in s.expansion);
