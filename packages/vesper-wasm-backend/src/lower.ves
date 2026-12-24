@@ -540,9 +540,10 @@ copy struct LentCapture {
 // The value id that marks a `LentCapture` already placed by its call.
 const LENT_PLACED: u64 = 18446744073709551615;
 
-// The site of the refusal of a written capture in a program with a handler:
-// the write reaches the caller when the call returns, which is too late for a
-// clause that reads the name during the call and never for an abort.
+// The site of the refusal of a written capture whose name has no cell in a
+// program with a handler. Copying the write back when the call returns is too
+// late for a clause that reads the name during the call and never happens for
+// an abort, so such a name lives in a cell (`reserve_lent_slots`).
 const LENT_HANDLED_SITE: u64 = 36;
 
 fn has_handle(in ctx: Cx) -> bool {
@@ -3052,11 +3053,51 @@ impl L {
             if index == NONE64 {
                 continue;
             }
-            let slot = self.name_slot(name);
-            if !slot.cell {
-                let cell = self.alloc_block(ABI_SLOT_BYTES);
-                self.store(cell, 0, slot.local);
-                self.cur_fn.names.try_set(index, NameSlot { name, local: cell, cell: true });
+            self.reserve_cell(name, index);
+        }
+    }
+
+    // Move the value of the name at slot `index` into a cell of its own,
+    // unless the slot already holds one.
+    fn reserve_cell(inout self, name: u32, index: u64) eff [Fail[WErr]] {
+        let slot = self.name_slot(name);
+        if !slot.cell {
+            let cell = self.alloc_block(ABI_SLOT_BYTES);
+            self.store(cell, 0, slot.local);
+            self.cur_fn.names.try_set(index, NameSlot { name, local: cell, cell: true });
+        }
+    }
+
+    // In a program with a handler, give each name the closure at `operands`
+    // writes a cell before the first block, so the closure holds the name's
+    // own storage.
+    fn reserve_lent_slots(inout self, operands: u64) eff [Fail[WErr]] {
+        let (pool, aliases_at, n_aliases) = closure_operands(in self.ctx, operands);
+        let fact = self.ctx.facts.expr(pool);
+        let caps = captures(
+            in self.ctx,
+            fact.free_start,
+            fact.free_count,
+            aliases_at,
+            n_aliases,
+            self.cur_fn.info,
+        );
+        let nested = self.ctx.ir.find(fact.fn_);
+        if nested == 0 {
+            return;
+        }
+        let nested_info = self.ctx.ir.info(nested -% 1);
+        for k in 0..caps.len() {
+            if self.ctx.ir.param(add(nested_info.p0, k)).pass != TyPass::Inout {
+                continue;
+            }
+            let alias = alias_of(in self.ctx, aliases_at, n_aliases, u32_at(in caps, k));
+            if alias == NONE32 {
+                continue;
+            }
+            let index = self.slot_index(alias);
+            if index != NONE64 {
+                self.reserve_cell(alias, index);
             }
         }
     }
@@ -3081,6 +3122,7 @@ impl L {
             Fail::raise(werr(K_LIMIT, 0, 150));
         }
         let mut loops = false;
+        let handled = has_handle(in self.ctx);
         for block_index in 0..row.bc {
             let blk = self.ctx.ir.program.block(add(row.b0, block_index));
             for ii in 0..blk.ic {
@@ -3090,6 +3132,9 @@ impl L {
                 } else if op == Op::Call && !self.plan.slot_effects.is_empty() {
                     let operands = self.ctx.ir.program.inst(add(blk.i0, ii)).a;
                     self.reserve_operation_slots(operands);
+                } else if op == Op::Closure && handled {
+                    let operands = self.ctx.ir.program.inst(add(blk.i0, ii)).a;
+                    self.reserve_lent_slots(operands);
                 }
             }
         }
@@ -5414,7 +5459,12 @@ impl L {
                 // closure places, so none is read here.
                 if self.ctx.ir.param(add(nested_info.p0, k)).pass == TyPass::Inout {
                     if has_handle(in self.ctx) {
-                        Fail::raise(werr(K_NOT_PORTED, 0, LENT_HANDLED_SITE));
+                        let slot = self.name_slot(alias);
+                        if !slot.cell {
+                            Fail::raise(werr(K_NOT_PORTED, 0, LENT_HANDLED_SITE));
+                        }
+                        values.push(slot.local);
+                        continue;
                     }
                     self.cur_fn.lent_captures.push(LentCapture {
                         value: dest_val,
