@@ -292,12 +292,13 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis:shader_package",
                 "//crates/vesper-ignis:storage_package",
+                "//packages/vesper-ffi:package",
                 "//packages/vesper-pulse:package",
                 "//packages/vesper-std/hash:package",
             ],
             vsys = [
-                "dxgi.vsys",
-                "win32.vsys",
+                "sys/dxgi.vsys",
+                "sys/win32.vsys",
             ],
         ),
         struct(
