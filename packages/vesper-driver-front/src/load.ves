@@ -50,6 +50,7 @@ use @vesper-std/fs::{
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/toml::parse;
+use @vesper/ast::text::push_string_literal;
 use @vesper/check-data::util::{
     WorkVectors,
     return_vector,
@@ -365,6 +366,8 @@ const DIGIT_9: u8 = 57;
 const DECIMAL_BASE: u64 = 10;
 // A script's closure inputs: the field end, and the module path separator.
 const NUL: u8 = 0;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
 const MODULE_SEPARATOR: Str = "::";
 // `.ves`, the extension a module file's last name drops.
 const VES_EXT_LEN: u64 = 4;
@@ -1631,12 +1634,13 @@ fn declares_module(in l: Ld, first: u64, in name: Slice[u8]) -> bool {
     false
 }
 
-// The module `sys::name` of package `index`, with source `text`, shown as the
-// `.vsys` file it was read from.
-fn add_sys_module(
+// The module `first::second` of package `index` (only `first` when `second` is
+// empty), with source `text`, shown as `shown_file`.
+fn add_module(
     inout l.{files, mods, segs, t, private_mods}: Ld,
     index: u64,
-    in name: Slice[u8],
+    in first: Slice[u8],
+    in second: Slice[u8],
     in shown_file: Slice[u8],
     in text: Slice[u8],
     private: bool,
@@ -1645,12 +1649,14 @@ fn add_sys_module(
         l.private_mods.push(l.mods.len() / MODULE);
     }
     let first_seg = l.segs.len() / RANGE;
-    let (ss, se) = keep(inout l, in SYS_SEGMENT.as_bytes());
+    let (ss, se) = keep(inout l, in first);
     l.segs.push(ss);
     l.segs.push(se);
-    let (ns, ne) = keep(inout l, in name);
-    l.segs.push(ns);
-    l.segs.push(ne);
+    if !second.is_empty() {
+        let (ns, ne) = keep(inout l, in second);
+        l.segs.push(ns);
+        l.segs.push(ne);
+    }
     let (ds, de) = keep(inout l, in shown_file);
     let (ts, te) = keep(inout l, in text);
     let nf = l.files.len() / FILE;
@@ -1671,7 +1677,125 @@ fn add_sys_module(
     l.mods.push(index);
     l.mods.push(nf);
     l.mods.push(first_seg);
-    l.mods.push(2);
+    l.mods.push((l.segs.len() / RANGE) -% first_seg);
+}
+
+// `[embed]` (§11.3): each entry names a constant of the package's module
+// `self::embed` and the file whose text it holds.
+const EMBED_TABLE: Str = "embed";
+const EMBED_MODULE: Str = "embed";
+const EMBED_HEAD: Str = "pub const ";
+const EMBED_TYPE: Str = ": Str = ";
+const EMBED_END: Str = ";\n";
+const EMBED_FILE: Str = "$embed.ves";
+const INVALID_EMBED: Str = "[embed] maps upper-case constant names to relative file paths";
+const EMBED_TAKEN: Str = "a package with an [embed] table cannot have a module named embed";
+
+struct Embed {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+// Whether `name` is `[A-Z][A-Z0-9_]*`.
+fn is_constant_name(in name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let b = name.try_get(i).unwrap_or(0);
+        let letter = b >= UPPER_A && b <= UPPER_Z;
+        if !letter && (i == 0 || !((b >= DIGIT_0 && b <= DIGIT_9) || b == UNDERSCORE)) {
+            return false;
+        }
+    }
+    !name.is_empty()
+}
+
+// The manifest's `[embed]` entries, or `None` when one is not a constant name
+// with a relative path.
+fn embed_entries(in text: Slice[u8]) -> Option[ChunkSeq[Embed]] {
+    let mut embeds: ChunkSeq[Embed] = ChunkSeq::new[Embed]();
+    let doc = parse(in text);
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(embeds),
+    };
+    let table = match doc.field(root, in EMBED_TABLE) {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(embeds),
+    };
+    if !doc.is_table(table) {
+        return Option::None;
+    }
+    let mut index: u64 = 0;
+    loop {
+        let Option::Some(name) = doc.entry_name(table, index) else {
+            return Option::Some(embeds);
+        };
+        let value = doc.entry_value(table, index)?;
+        let path = doc.string_bytes(value)?;
+        if !is_constant_name(in name.as_slice())
+            || path.is_empty()
+            || path.as_slice().try_get(0).unwrap_or(0) == SLASH
+        {
+            return Option::None;
+        }
+        embeds.push(sink Embed { name, path });
+        index = index +% 1;
+    }
+}
+
+// Whether package `index` has a module `embed` among those from `first_module`.
+fn embed_module_taken(in l: Ld, index: u64, first_module: u64) -> bool {
+    for k in first_module..l.mods.len() / MODULE {
+        let at = k *% MODULE;
+        if w(in l.mods.as_slice(), at) != index || w(in l.mods.as_slice(), at +% 3) != 1 {
+            continue;
+        }
+        let seg = w(in l.mods.as_slice(), at +% 2) *% RANGE;
+        let name = tx(in l, w(in l.segs.as_slice(), seg), w(in l.segs.as_slice(), seg +% 1));
+        if eq(in name.as_slice(), in EMBED_MODULE.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// The source of a package's `embed` module, one string constant for each
+// `[embed]` file. Sets `l.failed` when a file cannot be read.
+fn embed_source(inout l: Ld, in dir: Slice[u8], in embeds: Slice[Embed]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for embed in embeds {
+        let path = join(in dir, in embed.path.as_slice(), l.windows);
+        let budget = l.lint_source_budget;
+        let contents = read_text_with_budget(inout l, in path.as_slice(), budget);
+        if l.failed {
+            return source;
+        }
+        source.extend(in EMBED_HEAD.as_bytes());
+        source.extend(in embed.name.as_slice());
+        source.extend(in EMBED_TYPE.as_bytes());
+        push_string_literal(inout source, in contents.as_slice());
+        source.extend(in EMBED_END.as_bytes());
+    }
+    source
+}
+
+// The package-private module `embed` of package `index`.
+fn add_embed_module(inout l: Ld, index: u64, in dir: Slice[u8], in embeds: Slice[Embed])
+    eff [Ffi[StdFs]] {
+    let source = embed_source(inout l, in dir, in embeds);
+    if l.failed {
+        return;
+    }
+    let shown = join(in dir, in EMBED_FILE.as_bytes(), l.windows);
+    add_module(
+        inout l,
+        index,
+        in EMBED_MODULE.as_bytes(),
+        in "".as_bytes(),
+        in shown.as_slice(),
+        in source.as_slice(),
+        true,
+    );
 }
 
 // What a `sys module` source mounts, or the text of its refusal.
@@ -1820,9 +1944,10 @@ fn mount_sys_modules(
                 file_shown.extend(in nshown);
                 push_path(inout file_shown, in ps, l.windows);
                 let shown_file = display(in file_shown.as_slice());
-                add_sys_module(
+                add_module(
                     inout l,
                     owner.index,
+                    in SYS_SEGMENT.as_bytes(),
                     in name.as_slice(),
                     in shown_file.as_slice(),
                     in mount.declarations.as_slice(),
@@ -2493,6 +2618,10 @@ fn package_with_buffers(
         manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
         return NO_PACKAGE;
     }
+    let Option::Some(embeds) = embed_entries(in manifest_text.as_slice()) else {
+        fail_at(inout l, in manifest_path.as_slice(), in INVALID_EMBED.as_bytes());
+        return 0;
+    };
     let index = np;
     let handoff = shared_handoff_admitted(in name, in manifest_text.as_slice());
     if ceiling_lists(in manifest_text.as_slice(), in HEAP_CAPABILITY) == Option::Some(false) {
@@ -2753,6 +2882,16 @@ fn package_with_buffers(
     mount_sys_modules(inout l, in lm, owner, first_module, in dir, in shown, in nshown.as_slice());
     if l.failed {
         return 0;
+    }
+    if !embeds.is_empty() {
+        if embed_module_taken(in l, index, first_module) {
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in EMBED_TAKEN.as_bytes());
+        } else {
+            add_embed_module(inout l, index, in dir, in embeds.as_slice());
+        }
+        if l.failed {
+            return 0;
+        }
     }
     let end_module = l.mods.len() / MODULE;
     // `[package] vsys`, then `[package] vasm`.

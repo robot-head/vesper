@@ -3270,6 +3270,15 @@ export_lean4_specs = ["src/wal_txn.ves"]
 
 *Path and registry dependencies.* A `[dependencies]` entry with a `path` names a local package directory relative to the manifest: `"@demo/geometry" = { version = "^0.1", path = "../geometry" }`. An entry without `path` resolves against the sparse registry mapped to its `@scope` in `[registries]` (defaulting to `[registries.default]` when the scope is not privately pinned), or an explicit `registry = "name"` target whose scope policy covers `@scope`. In both forms, the selected manifest or countersigned sparse-index record must declare the exact package name and a version satisfying `version`. The checker assembles the root package and its dependency closure into one compilation unit. Package cycles, duplicate definitions for the same package identity, or unmapped registry names fail with an error. Registry entries are not implemented yet: a dependency without `path` fails with `E0115`. `vesper check`, `run`, `jit`, `build`, and `emit` accept a package directory in place of a source file.
 
+*Embedded files.* An `[embed]` table compiles files into a package. Each entry names a constant and a file by its path from the manifest, which may lead outside the package:
+
+```toml
+[embed]
+STREAMING = "../vesper-std/core/preludes/streaming.ves"
+```
+
+The package's modules import each constant from the module `self::embed`, as in `use self::embed::STREAMING;`. It is a `pub const` of type `Str` holding the file's text, and packages that depend on this one cannot import it. A name is an upper-case constant name and a path is relative. The build fails when an entry is neither, a file cannot be read, or the package has its own module named `embed`.
+
 *Modules and imports (implemented in `packages/vesper-check-names-packages`, porting `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. Each module sees its own top-level declarations and the items it imports. A `UseDecl` names a package, a module path, and one item or a braced list of items, each optionally renamed with `as`. After `@`, adjacent components in `@scope::name` identify the `@scope/name` entry in `[dependencies]`; source also accepts `@scope/name` with the same package identity. Use `self` for the importing package. A path that starts with `sys::` names a module of the importing package's `sys` tree, so `use sys::os::{AT_FDCWD};` and `use self::sys::os::{AT_FDCWD};` import the same constant of the module that `[vsys.os]` mounts.
 
 ```vesper
