@@ -6866,18 +6866,22 @@ pub fn answer_generator_step_queries(
 // Answers the trait calls `ck` queried that Pact resolves (`resolve_call_one`
 // over a session of the module `original`), appending them to `answers`.
 // Calls in generic functions and calls Pact reports on stay queried, which
-// declines the function. Whether any call was answered.
+// declines the function. Whether any call was answered. `session_words`
+// keeps the session's input for the next round over the same module.
 fn answer_queries(
     in ck: Ck,
     in original: Ast,
+    inout session_words: ChunkSeq[u64],
     inout answers: ChunkSeq[u64],
     inout texts: ChunkSeq[u8],
 ) -> bool {
-    let words = match pact_session_input_words_of(in original) {
-        Option::Some(words) => words,
-        Option::None => return false,
-    };
-    let session_bytes = stream_bytes(in words, 0);
+    if session_words.is_empty() {
+        session_words = match pact_session_input_words_of(in original) {
+            Option::Some(words) => words,
+            Option::None => return false,
+        };
+    }
+    let session_bytes = stream_bytes(in session_words, 0);
     let mut session = session_open(in session_bytes.as_slice());
     if !session_is_ok(in session) {
         return false;
@@ -7070,7 +7074,8 @@ fn pact_failures(in source: Str, in a: Ast, inout d.{rels, rows, text}: Diags) -
     answers.clear();
     let mut texts = ChunkSeq::new[u8]();
     let (ck, _) = typed_run(in bytes, in answers, in texts, false);
-    if !answer_queries(in ck, in a, inout answers, inout texts) {
+    let mut session_words = ChunkSeq::new[u64]();
+    if !answer_queries(in ck, in a, inout session_words, inout answers, inout texts) {
         return false;
     }
     push_pact_lines(in texts.as_slice(), inout d)
@@ -7201,6 +7206,7 @@ fn resolved_run(
     let mut ck = first;
     let mut part = false;
     let mut runs: u64 = 0;
+    let mut session_words = ChunkSeq::new[u64]();
     loop {
         let mut only = ChunkSeq::new[u32]();
         let settled = runs == MAX_RESOLVE_RUNS || ck.queries.is_empty();
@@ -7208,7 +7214,9 @@ fn resolved_run(
             // The functions outside the run may ask with its results, and a
             // whole run confirms that nothing is left to answer.
             part = false;
-        } else if settled || !answer_queries(in ck, in original, inout answers, inout texts) {
+        } else if settled
+            || !answer_queries(in ck, in original, inout session_words, inout answers, inout texts)
+        {
             if !part || !whole {
                 break;
             }
@@ -7223,6 +7231,9 @@ fn resolved_run(
         // The run that asked, and the session that answered it, are garbage
         // once the answers are in: only they and the later runs sit above
         // `base`.
+        if base != NO_HEAP_MARK {
+            session_words = ChunkSeq::new[u64]();
+        }
         free_superseded_run(base, inout answers, inout texts, inout only);
         let (next, _) = typed_run_with_budgets(
             in bytes,
