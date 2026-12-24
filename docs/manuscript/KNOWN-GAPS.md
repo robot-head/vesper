@@ -257,8 +257,7 @@ and emitted machine code remains open.
 `ArenaCorrespondence` compares extracted and modeled monads; relating general
 extractor output—including defunctionalized `inout` callback lenses across
 abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
-for fuelled stream loops—to accepted source programs is open. Semantic
-`Linear PlaceIR` edge tokens (`E0414`),
+for fuelled stream loops—to accepted source programs is open.
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
 unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
 open between the specification and the shipped self-hosted toolchain.
@@ -295,12 +294,15 @@ captures a handler capability. `vesper build` holds in a plain
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
-them. `@vesper/lean-extract`, `@vesper/place-ir` (`E0414`) and `@vesper/sugar`
+them. `@vesper/lean-extract` and `@vesper/sugar`
 (`E0412`) hold functions for these rules that no compiler stage calls. A
 `sugar` expansion is checked as source written in place, so the handler and
 borrow rules apply to it under their own codes. `@vesper/ir-check` validates
-ownership in the program as lowered (`E0410`), and no stage re-validates it
-after the optimizer's rewrites.
+ownership in the program as lowered (`E0410`). A native build re-checks linear
+balance after the optimizer's rewrites (`E0414`, `@vesper/place-ir::balance`):
+it compares the functions whose semantic tokens balance before and after, so
+it reports only an imbalance that a rewrite introduces. `vesper run`, `jit`
+and `emit` only forward scalar reads and are not re-checked.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
 (`RewriteCheckerNotWired`). The sequential extractor model is not
