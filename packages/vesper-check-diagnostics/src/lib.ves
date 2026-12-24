@@ -7548,19 +7548,17 @@ fn scout_vector_methods(
     in original: Ast,
     resolving: bool,
 ) -> ChunkSeq[u64] {
-    let mut sites = ChunkSeq::new[u64]();
     let mut scratch = diags_new();
-    let FirstRun::Built(ck, _) = typed_first(
-        in source,
-        in a,
-        plain,
-        in original,
-        resolving,
-        false,
-        inout scratch,
-    ) else {
-        return sites;
-    };
+    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+        FirstRun::Built(ck, _) => vector_method_sites(in ck),
+        FirstRun::Finished(_) => ChunkSeq::new[u64](),
+    }
+}
+
+// The method calls of profile vectors and masks that the run `ck` settled:
+// start, end and whether it is a mask's.
+fn vector_method_sites(in ck: Ck) -> ChunkSeq[u64] {
+    let mut sites = ChunkSeq::new[u64]();
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
         if ex.kind != E_CALL {
@@ -7618,20 +7616,100 @@ fn scout_words(
     resolving: bool,
 ) -> ChunkSeq[u64] {
     let mut scratch = diags_new();
-    let mut words = ChunkSeq::new[u64]();
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
-        FirstRun::Built(ck, _) => {
-            if !ck.option_tries.is_empty() && option_try_rewritable(in ck) {
-                words.push(SCOUT_REWRITE);
-                words.push(option_try_after(in a, in ck));
-                words.extend(in ck.option_tries.as_slice());
-                return words;
-            }
-        }
-        FirstRun::Finished(_) => (),
+        FirstRun::Built(ck, _) => try_words(in a, in ck),
+        FirstRun::Finished(_) => {
+            let mut words = ChunkSeq::new[u64]();
+            words.push(SCOUT_KEEP);
+            words
+        },
     }
-    words.push(SCOUT_KEEP);
+}
+
+// The verdict and tries of the typing run `ck` of `a`.
+fn try_words(in a: Ast, in ck: Ck) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    if !ck.option_tries.is_empty() && option_try_rewritable(in ck) {
+        words.push(SCOUT_REWRITE);
+        words.push(option_try_after(in a, in ck));
+        words.extend(in ck.option_tries.as_slice());
+    } else {
+        words.push(SCOUT_KEEP);
+    }
     words
+}
+
+// Whether `checked_typed` keeps its first typing run for its later steps. A
+// heap that frees by a mark can't hold it beside the next run. A capability
+// ceiling adds rows to the run that the scouts must not see.
+fn keeps_first_run(in d: Diags) -> bool {
+    stage2_heap_mark() == NO_HEAP_MARK && d.capped.is_empty()
+}
+
+// `kept`, or the first typing run of `a` when nothing is kept yet: the
+// checker's state and the input's type count. None when the module does not
+// reach the checker.
+fn kept_run(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    sink kept: Option[(Ck, u64)],
+) -> Option[(Ck, u64)] {
+    if kept.is_some() {
+        return kept;
+    }
+    let mut scratch = diags_new();
+    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+        FirstRun::Built(ck, input_types) => Option::Some((ck, input_types)),
+        FirstRun::Finished(_) => Option::None,
+    }
+}
+
+// `scouted_tries` over the kept run.
+fn kept_tries(in a: Ast, sink kept: Option[(Ck, u64)]) -> (ChunkSeq[u64], Option[(Ck, u64)]) {
+    match kept {
+        Option::Some((ck, input_types)) => {
+            let words = try_words(in a, in ck);
+            (words, Option::Some((ck, input_types)))
+        },
+        Option::None => {
+            let mut words = ChunkSeq::new[u64]();
+            words.push(SCOUT_KEEP);
+            (words, Option::None)
+        },
+    }
+}
+
+// `vector_method_scout` over the kept run.
+fn kept_vector_methods(
+    in a: Ast,
+    sink kept: Option[(Ck, u64)],
+) -> (Option[Ast], Option[(Ck, u64)]) {
+    match kept {
+        Option::Some((ck, input_types)) => {
+            let sites = vector_method_sites(in ck);
+            let rewritten = if sites.is_empty() {
+                Option::None
+            } else {
+                vector_method_module(in a, in sites)
+            };
+            (rewritten, Option::Some((ck, input_types)))
+        },
+        Option::None => (Option::None, Option::None),
+    }
+}
+
+// Whether the kept run records struct updates, and the run.
+fn kept_struct_updates(sink kept: Option[(Ck, u64)]) -> (bool, Option[(Ck, u64)]) {
+    match kept {
+        Option::Some((ck, input_types)) => {
+            let updates = !ck.struct_updates.is_empty();
+            (updates, Option::Some((ck, input_types)))
+        },
+        Option::None => (false, Option::None),
+    }
 }
 
 // `words` with the heap above `from` (the mark taken before they were built)
@@ -7678,6 +7756,8 @@ fn checked_typed(
     loops_after: u64,
     inout d: Diags,
 ) -> ChunkSeq[u8] {
+    let keeps = keeps_first_run(in d);
+    let mut kept: Option[(Ck, u64)] = Option::None;
     // The reference checker checks the module again with each early-returning `?` as a match
     // and return; its first round's diagnostics are dropped. A Pact module's
     // first pass runs the same loop (`check_core_for_pact`) and hands the
@@ -7687,9 +7767,18 @@ fn checked_typed(
     // types their receivers; a receiver that is itself such a call settles on
     // the next round.
     if may_call_vector_methods(in a) {
-        match vector_method_scout(in source, in a, plain, in original, resolving) {
+        let found = if keeps {
+            let run = kept_run(in source, in a, plain, in original, resolving, sink kept);
+            let (rewritten, next) = kept_vector_methods(in a, sink run);
+            kept = next;
+            rewritten
+        } else {
+            vector_method_scout(in source, in a, plain, in original, resolving)
+        };
+        match found {
             Option::Some(rewritten) => {
-                let kept = if !plain && !resolving {
+                kept = Option::None;
+                let named = if !plain && !resolving {
                     ast_clone_in_heap(in rewritten)
                 } else {
                     ast_clone_in_heap(in original)
@@ -7698,7 +7787,7 @@ fn checked_typed(
                     in source,
                     in rewritten,
                     plain,
-                    in kept,
+                    in named,
                     resolving,
                     scan_len,
                     telemetry_injected,
@@ -7711,8 +7800,16 @@ fn checked_typed(
         }
     }
     if !second && has_try(in a) {
-        let scouted = scouted_tries(in source, in a, plain, in original, resolving);
+        let scouted = if keeps {
+            let run = kept_run(in source, in a, plain, in original, resolving, sink kept);
+            let (words, next) = kept_tries(in a, sink run);
+            kept = next;
+            words
+        } else {
+            scouted_tries(in source, in a, plain, in original, resolving)
+        };
         if u64_at(in scouted, 0) == SCOUT_REWRITE {
+            kept = Option::None;
             let after = u64_at(in scouted, 1);
             let first_try = SCOUT_WORDS;
             let rewritten = desugar_option_tries(in a, in scouted[first_try..scouted.len()], after);
@@ -7764,9 +7861,22 @@ fn checked_typed(
     // (`original` names its declarations, which the rewrite does not touch),
     // as the `?` rewrite does.
     if !second && has_struct_update(in a) {
-        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
+        let mut updates = true;
+        if keeps {
+            let run = kept_run(in source, in a, plain, in original, resolving, sink kept);
+            let (recorded, next) = kept_struct_updates(sink run);
+            kept = next;
+            updates = recorded;
+        }
+        // The rewrite changes the run's state, so it types the module itself.
+        let (found, after) = if updates {
+            struct_update_scout(in source, in a, plain, in original, resolving)
+        } else {
+            (Option::None, 0)
+        };
         match found {
             Option::Some(rewritten) => {
+                kept = Option::None;
                 d.synthetic_from = after;
                 let loops = if loops_after != NONE64 {
                     loops_after
@@ -7812,6 +7922,7 @@ fn checked_typed(
         let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
         match found {
             Option::Some(rewritten) => {
+                kept = Option::None;
                 d.synthetic_from = if d.synthetic_from != NONE64 {
                     d.synthetic_from
                 } else {
@@ -7852,17 +7963,14 @@ fn checked_typed(
             Option::None => (),
         }
     }
-    let (first, input_types) = match typed_first(
-        in source,
-        in a,
-        plain,
-        in original,
-        resolving,
-        false,
-        inout d,
-    ) {
-        FirstRun::Built(ck, input_types) => (ck, input_types),
-        FirstRun::Finished(reason) => return reason,
+    let (first, input_types) = match kept {
+        Option::Some(run) => run,
+        Option::None => {
+            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
+                FirstRun::Built(ck, input_types) => (ck, input_types),
+                FirstRun::Finished(reason) => return reason,
+            }
+        },
     };
     let mut ck = first;
     ck.synthetic_from = d.synthetic_from;
