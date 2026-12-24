@@ -252,6 +252,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-isolation",
     "packages/vesper-json-doc",
     "packages/vesper-kinetic",
+    "packages/vesper-lanes",
     "packages/vesper-layout-runner",
     "packages/vesper-lean-extract",
     "packages/vesper-lean-syntax",
