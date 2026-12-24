@@ -49,6 +49,8 @@ const CLAUSE_SEPARATOR: Str = "; ";
 const GENERIC_MARK: u8 = b'$';
 // The effect clause of a function that writes none.
 const NO_EFFECT_CLAUSE: Str = "?";
+// Follows the effect clause of a function that does not grow the heap.
+const HEAP_FREE_CLAUSE: Str = " !Alloc";
 const DECIMAL_RADIX: u64 = 10;
 
 // Texts written one after another, to be joined in byte order.
@@ -467,17 +469,29 @@ fn put_fn_head(inout o: ChunkSeq[u8], in a: Ast, inout scope: ChunkSeq[u32], f: 
     put_params(inout o, in a, in scope, node.params)
 }
 
-// The effects of function `f` and the bounds `owner` declares.
+// The effects of function `f` and the bounds `owner` declares. `heap_free`
+// says of the written function that it does not grow the heap.
 fn put_fn_tail(
     inout o: ChunkSeq[u8],
     in a: Ast,
     in scope: ChunkSeq[u32],
     f: u32,
     in owner: String,
+    heap_free: bool,
 ) -> bool {
     let node = fn_of(in a, f);
-    put_effects(inout o, in a, in scope, node.effects)
-        && put_bounds(inout o, in a, in scope, in owner)
+    if !put_effects(inout o, in a, in scope, node.effects) {
+        return false;
+    }
+    if heap_free {
+        put(inout o, in HEAP_FREE_CLAUSE);
+    }
+    put_bounds(inout o, in a, in scope, in owner)
+}
+
+// Whether `heap_free` marks function `f`.
+pub fn marked_heap_free(in heap_free: Slice[bool], f: u32) -> bool {
+    heap_free.try_get(widen_u64(f)) == Option::Some(true)
 }
 
 // A function's whole signature. `outer` holds the generic parameters of the
@@ -488,6 +502,7 @@ pub fn put_fn(
     in outer: ChunkSeq[u32],
     f: u32,
     in owner: String,
+    in heap_free: Slice[bool],
 ) -> bool {
     let mut scope = ChunkSeq::new[u32]();
     for i in 0..outer.len() {
@@ -500,7 +515,7 @@ pub fn put_fn(
     if !put_type(inout o, in a, in scope, fn_of(in a, f).result) {
         return false;
     }
-    put_fn_tail(inout o, in a, in scope, f, in owner)
+    put_fn_tail(inout o, in a, in scope, f, in owner, marked_heap_free(in heap_free, f))
 }
 
 // `gen [linear](params) yields item eff [..]` of the generator `f`, whose
@@ -513,6 +528,7 @@ pub fn put_generator(
     step: u32,
     item: u32,
     in owner: String,
+    in heap_free: Slice[bool],
 ) -> bool {
     put(inout o, in "gen ");
     if linear {
@@ -526,7 +542,7 @@ pub fn put_generator(
     if !put_type(inout o, in a, in scope, item) {
         return false;
     }
-    put_fn_tail(inout o, in a, in scope, step, in owner)
+    put_fn_tail(inout o, in a, in scope, step, in owner, marked_heap_free(in heap_free, f))
 }
 
 // ` { fn name..; .. }`, the methods of a trait or a conformance, sorted.
@@ -536,6 +552,7 @@ fn put_methods(
     in scope: ChunkSeq[u32],
     in clauses: Pieces,
     methods: u32,
+    in heap_free: Slice[bool],
 ) -> bool {
     let mut all = pieces_new();
     for i in 0..clauses.text.len() {
@@ -549,7 +566,7 @@ fn put_methods(
         let name = name_text(in a, fn_of(in a, f).name);
         put(inout all.text, in "fn ");
         put(inout all.text, in name.as_str());
-        if !put_fn(inout all.text, in a, in scope, f, in name) {
+        if !put_fn(inout all.text, in a, in scope, f, in name, in heap_free) {
             return false;
         }
         close_piece(inout all);
@@ -560,7 +577,12 @@ fn put_methods(
     true
 }
 
-pub fn put_trait(inout o: ChunkSeq[u8], in a: Ast, node: TraitNode) -> bool {
+pub fn put_trait(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    node: TraitNode,
+    in heap_free: Slice[bool],
+) -> bool {
     let mut scope = ChunkSeq::new[u32]();
     put(inout o, in "trait");
     put_generics(inout o, in a, inout scope, node.generics);
@@ -580,7 +602,7 @@ pub fn put_trait(inout o: ChunkSeq[u8], in a: Ast, node: TraitNode) -> bool {
         put_mode(inout types.text, decl.bound);
         close_piece(inout types);
     }
-    put_methods(inout o, in a, in scope, in types, node.methods)
+    put_methods(inout o, in a, in scope, in types, node.methods, in heap_free)
 }
 
 // Whether the conformance's subject is one of its own type parameters.
@@ -597,7 +619,12 @@ pub fn blanket(in a: Ast, node: ConfNode) -> bool {
     false
 }
 
-pub fn put_conformance(inout o: ChunkSeq[u8], in a: Ast, node: ConfNode) -> bool {
+pub fn put_conformance(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    node: ConfNode,
+    in heap_free: Slice[bool],
+) -> bool {
     let mut scope = ChunkSeq::new[u32]();
     put(inout o, in "impl");
     put_generics(inout o, in a, inout scope, node.generics);
@@ -642,5 +669,5 @@ pub fn put_conformance(inout o: ChunkSeq[u8], in a: Ast, node: ConfNode) -> bool
         }
         close_piece(inout types);
     }
-    put_methods(inout o, in a, in scope, in types, node.methods)
+    put_methods(inout o, in a, in scope, in types, node.methods, in heap_free)
 }

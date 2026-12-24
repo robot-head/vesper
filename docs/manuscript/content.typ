@@ -4233,6 +4233,8 @@ The closed-field rule below governs source signatures only. Public opaque types 
 
 A public trait, a conformance, a generator function and a function with a trait bound are compared by $upright("sig")$, the written signature. It names generic parameters by position, items by their full path, and ignores the order of methods, associated types, effects and bounds. A conformance signature holds those of its methods, and a generator signature holds its parameters, item type, effect row and whether it is linear. Any difference is *Major-breaking*, including an added trait method, because every implementer must write it. Adding a trait, conformance or generator is *Minor-compatible*, and removing one is *Major-breaking*. A conformance of a private trait is not part of the interface.
 
+A function that omits `eff` may grow the heap (#link(<ch-12>)[Chapter 13]), so the interface marks each function that does not: one that writes `eff []`, is `@fip`, or is `@realtime` or lists `Realtime` without `Alloc`, and every function of a package whose `capability_ceiling` omits `Alloc`. Dropping the mark is *Major-breaking* under `[SV-EffRow]`, because a caller that may not grow the heap can no longer call the function. Adding it is *Minor-compatible*.
+
 Some declarations have no signature: a conformance for every type, a bounded struct, enum or effect, a generator with a borrowed parameter, and a signature that holds a constant expression. The interface lists them as unsupported, and no version bump certifies a release that has one.
 
 Refinement predicates and pomonoid resource budgets check via Sundance bit-vector implications:
@@ -4263,6 +4265,7 @@ Refinement predicates and pomonoid resource budgets check via Sundance bit-vecto
     [Strengthen parameter refinement or raise `Region` / `Stack` grade], [*Major*], [Sundance `SAT` model synthesizes concrete broken-caller counterexample.],
     [Add a public trait, conformance or generator], [*Minor*], [No existing caller or implementer names it.],
     [Change a trait, conformance, generator or bounded function signature], [*Major*], [`[SV-Signature]` requires equal signatures.],
+    [Let a function that did not grow the heap grow it], [*Major*], [`[SV-EffRow]` breaks callers that declare `eff []`.],
   ),
   kind: table,
 )
