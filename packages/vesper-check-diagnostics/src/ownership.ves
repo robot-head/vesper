@@ -26,6 +26,7 @@ use @vesper/check-core-typing::exprs::{
     SpanIndex,
     answered_diagnostic,
     answered_function,
+    checked_function_around,
     covering_signature,
     element_chain,
     ex_site,
@@ -764,7 +765,7 @@ fn lends_to(arg: Arg, pass: u8) -> bool {
 // call (§4.2). A local callable with the same spelling, an escaping literal
 // or a sink argument does not prove that lifetime.
 fn lent_argument(in ck: Ck, argument: u32) -> Lent {
-    for i in 0..ck.exs.len() {
+    for i in widen_u64(argument) +% 1..ck.holders_end(argument) {
         let id = wrapping_u32(i);
         if ck.ex_kind(id) != E_CALL {
             continue;
@@ -868,7 +869,8 @@ fn lent_callback_read(
         return false;
     }
     let call = ck.ex(parent);
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(closure.start, closure.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let id = wrapping_u32(i);
         if id != literal
             && (ck.ex_kind(id) == E_CLOSURE || ck.ex_kind(id) == E_HANDLE)
@@ -914,7 +916,8 @@ fn lent_inout_capture(
 // the binding `name`.
 fn lent_closure_writes(inout ck: Ck, literal: u32, name: u32) -> bool {
     let closure = ck.ex(literal);
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(closure.start, closure.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let id = wrapping_u32(i);
         let e = ck.ex(id);
         if e.start < closure.start || e.end > closure.end {
@@ -949,7 +952,8 @@ fn writes_caller(in ck: Ck, literal: u32, e: Ex) -> bool {
     let outer = ck.ex(literal);
     let mut inner = literal;
     let mut at = outer;
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(outer.start, outer.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let id = wrapping_u32(i);
         let c = ck.ex(id);
         if c.kind == E_CLOSURE && within(c, at) && within(e, c) && id != inner {
@@ -974,7 +978,8 @@ fn lent_write(
     inout found: ChunkSeq[FailUnwind],
 ) -> u32 {
     let closure = ck.ex(literal);
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(closure.start, closure.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let id = wrapping_u32(i);
         let e = ck.ex(id);
         if !within(e, closure) {
@@ -1294,7 +1299,7 @@ fn call_of_callee(in ck: Ck, e: u32) -> Option[u32] {
 // Whether the field expression `e` is the target of an assignment, an `inout`
 // argument of a call or the receiver of a method that does not take it `in`.
 fn field_written(inout ck: Ck, e: u32) -> bool {
-    for j in 0..ck.exs.len() {
+    for j in widen_u64(e) +% 1..ck.holders_end(e) {
         let p = ck.ex(wrapping_u32(j));
         if (p.kind == E_ASSIGN || p.kind == E_ARRAY_WRITE) && p.x == e {
             return true;
@@ -1326,7 +1331,7 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
     let mut at = e;
     for guard in 0..ck.exs.len() {
         let mut next = NONE32;
-        for j in 0..ck.exs.len() {
+        for j in widen_u64(at) +% 1..ck.holders_end(at) {
             let parent = wrapping_u32(j);
             let p = ck.ex(parent);
             if p.kind == E_FIELD && p.x == at {
@@ -1455,7 +1460,8 @@ fn match_binds_borrowed(inout ck: Ck, m: Ex) -> bool {
         if binding.start < m.start || binding.end > m.end || in_arm_body(in ck, m, binding.start) {
             continue;
         }
-        for i in 0..ck.exs.len() {
+        let mut inside = ck.inside(binding.end, m.end);
+        while let Option::Some(i) = ck.step_inside(inout inside) {
             let use_at = ck.ex(wrapping_u32(i));
             if use_at.kind != E_NAME
                 || use_at.x != binding.name
@@ -1484,7 +1490,7 @@ fn lent_view_bound(inout ck: Ck, e: u32) -> bool {
     let mut at = e;
     for guard in 0..ck.exs.len() {
         let mut next = NONE32;
-        for j in 0..ck.exs.len() {
+        for j in widen_u64(at) +% 1..ck.holders_end(at) {
             let parent = wrapping_u32(j);
             let p = ck.ex(parent);
             if p.kind == E_MATCH && p.x == at && p.y != MATCH_WRITABLE_FLAG {
@@ -1552,7 +1558,7 @@ fn lent_receiver_write(in ck: Ck, root: u32) -> bool {
     if ty == NONE32 {
         return false;
     }
-    for i in 0..ck.exs.len() {
+    for i in widen_u64(root) +% 1..ck.holders_end(root) {
         let call = ck.ex(wrapping_u32(i));
         if call.kind != E_CALL {
             continue;
@@ -1583,7 +1589,8 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind
         return true;
     }
     let mut moved = false;
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(body.start, body.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(i)) != E_NAME {
             continue;
         }
@@ -1646,7 +1653,7 @@ fn owned_field_of(in ck: Ck, e: u32) -> u32 {
     let mut at = e;
     for _ in 0..ck.exs.len() {
         let mut next = NONE32;
-        for j in 0..ck.exs.len() {
+        for j in widen_u64(at) +% 1..ck.holders_end(at) {
             let parent = wrapping_u32(j);
             let p = ck.ex(parent);
             if p.kind == E_FIELD && p.x == at && call_of_callee(in ck, parent).is_none() {
@@ -1677,7 +1684,7 @@ fn outside_receiver(in ck: Ck, call: u32, mention: Ex) -> bool {
 
 // Whether an interval of a sequence (`s[a..b]`) is taken of the place `e`.
 fn interval_of(in ck: Ck, e: u32) -> bool {
-    for i in 0..ck.exs.len() {
+    for i in widen_u64(e) +% 1..ck.holders_end(e) {
         if ck.ex_kind(wrapping_u32(i)) != E_INDEX {
             continue;
         }
@@ -1754,7 +1761,8 @@ fn view_source_findings_with_buffers(
                 return false;
             }
             let mut mentioned = false;
-            for k in 0..ck.exs.len() {
+            let mut inside = ck.inside(wr.start, wr.end);
+            while let Option::Some(k) = ck.step_inside(inout inside) {
                 if ck.ex_kind(wrapping_u32(k)) != E_NAME {
                     continue;
                 }
@@ -2306,7 +2314,8 @@ fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
 // Whether a call sits inside the arguments of `call`, which may change a
 // bound.
 fn nested_call(in ck: Ck, call: Ex) -> bool {
-    for k in 0..ck.exs.len() {
+    let mut inside = ck.inside(call.start, call.end);
+    while let Option::Some(k) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(k)) != E_CALL {
             continue;
         }
@@ -2734,11 +2743,10 @@ fn names_outside_views(
     call_id: u32,
     i: u64,
 ) -> bool {
-    let mut cursor = uses.heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    while cursor != NONE32 {
-        let id = cursor;
-        cursor = u32_at(in uses.next, widen_u64(id));
-        if ck.ex_start(id) < start || ck.ex_end(id) > end {
+    let mut inside = ck.inside(start, end);
+    while let Option::Some(at) = ck.step_inside(inout inside) {
+        let id = wrapping_u32(at);
+        if ck.ex_kind(id) != E_NAME || ck.ex_x(id) != root {
             continue;
         }
         let name = ck.ex(id);
@@ -2993,7 +3001,7 @@ fn lends_shared_scrutinee(in ck: Ck, e: u32) -> bool {
     if !is_shared_type(in ck, ex_type(in ck, e)) {
         return false;
     }
-    for i in 0..ck.exs.len() {
+    for i in widen_u64(e) +% 1..ck.holders_end(e) {
         let k = wrapping_u32(i);
         if ck.ex_kind(k) == E_MATCH && ck.ex_x(k) == e {
             return true;
@@ -4121,7 +4129,8 @@ fn slice_store_shared(
     // A later argument reading the same slice adds a loan row (E0301) that is
     // not modeled here: decline the combination.
     let one = ck.ex(first.expr);
-    for k in 0..ck.exs.len() {
+    let mut inside = ck.inside(one.end, ex.end);
+    while let Option::Some(k) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(k)) != E_NAME {
             continue;
         }
@@ -4146,7 +4155,7 @@ fn access_writes(inout ck: Ck, idx: u32) -> bool {
 
 // The pass of the access `idx` (a name): its argument's pass, or its receiver's.
 fn access_pass(inout ck: Ck, idx: u32) -> u8 {
-    for i in 0..ck.exs.len() {
+    for i in widen_u64(idx) +% 1..ck.holders_end(idx) {
         if ck.ex_kind(wrapping_u32(i)) != E_CALL {
             continue;
         }
@@ -4216,7 +4225,8 @@ fn slice_loan(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     // Exactly one other access to the binding in the later arguments.
     let mut access = NONE32;
     let mut accesses = 0;
-    for k in 0..ck.exs.len() {
+    let mut inside = ck.inside(one.end, ex.end);
+    while let Option::Some(k) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(k)) != E_NAME {
             continue;
         }
@@ -4530,7 +4540,8 @@ fn loop_place_findings_with_buffers(
         }
     }
     place_of(in ck, place.place, inout iterated);
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(place.body_start, place.body_end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(i)) != E_NAME {
             continue;
         }
@@ -4809,15 +4820,12 @@ fn exclusive(in ck: Ck, a: Ex, b: Ex) -> bool {
     // code whose span is not its own.
     let mut scope: u64 = 0;
     let mut scope_end: u64 = NONE64;
-    for k in 0..ck.checked_functions.len() {
-        if let Option::Some(f) = ck.checked_functions.try_get(k) {
-            if f.start <= a.start && a.end <= f.end {
-                scope = f.start;
-                scope_end = f.end;
-            }
-        }
+    if let Option::Some((start, end)) = checked_function_around(in ck, a.start, a.end) {
+        scope = start;
+        scope_end = end;
     }
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(scope, scope_end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         if ck.ex_start(wrapping_u32(i)) < scope || ck.ex_end(wrapping_u32(i)) > scope_end {
             continue;
         }
@@ -4977,10 +4985,8 @@ fn separate_fields(in ck: Ck, a: u32, b: u32) -> bool {
 // closure captures the whole binding, whichever field it names, so it is a use
 // of every field moved before it.
 fn captured_later(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
-    let mut next = ck.next_inside(0, start, end);
-    while next < ck.exs.len() {
-        let i = next;
-        next = ck.next_inside(i +% 1, start, end);
+    let mut inside = ck.inside(start, end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(i)) != E_CLOSURE {
             continue;
         }
@@ -4994,7 +5000,8 @@ fn captured_later(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
 
 // Whether the binding `name` is named again in `start..end`.
 fn named_after(in ck: Ck, name: u32, start: u64, end: u64) -> bool {
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(start, end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(i)) != E_NAME {
             continue;
         }
@@ -5262,13 +5269,12 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
         };
         let v = ck.ex(stmt.value);
         if v.kind == E_ASSIGN && v.start >= moved.end && same_place(in ck, v.x, e) {
-            let mut i = ck.next_inside(0, moved.end, v.start);
-            while i < ck.exs.len() {
+            let mut inside = ck.inside(moved.end, v.start);
+            while let Option::Some(i) = ck.step_inside(inout inside) {
                 let kind = ck.ex_kind(wrapping_u32(i));
                 if kind == E_BREAK || kind == E_CONTINUE {
                     return NONE32;
                 }
-                i = ck.next_inside(i +% 1, moved.end, v.start);
             }
             return stmt.value;
         }
@@ -5375,8 +5381,8 @@ fn reach_end(in ck: Ck, e: u32, end: u64) -> u64 {
     // (the code after its loop is reachable from the move), unless the moved
     // binding is bound in that loop.
     let moved = ck.ex(e);
-    let mut i = ck.next_inside(0, moved.end, bound);
-    while i < ck.exs.len() {
+    let mut inside = ck.inside(moved.end, bound);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let kind = ck.ex_kind(wrapping_u32(i));
         if (kind == E_BREAK || kind == E_CONTINUE)
             && !in_loop_between(in ck, wrapping_u32(i), moved.end, bound)
@@ -5384,7 +5390,6 @@ fn reach_end(in ck: Ck, e: u32, end: u64) -> u64 {
         {
             return end;
         }
-        i = ck.next_inside(i +% 1, moved.end, bound);
     }
     bound
 }
@@ -5765,7 +5770,8 @@ fn within_body(in ck: Ck, lp: Ex, moved: Ex) -> bool {
 // that is not skipped by an `if` without an `else` that leaves the move
 // outside its branch. A `continue` goes to the back edge itself.
 fn may_not_repeat(in ck: Ck, moved: Ex, lp: Ex) -> bool {
-    for i in 0..ck.exs.len() {
+    let mut inside = ck.inside(lp.start, lp.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let inner = ck.ex(wrapping_u32(i));
         if inner.start < lp.start || inner.end > lp.end {
             continue;
@@ -5981,10 +5987,8 @@ fn exit_end(in ck: Ck, blk: Ex, at: u64, breaks: bool) -> u64 {
 // from a move at `from` to the exit ending at `to` can take it back to the
 // loop's next iteration.
 fn continue_between(in ck: Ck, lp: Ex, from: u64, to: u64) -> bool {
-    let mut next = ck.next_inside(0, from, to);
-    while next < ck.exs.len() {
-        let i = next;
-        next = ck.next_inside(i +% 1, from, to);
+    let mut inside = ck.inside(from, to);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let x = ck.ex(wrapping_u32(i));
         if x.kind == E_CONTINUE && lp.start <= x.start && x.end <= lp.end {
             return true;
@@ -6000,10 +6004,8 @@ fn continue_between(in ck: Ck, lp: Ex, from: u64, to: u64) -> bool {
 fn leaves_loop(in ck: Ck, e: u32, lp_index: u32) -> bool {
     let lp = ck.ex(lp_index);
     let moved = ck.ex(e);
-    let mut next = ck.next_inside(0, lp.start, lp.end);
-    while next < ck.exs.len() {
-        let i = next;
-        next = ck.next_inside(i +% 1, lp.start, lp.end);
+    let mut inside = ck.inside(lp.start, lp.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
         let x = ck.ex(wrapping_u32(i));
         if (x.kind == E_CLOSURE || x.kind == E_HANDLE)
             && x.start <= moved.start
@@ -6019,7 +6021,7 @@ fn leaves_loop(in ck: Ck, e: u32, lp_index: u32) -> bool {
         // The innermost block around `start..end` inside the loop.
         let mut found = NONE32;
         let mut width = NONE64;
-        next = ck.next_enclosing(0, start, end);
+        let mut next = ck.next_enclosing(0, start, end);
         while next < ck.exs.len() {
             let i = next;
             next = ck.next_enclosing(i +% 1, start, end);
@@ -6220,7 +6222,7 @@ fn use_place(inout ck: Ck, in callees: ChunkSeq[u8], u: u32) -> u32 {
     let mut at = u;
     for guard in 0..ck.exs.len() {
         let mut parent = NONE32;
-        for i in 0..ck.exs.len() {
+        for i in widen_u64(at) +% 1..ck.holders_end(at) {
             if ck.ex_x(wrapping_u32(i)) != at {
                 continue;
             }
