@@ -1,7 +1,8 @@
-use @vesper-std/env::var;
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper-std/io::env::var;
 use @vesper-std/fmt::text::parse_u64_str;
-use @vesper-std/fs::{FileId, IoError, canonicalize, read_nofollow_limit, same_file};
-use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
+use @vesper-std/io::fs::{FileId, IoError, canonicalize, read_nofollow_limit, same_file};
+use @vesper-std/io::fs_sys::{os_close, os_file_id, os_open};
 use @vesper-std/hash::blake3::{Digest, blake3, blake3_new_derive_key, digest_bytes};
 use @vesper-test/anvil::{IntegrationPlan, image_digest_offset};
 use @vesper-test/anvil-artifacts::digest_executable;
@@ -37,7 +38,7 @@ struct ToolInput {
     digest: Digest,
 }
 
-fn executable(in original: Str) -> Option[ToolInput] eff [Ffi[StdFs], Fail[IoError]] {
+fn executable(in original: Str) -> Option[ToolInput] eff [Fs, Stdio, Fail[IoError]] {
     let location = canonicalize(in original);
     let path = match String::from_utf8(in location.as_slice()) {
         Option::Some(path) => path,
@@ -61,7 +62,7 @@ fn executable(in original: Str) -> Option[ToolInput] eff [Ffi[StdFs], Fail[IoErr
     Option::Some(ToolInput { path, original: value, identity: after.id, digest })
 }
 
-fn unchanged_tool(in tool: ToolInput) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+fn unchanged_tool(in tool: ToolInput) -> bool eff [Fs, Stdio, Fail[IoError]] {
     let current = canonicalize(in tool.original.as_str());
     if !current.as_slice().eq(in tool.path.as_bytes()) {
         return false;
@@ -70,7 +71,7 @@ fn unchanged_tool(in tool: ToolInput) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     same_file(tool.identity, opened.id) && tool.identity.perm == opened.id.perm
 }
 
-fn unchanged_tools(in reuse: VerdictReuse) -> bool eff [Ffi[StdFs]] {
+fn unchanged_tools(in reuse: VerdictReuse) -> bool eff [Fs, Stdio] {
     handle Fail[IoError] in {
         for tool in reuse.tool_inputs {
             if !unchanged_tool(in tool) {
@@ -91,7 +92,7 @@ pub fn configured(
     plan: IntegrationPlan,
     in pod: Option[PodLaunch],
     in services: ChunkSeq[Service],
-) -> Option[VerdictReuse] eff [Ffi[StdEnv], Ffi[StdFs]] {
+) -> Option[VerdictReuse] eff [Env, Fs, Stdio] {
     let directory = match var(in CACHE_ENV) {
         Option::Some(directory) => directory,
         Option::None => {
@@ -153,7 +154,7 @@ pub fn configured(
 // The key uses the pinned manifest. The supervisor separately verifies the
 // entire layout and probes the live services before a cached result can pass.
 fn cached_manifest(in layout: Str, in image: Str) -> Option[ManifestDigest]
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Stdio, Fail[IoError]] {
     let start = match image_digest_offset(in image) {
         Result::Ok(start) => start,
         Result::Err(_) => {
@@ -179,7 +180,7 @@ fn cached_manifest(in layout: Str, in image: Str) -> Option[ManifestDigest]
 }
 
 fn add_tool(inout inputs: ChunkSeq[ToolInput], in path: Str) -> bool
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Stdio, Fail[IoError]] {
     match executable(in path) {
         Option::Some(input) => {
             inputs.push(sink input);
@@ -189,7 +190,7 @@ fn add_tool(inout inputs: ChunkSeq[ToolInput], in path: Str) -> bool
     }
 }
 
-pub fn namespace_id() -> u64 eff [Ffi[StdFs]] {
+pub fn namespace_id() -> u64 eff [Fs, Stdio] {
     let mut error: u64 = 0;
     let fd = os_open(in NETWORK_NAMESPACE.as_bytes(), 0, inout error);
     if fd < 0 {
@@ -210,7 +211,7 @@ pub fn configure_probe(inout command.{process}: CommandSpec) -> bool {
 }
 
 fn attest(in path: Str, in launcher: Str, in marker: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Fs, Stdio, Process] {
     let host = namespace_id();
     let limits = Limits { timeout_ms: PROBE_TIMEOUT_MS, capture_bytes_per_stream: PROBE_CAPTURE };
     let mut command = match prepare(in launcher, in path, limits) {
@@ -279,7 +280,7 @@ pub fn prepare_verdict(
     in label: Slice[u8],
     in launcher: Str,
     in marker: Str,
-) -> Option[VerdictCandidate] eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> Option[VerdictCandidate] eff [Fs, Stdio, Process] {
     let sources = match local_sources(in path) {
         Option::Some(sources) => sources,
         Option::None => {
@@ -298,11 +299,11 @@ pub fn prepare_verdict(
 }
 
 pub fn current(in reuse: VerdictReuse, candidate: VerdictCandidate, in path: Str) -> bool
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     unchanged_tools(in reuse) && local_sources(in path) == Option::Some(candidate.sources)
 }
 
-pub fn reused(in reuse: VerdictReuse, candidate: VerdictCandidate) -> bool eff [Ffi[StdFs]] {
+pub fn reused(in reuse: VerdictReuse, candidate: VerdictCandidate) -> bool eff [Fs, Stdio] {
     handle Fail[IoError] in {
         lookup(in reuse.directory.as_str(), candidate.key) == Lookup::Passed
     } with {
@@ -312,7 +313,7 @@ pub fn reused(in reuse: VerdictReuse, candidate: VerdictCandidate) -> bool eff [
 }
 
 pub fn remember(in reuse: VerdictReuse, candidate: VerdictCandidate, in path: Str)
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     if !current(in reuse, candidate, in path) {
         return;
     }

@@ -430,6 +430,43 @@ fn host_udp_recv_from(
     }
 }
 
+const MAX_POLL_I32_MS: i64 = 2147483647;
+const UDP_RECV_TRUNC_FLAG: i32 = 0;
+
+fn poll_fd_timeout(fd: i32, events: u16, timeout_ms: i64) -> Result[bool, IoError] eff [HostPulse] {
+    if fd < 0 { return Result::Err(io_error(invalid_input(), 0)); }
+    let clamped = if timeout_ms > MAX_POLL_I32_MS { wrapping_i32(MAX_POLL_I32_MS) } else if timeout_ms < 0 { -1 } else { wrapping_i32(timeout_ms) };
+    loop {
+        let mut pfd = PulsePollFd { fd, events, revents: 0 };
+        match poll(inout pfd, 1, clamped) {
+            Result::Ok(ready) => return Result::Ok(ready > 0),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR { return Result::Err(map_macos_errno(code)); }
+            },
+        }
+    }
+}
+
+fn host_udp_recv_datagram(fd: i32, inout dst: Slice[u8]) -> Result[(u64, bool, SocketAddr), IoError] eff [HostPulse] {
+    if fd < 0 { return Result::Err(io_error(invalid_input(), 0)); }
+    loop {
+        let mut raw = empty_raw_sockaddr();
+        let mut len: u32 = SOCKADDR_V6_LEN;
+        match recvfrom(fd, inout dst, UDP_RECV_TRUNC_FLAG, inout raw, inout len) {
+            Result::Ok(n) => {
+                let total = wrapping_u64(n);
+                let from = decode_sockaddr(in raw).unwrap_or(socket_addr_v4(0, 0, 0, 0, 0));
+                return Result::Ok((total, total > dst.len(), from));
+            },
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code == EINTR_ERR { continue; }
+                return Result::Err(map_macos_errno(code));
+            },
+        }
+    }
+}
 pub fn with_pulse_net[T: mod affine, e: eff](
     inout task: fn() -> T eff [Net, e],
 ) -> T eff [HostPulse, Async, e] {
@@ -450,6 +487,16 @@ pub fn with_pulse_net[T: mod affine, e: eff](
             let fd = table.listeners.try_get(tcp_listener_token(in listener)).unwrap_or(CLOSED_FD);
             resume(query_fd_addr(fd, false), sink table)
         },
+        tcp_accept_timeout(listener, ms, table, resume) => {
+            let mut next = table;
+            let lfd = next.listeners.try_get(tcp_listener_token(in listener)).unwrap_or(CLOSED_FD);
+            let res = match poll_fd_timeout(lfd, POLLIN_EV, ms) {
+                Result::Ok(true) => match host_tcp_accept(inout next, inout listener) { Result::Ok(p) => Result::Ok(Option::Some(p)), Result::Err(e) => Result::Err(e) },
+                Result::Ok(false) => Result::Ok(Option::None),
+                Result::Err(e) => Result::Err(e),
+            };
+            resume(res, sink next)
+        },
         tcp_accept(listener, table, resume) => {
             let mut next = table;
             let res = host_tcp_accept(inout next, inout listener);
@@ -461,6 +508,23 @@ pub fn with_pulse_net[T: mod affine, e: eff](
             close_fd_quiet(next.listeners.try_get(slot).unwrap_or(CLOSED_FD));
             let _ = next.listeners.try_set(slot, CLOSED_FD);
             resume((), sink next)
+        },
+        tcp_connect_timeout(addr, _ms, table, resume) => {
+            let mut next = table;
+            let res = host_tcp_connect(inout next, addr);
+            resume(res, sink next)
+        },
+        tcp_listener_poll_readable(listener, ms, table, resume) => {
+            let fd = table.listeners.try_get(tcp_listener_token(in listener)).unwrap_or(CLOSED_FD);
+            resume(poll_fd_timeout(fd, POLLIN_EV, ms), sink table)
+        },
+        tcp_poll_readable(stream, ms, table, resume) => {
+            let fd = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(CLOSED_FD);
+            resume(poll_fd_timeout(fd, POLLIN_EV, ms), sink table)
+        },
+        tcp_poll_writable(stream, ms, table, resume) => {
+            let fd = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(CLOSED_FD);
+            resume(poll_fd_timeout(fd, POLLOUT_EV, ms), sink table)
         },
         tcp_connect(addr, table, resume) => {
             let mut next = table;
@@ -545,6 +609,11 @@ pub fn with_pulse_net[T: mod affine, e: eff](
         udp_send_to(sock, src, target, table, resume) => {
             let fd = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(CLOSED_FD);
             resume(host_udp_send_to(fd, in src, target), sink table)
+        },
+        udp_set_nonblocking(_sock, _nb, table, resume) => resume(Result::Ok(()), sink table),
+        udp_recv_datagram(sock, dst, table, resume) => {
+            let fd = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(CLOSED_FD);
+            resume(host_udp_recv_datagram(fd, inout dst), sink table)
         },
         udp_recv_from(sock, dst, table, resume) => {
             let fd = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(CLOSED_FD);

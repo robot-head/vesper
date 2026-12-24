@@ -1,3 +1,4 @@
+use @vesper-std/io::Fs;
 // A bounded snapshot of a repository's two local trees. Every file is opened
 // without following links and read once against its ceiling; metadata files
 // are kept for the update loop, target files are only counted (the loop reads
@@ -5,8 +6,8 @@
 // the way in, a special file, an unsafe name or an unlisted kind refuses the
 // whole snapshot.
 use self::tuf_safe_component;
-use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_file, kind_symlink};
-use @vesper-std/fs::sys::{
+use @vesper-std/io::fs::{error_of as io_error_of, error_text, kind_dir, kind_file, kind_symlink};
+use @vesper-std/io::fs_sys::{
     LIST_TOO_MANY,
     os_canonicalize,
     os_close,
@@ -46,7 +47,7 @@ pub fn new_tree() -> Tree {
 }
 
 // The message of an OS error word, as Rust's `io::Error` prints it.
-pub fn io_error(word: u64) -> TufError eff [Ffi[StdFs]] {
+pub fn io_error(word: u64) -> TufError eff [Fs, TufOs] {
     let text = error_text(io_error_of(word));
     TufError { message: text }
 }
@@ -63,47 +64,8 @@ pub fn join(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // The effective uid of the owner of `path`, without following a link.
-fn owner_of(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
-    let mut st = Stat {
-        w0: 0,
-        w1: 0,
-        w2: 0,
-        w3: 0,
-        w4: 0,
-        w5: 0,
-        w6: 0,
-        w7: 0,
-        w8: 0,
-        w9: 0,
-        w10: 0,
-        w11: 0,
-        w12: 0,
-        w13: 0,
-        w14: 0,
-        w15: 0,
-        w16: 0,
-        w17: 0,
-    };
-    match StdFs::lstat(in path, inout st) {
-        Result::Ok((r, e)) => {
-            if r < 0 {
-                err = os_error_word(e);
-                return 0;
-            }
-            err = 0;
-            let word = match TufSys::STAT_UID_WORD {
-                2 => st.w2,
-                3 => st.w3,
-                4 => st.w4,
-                _ => st.w5,
-            };
-            wrapping_shr_u64(word, wrapping_u32(TufSys::STAT_UID_SHIFT)) & UID_MASK
-        },
-        Result::Err(_) => {
-            err = 7;
-            0
-        },
-    }
+fn owner_of(in path: Slice[u8], inout err: u64) -> u64 eff [TufOs] {
+    lstat_owner(in path, inout err)
 }
 
 // The directory part of `path` (everything before the last `/`).
@@ -126,7 +88,7 @@ fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
 // directory that is not group- or world-writable. This admits operating
 // system links such as macOS's `/var`, `/tmp` and `/etc` and still rejects
 // links planted in caller-writable directories.
-fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs]] {
+fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Fs, TufOs] {
     let parent = parent_of(in link);
     if parent.is_empty() {
         return Result::Ok(false);
@@ -154,7 +116,7 @@ fn trusted_system_link(in link: Slice[u8]) -> Result[bool, TufError] eff [Ffi[St
 
 // The path as an absolute, normalized byte string, or the reason it cannot
 // be used: parent traversal is refused outright.
-pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [Ffi[StdFs]] {
+pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [Fs, TufOs] {
     let mut full = ChunkSeq::new[u8]();
     if path.try_get(0).unwrap_or(0) == BYTE_SLASH {
         full.extend(in path);
@@ -197,7 +159,7 @@ pub fn absolute_path(in path: Slice[u8]) -> Result[ChunkSeq[u8], TufError] eff [
 }
 
 // Refuse a link on the way to `source` or as `source`.
-fn check_ancestors(in source: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs]] {
+fn check_ancestors(in source: Slice[u8]) -> Result[bool, TufError] eff [Fs, TufOs] {
     let mut current = ChunkSeq::new[u8]();
     current.extend(in source);
     let mut index: u64 = 0;
@@ -236,7 +198,7 @@ fn read_entry(
     keep: bool,
     inout bytes: ChunkSeq[u8],
     inout size: u64,
-) -> Result[bool, TufError] eff [Ffi[StdFs]] {
+) -> Result[bool, TufError] eff [Fs, TufOs] {
     let mut err: u64 = 0;
     let fd = os_open_nofollow(in path, inout err);
     if fd < 0 {
@@ -300,7 +262,7 @@ pub fn list_entries(
     in dir: Slice[u8],
     room: u64,
     inout err: u64,
-) -> (u32, ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[u32]) eff [Ffi[StdFs]] {
+) -> (u32, ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[u32]) eff [Fs, TufOs] {
     let mut names = ChunkSeq::new[u8]();
     let mut ends = ChunkSeq::new[u64]();
     let mut kinds = ChunkSeq::new[u32]();
@@ -326,7 +288,7 @@ fn walk_directory(
     inout total: u64,
     inout tree: Tree,
     depth: u64,
-) -> Result[bool, TufError] eff [Ffi[StdFs]] {
+) -> Result[bool, TufError] eff [Fs, TufOs] {
     if depth > limits.directory_depth {
         return fail(in "directory depth exceeds limit");
     }
@@ -423,7 +385,7 @@ pub fn snapshot_tree(
     metadata: bool,
     inout files: u64,
     inout tree: Tree,
-) -> Result[ChunkSeq[u8], TufError] eff [Ffi[StdFs]] {
+) -> Result[ChunkSeq[u8], TufError] eff [Fs, TufOs] {
     let absolute = absolute_path(in source)?;
     check_ancestors(in absolute.as_slice())?;
     let mut total: u64 = 0;
@@ -442,7 +404,7 @@ pub fn snapshot_tree(
 // One target file: its bytes, or `None` when it does not exist. A link, a
 // special file or a file over `ceiling` is an error.
 pub fn read_target(in path: Slice[u8], ceiling: u64) -> Result[Option[ChunkSeq[u8]], TufError]
-    eff [Ffi[StdFs]] {
+    eff [Fs, TufOs] {
     let mut err: u64 = 0;
     let probe = os_metadata(in path, false, inout err);
     if err != 0 {

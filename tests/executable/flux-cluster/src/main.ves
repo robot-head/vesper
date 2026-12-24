@@ -1,9 +1,14 @@
 // Cluster runs give each recorded case of circuits, epochs, configurations
 // and faults its recorded answer: the same reports, step and message counts,
 // manifests and store objects.
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper/quarry-os::{HostStorage, with_quarry_storage};
+use @vesper/cas-fs::{HostCasFs, with_host_cas_fs};
+use @vesper-std/io::{Fs, Stdio, Storage};
+use @vesper/cas-fs::CasFs;
 
-use @vesper-std/fs::{IoError, create_dir_all, exists, kind_dir, process_id, remove_dir_all};
-use @vesper-std/fs::walk::{entry_count, entry_join, entry_kind, list_dir_path};
+use @vesper-std/io::fs::{IoError, create_dir_all, exists, kind_dir, process_id, remove_dir_all};
+use @vesper-std/io::walk::{entry_count, entry_join, entry_kind, list_dir_path};
 use @vesper/cas-store::{is_ok, store_open};
 use @vesper/flux::{ClErr, FrErr};
 use @vesper/flux-cluster::{
@@ -395,7 +400,7 @@ struct Objects {
     sum: u64,
 }
 
-fn count_objects(in root: Slice[u8]) -> Objects eff [Ffi[StdFs], Fail[IoError]] {
+fn count_objects(in root: Slice[u8]) -> Objects eff [Fs, Stdio, CasFs, Fail[IoError]] {
     let mut found = Objects { count: 0, sum: 0 };
     let mut pending = ChunkSeq::new[ChunkSeq[u8]]();
     let mut first = ChunkSeq::new[u8]();
@@ -432,7 +437,7 @@ fn count_name(inout found: Objects, in name: Slice[u8]) {
     found.sum = found.sum +% hash;
 }
 
-fn put_objects(inout r#out: ChunkSeq[u8], in root: Slice[u8]) eff [Ffi[StdFs]] {
+fn put_objects(inout r#out: ChunkSeq[u8], in root: Slice[u8]) eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         let found = count_objects(in root);
         put_word(inout r#out, found.count);
@@ -556,7 +561,7 @@ fn attempt(
     sink outside: Outside,
     in root: Slice[u8],
     in settings: Settings,
-) -> Attempt eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+) -> Attempt eff [Fs, Stdio, CasFs, Ffi[Blake3], Storage] {
     handle Fail[ClusterError] in {
         let mut held = outside;
         let source = source_of_epochs(sink epochs);
@@ -591,7 +596,7 @@ fn attempt(
 
 // Everything that happens to one case, with its store at `root`.
 fn trace_of(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[FluxError]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Storage, Fail[FluxError]] {
     let mut r = Reader { at: 0 };
     let mut widths = ChunkSeq::new[u64]();
     let built = circuit(in case, inout r, inout widths);
@@ -636,7 +641,7 @@ fn trace_of(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
 }
 
 fn answer(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Storage] {
     handle Fail[FluxError] in {
         let trace = trace_of(in case, in root);
         digest(in trace.as_slice())
@@ -647,7 +652,7 @@ fn answer(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
 }
 
 // An empty store at `path`, and its canonical root.
-fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[IoError]] {
+fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Fail[IoError]] {
     if exists(path) {
         remove_dir_all(path);
     }
@@ -660,7 +665,7 @@ fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[
     root
 }
 
-fn prepared(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+fn prepared(in path: Str) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         fresh_store(path)
     } with {
@@ -669,7 +674,7 @@ fn prepared(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
     }
 }
 
-fn discard(in path: Str) eff [Ffi[StdFs]] {
+fn discard(in path: Str) eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         remove_dir_all(path)
     } with {
@@ -680,7 +685,7 @@ fn discard(in path: Str) eff [Ffi[StdFs]] {
 
 // The number of the first case answered differently, or zero.
 fn replay(in path: Str, in text: Slice[u8]) -> u64
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Storage] {
     let mut at: u64 = 0;
     let mut case_number: u64 = 0;
     loop {
@@ -722,7 +727,11 @@ fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
 
 // The exit status of the first mismatch: its case number, capped so that it
 // never wraps to a passing zero. The store is a directory of this process.
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+pub fn main() -> u64 eff [HostFs, HostStorage, HostCasFs, Ffi[Blake3]] {
+    with_host_stdio(|| -> u64 eff [Stdio, HostFs, HostStorage, HostCasFs, Ffi[Blake3]] { with_host_fs(|| -> u64 eff [Stdio, Fs, HostStorage, HostCasFs, Ffi[Blake3]] { with_quarry_storage(|| -> u64 eff [Stdio, Fs, Storage, HostCasFs, Ffi[Blake3]] { with_host_cas_fs(|| -> u64 eff [Stdio, Fs, Storage, CasFs, Ffi[Blake3]] { vesper_main_body() }) }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Fs, Stdio, CasFs, Ffi[Blake3], Storage] {
     let mut name = ChunkSeq::new[u8]();
     name.extend(in "/tmp/flux-cluster-replay-".as_bytes());
     push_decimal(inout name, widen_u64(process_id()));

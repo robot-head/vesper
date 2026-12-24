@@ -26,8 +26,13 @@
 // Each line prints `N NAME ...` then, on the simulated device, its counters
 // while the sink is open, or its files once it is closed. Over files no device
 // lines are printed.
-use @vesper-std/fs::{IoError, create_dir, read_path, remove_dir_all};
-use @vesper-std/process::id;
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/process::{HostProcess, with_host_process};
+use @vesper/quarry-os::{HostStorage, with_quarry_storage};
+use @vesper-std/io::{Env, Fs, Process, Stdio, Storage};
+use @vesper-std/io::fs::{IoError, create_dir, read_path, remove_dir_all};
+use @vesper-std/io::process::id;
 use @vesper/flux-quarry::{
     QuarrySink,
     QuarrySinkError,
@@ -291,7 +296,7 @@ fn synced_copy(in dev: Device) -> Device {
 }
 
 // Stores words 1.. as records in one committed transaction, with no sink.
-fn do_seed(inout medium: Device, in words: Slice[ChunkSeq[u8]]) eff [Ffi[QuarryOs]] {
+fn do_seed(inout medium: Device, in words: Slice[ChunkSeq[u8]]) eff [Storage] {
     let dev = replace(inout medium, device_of_sim(sink sim_new()));
     let opening = db_open(sink dev, default_limits(), SEED_STORE);
     let Opening { db, ok, error: _, report: _ } = opening;
@@ -313,7 +318,7 @@ fn do_seed(inout medium: Device, in words: Slice[ChunkSeq[u8]]) eff [Ffi[QuarryO
 }
 
 fn file_line(inout text: ChunkSeq[u8], in name: Str, in dev: Device, file: FileId)
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     text.push(SPACE);
     push_text(inout text, in name);
     text.push(EQUALS);
@@ -336,7 +341,7 @@ fn file_line(inout text: ChunkSeq[u8], in name: Str, in dev: Device, file: FileI
     }
 }
 
-fn push_state(inout text: ChunkSeq[u8], in st: Probe) eff [Ffi[QuarryOs]] {
+fn push_state(inout text: ChunkSeq[u8], in st: Probe) eff [Storage] {
     if st.files {
         return;
     }
@@ -368,7 +373,7 @@ affine struct Taken {
     dev: Device,
 }
 
-fn take_device(inout st: Probe) -> Taken eff [Ffi[QuarryOs]] {
+fn take_device(inout st: Probe) -> Taken eff [Storage] {
     if st.files {
         return match fs_open(in st.directory.as_slice()) {
             Result::Ok(fs) => Taken { ok: true, dev: device_of_fs(sink fs) },
@@ -379,7 +384,7 @@ fn take_device(inout st: Probe) -> Taken eff [Ffi[QuarryOs]] {
 }
 
 // Drops the open sink without writing anything; its device stays.
-fn drop_sink(inout st: Probe) eff [Ffi[QuarryOs]] {
+fn drop_sink(inout st: Probe) eff [Storage] {
     let old = replace(inout st.store, quarry_sink_unopened());
     if st.files {
         quarry_sink_close(sink old);
@@ -390,7 +395,7 @@ fn drop_sink(inout st: Probe) eff [Ffi[QuarryOs]] {
 }
 
 fn do_open(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     push_text(inout text, in "open");
     if st.open {
         push_text(inout text, in " busy");
@@ -446,7 +451,7 @@ fn read_batch(in words: Slice[ChunkSeq[u8]], at: u64) -> SinkBatch {
 }
 
 fn do_commit(inout store: QuarrySink, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     push_text(inout text, in "commit");
     let record = SinkRecord {
         fingerprint: word_bytes(in words, 1),
@@ -463,7 +468,7 @@ fn do_commit(inout store: QuarrySink, inout text: ChunkSeq[u8], in words: Slice[
 
 // A new device: simulated, or files in an empty scratch directory.
 fn do_reset(inout st: Probe, inout text: ChunkSeq[u8], files: bool)
-    eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Storage, Fs, Stdio, Process] {
     if files {
         push_text(inout text, in "files");
     } else {
@@ -485,7 +490,7 @@ fn do_reset(inout st: Probe, inout text: ChunkSeq[u8], files: bool)
     }
 }
 
-fn scratch_directory() -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
+fn scratch_directory() -> ChunkSeq[u8] eff [Process] {
     let mut path = ChunkSeq::new[u8]();
     push_text(inout path, in SCRATCH_PREFIX);
     push_number(inout path, id());
@@ -493,7 +498,7 @@ fn scratch_directory() -> ChunkSeq[u8] eff [Ffi[StdProcess]] {
 }
 
 // Empties `path`, or makes it.
-fn clear_directory(in path: Str) eff [Ffi[StdFs]] {
+fn clear_directory(in path: Str) eff [Fs, Stdio] {
     handle Fail[IoError] in {
         remove_dir_all(in path);
     } with {
@@ -510,7 +515,7 @@ fn clear_directory(in path: Str) eff [Ffi[StdFs]] {
 
 // `bench COMMITS ROWS`: one delta of ROWS one-column rows per commit.
 fn do_bench(inout store: QuarrySink, inout text: ChunkSeq[u8], commits: u64, rows: u64)
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     push_text(inout text, in "bench");
     for epoch in 1..(commits +% 1) {
         let mut batch = quarry_sink_empty_batch();
@@ -547,7 +552,7 @@ fn filled(byte: u64) -> ChunkSeq[u8] {
 }
 
 fn run_line(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
-    eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Storage, Fs, Stdio, Process] {
     if word_is(in words, 0, in "open") {
         do_open(inout st, inout text, in words);
     } else if word_is(in words, 0, in "arm") {
@@ -625,7 +630,7 @@ fn run_line(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[
 }
 
 fn run_script(inout st: Probe, in script: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Storage, Fs, Stdio, Process] {
     let mut text = ChunkSeq::new[u8]();
     let mut line = ChunkSeq::new[u8]();
     let mut number: u64 = 0;
@@ -648,7 +653,7 @@ fn run_script(inout st: Probe, in script: Slice[u8]) -> ChunkSeq[u8]
     text
 }
 
-fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Fs, Stdio] {
     handle Fail[IoError] in {
         Option::Some(read_path(in path))
     } with {
@@ -669,7 +674,7 @@ fn fresh_probe(sink directory: ChunkSeq[u8], files: bool) -> Probe {
 }
 
 // The first line of `got` that is not the same line of `want`.
-fn report_difference(in got: Slice[u8], in want: Slice[u8]) eff [Ffi[StdFs]] {
+fn report_difference(in got: Slice[u8], in want: Slice[u8]) eff [Fs, Stdio] {
     let mut at: u64 = 0;
     let mut start: u64 = 0;
     while at < got.len()
@@ -692,7 +697,7 @@ fn report_difference(in got: Slice[u8], in want: Slice[u8]) eff [Ffi[StdFs]] {
     let _ = print(note.as_slice());
 }
 
-fn replay() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
+fn replay() -> u64 eff [Storage, Fs, Stdio, Process] {
     let script = include_str("data/sink.script").as_bytes();
     let want = include_str("data/sink.golden").as_bytes();
     let mut st = fresh_probe(ChunkSeq::new[u8](), false);
@@ -712,7 +717,11 @@ fn replay() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdProcess]] {
     EXIT_FAILED
 }
 
-pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn main() -> u64 eff [HostEnv, HostFs, HostProcess, HostStorage] {
+    with_host_env(|| -> u64 eff [Env, HostFs, HostProcess, HostStorage] { with_host_stdio(|| -> u64 eff [Env, Stdio, HostFs, HostProcess, HostStorage] { with_host_fs(|| -> u64 eff [Env, Stdio, Fs, HostProcess, HostStorage] { with_host_process(|| -> u64 eff [Env, Stdio, Fs, Process, HostStorage] { with_quarry_storage(|| -> u64 eff [Env, Stdio, Fs, Process, Storage] { vesper_main_body() }) }) }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Storage, Fs, Stdio, Env, Process] {
     let args = arguments();
     let count = argument_count(in args);
     if count == ARGUMENTS_REPLAY {

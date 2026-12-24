@@ -1,7 +1,10 @@
 // The input log gives each recorded case of appends, reads, reopens and
 // damaged files its recorded answer, and writes the recorded file bytes.
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper/quarry-os::{HostStorage, with_quarry_storage};
+use @vesper-std/io::{Fs, Stdio, Storage};
 
-use @vesper-std/fs::{IoError, append_path, exists, process_id, read_path, remove_file, write_path};
+use @vesper-std/io::fs::{IoError, append_path, exists, process_id, read_path, remove_file, write_path};
 use @vesper/flux-codec-text::{digest, next_line, put_word, same};
 use @vesper/flux-engine::{ZSet, ZSets, zset_len, zsets_count, zsets_get, zsets_new, zsets_push};
 use @vesper/flux-input-log::{
@@ -125,7 +128,7 @@ fn refusal(error: LogError) -> ChunkSeq[u8] {
 }
 
 // The whole file, or nothing when there is none.
-fn file_bytes(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn file_bytes(in path: Str) -> ChunkSeq[u8] eff [Fs, Stdio] {
     if !exists(path) {
         return ChunkSeq::new[u8]();
     }
@@ -137,14 +140,14 @@ fn file_bytes(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     }
 }
 
-fn put_file(inout trace: ChunkSeq[u8], in path: Str) eff [Ffi[StdFs]] {
+fn put_file(inout trace: ChunkSeq[u8], in path: Str) eff [Fs, Stdio] {
     let bytes = file_bytes(path);
     put_word(inout trace, bytes.len());
     trace.extend(in bytes.as_slice());
 }
 
 fn appended(inout log: InputLog, in deltas: ZSets) -> ChunkSeq[u8]
-    eff [Ffi[QuarryOs], Ffi[Blake3]] {
+    eff [Storage, Ffi[Blake3]] {
     handle Fail[LogError] in {
         let epoch = log_append(inout log, in deltas);
         let mut r#out = ChunkSeq::new[u8]();
@@ -157,7 +160,7 @@ fn appended(inout log: InputLog, in deltas: ZSets) -> ChunkSeq[u8]
     }
 }
 
-fn read_back(in log: InputLog, epoch: u64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Ffi[Blake3]] {
+fn read_back(in log: InputLog, epoch: u64) -> ChunkSeq[u8] eff [Storage, Ffi[Blake3]] {
     handle Fail[LogError] in {
         let sets = log_read(in log, epoch);
         let mut r#out = ChunkSeq::new[u8]();
@@ -175,7 +178,7 @@ fn read_back(in log: InputLog, epoch: u64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], F
 
 // Creating over an existing log.
 fn created_again(in path: Str, in widths: Slice[u64], limits: LogLimits) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    eff [Fs, Stdio, Storage, Ffi[Blake3]] {
     handle Fail[LogError] in {
         let log = log_create(path, in widths, limits);
         log_close(sink log);
@@ -203,7 +206,7 @@ fn session(
     in widths: Slice[u64],
     created: LogLimits,
     inout trace: ChunkSeq[u8],
-) eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+) eff [Fs, Stdio, Storage, Ffi[Blake3]] {
     let mut open = log;
     while done < steps {
         let kind = kind_at(in case, in r);
@@ -244,7 +247,7 @@ fn first_session(
     in widths: Slice[u64],
     limits: LogLimits,
     inout trace: ChunkSeq[u8],
-) -> u8 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+) -> u8 eff [Fs, Stdio, Storage, Ffi[Blake3]] {
     handle Fail[LogError] in {
         let log = log_create(path, in widths, limits);
         trace.push(ACCEPTED);
@@ -278,7 +281,7 @@ fn reopened(
     created: LogLimits,
     current: LogLimits,
     inout trace: ChunkSeq[u8],
-) -> u8 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+) -> u8 eff [Fs, Stdio, Storage, Ffi[Blake3]] {
     handle Fail[LogError] in {
         let log = log_open(path, current);
         trace.push(ACCEPTED);
@@ -310,7 +313,7 @@ fn reopened(
 
 // Damage the file as a step says.
 fn damage(kind: u8, in case: Slice[u8], inout r: Reader, in path: Str)
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Stdio, Fail[IoError]] {
     if kind == TRUNCATE {
         let keep = word(in case, inout r);
         let bytes = file_bytes(path);
@@ -336,7 +339,7 @@ fn damage(kind: u8, in case: Slice[u8], inout r: Reader, in path: Str)
     }
 }
 
-fn damaged(kind: u8, in case: Slice[u8], inout r: Reader, in path: Str) -> u64 eff [Ffi[StdFs]] {
+fn damaged(kind: u8, in case: Slice[u8], inout r: Reader, in path: Str) -> u64 eff [Fs, Stdio] {
     handle Fail[IoError] in {
         damage(kind, in case, inout r, path);
         0
@@ -348,7 +351,7 @@ fn damaged(kind: u8, in case: Slice[u8], inout r: Reader, in path: Str) -> u64 e
 
 // Everything that happens to one case.
 fn trace_of(in case: Slice[u8], in path: Str) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+    eff [Fs, Stdio, Storage, Ffi[Blake3]] {
     let mut r = Reader { at: 0 };
     let limits = read_limits(in case, inout r);
     let inputs = word(in case, inout r);
@@ -425,7 +428,7 @@ fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
     }
 }
 
-fn remove_old(in path: Str) eff [Ffi[StdFs]] {
+fn remove_old(in path: Str) eff [Fs, Stdio] {
     if exists(path) {
         handle Fail[IoError] in {
             remove_file(path)
@@ -437,7 +440,7 @@ fn remove_old(in path: Str) eff [Ffi[StdFs]] {
 }
 
 // The number of the first case answered differently, or zero.
-fn replay(in path: Str) -> u64 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+fn replay(in path: Str) -> u64 eff [Fs, Stdio, Storage, Ffi[Blake3]] {
     let text = include_str("data/log.golden").as_bytes();
     let mut at: u64 = 0;
     let mut case_number: u64 = 0;
@@ -461,7 +464,11 @@ fn replay(in path: Str) -> u64 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
 
 // The exit status of the first mismatch: its case number, capped so that it
 // never wraps to a passing zero. The log lives in a file of this process.
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3]] {
+pub fn main() -> u64 eff [HostFs, HostStorage, Ffi[Blake3]] {
+    with_host_stdio(|| -> u64 eff [Stdio, HostFs, HostStorage, Ffi[Blake3]] { with_host_fs(|| -> u64 eff [Stdio, Fs, HostStorage, Ffi[Blake3]] { with_quarry_storage(|| -> u64 eff [Stdio, Fs, Storage, Ffi[Blake3]] { vesper_main_body() }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Fs, Stdio, Storage, Ffi[Blake3]] {
     let mut name = ChunkSeq::new[u8]();
     name.extend(in "/tmp/flux-input-log-replay-".as_bytes());
     push_decimal(inout name, widen_u64(process_id()));

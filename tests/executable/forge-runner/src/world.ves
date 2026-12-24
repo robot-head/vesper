@@ -1,7 +1,9 @@
 // A temporary store, scratch area and inputs, the committed macro component
 // and a tally of failed expectations.
-use @vesper-std/env::var_bytes;
-use @vesper-std/fs::{
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper/cas-fs::CasFs;
+use @vesper-std/io::env::var_bytes;
+use @vesper-std/io::fs::{
     IoError,
     create_dir_all_path,
     process_id,
@@ -9,8 +11,8 @@ use @vesper-std/fs::{
     write_path,
     write_stderr,
 };
-use @vesper-std/fs::walk::{entry_count, entry_kind, walk_path};
-use @vesper-std/process::monotonic_nanos;
+use @vesper-std/io::walk::{entry_count, entry_kind, walk_path};
+use @vesper-std/io::process::monotonic_nanos;
 use @vesper/forge-runner::bytes::{append, copy_bytes, push_decimal, text};
 use @vesper/forge-runner::scratch::{child, remove_run};
 
@@ -40,7 +42,7 @@ pub fn new_tally() -> Tally {
     Tally { failures: 0, checks: 0 }
 }
 
-fn say(in line: Slice[u8]) eff [Ffi[StdFs]] {
+fn say(in line: Slice[u8]) eff [Fs, Stdio, CasFs] {
     let mut r#out = copy_bytes(in line);
     append(inout r#out, in "\n");
     handle Fail[IoError] in {
@@ -52,7 +54,7 @@ fn say(in line: Slice[u8]) eff [Ffi[StdFs]] {
 }
 
 // Records one expectation, naming it when it does not hold.
-pub fn expect(inout tally: Tally, holds: bool, in label: Str) eff [Ffi[StdFs]] {
+pub fn expect(inout tally: Tally, holds: bool, in label: Str) eff [Fs, Stdio, CasFs] {
     tally.checks +%= 1;
     if !holds {
         tally.failures +%= 1;
@@ -63,14 +65,14 @@ pub fn expect(inout tally: Tally, holds: bool, in label: Str) eff [Ffi[StdFs]] {
 }
 
 // An unrecoverable problem in the replay itself.
-pub fn broken(inout failures: u64, in message: Slice[u8]) eff [Ffi[StdFs]] {
+pub fn broken(inout failures: u64, in message: Slice[u8]) eff [Fs, Stdio, CasFs] {
     failures +%= 1;
     let mut line = text(in "broken: ");
     line.extend(in message);
     say(in line.as_slice());
 }
 
-pub fn finish(in tally: Tally) -> i64 eff [Ffi[StdFs]] {
+pub fn finish(in tally: Tally) -> i64 eff [Fs, Stdio, CasFs] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_decimal(inout line, tally.checks);
     append(inout line, in " expectations, ");
@@ -80,7 +82,7 @@ pub fn finish(in tally: Tally) -> i64 eff [Ffi[StdFs]] {
     if tally.failures == 0 { 0 } else { 1 }
 }
 
-fn environment(in name: Str, in fallback: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+fn environment(in name: Str, in fallback: Str) -> ChunkSeq[u8] eff [Env] {
     match var_bytes(in name) {
         Option::Some(value) => value,
         Option::None => text(in fallback),
@@ -93,7 +95,7 @@ pub fn path(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
 
 // A fresh world named `name`.
 pub fn new_world(in name: Str) -> World
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    eff [Fs, Stdio, CasFs, Env, Process, Fail[IoError]] {
     let shim = environment(in SHIM_VARIABLE, in "vesper-loom-step");
     let repository = environment(in REPOSITORY_VARIABLE, in ".");
     let mut base = environment(in TEMPORARY_VARIABLE, in DEFAULT_TEMPORARY);
@@ -109,23 +111,23 @@ pub fn new_world(in name: Str) -> World
     World { shim, repository, base, store, scratch }
 }
 
-pub fn remove_world(in world: World) eff [Ffi[StdFs]] {
+pub fn remove_world(in world: World) eff [Fs, Stdio, CasFs] {
     remove_run(in world.base.as_slice());
 }
 
-pub fn macro_component(in world: World) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+pub fn macro_component(in world: World) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Fail[IoError]] {
     let file = path(in world.repository.as_slice(), in MACRO_FIXTURE);
     read_path(in file.as_slice())
 }
 
-pub fn quotation_component(in world: World) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+pub fn quotation_component(in world: World) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Fail[IoError]] {
     let file = path(in world.repository.as_slice(), in QUOTATION_FIXTURE);
     read_path(in file.as_slice())
 }
 
 // Writes `contents` as `inputs/<name>/<file>` and answers the directory.
 pub fn input_dir(in world: World, in name: Str, in file: Str, in contents: Str) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Stdio, CasFs, Fail[IoError]] {
     let inputs = path(in world.base.as_slice(), in "inputs");
     let dir = path(in inputs.as_slice(), in name);
     create_dir_all_path(in dir.as_slice());
@@ -135,7 +137,7 @@ pub fn input_dir(in world: World, in name: Str, in file: Str, in contents: Str) 
 }
 
 // The number of files under `dir`, or zero when it does not exist.
-pub fn file_count(in dir: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+pub fn file_count(in dir: Slice[u8]) -> u64 eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         let entries = walk_path(in dir);
         let mut n: u64 = 0;
@@ -152,12 +154,12 @@ pub fn file_count(in dir: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
 }
 
 // Published execution records.
-pub fn records(in world: World) -> u64 eff [Ffi[StdFs]] {
+pub fn records(in world: World) -> u64 eff [Fs, Stdio, CasFs] {
     let dir = path(in world.store.as_slice(), in "derivations");
     file_count(in dir.as_slice())
 }
 
-pub fn quarantined(in world: World) -> u64 eff [Ffi[StdFs]] {
+pub fn quarantined(in world: World) -> u64 eff [Fs, Stdio, CasFs] {
     let dir = path(in world.store.as_slice(), in "quarantine");
     file_count(in dir.as_slice())
 }

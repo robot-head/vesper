@@ -95,6 +95,7 @@ pub linear effect Storage {
     fn try_lock_exclusive(inout file: StorageFile) -> Result[bool, IoError];
     fn make_dir(in path: Slice[u8]) -> Result[Unit, IoError];
     fn remove(in path: Slice[u8]) -> Result[Unit, IoError];
+    fn rename(in from: Slice[u8], in to: Slice[u8]) -> Result[Unit, IoError];
     fn direct_io_available() -> bool;
     fn syncs_directories() -> bool;
 }
@@ -614,6 +615,37 @@ fn mem_storage_remove(inout store: MemoryStorage, in path: Slice[u8]) -> Result[
     Result::Ok(())
 }
 
+fn mem_storage_rename(
+    inout store: MemoryStorage,
+    in from: Slice[u8],
+    in to: Slice[u8],
+) -> Result[Unit, IoError] {
+    if from.is_empty() || to.is_empty() {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if let Option::Some(err) = check_fault(inout store) {
+        return Result::Err(err);
+    }
+    let Option::Some(src_idx) = find_storage_entry(in store, in from) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if eq_bytes(in from, in to) {
+        return Result::Ok(());
+    }
+    if let Option::Some(dst_idx) = find_storage_entry(in store, in to) {
+        if let Option::Some(dst_entry) = store.entries.try_get_mut(dst_idx) {
+            dst_entry.active = false;
+            dst_entry.durable_exists = false;
+            dst_entry.working.clear();
+            dst_entry.durable.clear();
+        }
+    }
+    if let Option::Some(src_entry) = store.entries.try_get_mut(src_idx) {
+        src_entry.path = copy_bytes(in to);
+    }
+    Result::Ok(())
+}
+
 pub fn with_memory_storage[T: mod affine, e: eff](
     sink initial: MemoryStorage,
     inout task: fn() -> T eff [Storage, e],
@@ -679,6 +711,11 @@ pub fn with_memory_storage[T: mod affine, e: eff](
         remove(path, store, resume) => {
             let mut next = store;
             let res = mem_storage_remove(inout next, in path);
+            resume(res, sink next)
+        },
+        rename(from, to, store, resume) => {
+            let mut next = store;
+            let res = mem_storage_rename(inout next, in from, in to);
             resume(res, sink next)
         },
         direct_io_available(store, resume) => {

@@ -1,6 +1,6 @@
 // The `kernel32` calls of a verified page read (Windows).
 use @vesper/ffi::{OsError, c_wstr};
-use @vesper-std/fs::{IoError, wide_path};
+use @vesper-std/io::{IoError, wide_path};
 use self::sys::artifact_file::{
     FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_READONLY,
@@ -62,7 +62,7 @@ fn open_wide(in path: Slice[u16]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
 
 // Opens `path` for reading, excluding writers; a reparse point opens as
 // itself.
-pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
+fn host_open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
     handle Fail[IoError] in {
         let wide = wide_path(in path);
         open_wide(in wide.as_slice())
@@ -72,7 +72,7 @@ pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
     }
 }
 
-pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[ArtifactFile]] {
+fn host_object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[ArtifactFile]] {
     let mut info = HandleInfo {
         attributes: 0,
         created_low: 0,
@@ -105,7 +105,7 @@ pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[Artifact
 }
 
 // One read into `buf`: the bytes read, 0 at the end of the file.
-pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
+fn host_read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
     let mut read: u32 = 0;
     let (status, code) = bool_outcome(read_file(handle, inout buf, inout read, 0));
     if status == 0 {
@@ -114,7 +114,7 @@ pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [F
     Result::Ok(widen_u64(read))
 }
 
-pub fn close_object(handle: u64) eff [Ffi[ArtifactFile]] {
+fn host_close_object(handle: u64) eff [Ffi[ArtifactFile]] {
     let _ = close_handle(handle);
 }
 
@@ -133,5 +133,42 @@ fn handle_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
     match outcome {
         Result::Ok(value) => (value, 0),
         Result::Err(failure) => (INVALID_HANDLE_VALUE, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+pub effect ArtifactIo {
+    fn open_object(in path: Slice[u8]) -> ArtifactOpen;
+    fn object_facts(handle: u64) -> Result[ArtifactFacts, u32];
+    fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32];
+    fn close_object(handle: u64) -> Unit;
+}
+
+pub effect alias HostArtifactIo = Ffi[ArtifactFile];
+
+pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [ArtifactIo] {
+    ArtifactIo::open_object(in path)
+}
+
+pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [ArtifactIo] {
+    ArtifactIo::object_facts(handle)
+}
+
+pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [ArtifactIo] {
+    ArtifactIo::read_object(handle, inout buf)
+}
+
+pub fn close_object(handle: u64) eff [ArtifactIo] {
+    ArtifactIo::close_object(handle)
+}
+
+pub fn with_host_artifact_io[T, e](inout task: fn() -> T eff [ArtifactIo, e]) -> T eff [HostArtifactIo, e] {
+    handle ArtifactIo in {
+        task()
+    } with {
+        return v => v,
+        open_object(path, resume) => resume(host_open_object(in path)),
+        object_facts(handle, resume) => resume(host_object_facts(handle)),
+        read_object(handle, buf, resume) => resume(host_read_object(handle, inout buf)),
+        close_object(handle, resume) => resume(host_close_object(handle)),
     }
 }

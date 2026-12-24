@@ -3,9 +3,10 @@
 // file's bounded no-follow read, the checked atomic replace, the status
 // lines and the JSON reports are here. The formatter is @vesper/fmt
 // (`fmt_commands::format_text` with `cli_limits()`).
+use @vesper-std/io::{Fs, Process, Stdio};
 use @vesper-std/sugar::guard;
-use @vesper-std/env::{os, os_windows};
-use @vesper-std/fs::{
+use @vesper-std/io::env::{os, os_windows};
+use @vesper-std/io::fs::{
     IoError,
     Opened,
     create_staged,
@@ -19,8 +20,8 @@ use @vesper-std/fs::{
     symlink_metadata,
     symlink_metadata_path,
 };
-use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
-use @vesper-std/process::{read_wait, stdin_handle};
+use @vesper-std/io::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use @vesper-std/io::process::{read_wait, stdin_handle};
 use @vesper-std/sugar::guard;
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/fmt::{
@@ -205,7 +206,7 @@ fn file_report(
 }
 
 // `fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())`; `path` is UTF-8.
-fn is_dir(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn is_dir(in path: Slice[u8]) -> bool eff [Fs, Stdio] {
     guard let Option::Some(text) = String::from_utf8(in path) else {
         return false;
     };
@@ -232,7 +233,7 @@ struct Listed {
 // `over` and stops, so the walk's limit holds while the listing is read,
 // as in Rust. 0, or the error word of a directory that cannot be read.
 fn list_bounded(in dir: Slice[u8], budget: u64, inout r#out: Entries, inout over: bool) -> u64
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     // The error comes back in the handled value: a clause's assignment to
     // an outer local changes only the clause's copy (#2038).
     let result = handle Fail[IoError] in {
@@ -398,7 +399,7 @@ fn walk(
     inout files: Paths,
     inout visited: u64,
     inout err: ChunkSeq[u8],
-) -> u32 eff [Ffi[StdFs]] {
+) -> u32 eff [Fs, Stdio] {
     let windows = os() == os_windows();
     let mut pending = paths_new();
     paths_push(inout pending, in root);
@@ -579,7 +580,7 @@ fn format_failure_message(
 
 // `fmt_commands::open_input`: the regular UTF-8 file at `path`, read
 // without following a final symbolic link.
-fn fmt_open(in path: Slice[u8]) -> Opened eff [Ffi[StdFs], Fail[FmtStop]] {
+fn fmt_open(in path: Slice[u8]) -> Opened eff [Fs, Stdio, Fail[FmtStop]] {
     let kind = handle Fail[IoError] in {
         symlink_metadata_path(in path).kind
     } with {
@@ -770,7 +771,7 @@ fn fmt_error_name(inout r#out: ChunkSeq[u8], code: u64, offset: u64) {
 // `replace_at_stage` after the staged file exists: read the input again,
 // refuse a file that changed, and rename the stage over it.
 fn fmt_commit(in path: Slice[u8], in stage: Slice[u8], in input: Opened) -> FmtStop
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     handle Fail[FmtStop] in {
         let current = fmt_open(in path);
         if !same(in current.bytes.as_slice(), in input.bytes.as_slice())
@@ -795,7 +796,7 @@ fn fmt_commit(in path: Slice[u8], in stage: Slice[u8], in input: Opened) -> FmtS
 // with the input's permissions, flushed), check the input is unchanged
 // and rename. A failure leaves `path` as it was and removes the stage.
 fn fmt_replace(in path: Slice[u8], in input: Opened, in output: Slice[u8], next: u64)
-    eff [Ffi[StdFs], Fail[FmtStop]] {
+    eff [Fs, Stdio, Fail[FmtStop]] {
     let stage = staged_sibling(in path, in ".vesper-fmt-", next);
     handle Fail[IoError] in {
         create_staged(in stage.as_slice(), in output, input.id.perm);
@@ -813,7 +814,7 @@ fn fmt_replace(in path: Slice[u8], in input: Opened, in output: Slice[u8], next:
 // `fmt_commands::format_file` without its JSON: read, format, and replace
 // unless checking.
 fn fmt_steps(in path: Slice[u8], check: bool, mode: FormatMode, next: u64) -> FmtDone
-    eff [Ffi[StdFs], Fail[FmtStop]] {
+    eff [Fs, Stdio, Fail[FmtStop]] {
     let input = fmt_open(in path);
     guard let Option::Some(text) = String::from_utf8(in input.bytes.as_slice()) else {
         return Fail::raise(fmt_stop(FMT_NOT_UTF8));
@@ -859,7 +860,7 @@ fn fmt_steps(in path: Slice[u8], check: bool, mode: FormatMode, next: u64) -> Fm
 }
 
 // The error text of a stopped file, as `format_file`'s `Err` reads.
-fn fmt_message(inout r#out: ChunkSeq[u8], stop: FmtStop) eff [Ffi[StdFs]] {
+fn fmt_message(inout r#out: ChunkSeq[u8], stop: FmtStop) eff [Fs, Stdio] {
     let code = stop.code;
     if code == FMT_IO {
         let detail = error_text(stop.io_error);
@@ -893,7 +894,7 @@ fn format_one(
     inout stats: ChunkSeq[u64],
     inout err: ChunkSeq[u8],
     next: u64,
-) -> u32 eff [Ffi[StdFs]] {
+) -> u32 eff [Fs, Stdio] {
     let done = handle Fail[FmtStop] in {
         fmt_steps(in path, check, mode, next)
     } with {
@@ -930,7 +931,7 @@ fn format_one(
 }
 
 // `{"error":...,"schema_version":1,"status":"error"}` and `vesper: <error>`.
-fn fmt_failed(in error: Slice[u8], json: bool) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+fn fmt_failed(in error: Slice[u8], json: bool) -> i64 eff [Fs, Stdio, Fail[PrintFailed]] {
     if json {
         let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
         r#out.push(123);
@@ -950,7 +951,7 @@ fn fmt_failed(in error: Slice[u8], json: bool) -> i64 eff [Ffi[StdFs], Fail[Prin
 // What `--diff` prints for the file at `path`: the unified diff of its
 // text to the formatted one, or nothing when it cannot be read or formatted
 // (the run already reported that).
-fn fmt_diff_text(in path: Slice[u8], mode: FormatMode) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn fmt_diff_text(in path: Slice[u8], mode: FormatMode) -> ChunkSeq[u8] eff [Fs, Stdio] {
     handle Fail[FmtStop] in {
         fmt_diff_of(in path, mode)
     } with {
@@ -960,7 +961,7 @@ fn fmt_diff_text(in path: Slice[u8], mode: FormatMode) -> ChunkSeq[u8] eff [Ffi[
 }
 
 fn fmt_diff_of(in path: Slice[u8], mode: FormatMode) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Fail[FmtStop]] {
+    eff [Fs, Stdio, Fail[FmtStop]] {
     let input = fmt_open(in path);
     guard let Option::Some(text) = String::from_utf8(in input.bytes.as_slice()) else {
         return Fail::raise(fmt_stop(FMT_NOT_UTF8));
@@ -1099,7 +1100,7 @@ fn blank(b: u8) -> bool {
 
 // The exclusion file at `path`: its text, or none when it is not a regular
 // file or cannot be read (a missing default file is no error).
-fn read_excludes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn read_excludes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Fs, Stdio] {
     handle Fail[IoError] in {
         let opened = read_nofollow_limit(in path, MAX_EXCLUDE_BYTES);
         if opened.id.regular && opened.bytes.len() < MAX_EXCLUDE_BYTES {
@@ -1117,7 +1118,7 @@ fn read_excludes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
 
 // `--exclude-from FILE`: false with `err` set when the file cannot be read.
 fn push_excludes_from(inout excludes: Paths, in path: Slice[u8], inout err: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     match read_excludes(in path) {
         Option::Some(text) => {
             push_excludes(inout excludes, in "".as_bytes(), in text.as_slice());
@@ -1133,7 +1134,7 @@ fn push_excludes_from(inout excludes: Paths, in path: Slice[u8], inout err: Chun
 
 // A walked directory's own exclusions (`scripts/fmt-exclude.txt` below it),
 // kept as paths below the directory.
-fn push_default_excludes(inout excludes: Paths, in dir: Slice[u8]) eff [Ffi[StdFs]] {
+fn push_default_excludes(inout excludes: Paths, in dir: Slice[u8]) eff [Fs, Stdio] {
     let windows = os() == os_windows();
     let file = join(in dir, in DEFAULT_EXCLUDES.as_bytes(), windows);
     match read_excludes(in file.as_slice()) {
@@ -1153,7 +1154,7 @@ const STDIN_CHUNK: u64 = 65536;
 const STDIN_WAIT_FOREVER: i64 = -1;
 
 // All of standard input, or false when it cannot be read.
-fn read_stdin(inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[StdProcess]] {
+fn read_stdin(inout bytes: ChunkSeq[u8]) -> bool eff [Process] {
     let input = stdin_handle();
     loop {
         let at = bytes.len();
@@ -1180,7 +1181,7 @@ const STDIN_LABEL: Str = "stdin";
 // it writes nothing, and with `diff` it prints the diff of a source that
 // needs formatting.
 fn run_stdin(check: bool, diff: bool, mode: FormatMode) -> i64
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
+    eff [Fs, Stdio, Process, Fail[PrintFailed]] {
     let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_stdin(inout input) {
         return fmt_failed(in "cannot read standard input".as_bytes(), false);
@@ -1234,7 +1235,7 @@ const WANTS_EXCLUDE: u64 = 1;
 const WANTS_EXCLUDE_FROM: u64 = 2;
 
 // `fmt_commands::run`.
-pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
+pub fn run_fmt(in args: Args) -> i64 eff [Fs, Stdio, Process, Fail[PrintFailed]] {
     let n = args_count(in args);
     // The Rust CLI panics on an argument that is not UTF-8.
     for i in 1..n {
@@ -1509,7 +1510,7 @@ fn format_files(
     json: bool,
     inout stats: ChunkSeq[u64],
     inout err: ChunkSeq[u8],
-) -> (u64, u64, u64, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+) -> (u64, u64, u64, ChunkSeq[u8]) eff [Fs, Stdio] {
     let mut changed: u64 = 0;
     let mut needs: u64 = 0;
     let mut failed: u64 = 0;

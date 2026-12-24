@@ -1,6 +1,6 @@
 // Algebraic filesystem I/O (`linear effect Fs`), streaming linear handles,
-// high-level helpers, and the deterministic in-memory `MemoryFs` handler.
-use self::{
+// high-level helpers, and re-exports matching `@vesper-std/fs` over effects.
+pub use self::{
     DirEntry,
     FileId,
     IoError,
@@ -8,28 +8,46 @@ use self::{
     Opened,
     WriteOpenMode,
     already_exists,
+    broken_pipe,
     copy_bytes,
     directory_not_empty,
     eq_bytes,
+    error_of,
+    file_readonly,
+    format_error_text,
+    interrupted,
     invalid_input,
     io_error,
     is_a_directory,
     kind_dir,
     kind_file,
+    kind_other,
+    kind_symlink,
     not_a_directory,
     not_found,
+    other,
+    out_of_memory,
+    permission_denied,
+    program_not_found,
+    raise_io,
     raise_kind,
+    same_file,
+    timed_out,
+    unexpected_eof,
+    unsupported,
+    wide_path,
+    would_block,
+    write_zero,
 };
+pub use self::env::{arch, arch_aarch64, arch_name, arch_wasm32, arch_x86_64};
+pub use self::stdio::{flush_stdout, stderr_accepts_ansi, write_stderr, write_stdout};
 
 const READ_CHUNK_STEP: u64 = 4096;
 const MAX_LIMIT_U64: u64 = 18446744073709551615;
-const DEFAULT_FILE_PERM: u32 = 0o644;
-const PRIVATE_FILE_PERM: u32 = 0o600;
-const DEFAULT_DIR_PERM: u32 = 0o755;
-const EXEC_BITS_MASK: u32 = 0o111;
 const ASCII_SLASH: u8 = 47;
+const ASCII_BACKSLASH: u8 = 92;
+const ASCII_COLON: u8 = 58;
 const ASCII_DOT: u8 = 46;
-const ASCII_NUL: u8 = 0;
 const HEX_RADIX_SHIFT_START: u64 = 60;
 const HEX_RADIX_STEP: u64 = 4;
 const HEX_NIBBLE_MASK: u64 = 15;
@@ -38,7 +56,7 @@ const ASCII_DIGIT_ZERO: u8 = 48;
 const ASCII_HEX_LOWER_OFFSET: u8 = 87;
 const STAGED_PREFIX: Str = ".vst-";
 const STAGED_SUFFIX: Str = ".tmp";
-const MAX_STAGED_TRIES: u64 = 65536;
+const MAX_STAGED_TRIES: u64 = 4294967295;
 
 pub linear struct FileReader {
     token: u64,
@@ -49,6 +67,14 @@ pub linear struct FileWriter {
 }
 
 pub linear struct DirEntries {
+    token: u64,
+}
+
+// Affine chunked reader handle matching `@vesper-std/fs::Reader`: closes its
+// underlying `FileReader` automatically if `read_chunk` fails before `Fail`
+// unwinds, avoiding linear-across-Fail (`E0402`) in callers.
+pub struct Reader {
+    active: bool,
     token: u64,
 }
 
@@ -93,6 +119,8 @@ pub fn dir_entries_consume(sink entries: DirEntries) -> u64 {
 
 pub linear effect Fs {
     fn open_reader(in path: Slice[u8]) -> Result[FileReader, IoError];
+    fn open_reader_nofollow(in path: Slice[u8]) -> Result[FileReader, IoError];
+    fn reader_file_id(in reader: FileReader) -> Result[FileId, IoError];
     fn read_chunk(inout reader: FileReader, inout dst: Slice[u8]) -> Result[u64, IoError];
     fn close_reader(sink reader: FileReader) -> Unit;
 
@@ -104,6 +132,8 @@ pub linear effect Fs {
 
     fn read_nofollow_limit(in path: Slice[u8], limit: u64) -> Result[Opened, IoError];
     fn sync_dir(in path: Slice[u8]) -> Result[Unit, IoError];
+    fn raw_fd_write(fd: i32, in data: Slice[u8]) -> (u32, u64);
+    fn raw_fd_close(fd: i32) -> Unit;
 
     fn read_dir(in path: Slice[u8]) -> Result[DirEntries, IoError];
     fn next_entry(inout entries: DirEntries) -> Result[Option[DirEntry], IoError];
@@ -118,10 +148,75 @@ pub linear effect Fs {
     fn rename(in from: Slice[u8], in to: Slice[u8]) -> Result[Unit, IoError];
     fn copy_file(in from: Slice[u8], in to: Slice[u8]) -> Result[u64, IoError];
     fn set_permissions(in path: Slice[u8], mode: u32) -> Result[Unit, IoError];
+    fn sync_dir(in path: Slice[u8]) -> Result[Unit, IoError];
+    fn raw_fd_write(fd: i32, in data: Slice[u8]) -> (u32, u64);
+    fn raw_fd_close(fd: i32) -> Unit;
+
+    fn unique_token(counter: u64) -> u64;
+    fn process_id() -> u32;
+    fn error_text(err: IoError) -> ChunkSeq[u8];
 }
 
 // ---------------------------------------------------------------------------
 // High-level operations composed over `linear effect Fs`.
+
+pub fn open_reader(in path: Slice[u8]) -> Reader eff [Fs, Fail[IoError]] {
+    match Fs::open_reader(in path) {
+        Result::Ok(handle) => Reader { active: true, token: file_reader_consume(sink handle) },
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn open_reader_nofollow(in path: Slice[u8]) -> Reader eff [Fs, Fail[IoError]] {
+    match Fs::open_reader_nofollow(in path) {
+        Result::Ok(handle) => Reader { active: true, token: file_reader_consume(sink handle) },
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn reader_file_id(in reader: Reader) -> FileId eff [Fs, Fail[IoError]] {
+    if !reader.active {
+        return raise_kind(invalid_input());
+    }
+    let handle = file_reader_from_token(reader.token);
+    let res = Fs::reader_file_id(in handle);
+    let _ = file_reader_consume(sink handle);
+    match res {
+        Result::Ok(id) => id,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn read_chunk(inout reader: Reader, inout buf: ChunkSeq[u8], max: u64) -> u64
+    eff [Fs, Fail[IoError]] {
+    if max == 0 || !reader.active {
+        return 0;
+    }
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(max, 0);
+    let mut handle = file_reader_from_token(reader.token);
+    let res = Fs::read_chunk(inout handle, inout scratch.as_slice_mut());
+    match res {
+        Result::Ok(got) => {
+            reader.token = file_reader_consume(sink handle);
+            let count = if got < max { got } else { max };
+            let view = scratch.as_slice();
+            buf.extend(in view[0..count]);
+            count
+        },
+        Result::Err(e) => {
+            reader.active = false;
+            Fs::close_reader(sink handle);
+            Fail::raise(e)
+        },
+    }
+}
+
+pub fn close_reader(sink reader: Reader) eff [Fs] {
+    if reader.active {
+        Fs::close_reader(file_reader_from_token(reader.token));
+    }
+}
 
 pub fn read(in path: Str) -> ChunkSeq[u8] eff [Fs, Fail[IoError]] {
     read_path(in path.as_bytes())
@@ -168,8 +263,19 @@ pub fn read_path_limit(in path: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fs, 
     r#out
 }
 
+pub fn read_nofollow_limit(in path: Slice[u8], limit: u64) -> Opened eff [Fs, Fail[IoError]] {
+    match Fs::read_nofollow_limit(in path, limit) {
+        Result::Ok(opened) => opened,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
 pub fn read_string(in path: Str) -> String eff [Fs, Fail[IoError]] {
-    let bytes = read_path(in path.as_bytes());
+    read_string_path(in path.as_bytes())
+}
+
+pub fn read_string_path(in path: Slice[u8]) -> String eff [Fs, Fail[IoError]] {
+    let bytes = read_path(in path);
     match String::from_utf8(in bytes.as_slice()) {
         Option::Some(text) => text,
         Option::None => raise_kind(invalid_input()),
@@ -221,6 +327,14 @@ pub fn create_new(in path: Str, in data: Slice[u8]) eff [Fs, Fail[IoError]] {
     write_with_mode(in path.as_bytes(), in data, WriteOpenMode::CreateNew, false);
 }
 
+pub fn create_new_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    write_with_mode(in path, in data, WriteOpenMode::CreateNew, false);
+}
+
+pub fn create_private_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    write_with_mode(in path, in data, WriteOpenMode::CreatePrivate, true);
+}
+
 pub fn create_staged(in path: Slice[u8], in data: Slice[u8], perm: u32) eff [Fs, Fail[IoError]] {
     let mut writer = match Fs::open_writer(in path, WriteOpenMode::CreatePrivate) {
         Result::Ok(w) => w,
@@ -258,7 +372,8 @@ pub fn remove_staged(in path: Slice[u8]) eff [Fs] {
 fn parent_cut(in path: Slice[u8]) -> u64 {
     let mut cut: u64 = 0;
     for i in 0..path.len() {
-        if path.try_get(i).unwrap_or(0) == ASCII_SLASH {
+        let b = path.try_get(i).unwrap_or(0);
+        if b == ASCII_SLASH || b == ASCII_BACKSLASH || b == ASCII_COLON {
             cut = i +% 1;
         }
     }
@@ -281,22 +396,30 @@ fn push_hex64(inout dst: ChunkSeq[u8], n: u64) {
     }
 }
 
-pub fn replace(in path: Str, in data: Slice[u8]) eff [Fs, Fail[IoError]] {
-    replace_path(in path.as_bytes(), in data);
-}
-
-pub fn replace_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+fn replace_path_inner(
+    in path: Slice[u8],
+    in data: Slice[u8],
+    in temporary: Slice[u8],
+    inout staged: bool,
+    sync_parent: bool,
+) eff [Fs, Fail[IoError]] {
+    staged = false;
     let cut = parent_cut(in path);
     let mut temp = ChunkSeq::new[u8]();
     let mut attempt: u64 = 0;
     loop {
         temp.truncate(0);
-        temp.extend(in path[0..cut]);
-        temp.extend(in STAGED_PREFIX.as_bytes());
-        push_hex64(inout temp, attempt);
-        temp.extend(in STAGED_SUFFIX.as_bytes());
+        if !temporary.is_empty() {
+            temp.extend(in temporary);
+        } else {
+            temp.extend(in path[0..cut]);
+            temp.extend(in STAGED_PREFIX.as_bytes());
+            push_hex64(inout temp, Fs::unique_token(attempt));
+            temp.extend(in STAGED_SUFFIX.as_bytes());
+        }
         match Fs::open_writer(in temp.as_slice(), WriteOpenMode::CreateNew) {
             Result::Ok(writer) => {
+                staged = true;
                 let mut w = writer;
                 let mut err: Option[IoError] = Option::None;
                 if let Result::Err(e) = Fs::write_all(inout w, in data) {
@@ -321,17 +444,22 @@ pub fn replace_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoErro
                     let _ = Fs::remove_file(in temp.as_slice());
                     return Fail::raise(failure);
                 }
+                if !sync_parent {
+                    return;
+                }
                 let mut dir = ChunkSeq::new[u8]();
                 if cut == 0 {
                     dir.push(ASCII_DOT);
                 } else {
                     dir.extend(in path[0..cut]);
                 }
-                let _ = Fs::sync_dir(in dir.as_slice());
+                if let Result::Err(e) = Fs::sync_dir(in dir.as_slice()) {
+                    return Fail::raise(e);
+                }
                 return;
             },
             Result::Err(e) => {
-                if e.kind != already_exists() || attempt >= MAX_STAGED_TRIES {
+                if !temporary.is_empty() || e.kind != already_exists() || attempt >= MAX_STAGED_TRIES {
                     return Fail::raise(e);
                 }
                 attempt = attempt +% 1;
@@ -340,8 +468,185 @@ pub fn replace_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoErro
     }
 }
 
+pub fn replace(in path: Str, in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    replace_path(in path.as_bytes(), in data);
+}
+
+pub fn replace_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    let mut staged = false;
+    replace_path_inner(in path, in data, in "".as_bytes(), inout staged, true);
+}
+
+pub fn replace_compiler_output(
+    in path: Slice[u8],
+    in data: Slice[u8],
+    in temporary: Slice[u8],
+    inout staged: bool,
+) eff [Fs, Fail[IoError]] {
+    replace_path_inner(in path, in data, in temporary, inout staged, false);
+}
+
+pub fn sync_dir(in path: Str) eff [Fs, Fail[IoError]] {
+    sync_dir_path(in path.as_bytes());
+}
+
+pub fn sync_dir_path(in path: Slice[u8]) eff [Fs, Fail[IoError]] {
+    match Fs::sync_dir(in path) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn process_id() -> u32 eff [Fs] {
+    Fs::process_id()
+}
+
+pub fn rename(in from: Str, in to: Str) eff [Fs, Fail[IoError]] {
+    rename_path(in from.as_bytes(), in to.as_bytes());
+}
+
+pub fn rename_path(in from: Slice[u8], in to: Slice[u8]) eff [Fs, Fail[IoError]] {
+    match Fs::rename(in from, in to) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn remove_file(in path: Str) eff [Fs, Fail[IoError]] {
+    remove_file_path(in path.as_bytes());
+}
+
+pub fn remove_file_path(in path: Slice[u8]) eff [Fs, Fail[IoError]] {
+    match Fs::remove_file(in path) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn remove_dir(in path: Str) eff [Fs, Fail[IoError]] {
+    remove_dir_path(in path.as_bytes());
+}
+
+pub fn remove_dir_path(in path: Slice[u8]) eff [Fs, Fail[IoError]] {
+    match Fs::remove_dir(in path, false) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn remove_dir_all(in path: Str) eff [Fs, Fail[IoError]] {
+    remove_dir_all_path(in path.as_bytes());
+}
+
+pub fn remove_dir_all_path(in path: Slice[u8]) eff [Fs, Fail[IoError]] {
+    match Fs::remove_dir(in path, true) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn create_dir(in path: Str) eff [Fs, Fail[IoError]] {
+    create_dir_path(in path.as_bytes());
+}
+
+pub fn create_dir_path(in path: Slice[u8]) eff [Fs, Fail[IoError]] {
+    match Fs::create_dir(in path, false, Option::None) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn create_dir_mode(in path: Str, mode: u32) eff [Fs, Fail[IoError]] {
+    create_dir_mode_path(in path.as_bytes(), mode);
+}
+
+pub fn create_dir_mode_path(in path: Slice[u8], mode: u32) eff [Fs, Fail[IoError]] {
+    match Fs::create_dir(in path, false, Option::Some(mode)) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn set_permissions(in path: Str, mode: u32) eff [Fs, Fail[IoError]] {
+    set_permissions_path(in path.as_bytes(), mode);
+}
+
+pub fn set_permissions_path(in path: Slice[u8], mode: u32) eff [Fs, Fail[IoError]] {
+    match Fs::set_permissions(in path, mode) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn copy(in from: Str, in to: Str) -> u64 eff [Fs, Fail[IoError]] {
+    copy_path(in from.as_bytes(), in to.as_bytes())
+}
+
+pub fn copy_path(in from: Slice[u8], in to: Slice[u8]) -> u64 eff [Fs, Fail[IoError]] {
+    match Fs::copy_file(in from, in to) {
+        Result::Ok(n) => n,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn create_dir_all(in path: Str) eff [Fs, Fail[IoError]] {
+    create_dir_all_path(in path.as_bytes());
+}
+
+pub fn create_dir_all_path(in path: Slice[u8]) eff [Fs, Fail[IoError]] {
+    match Fs::create_dir(in path, true, Option::None) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn metadata(in path: Str) -> Metadata eff [Fs, Fail[IoError]] {
+    metadata_path(in path.as_bytes())
+}
+
+pub fn metadata_path(in path: Slice[u8]) -> Metadata eff [Fs, Fail[IoError]] {
+    match Fs::metadata(in path, true) {
+        Result::Ok(m) => m,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn symlink_metadata(in path: Str) -> Metadata eff [Fs, Fail[IoError]] {
+    symlink_metadata_path(in path.as_bytes())
+}
+
+pub fn symlink_metadata_path(in path: Slice[u8]) -> Metadata eff [Fs, Fail[IoError]] {
+    match Fs::metadata(in path, false) {
+        Result::Ok(m) => m,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn is_executable(in path: Str) -> bool eff [Fs] {
+    Fs::is_executable(in path.as_bytes())
+}
+
+pub fn is_executable_path(in path: Slice[u8]) -> bool eff [Fs] {
+    Fs::is_executable(in path)
+}
+
+pub fn canonicalize(in path: Str) -> ChunkSeq[u8] eff [Fs, Fail[IoError]] {
+    canonicalize_path(in path.as_bytes())
+}
+
+pub fn canonicalize_path(in path: Slice[u8]) -> ChunkSeq[u8] eff [Fs, Fail[IoError]] {
+    match Fs::canonicalize(in path) {
+        Result::Ok(p) => p,
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
 pub fn exists(in path: Str) -> bool eff [Fs] {
-    match Fs::metadata(in path.as_bytes(), true) {
+    exists_path(in path.as_bytes())
+}
+
+pub fn exists_path(in path: Slice[u8]) -> bool eff [Fs] {
+    match Fs::metadata(in path, true) {
         Result::Ok(_) => true,
         Result::Err(_) => false,
     }
@@ -359,4 +664,8 @@ pub fn is_file_path(in path: Slice[u8]) -> bool eff [Fs] {
         Result::Ok(m) => m.kind == kind_file(),
         Result::Err(_) => false,
     }
+}
+
+pub fn error_text(e: IoError) -> ChunkSeq[u8] eff [Fs] {
+    Fs::error_text(e)
 }

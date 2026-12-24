@@ -1,47 +1,18 @@
-// Nonblocking TCP over the C library: listen, accept, wait and move bytes.
-
-// Why a socket call stopped. `errno` is the C library's.
-use @vesper/ffi::{OsError};
-use self::sys::beacon_net::{
-    AF_INET,
-    AF_INET6,
-    BoundAddress,
-    CLOCK_MONOTONIC,
-    CLOCK_REALTIME,
-    EAGAIN,
-    EINPROGRESS,
-    EINTR,
-    F_SETFL,
-    INET6_HEAD,
-    INET_HEAD,
-    IPPROTO_TCP,
-    MSG_DONTWAIT_NOSIGNAL,
-    O_NONBLOCK,
-    POLLERR,
-    POLLHUP,
-    POLLIN,
-    POLLOUT,
-    SOCK_STREAM,
-    SOL_SOCKET,
-    SO_ERROR,
-    SO_REUSEADDR,
-    TCP_NODELAY,
-    TimeSpec,
-    accept,
-    bind,
-    clock_gettime,
-    close,
-    connect,
-    fcntl,
-    getsockname,
-    getsockopt,
-    listen,
-    ntohs,
-    poll,
-    recv,
-    send,
-    setsockopt,
-    socket,
+// Nonblocking TCP over algebraic `Net` and `Process`: listen, accept, wait and move bytes.
+use @vesper-std/io::{
+    Net,
+    Process,
+    SocketAddr,
+    monotonic_millis,
+    socket_addr_v4,
+    socket_addr_v6_words,
+    tcp_listener_consume,
+    tcp_listener_from_token,
+    tcp_stream_consume,
+    tcp_stream_from_token,
+    timed_out,
+    unix_seconds,
+    would_block,
 };
 
 pub copy enum NetError {
@@ -52,7 +23,6 @@ pub copy enum NetError {
     NetTimeout,
 }
 
-// An IPv4 or IPv6 address in host order, the first word alone for IPv4.
 pub copy struct Address {
     pub ipv6: bool,
     pub port: u16,
@@ -64,219 +34,109 @@ pub copy struct Address {
 }
 
 const LOOPBACK_V4: u32 = 2130706433;
+const LISTENER_FD_BASE: i32 = 1073741824;
+const EAGAIN_ERRNO: u32 = 11;
+const POLLIN_MASK: u16 = 1;
+const POLLOUT_MASK: u16 = 4;
+const LOW_WORD: u64 = 4294967295;
+const EVENTS_SHIFT: u64 = 32;
+const RETURNED_SHIFT: u64 = 48;
+const SHIFT_8: u32 = 8;
+const SHIFT_16: u32 = 16;
+const SHIFT_24: u32 = 24;
+const SHIFT_32: u32 = 32;
+const POLL_STEP_MS: i64 = 1;
 
-// 127.0.0.1 on `port`.
 pub fn loopback(port: u16) -> Address {
     Address { ipv6: false, port, scope_id: 0, first: LOOPBACK_V4, second: 0, third: 0, fourth: 0 }
 }
 
-// A listening socket and the port the kernel gave it.
 pub copy struct Listener {
     pub fd: i32,
     pub port: u16,
 }
 
-const BACKLOG: i32 = 128;
-const ENABLE: i32 = 1;
-const OPTION_BYTES: u32 = 4;
-const V4_BYTES: u32 = 16;
-const V6_BYTES: u32 = 28;
-const PORT_AT: u64 = 2;
-const V4_ADDRESS_AT: u64 = 4;
-const V6_ADDRESS_AT: u64 = 8;
-const V6_SCOPE_AT: u64 = 24;
-const WORD_BYTES: u64 = 4;
-const BYTE_BITS: u32 = 8;
-const LOW_WORD: u64 = 4294967295;
-const EVENTS_SHIFT: u32 = 32;
-const RETURNED_SHIFT: u32 = 48;
-const PORT_BITS: u32 = 16;
-
-fn byte_of(value: u32, index: u32) -> u8 {
-    wrapping_u8(widen_u64(wrapping_shr_u32(value, index *% BYTE_BITS)))
-}
-
-// Write `value` big-endian at `at`.
-fn put_word(inout dst: ChunkSeq[u8], at: u64, value: u32) {
-    let _ = dst.try_set(at, byte_of(value, 3));
-    let _ = dst.try_set(at +% 1, byte_of(value, 2));
-    let _ = dst.try_set(at +% 2, byte_of(value, 1));
-    let _ = dst.try_set(at +% 3, byte_of(value, 0));
-}
-
-fn put_le16(inout dst: ChunkSeq[u8], at: u64, value: u16) {
-    let wide = widen_u64(value);
-    let _ = dst.try_set(at, wrapping_u8(wide));
-    let _ = dst.try_set(at +% 1, wrapping_u8(wide >> BYTE_BITS));
-}
-
-fn put_le32(inout dst: ChunkSeq[u8], at: u64, value: u32) {
-    for i in 0..WORD_BYTES {
-        let _ = dst.try_set(at +% i, byte_of(value, wrapping_u32(i)));
-    }
-}
-
-fn sockaddr(in address: Address) -> ChunkSeq[u8] {
-    let mut raw = ChunkSeq::new[u8]();
-    let size: u32 = if address.ipv6 { V6_BYTES } else { V4_BYTES };
-    raw.resize(widen_u64(size), 0);
-    let head = if address.ipv6 { INET6_HEAD } else { INET_HEAD };
-    put_le16(inout raw, 0, head);
-    let port = widen_u64(address.port);
-    let _ = raw.try_set(PORT_AT, wrapping_u8(port >> BYTE_BITS));
-    let _ = raw.try_set(PORT_AT +% 1, wrapping_u8(port));
+fn to_socket_addr(in address: Address) -> SocketAddr {
     if address.ipv6 {
-        put_word(inout raw, V6_ADDRESS_AT, address.first);
-        put_word(inout raw, V6_ADDRESS_AT +% WORD_BYTES, address.second);
-        put_word(inout raw, V6_ADDRESS_AT +% WORD_BYTES *% 2, address.third);
-        put_word(inout raw, V6_ADDRESS_AT +% WORD_BYTES *% 3, address.fourth);
-        put_le32(inout raw, V6_SCOPE_AT, address.scope_id);
+        let hi = wrapping_shl_u64(widen_u64(address.first), SHIFT_32) | widen_u64(address.second);
+        let lo = wrapping_shl_u64(widen_u64(address.third), SHIFT_32) | widen_u64(address.fourth);
+        socket_addr_v6_words(hi, lo, address.port, 0, address.scope_id)
     } else {
-        put_word(inout raw, V4_ADDRESS_AT, address.first);
+        socket_addr_v4(
+            wrapping_u8(wrapping_shr_u32(address.first, SHIFT_24)),
+            wrapping_u8(wrapping_shr_u32(address.first, SHIFT_16)),
+            wrapping_u8(wrapping_shr_u32(address.first, SHIFT_8)),
+            wrapping_u8(address.first),
+            address.port,
+        )
     }
-    raw
 }
 
-pub fn socket_close_fd(fd: i32) eff [Ffi[BeaconNet]] {
-    if fd >= 0 {
-        let _ = close(fd);
+pub fn socket_close_fd(fd: i32) eff [Net] {
+    if fd >= LISTENER_FD_BASE {
+        let tok = widen_u64(wrapping_u32(fd -% LISTENER_FD_BASE));
+        Net::tcp_close_listener(tcp_listener_from_token(tok));
+    } else if fd >= 0 {
+        let tok = widen_u64(wrapping_u32(fd));
+        Net::tcp_close(tcp_stream_from_token(tok));
+    }
+}
+pub fn socket_listen(in address: Address) -> Result[Listener, NetError] eff [Net] {
+    let listener = match Net::tcp_bind(to_socket_addr(in address)) {
+        Result::Ok(l) => l,
+        Result::Err(e) => return Result::Err(NetError::NetIo { errno: e.os }),
+    };
+    let port = match Net::tcp_local_addr(in listener) {
+        Result::Ok(bound) => bound.port,
+        Result::Err(e) => {
+            Net::tcp_close_listener(sink listener);
+            return Result::Err(NetError::NetIo { errno: e.os });
+        },
+    };
+    let tok = wrapping_i32(tcp_listener_consume(sink listener));
+    Result::Ok(Listener { fd: LISTENER_FD_BASE +% tok, port })
+}
+
+pub fn socket_accept(listener: i32) -> Result[i32, NetError] eff [Net] {
+    if listener < LISTENER_FD_BASE {
+        return Result::Err(NetError::NetIo { errno: EAGAIN_ERRNO });
+    }
+    let mut l = tcp_listener_from_token(widen_u64(wrapping_u32(listener -% LISTENER_FD_BASE)));
+    let accepted = Net::tcp_accept_timeout(inout l, 0);
+    let _ = tcp_listener_consume(sink l);
+    match accepted {
+        Result::Ok(Option::Some((mut stream, _))) => {
+            let _ = Net::tcp_set_nodelay(inout stream, true);
+            Result::Ok(wrapping_i32(tcp_stream_consume(sink stream)))
+        },
+        Result::Ok(Option::None) => Result::Err(NetError::NetIo { errno: EAGAIN_ERRNO }),
+        Result::Err(e) => Result::Err(NetError::NetIo { errno: e.os }),
     }
 }
 
-// Listen on `address`. Port zero takes a free one.
-pub fn socket_listen(in address: Address) -> Result[Listener, NetError] eff [Ffi[BeaconNet]] {
-    let family = if address.ipv6 { AF_INET6 } else { AF_INET };
-    let (fd, code) = int_outcome(socket(wrapping_i32(widen_u64(family)), SOCK_STREAM, 0));
-    if fd < 0 {
-        return Result::Err(NetError::NetIo { errno: code });
+pub fn socket_connect(in address: Address, timeout_ms: i32) -> Result[i32, NetError] eff [Net] {
+    let ms = if timeout_ms <= 0 { 0 } else { wrapping_u64(widen_i64(timeout_ms)) };
+    match Net::tcp_connect_timeout(to_socket_addr(in address), ms) {
+        Result::Ok(mut stream) => {
+            let _ = Net::tcp_set_nodelay(inout stream, true);
+            Result::Ok(wrapping_i32(tcp_stream_consume(sink stream)))
+        },
+        Result::Err(e) => {
+            if timed_out(in e) {
+                return Result::Err(NetError::NetTimeout);
+            }
+            Result::Err(NetError::NetIo { errno: e.os })
+        },
     }
-    let enable = ENABLE;
-    let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, in enable, OPTION_BYTES);
-    let raw = sockaddr(in address);
-    let (bound, bind_code) = int_outcome(bind(fd, in raw.as_slice()));
-    if bound < 0 {
-        socket_close_fd(fd);
-        return Result::Err(NetError::NetIo { errno: bind_code });
-    }
-    let (listening, listen_code) = int_outcome(listen(fd, BACKLOG));
-    if listening < 0 {
-        socket_close_fd(fd);
-        return Result::Err(NetError::NetIo { errno: listen_code });
-    }
-    let mut have = BoundAddress { head: 0, first: 0, second: 0, third: 0 };
-    let mut size: u32 = V6_BYTES;
-    let (named, name_code) = int_outcome(getsockname(fd, inout have, inout size));
-    if named < 0 {
-        socket_close_fd(fd);
-        return Result::Err(NetError::NetIo { errno: name_code });
-    }
-    // Both families keep the port, in network order, after the family.
-    let port = ntohs(wrapping_u16(have.head >> PORT_BITS));
-    Result::Ok(Listener { fd, port })
 }
 
-// The next pending connection. Call it once the listener is readable.
-pub fn socket_accept(listener: i32) -> Result[i32, NetError] eff [Ffi[BeaconNet]] {
-    let (fd, code) = int_outcome(accept(listener, 0, 0));
-    if fd < 0 {
-        return Result::Err(NetError::NetIo { errno: code });
-    }
-    let enable = ENABLE;
-    let _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES);
-    Result::Ok(fd)
+pub fn socket_now_ms() -> u64 eff [Process] {
+    monotonic_millis().unwrap_or(0)
 }
 
-// Connect within `timeout_ms`.
-pub fn socket_connect(in address: Address, timeout_ms: i32) -> Result[i32, NetError]
-    eff [Ffi[BeaconNet]] {
-    let family = if address.ipv6 { AF_INET6 } else { AF_INET };
-    let (fd, code) = int_outcome(socket(wrapping_i32(widen_u64(family)), SOCK_STREAM, 0));
-    if fd < 0 {
-        return Result::Err(NetError::NetIo { errno: code });
-    }
-    let (flagged, flag_code) = int_outcome(fcntl(fd, F_SETFL, O_NONBLOCK));
-    if flagged < 0 {
-        socket_close_fd(fd);
-        return Result::Err(NetError::NetIo { errno: flag_code });
-    }
-    let raw = sockaddr(in address);
-    let (done, connect_code) = int_outcome(connect(fd, in raw.as_slice()));
-    if done < 0 {
-        if connect_code != EINPROGRESS && connect_code != EINTR {
-            socket_close_fd(fd);
-            return Result::Err(NetError::NetIo { errno: connect_code });
-        }
-        match connect_settled(fd, timeout_ms) {
-            Result::Ok(_) => {},
-            Result::Err(error) => {
-                socket_close_fd(fd);
-                return Result::Err(error);
-            },
-        }
-    }
-    let enable = ENABLE;
-    let _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES);
-    Result::Ok(fd)
+pub fn socket_now_secs() -> u64 eff [Process] {
+    unix_seconds().unwrap_or(0)
 }
-
-// Wait for a pending connect and read how it ended.
-fn connect_settled(fd: i32, timeout_ms: i32) -> Result[(), NetError] eff [Ffi[BeaconNet]] {
-    let mut set = wait_set();
-    let at = wait_add(inout set, fd, false, true);
-    match wait_poll(inout set, timeout_ms) {
-        Result::Ok(_) => {},
-        Result::Err(error) => return Result::Err(error),
-    }
-    if returned(in set, at) == 0 {
-        return Result::Err(NetError::NetTimeout);
-    }
-    let mut pending: i32 = 0;
-    let mut size: u32 = OPTION_BYTES;
-    let (asked, code) = int_outcome(getsockopt(
-        fd,
-        SOL_SOCKET,
-        SO_ERROR,
-        inout pending,
-        inout size,
-    ));
-    if asked < 0 {
-        return Result::Err(NetError::NetIo { errno: code });
-    }
-    if pending != 0 {
-        return Result::Err(NetError::NetIo {
-            errno: wrapping_u32(widen_u64(wrapping_u32(pending))),
-        });
-    }
-    Result::Ok(())
-}
-
-const MILLIS_PER_SECOND: u64 = 1000;
-const NANOS_PER_MILLI: u64 = 1000000;
-
-// Milliseconds on a monotonic clock, zero if the clock fails.
-pub fn socket_now_ms() -> u64 eff [Ffi[BeaconNet]] {
-    let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    let (read, _) = int_outcome(clock_gettime(CLOCK_MONOTONIC, inout ts));
-    if read != 0 {
-        return 0;
-    }
-    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
-}
-
-// Seconds since the Unix epoch, for certificate validity. Zero if the clock
-// cannot be read.
-pub fn socket_now_secs() -> u64 eff [Ffi[BeaconNet]] {
-    let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    let (read, _) = int_outcome(clock_gettime(CLOCK_REALTIME, inout ts));
-    if read != 0 {
-        return 0;
-    }
-    ts.sec
-}
-
-// What one wait asks of its descriptors and what came back, a
-// `struct pollfd` to the word: the descriptor, the events and the events
-// returned.
 pub struct WaitSet {
     items: ChunkSeq[u64],
 }
@@ -289,94 +149,161 @@ pub fn wait_clear(inout set.{items}: WaitSet) {
     set.items.clear();
 }
 
-// Watch `fd` for input when `reading`, and for room to write when `writing`.
-// The result is the descriptor's place in the set.
 pub fn wait_add(inout set.{items}: WaitSet, fd: i32, reading: bool, writing: bool) -> u64 {
     let mut events: u16 = 0;
     if reading {
-        events = events | POLLIN;
+        events = events | POLLIN_MASK;
     }
     if writing {
-        events = events | POLLOUT;
+        events = events | POLLOUT_MASK;
     }
     let number = widen_u64(wrapping_u32(fd)) & LOW_WORD;
-    set.items.push(number | widen_u64(events) << EVENTS_SHIFT);
+    set.items.push(number | (widen_u64(events) << EVENTS_SHIFT));
     set.items.len() -% 1
 }
 
-// Wait up to `timeout_ms` for any descriptor. A signal ends the wait early.
-pub fn wait_poll(inout set.{items}: WaitSet, timeout_ms: i32) -> Result[(), NetError]
-    eff [Ffi[BeaconNet]] {
-    let (ready, code) = int_outcome(poll(inout set.items.as_slice_mut(), timeout_ms));
-    if ready < 0 && code != EINTR {
-        return Result::Err(NetError::NetIo { errno: code });
+fn poll_one_item(word: u64, wait_ms: i64) -> Result[(u64, bool), NetError] eff [Net] {
+    let fd = wrapping_i32(word & LOW_WORD);
+    let events = wrapping_u16((word >> EVENTS_SHIFT) & 65535);
+    let mut ret: u16 = 0;
+    if fd >= LISTENER_FD_BASE {
+        if (events & POLLIN_MASK) != 0 {
+            let l = tcp_listener_from_token(widen_u64(wrapping_u32(fd -% LISTENER_FD_BASE)));
+            let ready = Net::tcp_listener_poll_readable(in l, wait_ms);
+            let _ = tcp_listener_consume(sink l);
+            match ready {
+                Result::Ok(true) => { ret = ret | POLLIN_MASK; },
+                Result::Ok(false) => {},
+                Result::Err(e) => return Result::Err(NetError::NetIo { errno: e.os }),
+            }
+        }
+    } else if fd >= 0 {
+        let s = tcp_stream_from_token(widen_u64(wrapping_u32(fd)));
+        if (events & POLLIN_MASK) != 0 {
+            match Net::tcp_poll_readable(in s, wait_ms) {
+                Result::Ok(true) => { ret = ret | POLLIN_MASK; },
+                Result::Ok(false) => {},
+                Result::Err(e) => {
+                    let _ = tcp_stream_consume(sink s);
+                    return Result::Err(NetError::NetIo { errno: e.os });
+                },
+            }
+        }
+        if (events & POLLOUT_MASK) != 0 {
+            match Net::tcp_poll_writable(in s, 0) {
+                Result::Ok(true) => { ret = ret | POLLOUT_MASK; },
+                Result::Ok(false) => {},
+                Result::Err(e) => {
+                    let _ = tcp_stream_consume(sink s);
+                    return Result::Err(NetError::NetIo { errno: e.os });
+                },
+            }
+        }
+        let _ = tcp_stream_consume(sink s);
     }
-    Result::Ok(())
+    let next_word = (word & 0xffffffffffff) | (widen_u64(ret) << RETURNED_SHIFT);
+    Result::Ok((next_word, ret != 0))
+}
+pub fn wait_poll(inout set.{items}: WaitSet, timeout_ms: i32) -> Result[(), NetError] eff [Net] {
+    let n = set.items.len();
+    if n == 0 {
+        return Result::Ok(());
+    }
+    let mut elapsed: i64 = 0;
+    let budget: i64 = widen_i64(timeout_ms);
+    loop {
+        let mut any_ready = false;
+        for i in 0..n {
+            let w = set.items.try_get(i).unwrap_or(0);
+            let step = if i == 0 && !any_ready && (budget < 0 || elapsed < budget) { POLL_STEP_MS } else { 0 };
+            let (updated, ready) = poll_one_item(w, step)?;
+            let _ = set.items.try_set(i, updated);
+            if ready {
+                any_ready = true;
+            }
+        }
+        if any_ready || budget == 0 {
+            return Result::Ok(());
+        }
+        elapsed = elapsed +% POLL_STEP_MS;
+        if budget > 0 && elapsed >= budget {
+            return Result::Ok(());
+        }
+    }
 }
 
 fn returned(in set: WaitSet, index: u64) -> u16 {
     wrapping_u16(set.items.try_get(index).unwrap_or(0) >> RETURNED_SHIFT)
 }
 
-// A read would not block: input, a hangup or an error is waiting.
 pub fn wait_readable(in set: WaitSet, index: u64) -> bool {
-    (returned(in set, index) & (POLLIN | POLLHUP | POLLERR)) != 0
+    (returned(in set, index) & POLLIN_MASK) != 0
 }
 
-// Append what has arrived, at most `limit` bytes. Nothing arrived is `Ok`.
-pub fn socket_receive(fd: i32, inout dst: ChunkSeq[u8], limit: u64) -> Result[(), NetError]
-    eff [Ffi[BeaconNet]] {
+pub fn socket_receive(fd: i32, inout dst: ChunkSeq[u8], limit: u64) -> Result[(), NetError] eff [Net] {
+    let mut s = tcp_stream_from_token(widen_u64(wrapping_u32(fd)));
+    match Net::tcp_poll_readable(in s, 0) {
+        Result::Ok(false) => {
+            let _ = tcp_stream_consume(sink s);
+            return Result::Ok(());
+        },
+        Result::Ok(true) => {},
+        Result::Err(e) => {
+            let _ = tcp_stream_consume(sink s);
+            return Result::Err(NetError::NetIo { errno: e.os });
+        },
+    }
     let at = dst.len();
     dst.resize(at +% limit, 0);
-    let (n, code) = word_outcome(recv(
-        fd,
-        inout dst.as_slice_mut()[at..at +% limit],
-        MSG_DONTWAIT_NOSIGNAL,
-    ));
-    if n < 0 {
-        dst.truncate(at);
-        if code == EAGAIN || code == EINTR {
-            return Result::Ok(());
-        }
-        return Result::Err(NetError::NetIo { errno: code });
-    }
-    dst.truncate(at +% wrapping_u64(n));
-    if n == 0 {
-        return Result::Err(NetError::NetClosed);
-    }
-    Result::Ok(())
-}
-
-// Send from `data` starting at `sent` what the socket takes without blocking.
-pub fn socket_transmit(fd: i32, in data: Slice[u8], inout sent: u64) -> Result[(), NetError]
-    eff [Ffi[BeaconNet]] {
-    while sent < data.len() {
-        let (n, code) = word_outcome(send(fd, in data[sent..data.len()], MSG_DONTWAIT_NOSIGNAL));
-        if n < 0 {
-            if code == EAGAIN || code == EINTR {
-                break;
+    let read_res = Net::tcp_read(inout s, inout dst[at..at +% limit]);
+    let _ = tcp_stream_consume(sink s);
+    match read_res {
+        Result::Ok(0) => {
+            dst.truncate(at);
+            Result::Err(NetError::NetClosed)
+        },
+        Result::Ok(n) => {
+            dst.truncate(at +% n);
+            Result::Ok(())
+        },
+        Result::Err(e) => {
+            dst.truncate(at);
+            if would_block(in e) {
+                return Result::Ok(());
             }
-            return Result::Err(NetError::NetIo { errno: code });
-        }
-        sent = sent +% wrapping_u64(n);
-    }
-    Result::Ok(())
-}
-
-// A call's answer and error code as C gives them: the value and 0, or the
-// failure value and the code.
-fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
-    match outcome {
-        Result::Ok(value) => (value, 0),
-        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+            Result::Err(NetError::NetIo { errno: e.os })
+        },
     }
 }
 
-// A call's answer and error code as C gives them: the value and 0, or the
-// failure value and the code.
-fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
-    match outcome {
-        Result::Ok(value) => (value, 0),
-        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+pub fn socket_transmit(fd: i32, in data: Slice[u8], inout sent: u64) -> Result[(), NetError] eff [Net] {
+    if sent >= data.len() {
+        return Result::Ok(());
+    }
+    let mut s = tcp_stream_from_token(widen_u64(wrapping_u32(fd)));
+    match Net::tcp_poll_writable(in s, 0) {
+        Result::Ok(false) => {
+            let _ = tcp_stream_consume(sink s);
+            return Result::Ok(());
+        },
+        Result::Ok(true) => {},
+        Result::Err(e) => {
+            let _ = tcp_stream_consume(sink s);
+            return Result::Err(NetError::NetIo { errno: e.os });
+        },
+    }
+    let write_res = Net::tcp_write(inout s, in data[sent..data.len()]);
+    let _ = tcp_stream_consume(sink s);
+    match write_res {
+        Result::Ok(n) => {
+            sent = sent +% n;
+            Result::Ok(())
+        },
+        Result::Err(e) => {
+            if would_block(in e) {
+                return Result::Ok(());
+            }
+            Result::Err(NetError::NetIo { errno: e.os })
+        },
     }
 }

@@ -1,35 +1,13 @@
-// `FsDevice`: two files in one directory, `quarry.data` and `quarry.wal`, behind an exclusive lock on
-// `quarry.lock`; positional reads and writes; `sync` is a durable flush. A
-// directory that did not exist is created with its parents and, where the
-// system flushes directories, the names are made durable by syncing the
-// directory and the parent of each directory created. The system calls are
-// `@vesper/quarry-os`'s.
-//
-// With `DirectMode::Prefer` or `Require`, block-aligned reads and writes of
-// the data file go through a second handle opened with `O_DIRECT` (Linux), in
-// page aligned scratch memory; the log and unaligned requests stay buffered.
-use @vesper/quarry-os::{
-    DirectOutcome,
-    os_close,
-    os_direct_available,
-    os_is_separator,
-    os_length,
-    os_lock,
-    os_make_directory,
-    os_open_direct,
-    os_open_directory,
-    os_open_file,
-    os_read,
-    os_read_direct,
-    os_remove,
-    os_root_length,
-    os_seek,
-    os_separator,
-    os_set_len,
-    os_sync,
-    os_syncs_directories,
-    os_write,
-    os_write_direct,
+// `FsDevice`: two files in one directory, `quarry.data` and `quarry.wal`,
+// behind an exclusive lock on `quarry.lock`, over algebraic `Storage`.
+use @vesper-std/io::{
+    IoError as EffIoError,
+    Storage,
+    already_exists,
+    storage_file_consume,
+    storage_file_from_token,
+    storage_open_direct_rw,
+    storage_open_rw_create,
 };
 use self::types::{DeviceError, ErrorKind, FileId, error_of, io_error, io_text, locked, short_read};
 
@@ -37,38 +15,30 @@ const DATA_FILE: Str = "quarry.data";
 const WAL_FILE: Str = "quarry.wal";
 const LOCK_FILE: Str = "quarry.lock";
 const PROBE_FILE: Str = "quarry.direct-probe";
-// Buffer address, file offset and length alignment used for `O_DIRECT`.
 const DIRECT_ALIGN: u64 = 4096;
-// The byte the `O_DIRECT` probe writes and expects to read back.
 const PROBE_BYTE: u8 = 90;
 const NO_HANDLE: i64 = -1;
 const PROBE_FAILED: Str = "O_DIRECT probe failed: ";
 const OPEN_FAILED: Str = "O_DIRECT open failed: ";
-const ALIGN_FAILED: Str = "could not align a buffer";
 const CUT_OUTSIDE: Str = "cut must fall inside WAL write";
-// The `Display` texts of the errors an armed WAL cut ends a write with.
 const CUT_FRESH: Str = "I/O error: planned WAL cut";
 const CUT_REUSED: Str = "I/O error: planned WAL cut over earlier bytes";
+const SEP_SLASH: u8 = 47;
+const SEP_BACKSLASH: u8 = 92;
+const DRIVE_COLON: u8 = 58;
+const BAD_FD_ERRNO: u32 = 9;
+const PAIR_LEN: u64 = 2;
+const DRIVE_ROOT_LEN: u64 = 3;
 
-// Whether the device should bypass the OS page cache for the data file.
 pub copy enum DirectMode {
-    // Buffered I/O only (the default).
     Off,
-    // `O_DIRECT` where the platform and filesystem support it, otherwise
-    // buffered I/O; `direct_io` says which and `direct_reason` why.
     Prefer,
-    // `O_DIRECT` or an `Io` error from `open_with`.
     Require,
 }
 
-// What the device does for data-file I/O.
 pub copy enum DirectIo {
-    // Buffered I/O was asked for.
     Off,
-    // Block-aligned data-file reads and writes use `O_DIRECT`.
     Active,
-    // `O_DIRECT` was asked for but is unavailable (`direct_reason` says
-    // why); all I/O is buffered.
     Unavailable,
 }
 
@@ -76,91 +46,131 @@ pub affine struct FsDevice {
     pub data: i64,
     pub wal: i64,
     pub lock: i64,
-    // A second handle to `quarry.data` opened with `O_DIRECT`, or `-1`.
     pub direct: i64,
     pub direct_io: DirectIo,
     pub reason: ChunkSeq[u8],
-    // Crash injection (`arm_wal_cut`): the next log write is cut short.
     pub cut_armed: bool,
     pub cut_keep: u64,
+}
+
+fn is_sep(b: u8) -> bool {
+    b == SEP_SLASH || b == SEP_BACKSLASH
+}
+
+fn pick_sep(in dir: Slice[u8]) -> u8 {
+    let mut saw_back = false;
+    for i in 0..dir.len() {
+        let b = dir.try_get(i).unwrap_or(0);
+        if b == SEP_SLASH {
+            return SEP_SLASH;
+        }
+        if b == SEP_BACKSLASH {
+            saw_back = true;
+        }
+    }
+    if saw_back { SEP_BACKSLASH } else { SEP_SLASH }
+}
+
+fn root_length(in path: Slice[u8]) -> u64 {
+    if path.is_empty() {
+        return 0;
+    }
+    let b0 = path.try_get(0).unwrap_or(0);
+    if path.len() >= PAIR_LEN && is_sep(b0) && is_sep(path.try_get(1).unwrap_or(0)) {
+        let mut i: u64 = PAIR_LEN;
+        while i < path.len() && !is_sep(path.try_get(i).unwrap_or(0)) {
+            i = i +% 1;
+        }
+        while i < path.len() && is_sep(path.try_get(i).unwrap_or(0)) {
+            i = i +% 1;
+        }
+        while i < path.len() && !is_sep(path.try_get(i).unwrap_or(0)) {
+            i = i +% 1;
+        }
+        if i < path.len() {
+            return i +% 1;
+        }
+        return path.len();
+    }
+    if is_sep(b0) {
+        return 1;
+    }
+    if path.len() >= DRIVE_ROOT_LEN && path.try_get(1).unwrap_or(0) == DRIVE_COLON && is_sep(path.try_get(2).unwrap_or(0)) {
+        return DRIVE_ROOT_LEN;
+    }
+    if path.len() >= PAIR_LEN && path.try_get(1).unwrap_or(0) == DRIVE_COLON {
+        return PAIR_LEN;
+    }
+    0
 }
 
 fn join(in dir: Slice[u8], in name: Str) -> ChunkSeq[u8] {
     let mut path = ChunkSeq::new[u8]();
     path.extend(in dir);
-    path.push(os_separator());
+    if !dir.is_empty() && !is_sep(dir.try_get(dir.len() -% 1).unwrap_or(0)) {
+        path.push(pick_sep(in dir));
+    }
     path.extend(in name.as_bytes());
     path
 }
 
-// A system call's handle, or its failure as the error of `call`.
-fn opened(result: Result[i64, u32], in call: Str) -> Result[i64, DeviceError] {
-    match result {
-        Result::Ok(file) => Result::Ok(file),
-        Result::Err(code) => Result::Err(io_error(in call, code)),
+fn dev_err(in call: Str, err: EffIoError) -> DeviceError {
+    io_error(in call, err.os)
+}
+
+fn close_token(token: i64) eff [Storage] {
+    if token >= 0 {
+        let _ = Storage::close(storage_file_from_token(wrapping_u64(token)));
     }
 }
 
-// A system call's success, or its failure as the error of `call`.
-fn done(result: Result[bool, u32], in call: Str) -> Result[bool, DeviceError] {
-    match result {
-        Result::Ok(value) => Result::Ok(value),
-        Result::Err(code) => Result::Err(io_error(in call, code)),
-    }
-}
-
-fn open_file(in dir: Slice[u8], in name: Str) -> Result[i64, DeviceError] eff [Ffi[QuarryOs]] {
+fn open_file(in dir: Slice[u8], in name: Str) -> Result[i64, DeviceError] eff [Storage] {
     let path = join(in dir, in name);
-    opened(os_open_file(in path.as_slice()), in "open")
-}
-
-// Whether the directory was made (it did not exist).
-fn make_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    done(os_make_directory(in path), in "mkdir")
-}
-
-fn sync_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    let file = opened(os_open_directory(in path), in "open")?;
-    let synced = sync_file(file);
-    os_close(file);
-    synced
-}
-
-fn sync_file(file: i64) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    done(os_sync(file), in "fsync")
-}
-
-// A direct transfer's outcome as the device's result for `call`.
-fn transferred(outcome: DirectOutcome, in call: Str) -> Result[bool, DeviceError] {
-    match outcome {
-        DirectOutcome::DirectDone => Result::Ok(true),
-        DirectOutcome::DirectShort => Result::Err(short_read()),
-        DirectOutcome::DirectNoBuffer => Result::Err(io_text(in ALIGN_FAILED)),
-        DirectOutcome::DirectFailed(code) => Result::Err(io_error(in call, code)),
+    match Storage::open(in path.as_slice(), storage_open_rw_create()) {
+        Result::Ok(sf) => Result::Ok(wrapping_i64(storage_file_consume(sink sf))),
+        Result::Err(e) => Result::Err(dev_err(in "open", e)),
     }
 }
 
-// The probe: an aligned write and read of a scratch file in `dir` with
-// `O_DIRECT` (some filesystems accept the flag at open and fail at I/O time).
-fn probe_direct(in dir: Slice[u8]) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    let path = join(in dir, in PROBE_FILE);
-    let file = opened(os_open_direct(in path.as_slice(), true), in "open")?;
-    let probe = probe_block(PROBE_BYTE);
-    let mut back = probe_block(0);
-    let moved = match transferred(os_write_direct(file, 0, in probe.as_slice()), in "write") {
-        Result::Ok(_) => transferred(os_read_direct(file, 0, inout back), in "read"),
-        Result::Err(e) => Result::Err(e),
+fn make_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Storage] {
+    match Storage::make_dir(in path) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => {
+            if e.kind == already_exists() {
+                Result::Ok(false)
+            } else {
+                Result::Err(dev_err(in "mkdir", e))
+            }
+        },
+    }
+}
+
+fn sync_file(token: i64) -> Result[bool, DeviceError] eff [Storage] {
+    if token < 0 {
+        return Result::Err(io_error(in "fsync", BAD_FD_ERRNO));
+    }
+    let mut sf = storage_file_from_token(wrapping_u64(token));
+    let res = Storage::sync_all(inout sf);
+    let _ = storage_file_consume(sink sf);
+    match res {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(dev_err(in "fsync", e)),
+    }
+}
+
+fn sync_directory(in path: Slice[u8]) -> Result[bool, DeviceError] eff [Storage] {
+    let mut dir_sf = match Storage::open_dir(in path) {
+        Result::Ok(sf) => sf,
+        Result::Err(e) => return Result::Err(dev_err(in "open", e)),
     };
-    os_close(file);
-    os_remove(in path.as_slice());
-    moved?;
-    if back.try_get(0).unwrap_or(0) != PROBE_BYTE {
-        return Result::Err(io_text(in "O_DIRECT probe read back wrong bytes"));
+    let synced = Storage::sync_all(inout dir_sf);
+    let _ = Storage::close(sink dir_sf);
+    match synced {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(dev_err(in "fsync", e)),
     }
-    Result::Ok(true)
 }
 
-// One block of zeros with `first` as its first byte.
 fn probe_block(first: u8) -> ChunkSeq[u8] {
     let mut block = ChunkSeq::new[u8]();
     block.resize(DIRECT_ALIGN, 0);
@@ -168,20 +178,28 @@ fn probe_block(first: u8) -> ChunkSeq[u8] {
     block
 }
 
-// `O_DIRECT` handle to the data file, or why it is unavailable.
-fn open_direct(in dir: Slice[u8]) -> Result[i64, ChunkSeq[u8]] eff [Ffi[QuarryOs]] {
-    if !os_direct_available() {
-        return Result::Err(reason_text(in "O_DIRECT is implemented for Linux only here"));
+fn probe_direct(in dir: Slice[u8]) -> Result[bool, DeviceError] eff [Storage] {
+    let path = join(in dir, in PROBE_FILE);
+    let mut sf = match Storage::open(in path.as_slice(), storage_open_direct_rw(true)) {
+        Result::Ok(f) => f,
+        Result::Err(e) => return Result::Err(dev_err(in "open", e)),
+    };
+    let probe = probe_block(PROBE_BYTE);
+    let mut back = probe_block(0);
+    let moved: Result[bool, DeviceError] = match Storage::write_at(inout sf, 0, in probe.as_slice()) {
+        Result::Ok(_) => match Storage::read_at(inout sf, 0, inout back.as_slice_mut()) {
+            Result::Ok(_) => Result::Ok(true),
+            Result::Err(e) => Result::Err(dev_err(in "read", e)),
+        },
+        Result::Err(e) => Result::Err(dev_err(in "write", e)),
+    };
+    let _ = Storage::close(sink sf);
+    let _ = Storage::remove(in path.as_slice());
+    moved?;
+    if back.try_get(0).unwrap_or(0) != PROBE_BYTE {
+        return Result::Err(io_text(in "O_DIRECT probe read back wrong bytes"));
     }
-    match probe_direct(in dir) {
-        Result::Ok(_) => {},
-        Result::Err(e) => return Result::Err(reason_of(in PROBE_FAILED, sink e)),
-    }
-    let path = join(in dir, in DATA_FILE);
-    match opened(os_open_direct(in path.as_slice(), false), in "open") {
-        Result::Ok(file) => Result::Ok(file),
-        Result::Err(e) => Result::Err(reason_of(in OPEN_FAILED, sink e)),
-    }
+    Result::Ok(true)
 }
 
 fn reason_text(in text: Str) -> ChunkSeq[u8] {
@@ -190,8 +208,6 @@ fn reason_text(in text: Str) -> ChunkSeq[u8] {
     bytes
 }
 
-// `{prefix}{detail}` where the detail is the error text without its
-// `I/O error: ` lead.
 fn reason_of(in prefix: Str, sink error: DeviceError) -> ChunkSeq[u8] {
     let DeviceError { kind: _, text } = error;
     let lead = "I/O error: ".as_bytes().len();
@@ -203,20 +219,30 @@ fn reason_of(in prefix: Str, sink error: DeviceError) -> ChunkSeq[u8] {
     bytes
 }
 
-// Opens the store directory `dir` with buffered I/O.
-pub fn open(in dir: Slice[u8]) -> Result[FsDevice, DeviceError] eff [Ffi[QuarryOs]] {
+fn open_direct(in dir: Slice[u8]) -> Result[i64, ChunkSeq[u8]] eff [Storage] {
+    if !Storage::direct_io_available() {
+        return Result::Err(reason_text(in "O_DIRECT is implemented for Linux only here"));
+    }
+    match probe_direct(in dir) {
+        Result::Ok(_) => {},
+        Result::Err(e) => return Result::Err(reason_of(in PROBE_FAILED, sink e)),
+    }
+    let path = join(in dir, in DATA_FILE);
+    match Storage::open(in path.as_slice(), storage_open_direct_rw(false)) {
+        Result::Ok(sf) => Result::Ok(wrapping_i64(storage_file_consume(sink sf))),
+        Result::Err(e) => Result::Err(reason_of(in OPEN_FAILED, dev_err(in "open", e))),
+    }
+}
+
+pub fn open(in dir: Slice[u8]) -> Result[FsDevice, DeviceError] eff [Storage] {
     open_with(in dir, DirectMode::Off)
 }
 
-// The directories made here, outermost first, ending with the requested directory.
-fn create_directories(in dir: Slice[u8]) -> Result[ChunkSeq[u64], DeviceError] eff [Ffi[QuarryOs]] {
+fn create_directories(in dir: Slice[u8]) -> Result[ChunkSeq[u64], DeviceError] eff [Storage] {
     let mut made = ChunkSeq::new[u64]();
-    let root = os_root_length(in dir);
+    let root = root_length(in dir);
     for i in 0..dir.len() {
-        if i > root
-            && os_is_separator(dir.try_get(i).unwrap_or(0))
-            && make_directory(in dir[0..i])?
-        {
+        if i > root && is_sep(dir.try_get(i).unwrap_or(0)) && make_directory(in dir[0..i])? {
             made.push(i);
         }
     }
@@ -226,37 +252,41 @@ fn create_directories(in dir: Slice[u8]) -> Result[ChunkSeq[u64], DeviceError] e
     Result::Ok(sink made)
 }
 
-// Opens the store directory `dir`, creating it and the files; with
-// `DirectMode::Prefer` or `Require` also an `O_DIRECT` handle to the data
-// file.
+fn try_lock_token(token: i64) -> Result[bool, EffIoError] eff [Storage] {
+    let mut sf = storage_file_from_token(wrapping_u64(token));
+    let res = Storage::try_lock_exclusive(inout sf);
+    let _ = storage_file_consume(sink sf);
+    res
+}
+
 pub fn open_with(in dir: Slice[u8], mode: DirectMode) -> Result[FsDevice, DeviceError]
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     let made = create_directories(in dir)?;
     let lock = open_file(in dir, in LOCK_FILE)?;
-    match os_lock(lock) {
+    match try_lock_token(lock) {
         Result::Ok(held) => {
             if !held {
-                os_close(lock);
+                close_token(lock);
                 return Result::Err(locked());
             }
         },
-        Result::Err(code) => {
-            os_close(lock);
-            return Result::Err(io_error(in "flock", code));
+        Result::Err(e) => {
+            close_token(lock);
+            return Result::Err(dev_err(in "flock", e));
         },
     }
     let data = match open_file(in dir, in DATA_FILE) {
         Result::Ok(fd) => fd,
         Result::Err(e) => {
-            os_close(lock);
+            close_token(lock);
             return Result::Err(e);
         },
     };
     let wal = match open_file(in dir, in WAL_FILE) {
         Result::Ok(fd) => fd,
         Result::Err(e) => {
-            os_close(data);
-            os_close(lock);
+            close_token(data);
+            close_token(lock);
             return Result::Err(e);
         },
     };
@@ -284,53 +314,44 @@ pub fn open_with(in dir: Slice[u8], mode: DirectMode) -> Result[FsDevice, Device
                 device.direct = fd;
                 device.direct_io = DirectIo::Active;
             },
-            Result::Err(why) => {
-                match mode {
-                    DirectMode::Require => {
-                        close(sink device);
-                        let mut text = ChunkSeq::new[u8]();
-                        text.extend(in "I/O error: ".as_bytes());
-                        text.extend(in why.as_slice());
-                        return Result::Err(DeviceError { kind: ErrorKind::Io, text });
-                    },
-                    _ => {
-                        device.direct_io = DirectIo::Unavailable;
-                        device.reason = why;
-                    },
-                }
+            Result::Err(why) => match mode {
+                DirectMode::Require => {
+                    close(sink device);
+                    let mut text = ChunkSeq::new[u8]();
+                    text.extend(in "I/O error: ".as_bytes());
+                    text.extend(in why.as_slice());
+                    return Result::Err(DeviceError { kind: ErrorKind::Io, text });
+                },
+                _ => {
+                    device.direct_io = DirectIo::Unavailable;
+                    device.reason = why;
+                },
             },
         },
     }
     Result::Ok(device)
 }
 
-// What data-file I/O uses.
 pub fn direct_io(in device: FsDevice) -> DirectIo {
     device.direct_io
 }
 
-// Why `O_DIRECT` is unavailable (empty otherwise).
 pub fn direct_reason(in device: FsDevice) -> ChunkSeq[u8] {
     let mut copy = ChunkSeq::new[u8]();
     copy.extend(in device.reason.as_slice());
     copy
 }
 
-// Syncs `dir` and the parent of every directory created, where `made` holds
-// the length of each created directory's path.
-fn sync_names(in dir: Slice[u8], in made: Slice[u64]) -> Result[bool, DeviceError]
-    eff [Ffi[QuarryOs]] {
-    if !os_syncs_directories() {
+fn sync_names(in dir: Slice[u8], in made: Slice[u64]) -> Result[bool, DeviceError] eff [Storage] {
+    if !Storage::syncs_directories() {
         return Result::Ok(true);
     }
     sync_directory(in dir)?;
     for length in made {
         let mut parent = length;
-        while parent > 0 && !os_is_separator(dir.try_get(parent -% 1).unwrap_or(0)) {
+        while parent > 0 && !is_sep(dir.try_get(parent -% 1).unwrap_or(0)) {
             parent = parent -% 1;
         }
-        // The parent is the path before the last separator (`/` for a
-        // top-level directory); a relative path with none has no parent.
         if parent > 1 {
             sync_directory(in dir[0..parent -% 1])?;
         } else if parent == 1 {
@@ -340,8 +361,7 @@ fn sync_names(in dir: Slice[u8], in made: Slice[u64]) -> Result[bool, DeviceErro
     Result::Ok(true)
 }
 
-// Releases the files and the lock.
-pub fn close(sink device: FsDevice) eff [Ffi[QuarryOs]] {
+pub fn close(sink device: FsDevice) eff [Storage] {
     let FsDevice {
         data,
         wal,
@@ -352,19 +372,17 @@ pub fn close(sink device: FsDevice) eff [Ffi[QuarryOs]] {
         cut_armed: _,
         cut_keep: _,
     } = device;
-    os_close(direct);
-    os_close(data);
-    os_close(wal);
-    os_close(lock);
+    close_token(direct);
+    close_token(data);
+    close_token(wal);
+    close_token(lock);
 }
 
-// Releases the files and the lock of a device that the caller keeps, to open the
-// directory again into the same place. Until then every request on it fails.
-pub fn release(inout device: FsDevice) eff [Ffi[QuarryOs]] {
-    os_close(device.direct);
-    os_close(device.data);
-    os_close(device.wal);
-    os_close(device.lock);
+pub fn release(inout device: FsDevice) eff [Storage] {
+    close_token(device.direct);
+    close_token(device.data);
+    close_token(device.wal);
+    close_token(device.lock);
     device.direct = NO_HANDLE;
     device.data = NO_HANDLE;
     device.wal = NO_HANDLE;
@@ -378,8 +396,6 @@ fn file_of(in device: FsDevice, file: FileId) -> i64 {
     }
 }
 
-// Whether the request goes through the `O_DIRECT` handle: the data file,
-// and a nonzero length and an offset that are multiples of the alignment.
 fn uses_direct(in device: FsDevice, file: FileId, offset: u64, length: u64) -> bool {
     if device.direct < 0 {
         return false;
@@ -391,40 +407,56 @@ fn uses_direct(in device: FsDevice, file: FileId, offset: u64, length: u64) -> b
     on_data && length > 0 && length % DIRECT_ALIGN == 0 && offset % DIRECT_ALIGN == 0
 }
 
-pub fn len(in device: FsDevice, file: FileId) -> Result[u64, DeviceError] eff [Ffi[QuarryOs]] {
-    match os_length(file_of(in device, file)) {
+pub fn len(in device: FsDevice, file: FileId) -> Result[u64, DeviceError] eff [Storage] {
+    let token = file_of(in device, file);
+    if token < 0 {
+        return Result::Err(io_error(in "lseek", BAD_FD_ERRNO));
+    }
+    let sf = storage_file_from_token(wrapping_u64(token));
+    let res = Storage::length(in sf);
+    let _ = storage_file_consume(sink sf);
+    match res {
         Result::Ok(length) => Result::Ok(length),
-        Result::Err(code) => Result::Err(io_error(in "lseek", code)),
+        Result::Err(e) => Result::Err(dev_err(in "lseek", e)),
     }
 }
 
-fn seek(file: i64, offset: u64) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    done(os_seek(file, offset), in "lseek")
-}
-
-// Fills `buf` exactly or fails with `ShortRead`.
 pub fn read_at(
     in device: FsDevice,
     file: FileId,
     offset: u64,
     inout buf: ChunkSeq[u8],
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, DeviceError] eff [Storage] {
     let count = buf.len();
-    if uses_direct(in device, file, offset, count) {
-        return transferred(os_read_direct(device.direct, offset, inout buf), in "read");
+    let token = if uses_direct(in device, file, offset, count) {
+        device.direct
+    } else {
+        file_of(in device, file)
+    };
+    if token < 0 {
+        return Result::Err(io_error(in "read", BAD_FD_ERRNO));
     }
-    let handle = file_of(in device, file);
-    seek(handle, offset)?;
+    let mut sf = storage_file_from_token(wrapping_u64(token));
     let mut have: u64 = 0;
+    let mut failed: Option[DeviceError] = Option::None;
     while have < count {
-        let n = match os_read(handle, inout buf[have..count]) {
-            Result::Ok(n) => n,
-            Result::Err(code) => return Result::Err(io_error(in "read", code)),
-        };
-        if n == 0 {
-            return Result::Err(short_read());
+        match Storage::read_at(inout sf, offset +% have, inout buf[have..count]) {
+            Result::Ok(n) => {
+                if n == 0 {
+                    failed = Option::Some(short_read());
+                    break;
+                }
+                have = have +% n;
+            },
+            Result::Err(e) => {
+                failed = Option::Some(dev_err(in "read", e));
+                break;
+            },
         }
-        have = have +% n;
+    }
+    let _ = storage_file_consume(sink sf);
+    if let Option::Some(err) = failed {
+        return Result::Err(err);
     }
     Result::Ok(true)
 }
@@ -434,41 +466,54 @@ pub fn write_at(
     file: FileId,
     offset: u64,
     in data: Slice[u8],
-) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, DeviceError] eff [Storage] {
     if device.cut_armed && is_wal(file) {
         return write_cut(in device, offset, in data);
     }
-    if uses_direct(in device, file, offset, data.len()) {
-        return transferred(os_write_direct(device.direct, offset, in data), in "write");
-    }
-    write_file(file_of(in device, file), offset, in data)
+    let token = if uses_direct(in device, file, offset, data.len()) {
+        device.direct
+    } else {
+        file_of(in device, file)
+    };
+    write_file(token, offset, in data)
 }
 
-fn write_file(file: i64, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]
-    eff [Ffi[QuarryOs]] {
-    seek(file, offset)?;
+fn write_file(token: i64, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]
+    eff [Storage] {
+    if token < 0 {
+        return Result::Err(io_error(in "write", BAD_FD_ERRNO));
+    }
+    let mut sf = storage_file_from_token(wrapping_u64(token));
     let mut sent: u64 = 0;
+    let mut failed: Option[DeviceError] = Option::None;
     while sent < data.len() {
-        match os_write(file, in data[sent..data.len()]) {
-            Result::Ok(n) => sent = sent +% n,
-            Result::Err(code) => return Result::Err(io_error(in "write", code)),
+        match Storage::write_at(inout sf, offset +% sent, in data[sent..data.len()]) {
+            Result::Ok(n) => {
+                if n == 0 {
+                    failed = Option::Some(io_text(in "short write"));
+                    break;
+                }
+                sent = sent +% n;
+            },
+            Result::Err(e) => {
+                failed = Option::Some(dev_err(in "write", e));
+                break;
+            },
         }
+    }
+    let _ = storage_file_consume(sink sf);
+    if let Option::Some(err) = failed {
+        return Result::Err(err);
     }
     Result::Ok(true)
 }
 
 fn is_wal(file: FileId) -> bool {
-    match file {
-        FileId::Data => false,
-        FileId::Wal => true,
-    }
+    match file { FileId::Data => false, FileId::Wal => true }
 }
 
-// Writes and syncs only the first `cut_keep` bytes of a log write and reports
-// the interrupted write as an error, the state a process killed mid-write
-// leaves behind.
 fn write_cut(in device: FsDevice, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     let keep = device.cut_keep;
     if keep == 0 || keep >= data.len() {
         return Result::Err(io_text(in CUT_OUTSIDE));
@@ -480,9 +525,6 @@ fn write_cut(in device: FsDevice, offset: u64, in data: Slice[u8]) -> Result[boo
     Result::Err(error_of(ErrorKind::Io, in text))
 }
 
-// Crash injection for tests of recovery: the next write to the log keeps only
-// its first `keep` bytes and fails. `wal_cut_fired` and `wal_cut_reused` tell
-// that error from others.
 pub fn arm_wal_cut(inout device.{cut_armed, cut_keep}: FsDevice, keep: u64) {
     device.cut_armed = true;
     device.cut_keep = keep;
@@ -490,33 +532,34 @@ pub fn arm_wal_cut(inout device.{cut_armed, cut_keep}: FsDevice, keep: u64) {
 
 fn same_text(in message: Slice[u8], in text: Str) -> bool {
     let want = text.as_bytes();
-    if message.len() != want.len() {
-        return false;
-    }
+    if message.len() != want.len() { return false; }
     for i in 0..want.len() {
-        if message.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
-            return false;
-        }
+        if message.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) { return false; }
     }
     true
 }
 
-// Whether `message` is the error of an armed cut.
 pub fn wal_cut_fired(in message: Slice[u8]) -> bool {
     same_text(in message, in CUT_FRESH) || same_text(in message, in CUT_REUSED)
 }
 
-// Whether the cut write of `message` left older bytes after its prefix.
 pub fn wal_cut_reused(in message: Slice[u8]) -> bool {
     same_text(in message, in CUT_REUSED)
 }
 
 pub fn set_len(in device: FsDevice, file: FileId, length: u64) -> Result[bool, DeviceError]
-    eff [Ffi[QuarryOs]] {
-    done(os_set_len(file_of(in device, file), length), in "ftruncate")
+    eff [Storage] {
+    let token = file_of(in device, file);
+    if token < 0 { return Result::Err(io_error(in "ftruncate", BAD_FD_ERRNO)); }
+    let mut sf = storage_file_from_token(wrapping_u64(token));
+    let res = Storage::set_len(inout sf, length);
+    let _ = storage_file_consume(sink sf);
+    match res {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(dev_err(in "ftruncate", e)),
+    }
 }
 
-// Makes every earlier write and length change of `file` durable.
-pub fn sync(in device: FsDevice, file: FileId) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
+pub fn sync(in device: FsDevice, file: FileId) -> Result[bool, DeviceError] eff [Storage] {
     sync_file(file_of(in device, file))
 }

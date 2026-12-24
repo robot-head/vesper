@@ -10,6 +10,7 @@ use self::{
     copy_bytes,
     directory_not_empty,
     eq_bytes,
+    format_error_text,
     invalid_input,
     io_error,
     is_a_directory,
@@ -52,10 +53,14 @@ struct VfsNode {
     ino: u64,
 }
 
+const DEFAULT_MEMORY_PID: u32 = 1000;
+const UNIQUE_PID_SHIFT: u32 = 32;
+
 struct OpenReadSlot {
     active: bool,
     data: ChunkSeq[u8],
     at: u64,
+    id: FileId,
 }
 
 struct OpenWriteSlot {
@@ -77,6 +82,7 @@ pub struct MemoryFs {
     dirs: ChunkSeq[OpenDirSlot],
     next_ino: u64,
     clock_s: i64,
+    pid: u32,
 }
 
 pub fn memory_fs_new() -> MemoryFs {
@@ -97,7 +103,12 @@ pub fn memory_fs_new() -> MemoryFs {
         dirs: ChunkSeq::new[OpenDirSlot](),
         next_ino: 2,
         clock_s: 1,
+        pid: DEFAULT_MEMORY_PID,
     }
+}
+
+pub fn memory_fs_set_pid(inout vfs: MemoryFs, pid: u32) {
+    vfs.pid = pid;
 }
 
 fn has_nul(in path: Slice[u8]) -> bool {
@@ -266,6 +277,18 @@ pub fn memory_fs_file_bytes(in vfs: MemoryFs, in path: Str) -> Option[ChunkSeq[u
     }
 }
 
+fn empty_file_id() -> FileId {
+    FileId {
+        regular: false,
+        size: 0,
+        mtime_s: 0,
+        mtime_ns: 0,
+        dev: 0,
+        ino: 0,
+        perm: 0,
+    }
+}
+
 fn vfs_open_reader(inout vfs: MemoryFs, in raw: Slice[u8]) -> Result[FileReader, IoError] {
     let Option::Some(norm) = normalize_vfs_path(in raw) else {
         return Result::Err(io_error(invalid_input(), 0));
@@ -273,18 +296,41 @@ fn vfs_open_reader(inout vfs: MemoryFs, in raw: Slice[u8]) -> Result[FileReader,
     let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
         return Result::Err(io_error(not_found(), 0));
     };
-    let snapshot = match vfs.nodes.try_get(idx) {
+    let (snapshot, fid) = match vfs.nodes.try_get(idx) {
         Option::Some(node) => {
             if node.is_dir {
                 return Result::Err(io_error(is_a_directory(), 0));
             }
-            copy_bytes(in node.data.as_slice())
+            let id = FileId {
+                regular: true,
+                size: node.data.len(),
+                mtime_s: node.mtime_s,
+                mtime_ns: 0,
+                dev: 1,
+                ino: node.ino,
+                perm: node.mode,
+            };
+            (copy_bytes(in node.data.as_slice()), id)
         },
         Option::None => return Result::Err(io_error(not_found(), 0)),
     };
     let token = vfs.readers.len();
-    vfs.readers.push(OpenReadSlot { active: true, data: snapshot, at: 0 });
+    vfs.readers.push(OpenReadSlot { active: true, data: snapshot, at: 0, id: fid });
     Result::Ok(file_reader_from_token(token))
+}
+
+fn vfs_reader_file_id(in vfs: MemoryFs, in reader: FileReader) -> Result[FileId, IoError] {
+    let slot_id = file_reader_token(in reader);
+    match vfs.readers.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                Result::Ok(slot.id)
+            }
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
 }
 
 fn vfs_read_chunk(
@@ -316,6 +362,7 @@ fn vfs_read_chunk(
             active: true,
             data: copy_bytes(in slot.data.as_slice()),
             at: next_at,
+            id: slot.id,
         };
         let _ = vfs.readers.try_set(slot_id, sink updated);
     }
@@ -325,7 +372,12 @@ fn vfs_read_chunk(
 fn vfs_close_reader(inout vfs: MemoryFs, sink reader: FileReader) {
     let slot_id = file_reader_consume(sink reader);
     if slot_id < vfs.readers.len() {
-        let closed = OpenReadSlot { active: false, data: ChunkSeq::new[u8](), at: 0 };
+        let closed = OpenReadSlot {
+            active: false,
+            data: ChunkSeq::new[u8](),
+            at: 0,
+            id: empty_file_id(),
+        };
         let _ = vfs.readers.try_set(slot_id, sink closed);
     }
 }
@@ -986,6 +1038,15 @@ pub fn with_memory_fs[T: mod affine, e: eff](
             let res = vfs_open_reader(inout next, in path);
             resume(res, sink next)
         },
+        open_reader_nofollow(path, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_open_reader(inout next, in path);
+            resume(res, sink next)
+        },
+        reader_file_id(reader, vfs, resume) => {
+            let res = vfs_reader_file_id(in vfs, in reader);
+            resume(res, sink vfs)
+        },
         read_chunk(reader, dst, vfs, resume) => {
             let mut next = vfs;
             let res = vfs_read_chunk(inout next, inout reader, inout dst);
@@ -1081,6 +1142,21 @@ pub fn with_memory_fs[T: mod affine, e: eff](
             let mut next = vfs;
             let res = vfs_set_permissions(inout next, in path, mode);
             resume(res, sink next)
+        },
+        sync_dir(_path, vfs, resume) => resume(Result::Ok(()), sink vfs),
+        raw_fd_write(_fd, _data, vfs, resume) => resume((0, 0), sink vfs),
+        raw_fd_close(_fd, vfs, resume) => resume((), sink vfs),
+        unique_token(counter, vfs, resume) => {
+            let tok = wrapping_shl_u64(widen_u64(vfs.pid), UNIQUE_PID_SHIFT) | counter;
+            resume(tok, sink vfs)
+        },
+        process_id(vfs, resume) => {
+            let pid = vfs.pid;
+            resume(pid, sink vfs)
+        },
+        error_text(err, vfs, resume) => {
+            let text = format_error_text(err);
+            resume(text, sink vfs)
         },
     }
 }

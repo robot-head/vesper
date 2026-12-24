@@ -1,5 +1,9 @@
-use @vesper-std/env::current_dir;
-use @vesper-std/fs::{IoError, write_stderr};
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/process::{HostProcess, with_host_process};
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper-std/io::env::current_dir;
+use @vesper-std/io::fs::{IoError, write_stderr};
 use @vesper-test/blackbox::{
     BlackBoxProc,
     Limits,
@@ -112,7 +116,7 @@ linear struct Connection {
     correlation: i64,
 }
 
-fn open(in directory: Str) -> Connection eff [Ffi[StdProcess], Fail[InteropError]] {
+fn open(in directory: Str) -> Connection eff [Process, Fail[InteropError]] {
     let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in "/usr/bin/openssl", in directory, limits) {
         Result::Ok(spec) => spec,
@@ -153,7 +157,7 @@ fn reply(
         }: Connection,
     in request: Slice[u8],
     id: i64,
-) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) -> ChunkSeq[u8] eff [Process, Fail[KwErr], Fail[InteropError]] {
     if write_bytes(inout connection.child, in request, DEADLINE_MS) != Result::Ok(()) {
         return Fail::raise(InteropError::SendKafkaFrame);
     }
@@ -187,7 +191,7 @@ fn authenticate(
             child.stdout_offset,
             correlation
         }: Connection
-) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) eff [Process, Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
     let request = kw_req_api_versions(API_VERSIONS_VERSION, id, in CLIENT.as_bytes());
     let body = reply(inout connection, in request.as_slice(), id);
@@ -230,7 +234,7 @@ fn create_topic(
             child.stdout_offset,
             correlation
         }: Connection
-) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) eff [Process, Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
     let request = kw_req_create_topic(
         CREATE_TOPICS_VERSION,
@@ -243,7 +247,7 @@ fn create_topic(
     kw_resp_create_topic(in body.as_slice())
 }
 
-fn initialize(inout connection: Connection) -> Producer eff [Ffi[StdProcess], Fail[InteropError]] {
+fn initialize(inout connection: Connection) -> Producer eff [Process, Fail[InteropError]] {
     for _ in 0..INIT_RETRIES {
         let result: Result[ChunkSeq[i64], KwErr] = handle Fail[KwErr] in {
             let id = request_id(inout connection);
@@ -311,7 +315,7 @@ fn begin(
             correlation
         }: Connection,
     producer: Producer,
-) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) eff [Process, Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
     let request = kw_req_add_partitions(
         ADD_PARTITIONS_VERSION,
@@ -337,7 +341,7 @@ fn commit(
             correlation
         }: Connection,
     producer: Producer,
-) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) eff [Process, Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
     let request = kw_req_end_txn(
         END_TXN_VERSION,
@@ -353,7 +357,7 @@ fn commit(
 }
 
 fn check_fenced(inout connection: Connection, producer: Producer)
-    eff [Ffi[StdProcess], Fail[InteropError]] {
+    eff [Process, Fail[InteropError]] {
     let error: Option[KwErr] = handle Fail[KwErr] in {
         commit(inout connection, producer)
     } with {
@@ -379,7 +383,7 @@ fn append(
         }: Connection,
     producer: Producer,
     in records: Slice[u8],
-) -> i64 eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) -> i64 eff [Process, Fail[KwErr], Fail[InteropError]] {
     let batch = frame(in records, producer.id, producer.epoch);
     let id = request_id(inout connection);
     let request = kw_req_produce(
@@ -414,7 +418,7 @@ fn fetch(
             correlation
         }: Connection,
     offset: i64,
-) -> ChunkSeq[u8] eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) -> ChunkSeq[u8] eff [Process, Fail[KwErr], Fail[InteropError]] {
     let id = request_id(inout connection);
     let request = kw_req_fetch(
         FETCH_VERSION,
@@ -445,7 +449,7 @@ fn verify_open_transaction(
             correlation
         }: Connection,
     offset: i64,
-) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) eff [Process, Fail[KwErr], Fail[InteropError]] {
     let response = fetch(inout connection, offset);
     let fields = kw_resp_fetch(in response.as_slice(), PARTITION);
     if !valid_fetch(in fields) {
@@ -472,7 +476,7 @@ fn verify_committed(
     committed_offset: i64,
     in aborted: Slice[u8],
     in committed: Slice[u8],
-) eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+) eff [Process, Fail[KwErr], Fail[InteropError]] {
     let expected_stable = committed_offset +% wrapping_i64(RECORD_COUNT);
     for _ in 0..INIT_RETRIES {
         let response = fetch(inout connection, aborted_offset);
@@ -541,7 +545,7 @@ fn verify_committed(
 }
 
 fn producer_fencing(inout old: Connection, inout next: Connection)
-    eff [Ffi[StdProcess], Fail[KwErr], Fail[InteropError]] {
+    eff [Process, Fail[KwErr], Fail[InteropError]] {
     authenticate(inout old);
     authenticate(inout next);
     create_topic(inout old);
@@ -569,7 +573,7 @@ fn producer_fencing(inout old: Connection, inout next: Connection)
     );
 }
 
-fn close(sink connection: Connection) -> bool eff [Ffi[StdProcess]] {
+fn close(sink connection: Connection) -> bool eff [Process] {
     let Connection { child, correlation: _ } = connection;
     match stop(sink child) {
         Result::Ok(_) => true,
@@ -577,7 +581,7 @@ fn close(sink connection: Connection) -> bool eff [Ffi[StdProcess]] {
     }
 }
 
-fn run(in directory: Str) -> Result[Unit, InteropError] eff [Ffi[StdProcess]] {
+fn run(in directory: Str) -> Result[Unit, InteropError] eff [Process] {
     let first: Result[Connection, InteropError] = handle Fail[InteropError] in {
         open(in directory)
     } with {
@@ -640,7 +644,11 @@ fn describe(error: InteropError) -> Str {
     }
 }
 
-fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn main() -> i64 eff [HostEnv, HostFs, HostProcess] {
+    with_host_env(|| -> i64 eff [Env, HostFs, HostProcess] { with_host_stdio(|| -> i64 eff [Env, Stdio, HostFs, HostProcess] { with_host_fs(|| -> i64 eff [Env, Stdio, Fs, HostProcess] { with_host_process(|| -> i64 eff [Env, Stdio, Fs, Process] { vesper_main_body() }) }) }) })
+}
+
+fn vesper_main_body() -> i64 eff [Env, Fs, Stdio, Process] {
     handle Fail[IoError] in {
         let directory = current_dir();
         match run(in directory.as_str()) {

@@ -46,6 +46,9 @@ use self::{
     rename_path,
     set_permissions,
     symlink_metadata_path,
+    error_text,
+    process_id,
+    stderr_accepts_ansi,
     write_stderr,
     write_stdout,
 };
@@ -109,6 +112,7 @@ pub fn with_host_stdio[T: mod affine, e: eff](
         stdin_is_tty(resume) => resume(false),
         stdout_is_tty(resume) => resume(false),
         stderr_is_tty(resume) => resume(false),
+        stderr_accepts_ansi(resume) => resume(stderr_accepts_ansi()),
     }
 }
 
@@ -118,6 +122,7 @@ pub fn with_host_stdio[T: mod affine, e: eff](
 struct HostReaderSlot {
     active: bool,
     reader: Reader,
+    id: IoFileId,
 }
 
 struct HostWriterSlot {
@@ -149,7 +154,7 @@ fn host_table_close_remaining(sink table: HostFsTable) {
     let HostFsTable { readers, writers: _, dirs: _ } = table;
     let mut readers = readers;
     while let Option::Some(slot) = readers.pop() {
-        let HostReaderSlot { active: _, reader } = slot;
+        let HostReaderSlot { active: _, reader, id: _ } = slot;
         close_reader(sink reader);
     }
 }
@@ -167,7 +172,11 @@ fn host_open_reader(inout table: HostFsTable, in path: Slice[u8]) -> Result[File
     match opened {
         Result::Ok(reader) => {
             let token = table.readers.len();
-            table.readers.push(HostReaderSlot { active: true, reader });
+            let fid = match host_read_nofollow(in path, 0) {
+                Result::Ok(o) => o.id,
+                Result::Err(_) => IoFileId { regular: true, size: 0, mtime_s: 0, mtime_ns: 0, dev: 0, ino: 0, perm: 420 },
+            };
+            table.readers.push(HostReaderSlot { active: true, reader, id: fid });
             Result::Ok(file_reader_from_token(token))
         },
         Result::Err(e) => Result::Err(e),
@@ -559,6 +568,19 @@ pub fn with_host_fs[T: mod affine, e: eff](
             host_table_close_remaining(sink table);
             value
         },
+        open_reader_nofollow(path, table, resume) => {
+            let mut next = table;
+            let res = host_open_reader(inout next, in path);
+            resume(res, sink next)
+        },
+        reader_file_id(reader, table, resume) => {
+            let slot = file_reader_token(in reader);
+            let res = match table.readers.try_get(slot) {
+                Option::Some(entry) => if entry.active { Result::Ok(entry.id) } else { Result::Err(io_error(eff_invalid_input(), 0)) },
+                Option::None => Result::Err(io_error(eff_invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
         open_reader(path, table, resume) => {
             let mut next = table;
             let res = host_open_reader(inout next, in path);
@@ -652,5 +674,17 @@ pub fn with_host_fs[T: mod affine, e: eff](
             let res = host_set_permissions(in path, mode);
             resume(res, sink table)
         },
+        sync_dir(_path, table, resume) => resume(Result::Ok(()), sink table),
+        raw_fd_write(fd, data, table, resume) => {
+            let rc: u32 = handle Fail[EffIoError] in {
+                if fd == 2 { write_stderr(in data); } else { write_stdout(in data); }
+                0
+            } with { return v => v, raise(_, _) => 1 };
+            resume((rc, 0), sink table)
+        },
+        raw_fd_close(_fd, table, resume) => resume((), sink table),
+        unique_token(counter, table, resume) => resume(counter, sink table),
+        process_id(table, resume) => resume(process_id(), sink table),
+        error_text(err, table, resume) => resume(error_text(err), sink table),
     }
 }

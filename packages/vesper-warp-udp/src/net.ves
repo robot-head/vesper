@@ -1,0 +1,177 @@
+// Algebraic `Net` UDP datagram operations for `@vesper/warp-udp`.
+pub use self::{BoundSocket, DatagramError, ReceivedDatagram, UdpPeer, udp_descriptor, udp_ip, udp_peer, udp_same_peer};
+pub use @vesper/warp-xdp-codec::{xdp_receive, xdp_slot, xdp_transmit};
+use @vesper-std/io::{
+    IoError as EffIoError,
+    Net,
+    SocketAddr,
+    socket_addr_is_v6,
+    socket_addr_v4,
+    socket_addr_v4_octets,
+    socket_addr_v6_words,
+    udp_socket_consume,
+    udp_socket_from_token,
+    would_block,
+};
+
+const MAX_DATAGRAM: u64 = 65527;
+const WORD_SHIFT: u32 = 32;
+const LOW32_MASK: u64 = 4294967295;
+const BYTE0_SHIFT: u32 = 24;
+const BYTE1_SHIFT: u32 = 16;
+const BYTE2_SHIFT: u32 = 8;
+const BYTE_MASK: u32 = 255;
+
+fn map_net_err(e: EffIoError) -> DatagramError {
+    if e.kind == would_block() {
+        DatagramError::WouldBlock
+    } else {
+        DatagramError::SocketFailure { errno: e.os }
+    }
+}
+
+pub fn peer_to_socket_addr(peer: UdpPeer) -> SocketAddr {
+    if peer.ipv6 {
+        let hi = wrapping_shl_u64(widen_u64(peer.first), WORD_SHIFT) | widen_u64(peer.second);
+        let lo = wrapping_shl_u64(widen_u64(peer.third), WORD_SHIFT) | widen_u64(peer.fourth);
+        socket_addr_v6_words(hi, lo, peer.port, 0, peer.scope_id)
+    } else {
+        let a = wrapping_u8(wrapping_shr_u32(peer.first, BYTE0_SHIFT) & BYTE_MASK);
+        let b = wrapping_u8(wrapping_shr_u32(peer.first, BYTE1_SHIFT) & BYTE_MASK);
+        let c = wrapping_u8(wrapping_shr_u32(peer.first, BYTE2_SHIFT) & BYTE_MASK);
+        let d = wrapping_u8(peer.first & BYTE_MASK);
+        socket_addr_v4(a, b, c, d, peer.port)
+    }
+}
+
+pub fn socket_addr_to_peer(addr: SocketAddr) -> UdpPeer {
+    if socket_addr_is_v6(addr) {
+        UdpPeer {
+            ipv6: true,
+            port: addr.port,
+            scope_id: addr.scope_id,
+            first: wrapping_u32(wrapping_shr_u64(addr.ip_hi, WORD_SHIFT)),
+            second: wrapping_u32(addr.ip_hi & LOW32_MASK),
+            third: wrapping_u32(wrapping_shr_u64(addr.ip_lo, WORD_SHIFT)),
+            fourth: wrapping_u32(addr.ip_lo & LOW32_MASK),
+        }
+    } else {
+        let (a, b, c, d) = socket_addr_v4_octets(addr);
+        let word = wrapping_shl_u32(widen_u32(a), BYTE0_SHIFT)
+            | wrapping_shl_u32(widen_u32(b), BYTE1_SHIFT)
+            | wrapping_shl_u32(widen_u32(c), BYTE2_SHIFT)
+            | widen_u32(d);
+        UdpPeer {
+            ipv6: false,
+            port: addr.port,
+            scope_id: 0,
+            first: word,
+            second: 0,
+            third: 0,
+            fourth: 0,
+        }
+    }
+}
+
+pub fn udp_send(fd: i32, in datagram: Slice[u8]) -> u64 eff [Net, Fail[DatagramError]] {
+    if datagram.len() > MAX_DATAGRAM {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+    let mut sock = udp_socket_from_token(widen_u64(wrapping_u32(fd)));
+    let res = Net::udp_send(inout sock, in datagram);
+    let _ = udp_socket_consume(sink sock);
+    match res {
+        Result::Ok(n) => {
+            if n != datagram.len() {
+                Fail::raise(DatagramError::BadDatagramSize);
+            }
+            n
+        },
+        Result::Err(e) => Fail::raise(map_net_err(e)),
+    }
+}
+
+pub fn udp_receive(fd: i32, inout dst: Slice[u8]) -> u64 eff [Net, Fail[DatagramError]] {
+    let pkt = udp_receive_from(fd, inout dst);
+    pkt.size
+}
+
+pub fn udp_local(fd: i32) -> UdpPeer eff [Net, Fail[DatagramError]] {
+    let sock = udp_socket_from_token(widen_u64(wrapping_u32(fd)));
+    let res = Net::udp_local_addr(in sock);
+    let _ = udp_socket_consume(sink sock);
+    match res {
+        Result::Ok(addr) => socket_addr_to_peer(addr),
+        Result::Err(e) => Fail::raise(map_net_err(e)),
+    }
+}
+
+pub fn udp_send_to(fd: i32, peer: UdpPeer, in datagram: Slice[u8]) -> u64
+    eff [Net, Fail[DatagramError]] {
+    if datagram.len() > MAX_DATAGRAM {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+    let mut sock = udp_socket_from_token(widen_u64(wrapping_u32(fd)));
+    let res = Net::udp_send_to(inout sock, in datagram, peer_to_socket_addr(peer));
+    let _ = udp_socket_consume(sink sock);
+    match res {
+        Result::Ok(n) => {
+            if n != datagram.len() {
+                Fail::raise(DatagramError::BadDatagramSize);
+            }
+            n
+        },
+        Result::Err(e) => Fail::raise(map_net_err(e)),
+    }
+}
+
+pub fn udp_poll_from(fd: i32, inout dst: Slice[u8]) -> Option[ReceivedDatagram]
+    eff [Net, Fail[DatagramError]] {
+    if dst.try_get(0) == Option::None {
+        Fail::raise(DatagramError::BadDatagramSize);
+    }
+    let mut sock = udp_socket_from_token(widen_u64(wrapping_u32(fd)));
+    let res = Net::udp_recv_datagram(inout sock, inout dst);
+    let _ = udp_socket_consume(sink sock);
+    match res {
+        Result::Ok((size, truncated, from)) => {
+            if truncated || size > dst.len() {
+                Fail::raise(DatagramError::TruncatedDatagram { size });
+            }
+            Option::Some(ReceivedDatagram { peer: socket_addr_to_peer(from), size })
+        },
+        Result::Err(e) => {
+            if e.kind == would_block() {
+                return Option::None;
+            }
+            Fail::raise(map_net_err(e))
+        },
+    }
+}
+
+pub fn udp_receive_from(fd: i32, inout dst: Slice[u8]) -> ReceivedDatagram
+    eff [Net, Fail[DatagramError]] {
+    match udp_poll_from(fd, inout dst) {
+        Option::Some(packet) => packet,
+        Option::None => Fail::raise(DatagramError::WouldBlock),
+    }
+}
+
+pub fn udp_bind(peer: UdpPeer, nonblocking: bool) -> BoundSocket eff [Net, Fail[DatagramError]] {
+    let mut sock = match Net::udp_bind(peer_to_socket_addr(peer)) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Fail::raise(map_net_err(e)),
+    };
+    let set_nb = Net::udp_set_nonblocking(inout sock, nonblocking);
+    if let Result::Err(e) = set_nb {
+        Net::udp_close(sink sock);
+        return Fail::raise(map_net_err(e));
+    }
+    let fd = wrapping_i32(udp_socket_consume(sink sock));
+    self::bound_from_fd(fd)
+}
+
+pub fn udp_close(sink socket: BoundSocket) eff [Net] {
+    let fd = self::consume_bound_fd(sink socket);
+    Net::udp_close(udp_socket_from_token(widen_u64(wrapping_u32(fd))));
+}

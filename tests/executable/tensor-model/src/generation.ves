@@ -1,7 +1,8 @@
 // The decode loop's limits and ownership rules, the reference generation of llama2.c, and
 // malformed checkpoints and tokenizers.
+use @vesper-std/io::{Env, Fs, Stdio};
 use self::files::{model_file, repository_file, tokenizer_file};
-use @vesper-std/fs::IoError;
+use @vesper-std/io::fs::IoError;
 use @vesper/tensor::attention::AttentionMode;
 use @vesper/tensor::error::TensorError;
 use @vesper/tensor::kv::KvFormat;
@@ -229,7 +230,7 @@ fn generate_from_bos(
     mode: AttentionMode,
     steps: u64,
 ) -> ChunkSeq[u32]
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let mut cache = new_kv_cache(model.config, format, 1);
     let mut session = cache.begin();
     let mut prompt: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -283,7 +284,7 @@ fn reference_text(
     in tokenizer: Tokenizer,
     in reference: ChunkSeq[u8],
 ) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let two_pass = generate_from_bos(
         in model,
         in file,
@@ -341,7 +342,7 @@ fn quantized_tracks(
     in reference: ChunkSeq[u32],
     floor: u64,
 ) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let small = model.quantized(in file, format);
     let kept = check(small.kept == KEPT_PER_MODEL, "layers kept in FP32");
     let tokens = generate_from_bos(
@@ -355,7 +356,7 @@ fn quantized_tracks(
 }
 
 fn sessions(in model: Model, in file: Slice[u8]) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let total = PAGES_PER_SEQUENCE * 2;
     let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 2);
     let mut other = new_kv_cache(model.config, KvFormat::KvF32, 1);
@@ -416,7 +417,7 @@ fn sessions(in model: Model, in file: Slice[u8]) -> u64
     failed +% check(begin_word(inout cache, inout held) == WORD_SEQUENCE_LIMIT, "sequence limit")
 }
 
-fn cache_configs(in model: Model) -> u64 eff [Ffi[tensor_host], Ffi[StdFs]] {
+fn cache_configs(in model: Model) -> u64 eff [Ffi[tensor_host], Fs, Stdio] {
     let good = model.config;
     let mut no_heads = good;
     no_heads.heads = 0;
@@ -439,12 +440,12 @@ fn cache_configs(in model: Model) -> u64 eff [Ffi[tensor_host], Ffi[StdFs]] {
     failed +% refused(config_word(good, 0), "no sequences")
 }
 
-fn refused(word: u64, name: Str) -> u64 eff [Ffi[StdFs]] {
+fn refused(word: u64, name: Str) -> u64 eff [Fs, Stdio] {
     check(word != ACCEPTED && word != TRAPPED, name)
 }
 
 fn sequence_length(in model: Model, in file: Slice[u8]) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 1);
     let mut session = cache.begin();
     for _i in 0..SEQUENCE_STEPS {
@@ -489,12 +490,12 @@ fn header(
     bytes
 }
 
-fn header_case(in file: ChunkSeq[u8], word: u64, name: Str) -> u64 eff [Ffi[StdFs]] {
+fn header_case(in file: ChunkSeq[u8], word: u64, name: Str) -> u64 eff [Fs, Stdio] {
     check(model_word(in file.as_slice()) == word, name)
 }
 
 fn checkpoints(in model: ChunkSeq[u8]) -> u64
-    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError]] {
+    eff [Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError]] {
     let mut failed = check(
         model_word(in model[0..model.len() - 1]) == WORD_TRUNCATED_INPUT,
         "truncated checkpoint",
@@ -525,7 +526,7 @@ fn checkpoints(in model: ChunkSeq[u8]) -> u64
 }
 
 fn tokenizers(in file: ChunkSeq[u8]) -> u64
-    eff [Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let vocab = widen_u64(VOCAB);
     let mut failed = refused(
         tokenizer_word(in file[0..file.len() - 1], vocab),
@@ -567,15 +568,7 @@ fn decode_refused(in tokenizer: Tokenizer, token: u32) -> bool {
 }
 
 pub fn generation_checks() -> u64
-    eff [
-        Ffi[tensor_host],
-        Ffi[StdEnv],
-        Ffi[StdFs],
-        Fail[IoError],
-        Fail[ArithOverflow],
-        Fail[RuntimeError],
-        Fail[TensorError]
-    ] {
+    eff [Ffi[tensor_host], Env, Fs, Stdio, Fail[IoError], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let file = model_file();
     let pieces = tokenizer_file();
     let reference = repository_file(REFERENCE_PATH);

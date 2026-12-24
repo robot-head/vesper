@@ -165,7 +165,7 @@ fn lookup(in host: Slice[u8], port: u64) -> Result[u64, FetchError] eff [Ffi[Fet
 
 // Resolve `host`: an IPv4 literal, else the system resolver's first answer
 // (`getaddrinfo` for stream sockets).
-pub fn resolve(in host: Slice[u8], port: u64) -> Result[Resolved, FetchError]
+fn host_resolve(in host: Slice[u8], port: u64) -> Result[Resolved, FetchError]
     eff [Ffi[StdFs], Ffi[FetchSys]] {
     match parse_ipv4(in host) {
         Option::Some(octets) => {
@@ -259,7 +259,7 @@ fn wait_until(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[F
 }
 
 // A connected, non-blocking descriptor to `resolved`, within `connect_ms`.
-pub fn tcp_connect(
+fn host_tcp_connect(
     in resolved: Resolved,
     in endpoint: Slice[u8],
     connect_ms: u64,
@@ -338,7 +338,7 @@ pub fn tcp_connect(
 }
 
 // Send all of `data` within `io_ms` per wait.
-pub fn send_all(
+fn host_send_all(
     fd: i32,
     in data: Slice[u8],
     io_ms: u64,
@@ -372,7 +372,7 @@ pub fn send_all(
 }
 
 // One read of up to `buf.len()` bytes: the count, 0 at end of stream.
-pub fn recv_some(
+fn host_recv_some(
     fd: i32,
     inout buf: ChunkSeq[u8],
     io_ms: u64,
@@ -415,14 +415,14 @@ pub fn bare_host(in host: Slice[u8]) -> ChunkSeq[u8] {
 
 // A connected descriptor to `host`: each address the resolver gives is tried
 // in turn, each within `connect_ms`, and the last failure is reported.
-pub fn dial(in host: Slice[u8], port: u64, connect_ms: u64) -> Result[i32, FetchError]
+fn host_dial(in host: Slice[u8], port: u64, connect_ms: u64) -> Result[i32, FetchError]
     eff [Ffi[StdFs], Ffi[FetchSys]] {
     let endpoint = endpoint_text(in host, port);
     let name = bare_host(in host);
     match parse_ipv4(in name.as_slice()) {
         Option::Some(_) => {
-            let resolved = resolve(in name.as_slice(), port)?;
-            return tcp_connect(in resolved, in endpoint.as_slice(), connect_ms);
+            let resolved = host_resolve(in name.as_slice(), port)?;
+            return host_tcp_connect(in resolved, in endpoint.as_slice(), connect_ms);
         },
         Option::None => {},
     }
@@ -430,7 +430,7 @@ pub fn dial(in host: Slice[u8], port: u64, connect_ms: u64) -> Result[i32, Fetch
     let mut entry = head;
     loop {
         let resolved = entry_address(entry, port);
-        match tcp_connect(in resolved, in endpoint.as_slice(), connect_ms) {
+        match host_tcp_connect(in resolved, in endpoint.as_slice(), connect_ms) {
             Result::Ok(fd) => {
                 FetchSys::freeaddrinfo(head);
                 return Result::Ok(fd);
@@ -443,5 +443,58 @@ pub fn dial(in host: Slice[u8], port: u64, connect_ms: u64) -> Result[i32, Fetch
                 }
             },
         }
+    }
+}
+
+fn host_close_socket(fd: i32) eff [Ffi[StdFs]] {
+    os_close(fd);
+}
+
+pub effect FetchNet {
+    fn resolve(in host: Slice[u8], port: u64) -> Result[Resolved, FetchError];
+    fn tcp_connect(in resolved: Resolved, in endpoint: Slice[u8], connect_ms: u64) -> Result[i32, FetchError];
+    fn send_all(fd: i32, in data: Slice[u8], io_ms: u64, in endpoint: Slice[u8]) -> Result[bool, FetchError];
+    fn recv_some(fd: i32, inout buf: ChunkSeq[u8], io_ms: u64, in endpoint: Slice[u8]) -> Result[u64, FetchError];
+    fn dial(in host: Slice[u8], port: u64, connect_ms: u64) -> Result[i32, FetchError];
+    fn close_socket(fd: i32) -> Unit;
+}
+
+pub effect alias HostFetchNet = Ffi[StdFs] + Ffi[FetchSys];
+
+pub fn resolve(in host: Slice[u8], port: u64) -> Result[Resolved, FetchError] eff [FetchNet] {
+    FetchNet::resolve(in host, port)
+}
+
+pub fn tcp_connect(in resolved: Resolved, in endpoint: Slice[u8], connect_ms: u64) -> Result[i32, FetchError] eff [FetchNet] {
+    FetchNet::tcp_connect(in resolved, in endpoint, connect_ms)
+}
+
+pub fn send_all(fd: i32, in data: Slice[u8], io_ms: u64, in endpoint: Slice[u8]) -> Result[bool, FetchError] eff [FetchNet] {
+    FetchNet::send_all(fd, in data, io_ms, in endpoint)
+}
+
+pub fn recv_some(fd: i32, inout buf: ChunkSeq[u8], io_ms: u64, in endpoint: Slice[u8]) -> Result[u64, FetchError] eff [FetchNet] {
+    FetchNet::recv_some(fd, inout buf, io_ms, in endpoint)
+}
+
+pub fn dial(in host: Slice[u8], port: u64, connect_ms: u64) -> Result[i32, FetchError] eff [FetchNet] {
+    FetchNet::dial(in host, port, connect_ms)
+}
+
+pub fn close_socket(fd: i32) eff [FetchNet] {
+    FetchNet::close_socket(fd)
+}
+
+pub fn with_host_fetch_net[T, e](inout task: fn() -> T eff [FetchNet, e]) -> T eff [HostFetchNet, e] {
+    handle FetchNet in {
+        task()
+    } with {
+        return v => v,
+        resolve(host, port, resume) => resume(host_resolve(in host, port)),
+        tcp_connect(resolved, endpoint, connect_ms, resume) => resume(host_tcp_connect(in resolved, in endpoint, connect_ms)),
+        send_all(fd, data, io_ms, endpoint, resume) => resume(host_send_all(fd, in data, io_ms, in endpoint)),
+        recv_some(fd, buf, io_ms, endpoint, resume) => resume(host_recv_some(fd, inout buf, io_ms, in endpoint)),
+        dial(host, port, connect_ms, resume) => resume(host_dial(in host, port, connect_ms)),
+        close_socket(fd, resume) => resume(host_close_socket(fd)),
     }
 }

@@ -607,6 +607,28 @@ fn win_udp_recv_from(
     }
 }
 
+const MAX_WIN_POLL_MS: i64 = 2147483647;
+
+fn win_poll_timeout(
+    in api: WsaApi,
+    sock: u64,
+    events: u64,
+    timeout_ms: i64,
+) -> Result[bool, IoError] eff [HostPulse] {
+    if sock == INVALID_SOCKET_WIN {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let clamped = if timeout_ms > MAX_WIN_POLL_MS { wrapping_i32(MAX_WIN_POLL_MS) } else if timeout_ms < 0 { -1 } else { wrapping_i32(timeout_ms) };
+    let pfd_ptr = alloc_zeroed(WSAPOLLFD_BYTES)?;
+    put_word(pfd_ptr, in sock, WORD_BYTES);
+    put_word(pfd_ptr +% WORD_BYTES, in events, WORD_BYTES);
+    let rc = api.fn_poll.call(pfd_ptr, 1, clamped);
+    free_block(pfd_ptr);
+    if rc < 0 {
+        return Result::Err(last_wsa_err(in api));
+    }
+    Result::Ok(rc > 0)
+}
 pub fn with_pulse_net[T: mod affine, e: eff](
     inout task: fn() -> T eff [Net, e],
 ) -> T eff [HostPulse, Async, e] {
@@ -641,6 +663,17 @@ pub fn with_pulse_net[T: mod affine, e: eff](
             };
             resume(res, sink table)
         },
+        tcp_accept_timeout(listener, ms, table, resume) => {
+            let mut next = table;
+            let lsock = next.listeners.try_get(tcp_listener_token(in listener)).unwrap_or(INVALID_SOCKET_WIN);
+            let polled = match next.wsa { Option::Some(ref_api) => win_poll_timeout(in ref_api, lsock, WSAPOLLIN_EVENTS, ms), Option::None => Result::Err(io_error(invalid_input(), 0)) };
+            let res = match polled {
+                Result::Ok(true) => match win_tcp_accept(inout next, inout listener) { Result::Ok(p) => Result::Ok(Option::Some(p)), Result::Err(e) => Result::Err(e) },
+                Result::Ok(false) => Result::Ok(Option::None),
+                Result::Err(e) => Result::Err(e),
+            };
+            resume(res, sink next)
+        },
         tcp_accept(listener, table, resume) => {
             let mut next = table;
             let res = win_tcp_accept(inout next, inout listener);
@@ -655,6 +688,25 @@ pub fn with_pulse_net[T: mod affine, e: eff](
             }
             let _ = next.listeners.try_set(slot, INVALID_SOCKET_WIN);
             resume((), sink next)
+        },
+        tcp_connect_timeout(addr, _ms, table, resume) => {
+            let mut next = table;
+            let res = win_tcp_connect(inout next, addr);
+            resume(res, sink next)
+        },
+        tcp_listener_poll_readable(listener, ms, table, resume) => {
+            let fd = table.listeners.try_get(tcp_listener_token(in listener)).unwrap_or(CLOSED_FD);
+            resume(poll_fd_timeout(fd, POLLIN_EV, ms), sink table)
+        },
+        tcp_poll_readable(stream, ms, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa { Option::Some(ref_api) => win_poll_timeout(in ref_api, s, WSAPOLLIN_EVENTS, ms), Option::None => Result::Err(io_error(invalid_input(), 0)) };
+            resume(res, sink table)
+        },
+        tcp_poll_writable(stream, ms, table, resume) => {
+            let s = table.streams.try_get(tcp_stream_token(in stream)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa { Option::Some(ref_api) => win_poll_timeout(in ref_api, s, WSAPOLLOUT_EVENTS, ms), Option::None => Result::Err(io_error(invalid_input(), 0)) };
+            resume(res, sink table)
         },
         tcp_connect(addr, table, resume) => {
             let mut next = table;
@@ -772,6 +824,15 @@ pub fn with_pulse_net[T: mod affine, e: eff](
             let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
             let res = match table.wsa {
                 Option::Some(ref_api) => win_udp_send_to(in ref_api, s, in src, target),
+                Option::None => Result::Err(io_error(invalid_input(), 0)),
+            };
+            resume(res, sink table)
+        },
+        udp_set_nonblocking(_sock, _nb, table, resume) => resume(Result::Ok(()), sink table),
+        udp_recv_datagram(sock, dst, table, resume) => {
+            let s = table.udps.try_get(udp_socket_token(in sock)).unwrap_or(INVALID_SOCKET_WIN);
+            let res = match table.wsa {
+                Option::Some(ref_api) => match win_udp_recv_from(in ref_api, s, inout dst) { Result::Ok((n, a)) => Result::Ok((n, n > dst.len(), a)), Result::Err(e) => Result::Err(e) },
                 Option::None => Result::Err(io_error(invalid_input(), 0)),
             };
             resume(res, sink table)

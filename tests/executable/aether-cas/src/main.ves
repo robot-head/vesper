@@ -1,8 +1,14 @@
 // The snapshot map, the CAS page source and the hot-set bundles of
 // `@vesper/aether-cas` over a store in a scratch directory. The exit status is
 // the number of the first check that does not hold, or 0.
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper/cas-fs::{HostCasFs, with_host_cas_fs};
+use @vesper/aether-artifact-host::{HostArtifactIo, with_host_artifact_io};
+use @vesper-std/io::{Fs, Stdio};
+use @vesper/aether-artifact-host::ArtifactIo;
+use @vesper/cas-fs::CasFs;
 use @vesper/ffi::{c_str};
-use @vesper-std/fs::sys::{
+use @vesper-std/io::fs_sys::{
     os_close,
     os_create_dir_mode,
     os_create_private,
@@ -125,7 +131,7 @@ fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
 }
 
 // A fresh store: `/tmp/aether-cas-test-<pid>-<n>`.
-fn scratch(n: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+fn scratch(n: u64) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs] {
     let mut path = text(in ROOT_PREFIX);
     push_decimal(inout path, widen_u64(wrapping_u32(StdFs::getpid())));
     path.push(BYTE_DASH);
@@ -142,7 +148,7 @@ fn scratch(n: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
     root
 }
 
-fn remove_tree(in path: Slice[u8]) eff [Ffi[StdFs]] {
+fn remove_tree(in path: Slice[u8]) eff [Fs, Stdio, CasFs] {
     let mut err: u64 = 0;
     let _ = os_remove_dir(in path, true, inout err);
 }
@@ -156,7 +162,7 @@ fn id_of(domain: u8, kind: u8, digest_byte: u8) -> ChunkSeq[u8] {
 
 // Stores `bytes` as an artifact blob and answers its id.
 fn put(in root: Slice[u8], in bytes: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let reply = store_put_blob(in root, false, ARTIFACT, in bytes);
     let mut id = ChunkSeq::new[u8]();
     if is_ok(in reply.as_slice()) {
@@ -446,7 +452,7 @@ fn resolve_fault(
     vm: u64,
     address: u64,
     inout page: Slice[u8],
-) -> u64 eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+) -> u64 eff [ArtifactIo, Ffi[Blake3]] {
     match map.resolve(in root, vm, address, inout page) {
         Result::Ok(_) => 0,
         Result::Err(RestoreError::Layout(fault)) => fault_number(fault),
@@ -454,7 +460,7 @@ fn resolve_fault(
     }
 }
 
-fn holes(inout failed: u64, in root: Slice[u8]) eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+fn holes(inout failed: u64, in root: Slice[u8]) eff [ArtifactIo, Ffi[Blake3]] {
     let mut input = snapshot_input();
     let pages = zeros_pages(1);
     private(inout input, 1, 0, 0, 4 *% PAGE_BYTES, in pages.as_slice());
@@ -520,7 +526,7 @@ fn two_pages() -> ChunkSeq[u8] {
     bytes
 }
 
-fn write_new(in path: Slice[u8], in data: Slice[u8], mode: u32) -> bool eff [Ffi[StdFs]] {
+fn write_new(in path: Slice[u8], in data: Slice[u8], mode: u32) -> bool eff [Fs, Stdio, CasFs] {
     let mut err: u64 = 0;
     let _ = os_remove_file(in path, inout err);
     err = 0;
@@ -534,7 +540,7 @@ fn write_new(in path: Slice[u8], in data: Slice[u8], mode: u32) -> bool eff [Ffi
 }
 
 fn read_only_pages(inout failed: u64, in root: Slice[u8])
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[ArtifactFile], Ffi[CasHost]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], ArtifactIo, Ffi[CasHost]] {
     let bytes = two_pages();
     let id = put(in root, in bytes.as_slice());
     let last = blob_of(in id.as_slice(), 2 *% PAGE_BYTES, PAGE_BYTES);
@@ -559,7 +565,7 @@ fn read_only_pages(inout failed: u64, in root: Slice[u8])
 }
 
 fn resolve_both(inout failed: u64, in root: Slice[u8], in map: SnapshotMap, last: SnapshotBlob)
-    eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    eff [ArtifactIo, Ffi[Blake3]] {
     let mut page = filled(PAGE_BYTES, 0);
     match map.resolve(in root, 1, 42, inout page.as_slice_mut()) {
         Result::Ok(found) => {
@@ -588,7 +594,7 @@ fn resolve_both(inout failed: u64, in root: Slice[u8], in map: SnapshotMap, last
 }
 
 fn slot_source(inout failed: u64, in root: Slice[u8], in map: SnapshotMap)
-    eff [Ffi[ArtifactFile], Ffi[Blake3]] {
+    eff [ArtifactIo, Ffi[Blake3]] {
     let unknown = fault_number(SnapshotFault::UnknownFault);
     check(inout failed, map.slot_pages(1, 0) == Option::Some(1), 90);
     check(inout failed, map.slot_pages(2, 0) == Option::Some(SPARSE_PAGES), 91);
@@ -695,7 +701,7 @@ fn made_fifo(in path: Slice[u8]) -> bool eff [Ffi[CasHost]] {
 
 // The blob behind the map is replaced with things a page read must refuse.
 fn refused_objects(inout failed: u64, in root: Slice[u8], in map: SnapshotMap, in path: Slice[u8])
-    eff [Ffi[StdFs], Ffi[ArtifactFile], Ffi[Blake3], Ffi[CasHost]] {
+    eff [Fs, Stdio, CasFs, ArtifactIo, Ffi[Blake3], Ffi[CasHost]] {
     let mut page = filled(PAGE_BYTES, 0);
     let good = two_pages();
     let ones = filled(2 *% PAGE_BYTES, 1);
@@ -884,7 +890,7 @@ fn store_number(error: HotStoreError) -> u64 {
 
 // The bundle id a persist produced, empty on a refusal.
 fn bundle_of(in root: Slice[u8], in map: SnapshotMap, in hot: HotSets) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     match persist_hot_sets(in root, false, in map, in hot) {
         Result::Ok(persisted) => {
             let PersistedHotSets { bundle, manifest: _ } = persisted;
@@ -895,7 +901,7 @@ fn bundle_of(in root: Slice[u8], in map: SnapshotMap, in hot: HotSets) -> ChunkS
 }
 
 fn persist_refusal(in root: Slice[u8], in map: SnapshotMap, in hot: HotSets) -> u64
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     match persist_hot_sets(in root, false, in map, in hot) {
         Result::Ok(_) => 0,
         Result::Err(error) => store_number(error),
@@ -903,7 +909,7 @@ fn persist_refusal(in root: Slice[u8], in map: SnapshotMap, in hot: HotSets) -> 
 }
 
 fn load_refusal(in root: Slice[u8], in bundle: Slice[u8], in map: SnapshotMap) -> u64
-    eff [Ffi[StdFs], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     match load_hot_sets(in root, in bundle, in map) {
         Result::Ok(_) => 0,
         Result::Err(error) => store_number(error),
@@ -915,7 +921,7 @@ fn loads(
     in bundle: Slice[u8],
     in map: SnapshotMap,
     in expected: HotSets,
-) -> bool eff [Ffi[StdFs], Ffi[Blake3]] {
+) -> bool eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     match load_hot_sets(in root, in bundle, in map) {
         Result::Ok(found) => same_sets(in found, in expected),
         Result::Err(_) => false,
@@ -931,7 +937,7 @@ fn with_map(
     snapshot_map(snapshot(in id, vm, host, change), default_limits())
 }
 
-fn round_trip(inout failed: u64, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+fn round_trip(inout failed: u64, in root: Slice[u8]) eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let blob = four_pages();
     let id = put(in root, in blob.as_slice());
     match (with_map(in id.as_slice(), 1, HOST_A, 0), with_map(in id.as_slice(), 99, HOST_B, 0)) {
@@ -1005,7 +1011,7 @@ fn round_trip(inout failed: u64, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[CasSys
 
 // One page identity, then one guest range, differ.
 fn foreign(inout failed: u64, in root: Slice[u8], in id: Slice[u8], in bundle: Slice[u8])
-    eff [Ffi[StdFs], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     for change in 1..3 {
         match with_map(in id, 1, HOST_A, change) {
             Result::Ok(other) => check(
@@ -1045,7 +1051,7 @@ impl Entries {
     }
 
     fn store(in self, in root: Slice[u8]) -> ChunkSeq[u8]
-        eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+        eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
         let order = words(0, self.ends.len(), 1);
         let encoding = tree_encode_into(
             in self.names.as_slice(),
@@ -1077,7 +1083,7 @@ fn one_child(
     size: u64,
     in manifest: Slice[u8],
     length: u64,
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let mut tree = entries();
     tree.add(in name, FILE_ENTRY, in child, size);
     let entry = "manifest";
@@ -1086,7 +1092,7 @@ fn one_child(
 }
 
 fn malformed(inout failed: u64, in root: Slice[u8], in map: SnapshotMap)
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     match snapshot_manifest(in map) {
         Option::None => check(inout failed, false, 150),
         Option::Some(bytes) => {
@@ -1202,7 +1208,7 @@ fn children(
     in manifest: Slice[u8],
     length: u64,
     in nothing: Slice[u8],
-) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+) eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let name = "manifest";
     let mut directory = entries();
     directory.add(in name, TREE_ENTRY, in nothing, 0);
@@ -1239,7 +1245,7 @@ fn children(
 }
 
 // Slot ids whose entry names sort differently from the ids.
-fn name_order(inout failed: u64, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+fn name_order(inout failed: u64, in root: Slice[u8]) eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let mut input = snapshot_input();
     let pages = zeros_pages(1);
     for slot in 0..11 {
@@ -1288,7 +1294,11 @@ fn long_manifest(inout failed: u64) {
     }
 }
 
-fn main() -> i64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[ArtifactFile], Ffi[CasHost]] {
+fn main() -> i64 eff [HostFs, HostCasFs, HostArtifactIo, Ffi[Blake3], Ffi[CasHost]] {
+    with_host_stdio(|| -> i64 eff [Stdio, HostFs, HostCasFs, HostArtifactIo, Ffi[Blake3], Ffi[CasHost]] { with_host_fs(|| -> i64 eff [Stdio, Fs, HostCasFs, HostArtifactIo, Ffi[Blake3], Ffi[CasHost]] { with_host_cas_fs(|| -> i64 eff [Stdio, Fs, CasFs, HostArtifactIo, Ffi[Blake3], Ffi[CasHost]] { with_host_artifact_io(|| -> i64 eff [Stdio, Fs, CasFs, ArtifactIo, Ffi[Blake3], Ffi[CasHost]] { vesper_main_body() }) }) }) })
+}
+
+fn vesper_main_body() -> i64 eff [Fs, Stdio, CasFs, Ffi[Blake3], ArtifactIo, Ffi[CasHost]] {
     let mut failed: u64 = 0;
     layouts(inout failed);
     long_manifest(inout failed);

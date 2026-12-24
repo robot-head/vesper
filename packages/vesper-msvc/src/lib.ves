@@ -7,6 +7,7 @@
 // newest installation with the x64 C++ tools; its newest MSVC toolset
 // holds `link.exe` and the C runtime libraries, and the newest Windows 10
 // SDK that has the static UCRT holds `ucrt` and `um`.
+use @vesper-std/io::{Env, Fs, Process};
 use @vesper/driver::{
     msvc_install_path_len,
     msvc_lib_value,
@@ -15,10 +16,10 @@ use @vesper/driver::{
     windows_lld_link_candidates_nul,
     windows_tool_candidates_nul,
 };
-use @vesper-std/env::var_bytes;
-use @vesper-std/fs::{IoError, is_file_path};
-use @vesper-std/fs::walk::{entry_count, entry_end, entry_start, list_dir_path};
-use @vesper-std/process::{
+use @vesper-std/io::env::var_bytes;
+use @vesper-std/io::fs::{IoError, is_file_path};
+use @vesper-std/io::walk::{entry_count, entry_end, entry_start, list_dir_path};
+use @vesper-std/io::process::{
     ProcCommand,
     arg_bytes,
     capture,
@@ -99,7 +100,7 @@ fn joined(in a: Slice[u8], in middle: Str, in b: Slice[u8]) -> ChunkSeq[u8] {
 
 // The newest child directory of `dir` that holds the file `marker` (a
 // path with a leading `\`), or empty.
-fn newest_child(in dir: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn newest_child(in dir: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u8] eff [Fs, Stdio] {
     let mut best: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let listing = handle Fail[IoError] in {
         Option::Some(list_dir_path(in dir))
@@ -127,7 +128,7 @@ fn newest_child(in dir: Slice[u8], in marker: Slice[u8]) -> ChunkSeq[u8] eff [Ff
 
 // The newest Visual Studio installation with the x64 C++ tools, from
 // `vswhere.exe` under `program_files`, or empty.
-fn installation(in program_files: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn installation(in program_files: Slice[u8]) -> ChunkSeq[u8] eff [Fs, Stdio, Process] {
     let vswhere = joined(in program_files, in "", in VSWHERE.as_bytes());
     let mut none: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !is_file_path(in vswhere.as_slice()) {
@@ -190,7 +191,7 @@ fn include_value(
 // The x64 `link.exe` and its environment from the newest installed
 // Visual Studio with the x64 C++ tools and a Windows 10 SDK, when `needed`
 // (else nothing is looked up and `found` is false).
-pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Fs, Stdio, Env, Process] {
     let mut tools = MsvcTools {
         found: false,
         link: ChunkSeq::new[u8](),
@@ -248,18 +249,18 @@ pub fn find_msvc_if(needed: bool) -> MsvcTools eff [Ffi[StdFs], Ffi[StdEnv], Ffi
 // The first `lld-link` (then `lld-link.exe`) file on `PATH`, or empty: what
 // `Linker::find` tries before the Visual Studio installation. `windows_host`
 // picks how `PATH` splits (`;` on Windows, `:` elsewhere).
-pub fn find_lld_link(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn find_lld_link(windows_host: bool) -> ChunkSeq[u8] eff [Fs, Stdio, Env] {
     find_in_path_with(windows_host, in "lld-link".as_bytes(), true)
 }
 
 // The first `<name>` (then `<name>.exe`) file on `PATH`, or empty.
 pub fn find_on_path(in name: Slice[u8], windows_host: bool) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    eff [Fs, Stdio, Env] {
     find_in_path_with(windows_host, in name, false)
 }
 
 fn find_in_path_with(windows_host: bool, in name: Slice[u8], lld: bool) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    eff [Fs, Stdio, Env] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let path_env = match var_bytes(in PATH_VARIABLE) {
         Option::Some(v) => v,
@@ -292,7 +293,7 @@ fn find_in_path_with(windows_host: bool, in name: Slice[u8], lld: bool) -> Chunk
 
 // Whether the caller already has `LIB` set (a developer shell, or a build
 // that chose its own library paths): then no Visual Studio is looked up.
-pub fn has_lib_env() -> bool eff [Ffi[StdEnv]] {
+pub fn has_lib_env() -> bool eff [Env] {
     match var_bytes(in LIB_VARIABLE) {
         Option::Some(_) => true,
         Option::None => false,
@@ -302,7 +303,7 @@ pub fn has_lib_env() -> bool eff [Ffi[StdEnv]] {
 // Give `command` the `LIB` and `PATH` of `tools` (found by `find_msvc_if`),
 // the linker's directory ahead of the caller's own `PATH`.
 pub fn apply_library_environment(sink command: ProcCommand, in tools: MsvcTools) -> ProcCommand
-    eff [Ffi[StdEnv]] {
+    eff [Env] {
     let mut command = command;
     env_bytes(inout command, in LIB_VARIABLE, in tools.lib.as_slice());
     let old = var_bytes(in PATH_VARIABLE);
@@ -317,7 +318,7 @@ pub fn apply_library_environment(sink command: ProcCommand, in tools: MsvcTools)
 // Give `command` the environment a `cl.exe` run needs: what
 // `apply_library_environment` sets, and `INCLUDE`.
 pub fn apply_compile_environment(sink command: ProcCommand, in tools: MsvcTools) -> ProcCommand
-    eff [Ffi[StdEnv]] {
+    eff [Env] {
     let mut command = apply_library_environment(sink command, in tools);
     env_bytes(inout command, in INCLUDE_VARIABLE, in tools.include.as_slice());
     command

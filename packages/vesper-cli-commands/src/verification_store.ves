@@ -1,3 +1,4 @@
+use @vesper-std/io::{Env, Fs, Process, Stdio};
 use @vesper-std/sugar::guard;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/verify-source::component_cache::{
@@ -9,8 +10,8 @@ use @vesper/verify-source::component_cache::{
 use @vesper/verify-source::replay::{Capture, DeferredReplay, Witness, deferred};
 // Native verification's content-addressed objects and source lookup records.
 // The index is a hint. Both the object digest and every proof are checked.
-use @vesper-std/env::{var_bytes, os, os_windows};
-use @vesper-std/fs::{IoError, create_dir_all_path, read_nofollow_limit, replace_path};
+use @vesper-std/io::env::{var_bytes, os, os_windows};
+use @vesper-std/io::fs::{IoError, create_dir_all_path, read_nofollow_limit, replace_path};
 use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes, digest_hex};
 use @vesper/coma::contract::{DEFINITIONS_ONLY, REFUTED, UNCERTIFIED, UNKNOWN, VERIFIED};
 use @vesper/coma::receipt_stream::{
@@ -41,7 +42,7 @@ const SECOND_WORD: u64 = DIGEST_WORD_BYTES;
 const THIRD_WORD: u64 = SECOND_WORD + DIGEST_WORD_BYTES;
 const FOURTH_WORD: u64 = THIRD_WORD + DIGEST_WORD_BYTES;
 const RECEIPT_DIRECTORY: Str = "verification-v1";
-fn read(in path: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn read(in path: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fs, Stdio] {
     handle Fail[IoError] in {
         let f = read_nofollow_limit(in path, limit +% 1);
         if f.id.regular && f.id.size <= limit && f.id.size == f.bytes.len() {
@@ -61,7 +62,7 @@ fn named(in dir: Slice[u8], hash: Digest, windows: bool) -> ChunkSeq[u8] {
     join(in dir, in name.as_bytes(), windows)
 }
 
-fn read_id(in record: Slice[u8]) -> Option[Digest] eff [Ffi[StdFs]] {
+fn read_id(in record: Slice[u8]) -> Option[Digest] eff [Fs, Stdio] {
     let id = read(in record, DIGEST_SIZE);
     if id.len() != DIGEST_SIZE {
         return Option::None;
@@ -76,7 +77,7 @@ fn read_id(in record: Slice[u8]) -> Option[Digest] eff [Ffi[StdFs]] {
 }
 
 fn load(in dir: Slice[u8], in record: Slice[u8], windows: bool, limit: u64) -> ChunkSeq[u8]
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     guard let Option::Some(digest) = read_id(in record) else {
         return ChunkSeq::new[u8]();
     };
@@ -95,7 +96,7 @@ pub fn verify_in_store(
     in store: Slice[u8],
     windows: bool,
     inout hits: u64,
-) -> Report eff [Ffi[StdFs]] {
+) -> Report eff [Fs, Stdio] {
     let mut capture = Capture::Disabled;
     let mut policy = empty_trust();
     let mut replay = deferred(false);
@@ -128,7 +129,7 @@ struct Cache {
 }
 
 fn open_cache(in source: Str, budget: u64, in store: Slice[u8], windows: bool) -> Cache
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     let root = join(in store, in RECEIPT_DIRECTORY.as_bytes(), windows);
     let indexes = join(in root.as_slice(), in "inputs".as_bytes(), windows);
     let objects = join(in root.as_slice(), in "objects".as_bytes(), windows);
@@ -165,7 +166,7 @@ fn open_cache(in source: Str, budget: u64, in store: Slice[u8], windows: bool) -
     }
 }
 
-fn finish(in cache: Cache, budget: u64, in outcome: Report, inout hits: u64) eff [Ffi[StdFs]] {
+fn finish(in cache: Cache, budget: u64, in outcome: Report, inout hits: u64) eff [Fs, Stdio] {
     hits = cache.tape.hits;
     if outcome.status != VERIFIED {
         return;
@@ -178,7 +179,7 @@ fn finish(in cache: Cache, budget: u64, in outcome: Report, inout hits: u64) eff
 }
 
 fn finish_at(in paths: Paths, in tape: Receipts, in batch: Batch, budget: u64, inout hits: u64)
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     if tape.complete
         && tape.output.len() > 0
         && !tape.output.as_slice().eq(in tape.input.as_slice())
@@ -284,7 +285,7 @@ fn timed_batch(
     inout capture: Capture,
     inout policy: TrustPolicy,
     inout replay: DeferredReplay,
-) -> Report eff [Ffi[StdProcess]] {
+) -> Report eff [Process] {
     swap(inout cache.batch.trust_policy, inout policy);
     swap(inout cache.batch.replay, inout replay);
     let mut report = file_report_with_batch(
@@ -361,13 +362,13 @@ fn timed_witness(
     budget: u64,
     prepass_ms: u64,
     checked: Option[Report],
-) -> Option[Witness] eff [Ffi[StdProcess]] {
+) -> Option[Witness] eff [Process] {
     let mut deadline = super::replay_clock::start_budget(prepass_ms)?;
     let mut prepared = replay_post_plan(in checks, budget, checked)?;
     super::replay_clock::complete_before(inout prepared, inout deadline)
 }
 
-fn write_id(in dir: Slice[u8], in file: Slice[u8], digest: Digest) eff [Ffi[StdFs], Fail[IoError]] {
+fn write_id(in dir: Slice[u8], in file: Slice[u8], digest: Digest) eff [Fs, Stdio, Fail[IoError]] {
     let mut id = ChunkSeq::new[u8]();
     digest_bytes(digest, inout id);
     create_dir_all_path(in dir);
@@ -380,7 +381,7 @@ fn publish(
     in indexes: Slice[u8],
     in index: Slice[u8],
     windows: bool,
-) eff [Ffi[StdFs], Fail[IoError]] {
+) eff [Fs, Stdio, Fail[IoError]] {
     let digest = blake3(in tape.output.as_slice());
     let blob = named(in objects, digest, windows);
     create_dir_all_path(in objects);
@@ -388,13 +389,13 @@ fn publish(
     write_id(in indexes, in index, digest);
 }
 
-pub fn verify_source(in source: Str, budget: u64) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn verify_source(in source: Str, budget: u64) -> Report eff [Fs, Stdio, Env] {
     let mut capture = Capture::Disabled;
     verify_source_capture(in source, budget, inout capture)
 }
 
 pub fn verify_source_capture(in source: Str, budget: u64, inout capture: Capture) -> Report
-    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    eff [Fs, Stdio, Env] {
     let mut policy = empty_trust();
     verify_source_with_trust(in source, budget, inout capture, inout policy)
 }
@@ -404,7 +405,7 @@ pub fn verify_source_with_trust(
     budget: u64,
     inout capture: Capture,
     inout policy: TrustPolicy,
-) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+) -> Report eff [Fs, Stdio, Env] {
     let mut replay = deferred(false);
     verify_source_with_plan(in source, budget, inout capture, inout policy, inout replay)
 }
@@ -415,7 +416,7 @@ pub fn verify_source_with_plan(
     inout capture: Capture,
     inout policy: TrustPolicy,
     inout replay: DeferredReplay,
-) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
+) -> Report eff [Fs, Stdio, Env] {
     let mut cache = open_default(in source, budget);
     let outcome = check_batch(
         in source,
@@ -436,7 +437,7 @@ pub fn verify_source_with_prepass(
     inout capture: Capture,
     inout policy: TrustPolicy,
     inout replay: DeferredReplay,
-) -> Report eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> Report eff [Fs, Stdio, Env, Process] {
     let scratch = stage2_heap_mark();
     let mut cache = open_default(in source, budget);
     let mut checked_capture = capture;
@@ -570,7 +571,7 @@ fn certify_tape(
     in axioms: ChunkSeq[Digest],
     in pins: ChunkSeq[Digest],
     inout checked: bool,
-) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv]] {
+) -> bool eff [Process, Fs, Stdio, Env] {
     if !tape.complete {
         return false;
     }
@@ -588,7 +589,7 @@ fn certify_tape(
 }
 
 fn certified(in cache: Cache, in policy: TrustPolicy) -> bool
-    eff [Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv]] {
+    eff [Process, Fs, Stdio, Env] {
     if policy.denied != Option::None {
         return false;
     }
@@ -608,7 +609,7 @@ fn certified(in cache: Cache, in policy: TrustPolicy) -> bool
     checked
 }
 
-fn open_default(in source: Str, budget: u64) -> Cache eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn open_default(in source: Str, budget: u64) -> Cache eff [Fs, Stdio, Env] {
     let windows = os() == os_windows();
     match default_store(windows) {
         Option::Some(store) => open_cache(in source, budget, in store.as_slice(), windows),
@@ -621,7 +622,7 @@ fn open_default(in source: Str, budget: u64) -> Cache eff [Ffi[StdFs], Ffi[StdEn
 }
 
 // `~/.vesper`, the directory the tools keep their state in.
-fn vesper_home(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+fn vesper_home(windows: bool) -> Option[ChunkSeq[u8]] eff [Env] {
     let name = if windows { "USERPROFILE" } else { "HOME" };
     guard let Option::Some(home) = var_bytes(in name) else {
         return Option::None;
@@ -632,7 +633,7 @@ fn vesper_home(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     Option::Some(join(in home.as_slice(), in ".vesper".as_bytes(), windows))
 }
 
-pub fn default_store(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+pub fn default_store(windows: bool) -> Option[ChunkSeq[u8]] eff [Env] {
     guard let Option::Some(root) = vesper_home(windows) else {
         return Option::None;
     };
@@ -646,7 +647,7 @@ const NO_TEST_CACHE: Str = "VESPER_NO_TEST_CACHE";
 
 // The directory of the `vesper test` verdict cache, none when the cache is
 // off.
-pub fn test_verdict_dir(windows: bool) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+pub fn test_verdict_dir(windows: bool) -> Option[ChunkSeq[u8]] eff [Env] {
     if let Option::Some(off) = var_bytes(in NO_TEST_CACHE) {
         if !off.is_empty() {
             return Option::None;

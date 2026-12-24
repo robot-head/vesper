@@ -9,9 +9,10 @@
 // The linker runs through @vesper-std/process. Every other command, and
 // arguments that are not UTF-8, go back to the caller (`main_code`
 // returns `delegate()`).
+use @vesper-std/io::{Env, Fs, Process};
 use @vesper/driver-front::host::{HostSession, dh_close, dh_commands_answered};
-use @vesper-std/env::{os, os_linux, os_macos, os_name, os_windows, var_bytes};
-use @vesper-std/fs::{
+use @vesper-std/io::env::{os, os_linux, os_macos, os_name, os_windows, var_bytes};
+use @vesper-std/io::fs::{
     IoError,
     arch_name,
     kind_file,
@@ -22,8 +23,8 @@ use @vesper-std/fs::{
     replace_path,
     write_path,
 };
-use @vesper-std/fs::walk::{entry_count, entry_end, entry_join, entry_kind, entry_start, walk_path};
-use @vesper-std/process::{
+use @vesper-std/io::walk::{entry_count, entry_end, entry_join, entry_kind, entry_start, walk_path};
+use @vesper-std/io::process::{
     ProcCommand,
     arg_bytes as proc_arg,
     command_path,
@@ -123,15 +124,7 @@ use @vesper/driver-front::world::{
 // (`delegate()`) the commands it does not answer; the stats switch counts
 // the ones it answers (`VESPER_HYBRID_STATS=1`).
 fn commands(in args: Args) -> i64
-    eff [
-        Ffi[StdFs],
-        Ffi[StdProcess],
-        Ffi[StdEnv],
-        Ffi[Blake3],
-        Ffi[HybridCommands],
-        Ffi[CodegenProgress],
-        Ffi[EbpfSys]
-    ] {
+    eff [Fs, Stdio, Process, Env, Ffi[Blake3], Ffi[HybridCommands], Ffi[CodegenProgress], Ffi[EbpfSys]] {
     let code = run_command(in args);
     if code != delegate() {
         dh_commands_answered();
@@ -142,15 +135,7 @@ fn commands(in args: Args) -> i64
 // `main` for the compile commands: the process exit code, or
 // `delegate()`.
 pub fn main_code() -> i64
-    eff [
-        Ffi[StdFs],
-        Ffi[StdProcess],
-        Ffi[StdEnv],
-        Ffi[Blake3],
-        Ffi[HybridCommands],
-        Ffi[CodegenProgress],
-        Ffi[EbpfSys]
-    ] {
+    eff [Fs, Stdio, Process, Env, Ffi[Blake3], Ffi[HybridCommands], Ffi[CodegenProgress], Ffi[EbpfSys]] {
     match open_compile() {
         Opened::OpenedCommand(args) => commands(in args),
         Opened::OpenedDone(code) => code,
@@ -167,7 +152,7 @@ pub fn main_code() -> i64
 // (@vesper/driver-front) through the check, then the backend it leaves the
 // command to.
 fn drive(inout s: HostSession, in o: Options) -> i64
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[CodegenProgress]] {
+    eff [Fs, Stdio, Process, Env, Ffi[CodegenProgress]] {
     let c = o.command;
     let (source, held) = match drive_front(inout s, in o) {
         FrontEnd::FrontDone(code) => return code,
@@ -234,7 +219,7 @@ fn is_non_root_source(in name: Slice[u8]) -> bool {
 // refused. The Vesper build reads the root module only, so it leaves these
 // packages (and any package whose files cannot be listed or read) to the
 // session's `LibBuild` pass, which reports them.
-fn directives_outside_root(in input: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn directives_outside_root(in input: Slice[u8]) -> bool eff [Fs, Stdio] {
     let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
     dir.extend(in input);
     dir.push(47);
@@ -270,7 +255,7 @@ fn directives_outside_root(in input: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // `--target-features`, both optimizers on or both off (`--no-opt`), and
 // the `--instance` specs. True when the outputs were written and the
 // summary printed; false leaves the whole build to `LibBuild`.
-fn lib_build_vesper(in o: Options) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CodegenProgress]] {
+fn lib_build_vesper(in o: Options) -> bool eff [Fs, Stdio, Env, Ffi[CodegenProgress]] {
     if o.split_optimize || o.optimize != o.ast_optimize {
         return false;
     }
@@ -363,7 +348,7 @@ const HYBRID_STATS: Str = "VESPER_HYBRID_STATS";
 
 // The stats line on stderr at `VESPER_HYBRID_STATS`: the library built
 // in Vesper, or left to `LibBuild` with its reason number.
-fn lib_build_stats(in library: Slice[u8], declined: u64) eff [Ffi[StdEnv], Ffi[StdFs]] {
+fn lib_build_stats(in library: Slice[u8], declined: u64) eff [Env, Fs, Stdio] {
     match var_bytes(in HYBRID_STATS) {
         Option::Some(_) => (),
         Option::None => return,
@@ -389,7 +374,7 @@ fn lib_build_stats(in library: Slice[u8], declined: u64) eff [Ffi[StdEnv], Ffi[S
 }
 
 fn build(inout s: HostSession, in o: Options, in source: Slice[u8], held: bool) -> i64
-    eff [Ffi[CodegenProgress], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[CodegenProgress], Fs, Stdio, Process, Env] {
     // The direct verified code generator (§42).
     if has(in o, slot_codegen()) {
         if !is(in o, slot_codegen(), in "verified") {
@@ -481,7 +466,7 @@ const MOLD_FLAG: Str = "-fuse-ld=mold";
 const LLD_FLAG: Str = "-fuse-ld=lld";
 const WILD_FLAG: Str = "-fuse-ld=wild";
 
-fn supports_linker(in flag: Str) -> bool eff [Ffi[StdProcess]] {
+fn supports_linker(in flag: Str) -> bool eff [Process] {
     let mut probe = command_path(in DEFAULT_LINKER.as_bytes());
     proc_arg(inout probe, in flag.as_bytes());
     proc_arg(inout probe, in "-Wl,--version".as_bytes());
@@ -504,7 +489,7 @@ fn link(
     in object: Slice[u8],
     in path: Slice[u8],
     default_driver: bool,
-) -> u64 eff [Ffi[StdProcess]] {
+) -> u64 eff [Process] {
     let mut command = command_path(in linker);
     if default_driver {
         let platform = os();
@@ -525,7 +510,7 @@ fn link(
 }
 
 pub fn link_with(in linker: Slice[u8], in object: Slice[u8], in path: Slice[u8], libm: bool) -> u64
-    eff [Ffi[StdProcess]] {
+    eff [Process] {
     link_object(command_path(in linker), in object, in path, libm)
 }
 
@@ -534,7 +519,7 @@ fn link_object(
     in object: Slice[u8],
     in path: Slice[u8],
     libm: bool,
-) -> u64 eff [Ffi[StdProcess]] {
+) -> u64 eff [Process] {
     let mut c = command;
     proc_arg(inout c, in object);
     proc_arg(inout c, in "-o".as_bytes());
@@ -564,7 +549,7 @@ fn link_object(
 // pass, which reports them.
 const WASM_MISSING_ENTRY: i64 = 2;
 
-fn wasm_missing_entry(in o: Options) -> i64 eff [Ffi[StdFs]] {
+fn wasm_missing_entry(in o: Options) -> i64 eff [Fs, Stdio] {
     let entry = value(in o, slot_entry());
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in "wasm32-wasip2: entry: unknown entry function '".as_bytes());
@@ -573,7 +558,7 @@ fn wasm_missing_entry(in o: Options) -> i64 eff [Ffi[StdFs]] {
     error(in message.as_slice())
 }
 
-fn wasm_invalid_host_capability(in name: Slice[u8], in signature: Str) -> i64 eff [Ffi[StdFs]] {
+fn wasm_invalid_host_capability(in name: Slice[u8], in signature: Str) -> i64 eff [Fs, Stdio] {
     let message = fmt{
         new;
         write_str(in "wasm32-wasip2: entry: host capability "),
@@ -605,7 +590,7 @@ fn wasm_unix_stage_prefix(in path: Slice[u8], file_start: u64) -> ChunkSeq[u8] {
     prefix
 }
 
-fn wasm_temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+fn wasm_temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Fs, Stdio] {
     let pid = widen_u64(process_id());
     fmt{
         new;
@@ -620,7 +605,7 @@ fn wasm_temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 // diagnostic.
 const WASM_WRAP_DECLINED: Str = "wasm32-wasip2: internal: the Vesper component encoder declined this module";
 
-fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
+fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Fs, Stdio] {
     let r = step(inout s, step_wasm_input());
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -766,7 +751,7 @@ const EBPF_WORD_BYTES: u64 = 8;
 // checked input. Vesper reports the diagnostics or builds the ELF. `source`
 // is a standalone file's text, which the session reads the program from (a
 // package's is the session's own).
-fn ebpf_build(inout s: HostSession, in o: Options, in source: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+fn ebpf_build(inout s: HostSession, in o: Options, in source: Slice[u8]) -> i64 eff [Fs, Stdio] {
     let r = step_with(inout s, step_ebpf_input(), in source);
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -817,7 +802,7 @@ fn ebpf_build(inout s: HostSession, in o: Options, in source: Slice[u8]) -> i64 
     0
 }
 
-fn ebpf_source_error(inout message: ChunkSeq[u8], in fields: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+fn ebpf_source_error(inout message: ChunkSeq[u8], in fields: Slice[u8]) -> i64 eff [Fs, Stdio] {
     let count = word_at(in fields, 0);
     let mut at = EBPF_WORD_BYTES;
     message.extend(in ": source has ".as_bytes());
@@ -836,7 +821,7 @@ fn ebpf_source_error(inout message: ChunkSeq[u8], in fields: Slice[u8]) -> i64 e
     error(in message.as_slice())
 }
 
-fn ebpf_path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+fn ebpf_path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Fs, Stdio] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in path);
     line.extend(in ": ".as_bytes());
@@ -855,7 +840,7 @@ fn is_windows_target(in o: Options) -> bool {
 }
 
 // Remove the object file: 0, or the exit code of the error.
-fn remove(in s: HostSession, in object: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+fn remove(in s: HostSession, in object: Slice[u8]) -> i64 eff [Fs, Stdio] {
     let path = match String::from_utf8(in object) {
         Option::Some(p) => p,
         Option::None => String::new(),
@@ -877,7 +862,7 @@ fn remove(in s: HostSession, in object: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
 // `vesper run`: the entry's checks over the world the driver holds, then
 // the evaluator (the pass prints the value).
 fn run(inout s: HostSession, in o: Options, in source: Slice[u8], held: bool) -> i64
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio] {
     let r = world_decls(inout s, in source, held);
     if is_failure(r) {
         return pass_failed(in s, r);

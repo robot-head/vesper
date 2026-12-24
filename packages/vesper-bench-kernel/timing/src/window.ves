@@ -3,6 +3,7 @@
 // native backend takes only one-word handler state and no foreign call while a
 // linear continuation is live, and a host needs both. Callbacks use host error
 // IDs, so error formatting and native resources stay outside the timed interval.
+use @vesper-std/io::Process;
 use @vesper/bench::{PortError, Sample, fold_epoch, layout_offset_bytes, validate_config};
 use @vesper/bench::stats::Limit;
 use @vesper/tool-bench-kit::{Arm, Completion, Config, Failure, Invocation, Report};
@@ -13,7 +14,7 @@ pub const FIRST_CANDIDATE: u64 = 1;
 pub const SECOND_CANDIDATE: u64 = 2;
 
 pub trait WindowHost {
-    fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]];
+    fn now(inout self) -> Option[u64] eff [Process];
     fn before_window(inout self, invocation: Invocation, count: u64) -> Option[u64]
         eff [Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Ffi[BenchImage]];
     fn invoke(inout self, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]];
@@ -33,7 +34,7 @@ fn duration(start: Option[u64], stop: Option[u64]) -> Option[u64] {
 }
 
 fn check_budget[H: WindowHost](inout host: H, start: Option[u64], limit: u64) -> u64
-    eff [Ffi[StdProcess], Fail[PortError]] {
+    eff [Process, Fail[PortError]] {
     let stop = host.now();
     let elapsed = match duration(start, stop) {
         Option::None => Fail::raise(PortError::ClockOverflow),
@@ -46,7 +47,7 @@ fn check_budget[H: WindowHost](inout host: H, start: Option[u64], limit: u64) ->
 }
 
 fn window[H: WindowHost](inout host: H, inv: Invocation, count: u64) -> Result[Completion, Failure]
-    eff [Ffi[StdProcess], Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
+    eff [Process, Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
     if let Option::Some(error) = host.before_window(inv, count) {
         return Result::Err(Failure::Before(inv, error));
     }
@@ -78,14 +79,7 @@ fn window[H: WindowHost](inout host: H, inv: Invocation, count: u64) -> Result[C
 }
 
 pub fn run_abba[H: WindowHost](inout host: H, config: Config) -> Result[Report, Failure]
-    eff [
-        Ffi[StdProcess],
-        Ffi[BenchImage],
-        Ffi[perf_sys],
-        Ffi[pmc_sys],
-        Ffi[KpcSys],
-        Fail[PortError]
-    ] {
+    eff [Process, Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Fail[PortError]] {
     let calls = validate_config(
         config.epochs,
         config.warmup_epochs,
@@ -198,7 +192,7 @@ test {
     }
 
     impl WindowHost for ScriptedClock {
-        fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        fn now(inout self) -> Option[u64] eff [Process] {
             Option::Some(self.clock)
         }
 
@@ -224,7 +218,7 @@ test {
 
     @test
     fn measures_both_arms_and_excludes_warmup() -> bool
-        eff [Ffi[StdProcess], Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
+        eff [Process, Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
         let mut host = ScriptedClock { clock: 0 };
         let ok = handle Fail[PortError] in {
             match run_abba(inout host, sample_config()) {
@@ -248,7 +242,7 @@ test {
     }
 
     impl WindowHost for FailingSecondCall {
-        fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        fn now(inout self) -> Option[u64] eff [Process] {
             Option::None
         }
 
@@ -275,7 +269,7 @@ test {
 
     @test
     fn callback_failure_still_finishes_observation_and_keeps_both_errors() -> bool
-        eff [Ffi[StdProcess], Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
+        eff [Process, Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
         let mut host = FailingSecondCall { calls: 0 };
         let ok = match window(inout host, first_invocation(), 3) {
             Result::Err(Failure::Callback(done, primary, secondary)) => {
@@ -297,7 +291,7 @@ test {
     }
 
     impl WindowHost for RefusingHost {
-        fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        fn now(inout self) -> Option[u64] eff [Process] {
             self.touched = true;
             Option::None
         }
@@ -321,7 +315,7 @@ test {
 
     @test
     fn refused_observation_never_starts_a_clock_or_a_callback() -> bool
-        eff [Ffi[StdProcess], Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
+        eff [Process, Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
         let mut host = RefusingHost { touched: false };
         let ok = match window(inout host, first_invocation(), 3) {
             Result::Err(Failure::Before(inv, error)) => error == 11 && inv.warmup,
@@ -343,7 +337,7 @@ test {
     }
 
     impl WindowHost for StalledClock {
-        fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        fn now(inout self) -> Option[u64] eff [Process] {
             Option::Some(0)
         }
 
@@ -365,7 +359,7 @@ test {
 
     @test
     fn clock_stall_is_allowed_only_during_warmup() -> bool
-        eff [Ffi[StdProcess], Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
+        eff [Process, Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
         let mut host = StalledClock { windows: 0 };
         let ok = handle Fail[PortError] in {
             match run_abba(inout host, sample_config()) {

@@ -20,9 +20,13 @@
 // a script
 // runs through the launcher (script.ves). A command that is not the
 // compiler's runs its `vesper-<tool>`.
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/process::{HostProcess, with_host_process};
+use @vesper-std/io::{Env, Fs, Process, Stdio};
 use @vesper/driver::{Args, args_new, args_push, eq};
-use @vesper-std/env::{arg_bytes, arg_count, os_name, var_bytes};
-use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
+use @vesper-std/io::env::{arg_bytes, arg_count, os_name, var_bytes};
+use @vesper-std/io::fs::{IoError, arch_name, write_stderr, write_stdout};
 use @vesper/cli-commands::{Ascii, PrintFailed, byte_at, delegate, print_panic};
 use @vesper/cli-commands::fmt::run_fmt;
 use @vesper/cli-commands::graph::run_graph;
@@ -118,7 +122,7 @@ const ARG_MIGRATE_MODE: u64 = 2;
 const ARG_MIGRATE_FILE: u64 = 3;
 const ARG_MIGRATE_WRITE: u64 = 4;
 
-fn arg(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+fn arg(i: u64) -> ChunkSeq[u8] eff [Env] {
     match arg_bytes(i) {
         Option::Some(a) => a,
         Option::None => ChunkSeq::new[u8](),
@@ -129,7 +133,7 @@ fn is_help(in option: Slice[u8]) -> bool {
     eq(in option, in "--help") || eq(in option, in "-h")
 }
 
-fn migration_error(in message: Slice[u8]) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
+fn migration_error(in message: Slice[u8]) -> Option[u64] eff [Fs, Stdio, Fail[IoError]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in ERROR_PREFIX.as_bytes());
     line.extend(in message);
@@ -139,7 +143,7 @@ fn migration_error(in message: Slice[u8]) -> Option[u64] eff [Ffi[StdFs], Fail[I
 }
 
 fn run_usage_migration(in path: Slice[u8], write: bool) -> Option[u64]
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Stdio, Fail[IoError]] {
     match migrate_usage_file(in path, write) {
         Result::Ok(output) => {
             if !write {
@@ -152,7 +156,7 @@ fn run_usage_migration(in path: Slice[u8], write: bool) -> Option[u64]
 }
 
 fn run_call_migration(in path: Slice[u8], write: bool) -> Option[u64]
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Stdio, Fail[IoError]] {
     match migrate_call_file(in path, write) {
         CallFile::CallMigrated(output) => {
             if !write {
@@ -166,7 +170,7 @@ fn run_call_migration(in path: Slice[u8], write: bool) -> Option[u64]
 }
 
 // The compiler's source migrations share an option shape.
-fn migration_options() -> Option[u64] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+fn migration_options() -> Option[u64] eff [Env, Fs, Stdio, Fail[IoError]] {
     let mode = arg(ARG_MIGRATE_MODE);
     let usage_modes = eq(in mode.as_slice(), in USAGE_MODES);
     let help = if eq(in mode.as_slice(), in CALL_MODES) {
@@ -202,7 +206,7 @@ fn migration_options() -> Option[u64] eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError
 }
 
 // `vesper: <command>: not yet ...` on stderr.
-fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+fn not_yet(in command: Slice[u8]) -> u64 eff [Fs, Stdio, Fail[IoError]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in ERROR_PREFIX.as_bytes());
     line.extend(in command);
@@ -215,7 +219,7 @@ fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // session cannot answer ends with its decline, and a failure prints as
 // `vesper` prints it.
 fn lsp_command() -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[IoError]] {
+    eff [Fs, Stdio, Env, Process, Ffi[HybridCommands], Fail[IoError]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match var_bytes(in LENS_BACKGROUND_ENV) {
         Option::Some(_) => err.extend(in lsp_declined().as_bytes()),
@@ -234,7 +238,7 @@ fn lsp_command() -> u64
 }
 
 // The arguments after the program name: the command, then its own.
-fn command_args() -> Args eff [Ffi[StdEnv]] {
+fn command_args() -> Args eff [Env] {
     let mut args = args_new();
     for i in ARG_COMMAND..arg_count() {
         let a = arg(i);
@@ -244,7 +248,7 @@ fn command_args() -> Args eff [Ffi[StdEnv]] {
 }
 
 // The arguments after the command's name.
-fn arguments_after_command() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+fn arguments_after_command() -> ChunkSeq[ChunkSeq[u8]] eff [Env] {
     let mut args: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     for i in (ARG_COMMAND +% 1)..arg_count() {
         let a = arg(i);
@@ -256,14 +260,7 @@ fn arguments_after_command() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
 // The engine command `name` (`DOC`, `FORGE`, `LINT` or `TEST`) over the
 // command's arguments `args`.
 fn run_engine(in name: Slice[u8], in args: Args) -> i64
-    eff [
-        Ffi[StdFs],
-        Ffi[StdEnv],
-        Ffi[StdProcess],
-        Ffi[HybridCommands],
-        Ffi[CodegenProgress],
-        Fail[PrintFailed]
-    ] {
+    eff [Fs, Stdio, Env, Process, Ffi[HybridCommands], Ffi[CodegenProgress], Fail[PrintFailed]] {
     if eq(in name, in DOC) {
         return run_doc(in args);
     }
@@ -279,7 +276,7 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
 // The exit status of the engine command `name`: a failed print panics
 // (@vesper/cli-commands::print_panic).
 fn engine_command(in name: Slice[u8]) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Ffi[CodegenProgress]] {
+    eff [Fs, Stdio, Env, Process, Ffi[HybridCommands], Ffi[CodegenProgress]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_engine(in name, in args)
@@ -295,7 +292,7 @@ fn engine_command(in name: Slice[u8]) -> u64
 // failed print panics, and a command handed back (`delegate`, as for an
 // argument that is not UTF-8) is not here yet.
 fn shared_command(in name: Slice[u8]) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], NativeEbpfSys, Fail[IoError]] {
+    eff [Fs, Stdio, Env, Process, Ffi[Blake3], NativeEbpfSys, Fail[IoError]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         if eq(in name, in FMT) {
@@ -332,7 +329,7 @@ fn shared_command(in name: Slice[u8]) -> u64
 
 // The exit status of `vesper tool-facts ...`: a failed print panics, and
 // a kind with no Vesper engine is not here yet.
-fn tool_facts_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+fn tool_facts_command() -> u64 eff [Fs, Stdio, Env, Process, Fail[IoError]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_tool_facts(in args)
@@ -349,7 +346,7 @@ fn tool_facts_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fa
 // The exit status of a command that is not the compiler's: an option is an
 // unknown command, and anything else runs its `vesper-<tool>` (or is
 // unknown).
-fn tool_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+fn tool_command(in name: Slice[u8]) -> u64 eff [Fs, Stdio, Env, Process] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         if !name.is_empty() && byte_at(in name, 0) == Ascii::Dash {
@@ -365,18 +362,7 @@ fn tool_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Std
 }
 
 fn route() -> u64
-    eff [
-        Ffi[StdFs],
-        Ffi[StdEnv],
-        Ffi[StdProcess],
-        NativeTerminal,
-        Ffi[Blake3],
-        NativeEbpfSys,
-        Ffi[RunHost],
-        Ffi[CodegenProgress],
-        Ffi[HybridCommands],
-        Fail[IoError]
-    ] {
+    eff [Fs, Stdio, Env, Process, NativeTerminal, Ffi[Blake3], NativeEbpfSys, Ffi[RunHost], Ffi[CodegenProgress], Ffi[HybridCommands], Fail[IoError]] {
     if arg_count() <= ARG_COMMAND {
         write_stdout(in cli_help().as_bytes());
         return EXIT_OK;
@@ -442,7 +428,7 @@ fn route() -> u64
         };
     }
     if eq(in name, in LINT) {
-        @vesper-std/process::block_command_sigpipe();
+        @vesper-std/io::process::block_command_sigpipe();
         return engine_command(in name);
     }
     if eq(in name, in TEST) {
@@ -476,23 +462,16 @@ fn route() -> u64
     not_yet(in name)
 }
 
-pub fn main() -> u64
-    eff [
-        Ffi[StdFs],
-        Ffi[StdEnv],
-        Ffi[StdProcess],
-        NativeTerminal,
-        Ffi[Blake3],
-        NativeEbpfSys,
-        Ffi[RunHost],
-        Ffi[CodegenProgress],
-        Ffi[HybridCommands]
-    ] {
+pub fn main() -> u64 eff [HostEnv, HostFs, HostProcess, NativeTerminal, Ffi[Blake3], NativeEbpfSys, Ffi[RunHost], Ffi[CodegenProgress], Ffi[HybridCommands]] {
+    with_host_env(|| -> u64 eff [Env, HostFs, HostProcess, NativeTerminal, Ffi[Blake3], NativeEbpfSys, Ffi[RunHost], Ffi[CodegenProgress], Ffi[HybridCommands]] { with_host_stdio(|| -> u64 eff [Env, Stdio, HostFs, HostProcess, NativeTerminal, Ffi[Blake3], NativeEbpfSys, Ffi[RunHost], Ffi[CodegenProgress], Ffi[HybridCommands]] { with_host_fs(|| -> u64 eff [Env, Stdio, Fs, HostProcess, NativeTerminal, Ffi[Blake3], NativeEbpfSys, Ffi[RunHost], Ffi[CodegenProgress], Ffi[HybridCommands]] { with_host_process(|| -> u64 eff [Env, Stdio, Fs, Process, NativeTerminal, Ffi[Blake3], NativeEbpfSys, Ffi[RunHost], Ffi[CodegenProgress], Ffi[HybridCommands]] { vesper_main_body() }) }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Fs, Stdio, Env, Process, NativeTerminal, Ffi[Blake3], NativeEbpfSys, Ffi[RunHost], Ffi[CodegenProgress], Ffi[HybridCommands]] {
     let status = handle Fail[IoError] in {
         route()
     } with {
         return v => v,
         raise(_e, _) => EXIT_PANIC,
     };
-    @vesper-std/process::command_status(status)
+    @vesper-std/io::process::command_status(status)
 }
