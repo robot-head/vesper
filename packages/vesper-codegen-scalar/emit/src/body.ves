@@ -522,6 +522,10 @@ const FNV_PRIME: u64 = 1099511628211;
 // writes (§4.2): its record keeps the caller's own variable rather than a copy
 // (@vesper/codegen-scalar `CAPTURE_LENT`).
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// (@vesper/codegen-scalar `OWNED_ENV_ARGUMENT`).
+const OWNED_ENV_ARGUMENT: u64 = 4611686018427387904;
+// The bytes of one word of a record.
+const RECORD_WORD_BYTES: u64 = 8;
 // A lent capture's home in `closure_homes`: the closure record, the capture's
 // index and the variable of the address the caller's local is stored through
 // (or `invalid`).
@@ -1464,6 +1468,7 @@ const WIRE_HEAD_WORDS: u64 = 2;
 const FOREIGN_PARAM_FUNCTION: u64 = 16;
 const FOREIGN_PARAM_ENV_FUNCTION: u64 = 19;
 const FOREIGN_PARAM_USERDATA: u64 = 20;
+const FOREIGN_PARAM_OWNED_ENV_FUNCTION: u64 = 21;
 // The words of one entry of `record_codes`.
 const RECORD_CODE_WORDS: u64 = 2;
 // Or-ed into a callback signature word of a float: the width is below it.
@@ -1625,6 +1630,9 @@ const PAIR_AGGREGATE: u64 = 4294967296;
 // Added to a narrow scalar's kind in the `Ok` size word of a refusable call
 // with no `errno`: the value is coerced to its type before it is stored.
 const FOREIGN_OK_NARROW: u64 = 8589934592;
+// `malloc` of a record C keeps failed, the trap a failed `malloc` of a
+// mapping's header raises.
+const RECORD_ALLOC_TRAP: u32 = MAPPING_ALLOC_TRAP;
 // `ffi::CSTR_ALLOC_TRAP`: `malloc` of a C string's copy failed.
 const CSTR_ALLOC_TRAP: u32 = 7;
 // The C library functions a C string argument calls (`foreign_libc`).
@@ -3923,7 +3931,8 @@ impl Body {
     }
 
     // The address of the trampoline of the record that stands for argument
-    // `position` of the call, whose C parameter `context` is that record.
+    // `position` of the call, whose C parameter `context` is that record. One
+    // of a record C keeps (`owned`) frees it when the function returns.
     fn context_trampoline(
         in self,
         inout b.{raw}: Builder,
@@ -3932,6 +3941,7 @@ impl Body {
         position: u64,
         key: u64,
         context: u64,
+        owned: bool,
     ) -> Value {
         let c_sig = self.callback_signature(inout m, inout w);
         let mut code = invalid();
@@ -3947,13 +3957,41 @@ impl Body {
             return Value { id: invalid() };
         }
         let target = FuncId { id: code };
-        match define_context_trampoline(inout m, target, key, c_sig, context) {
+        let release = if owned {
+            let sig = sig_new(inout m, call_conv_default());
+            sig_param_ext(inout m, sig, ty_i64(), ext_none());
+            Option::Some(
+                declare_function(inout m, in FREE_SYMBOL.as_bytes(), linkage_import(), sig),
+            )
+        } else {
+            Option::None
+        };
+        match define_context_trampoline(inout m, target, key, c_sig, context, release) {
             Option::Some(trampoline) => {
                 let f = m.import_function(inout b, trampoline);
                 ins_func_addr(inout b, module_pointer_type(in m), f)
             }
             Option::None => Value { id: invalid() },
         }
+    }
+
+    // `size` bytes for a record C keeps, zeroed up to its last whole word.
+    // Invalid for a freestanding image, which has no allocator.
+    fn heap_record(in self, inout b.{raw}: Builder, inout m: Module, size: u64) -> Value {
+        if module_kind(in m) == module_freestanding() {
+            return Value { id: invalid() };
+        }
+        let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
+        let bytes = ins_iconst(inout b, ty_i64(), wrapping_i64(size));
+        let args = vals1(bytes);
+        let _ = ins_call(inout b, malloc, in args.as_slice());
+        let record = inst_result(inout b, 0);
+        ins_trapz(inout b, record, trap_user(RECORD_ALLOC_TRAP));
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        for k in 0..size / RECORD_WORD_BYTES {
+            ins_store(inout b, PLAIN, zero, record, wrapping_i32(k *% RECORD_WORD_BYTES));
+        }
+        record
     }
 
     // The C signature of a callback type, read from its words.
@@ -4295,7 +4333,9 @@ impl Body {
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 work.args.push(trampoline.id);
-            } else if form == FOREIGN_PARAM_ENV_FUNCTION {
+            } else if form == FOREIGN_PARAM_ENV_FUNCTION
+                || form == FOREIGN_PARAM_OWNED_ENV_FUNCTION
+            {
                 let context = w.next();
                 let trampoline = self.context_trampoline(
                     inout b,
@@ -4304,6 +4344,7 @@ impl Body {
                     k,
                     scalar,
                     context,
+                    form == FOREIGN_PARAM_OWNED_ENV_FUNCTION,
                 );
                 if is_invalid(trampoline) {
                     return trampoline;
@@ -11739,7 +11780,10 @@ impl Body {
         let mut indexes = checkout(inout self.free_words);
         let mut copies = checkout(inout self.free_ids);
         for _ in 0..count {
-            let position = w.next();
+            let marked = w.next();
+            let position = marked & ~OWNED_ENV_ARGUMENT;
+            // C keeps the record, so it and its lent captures are on the heap.
+            let owned = (marked & OWNED_ENV_ARGUMENT) != 0;
             let value = w.next();
             let kind = w.next();
             let site = w.next();
@@ -11812,8 +11856,24 @@ impl Body {
                 self.record_codes.push(position);
                 self.record_codes.push(widen_u64(code.id));
             }
-            let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
-            let record = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            let record = if owned {
+                let mut cells: u64 = 0;
+                for k in 0..captured {
+                    if (w.arg(names_at +% k) & CAPTURE_LENT) != 0 {
+                        cells = cells +% 1;
+                    }
+                }
+                let made = self.heap_record(inout b, inout m, size +% (cells *% RECORD_STRIDE));
+                if is_invalid(made) {
+                    return false;
+                }
+                made
+            } else {
+                let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
+                ins_stack_addr(inout b, module_pointer_type(in m), slot, 0)
+            };
+            // The next lent capture's cell of a record on the heap.
+            let mut cell = size;
             let code_ref = m.import_function(inout b, code);
             let address = ins_func_addr(inout b, module_pointer_type(in m), code_ref);
             ins_store(inout b, PLAIN, address, record, 0);
@@ -11834,6 +11894,15 @@ impl Body {
                         )),
                     };
                     let current = use_var(inout b, var);
+                    // C runs after the call returns, so what it writes
+                    // stays in the record.
+                    if owned {
+                        let own = ins_iadd_imm(inout b, record, wrapping_i64(cell));
+                        ins_store(inout b, PLAIN, current, own, 0);
+                        ins_store(inout b, PLAIN, own, record, at);
+                        cell = cell +% RECORD_STRIDE;
+                        continue;
+                    }
                     let copy_slot = create_stack_slot(
                         inout b,
                         wrapping_u32(RECORD_STRIDE),
