@@ -81,8 +81,14 @@ another module declares needs the types of its fields imported and a type name
 that only one module declares, and a module that declares or imports one of the
 hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
 it a function resets the heap only when no argument can hold a hole or a
-callback and it performs no effect but `Fail` and host effects. `reuse_hole` is
-missing.
+callback and it performs no effect but `Fail` and host effects. A `reuse_hole`
+or `open_hole` body, like any closure written at a call for a `sink` function
+parameter, may capture a `Box` or a value that holds one. A native build takes
+such a closure only when the function that receives it cannot fail and calls it,
+or passes it on to a function that does, before it branches, since a closure
+that is never called would not free what it owns. It refuses a closure that
+captures any other value that owns memory, and one bound to a local that
+captures such a value (#9486).
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
@@ -348,10 +354,11 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
 
-No tool uploads a package, and the release gates of `vesper publish` apply to one
-source file only. There is no OIDC or WebAuthn exchange, no `vesper login`,
-`yank`, `owner` or `add` command, no registry service and no `[L-RegPublish]`
-implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+`vesper publish` is an offline gate that uploads nothing. Given a package
+directory it builds the `.vpkg` archive and derives no `interface_id` or SemVer
+verdict. There is no OIDC or WebAuthn exchange, no `vesper
+login`, `yank`, `owner` or `add` command, no registry service and no
+`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
