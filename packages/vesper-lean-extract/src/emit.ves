@@ -26,6 +26,7 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{BlockRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW, CARRIER_SECOND};
 use self::arithmetic::{
     decide,
     int_kind,
@@ -139,6 +140,7 @@ use self::cfg::{
     takes,
 };
 use self::fn_input::{Fns, Sig, SigParam};
+use self::head::{HANDLE_LENGTH, HANDLE_WORD};
 use self::input::Measures;
 use self::loops::{LoopPlan, empty_plan, loop_plan};
 use self::tm::{
@@ -174,6 +176,8 @@ const NEXT_RESULT_WORDS: u64 = 2;
 const U64_BYTES: u64 = 8;
 const MONAD_BINDERS: u64 = 2;
 const EFFECT_CLASS_PREFIX: Str = "Effect_";
+// What the effect of a `sys` library begins with.
+const LIBRARY_EFFECT_PREFIX: Str = "Ffi$";
 const SYNC_AND_CALL_STATEMENTS: u64 = 2;
 const WIDEN_PREFIX: Str = "widen_";
 const WRAPPING_PREFIX: Str = "wrapping_";
@@ -2340,6 +2344,31 @@ fn indirect(inout builder: B, inout types: Types, in env: X, in emitter: S, inst
     count
 }
 
+// Whether `text` begins with `prefix`.
+fn begins(in text: ChunkSeq[u8], in prefix: Str) -> bool {
+    let prefix = prefix.as_bytes();
+    text.len() >= prefix.len() && text.as_slice()[0..prefix.len()].eq(in prefix)
+}
+
+// The field of a handle's structure (`handle_structure`) that the operation
+// `op` of `effect` reads, for a library operation that only reads one: the
+// handle's word, or a mapping's length. The extraction projects it rather
+// than assume the operation, which no effect row names.
+fn handle_read(inout builder.{names}: B, effect: u32, in op: ChunkSeq[u8]) -> Option[Str] {
+    let mut spelling: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    builder.names.write(effect, inout spelling);
+    if !begins(in spelling, in LIBRARY_EFFECT_PREFIX) {
+        return Option::None;
+    }
+    if begins(in op, in CARRIER_RAW) || begins(in op, in CARRIER_INTO) {
+        Option::Some(HANDLE_WORD)
+    } else if begins(in op, in CARRIER_SECOND) {
+        Option::Some(HANDLE_LENGTH)
+    } else {
+        Option::None
+    }
+}
+
 // `Op::Call`.
 fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: InstRow) -> u64 {
     let operand_at = inst.a;
@@ -2367,6 +2396,16 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
             suffix.push(builder.names.byte(callee, i));
         }
         let op = builder.names.intern(in suffix.as_slice());
+        if let Option::Some(field) = handle_read(inout builder, effect, in suffix) {
+            builder.w(S_BIND);
+            state_pattern(inout builder, w(inst.dest), 0);
+            pure_app(inout builder);
+            builder.w(T_PROJECT);
+            value(inout builder, env.program.op(inc(arg_at(args, 0))));
+            builder.w(0);
+            builder.text(in field);
+            return 1;
+        }
         let publish = emitter.sync && !env.world.effect_row(env.world.effect_index(effect)).linear;
         if publish {
             sync_frame(inout builder, in emitter);
