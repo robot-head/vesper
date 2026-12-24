@@ -55,9 +55,7 @@ handlers with and without state, `Fail`, `Option` with `?`, fixed arrays and
 - Half the seeds leave out every type that owns a `Box`.
 - Some of the seeds with boxes also use destination holes, writes through
   `Box(inout x)` patterns and lazy variants that own a sequence or a box.
-- Sequences of packed options sit behind structs, because in a function that
-  holds one `vesper check` declines a `for` over a sequence and `unwrap_or` on
-  an option of them ([#9922](https://github.com/robot-head/vesper/issues/9922)).
+- Sequences of packed options sit behind structs.
 - Closure bodies call no generic function. The native build does not infer the
   type of an unannotated closure that calls one.
 - The program size is set by the constants at the top of `src/gen.ves`. Larger
