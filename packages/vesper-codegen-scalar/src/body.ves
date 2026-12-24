@@ -1323,6 +1323,17 @@ pub const PNODE_PLACE: u64 = 11;
 // `PNODE_FIELDS` has them. The condition reads the one word, which differs
 // from every sentinel. A sentinel variant is a `PNODE_TAG` of its word.
 pub const PNODE_PAYLOAD: u64 = 12;
+// An integer range the value is tested against: its `RANGE_*` flags, then the
+// low and high words of its first value and of its last.
+pub const PNODE_RANGE: u64 = 13;
+// A 128-bit integer literal the value is compared with: its low and high words.
+pub const PNODE_WIDE: u64 = 14;
+// The values compare as signed ones.
+pub const RANGE_SIGNED: u64 = 1;
+// The last value is outside the range.
+pub const RANGE_EXCLUSIVE: u64 = 2;
+// The values have 128 bits.
+pub const RANGE_WIDE: u64 = 4;
 // Set in the lane word of a field (or of a box) whose binding is a place: the
 // emitter hands the binding the field's address rather than its value.
 pub const LANE_PLACE: u64 = 256;
@@ -1454,6 +1465,8 @@ pub const WRITE_VALUE: u64 = 2;
 const PAT_WILD_WORDS: u64 = 3;
 const PAT_BIND_WORDS: u64 = 4;
 const PAT_LIT_WORDS: u64 = 6;
+// A range pattern's ends, each a literal pattern.
+const RANGE_ENDS: u64 = 2;
 // A tuple pattern's words: kind, span, count, then its parts; a
 // constructor's: kind, span, name, the named flag, count, then (field,
 // part) pairs.
@@ -5870,12 +5883,31 @@ impl Gen {
                 return add(p, PAT_LIT_WORDS);
             }
             let lkind = self.program.op(add(p, PAT_LIT_KIND_OFFSET));
-            if (lkind != Lit::Int && lkind != Lit::Bool) || self.body_lane(t) != LANE_I64 {
+            let lane = self.body_lane(t);
+            if (lkind == Lit::Int || lkind == Lit::WideInt) && lane == LANE_I128 {
+                o.push(PNODE_WIDE);
+                o.push(self.program.op(add(p, PAT_LIT_LO_OFFSET)));
+                o.push(self.program.op(add(p, PAT_LIT_HI_OFFSET)));
+                return add(p, PAT_LIT_WORDS);
+            }
+            if (lkind != Lit::Int && lkind != Lit::Bool) || lane != LANE_I64 {
                 return NONE64;
             }
             o.push(PNODE_INT);
             o.push(self.program.op(add(p, PAT_LIT_LO_OFFSET)));
             return add(p, PAT_LIT_WORDS);
+        }
+        if pkind == Pat::Range {
+            let after = add(add(p, PAT_WILD_WORDS), RANGE_BODY_WORDS);
+            if bind {
+                o.push(PNODE_NONE);
+                return after;
+            }
+            return if self.body_range(p, t, inout o) {
+                after
+            } else {
+                NONE64
+            };
         }
         let boxed = self.body_is_box(t);
         if pkind == Pat::Constructor && boxed {
@@ -7751,6 +7783,7 @@ impl Gen {
             if writable
                 && pat != Pat::Wild
                 && pat != Pat::Literal
+                && pat != Pat::Range
                 && pat != Pat::Tuple
                 && pat != Pat::Constructor
             {
@@ -7876,6 +7909,13 @@ impl Gen {
                 let sty = default_type(inout self.ctx.types, scrutinee);
                 let text = lkind == Lit::String && vlane == LANE_PRODUCT && self.is_text(sty);
                 if !text && (lkind == Lit::String || vlane == 0 || vlane > LANE_I128) {
+                    return false;
+                }
+                extra.push(NO_LOCAL);
+            } else if pat == Pat::Range {
+                // An arm's range over an integer binds nothing, as a literal.
+                let vlane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0))));
+                if vlane != LANE_I64 && vlane != LANE_I128 {
                     return false;
                 }
                 extra.push(NO_LOCAL);
@@ -10630,14 +10670,15 @@ impl Gen {
                     akind = MATCH_TRUE;
                     p = add(p, PAT_TUPLE_WORDS);
                 } else {
-                    if !((pkind == Pat::Tuple || pkind == Pat::Constructor)
-                        && (vlane == LANE_PRODUCT || (pkind == Pat::Constructor && vbox)))
+                    if pkind != Pat::Range
+                        && !((pkind == Pat::Tuple || pkind == Pat::Constructor)
+                            && (vlane == LANE_PRODUCT || (pkind == Pat::Constructor && vbox)))
                     {
                         return false;
                     }
-                    // A struct or tuple pattern (#2654): its target, then
-                    // its nodes.
-                    if vbox {
+                    // A struct or tuple pattern (#2654), or a range: its
+                    // target, then its nodes.
+                    if vbox && pkind == Pat::Constructor {
                         let held = inc(add(p, PAT_CTOR_WORDS));
                         nested_arm = nested_arm || self.program.op(held) != Pat::Bind;
                     }
@@ -12758,6 +12799,43 @@ impl Gen {
             return j;
         }
         add(i, PAT_WILD_WORDS)
+    }
+
+    // The `PNODE_RANGE` of the range pattern at `p` over an integer of type
+    // `t`; false for another type or an end that is no integer literal.
+    fn body_range(inout self, p: u64, t: u32, inout o: ChunkSeq[u64]) -> bool {
+        let ty = default_type(inout self.ctx.types, t);
+        let lane = self.body_lane(ty);
+        let int_kind = self.kind_of(ty);
+        if int_kind == 0 || (lane != LANE_I64 && lane != LANE_I128) {
+            return false;
+        }
+        let mut flags = if kind_unsigned(int_kind) {
+            0
+        } else {
+            RANGE_SIGNED
+        };
+        let inclusive_at = add(p, PAT_WILD_WORDS);
+        if self.program.op(inclusive_at) == 0 {
+            flags = flags | RANGE_EXCLUSIVE;
+        }
+        if lane == LANE_I128 {
+            flags = flags | RANGE_WIDE;
+        }
+        o.push(PNODE_RANGE);
+        o.push(flags);
+        for k in 0..RANGE_ENDS {
+            let end = add(inc(inclusive_at), k *% PAT_LIT_WORDS);
+            let lkind = self.program.op(add(end, PAT_LIT_KIND_OFFSET));
+            if self.program.op(end) != Pat::Literal
+                || (lkind != Lit::Int && lkind != Lit::WideInt)
+            {
+                return false;
+            }
+            o.push(self.program.op(add(end, PAT_LIT_LO_OFFSET)));
+            o.push(self.program.op(add(end, PAT_LIT_HI_OFFSET)));
+        }
+        true
     }
 
     // Whether `f`'s effect row is empty (`register_locals`' pure callee):
