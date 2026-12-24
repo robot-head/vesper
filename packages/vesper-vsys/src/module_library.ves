@@ -113,7 +113,7 @@ use self::module_mapping::{
     put_mapping_imports,
     put_view_imports,
 };
-use self::module_memory::{LINK_INTO, LINK_RAW, LINK_WRAP};
+use self::module_memory::{CARRIER_INTO, CARRIER_RAW, CARRIER_WRAP, LINK_INTO, LINK_RAW, LINK_WRAP};
 use self::module_target::{SysOs, SysTarget, scalar_name};
 use self::module_wasm::{
     SysImport,
@@ -174,9 +174,6 @@ const VALUE_LOCAL: Str = "value__";
 // function that makes an `Option` of a carried resource.
 const CARRIER_LOCAL: Str = "raw";
 // The names the library gives a resource's imports, before the resource's name.
-const CARRIER_WRAP: Str = "carrier_wrap__";
-const CARRIER_RAW: Str = "carrier_raw__";
-const CARRIER_INTO: Str = "carrier_into__";
 const CARRIER_DROP: Str = "carrier_drop__";
 // A wrapper's local for the carrier it passes for a carried resource.
 const CARRIER_SUFFIX: Str = "__raw";
@@ -185,8 +182,10 @@ const PINNED_DATA: Str = ".data";
 // A wrapper's locals for the address and the length of a mapping parameter.
 const MAPPING_ADDRESS_SUFFIX: Str = "__map";
 const SIZE_SUFFIX: Str = "__map_len";
-// The prefix of the function that makes an `Option` of a carried resource.
-const OPTION_PREFIX: Str = "option__";
+// The conversions a resource has in `sys::<module>`.
+const AS_RAW: Str = "as_raw";
+const INTO_RAW: Str = "into_raw";
+const FROM_RAW: Str = "from_raw";
 const OPTION_C_STRING: Str = "option__c_string";
 const OPTION_WIDE_STRING: Str = "option__wide_string";
 
@@ -2183,31 +2182,81 @@ fn put_invalid_test(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64)
     }
 }
 
-// Whether a function returns an `Option` of the resource `struct` at `item`.
-fn returns_option(in ir: SysModuleIr, item: u64) -> bool {
-    for i in 0..callable_count(in ir) {
-        let fun = match callable_at(in ir, i) {
-            Option::Some(fun) => fun,
-            Option::None => continue,
-        };
-        match result_type(in ir, fun.result) {
-            Spelled::SpOptionValue(found) => if found == item {
-                return true;
-            },
-            _ => (),
-        }
-    }
-    false
-}
-
 // The function that makes an `Option` of a resource from the carrier C gives.
 fn put_option_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
-    put(inout text_out, OPTION_PREFIX);
     put_name(inout text_out, in ir, resource_at(in ir, item).name);
+    put(inout text_out, "::");
+    put(inout text_out, FROM_RAW);
+}
+
+// A method that reads the carrier of the resource at `item` back: `as_raw`
+// while the resource stays borrowed, `into_raw` consuming it without its
+// `drop` function.
+fn put_raw_method(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in name: Str,
+    in mode: Str,
+    in prefix: Str,
+    in module: Slice[u8],
+) {
+    let carrier = wrapper_type(in ir, resource_at(in ir, item).ty);
+    put(inout text_out, "    pub fn ");
+    put(inout text_out, name);
+    put(inout text_out, "(");
+    put(inout text_out, mode);
+    put(inout text_out, " self) -> ");
+    put_spelled(inout text_out, carrier);
+    put(inout text_out, " eff [] {\n        ");
+    let converted = put_conversion(inout text_out, Spelled::SpInteger(SysScalar::YcU64), carrier);
+    put_carrier_call(inout text_out, in ir, item, in prefix, in module);
+    put(inout text_out, mode);
+    put(inout text_out, " self)");
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "\n    }\n");
+}
+
+// `from_raw`: `None` for an invalid carrier, else the resource it names. It
+// performs the module's `Ffi`, so only code with that authority makes a
+// resource from a number.
+fn put_from_raw(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let resource = resource_at(in ir, item);
+    let carrier = wrapper_type(in ir, resource.ty);
+    put(inout text_out, "    pub fn ");
+    put(inout text_out, FROM_RAW);
+    put(inout text_out, "(");
+    put(inout text_out, CARRIER_LOCAL);
+    put(inout text_out, ": ");
+    put_spelled(inout text_out, carrier);
+    put(inout text_out, ") -> Option[");
+    put_name(inout text_out, in ir, resource.name);
+    put(inout text_out, "] eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n        if ");
+    put_invalid_test(inout text_out, in ir, item);
+    put(
+        inout text_out,
+        " {\n            Option::None\n        } else {\n            Option::Some(",
+    );
+    put_carrier_call(inout text_out, in ir, item, in CARRIER_WRAP, in module);
+    let converted = put_conversion(inout text_out, carrier, Spelled::SpInteger(SysScalar::YcU64));
+    put(inout text_out, CARRIER_LOCAL);
+    if converted {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, "))\n        }\n    }\n");
 }
 
 // The declaration of the resource at `item` in `sys::<module>`: an alias of
-// its `extern type`, with what makes an `Option` of a carried one.
+// its `extern type`, and the conversions to and from its carrier.
 fn put_resource_declaration(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -2219,39 +2268,20 @@ fn put_resource_declaration(
         put_mapping_declaration(inout text_out, in ir, item, in module);
         return;
     }
-    let carried = carried_resource(in ir, item);
-    if !carried && !handle_resource(in ir, item) {
+    if !carried_resource(in ir, item) && !handle_resource(in ir, item) {
         return;
     }
     put(inout text_out, "pub type ");
     put_name(inout text_out, in ir, resource.name);
     put(inout text_out, " = ");
     put_handle_name(inout text_out, in ir, item, in module);
-    put(inout text_out, ";\n");
-    if !carried || !returns_option(in ir, item) {
-        return;
-    }
-    let carrier = wrapper_type(in ir, resource.ty);
-    put(inout text_out, "fn ");
-    put_option_name(inout text_out, in ir, item);
-    put(inout text_out, "(");
-    put(inout text_out, CARRIER_LOCAL);
-    put(inout text_out, ": ");
-    put_spelled(inout text_out, carrier);
-    put(inout text_out, ") -> Option[");
-    put_name(inout text_out, in ir, resource.name);
-    put(inout text_out, "] eff [Ffi[");
-    text_out.extend(in module);
-    put(inout text_out, "]] {\n    if ");
-    put_invalid_test(inout text_out, in ir, item);
-    put(inout text_out, " {\n        Option::None\n    } else {\n        Option::Some(");
-    put_carrier_call(inout text_out, in ir, item, in CARRIER_WRAP, in module);
-    let converted = put_conversion(inout text_out, carrier, Spelled::SpInteger(SysScalar::YcU64));
-    put(inout text_out, CARRIER_LOCAL);
-    if converted {
-        put(inout text_out, ")");
-    }
-    put(inout text_out, "))\n    }\n}\n");
+    put(inout text_out, ";\nimpl ");
+    put_handle_name(inout text_out, in ir, item, in module);
+    put(inout text_out, " {\n");
+    put_raw_method(inout text_out, in ir, item, in AS_RAW, in "in", in CARRIER_RAW, in module);
+    put_raw_method(inout text_out, in ir, item, in INTO_RAW, in "sink", in CARRIER_INTO, in module);
+    put_from_raw(inout text_out, in ir, item, in module);
+    put(inout text_out, "}\n");
 }
 
 // Writes the name of the function that makes a wrapper's result of type
@@ -2448,9 +2478,6 @@ fn put_handle_declaration(
     put(inout text_out, ";\n");
     if resource.drop_fn != SYS_NONE {
         put_drop_import(inout text_out, in ir, item, in module);
-    }
-    if !carried_resource(in ir, item) {
-        return;
     }
     put_carrier_import(inout text_out, in LINK_WRAP);
     put_carrier_import_name(inout text_out, in ir, item, in CARRIER_WRAP);

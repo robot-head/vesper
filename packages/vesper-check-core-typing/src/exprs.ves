@@ -82,6 +82,7 @@ use @vesper/check-data::world::{
     packed_option_witness,
     set_by_symbol,
 };
+use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW};
 use self::floats::{float_call, float_unary_conversion, retype_float_literal, to_bits_method};
 use self::handler_groups::assign_group;
 use self::handlers::{handle_expr, mark_unknown, observe_tail, rows_differ, write_rows};
@@ -242,6 +243,8 @@ const FNCAP_PREFIX: Str = "$fncap:";
 const LATENT_PREFIX: Str = "$latent:";
 // The prefix of a `.vsys` operation the Bridge lowering declares.
 const FOREIGN_OPERATION_PREFIX: Str = "Ffi$";
+// What separates a library's name from its operation's.
+const OPERATION_SEPARATOR: Str = "::";
 // The built-in capability effects (`capability_effects::Capability`) and
 // `Isa`.
 const CONST_TIME_EFFECT: Str = "ConstTime";
@@ -9512,6 +9515,37 @@ fn is_foreign_operation(in ck: Ck, name: u32) -> bool {
     starts_with(in text, FOREIGN_OPERATION_PREFIX)
 }
 
+// Whether `name` is an operation that reads a `sys module` resource's carrier:
+// it copies the handle's word and calls no C, so a call of it performs
+// nothing. The Bridge lowering refuses any other function so named.
+fn is_carrier_read(in ck: Ck, name: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    if !starts_with(in text, FOREIGN_OPERATION_PREFIX) {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < text.len() && !matches_at(in text, at, OPERATION_SEPARATOR) {
+        at = inc(at);
+    }
+    let operation = add(at, OPERATION_SEPARATOR.as_bytes().len());
+    matches_at(in text, operation, CARRIER_RAW) || matches_at(in text, operation, CARRIER_INTO)
+}
+
+// Whether `text` holds `part` at `at`.
+fn matches_at(in text: ChunkSeq[u8], at: u64, in part: Str) -> bool {
+    let p = part.as_bytes();
+    if add(at, p.len()) > text.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if u8_at(in text, add(at, i)) != p.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
 // `apply_args`' E0403 for an argument: the scoped capabilities of its type
 // that the parameter's type (its own labels, and the caller's capability
 // for each effect of the callee's row) does not hold.
@@ -11135,6 +11169,9 @@ fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
         arg_count: sig.generic_count,
     };
     set_request(inout ck, ex);
+    if is_carrier_read(in ck, sig.name) {
+        return result;
+    }
     if nested {
         require_effect(inout ck, request);
     } else if !is_capability_effect(in ck, request.name) {
