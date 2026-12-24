@@ -33,6 +33,7 @@ use @vesper/check-diagnostics::{
     CheckedFields,
     REASON_PUSH_GENERATOR,
     contract_free_module,
+    empty_effect_row,
     has_source_contracts,
     module_above_garbage,
     option_try_module,
@@ -119,6 +120,7 @@ use @vesper/ast::{
     StmtNode,
     TYPE_NAMED,
     ast_clone_in_heap,
+    expr_at,
     find_local_trait_node,
     none,
     type_at,
@@ -1001,7 +1003,9 @@ fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSe
         };
         (text, parsed)
     };
-    let marks = unrepresented_exports(in parsed);
+    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
+    let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+    let marks = unrepresented_exports(in parsed, in bounded.as_slice());
     let d = match interface_declarations_of(in text.as_str(), sink parsed) {
         Option::Some(d) => d,
         Option::None => return Option::None,
@@ -2606,6 +2610,8 @@ copy enum GraphText {
     // The ranges of `JoinedSource` that belong to the packages whose
     // `capability_ceiling` omits `Alloc`, as start and end words.
     CappedRanges,
+    // One byte when the root package is one of them, else nothing.
+    RootCapped,
 }
 
 // Stage 2 compiler input has no driver envelope. Keep module indices for
@@ -2656,6 +2662,29 @@ fn capped_ranges(in graph: Slice[u8]) -> ChunkSeq[u64] {
     ranges
 }
 
+// The functions of `a`, by id, whose header writes `eff []`, or all of them
+// when `capped`: the package's `capability_ceiling` omits `Alloc`.
+fn heap_bounded(in text: Str, in a: Ast, capped: bool) -> ChunkSeq[bool] {
+    let source = text.as_bytes();
+    let mut marked = ChunkSeq::new[bool]();
+    for f in a.fns.items.as_slice() {
+        let start = widen_u64(f.start);
+        // A lowered generator's constructor has a body that was not written,
+        // so it begins no later than the header does.
+        let body = if f.body == none() {
+            start
+        } else {
+            widen_u64(expr_at(in a, f.body).start)
+        };
+        let end = if body > start { body } else { widen_u64(f.end) };
+        marked.push(
+            capped
+                || (start < end && end <= source.len() && empty_effect_row(in source[start..end])),
+        );
+    }
+    marked
+}
+
 const MOUNTED_MODULE_SUFFIX: Str = ".vsys";
 
 // Whether a module's file is a mounted `[vsys.<name>]` module, whose path is
@@ -2699,7 +2728,10 @@ fn graph_text_for(
     let mut root_files = ChunkSeq::new[u64]();
     let mut roots: u64 = 0;
     let inspect_root = kind == GraphText::RootDeclarations || kind == GraphText::RootExpansion;
-    if kind == GraphText::RootModules || inspect_root {
+    let lists_roots = kind == GraphText::RootModules
+        || kind == GraphText::RootCapped
+        || inspect_root;
+    if lists_roots {
         root_files.resize(modules, 0);
     }
     let mut compiler = ChunkSeq::new[u8]();
@@ -2712,7 +2744,7 @@ fn graph_text_for(
             let _ = read_range(in input, inout at);
         }
         let module_file = read_word(in input, inout at);
-        if (kind == GraphText::RootModules || inspect_root) && package == 0 && module_file < files {
+        if lists_roots && package == 0 && module_file < files {
             let _ = root_files.try_set(roots, module_file);
             roots = roots +% 1;
         }
@@ -2880,7 +2912,7 @@ fn graph_text_for(
     if inspect_root {
         return result;
     }
-    if kind == GraphText::CappedRanges {
+    if kind == GraphText::CappedRanges || kind == GraphText::RootCapped {
         let mut marked = ChunkSeq::new[bool]();
         marked.resize(files, false);
         // A graph built without the trailing list caps no file.
@@ -2889,6 +2921,15 @@ fn graph_text_for(
             for _ in 0..capped {
                 let _ = marked.try_set(read_word(in graph, inout tail), true);
             }
+        }
+        if kind == GraphText::RootCapped {
+            for file in root_files[0..roots] {
+                if marked.try_get(file) == Option::Some(true) {
+                    result.push(1);
+                    break;
+                }
+            }
+            return result;
         }
         // `JoinedSource` holds each file's text and a line feed.
         let mut offset: u64 = 0;
