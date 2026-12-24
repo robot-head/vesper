@@ -8093,21 +8093,57 @@ pub fn refined_type(in a: Ast, ty: u32) -> bool {
     base(in a, plain) != plain
 }
 
+// Whether a parameter or result of type `ty` owes a predicate.
+fn owes_predicate(in a: Ast, ty: u32) -> bool {
+    refined_field(in a, ty) || (refined_fields(in a, ty, 0) && !packed_fields_only(in a, ty, 0))
+}
+
+// What `owes_predicate` answered for the types that are a name alone, by that
+// name: a module names the same types in most of its signatures.
+struct NamedTypes {
+    asked: ChunkSeq[bool],
+    owes: ChunkSeq[bool],
+}
+
+fn named_types_new() -> NamedTypes {
+    NamedTypes { asked: ChunkSeq::new[bool](), owes: ChunkSeq::new[bool]() }
+}
+
+impl NamedTypes {
+    fn owes_predicate(inout self, in a: Ast, ty: u32) -> bool {
+        let node = type_at(in a, ty);
+        if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+            return owes_predicate(in a, ty);
+        }
+        let name = widen_u64(node.a);
+        if self.asked.try_get(name).unwrap_or(false) {
+            return self.owes.try_get(name).unwrap_or(false);
+        }
+        let answer = owes_predicate(in a, ty);
+        if name >= self.asked.len() {
+            self.asked.resize(name +% 1, false);
+            self.owes.resize(name +% 1, false);
+        }
+        let _ = self.asked.try_set(name, true);
+        let _ = self.owes.try_set(name, answer);
+        answer
+    }
+}
+
 fn refined_signature(in a: Ast, f: FnNode) -> bool {
-    if refined_field(in a, f.result)
-        || (refined_fields(in a, f.result, 0) && !packed_fields_only(in a, f.result, 0))
-    {
+    let mut types = named_types_new();
+    refined_signature_with(in a, f, inout types)
+}
+
+fn refined_signature_with(in a: Ast, f: FnNode, inout types: NamedTypes) -> bool {
+    if types.owes_predicate(in a, f.result) {
         return true;
     }
     for i in 0..list_len(in a, f.params) {
         if let Option::Some(pm) = a.params.get(
             idx_from_raw[ParamNode](list_at(in a, f.params, i))
         ) {
-            if refined_field(in a, pm.ty)
-                || refined_field(in a, before(in a, pm.ty))
-                || before(in a, pm.ty) != pm.ty
-                || (refined_fields(in a, pm.ty, 0) && !packed_fields_only(in a, pm.ty, 0))
-            {
+            if before(in a, pm.ty) != pm.ty || types.owes_predicate(in a, pm.ty) {
                 return true;
             }
         }
@@ -8266,10 +8302,11 @@ struct Contracts {
 fn contracts_of(in a: Ast) -> Contracts {
     let mut functions = ChunkSeq::new[bool]();
     let mut names = no_names();
+    let mut types = named_types_new();
     for i in 0..a.fns.len() {
         let mut held = false;
         if let Option::Some(f) = a.fns.at(i) {
-            held = refined_signature(in a, f);
+            held = refined_signature_with(in a, f, inout types);
             if held {
                 add_name(inout names, f.name);
             }
