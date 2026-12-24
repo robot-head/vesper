@@ -386,20 +386,28 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   kernel, can read the system's directories and has no memory limit. A release
   whose interface the compiler cannot export is refused, among them one that
   depends on `@vesper-std/sugar`. It yanks a release by logging a new revision
-  of its record, which carries no withdrawal reason and needs no maintainer's
-  token. Nothing tombstones a release.
+  of its record, which carries no withdrawal reason and asks for no token; the
+  library's caller is trusted. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
   plain HTTP on the loopback address, with fixed public test seeds. It runs on
-  Linux and macOS, takes one publisher at a time and authenticates nobody. It
-  confines the compiler on Linux; elsewhere it publishes only `--unconfined`.
+  Linux and macOS, takes one request at a time and confines the compiler on
+  Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
+  and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
+  the client's key, and a proof of that key on every request. The identity
+  provider is a test one whose seed is public, so the server authenticates
+  nobody. It does not read a real provider's OIDC token or JWKS and does not do
+  WebAuthn, its accounts and grants are lines in a file, and it remembers the
+  proofs it has taken only while it runs. A yank's reason is kept beside the
+  journal and is not in the log or the index. The directory commands `publish`
+  and `yank` ask for no token.
 
-No tool uploads a package. For a package directory `vesper publish` runs the
+Only `loom-local` uploads a package, and only to itself. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
 replay and attestation gates apply to one source file only. A signature that
 holds a constant expression is not written, so a package that exports one cannot
-pass the gate after its first release. There is no OIDC or WebAuthn exchange, no
-`vesper login`, `yank`, `owner` or `add` command, no registry service and no
-`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+pass the gate after its first release. There is no exchange with a real OIDC or
+WebAuthn provider, no `vesper login`, `yank`, `owner` or `add` command, no hosted
+registry service and no `[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
