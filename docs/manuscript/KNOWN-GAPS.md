@@ -366,11 +366,11 @@ releases its registry dependencies can reach and writes them to a catalog, from
 which `vesper resolve --catalog` selects and records a `releases` row per
 package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-- `vesper fetch` writes its own copy of each locked source into the workspace.
-  It makes no copy-on-write reflink to the content store.
-- `vesper-fetch` is not among the tools the compiler ships, and it builds on
-  Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
-  Windows bindings.
+- `vesper-fetch` ships and builds on Linux and macOS only: `@vesper/loom-fetch`
+  and `@vesper/loom-tuf` have no Windows bindings.
+- Nothing removes what `vesper fetch` keeps in the content store, which every
+  workspace shares and which does not record who uses a blob; `vesper cas`
+  maintains a store.
 - `vesper fetch` accepts at most 32,768 delegated roles, which bounds the
   packages of one registry. It fetches only the roles of the packages it
   resolves, and reads the whole `targets.json` and snapshot, which list every
