@@ -73,6 +73,7 @@ vesper build packages/vesper-loom-local -o loom-local --link-search <crypto> --l
 vesper build packages/vesper-tool-confine -o vesper-confine   # Linux; keep it beside the compiler
 loom-local init /tmp/registry
 loom-local publish /tmp/registry path/to/package
+loom-local yank /tmp/registry @scope/name 1.0.0
 loom-local serve /tmp/registry --port 8787
 ```
 
@@ -80,6 +81,7 @@ The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fe
 
 - `init` makes an empty registry.
 - `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead.
+- `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
 The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export, among them a package that depends on `@vesper-std/sugar`.

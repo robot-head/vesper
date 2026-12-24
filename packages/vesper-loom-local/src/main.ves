@@ -3,10 +3,11 @@
 //     init DIR                  an empty registry
 //     publish DIR PACKAGE_DIR   one release, its interface exported from the
 //                               packed archive by the confined compiler
+//     yank DIR NAME VERSION     withdraw a release from new resolutions
 //     serve DIR [--port N]      on 127.0.0.1
 //
 // Its signing seeds are fixed and public. It is not a registry to share.
-use self::disk::{initialize, joined, load, record, write_public};
+use self::disk::{initialize, joined, load, record, record_yank, withdraw, write_public};
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::is_file_path;
 use @vesper-std/process::unix_seconds;
@@ -28,10 +29,11 @@ use @vesper/tool-kit::{
 };
 use self::serve::{listen_local, serve};
 
-const HELP: Str = "Usage: loom-local init DIR | publish DIR PACKAGE_DIR [--unconfined] | serve DIR [--port N]\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\n";
+const HELP: Str = "Usage: loom-local init DIR | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N]\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\n";
 const OPTION_HELP: Str = "--help";
 const COMMAND_INIT: Str = "init";
 const COMMAND_PUBLISH: Str = "publish";
+const COMMAND_YANK: Str = "yank";
 const COMMAND_SERVE: Str = "serve";
 const OPTION_PORT: Str = "--port";
 const OPTION_UNCONFINED: Str = "--unconfined";
@@ -88,6 +90,8 @@ fn why_refused(e: PublishError) -> Str {
         PublishError::RecordRefused => "the release does not make a valid index record",
         PublishError::SigningKeyUnusable => "a signing key cannot be used",
         PublishError::LogAppendRefused => "the transparency log refuses the record",
+        PublishError::NotPublished => "there is no such release",
+        PublishError::AlreadyYanked => "this version is already yanked",
     }
 }
 
@@ -216,6 +220,33 @@ fn publishes(
         && write_public(in directory, in registry, inout message)
 }
 
+fn yanks(
+    in directory: Slice[u8],
+    in name: Slice[u8],
+    in version: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let mut held = ChunkSeq::new[TestRegistry]();
+    let mut count: u64 = 0;
+    if !load(in directory, inout held, inout count, inout message) {
+        return false;
+    }
+    let mut registry = match held.pop() {
+        Option::Some(registry) => registry,
+        Option::None => return false,
+    };
+    let time = now(inout message);
+    if time == 0 {
+        return false;
+    }
+    if let Option::Some(e) = withdraw(inout registry, in name, in version, time) {
+        say(inout message, in why_refused(e));
+        return false;
+    }
+    record_yank(in directory, count, in name, in version, time, inout message)
+        && write_public(in directory, in registry, inout message)
+}
+
 fn url_line(inout r#out: ChunkSeq[u8], in key: Str, port: u64) {
     r#out.extend(in key.as_bytes());
     r#out.extend(in " = \"http://127.0.0.1:".as_bytes());
@@ -302,6 +333,10 @@ pub fn main() -> u64
         } else {
             publishes(in directory.as_slice(), in package.as_slice(), !unconfined, inout message)
         }
+    } else if same(in command.as_slice(), in COMMAND_YANK.as_bytes()) && count == 4 {
+        let name = argument(in args, 2);
+        let version = argument(in args, 3);
+        yanks(in directory.as_slice(), in name.as_slice(), in version.as_slice(), inout message)
     } else if same(in command.as_slice(), in COMMAND_SERVE.as_bytes())
         && (count == 2 || count == 4)
     {

@@ -385,7 +385,9 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   gVisor or microVM isolation of the design: the compiler shares the host's
   kernel, can read the system's directories and has no memory limit. A release
   whose interface the compiler cannot export is refused, among them one that
-  depends on `@vesper-std/sugar`. Nothing yanks or tombstones a release.
+  depends on `@vesper-std/sugar`. It yanks a release by logging a new revision
+  of its record, which carries no withdrawal reason and needs no maintainer's
+  token. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
   plain HTTP on the loopback address, with fixed public test seeds. It runs on
   Linux and macOS, takes one publisher at a time and authenticates nobody. It
