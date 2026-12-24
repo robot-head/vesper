@@ -5939,8 +5939,8 @@ impl Gen {
             // name owns it.
             let freed = discards
                 && bind
-                && type_needs_drop(inout self.ctx, t)
-                && self.body_discard(t, inout o);
+                && self.body_owns_memory(t)
+                && self.body_discard_owned(t, inout o);
             if !freed {
                 if owning_tuple && bind && type_needs_drop(inout self.ctx, t) {
                     return NONE64;
@@ -8032,9 +8032,8 @@ impl Gen {
                 let f = self.program.function(self.fi);
                 let matched = self.program.op(i.a);
                 if self.body_scrutinee(f, matched)
-                    && ((self.body_consumes(f, matched, vt)
-                        && self.body_discard(vt, inout released))
-                        || self.body_wild_box(in h, f, matched, vt, inout released))
+                    && self.body_takes(in h, f, matched, vt)
+                    && self.body_discard_owned(vt, inout released)
                 {
                     kind = INST_BIND_FIELDS;
                     extra.push(0);
@@ -8097,7 +8096,7 @@ impl Gen {
                 }
                 let binding = self.program.op(i.a);
                 let discards = self.body_has_wild(inc(i.a), 0)
-                    && self.body_consumes(self.program.function(self.fi), binding, vt);
+                    && self.body_takes(in h, self.program.function(self.fi), binding, vt);
                 let owning_tuple = pat == Pat::Tuple
                     && self.body_owns_tuple(self.program.function(self.fi), binding, vt);
                 if self.body_pattern(
@@ -10911,13 +10910,8 @@ impl Gen {
             }
             if wild_arm && nested_arm {
                 let matched = self.program.op(ta);
-                if self.body_borrowed_scrutinee(in h, f, matched).unwrap_or(false) {
-                    return true;
-                }
-                let mut released = self.take_words();
-                let freed = self.body_wild_box(in h, f, matched, vty, inout released);
-                self.recycle_words(sink released);
-                return freed;
+                return self.body_borrowed_scrutinee(in h, f, matched).unwrap_or(false)
+                    || self.body_takes(in h, f, matched, vty);
             }
             return true;
         }
@@ -11996,40 +11990,49 @@ impl Gen {
         true
     }
 
-    // Whether value `v` is one read that moves a local: not a borrow, a
-    // write-through or a closure's capture.
-    fn body_local_move(in self, in h: Header, f: FnRow, v: u64) -> bool {
+    // Whether value `v` is one read that moves a local which nothing frees
+    // afterwards: not a borrow, a write-through or a closure's capture, and
+    // no drop slot keeps what was read.
+    fn body_local_move(inout self, in h: Header, f: FnRow, v: u64) -> bool {
         let mut moved = false;
         let mut definitions: u64 = 0;
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for j in 0..row.ic {
-                let i = self.program.inst(add(row.i0, j));
-                if widen_u64(i.dest) == v {
-                    definitions = inc(definitions);
-                    moved = i.op == Op::Read
-                        && self.program.op(add(i.a, READ_PASS)) == PASS_SINK
-                        && !self.body_is_capture(in h, self.program.op(i.a));
+                let x = add(row.i0, j);
+                let i = self.program.inst(x);
+                if widen_u64(i.dest) != v {
+                    continue;
                 }
+                definitions = inc(definitions);
+                if i.op != Op::Read
+                    || self.program.op(add(i.a, READ_PASS)) != PASS_SINK
+                    || self.program.op(add(i.a, READ_PROJECTIONS)) != 0
+                {
+                    continue;
+                }
+                let root = self.program.op(i.a);
+                moved = !self.body_is_capture(in h, root)
+                    && !self.body_borrowed_param(in h, root)
+                    && (self.body_drop_bit(root) == 0 || self.body_moved_read(in h, f, x));
             }
         }
         moved && definitions == 1
     }
 
-    // Appends the release of the whole box a `_` arm takes from the match
-    // over `value`, of type `t`. False, appending nothing, unless the match
-    // moves an owned `Box` that only it and its arms' binds use.
-    fn body_wild_box(
-        inout self,
-        in h: Header,
-        f: FnRow,
-        value: u64,
-        t: u32,
-        inout o: ChunkSeq[u64],
-    ) -> bool {
-        let d = default_type(inout self.ctx.types, t);
-        if !self.is_box(d) || self.is_shared(d) || self.is_atomic_box(d) {
+    // Whether the match or destructuring `let` over `value`, of type `t`,
+    // takes it for good, so that what its patterns discard has no other
+    // owner: a temporary or a moved local, matched once, that only the arms'
+    // binds use.
+    fn body_takes(inout self, in h: Header, f: FnRow, value: u64, t: u32) -> bool {
+        if !self.body_owns_memory(t) || !self.body_value_drop_supported(t) {
             return false;
+        }
+        if !self.body_owned_temporary(f, value, 0) && !self.body_local_move(in h, f, value) {
+            return false;
+        }
+        if !self.body_scrutinee(f, value) {
+            return self.body_operand_uses(f, value) == 1;
         }
         match self.body_borrowed_scrutinee(in h, f, value) {
             Option::Some(borrowed) => if borrowed {
@@ -12037,13 +12040,10 @@ impl Gen {
             },
             Option::None => return false,
         }
-        if !self.body_owned_temporary(f, value, 0) && !self.body_local_move(in h, f, value) {
-            return false;
-        }
         let mut targets = self.take_words();
         let only = self.body_match_only(f, value, true, inout targets);
         self.recycle_words(sink targets);
-        only && self.body_discard_owned(t, inout o)
+        only
     }
 
     // Whether `value` is a temporary that one destructuring bind, and
@@ -12150,14 +12150,9 @@ impl Gen {
         supported
     }
 
-    // Plans the release of a discarded value of type `t`; false, planning
-    // nothing, when the drop tree cannot release it.
-    fn body_discard(inout self, t: u32, inout o: ChunkSeq[u64]) -> bool {
-        !contains_box(inout self.ctx, t) && self.body_discard_owned(t, inout o)
-    }
-
-    // `body_discard` of a value whose boxes nothing else releases either: a
-    // part of a consumed box, or a box a `_` arm takes.
+    // Plans the release of a discarded value of type `t`, the boxes it holds
+    // included; false, planning nothing, when the drop tree cannot release
+    // it.
     fn body_discard_owned(inout self, t: u32, inout o: ChunkSeq[u64]) -> bool {
         if !self.body_value_drop_supported(t) {
             return false;
