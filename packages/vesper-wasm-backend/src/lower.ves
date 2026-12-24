@@ -357,6 +357,8 @@ const CELL_SP_AFTER_HEAP: u32 = 1;
 const CELL_LIMIT_AFTER_HEAP: u32 = 2;
 const C_EVIDENCE: u64 = 8;
 const C_CAPTURES: u64 = 16;
+// A function value's block: its table slot, evidence and captures.
+const CALLABLE_BYTES: u64 = 24;
 const MAX_BLOCKS: u64 = 4096;
 
 // A named local of the function being emitted: its Wasm local and
@@ -2944,6 +2946,56 @@ impl L {
         (value, ty)
     }
 
+    // Whether the place `root.segs` is a struct field declared as a function.
+    fn writes_fn_field(inout self, root: u32, in segs: ChunkSeq[u32]) -> bool eff [Fail[WErr]] {
+        if segs.is_empty() {
+            return false;
+        }
+        let mut ty = self.local_type(root);
+        let last = segs.len() -% 1;
+        for i in 0..last {
+            let (_, field_ty) = self.ctx.field(ty, u32_at(in segs, i));
+            ty = field_ty;
+        }
+        let shape = self.ctx.shape(ty);
+        if shape.kind != SH_STRUCT {
+            return false;
+        }
+        let fi = self.ctx.field_index(shape, 0, u32_at(in segs, last));
+        fi != NONE64 && self.ctx.declares_fn_field(shape, 0, fi)
+    }
+
+    // A call through a struct field takes the handlers around the call, so a
+    // function value stored in one is a copy without the handlers its
+    // creation recorded. The checker refuses one that captures a handler.
+    fn without_evidence(
+        inout self.{
+            alloc,
+            cur_fn.code,
+            cur_fn.locals,
+            cur_fn.param_count,
+            cur_fn.inline_heap,
+            env_globals
+        },
+        value: u32,
+    ) -> u32 {
+        if self.env_globals.is_empty() {
+            return value;
+        }
+        let block = self.alloc_block(CALLABLE_BYTES);
+        let scratch = self.local();
+        self.load(value, 0);
+        self.cur_fn.code.set(scratch);
+        self.store(block, 0, scratch);
+        self.load(value, C_CAPTURES);
+        self.cur_fn.code.set(scratch);
+        self.store(block, C_CAPTURES, scratch);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.set(scratch);
+        self.store(block, C_EVIDENCE, scratch);
+        block
+    }
+
     pub fn write_place(inout self, root: u32, in segs: ChunkSeq[u32], val: u32) eff [Fail[WErr]] {
         if segs.is_empty() {
             self.write_name(root, val);
@@ -5004,7 +5056,11 @@ impl L {
                 return;
             }
             let updated = if op_sym == self.ctx.syms.eq {
-                rhs
+                if self.writes_fn_field(root, in segs) {
+                    self.without_evidence(rhs)
+                } else {
+                    rhs
+                }
             } else {
                 let base = self.strip_eq(op_sym, 0);
                 if base == NONE32 {
@@ -5250,7 +5306,10 @@ impl L {
                         fname,
                     ));
                 }
-                let field_val = self.value(vid);
+                let mut field_val = self.value(vid);
+                if !is_enum && self.ctx.declares_fn_field(shape, index, fi) {
+                    field_val = self.without_evidence(field_val);
+                }
                 self.store(block, 8 *% add(fi, if is_enum { 1 } else { 0 }), field_val);
             }
             self.set_value(dest_val, block);
@@ -5674,7 +5733,7 @@ impl L {
         has_caps: bool,
         in values: ChunkSeq[u32],
     ) -> u32 {
-        let block = self.alloc_block(24);
+        let block = self.alloc_block(CALLABLE_BYTES);
         let scratch = self.local();
         if self.emission != Emission::Direct {
             self.cur_fn.fixups.push(BodyFixup {
@@ -5866,7 +5925,7 @@ impl L {
         recycle(inout self.cur_fn.work.flags, sink has);
         recycle(inout self.cur_fn.work.ids, sink fallback);
         recycle(inout self.cur_fn.work.ids, sink first);
-        let block = self.alloc_block(24);
+        let block = self.alloc_block(CALLABLE_BYTES);
         self.load(callee_val, 0);
         self.cur_fn.code.set(scratch);
         self.store(block, 0, scratch);
