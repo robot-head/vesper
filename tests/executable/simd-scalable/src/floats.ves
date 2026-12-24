@@ -91,16 +91,16 @@ fn kernel_f32[P: IsaProfile](in data: Slice[f32], inout r#out: Slice[f32], n: u6
         let chunk = VVec::load_masked(in data, at, mask, PASSTHRU_F32);
         let below = chunk.simd_lt(pattern);
         let magnitude = VVec::abs(chunk);
-        VVec::store_masked(inout r#out, at, mask, chunk.add(pattern));
-        VVec::store_masked(inout r#out, n +% at, mask, chunk.sub(pattern));
-        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, chunk.mul(pattern));
-        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, chunk.div(pattern));
+        VVec::store_masked(inout r#out, at, mask, VVec::add(chunk, pattern));
+        VVec::store_masked(inout r#out, n +% at, mask, VVec::sub(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, VVec::mul(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, VVec::div(chunk, pattern));
         VVec::store_masked(inout r#out, (n *% 4) +% at, mask, VVec::min(chunk, pattern));
         VVec::store_masked(inout r#out, (n *% 5) +% at, mask, VVec::max(chunk, pattern));
         VVec::store_masked(inout r#out, (n *% 6) +% at, mask, VVec::sqrt(magnitude));
         VVec::store_masked(inout r#out, (n *% 7) +% at, mask, magnitude);
         VVec::store_masked(inout r#out, (n *% 8) +% at, mask, VVec::neg(chunk));
-        VVec::store_masked(inout r#out, (n *% 9) +% at, mask, chunk.mul_add(pattern, chunk));
+        VVec::store_masked(inout r#out, (n *% 9) +% at, mask, VVec::mul_add(chunk, pattern, chunk));
         VVec::store_masked(inout r#out, (n *% 10) +% at, mask, VVec::select(below, chunk, pattern));
         let bits = VVec::to_bits(chunk);
         VVec::store_masked(inout r#out, (n *% 11) +% at, mask, VVec::from_bits(bits));
@@ -111,9 +111,9 @@ fn kernel_f32[P: IsaProfile](in data: Slice[f32], inout r#out: Slice[f32], n: u6
         total = fold(total, VMask::and(VVec::gt(chunk, pattern), mask).count_ones());
         total = fold(total, VMask::and(VVec::ge(chunk, pattern), mask).count_ones());
         total = fold(total, VMask::and(VMask::not(below), mask).count_ones());
-        total = fold(total, digest_f32(chunk.reduce_add()));
-        total = fold(total, digest_f32(chunk.reduce_min()));
-        total = fold(total, digest_f32(chunk.reduce_max()));
+        total = fold(total, digest_f32(VVec::reduce_add(chunk)));
+        total = fold(total, digest_f32(VVec::reduce_min(chunk)));
+        total = fold(total, digest_f32(VVec::reduce_max(chunk)));
         at = at +% P::lanes[f32](mask);
     }
     total
@@ -133,8 +133,9 @@ fn run_f32(sve: bool, in data: Slice[f32], inout r#out: Slice[f32], n: u64) -> u
     }
 }
 
-// The lane-wise results of `lane`, in the order of the kernel's regions.
-fn results_f32(lane: f32) -> [f32; 12] {
+// Stores the lane-wise results of `lane` at `at` in each of the kernel's regions
+// of `n` elements.
+fn expect_f32(lane: f32, inout r#out: ChunkSeq[f32], n: u64, at: u64) {
     let operand = OPERAND_F32;
     let nan = lane != lane;
     let magnitude = from_bits_f32(to_bits_f32(lane) & ~SIGN_F32);
@@ -143,20 +144,18 @@ fn results_f32(lane: f32) -> [f32; 12] {
     while root * root < magnitude {
         root = root + 1.0;
     }
-    [
-        lane + operand,
-        lane - operand,
-        lane * operand,
-        lane / operand,
-        if nan || lane < operand { lane } else { operand },
-        if nan || lane > operand { lane } else { operand },
-        if nan { lane } else { root },
-        magnitude,
-        from_bits_f32(to_bits_f32(lane) ^ SIGN_F32),
-        lane * operand + lane,
-        if lane < operand { lane } else { operand },
-        lane,
-    ]
+    r#out.try_set(at, lane + operand);
+    r#out.try_set(n +% at, lane - operand);
+    r#out.try_set((n *% 2) +% at, lane * operand);
+    r#out.try_set((n *% 3) +% at, lane / operand);
+    r#out.try_set((n *% 4) +% at, if nan || lane < operand { lane } else { operand });
+    r#out.try_set((n *% 5) +% at, if nan || lane > operand { lane } else { operand });
+    r#out.try_set((n *% 6) +% at, if nan { lane } else { root });
+    r#out.try_set((n *% 7) +% at, magnitude);
+    r#out.try_set((n *% 8) +% at, from_bits_f32(to_bits_f32(lane) ^ SIGN_F32));
+    r#out.try_set((n *% 9) +% at, lane * operand + lane);
+    r#out.try_set((n *% 10) +% at, if lane < operand { lane } else { operand });
+    r#out.try_set((n *% 11) +% at, lane);
 }
 
 // The `f32` kernel on `n` elements against a scalar loop over strips of `width`
@@ -190,16 +189,14 @@ pub fn check_f32(sve: bool, width: u64, seed: u64, n: u64) -> u64 {
             least = if i == 0 || lane < least { lane } else { least };
             most = if i == 0 || lane > most { lane } else { most };
             if i < active {
-                counts[0] = counts[0] +% flag(lane == OPERAND_F32);
-                counts[1] = counts[1] +% flag(lane != OPERAND_F32);
+                let equal = lane <= OPERAND_F32 && lane >= OPERAND_F32;
+                counts[0] = counts[0] +% flag(equal);
+                counts[1] = counts[1] +% flag(!equal);
                 counts[2] = counts[2] +% flag(lane < OPERAND_F32);
                 counts[3] = counts[3] +% flag(lane <= OPERAND_F32);
                 counts[4] = counts[4] +% flag(lane > OPERAND_F32);
                 counts[5] = counts[5] +% flag(lane >= OPERAND_F32);
-                let lanes = results_f32(lane);
-                for k in 0..RESULTS {
-                    expected.try_set(n *% k +% at +% i, lanes[k]);
-                }
+                expect_f32(lane, inout expected, n, at +% i);
             }
         }
         for k in 0..6 {
@@ -278,16 +275,16 @@ fn kernel_f64[P: IsaProfile](in data: Slice[f64], inout r#out: Slice[f64], n: u6
         let chunk = VVec::load_masked(in data, at, mask, PASSTHRU_F64);
         let below = chunk.simd_lt(pattern);
         let magnitude = VVec::abs(chunk);
-        VVec::store_masked(inout r#out, at, mask, chunk.add(pattern));
-        VVec::store_masked(inout r#out, n +% at, mask, chunk.sub(pattern));
-        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, chunk.mul(pattern));
-        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, chunk.div(pattern));
+        VVec::store_masked(inout r#out, at, mask, VVec::add(chunk, pattern));
+        VVec::store_masked(inout r#out, n +% at, mask, VVec::sub(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 2) +% at, mask, VVec::mul(chunk, pattern));
+        VVec::store_masked(inout r#out, (n *% 3) +% at, mask, VVec::div(chunk, pattern));
         VVec::store_masked(inout r#out, (n *% 4) +% at, mask, VVec::min(chunk, pattern));
         VVec::store_masked(inout r#out, (n *% 5) +% at, mask, VVec::max(chunk, pattern));
         VVec::store_masked(inout r#out, (n *% 6) +% at, mask, VVec::sqrt(magnitude));
         VVec::store_masked(inout r#out, (n *% 7) +% at, mask, magnitude);
         VVec::store_masked(inout r#out, (n *% 8) +% at, mask, VVec::neg(chunk));
-        VVec::store_masked(inout r#out, (n *% 9) +% at, mask, chunk.mul_add(pattern, chunk));
+        VVec::store_masked(inout r#out, (n *% 9) +% at, mask, VVec::mul_add(chunk, pattern, chunk));
         VVec::store_masked(inout r#out, (n *% 10) +% at, mask, VVec::select(below, chunk, pattern));
         let bits = VVec::to_bits(chunk);
         VVec::store_masked(inout r#out, (n *% 11) +% at, mask, VVec::from_bits(bits));
@@ -298,9 +295,9 @@ fn kernel_f64[P: IsaProfile](in data: Slice[f64], inout r#out: Slice[f64], n: u6
         total = fold(total, VMask::and(VVec::gt(chunk, pattern), mask).count_ones());
         total = fold(total, VMask::and(VVec::ge(chunk, pattern), mask).count_ones());
         total = fold(total, VMask::and(VMask::not(below), mask).count_ones());
-        total = fold(total, digest_f64(chunk.reduce_add()));
-        total = fold(total, digest_f64(chunk.reduce_min()));
-        total = fold(total, digest_f64(chunk.reduce_max()));
+        total = fold(total, digest_f64(VVec::reduce_add(chunk)));
+        total = fold(total, digest_f64(VVec::reduce_min(chunk)));
+        total = fold(total, digest_f64(VVec::reduce_max(chunk)));
         at = at +% P::lanes[f64](mask);
     }
     total
@@ -320,8 +317,9 @@ fn run_f64(sve: bool, in data: Slice[f64], inout r#out: Slice[f64], n: u64) -> u
     }
 }
 
-// The lane-wise results of `lane`, in the order of the kernel's regions.
-fn results_f64(lane: f64) -> [f64; 12] {
+// Stores the lane-wise results of `lane` at `at` in each of the kernel's regions
+// of `n` elements.
+fn expect_f64(lane: f64, inout r#out: ChunkSeq[f64], n: u64, at: u64) {
     let operand = OPERAND_F64;
     let nan = lane != lane;
     let magnitude = from_bits_f64(to_bits_f64(lane) & ~SIGN_F64);
@@ -330,20 +328,18 @@ fn results_f64(lane: f64) -> [f64; 12] {
     while root * root < magnitude {
         root = root + 1.0;
     }
-    [
-        lane + operand,
-        lane - operand,
-        lane * operand,
-        lane / operand,
-        if nan || lane < operand { lane } else { operand },
-        if nan || lane > operand { lane } else { operand },
-        if nan { lane } else { root },
-        magnitude,
-        from_bits_f64(to_bits_f64(lane) ^ SIGN_F64),
-        lane * operand + lane,
-        if lane < operand { lane } else { operand },
-        lane,
-    ]
+    r#out.try_set(at, lane + operand);
+    r#out.try_set(n +% at, lane - operand);
+    r#out.try_set((n *% 2) +% at, lane * operand);
+    r#out.try_set((n *% 3) +% at, lane / operand);
+    r#out.try_set((n *% 4) +% at, if nan || lane < operand { lane } else { operand });
+    r#out.try_set((n *% 5) +% at, if nan || lane > operand { lane } else { operand });
+    r#out.try_set((n *% 6) +% at, if nan { lane } else { root });
+    r#out.try_set((n *% 7) +% at, magnitude);
+    r#out.try_set((n *% 8) +% at, from_bits_f64(to_bits_f64(lane) ^ SIGN_F64));
+    r#out.try_set((n *% 9) +% at, lane * operand + lane);
+    r#out.try_set((n *% 10) +% at, if lane < operand { lane } else { operand });
+    r#out.try_set((n *% 11) +% at, lane);
 }
 
 // The `f64` kernel on `n` elements against a scalar loop over strips of `width`
@@ -377,16 +373,14 @@ pub fn check_f64(sve: bool, width: u64, seed: u64, n: u64) -> u64 {
             least = if i == 0 || lane < least { lane } else { least };
             most = if i == 0 || lane > most { lane } else { most };
             if i < active {
-                counts[0] = counts[0] +% flag(lane == OPERAND_F64);
-                counts[1] = counts[1] +% flag(lane != OPERAND_F64);
+                let equal = lane <= OPERAND_F64 && lane >= OPERAND_F64;
+                counts[0] = counts[0] +% flag(equal);
+                counts[1] = counts[1] +% flag(!equal);
                 counts[2] = counts[2] +% flag(lane < OPERAND_F64);
                 counts[3] = counts[3] +% flag(lane <= OPERAND_F64);
                 counts[4] = counts[4] +% flag(lane > OPERAND_F64);
                 counts[5] = counts[5] +% flag(lane >= OPERAND_F64);
-                let lanes = results_f64(lane);
-                for k in 0..RESULTS {
-                    expected.try_set(n *% k +% at +% i, lanes[k]);
-                }
+                expect_f64(lane, inout expected, n, at +% i);
             }
         }
         for k in 0..6 {
