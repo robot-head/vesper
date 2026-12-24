@@ -14,6 +14,7 @@ body (including loops), threads the effect tokens, and writes the program as
 | `src/ops.ves` | Pure resolvers for sequence, tiled sequence, vector, string and `Box` payload operations |
 | `src/effect_args.ves` | Type arguments of effect operation calls written without them, taken from the checker's inference |
 | `src/lower.ves` | `L`, the lowering state (working blocks and instructions over one scratch operand pool, the name scopes as an undo trail), `expr`, `flush`, `lower_all` and token threading |
+| `src/specialize.ves` | For a native build, copies of the functions that receive a closure they cannot expand, with the closure built in |
 | `src/recursive_state.ves`, `src/recursive_summary.ves` | Summaries of recursive state updates over bit-level word maps |
 | `src/scalar_abort.ves` | Closed scalar catches expanded to proof CFG edges |
 | `src/lib.ves` | The entries `ir_lower_words`, `ir_lower_native_words` and `ir_lower_read` |
