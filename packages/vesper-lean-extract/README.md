@@ -24,8 +24,13 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    itself, the loop neither holds a loop nor sits in one, has no `match` or
    closure, and each name in the measure is an unsigned integer of at most
    64 bits that is live where the loop starts. Lean must then prove the
-   loop terminates from the loop's branch conditions, without its
+   loop terminates from its branch conditions and the comparisons in its
    `invariant`. Every other loop stays in `partial` definitions.
+
+   A loop with such comparisons tests them in the extracted definition and
+   runs a `partial` copy where they fail, so the model computes the same
+   result. Lean proves termination only where the invariant holds; `vesper
+   verify` is what proves the invariant.
 3. **Structured extractor.** Functions the CFG gate refuses are extracted
    from their bodies: over `Id` when they use no effects, and otherwise
    polymorphic in their monad `m`, with effect operations, handlers
