@@ -8284,7 +8284,9 @@ fn lendable_element(
         return true;
     }
     let kind = ck.pats.pat(ex.y).kind;
-    if element_mode == TyMode::Affine && (kind == P_BIND || kind == P_WILD) {
+    if (element_mode == TyMode::Affine || element_mode == TyMode::Linear)
+        && (kind == P_BIND || kind == P_WILD)
+    {
         ck.lent_loop = true;
         return true;
     }
@@ -8701,7 +8703,7 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         if lent_whole_seq
             && element != NONE32
             && !unresolved(in ck.ctx.types, element)
-            && mode(in ck, element) == TyMode::Affine
+            && (mode(in ck, element) == TyMode::Affine || mode(in ck, element) == TyMode::Linear)
         {
             let typed = expr(inout ck, ex.x);
             if ck.skip || typed != b.ty {
@@ -8716,6 +8718,18 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
             && changeable_source(in ck, b)
             && !unresolved(in ck.ctx.types, element)
             && mode(in ck, element) != TyMode::Copy
+        {
+            let typed = expr(inout ck, ex.x);
+            if ck.skip {
+                return hole;
+            }
+            return non_copy_view(inout ck, ex, element);
+        }
+        // Only a sequence lends non-copy elements; an array's are not iterable.
+        if seq_place
+            && !is_seq(in ck, b.ty)
+            && element != NONE32
+            && !unresolved(in ck.ctx.types, element)
         {
             let typed = expr(inout ck, ex.x);
             if ck.skip {
@@ -8748,20 +8762,20 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
-// A `for` over a constant array of copy elements; any other constant skips
-// the function.
+// A `for` over a constant array of copy elements. Non-copy elements are not
+// iterable; any other constant skips the function.
 fn for_constant_array(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let declared = constant_type(in ck, ex.x);
     let element = array_element(in ck, declared);
-    if element == NONE32
-        || unresolved(in ck.ctx.types, element)
-        || mode(in ck, element) != TyMode::Copy
-    {
+    if element == NONE32 || unresolved(in ck.ctx.types, element) {
         ck.skip = true;
         return hole;
     }
     let actual = expr(inout ck, ex.x);
+    if !ck.skip && mode(in ck, element) != TyMode::Copy {
+        return non_copy_view(inout ck, ex, element);
+    }
     if ck.skip || actual != declared {
         ck.skip = true;
         return hole;
@@ -10230,13 +10244,19 @@ fn untyped_call(inout ck: Ck, e: u32, ex: Ex) -> u32 {
 }
 
 fn not_callable(inout ck: Ck, e: u32, ex: Ex) -> u32 {
+    let hole = drop_call(inout ck, e, ex);
+    error(inout ck, "E0206 _ is not callable", ex.start, ex.end);
+    hole
+}
+
+// Leaves a call that has no type to check without its arguments.
+fn drop_call(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     drop_unchecked_arguments(inout ck, ex);
     let mut unchecked = ex;
     unchecked.n = 0;
     let kept = ck.exs.try_set(w(e), unchecked);
     let owned = ck.frozen_facts.try_set(w(ex.x), FROZEN_UNTYPED_CALLEE);
-    error(inout ck, "E0206 _ is not callable", ex.start, ex.end);
     hole
 }
 
@@ -10859,6 +10879,15 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
     // `_` (`ChunkSeq::new[u8]().as_slice()`).
     if !ck.skip && root == NONE32 && receiver_ty == hole && generic_call(in ck, callee.x) {
         return value_call(inout ck, ex, expected);
+    }
+    // A receiver that has its own diagnostic (`a.missing().unwrap_or(0)`)
+    // leaves nothing to check in the call on it.
+    if !ck.skip && root == NONE32 && receiver_ty == hole {
+        let errors = ck.errors;
+        let _ = expr(inout ck, callee.x);
+        if !ck.skip && ck.errors != errors {
+            return drop_call(inout ck, e, ex);
+        }
     }
     if ck.skip
         || receiver_ty == hole
