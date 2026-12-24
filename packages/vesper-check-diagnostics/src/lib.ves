@@ -668,6 +668,8 @@ const REASON_TYPE_ALIAS: Str = "type-alias";
 // `Option[NonZeroU64]` layout is sound for.
 const REASON_RESERVED_TYPE: Str = "reserved-type";
 const REASON_FROZEN: Str = "frozen-binding";
+const PLACE_REPLACE: Str = "replace";
+const PLACE_SWAP: Str = "swap";
 const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
 const REASON_CONSTANTS: Str = "constants";
@@ -2924,6 +2926,13 @@ fn function_value(in ck: Ck, e: u32) -> bool {
     ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn
 }
 
+// Whether `callee`, which names no function of the module, is `swap` or
+// `replace`: each writes its `inout` operands and takes any other by value.
+fn place_intrinsic(in ck: Ck, callee: Ex) -> bool {
+    callee.kind == E_NAME
+        && (is_method(in ck, callee.x, PLACE_REPLACE) || is_method(in ck, callee.x, PLACE_SWAP))
+}
+
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool {
@@ -3006,9 +3015,13 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
         if arg.pass == PASS_INOUT || capability {
             return true;
         }
-        // An explicit `sink` operand of a place intrinsic (`replace`, `swap`)
-        // moves its value: it lends nothing.
-        if f == NONE32 && !method && fn_ty == NONE32 && arg.explicit && arg.pass == PASS_SINK {
+        // A place intrinsic (`replace`, `swap`) takes an explicit `sink`
+        // operand, and the value `replace` stores, by value: it lends neither.
+        if f == NONE32
+            && !method
+            && fn_ty == NONE32
+            && ((arg.explicit && arg.pass == PASS_SINK) || place_intrinsic(in ck, callee))
+        {
             continue;
         }
         if method {
@@ -3123,7 +3136,8 @@ fn borrows_frozen(
                 }
             }
             let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
-            let mut other = f == NONE32 || possibly_frozen(in ck, in binders, ex.x);
+            let place = f == NONE32 && place_intrinsic(in ck, callee);
+            let mut other = (f == NONE32 && !place) || possibly_frozen(in ck, in binders, ex.x);
             for k in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, widen_u64(ex.a) +% k);
                 if !possibly_frozen(in ck, in binders, arg.expr) {
@@ -3133,7 +3147,12 @@ fn borrows_frozen(
                     continue;
                 }
                 let span = ck.ex(arg.expr);
-                let candidate = if arg.pass == PASS_INOUT && param_declared_inout(in ck, f, k) {
+                if place && arg.pass != PASS_INOUT {
+                    continue;
+                }
+                let candidate = if arg.pass == PASS_INOUT
+                    && (place || param_declared_inout(in ck, f, k))
+                {
                     frozen_finding(in ck, in binders, arg.expr, span.start, span.end)
                 } else if arg.explicit && arg.pass == PASS_IN && param_declared_inout(in ck, f, k) {
                     // `f(in x)` for an `inout` parameter: E0308, then the
@@ -9207,6 +9226,29 @@ test {
         clean_through_ownership(
             in "fn f(n: u64) -> u64 { match true { true if { let mut tmp = n; tmp = 7; tmp > n } => 42, _ => n } }"
         )
+    }
+
+    fn test_replace_stores_a_binding_by_value() -> bool {
+        clean_through_ownership(
+            in "fn f(inout a: u8) -> u8 { let c = a +% 1; replace(inout a, c) }"
+        )
+            && has_single_error(in "fn f() -> u8 { let c = 1u8; replace(inout c, 2) }", in "E0313")
+            && has_single_error(
+                in "fn f() { let mut a = 1u8; let b = 2u8; swap(inout a, inout b); }",
+                in "E0313",
+            )
+    }
+
+    fn test_an_argument_may_read_what_a_later_one_moves() -> bool {
+        clean_through_ownership(
+            in "fn k(a: u64, c: u64, sink b: String) { } fn f() { let v = String::new(); k(v.len(), 1 +% v.len(), sink v); }"
+        )
+            && !clean_through_ownership(
+                in "fn k(in a: Str, sink b: String) { } fn f() { let v = String::new(); k(in v.as_str(), sink v); }"
+            )
+            && !clean_through_ownership(
+                in "fn w(sink a: String) -> u64 { 1 } fn k(a: u64, sink b: String) { } fn f() { let v = String::new(); k(w(v), v); }"
+            )
     }
 
     fn test_range_patterns_are_followed_beside_loops() -> bool {
