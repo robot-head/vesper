@@ -64,15 +64,25 @@ apart from the checker. Functions in
 `@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
 `@vesper/check-dyn` (type substitution for function objects) and
 `@vesper/check-fip` (hole ages) state these rules with their own tests, and the
-compiler calls none of them.
+compiler calls none of them. The checker applies the usage rules to closures
+that move a capture (`E0303`, `E0305`, `E0309`, `E0312`), refuses a generic
+adapter that would let a lent callback leave its call (`E0324`), and refuses a
+capability that leaves its handler (`E0403`). It declines some closures that
+carry a capability out of a handler whose clause resumes; a package `check`
+passes such a program and `run` and `build` refuse it
+([#9108](https://github.com/robot-head/vesper/issues/9108)).
 `vesper check` types `open_hole`, `try_open_hole`, `fill_ctor`, `fill_leaf` and
-the `abandon` operations in a single-file module, with no hole ages: a block's
-value and error hold no `linear` value, an `open_hole` or `try_open_hole` body
-performs no effect but `Alloc`, and a `try_open_hole` body captures no `linear`
-value. `vesper run` and `vesper build --target wasm32-wasip2` execute the holes
-of a single-file module, unoptimized, and a Wasm module that uses holes
-reclaims no heap. A package types no hole operation, `reuse_hole` is missing,
-and no native build executes holes.
+the `abandon` operations in a single-file module and in a package, with no hole
+ages: a block's value and error hold no `linear` value, an `open_hole` or
+`try_open_hole` body performs no effect but `Alloc`, and a `try_open_hole` body
+captures no `linear` value. `vesper run` and `vesper build`, native and
+`wasm32-wasip2`, execute the holes. In a package, `fill_ctor` of a constructor
+another module declares needs the types of its fields imported and a type name
+that only one module declares, and a module that declares or imports one of the
+hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
+it a function resets the heap only when no argument can hold a hole or a
+callback and it performs no effect but `Fail` and host effects. `reuse_hole` is
+missing.
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
@@ -82,13 +92,13 @@ variant of the enum forces its scrutinee first. A force takes constant stack
 where one lazy value is another's body, and where a body is a `match` of its
 `!` child: that child is forced before the body runs, with the variants that
 wait for it on a heap list, where Section 13.4 reverses pointers in place. A
-body that forces a lazy value anywhere else recurses. The forced value replaces
-the scrutinee by value, so the match consumes it, and
-`match inout`, `if let`, a match on a borrowed value and a nested pattern of
-such an enum are refused.
-There is no lock on the cell and no overwrite in place. An enum with lazy
-variants cannot be `pub` or derive traits. A body may allocate, where Section
-13.4 admits only an empty or `Div` row.
+body that forces a lazy value anywhere else recurses. An owned scrutinee is
+consumed. A place lent `inout`, and the operand of `match inout`, is forced by
+moving the value out and writing the result back. `if let`, a forcing match
+through a shared borrow and a nested pattern of such an enum are refused.
+There is no lock on the cell: the exclusive loan keeps other code out. An enum
+with lazy variants cannot be `pub` or derive traits. A body may allocate, where
+Section 13.4 admits only an empty or `Div` row.
 [Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
 
 **Lent closures in Lean.** The extractor models a lent closure's captured
@@ -126,10 +136,20 @@ parking clock at each required depth.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. General qualifier inference, the
-translation to circuits and a proof of source encoding are open. No general
-refinement solver is implemented. `CircuitTranslation`, `QualifierInference`
-and `SourceEncoding` model bit-blasting, bounded qualifier inference and loop
-verification conditions, apart from the shipped checker.
+translation to circuits and a proof of source encoding are open.
+`CircuitTranslation`, `QualifierInference` and `SourceEncoding` model
+bit-blasting, bounded qualifier inference and loop verification conditions,
+apart from the shipped checker.
+
+The refinement solver covers less than the logic of Section 4.5
+([#9907](https://github.com/robot-head/vesper/issues/9907)). A `u128` or
+`i128` term adds, subtracts, compares and applies bitwise operators, and has
+no circuit for multiplication, division or remainder, so the checker declines
+a refinement that needs one, or that writes a literal past `u64::MAX`. Its
+proof budget leaves some true bounds undecided, among them some products of
+two variables, and an undecided obligation is rejected. `vesper semver`
+compares constant integer ranges itself, calls no solver and builds no witness
+from a solver model.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
@@ -213,7 +233,12 @@ open between the specification and the shipped self-hosted toolchain.
 `@vesper-std/collections::sek` implements that tree as a library. Its
 snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
 beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
-shared block. It has no `par_map`, `par_filter` or `par_reduce` reductions. Also open are
+shared block. Its `par_map`, `par_filter` and `par_reduce` split a snapshot by
+index into at most eight parts, not by `split` and `concat` of the tree, and take
+pure functions with no effect row. The native build does not compile a generic
+function that takes a function value and is recursive, or whose type argument
+only a closure literal decides
+([#9918](https://github.com/robot-head/vesper/issues/9918)). Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
@@ -243,7 +268,11 @@ small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
 them. `@vesper/lean-extract`, `@vesper/place-ir` (`E0414`) and `@vesper/sugar`
-(`E0412`) hold functions for these rules that no compiler stage calls.
+(`E0412`) hold functions for these rules that no compiler stage calls. A
+`sugar` expansion is checked as source written in place, so the handler and
+borrow rules apply to it under their own codes. `@vesper/ir-check` validates
+ownership in the program as lowered (`E0410`), and no stage re-validates it
+after the optimizer's rewrites.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
 (`RewriteCheckerNotWired`). The sequential extractor model is not
@@ -299,6 +328,23 @@ cross-platform scripts is not verified. `CapabilityEffects` models a per-functio
 effect graph that has no matching code: the checker tests declared effect rows at
 each call, `vesper publish` compares reported effects with `capability_ceiling`,
 and the unused-capability lint takes one union over the whole package.
+
+**Package registry (Chapter 11).** No tool reads a registry. No tool acts on a
+`[registries]` table or a dependency's `registry` key; `vesper check`, `run`,
+`jit`, `build` and `emit` reject a dependency without `path` (`E0115`), and
+`vesper resolve` reads candidates only from a `--catalog` file. No tool fetches a
+sparse index, checks a registry countersignature, verifies transparency-log
+inclusion, reads a C2SP checkpoint or witness cosignature, or applies
+`[L-RegAdmit]`. `Loom.lock` records selected manifests and features, system
+packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
+`effective_capabilities` or `provenance`.
+
+No tool uploads a package, and the release gates of `vesper publish` apply to one
+source file only. There is no OIDC or WebAuthn exchange, no `vesper login`,
+`yank`, `owner` or `add` command, no registry service and no `[L-RegPublish]`
+implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+`@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
+proofs.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
