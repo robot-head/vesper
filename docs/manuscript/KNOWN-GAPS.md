@@ -366,6 +366,10 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - Requests are HTTP/1.1, one at a time.
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
+- A registry is written only by `@vesper/loom-publish`, a library that holds it
+  in memory and signs with seeds its caller supplies, for tests. It takes a
+  release's interface from its caller instead of exporting it from the
+  uploaded archive, and it neither yanks nor tombstones a release.
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
