@@ -930,6 +930,9 @@ pub struct L {
     // The module uses destination holes, which write new blocks into old ones
     // (`may_outlive_mark`).
     module_holes: bool,
+    // The module appends blocks through `AppendBuffer` handles
+    // (`appends_blocks`), so it resets no heap mark.
+    module_appends: bool,
     cur_fn: Em,
 }
 
@@ -1380,6 +1383,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         max_instructions,
         heap_movers: ChunkSeq::new[u8](),
         module_holes: false,
+        module_appends: false,
         cur_fn,
     }
 }
@@ -1439,6 +1443,7 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         max_instructions: src.max_instructions,
         heap_movers: copy_seq[u8](in src.heap_movers),
         module_holes: src.module_holes,
+        module_appends: src.module_appends,
         cur_fn: em_new(plan_inst0(), info0(), false),
     }
 }
@@ -2155,7 +2160,7 @@ impl L {
     // `Lowerer::reclaiming`.
     fn reclaiming(inout self, key: u32, iteration: bool) -> bool {
         let i = self.plan.find(key);
-        if i == 0 {
+        if i == 0 || self.module_appends {
             return false;
         }
         let inst = self.plan.inst(i -% 1);
@@ -3405,6 +3410,10 @@ impl L {
         if self.hole_intrinsic(n32(self.ctx.ir.word(instr.a))) {
             return false;
         }
+        // Nor a `Shared` or raw `AppendBuffer` one (`shared_call`).
+        if self.shared_code(n32(self.ctx.ir.word(instr.a))) != 0 {
+            return false;
+        }
         // The functions of @vesper-std/wasm are code, not calls.
         if self.is_memory_intrinsic(n32(self.ctx.ir.word(instr.a))) {
             return false;
@@ -3484,7 +3493,7 @@ impl L {
         in cfg: Cfg,
         inout roots: ChunkSeq[LoopRoot],
     ) -> u32 eff [Fail[WErr]] {
-        if self.cur_fn.heap_moves || self.ctx.facts.threads != 0 {
+        if self.cur_fn.heap_moves || self.ctx.facts.threads != 0 || self.module_appends {
             return NONE32;
         }
         let mut isolated = true;
@@ -4201,6 +4210,13 @@ impl L {
         // stream wrapper can hold a payload allocated after the heap mark.
         if self.ctx.types.kind(ty) == TyKind::Named
             && self.has_prefix(self.ctx.types.name(ty), in STREAM_STORAGE_PREFIX)
+        {
+            return false;
+        }
+        // Every handle to a `Shared` block is its address, so it is never
+        // copied.
+        if self.ctx.types.kind(ty) == TyKind::Named
+            && self.ctx.names.spells(self.ctx.types.name(ty), in "Shared".as_bytes())
         {
             return false;
         }
@@ -6213,6 +6229,9 @@ impl L {
             return;
         }
         if self.hole_call(dest_val, callee, operands) {
+            return;
+        }
+        if self.shared_call(dest_val, callee, operands) {
             return;
         }
         if self.parallel_for_call(dest_val, callee, operands) {
