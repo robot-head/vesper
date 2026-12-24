@@ -399,6 +399,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-sim-host",
     "packages/vesper-sim-session",
     "packages/vesper-simd",
+    "packages/vesper-simd-code",
     "packages/vesper-simd-host",
     "packages/vesper-simd-native",
     "packages/vesper-simpulse",

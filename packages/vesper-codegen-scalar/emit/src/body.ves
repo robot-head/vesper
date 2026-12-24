@@ -9,6 +9,7 @@ use @vesper/codegen-control-emit::{
 };
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
+use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::elem_bits;
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-seq::{
@@ -531,6 +532,9 @@ const INST_VECTOR: u64 = 138;
 // The request words the plan holds before the constants: the intrinsic, the
 // element, the lane count and the constant count.
 const VECTOR_HEADER_WORDS: u64 = 4;
+// The `Scalable` code of a vector of fixed width, in `INST_VECTOR` and
+// `SEQ_VECTOR`.
+const VECTOR_FIXED: u64 = 0;
 const VECTOR_CONSTANT_COUNT: u64 = 3;
 // A constant table read and an array element (#2789, tables.ves): a table
 // every use only reads is its read-only data itself; a bounds check that
@@ -6525,6 +6529,7 @@ impl Body {
             let chunk = w.next() != 0;
             let elem = wrapping_u32(w.next());
             let lanes = wrapping_u32(w.next());
+            let scalable = w.next();
             let store = w.next() != 0;
             let check = w.next();
             let masked = check == VECTOR_MASKED;
@@ -6565,6 +6570,20 @@ impl Body {
             } else {
                 z
             };
+            if scalable != VECTOR_FIXED {
+                return scalable_slice_io(
+                    scalable,
+                    lanes,
+                    inout b,
+                    inout m,
+                    store,
+                    base,
+                    y,
+                    len,
+                    predicate,
+                    payload,
+                );
+            }
             let (base, y, stride) = if from_bytes {
                 (ins_iadd(inout b, base, y), zero, widen_u64(width))
             } else {
@@ -8578,7 +8597,9 @@ impl Body {
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_VECTOR {
             // `numeric::VECTOR`'s request: the intrinsic, element, lane count
-            // and constants from the plan, then the operands' values.
+            // and constants from the plan, then the operands' values. The
+            // plan's `Scalable` code comes first.
+            let scalable = w.next();
             let mut request = checkout(inout self.free_words);
             for _ in 0..VECTOR_HEADER_WORDS {
                 request.push(w.next());
@@ -8590,14 +8611,23 @@ impl Body {
             for k in 0..n {
                 request.push(widen_u64(self.value(at64(in ops.as_slice(), k)).id));
             }
-            let lanes_op = vector_lane_op(
-                in request.as_slice(),
-                inout b,
-                in m,
-                inout self.vector_batch,
-                inout self.call_args,
-                inout self.vector_mask,
-            );
+            let lanes_op = if scalable == VECTOR_FIXED {
+                vector_lane_op(
+                    in request.as_slice(),
+                    inout b,
+                    in m,
+                    inout self.vector_batch,
+                    inout self.call_args,
+                    inout self.vector_mask,
+                )
+            } else {
+                match scalable_lane_op(scalable, in request.as_slice(), inout b, inout m) {
+                    Option::Some(value) => value,
+                    Option::None => {
+                        return false;
+                    },
+                }
+            };
             recycle(inout self.free_words, sink request);
             if is_invalid(lanes_op) {
                 return false;
@@ -9622,8 +9652,16 @@ impl Body {
         } else if kind == INST_ICONST {
             ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()))
         } else if kind == INST_ISA_SUPPORTED {
-            let enabled = isa_profile_enabled(in m, wrapping_u32(w.next()));
-            ins_iconst(inout b, ty_i64(), if enabled { 1 } else { 0 })
+            // A scalable profile is asked of the running CPU; a fixed one is
+            // what the object is built for.
+            let profile = wrapping_u32(w.next());
+            match scalable_supported(inout b, inout m, profile) {
+                Option::Some(flag) => flag,
+                Option::None => {
+                    let enabled = isa_profile_enabled(in m, profile);
+                    ins_iconst(inout b, ty_i64(), if enabled { 1 } else { 0 })
+                },
+            }
         } else if kind == INST_F64CONST {
             ins_f64const(inout b, w.next())
         } else if kind == INST_FLOAT_UNARY {
