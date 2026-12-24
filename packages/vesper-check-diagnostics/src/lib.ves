@@ -7154,6 +7154,7 @@ fn typed_first(
             if !silent_stream_answers(in ck, inout answers, in texts.as_slice()) {
                 break;
             }
+            let refused = ck.ceiling_refused;
             let (next, _) = typed_run_with_budgets(
                 in bytes,
                 in answers,
@@ -7165,6 +7166,7 @@ fn typed_first(
                 in every.as_slice(),
             );
             ck = next;
+            ck.ceiling_refused = ck.ceiling_refused || refused;
         }
     }
     if resolving {
@@ -7234,6 +7236,7 @@ fn resolved_run(
         if base != NO_HEAP_MARK {
             session_words = ChunkSeq::new[u64]();
         }
+        let refused = ck.ceiling_refused;
         free_superseded_run(base, inout answers, inout texts, inout only);
         let (next, _) = typed_run_with_budgets(
             in bytes,
@@ -7246,6 +7249,7 @@ fn resolved_run(
             in only.as_slice(),
         );
         ck = next;
+        ck.ceiling_refused = ck.ceiling_refused || refused;
     }
     ck
 }
@@ -7650,31 +7654,27 @@ fn try_words(in a: Ast, in ck: Ck) -> ChunkSeq[u64] {
     words
 }
 
-// Whether `checked_typed` keeps its first typing run for its later steps. A
-// heap that frees by a mark can't hold it beside the next run. A capability
-// ceiling adds rows to the run that the scouts must not see.
-fn keeps_first_run(in d: Diags) -> bool {
-    stage2_heap_mark() == NO_HEAP_MARK && d.capped.is_empty()
-}
-
-// `kept`, or the first typing run of `a` when nothing is kept yet: the
-// checker's state and the input's type count. None when the module does not
-// reach the checker.
-fn kept_run(
+// The first typing run of `a`, for all the steps of `checked_typed` that ask
+// for it: the checker's state and the input's type count, None when the module
+// does not reach the checker. The scouts type the module without a capability
+// ceiling (`capped`), so the run answers them only when the ceiling refused
+// nothing: whether it does.
+fn first_run(
     in source: Str,
     in a: Ast,
     plain: bool,
     in original: Ast,
     resolving: bool,
-    sink kept: Option[(Ck, u64)],
-) -> Option[(Ck, u64)] {
-    if kept.is_some() {
-        return kept;
-    }
+    in capped: Slice[u64],
+) -> (bool, Option[(Ck, u64)]) {
     let mut scratch = diags_new();
+    scratch.capped.extend(in capped);
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
-        FirstRun::Built(ck, input_types) => Option::Some((ck, input_types)),
-        FirstRun::Finished(_) => Option::None,
+        FirstRun::Built(ck, input_types) => {
+            let answers = !ck.ceiling_refused;
+            (answers, Option::Some((ck, input_types)))
+        },
+        FirstRun::Finished(_) => (true, Option::None),
     }
 }
 
@@ -7767,8 +7767,24 @@ fn checked_typed(
     loops_after: u64,
     inout d: Diags,
 ) -> ChunkSeq[u8] {
-    let keeps = keeps_first_run(in d);
+    let vectors = may_call_vector_methods(in a);
+    let tries = !second && has_try(in a);
+    let updates = !second && has_struct_update(in a);
+    // A heap that frees by a mark can't hold the first run beside the next.
+    let mut keeps = stage2_heap_mark() == NO_HEAP_MARK && (vectors || tries || updates);
     let mut kept: Option[(Ck, u64)] = Option::None;
+    if keeps {
+        let (answers, run) = first_run(
+            in source,
+            in a,
+            plain,
+            in original,
+            resolving,
+            in d.capped.as_slice(),
+        );
+        keeps = answers;
+        kept = run;
+    }
     // The reference checker checks the module again with each early-returning `?` as a match
     // and return; its first round's diagnostics are dropped. A Pact module's
     // first pass runs the same loop (`check_core_for_pact`) and hands the
@@ -7777,10 +7793,9 @@ fn checked_typed(
     // Method calls of profile vectors and masks are path calls. A scout run
     // types their receivers; a receiver that is itself such a call settles on
     // the next round.
-    if may_call_vector_methods(in a) {
+    if vectors {
         let found = if keeps {
-            let run = kept_run(in source, in a, plain, in original, resolving, sink kept);
-            let (rewritten, next) = kept_vector_methods(in a, sink run);
+            let (rewritten, next) = kept_vector_methods(in a, sink kept);
             kept = next;
             rewritten
         } else {
@@ -7810,10 +7825,9 @@ fn checked_typed(
             Option::None => (),
         }
     }
-    if !second && has_try(in a) {
+    if tries {
         let scouted = if keeps {
-            let run = kept_run(in source, in a, plain, in original, resolving, sink kept);
-            let (words, next) = kept_tries(in a, sink run);
+            let (words, next) = kept_tries(in a, sink kept);
             kept = next;
             words
         } else {
@@ -7871,16 +7885,15 @@ fn checked_typed(
     // large package. A Pact module's rewrite goes on under the same session
     // (`original` names its declarations, which the rewrite does not touch),
     // as the `?` rewrite does.
-    if !second && has_struct_update(in a) {
-        let mut updates = true;
+    if updates {
+        let mut recorded = true;
         if keeps {
-            let run = kept_run(in source, in a, plain, in original, resolving, sink kept);
-            let (recorded, next) = kept_struct_updates(sink run);
+            let (found, next) = kept_struct_updates(sink kept);
             kept = next;
-            updates = recorded;
+            recorded = found;
         }
         // The rewrite changes the run's state, so it types the module itself.
-        let (found, after) = if updates {
+        let (found, after) = if recorded {
             struct_update_scout(in source, in a, plain, in original, resolving)
         } else {
             (Option::None, 0)
