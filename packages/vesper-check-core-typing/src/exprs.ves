@@ -250,6 +250,7 @@ const REALTIME_EFFECT: Str = "Realtime";
 const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
 const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test or an explicitly empty effect row";
+const CEILING_ALLOCATION: Str = "E0700 heap growth in a package whose `capability_ceiling` omits `Alloc`; add \"Alloc\" to `capability_ceiling` in Loom.toml";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const ATOMIC_BOX_PRIVATE: Str = "E0822 an `AtomicBox` cell is private; use `take`, `swap`, `is_some` or `into_inner`";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
@@ -847,10 +848,14 @@ pub struct Ck {
     // Whether the function being checked is `@fip`, whose `Box` cells are the
     // ones it consumes.
     reusing: bool,
+    // Whether the function being checked belongs to a package whose
+    // `capability_ceiling` omits `Alloc`.
+    capped: bool,
     // Indexed by signature. Direct allocations are marked during checking and
     // transitive call edges are propagated once after convergence.
     allocating: ChunkSeq[bool],
     zero_alloc_fns: ChunkSeq[bool],
+    capped_fns: ChunkSeq[bool],
     alloc_edges: ChunkSeq[u64],
     checked_functions: ChunkSeq[CheckedFunction],
     // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
@@ -1205,8 +1210,10 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         current: ck.current,
         zero_alloc: ck.zero_alloc,
         reusing: ck.reusing,
+        capped: ck.capped,
         allocating: copy_seq[bool](in ck.allocating),
         zero_alloc_fns: copy_seq[bool](in ck.zero_alloc_fns),
+        capped_fns: copy_seq[bool](in ck.capped_fns),
         alloc_edges: copy_seq[u64](in ck.alloc_edges),
         checked_functions: checked_function_rows_clone(in ck.checked_functions.as_slice()),
         checked_spans: copy_seq[u64](in ck.checked_spans),
@@ -1675,8 +1682,10 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         current: NONE32,
         zero_alloc: false,
         reusing: false,
+        capped: false,
         allocating: ChunkSeq::new[bool](),
         zero_alloc_fns: ChunkSeq::new[bool](),
+        capped_fns: ChunkSeq::new[bool](),
         alloc_edges: ChunkSeq::new[u64](),
         checked_functions: ChunkSeq::new[CheckedFunction](),
         checked_spans: ChunkSeq::new[u64](),
@@ -6717,6 +6726,10 @@ pub fn heap_growth(inout ck: Ck, start: u64, end: u64) {
     }
     if fn_forbids_realtime_alloc(in ck, ck.current) {
         error(inout ck, REALTIME_ALLOCATION, start, end);
+        return;
+    }
+    if ck.capped {
+        error(inout ck, CEILING_ALLOCATION, start, end);
     }
 }
 
@@ -6794,13 +6807,21 @@ fn propagate_realtime_allocations(inout ck: Ck) {
         if ck.allocating.try_get(callee) == Option::Some(true) {
             let is_zero = ck.zero_alloc_fns.try_get(caller) == Option::Some(true);
             let is_rt = !is_zero && fn_forbids_realtime_alloc(in ck, n32(caller));
-            if is_zero || is_rt {
+            // A capped caller of a capped callee adds nothing: the callee
+            // reports its own growth.
+            let is_capped = !is_zero
+                && !is_rt
+                && ck.capped_fns.try_get(caller) == Option::Some(true)
+                && ck.capped_fns.try_get(callee) == Option::Some(false);
+            if is_zero || is_rt || is_capped {
                 let start = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_START);
                 let end = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_END);
                 let code = if is_zero {
                     FORBIDDEN_ALLOCATION
-                } else {
+                } else if is_rt {
                     REALTIME_ALLOCATION
+                } else {
+                    CEILING_ALLOCATION
                 };
                 error(inout ck, code, start, end);
             }
@@ -12382,12 +12403,14 @@ pub fn check_exprs_from(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck,
         base,
         in empty.as_slice(),
         in empty.as_slice(),
+        in empty.as_slice(),
     );
 }
 
-// `zero_alloc` and `reusing` hold the declaration offsets of the functions
-// that must not grow the heap and of the `@fip` functions. The caller keeps
-// them below the compaction mark.
+// `zero_alloc`, `reusing` and `capped` hold the declaration offsets of the
+// functions that must not grow the heap, of the `@fip` functions, and of the
+// functions whose package's `capability_ceiling` omits `Alloc`. The caller
+// keeps them below the compaction mark.
 pub fn check_exprs_with_budgets(
     inout reader: Reader,
     in bytes: Slice[u8],
@@ -12395,6 +12418,7 @@ pub fn check_exprs_with_budgets(
     base: u64,
     in zero_alloc: Slice[u64],
     in reusing: Slice[u64],
+    in capped: Slice[u64],
 ) {
     read_fns(inout reader, in bytes, inout ck);
     let method_count = reader.word(in bytes);
@@ -12421,9 +12445,11 @@ pub fn check_exprs_with_budgets(
     // checked function's result changes. Over an input that already holds
     // the checked world's results, one round suffices.
     let out_mark = ck.r#out.len();
-    if !zero_alloc.is_empty() || has_realtime_function(in ck) {
+    if !zero_alloc.is_empty() || !capped.is_empty() || has_realtime_function(in ck) {
         ck.allocating.resize(ck.fns.len(), false);
         ck.zero_alloc_fns.resize(ck.fns.len(), false);
+        ck.capped_fns.truncate(0);
+        ck.capped_fns.resize(ck.fns.len(), false);
     }
     let mut round: u64 = 0;
     let mut compacted_at = stage2_heap_mark();
@@ -12472,9 +12498,22 @@ pub fn check_exprs_with_budgets(
                     break;
                 }
             }
+            for offset in capped {
+                if offset == start {
+                    ck.capped = true;
+                    break;
+                }
+            }
+            if ck.capped {
+                let capped_sig = fn_index(in ck, name);
+                if capped_sig != NONE32 {
+                    let _ = ck.capped_fns.try_set(w(capped_sig), true);
+                }
+            }
             check_function(inout ck, name, start, end, u32_at(in bodies, i), u32_at(in firsts, i));
             ck.zero_alloc = false;
             ck.reusing = false;
+            ck.capped = false;
             let sig_index = fn_index(in ck, name);
             if !ck.skip
                 && sig_index != NONE32
