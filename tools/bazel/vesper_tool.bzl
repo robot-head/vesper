@@ -46,7 +46,7 @@ def _vesper_tool_impl(ctx):
     ctx.actions.run(
         executable = ctx.file.compiler,
         arguments = arguments,
-        inputs = depset(libraries, transitive = [package.files]),
+        inputs = depset(libraries + ctx.files._compiler_library, transitive = [package.files]),
         outputs = [out],
         mnemonic = "VesperTool",
         progress_message = "Building %s with the shipped compiler" % ctx.attr.tool,
@@ -74,6 +74,7 @@ vesper_tool = rule(
             doc = "Static libraries the package links, e.g. libvesper_crypto_sys.a for @vesper/crypto; each file's directory is a --link-search directory.",
         ),
         "tool": attr.string(mandatory = True, doc = "The executable's name, `vesper-<name>` (`.exe` is added on Windows)."),
+        "_compiler_library": attr.label(default = "//:compiler_standard_library"),
         "_windows": attr.label(default = "@platforms//os:windows"),
     },
 )

@@ -10,6 +10,8 @@ param(
 # way the Vesper CLI links a program: the object, the package objects named
 # by its link plan, the plan's libraries and the static CRT. Use the SH7
 # inputs bundled with the object. The checkout has different host sources.
+# The checkout's standard library goes to share/vesper/std beside vesper.exe,
+# where the executable looks for it.
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -22,6 +24,9 @@ $objectEntry = 'obj'
 $libraryPattern = '^([A-Za-z0-9_][A-Za-z0-9_.+-]*) [sd]$'
 $forbiddenBackend = 'cranelift'
 $objectExtensions = @('.obj', '.o')
+$standardSource = Join-Path $PSScriptRoot '..\..\packages\vesper-std'
+$standardInstalled = 'share\vesper\std'
+$buildFiles = @('BUCK', 'BUILD.bazel')
 $targetTriple = 'x86_64-pc-windows-msvc'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 
@@ -89,5 +94,14 @@ try {
     Invoke-Tool $link $arguments
 } finally {
     $work.Delete($true)
+}
+
+$sourceRoot = (Resolve-Path -LiteralPath $standardSource).Path
+$targetRoot = Join-Path (Split-Path -Parent $outPath) $standardInstalled
+foreach ($file in Get-ChildItem -LiteralPath $sourceRoot -Recurse -File) {
+    if ($file.Name -cin $buildFiles) { continue }
+    $target = Join-Path $targetRoot $file.FullName.Substring($sourceRoot.Length + 1)
+    $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+    Copy-Item -LiteralPath $file.FullName -Destination $target -Force
 }
 exit 0

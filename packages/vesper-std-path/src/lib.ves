@@ -1,7 +1,8 @@
 // Where a standard library is: `$VESPER_STD_PATH/NAME`, else the first one
 // found above the executable, in the source checkout, or above the working
 // directory. A source checkout holds the libraries in `packages/vesper-std`
-// and an installation in `share/vesper/std`.
+// and an installation in `share/vesper/std`, so `vesper` installed as
+// `PREFIX/bin/vesper` or `PREFIX/vesper` finds `PREFIX/share/vesper/std`.
 
 use @vesper-std/env::{current_dir_bytes, current_exe_bytes, var_bytes};
 use @vesper-std/fs::{IoError, is_file_path};
@@ -14,6 +15,14 @@ const LIBRARY_MANIFEST: Str = "Loom.toml";
 const SEPARATOR: u8 = 47;
 // How far up a directory chain the library search goes.
 const MAX_ANCESTORS: u64 = 64;
+// The working directory of a WASI guest, whose preopens have no parent.
+const HERE: Str = ".";
+// The parts of the account of a failed search.
+const SEARCH_OVERRIDE: Str = "VESPER_STD_PATH is ";
+const SEARCH_OVERRIDE_MISS: Str = ", which holds no ";
+const SEARCH_LAYOUTS: Str = "looked for packages/vesper-std and share/vesper/std above ";
+const SEARCH_NEXT: Str = " and above ";
+const SEARCH_ADVICE: Str = "; keep share/vesper/std beside vesper or set VESPER_STD_PATH to the standard library's directory";
 
 fn push_str(inout target: ChunkSeq[u8], in text: Str) {
     target.extend(in text.as_bytes());
@@ -155,4 +164,63 @@ pub fn standard_path(in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], F
         Option::Some(here) => library_above(in here.as_slice(), in library),
         Option::None => Option::None,
     }
+}
+
+// The library the compiler reads its own modules from: `standard_path`, else
+// the one above `program`, the directory of the program being compiled, or in
+// the working directory. A WASI guest has no executable path, so it finds a
+// staged library the second way. A `VESPER_STD_PATH` that is set wins even
+// when the library is not there.
+pub fn compiler_library(in library: Str, in program: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    match standard_path(in library) {
+        Option::Some(dir) => return Option::Some(dir),
+        Option::None => (),
+    }
+    match var_bytes(in STD_OVERRIDE) {
+        Option::Some(_) => return Option::None,
+        Option::None => (),
+    }
+    if program.len() > 0 {
+        match library_above(in program, in library) {
+            Option::Some(dir) => return Option::Some(dir),
+            Option::None => (),
+        }
+    }
+    library_under(in HERE.as_bytes(), in library)
+}
+
+// Where `compiler_library` looked for `library`, for the error that reports it
+// missing.
+pub fn describe_search(in library: Str, in program: Slice[u8], inout dst: ChunkSeq[u8])
+    eff [Ffi[StdEnv]] {
+    match var_bytes(in STD_OVERRIDE) {
+        Option::Some(base) => {
+            push_str(inout dst, in SEARCH_OVERRIDE);
+            dst.extend(in base.as_slice());
+            push_str(inout dst, in SEARCH_OVERRIDE_MISS);
+            push_str(inout dst, in library);
+            dst.push(SEPARATOR);
+            push_str(inout dst, in LIBRARY_MANIFEST);
+            return;
+        },
+        Option::None => (),
+    }
+    push_str(inout dst, in SEARCH_LAYOUTS);
+    match exe() {
+        Option::Some(path) => {
+            dst.extend(in path.as_slice());
+            push_str(inout dst, in SEARCH_NEXT);
+        },
+        Option::None => (),
+    }
+    match cwd() {
+        Option::Some(here) => dst.extend(in here.as_slice()),
+        Option::None => push_str(inout dst, in HERE),
+    }
+    if program.len() > 0 {
+        push_str(inout dst, in SEARCH_NEXT);
+        dst.extend(in program);
+    }
+    push_str(inout dst, in SEARCH_ADVICE);
 }

@@ -161,9 +161,11 @@ def _vesper_port_object_impl(ctx):
         info = ctx.attr.package[VesperPackageInfo]
         inputs = info.files.to_list()
         input_path = _package_dir(info.manifest)
+        # The compiler reads its library's modules too, declared or not.
+        inputs = depset(inputs + ctx.files._compiler_library).to_list()
         sources = [(f.path, f.short_path) for f in inputs]
     else:
-        inputs = [ctx.file.src]
+        inputs = [ctx.file.src] + ctx.files._compiler_library
         input_path = ctx.file.src.path
         sources = []
     out = ctx.actions.declare_file(ctx.label.name + (".obj" if "windows" in ctx.attr.target else ".o"))
@@ -242,6 +244,7 @@ vesper_port_object = rule(
         "rust_types": attr.string(doc = "`--rust-types` for the generated binding (for example `crate`)."),
         "src": attr.label(allow_single_file = [".ves"], doc = "One `.ves` file (instead of `package`)."),
         "target": attr.string(doc = "Target triple; use VESPER_TARGET."),
+        "_compiler_library": attr.label(default = "//:compiler_standard_library"),
         "_stage2_ports": attr.label(
             default = _STAGE2_PORTS,
             providers = [Stage2PortToolsInfo],
