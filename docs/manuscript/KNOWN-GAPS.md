@@ -273,11 +273,12 @@ index into at most eight parts, not by `split` and `concat` of the tree, and tak
 pure functions with no effect row. Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
-extrusion in `sugar` expansions (`E0412`), work and span grades across
-`split_out` (the grade inference follows `Pulse::scope` and `par_reduce` only),
-a `par_reduce` span bound below the snapshot's whole length, grades for
+extrusion in `sugar` expansions (`E0412`), a proof that the split index of a
+`split_out` lies within the slice (an index out of range traps when the program
+runs), a `par_reduce` span bound below the snapshot's whole length, a work bound
+for the two halves of a `split_out` below twice the slice's length, grades for
 `par_reduce` with a combining function that is not a closure literal or on a
-snapshot that is not a parameter,
+snapshot that is not a parameter, grades for `fill` on an `inout` slice,
 and parts of function-object coercion after monomorphization. The checker
 copies a generic function that lowers a closure to `dyn` once for each list of
 type arguments it is called with, and refuses the closure (`E0633`) where the
