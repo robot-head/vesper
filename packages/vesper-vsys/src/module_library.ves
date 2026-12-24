@@ -189,6 +189,9 @@ const CARRIER_LOCAL: Str = "raw";
 const CARRIER_DROP: Str = "carrier_drop__";
 // A wrapper's local for the carrier it passes for a carried resource.
 const CARRIER_SUFFIX: Str = "__raw";
+// Starts the name of a wrap import's parameter, before the word `None`
+// stores in an `Option` of the resource.
+const CARRIER_NONE_PREFIX: Str = "none_";
 // The field of a `PinnedBuf` whose address C receives.
 const PINNED_DATA: Str = ".data";
 // A wrapper's locals for the address and the length of a mapping parameter.
@@ -2202,20 +2205,78 @@ fn signed_scalar(scalar: SysScalar) -> bool {
     }
 }
 
-// The value of a sentinel as a literal of the carrier `scalar`, which may be
-// written signed or unsigned.
-pub fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) {
+// The bits a carrier `scalar` has.
+fn carrier_mask(scalar: SysScalar) -> u64 {
     let bytes = element_bytes(scalar);
-    let mask = if bytes == WIDEST_BYTES {
+    if bytes == WIDEST_BYTES {
         WIDEST_MASK
     } else {
         wrapping_shl_u64(1, wrapping_u32(bytes *% BYTE_BITS)) -% 1
-    };
-    let bits = if value.negative {
+    }
+}
+
+// The bits of a sentinel in a carrier of the bits `mask`.
+fn sentinel_bits(value: SysInt, mask: u64) -> u64 {
+    if value.negative {
         (0 -% value.magnitude) & mask
     } else {
         value.magnitude & mask
-    };
+    }
+}
+
+// The word of the first invalid value of the resource at `item`, which no
+// handle of it holds: the first value `invalid` lists, or the one below its
+// bound, extended as the wrapper extends a carrier. None when the bound
+// leaves no value invalid.
+fn none_word(in ir: SysModuleIr, item: u64) -> Option[u64] {
+    let resource = resource_at(in ir, item);
+    if resource.sentinels.count == 0 {
+        return Option::None;
+    }
+    let scalar = type_at(in ir, resource.ty).scalar;
+    let mask = carrier_mask(scalar);
+    let mut bits = sentinel_bits(sentinel_at(in ir, resource.sentinels.start).value, mask);
+    if resource.below {
+        let lowest = if signed_scalar(scalar) {
+            (mask >> 1) +% 1
+        } else {
+            0
+        };
+        if bits == lowest {
+            return Option::None;
+        }
+        bits = (bits -% 1) & mask;
+    }
+    if signed_scalar(scalar) && bits > (mask >> 1) {
+        Option::Some(bits | (mask ^ WIDEST_MASK))
+    } else {
+        Option::Some(bits)
+    }
+}
+
+// The word for `None` that the name of a wrap import's parameter gives.
+pub fn carrier_none_value(in name: ChunkSeq[u8]) -> Option[u64] {
+    let prefix = CARRIER_NONE_PREFIX.as_bytes();
+    if name.len() <= prefix.len() {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        if i >= prefix.len() {
+            value = value *% DECIMAL +% widen_u64(byte -% ASCII_ZERO);
+        } else if byte != prefix.try_get(i).unwrap_or(0) {
+            return Option::None;
+        }
+    }
+    Option::Some(value)
+}
+
+// The value of a sentinel as a literal of the carrier `scalar`, which may be
+// written signed or unsigned.
+pub fn put_sentinel(inout text_out: ChunkSeq[u8], value: SysInt, scalar: SysScalar) {
+    let mask = carrier_mask(scalar);
+    let bits = sentinel_bits(value, mask);
     if signed_scalar(scalar) && bits > (mask >> 1) {
         put(inout text_out, "-");
         put_number(inout text_out, (0 -% bits) & mask);
@@ -2511,9 +2572,9 @@ fn uses_a_mapping(in ir: SysModuleIr) -> bool {
     false
 }
 
-// `extern type H__module`, with its `drop` import, and for a carried resource
-// the imports that make one from its carrier and read the carrier back. The
-// backends put a copy of the word in place of a call to those.
+// `extern type H__module`, with its `drop` import and the imports that make a
+// handle from its carrier and read the carrier back. The backends put a copy
+// of the word in place of a call to those.
 fn put_handle_declaration(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -2541,7 +2602,14 @@ fn put_handle_declaration(
     }
     put_carrier_import(inout text_out, in LINK_WRAP);
     put_carrier_import_name(inout text_out, in ir, item, in CARRIER_WRAP);
-    put(inout text_out, "(raw: u64) -> ForeignVal[NonNull[");
+    put(inout text_out, "(");
+    if let Option::Some(word) = none_word(in ir, item) {
+        put(inout text_out, CARRIER_NONE_PREFIX);
+        put_number(inout text_out, word);
+    } else {
+        put(inout text_out, CARRIER_LOCAL);
+    }
+    put(inout text_out, ": u64) -> ForeignVal[NonNull[");
     put_handle_name(inout text_out, in ir, item, in module);
     put(inout text_out, "]];\n");
     put_carrier_import(inout text_out, in LINK_RAW);
