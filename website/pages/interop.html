@@ -137,35 +137,30 @@ fn munmap(@map_base @map_len_bytes(len) sink page: RingPage, len: usize)
   <figcaption>Pairing <a href="#vsys"><code>@userdata(data) nocapture</code></a> with a context pointer lets C invoke stateful Vesper closures safely without heap allocation or manual <a href="#vsys"><code>void*</code></a> casting.</figcaption>
 </figure>
 
-<h2 id="wire-library">Zero-padding wire struct layouts and low-level sys library ABI</h2>
-<p>Beneath <code>sys module</code> wrappers, Vesper Bridge lowers foreign calls to target-pinned <code>sys library</code> descriptors and zero-implicit-padding <code>wire struct</code> records for network, storage, and DMA frames:</p>
-<pre data-file="codec.vsys" id="vsys-example"><code>sys library Codec (
-    target = "x86_64-unknown-linux-gnu",
-    abi = "sysv64",
-    link = "static",
-    name = "codec",
-    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000",
-    header = "codec/codec.h"
-) {
-    enum Status: u32 { Ok = 0, Full = 7 }
-
-    wire struct FrameHeader {
-        base_offset: i64be,
-        crc: u32be,
-        records: i32be,
-        reserved: ZeroPad[4],
-    }
-
-    linear extern type DecoderHandle;
-
-    fn open_decoder(flags: u32) -&gt; ForeignVal[Option[DecoderHandle]];
-    fn decode_block(
-        in h: DecoderHandle,
-        nocapture in src: CSlice[u8],
-        nocapture out hdr: FrameHeader,
-    ) -&gt; ForeignVal[Status];
-    fn close_decoder(sink h: DecoderHandle) -&gt; ForeignVal[Unit];
+<h2 id="wire-library">Zero-padding wire struct layouts</h2>
+<p>Network, storage, and DMA frames are <code>wire struct</code> records with no implicit padding, declared in Vesper source; the C library that consumes their bytes is a <code>sys module</code>:</p>
+<pre data-file="frame.ves"><code>wire struct FrameHeader {
+    base_offset: i64be,
+    crc: u32be,
+    records: i32be,
+    reserved: ZeroPad[4],
 }
+</code></pre>
+<pre data-file="codec.vsys" id="vsys-example"><code>sys module codec;
+
+link static "codec";
+
+enum Status: c_int { Ok = 0, Full = 7 }
+
+linear extern resource Decoder: usize (invalid = 0);
+
+fn open_decoder(flags: u32) -&gt; Option[Decoder];
+fn decode_block(
+    in h: Decoder,
+    @len_bytes(length) in frame: *const [u8],
+    length: usize,
+) -&gt; Validated[Status];
+fn close_decoder(sink h: Decoder);
 </code></pre>
 <figure class="diagram">
   <svg viewBox="0 0 680 178" role="img" aria-label="20-byte zero-implicit-padding FrameHeader wire struct layout and capability-gated .vsys FFI boundary">
@@ -183,10 +178,10 @@ fn munmap(@map_base @map_len_bytes(len) sink page: RingPage, len: usize)
     <text x="598" y="53" text-anchor="middle" class="d-mono-sm">16..20 ZeroPad[4]</text>
     <text x="598" y="69" text-anchor="middle" class="d-muted">explicit pad</text>
     <rect x="20" y="96" width="640" height="68" rx="7" class="d-panel" />
-    <text x="36" y="118" class="d-title">Lowered sys library boundary (pinned sysv64 ABI + ForeignVal ingress)</text>
-    <text x="36" y="144" class="d-mono-sm d-ink-accent">open_decoder → linear DecoderHandle → decode_block(in h, nocapture in/out) → close_decoder(sink h)  [eff Ffi[Codec]]</text>
+    <text x="36" y="118" class="d-title">sys::codec boundary (capability Ffi[codec], Validated[Status] at ingress)</text>
+    <text x="36" y="144" class="d-mono-sm d-ink-accent">open_decoder → linear Decoder → decode_block(in h, in frame) → close_decoder(sink h)  [eff Ffi[codec]]</text>
   </svg>
-  <figcaption>A <code>wire struct</code> forbids implicit compiler padding, requiring explicit-endian scalars, <code>ByteArray[N]</code>, and <code>ZeroPad[N]</code> fields while checking raw return words through <a href="#vsys-example"><code>ForeignVal</code></a>.</figcaption>
+  <figcaption>A <code>wire struct</code> forbids implicit compiler padding, requiring explicit-endian scalars, <code>ByteArray[N]</code>, and <code>ZeroPad[N]</code> fields, and a <a href="#vsys-example"><code>Validated[Status]</code></a> result checks the raw return word.</figcaption>
 </figure>
 
 <h2 id="targets">Library export ABIs, structured .vasm assembly, WIT, and eBPF</h2>

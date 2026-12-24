@@ -8,6 +8,9 @@ independent of `WireLayout`: native C scalar signatures and byte-oriented wire
 representations have different contracts. Chapter 16 of the
 [manuscript](../../docs/manuscript/README.md) specifies the language.
 
+This descriptor is not a file format packages use. A package declares its foreign imports
+as `sys module` files (Section 16.3), and `vesper` refuses `[package] vsys` files.
+
 ```text
 sys library Codec (
     target = "x86_64-unknown-linux-gnu",
