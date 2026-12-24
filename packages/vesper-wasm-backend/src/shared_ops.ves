@@ -1,0 +1,146 @@
+// The `Shared` operations and the raw `AppendBuffer` operations. Each of their
+// prelude bodies only calls itself, so a call is lowered here. A handle is the
+// address of its enum block, which nothing frees or copies. A buffer's
+// sequence is sized for its capacity when it is made, so an append never moves
+// it.
+
+use @vesper/check-data::util::{add, u32_at};
+use @vesper/place-ir::codes::Op;
+use self::err::{E_SHARED_HANDLE_COUNT, K_UNSUPPORTED, U_OPERATION, WErr, werr_syms};
+use self::lower::L;
+
+const SHARED_NEW: u64 = 1;
+const SHARED_CLONE: u64 = 2;
+const SHARED_PTR_EQ: u64 = 3;
+const APPEND_ITEMS: u64 = 4;
+const APPEND_FORGET: u64 = 5;
+// `strong_count`, `into_raw` and `from_raw` read or carry a reference count,
+// which a Wasm block does not have.
+const SHARED_COUNTED: u64 = 6;
+// A `Shared` block: the variant tag, then the value.
+const SHARED_BLOCK_BYTES: u64 = 16;
+const SHARED_VALUE_OFFSET: u64 = 8;
+const OP_I64_EQ: u8 = 81;
+const OP_I64_EXTEND_I32_U: u8 = 173;
+
+impl L {
+    // Which operation `callee` is, or 0. A `Shared` or `AppendBuffer` that a
+    // program declares has methods that do something else first or never
+    // return.
+    fn shared_code(in self, callee: u32) -> u64 {
+        let code = if self.ctx.names.spells(callee, in "Shared::new".as_bytes()) {
+            SHARED_NEW
+        } else if self.ctx.names.spells(callee, in "Shared::clone".as_bytes()) {
+            SHARED_CLONE
+        } else if self.ctx.names.spells(callee, in "Shared::ptr_eq".as_bytes()) {
+            SHARED_PTR_EQ
+        } else if self.ctx.names.spells(callee, in "AppendBuffer::raw_items".as_bytes()) {
+            APPEND_ITEMS
+        } else if self.ctx.names.spells(callee, in "AppendBuffer::raw_forget".as_bytes()) {
+            APPEND_FORGET
+        } else if self.ctx.names.spells(callee, in "Shared::strong_count".as_bytes())
+            || self.ctx.names.spells(callee, in "Shared::into_raw".as_bytes())
+            || self.ctx.names.spells(callee, in "Shared::from_raw".as_bytes())
+        {
+            SHARED_COUNTED
+        } else {
+            0
+        };
+        if code == 0 || !self.only_calls_itself(callee) {
+            return 0;
+        }
+        code
+    }
+
+    // Whether function `name` is one block that starts, after its reads, by
+    // calling itself.
+    fn only_calls_itself(in self, name: u32) -> bool {
+        let found = self.ctx.ir.find(name);
+        if found == 0 {
+            return false;
+        }
+        let function = self.ctx.ir.program.function(found -% 1);
+        if function.bc != 1 {
+            return false;
+        }
+        let block = self.ctx.ir.program.block(function.b0);
+        for i in block.i0..add(block.i0, block.ic) {
+            let inst = self.ctx.ir.program.inst(i);
+            if inst.op == Op::Call {
+                return self.ctx.ir.word(inst.a) == widen_u64(name);
+            }
+            if inst.op != Op::Read {
+                return false;
+            }
+        }
+        false
+    }
+
+    // Whether the module appends values that live in blocks of their own. An
+    // append stores such a value through an `in` handle, where no heap mark
+    // sees it, so the module resets none.
+    pub fn appends_blocks(inout self) -> bool {
+        for i in 0..self.plan.insts.len() {
+            let inst = self.plan.inst(i);
+            if self.shared_code(inst.base) != APPEND_ITEMS {
+                continue;
+            }
+            let (_passes, params) = self.params_of(inst.key);
+            for k in 0..params.len() {
+                let cell = self.ctx.default_ty(u32_at(in params, k));
+                let items = self.ctx.default_ty(self.ctx.types.arg(cell, 0));
+                if !self.is_inline_scalar(self.ctx.types.arg(items, 0)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn shared_call(inout self, dest_val: u64, callee: u32, operands: u64) -> bool eff [Fail[WErr]] {
+        let code = self.shared_code(callee);
+        if code == 0 {
+            return false;
+        }
+        if code == SHARED_NEW {
+            let value = self.seq_val(operands, 0);
+            let block = self.alloc_block(SHARED_BLOCK_BYTES);
+            let tag = self.const_local(0);
+            self.store(block, 0, tag);
+            self.store(block, SHARED_VALUE_OFFSET, value);
+            self.set_value(dest_val, block);
+        } else if code == SHARED_CLONE {
+            let handle = self.seq_val(operands, 0);
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.get(handle);
+            self.cur_fn.code.set(dest);
+        } else if code == SHARED_PTR_EQ {
+            let left = self.seq_val(operands, 0);
+            let right = self.seq_val(operands, 1);
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.get(left);
+            self.cur_fn.code.get(right);
+            self.cur_fn.code.op(OP_I64_EQ);
+            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            self.cur_fn.code.set(dest);
+        } else if code == APPEND_ITEMS {
+            // The sequence in the cell, which keeps owning it.
+            let handle = self.seq_val(operands, 0);
+            let dest = self.dest(dest_val);
+            self.load(handle, SHARED_VALUE_OFFSET);
+            self.cur_fn.code.set(dest);
+        } else if code == APPEND_FORGET {
+            let zero = self.const_local(0);
+            self.set_value(dest_val, zero);
+        } else {
+            Fail::raise(werr_syms(
+                K_UNSUPPORTED,
+                U_OPERATION,
+                E_SHARED_HANDLE_COUNT,
+                self.cur_fn.inst.base,
+                callee,
+            ));
+        }
+        true
+    }
+}
