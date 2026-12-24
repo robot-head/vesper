@@ -8,6 +8,7 @@
 use @vesper/check-data::names::{GENERATOR_FRAME_PREFIX, OUT_STORAGE, function_region_lookup};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/library-ir::drops::Table;
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
 use self::cfg::{Cfg, cfg_of, dominators, natural_loop, reaches_header, topological};
@@ -310,6 +311,9 @@ const SQ_BYTES_CMP: u64 = 43;
 const SQ_EXTEND_REVERSED: u64 = 44;
 const SQ_RESERVE_EXACT: u64 = 45;
 const SQ_TRY_RESERVE_EXACT: u64 = 46;
+// `copy_within` / `try_copy_within` (`SeqOp::CopyWithin`).
+const SQ_COPY_WITHIN: u64 = 47;
+const SQ_TRY_COPY_WITHIN: u64 = 48;
 const RESERVE_EXACT_LABEL: Str = "ReserveExact";
 const TRY_RESERVE_EXACT_LABEL: Str = "TryReserveExact";
 const SQ_WIDE: u64 = 64;
@@ -357,6 +361,8 @@ const CELL_SP_AFTER_HEAP: u32 = 1;
 const CELL_LIMIT_AFTER_HEAP: u32 = 2;
 const C_EVIDENCE: u64 = 8;
 const C_CAPTURES: u64 = 16;
+// A function value's block: its table slot, evidence and captures.
+const CALLABLE_BYTES: u64 = 24;
 const MAX_BLOCKS: u64 = 4096;
 
 // A named local of the function being emitted: its Wasm local and
@@ -540,9 +546,10 @@ copy struct LentCapture {
 // The value id that marks a `LentCapture` already placed by its call.
 const LENT_PLACED: u64 = 18446744073709551615;
 
-// The site of the refusal of a written capture in a program with a handler:
-// the write reaches the caller when the call returns, which is too late for a
-// clause that reads the name during the call and never for an abort.
+// The site of the refusal of a written capture whose name has no cell in a
+// program with a handler. Copying the write back when the call returns is too
+// late for a clause that reads the name during the call and never happens for
+// an abort, so such a name lives in a cell (`reserve_lent_slots`).
 const LENT_HANDLED_SITE: u64 = 36;
 
 fn has_handle(in ctx: Cx) -> bool {
@@ -930,10 +937,18 @@ pub struct L {
     // The module uses destination holes, which write new blocks into old ones
     // (`may_outlive_mark`).
     module_holes: bool,
+    // What keeps blocks alive where no heap mark sees them (`plan_shared`):
+    // resetting none, or copying appends into their buffer's arena.
+    module_pins: bool,
+    module_arenas: bool,
+    // The module reads a `Shared` count (shared_counts.ves).
+    module_counts: bool,
+    // type display -> `$release` function + 1
+    release_fns: ChunkSeq[u32],
     cur_fn: Em,
 }
 
-fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
+pub fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
     let i = w(key);
     loop {
         if table.len() > i {
@@ -1380,6 +1395,10 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         max_instructions,
         heap_movers: ChunkSeq::new[u8](),
         module_holes: false,
+        module_pins: false,
+        module_arenas: false,
+        module_counts: false,
+        release_fns: ChunkSeq::new[u32](),
         cur_fn,
     }
 }
@@ -1439,6 +1458,10 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         max_instructions: src.max_instructions,
         heap_movers: copy_seq[u8](in src.heap_movers),
         module_holes: src.module_holes,
+        module_pins: src.module_pins,
+        module_arenas: src.module_arenas,
+        module_counts: src.module_counts,
+        release_fns: copy_seq[u32](in src.release_fns),
         cur_fn: em_new(plan_inst0(), info0(), false),
     }
 }
@@ -2155,7 +2178,7 @@ impl L {
     // `Lowerer::reclaiming`.
     fn reclaiming(inout self, key: u32, iteration: bool) -> bool {
         let i = self.plan.find(key);
-        if i == 0 {
+        if i == 0 || self.module_pins {
             return false;
         }
         let inst = self.plan.inst(i -% 1);
@@ -2592,13 +2615,8 @@ impl L {
         }
         self.cur_fn.values.resize(info.value_count, 0);
         let mut mode: u8 = 255;
-        let mut first_borrow = NONE64;
         if inst.role == R_OP_CLAUSE {
             let clause = self.plan.clause_of(inst.handler, inst.op);
-            let effect = self.plan.handler(inst.handler).effect_name;
-            if contains32(in self.plan.slot_effects, effect) {
-                first_borrow = clause.cap_count;
-            }
             self.cur_fn.resume = clause.resume;
             self.cur_fn.clause_handler = inst.handler;
             mode = clause.mode;
@@ -2609,9 +2627,7 @@ impl L {
             if param.name == self.cur_fn.resume {
                 continue;
             }
-            let cell = param.pass == TyPass::Inout
-                || inst.role == R_HANDLER_BODY
-                || (i >= first_borrow && param.pass == TyPass::In);
+            let cell = param.pass == TyPass::Inout || inst.role == R_HANDLER_BODY;
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell });
             index = index +% 1;
         }
@@ -2944,6 +2960,56 @@ impl L {
         (value, ty)
     }
 
+    // Whether the place `root.segs` is a struct field declared as a function.
+    fn writes_fn_field(inout self, root: u32, in segs: ChunkSeq[u32]) -> bool eff [Fail[WErr]] {
+        if segs.is_empty() {
+            return false;
+        }
+        let mut ty = self.local_type(root);
+        let last = segs.len() -% 1;
+        for i in 0..last {
+            let (_, field_ty) = self.ctx.field(ty, u32_at(in segs, i));
+            ty = field_ty;
+        }
+        let shape = self.ctx.shape(ty);
+        if shape.kind != SH_STRUCT {
+            return false;
+        }
+        let fi = self.ctx.field_index(shape, 0, u32_at(in segs, last));
+        fi != NONE64 && self.ctx.declares_fn_field(shape, 0, fi)
+    }
+
+    // A call through a struct field takes the handlers around the call, so a
+    // function value stored in one is a copy without the handlers its
+    // creation recorded. The checker refuses one that captures a handler.
+    fn without_evidence(
+        inout self.{
+            alloc,
+            cur_fn.code,
+            cur_fn.locals,
+            cur_fn.param_count,
+            cur_fn.inline_heap,
+            env_globals
+        },
+        value: u32,
+    ) -> u32 {
+        if self.env_globals.is_empty() {
+            return value;
+        }
+        let block = self.alloc_block(CALLABLE_BYTES);
+        let scratch = self.local();
+        self.load(value, 0);
+        self.cur_fn.code.set(scratch);
+        self.store(block, 0, scratch);
+        self.load(value, C_CAPTURES);
+        self.cur_fn.code.set(scratch);
+        self.store(block, C_CAPTURES, scratch);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.set(scratch);
+        self.store(block, C_EVIDENCE, scratch);
+        block
+    }
+
     pub fn write_place(inout self, root: u32, in segs: ChunkSeq[u32], val: u32) eff [Fail[WErr]] {
         if segs.is_empty() {
             self.write_name(root, val);
@@ -3031,8 +3097,8 @@ impl L {
 
     // ----- the block graph ---------------------------------------------------
 
-    // Allocate before branching. A resumed body can assign the place in a
-    // different block and its clause can inspect it after the body returns.
+    // Allocate before branching. A clause can write an inout argument after
+    // the body returns, from a different block.
     fn reserve_operation_slots(inout self, operands: u64) eff [Fail[WErr]] {
         let callee = n32(self.ctx.ir.word(operands));
         let (effect, _operation) = self.split_op(callee);
@@ -3044,7 +3110,10 @@ impl L {
             let root_at = add(add(operands, CALL_FIRST_ROOT), i *% CALL_ARG_WORDS);
             let root = self.ctx.ir.word(root_at);
             let path = self.ctx.ir.word(inc(root_at));
-            if root == 0 || !self.whole_operation_argument(path) {
+            if root == 0
+                || !self.whole_operation_argument(path)
+                || self.operation_pass(callee, i) != TyPass::Inout
+            {
                 continue;
             }
             let name = n32(root -% 1);
@@ -3052,13 +3121,70 @@ impl L {
             if index == NONE64 {
                 continue;
             }
-            let slot = self.name_slot(name);
-            if !slot.cell {
-                let cell = self.alloc_block(ABI_SLOT_BYTES);
-                self.store(cell, 0, slot.local);
-                self.cur_fn.names.try_set(index, NameSlot { name, local: cell, cell: true });
+            self.reserve_cell(name, index);
+        }
+    }
+
+    // Move the value of the name at slot `index` into a cell of its own,
+    // unless the slot already holds one.
+    fn reserve_cell(inout self, name: u32, index: u64) eff [Fail[WErr]] {
+        let slot = self.name_slot(name);
+        if !slot.cell {
+            let cell = self.alloc_block(ABI_SLOT_BYTES);
+            self.store(cell, 0, slot.local);
+            self.cur_fn.names.try_set(index, NameSlot { name, local: cell, cell: true });
+        }
+    }
+
+    // In a program with a handler, give each name the closure at `operands`
+    // writes a cell before the first block, so the closure holds the name's
+    // own storage.
+    fn reserve_lent_slots(inout self, operands: u64) eff [Fail[WErr]] {
+        let (pool, aliases_at, n_aliases) = closure_operands(in self.ctx, operands);
+        let fact = self.ctx.facts.expr(pool);
+        let caps = captures(
+            in self.ctx,
+            fact.free_start,
+            fact.free_count,
+            aliases_at,
+            n_aliases,
+            self.cur_fn.info,
+        );
+        let nested = self.ctx.ir.find(fact.fn_);
+        if nested == 0 {
+            return;
+        }
+        let nested_info = self.ctx.ir.info(nested -% 1);
+        for k in 0..caps.len() {
+            if self.ctx.ir.param(add(nested_info.p0, k)).pass != TyPass::Inout {
+                continue;
+            }
+            let alias = alias_of(in self.ctx, aliases_at, n_aliases, u32_at(in caps, k));
+            if alias == NONE32 {
+                continue;
+            }
+            let index = self.slot_index(alias);
+            if index != NONE64 {
+                self.reserve_cell(alias, index);
             }
         }
+    }
+
+    // How operation `callee` takes argument `index`.
+    fn operation_pass(in self, callee: u32, index: u64) -> u8 {
+        let (effect, operation) = self.split_op(callee);
+        let decl = self.ctx.facts.decl(self.ctx.facts.decl_of(effect) -% 1);
+        for op_index in 0..decl.op_count {
+            let op_decl = self.ctx.facts.op(add(decl.op_start, op_index));
+            if op_decl.name != operation {
+                continue;
+            }
+            let sig = self.ctx.facts.sig(op_decl.sig);
+            if index < sig.pn {
+                return self.ctx.facts.param(add(sig.p0, index)).pass;
+            }
+        }
+        TyPass::In
     }
 
     // Place IR may allocate a distinct empty path at each use of a root.
@@ -3081,6 +3207,7 @@ impl L {
             Fail::raise(werr(K_LIMIT, 0, 150));
         }
         let mut loops = false;
+        let handled = has_handle(in self.ctx);
         for block_index in 0..row.bc {
             let blk = self.ctx.ir.program.block(add(row.b0, block_index));
             for ii in 0..blk.ic {
@@ -3090,6 +3217,9 @@ impl L {
                 } else if op == Op::Call && !self.plan.slot_effects.is_empty() {
                     let operands = self.ctx.ir.program.inst(add(blk.i0, ii)).a;
                     self.reserve_operation_slots(operands);
+                } else if op == Op::Closure && handled {
+                    let operands = self.ctx.ir.program.inst(add(blk.i0, ii)).a;
+                    self.reserve_lent_slots(operands);
                 }
             }
         }
@@ -3190,7 +3320,8 @@ impl L {
         let row = self.ctx.ir.program.function(fn_index);
         let blk = self.ctx.ir.program.block(add(row.b0, block_index));
         let mut tail_call = false;
-        if blk.ic > 0 {
+        // A tail call would leave the releases that follow it.
+        if blk.ic > 0 && !self.module_counts {
             let last = self.ctx.ir.program.inst(add(blk.i0, blk.ic -% 1));
             tail_call = self.tail_callable(add(blk.i0, blk.ic -% 1))
                 && self.flows_to_return(fn_index, block_index, widen_u64(last.dest), 0);
@@ -3205,7 +3336,9 @@ impl L {
                 // The loop-header marker: the `loop` frame is the loop.
                 continue;
             }
+            self.releases(fn_index, Table::BeforeInst, block_index, ii);
             self.instruction(at, block_index);
+            self.releases(fn_index, Table::AfterInst, block_index, ii);
         }
         if tail_call {
             return;
@@ -3213,6 +3346,7 @@ impl L {
         if row.tn != 0 {
             self.join_boxes(row.ta, block_index);
         }
+        self.releases(fn_index, Table::BeforeTerm, block_index, 0);
         self.terminator(fn_index, block_index, pos, in position);
     }
 
@@ -3405,6 +3539,10 @@ impl L {
         if self.hole_intrinsic(n32(self.ctx.ir.word(instr.a))) {
             return false;
         }
+        // Nor a `Shared` or raw `AppendBuffer` one (`shared_call`).
+        if self.shared_code(n32(self.ctx.ir.word(instr.a))) != 0 {
+            return false;
+        }
         // The functions of @vesper-std/wasm are code, not calls.
         if self.is_memory_intrinsic(n32(self.ctx.ir.word(instr.a))) {
             return false;
@@ -3484,7 +3622,7 @@ impl L {
         in cfg: Cfg,
         inout roots: ChunkSeq[LoopRoot],
     ) -> u32 eff [Fail[WErr]] {
-        if self.cur_fn.heap_moves || self.ctx.facts.threads != 0 {
+        if self.cur_fn.heap_moves || self.ctx.facts.threads != 0 || self.module_pins {
             return NONE32;
         }
         let mut isolated = true;
@@ -4201,6 +4339,13 @@ impl L {
         // stream wrapper can hold a payload allocated after the heap mark.
         if self.ctx.types.kind(ty) == TyKind::Named
             && self.has_prefix(self.ctx.types.name(ty), in STREAM_STORAGE_PREFIX)
+        {
+            return false;
+        }
+        // Every handle to a `Shared` block is its address, so it is never
+        // copied.
+        if self.ctx.types.kind(ty) == TyKind::Named
+            && self.ctx.names.spells(self.ctx.types.name(ty), in "Shared".as_bytes())
         {
             return false;
         }
@@ -5004,7 +5149,11 @@ impl L {
                 return;
             }
             let updated = if op_sym == self.ctx.syms.eq {
-                rhs
+                if self.writes_fn_field(root, in segs) {
+                    self.without_evidence(rhs)
+                } else {
+                    rhs
+                }
             } else {
                 let base = self.strip_eq(op_sym, 0);
                 if base == NONE32 {
@@ -5250,7 +5399,10 @@ impl L {
                         fname,
                     ));
                 }
-                let field_val = self.value(vid);
+                let mut field_val = self.value(vid);
+                if !is_enum && self.ctx.declares_fn_field(shape, index, fi) {
+                    field_val = self.without_evidence(field_val);
+                }
                 self.store(block, 8 *% add(fi, if is_enum { 1 } else { 0 }), field_val);
             }
             self.set_value(dest_val, block);
@@ -5414,7 +5566,12 @@ impl L {
                 // closure places, so none is read here.
                 if self.ctx.ir.param(add(nested_info.p0, k)).pass == TyPass::Inout {
                     if has_handle(in self.ctx) {
-                        Fail::raise(werr(K_NOT_PORTED, 0, LENT_HANDLED_SITE));
+                        let slot = self.name_slot(alias);
+                        if !slot.cell {
+                            Fail::raise(werr(K_NOT_PORTED, 0, LENT_HANDLED_SITE));
+                        }
+                        values.push(slot.local);
+                        continue;
                     }
                     self.cur_fn.lent_captures.push(LentCapture {
                         value: dest_val,
@@ -5424,6 +5581,8 @@ impl L {
                     values.push(self.const_local(0));
                     continue;
                 }
+                let captured = self.local_type(alias);
+                self.refuse_counted_capture(captured);
                 values.push(self.read_name(alias));
             }
             let block = self.callable(slot, function, true, true, in values);
@@ -5674,7 +5833,7 @@ impl L {
         has_caps: bool,
         in values: ChunkSeq[u32],
     ) -> u32 {
-        let block = self.alloc_block(24);
+        let block = self.alloc_block(CALLABLE_BYTES);
         let scratch = self.local();
         if self.emission != Emission::Direct {
             self.cur_fn.fixups.push(BodyFixup {
@@ -5866,7 +6025,7 @@ impl L {
         recycle(inout self.cur_fn.work.flags, sink has);
         recycle(inout self.cur_fn.work.ids, sink fallback);
         recycle(inout self.cur_fn.work.ids, sink first);
-        let block = self.alloc_block(24);
+        let block = self.alloc_block(CALLABLE_BYTES);
         self.load(callee_val, 0);
         self.cur_fn.code.set(scratch);
         self.store(block, 0, scratch);
@@ -6215,6 +6374,9 @@ impl L {
         if self.hole_call(dest_val, callee, operands) {
             return;
         }
+        if self.shared_call(dest_val, callee, operands) {
+            return;
+        }
         if self.parallel_for_call(dest_val, callee, operands) {
             return;
         }
@@ -6388,29 +6550,6 @@ impl L {
         let mut cells = ChunkSeq::new[Cell]();
         let mut vals = self.call_args(inc(operands), in passes, in tys, inout cells);
         let n_args = self.ctx.ir.word(inc(operands));
-        if contains32(in self.plan.slot_effects, ename) {
-            for i in 0..n_args {
-                if u8_at(in passes, i) != TyPass::In {
-                    continue;
-                }
-                let root_at = add(add(operands, CALL_FIRST_ROOT), i *% CALL_ARG_WORDS);
-                let root = self.ctx.ir.word(root_at);
-                if root != 0 && self.whole_operation_argument(self.ctx.ir.word(inc(root_at))) {
-                    let name = n32(root -% 1);
-                    if self.slot_index(name) != NONE64 {
-                        let slot = self.name_slot(name);
-                        if slot.cell {
-                            vals.try_set(i, slot.local);
-                            continue;
-                        }
-                    }
-                }
-                // A temporary has no caller place to update.
-                let cell = self.alloc_block(ABI_SLOT_BYTES);
-                self.store(cell, 0, u32_at(in vals, i));
-                vals.try_set(i, cell);
-            }
-        }
         let targs_at = add(add(operands, 2), n_args *% 4);
         let n_targs = self.ctx.ir.word(targs_at);
         recycle(inout self.cur_fn.work.ids, sink tys);
@@ -7905,6 +8044,12 @@ impl L {
         if self.ctx.names.spells(label, in "CopyFrom { total: true }".as_bytes()) {
             return wrapping_u8(SQ_TRY_COPY_FROM);
         }
+        if self.ctx.names.spells(label, in "CopyWithin { total: false }".as_bytes()) {
+            return wrapping_u8(SQ_COPY_WITHIN);
+        }
+        if self.ctx.names.spells(label, in "CopyWithin { total: true }".as_bytes()) {
+            return wrapping_u8(SQ_TRY_COPY_WITHIN);
+        }
         for k in 0..24 {
             let mut spelled = ChunkSeq::new[u8]();
             append_text(inout spelled, "Wide(Wide { bytes: ");
@@ -8773,8 +8918,9 @@ impl L {
                 capacity
             };
             let dest = self.dest(dest_val);
+            let per_slot = self.slot_bytes(ty, cap, stride);
             self.cur_fn.code.get(cap);
-            self.cur_fn.code.u64_const(stride);
+            self.cur_fn.code.u64_const(per_slot);
             self.cur_fn.code.op(OP_I64_MUL);
             self.cur_fn.code.i64_const(8);
             self.cur_fn.code.op(OP_I64_ADD);
@@ -8880,7 +9026,8 @@ impl L {
             self.cur_fn.code.i64_const(8);
             self.cur_fn.code.op(OP_I64_ADD);
             self.cur_fn.code.set(grown_addr);
-            self.elem_store(grown_addr, n, stride, val);
+            let stored = self.appended_value(recv_ty, grown, n, val, stride);
+            self.elem_store(grown_addr, n, stride, stored);
             self.bump_len(grown, one);
             self.unit_into(dest_val);
         } else if seq_op == SQ_POP || seq_op == SQ_LAST {
@@ -8922,6 +9069,7 @@ impl L {
             let index = self.seq_val(args_at, 1);
             let val = self.seq_val(args_at, 2);
             self.check_index(index, n);
+            self.refuse_counted_elements(recv_ty);
             self.drop_overwritten(recv_ty, base, index);
             self.elem_store(base, index, stride, val);
             self.unit_into(dest_val);
@@ -8967,6 +9115,7 @@ impl L {
             let val = self.seq_val(args_at, 2);
             let dest = self.dest(dest_val);
             self.index_guard(index, n, true);
+            self.refuse_counted_elements(recv_ty);
             self.drop_overwritten(recv_ty, base, index);
             self.elem_store(base, index, stride, val);
             self.cur_fn.code.op(OP_END);
@@ -8979,6 +9128,7 @@ impl L {
             // A static string is copied first, so the literal stays.
             let grown = self.room(args_at, recv, n, stride);
             let zero = self.const_local(0);
+            self.release_elements(recv_ty, base, n, zero);
             self.drop_buffer_suffix(recv_ty, base, n, zero);
             self.set_len(grown, zero);
             self.unit_into(dest_val);
@@ -8989,6 +9139,7 @@ impl L {
             self.cur_fn.code.op(OP_I64_LT_U);
             self.cur_fn.code.open(OP_IF);
             let buffer = self.sequence_buffer(recv, recv_ty);
+            self.release_elements(recv_ty, base, n, amount);
             self.drop_buffer_suffix(recv_ty, base, n, amount);
             self.set_len(buffer, amount);
             self.cur_fn.code.op(OP_END);
@@ -9105,6 +9256,7 @@ impl L {
             // `resize(k, v)`: grow to k filling with v, or truncate.
             let amount = self.seq_val(args_at, 1);
             let val = self.seq_val(args_at, 2);
+            self.refuse_counted_elements(recv_ty);
             let grown = self.room(args_at, recv, amount, stride);
             let grown_addr = self.local();
             self.cur_fn.code.get(grown);
@@ -9137,6 +9289,20 @@ impl L {
                 src_addr,
                 src_len,
                 seq_op == SQ_TRY_COPY_FROM,
+                dest_val,
+            );
+        } else if seq_op == SQ_COPY_WITHIN || seq_op == SQ_TRY_COPY_WITHIN {
+            let lo = self.seq_val(args_at, 1);
+            let hi = self.seq_val(args_at, 2);
+            let at_idx = self.seq_val(args_at, 3);
+            self.copy_within_seq(
+                base,
+                n,
+                stride,
+                lo,
+                hi,
+                at_idx,
+                seq_op == SQ_TRY_COPY_WITHIN,
                 dest_val,
             );
         } else if seq_op == SQ_STR_PUSH_CHAR {
