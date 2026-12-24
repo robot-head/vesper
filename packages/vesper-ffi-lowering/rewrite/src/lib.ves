@@ -89,6 +89,7 @@ use @vesper/ffi-lowering::{
 };
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW, LINK_INTO, LINK_RAW};
 use self::buffers::{W, check_buffers, w_new};
 use self::callbacks::{callbacks_supported, scalar_call};
 use self::generated::{append_generated, append_open_type, buffer_names};
@@ -2510,6 +2511,35 @@ pub enum BridgeLowered {
     BridgeRefused(ChunkSeq[u8]),
 }
 
+// Why a library function named like a carrier read is refused: the checker
+// charges a call of one no effect, so it must be the reserved import.
+fn misnamed_carrier_read(in state: S) -> Option[ChunkSeq[u8]] {
+    for i in 0.. state.funs.len() {
+        let fun = state.fun(i);
+        let name = state.text[state.start(fun.sym).. state.end(fun.sym)];
+        let reserved = if starts_with_text(in name, CARRIER_RAW) {
+            LINK_RAW
+        } else if starts_with_text(in name, CARRIER_INTO) {
+            LINK_INTO
+        } else {
+            continue;
+        };
+        if fun.link == NONE || !state.spells(fun.link, in reserved.as_bytes()) {
+            let mut why = ChunkSeq::new[u8]();
+            why.extend(in "a library function named `".as_bytes());
+            why.extend(in name);
+            why.extend(in "` is reserved for the resources of a `sys module`".as_bytes());
+            return Option::Some(why);
+        }
+    }
+    Option::None
+}
+
+fn starts_with_text(in text: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    p.len() <= text.len() && text[0..p.len()].eq(in p)
+}
+
 // What the foreign-memory rules (buffers.ves) answer for a lowered module.
 enum Memory {
     MemoryKept,
@@ -2733,6 +2763,9 @@ pub fn bridge_lower(
         return BridgeLowered::BridgeDeclined(reason);
     }
     let mut state = built;
+    if let Option::Some(why) = misnamed_carrier_read(in state) {
+        return BridgeLowered::BridgeRefused(why);
+    }
     let items = collision_items(in ast, inout state);
     if check_collisions(inout state, in items).msg != NONE {
         return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);
