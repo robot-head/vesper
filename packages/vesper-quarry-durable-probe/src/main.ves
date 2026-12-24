@@ -20,7 +20,11 @@
 // A value has LEN bytes; byte i is SEED + 31 * i. Each line prints
 // `N NAME ok ...` or `N NAME err KIND: MESSAGE`, then the state of the store
 // and the device.
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper/quarry-os::{HostStorage, with_quarry_storage};
+use @vesper-std/io::{Env, Fs, Stdio, Storage};
+use @vesper-std/io::fs::{IoError, read_path};
 use @vesper/quarry-device::{
     CrashChoice,
     Device,
@@ -353,14 +357,14 @@ fn push_device_counters(
     push_field(inout text, in "pend_wal", wal);
 }
 
-fn device_length(in device: Device, file: FileId) -> Option[u64] eff [Ffi[QuarryOs]] {
+fn device_length(in device: Device, file: FileId) -> Option[u64] eff [Storage] {
     match device_len(in device, file) {
         Result::Ok(n) => Option::Some(n),
         Result::Err(_) => Option::None,
     }
 }
 
-fn push_state(inout text: ChunkSeq[u8], in st: Probe) eff [Ffi[QuarryOs]] {
+fn push_state(inout text: ChunkSeq[u8], in st: Probe) eff [Storage] {
     push_text(inout text, in "state");
     if st.open {
         push_stats(inout text, db_stats(in st.db));
@@ -395,7 +399,7 @@ fn do_open(
     inout st.{db, dev, open, stores}: Probe,
     inout text: ChunkSeq[u8],
     in words: Slice[ChunkSeq[u8]],
-) eff [Ffi[QuarryOs]] {
+) eff [Storage] {
     push_text(inout text, in "open");
     if st.open {
         push_text(inout text, in " busy\n");
@@ -421,7 +425,7 @@ fn do_open(
     }
 }
 
-fn do_close(inout st.{db, dev, open, txns}: Probe, inout text: ChunkSeq[u8]) eff [Ffi[QuarryOs]] {
+fn do_close(inout st.{db, dev, open, txns}: Probe, inout text: ChunkSeq[u8]) eff [Storage] {
     push_text(inout text, in "close");
     match db_checkpoint(inout st.db) {
         Result::Ok(_) => push_text(inout text, in " ok\n"),
@@ -452,7 +456,7 @@ fn do_insert(
     t: u64,
     length: u64,
     seed: u64,
-) eff [Ffi[QuarryOs]] {
+) eff [Storage] {
     push_text(inout text, in "insert");
     let value = pattern(length, seed);
     match txns.try_get(t) {
@@ -462,7 +466,7 @@ fn do_insert(
 }
 
 fn insert_with(inout db: Db, in txn: Txn, inout text: ChunkSeq[u8], in value: Slice[u8])
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     match db_insert(inout db, in txn, in value) {
         Result::Ok(id) => {
             push_text(inout text, in " ok");
@@ -482,7 +486,7 @@ fn do_update(
     id: RecordId,
     length: u64,
     seed: u64,
-) eff [Ffi[QuarryOs]] {
+) eff [Storage] {
     push_text(inout text, in "update");
     let value = pattern(length, seed);
     match txns.try_get(t) {
@@ -493,7 +497,7 @@ fn do_update(
 }
 
 fn do_delete(inout db: Db, in txns: Slice[Txn], inout text: ChunkSeq[u8], t: u64, id: RecordId)
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     push_text(inout text, in "delete");
     match txns.try_get(t) {
         Option::Some(txn) => push_done(inout text, db_delete(inout db, in txn, id)),
@@ -523,7 +527,7 @@ fn do_get(
     use_txn: bool,
     t: u64,
     id: RecordId,
-) eff [Ffi[QuarryOs]] {
+) eff [Storage] {
     push_text(inout text, in "get");
     if use_txn {
         match txns.try_get(t) {
@@ -563,7 +567,7 @@ fn push_rows(inout text: ChunkSeq[u8], rows: Result[Rows, DbError]) {
 
 // Finishes the live transaction `t`: 0 commits, 1 aborts, 2 leaks.
 fn finish(inout st.{db, txns}: Probe, inout text: ChunkSeq[u8], t: u64, how: u64)
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     match take_txn(inout st.txns, t) {
         Option::Some(txn) => {
             if how == 0 {
@@ -590,7 +594,7 @@ fn finish(inout st.{db, txns}: Probe, inout text: ChunkSeq[u8], t: u64, how: u64
 }
 
 fn command(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u8]])
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     if word_is(in words, 0, in "open") {
         do_open(inout st, inout text, in words);
         return;
@@ -709,7 +713,7 @@ fn command(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u
 }
 
 fn push_file(inout text: ChunkSeq[u8], in device: Device, in name: Str, file: FileId)
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     push_text(inout text, in "file ");
     push_text(inout text, in name);
     text.push(SPACE);
@@ -731,7 +735,7 @@ fn push_file(inout text: ChunkSeq[u8], in device: Device, in name: Str, file: Fi
     text.push(LINE_FEED);
 }
 
-fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
+fn run_script(in script: Slice[u8]) -> bool eff [Storage, Fs, Stdio] {
     let mut text = ChunkSeq::new[u8]();
     let mut lines = ChunkSeq::new[ChunkSeq[u8]]();
     let mut line = ChunkSeq::new[u8]();
@@ -776,7 +780,7 @@ fn run_script(in script: Slice[u8]) -> bool eff [Ffi[QuarryOs], Ffi[StdFs]] {
     print(in text.as_slice())
 }
 
-fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Fs, Stdio] {
     handle Fail[IoError] in {
         Option::Some(read_path(in path))
     } with {
@@ -785,7 +789,11 @@ fn read_script(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     }
 }
 
-pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdFs], Ffi[StdEnv]] {
+pub fn main() -> u64 eff [HostEnv, HostFs, HostStorage] {
+    with_host_env(|| -> u64 eff [Env, HostFs, HostStorage] { with_host_stdio(|| -> u64 eff [Env, Stdio, HostFs, HostStorage] { with_host_fs(|| -> u64 eff [Env, Stdio, Fs, HostStorage] { with_quarry_storage(|| -> u64 eff [Env, Stdio, Fs, Storage] { vesper_main_body() }) }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Storage, Fs, Stdio, Env] {
     let args = arguments();
     if argument_count(in args) != ARGUMENTS {
         let _ = print(in USAGE.as_bytes());

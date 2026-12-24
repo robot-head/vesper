@@ -1,8 +1,12 @@
 // Durable checkpoints give each recorded case of changes, checkpoints,
 // restores and damaged or altered store objects its recorded answer: the same
 // manifests, reports and restored state.
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper/cas-fs::{HostCasFs, with_host_cas_fs};
+use @vesper-std/io::{Fs, Stdio};
+use @vesper/cas-fs::CasFs;
 
-use @vesper-std/fs::{
+use @vesper-std/io::fs::{
     IoError,
     create_dir_all,
     exists,
@@ -408,7 +412,7 @@ fn saved(
     inout e: Executor,
     in root: Slice[u8],
     limits: CheckpointLimits,
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     handle Fail[DurableError] in {
         let report = durable_checkpoint(inout c, inout e, in root, false, limits);
         let mut r#out = accepted();
@@ -439,7 +443,7 @@ fn restored(
     in root: Slice[u8],
     in manifest: Slice[u8],
     limits: CheckpointLimits,
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Blake3]] {
+) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     handle Fail[DurableError] in {
         let done = durable_restore(inout c, inout e, in root, in manifest, limits);
         let mut r#out = accepted();
@@ -475,7 +479,7 @@ fn path_of(in root: Slice[u8], in id: Slice[u8]) -> String {
 
 // Delete or alter the object a step names.
 fn damage(kind: u8, in case: Slice[u8], inout r: Reader, in root: Slice[u8])
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Stdio, CasFs, Fail[IoError]] {
     let id = read_exact(in case, inout r, ID_BYTES);
     let path = path_of(in root, in id.as_slice());
     if kind == DELETE {
@@ -491,7 +495,7 @@ fn damage(kind: u8, in case: Slice[u8], inout r: Reader, in root: Slice[u8])
 }
 
 fn damaged(kind: u8, in case: Slice[u8], inout r: Reader, in root: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         damage(kind, in case, inout r, in root);
         accepted()
@@ -515,7 +519,7 @@ fn round_trip(inout e: Executor, limits: CheckpointLimits) -> ChunkSeq[u8] eff [
 
 // Everything that happens to one case, with its store at `root`.
 fn trace_of(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[FluxError]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Fail[FluxError]] {
     let mut r = Reader { at: 0 };
     let circuit_at = r.at;
     skip_circuit(in case, inout r);
@@ -566,7 +570,7 @@ fn trace_of(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
 }
 
 fn answer(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     handle Fail[FluxError] in {
         let trace = trace_of(in case, in root);
         digest(in trace.as_slice())
@@ -577,7 +581,7 @@ fn answer(in case: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
 }
 
 // An empty store at `path`, and its canonical root.
-fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[IoError]] {
+fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Fail[IoError]] {
     if exists(path) {
         remove_dir_all(path);
     }
@@ -590,7 +594,7 @@ fn fresh_store(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[
     root
 }
 
-fn prepared(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
+fn prepared(in path: Str) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         fresh_store(path)
     } with {
@@ -599,7 +603,7 @@ fn prepared(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys]] {
     }
 }
 
-fn discard(in path: Str) eff [Ffi[StdFs]] {
+fn discard(in path: Str) eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         remove_dir_all(path)
     } with {
@@ -609,7 +613,7 @@ fn discard(in path: Str) eff [Ffi[StdFs]] {
 }
 
 // The number of the first case answered differently, or zero.
-fn replay(in path: Str, in text: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+fn replay(in path: Str, in text: Slice[u8]) -> u64 eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let mut at: u64 = 0;
     let mut case_number: u64 = 0;
     loop {
@@ -651,7 +655,11 @@ fn push_decimal(inout bytes: ChunkSeq[u8], value: u64) {
 
 // The exit status of the first mismatch: its case number, capped so that it
 // never wraps to a passing zero. The store is a directory of this process.
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+pub fn main() -> u64 eff [HostFs, HostCasFs, Ffi[Blake3]] {
+    with_host_stdio(|| -> u64 eff [Stdio, HostFs, HostCasFs, Ffi[Blake3]] { with_host_fs(|| -> u64 eff [Stdio, Fs, HostCasFs, Ffi[Blake3]] { with_host_cas_fs(|| -> u64 eff [Stdio, Fs, CasFs, Ffi[Blake3]] { vesper_main_body() }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let mut name = ChunkSeq::new[u8]();
     name.extend(in "/tmp/flux-durable-replay-".as_bytes());
     push_decimal(inout name, widen_u64(process_id()));

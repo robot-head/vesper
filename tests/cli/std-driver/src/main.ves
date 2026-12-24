@@ -1,10 +1,14 @@
 // Runs the sample I/O driver (driver.ves) as a child process of this program and checks what it wrote against
 // data/report.golden. The program has three roles: the test, the driver (when $VESPER_STD_DRIVER_ROOT is set) and
 // the compiler the driver spawns (`--version`).
-use @vesper-std/env::{arg_bytes, current_dir, current_exe_bytes, var, var_bytes};
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/process::{HostProcess, with_host_process};
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper-std/io::env::{arg_bytes, current_dir, current_exe_bytes, var, var_bytes};
 use @vesper-std/fmt::write_u64;
-use @vesper-std/fs::{IoError, read_path, remove_dir_all, write_path, write_stderr, write_stdout};
-use @vesper-std/fs::walk::{entry_count, walk_path};
+use @vesper-std/io::fs::{IoError, read_path, remove_dir_all, write_path, write_stderr, write_stdout};
+use @vesper-std/io::walk::{entry_count, walk_path};
 use @vesper-test/blackbox::{CommandSpec, Completion, Limits, discard, prepare, run, set_env};
 use @vesper-test/blackbox::scratch::reserve_directory;
 use self::driver::report_package;
@@ -41,7 +45,7 @@ fn golden() -> Str {
     include_str("data/report.golden")
 }
 
-fn say(in text: Str) eff [Ffi[StdFs]] {
+fn say(in text: Str) eff [Fs, Stdio] {
     handle Fail[IoError] in {
         write_stderr(in text.as_bytes());
     } with {
@@ -50,7 +54,7 @@ fn say(in text: Str) eff [Ffi[StdFs]] {
     }
 }
 
-fn print(in text: Str) eff [Ffi[StdFs]] {
+fn print(in text: Str) eff [Fs, Stdio] {
     handle Fail[IoError] in {
         write_stdout(in text.as_bytes());
     } with {
@@ -81,7 +85,7 @@ fn joined(in first: Str, in second: Str) -> String {
     text
 }
 
-fn own_path() -> Option[String] eff [Ffi[StdEnv]] {
+fn own_path() -> Option[String] eff [Env] {
     handle Fail[IoError] in {
         String::from_utf8(in current_exe_bytes().as_slice())
     } with {
@@ -98,7 +102,7 @@ fn drives(
     in report: Str,
     in compiler: Str,
     in printed: Str,
-) -> bool eff [Ffi[StdProcess]] {
+) -> bool eff [Process] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in own, in dir, limits) {
         Result::Ok(spec) => spec,
@@ -123,7 +127,7 @@ fn drives(
 }
 
 // Whether the report at `report` is the golden's lines followed by `last`.
-fn reported(in report: Str, in last: Str) -> bool eff [Ffi[StdFs]] {
+fn reported(in report: Str, in last: Str) -> bool eff [Fs, Stdio] {
     let mut expected = ChunkSeq::new[u8]();
     expected.extend(in golden().as_bytes());
     expected.extend(in last.as_bytes());
@@ -137,7 +141,7 @@ fn reported(in report: Str, in last: Str) -> bool eff [Ffi[StdFs]] {
 }
 
 // Whether `dir` holds one entry: the temporary file of an atomic write was renamed over the report.
-fn holds_one_entry(in dir: Str) -> bool eff [Ffi[StdFs]] {
+fn holds_one_entry(in dir: Str) -> bool eff [Fs, Stdio] {
     handle Fail[IoError] in {
         let entries = walk_path(in dir.as_bytes());
         entry_count(in entries) == 1
@@ -148,7 +152,7 @@ fn holds_one_entry(in dir: Str) -> bool eff [Ffi[StdFs]] {
 }
 
 // The repository: $VESPER_REPO, or the working directory.
-fn repository() -> Option[String] eff [Ffi[StdEnv]] {
+fn repository() -> Option[String] eff [Env] {
     match var(in REPO_VARIABLE) {
         Option::Some(repo) => Option::Some(repo),
         Option::None => handle Fail[IoError] in {
@@ -161,14 +165,14 @@ fn repository() -> Option[String] eff [Ffi[StdEnv]] {
 }
 
 // Reserves an empty directory under the temporary directory held by `variable`, if it is set.
-fn reserve_under(in variable: Str) -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+fn reserve_under(in variable: Str) -> Option[String] eff [Env, Fs, Stdio] {
     match var_bytes(in variable) {
         Option::Some(parent) => reserve(in parent.as_slice()),
         Option::None => Option::None,
     }
 }
 
-fn reserve(in parent: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
+fn reserve(in parent: Slice[u8]) -> Option[String] eff [Fs, Stdio] {
     handle Fail[IoError] in {
         reserve_directory(in parent, in SCRATCH_PREFIX)
     } with {
@@ -177,7 +181,7 @@ fn reserve(in parent: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
     }
 }
 
-fn scratch() -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+fn scratch() -> Option[String] eff [Env, Fs, Stdio] {
     match reserve_under(in TMPDIR_VARIABLE) {
         Option::Some(dir) => Option::Some(dir),
         Option::None => match reserve_under(in TEMP_VARIABLE) {
@@ -187,7 +191,7 @@ fn scratch() -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
     }
 }
 
-fn discard_directory(in dir: Str) eff [Ffi[StdFs]] {
+fn discard_directory(in dir: Str) eff [Fs, Stdio] {
     handle Fail[IoError] in {
         remove_dir_all(in dir);
     } with {
@@ -197,7 +201,7 @@ fn discard_directory(in dir: Str) eff [Ffi[StdFs]] {
 }
 
 // The checks, with `dir` an empty scratch directory.
-fn check(in repo: Str, in own: Str, in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn check(in repo: Str, in own: Str, in dir: Str) -> u64 eff [Fs, Stdio, Process] {
     let report = joined(in dir, in REPORT_FILE);
     let root = joined(in repo, in PACKAGE_DIRECTORY);
     handle Fail[IoError] in {
@@ -249,14 +253,14 @@ fn check(in repo: Str, in own: Str, in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[Std
 }
 
 // The compiler the driver spawns: it answers `--version` with one line.
-fn stand_in() -> u64 eff [Ffi[StdFs]] {
+fn stand_in() -> u64 eff [Fs, Stdio] {
     print(in VERSION_LINE);
     print(in "\n");
     EXIT_PASSED
 }
 
 // The driver role: run it and print what it answered.
-fn serve() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn serve() -> u64 eff [Env, Fs, Stdio, Process] {
     let answered = report_package();
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     write_u64(inout line, answered);
@@ -270,14 +274,14 @@ fn serve() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     EXIT_PASSED
 }
 
-fn asked_for_version() -> bool eff [Ffi[StdEnv]] {
+fn asked_for_version() -> bool eff [Env] {
     match arg_bytes(1) {
         Option::Some(first) => same(in first.as_slice(), in VERSION_FLAG.as_bytes()),
         Option::None => false,
     }
 }
 
-fn test() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn test() -> u64 eff [Env, Fs, Stdio, Process] {
     let repo = match repository() {
         Option::Some(repo) => repo,
         Option::None => return EXIT_FAILED,
@@ -295,7 +299,11 @@ fn test() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     result
 }
 
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+pub fn main() -> u64 eff [HostEnv, HostFs, HostProcess] {
+    with_host_env(|| -> u64 eff [Env, HostFs, HostProcess] { with_host_stdio(|| -> u64 eff [Env, Stdio, HostFs, HostProcess] { with_host_fs(|| -> u64 eff [Env, Stdio, Fs, HostProcess] { with_host_process(|| -> u64 eff [Env, Stdio, Fs, Process] { vesper_main_body() }) }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Env, Fs, Stdio, Process] {
     if asked_for_version() {
         return stand_in();
     }

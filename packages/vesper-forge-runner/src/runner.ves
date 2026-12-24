@@ -4,6 +4,8 @@
 // Nothing here knows about hygiene or authority. What is cached is a
 // `RawRecord`: an untrusted, bounded result that every use re-imports through
 // a fresh session.
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper/cas-fs::CasFs;
 use @vesper/loom-transport::flat::{
     Diagnostic,
     Invocation,
@@ -13,8 +15,8 @@ use @vesper/loom-transport::flat::{
     Token,
     check_invocation,
 };
-use @vesper-std/fs::{IoError, canonicalize_path, create_dir_all_path, error_text, process_id};
-use @vesper-std/process::monotonic_nanos;
+use @vesper-std/io::fs::{IoError, canonicalize_path, create_dir_all_path, error_text, process_id};
+use @vesper-std/io::process::monotonic_nanos;
 use self::bytes::{copy_bytes, copy_strings, equal, text};
 use self::cas::{
     blob_id,
@@ -183,7 +185,7 @@ struct Looked {
 }
 
 fn canonical_path(in operation: Str, in path: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Fail[RunnerError]] {
+    eff [Fs, Stdio, CasFs, Fail[RunnerError]] {
     handle Fail[IoError] in {
         canonicalize_path(in path)
     } with {
@@ -207,7 +209,7 @@ fn overlaps(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // Opens a runner over the store at `store` and the scratch area at
 // `scratch`, running components with the shim at `shim`.
 pub fn open_runner(in shim: Slice[u8], in store: Slice[u8], in scratch: Slice[u8]) -> MacroRunner
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    eff [Fs, Stdio, CasFs, Env, Ffi[Blake3], Process, Fail[RunnerError]] {
     let root = open_store(in store);
     handle Fail[IoError] in {
         create_dir_all_path(in scratch);
@@ -263,7 +265,7 @@ fn resolve_input(
     in runner: MacroRunner,
     in input: InputMount,
     in grants: ChunkSeq[MountGrants],
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[RunnerError]] {
+) -> ChunkSeq[u8] eff [Fs, Stdio, CasFs, Fail[RunnerError]] {
     let host = handle Fail[IoError] in {
         canonicalize_path(in input.host_path.as_slice())
     } with {
@@ -295,7 +297,7 @@ fn resolve_input(
 }
 
 fn snapshot(in store: Slice[u8], in host: Slice[u8], in guest: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Fail[RunnerError]] {
     handle Fail[RunnerError] in {
         ingest_dir(in store, DOMAIN_SOURCE, in host)
     } with {
@@ -307,7 +309,7 @@ fn snapshot(in store: Slice[u8], in host: Slice[u8], in guest: Slice[u8]) -> Chu
 // Ingests `host` twice; the passes must agree, or the input was changing
 // while it was read and no snapshot is labeled immutable.
 fn snapshot_stable(in store: Slice[u8], in host: Slice[u8], in guest: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Fail[RunnerError]] {
     let first = snapshot(in store, in host, in guest);
     let second = snapshot(in store, in host, in guest);
     if !equal(in first.as_slice(), in second.as_slice()) {
@@ -340,7 +342,7 @@ pub fn prepare_with_grants(
     in request: MacroRequest,
     sink tokens: ChunkSeq[Token],
     in grants: ChunkSeq[MountGrants],
-) -> PreparedExecution eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+) -> PreparedExecution eff [Fs, Stdio, CasFs, Ffi[Blake3], Fail[RunnerError]] {
     validate_request(runner.caps, in request);
     let invocation = invocation_of(in request, sink tokens);
     transport_failure(in invocation, in request);
@@ -407,7 +409,7 @@ pub fn prepare(
     in runner: MacroRunner,
     in request: MacroRequest,
     sink tokens: ChunkSeq[Token],
-) -> PreparedExecution eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+) -> PreparedExecution eff [Fs, Stdio, CasFs, Ffi[Blake3], Fail[RunnerError]] {
     let grants = ChunkSeq::new[MountGrants]();
     prepare_with_grants(in runner, in request, sink tokens, in grants)
 }
@@ -447,7 +449,7 @@ fn corrupt(in prefix: Str, in id: Slice[u8], in detail: Slice[u8]) -> RunnerErro
 // `ErrCorruptCache` failure for anything corrupt, dangling, stale or
 // inconsistent.
 fn lookup_verified(in runner: MacroRunner, in prepared: PreparedExecution) -> Option[Found]
-    eff [Ffi[StdFs], Ffi[Blake3], Fail[RunnerError]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Fail[RunnerError]] {
     let store = copy_bytes(in runner.store.as_slice());
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let id = handle Fail[RunnerError] in {
@@ -523,7 +525,7 @@ fn lookup_verified(in runner: MacroRunner, in prepared: PreparedExecution) -> Op
 
 // A fresh run directory under the scratch area.
 fn run_directory(inout runner.{runs, scratch}: MacroRunner) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[RunnerError]] {
+    eff [Fs, Stdio, CasFs, Process, Fail[RunnerError]] {
     for _ in 0..SCRATCH_DIR_ATTEMPTS {
         let mut name = text(in RUN_PREFIX);
         push_number(inout name, widen_u64(process_id()));
@@ -579,7 +581,7 @@ pub fn check_inputs(
     in guests: ChunkSeq[ChunkSeq[u8]],
     in trees: ChunkSeq[ChunkSeq[u8]],
     in dir: Slice[u8],
-) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[RunnerError]] {
+) eff [Fs, Stdio, CasFs, Ffi[Blake3], Fail[RunnerError]] {
     for i in 0..guests.len() {
         match guests.try_get(i) {
             Option::Some(guest) => {
@@ -609,7 +611,7 @@ fn run_in(
     inout runner.{executions, shim_digest, shim_executable, store}: MacroRunner,
     in prepared: PreparedExecution,
     in dir: Slice[u8],
-) -> RawRecord eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+) -> RawRecord eff [Fs, Stdio, CasFs, Ffi[Blake3], Process, Fail[RunnerError]] {
     let store = copy_bytes(in runner.store.as_slice());
     let output = child(in dir, in OUTPUT_DIR.as_bytes());
     let _ = create_fresh(in output.as_slice());
@@ -678,7 +680,7 @@ fn run_in(
 }
 
 fn run(inout runner: MacroRunner, in prepared: PreparedExecution) -> RawRecord
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+    eff [Fs, Stdio, CasFs, Ffi[Blake3], Process, Fail[RunnerError]] {
     let dir = run_directory(inout runner);
     let record = handle Fail[RunnerError] in {
         run_in(inout runner, in prepared, in dir.as_slice())
@@ -726,7 +728,7 @@ pub fn execute(
     inout runner: MacroRunner,
     in prepared: PreparedExecution,
     options: ExecOptions,
-) -> RawExecution eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[StdProcess], Fail[RunnerError]] {
+) -> RawExecution eff [Fs, Stdio, CasFs, Ffi[Blake3], Process, Fail[RunnerError]] {
     let mine = self::identity::same_identity(in prepared.identity, in runner.identity);
     if !mine {
         Fail::raise(failure(ErrorKind::ErrIdentityMismatch));

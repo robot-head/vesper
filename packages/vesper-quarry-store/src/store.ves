@@ -1,3 +1,4 @@
+use @vesper-std/io::Storage;
 // The parts of `Store` that do not need a transaction: limits, open with
 // recovery, the first group, flush, checkpoints, close and stats. The store is
 // single-threaded.
@@ -378,7 +379,7 @@ pub fn store_blank(sink dev: Device, limits: StoreLimits, id: u64) -> Store {
     assemble(id, sink dev, sink log_closed(), limits, 0)
 }
 
-fn io_len(in dev: Device, file: FileId) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
+fn io_len(in dev: Device, file: FileId) -> Result[u64, StoreError] eff [Storage] {
     match device_len(in dev, file) {
         Result::Ok(n) => Result::Ok(n),
         Result::Err(e) => Result::Err(from_device(sink e)),
@@ -410,7 +411,7 @@ fn io_sync(
         simulated
     }: Device,
     file: FileId,
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     match device_sync(inout dev, file) {
         Result::Ok(_) => Result::Ok(true),
         Result::Err(e) => Result::Err(from_device(sink e)),
@@ -425,7 +426,7 @@ fn io_sync(
 // the diff's predecessor LSN), ignores an incomplete trailing group, writes
 // every page back, syncs, and starts a fresh log generation. A crash at any
 // point of recovery recovers the same way.
-pub fn store_open(sink dev: Device, limits: StoreLimits, id: u64) -> Opened eff [Ffi[QuarryOs]] {
+pub fn store_open(sink dev: Device, limits: StoreLimits, id: u64) -> Opened eff [Storage] {
     let mut store = assemble(id, sink dev, sink log_closed(), limits, 0);
     let mut report = recovery_empty();
     if !limits_valid(limits) {
@@ -441,7 +442,7 @@ pub fn store_open(sink dev: Device, limits: StoreLimits, id: u64) -> Opened eff 
 fn open_inner(
     inout s.{core, free, imaged, meta, txns, limits.log_region_bytes, limits.max_pages}: Store,
     inout report: Recovery,
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     let region_bytes = s.limits.log_region_bytes;
     io_sync(inout s.core.dev, FileId::Wal)?;
     let data_len = io_len(in s.core.dev, FileId::Data)?;
@@ -539,7 +540,7 @@ fn open_inner(
 }
 
 // Writes the meta and free-space-map pages as the first group.
-fn initialize(inout s.{core, imaged, meta}: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+fn initialize(inout s.{core, imaged, meta}: Store) -> Result[bool, StoreError] eff [Storage] {
     let meta = meta_new();
     let mut m = new_page();
     page_format(inout m, META_PAGE, KIND_META, 0);
@@ -564,7 +565,7 @@ fn initialize(inout s.{core, imaged, meta}: Store) -> Result[bool, StoreError] e
 
 // A page from the data file, or `None` when missing or invalid (torn).
 fn lenient_disk(in core: Core, page: u64) -> Result[Option[ChunkSeq[u8]], StoreError]
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     match read_disk(in core, page) {
         Result::Ok(p) => Result::Ok(p),
         Result::Err(e) => {
@@ -580,7 +581,7 @@ fn redo(
     inout s.{core}: Store,
     sink scan: LogScan,
     inout report.{groups, images_restored, incomplete, redone, skipped}: Recovery,
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     let LogScan {
         found: _,
         records,
@@ -631,7 +632,7 @@ fn redo_image(
     in record: StoreRecord,
     lsn: u64,
     inout report.{images_restored, redone, skipped}: Recovery,
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     let page = record.first;
     check_structure(in record.bytes.as_slice(), page)?;
     if !resident(in s.core, page) {
@@ -664,7 +665,7 @@ fn redo_diff(
     in record: StoreRecord,
     lsn: u64,
     inout report.{redone, skipped}: Recovery,
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     let page = record.first;
     if !resident(in s.core, page) {
         match lenient_disk(in s.core, page)? {
@@ -766,7 +767,7 @@ pub fn refresh_visible(inout s.{txns, core.log.durable_lsn}: Store) {
 
 // Syncs the log: every deferred commit becomes durable and visible. Returns
 // the newest visible commit timestamp.
-pub fn store_flush(inout s: Store) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
+pub fn store_flush(inout s: Store) -> Result[u64, StoreError] eff [Storage] {
     check_usable(in s)?;
     let r = log_flush(inout s.core.log, inout s.core.dev);
     poison_on(inout s, sink r)?;
@@ -776,7 +777,7 @@ pub fn store_flush(inout s: Store) -> Result[u64, StoreError] eff [Ffi[QuarryOs]
 
 pub fn checkpoint_begin_inner(
     inout s.{checkpoints_begun, ckpt, core, has_ckpt, imaged, txns}: Store
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     log_switch(inout s.core.log, inout s.core.dev)?;
     refresh_visible(inout s);
     s.imaged = ChunkSeq::new[u64]();
@@ -788,7 +789,7 @@ pub fn checkpoint_begin_inner(
 
 pub fn checkpoint_finish_inner(
     inout s.{checkpoints_done, ckpt, core, has_ckpt}: Store
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     if !s.has_ckpt {
         return Result::Ok(true);
     }
@@ -817,7 +818,7 @@ fn take_checkpoint_batch(inout pages: ChunkSeq[u64], n: u64) -> ChunkSeq[u64] {
 pub fn checkpoint_step_inner(
     inout s.{checkpoints_done, ckpt, core, has_ckpt}: Store,
     n: u64,
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     if !s.has_ckpt {
         return Result::Ok(true);
     }
@@ -834,7 +835,7 @@ pub fn checkpoint_step_inner(
 
 // Starts a fuzzy checkpoint: switches log regions (flushing the log) and
 // records the pages dirty now.
-pub fn store_checkpoint_begin(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+pub fn store_checkpoint_begin(inout s: Store) -> Result[bool, StoreError] eff [Storage] {
     check_usable(in s)?;
     if s.has_ckpt {
         return Result::Err(store_error(StoreErrorKind::State, in "a checkpoint is running"));
@@ -846,7 +847,7 @@ pub fn store_checkpoint_begin(inout s: Store) -> Result[bool, StoreError] eff [F
 // Writes back up to `pages` pages of the running checkpoint; `true` once it
 // has finished (data file synced, previous log region dropped).
 pub fn store_checkpoint_step(inout s: Store, pages: u64) -> Result[bool, StoreError]
-    eff [Ffi[QuarryOs]] {
+    eff [Storage] {
     check_usable(in s)?;
     let mut n = pages;
     if n < 1 {
@@ -857,7 +858,7 @@ pub fn store_checkpoint_step(inout s: Store, pages: u64) -> Result[bool, StoreEr
 }
 
 // A complete fuzzy checkpoint (begin, write back, finish).
-pub fn store_checkpoint(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+pub fn store_checkpoint(inout s: Store) -> Result[bool, StoreError] eff [Storage] {
     check_usable(in s)?;
     let r = checkpoint_whole(inout s);
     poison_on(inout s, sink r)
@@ -865,7 +866,7 @@ pub fn store_checkpoint(inout s: Store) -> Result[bool, StoreError] eff [Ffi[Qua
 
 fn checkpoint_whole(
     inout s.{checkpoints_begun, checkpoints_done, ckpt, core, has_ckpt, imaged, txns}: Store
-) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+) -> Result[bool, StoreError] eff [Storage] {
     if !s.has_ckpt {
         checkpoint_begin_inner(inout s)?;
     }
@@ -876,7 +877,7 @@ fn checkpoint_whole(
 // Deferred commits first. Finishing a running checkpoint writes back only
 // the pages dirty at its switch, so a second, full checkpoint then writes
 // back what later commits dirtied.
-pub fn store_close(inout s: Store) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+pub fn store_close(inout s: Store) -> Result[bool, StoreError] eff [Storage] {
     store_flush(inout s)?;
     let running = s.has_ckpt;
     store_checkpoint(inout s)?;

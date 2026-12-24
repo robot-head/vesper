@@ -44,6 +44,11 @@ use self::{
     rename_path,
     set_permissions,
     symlink_metadata_path,
+    Win32HandleInfo,
+    error_text,
+    filetime_to_unix,
+    process_id,
+    stderr_accepts_ansi,
     wide_path,
     write_stderr,
     write_stdout,
@@ -133,6 +138,7 @@ pub fn with_host_stdio[T: mod affine, e: eff](
         stdin_is_tty(resume) => resume(handle_is_tty(STD_INPUT_HANDLE)),
         stdout_is_tty(resume) => resume(handle_is_tty(StdFs::STD_OUTPUT_HANDLE)),
         stderr_is_tty(resume) => resume(handle_is_tty(StdFs::STD_ERROR_HANDLE)),
+        stderr_accepts_ansi(resume) => resume(stderr_accepts_ansi()),
     }
 }
 
@@ -216,6 +222,71 @@ fn win32_open(in path: Slice[u8], access: u32, disp: u32) -> Result[u64, EffIoEr
     }
 }
 
+fn host_open_reader_nofollow(
+    inout table: HostFsTable,
+    in path: Slice[u8],
+) -> Result[FileReader, EffIoError] eff [HostFs] {
+    let wp = handle Fail[HostIoError] in {
+        let w = wide_path(in path);
+        let ok: Result[ChunkSeq[u16], EffIoError] = Result::Ok(w);
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(map_err(e)),
+    };
+    let wpath = match wp {
+        Result::Ok(w) => w,
+        Result::Err(e) => return Result::Err(e),
+    };
+    match StdFs::CreateFileW(
+        in wpath.as_slice(),
+        StdFs::GENERIC_READ,
+        StdFs::FILE_SHARE_ALL,
+        0,
+        StdFs::OPEN_EXISTING,
+        StdFs::FILE_FLAG_OPEN_REPARSE_POINT | StdFs::FILE_FLAG_BACKUP_SEMANTICS,
+        0,
+    ) {
+        Result::Ok((h, err)) => {
+            if h == StdFs::INVALID_HANDLE_VALUE {
+                return Result::Err(map_win32(err));
+            }
+            let token = table.reader_handles.len();
+            table.reader_handles.push(h);
+            Result::Ok(file_reader_from_token(token))
+        },
+        Result::Err(_) => Result::Err(io_error(eff_invalid_input(), 0)),
+    }
+}
+
+fn host_reader_file_id(
+    in table: HostFsTable,
+    in reader: FileReader,
+) -> Result[IoFileId, EffIoError] eff [HostFs] {
+    let slot = file_reader_token(in reader);
+    let h = table.reader_handles.try_get(slot).unwrap_or(0);
+    if h == 0 || h == StdFs::INVALID_HANDLE_VALUE {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    let mut info = Win32HandleInfo {
+        dwFileAttributes: 0, ftCreationTimeLow: 0, ftCreationTimeHigh: 0,
+        ftLastAccessTimeLow: 0, ftLastAccessTimeHigh: 0,
+        ftLastWriteTimeLow: 0, ftLastWriteTimeHigh: 0,
+        dwVolumeSerialNumber: 0, nFileSizeHigh: 0, nFileSizeLow: 0,
+        nNumberOfLinks: 0, nFileIndexHigh: 0, nFileIndexLow: 0,
+    };
+    let (ok, err) = StdFs::GetFileInformationByHandle(h, inout info);
+    if ok == 0 {
+        return Result::Err(map_win32(err));
+    }
+    let attrs = info.dwFileAttributes;
+    let (ms, mns) = filetime_to_unix(info.ftLastWriteTimeLow, info.ftLastWriteTimeHigh);
+    Result::Ok(IoFileId {
+        regular: (attrs & (StdFs::FILE_ATTRIBUTE_DIRECTORY | StdFs::FILE_ATTRIBUTE_REPARSE_POINT)) == 0,
+        size: wrapping_shl_u64(widen_u64(info.nFileSizeHigh), 32) | widen_u64(info.nFileSizeLow),
+        mtime_s: ms, mtime_ns: mns, dev: 0, ino: 0, perm: attrs,
+    })
+}
 fn host_open_reader(inout table: HostFsTable, in path: Slice[u8]) -> Result[FileReader, EffIoError]
     eff [HostFs] {
     match win32_open(in path, StdFs::GENERIC_READ, StdFs::OPEN_EXISTING) {
@@ -693,6 +764,15 @@ pub fn with_host_fs[T: mod affine, e: eff](
             host_table_close_remaining(sink table);
             value
         },
+        open_reader_nofollow(path, table, resume) => {
+            let mut next = table;
+            let res = host_open_reader_nofollow(inout next, in path);
+            resume(res, sink next)
+        },
+        reader_file_id(reader, table, resume) => {
+            let res = host_reader_file_id(in table, in reader);
+            resume(res, sink table)
+        },
         open_reader(path, table, resume) => {
             let mut next = table;
             let res = host_open_reader(inout next, in path);
@@ -786,5 +866,17 @@ pub fn with_host_fs[T: mod affine, e: eff](
             let res = host_set_permissions(in path, mode);
             resume(res, sink table)
         },
+        sync_dir(_path, table, resume) => resume(Result::Ok(()), sink table),
+        raw_fd_write(fd, data, table, resume) => {
+            let rc: u32 = handle Fail[EffIoError] in {
+                if fd == 2 { write_stderr(in data); } else { write_stdout(in data); }
+                0
+            } with { return v => v, raise(_, _) => 1 };
+            resume((rc, 0), sink table)
+        },
+        raw_fd_close(_fd, table, resume) => resume((), sink table),
+        unique_token(counter, table, resume) => resume((wrapping_shl_u64(widen_u64(process_id()), 32) | counter), sink table),
+        process_id(table, resume) => resume(process_id(), sink table),
+        error_text(err, table, resume) => resume(error_text(err), sink table),
     }
 }

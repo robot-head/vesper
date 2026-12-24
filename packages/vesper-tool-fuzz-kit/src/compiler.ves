@@ -2,10 +2,11 @@
 // fuzz-serve --source FILE --fuel N` checks the module once and then answers
 // one JSON line per request line on its standard streams
 // (crates/vesper-tools/src/fuzz.rs `Compiler`, src/compiler.rs `locate`).
+use @vesper-std/io::{Env, Fs, Process};
 use @vesper-std/bytes::ascii::NEWLINE;
-use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
-use @vesper-std/fs::{IoError, canonicalize_path, error_text, is_file_path};
-use @vesper-std/process::{
+use @vesper-std/io::env::{current_exe_bytes, os, os_windows, var_bytes};
+use @vesper-std/io::fs::{IoError, canonicalize_path, error_text, is_file_path};
+use @vesper-std/io::process::{
     ProcChild,
     ProcCommand,
     arg as proc_arg,
@@ -105,7 +106,7 @@ fn candidate(in dir: Slice[u8], in relative: Str) -> ChunkSeq[u8] {
     path
 }
 
-fn exe_path() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+fn exe_path() -> Option[ChunkSeq[u8]] eff [Env] {
     handle Fail[IoError] in {
         Option::Some(current_exe_bytes())
     } with {
@@ -114,7 +115,7 @@ fn exe_path() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     }
 }
 
-fn canonical(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn canonical(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Fs, Stdio] {
     handle Fail[IoError] in {
         Option::Some(canonicalize_path(in path))
     } with {
@@ -136,7 +137,7 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 // The first of the candidates under `dir` that is a file.
-fn beside(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn beside(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Fs, Stdio] {
     let first = candidate(in dir, in BESIDE);
     if is_file_path(in first.as_slice()) {
         return Option::Some(first);
@@ -153,7 +154,7 @@ fn beside(in dir: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
 }
 
 // Where the compiler is: `VESPER_COMPILER`, beside this tool, or on `PATH`.
-pub fn locate() -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn locate() -> Option[ChunkSeq[u8]] eff [Fs, Stdio, Env] {
     match var_bytes(COMPILER_ENV) {
         Option::Some(path) => {
             if !path.is_empty() {
@@ -268,7 +269,7 @@ fn failed_line(in message: Slice[u8]) -> Line {
     Line { ok: false, text }
 }
 
-fn io_failure(e: IoError) -> Line eff [Ffi[StdFs]] {
+fn io_failure(e: IoError) -> Line eff [Fs, Stdio] {
     let mut text = text_of(in SERVE_PREFIX);
     let detail = error_text(e);
     text.extend(in detail.as_slice());
@@ -277,7 +278,7 @@ fn io_failure(e: IoError) -> Line eff [Ffi[StdFs]] {
 
 // The next line the service wrote (without its line feed).
 pub fn receive(inout c.{pending, start, stream}: Compiler) -> Line
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Fs, Stdio, Process] {
     loop {
         let mut end = c.start;
         let mut found = false;
@@ -340,11 +341,11 @@ pub fn receive(inout c.{pending, start, stream}: Compiler) -> Line
 // Unix writes may drain captured streams while Windows writes through
 // an existing handle. Borrow the whole transport for one request line.
 trait RequestSink {
-    fn send_line(inout self, in request: Slice[u8]) -> Line eff [Ffi[StdFs], Ffi[StdProcess]];
+    fn send_line(inout self, in request: Slice[u8]) -> Line eff [Fs, Stdio, Process];
 }
 
 impl RequestSink for ProcChild {
-    fn send_line(inout self, in request: Slice[u8]) -> Line eff [Ffi[StdFs], Ffi[StdProcess]] {
+    fn send_line(inout self, in request: Slice[u8]) -> Line eff [Fs, Stdio, Process] {
         let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
         bytes.extend(in request);
         bytes.push(NEWLINE);
@@ -369,7 +370,7 @@ impl RequestSink for ProcChild {
 
 // Send `request` and its line feed.
 pub fn send(inout c.{child}: Compiler, in request: Slice[u8]) -> Line
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Fs, Stdio, Process] {
     c.child.send_line(in request)
 }
 
@@ -391,7 +392,7 @@ pub struct Answer {
 // its message, as Rust's `ask` panics with it. A `Broken` answer also marks
 // the service lost.
 pub fn ask(inout c.{child, lost, pending, start, stream}: Compiler, in request: Slice[u8]) -> Answer
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Fs, Stdio, Process] {
     let answer = exchange(inout c, in request);
     if answer.kind == Reply::Broken && c.lost.is_empty() {
         c.lost.extend(in answer.text.as_slice());
@@ -400,7 +401,7 @@ pub fn ask(inout c.{child, lost, pending, start, stream}: Compiler, in request: 
 }
 
 fn exchange(inout c.{child, pending, start, stream}: Compiler, in request: Slice[u8]) -> Answer
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Fs, Stdio, Process] {
     let sent = send(inout c, in request);
     if !sent.ok {
         return Answer { kind: Reply::Broken, text: sent.text };
@@ -444,7 +445,7 @@ pub fn start(
     in compiler: Slice[u8],
     in path: Slice[u8],
     fuel: u64,
-) -> Result[Compiler, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> Result[Compiler, ChunkSeq[u8]] eff [Fs, Stdio, Process] {
     let mut command = command_path(in compiler);
     proc_arg(inout command, in FACTS_COMMAND);
     proc_arg(inout command, in SERVICE);
@@ -497,7 +498,7 @@ pub fn start(
 }
 
 // Close the request stream (which ends the service's loop) and wait for it.
-pub fn finish(sink c: Compiler) eff [Ffi[StdProcess]] {
+pub fn finish(sink c: Compiler) eff [Process] {
     let Compiler { child, stream, pending, request, start, lost } = c;
     let mut child = child;
     child.close_input();

@@ -1,372 +1,306 @@
-// The operating system under the swarm: loopback sockets with a 30 s
-// deadline, replica processes
-// started and reaped by process id, and the monotonic clock.
-use self::sys::tempest_os::{
-    AF_INET,
-    CLOCK_MONOTONIC,
-    EINTR,
-    IPPROTO_TCP,
-    MSG_NOSIGNAL,
-    POLLIN,
-    PollItem,
-    SIGKILL,
-    SOCK_CLOEXEC,
-    SOCK_STREAM_CLOEXEC,
-    SockAddr,
-    TCP_NODELAY,
-    TimeSpec,
-    WNOHANG,
-    accept4,
-    bind,
-    clock_gettime,
-    close,
-    getsockname,
-    htonl,
-    htons,
-    kill,
-    listen,
-    ntohs,
-    poll,
-    posix_spawn,
-    recv,
-    send,
-    setsockopt,
-    socket,
-    waitpid,
+// The operating system under the swarm over algebraic `Net` and `Process`:
+// loopback sockets with a 30 s deadline, replica processes started and reaped
+// via `Process`, and the monotonic clock.
+use @vesper-std/io::process::{inherit, stderr_stream, stdin_stream, stdio, stdout_stream};
+use @vesper-std/io::{
+    Net,
+    Process,
+    command_add_arg_bytes,
+    command_arg0,
+    command_env_bytes,
+    command_env_clear,
+    monotonic_millis,
+    proc_child_consume,
+    proc_child_from_token,
+    socket_addr_v4_loopback,
+    tcp_listener_consume,
+    tcp_listener_from_token,
+    tcp_stream_consume,
+    tcp_stream_from_token,
+    would_block,
 };
-use @vesper/ffi::{CStr, OsError, c_str};
-const MILLIS_PER_SECOND: u64 = 1000;
-const NANOS_PER_MILLI: u64 = 1000000;
-// The longest a read, a startup or an exit may take.
+
 const DEADLINE_MS: u64 = 30000;
-const DEADLINE_POLL_MS: i32 = 30000;
-// `AF_INET` as the family field of a `sockaddr_in`.
-const FAMILY_INET: u16 = 2;
-// How often a wait for a process to exit looks again.
-const POLL_MS: i32 = 5;
-const LISTEN_BACKLOG: i32 = 16;
-// 127.0.0.1 in host order.
-const LOOPBACK: u32 = 2130706433;
-// Let the kernel choose the port.
+const DEADLINE_POLL_MS: i64 = 30000;
+const ACCEPT_STEP_MS: i64 = 5;
 const ANY_PORT: u16 = 0;
-const SOCKADDR_BYTES: u32 = 16;
-const NO_FLAGS: i32 = 0;
-const NO_POINTER: u64 = 0;
-const ONE_ITEM: u64 = 1;
-const NO_ITEMS: u64 = 0;
-const ENABLE: i32 = 1;
-const OPTION_BYTES: u32 = 4;
-const EXIT_CODE_SHIFT: u32 = 8;
-const BYTE_MASK: u32 = 255;
-// The low seven bits of a wait status hold the signal that ended the
-// process; they are zero for a normal exit.
-const SIGNAL_MASK: u32 = 127;
-// EINVAL, the code reported when a string holds a NUL byte.
+const LISTENER_FD_BASE: i32 = 1073741824;
+const NUL_BYTE: u8 = 0;
+const EQUALS_BYTE: u8 = 61;
 const NAME_REFUSED: u32 = 22;
 
-// What went wrong, as text for the report on standard error.
 pub struct SwarmError {
     pub text: ChunkSeq[u8],
 }
 
 pub fn error(in text: Str) -> SwarmError {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in text.as_bytes());
-    SwarmError { text: bytes }
+    let mut out_bytes = ChunkSeq::new[u8]();
+    out_bytes.extend(in text.as_bytes());
+    SwarmError { text: out_bytes }
 }
 
-// The error number `failure` carries.
-fn errno_of(in failure: OsError) -> u32 {
-    wrapping_u32(widen_i64(failure.code))
-}
-
-// A failure of `call` with its errno.
 pub fn failed(in call: Str, errno: u32) -> SwarmError {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in call.as_bytes());
-    bytes.extend(in " failed with errno ".as_bytes());
-    push_number(inout bytes, widen_u64(errno));
-    SwarmError { text: bytes }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in call.as_bytes());
+    text.extend(in " failed (errno ".as_bytes());
+    push_number(inout text, widen_u64(errno));
+    text.push(41);
+    SwarmError { text }
 }
 
 pub fn push_number(inout bytes: ChunkSeq[u8], value: u64) {
-    if value >= DECIMAL_BASE {
-        push_number(inout bytes, value / DECIMAL_BASE);
+    if value >= 10 {
+        push_number(inout bytes, value / 10);
     }
-    bytes.push(wrapping_u8((value % DECIMAL_BASE) +% widen_u64(DIGIT_ZERO)));
+    bytes.push(wrapping_u8(48 +% (value % 10)));
 }
 
-const DECIMAL_BASE: u64 = 10;
-const DIGIT_ZERO: u8 = 48;
-
-pub fn now_ms() -> u64 eff [Ffi[tempest_os]] {
-    let mut ts = TimeSpec { sec: 0, nsec: 0 };
-    let _ = clock_gettime(CLOCK_MONOTONIC, inout ts);
-    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+pub fn now_ms() -> u64 eff [Process] {
+    monotonic_millis().unwrap_or(0)
 }
 
-pub fn close_fd(fd: i32) eff [Ffi[tempest_os]] {
-    if fd >= 0 {
-        let _ = close(fd);
+pub fn close_fd(fd: i32) eff [Net] {
+    if fd >= LISTENER_FD_BASE {
+        let tok = widen_u64(wrapping_u32(fd -% LISTENER_FD_BASE));
+        Net::tcp_close_listener(tcp_listener_from_token(tok));
+    } else if fd >= 0 {
+        let tok = widen_u64(wrapping_u32(fd));
+        Net::tcp_close(tcp_stream_from_token(tok));
     }
 }
 
-// Sleep for `millis` without a descriptor to wait on.
-fn sleep_ms(millis: i32) eff [Ffi[tempest_os]] {
-    let mut none = PollItem { fd: -1, events: 0, returned: 0 };
-    let _ = poll(inout none, NO_ITEMS, millis);
-}
-
-// A listening socket on a loopback port the kernel chose: the descriptor
-// and the port.
 pub copy struct Listener {
     pub fd: i32,
     pub port: u16,
 }
 
-pub fn listen_loopback() -> Result[Listener, SwarmError] eff [Ffi[tempest_os]] {
-    let fd = match socket(AF_INET, SOCK_STREAM_CLOEXEC, NO_FLAGS) {
-        Result::Ok(fd) => fd,
-        Result::Err(failure) => return Result::Err(failed(in "socket", errno_of(in failure))),
+pub fn listen_loopback() -> Result[Listener, SwarmError] eff [Net] {
+    let listener = match Net::tcp_bind(socket_addr_v4_loopback(ANY_PORT)) {
+        Result::Ok(l) => l,
+        Result::Err(e) => return Result::Err(failed(in "bind", e.os)),
     };
-    let want = SockAddr {
-        family: FAMILY_INET,
-        port: htons(ANY_PORT),
-        address: htonl(LOOPBACK),
-        padding: 0,
+    let port = match Net::tcp_local_addr(in listener) {
+        Result::Ok(addr) => addr.port,
+        Result::Err(e) => {
+            Net::tcp_close_listener(sink listener);
+            return Result::Err(failed(in "getsockname", e.os));
+        },
     };
-    match bind(fd, in want, SOCKADDR_BYTES) {
-        Result::Ok(_) => {}
-        Result::Err(failure) => {
-            close_fd(fd);
-            return Result::Err(failed(in "bind", errno_of(in failure)));
-        }
-    }
-    match listen(fd, LISTEN_BACKLOG) {
-        Result::Ok(_) => {}
-        Result::Err(failure) => {
-            close_fd(fd);
-            return Result::Err(failed(in "listen", errno_of(in failure)));
-        }
-    }
-    let mut have = SockAddr { family: 0, port: 0, address: 0, padding: 0 };
-    let mut size = SOCKADDR_BYTES;
-    match getsockname(fd, inout have, inout size) {
-        Result::Ok(_) => {}
-        Result::Err(failure) => {
-            close_fd(fd);
-            return Result::Err(failed(in "getsockname", errno_of(in failure)));
-        }
-    }
-    Result::Ok(Listener { fd, port: ntohs(have.port) })
+    let tok = wrapping_i32(tcp_listener_consume(sink listener));
+    Result::Ok(Listener { fd: LISTENER_FD_BASE +% tok, port })
 }
 
-// Whether `fd` is readable within `millis` (end of file counts as readable).
-fn readable(fd: i32, millis: i32) -> Result[bool, SwarmError] eff [Ffi[tempest_os]] {
-    loop {
-        let mut item = PollItem { fd, events: POLLIN, returned: 0 };
-        match poll(inout item, ONE_ITEM, millis) {
-            Result::Ok(ready) => return Result::Ok(ready > 0),
-            Result::Err(failure) => {
-                let code = errno_of(in failure);
-                if code != EINTR {
-                    return Result::Err(failed(in "poll", code));
-                }
-            }
-        }
-    }
-}
-
-// The connection a replica opens to `listener`, or an error once the
-// deadline passes or `pid` ends first (the replica died during startup).
-pub fn accept_from(listener: Listener, pid: i32) -> Result[i32, SwarmError] eff [Ffi[tempest_os]] {
+pub fn accept_from(listener: Listener, pid: i32) -> Result[i32, SwarmError] eff [Net, Process] {
     let start = now_ms();
+    let mut l = tcp_listener_from_token(widen_u64(wrapping_u32(listener.fd -% LISTENER_FD_BASE)));
     loop {
-        if readable(listener.fd, POLL_MS)? {
-            let fd = match accept4(listener.fd, NO_POINTER, NO_POINTER, SOCK_CLOEXEC) {
-                Result::Ok(fd) => fd,
-                Result::Err(failure) => {
-                    return Result::Err(failed(in "accept4", errno_of(in failure)));
+        match Net::tcp_accept_timeout(inout l, ACCEPT_STEP_MS) {
+            Result::Ok(Option::Some((mut stream, _))) => {
+                let _ = tcp_listener_consume(sink l);
+                match Net::tcp_set_nodelay(inout stream, true) {
+                    Result::Ok(_) => return Result::Ok(wrapping_i32(tcp_stream_consume(sink stream))),
+                    Result::Err(e) => {
+                        Net::tcp_close(sink stream);
+                        return Result::Err(failed(in "setsockopt", e.os));
+                    },
                 }
-            };
-            let enable = ENABLE;
-            match setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES) {
-                Result::Ok(_) => {}
-                Result::Err(failure) => {
-                    close_fd(fd);
-                    return Result::Err(failed(in "setsockopt", errno_of(in failure)));
-                }
-            }
-            return Result::Ok(fd);
+            },
+            Result::Ok(Option::None) => {},
+            Result::Err(e) => {
+                let _ = tcp_listener_consume(sink l);
+                return Result::Err(failed(in "accept4", e.os));
+            },
         }
-        match try_wait(pid)? {
-            Option::Some(_) => {
+        match try_wait(pid) {
+            Result::Ok(Option::Some(_)) => {
+                let _ = tcp_listener_consume(sink l);
                 return Result::Err(error(in "node exited during startup"));
             },
-            Option::None => {},
+            Result::Ok(Option::None) => {},
+            Result::Err(e) => {
+                let _ = tcp_listener_consume(sink l);
+                return Result::Err(e);
+            },
         }
         if now_ms() -% start >= DEADLINE_MS {
+            let _ = tcp_listener_consume(sink l);
             return Result::Err(error(in "node failed to connect"));
         }
     }
 }
 
-// Exactly `count` bytes from `fd`, or an error on end of file, a failed
-// read or the deadline.
-pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], SwarmError] eff [Ffi[tempest_os]] {
+pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], SwarmError] eff [Net] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(count, 0);
+    let mut stream = tcp_stream_from_token(widen_u64(wrapping_u32(fd)));
     let mut have: u64 = 0;
     while have < count {
-        if !readable(fd, DEADLINE_POLL_MS)? {
-            return Result::Err(error(in "read timed out"));
+        match Net::tcp_poll_readable(in stream, DEADLINE_POLL_MS) {
+            Result::Ok(true) => {},
+            Result::Ok(false) => {
+                let _ = tcp_stream_consume(sink stream);
+                return Result::Err(error(in "read timed out"));
+            },
+            Result::Err(e) => {
+                let _ = tcp_stream_consume(sink stream);
+                return Result::Err(failed(in "poll", e.os));
+            },
         }
-        let n = match recv(fd, inout bytes[have..count], NO_FLAGS) {
+        let n = match Net::tcp_read(inout stream, inout bytes[have..count]) {
             Result::Ok(n) => n,
-            Result::Err(failure) => {
-                let code = errno_of(in failure);
-                if code == EINTR {
+            Result::Err(e) => {
+                if would_block(in e) {
                     continue;
                 }
-                return Result::Err(failed(in "recv", code));
-            }
+                let _ = tcp_stream_consume(sink stream);
+                return Result::Err(failed(in "recv", e.os));
+            },
         };
         if n == 0 {
+            let _ = tcp_stream_consume(sink stream);
             return Result::Err(error(in "connection closed"));
         }
-        have = have +% wrapping_u64(n);
+        have = have +% n;
     }
+    let _ = tcp_stream_consume(sink stream);
     Result::Ok(bytes)
 }
-
-// All of `data` to `fd`; `MSG_NOSIGNAL` turns a closed peer into an error
-// instead of `SIGPIPE`.
-pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, SwarmError] eff [Ffi[tempest_os]] {
+pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, SwarmError] eff [Net] {
+    let mut stream = tcp_stream_from_token(widen_u64(wrapping_u32(fd)));
     let mut sent: u64 = 0;
     while sent < data.len() {
-        let n = match send(fd, in data[sent..data.len()], MSG_NOSIGNAL) {
+        let n = match Net::tcp_write(inout stream, in data[sent..data.len()]) {
             Result::Ok(n) => n,
-            Result::Err(failure) => {
-                let code = errno_of(in failure);
-                if code == EINTR {
+            Result::Err(e) => {
+                if would_block(in e) {
+                    let _ = Net::tcp_poll_writable(in stream, DEADLINE_POLL_MS);
                     continue;
                 }
-                return Result::Err(failed(in "send", code));
-            }
+                let _ = tcp_stream_consume(sink stream);
+                return Result::Err(failed(in "send", e.os));
+            },
         };
-        sent = sent +% wrapping_u64(n);
+        if n == 0 {
+            let _ = tcp_stream_consume(sink stream);
+            return Result::Err(error(in "connection closed"));
+        }
+        sent = sent +% n;
     }
+    let _ = tcp_stream_consume(sink stream);
     Result::Ok(true)
 }
 
-// Each NUL-ended string of `bytes`, `None` when the last one has no NUL.
-fn c_strings(in bytes: Slice[u8]) -> Option[ChunkSeq[CStr]] {
-    let mut strings: ChunkSeq[CStr] = ChunkSeq::new[CStr]();
-    let mut start: u64 = 0;
-    for at in 0..bytes.len() {
-        if bytes.try_get(at).unwrap_or(0) == 0 {
-            match c_str(in bytes[start..at]) {
-                Option::Some(text) => strings.push(sink text),
-                Option::None => return Option::None,
-            }
-            start = at +% 1;
-        }
+fn valid_c_list(in bytes: Slice[u8], allow_empty: bool) -> bool {
+    if bytes.is_empty() {
+        return allow_empty;
     }
-    if start == bytes.len() {
-        Option::Some(strings)
-    } else {
-        Option::None
-    }
+    bytes.try_get(bytes.len() -% 1).unwrap_or(1) == NUL_BYTE
 }
 
-// Start `program` with `args` and `environment`: the process id. `args` holds
-// each argument, the program first, and `environment` each `KEY=VALUE`, every
-// one ended by a NUL byte.
 pub fn spawn(
     in program: Slice[u8],
     in args: Slice[u8],
     in environment: Slice[u8],
-) -> Result[i32, SwarmError] eff [Ffi[tempest_os]] {
-    match c_str(in program) {
-        Option::Some(path) => match c_strings(in args) {
-            Option::Some(argv) => match c_strings(in environment) {
-                Option::Some(envp) => spawn_strings(in path, in argv, in envp),
-                Option::None => Result::Err(failed(in "posix_spawn", NAME_REFUSED)),
-            },
-            Option::None => Result::Err(failed(in "posix_spawn", NAME_REFUSED)),
-        },
-        Option::None => Result::Err(failed(in "posix_spawn", NAME_REFUSED)),
+) -> Result[i32, SwarmError] eff [Process] {
+    if program.is_empty() || !valid_c_list(in args, false) || !valid_c_list(in environment, true) {
+        return Result::Err(failed(in "posix_spawn", NAME_REFUSED));
     }
-}
-
-fn spawn_strings(
-    in path: CStr,
-    in argv: ChunkSeq[CStr],
-    in envp: ChunkSeq[CStr],
-) -> Result[i32, SwarmError] eff [Ffi[tempest_os]] {
-    let mut pid: i32 = 0;
-    let started = posix_spawn(
-        inout pid,
-        in path,
-        NO_POINTER,
-        NO_POINTER,
-        in argv.as_slice(),
-        in envp.as_slice(),
-    );
-    match started {
-        Result::Ok(_) => Result::Ok(pid),
-        Result::Err(failure) => Result::Err(failed(in "posix_spawn", errno_of(in failure))),
+    for i in 0..program.len() {
+        if program.try_get(i).unwrap_or(0) == NUL_BYTE {
+            return Result::Err(failed(in "posix_spawn", NAME_REFUSED));
+        }
     }
-}
-
-// The exit code of the process once it has ended; `None` while it runs.
-// A process killed by a signal is an error, as in `Process::wait_for_exit`.
-pub fn try_wait(pid: i32) -> Result[Option[u64], SwarmError] eff [Ffi[tempest_os]] {
-    loop {
-        let mut status: i32 = 0;
-        let r = match waitpid(pid, inout status, WNOHANG) {
-            Result::Ok(r) => r,
-            Result::Err(failure) => {
-                let code = errno_of(in failure);
-                if code == EINTR {
-                    continue;
+    let mut first_end: u64 = 0;
+    while first_end < args.len() && args.try_get(first_end).unwrap_or(0) != NUL_BYTE {
+        first_end = first_end +% 1;
+    }
+    if first_end == 0 {
+        return Result::Err(failed(in "posix_spawn", NAME_REFUSED));
+    }
+    let mut cmd = command_arg0(in program, in args[0..first_end]);
+    stdio(inout cmd, stdin_stream(), inherit());
+    stdio(inout cmd, stdout_stream(), inherit());
+    stdio(inout cmd, stderr_stream(), inherit());
+    let mut start = first_end +% 1;
+    for at in start..args.len() {
+        if args.try_get(at).unwrap_or(1) == NUL_BYTE {
+            command_add_arg_bytes(inout cmd, in args[start..at]);
+            start = at +% 1;
+        }
+    }
+    command_env_clear(inout cmd);
+    let mut env_start: u64 = 0;
+    for at in 0..environment.len() {
+        if environment.try_get(at).unwrap_or(1) == NUL_BYTE {
+            let entry = environment[env_start..at];
+            let mut eq: u64 = entry.len();
+            for k in 0..entry.len() {
+                if entry.try_get(k).unwrap_or(0) == EQUALS_BYTE {
+                    eq = k;
+                    break;
                 }
-                return Result::Err(failed(in "waitpid", code));
             }
-        };
-        if r == 0 {
-            return Result::Ok(Option::None);
+            if eq > 0 && eq < entry.len() {
+                command_env_bytes(inout cmd, in entry[0..eq], in entry[eq +% 1..entry.len()]);
+            }
+            env_start = at +% 1;
         }
-        let raw = wrapping_u32(status);
-        if (raw & SIGNAL_MASK) != 0 {
-            return Result::Err(error(in "worker failed: killed by a signal"));
-        }
-        return Result::Ok(Option::Some(widen_u64(
-            wrapping_shr_u32(raw, EXIT_CODE_SHIFT) & BYTE_MASK
-        )));
+    }
+    match Process::spawn(sink cmd) {
+        Result::Ok(child) => Result::Ok(wrapping_i32(proc_child_consume(sink child))),
+        Result::Err(e) => Result::Err(failed(in "posix_spawn", e.os)),
+    }
+}
+pub fn child_os_pid(pid: i32) -> u64 eff [Process] {
+    if pid <= 0 {
+        return 0;
+    }
+    let child = proc_child_from_token(widen_u64(wrapping_u32(pid)));
+    let os_pid = Process::child_id(in child);
+    let _ = proc_child_consume(sink child);
+    os_pid
+}
+
+pub fn try_wait(pid: i32) -> Result[Option[u64], SwarmError] eff [Process] {
+    let mut child = proc_child_from_token(widen_u64(wrapping_u32(pid)));
+    let waited = Process::wait_timeout(inout child, 0);
+    let _ = proc_child_consume(sink child);
+    match waited {
+        Result::Err(e) => Result::Err(failed(in "waitpid", e.os)),
+        Result::Ok(Option::None) => Result::Ok(Option::None),
+        Result::Ok(Option::Some(st)) => {
+            if !st.exited || st.signal != 0 {
+                return Result::Err(error(in "worker failed: killed by a signal"));
+            }
+            Result::Ok(Option::Some(wrapping_u64(st.code)))
+        },
     }
 }
 
-// Wait up to the deadline for the process to exit: its exit code.
-pub fn wait_for_exit(pid: i32) -> Result[u64, SwarmError] eff [Ffi[tempest_os]] {
-    let start = now_ms();
-    loop {
-        match try_wait(pid)? {
-            Option::Some(code) => return Result::Ok(code),
-            Option::None => {},
-        }
-        if now_ms() -% start >= DEADLINE_MS {
-            return Result::Err(error(in "worker failed to exit"));
-        }
-        sleep_ms(POLL_MS);
+pub fn wait_for_exit(pid: i32) -> Result[u64, SwarmError] eff [Process] {
+    let mut child = proc_child_from_token(widen_u64(wrapping_u32(pid)));
+    let waited = Process::wait_timeout(inout child, DEADLINE_MS);
+    match waited {
+        Result::Err(e) => {
+            let _ = proc_child_consume(sink child);
+            Result::Err(failed(in "waitpid", e.os))
+        },
+        Result::Ok(Option::None) => {
+            let _ = proc_child_consume(sink child);
+            Result::Err(error(in "worker failed to exit"))
+        },
+        Result::Ok(Option::Some(st)) => {
+            Process::release(sink child);
+            if !st.exited || st.signal != 0 {
+                return Result::Err(error(in "worker failed: killed by a signal"));
+            }
+            Result::Ok(wrapping_u64(st.code))
+        },
     }
 }
 
-// Kill and reap a process that may still run (the `Drop` of `Process`).
-pub fn reap(pid: i32) eff [Ffi[tempest_os]] {
+pub fn reap(pid: i32) eff [Process] {
     if pid > 0 {
-        let _ = kill(pid, SIGKILL);
-        let mut status: i32 = 0;
-        let _ = waitpid(pid, inout status, NO_FLAGS);
+        Process::release(proc_child_from_token(widen_u64(wrapping_u32(pid))));
     }
 }

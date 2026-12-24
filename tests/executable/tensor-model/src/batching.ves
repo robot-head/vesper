@@ -1,8 +1,9 @@
 // Batched prefill and multi-sequence batching: one forward call gives every sequence exactly the
 // logits of running its tokens one at a time, for both kernels, both attention schedules, both
 // K/V formats and several weight formats. Invalid and failing batches leave no trace.
+use @vesper-std/io::{Env, Fs, Stdio};
 use self::files::{model_file, repository_file, tokenizer_file};
-use @vesper-std/fs::IoError;
+use @vesper-std/io::fs::IoError;
 use @vesper/tensor::attention::AttentionMode;
 use @vesper/tensor::error::TensorError;
 use @vesper/tensor::kv::KvFormat;
@@ -201,7 +202,7 @@ fn prefill_case(
 
 // Every option, both K/V formats when `both`, over the short lengths around a page.
 fn prefill_model(in model: Model, in file: Slice[u8], both: bool, name: Str) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let lengths: [u64; 5] = [1, 15, 16, 17, 40];
     let mut ok = true;
     let options = stories_options();
@@ -233,14 +234,14 @@ fn synthetic_file() -> ChunkSeq[u8] eff [Fail[ArithOverflow], Fail[RuntimeError]
 }
 
 fn prefill_format(in model: Model, in file: Slice[u8], format: WeightFormat, name: Str) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let small = model.quantized(in file, format);
     check(small.kept == 0, "every matrix quantizes")
         +% prefill_model(in small.model, in file, false, name)
 }
 
 fn prefill_equals_steps(in stories: Model, in file: Slice[u8]) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let mut failed = prefill_model(in stories, in file, true, "stories FP32 batched prefill");
     let eight = stories.quantized(in file, WeightFormat::WeightQ8);
     failed = failed
@@ -405,7 +406,7 @@ fn batched_decoding(
     in reference: ChunkSeq[u8],
     in pieces: ChunkSeq[u8],
 ) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let tokenizer = tokenizer_from_llama2c(in pieces.as_slice(), model.config.vocab);
     let mut prompt: ChunkSeq[u32] = ChunkSeq::new[u32]();
     prompt.push(BOS);
@@ -462,7 +463,7 @@ fn prompt_case(
     steps: u64,
     options: RunOptions,
 ) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let tokenizer = tokenizer_from_llama2c(in pieces.as_slice(), model.config.vocab);
     let mut cache = new_kv_cache(model.config, KvFormat::KvF32, 2);
     let mut a = cache.begin();
@@ -551,7 +552,7 @@ fn scratch_word(in model: Model, tokens: u64, items: u64) -> u64 {
 }
 
 fn invalid_batches(in model: Model, in file: Slice[u8]) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let c = model.config;
     let options = RunOptions {
         attention: AttentionMode::AttentionTwoPass,
@@ -733,7 +734,7 @@ fn invalid_batches(in model: Model, in file: Slice[u8]) -> u64
 // stories260K with every layer-0 Q weight at f32::MAX: the finite-weight loader accepts it, and
 // the queries overflow after K/V were appended.
 fn overflowing_queries(in file: ChunkSeq[u8]) -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let mut bytes: ChunkSeq[u8] = copy_of(in file.as_slice());
     for i in 0..WQ_VALUES {
         put_le(inout bytes, WQ_AT + 4 * i, F32_MAX_BITS, 4);
@@ -801,7 +802,7 @@ fn overflowing_queries(in file: ChunkSeq[u8]) -> u64
 // A prompt longer than one batch is prefilled in chunks, with the logits of token-at-a-time
 // decoding.
 fn chunked_prefill() -> u64
-    eff [Ffi[tensor_host], Ffi[StdFs], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    eff [Ffi[tensor_host], Fs, Stdio, Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let shape = Shape {
         dim: 8,
         hidden: 8,
@@ -852,15 +853,7 @@ fn chunked_prefill() -> u64
 }
 
 pub fn batching_checks() -> u64
-    eff [
-        Ffi[tensor_host],
-        Ffi[StdEnv],
-        Ffi[StdFs],
-        Fail[IoError],
-        Fail[ArithOverflow],
-        Fail[RuntimeError],
-        Fail[TensorError]
-    ] {
+    eff [Ffi[tensor_host], Env, Fs, Stdio, Fail[IoError], Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let file = model_file();
     let pieces = tokenizer_file();
     let reference = repository_file(REFERENCE_PATH);

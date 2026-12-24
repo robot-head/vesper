@@ -1,0 +1,233 @@
+// Host `.vsys` handler for `@vesper-std/io::Net` over `WarpUdp` (`sys/udp.vsys`).
+use @vesper/ffi::OsError;
+use @vesper-std/io::{
+    IoError,
+    Net,
+    SocketAddr,
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    invalid_input,
+    io_error,
+    other,
+    tcp_listener_consume,
+    tcp_stream_consume,
+    udp_socket_consume,
+    udp_socket_from_token,
+    udp_socket_token,
+    unsupported,
+    would_block,
+};
+use self::DatagramError;
+use self::net::{peer_to_socket_addr, socket_addr_to_peer};
+use self::sys::warp_udp::{
+    InetAddress,
+    c_bind,
+    c_close,
+    c_send,
+    fcntl,
+    getsockname,
+    htonl,
+    htons,
+    ntohl,
+    ntohs,
+    recv,
+    recvfrom,
+    sendto,
+    socket,
+};
+
+pub capability HostWarpUdp = Ffi[WarpUdp];
+
+const AF_INET: u16 = 2;
+const AF_INET6: u16 = 10;
+const SOCKADDR_IN: u32 = 16;
+const SOCKADDR_IN6: u32 = 28;
+const SOCK_DGRAM_CLOEXEC: i32 = 524290;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const O_NONBLOCK_BIT: i64 = 2048;
+const MSG_TRUNC: i32 = 32;
+const EINTR: u32 = 4;
+const EAGAIN: u32 = 11;
+
+fn map_os(code: u32) -> IoError {
+    if code == EAGAIN { io_error(would_block(), code) } else { io_error(other(), code) }
+}
+
+fn os_code(e: OsError) -> u32 { wrapping_u32(widen_i64(e.code)) }
+
+fn blank_inet() -> InetAddress {
+    InetAddress { family: 0, port: 0, ipv4_or_flow: 0, first: 0, second: 0, third: 0, fourth: 0, scope_id: 0 }
+}
+
+fn encode_inet(addr: SocketAddr) -> (InetAddress, u32) eff [HostWarpUdp] {
+    let peer = socket_addr_to_peer(addr);
+    let mut raw = blank_inet();
+    raw.port = htons(peer.port);
+    if peer.ipv6 {
+        raw.family = AF_INET6;
+        raw.first = htonl(peer.first);
+        raw.second = htonl(peer.second);
+        raw.third = htonl(peer.third);
+        raw.fourth = htonl(peer.fourth);
+        raw.scope_id = peer.scope_id;
+        (raw, SOCKADDR_IN6)
+    } else {
+        raw.family = AF_INET;
+        raw.ipv4_or_flow = htonl(peer.first);
+        (raw, SOCKADDR_IN)
+    }
+}
+
+fn decode_inet(in raw: InetAddress, len: u32) -> Result[SocketAddr, IoError] eff [HostWarpUdp] {
+    if raw.family == AF_INET && len == SOCKADDR_IN {
+        let p = self::UdpPeer { ipv6: false, port: ntohs(raw.port), scope_id: 0, first: ntohl(raw.ipv4_or_flow), second: 0, third: 0, fourth: 0 };
+        return Result::Ok(peer_to_socket_addr(p));
+    }
+    if raw.family != AF_INET6 || len != SOCKADDR_IN6 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let p = self::UdpPeer {
+        ipv6: true, port: ntohs(raw.port), scope_id: raw.scope_id,
+        first: ntohl(raw.first), second: ntohl(raw.second), third: ntohl(raw.third), fourth: ntohl(raw.fourth),
+    };
+    Result::Ok(peer_to_socket_addr(p))
+}
+
+fn host_bind(addr: SocketAddr) -> Result[UdpSocket, IoError] eff [HostWarpUdp] {
+    let (raw, size) = encode_inet(addr);
+    let fd = match socket(wrapping_i32(widen_u64(raw.family)), SOCK_DGRAM_CLOEXEC, 0) {
+        Result::Ok(f) => f,
+        Result::Err(e) => return Result::Err(map_os(os_code(e))),
+    };
+    match c_bind(fd, in raw, size) {
+        Result::Ok(_) => Result::Ok(udp_socket_from_token(widen_u64(wrapping_u32(fd)))),
+        Result::Err(e) => {
+            let _ = c_close(fd);
+            Result::Err(map_os(os_code(e)))
+        },
+    }
+}
+
+fn host_set_nb(fd: i32, nb: bool) -> Result[Unit, IoError] eff [HostWarpUdp] {
+    let flags = match fcntl(fd, F_GETFL, 0) {
+        Result::Ok(f) => widen_i64(f),
+        Result::Err(e) => return Result::Err(map_os(os_code(e))),
+    };
+    let want = if nb { flags | O_NONBLOCK_BIT } else { flags & (-1 ^ O_NONBLOCK_BIT) };
+    match fcntl(fd, F_SETFL, want) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(map_os(os_code(e))),
+    }
+}
+
+pub fn with_warp_udp_net[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Net, e],
+) -> T eff [HostWarpUdp, e] {
+    handle Net in {
+        task()
+    } with {
+        return v => v,
+        resolve(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_bind(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_local_addr(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_listener_poll_readable(_, _ms, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_accept(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_accept_timeout(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_close_listener(l, resume) => { let _ = tcp_listener_consume(sink l); resume(()) },
+        tcp_connect(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_connect_timeout(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_stream_local_addr(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_stream_peer_addr(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_poll_readable(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_poll_writable(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_read(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_write(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_set_nodelay(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_shutdown(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        tcp_close(s, resume) => { let _ = tcp_stream_consume(sink s); resume(()) },
+        udp_bind(addr, resume) => resume(host_bind(addr)),
+        udp_local_addr(sock, resume) => {
+            let fd = wrapping_i32(udp_socket_token(in sock));
+            let mut raw = blank_inet();
+            let mut len = SOCKADDR_IN6;
+            let res = match getsockname(fd, inout raw, inout len) {
+                Result::Ok(_) => decode_inet(in raw, len),
+                Result::Err(e) => Result::Err(map_os(os_code(e))),
+            };
+            resume(res)
+        },
+        udp_connect(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        udp_set_nonblocking(sock, nb, resume) => {
+            let fd = wrapping_i32(udp_socket_token(in sock));
+            resume(host_set_nb(fd, nb))
+        },
+        udp_send_to(sock, src, target, resume) => {
+            let fd = wrapping_i32(udp_socket_token(in sock));
+            let (raw, sz) = encode_inet(target);
+            let res = loop {
+                match sendto(fd, in src, 0, in raw, sz) {
+                    Result::Ok(n) => break Result::Ok(wrapping_u64(n)),
+                    Result::Err(e) => { let c = os_code(e); if c != EINTR { break Result::Err(map_os(c)); } },
+                }
+            };
+            resume(res)
+        },
+        udp_recv_from(sock, dst, resume) => {
+            let fd = wrapping_i32(udp_socket_token(in sock));
+            let res = loop {
+                let mut raw = blank_inet();
+                let mut len = SOCKADDR_IN6;
+                match recvfrom(fd, inout dst, 0, inout raw, inout len) {
+                    Result::Ok(n) => break match decode_inet(in raw, len) { Result::Ok(a) => Result::Ok((wrapping_u64(n), a)), Result::Err(e) => Result::Err(e) },
+                    Result::Err(e) => { let c = os_code(e); if c != EINTR { break Result::Err(map_os(c)); } },
+                }
+            };
+            resume(res)
+        },
+        udp_recv_datagram(sock, dst, resume) => {
+            let fd = wrapping_i32(udp_socket_token(in sock));
+            let res = loop {
+                let mut raw = blank_inet();
+                let mut len = SOCKADDR_IN6;
+                match recvfrom(fd, inout dst, MSG_TRUNC, inout raw, inout len) {
+                    Result::Ok(n) => {
+                        let total = wrapping_u64(n);
+                        break match decode_inet(in raw, len) {
+                            Result::Ok(a) => Result::Ok((total, total > dst.len(), a)),
+                            Result::Err(_) => Result::Ok((total, total > dst.len(), @vesper-std/io::socket_addr_v4(0, 0, 0, 0, 0))),
+                        };
+                    },
+                    Result::Err(e) => { let c = os_code(e); if c != EINTR { break Result::Err(map_os(c)); } },
+                }
+            };
+            resume(res)
+        },
+        udp_send(sock, src, resume) => {
+            let fd = wrapping_i32(udp_socket_token(in sock));
+            let res = loop {
+                match c_send(fd, in src, 0) {
+                    Result::Ok(n) => break Result::Ok(wrapping_u64(n)),
+                    Result::Err(e) => { let c = os_code(e); if c != EINTR { break Result::Err(map_os(c)); } },
+                }
+            };
+            resume(res)
+        },
+        udp_recv(sock, dst, resume) => {
+            let fd = wrapping_i32(udp_socket_token(in sock));
+            let res = loop {
+                match recv(fd, inout dst, MSG_TRUNC) {
+                    Result::Ok(n) => break Result::Ok(wrapping_u64(n)),
+                    Result::Err(e) => { let c = os_code(e); if c != EINTR { break Result::Err(map_os(c)); } },
+                }
+            };
+            resume(res)
+        },
+        udp_close(sock, resume) => {
+            let fd = wrapping_i32(udp_socket_consume(sink sock));
+            let _ = c_close(fd);
+            resume(())
+        },
+    }
+}

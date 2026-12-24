@@ -8,10 +8,15 @@
 // what the collector's otelarrow exporter sends. Every Beacon call is
 // compressed with zstd, and the metrics batch also compresses its Arrow IPC
 // buffers. The exit status is the verdict.
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/process::{HostProcess, with_host_process};
+use @vesper/pulse::{HostPulse, with_blocking_pulse_net};
+use @vesper-std/io::{Env, Fs, Net, Process, Stdio};
 use @vesper/beacon::HistogramError;
-use @vesper-std/env::var_bytes;
-use @vesper-std/fs::{IoError, create_dir_mode, remove_dir_all};
-use @vesper-std/process::{ProcChild, id, release};
+use @vesper-std/io::env::var_bytes;
+use @vesper-std/io::fs::{IoError, create_dir_mode, remove_dir_all};
+use @vesper-std/io::process::{ProcChild, id, release};
 use @vesper/beacon-arrow-telemetry::TraceStateError;
 use @vesper/beacon-arrow-telemetry::value::AttributeError;
 use @vesper/beacon-arrow-transport::server::{
@@ -47,14 +52,14 @@ const DASH: u8 = 45;
 const PASSED: i32 = 0;
 const FAILED: i32 = 1;
 
-fn ports(server: u16) -> Ports eff [Ffi[BeaconNet]] {
+fn ports(server: u16) -> Ports eff [Net, Process] {
     Ports { arrow_in: free_port(), otlp_in: free_port(), otlp_back: free_port(), server }
 }
 
 fn ready(
     inout child.{cut, err, err_fd, limit, out_fd, pid, r#out, reaped, status}: ProcChild,
     in ports: Ports,
-) -> bool eff [Ffi[BeaconNet], Ffi[StdProcess]] {
+) -> bool eff [Net, Process] {
     listening(inout child, ports.arrow_in)
         && listening(inout child, ports.otlp_in)
         && (ports.server == 0 || listening(inout child, ports.otlp_back))
@@ -62,15 +67,7 @@ fn ready(
 
 // Beacon to the collector.
 fn run_inbound(in binary: Slice[u8], in dir: Slice[u8], secure: bool) -> bool
-    eff [
-        Ffi[BeaconNet],
-        Ffi[Crypto],
-        Ffi[StdFs],
-        Ffi[StdProcess],
-        Fail[AttributeError],
-        Fail[TraceStateError],
-        Fail[HistogramError],
-    ] {
+    eff [Net, Process, Ffi[Crypto], Fs, Stdio, Fail[AttributeError], Fail[TraceStateError], Fail[HistogramError]] {
     let chosen = ports(0);
     let mut child = match start(in binary, in chosen, in dir, secure) {
         Option::Some(child) => child,
@@ -103,15 +100,7 @@ fn serve(
     in dir: Slice[u8],
     secure: bool,
 ) -> bool
-    eff [
-        Ffi[BeaconNet],
-        Ffi[Crypto],
-        Ffi[StdFs],
-        Ffi[StdProcess],
-        Fail[AttributeError],
-        Fail[TraceStateError],
-        Fail[HistogramError],
-    ] {
+    eff [Net, Process, Ffi[Crypto], Fs, Stdio, Fail[AttributeError], Fail[TraceStateError], Fail[HistogramError]] {
     let mut child = match start(in binary, in chosen, in dir, secure) {
         Option::Some(child) => child,
         Option::None => return false,
@@ -123,15 +112,7 @@ fn serve(
 
 // The collector to Beacon.
 fn run_outbound(in binary: Slice[u8], in dir: Slice[u8], secure: bool) -> bool
-    eff [
-        Ffi[BeaconNet],
-        Ffi[Crypto],
-        Ffi[StdFs],
-        Ffi[StdProcess],
-        Fail[AttributeError],
-        Fail[TraceStateError],
-        Fail[HistogramError],
-    ] {
+    eff [Net, Process, Ffi[Crypto], Fs, Stdio, Fail[AttributeError], Fail[TraceStateError], Fail[HistogramError]] {
     let config = match server_config(secure) {
         Option::Some(config) => config,
         Option::None => return false,
@@ -147,7 +128,7 @@ fn run_outbound(in binary: Slice[u8], in dir: Slice[u8], secure: bool) -> bool
     ok
 }
 
-fn certificates(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn certificates(in dir: Slice[u8]) -> bool eff [Fs, Stdio] {
     let ca = file_in(in dir, in "ca.pem");
     let cert = file_in(in dir, in "server.pem");
     let key = file_in(in dir, in "server.key");
@@ -157,15 +138,7 @@ fn certificates(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 }
 
 fn run(in binary: Slice[u8], in dir: Slice[u8]) -> bool
-    eff [
-        Ffi[BeaconNet],
-        Ffi[Crypto],
-        Ffi[StdFs],
-        Ffi[StdProcess],
-        Fail[AttributeError],
-        Fail[TraceStateError],
-        Fail[HistogramError],
-    ] {
+    eff [Net, Process, Ffi[Crypto], Fs, Stdio, Fail[AttributeError], Fail[TraceStateError], Fail[HistogramError]] {
     if !certificates(in dir) {
         return false;
     }
@@ -189,7 +162,7 @@ fn run(in binary: Slice[u8], in dir: Slice[u8]) -> bool
 }
 
 fn checked(in binary: Slice[u8], in dir: Slice[u8]) -> bool
-    eff [Ffi[BeaconNet], Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Net, Process, Ffi[Crypto], Fs, Stdio] {
     handle Fail[HistogramError] in {
         handle Fail[TraceStateError] in {
             handle Fail[AttributeError] in {
@@ -213,7 +186,7 @@ struct Name {
 }
 
 // A new private directory named for this process and the time.
-fn scratch() -> Option[String] eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn scratch() -> Option[String] eff [Fs, Stdio, Process] {
     let mut name = Name { bytes: ChunkSeq::new[u8]() };
     name.bytes.extend(in SCRATCH_PREFIX.as_bytes());
     put_number(inout name.bytes, id());
@@ -237,7 +210,7 @@ fn scratch() -> Option[String] eff [Ffi[StdFs], Ffi[StdProcess]] {
     }
 }
 
-fn remove(in path: Str) eff [Ffi[StdFs]] {
+fn remove(in path: Str) eff [Fs, Stdio] {
     handle Fail[IoError] in {
         remove_dir_all(in path);
     } with {
@@ -246,7 +219,11 @@ fn remove(in path: Str) eff [Ffi[StdFs]] {
     }
 }
 
-pub fn main() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+pub fn main() -> i32 eff [HostEnv, HostFs, HostProcess, HostPulse, Ffi[Crypto]] {
+    with_host_env(|| -> i32 eff [Env, HostFs, HostProcess, HostPulse, Ffi[Crypto]] { with_host_stdio(|| -> i32 eff [Env, Stdio, HostFs, HostProcess, HostPulse, Ffi[Crypto]] { with_host_fs(|| -> i32 eff [Env, Stdio, Fs, HostProcess, HostPulse, Ffi[Crypto]] { with_host_process(|| -> i32 eff [Env, Stdio, Fs, Process, HostPulse, Ffi[Crypto]] { with_blocking_pulse_net(|| -> i32 eff [Env, Stdio, Fs, Process, Net, Ffi[Crypto]] { vesper_main_body() }) }) }) }) })
+}
+
+fn vesper_main_body() -> i32 eff [Net, Process, Ffi[Crypto], Env, Fs, Stdio] {
     let binary = match var_bytes(in BINARY_VARIABLE) {
         Option::Some(path) => path,
         Option::None => ChunkSeq::new[u8](),

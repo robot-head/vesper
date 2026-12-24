@@ -310,11 +310,19 @@ pub linear effect Net {
     fn resolve(in host: Str, port: u16) -> Result[ChunkSeq[SocketAddr], IoError];
     fn tcp_bind(addr: SocketAddr) -> Result[TcpListener, IoError];
     fn tcp_local_addr(in listener: TcpListener) -> Result[SocketAddr, IoError];
+    fn tcp_listener_poll_readable(in listener: TcpListener, timeout_ms: i64) -> Result[bool, IoError];
     fn tcp_accept(inout listener: TcpListener) -> Result[(TcpStream, SocketAddr), IoError];
+    fn tcp_accept_timeout(
+        inout listener: TcpListener,
+        timeout_ms: i64,
+    ) -> Result[Option[(TcpStream, SocketAddr)], IoError];
     fn tcp_close_listener(sink listener: TcpListener) -> Unit;
     fn tcp_connect(addr: SocketAddr) -> Result[TcpStream, IoError];
+    fn tcp_connect_timeout(addr: SocketAddr, timeout_ms: u64) -> Result[TcpStream, IoError];
     fn tcp_stream_local_addr(in stream: TcpStream) -> Result[SocketAddr, IoError];
     fn tcp_stream_peer_addr(in stream: TcpStream) -> Result[SocketAddr, IoError];
+    fn tcp_poll_readable(in stream: TcpStream, timeout_ms: i64) -> Result[bool, IoError];
+    fn tcp_poll_writable(in stream: TcpStream, timeout_ms: i64) -> Result[bool, IoError];
     fn tcp_read(inout stream: TcpStream, inout dst: Slice[u8]) -> Result[u64, IoError];
     fn tcp_write(inout stream: TcpStream, in src: Slice[u8]) -> Result[u64, IoError];
     fn tcp_set_nodelay(inout stream: TcpStream, nodelay: bool) -> Result[Unit, IoError];
@@ -323,6 +331,7 @@ pub linear effect Net {
     fn udp_bind(addr: SocketAddr) -> Result[UdpSocket, IoError];
     fn udp_local_addr(in sock: UdpSocket) -> Result[SocketAddr, IoError];
     fn udp_connect(inout sock: UdpSocket, peer: SocketAddr) -> Result[Unit, IoError];
+    fn udp_set_nonblocking(inout sock: UdpSocket, nonblocking: bool) -> Result[Unit, IoError];
     fn udp_send_to(
         inout sock: UdpSocket,
         in src: Slice[u8],
@@ -332,6 +341,10 @@ pub linear effect Net {
         inout sock: UdpSocket,
         inout dst: Slice[u8],
     ) -> Result[(u64, SocketAddr), IoError];
+    fn udp_recv_datagram(
+        inout sock: UdpSocket,
+        inout dst: Slice[u8],
+    ) -> Result[(u64, bool, SocketAddr), IoError];
     fn udp_send(inout sock: UdpSocket, in src: Slice[u8]) -> Result[u64, IoError];
     fn udp_recv(inout sock: UdpSocket, inout dst: Slice[u8]) -> Result[u64, IoError];
     fn udp_close(sink sock: UdpSocket) -> Unit;
@@ -519,6 +532,20 @@ fn loop_tcp_bind(inout net: LoopbackNet, addr: SocketAddr) -> Result[TcpListener
         accept_head: 0,
     });
     Result::Ok(tcp_listener_from_token(token))
+}
+
+fn loop_tcp_listener_readable(in net: LoopbackNet, in listener: TcpListener) -> Result[bool, IoError] {
+    let slot_id = tcp_listener_token(in listener);
+    match net.listeners.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                Result::Ok(!(slot.accept_head >= slot.pending_streams.len()))
+            }
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
 }
 
 fn loop_tcp_local_addr(in net: LoopbackNet, in listener: TcpListener) -> Result[SocketAddr, IoError] {
@@ -933,6 +960,67 @@ fn loop_udp_recv(
     }
 }
 
+fn loop_tcp_poll_readable(in net: LoopbackNet, in stream: TcpStream) -> Result[bool, IoError] {
+    let slot_id = tcp_stream_token(in stream);
+    match net.streams.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                Result::Ok(slot.read_shut || slot.rx_eof || slot.rx_buf.len() > slot.rx_at)
+            }
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+fn loop_tcp_poll_writable(in net: LoopbackNet, in stream: TcpStream) -> Result[bool, IoError] {
+    let slot_id = tcp_stream_token(in stream);
+    match net.streams.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                Result::Ok(!slot.write_shut)
+            }
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+fn loop_udp_recv_datagram(
+    inout net: LoopbackNet,
+    inout sock: UdpSocket,
+    inout dst: Slice[u8],
+) -> Result[(u64, bool, SocketAddr), IoError] {
+    let slot_id = udp_socket_token(in sock);
+    match net.udps.try_get_mut(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            if slot.inbox_at >= slot.inbox.len() {
+                return Result::Err(io_error(would_block(), 0));
+            }
+            let idx = slot.inbox_at;
+            slot.inbox_at = idx +% 1;
+            match slot.inbox.try_get(idx) {
+                Option::Some(dgram) => {
+                    let total = dgram.payload.len();
+                    let truncated = total > dst.len();
+                    let count = if truncated { dst.len() } else { total };
+                    for i in 0..count {
+                        let _ = dst.try_set(i, dgram.payload.try_get(i).unwrap_or(0));
+                    }
+                    Result::Ok((total, truncated, dgram.from))
+                },
+                Option::None => Result::Err(io_error(would_block(), 0)),
+            }
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
 fn loop_udp_close(inout net: LoopbackNet, sink sock: UdpSocket) {
     let slot_id = udp_socket_consume(sink sock);
     if let Option::Some(slot) = net.udps.try_get_mut(slot_id) {
@@ -963,9 +1051,27 @@ pub fn with_loopback_net[T: mod affine, e: eff](
             let res = loop_tcp_local_addr(in net, in listener);
             resume(res, sink net)
         },
+        tcp_listener_poll_readable(listener, _ms, net, resume) => {
+            let res = loop_tcp_listener_readable(in net, in listener);
+            resume(res, sink net)
+        },
         tcp_accept(listener, net, resume) => {
             let mut next = net;
             let res = loop_tcp_accept(inout next, inout listener);
+            resume(res, sink next)
+        },
+        tcp_accept_timeout(listener, _ms, net, resume) => {
+            let mut next = net;
+            let res = match loop_tcp_accept(inout next, inout listener) {
+                Result::Ok(pair) => Result::Ok(Option::Some(pair)),
+                Result::Err(e) => {
+                    if e.kind == would_block() {
+                        Result::Ok(Option::None)
+                    } else {
+                        Result::Err(e)
+                    }
+                },
+            };
             resume(res, sink next)
         },
         tcp_close_listener(listener, net, resume) => {
@@ -978,12 +1084,25 @@ pub fn with_loopback_net[T: mod affine, e: eff](
             let res = loop_tcp_connect(inout next, addr);
             resume(res, sink next)
         },
+        tcp_connect_timeout(addr, _ms, net, resume) => {
+            let mut next = net;
+            let res = loop_tcp_connect(inout next, addr);
+            resume(res, sink next)
+        },
         tcp_stream_local_addr(stream, net, resume) => {
             let res = loop_stream_addrs(in net, in stream, false);
             resume(res, sink net)
         },
         tcp_stream_peer_addr(stream, net, resume) => {
             let res = loop_stream_addrs(in net, in stream, true);
+            resume(res, sink net)
+        },
+        tcp_poll_readable(stream, _ms, net, resume) => {
+            let res = loop_tcp_poll_readable(in net, in stream);
+            resume(res, sink net)
+        },
+        tcp_poll_writable(stream, _ms, net, resume) => {
+            let res = loop_tcp_poll_writable(in net, in stream);
             resume(res, sink net)
         },
         tcp_read(stream, dst, net, resume) => {
@@ -1019,6 +1138,12 @@ pub fn with_loopback_net[T: mod affine, e: eff](
         udp_local_addr(sock, net, resume) => {
             let res = loop_udp_local_addr(in net, in sock);
             resume(res, sink net)
+        },
+        udp_set_nonblocking(_sock, _nb, net, resume) => resume(Result::Ok(()), sink net),
+        udp_recv_datagram(sock, dst, net, resume) => {
+            let mut next = net;
+            let res = loop_udp_recv_datagram(inout next, inout sock, inout dst);
+            resume(res, sink next)
         },
         udp_connect(sock, peer, net, resume) => {
             let mut next = net;

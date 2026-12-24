@@ -5,8 +5,14 @@
 // the shipped compiler's `tool-facts publish` (@vesper/tool-facts), the
 // release bump by @vesper/semver-core, and the receipt is written the way
 // serde_json writes a `json!` value: object keys sorted, two-space indent.
-use @vesper-std/env::{os, os_windows};
-use @vesper-std/fs::{
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/process::{HostProcess, with_host_process};
+use @vesper/cas-fs::{HostCasFs, with_host_cas_fs};
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper/cas-fs::CasFs;
+use @vesper-std/io::env::{os, os_windows};
+use @vesper-std/io::fs::{
     IoError,
     close_reader,
     error_text,
@@ -17,7 +23,7 @@ use @vesper-std/fs::{
     read_chunk,
 };
 use @vesper-std/hash::blake3::{blake3_derive_key, blake3_new_derive_key, digest_bytes};
-use @vesper-std/process::{ProcCommand, arg_bytes, command_path, output, success, unix_seconds};
+use @vesper-std/io::process::{ProcCommand, arg_bytes, command_path, output, success, unix_seconds};
 use @vesper/audit-core::{
     OUTCOME_CLEAN,
     OUTCOME_FINDINGS,
@@ -745,7 +751,7 @@ fn read_text(
     in label: Str,
     inout text: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Fs, Stdio, CasFs] {
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_bounded(in path, max, inout data, inout message) {
         return false;
@@ -778,7 +784,7 @@ fn read_binary(
     in label: Str,
     inout data: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Fs, Stdio, CasFs] {
     if !read_bounded(in path, max, inout data, inout message) {
         return false;
     }
@@ -806,7 +812,7 @@ fn json_text(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
 }
 
 // `println!` of a document.
-fn print_document(in compact: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn print_document(in compact: Slice[u8]) -> bool eff [Fs, Stdio, CasFs] {
     let mut text = pretty_sorted(in compact);
     text.push(LINE_FEED);
     print(in text.as_slice())
@@ -815,7 +821,7 @@ fn print_document(in compact: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // `fail`: the rejection document on standard output with `--json`, then the
 // message as the error.
 fn reject(json: bool, in kind: Str, in message: Slice[u8], in details: Slice[u8]) -> u64
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio, CasFs] {
     if json {
         let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout doc, in "{\"schema_version\":");
@@ -838,7 +844,7 @@ fn reject(json: bool, in kind: Str, in message: Slice[u8], in details: Slice[u8]
     EXIT_FAILED
 }
 
-fn error_exit(in message: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+fn error_exit(in message: Slice[u8]) -> u64 eff [Fs, Stdio, CasFs] {
     report_error(in message);
     EXIT_FAILED
 }
@@ -1052,7 +1058,7 @@ fn audit_gate(
     in lock: Slice[u8],
     inout report: ChunkSeq[u8],
     inout code: u64,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Fs, Stdio, CasFs] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let snapshot = match audit_snapshot(in lock, inout message) {
         Option::Some(s) => s,
@@ -1140,7 +1146,7 @@ fn solution_gates(
     in manifest_json: Slice[u8],
     inout gates: SolutionGates,
     inout code: u64,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Fs, Stdio, CasFs] {
     gates.sbom.extend(in JSON_NULL.as_bytes());
     gates.audit.extend(in JSON_NULL.as_bytes());
     if !o.solution.set {
@@ -1336,7 +1342,7 @@ fn capture(
     sink c: ProcCommand,
     inout stdout: ChunkSeq[u8],
     inout stderr: ChunkSeq[u8],
-) -> Option[IoError] eff [Ffi[StdProcess]] {
+) -> Option[IoError] eff [Process] {
     handle Fail[IoError] in {
         let finished = output(sink c);
         stdout.extend(in finished.stdout.as_slice());
@@ -1374,7 +1380,7 @@ const CARRIAGE_RETURN: u8 = 13;
 // The Lean proof gate: true with the compact audit report in `report`; false
 // with the exit code of the refusal, the error or the rejection in `code`.
 fn proof_gate(in o: Options, inout report: ChunkSeq[u8], inout code: u64) -> bool
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Fs, Stdio, CasFs, Env, Process] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if proof_refusal(in o, inout message) {
         code = error_exit(in message.as_slice());
@@ -1531,7 +1537,7 @@ fn source_tree_id(
     size: u64,
     inout id: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Fs, Stdio, CasFs] {
     let name = file_name_of(in source_path);
     if name.is_empty() || same(in name.as_slice(), in "..".as_bytes()) {
         message.extend(in source_path);
@@ -1577,7 +1583,7 @@ fn source_tree_id(
 // The artifact's blob digest, streamed. The error (an open or a read one
 // names the path) is the result.
 fn hash_artifact(in path: Slice[u8], inout digest: ChunkSeq[u8]) -> Option[IoError]
-    eff [Ffi[StdFs]] {
+    eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         let mut reader = open_reader(in path);
         let mut hasher = blake3_new_derive_key(in ARTIFACT_BLOB_CONTEXT);
@@ -1617,7 +1623,7 @@ fn read_trust_json(
     in label: Str,
     inout data: ChunkSeq[u8],
     inout code: u64,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Fs, Stdio, CasFs] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_binary(in path, MAX_TRUST_JSON_BYTES, in label, inout data, inout message) {
         code = error_exit(in message.as_slice());
@@ -1636,7 +1642,7 @@ fn attestation_gate(
     source_size: u64,
     inout report: ChunkSeq[u8],
     inout code: u64,
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto]] {
+) -> bool eff [Fs, Stdio, CasFs, Process, Ffi[Crypto]] {
     let mut now: u64 = 0;
     if o.at.set {
         let _ = parse_decimal(in o.at.text.as_slice(), inout now);
@@ -1802,7 +1808,7 @@ fn attestation_gate(
 const ARTIFACT_BLOB_PREFIX: Str = "b3v1:artifact:blob:";
 
 fn execute(in o: Options) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Env, Process, Ffi[Crypto], Ffi[Blake3]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let manifest_path = if o.manifest.set {
         copy_of(in o.manifest.text.as_slice())
@@ -2236,7 +2242,7 @@ fn cas_ingest(
     in interface: Slice[u8],
     inout report: ChunkSeq[u8],
     inout code: u64,
-) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+) -> bool eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let opened = store_open(in store, STORE_DURABLE);
     if !is_ok(in opened.as_slice()) {
         let text = error_text_of(in opened.as_slice());
@@ -2270,7 +2276,7 @@ const CHECK_COMMAND: Str = "check";
 const PACKAGE_MANIFEST: Str = "Loom.toml";
 const SOURCE_FILE_OPTIONS: Str = "a package directory takes only --vpkg, --store, -o and --json";
 
-fn is_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn is_directory(in path: Slice[u8]) -> bool eff [Fs, Stdio, CasFs] {
     handle Fail[IoError] in {
         metadata_path(in path).kind == kind_dir()
     } with {
@@ -2304,7 +2310,7 @@ fn has_source_options(in o: Options) -> bool {
 // `vesper check` of the package; false with the compiler's report written to
 // standard error, or the error in `message`.
 fn package_checks(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Fs, Stdio, CasFs, Env, Process] {
     let mut compiler: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !locate(inout compiler) {
         put(inout message, in COMPILER_NOT_FOUND);
@@ -2344,7 +2350,7 @@ fn package_checks(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
 
 // The package's files packed: the archive and the paths it holds, one a line.
 fn packed(in directory: Slice[u8], inout archive: ChunkSeq[u8], inout names: ChunkSeq[u8])
-    eff [Ffi[StdFs], Fail[VpkgError]] {
+    eff [Fs, Stdio, CasFs, Fail[VpkgError]] {
     let files = collect(in directory);
     archive = encode(in files);
     for i in 0..file_count(in files) {
@@ -2359,7 +2365,7 @@ fn pack(
     inout archive: ChunkSeq[u8],
     inout names: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Fs, Stdio, CasFs] {
     let refusal: ChunkSeq[u8] = handle Fail[VpkgError] in {
         packed(in directory, inout archive, inout names);
         ChunkSeq::new[u8]()
@@ -2397,7 +2403,7 @@ fn store_archive(
     in archive: Slice[u8],
     inout report: ChunkSeq[u8],
     inout code: u64,
-) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+) -> bool eff [Fs, Stdio, CasFs, Ffi[Blake3]] {
     let opened = store_open(in store, STORE_DURABLE);
     if !is_ok(in opened.as_slice()) {
         let text = error_text_of(in opened.as_slice());
@@ -2421,7 +2427,7 @@ fn store_archive(
 // `vesper publish <PACKAGE_DIR>`: check the package, build its archive and
 // report it, writing it where `--vpkg` and `--store` say.
 fn publish_package(in o: Options) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Env, Process, Ffi[Blake3]] {
     if has_source_options(in o) {
         return error_exit(in SOURCE_FILE_OPTIONS.as_bytes());
     }
@@ -2550,7 +2556,7 @@ fn publish_package(in o: Options) -> u64
 }
 
 fn run(in args: Arguments) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+    eff [Fs, Stdio, CasFs, Env, Process, Ffi[Crypto], Ffi[Blake3]] {
     let mut o = new_options();
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match parse_options(in args, inout o, inout message) {
@@ -2572,8 +2578,11 @@ fn run(in args: Arguments) -> u64
     execute(in o)
 }
 
-pub fn main() -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[CasSys], Ffi[Blake3]] {
+pub fn main() -> u64 eff [HostEnv, HostFs, HostProcess, HostCasFs, Ffi[Crypto], Ffi[Blake3]] {
+    with_host_env(|| -> u64 eff [Env, HostFs, HostProcess, HostCasFs, Ffi[Crypto], Ffi[Blake3]] { with_host_stdio(|| -> u64 eff [Env, Stdio, HostFs, HostProcess, HostCasFs, Ffi[Crypto], Ffi[Blake3]] { with_host_fs(|| -> u64 eff [Env, Stdio, Fs, HostProcess, HostCasFs, Ffi[Crypto], Ffi[Blake3]] { with_host_process(|| -> u64 eff [Env, Stdio, Fs, Process, HostCasFs, Ffi[Crypto], Ffi[Blake3]] { with_host_cas_fs(|| -> u64 eff [Env, Stdio, Fs, Process, CasFs, Ffi[Crypto], Ffi[Blake3]] { vesper_main_body() }) }) }) }) })
+}
+
+fn vesper_main_body() -> u64 eff [Fs, Stdio, CasFs, Env, Process, Ffi[Crypto], Ffi[Blake3]] {
     let args = arguments();
     run(in args)
 }

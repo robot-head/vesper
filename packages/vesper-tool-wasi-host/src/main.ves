@@ -13,8 +13,11 @@
 // directories of `--dir` to read and change, and the arguments and environment
 // of the command line. It exits with what its `run` answers, with 134 after a
 // trap and with 1 for any other failure.
-use @vesper-std/env::{arg_bytes, arg_count};
-use @vesper-std/fs::{IoError, read_path, write_path, write_stderr, write_stdout};
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/io::{Env, Fs, Stdio};
+use @vesper-std/io::env::{arg_bytes, arg_count};
+use @vesper-std/io::fs::{IoError, read_path, write_path, write_stderr, write_stdout};
 use @vesper/wasi-host::{
     WasiConfig,
     define_wasi,
@@ -108,7 +111,7 @@ fn said(in message: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // Writes `message` and a newline to standard error and answers `status`.
-fn complain(in message: Slice[u8], status: i32) -> i32 eff [Ffi[StdFs]] {
+fn complain(in message: Slice[u8], status: i32) -> i32 eff [Fs, Stdio] {
     let line = said(in message);
     handle Fail[IoError] in {
         write_stderr(in line.as_slice());
@@ -119,21 +122,21 @@ fn complain(in message: Slice[u8], status: i32) -> i32 eff [Ffi[StdFs]] {
     }
 }
 
-fn fail_with(in reason: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+fn fail_with(in reason: Slice[u8]) -> i32 eff [Fs, Stdio] {
     let line = joined(in ERROR_PREFIX.as_bytes(), in reason);
     complain(in line.as_slice(), EXIT_FAILED)
 }
 
-fn fail(reason: Str) -> i32 eff [Ffi[StdFs]] {
+fn fail(reason: Str) -> i32 eff [Fs, Stdio] {
     fail_with(in reason.as_bytes())
 }
 
-fn trapped(in reason: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+fn trapped(in reason: Slice[u8]) -> i32 eff [Fs, Stdio] {
     let line = joined(in ERROR_PREFIX.as_bytes(), in reason);
     complain(in line.as_slice(), EXIT_TRAPPED)
 }
 
-fn argument(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+fn argument(i: u64) -> ChunkSeq[u8] eff [Env] {
     match arg_bytes(i) {
         Option::Some(word) => word,
         Option::None => ChunkSeq::new[u8](),
@@ -169,7 +172,7 @@ fn found_at(in text: Slice[u8], in separator: Slice[u8]) -> u64 {
     text.len()
 }
 
-fn compile() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+fn compile() -> i32 eff [Env, Fs, Stdio, Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let count = arg_count();
     for i in 2..count {
         let word = argument(i);
@@ -257,7 +260,7 @@ fn add_variable(inout environment: ChunkSeq[u8], in value: Slice[u8]) {
 
 // Reads the flags of `run`, the component and its arguments.
 fn read_invocation(wasi: u64) -> Invocation
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    eff [Env, Fs, Stdio, Ffi[HostFiles], Ffi[WasmtimeMemory]] {
     let mut invocation = Invocation {
         precompiled: false,
         allowed: false,
@@ -453,7 +456,7 @@ fn define_foreign(linker: u64, foreign: u64, stub_kernel: bool) -> bool
 
 // Instantiates the component and calls its `run`.
 fn call_run(wasi: u64, linker: u64, context: u64, component: u64) -> i32
-    eff [Ffi[StdFs], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    eff [Fs, Stdio, Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let instance = match instantiate(linker, context, component) {
         Result::Ok(found) => found,
         Result::Err(message) => {
@@ -486,7 +489,7 @@ fn call_run(wasi: u64, linker: u64, context: u64, component: u64) -> i32
 }
 
 // Says that the component at `path` cannot be read.
-fn unreadable(in path: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
+fn unreadable(in path: Slice[u8]) -> i32 eff [Fs, Stdio] {
     let mut reason = bytes_of("failed to read from `");
     reason.extend(in path);
     reason.extend(in "`".as_bytes());
@@ -496,12 +499,7 @@ fn unreadable(in path: Slice[u8]) -> i32 eff [Ffi[StdFs]] {
 // Runs the component's bytes as the command line asks. The process ends
 // afterwards, which frees what Wasmtime holds.
 fn run_bytes(wasi: u64, in bytes: Slice[u8], in invocation: Invocation) -> i32
-    eff [
-        Ffi[StdFs],
-        Ffi[Wasmtime],
-        Ffi[WasmtimeMemory],
-        Ffi[ForeignNative],
-    ] {
+    eff [Fs, Stdio, Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[ForeignNative]] {
     let engine = wasm_engine_new();
     let loaded = if invocation.precompiled {
         // The caller promises the file came from `compile` of this build, as
@@ -535,15 +533,7 @@ fn run_bytes(wasi: u64, in bytes: Slice[u8], in invocation: Invocation) -> i32
 }
 
 fn run_component() -> i32
-    eff [
-        Ffi[StdEnv],
-        Ffi[StdFs],
-        Ffi[Wasmtime],
-        Ffi[WasmtimeMemory],
-        Ffi[HostFiles],
-        Ffi[host_process],
-        Ffi[ForeignNative],
-    ] {
+    eff [Env, Fs, Stdio, Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[host_process], Ffi[ForeignNative]] {
     let settings = WasiConfig {
         wall_clock_ns: 0,
         monotonic_ns: 0,
@@ -575,7 +565,7 @@ fn run_component() -> i32
     }
 }
 
-fn print_version() -> i32 eff [Ffi[StdFs]] {
+fn print_version() -> i32 eff [Fs, Stdio] {
     let line = said(in VERSION.as_bytes());
     handle Fail[IoError] in {
         write_stdout(in line.as_slice());
@@ -586,16 +576,11 @@ fn print_version() -> i32 eff [Ffi[StdFs]] {
     }
 }
 
-pub fn main() -> i32
-    eff [
-        Ffi[StdEnv],
-        Ffi[StdFs],
-        Ffi[Wasmtime],
-        Ffi[WasmtimeMemory],
-        Ffi[HostFiles],
-        Ffi[host_process],
-        Ffi[ForeignNative],
-    ] {
+pub fn main() -> i32 eff [HostEnv, HostFs, Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[host_process], Ffi[ForeignNative]] {
+    with_host_env(|| -> i32 eff [Env, HostFs, Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[host_process], Ffi[ForeignNative]] { with_host_stdio(|| -> i32 eff [Env, Stdio, HostFs, Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[host_process], Ffi[ForeignNative]] { with_host_fs(|| -> i32 eff [Env, Stdio, Fs, Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[host_process], Ffi[ForeignNative]] { vesper_main_body() }) }) })
+}
+
+fn vesper_main_body() -> i32 eff [Env, Fs, Stdio, Ffi[Wasmtime], Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[host_process], Ffi[ForeignNative]] {
     let command = argument(1);
     if is(in command.as_slice(), VERSION_COMMAND) {
         return print_version();

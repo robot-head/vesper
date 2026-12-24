@@ -1,145 +1,88 @@
 // The replica's end of the swarm connection: one loopback socket to the
-// coordinator, with a 30 s deadline.
-use self::sys::replica_os::{
-    AF_INET,
-    EINTR,
-    IPPROTO_TCP,
-    MSG_NOSIGNAL,
-    POLLIN,
-    PollItem,
-    SOCK_STREAM_CLOEXEC,
-    SockAddr,
-    TCP_NODELAY,
-    close,
-    connect,
-    htonl,
-    htons,
-    poll,
-    recv,
-    send,
-    setsockopt,
-    socket,
+// coordinator over algebraic `Net`, with a 30 s deadline.
+use @vesper-std/io::{
+    Net,
+    socket_addr_v4_loopback,
+    tcp_stream_consume,
+    tcp_stream_from_token,
+    would_block,
 };
-use @vesper/ffi::OsError;
 use self::fail::{WorkerError, failed, fault};
 
-// The longest a read may take.
-const DEADLINE_POLL_MS: i32 = 30000;
-// `AF_INET` as the family field of a `sockaddr_in`.
-const FAMILY_INET: u16 = 2;
-// 127.0.0.1 in host order.
-const LOOPBACK: u32 = 2130706433;
-const SOCKADDR_BYTES: u32 = 16;
-const NO_FLAGS: i32 = 0;
-const ONE_ITEM: u64 = 1;
-const ENABLE: i32 = 1;
-const OPTION_BYTES: u32 = 4;
+const DEADLINE_POLL_MS: i64 = 30000;
 const PORT_MAX: u64 = 65535;
 
-// The error number `failure` carries.
-fn errno_of(in failure: OsError) -> u32 {
-    wrapping_u32(widen_i64(failure.code))
-}
-
-pub fn close_fd(fd: i32) eff [Ffi[replica_os]] {
+pub fn close_fd(fd: i32) eff [Net] {
     if fd >= 0 {
-        let _ = close(fd);
+        Net::tcp_close(tcp_stream_from_token(widen_u64(wrapping_u32(fd))));
     }
 }
 
-// A connection to the coordinator's loopback port, with `TCP_NODELAY`.
-pub fn connect_loopback(port: u64) -> Result[i32, WorkerError] eff [Ffi[replica_os]] {
+pub fn connect_loopback(port: u64) -> Result[i32, WorkerError] eff [Net] {
     if port > PORT_MAX {
         return Result::Err(fault(in "port out of range"));
     }
-    let fd = match socket(AF_INET, SOCK_STREAM_CLOEXEC, NO_FLAGS) {
-        Result::Ok(fd) => fd,
-        Result::Err(failure) => return Result::Err(failed(in "socket", errno_of(in failure))),
+    let mut stream = match Net::tcp_connect(socket_addr_v4_loopback(wrapping_u16(port))) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err(failed(in "connect", e.os)),
     };
-    let peer = SockAddr {
-        family: FAMILY_INET,
-        port: htons(wrapping_u16(port)),
-        address: htonl(LOOPBACK),
-        padding: 0,
-    };
-    match connect(fd, in peer, SOCKADDR_BYTES) {
-        Result::Ok(_) => {}
-        Result::Err(failure) => {
-            close_fd(fd);
-            return Result::Err(failed(in "connect", errno_of(in failure)));
-        }
+    if let Result::Err(e) = Net::tcp_set_nodelay(inout stream, true) {
+        Net::tcp_close(sink stream);
+        return Result::Err(failed(in "setsockopt", e.os));
     }
-    let enable = ENABLE;
-    match setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES) {
-        Result::Ok(_) => {}
-        Result::Err(failure) => {
-            close_fd(fd);
-            return Result::Err(failed(in "setsockopt", errno_of(in failure)));
-        }
-    }
-    Result::Ok(fd)
+    Result::Ok(wrapping_i32(tcp_stream_consume(sink stream)))
 }
 
-// Whether `fd` is readable within the deadline (end of file counts).
-fn readable(fd: i32) -> Result[bool, WorkerError] eff [Ffi[replica_os]] {
-    loop {
-        let mut item = PollItem { fd, events: POLLIN, returned: 0 };
-        match poll(inout item, ONE_ITEM, DEADLINE_POLL_MS) {
-            Result::Ok(ready) => return Result::Ok(ready > 0),
-            Result::Err(failure) => {
-                let code = errno_of(in failure);
-                if code != EINTR {
-                    return Result::Err(failed(in "poll", code));
-                }
-            }
+pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], WorkerError] eff [Net] {
+    let mut out_buf = ChunkSeq::with_capacity[u8](count);
+    out_buf.resize(count, 0);
+    let mut stream = tcp_stream_from_token(widen_u64(wrapping_u32(fd)));
+    let mut done: u64 = 0;
+    let mut err: Option[WorkerError] = Option::None;
+    while done < count {
+        match Net::tcp_poll_readable(in stream, DEADLINE_POLL_MS) {
+            Result::Ok(true) => {},
+            Result::Ok(false) => { err = Option::Some(fault(in "timed out reading from the coordinator")); break; },
+            Result::Err(e) => { err = Option::Some(failed(in "poll", e.os)); break; },
+        }
+        match Net::tcp_read(inout stream, inout out_buf[done..count]) {
+            Result::Ok(got) => {
+                if got == 0 { err = Option::Some(fault(in "coordinator closed the connection")); break; }
+                done = done +% got;
+            },
+            Result::Err(e) => {
+                if e.kind == would_block() { continue; }
+                err = Option::Some(failed(in "recv", e.os));
+                break;
+            },
         }
     }
+    let _ = tcp_stream_consume(sink stream);
+    if let Option::Some(failure) = err { return Result::Err(failure); }
+    Result::Ok(out_buf)
 }
 
-// Exactly `count` bytes from `fd`, or an error on end of file, a failed
-// read or the deadline.
-pub fn read_exact(fd: i32, count: u64) -> Result[ChunkSeq[u8], WorkerError] eff [Ffi[replica_os]] {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(count, 0);
-    let mut have: u64 = 0;
-    while have < count {
-        if !readable(fd)? {
-            return Result::Err(fault(in "read timed out"));
-        }
-        let n = match recv(fd, inout bytes[have..count], NO_FLAGS) {
-            Result::Ok(n) => n,
-            Result::Err(failure) => {
-                let code = errno_of(in failure);
-                if code == EINTR {
+pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, WorkerError] eff [Net] {
+    let mut stream = tcp_stream_from_token(widen_u64(wrapping_u32(fd)));
+    let mut done: u64 = 0;
+    let mut err: Option[WorkerError] = Option::None;
+    while done < data.len() {
+        match Net::tcp_write(inout stream, in data[done..data.len()]) {
+            Result::Ok(sent) => {
+                if sent == 0 { err = Option::Some(fault(in "coordinator closed the connection")); break; }
+                done = done +% sent;
+            },
+            Result::Err(e) => {
+                if e.kind == would_block() {
+                    let _ = Net::tcp_poll_writable(in stream, DEADLINE_POLL_MS);
                     continue;
                 }
-                return Result::Err(failed(in "recv", code));
-            }
-        };
-        if n == 0 {
-            return Result::Err(fault(in "connection closed"));
+                err = Option::Some(failed(in "send", e.os));
+                break;
+            },
         }
-        have = have +% wrapping_u64(n);
     }
-    Result::Ok(bytes)
-}
-
-// All of `data` to `fd`; `MSG_NOSIGNAL` turns a closed peer into an error
-// instead of `SIGPIPE`.
-pub fn write_all(fd: i32, in data: Slice[u8]) -> Result[bool, WorkerError] eff [Ffi[replica_os]] {
-    let mut sent: u64 = 0;
-    while sent < data.len() {
-        let n = match send(fd, in data[sent..data.len()], MSG_NOSIGNAL) {
-            Result::Ok(n) => n,
-            Result::Err(failure) => {
-                let code = errno_of(in failure);
-                if code == EINTR {
-                    continue;
-                }
-                return Result::Err(failed(in "send", code));
-            }
-        };
-        sent = sent +% wrapping_u64(n);
-    }
+    let _ = tcp_stream_consume(sink stream);
+    if let Option::Some(failure) = err { return Result::Err(failure); }
     Result::Ok(true)
 }

@@ -15,23 +15,16 @@
 // Reads check the checksum again and decode within the log's limits. A log
 // has one writer: two processes appending to the same path is not detected.
 
-use @vesper-std/fs::{IoError, already_exists, create_new, exists};
+use @vesper-std/io::{
+    Storage,
+    StorageOpenFlags,
+    already_exists,
+    not_found,
+    storage_file_consume,
+    storage_file_from_token,
+};
 use @vesper/flux::{LogErr, log_decode, log_frame, log_frame_ok, log_header};
 use @vesper/flux-engine::{ZSet, ZSets, zset_len, zsets_count, zsets_get, zsets_new, zsets_push};
-use @vesper/quarry-os::{
-    os_close,
-    os_is_separator,
-    os_length,
-    os_open_directory,
-    os_open_file,
-    os_read,
-    os_seek,
-    os_separator,
-    os_set_len,
-    os_sync,
-    os_syncs_directories,
-    os_write,
-};
 
 // The header's fixed part (magic, version, flags and input count), and where
 // its count starts.
@@ -144,71 +137,125 @@ fn frame_error(error: LogErr) -> LogError {
     }
 }
 
-// Fill `buf` from the file position. Whether the file held that many bytes.
-fn fill(file: i64, inout buf: ChunkSeq[u8]) -> bool eff [Ffi[QuarryOs]] {
-    let count = buf.len();
-    let mut got: u64 = 0;
-    while got < count {
-        let n = match os_read(file, inout buf[got..count]) {
-            Result::Ok(n) => n,
-            Result::Err(_) => 0,
-        };
-        if n == 0 {
-            return false;
-        }
-        got = got +% n;
-    }
-    true
+
+const SEP_SLASH: u8 = 47;
+const SEP_BACKSLASH: u8 = 92;
+const READ_ERR_IO: u32 = 2;
+
+fn is_sep(b: u8) -> bool {
+    b == SEP_SLASH || b == SEP_BACKSLASH
 }
 
-// Read `count` bytes at `at`.
-fn read_at(file: i64, at: u64, count: u64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[LogError]] {
-    match os_seek(file, at) {
-        Result::Ok(_) => {},
-        Result::Err(_) => Fail::raise(LogError::LogIo),
+fn close_token(token: i64) eff [Storage] {
+    if token >= 0 {
+        let _ = Storage::close(storage_file_from_token(wrapping_u64(token)));
+    }
+}
+
+fn read_at(file: i64, at: u64, count: u64) -> ChunkSeq[u8] eff [Storage, Fail[LogError]] {
+    if file < 0 {
+        Fail::raise(LogError::LogIo);
     }
     let mut bytes = ChunkSeq::with_capacity[u8](count);
     bytes.resize(count, 0);
-    if !fill(file, inout bytes) {
+    let mut sf = storage_file_from_token(wrapping_u64(file));
+    let mut got: u64 = 0;
+    let mut err_kind: u32 = 0;
+    while got < count {
+        match Storage::read_at(inout sf, at +% got, inout bytes[got..count]) {
+            Result::Ok(n) => {
+                if n == 0 {
+                    err_kind = 1;
+                    break;
+                }
+                got = got +% n;
+            },
+            Result::Err(_) => {
+                err_kind = READ_ERR_IO;
+                break;
+            },
+        }
+    }
+    let _ = storage_file_consume(sink sf);
+    if err_kind == 1 {
         Fail::raise(LogError::LogTruncated);
+    }
+    if err_kind != 0 {
+        Fail::raise(LogError::LogIo);
     }
     bytes
 }
 
-// Write `data` at `at`. Whether all of it was written.
-fn write_at(file: i64, at: u64, in data: Slice[u8]) -> bool eff [Ffi[QuarryOs]] {
-    match os_seek(file, at) {
-        Result::Ok(_) => {},
-        Result::Err(_) => return false,
+fn write_at(file: i64, at: u64, in data: Slice[u8]) -> bool eff [Storage] {
+    if file < 0 {
+        return false;
     }
+    let mut sf = storage_file_from_token(wrapping_u64(file));
     let mut done: u64 = 0;
+    let mut ok = true;
     while done < data.len() {
-        match os_write(file, in data[done..data.len()]) {
+        match Storage::write_at(inout sf, at +% done, in data[done..data.len()]) {
             Result::Ok(n) => {
                 if n == 0 {
-                    return false;
+                    ok = false;
+                    break;
                 }
                 done = done +% n;
             },
-            Result::Err(_) => return false,
+            Result::Err(_) => {
+                ok = false;
+                break;
+            },
         }
     }
-    true
+    let _ = storage_file_consume(sink sf);
+    ok
 }
 
-fn synced(file: i64) -> bool eff [Ffi[QuarryOs]] {
-    match os_sync(file) {
+fn synced(file: i64) -> bool eff [Storage] {
+    if file < 0 {
+        return false;
+    }
+    let mut sf = storage_file_from_token(wrapping_u64(file));
+    let ok = match Storage::sync_all(inout sf) {
         Result::Ok(_) => true,
         Result::Err(_) => false,
-    }
+    };
+    let _ = storage_file_consume(sink sf);
+    ok
 }
 
-// The directory of `path`: what is before its last separator, or `.`.
+fn token_length(file: i64) -> Result[u64, Unit] eff [Storage] {
+    if file < 0 {
+        return Result::Err(());
+    }
+    let sf = storage_file_from_token(wrapping_u64(file));
+    let res = match Storage::length(in sf) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(_) => Result::Err(()),
+    };
+    let _ = storage_file_consume(sink sf);
+    res
+}
+
+fn token_set_len(file: i64, end: u64) -> bool eff [Storage] {
+    if file < 0 {
+        return false;
+    }
+    let mut sf = storage_file_from_token(wrapping_u64(file));
+    let ok = match Storage::set_len(inout sf, end) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let _ = storage_file_consume(sink sf);
+    ok
+}
+
 fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
     let mut end: u64 = 0;
     let mut found = false;
     for i in 0..path.len() {
-        if os_is_separator(path.try_get(i).unwrap_or(0)) {
+        if is_sep(path.try_get(i).unwrap_or(0)) {
             end = i;
             found = true;
         }
@@ -217,51 +264,67 @@ fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
     if !found {
         parent.push(b'.');
     } else if end == 0 {
-        parent.push(os_separator());
+        parent.push(SEP_SLASH);
     } else {
         parent.extend(in path[0..end]);
     }
     parent
 }
 
-// Make the new file's name durable, where directories are flushed.
-fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[LogError]] {
-    if !os_syncs_directories() {
+fn sync_directory(in path: Slice[u8]) eff [Storage, Fail[LogError]] {
+    if !Storage::syncs_directories() {
         return;
     }
     let parent = parent_of(in path);
-    let directory = match os_open_directory(in parent.as_slice()) {
-        Result::Ok(handle) => handle,
+    let mut dir_sf = match Storage::open_dir(in parent.as_slice()) {
+        Result::Ok(sf) => sf,
         Result::Err(_) => Fail::raise(LogError::LogIo),
     };
-    let done = synced(directory);
-    os_close(directory);
-    if !done {
+    let ok = match Storage::sync_all(inout dir_sf) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let _ = Storage::close(sink dir_sf);
+    if !ok {
         Fail::raise(LogError::LogIo);
     }
 }
 
-fn opened(in path: Slice[u8]) -> i64 eff [Ffi[QuarryOs], Fail[LogError]] {
-    match os_open_file(in path) {
-        Result::Ok(file) => file,
-        Result::Err(_) => Fail::raise(LogError::LogIo),
-    }
-}
-
-// Create the file holding `header`. Fails when the path exists.
-fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[LogError]] {
-    handle Fail[IoError] in {
-        create_new(path, in header)
-    } with {
-        return value => value,
-        raise(error, _) => {
-            if error.kind == already_exists() {
-                Fail::raise(LogError::LogExists);
+fn opened_existing(in path: Slice[u8]) -> i64 eff [Storage, Fail[LogError]] {
+    let flags = StorageOpenFlags {
+        read: true, write: true, create: false, create_new: false, truncate: false, direct: false,
+    };
+    match Storage::open(in path, flags) {
+        Result::Ok(sf) => wrapping_i64(storage_file_consume(sink sf)),
+        Result::Err(e) => {
+            if e.kind == not_found() {
+                Fail::raise(LogError::LogMissing);
             }
             Fail::raise(LogError::LogIo)
         },
     }
 }
+
+fn create_and_open_file(in path: Str, in header: Slice[u8]) -> i64 eff [Storage, Fail[LogError]] {
+    let flags = StorageOpenFlags {
+        read: true, write: true, create: true, create_new: true, truncate: false, direct: false,
+    };
+    let token = match Storage::open(in path.as_bytes(), flags) {
+        Result::Ok(sf) => wrapping_i64(storage_file_consume(sink sf)),
+        Result::Err(e) => {
+            if e.kind == already_exists() {
+                Fail::raise(LogError::LogExists);
+            }
+            Fail::raise(LogError::LogIo)
+        },
+    };
+    if !write_at(token, 0, in header) {
+        close_token(token);
+        Fail::raise(LogError::LogIo);
+    }
+    token
+}
+
 
 fn header_of(in widths: Slice[u64]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
     log_header(in widths)
@@ -269,7 +332,7 @@ fn header_of(in widths: Slice[u64]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
 
 // A new, empty log for inputs of these widths. Fails when the path exists.
 pub fn log_create(in path: Str, in widths: Slice[u64], limits: LogLimits) -> InputLog
-    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    eff [Storage, Ffi[Blake3], Fail[LogError]] {
     check_limits(limits);
     if widths.len() == 0 || widths.len() > limits.max_inputs {
         Fail::raise(LogError::LogInputs);
@@ -280,10 +343,9 @@ pub fn log_create(in path: Str, in widths: Slice[u64], limits: LogLimits) -> Inp
         }
     }
     let header = header_of(in widths);
-    create_file(path, in header.as_slice());
-    let file = opened(in path.as_bytes());
+    let file = create_and_open_file(path, in header.as_slice());
     if !synced(file) {
-        os_close(file);
+        close_token(file);
         Fail::raise(LogError::LogIo);
     }
     let done = handle Fail[LogError] in {
@@ -294,7 +356,7 @@ pub fn log_create(in path: Str, in widths: Slice[u64], limits: LogLimits) -> Inp
         raise(_, _) => false,
     };
     if !done {
-        os_close(file);
+        close_token(file);
         Fail::raise(LogError::LogIo);
     }
     let mut columns = ChunkSeq::new[u64]();
@@ -334,7 +396,7 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // The widths of the header at the start of `file`, checked against its
 // checksum.
 fn read_header(file: i64, limits: LogLimits) -> ChunkSeq[u64]
-    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    eff [Storage, Ffi[Blake3], Fail[LogError]] {
     let fixed = handle Fail[LogError] in {
         read_at(file, 0, FIXED_BYTES)
     } with {
@@ -419,7 +481,7 @@ fn scan_frame(
     epoch: u64,
     in widths: Slice[u64],
     limits: LogLimits,
-) -> Option[u64] eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+) -> Option[u64] eff [Storage, Ffi[Blake3], Fail[LogError]] {
     if length -% at < LEN_BYTES {
         return Option::None;
     }
@@ -448,8 +510,8 @@ fn scan_frame(
 }
 
 // Every frame of an open file, then the torn tail cut off.
-fn scan(file: i64, limits: LogLimits) -> InputLog eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
-    let length = match os_length(file) {
+fn scan(file: i64, limits: LogLimits) -> InputLog eff [Storage, Ffi[Blake3], Fail[LogError]] {
+    let length = match token_length(file) {
         Result::Ok(n) => n,
         Result::Err(_) => Fail::raise(LogError::LogIo),
     };
@@ -470,9 +532,8 @@ fn scan(file: i64, limits: LogLimits) -> InputLog eff [Ffi[QuarryOs], Ffi[Blake3
             },
             Option::None => {
                 truncated = length -% end;
-                match os_set_len(file, end) {
-                    Result::Ok(_) => {},
-                    Result::Err(_) => Fail::raise(LogError::LogIo),
+                if !token_set_len(file, end) {
+                    Fail::raise(LogError::LogIo);
                 }
                 if !synced(file) {
                     Fail::raise(LogError::LogIo);
@@ -486,25 +547,22 @@ fn scan(file: i64, limits: LogLimits) -> InputLog eff [Ffi[QuarryOs], Ffi[Blake3
 
 // Open an existing log, check every frame and cut off a torn final append.
 pub fn log_open(in path: Str, limits: LogLimits) -> InputLog
-    eff [Ffi[StdFs], Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    eff [Storage, Ffi[Blake3], Fail[LogError]] {
     check_limits(limits);
-    if !exists(path) {
-        Fail::raise(LogError::LogMissing);
-    }
-    let file = opened(in path.as_bytes());
+    let file = opened_existing(in path.as_bytes());
     handle Fail[LogError] in {
         scan(file, limits)
     } with {
         return value => value,
         raise(error, _) => {
-            os_close(file);
+            close_token(file);
             Fail::raise(error)
         },
     }
 }
 
-pub fn log_close(sink log: InputLog) eff [Ffi[QuarryOs]] {
-    os_close(log.file);
+pub fn log_close(sink log: InputLog) eff [Storage] {
+    close_token(log.file);
 }
 
 pub fn log_recovery(in log: InputLog) -> LogRecovery {
@@ -578,7 +636,7 @@ fn frame_of(in log: InputLog, epoch: u64, in deltas: ZSets) -> ChunkSeq[u8]
 
 // Append one epoch and sync it. Returns the new epoch's number.
 pub fn log_append(inout log: InputLog, in deltas: ZSets) -> u64
-    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    eff [Storage, Ffi[Blake3], Fail[LogError]] {
     let epoch = log.offsets.len();
     if epoch >= log.limits.max_epochs {
         Fail::raise(LogError::LogEpochs);
@@ -589,7 +647,7 @@ pub fn log_append(inout log: InputLog, in deltas: ZSets) -> u64
     let frame = frame_of(in log, epoch, in deltas);
     if !write_at(log.file, log.end, in frame.as_slice()) || !synced(log.file) {
         // Leave the file as the last durable state; a reopen cuts any tail.
-        let _ = os_set_len(log.file, log.end);
+        let _ = token_set_len(log.file, log.end);
         Fail::raise(LogError::LogIo);
     }
     log.offsets.push(log.end);
@@ -600,7 +658,7 @@ pub fn log_append(inout log: InputLog, in deltas: ZSets) -> u64
 
 // Read and check one epoch's deltas.
 pub fn log_read(in log: InputLog, epoch: u64) -> ZSets
-    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[LogError]] {
+    eff [Storage, Ffi[Blake3], Fail[LogError]] {
     if epoch >= log.offsets.len() {
         Fail::raise(LogError::LogPastEnd);
     }

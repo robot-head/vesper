@@ -1,10 +1,9 @@
 // Algebraic child-process execution (`linear effect Process`), pure command
 // builder (`ProcCommand`), linear `ProcChild` token, and deterministic
 // `MockProcess` handler.
+pub use self::{ExitStatus, Output, success};
 use self::{
-    ExitStatus,
     IoError,
-    Output,
     copy_bytes,
     eq_bytes,
     invalid_input,
@@ -26,6 +25,11 @@ const ENV_OP_SET: u8 = 1;
 const ASCII_NUL: u8 = 0;
 const ASCII_EQUALS: u8 = 61;
 const KILL_SIGNAL: u32 = 9;
+const NANOSECONDS_PER_MILLISECOND: u64 = 1000000;
+const NO_STREAM_HANDLE: u64 = 18446744073709551615;
+const MOCK_STDIN_HANDLE: u64 = 0;
+const MOCK_STDOUT_HANDLE: u64 = 1;
+const MOCK_CURRENT_PID: u64 = 1000;
 
 pub fn stdin_stream() -> u32 { STREAM_STDIN }
 
@@ -328,6 +332,69 @@ pub fn command_into_parts(sink c: ProcCommand) -> CommandParts {
     }
 }
 
+pub linear struct Pipeline {
+    stages: ChunkSeq[ProcCommand],
+}
+
+pub enum PipelineError {
+    PipelineSpawnFailed(u64, IoError),
+    PipelineWaitFailed(u64, IoError),
+    PipelineStageFailed(u64, ExitStatus),
+    PipelineTimedOut,
+    PipelineInterrupted(u32),
+}
+
+pub fn pipeline(sink first: ProcCommand) -> Pipeline {
+    let mut stages = ChunkSeq::new[ProcCommand]();
+    stages.push(sink first);
+    Pipeline { stages }
+}
+
+pub fn pipe_append(inout p: Pipeline, sink next: ProcCommand) {
+    p.stages.push(sink next);
+}
+
+pub fn pipe_commands(sink first: ProcCommand, sink next: ProcCommand) -> Pipeline {
+    pipe_command(pipeline(sink first), sink next)
+}
+
+pub fn pipe_command(sink previous: Pipeline, sink next: ProcCommand) -> Pipeline {
+    let mut previous = previous;
+    pipe_append(inout previous, sink next);
+    previous
+}
+
+pub fn discard_pipeline(sink p: Pipeline) {
+    let Pipeline { stages } = p;
+    let mut rest = stages;
+    loop {
+        match rest.pop() {
+            Option::Some(cmd) => discard(sink cmd),
+            Option::None => break,
+        }
+    }
+}
+
+pub fn pipeline_into_parts(sink p: Pipeline) -> ChunkSeq[CommandParts] {
+    let Pipeline { stages } = p;
+    let mut rev = stages;
+    let mut backward = ChunkSeq::new[CommandParts]();
+    loop {
+        match rev.pop() {
+            Option::Some(cmd) => backward.push(command_into_parts(sink cmd)),
+            Option::None => break,
+        }
+    }
+    let mut ordered = ChunkSeq::with_capacity[CommandParts](backward.len());
+    loop {
+        match backward.pop() {
+            Option::Some(parts) => ordered.push(sink parts),
+            Option::None => break,
+        }
+    }
+    ordered
+}
+
 pub linear effect Process {
     fn spawn(sink cmd: ProcCommand) -> Result[ProcChild, IoError];
     fn spawn_stdout_to(sink cmd: ProcCommand, in destination: Slice[u8]) -> Result[ProcChild, IoError];
@@ -337,12 +404,126 @@ pub linear effect Process {
     fn wait_timeout(inout child: ProcChild, timeout_ms: u64) -> Result[Option[ExitStatus], IoError];
     fn kill_tree(inout child: ProcChild) -> Result[ExitStatus, IoError];
     fn take_captured(inout child: ProcChild) -> (ChunkSeq[u8], ChunkSeq[u8], bool);
+    fn child_stdout(in child: ProcChild) -> ChunkSeq[u8];
+    fn child_stderr(in child: ProcChild) -> ChunkSeq[u8];
+    fn child_truncated(in child: ProcChild) -> bool;
+    fn child_output_stream(in child: ProcChild) -> u64;
     fn child_id(in child: ProcChild) -> u64;
     fn release(sink child: ProcChild) -> Unit;
+    fn run_pipeline(
+        sink stages: ChunkSeq[CommandParts],
+        timeout_ms: Option[u64],
+    ) -> Result[Output, PipelineError];
+    fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64, IoError];
+    fn write_stream_all(stream: u64, in data: Slice[u8]) -> Result[u64, IoError];
+    fn stdin_handle() -> u64;
+    fn stdout_handle() -> u64;
+    fn monotonic_nanos() -> Option[u64];
+    fn unix_seconds() -> Option[u64];
+    fn exit(code: i64) -> Unit;
+    fn current_id() -> u64;
+    fn command_status(code: u64) -> u64;
+    fn block_command_sigpipe() -> Result[Unit, IoError];
+    fn component_receipt_verdict(
+        in manifest: Slice[u8],
+        in receipt: Slice[u8],
+        in pins: Slice[u8],
+    ) -> Option[bool];
+}
+
+pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Process] {
+    Process::spawn(sink c)
+}
+
+pub fn spawn_stdout_to(sink c: ProcCommand, in destination: Str) -> Result[ProcChild, IoError]
+    eff [Process] {
+    Process::spawn_stdout_to(sink c, in destination.as_bytes())
+}
+
+pub fn wait(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Process] {
+    Process::wait(inout ch)
+}
+
+pub fn send_input(inout child: ProcChild, in bytes: Slice[u8], timeout_ms: u64) -> Result[u64, IoError]
+    eff [Process] {
+    Process::send_input(inout child, in bytes, timeout_ms)
+}
+
+pub fn close_input(inout child: ProcChild) eff [Process] {
+    Process::close_input(inout child);
+}
+
+pub fn wait_timeout(inout ch: ProcChild, timeout_ms: u64) -> Result[Option[ExitStatus], IoError]
+    eff [Process] {
+    Process::wait_timeout(inout ch, timeout_ms)
+}
+
+pub fn kill_tree(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Process] {
+    Process::kill_tree(inout ch)
+}
+
+impl ProcChild {
+    pub fn wait(inout self) -> Result[ExitStatus, IoError] eff [Process] {
+        Process::wait(inout self)
+    }
+
+    pub fn send_input(inout self, in bytes: Slice[u8], timeout_ms: u64) -> Result[u64, IoError]
+        eff [Process] {
+        Process::send_input(inout self, in bytes, timeout_ms)
+    }
+
+    pub fn close_input(inout self) eff [Process] {
+        Process::close_input(inout self);
+    }
+
+    pub fn wait_timeout(inout self, timeout_ms: u64) -> Result[Option[ExitStatus], IoError]
+        eff [Process] {
+        Process::wait_timeout(inout self, timeout_ms)
+    }
+
+    pub fn kill_tree(inout self) -> Result[ExitStatus, IoError] eff [Process] {
+        Process::kill_tree(inout self)
+    }
+}
+
+pub fn truncated(in ch: ProcChild) -> bool eff [Process] {
+    Process::child_truncated(in ch)
+}
+
+pub fn stdout(in ch: ProcChild) -> ChunkSeq[u8] eff [Process] {
+    Process::child_stdout(in ch)
+}
+
+pub fn stderr(in ch: ProcChild) -> ChunkSeq[u8] eff [Process] {
+    Process::child_stderr(in ch)
+}
+
+pub fn output_stream(in ch: ProcChild) -> u64 eff [Process] {
+    Process::child_output_stream(in ch)
+}
+
+pub fn child_id(in ch: ProcChild) -> u64 eff [Process] {
+    Process::child_id(in ch)
+}
+
+pub fn release(sink ch: ProcChild) eff [Process] {
+    Process::release(sink ch);
+}
+
+pub fn run_checked_timeout(
+    sink p: Pipeline,
+    timeout_ms: Option[u64],
+) -> Result[Output, PipelineError] eff [Process] {
+    Process::run_pipeline(pipeline_into_parts(sink p), timeout_ms)
+}
+
+pub fn run_checked(sink p: Pipeline) -> Result[Output, PipelineError] eff [Process] {
+    Process::run_pipeline(pipeline_into_parts(sink p), Option::None)
 }
 
 pub fn output(sink cmd: ProcCommand) -> Output eff [Process, Fail[IoError]] {
     let mut c = cmd;
+    stdio(inout c, STREAM_STDIN, MODE_NULL);
     stdio(inout c, STREAM_STDOUT, MODE_CAPTURE);
     stdio(inout c, STREAM_STDERR, MODE_CAPTURE);
     let mut child = match Process::spawn(sink c) {
@@ -356,6 +537,65 @@ pub fn output(sink cmd: ProcCommand) -> Output eff [Process, Fail[IoError]] {
         Result::Ok(status) => Output { status, stdout: out_bytes, stderr: err_bytes },
         Result::Err(e) => Fail::raise(e),
     }
+}
+
+pub fn command_status(code: u64) -> u64 eff [Process] {
+    Process::command_status(code)
+}
+
+pub fn block_command_sigpipe() eff [Process, Fail[IoError]] {
+    match Process::block_command_sigpipe() {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn component_receipt_verdict(
+    in manifest: Slice[u8],
+    in receipt: Slice[u8],
+    in pins: Slice[u8],
+) -> Option[bool] eff [Process] {
+    Process::component_receipt_verdict(in manifest, in receipt, in pins)
+}
+
+pub fn monotonic_nanos() -> Option[u64] eff [Process] {
+    Process::monotonic_nanos()
+}
+
+pub fn unix_seconds() -> Option[u64] eff [Process] {
+    Process::unix_seconds()
+}
+
+pub fn monotonic_millis() -> Option[u64] eff [Process] {
+    match Process::monotonic_nanos() {
+        Option::Some(ns) => Option::Some(ns / NANOSECONDS_PER_MILLISECOND),
+        Option::None => Option::None,
+    }
+}
+
+pub fn exit(code: i64) eff [Process] {
+    Process::exit(code);
+}
+
+pub fn id() -> u64 eff [Process] {
+    Process::current_id()
+}
+
+pub fn stdin_handle() -> u64 eff [Process] {
+    Process::stdin_handle()
+}
+
+pub fn stdout_handle() -> u64 eff [Process] {
+    Process::stdout_handle()
+}
+
+pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64, IoError]
+    eff [Process] {
+    Process::read_wait(stream, inout buf, wait_ms)
+}
+
+pub fn write_all(stream: u64, in data: Slice[u8]) -> Result[u64, IoError] eff [Process] {
+    Process::write_stream_all(stream, in data)
 }
 
 // ---------------------------------------------------------------------------
@@ -613,6 +853,76 @@ fn mock_release(inout mock: MockProcess, sink child: ProcChild) {
     }
 }
 
+fn mock_child_stdout(in mock: MockProcess, in child: ProcChild) -> ChunkSeq[u8] {
+    let slot_id = proc_child_token(in child);
+    match mock.children.try_get(slot_id) {
+        Option::Some(slot) => if slot.active { copy_bytes(in slot.stdout.as_slice()) } else { ChunkSeq::new[u8]() },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn mock_child_stderr(in mock: MockProcess, in child: ProcChild) -> ChunkSeq[u8] {
+    let slot_id = proc_child_token(in child);
+    match mock.children.try_get(slot_id) {
+        Option::Some(slot) => if slot.active { copy_bytes(in slot.stderr.as_slice()) } else { ChunkSeq::new[u8]() },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn mock_child_truncated(in mock: MockProcess, in child: ProcChild) -> bool {
+    let slot_id = proc_child_token(in child);
+    match mock.children.try_get(slot_id) {
+        Option::Some(slot) => slot.active && slot.truncated,
+        Option::None => false,
+    }
+}
+
+fn mock_run_pipeline(
+    inout mock: MockProcess,
+    sink stages: ChunkSeq[CommandParts],
+) -> Result[Output, PipelineError] {
+    let mut rest = stages;
+    let mut last_out = Output {
+        status: ExitStatus { code: 0, signal: 0, exited: true },
+        stdout: ChunkSeq::new[u8](),
+        stderr: ChunkSeq::new[u8](),
+    };
+    let count = rest.len();
+    for idx in 0..count {
+        if let Option::Some(parts) = rest.try_get(idx) {
+            if parts.has_nul {
+                return Result::Err(PipelineError::PipelineSpawnFailed(idx, io_error(invalid_input(), 0)));
+            }
+            let mut found: Option[u64] = Option::None;
+            for r in 0..mock.rules.len() {
+                if let Option::Some(rule) = mock.rules.try_get(r) {
+                    if eq_bytes(in rule.program.as_slice(), in parts.program.as_slice()) {
+                        found = Option::Some(r);
+                        break;
+                    }
+                }
+            }
+            let rule_idx = match found {
+                Option::Some(r) => r,
+                Option::None => return Result::Err(PipelineError::PipelineSpawnFailed(idx, io_error(program_not_found(), 0))),
+            };
+            mock.spawned = mock.spawned +% 1;
+            if let Option::Some(rule) = mock.rules.try_get(rule_idx) {
+                let st = ExitStatus { code: rule.exit_code, signal: 0, exited: true };
+                if !success(st) {
+                    return Result::Err(PipelineError::PipelineStageFailed(idx, st));
+                }
+                last_out = Output {
+                    status: st,
+                    stdout: copy_bytes(in rule.stdout.as_slice()),
+                    stderr: copy_bytes(in rule.stderr.as_slice()),
+                };
+            }
+        }
+    }
+    Result::Ok(last_out)
+}
+
 pub fn with_mock_process[T: mod affine, e: eff](
     sink initial: MockProcess,
     inout task: fn() -> T eff [Process, e],
@@ -662,6 +972,19 @@ pub fn with_mock_process[T: mod affine, e: eff](
             let out = mock_take_captured(inout next, inout child);
             resume(out, sink next)
         },
+        child_stdout(child, mock, resume) => {
+            let out = mock_child_stdout(in mock, in child);
+            resume(out, sink mock)
+        },
+        child_stderr(child, mock, resume) => {
+            let out = mock_child_stderr(in mock, in child);
+            resume(out, sink mock)
+        },
+        child_truncated(child, mock, resume) => {
+            let cut = mock_child_truncated(in mock, in child);
+            resume(cut, sink mock)
+        },
+        child_output_stream(_child, mock, resume) => resume(NO_STREAM_HANDLE, sink mock),
         child_id(child, mock, resume) => {
             let id = mock_child_id(in mock, in child);
             resume(id, sink mock)
@@ -671,5 +994,21 @@ pub fn with_mock_process[T: mod affine, e: eff](
             mock_release(inout next, sink child);
             resume((), sink next)
         },
+        run_pipeline(stages, _timeout, mock, resume) => {
+            let mut next = mock;
+            let res = mock_run_pipeline(inout next, sink stages);
+            resume(res, sink next)
+        },
+        read_wait(_stream, _buf, _wait_ms, mock, resume) => resume(Result::Ok(0), sink mock),
+        write_stream_all(_stream, data, mock, resume) => resume(Result::Ok(data.len()), sink mock),
+        stdin_handle(mock, resume) => resume(MOCK_STDIN_HANDLE, sink mock),
+        stdout_handle(mock, resume) => resume(MOCK_STDOUT_HANDLE, sink mock),
+        monotonic_nanos(mock, resume) => resume(Option::Some(0), sink mock),
+        unix_seconds(mock, resume) => resume(Option::Some(0), sink mock),
+        exit(_code, mock, resume) => resume((), sink mock),
+        current_id(mock, resume) => resume(MOCK_CURRENT_PID, sink mock),
+        command_status(code, mock, resume) => resume(code, sink mock),
+        block_command_sigpipe(mock, resume) => resume(Result::Ok(()), sink mock),
+        component_receipt_verdict(_m, _r, _p, mock, resume) => resume(Option::None, sink mock),
     }
 }

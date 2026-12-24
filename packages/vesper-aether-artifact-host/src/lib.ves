@@ -42,7 +42,7 @@ pub copy enum ArtifactOpen {
 }
 
 // Opens `path` for reading; a symbolic link is refused.
-pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
+fn host_open_object(in path: Slice[u8]) -> ArtifactOpen eff [Ffi[ArtifactFile]] {
     let flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     let Option::Some(name) = c_str(in path) else {
         return ArtifactOpen::ArtifactBadPath;
@@ -73,7 +73,7 @@ fn word(in st: Stat, at: u64) -> u64 {
     }
 }
 
-pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[ArtifactFile]] {
+fn host_object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[ArtifactFile]] {
     let mut st = Stat {
         w0: 0,
         w1: 0,
@@ -110,7 +110,7 @@ pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [Ffi[Artifact
 }
 
 // One read into `buf`: the bytes read, 0 at the end of the file.
-pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
+fn host_read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [Ffi[ArtifactFile]] {
     loop {
         let (n, code) = word_outcome(read(descriptor(handle), inout buf));
         if n >= 0 {
@@ -122,7 +122,7 @@ pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [F
     }
 }
 
-pub fn close_object(handle: u64) eff [Ffi[ArtifactFile]] {
+fn host_close_object(handle: u64) eff [Ffi[ArtifactFile]] {
     let _ = close(descriptor(handle));
 }
 
@@ -141,5 +141,42 @@ fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
     match outcome {
         Result::Ok(value) => (value, 0),
         Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+pub effect ArtifactIo {
+    fn open_object(in path: Slice[u8]) -> ArtifactOpen;
+    fn object_facts(handle: u64) -> Result[ArtifactFacts, u32];
+    fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32];
+    fn close_object(handle: u64) -> Unit;
+}
+
+pub effect alias HostArtifactIo = Ffi[ArtifactFile];
+
+pub fn open_object(in path: Slice[u8]) -> ArtifactOpen eff [ArtifactIo] {
+    ArtifactIo::open_object(in path)
+}
+
+pub fn object_facts(handle: u64) -> Result[ArtifactFacts, u32] eff [ArtifactIo] {
+    ArtifactIo::object_facts(handle)
+}
+
+pub fn read_object(handle: u64, inout buf: Slice[u8]) -> Result[u64, u32] eff [ArtifactIo] {
+    ArtifactIo::read_object(handle, inout buf)
+}
+
+pub fn close_object(handle: u64) eff [ArtifactIo] {
+    ArtifactIo::close_object(handle)
+}
+
+pub fn with_host_artifact_io[T, e](inout task: fn() -> T eff [ArtifactIo, e]) -> T eff [HostArtifactIo, e] {
+    handle ArtifactIo in {
+        task()
+    } with {
+        return v => v,
+        open_object(path, resume) => resume(host_open_object(in path)),
+        object_facts(handle, resume) => resume(host_object_facts(handle)),
+        read_object(handle, buf, resume) => resume(host_read_object(handle, inout buf)),
+        close_object(handle, resume) => resume(host_close_object(handle)),
     }
 }

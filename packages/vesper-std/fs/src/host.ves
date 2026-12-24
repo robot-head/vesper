@@ -42,13 +42,19 @@ use self::{
     rename_path,
     set_permissions,
     symlink_metadata_path,
+    error_text,
+    process_id,
+    stderr_accepts_ansi,
     write_stderr,
     write_stdout,
 };
 use self::sys::{
     os_close,
     os_create_private,
+    os_file_id,
     os_open,
+    os_open_nofollow,
+    os_unique,
     os_read,
     os_set_file_perm,
     os_sync,
@@ -130,6 +136,7 @@ pub fn with_host_stdio[T: mod affine, e: eff](
         stdin_is_tty(resume) => resume(StdFs::isatty(STDIN_FD) != 0),
         stdout_is_tty(resume) => resume(StdFs::isatty(STDOUT_FD) != 0),
         stderr_is_tty(resume) => resume(StdFs::isatty(STDERR_FD) != 0),
+        stderr_accepts_ansi(resume) => resume(stderr_accepts_ansi()),
     }
 }
 
@@ -172,6 +179,44 @@ fn host_table_close_remaining(sink table: HostFsTable) eff [HostFs] {
     }
 }
 
+fn host_open_reader_nofollow(
+    inout table: HostFsTable,
+    in path: Slice[u8],
+) -> Result[FileReader, EffIoError] eff [HostFs] {
+    let mut err: u64 = 0;
+    let fd = os_open_nofollow(in path, inout err);
+    if fd < 0 {
+        return Result::Err(map_word(err));
+    }
+    let token = table.reader_fds.len();
+    table.reader_fds.push(fd);
+    Result::Ok(file_reader_from_token(token))
+}
+
+fn host_reader_file_id(
+    in table: HostFsTable,
+    in reader: FileReader,
+) -> Result[IoFileId, EffIoError] eff [HostFs] {
+    let slot = file_reader_token(in reader);
+    let fd = table.reader_fds.try_get(slot).unwrap_or(CLOSED_FD);
+    if fd < 0 {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    let mut err: u64 = 0;
+    let id = os_file_id(fd, inout err);
+    if err != 0 {
+        return Result::Err(map_word(err));
+    }
+    Result::Ok(IoFileId {
+        regular: id.regular,
+        size: id.size,
+        mtime_s: id.mtime_s,
+        mtime_ns: id.mtime_ns,
+        dev: id.dev,
+        ino: id.ino,
+        perm: id.perm,
+    })
+}
 fn host_open_reader(inout table: HostFsTable, in path: Slice[u8]) -> Result[FileReader, EffIoError]
     eff [HostFs] {
     let mut err: u64 = 0;
@@ -547,6 +592,15 @@ pub fn with_host_fs[T: mod affine, e: eff](
             host_table_close_remaining(sink table);
             value
         },
+        open_reader_nofollow(path, table, resume) => {
+            let mut next = table;
+            let res = host_open_reader_nofollow(inout next, in path);
+            resume(res, sink next)
+        },
+        reader_file_id(reader, table, resume) => {
+            let res = host_reader_file_id(in table, in reader);
+            resume(res, sink table)
+        },
         open_reader(path, table, resume) => {
             let mut next = table;
             let res = host_open_reader(inout next, in path);
@@ -640,5 +694,23 @@ pub fn with_host_fs[T: mod affine, e: eff](
             let res = host_set_permissions(in path, mode);
             resume(res, sink table)
         },
+        sync_dir(path, table, resume) => {
+            let mut err: u64 = 0;
+            let rc = os_sync_dir(in path, inout err);
+            let res = if rc == 0 { Result::Ok(()) } else { Result::Err(EffIoError { kind: wrapping_u32(err & 255), os: wrapping_u32(err / 4294967296) }) };
+            resume(res, sink table)
+        },
+        raw_fd_write(fd, data, table, resume) => {
+            let mut err: u64 = 0;
+            let rc = os_write(fd, in data, inout err);
+            resume((rc, err), sink table)
+        },
+        raw_fd_close(fd, table, resume) => {
+            os_close(fd);
+            resume((), sink table)
+        },
+        unique_token(counter, table, resume) => resume(os_unique(counter), sink table),
+        process_id(table, resume) => resume(process_id(), sink table),
+        error_text(err, table, resume) => resume(error_text(err), sink table),
     }
 }

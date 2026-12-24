@@ -1,3 +1,6 @@
+use @vesper-std/io::Storage;
+use @vesper-std/io::Fs;
+use @vesper/flux-pulse::net::FluxPulse;
 // A replayable epoch source over Kafka partitions.
 //
 // It reads CDC records (a 32-byte header followed by the input's row of
@@ -35,10 +38,10 @@ use self::{
     records_timestamp,
     records_value,
 };
-use @vesper-std/fs::{IoError, create_new, exists};
+use @vesper-std/io::fs::{IoError, create_new, exists};
 use @vesper-std/hash::blake3::{blake3_new, digest_bytes};
 use @vesper/flux::{CdcErr, kg_decode_record};
-use @vesper/flux-channel::{
+use @vesper/flux-channel::net::{
     source_log_accept,
     source_log_cut,
     source_log_epochs,
@@ -92,15 +95,7 @@ use @vesper/quarry-os::{
     os_write,
 };
 
-effect alias KafkaEff = [
-    Ffi[PulseSys],
-    Ffi[FluxTcp],
-    Ffi[FluxClock],
-    Ffi[Crypto],
-    Ffi[FluxResolve],
-    Ffi[flux_memory],
-    Fail[KafkaError],
-];
+effect alias KafkaEff = [FluxPulse, Ffi[Crypto], Net, Fail[KafkaError]];
 
 // The hash domain of a source's binding fingerprint.
 const SOURCE_DOMAIN: Str = "vesper.flux.kafka-source/1";
@@ -267,7 +262,7 @@ pub fn push_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
     }
 }
 
-pub fn read_all(file: i64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn read_all(file: i64) -> ChunkSeq[u8] eff [Storage, Fail[KafkaError]] {
     let length = match os_length(file) {
         Result::Ok(value) => value,
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -292,7 +287,7 @@ pub fn read_all(file: i64) -> ChunkSeq[u8] eff [Ffi[QuarryOs], Fail[KafkaError]]
     bytes
 }
 
-pub fn write_at(file: i64, at: u64, in data: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn write_at(file: i64, at: u64, in data: Slice[u8]) eff [Storage, Fail[KafkaError]] {
     match os_seek(file, at) {
         Result::Ok(_) => {},
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -311,7 +306,7 @@ pub fn write_at(file: i64, at: u64, in data: Slice[u8]) eff [Ffi[QuarryOs], Fail
     }
 }
 
-pub fn synced(file: i64) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn synced(file: i64) eff [Storage, Fail[KafkaError]] {
     match os_sync(file) {
         Result::Ok(_) => {},
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -319,7 +314,7 @@ pub fn synced(file: i64) eff [Ffi[QuarryOs], Fail[KafkaError]] {
 }
 
 // Make the new file's name durable, where directories are flushed.
-pub fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn sync_directory(in path: Slice[u8]) eff [Storage, Fail[KafkaError]] {
     if !os_syncs_directories() {
         return;
     }
@@ -353,7 +348,7 @@ pub fn sync_directory(in path: Slice[u8]) eff [Ffi[QuarryOs], Fail[KafkaError]] 
     }
 }
 
-pub fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[KafkaError]] {
+pub fn create_file(in path: Str, in header: Slice[u8]) eff [Fs, Fail[KafkaError]] {
     handle Fail[IoError] in {
         create_new(path, in header)
     } with {
@@ -362,7 +357,7 @@ pub fn create_file(in path: Str, in header: Slice[u8]) eff [Ffi[StdFs], Fail[Kaf
     }
 }
 
-pub fn opened(in path: Slice[u8]) -> i64 eff [Ffi[QuarryOs], Fail[KafkaError]] {
+pub fn opened(in path: Slice[u8]) -> i64 eff [Storage, Fail[KafkaError]] {
     match os_open_file(in path) {
         Result::Ok(file) => file,
         Result::Err(_) => Fail::raise(KafkaError::KafkaIndexIo),
@@ -480,7 +475,7 @@ pub fn kafka_source_open(
     in index: Str,
     options: SourceOptions,
     in dead_letter: Slice[u8],
-) -> KafkaSource eff [KafkaEff, Ffi[StdFs], Ffi[QuarryOs]] {
+) -> KafkaSource eff [KafkaEff, Fs, Storage] {
     let mut link = conn;
     check_circuit(in circuit, in policy);
     let limits = limits_of(in circuit);
@@ -545,7 +540,7 @@ pub fn kafka_source_open(
 }
 
 pub fn kafka_source_close(inout source: KafkaSource)
-    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Ffi[QuarryOs]] {
+    eff [FluxPulse, Ffi[Crypto], Storage] {
     os_close(source.file);
     kafka_close(inout source.conn);
 }
@@ -934,7 +929,7 @@ fn remember(inout source: KafkaSource, epoch: u64, in sets: ZSets) {
 }
 
 fn append_frame(inout source: KafkaSource, in ends: Slice[Position])
-    eff [Ffi[QuarryOs], Fail[KafkaError]] {
+    eff [Storage, Fail[KafkaError]] {
     let frame = handle Fail[IndexError] in {
         source_log_frame(in source.index, in ends)
     } with {
@@ -974,7 +969,7 @@ fn cut(inout source: KafkaSource) -> ChunkSeq[Position] eff [KafkaEff] {
 // Cut the next epoch from whatever the partitions hold now: none when no
 // partition has new records. The epoch's records are decoded and checked, and
 // its boundary is durable, before this returns.
-pub fn kafka_source_poll(inout source: KafkaSource) -> Option[u64] eff [KafkaEff, Ffi[QuarryOs]] {
+pub fn kafka_source_poll(inout source: KafkaSource) -> Option[u64] eff [KafkaEff, Storage] {
     let epoch = source_log_epochs(in source.index);
     if epoch >= source.options.max_epochs {
         Fail::raise(KafkaError::KafkaEpochLimit);

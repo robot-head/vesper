@@ -6,9 +6,13 @@
 // The first argument names a file the guest reads, and the second a directory
 // it searches for a library. `trap` and `receipt` as the first argument end
 // the run another way instead.
-use @vesper-std/env::{arg_bytes, arg_count, var_bytes};
-use @vesper-std/fs::{IoError, read_path, write_stdout};
-use @vesper-std/process::component_receipt_verdict;
+use @vesper-std/env::{HostEnv, with_host_env};
+use @vesper-std/fs::{HostFs, with_host_stdio, with_host_fs};
+use @vesper-std/process::{HostProcess, with_host_process};
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper-std/io::env::{arg_bytes, arg_count, var_bytes};
+use @vesper-std/io::fs::{IoError, read_path, write_stdout};
+use @vesper-std/io::process::component_receipt_verdict;
 
 const OP_HELLO: u32 = 0;
 const OP_OPEN: u32 = 1;
@@ -123,7 +127,7 @@ fn exchange(in frame: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
     reply
 }
 
-fn say(in line: Slice[u8]) eff [Ffi[StdFs]] {
+fn say(in line: Slice[u8]) eff [Fs, Stdio] {
     let mut text = ChunkSeq::new[u8]();
     text.extend(in line);
     text.push(NEWLINE);
@@ -149,13 +153,13 @@ fn labeled_hex(in label: Str, in bytes: Slice[u8]) -> ChunkSeq[u8] {
     line
 }
 
-fn hex(in label: Str, in bytes: Slice[u8]) eff [Ffi[StdFs]] {
+fn hex(in label: Str, in bytes: Slice[u8]) eff [Fs, Stdio] {
     let line = labeled_hex(in label, in bytes);
     say(in line.as_slice());
 }
 
 // Sends `frame` and prints the reply.
-fn told(in label: Str, in frame: Slice[u8]) eff [Ffi[StdFs], Ffi[RunHost]] {
+fn told(in label: Str, in frame: Slice[u8]) eff [Fs, Stdio, Ffi[RunHost]] {
     let reply = exchange(in frame);
     hex(in label, in reply.as_slice());
 }
@@ -181,7 +185,7 @@ fn bind_frame(library: u32, check: u8, in symbol: Str) -> ChunkSeq[u8] {
 }
 
 // Binds `symbol` of the library `library` and answers its index.
-fn bound(library: u32, in symbol: Str) -> u64 eff [Ffi[StdFs], Ffi[RunHost]] {
+fn bound(library: u32, in symbol: Str) -> u64 eff [Fs, Stdio, Ffi[RunHost]] {
     let frame = bind_frame(library, 1, in symbol);
     let reply = exchange(in frame.as_slice());
     hex(in symbol, in reply.as_slice());
@@ -192,7 +196,7 @@ fn raw_of(in reply: ChunkSeq[u8]) -> u64 {
     reply.as_slice().try_read_u64_le(RAW_AT).unwrap_or(0)
 }
 
-fn strings() eff [Ffi[StdFs], Ffi[RunHost]] {
+fn strings() eff [Fs, Stdio, Ffi[RunHost]] {
     let length = bound(0, in "strlen");
     let mut measure = new_call();
     pointer(inout measure, 0);
@@ -289,7 +293,7 @@ fn integer_format(count: u64) -> ChunkSeq[u8] {
 }
 
 // `snprintf` of `count` integers: three to ten argument words.
-fn many_words() eff [Ffi[StdFs], Ffi[RunHost]] {
+fn many_words() eff [Fs, Stdio, Ffi[RunHost]] {
     let print = bound(0, in "snprintf");
     for count in 0..8 {
         let mut made = new_call();
@@ -307,7 +311,7 @@ fn many_words() eff [Ffi[StdFs], Ffi[RunHost]] {
     }
 }
 
-fn addresses() eff [Ffi[StdFs], Ffi[RunHost]] {
+fn addresses() eff [Fs, Stdio, Ffi[RunHost]] {
     let pid = bound(0, in "getpid");
     let lookup = bound(0, in "dlsym");
     let nothing = new_call();
@@ -332,7 +336,7 @@ fn addresses() eff [Ffi[StdFs], Ffi[RunHost]] {
     told(in "forged address", in frame.as_slice());
 }
 
-fn refusals() eff [Ffi[StdFs], Ffi[RunHost]] {
+fn refusals() eff [Fs, Stdio, Ffi[RunHost]] {
     let absent = open_frame(in "vesper_no_such_library", in "/nonexistent-dir");
     told(in "no library", in absent.as_slice());
     let missing = bind_frame(0, 1, in "vesper_no_such_symbol");
@@ -376,7 +380,7 @@ fn refusals() eff [Ffi[StdFs], Ffi[RunHost]] {
 }
 
 // What C prints while standard output is aside lands on standard error.
-fn aside() eff [Ffi[StdFs], Ffi[RunHost]] {
+fn aside() eff [Fs, Stdio, Ffi[RunHost]] {
     let put = bound(0, in "puts");
     let mut early = new_call();
     pointer(inout early, 0);
@@ -401,7 +405,7 @@ fn aside() eff [Ffi[StdFs], Ffi[RunHost]] {
 
 // Opens the library `wasmtime` from the directory the second argument names,
 // and prints the file the host found.
-fn searched() eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost]] {
+fn searched() eff [Fs, Stdio, Env, Ffi[RunHost]] {
     let directory = match arg_bytes(2) {
         Option::Some(word) => word,
         Option::None => ChunkSeq::new[u8](),
@@ -423,7 +427,7 @@ fn searched() eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost]] {
 }
 
 // The arguments, the probe variable and the file the first argument names.
-fn surroundings() eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn surroundings() eff [Fs, Stdio, Env] {
     for i in 0..arg_count() {
         match arg_bytes(i) {
             Option::Some(word) => hex(in "argument", in word.as_slice()),
@@ -448,7 +452,7 @@ fn surroundings() eff [Ffi[StdFs], Ffi[StdEnv]] {
 }
 
 // Whether the first argument is `wanted`.
-fn mode(wanted: Str) -> bool eff [Ffi[StdEnv]] {
+fn mode(wanted: Str) -> bool eff [Env] {
     match arg_bytes(1) {
         Option::Some(word) => word.as_slice().eq(in wanted.as_bytes()),
         Option::None => false,
@@ -456,7 +460,7 @@ fn mode(wanted: Str) -> bool eff [Ffi[StdEnv]] {
 }
 
 // Asks the receipt kernel about an empty receipt.
-fn receipt() eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn receipt() eff [Fs, Stdio, Process] {
     let nothing = ChunkSeq::new[u8]();
     let verdict = match component_receipt_verdict(
         in nothing.as_slice(),
@@ -478,7 +482,11 @@ fn exhaust(depth: u64) -> u64 {
     exhaust(depth +% 1) +% depth
 }
 
-pub fn main() -> i32 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[RunHost]] {
+pub fn main() -> i32 eff [HostEnv, HostFs, HostProcess, Ffi[RunHost]] {
+    with_host_env(|| -> i32 eff [Env, HostFs, HostProcess, Ffi[RunHost]] { with_host_stdio(|| -> i32 eff [Env, Stdio, HostFs, HostProcess, Ffi[RunHost]] { with_host_fs(|| -> i32 eff [Env, Stdio, Fs, HostProcess, Ffi[RunHost]] { with_host_process(|| -> i32 eff [Env, Stdio, Fs, Process, Ffi[RunHost]] { vesper_main_body() }) }) }) })
+}
+
+fn vesper_main_body() -> i32 eff [Fs, Stdio, Env, Process, Ffi[RunHost]] {
     if mode("trap") {
         return wrapping_i32(exhaust(arg_count()));
     }

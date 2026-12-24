@@ -308,7 +308,7 @@ fn release(fd: i32) eff [Ffi[StdFs], Ffi[TufSys]] {
 }
 
 // End the transaction: the exclusive lock is released.
-pub fn store_close(inout store.{lock_fd, usable}: Store) eff [Ffi[StdFs], Ffi[TufSys]] {
+fn host_store_close(inout store.{lock_fd, usable}: Store) eff [Ffi[StdFs], Ffi[TufSys]] {
     if store.lock_fd >= 0 {
         release(store.lock_fd);
         store.lock_fd = -1;
@@ -333,7 +333,7 @@ fn parent_directory(in path: Slice[u8]) -> ChunkSeq[u8] {
 // Explicit initialization; fails if the directory already exists, even if
 // empty. An interrupted initialization never silently becomes fresh state
 // through `store_open`.
-pub fn store_create(in directory: Slice[u8]) -> Result[Store, TufError]
+fn host_store_create(in directory: Slice[u8]) -> Result[Store, TufError]
     eff [Ffi[StdFs], Ffi[TufSys]] {
     let path = match absolute_path(in directory) {
         Result::Ok(p) => p,
@@ -345,13 +345,13 @@ pub fn store_create(in directory: Slice[u8]) -> Result[Store, TufError]
     }
     let mut store = acquire(in path.as_slice(), true)?;
     if os_sync(store.lock_fd, inout err) != 0 {
-        store_close(inout store);
+        host_store_close(inout store);
         return Result::Err(io_failure(err));
     }
     match sync_directory(in path.as_slice()) {
         Result::Ok(_) => {},
         Result::Err(failure) => {
-            store_close(inout store);
+            host_store_close(inout store);
             return Result::Err(failure);
         },
     }
@@ -359,7 +359,7 @@ pub fn store_create(in directory: Slice[u8]) -> Result[Store, TufError]
     match sync_directory(in parent.as_slice()) {
         Result::Ok(_) => {},
         Result::Err(failure) => {
-            store_close(inout store);
+            host_store_close(inout store);
             return Result::Err(failure);
         },
     }
@@ -367,7 +367,7 @@ pub fn store_create(in directory: Slice[u8]) -> Result[Store, TufError]
 }
 
 // Missing lock or checkpoint files are errors, never initialization.
-pub fn store_open(in directory: Slice[u8]) -> Result[Store, TufError]
+fn host_store_open(in directory: Slice[u8]) -> Result[Store, TufError]
     eff [Ffi[StdFs], Ffi[TufSys]] {
     let path = match absolute_path(in directory) {
         Result::Ok(p) => p,
@@ -378,7 +378,7 @@ pub fn store_open(in directory: Slice[u8]) -> Result[Store, TufError]
     match open_private(in state.as_slice(), false) {
         Result::Ok(probe) => os_close(probe),
         Result::Err(failure) => {
-            store_close(inout store);
+            host_store_close(inout store);
             return Result::Err(failure);
         },
     }
@@ -387,7 +387,7 @@ pub fn store_open(in directory: Slice[u8]) -> Result[Store, TufError]
 
 // Decode bounded state; the verifier must validate its binding and its
 // authenticated chain. `None` for a store created and never committed to.
-pub fn store_load(in store: Store, checkpoint_bytes: u64) -> Result[Option[ChunkSeq[u8]], TufError]
+fn host_store_load(in store: Store, checkpoint_bytes: u64) -> Result[Option[ChunkSeq[u8]], TufError]
     eff [Ffi[StdFs], Ffi[TufSys]] {
     if !store.usable {
         return Result::Err(store_text(in "transaction failed; reopen the store"));
@@ -423,7 +423,7 @@ fn temporary_name(pid: u64, counter: u64) -> ChunkSeq[u8] {
 // Atomically replace and sync a verified checkpoint before target bytes
 // are released. A failure while writing makes the store unusable; reopen it
 // to inspect what was recovered. A size failure does not start a write.
-pub fn store_commit(
+fn host_store_commit(
     inout store.{counter, directory, fresh, usable}: Store,
     in wire: Slice[u8],
     checkpoint_bytes: u64,
@@ -483,4 +483,69 @@ pub fn store_commit(
     store.fresh = false;
     store.usable = true;
     Result::Ok(true)
+}
+
+fn host_lstat_owner(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
+    path_owner(in path, inout err)
+}
+
+fn host_realtime_now() -> (u64, u64) eff [Ffi[TufSys]] {
+    let mut ts = ClockTime { sec: 0, nsec: 0 };
+    let _ = TufSys::clock_gettime(TufSys::CLOCK_REALTIME, inout ts);
+    (ts.sec, ts.nsec)
+}
+
+pub effect TufOs {
+    fn store_close(inout store.{lock_fd, usable}: Store) -> Unit;
+    fn store_create(in directory: Slice[u8]) -> Result[Store, TufError];
+    fn store_open(in directory: Slice[u8]) -> Result[Store, TufError];
+    fn store_load(in store: Store, checkpoint_bytes: u64) -> Result[Option[ChunkSeq[u8]], TufError];
+    fn store_commit(inout store.{counter, directory, fresh, usable}: Store, in wire: Slice[u8], checkpoint_bytes: u64) -> Result[bool, TufError];
+    fn lstat_owner(in path: Slice[u8], inout err: u64) -> u64;
+    fn realtime_now() -> (u64, u64);
+}
+
+pub effect alias HostTufOs = Ffi[StdFs] + Ffi[TufSys];
+
+pub fn store_close(inout store.{lock_fd, usable}: Store) eff [TufOs] {
+    TufOs::store_close()
+}
+
+pub fn store_create(in directory: Slice[u8]) -> Result[Store, TufError] eff [TufOs] {
+    TufOs::store_create(in directory)
+}
+
+pub fn store_open(in directory: Slice[u8]) -> Result[Store, TufError] eff [TufOs] {
+    TufOs::store_open(in directory)
+}
+
+pub fn store_load(in store: Store, checkpoint_bytes: u64) -> Result[Option[ChunkSeq[u8]], TufError] eff [TufOs] {
+    TufOs::store_load(in store, checkpoint_bytes)
+}
+
+pub fn store_commit(inout store.{counter, directory, fresh, usable}: Store, in wire: Slice[u8], checkpoint_bytes: u64) -> Result[bool, TufError] eff [TufOs] {
+    TufOs::store_commit(in wire, checkpoint_bytes)
+}
+
+pub fn lstat_owner(in path: Slice[u8], inout err: u64) -> u64 eff [TufOs] {
+    TufOs::lstat_owner(in path, inout err)
+}
+
+pub fn realtime_now() -> (u64, u64) eff [TufOs] {
+    TufOs::realtime_now()
+}
+
+pub fn with_host_tuf_os[T, e](inout task: fn() -> T eff [TufOs, e]) -> T eff [HostTufOs, e] {
+    handle TufOs in {
+        task()
+    } with {
+        return v => v,
+        store_close(resume) => resume(host_store_close()),
+        store_create(directory, resume) => resume(host_store_create(in directory)),
+        store_open(directory, resume) => resume(host_store_open(in directory)),
+        store_load(store, checkpoint_bytes, resume) => resume(host_store_load(in store, checkpoint_bytes)),
+        store_commit(wire, checkpoint_bytes, resume) => resume(host_store_commit(in wire, checkpoint_bytes)),
+        lstat_owner(path, err, resume) => resume(host_lstat_owner(in path, inout err)),
+        realtime_now(resume) => resume(host_realtime_now()),
+    }
 }
