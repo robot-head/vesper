@@ -7,7 +7,7 @@ import {
   someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput,
 } from './vesper-runtime.js';
 import {
-  indexProgram, inferOwnershipMode, consumeBox, captureSnapshot, formatMacroVarName,
+  indexProgram, inferOwnershipMode, consumeBox, captureSnapshot,
 } from './vesper-heap.js';
 import { tryCallBuiltinPath, tryCallBuiltinMethod } from './vesper-builtins.js';
 
@@ -89,8 +89,6 @@ export class Tracer {
     this.fuel = 0;
     this.recording = true;
     this.lastHeapNote = '';
-    this.currentMeta = null;
-    this.currentIsMacroStep = false;
 
     this.structs = new Map();
     this.enums = new Map();
@@ -516,18 +514,6 @@ export class Tracer {
   }
 
   execStmt(st, frame) {
-    const prevMeta = this.currentMeta;
-    if (st?.expLine || st?.expansionId) {
-      this.currentMeta = { expLine: st.expLine || st.line, expansionId: st.expansionId || prevMeta?.expansionId || null, sugarName: st.sugarName || prevMeta?.sugarName || null, sugarCallLine: st.sugarCallLine || prevMeta?.sugarCallLine || null };
-    }
-    try {
-      return this._execStmtInner(st, frame);
-    } finally {
-      this.currentMeta = prevMeta;
-    }
-  }
-
-  _execStmtInner(st, frame) {
     this.tick();
     if (st.kind === 'let') {
       if (st.isUninit) {
@@ -546,24 +532,19 @@ export class Tracer {
         throw new Error(`Line ${st.line}: refutable let pattern did not match`);
       }
       const names = [];
-      let allHygienic = true;
       for (const [name, info] of matched) {
         this.defineBinding(frame, name, info.value, {
           ty: st.ty, isMut: st.isMut || info.isMut, isGhost: st.isGhost,
         });
-        names.push(name);
-        if (!name.startsWith("__hyg_") && !name.startsWith("__arg_")) allHygienic = false;
+        if (!name.startsWith('__hyg_') && !name.startsWith('__arg_')) names.push(name);
       }
       if (names.length) {
         const summary = names.map(n => {
           const b = frame.bindings.get(n);
-          const disp = formatMacroVarName(n);
-          const badge = b.ownership === "ghost" ? " [ghost @0]" : b.ownership === "linear" ? " [linear]" : "";
-          return `${disp}${badge} = ${formatOutput(b.value, this.heap)}`;
-        }).join(", ");
-        this.currentIsMacroStep = allHygienic;
-        this.record(st.line, "let", `Bound ${summary}`);
-        this.currentIsMacroStep = false;
+          const badge = b.ownership === 'ghost' ? ' [ghost @0]' : b.ownership === 'linear' ? ' [linear]' : '';
+          return `${n}${badge} = ${formatOutput(b.value, this.heap)}`;
+        }).join(', ');
+        this.record(st.line, 'let', `Bound ${summary}`);
       }
       return mkUnit();
     }
@@ -589,18 +570,6 @@ export class Tracer {
   evalExpr(expr, frame) {
     this.tick();
     if (!expr) return mkUnit();
-    const prevMeta = this.currentMeta;
-    if (expr.expLine || expr.expansionId) {
-      this.currentMeta = { expLine: expr.expLine || expr.line, expansionId: expr.expansionId || prevMeta?.expansionId || null, sugarName: expr.sugarName || prevMeta?.sugarName || null, sugarCallLine: expr.sugarCallLine || prevMeta?.sugarCallLine || null };
-    }
-    try {
-      return this._evalExprInner(expr, frame);
-    } finally {
-      this.currentMeta = prevMeta;
-    }
-  }
-
-  _evalExprInner(expr, frame) {
 
     switch (expr.kind) {
       case 'int': return mkInt(expr.value, expr.intType);
@@ -661,12 +630,12 @@ export class Tracer {
       }
 
       case 'match': {
+        const place = expr.isInout ? this.resolvePlace(expr.scrut, frame) : null;
         const isScrutBorrow = expr.isInout || (
           expr.scrut.kind === 'path' && expr.scrut.segs.length === 1 &&
           ['in', 'inout'].includes(this.findBinding(frame, expr.scrut.segs[0])?.binding.passMode)
         );
-        const place = isScrutBorrow ? this.resolvePlace(expr.scrut, frame) : null;
-        const scrut = place ? place.get() : this.evalArgValue(expr.scrut, frame, 'sink');
+        const scrut = place ? place.get() : this.evalArgValue(expr.scrut, frame, isScrutBorrow ? 'in' : 'sink');
         for (const arm of expr.arms) {
           const matched = new Map();
           if (this.matchPattern(arm.pat, scrut, matched, { isBorrow: isScrutBorrow, place })) {
@@ -1596,8 +1565,6 @@ export function traceProgram(source, options = {}) {
         ok: true,
         mode: 'inspect',
         declarations,
-        expandedSource: ast.expandedSource || null,
-        expansionSites: ast.expansionSites || [],
         entries: [],
         steps: [],
         output: '',
@@ -1628,8 +1595,6 @@ export function traceProgram(source, options = {}) {
       entry: entry.name,
       entries: entries.map(e => ({ name: e.name, label: e.label, kind: e.kind })),
       declarations,
-      expandedSource: ast.expandedSource || null,
-      expansionSites: ast.expansionSites || [],
       steps: tracer.steps,
       output,
     };

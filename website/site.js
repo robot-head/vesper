@@ -1,7 +1,6 @@
 import { createRunner } from './tour-client.js';
 import { bindFormatting } from './editor-format.js';
 import { attachDebugger } from './debugger-ui.js';
-import { mountExplorers } from './explorers-ui.js';
 
 const paths = {
   menu: 'M3 6h18M3 12h18M3 18h18',
@@ -798,5 +797,3 @@ document.addEventListener('keydown', event => {
     }
   }
 });
-
-if (one('[data-vesper-explorers]')) mountExplorers(document, request);
