@@ -54,12 +54,13 @@ use self::ast::{
     call_arg_mode_word,
     lent_function_type,
 };
+use self::captured_handlers::{NamedClosure, first_named, named_closures};
 use self::lower::{
     L,
     closure_free_names,
     closure_written_names,
+    collecting_names_new,
     expression_nodes,
-    free_names_new,
     free_pattern,
 };
 
@@ -141,7 +142,7 @@ fn nodes_of(in l: L, root: u64) -> ChunkSeq[u64] {
 
 // The names `f`'s parameters and patterns bind.
 fn bound_names(in l: L, f: FnR) -> ChunkSeq[u32] {
-    let mut state = free_names_new();
+    let mut state = collecting_names_new();
     let nodes = nodes_of(in l, f.body);
     for n in 0..nodes.len() {
         let node = l.ast.ex(u64_at(in nodes, n));
@@ -498,7 +499,7 @@ fn binding_type(inout l: L, f: FnR, name: u32) -> u32 {
             if l.ast.x(item) != 1 {
                 continue;
             }
-            let mut state = free_names_new();
+            let mut state = collecting_names_new();
             free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
             if state.bound_trail.len() == 1 && u32_at(in state.bound_trail, 0) == name {
                 return expr_known_type(
@@ -916,6 +917,9 @@ fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -
             bindings = inc(bindings);
         }
     }
+    if bindings != 1 {
+        return none;
+    }
     let nodes = nodes_of(in l, f.body);
     let mut uses: u64 = 0;
     let mut found = none;
@@ -934,18 +938,14 @@ fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -
             if l.ast.x(item) != 1 || l.ast.ex(value).kind != kind {
                 continue;
             }
-            let mut state = free_names_new();
+            let mut state = collecting_names_new();
             free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
             if state.bound_trail.len() == 1 && u32_at(in state.bound_trail, 0) == name {
                 found = Bound { block: id, item: i, literal: value };
             }
         }
     }
-    if bindings == 1 && uses == 1 {
-        found
-    } else {
-        none
-    }
+    if uses == 1 { found } else { none }
 }
 
 // Whether the expression `id` comes after statement `item` of the block
@@ -1032,13 +1032,26 @@ fn writes_a_copy(inout l: L, f: FnR, literal: u64, in captures: Slice[Capture]) 
 
 // Builds the closure passed as argument `k` of the call at `id`, in function
 // `from`, into its callee, when the callee cannot expand it.
-fn specialize_argument(inout l: L, from: FnR, id: u64, k: u64, in locals: ChunkSeq[u32]) {
+//
+// `closures` are those the `let`s of `from` bind before any call is rewritten.
+// Rewriting binds no more, so another name holds none.
+fn specialize_argument(
+    inout l: L,
+    from: FnR,
+    id: u64,
+    k: u64,
+    in locals: ChunkSeq[u32],
+    in closures: Slice[NamedClosure],
+) {
     resolve_alias(inout l, from, id, in locals);
     let node = l.ast.ex(id);
     let mut value = call_arg_value(in l, node, k);
     let mut statement = Bound { block: NONE64, item: 0, literal: NONE64 };
     let passed = l.ast.ex(value);
     if passed.kind == X_NAME {
+        if first_named(in closures, n32(passed.a)) == NONE64 {
+            return;
+        }
         statement = bound_value(in l, from, n32(passed.a), in locals, X_CLOSURE);
         value = statement.literal;
     }
@@ -1124,6 +1137,7 @@ pub fn specialize_closures(inout l: L) {
         }
         let nodes = nodes_of(in l, f.body);
         let locals = bound_names(in l, f);
+        let closures = named_closures(in l, in nodes);
         // Innermost first: a rewritten call inside a closure adds to what that
         // closure captures.
         let mut n = nodes.len();
@@ -1137,7 +1151,7 @@ pub fn specialize_closures(inout l: L) {
             let mut k = node.n;
             while k > 0 {
                 k = k -% 1;
-                specialize_argument(inout l, f, id, k, in locals);
+                specialize_argument(inout l, f, id, k, in locals, in closures.as_slice());
             }
         }
     }
