@@ -7,11 +7,12 @@
 use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-data::types::default_type;
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
-use @vesper/library-ir::drops::{AbortDrop, BoxPath, box_paths, fail_exit_drops};
+use @vesper/library-ir::drops::{AbortDrop, BoxPath, Lending, box_paths, fail_exit_drops};
 use @vesper/place-ir::{FnRow, Program};
-use @vesper/place-ir::codes::{OPTIONAL_DROP, drop_kind};
+use @vesper/place-ir::codes::{OPTIONAL_DROP, Op, drop_kind};
 use super::Gen;
 use super::body::Header;
+use super::handlers::closure_graph_of;
 
 const SLOT_TABLES: u64 = 2;
 const TRAILER_TABLES: u64 = 5;
@@ -293,6 +294,36 @@ impl Gen {
         schedule.releases = kept;
     }
 
+    // How the closure literal whose graph is being planned holds what it
+    // captures, as its call tells: a `sink` function parameter owns it, an
+    // `in` one borrows it. `Unknown` for every other graph.
+    fn capture_lending(inout self) -> u8 {
+        for owner in 0..self.program.fn_count() {
+            let f = self.program.function(owner);
+            for bi in 0..f.bc {
+                let row = self.program.block(add(f.b0, bi));
+                for ii in 0..row.ic {
+                    let x = add(row.i0, ii);
+                    let i = self.program.inst(x);
+                    if i.op != Op::Closure
+                        || closure_graph_of(in self.program, in self.ctx.names, x) != self.fi
+                    {
+                        continue;
+                    }
+                    let made = widen_u64(i.dest);
+                    if self.body_sunk_value(f, made) {
+                        return Lending::Owned;
+                    }
+                    if self.body_lent_value(f, made) {
+                        return Lending::Lent;
+                    }
+                    return Lending::Unknown;
+                }
+            }
+        }
+        Lending::Unknown
+    }
+
     fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: Schedule) -> bool {
         if f.tn != 0 && !self.program.trailer_plain(f) {
             let (valid, _, decoded) = decode_releases(in self.program, f, true);
@@ -316,9 +347,11 @@ impl Gen {
             // before its failure exits too.
             let strict = leaf || has_required(in schedule);
             let mut drops = ChunkSeq::new[AbortDrop]();
+            let lending = self.capture_lending();
             if fail_exit_drops(
                 in self.program,
                 self.fi,
+                lending,
                 inout self.ctx.names,
                 inout self.ctx.types,
                 in self.ctx.world,

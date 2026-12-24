@@ -833,6 +833,46 @@ fn is_lent_callback_type(in ck: Ck, ty: u32) -> bool {
     node.kind == TyKind::Fn && node.mode != TyMode::Copy
 }
 
+// Whether the closure `literal` is written for a `sink` parameter whose
+// function type is not `copy`. A call consumes such a value (§4.2), so the
+// body runs at most once and may move what it captures.
+fn called_once(in ck: Ck, literal: u32) -> bool {
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        if ck.ex_kind(id) != E_CALL {
+            continue;
+        }
+        let call = ck.ex(id);
+        for k in 0..widen_u64(call.n) {
+            if arg_at(in ck, widen_u64(call.a) +% k).expr != literal {
+                continue;
+            }
+            let callee = ck.ex(call.x);
+            let mut f = NONE32;
+            // A method's receiver is its first parameter.
+            let mut at = k;
+            if callee.kind == E_NAME && ex_site(in ck, call.x) == NONE64 {
+                f = fn_index(in ck, callee.x);
+            } else if callee.kind == E_FIELD {
+                f = method_fn(in ck, ex_type(in ck, callee.x), callee.y);
+                at = k +% 1;
+            }
+            if f == NONE32 || param_pass(in ck, f, at) != P_SINK {
+                return false;
+            }
+            let param = ck.param(widen_u64(ck.fsig(f).param_start) +% at);
+            return param.ty != NONE32 && is_lent_callback_type(in ck, param.ty);
+        }
+    }
+    false
+}
+
+// Whether the expression `id`, a loop or a closure, can run its body again.
+fn may_run_again(in ck: Ck, id: u32) -> bool {
+    let kind = ck.ex_kind(id);
+    kind == E_LOOP || kind == E_FOR || kind == E_CLOSURE && !called_once(in ck, id)
+}
+
 fn lent_argument_call(in ck: Ck, argument: u32) -> u32 {
     lent_argument(in ck, argument).call
 }
@@ -5718,7 +5758,7 @@ fn move_blocked(
         if loops
             && !terminal
             && !iterable
-            && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
+            && may_run_again(in ck, wrapping_u32(i))
             && !bound_inside(in ck, root, site, around.start, around.end)
             && (around.kind == E_CLOSURE || !leaves_loop(in ck, e, wrapping_u32(i)))
         {
@@ -5745,7 +5785,7 @@ fn moving_loops(in ck: Ck, e: u32, root: u32) -> ChunkSeq[u32] {
         // The bounds of a `for` are evaluated once, before its body repeats.
         let in_body = around.kind != E_FOR || within_body(in ck, around, moved);
         if in_body
-            && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
+            && may_run_again(in ck, wrapping_u32(i))
             && !bound_inside(in ck, root, site, around.start, around.end)
             && (around.kind == E_CLOSURE || !leaves_loop(in ck, e, wrapping_u32(i)))
         {

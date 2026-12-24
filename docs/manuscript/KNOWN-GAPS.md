@@ -82,9 +82,13 @@ that only one module declares, and a module that declares or imports one of the
 hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
 it a function resets the heap only when no argument can hold a hole or a
 callback and it performs no effect but `Fail` and host effects. A `reuse_hole`
-or `open_hole` body that captures a `Box` or another non-copy value builds only
-for `wasm32-wasip2`: `vesper run`, a native build and a single-file `vesper check`
-refuse it, as they do any callback that captures one (#9486).
+or `open_hole` body, like any closure written at a call for a `sink` function
+parameter, may capture a `Box` or a value that holds one. A native build takes
+such a closure only when the function that receives it cannot fail and calls it,
+or passes it on to a function that does, before it branches, since a closure
+that is never called would not free what it owns. It refuses a closure that
+captures any other value that owns memory, and one bound to a local that
+captures such a value (#9486).
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 

@@ -2673,6 +2673,19 @@ impl Gen {
             && !contains_function(inout self.ctx.types, in self.ctx.world, ty)
     }
 
+    // Whether a closure written at a call may capture a value of type `t`,
+    // taken `pass`, that owns memory: the word or address the local holds.
+    // A closure lent to an `in` function parameter borrows it. One written
+    // for a `sink` parameter owns it, so its graph moves or frees it and the
+    // frame does not; a call consumes the closure, so the graph runs once.
+    fn body_call_capture(inout self, t: u32, pass: u64) -> bool {
+        let ty = default_type(inout self.ctx.types, t);
+        pass == PASS_SINK
+            && self.body_lane(ty) != 0
+            && self.body_owns_memory(ty)
+            && !contains_function(inout self.ctx.types, in self.ctx.world, ty)
+    }
+
     // A nested graph runs in this same native frame. A copy aggregate is
     // represented by a pointer to its frame storage, just like a handler
     // result. Keep owning data, captured function values and borrows out
@@ -3124,6 +3137,9 @@ impl Gen {
         extra.push(x);
         extra.push(captured);
         let aliases = inc(i.a);
+        let made = widen_u64(i.dest);
+        let owns = self.body_sunk_value(self.program.function(self.fi), made);
+        let lends = self.body_lent_value(self.program.function(self.fi), made);
         for k in 0..captured {
             let name = u64_at(in ch.params, k);
             let mut outer = NONE64;
@@ -3156,6 +3172,9 @@ impl Gen {
                     u64_at(in ch.ppass, k),
                 )
                     && self.body_closure_holds(self.program.function(self.fi), x, outer))
+                && !(self.body_call_capture(local_ty, u64_at(in ch.ppass, k))
+                    && (lends && !self.body_moved_out(self.program.function(fi), name)
+                        || owns && self.body_closure_takes(i, outer)))
             {
                 return false;
             }
@@ -3221,6 +3240,9 @@ impl Gen {
                                 ty,
                                 u64_at(in ch.ppass, k),
                             )
+                            // The literal's own plan (`body_closure`)
+                        // holds the capture to its call.
+                        || self.body_call_capture(ty, u64_at(in ch.ppass, k))
                     } else {
                         self.body_inline_type(ty)
                     }
@@ -12153,7 +12175,7 @@ impl Gen {
     // root, path and pass), which moves it out.
     // Whether the value `v` of graph `f` is only lent (§4.2): called, or passed
     // to a function-typed `in` parameter, which the callee cannot keep.
-    fn body_lent_value(inout self, f: FnRow, v: u64) -> bool {
+    pub fn body_lent_value(inout self, f: FnRow, v: u64) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
@@ -12185,6 +12207,101 @@ impl Gen {
                     }
                     let param = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
                     return self.ctx.types.node(param).kind == TyKind::Fn;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether the closure literal `i` moves the local `outer` in, as its list
+    // of moves says: the frame then frees nothing of it.
+    fn body_closure_takes(in self, i: InstRow, outer: u64) -> bool {
+        let aliases = inc(i.a);
+        let n_aliases = self.program.op(aliases);
+        if add(CLOSURE_HEADER_WORDS, n_aliases *% ALIAS_PAIR_WORDS) >= widen_u64(i.n) {
+            return false;
+        }
+        let moves_at = add(inc(aliases), n_aliases *% ALIAS_PAIR_WORDS);
+        for k in 0..self.program.op(moves_at) {
+            if self.program.op(add(inc(moves_at), k *% ALIAS_PAIR_WORDS)) == outer {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether the value `v` of graph `f` is passed to a `sink` function
+    // parameter of a function that always runs it (`body_runs_param`).
+    pub fn body_sunk_value(inout self, f: FnRow, v: u64) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Call {
+                    continue;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    if self.program.op(inc(at)) != v {
+                        continue;
+                    }
+                    if self.program.op(at) != PASS_SINK {
+                        return false;
+                    }
+                    let callee = self.body_function(n32(self.program.op(i.a)));
+                    if callee == NONE64 {
+                        return false;
+                    }
+                    let ch = self.body_header(self.program.function(callee));
+                    if k >= ch.pty.len() || u64_at(in ch.ppass, k) != PASS_SINK {
+                        return false;
+                    }
+                    let param = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+                    return self.ctx.types.node(param).kind == TyKind::Fn
+                        && self.body_runs_param(callee, u64_at(in ch.params, k), 0);
+                }
+            }
+        }
+        false
+    }
+
+    // Whether function `fi` always runs its function parameter `name`: it
+    // calls it, or hands it to a function that does, in its entry block, and
+    // cannot fail first. A closure that owns memory and is never run would
+    // leak what it captured.
+    fn body_runs_param(inout self, fi: u64, name: u64, depth: u64) -> bool {
+        if depth >= INLINE_CALL_DEPTH {
+            return false;
+        }
+        let f = self.program.function(fi);
+        let ch = self.body_header(f);
+        if !ch.fails.is_empty() || f.bc == 0 {
+            return false;
+        }
+        let row = self.program.block(f.b0);
+        let mut held = NONE64;
+        for ii in 0..row.ic {
+            let i = self.program.inst(add(row.i0, ii));
+            if i.op == Op::Read && self.program.op(i.a) == name {
+                held = widen_u64(i.dest);
+            } else if i.op == Op::Indirect && self.program.op(i.a) == held {
+                return true;
+            } else if i.op == Op::Call {
+                if self.program.op(i.a) == name {
+                    return true;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    if self.program.op(inc(at)) != held {
+                        continue;
+                    }
+                    let callee = self.body_function(n32(self.program.op(i.a)));
+                    if callee == NONE64 {
+                        return false;
+                    }
+                    let inner = self.body_header(self.program.function(callee));
+                    return k < inner.params.len()
+                        && self.body_runs_param(callee, u64_at(in inner.params, k), inc(depth));
                 }
             }
         }
