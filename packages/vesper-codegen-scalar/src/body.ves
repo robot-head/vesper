@@ -6319,7 +6319,9 @@ impl Gen {
             return false;
         }
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(owned_ty, 0));
-        !type_needs_drop(inout self.ctx, elem)
+        // A sequence owns its `Box` elements, so freeing its handle alone
+        // would leak them.
+        !type_needs_drop(inout self.ctx, elem) && !self.is_box(elem)
     }
 
     fn body_write(
@@ -9063,7 +9065,7 @@ impl Gen {
         if chunk && n == 1 && self.ctx.names.spells(label, in POP_LABEL.as_bytes()) {
             // `pop` with the `Option` built in memory (#4621): the same
             // test and element load, then `seq_option`'s storage.
-            let (word_stride, word_lane) = self.body_loaded_elem(receiver, false);
+            let (word_stride, word_lane) = self.body_popped_elem(receiver);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let mut stride = word_stride;
             let mut lane = word_lane;
@@ -10142,6 +10144,17 @@ impl Gen {
         self.body_elem_lane(receiver, allow_wide)
     }
 
+    // `body_loaded_elem` of an element `pop` moves out: a `Box` is also one
+    // word, its block's address, and the result owns it.
+    fn body_popped_elem(inout self, receiver: u32) -> (u64, u64) {
+        let (stride, lane) = self.body_loaded_elem(receiver, false);
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        if stride == 0 && self.is_box(elem) && !self.body_box_dyn(elem) {
+            return (STRIDE_WORD, LANE_I64);
+        }
+        (stride, lane)
+    }
+
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
         self.body_elem_lane(receiver, false)
     }
@@ -10211,10 +10224,9 @@ impl Gen {
         let lane = self.body_lane(elem);
         // A struct or enum payload (generic ones included) is copied whole.
         let product = lane == LANE_PRODUCT && kept == 0;
-        if en.kind != TyKind::Named
-            || (en.n != 0 && !product && !self.body_seq_type(elem))
-            || en.name != elem_name
-        {
+        // A popped `Box` is one word, as an inner sequence is.
+        let handle = self.body_seq_type(elem) || (self.is_box(elem) && !self.body_box_dyn(elem));
+        if en.kind != TyKind::Named || (en.n != 0 && !product && !handle) || en.name != elem_name {
             return false;
         }
         if kept != 0 && (kept != OPTION_WORDS || lane != LANE_I64) {
@@ -10308,7 +10320,11 @@ impl Gen {
             return false;
         }
         let ops_s = self.ops;
-        let (stride, lane) = self.body_loaded_elem(receiver, false);
+        let (stride, lane) = if form == SEQ_POP {
+            self.body_popped_elem(receiver)
+        } else {
+            self.body_loaded_elem(receiver, false)
+        };
         if stride == 0 || lane != LANE_I64 {
             return false;
         }
