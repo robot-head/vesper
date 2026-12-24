@@ -82,6 +82,7 @@ use @vesper/check-data::world::{
     packed_option_witness,
     set_by_symbol,
 };
+use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW};
 use self::floats::{float_call, float_unary_conversion, retype_float_literal, to_bits_method};
 use self::handler_groups::assign_group;
 use self::handlers::{handle_expr, mark_unknown, observe_tail, rows_differ, write_rows};
@@ -243,6 +244,8 @@ const FNCAP_PREFIX: Str = "$fncap:";
 const LATENT_PREFIX: Str = "$latent:";
 // The prefix of a `.vsys` operation the Bridge lowering declares.
 const FOREIGN_OPERATION_PREFIX: Str = "Ffi$";
+// What separates a library's name from its operation's.
+const OPERATION_SEPARATOR: Str = "::";
 // The built-in capability effects (`capability_effects::Capability`) and
 // `Isa`.
 const CONST_TIME_EFFECT: Str = "ConstTime";
@@ -798,9 +801,9 @@ pub copy struct CheckedFunction {
 // Expressions are in postorder, and generated spans can be out of source
 // order. These bounds reject entire blocks without assuming monotonicity.
 const EXPR_BLOCK_SIZE: u64 = 128;
-// The expressions of a group of blocks, whose bounds reject all of them.
-const EXPR_GROUP_BLOCKS: u64 = 128;
-const EXPR_GROUP_SIZE: u64 = EXPR_BLOCK_SIZE * EXPR_GROUP_BLOCKS;
+// The expressions of one run of 64 blocks. A search rules out whole runs before
+// it reads a block's bounds, which keeps one search short in a large module.
+const EXPR_RUN_SIZE: u64 = 8192;
 
 pub copy struct ExprBounds {
     min_start: u64,
@@ -826,7 +829,8 @@ pub struct Ck {
     field_parents: IdSlots,
     callee_calls: IdSlots,
     ex_bounds: ChunkSeq[ExprBounds],
-    ex_group_bounds: ChunkSeq[ExprBounds],
+    // The bounds of each run of `EXPR_RUN_SIZE` expressions.
+    ex_runs: ChunkSeq[ExprBounds],
     // The last expression of each function's body, in the input's order.
     body_ends: ChunkSeq[u32],
     // Built once typing is done (`index_uses`).
@@ -1218,7 +1222,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         field_parents: copy_ids(in ck.field_parents),
         callee_calls: copy_ids(in ck.callee_calls),
         ex_bounds: expr_bounds_rows_clone(in ck.ex_bounds.as_slice()),
-        ex_group_bounds: expr_bounds_rows_clone(in ck.ex_group_bounds.as_slice()),
+        ex_runs: expr_bounds_rows_clone(in ck.ex_runs.as_slice()),
         body_ends: copy_seq[u32](in ck.body_ends),
         pages: ExprPages {
             heads: copy_seq[u32](in ck.pages.heads),
@@ -1705,7 +1709,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         field_parents: empty_ids(0),
         callee_calls: empty_ids(0),
         ex_bounds: ChunkSeq::new[ExprBounds](),
-        ex_group_bounds: ChunkSeq::new[ExprBounds](),
+        ex_runs: ChunkSeq::new[ExprBounds](),
         body_ends: ChunkSeq::new[u32](),
         pages: expr_pages_new(),
         kids: ChunkSeq::new[u32](),
@@ -1874,6 +1878,44 @@ fn pats_dummy() -> Pats {
     pats_new(inout names)
 }
 
+// Whether no expression within `bounds` contains `lo..hi` (`enclosing`), or
+// lies inside it.
+fn rules_out(bounds: ExprBounds, lo: u64, hi: u64, enclosing: bool) -> bool {
+    if enclosing {
+        bounds.min_start > lo || bounds.max_end < hi
+    } else {
+        bounds.max_start < lo || bounds.min_end > hi
+    }
+}
+
+// Widens the bounds at `at` of `rows` to hold `ex`, adding them when `ex` is
+// the first expression there.
+fn widen_bounds(inout rows: ChunkSeq[ExprBounds], at: u64, in ex: Ex) {
+    if let Option::Some(bounds) = rows.try_get(at) {
+        let mut updated = bounds;
+        if ex.start < updated.min_start {
+            updated.min_start = ex.start;
+        }
+        if ex.end > updated.max_end {
+            updated.max_end = ex.end;
+        }
+        if ex.start > updated.max_start {
+            updated.max_start = ex.start;
+        }
+        if ex.end < updated.min_end {
+            updated.min_end = ex.end;
+        }
+        let _ = rows.try_set(at, updated);
+    } else {
+        rows.push(ExprBounds {
+            min_start: ex.start,
+            max_end: ex.end,
+            max_start: ex.start,
+            min_end: ex.end,
+        });
+    }
+}
+
 // ----- decoding --------------------------------------------------------------
 
 impl Ck {
@@ -1913,6 +1955,16 @@ impl Ck {
         }
         walk.at = inc(at);
         Option::Some(at)
+    }
+
+    // The next expression from `from` on that is contained in lo..hi, or
+    // exs.len().
+    pub fn next_inside(in self, from: u64, lo: u64, hi: u64) -> u64 {
+        let mut walk = self.inside(lo, hi);
+        if walk.at < from {
+            walk.at = from;
+        }
+        self.step_inside(inout walk).unwrap_or(self.exs.len())
     }
 
     // The expressions that can hold the expression `e` as an operand run from
@@ -1985,17 +2037,17 @@ impl Ck {
             if at >= limit {
                 break;
             }
-            if at % EXPR_GROUP_SIZE == 0 {
-                if let Option::Some(bounds) = self.ex_group_bounds.try_get(at / EXPR_GROUP_SIZE) {
-                    if bounds_reject(bounds, lo, hi, enclosing) {
-                        at = add(at, EXPR_GROUP_SIZE);
+            if at % EXPR_RUN_SIZE == 0 {
+                if let Option::Some(bounds) = self.ex_runs.try_get(at / EXPR_RUN_SIZE) {
+                    if rules_out(bounds, lo, hi, enclosing) {
+                        at = add(at, EXPR_RUN_SIZE);
                         continue;
                     }
                 }
             }
             if at % EXPR_BLOCK_SIZE == 0 {
                 if let Option::Some(bounds) = self.ex_bounds.try_get(at / EXPR_BLOCK_SIZE) {
-                    if bounds_reject(bounds, lo, hi, enclosing) {
+                    if rules_out(bounds, lo, hi, enclosing) {
                         at = add(at, EXPR_BLOCK_SIZE);
                         continue;
                     }
@@ -2261,43 +2313,10 @@ fn index_pages(in exs: Slice[Ex]) -> ExprPages {
     pages
 }
 
-// Whether no expression within `bounds` encloses `lo..hi`, or without
-// `enclosing`, is inside it.
-fn bounds_reject(bounds: ExprBounds, lo: u64, hi: u64, enclosing: bool) -> bool {
-    if enclosing {
-        bounds.min_start > lo || bounds.max_end < hi
-    } else {
-        bounds.max_start < lo || bounds.min_end > hi
-    }
-}
-
-// Extends the bounds of block `block`, the last one or the one after it, by
-// the expression at `start..end`.
-fn extend_bounds(inout rows: ChunkSeq[ExprBounds], block: u64, start: u64, end: u64) {
-    if let Option::Some(bounds) = rows.try_get(block) {
-        let mut updated = bounds;
-        if start < updated.min_start {
-            updated.min_start = start;
-        }
-        if end > updated.max_end {
-            updated.max_end = end;
-        }
-        if start > updated.max_start {
-            updated.max_start = start;
-        }
-        if end < updated.min_end {
-            updated.min_end = end;
-        }
-        let _ = rows.try_set(block, updated);
-    } else {
-        rows.push(ExprBounds { min_start: start, max_end: end, max_start: start, min_end: end });
-    }
-}
-
 fn push_ex(
     inout ck.{
         ex_bounds,
-        ex_group_bounds,
+        ex_runs,
         ex_sites,
         ex_types,
         exs,
@@ -2309,8 +2328,8 @@ fn push_ex(
     ex: Ex,
 ) -> u32 {
     let id = n32(ck.exs.len());
-    extend_bounds(inout ck.ex_bounds, w(id) / EXPR_BLOCK_SIZE, ex.start, ex.end);
-    extend_bounds(inout ck.ex_group_bounds, w(id) / EXPR_GROUP_SIZE, ex.start, ex.end);
+    widen_bounds(inout ck.ex_bounds, w(id) / EXPR_BLOCK_SIZE, in ex);
+    widen_bounds(inout ck.ex_runs, w(id) / EXPR_RUN_SIZE, in ex);
     ck.exs.push(ex);
     ck.ex_types.push(NONE32);
     push_id(inout ck.field_base_types, Option::None);
@@ -9404,7 +9423,14 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     let bind_index = lookup(in ck, root);
     if bind_index == NONE32 {
-        ck.skip = true;
+        // Typing the target reports a name nothing declares.
+        let reported = ck.r#out.len();
+        let _ = expr(inout ck, ex.x);
+        if ck.r#out.len() == reported {
+            ck.skip = true;
+        } else if !ck.skip {
+            let _ = expr(inout ck, ex.z);
+        }
         return hole;
     }
     let root_ty = binding(in ck, bind_index).ty;
@@ -9924,6 +9950,37 @@ fn is_foreign_operation(in ck: Ck, name: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout text);
     starts_with(in text, FOREIGN_OPERATION_PREFIX)
+}
+
+// Whether `name` is an operation that reads a `sys module` resource's carrier:
+// it copies the handle's word and calls no C, so a call of it performs
+// nothing. The Bridge lowering refuses any other function so named.
+fn is_carrier_read(in ck: Ck, name: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    if !starts_with(in text, FOREIGN_OPERATION_PREFIX) {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at < text.len() && !matches_at(in text, at, OPERATION_SEPARATOR) {
+        at = inc(at);
+    }
+    let operation = add(at, OPERATION_SEPARATOR.as_bytes().len());
+    matches_at(in text, operation, CARRIER_RAW) || matches_at(in text, operation, CARRIER_INTO)
+}
+
+// Whether `text` holds `part` at `at`.
+fn matches_at(in text: ChunkSeq[u8], at: u64, in part: Str) -> bool {
+    let p = part.as_bytes();
+    if add(at, p.len()) > text.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if u8_at(in text, add(at, i)) != p.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
 }
 
 // `apply_args`' E0403 for an argument: the scoped capabilities of its type
@@ -10646,6 +10703,17 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
             && known_region_op(in ck, callee.y)
         {
             fail(inout ck, "E0201 unknown binding '$n'", w(root), 0, 0, callee.start, callee.end);
+            return not_callable(inout ck, e, ex);
+        }
+        // A name nothing declares, unless its method is a region operation,
+        // whose receiver may be a capability label.
+        if base.kind == E_NAME
+            && base.y == 0
+            && unknown_callee(in ck, root)
+            && fn_index(in ck, root) == NONE32
+            && !known_region_op(in ck, callee.y)
+        {
+            let _ = expr(inout ck, callee.x);
             return not_callable(inout ck, e, ex);
         }
         // An unknown capability label, or a qualified name.
@@ -11552,6 +11620,9 @@ fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
         arg_count: sig.generic_count,
     };
     set_request(inout ck, ex);
+    if is_carrier_read(in ck, sig.name) {
+        return result;
+    }
     if nested {
         require_effect(inout ck, request);
     } else if !is_capability_effect(in ck, request.name) {
