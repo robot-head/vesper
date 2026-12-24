@@ -65,6 +65,7 @@ use @vesper/cranelift-native::api::{
     FuncId,
     FuncRef,
     Module,
+    SigId,
     SigRef,
     Slot,
     Ty,
@@ -99,6 +100,7 @@ use @vesper/cranelift-native::api::{
     declare_function,
     declare_var,
     def_var,
+    define_context_trampoline,
     define_data,
     define_function,
     define_function_bytes,
@@ -1460,6 +1462,10 @@ const WIRE_HEAD_WORDS: u64 = 2;
 // A function handed to C as a trampoline of a callback type: its word is the
 // callback's key, then come the callback's C signature words.
 const FOREIGN_PARAM_FUNCTION: u64 = 16;
+const FOREIGN_PARAM_ENV_FUNCTION: u64 = 19;
+const FOREIGN_PARAM_USERDATA: u64 = 20;
+// The words of one entry of `record_codes`.
+const RECORD_CODE_WORDS: u64 = 2;
 // Or-ed into a callback signature word of a float: the width is below it.
 const FOREIGN_CARRIER_FLOAT: u64 = 65536;
 // The width of a callback signature word's float bits.
@@ -1598,13 +1604,14 @@ fn make_argument_gap(inout args: ChunkSeq[u32], at: u64, count: u64) {
 const FOREIGN_REFUSAL: u64 = 1;
 // A validated result's words: the same six, then an enum's table.
 const FOREIGN_VALIDATED: u64 = 2;
-const FOREIGN_REFUSAL_WORDS: u64 = 6;
+const FOREIGN_REFUSAL_WORDS: u64 = 7;
 const REFUSAL_SIZE: u64 = 0;
 const REFUSAL_ERR: u64 = 1;
 const REFUSAL_ERR_OFFSET: u64 = 2;
 const REFUSAL_OK: u64 = 3;
 const REFUSAL_OK_OFFSET: u64 = 4;
 const REFUSAL_OK_SIZE: u64 = 5;
+const REFUSAL_TAG_BYTES: u64 = 6;
 // An `errno` import's pair words: its size, then the value's offset and
 // kind and the code's.
 const PAIR_WORDS: u64 = 5;
@@ -1853,7 +1860,7 @@ impl Words {
     fn skip_shape(inout self.{at}, count: u64) -> u64 {
         let start = self.at;
         if count != 0 {
-            self.at = self.at +% (count -% 1);
+            self.at = self.at +% count;
         }
         start
     }
@@ -2106,6 +2113,7 @@ fn load_elem(inout b.{raw}: Builder, addr: Value, stride: u64, lane: u64) -> Val
 struct OptionEdges {
     r#out: Value,
     some_tag: u64,
+    tag_bytes: u32,
     payload: u64,
     end: u64,
     size: u64,
@@ -2673,6 +2681,9 @@ pub struct Body {
     // The closures made so far, each as its instruction, its capture count,
     // its tag and the variable of each captured word.
     closures: ChunkSeq[u64],
+    // The code of each record `INST_FN_ARGS` made for the call being emitted:
+    // its argument's position, then the function's id.
+    record_codes: ChunkSeq[u64],
     // The marks of `Pulse::scope` arms (`INST_FORK_MARK`): the sites numbered
     // so far, and `FORK_OPEN_WORDS` words for each fork whose arms are being
     // emitted.
@@ -3637,7 +3648,13 @@ impl Body {
             // payload. A packed sentinel enum's payload variant is every
             // word but its sentinels, which `tag` counts.
             let tag = w.next();
-            let actual = ins_load(inout b, ty_i64(), PLAIN, v, 0);
+            // Only a tag has a width of its own: a niche's or a packed
+            // payload's word is read whole.
+            let actual = if node == PNODE_TAG {
+                load_tag(inout b, PLAIN, v, wrapping_u32(w.next()))
+            } else {
+                ins_load(inout b, ty_i64(), PLAIN, v, 0)
+            };
             let differs = if node == PNODE_PAYLOAD {
                 let mut all = ins_iconst(inout b, ty_i8(), 1);
                 for i in 0..tag {
@@ -3887,6 +3904,60 @@ impl Body {
         call_idx: u64,
         key: u64,
     ) -> Value {
+        let c_sig = self.callback_signature(inout m, inout w);
+        if call_idx >= self.callees.len() {
+            return Value { id: invalid() };
+        }
+        let word = at64(in self.callees.as_slice(), call_idx);
+        if (word & TRAMPOLINE_CALL) == 0 {
+            return Value { id: invalid() };
+        }
+        let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+        match define_trampoline(inout m, target, key, c_sig) {
+            Option::Some(trampoline) => {
+                let f = m.import_function(inout b, trampoline);
+                ins_func_addr(inout b, module_pointer_type(in m), f)
+            }
+            Option::None => Value { id: invalid() },
+        }
+    }
+
+    // The address of the trampoline of the record that stands for argument
+    // `position` of the call, whose C parameter `context` is that record.
+    fn context_trampoline(
+        in self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        inout w: Words,
+        position: u64,
+        key: u64,
+        context: u64,
+    ) -> Value {
+        let c_sig = self.callback_signature(inout m, inout w);
+        let mut code = invalid();
+        for k in 0..self.record_codes.len() / RECORD_CODE_WORDS {
+            if at64(in self.record_codes.as_slice(), k *% RECORD_CODE_WORDS) == position {
+                code = wrapping_u32(at64(
+                    in self.record_codes.as_slice(),
+                    (k *% RECORD_CODE_WORDS) +% 1,
+                ));
+            }
+        }
+        if code == invalid() {
+            return Value { id: invalid() };
+        }
+        let target = FuncId { id: code };
+        match define_context_trampoline(inout m, target, key, c_sig, context) {
+            Option::Some(trampoline) => {
+                let f = m.import_function(inout b, trampoline);
+                ins_func_addr(inout b, module_pointer_type(in m), f)
+            }
+            Option::None => Value { id: invalid() },
+        }
+    }
+
+    // The C signature of a callback type, read from its words.
+    fn callback_signature(in self, inout m: Module, inout w: Words) -> SigId {
         let params = w.next();
         let c_sig = sig_new(inout m, call_conv_default());
         for _ in 0..params {
@@ -3916,21 +3987,7 @@ impl Body {
                 sig_return_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
             }
         }
-        if call_idx >= self.callees.len() {
-            return Value { id: invalid() };
-        }
-        let word = at64(in self.callees.as_slice(), call_idx);
-        if (word & TRAMPOLINE_CALL) == 0 {
-            return Value { id: invalid() };
-        }
-        let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
-        match define_trampoline(inout m, target, key, c_sig) {
-            Option::Some(trampoline) => {
-                let f = m.import_function(inout b, trampoline);
-                ins_func_addr(inout b, module_pointer_type(in m), f)
-            }
-            Option::None => Value { id: invalid() },
-        }
+        c_sig
     }
 
     fn foreign(
@@ -4238,6 +4295,29 @@ impl Body {
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 work.args.push(trampoline.id);
+            } else if form == FOREIGN_PARAM_ENV_FUNCTION {
+                let context = w.next();
+                let trampoline = self.context_trampoline(
+                    inout b,
+                    inout m,
+                    inout w,
+                    k,
+                    scalar,
+                    context,
+                );
+                if is_invalid(trampoline) {
+                    return trampoline;
+                }
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                work.args.push(trampoline.id);
+            } else if form == FOREIGN_PARAM_USERDATA {
+                // The record of the function argument at `scalar`.
+                if scalar >= work.temps.len() {
+                    return Value { id: invalid() };
+                }
+                let record = use_var(inout b, Var { id: at32(in work.temps.as_slice(), scalar) });
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                work.args.push(record.id);
             } else if form == FOREIGN_PARAM_PINNED || form == FOREIGN_PARAM_MAPPING_SINK {
                 // `foreign_buffer` of the sequence header the `Pinned`
                 // struct (or the mapping handle) holds: its data, then its
@@ -4290,6 +4370,7 @@ impl Body {
                 // `Some` flag and payload place of the `Option`, the payload
                 // word in a zeroed word of scratch, and `NULL` for `None`.
                 let some = w.next();
+                let tag_bytes = wrapping_u32(w.next());
                 let offset = w.next();
                 let writes = w.next();
                 let size = w.next();
@@ -4300,7 +4381,7 @@ impl Body {
                 let copy = self.storage(inout b, in m, size);
                 copy_bytes(inout b, value, copy, size);
                 let place = if writes != 0 { value } else { copy };
-                let tag = load_tag(inout b, PLAIN, place);
+                let tag = load_tag(inout b, PLAIN, place, tag_bytes);
                 let is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
                 let payload = ins_iadd_imm(inout b, place, wrapping_i64(offset));
                 let buffer = self.zeroed_word(inout b, in m);
@@ -4353,6 +4434,7 @@ impl Body {
                 // `(NULL, 0)` for a `None`.
                 let nullable = w.next();
                 let some = w.next();
+                let tag_bytes = wrapping_u32(w.next());
                 let some_offset = w.next();
                 let size = w.next();
                 let writes = w.next();
@@ -4376,7 +4458,7 @@ impl Body {
                 let place = if writes != 0 { value } else { copy };
                 let mut is_some = Value { id: invalid() };
                 let payload = if nullable != 0 {
-                    let tag = load_tag(inout b, PLAIN, place);
+                    let tag = load_tag(inout b, PLAIN, place, tag_bytes);
                     is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
                     ins_iadd_imm(inout b, place, wrapping_i64(some_offset))
                 } else {
@@ -4477,12 +4559,13 @@ impl Body {
             } else {
                 let value = if form == FOREIGN_PARAM_ENUM {
                     let count = w.next();
+                    let tag_bytes = wrapping_u32(w.next());
                     // `foreign_perform` evaluates the argument by value, so
                     // the enum is copied to storage of its own first.
                     let copy = self.storage(inout b, in m, FOREIGN_ENUM_BYTES);
                     let word = ins_load(inout b, ty_i64(), PLAIN, value, 0);
                     ins_store(inout b, PLAIN, word, copy, 0);
-                    let tag = load_tag(inout b, PLAIN, copy);
+                    let tag = load_tag(inout b, PLAIN, copy, tag_bytes);
                     let mut discriminant = ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()));
                     for ordinal in 1..count {
                         let hit = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(ordinal));
@@ -4519,6 +4602,7 @@ impl Body {
         let mut some: u64 = 0;
         let mut some_offset: u64 = 0;
         let mut none: u64 = 0;
+        let mut option_tag_bytes: u32 = WORD_BYTES;
         // A mapping result's element bytes and length argument.
         let mut mapping: u64 = 0;
         let option_pointer = result == FOREIGN_RESULT_OPTION_HANDLE
@@ -4529,6 +4613,7 @@ impl Body {
             some = w.next();
             some_offset = w.next();
             none = w.next();
+            option_tag_bytes = wrapping_u32(w.next());
             if result == FOREIGN_RESULT_OPTION_HANDLE {
                 mapping = w.next();
             }
@@ -4666,7 +4751,12 @@ impl Body {
                 ty_i64(),
                 wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_ERR)),
             );
-            store_tag(inout b, tag, slot);
+            store_tag(
+                inout b,
+                tag,
+                slot,
+                wrapping_u32(at64(in work.refusal.as_slice(), REFUSAL_TAG_BYTES)),
+            );
             ins_store(
                 inout b,
                 PLAIN,
@@ -4824,7 +4914,7 @@ impl Body {
             let some_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(some));
             let none_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none));
             let tag = ins_select(inout b, present, some_tag, none_tag);
-            store_tag(inout b, tag, ptr);
+            store_tag(inout b, tag, ptr, option_tag_bytes);
             ins_store(inout b, PLAIN, word, ptr, wrapping_i32(some_offset));
             ptr
         } else if result == FOREIGN_RESULT_SCALAR {
@@ -4894,7 +4984,12 @@ impl Body {
                 ty_i64(),
                 wrapping_i64(at64(in work.refusal.as_slice(), REFUSAL_OK)),
             );
-            store_tag(inout b, tag, slot);
+            store_tag(
+                inout b,
+                tag,
+                slot,
+                wrapping_u32(at64(in work.refusal.as_slice(), REFUSAL_TAG_BYTES)),
+            );
             let at = ins_iadd_imm(
                 inout b,
                 slot,
@@ -5052,7 +5147,7 @@ impl Body {
             wrapping_i64(at64(in refusal.as_slice(), REFUSAL_ERR)),
         );
         let tag = ins_select(inout b, valid, ok_tag, err_tag);
-        store_tag(inout b, tag, ptr);
+        store_tag(inout b, tag, ptr, wrapping_u32(at64(in refusal.as_slice(), REFUSAL_TAG_BYTES)));
         let payload = ins_select(inout b, valid, ok, word);
         ins_store(
             inout b,
@@ -5646,7 +5741,9 @@ impl Body {
         }
         if tag != NO_TAG {
             let t = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
-            store_tag(inout b, t, ptr);
+            // The record is at least a word of its own, so its tag is
+            // written whole.
+            store_tag(inout b, t, ptr, WORD_BYTES);
         }
         if index >= HANDLER_BASE {
             let depth = index -% HANDLER_BASE;
@@ -7087,6 +7184,7 @@ impl Body {
         let size = w.next();
         let some_tag = w.next();
         let none_tag = w.next();
+        let tag_bytes = wrapping_u32(w.next());
         let payload = w.next();
         let end = w.next();
         let store = w.next();
@@ -7097,6 +7195,7 @@ impl Body {
         let mut o = OptionEdges {
             r#out: Value { id: invalid() },
             some_tag,
+            tag_bytes,
             payload,
             end,
             size,
@@ -7124,7 +7223,7 @@ impl Body {
         ins_brif0(inout b, present, some, none);
         switch_to_block(inout b, none);
         let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none_tag));
-        store_tag(inout b, tag, r#out);
+        store_tag(inout b, tag, r#out, tag_bytes);
         if self.optimize {
             zero_bytes(inout b, r#out, widen_u64(WORD_BYTES), size);
         }
@@ -7162,7 +7261,7 @@ impl Body {
         }
         let r#out = o.r#out;
         let tag = ins_iconst(inout b, ty_i64(), wrapping_i64(o.some_tag));
-        store_tag(inout b, tag, r#out);
+        store_tag(inout b, tag, r#out, o.tag_bytes);
         if self.optimize {
             let mut off = widen_u64(WORD_BYTES);
             loop {
@@ -10214,9 +10313,10 @@ impl Body {
             }
             // An enum's tag (#2654).
             let tag = w.next();
+            let tag_bytes = wrapping_u32(w.next());
             if tag != NO_TAG {
                 let word = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
-                store_tag(inout b, word, ptr);
+                store_tag(inout b, word, ptr, tag_bytes);
             }
             for k in 0..n {
                 let offset = w.next();
@@ -11630,6 +11730,7 @@ impl Body {
     // struct takes, at its build or in a write of a field: their records have
     // the shape of its fields, which the instruction copies them into.
     fn fn_args(inout self, inout b: Builder, inout m: Module, inout w: Words, held: bool) -> bool {
+        self.record_codes.clear();
         let count = w.next();
         let mut values = checkout(inout self.free_words);
         let mut originals = checkout(inout self.free_ids);
@@ -11706,6 +11807,10 @@ impl Body {
             };
             if code.id == invalid() {
                 return false;
+            }
+            if !held {
+                self.record_codes.push(position);
+                self.record_codes.push(widen_u64(code.id));
             }
             let slot = create_stack_slot(inout b, wrapping_u32(size), RECORD_ALIGN_SHIFT);
             let record = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
@@ -13345,8 +13450,9 @@ impl Body {
         offsets: u64,
     ) {
         self.call_args.clear();
-        self.call_args.push(load_tag(inout b, mem_trusted(), from).id);
-        for k in offsets..w.at {
+        let tag_bytes = wrapping_u32(w.arg(offsets));
+        self.call_args.push(load_tag(inout b, mem_trusted(), from, tag_bytes).id);
+        for k in (offsets +% 1)..w.at {
             let at = ins_iadd_imm(inout b, from, wrapping_i64(w.arg(k)));
             self.call_args.push(ins_load(inout b, ty_i64(), PLAIN, at, 0).id);
         }
@@ -13699,6 +13805,7 @@ fn new_body(
         packed_slices: ChunkSeq::new[PackedArraySlice](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
+        record_codes: ChunkSeq::new[u64](),
         fork_sites: 0,
         fork_open: ChunkSeq::new[u64](),
         closure_homes: ChunkSeq::new[u64](),
@@ -14384,12 +14491,13 @@ fn emit_equal(
         return emit_equal_fields(inout args, inout b, inout w, n, a, bv);
     }
     if shape == SHAPE_ENUM {
+        let bytes = wrapping_u32(w.next());
         let nv = w.next();
         if nv == 0 {
             return ins_iconst(inout b, ty_i8(), 0);
         }
-        let at = load_tag(inout b, PLAIN, a);
-        let bt = load_tag(inout b, PLAIN, bv);
+        let at = load_tag(inout b, PLAIN, a, bytes);
+        let bt = load_tag(inout b, PLAIN, bv, bytes);
         let tags_eq = ins_icmp(inout b, cc_eq(), at, bt);
         let done = create_block(inout b);
         let joined = append_block_param(inout b, done, ty_i8());
