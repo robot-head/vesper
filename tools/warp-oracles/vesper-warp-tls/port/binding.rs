@@ -1904,7 +1904,7 @@ pub enum vesper__warp_2tls__space__SpaceError {
     UnsupportedPacket,
     WrongSpace,
     TrailingPacket,
-    Number { error: vesper__warp__PnErr },
+    PacketNumber { error: vesper__warp__PnErr },
     Tracking { error: vesper__warp__AckErr },
     SpaceFrame { error: vesper__warp__FrameErr },
 }
