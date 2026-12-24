@@ -76,3 +76,10 @@ in struct fields.
   ([#10170](https://github.com/robot-head/vesper/issues/10170)), and a stored
   closure built inside a handler reaches that handler
   ([#10183](https://github.com/robot-head/vesper/issues/10183)).
+- Some seeds report a wrong answer that is already filed. In a Wasm package
+  build, a handler clause that resumes and then reads its argument sees the
+  later value of the local passed to the operation
+  ([#10228](https://github.com/robot-head/vesper/issues/10228)). A native build
+  loses an operation's argument when a caller of the handler has a sequence with
+  the same name as the parameter
+  ([#10230](https://github.com/robot-head/vesper/issues/10230)).
