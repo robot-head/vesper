@@ -60,6 +60,13 @@ in struct fields.
 - Half the seeds leave out every type that owns a `Box`.
 - Some of the seeds with boxes also use destination holes, writes through
   `Box(inout x)` patterns and lazy variants that own a sequence or a box.
+- Sequences of packed options sit behind structs, because in a function that
+  holds one `vesper check` declines a `for` over a sequence and `unwrap_or` on
+  an option of them ([#9922](https://github.com/robot-head/vesper/issues/9922)).
+- Closure bodies call no generic function. The native build does not infer the
+  type of an unannotated closure that calls one.
+- The program size is set by the constants at the top of `src/gen.ves`. Larger
+  programs are declined more often.
 - Some of the seeds with boxes keep boxed closures in a sequence. Those leave
   out `?`, which `vesper check` declines beside a boxed closure
   ([#10173](https://github.com/robot-head/vesper/issues/10173)).
@@ -71,10 +78,3 @@ in struct fields.
   ([#10170](https://github.com/robot-head/vesper/issues/10170)), and a stored
   closure built inside a handler reaches that handler
   ([#10183](https://github.com/robot-head/vesper/issues/10183)).
-- Sequences of packed options sit behind structs, because in a function that
-  holds one `vesper check` declines a `for` over a sequence and `unwrap_or` on
-  an option of them ([#9922](https://github.com/robot-head/vesper/issues/9922)).
-- Closure bodies call no generic function. The native build does not infer the
-  type of an unannotated closure that calls one.
-- The program size is set by the constants at the top of `src/gen.ves`. Larger
-  programs are declined more often.
