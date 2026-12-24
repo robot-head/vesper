@@ -826,6 +826,9 @@ struct Diags {
     markers: ChunkSeq[u64],
     // The first span the struct-update rewrite made up (NONE64 outside it).
     synthetic_from: u64,
+    // The source ranges, as start and end pairs, of the packages whose
+    // `capability_ceiling` omits `Alloc`.
+    capped: ChunkSeq[u64],
 }
 
 fn diags_new() -> Diags {
@@ -846,6 +849,7 @@ fn diags_new() -> Diags {
         tensor_lowered: false,
         markers: ChunkSeq::new[u64](),
         synthetic_from: NONE64,
+        capped: ChunkSeq::new[u64](),
     }
 }
 
@@ -6212,7 +6216,15 @@ fn typed_run(
     elements: bool,
 ) -> (Ck, u64) {
     let empty = ChunkSeq::new[u64]();
-    typed_run_with_budgets(in bytes, in answers, in texts, elements, in empty.as_slice())
+    typed_run_with_budgets(
+        in bytes,
+        in answers,
+        in texts,
+        elements,
+        in empty.as_slice(),
+        in empty.as_slice(),
+        in empty.as_slice(),
+    )
 }
 
 const ZERO_ALLOC_ATTR: Str = "zero_alloc";
@@ -6396,10 +6408,11 @@ fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}:
     false
 }
 
-// The AST normalizes an omitted row and an explicit eff [] to the same
-// value. Ignore parameter and type argument lists. Each unparenthesized
+// Whether a function header writes `eff []` itself. The AST normalizes an
+// omitted row and an explicit eff [] to the same value, so this reads the
+// source. Ignore parameter and type argument lists. Each unparenthesized
 // function in the result type consumes its own row before the outer row.
-fn empty_effect_row(in header: Slice[u8]) -> bool {
+pub fn empty_effect_row(in header: Slice[u8]) -> bool {
     if !contains_text(in header, in EFFECT_KEYWORD) {
         return false;
     }
@@ -6442,6 +6455,45 @@ fn empty_effect_row(in header: Slice[u8]) -> bool {
     false
 }
 
+// The declaration offsets of the `@fip` functions.
+fn fip_starts(in a: Ast) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
+    for f in a.fns.items.as_slice() {
+        if f.fip {
+            starts.push(w(f.start));
+        }
+    }
+    starts
+}
+
+// The words of one range of `Diags::capped`.
+const RANGE_WORDS: u64 = 2;
+
+// The declaration offsets of the functions with a body inside `ranges`,
+// `@fip` functions apart.
+fn capped_starts(in a: Ast, in ranges: Slice[u64]) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
+    if ranges.is_empty() {
+        return starts;
+    }
+    for f in a.fns.items.as_slice() {
+        if f.body == none() || f.fip {
+            continue;
+        }
+        let start = w(f.start);
+        for i in 0..ranges.len() / RANGE_WORDS {
+            let at = i *% RANGE_WORDS;
+            if start >= ranges.try_get(at).unwrap_or(0)
+                && start < ranges.try_get(at +% 1).unwrap_or(0)
+            {
+                starts.push(start);
+                break;
+            }
+        }
+    }
+    starts
+}
+
 fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let mut starts = zero_alloc_tests(in source);
     let src = source.as_bytes();
@@ -6474,6 +6526,8 @@ fn typed_run_with_budgets(
     in texts: ChunkSeq[u8],
     elements: bool,
     in starts: Slice[u64],
+    in reusing: Slice[u64],
+    in capped: Slice[u64],
 ) -> (Ck, u64) {
     // What `check_exprs_with_budgets` still reads after it compacts the heap (the
     // reader and the byte view) lies below the mark.
@@ -6487,7 +6541,15 @@ fn typed_run_with_budgets(
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
     ck.element_scout = elements;
-    check_exprs_with_budgets(inout reader, in view, inout ck, base, in starts);
+    check_exprs_with_budgets(
+        inout reader,
+        in view,
+        inout ck,
+        base,
+        in starts,
+        in reusing,
+        in capped,
+    );
     (free_typing_garbage(base, sink ck), input_types)
 }
 
@@ -6890,7 +6952,7 @@ fn typed_first(
     resolving: bool,
     // Type the module as the scout run of its element paths.
     elements: bool,
-    inout d.{rels, rows, text}: Diags,
+    inout d.{capped, rels, rows, text}: Diags,
 ) -> FirstRun {
     let from = stage2_heap_mark();
     let words = if plain {
@@ -6921,6 +6983,8 @@ fn typed_first(
     answers.clear();
     let mut texts = ChunkSeq::new[u8]();
     let starts = allocation_budgets(in source, in a);
+    let reusing = fip_starts(in a);
+    let capped_fns = capped_starts(in a, in d.capped.as_slice());
     let base = stage2_heap_mark();
     let (first, input_types) = typed_run_with_budgets(
         in bytes,
@@ -6928,6 +6992,8 @@ fn typed_first(
         in texts,
         elements,
         in starts.as_slice(),
+        in reusing.as_slice(),
+        in capped_fns.as_slice(),
     );
     let mut ck = first;
     if plain && !resolving {
@@ -6944,6 +7010,8 @@ fn typed_first(
                 in texts,
                 elements,
                 in starts.as_slice(),
+                in reusing.as_slice(),
+                in capped_fns.as_slice(),
             );
             ck = next;
         }
@@ -6965,6 +7033,8 @@ fn typed_first(
                 in texts,
                 elements,
                 in starts.as_slice(),
+                in reusing.as_slice(),
+                in capped_fns.as_slice(),
             );
             ck = next;
         }
@@ -7632,7 +7702,15 @@ fn checked_typed(
                 kind: FINDING_BORROWED_MOVE,
                 effect: NONE32,
                 start: widen_u64(site.start),
-                end: widen_u64(site.end),
+                // The capture is a node of the generated frame, numbered
+                // past the source.
+                end: widen_u64(
+                    if site.end < capture.end {
+                        site.end
+                    } else {
+                        capture.end
+                    }
+                ),
                 name: sym,
                 binding_start: start,
                 binding_end: end,
@@ -7702,6 +7780,7 @@ fn checked_typed(
                 let mut next = diags_new();
                 next.defer_world = d.defer_world;
                 next.tensor_lowered = d.tensor_lowered;
+                next.capped.extend(in d.capped.as_slice());
                 // The forwarded `dyn` arguments dyn lowering found before this
                 // chain: the second round checks them once pass 1 is clean.
                 next.dyn_forwards.extend(in d.dyn_forwards.as_slice());
@@ -8536,7 +8615,8 @@ pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64
 // lowered, `source` being the joined text its spans index.
 pub fn checked_markers_deferred_of(in source: Str, in a: Ast) -> (DeferredFields, ChunkSeq[u64]) {
     let mut retry = false;
-    checked_markers_for_graph(in source, in a, inout retry)
+    let empty = ChunkSeq::new[u64]();
+    checked_markers_for_graph(in source, in a, in empty.as_slice(), inout retry)
 }
 
 // A declined pass can have emitted diagnostics before reaching an unsupported
@@ -8550,11 +8630,13 @@ fn graph_retry_allowed(in d: Diags) -> bool {
 pub fn checked_markers_for_graph(
     in source: Str,
     in a: Ast,
+    in capped: Slice[u64],
     inout retry: bool,
 ) -> (DeferredFields, ChunkSeq[u64]) {
     let base = stage2_heap_mark();
     let mut d = diags_new();
     d.defer_world = true;
+    d.capped.extend(in capped);
     let reason = checked_package(in source, in a, inout d);
     retry = !reason.is_empty()
         && !is_clean_decline(in reason.as_slice())
@@ -8669,6 +8751,19 @@ test {
             && code_is(in d, row, "E0401")
             && starts_with_at(in source.as_bytes(), row.start, "items[i]")
             && row.end == row.start +% "items[i".len()
+    }
+
+    // The move row of a borrowed capture ends with the generator, although
+    // the frame node that captures is numbered past the source.
+    fn test_generator_capture_rows_end_inside_the_source() -> bool {
+        let source = "gen fn lens(in v: ChunkSeq[u64]) -> u64 { yield v.len(); }";
+        let mut d = diags_new();
+        let why = checked(in source, inout d);
+        let row = diag_at(in d.rows.as_slice(), 1);
+        why.len() == 0
+            && d.rows.len() == 2
+            && code_is(in d, row, "E0305")
+            && row.end == source.len()
     }
 
     fn test_element_projection_keeps_operand_errors() -> bool {
