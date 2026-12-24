@@ -45,6 +45,9 @@ use @vesper/check-data::names::{
     REGION_COMMIT,
     REGION_OPERATIONS,
     REGION_REWIND,
+    SEQ_REDUCE,
+    SEQ_REDUCE_ARGS,
+    SEQ_REDUCE_COMBINE,
     reaper_grade,
     region_operation,
 };
@@ -73,6 +76,7 @@ use self::grade_terms::{
     constant,
     effect_binding,
     excess,
+    fits,
     join,
     local_binding,
     maximum,
@@ -82,6 +86,8 @@ use self::grade_terms::{
     proof,
     same_cost,
     slope,
+    snapshot,
+    snapshot_param,
     term,
     term_binding,
     term_in_scope,
@@ -132,6 +138,14 @@ const WRAPPING_PREFIX: Str = "wrapping_";
 const WIDEN_PREFIX: Str = "widen_";
 const BIT_PREFIX: Str = "bit_";
 const PAIR_WORDS: u64 = 2;
+
+// `SeqSnap::par_reduce` (@vesper-std/collections `sek`) halves its snapshot
+// into at most eight parts, combines each part's elements one by one and then
+// joins the results. Over `n` elements it calls the combining function at most
+// `n` plus the joins between eight parts, and its longest path has at most one
+// part of `n` elements and one join at each of the three halvings.
+const REDUCE_JOINS: u64 = 7;
+const REDUCE_JOIN_DEPTH: u64 = 3;
 
 copy struct Grade {
     effect: u32,
@@ -613,7 +627,9 @@ fn cost_function(in a: Ast, inout p: Proof, f: FnNode, g: Grade, depth: u64) -> 
     if g.peak {
         total = add(inout p, total, constant(1))?;
     }
-    let _ = peak(in a, in p, f.params, total)?;
+    if !fits(in a, inout p, f.params, total) {
+        return Option::None;
+    }
     p.bindings.truncate(scope.first_binding);
     Option::Some(total)
 }
@@ -784,22 +800,20 @@ fn instantiate_summary(
         } else {
             a.args.at(w(list_at(in a, args, j)))?.expr
         };
-        let value = match term_in_scope(
-            in a,
-            inout p,
-            scope.params,
-            scope.first_binding,
-            actual_expr,
-            0,
-        ) {
-            Option::Some(v) => v,
-            Option::None => {
-                if g.exact {
-                    return Option::None;
-                }
-                let param = a.params.at(w(list_at(in a, f.params, j)))?;
-                constant(maximum(in a, param)?)
-            },
+        let param = a.params.at(w(list_at(in a, f.params, j)))?;
+        let value = if snapshot(in a, param) {
+            let index = snapshot_param(in a, scope.params, actual_expr)?;
+            variable(inout p, index)
+        } else {
+            match term_in_scope(in a, inout p, scope.params, scope.first_binding, actual_expr, 0) {
+                Option::Some(v) => v,
+                Option::None => {
+                    if g.exact {
+                        return Option::None;
+                    }
+                    constant(maximum(in a, param)?)
+                },
+            }
         };
         let part = multiply(inout p, value, constant(n))?;
         result = add(inout p, result, part)?;
@@ -888,6 +902,62 @@ fn fork_cost(in a: Ast, inout p: Proof, scope: Scope, args: u32, depth: u64) -> 
         };
     }
     Option::Some(total)
+}
+
+// `s.par_reduce(identity, |a, b| ..)` on a snapshot parameter `s`, under the
+// `Pulse` meter: the calls of the combining closure, over all of them for work
+// and along the longest path for span, then the identity.
+fn reduce_cost(
+    in a: Ast,
+    inout p: Proof,
+    scope: Scope,
+    length: u64,
+    args: u32,
+    depth: u64,
+) -> Option[Cost] {
+    let g = scope.meter;
+    if g.peak
+        || g.exact
+        || !pulse_meter(in a, g.effect)
+        || list_len(in a, args) != SEQ_REDUCE_ARGS
+    {
+        return Option::None;
+    }
+    let identity = a.args.at(w(list_at(in a, args, 0)))?;
+    let combine = a.args.at(w(list_at(in a, args, SEQ_REDUCE_COMBINE)))?;
+    let closure = expr_at(in a, combine.expr);
+    if closure.kind != EX_CLOSURE {
+        return Option::None;
+    }
+    let initial = cost(in a, inout p, scope, identity.expr, depth)?;
+    let mark = p.bindings.len();
+    for i in 0..list_len(in a, closure.a) {
+        let param = a.params.at(w(list_at(in a, closure.a, i)))?;
+        if param.name == scope.resume || parameter(in a, scope.params, param.name).is_some() {
+            p.bindings.truncate(mark);
+            return Option::None;
+        }
+        p.bindings.push(local_binding(param.name));
+    }
+    let mut inner = scope;
+    inner.decreasing = none();
+    let each = match cost(in a, inout p, inner, closure.e, depth) {
+        Option::Some(v) => v,
+        Option::None => {
+            p.bindings.truncate(mark);
+            return Option::None;
+        },
+    };
+    p.bindings.truncate(mark);
+    let joins = if g.span {
+        REDUCE_JOIN_DEPTH
+    } else {
+        REDUCE_JOINS
+    };
+    let elements = variable(inout p, length);
+    let calls = add(inout p, elements, constant(joins))?;
+    let total = multiply(inout p, calls, each)?;
+    add(inout p, initial, total)
 }
 
 fn labeled_call(in a: Ast, in p: Proof, scope: Scope, field: ExprNode, args: u32) -> Option[Cost] {
@@ -1084,6 +1154,11 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
             && spells(in a, callee.a, in PULSE_SCOPE)
         {
             return fork_cost(in a, inout p, scope, e.c, next);
+        }
+        if callee.kind == EX_FIELD && spells(in a, callee.b, in SEQ_REDUCE) {
+            if let Option::Some(length) = snapshot_param(in a, scope.params, callee.a) {
+                return reduce_cost(in a, inout p, scope, length, e.c, next);
+            }
         }
         let mut total = if callee.kind == EX_NAME {
             cost_call(in a, inout p, scope, callee.a, e.b, e.c, next)?
