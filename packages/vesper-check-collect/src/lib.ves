@@ -67,7 +67,7 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
-use @vesper/ast::generators::{GeneratorShell, generator_shells};
+use @vesper/ast::generators::{GeneratorShell, generator_shell, generator_shells};
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/check-data::pack_text;
@@ -161,7 +161,9 @@ use self::secret::secret_source;
 use self::signature::{
     blanket,
     marked_heap_free,
+    put_adt_signature,
     put_conformance,
+    put_effect_signature,
     put_fn,
     put_generator,
     put_trait,
@@ -2512,11 +2514,17 @@ pub const EXPORT_REPLACED_SIGNATURE: u8 = b'~';
 // Says of the function export `kind::name` that it does not grow the heap. Its
 // text is empty.
 pub const EXPORT_HEAP_FREE: u8 = b'!';
+// The written signature of a function, type or effect export, for one the
+// schema turns out not to describe.
+pub const EXPORT_FALLBACK_SIGNATURE: u8 = b'?';
 // The row entries that decide whether a function may grow the heap.
 const REALTIME_ROW_ENTRY: Str = "Realtime";
 const HEAP_ROW_ENTRY: Str = "Alloc";
 const GENERATOR_REASON: Str = "this generator's signature is not representable in this interface schema";
 const BOUND_REASON: Str = "trait bounds on this declaration are not representable in this interface schema";
+// Stands for the subject of a conformance for every type, in its export's
+// name. No type is named so.
+pub const BLANKET_SUBJECT: Str = "_";
 const TRAIT_REASON: Str = "this trait's signature is not representable in this interface schema";
 const CONFORMANCE_REASON: Str = "this conformance is not representable in this interface schema";
 const FN_KIND: Str = "fn::";
@@ -2686,11 +2694,27 @@ fn heap_free_fns(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[bool] {
 // Records the function `f` when it is a generator or has trait bounds, and
 // otherwise whether it does not grow the heap.
 fn put_fn_record(inout o: ChunkSeq[u8], in a: Ast, f: u32, in heap_free: Slice[bool]) {
+    // A deferred generator is recorded as one.
+    if generator_shell(in a, f).is_some() {
+        return;
+    }
     let name = exported_fn_name(in a, f);
     let generator = answers_frame(in a, f);
     if !generator && !has_bounds(in a, in name) {
         if marked_heap_free(in heap_free, f) {
             put_record(inout o, EXPORT_HEAP_FREE, in FN_KIND, in name.as_str(), in "".as_bytes());
+        }
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "fn".as_bytes());
+        let outer = ChunkSeq::new[u32]();
+        if put_fn(inout text, in a, in outer, f, in name, in heap_free) {
+            put_record(
+                inout o,
+                EXPORT_FALLBACK_SIGNATURE,
+                in FN_KIND,
+                in name.as_str(),
+                in text.as_slice(),
+            );
         }
         return;
     }
@@ -2745,8 +2769,7 @@ fn private_trait(in a: Ast, trait_ref: u32) -> bool {
 }
 
 // Records the conformance `conf` under `kind::name`, with its signature when
-// it has one. A conformance for any type at all is left unrepresented, since
-// adding one can clash with a caller's own.
+// it has one.
 fn put_conformance_record(
     inout o: ChunkSeq[u8],
     in a: Ast,
@@ -2756,56 +2779,120 @@ fn put_conformance_record(
     in heap_free: Slice[bool],
 ) {
     let mut text = ChunkSeq::new[u8]();
-    if !blanket(in a, conf) && put_conformance(inout text, in a, conf, in heap_free) {
+    if put_conformance(inout text, in a, conf, in heap_free) {
         put_record(inout o, EXPORT_ADDED_SIGNATURE, in kind, in name, in text.as_slice());
     } else {
         put_record(inout o, EXPORT_ADDED, in kind, in name, in CONFORMANCE_REASON.as_bytes());
     }
 }
 
-// The exports of `a` that are compared by their written signature: generator
-// functions and functions with a trait bound replace their declaration, and
-// traits and conformances are added. A bounded type or effect, and a signature
-// that cannot be written, are unrepresented. `bounded` marks, by id, the
-// functions whose header or package forbids heap growth.
-pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8] {
-    let mut o = ChunkSeq::new[u8]();
-    let heap_free = heap_free_fns(in a, in bounded);
-    for i in 0..a.m_bounds.len() {
-        if let Option::Some(bound) = a.bounds.at(widen_u64(word32(in a.m_bounds, i))) {
-            if bound.owner != none() {
-                let name = name_text(in a, bound.owner);
-                put_record(
-                    inout o,
-                    EXPORT_REPLACED,
-                    in TYPE_KIND,
-                    in name.as_str(),
-                    in BOUND_REASON.as_bytes(),
-                );
-                put_record(
-                    inout o,
-                    EXPORT_REPLACED,
-                    in EFFECT_KIND,
-                    in name.as_str(),
-                    in BOUND_REASON.as_bytes(),
-                );
-            }
+// The record of the type or effect `name`, whose signature `text` is when
+// `written`. A bounded one is compared by it.
+fn put_type_record(
+    inout o: ChunkSeq[u8],
+    bounded: bool,
+    written: bool,
+    in kind: Str,
+    in name: Str,
+    in text: Slice[u8],
+) {
+    if written {
+        let mark = if bounded {
+            EXPORT_REPLACED_SIGNATURE
+        } else {
+            EXPORT_FALLBACK_SIGNATURE
+        };
+        put_record(inout o, mark, in kind, in name, in text);
+    } else if bounded {
+        put_record(inout o, EXPORT_REPLACED, in kind, in name, in BOUND_REASON.as_bytes());
+    }
+}
+
+// Records every struct, enum and effect.
+fn put_type_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        let mut text = ChunkSeq::new[u8]();
+        if it.kind == I_ADT {
+            let node = adt_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let written = put_adt_signature(inout text, in a, node, in name);
+            let bounded = has_bounds(in a, in name);
+            put_type_record(
+                inout o,
+                bounded,
+                written,
+                in TYPE_KIND,
+                in name.as_str(),
+                in text.as_slice(),
+            );
+        } else if it.kind == I_EFFECT {
+            let node = effect_decl_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let written = put_effect_signature(inout text, in a, node, in name, in heap_free);
+            let bounded = has_bounds(in a, in name);
+            put_type_record(
+                inout o,
+                bounded,
+                written,
+                in EFFECT_KIND,
+                in name.as_str(),
+                in text.as_slice(),
+            );
         }
     }
-    put_fn_records(inout o, in a, in heap_free.as_slice());
+}
+
+// Records every deferred generator: one that borrows a parameter keeps the
+// declaration it was written with.
+fn put_deferred_generators(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
     let shells: ChunkSeq[GeneratorShell] = generator_shells(in a);
     for i in 0..shells.len() {
         if let Option::Some(shell) = shells.try_get(i) {
             let name = exported_fn_name(in a, shell.id);
-            put_record(
-                inout o,
-                EXPORT_REPLACED,
-                in FN_KIND,
-                in name.as_str(),
-                in GENERATOR_REASON.as_bytes(),
-            );
+            let mut text = ChunkSeq::new[u8]();
+            if put_generator(
+                inout text,
+                in a,
+                shell.mode == ADT_MODE_LINEAR,
+                shell.id,
+                shell.id,
+                fn_node(in a, shell.id).result,
+                in name,
+                in heap_free,
+            ) {
+                put_record(
+                    inout o,
+                    EXPORT_REPLACED_SIGNATURE,
+                    in FN_KIND,
+                    in name.as_str(),
+                    in text.as_slice(),
+                );
+            } else {
+                put_record(
+                    inout o,
+                    EXPORT_REPLACED,
+                    in FN_KIND,
+                    in name.as_str(),
+                    in GENERATOR_REASON.as_bytes(),
+                );
+            }
         }
     }
+}
+
+// The exports of `a` that are compared by their written signature: generators,
+// and functions, types and effects with a trait bound, replace their
+// declaration, and traits and conformances are added. A signature that cannot
+// be written is unrepresented. Every other function, type and effect has its
+// signature recorded to fall back on. `bounded` marks, by id, the
+// functions whose header or package forbids heap growth.
+pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let heap_free = heap_free_fns(in a, in bounded);
+    put_type_records(inout o, in a, in heap_free.as_slice());
+    put_fn_records(inout o, in a, in heap_free.as_slice());
+    put_deferred_generators(inout o, in a, in heap_free.as_slice());
     for i in 0..a.m_items.len() {
         let id = word32(in a.m_items, i);
         let it = item_node(in a, id);
@@ -2850,7 +2937,9 @@ pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8]
             }
             let mut name = String::new();
             let subject = type_name(in a, conf.self_ty);
-            if subject != none() {
+            if blanket(in a, conf) {
+                name.push_str(in BLANKET_SUBJECT);
+            } else if subject != none() {
                 name.push_str(in name_text(in a, subject).as_str());
             }
             name.push_str(in MEMBER_SEPARATOR);

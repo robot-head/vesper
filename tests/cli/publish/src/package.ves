@@ -53,6 +53,16 @@ const PROMISED: Str = "pub fn add(x: u64) -> u64 eff [] { x +% 1 }\n";
 // `PROMISED` without the promise not to grow the heap.
 const LOOSENED: Str = "pub fn add(x: u64) -> u64 { x +% 1 }\n";
 const HEAP_FREE: Str = "\"heap_free\": true";
+// Declarations the schema cannot describe: a bounded type, a named enum
+// payload and a function type with a row.
+const ONCE: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+// `ONCE` with another function, which a minor release may add.
+const ADDED: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\npub fn extra() -> u64 { 0 }\n";
+// `ONCE` with a conformance for every type, which clashes with a caller's own.
+const BLANKET: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\nimpl[T] Named for T { fn id(in self) -> u64 { 0 } }\n";
+// `ONCE` with a second field in the bounded type.
+const GROWN: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T, pub n: u64 }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+const MINOR: Str = "0.2.0";
 const NATIVE: Str = "use @vesper-std/env::var;\npub fn home() -> bool eff [Ffi[StdEnv]] {\n    match var(in \"HOME\") {\n        Option::Some(_) => true,\n        Option::None => false,\n    }\n}\n";
 const ENVIRONMENT: Str = "\"Ffi[StdEnv]\", \"Alloc\"";
 const LIBRARY_PACKAGE: Str = "[dependencies]\n\"@vesper-std/env\" = { version = \"^0.1\", path = \"";
@@ -108,12 +118,13 @@ fn marked(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], 
 }
 
 // Writes the interface of the package as the baseline, answering whether it
-// says a function does not grow the heap.
-fn promising(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+// holds `expected`.
+fn baselined(in p: Project, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     match run(in p, in INTERFACE) {
         Option::Some(output) => {
             if !exited(in output, true)
-                || find(in output.stdout_bytes.as_slice(), in HEAP_FREE.as_bytes()) == Option::None
+                || find(in output.stdout_bytes.as_slice(), in expected.as_bytes()) == Option::None
             {
                 return false;
             }
@@ -130,7 +141,7 @@ fn promising(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess
 fn promised(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     manifest(in p, in VERSION, in HEAP, in "");
     put(in p, in LIBRARY, in PROMISED);
-    if !promising(in p) {
+    if !baselined(in p, in HEAP_FREE) {
         return false;
     }
     manifest(in p, in PATCH, in HEAP, in "");
@@ -139,10 +150,37 @@ fn promised(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]
         return false;
     }
     manifest(in p, in VERSION, in "", in "");
-    if !promising(in p) {
+    if !baselined(in p, in HEAP_FREE) {
         return false;
     }
     manifest(in p, in PATCH, in HEAP, in "");
+    refused(in p, in UPGRADE, in REJECTED)
+}
+
+// Declarations compared by their written signature can be released again, and
+// a change to one is major.
+fn signed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    manifest(in p, in VERSION, in HEAP, in "");
+    put(in p, in LIBRARY, in ONCE);
+    if !baselined(in p, in SIGNATURE) {
+        return false;
+    }
+    manifest(in p, in PATCH, in HEAP, in "");
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in GROWN);
+    if !refused(in p, in UPGRADE, in REJECTED) {
+        return false;
+    }
+    manifest(in p, in MINOR, in HEAP, in "");
+    put(in p, in LIBRARY, in ADDED);
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in BLANKET);
     refused(in p, in UPGRADE, in REJECTED)
 }
 
@@ -248,7 +286,7 @@ pub fn directory(in p: Project) -> bool
         },
         Option::None => return false,
     }
-    if !released(in p) || !marked(in p) || !promised(in p) || !native(in p) {
+    if !released(in p) || !marked(in p) || !promised(in p) || !signed(in p) || !native(in p) {
         return false;
     }
     manifest(in p, in VERSION, in "", in "");
