@@ -84,18 +84,20 @@ or `open_hole` body may capture a `Box` or a value that holds one; a native
 build refuses one that captures any other value that owns memory (#9486).
 
 **Closures in native builds.** A native build expands a closure in the function
-that receives it, or, where it cannot, compiles a copy of that function with the
-closure built in. It copies only a function without type parameters that calls
-its function parameter or passes it on to such a function, and that holds no
-closure or handler of its own. It does this for a closure literal written at the
-call, or bound by a `let` that the call alone reads, where no `handle` or closure
-separates the two and nothing writes a `copy` variable the closure captures. It
-refuses any other call with a closure it cannot expand, such as a call through
-a function value, or a generic function given a closure that captures a struct,
-and it refuses a value that is a named function on one path and a closure on
-another. A function that can call itself and takes a second function is not
-copied: it takes only a lent closure that captures scalars it reads, with scalar
-arguments and result and no effect (#9681).
+that receives it, or, where it cannot, compiles a copy of that function with
+the closure built in. It copies only a function without type parameters that
+calls its function parameter or passes it on to such a function, and that holds
+no closure or handler of its own. It does this for a closure literal written at
+the call, or bound by a `let` that the call alone reads, where no `handle` or
+closure separates the two and nothing writes a `copy` variable the closure
+captures. A call through a local that a `let` binds to a function, and that
+nothing else reads, counts as a call of that function. It refuses any other
+call with a closure it cannot expand, such as a call through a function value,
+or a generic function given a closure that captures a struct, and it refuses a
+value that is a named function on one path and a closure on another. A function
+that can call itself and takes a second function is not copied: it takes only a
+lent closure that captures scalars it reads, with scalar arguments and result
+and no effect (#9681).
 
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
