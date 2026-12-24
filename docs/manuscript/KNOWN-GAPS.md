@@ -324,10 +324,8 @@ releases its registry dependencies can reach and writes them to a catalog, from
 which `vesper resolve --catalog` selects and records a `releases` row per
 package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-- `vesper resolve`, `check`, `run`, `jit`, `build` and `emit` do not reach a
-  registry. The last five reject a dependency without `path` (`E0115`).
-- `vesper fetch` downloads and unpacks the source of each release `Loom.lock`
-  holds, and no command builds from it.
+- `vesper fetch` writes its own copy of each locked source into the workspace.
+  It makes no copy-on-write reflink to the content store.
 - `vesper-fetch` is not among the tools the compiler ships, and it builds on
   Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
   Windows bindings.
