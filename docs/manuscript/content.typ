@@ -3618,7 +3618,7 @@ Tier C runs components through `vesper-script-sandbox` (`packages/vesper-tool-sc
 === 11.8 Portable OS Abstractions: Paths, Text Encoding, Filesystems, and Linear Processes
 <ch-10-8>
 
-Cross-platform scripts routinely break on four OS seams: non-UTF-8 or unpaired-surrogate paths, `MAX_PATH` and sharing locks on Windows, non-atomic file writes across crashes, and orphaned grandchild processes or pipe deadlocks. Vesper's standard scripting packages (`@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process`) handle these seams in pure Vesper over minimal platform `.vsys` bindings (`sys/os.vsys` in `env` and `fs`, `process-@OS@.vsys` in `process`).
+Cross-platform scripts routinely break on four OS seams: non-UTF-8 or unpaired-surrogate paths, `MAX_PATH` and sharing locks on Windows, non-atomic file writes across crashes, and orphaned grandchild processes or pipe deadlocks. Vesper's standard scripting packages (`@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process`) handle these seams in pure Vesper over minimal platform `.vsys` bindings (`sys/os.vsys` in each).
 
 ==== WTF-8 `OsStr` Representation and Extended-Length Path Normalization
 
@@ -3644,7 +3644,7 @@ Killing only a direct child PID leaves grandchildren (such as compiler workers s
   table(
     columns: (21%, 26%, 26%, 27%),
     align: (left, left, left, left),
-    table.header([*Process Aspect*], [*Linux (`process-linux.vsys`)*], [*macOS (`process-macos.vsys`)*], [*Windows (`process-windows.vsys`)*]),
+    table.header([*Process Aspect*], [*Linux*], [*macOS*], [*Windows*]),
     [*Spawn syscall*],
     [`posix_spawnp` + `pipe2(..., O_CLOEXEC)` (`POSIX_SPAWN_SETSIGDEF` + `SETSIGMASK`).],
     [`posix_spawnp` + `pipe` + `fcntl(FD_CLOEXEC)` (`POSIX_SPAWN_SETSIGDEF` + `SETSIGMASK`).],
