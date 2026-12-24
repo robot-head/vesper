@@ -87,6 +87,8 @@ copy struct Pair {
 // Two variants of an in-memory enum (`body_two_variants`).
 copy struct TwoVariants {
     size: u64,
+    // The bytes of the enum's tag in storage.
+    tag_bytes: u64,
     first: u64,
     first_offset: u64,
     first_ty: u32,
@@ -152,6 +154,18 @@ pub const PARAM_TUPLE_SLICE: u64 = 17;
 // The address of a slice (`BODY_PARAM_SLICE_DATA`): planned as `PARAM_SLICE`,
 // passed as one word.
 pub const PARAM_SLICE_DATA: u64 = 18;
+// A function value handed to C as a trampoline of a callback type with a
+// context (`BODY_PARAM_ENV_FUNCTION`): the call makes a record of it, and the
+// callback's context position and C signature follow as for `PARAM_FUNCTION`.
+pub const PARAM_ENV_FUNCTION: u64 = 19;
+// The context C hands that callback (`BODY_PARAM_USERDATA`): the record of
+// the argument at the position in its word.
+const PARAM_USERDATA: u64 = 20;
+// The second word of a two-word handle, a mapping's length; planned as a
+// `PARAM_HANDLE` read at that word.
+const PARAM_HANDLE_SECOND: u64 = 21;
+// The bytes of a two-word handle, a mapping's address and length.
+const PAIR_BYTES: u64 = 16;
 // A slice parameter's table words: flags, then the element kind.
 const SLICE_NULLABLE: u64 = 1;
 const SLICE_WRITES: u64 = 2;
@@ -367,6 +381,18 @@ impl Gen {
     // and of the code, then the refusal words of a call taking a C string
     // (`REFUSAL`) or `NO_REFUSAL`. False for a call the plan does not
     // cover.
+    // Whether argument `k` of a call of the foreign operation `callee` is a
+    // function C is given a context for.
+    fn body_context_function(in self, callee: u32, k: u64) -> bool {
+        match self.foreign.row(callee) {
+            Option::Some(row) =>
+                k < self.foreign.word(row, 1)
+                    && (self.foreign.word(row, add(2, k *% FORM_WORDS)) & PARAM_FORM_MASK)
+                        == PARAM_ENV_FUNCTION,
+            Option::None => false,
+        }
+    }
+
     fn body_foreign(
         inout self,
         in h: Header,
@@ -467,6 +493,16 @@ impl Gen {
                 }
                 extra.push(SOURCE_TEMP);
                 extra.push(0);
+            } else if form == PARAM_ENV_FUNCTION || form == PARAM_USERDATA {
+                // The record stands for the function value while the call is
+                // emitted; the context's own value is not read.
+                if (pass != PASS_IN && pass != PASS_INOUT && pass != PASS_SINK)
+                    || (root != 0 && self.program.path(self.program.op(add(at, ARG_PATH))).n != 0)
+                {
+                    return false;
+                }
+                extra.push(SOURCE_TEMP);
+                extra.push(0);
             } else if split_root {
                 // A split local has no storage: only a word field read by
                 // value (`expr` of the field, its leaf's variable) is
@@ -510,6 +546,10 @@ impl Gen {
                 }
                 extra.push(SOURCE_FUNCTION);
                 extra.push(call_index);
+            } else if form == PARAM_HANDLE_SECOND {
+                if !self.body_second_word(in h, at, pass, root, inout extra) {
+                    return false;
+                }
             } else if form == PARAM_HANDLE || form == PARAM_PINNED || form == PARAM_MAPPING_SINK {
                 if !self.body_foreign_handle(in h, at, pass, root, in ops, inout extra) {
                     return false;
@@ -649,6 +689,8 @@ impl Gen {
             extra.push(
                 if tuple_slice {
                     (marked_form -% form) | PARAM_TUPLE_SLICE
+                } else if form == PARAM_HANDLE_SECOND {
+                    (marked_form -% form) | PARAM_HANDLE
                 } else {
                     marked_form
                 }
@@ -708,6 +750,7 @@ impl Gen {
                     return false;
                 }
                 extra.push(option.first);
+                extra.push(option.tag_bytes);
                 extra.push(option.first_offset);
                 extra.push(if pass == PASS_INOUT { 1 } else { 0 });
                 extra.push(option.size);
@@ -743,13 +786,21 @@ impl Gen {
             if form == PARAM_ENUM {
                 let count = self.foreign.word(row, enum_at);
                 extra.push(count);
+                extra.push(self.body_tag_bytes(n32(u64_at(in h.vty, v))));
                 enum_at = inc(enum_at);
                 for _ in 0..count {
                     extra.push(self.foreign.word(row, enum_at));
                     enum_at = inc(enum_at);
                 }
             }
-            if form == PARAM_FUNCTION {
+            if form == PARAM_ENV_FUNCTION {
+                if enum_at >= enum_end {
+                    return false;
+                }
+                extra.push(self.foreign.word(row, enum_at));
+                enum_at = inc(enum_at);
+            }
+            if form == PARAM_FUNCTION || form == PARAM_ENV_FUNCTION {
                 // The callback's signature: its parameters' words, then
                 // whether it returns and the result's word.
                 if enum_at >= enum_end {
@@ -787,6 +838,7 @@ impl Gen {
         let mut ty = i.ty;
         let mut refusal = TwoVariants {
             size: 0,
+            tag_bytes: 0,
             first: NONE64,
             first_offset: 0,
             first_ty: NONE32,
@@ -834,6 +886,7 @@ impl Gen {
         // A validated result's `Result` layout.
         let mut validation = TwoVariants {
             size: 0,
+            tag_bytes: 0,
             first: NONE64,
             first_offset: 0,
             first_ty: NONE32,
@@ -920,6 +973,7 @@ impl Gen {
             extra.push(refusal.first);
             extra.push(refusal.first_offset);
             extra.push(ok_size);
+            extra.push(refusal.tag_bytes);
         } else if validated {
             extra.push(VALIDATED);
             extra.push(validation.size);
@@ -928,6 +982,7 @@ impl Gen {
             extra.push(validation.first);
             extra.push(validation.first_offset);
             extra.push(0);
+            extra.push(validation.tag_bytes);
             if result == RESULT_ENUM {
                 // The ordinal-to-discriminant table, after the parameters'.
                 let count = self.foreign.word(row, enum_at);
@@ -1012,15 +1067,33 @@ impl Gen {
         extra.push(o.first);
         extra.push(o.first_offset);
         extra.push(o.second);
+        extra.push(o.tag_bytes);
         true
     }
 
     // Variants `first` (with a payload) and `second` of the in-memory enum
     // type `t` (`Layout::variant`): their tags, payload offsets and the
     // first's payload type, NONE64 tags for a type without them.
+    // The bytes of the tag of the in-memory enum `t` in storage.
+    fn body_tag_bytes(inout self.{ctx.names, ctx.types, layouts, ctx.world}, t: u32) -> u64 {
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, t);
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d,
+        );
+        let bytes = widen_u64(self.layouts.tag_bytes(l));
+        self.layouts.reset(mark);
+        bytes
+    }
+
     fn body_two_variants(inout self, t: u32, in first: Str, in second: Str) -> TwoVariants {
         let mut r#out = TwoVariants {
             size: 0,
+            tag_bytes: 0,
             first: NONE64,
             first_offset: 0,
             first_ty: NONE32,
@@ -1070,6 +1143,7 @@ impl Gen {
             }
         }
         r#out.size = widen_u64(node.size);
+        r#out.tag_bytes = widen_u64(self.layouts.tag_bytes(l));
         self.layouts.reset(mark);
         r#out
     }
@@ -1100,9 +1174,9 @@ impl Gen {
         false
     }
 
-    // The source words of a handle argument at call words `at`: a whole
-    // local of a one-word product (the handle struct), lent `in` or
-    // `inout`, or a `sink` temporary.
+    // The source words of a handle argument at call words `at`: the first
+    // word of a whole local (the handle struct), lent `in` or `inout`, or of
+    // a `sink` temporary.
     fn body_foreign_handle(
         inout self,
         in h: Header,
@@ -1160,7 +1234,7 @@ impl Gen {
             let field = self.body_field(in h, l, path);
             if field.offset == NONE64
                 || self.body_lane(field.ty) != LANE_PRODUCT
-                || self.body_product_size(field.ty) != WORD_BYTES
+                || !self.body_handle_size(field.ty)
             {
                 return false;
             }
@@ -1170,7 +1244,7 @@ impl Gen {
             return true;
         }
         let ty = self.body_local_type(in h, l);
-        if self.body_lane(ty) != LANE_PRODUCT || self.body_product_size(ty) != WORD_BYTES {
+        if self.body_lane(ty) != LANE_PRODUCT || !self.body_handle_size(ty) {
             return false;
         }
         extra.push(
@@ -1181,6 +1255,49 @@ impl Gen {
             }
         );
         extra.push(l);
+        true
+    }
+
+    // Whether type `ty` has the size of a handle: one word, or a mapping's two.
+    fn body_handle_size(inout self.{ctx.names, ctx.types, layouts, ctx.world}, ty: u32) -> bool {
+        let size = self.body_product_size(ty);
+        size == WORD_BYTES || size == PAIR_BYTES
+    }
+
+    // The source of the second word of the two-word handle lent `in` at `at`,
+    // a whole local or a field of one, read as a handle field is.
+    fn body_second_word(
+        inout self,
+        in h: Header,
+        at: u64,
+        pass: u64,
+        root: u64,
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        if pass != PASS_IN || root == 0 {
+            return false;
+        }
+        let l = self.body_local(in h, root -% 1);
+        if l == NONE64 {
+            return false;
+        }
+        let path = self.program.op(add(at, ARG_PATH));
+        let mut offset: u64 = 0;
+        let mut ty = self.body_local_type(in h, l);
+        if self.program.path(path).n != 0 {
+            let field = self.body_field(in h, l, path);
+            if field.offset == NONE64 {
+                return false;
+            }
+            offset = field.offset;
+            ty = field.ty;
+        }
+        if self.body_lane(ty) != LANE_PRODUCT || self.body_product_size(ty) != PAIR_BYTES {
+            return false;
+        }
+        extra.push(SOURCE_HANDLE_FIELD);
+        extra.push(l);
+        extra.push(add(offset, WORD_BYTES));
         true
     }
 
@@ -1221,6 +1338,7 @@ impl Gen {
         let nullable = (flags & SLICE_NULLABLE) != 0;
         let mut tuple = ty;
         let mut some: u64 = 0;
+        let mut tag_bytes: u64 = 0;
         let mut some_offset: u64 = 0;
         let mut size = self.body_product_size(ty);
         if nullable {
@@ -1230,6 +1348,7 @@ impl Gen {
             }
             tuple = option.first_ty;
             some = option.first;
+            tag_bytes = option.tag_bytes;
             some_offset = option.first_offset;
             size = option.size;
         }
@@ -1256,6 +1375,7 @@ impl Gen {
                 inout extra,
                 nullable,
                 some,
+                tag_bytes,
                 some_offset,
                 size,
             );
@@ -1274,6 +1394,7 @@ impl Gen {
         inout extra: ChunkSeq[u64],
         nullable: bool,
         some: u64,
+        tag_bytes: u64,
         some_offset: u64,
         size: u64,
     ) -> bool {
@@ -1284,6 +1405,7 @@ impl Gen {
         let n = widen_u64(node.n);
         extra.push(if nullable { 1 } else { 0 });
         extra.push(some);
+        extra.push(tag_bytes);
         extra.push(some_offset);
         extra.push(size);
         extra.push(if (flags & SLICE_WRITES) != 0 { 1 } else { 0 });

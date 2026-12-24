@@ -63,7 +63,7 @@ use @vesper/place-ir::codes::{Lit, Op};
 use @vesper/vsys::parse_and_encode;
 use @vesper/vsys::lexer::VsysError;
 use @vesper/vsys::module_library::carrier_none_value;
-use @vesper/vsys::module_memory::LINK_WRAP;
+use @vesper/vsys::module_memory::{LINK_PAIR, LINK_WRAP};
 use self::collect::{CollectedProgram, EffDeclInfo, EffOpInfo, FnInfo, ParamInfo};
 
 const NONE32: u32 = 4294967295;
@@ -79,6 +79,8 @@ const X_FIELD: u8 = 5;
 const TK_NAMED: u8 = 0;
 const TK_TUPLE: u8 = 1;
 const TK_FN: u8 = 2;
+// `ffi_lowering::TK_CLOSURE`: a callback with a context.
+const TK_CLOSURE: u8 = 3;
 // The capability effect every callback row ends with (`callback_row`).
 const REALTIME_EFFECT: Str = "Realtime";
 
@@ -228,6 +230,12 @@ pub fn append_foreign_drops(inout mods: ChunkSeq[AssembledModule], in f: Foreign
     }
 }
 
+// Whether the lowered program goes through `insert_foreign_drops`, which
+// wants lowering's scope-end marks.
+pub fn releases_handles(in f: Foreign) -> bool {
+    !f.order.is_empty()
+}
+
 // Calls the drop functions of the imported handles where the lowered program
 // releases one. False when a release has no place, with why in `err`.
 pub fn insert_foreign_drops(
@@ -237,7 +245,7 @@ pub fn insert_foreign_drops(
     in f: Foreign,
     inout err: ChunkSeq[u8],
 ) -> bool {
-    if f.order.is_empty() {
+    if !releases_handles(in f) {
         return true;
     }
     let functions = declared_functions(in ast, in ctx.types, false);
@@ -340,8 +348,13 @@ fn ty_of(in st: S, ty: u32, inout names: Names, inout types: Types) -> u32 {
         return_vector[u32](inout types.work.ids, sink args);
         return resolved;
     }
-    if node.kind == TK_FN {
-        let resolved = callback_fn_type(in st, in args, inout names, inout types);
+    if node.kind == TK_FN || node.kind == TK_CLOSURE {
+        let mode = if node.kind == TK_CLOSURE {
+            MODE_AFFINE
+        } else {
+            MODE_COPY
+        };
+        let resolved = callback_fn_type(in st, mode, in args, inout names, inout types);
         return_vector[u32](inout types.work.ids, sink args);
         return resolved;
     }
@@ -358,9 +371,11 @@ fn ty_of(in st: S, ty: u32, inout names: Names, inout types: Types) -> u32 {
 // The checker type of a Vesper function C calls (`Generated::callback_type`):
 // `fn(params) -> result` over `args` (the parameters, then the result), each
 // parameter passed `in`, its row each direct library's `Ffi$` effect and
-// `Realtime` (`callback_row`).
+// `Realtime` (`callback_row`). One with a context is affine (`mode`), so a
+// closure may be it.
 fn callback_fn_type(
     in st: S,
+    mode: u8,
     in args: ChunkSeq[u32],
     inout names: Names,
     inout types: Types,
@@ -391,7 +406,7 @@ fn callback_fn_type(
     effs.push(EffNode { label: 0, name: names.intern(in REALTIME_EFFECT.as_bytes()), a: 0, n: 0 });
     let no_args = ChunkSeq::new[u32]();
     let row = types.mk_row(in effs, in no_args, 0);
-    let resolved = types.mk_with(TyKind::Fn, MODE_COPY, 0, in params, in passes, result, row, 0);
+    let resolved = types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, row, 0);
     return_vector[u32](inout types.work.ids, sink params);
     return_vector[u8](inout types.work.bytes, sink passes);
     resolved
@@ -538,6 +553,14 @@ pub fn add_foreign_decls(
     // `Option` of its handle.
     for fi in 0..f.st.funs.len() {
         let fun = f.st.fun(fi);
+        // A mapping's handle is two words, as its pair import shows.
+        if fun.link != NONE32
+            && sym_bytes(in f.st, fun.link).as_slice().eq(in LINK_PAIR.as_bytes())
+        {
+            let resource = intern_sym(in f.st, fun.result.name, inout cp.names);
+            cp.world.set_carrier_pair(resource);
+            continue;
+        }
         if fun.link == NONE32
             || fun.param_count != 1
             || !sym_bytes(in f.st, fun.link).as_slice().eq(in LINK_WRAP.as_bytes())

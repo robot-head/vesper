@@ -45,6 +45,7 @@ use @vesper/check-collect::codes::{
     X_NAME,
     X_STRUCT,
 };
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/preludes::{holes_fallible_source, holes_reuse_source, holes_source};
 
 const HOLE_TYPE: Str = "Hole";
@@ -263,7 +264,12 @@ fn declares(in a: Ast, kind: u64) -> bool {
 fn refers_to(in a: Ast, kind: u64) -> bool {
     for i in 0..a.exprs.len() {
         let x = expr_at(in a, wrapping_u32(i));
-        if x.kind == X_NAME && operation_kind(in a, x.a) == kind {
+        if x.kind != X_CALL {
+            continue;
+        }
+        // An operation is used by calling it; a local may share its name.
+        let callee = expr_at(in a, x.a);
+        if callee.kind == X_NAME && operation_kind(in a, callee.a) == kind {
             return true;
         }
     }
@@ -794,6 +800,14 @@ const WORD_HOLE_PREFIX: Str = "hole_";
 const WORD_FILL_PREFIX: Str = "fill_";
 const WORD_TOKEN: Str = "Abandoned";
 const WORD_ABANDON: Str = "abandon";
+// The byte each of the words starts with.
+const FIRST_OF_HOLE: u8 = b'H';
+const FIRST_OF_HOLE_PREFIX: u8 = b'h';
+const FIRST_OF_FILL_PREFIX: u8 = b'f';
+const FIRST_OF_TOKEN: u8 = b'A';
+const FIRST_OF_ABANDON: u8 = b'a';
+const FIRST_OF_UNBOX: u8 = b'u';
+const FIRST_OF_REUSE_HOLE: u8 = b'r';
 
 pub const AMBIGUOUS_CONSTRUCTOR: Str = "fill_ctor needs one type of this name in the package graph, or one declared in this module";
 pub const FIELD_NOT_IN_SCOPE: Str = "fill_ctor needs the types of the constructor's fields in scope: import them";
@@ -876,14 +890,34 @@ fn mentions(in text: Str, in word: Str) -> bool {
     false
 }
 
-fn bears_on_holes(in text: Str) -> bool {
-    mentions(in text, WORD_HOLE)
-        || mentions(in text, WORD_HOLE_PREFIX)
-        || mentions(in text, WORD_FILL_PREFIX)
-        || mentions(in text, WORD_TOKEN)
-        || mentions(in text, WORD_ABANDON)
-        || mentions(in text, UNBOX)
-        || mentions(in text, REUSE_HOLE)
+// Whether the module's text spells one of the words. Its bytes answer, so that
+// a module without any is not copied out of the graph.
+fn bears_on_holes(in text: Slice[u8]) -> bool {
+    for at in 0..text.len() {
+        let byte = text.try_get(at).unwrap_or(0);
+        let word = if byte == FIRST_OF_HOLE {
+            WORD_HOLE
+        } else if byte == FIRST_OF_HOLE_PREFIX {
+            WORD_HOLE_PREFIX
+        } else if byte == FIRST_OF_FILL_PREFIX {
+            WORD_FILL_PREFIX
+        } else if byte == FIRST_OF_TOKEN {
+            WORD_TOKEN
+        } else if byte == FIRST_OF_ABANDON {
+            WORD_ABANDON
+        } else if byte == FIRST_OF_UNBOX {
+            UNBOX
+        } else if byte == FIRST_OF_REUSE_HOLE {
+            REUSE_HOLE
+        } else {
+            continue;
+        };
+        let end = at +% word.len();
+        if end <= text.len() && text[at..end].eq(in word.as_bytes()) {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the module imports `name`, or with `kind` any name of that kind.
@@ -1164,6 +1198,34 @@ pub fn holds_hole_slots(in a: Ast) -> bool {
     false
 }
 
+// The bits `module_use` answers with: the operations the module uses.
+const USES_PLAIN: u64 = 1;
+const USES_TOKENS: u64 = 2;
+const USES_CELLS: u64 = 4;
+
+// What the blocks must declare for `module`, from its own tree.
+fn module_use(in graph: Slice[u8], module: GraphModule) -> u64 {
+    if !bears_on_holes(in graph[module.text_start..module.text_end]) {
+        return 0;
+    }
+    let text = module_text(in graph, module);
+    let a = lower_source(in text.as_str()).ast;
+    if declares(in a, PLAIN_NAME) || imports_hole_names(in a) {
+        return 0;
+    }
+    let mut found: u64 = 0;
+    if refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME) {
+        found = USES_TOKENS;
+    }
+    if reuses_cells(in a) {
+        found = found | USES_CELLS;
+    }
+    if found == 0 && refers_to(in a, PLAIN_NAME) {
+        found = USES_PLAIN;
+    }
+    found
+}
+
 // The encoded graph with its holes declared, when a module uses them.
 pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
     let mut at: u64 = 0;
@@ -1206,23 +1268,19 @@ pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
         };
         let path_start = path_starts.try_get(module.file).unwrap_or(0);
         let generated = graph.try_get(path_start) == Option::Some(GENERATED_MARKER);
-        let text = module_text(in graph, module);
-        if generated || !bears_on_holes(in text.as_str()) {
-            using.push(false);
-            continue;
-        }
-        let a = lower_source(in text.as_str()).ast;
-        if declares(in a, PLAIN_NAME) || imports_hole_names(in a) {
-            using.push(false);
-            continue;
-        }
-        let tokens = refers_to(in a, FALLIBLE_NAME) && !declares(in a, FALLIBLE_NAME);
-        let cells = reuses_cells(in a);
-        let uses = tokens || cells || refers_to(in a, PLAIN_NAME);
-        using.push(uses);
-        used = used || uses;
-        fallible = fallible || tokens;
-        reuse = reuse || cells;
+        // Under Stage 2's bump heap a module's tree stays until the heap is
+        // rewound, and only this word outlives it.
+        let mark = stage2_heap_mark();
+        let found = if generated {
+            0
+        } else {
+            module_use(in graph, module)
+        };
+        stage2_heap_reset(mark);
+        using.push(found != 0);
+        used = used || found != 0;
+        fallible = fallible || (found & USES_TOKENS) != 0;
+        reuse = reuse || (found & USES_CELLS) != 0;
     }
     if !used {
         return GraphHoles::GraphWithoutHoles;
@@ -1240,7 +1298,7 @@ pub fn declare_graph_holes(in graph: Slice[u8]) -> GraphHoles {
         let path = (path_start, path_ends.try_get(module.file).unwrap_or(0));
         let text = module_text(in graph, module);
         if graph.try_get(path_start) == Option::Some(GENERATED_MARKER)
-            || !bears_on_holes(in text.as_str())
+            || !bears_on_holes(in text.as_str().as_bytes())
         {
             keep_text(inout texts, inout text_ends, in text.as_str());
             continue;
@@ -1432,6 +1490,14 @@ test {
     fn test_a_module_that_declares_the_names_uses_no_holes() -> bool {
         let own = "struct Hole[T] { v: T }\nfn f(x: Hole[i64]) {}\n";
         match expand_holes(in own.as_str()) {
+            HoleExpansion::HolesAbsent => true,
+            _ => false,
+        }
+    }
+
+    fn test_a_local_named_like_an_operation_is_no_use_of_holes() -> bool {
+        let source = "fn f(xs: u64) -> u64 { let abandon = xs; let unbox = abandon; g(abandon, unbox) }\n";
+        match expand_holes(in source.as_str()) {
             HoleExpansion::HolesAbsent => true,
             _ => false,
         }

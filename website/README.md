@@ -4,7 +4,7 @@
 
 ## Build and check
 
-Install Git LFS, [Aspect](https://github.com/aspect-build/aspect-cli/releases/tag/v2026.47.12), Wasmtime 51.0.1, Typst 0.15.1, and Node.js 22 or newer. The site has no npm dependencies.
+Install Git LFS, [Aspect](https://github.com/aspect-build/aspect-cli/releases/tag/v2026.52.3), Wasmtime 51.0.1, Typst 0.15.1, and Node.js 22 or newer. The site has no npm dependencies.
 
 From the repository root, run the following commands.
 
@@ -18,13 +18,13 @@ npm run check
 
 Serve `website/dist/` with a static HTTP server. Use localhost or HTTPS for the clipboard API. Rerun `npm run build` after editing pages. Rebuild the Wasm module only when the compiler changes. To use a prebuilt module, set `VESPER_TOUR_WASM` to its path relative to `website/` or to an absolute path.
 
-The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML specification from [web.typ](../docs/manuscript/web.typ), and copies the published PDF, example downloads, and browser assets. The [Pages workflow](../.github/workflows/website.yml) also typesets and validates the PDF before deployment.
+The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML specification from [web.typ](../docs/manuscript/web.typ), and copies the published PDF, example downloads, and browser assets. The [Pages workflow](../.github/workflows/website.yml) typesets the PDF before it deploys. It verifies the manuscript in a separate job that the deployment does not wait for, so a failed verification marks the run red with the site already published.
 
 ## Write a page
 
 - Edit [index.html](index.html) for the introduction, shared layout, and sidebar order. Each sidebar link corresponds to an HTML fragment under [pages](pages/) except the introduction. Examples and Playground use the same layout and appear in the top navigation.
 - Start a guide with one `h1` and a `p` with class `lead`. Give each `h2` a unique, stable `id` for the page outline and search results. Write links relative to the published page without a leading slash.
-- Wrap listings in `<pre><code>…</code></pre>`. Add `data-file="name.ves"` to the `pre` for a named Vesper listing. Add `data-output="42"` for a runnable example whose expected value is 42. Escape HTML characters in the code.
+- Wrap listings in `<pre><code>…</code></pre>`. Add `data-file="name.ves"` to the `pre` for a named Vesper listing. A listing named `name.vsys` that holds a `sys module` file is highlighted as `.vsys` v2. Add `data-output="42"` for a runnable example whose expected value is 42. Escape HTML characters in the code.
 - Run `vesper fmt` on Vesper examples before embedding them. Keep the final newline before `</code>` so the editor opens and resets to the formatted source. The website tests compare every named Vesper listing and download with the browser formatter.
 - Add moves to [redirects.txt](redirects.txt) with the old path and destination separated by a space. Keep fragments on the destination where appropriate.
 

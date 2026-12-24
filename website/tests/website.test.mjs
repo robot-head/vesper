@@ -600,6 +600,10 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
     'pkgs/doc.html',
     'pkgs/egraph.html',
     'pkgs/compiler.html',
+    'pkgs/lanes.html',
+    'pkgs/tool-fetch.html',
+    'pkgs/loom-sources.html',
+    'pkgs/loom-verify.html',
   ]) {
     const page = pages.get(representative);
     assert(page, `Missing representative library API page ${representative}`);
@@ -683,10 +687,13 @@ test('memory inspector tracks linear moves, disjoint projections, @fip reuse, la
   assert(outTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.name === 'hdr' && b.status === 'uninit'))));
   assert(outTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.name === 'hdr' && b.status === 'live'))));
 
-  // 4. `@fip` in-place Box cell reuse (`fip_tree.ves`)
+  // 4. `@fip` in-place Box cell reuse (`fip_tree.ves` and `unbox` + `reuse_hole`)
   const fipTrace = traceProgram(findListing('data.html', 'fip_tree.ves'));
   assert.equal(fipTrace.output, '42');
   assert(fipTrace.steps.some(st => st.heap.some(h => h.kind === 'Box' && h.reusedCount > 0)));
+  const reuseHoleTrace = traceProgram(findListing('data.html', 'fip_unbox_reuse_hole.ves'));
+  assert.equal(reuseHoleTrace.output, '42');
+  assert(reuseHoleTrace.steps.some(st => st.heap.some(h => h.kind === 'Box' && h.reusedCount > 0)));
 
   // 5. In-place `lazy` WHNF forcing (`lazy_catenable_list.ves`)
   const lazyTrace = traceProgram(findListing('data.html', 'lazy_catenable_list.ves'));
@@ -740,7 +747,14 @@ test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory
   // 2. SIMD compiler explorer & Codex zero-heap classifier
   assert(hasSimdConstructs(SIMD_PRESET));
   const lowered = lowerSimdToTargets(SIMD_PRESET);
-  assert(lowered.hasSimd && lowered.avx2.length >= 6 && lowered.avx2.length === lowered.neon.length && lowered.neon.length === lowered.wasm.length);
+  assert(
+    lowered.hasSimd
+      && lowered.avx2.length >= 6
+      && lowered.avx2.length === lowered.neon.length
+      && lowered.neon.length === lowered.wasm.length
+      && lowered.sve2.length === lowered.avx2.length
+      && lowered.rvv1.length === lowered.avx2.length,
+  );
   const sim128 = simulateSimdKernel({ profile: 'Baseline128', needle: 36, maskLo: 0, maskHi: 10, opMode: 'eq_count' });
   assert.equal(sim128.width, 16);
   assert.equal(sim128.bits, 128);
@@ -785,4 +799,26 @@ test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory
     if ok && buf.as_slice().sum_be16() > 0 { 41 +% pos } else { 0 }
 }`);
   assert.equal(byteScanTrace.output, '42');
+
+  // 5. AppendBuffer::try_push, Shared raw/ptr_eq handles, and try_copy_within in debugger tracer
+  const appendSharedTrace = traceProgram(`fn main() -> u64 {
+    let buf = AppendBuffer::with_capacity(4);
+    let ok0 = buf.try_push(0, 10_u64);
+    let ok1 = buf.try_push(1, 20_u64);
+    let sh = Shared::new(12_u64);
+    let sh2 = Shared::from_raw(Shared::into_raw(sh.clone()));
+    let same = Shared::ptr_eq(in sh, in sh2);
+    let mut seq = ChunkSeq::new();
+    for v in [3_u64, 7_u64, 0_u64, 0_u64] {
+        seq.push(v);
+    }
+    let copied = seq.try_copy_within(0, 2, 2);
+    if ok0 && ok1 && same && copied {
+        (buf.get(0) ?? 0) +% (buf.get(1) ?? 0) +% sh2.load() +% ((seq.try_get(3) ?? 0) -% 7)
+    } else {
+        0
+    }
+}`);
+  assert.equal(appendSharedTrace.output, '42');
+  assert(appendSharedTrace.steps.some(st => st.heap.some(h => h.kind === 'AppendBuffer' && h.len === 2)));
 });

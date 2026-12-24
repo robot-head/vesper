@@ -98,6 +98,7 @@ use @vesper/lsp::commands::{
 };
 use @vesper/serde::{Doc, Kind};
 use @vesper/span::Position;
+use @vesper/vsys::module_parse::reads_as_sys_module;
 use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
 use self::schema::{SchemaViews, blocks_edits, has_views, is_preview, no_views, schema_definition};
 
@@ -246,7 +247,8 @@ struct Server {
     hierarchical: bool,
     // The client's negotiated capabilities (`session_flags`).
     publication: u64,
-    // Only the live transport can resolve filesystem-backed package actions.
+    // A code action or definition request that waits for the live loop, which
+    // alone reads files.
     pending_action: Option[Env],
     // Standalone diagnostics stay authoritative unless the live provider
     // proves the exact open integration suite clean in its package.
@@ -734,7 +736,11 @@ fn session_answer(
         }
     }
     if env.kind == Envelope::Request && env.id_tag == Id::Int && env.id_int >= 0 {
-        if s.client.chunk != 0 && method_is(in s.method.as_slice(), in "textDocument/codeAction") {
+        // The live loop answers these, with the filesystem to read.
+        if s.client.chunk != 0
+            && (method_is(in s.method.as_slice(), in "textDocument/codeAction")
+                || method_is(in s.method.as_slice(), in "textDocument/definition"))
+        {
             s.pending_action = Option::Some(env);
             return Next::NextGo;
         }
@@ -1126,14 +1132,17 @@ fn native_document(
         forget(inout s.snapshots, in doc, in body, env.params);
         return fail(inout s, in DECLINED);
     }
-    if ends_with(in params.as_slice(), in CHECKED_PARAMS_END) {
+    // `checked_docs` holds the documents the Vesper checker passed, which a
+    // `sys module` never is: no checker or package request reads one.
+    let sys_module = reads_as_sys_module(in uri_bytes.as_slice(), in text_bytes.as_slice());
+    if !sys_module && ends_with(in params.as_slice(), in CHECKED_PARAMS_END) {
         observe(inout s.checked_docs, in s.method.as_slice(), in doc, in body, env.params);
     } else {
         forget(inout s.checked_docs, in doc, in body, env.params);
         // The package loader can overlay one snapshot here. A second
         // unsaved buffer could invalidate a result checked against disk.
         // Never put a package-only success into the standalone symbol cache.
-        if s.client.chunk != 0 && !s.mirrors_lost && doc_count(in s.snapshots) == 1 {
+        if !sys_module && s.client.chunk != 0 && !s.mirrors_lost && doc_count(in s.snapshots) == 1 {
             s.pending_publish = params;
             return Next::NextGo;
         }
