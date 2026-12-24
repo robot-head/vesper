@@ -35,7 +35,17 @@ vesper publish path/to/package --vpkg /tmp/package.vpkg
 vesper publish path/to/package --store /tmp/cas -o /tmp/receipt.json --json
 ```
 
-Given a directory, `vesper publish` reads its `Loom.toml`, runs `vesper check` on the package and builds its `.vpkg` source archive. It uploads nothing and needs no registry. `--vpkg` writes the archive, `--store` puts it into a local CAS directory as a source blob, and `-o` writes the receipt. The receipt has `status: "packaged"`, the package name and version, `source_id`, `archive_bytes`, the list of `files` and the `cas` record; the text output also lists every file, so read it to see what the archive holds. The release gates (`--initial`, `--baseline`, audits, proofs, attestations) apply to a source file only, and a directory refuses their options.
+Given a directory, `vesper publish` reads its `Loom.toml`, runs `vesper check` on the package and builds its `.vpkg` source archive. It uploads nothing and needs no registry. `--vpkg` writes the archive, `--store` puts it into a local CAS directory as a source blob, and `-o` writes the receipt. The receipt has `status: "packaged"`, the package name and version, `source_id`, `archive_bytes`, the list of `files` and the `cas` record; the text output also lists every file, so read it to see what the archive holds.
+
+With a release mode, a directory is also held to the SemVer gate:
+
+```sh
+vesper emit --emit interface path/to/package -o package.vhir
+vesper publish path/to/package --initial
+vesper publish path/to/package --baseline old-package.vhir --old-version 1.0.0
+```
+
+The interface holds the public items of the package's own modules and what its root module re-exports, not its dependencies' items. It names each item `<package>::<kind>::<name>`, with the module path in `<name>` as in `@scope/name::fn::module::item`, and a dependency's type under the dependency's package. The receipt adds `interface_id`, `interface_mif` and `semver_gate`, and `--store` also keeps the interface blob. The next release takes this release's `vesper emit --emit interface` output as its `--baseline`. A public trait, a conformance, a generator function, a declaration with a trait bound and any declaration the structured form cannot describe are listed with their written signature (`"declaration": "signature"`). Changing one needs a major release; adding one needs a minor release, except that a new conformance for every type to an existing trait needs a major release. The interface also marks each function that does not grow the heap, whether it writes `eff []` or the package's `capability_ceiling` omits `Alloc`, and letting one grow the heap needs a major release. A declaration whose signature holds a constant expression is listed as `unsupported`: the package can publish with `--initial`, and a later release with `--baseline` is rejected, because an unsupported entry cannot be compared. A package with a generator that borrows a parameter cannot export an interface, so it cannot be published. Private ones leave the interface as it is. The audit, proof and attestation gates apply to a source file only, and a directory refuses their options.
 
 The archive is a `ustar` tar stream compressed with zstd. Its entries are regular files in byte order of their paths, with mode `0644` and zero modification time, owner and group, so the same files give the same bytes. `source_id` is `b3v1:source:blob:` followed by the BLAKE3 object hash of those bytes. An archive is at most 4 MiB, and 64 MiB unpacked.
 
