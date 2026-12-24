@@ -326,8 +326,8 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 
 - `vesper resolve`, `check`, `run`, `jit`, `build` and `emit` do not reach a
   registry. The last five reject a dependency without `path` (`E0115`).
-- No tool downloads a `.vpkg` from `cas_url`, so the source of a registry
-  release is neither compared with its `source_id` nor built.
+- `vesper fetch` downloads and unpacks the source of each release `Loom.lock`
+  holds, and no command builds from it.
 - `vesper-fetch` is not among the tools the compiler ships, and it builds on
   Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
   Windows bindings.
@@ -339,8 +339,9 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
 
-`vesper publish` is an offline gate over one source file: it builds no `.vpkg`
-archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
+`vesper publish` is an offline gate that uploads nothing. Given a package
+directory it builds the `.vpkg` archive and derives no `interface_id` or SemVer
+verdict. There is no OIDC or WebAuthn exchange, no `vesper
 login`, `yank`, `owner` or `add` command, no registry service and no
 `[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
