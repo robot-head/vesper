@@ -16,7 +16,7 @@ use @vesper/check-collect::floats::{
     float_source_masks,
     float_uses_mask,
 };
-use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
+use @vesper/check-collect::prelude::{PARALLEL_FOR, needs_workers, uses_of};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
 use @vesper/check-data::util::{
     WorkVectors,
@@ -3353,6 +3353,8 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
     let mut used = Intrinsics { lo: 0, hi: 0 };
     let mut defined = Intrinsics { lo: 0, hi: 0 };
     let mut flags: u64 = 0;
+    // The Beacon names this module declares, which it means by its own item.
+    let mut beacon_declared: u64 = 0;
     let mut streams: u64 = 0;
     let mut stream_defs: u64 = 0;
     let mut generators = false;
@@ -3415,7 +3417,7 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
             let beacon = beacon_slot(in tok);
             if beacon < BEACON_NAME_COUNT {
                 if after_decl {
-                    flags = flags | BEACON_DEFINED;
+                    beacon_declared = beacon_declared | wrapping_shl_u64(1, wrapping_u32(beacon));
                 } else if colons < STREAM_PATH_SEPARATOR {
                     flags = flags | wrapping_shl_u64(1, wrapping_u32(beacon));
                 }
@@ -3428,7 +3430,14 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
         after_type = b == b't' && eq_bytes(in tok, in "type".as_bytes());
         colons = 0;
     }
-    (used.lo & ~defined.lo, used.hi & ~defined.hi, streams, stream_defs, generators, flags)
+    (
+        used.lo & ~defined.lo,
+        used.hi & ~defined.hi,
+        streams,
+        stream_defs,
+        generators,
+        flags & ~beacon_declared,
+    )
 }
 
 // Workers return only scalars. The coordinator combines these masks in
@@ -3475,13 +3484,11 @@ fn merge_preludes(inout all: PreludeMasks, part: PreludeMasks) {
 }
 
 // Low bits correspond to beacon_slot. The remaining bits describe
-// declarations and references that suppress or select a whole prelude.
+// references and declarations that select a whole prelude.
 const TELEMETRABLE_BIT: u64 = 16;
 const BEACON_USES: u64 = 31;
-const BEACON_DEFINED: u64 = 32;
 const ATOMICS_USED: u64 = 64;
 const WORKERS_USED: u64 = 256;
-const WORKERS_DEFINED: u64 = 512;
 const SHARED_USED: u64 = 1024;
 const SHARED_DEFINED: u64 = 2048;
 const ATOMIC_BOX_USED: u64 = 4096;
@@ -4008,9 +4015,6 @@ fn scan_ast_preludes(in source: Slice[u8], workers: bool) -> (u64, u64, u64) {
         if needs_workers(in uses, in ast) {
             flags = flags | WORKERS_USED;
         }
-        if declares_workers(in ast) {
-            flags = flags | WORKERS_DEFINED;
-        }
     }
     if floats {
         (float_uses_mask(in uses), float_defined_mask(in ast), flags)
@@ -4064,7 +4068,7 @@ fn append_concurrency_preludes(flags: u64, inout r#out: ChunkSeq[u8]) {
     if append_buffer {
         r#out.extend(in append_buffer_source().as_bytes());
     }
-    if (flags & (WORKERS_USED | WORKERS_DEFINED)) == WORKERS_USED {
+    if (flags & WORKERS_USED) != 0 {
         r#out.extend(in workers_source().as_bytes());
     }
 }
@@ -4108,10 +4112,10 @@ fn declares_item(in tok: Slice[u8]) -> bool {
 }
 
 // `trace_effects::with_prelude`: the Beacon prelude when a module names a
-// Beacon declaration that no module declares, and the `Telemetrable`
+// Beacon declaration that it does not declare itself, and the `Telemetrable`
 // prelude with it when one names `Telemetrable`.
 fn append_beacon_prelude(flags: u64, inout r#out: ChunkSeq[u8]) {
-    if (flags & BEACON_DEFINED) != 0 || (flags & BEACON_USES) == 0 {
+    if (flags & BEACON_USES) == 0 {
         return;
     }
     r#out.extend(in trace_source().as_bytes());
