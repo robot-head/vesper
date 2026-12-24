@@ -46,11 +46,14 @@ past the end of a slice; an active lane past it is `OutOfBounds`.
 ## Fixed-width source kernels
 
 The compiler compiles `VVec[Baseline128, T]`, `VVec[Avx2, T]` and
-`VVec[Avx512, T]` source to 128-bit vector instructions, 16 bytes at a time. On
-x86-64, `Isa::supported[Avx2]()` and `Isa::supported[Avx512]()` answer true when
-the build's target features include the profile, and otherwise ask the running
-CPU. On RISC-V, fixed-width vectors lower lane by lane to scalar instructions,
-so a `Baseline128` kernel runs without the vector extension.
+`VVec[Avx512, T]` source to vector instructions. On x86-64, a vector of 256 or
+512 bits runs 32 bytes at a time with AVX2 instructions for its loads, stores,
+splats, active masks, comparisons, bitmasks and most lane-wise arithmetic. Its
+other operations, and vectors on AArch64, run 16 bytes at a time.
+`Isa::supported[Avx2]()` and `Isa::supported[Avx512]()` answer true on x86-64
+when the build's target features include the profile, and otherwise ask the
+running CPU. On RISC-V, fixed-width vectors lower lane by lane to scalar
+instructions, so a `Baseline128` kernel runs without the vector extension.
 
 ## Scalable hardware
 

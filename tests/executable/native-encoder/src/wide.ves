@@ -1,0 +1,81 @@
+//! The wide vector operations of the x86-64 encoder: a call record whose
+//! target is a wide library code becomes the AVX2 instructions, with no call
+//! and no relocation, in both calling conventions.
+
+use @vesper-std/bytes::views::find;
+use @vesper/native-backend::{x86_64_system_v_function, x86_64_windows_function};
+use @vesper/native-backend::scalar::{CALL_ARGUMENT, LIBCALL_TARGET_BASE};
+use @vesper/native-backend::wide::{WIDE_ADD, WIDE_MUL, wide_call_code};
+use self::report::check;
+use self::tape::{OP_CALL, WINDOWS_ABI, packet_calls, record};
+
+// `dst`, `a` and `b`.
+const WIDE_ARGUMENTS: u64 = 3;
+// The call's value: after the arguments and their records.
+const CALL_VALUE: u64 = 6;
+const DWORD_LANES: u64 = 2;
+const BYTE_LANES: u64 = 0;
+
+// `vpaddd ymm0, ymm0, [rdx]`, the store to `[rdi]` and `vzeroupper`, each
+// instruction's first byte highest.
+const SYSTEM_V_ADD: u64 = 0xc5fdfe02c5fe7f07;
+// The same with Win64's `[rax]`, where its third argument is moved, and `[rcx]`.
+const WINDOWS_ADD: u64 = 0xc5fdfe00c5fe7f01;
+const ZERO_UPPER: u64 = 0xc5f877;
+const BYTE_BITS: u32 = 8;
+const ADD_BYTES: u32 = 8;
+const ZERO_UPPER_BYTES: u32 = 3;
+
+fn append(inout bytes: ChunkSeq[u8], encoding: u64, count: u32) {
+    for i in 0..count {
+        bytes.push(wrapping_u8(wrapping_shr_u64(encoding, (count -% 1 -% i) *% BYTE_BITS)));
+    }
+}
+
+fn tail(add: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    append(inout bytes, add, ADD_BYTES);
+    append(inout bytes, ZERO_UPPER, ZERO_UPPER_BYTES);
+    bytes
+}
+
+// A function of `(dst, a, b)` that runs the wide operation `code`.
+fn wide_tape(code: u64, convention: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(convention | WIDE_ARGUMENTS);
+    words.push(CALL_VALUE);
+    for argument in 0..WIDE_ARGUMENTS {
+        record(inout words, CALL_ARGUMENT, argument, 0, 0);
+    }
+    record(inout words, OP_CALL, LIBCALL_TARGET_BASE +% code, WIDE_ARGUMENTS, 0);
+    words
+}
+
+fn holds(in packet: Slice[u8], in part: Slice[u8]) -> bool {
+    find(in packet, in part).is_some()
+}
+
+pub fn checks(inout report: ChunkSeq[u8]) {
+    let add = wide_call_code(WIDE_ADD, DWORD_LANES);
+    let system_v = x86_64_system_v_function(in wide_tape(add, 0).as_slice());
+    check(
+        inout report,
+        "wide-add-is-inline",
+        holds(in system_v.as_slice(), in tail(SYSTEM_V_ADD).as_slice())
+            && packet_calls(in system_v.as_slice()).is_empty(),
+    );
+    let windows = x86_64_windows_function(in wide_tape(add, WINDOWS_ABI).as_slice());
+    check(
+        inout report,
+        "wide-add-is-inline-on-windows",
+        holds(in windows.as_slice(), in tail(WINDOWS_ADD).as_slice())
+            && packet_calls(in windows.as_slice()).is_empty(),
+    );
+    // AVX2 has no multiply of byte lanes.
+    let bytes = wide_call_code(WIDE_MUL, BYTE_LANES);
+    check(
+        inout report,
+        "wide-byte-multiply-declines",
+        x86_64_system_v_function(in wide_tape(bytes, 0).as_slice()).is_empty(),
+    );
+}

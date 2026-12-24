@@ -1,0 +1,410 @@
+// 256-bit AVX2 operations on vectors in memory. The frontend asks for one with a
+// library call whose code is past the C library's, and the encoder writes the
+// instructions where the call would be. The call takes three integer
+// arguments, the result's address and the operands, and a bitmask or a lane
+// count comes back in RAX. Register allocation sees an ordinary call.
+//
+// Each operation ends with `VZEROUPPER`: the instructions around it, the
+// register saves of the call protocol among them, are legacy SSE, and those
+// stall on some processors while the upper halves are in use.
+
+// The first library code that is a wide operation.
+pub const WIDE_CALL_BASE: u64 = 16;
+// A code is `WIDE_CALL_BASE + kind * WIDE_LANE_WIDTHS + lane_log2`, where the
+// lane is `1 << lane_log2` bytes wide.
+pub const WIDE_LANE_WIDTHS: u64 = 4;
+pub const WIDE_BYTES: u64 = 32;
+
+// `dst = a`.
+pub const WIDE_COPY: u64 = 0;
+// `dst` holds the scalar `a` in every lane.
+pub const WIDE_SPLAT: u64 = 1;
+// Lane `i` of `dst` is all ones when `i < a`, for `a` at most the lane count.
+pub const WIDE_ACTIVE: u64 = 2;
+// `dst = a op b`, lane by lane. A comparison's lane is all ones or zero.
+pub const WIDE_ADD: u64 = 3;
+pub const WIDE_SUB: u64 = 4;
+pub const WIDE_MUL: u64 = 5;
+pub const WIDE_AND: u64 = 6;
+pub const WIDE_OR: u64 = 7;
+pub const WIDE_XOR: u64 = 8;
+pub const WIDE_UNSIGNED_SAT_ADD: u64 = 9;
+pub const WIDE_UNSIGNED_SAT_SUB: u64 = 10;
+pub const WIDE_UNSIGNED_MIN: u64 = 11;
+pub const WIDE_UNSIGNED_MAX: u64 = 12;
+pub const WIDE_EQUAL: u64 = 13;
+pub const WIDE_NOT_EQUAL: u64 = 14;
+pub const WIDE_SIGNED_LESS: u64 = 15;
+pub const WIDE_SIGNED_LESS_EQUAL: u64 = 16;
+pub const WIDE_SIGNED_GREATER: u64 = 17;
+pub const WIDE_SIGNED_GREATER_EQUAL: u64 = 18;
+pub const WIDE_UNSIGNED_LESS: u64 = 19;
+pub const WIDE_UNSIGNED_LESS_EQUAL: u64 = 20;
+pub const WIDE_UNSIGNED_GREATER: u64 = 21;
+pub const WIDE_UNSIGNED_GREATER_EQUAL: u64 = 22;
+pub const WIDE_FLOAT_ADD: u64 = 23;
+pub const WIDE_FLOAT_SUB: u64 = 24;
+pub const WIDE_FLOAT_MUL: u64 = 25;
+pub const WIDE_FLOAT_DIV: u64 = 26;
+pub const WIDE_FLOAT_EQUAL: u64 = 27;
+pub const WIDE_FLOAT_NOT_EQUAL: u64 = 28;
+pub const WIDE_FLOAT_LESS: u64 = 29;
+pub const WIDE_FLOAT_LESS_EQUAL: u64 = 30;
+pub const WIDE_FLOAT_GREATER: u64 = 31;
+pub const WIDE_FLOAT_GREATER_EQUAL: u64 = 32;
+// RAX gets bit `i` set when lane `i` of `a` has its high bit set.
+pub const WIDE_BITMASK: u64 = 33;
+// RAX gets the number of lanes of `a` with their high bit set.
+pub const WIDE_COUNT: u64 = 34;
+const WIDE_KINDS: u64 = 35;
+
+// Lanes of 1, 4 and 8 bytes, the widths of the vector element types.
+const LANE_BYTE: u64 = 0;
+const LANE_DWORD: u64 = 2;
+const LANE_QWORD: u64 = 3;
+
+pub fn wide_supported(kind: u64, lane_log2: u64) -> bool {
+    if kind >= WIDE_KINDS
+        || (lane_log2 != LANE_BYTE && lane_log2 != LANE_DWORD && lane_log2 != LANE_QWORD)
+    {
+        return false;
+    }
+    match kind {
+        WIDE_UNSIGNED_SAT_ADD => lane_log2 == LANE_BYTE,
+        WIDE_UNSIGNED_SAT_SUB => lane_log2 == LANE_BYTE,
+        WIDE_MUL => lane_log2 == LANE_DWORD,
+        _ => {
+            // AVX2 has no 64-bit minimum or maximum, which the unsigned
+            // orders also use.
+            if (kind >= WIDE_UNSIGNED_MIN && kind <= WIDE_UNSIGNED_MAX)
+                || (kind >= WIDE_UNSIGNED_LESS && kind <= WIDE_UNSIGNED_GREATER_EQUAL)
+            {
+                lane_log2 != LANE_QWORD
+            } else if kind >= WIDE_SIGNED_LESS && kind <= WIDE_SIGNED_GREATER_EQUAL {
+                lane_log2 == LANE_QWORD
+            } else if kind >= WIDE_FLOAT_ADD && kind <= WIDE_FLOAT_GREATER_EQUAL {
+                lane_log2 != LANE_BYTE
+            } else {
+                true
+            }
+        },
+    }
+}
+
+pub fn wide_call_code(kind: u64, lane_log2: u64) -> u64 {
+    WIDE_CALL_BASE +% kind *% WIDE_LANE_WIDTHS +% lane_log2
+}
+
+// Whether the library code `code` is a wide operation.
+pub fn is_wide_call_code(code: u64) -> bool {
+    code >= WIDE_CALL_BASE
+        && wide_supported(
+            (code -% WIDE_CALL_BASE) >> 2,
+            (code -% WIDE_CALL_BASE) & (WIDE_LANE_WIDTHS -% 1),
+        )
+}
+
+const BYTE_BITS: u32 = 8;
+const TOP_BYTE: u32 = 7;
+
+// Append an instruction of at most eight bytes, written first byte highest. No
+// encoding here begins with a zero byte.
+fn bytes(inout asm: ChunkSeq[u8], encoding: u64) {
+    let mut at = TOP_BYTE;
+    while at > 0 && wrapping_shr_u64(encoding, at *% BYTE_BITS) == 0 {
+        at = at -% 1;
+    }
+    loop {
+        asm.push(wrapping_u8(wrapping_shr_u64(encoding, at *% BYTE_BITS)));
+        if at == 0 {
+            break;
+        }
+        at = at -% 1;
+    }
+}
+
+// ModRM fields.
+const MOD_REGISTER: u64 = 0xc0;
+const REG_SHIFT: u64 = 8;
+
+// The ModRM byte of `[register]`, for a register that needs no SIB byte and no
+// displacement (not RSP, RBP, R12 or R13), with `reg` in the reg field.
+fn memory_operand(reg: u64, register: u64) -> u64 {
+    (reg *% REG_SHIFT) | register
+}
+
+fn register_operand(reg: u64, rm: u64) -> u64 {
+    MOD_REGISTER | (reg *% REG_SHIFT) | rm
+}
+
+// Instruction prefixes and opcodes, each followed by a ModRM byte.
+const LOAD: u64 = 0xc5fe6f; // vmovdqu ymm, m256
+const STORE: u64 = 0xc5fe7f; // vmovdqu m256, ymm
+// `VEX.256.66.0F` and `VEX.256.66.0F38`, with YMM0 as the first source.
+const INTEGER: u64 = 0xc5fd;
+const INTEGER_38: u64 = 0xc4e27d;
+// `VEX.256.0F` for packed singles and `VEX.256.66.0F` for packed doubles.
+const SINGLES: u64 = 0xc5fc;
+const DOUBLES: u64 = 0xc5fd;
+const COMPARE_FLOATS: u64 = 0xc2;
+// `CMPPS`/`CMPPD` predicates.
+const PREDICATE_EQUAL: u64 = 0;
+const PREDICATE_LESS: u64 = 1;
+const PREDICATE_LESS_EQUAL: u64 = 2;
+const PREDICATE_NOT_EQUAL: u64 = 4;
+const PREDICATE_GREATER_EQUAL: u64 = 13;
+const PREDICATE_GREATER: u64 = 14;
+// `vpcmpeqd ymm1, ymm1, ymm1` and `vpxor ymm0, ymm0, ymm1`: invert YMM0.
+const ALL_ONES_IN_YMM1: u64 = 0xc5f576c9;
+const INVERT_WITH_YMM1: u64 = 0xc5fdefc1;
+const MOVE_TO_XMM: u64 = 0xc4e1f96e; // vmovq xmm, r64
+const BROADCAST_BYTE: u64 = 0xc4e27d78;
+const BROADCAST_DWORD: u64 = 0xc4e27d58;
+const BROADCAST_QWORD: u64 = 0xc4e27d59;
+const HIGH_BITS_BYTES: u64 = 0xc5fdd7c0; // vpmovmskb eax, ymm0
+const HIGH_BITS_DWORDS: u64 = 0xc5fc50c0; // vmovmskps eax, ymm0
+const HIGH_BITS_QWORDS: u64 = 0xc5fd50c0; // vmovmskpd eax, ymm0
+const COUNT_ONES: u64 = 0xf30fb8c0; // popcnt eax, eax
+const ZERO_UPPER: u64 = 0xc5f877; // vzeroupper
+// `jmp` over the 32 bytes that follow.
+const JUMP_OVER_LANES: u64 = 0xeb20;
+// `vpcmpgtq`, in the `0F38` map.
+const GREATER_QWORD_OPCODE: u64 = IN_MAP_38 | 0x37;
+// `vpcmpgt{b,d,q} ymm0, ymm1, [rip + disp32]`.
+const GREATER_BYTE_RIP: u64 = 0xc5f56405;
+const GREATER_DWORD_RIP: u64 = 0xc5f56605;
+const GREATER_QWORD_RIP: u64 = 0xc4e2753705;
+const SHORT_COMPARE_BYTES: u64 = 8;
+const LONG_COMPARE_BYTES: u64 = 9;
+const DISP32_BYTES: u64 = 4;
+
+// The integer registers of the call's three arguments. Win64 passes the third
+// in R8, which `THIRD_TO_RAX` moves where a two-byte VEX prefix reaches it.
+const RAX: u64 = 0;
+const RCX: u64 = 1;
+const RDX: u64 = 2;
+const RSI: u64 = 6;
+const RDI: u64 = 7;
+const THIRD_TO_RAX: u64 = 0x4c89c0; // mov rax, r8
+
+const YMM0: u64 = 0;
+const YMM1: u64 = 1;
+
+// The one of the three opcodes for the lane width.
+fn by_lane(lane_log2: u64, byte: u64, dword: u64, qword: u64) -> u64 {
+    if lane_log2 == LANE_BYTE {
+        byte
+    } else if lane_log2 == LANE_DWORD {
+        dword
+    } else {
+        qword
+    }
+}
+
+// An opcode of the `0F` map, or one of the `0F38` map marked by this bit.
+const IN_MAP_38: u64 = 0x100;
+
+fn minimum_opcode(lane_log2: u64) -> u64 {
+    by_lane(lane_log2, 0xda, IN_MAP_38 | 0x3b, 0)
+}
+
+fn maximum_opcode(lane_log2: u64) -> u64 {
+    by_lane(lane_log2, 0xde, IN_MAP_38 | 0x3f, 0)
+}
+
+fn equal_opcode(lane_log2: u64) -> u64 {
+    by_lane(lane_log2, 0x74, 0x76, IN_MAP_38 | 0x29)
+}
+
+// The opcode of an integer operation `dst = a op b`.
+fn integer_operation(kind: u64, lane_log2: u64) -> u64 {
+    match kind {
+        WIDE_ADD => by_lane(lane_log2, 0xfc, 0xfe, 0xd4),
+        WIDE_SUB => by_lane(lane_log2, 0xf8, 0xfa, 0xfb),
+        WIDE_MUL => IN_MAP_38 | 0x40,
+        WIDE_AND => 0xdb,
+        WIDE_OR => 0xeb,
+        WIDE_XOR => 0xef,
+        WIDE_UNSIGNED_SAT_ADD => 0xdc,
+        WIDE_UNSIGNED_SAT_SUB => 0xd8,
+        WIDE_UNSIGNED_MIN => minimum_opcode(lane_log2),
+        WIDE_UNSIGNED_MAX => maximum_opcode(lane_log2),
+        _ => 0,
+    }
+}
+
+// `op ymm<reg>, ymm0, [register]`.
+fn integer_from_memory(inout asm: ChunkSeq[u8], opcode: u64, reg: u64, register: u64) {
+    if (opcode & IN_MAP_38) != 0 {
+        bytes(inout asm, INTEGER_38);
+    } else {
+        bytes(inout asm, INTEGER);
+    }
+    asm.push(wrapping_u8(opcode));
+    asm.push(wrapping_u8(memory_operand(reg, register)));
+}
+
+// `op ymm0, ymm0, ymm1`.
+fn integer_with_ymm1(inout asm: ChunkSeq[u8], opcode: u64) {
+    if (opcode & IN_MAP_38) != 0 {
+        bytes(inout asm, INTEGER_38);
+    } else {
+        bytes(inout asm, INTEGER);
+    }
+    asm.push(wrapping_u8(opcode));
+    asm.push(wrapping_u8(register_operand(YMM0, YMM1)));
+}
+
+fn load(inout asm: ChunkSeq[u8], register: u64) {
+    bytes(inout asm, LOAD);
+    asm.push(wrapping_u8(memory_operand(YMM0, register)));
+}
+
+fn invert(inout asm: ChunkSeq[u8]) {
+    bytes(inout asm, ALL_ONES_IN_YMM1);
+    bytes(inout asm, INVERT_WITH_YMM1);
+}
+
+fn broadcast(inout asm: ChunkSeq[u8], xmm: u64, register: u64, lane_log2: u64) {
+    bytes(inout asm, MOVE_TO_XMM);
+    asm.push(wrapping_u8(register_operand(xmm, register)));
+    bytes(inout asm, by_lane(lane_log2, BROADCAST_BYTE, BROADCAST_DWORD, BROADCAST_QWORD));
+    asm.push(wrapping_u8(register_operand(xmm, xmm)));
+}
+
+// YMM0 = the lanes `i` with `i` below the lane of YMM1, against the constant
+// `0, 1, 2, ...` written in the instruction stream.
+fn below_in_ymm1(inout asm: ChunkSeq[u8], lane_log2: u64) {
+    bytes(inout asm, JUMP_OVER_LANES);
+    let width = wrapping_shl_u64(1, wrapping_u32(lane_log2));
+    for at in 0..WIDE_BYTES {
+        let lane = wrapping_shr_u64(at, wrapping_u32(lane_log2));
+        let byte = at & (width -% 1);
+        asm.push(if byte == 0 { wrapping_u8(lane) } else { 0 });
+    }
+    let length = if lane_log2 == LANE_QWORD {
+        LONG_COMPARE_BYTES
+    } else {
+        SHORT_COMPARE_BYTES
+    };
+    bytes(inout asm, by_lane(lane_log2, GREATER_BYTE_RIP, GREATER_DWORD_RIP, GREATER_QWORD_RIP));
+    // Back over this instruction and the lanes before it.
+    let back = 0 -% (WIDE_BYTES +% length);
+    for i in 0..DISP32_BYTES {
+        asm.push(wrapping_u8(wrapping_shr_u64(back, wrapping_u32(i) *% BYTE_BITS)));
+    }
+}
+
+fn high_bits(inout asm: ChunkSeq[u8], lane_log2: u64) {
+    if lane_log2 == LANE_BYTE {
+        bytes(inout asm, HIGH_BITS_BYTES);
+    } else if lane_log2 == LANE_DWORD {
+        bytes(inout asm, HIGH_BITS_DWORDS);
+    } else {
+        bytes(inout asm, HIGH_BITS_QWORDS);
+    }
+}
+
+// The operation on integers that leaves its result in YMM0.
+fn integer_result(inout asm: ChunkSeq[u8], kind: u64, lane_log2: u64, a: u64, b: u64) {
+    if kind == WIDE_EQUAL || kind == WIDE_NOT_EQUAL {
+        load(inout asm, a);
+        integer_from_memory(inout asm, equal_opcode(lane_log2), YMM0, b);
+        if kind == WIDE_NOT_EQUAL {
+            invert(inout asm);
+        }
+    } else if kind == WIDE_SIGNED_GREATER || kind == WIDE_SIGNED_LESS_EQUAL {
+        load(inout asm, a);
+        integer_from_memory(inout asm, GREATER_QWORD_OPCODE, YMM0, b);
+        if kind == WIDE_SIGNED_LESS_EQUAL {
+            invert(inout asm);
+        }
+    } else if kind == WIDE_SIGNED_LESS || kind == WIDE_SIGNED_GREATER_EQUAL {
+        load(inout asm, b);
+        integer_from_memory(inout asm, GREATER_QWORD_OPCODE, YMM0, a);
+        if kind == WIDE_SIGNED_GREATER_EQUAL {
+            invert(inout asm);
+        }
+    } else if kind >= WIDE_UNSIGNED_LESS && kind <= WIDE_UNSIGNED_GREATER_EQUAL {
+        // `a <= b` when `min(a, b) == a`, and `a >= b` when `max(a, b) == a`.
+        load(inout asm, a);
+        let extreme = if kind == WIDE_UNSIGNED_LESS_EQUAL || kind == WIDE_UNSIGNED_GREATER {
+            minimum_opcode(lane_log2)
+        } else {
+            maximum_opcode(lane_log2)
+        };
+        integer_from_memory(inout asm, extreme, YMM1, b);
+        integer_with_ymm1(inout asm, equal_opcode(lane_log2));
+        if kind == WIDE_UNSIGNED_LESS || kind == WIDE_UNSIGNED_GREATER {
+            invert(inout asm);
+        }
+    } else {
+        load(inout asm, a);
+        integer_from_memory(inout asm, integer_operation(kind, lane_log2), YMM0, b);
+    }
+}
+
+// The operation on floats that leaves its result in YMM0.
+fn float_result(inout asm: ChunkSeq[u8], kind: u64, lane_log2: u64, a: u64, b: u64) {
+    let form = if lane_log2 == LANE_DWORD {
+        SINGLES
+    } else {
+        DOUBLES
+    };
+    let (opcode, predicate) = match kind {
+        WIDE_FLOAT_ADD => (0x58, 0),
+        WIDE_FLOAT_SUB => (0x5c, 0),
+        WIDE_FLOAT_MUL => (0x59, 0),
+        WIDE_FLOAT_DIV => (0x5e, 0),
+        WIDE_FLOAT_EQUAL => (COMPARE_FLOATS, PREDICATE_EQUAL),
+        WIDE_FLOAT_NOT_EQUAL => (COMPARE_FLOATS, PREDICATE_NOT_EQUAL),
+        WIDE_FLOAT_LESS => (COMPARE_FLOATS, PREDICATE_LESS),
+        WIDE_FLOAT_LESS_EQUAL => (COMPARE_FLOATS, PREDICATE_LESS_EQUAL),
+        WIDE_FLOAT_GREATER => (COMPARE_FLOATS, PREDICATE_GREATER),
+        _ => (COMPARE_FLOATS, PREDICATE_GREATER_EQUAL),
+    };
+    load(inout asm, a);
+    bytes(inout asm, form);
+    asm.push(wrapping_u8(opcode));
+    asm.push(wrapping_u8(memory_operand(YMM0, b)));
+    if opcode == COMPARE_FLOATS {
+        asm.push(wrapping_u8(predicate));
+    }
+}
+
+// Append the instructions of the wide operation `code`, with its arguments in
+// the registers the calling convention puts them in.
+pub fn encode_wide_call(inout asm: ChunkSeq[u8], code: u64, windows: bool) {
+    let kind = (code -% WIDE_CALL_BASE) >> 2;
+    let lane_log2 = (code -% WIDE_CALL_BASE) & (WIDE_LANE_WIDTHS -% 1);
+    let (dst, a, b) = if windows {
+        bytes(inout asm, THIRD_TO_RAX);
+        (RCX, RDX, RAX)
+    } else {
+        (RDI, RSI, RDX)
+    };
+    if kind == WIDE_BITMASK || kind == WIDE_COUNT {
+        load(inout asm, a);
+        high_bits(inout asm, lane_log2);
+        if kind == WIDE_COUNT {
+            bytes(inout asm, COUNT_ONES);
+        }
+        bytes(inout asm, ZERO_UPPER);
+        return;
+    }
+    if kind == WIDE_COPY {
+        load(inout asm, a);
+    } else if kind == WIDE_SPLAT {
+        broadcast(inout asm, YMM0, a, lane_log2);
+    } else if kind == WIDE_ACTIVE {
+        broadcast(inout asm, YMM1, a, lane_log2);
+        below_in_ymm1(inout asm, lane_log2);
+    } else if kind >= WIDE_FLOAT_ADD {
+        float_result(inout asm, kind, lane_log2, a, b);
+    } else {
+        integer_result(inout asm, kind, lane_log2, a, b);
+    }
+    bytes(inout asm, STORE);
+    asm.push(wrapping_u8(memory_operand(YMM0, dst)));
+    bytes(inout asm, ZERO_UPPER);
+}

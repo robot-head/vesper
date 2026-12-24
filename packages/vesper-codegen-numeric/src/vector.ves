@@ -5,6 +5,7 @@ use @vesper/cranelift-native::api::{
     Ty,
     Value,
     append_block_param,
+    arch_x86_64,
     batch_binary,
     batch_binary_imm,
     batch_convert,
@@ -45,13 +46,55 @@ use @vesper/cranelift-native::api::{
     ins_store,
     ins_unary,
     ins_vconst,
+    ins_wide,
     invalid,
     is_invalid,
+    isa_triple_arch,
     module_pointer_type,
     switch_to_block,
     value_of_word,
 };
 use @vesper/cranelift-native::codes::{Bin, BinImm, Cv, FloatCc, IntCc, MemFlag, TyCode, Un};
+use @vesper/native-backend::wide::{
+    WIDE_ACTIVE,
+    WIDE_ADD,
+    WIDE_AND,
+    WIDE_BITMASK,
+    WIDE_BYTES,
+    WIDE_COPY,
+    WIDE_COUNT,
+    WIDE_EQUAL,
+    WIDE_FLOAT_ADD,
+    WIDE_FLOAT_DIV,
+    WIDE_FLOAT_EQUAL,
+    WIDE_FLOAT_GREATER,
+    WIDE_FLOAT_GREATER_EQUAL,
+    WIDE_FLOAT_LESS,
+    WIDE_FLOAT_LESS_EQUAL,
+    WIDE_FLOAT_MUL,
+    WIDE_FLOAT_NOT_EQUAL,
+    WIDE_FLOAT_SUB,
+    WIDE_MUL,
+    WIDE_NOT_EQUAL,
+    WIDE_OR,
+    WIDE_SIGNED_GREATER,
+    WIDE_SIGNED_GREATER_EQUAL,
+    WIDE_SIGNED_LESS,
+    WIDE_SIGNED_LESS_EQUAL,
+    WIDE_SPLAT,
+    WIDE_SUB,
+    WIDE_UNSIGNED_GREATER,
+    WIDE_UNSIGNED_GREATER_EQUAL,
+    WIDE_UNSIGNED_LESS,
+    WIDE_UNSIGNED_LESS_EQUAL,
+    WIDE_UNSIGNED_MAX,
+    WIDE_UNSIGNED_MIN,
+    WIDE_UNSIGNED_SAT_ADD,
+    WIDE_UNSIGNED_SAT_SUB,
+    WIDE_XOR,
+    wide_call_code,
+    wide_supported,
+};
 use self::shapes::{
     B_ADD,
     B_AND,
@@ -496,6 +539,184 @@ fn vx_reduce_step(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 256-bit operations. On x86-64 a vector of 256 bits or more has the Avx2
+// capability, so its operations run 32 bytes at a time with the AVX2
+// instructions of `native-backend::wide`. The others run as 128-bit chunks.
+
+fn vx_is_wide(in module: Module, elem: u32, lanes: u32) -> bool {
+    isa_triple_arch(in module) == arch_x86_64() && widen_u64(shape_bytes(elem, lanes)) >= WIDE_BYTES
+}
+
+// The 32-byte pieces of a wide shape, each two 128-bit chunks.
+fn vx_pieces(elem: u32, lanes: u32) -> u64 {
+    widen_u64(shape_chunks(elem, lanes) >> 1)
+}
+
+// `log2` of the bytes of a lane, as the wide operations number it.
+fn vx_wide_lane(elem: u32) -> u64 {
+    let bits = elem_bits(elem);
+    if bits == 8 {
+        0
+    } else if bits == 32 {
+        2
+    } else {
+        3
+    }
+}
+
+fn vx_piece(inout builder.{raw}: Builder, ptr: Value, piece: u64) -> Value {
+    if piece == 0 {
+        ptr
+    } else {
+        ins_iadd_imm(inout builder, ptr, wrapping_i64(piece *% WIDE_BYTES))
+    }
+}
+
+// The wide operation `kind` on the `piece`th 32 bytes at `dst`, `a` and `b`.
+fn vx_wide_piece(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    kind: u64,
+    elem: u32,
+    dst: Value,
+    a: Value,
+    b: Value,
+) -> Value {
+    let code = wrapping_u32(wide_call_code(kind, vx_wide_lane(elem)));
+    ins_wide(inout builder, in module, code, dst, a, b)
+}
+
+// A new vector holding `a kind b`, for `a` and `b` in memory.
+fn vx_wide_vector(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    kind: u64,
+    elem: u32,
+    lanes: u32,
+    a: Value,
+    b: Value,
+) -> Value {
+    let result = vx_alloc(inout builder, in module, shape_bytes(elem, lanes), false);
+    for piece in 0..vx_pieces(elem, lanes) {
+        let dst = vx_piece(inout builder, result, piece);
+        let left = vx_piece(inout builder, a, piece);
+        let right = vx_piece(inout builder, b, piece);
+        let done = vx_wide_piece(inout builder, in module, kind, elem, dst, left, right);
+    }
+    result
+}
+
+// The vector at `from` to `to`.
+fn vx_wide_copy(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    elem: u32,
+    lanes: u32,
+    from: Value,
+    to: Value,
+) {
+    for piece in 0..vx_pieces(elem, lanes) {
+        let dst = vx_piece(inout builder, to, piece);
+        let src = vx_piece(inout builder, from, piece);
+        let done = vx_wide_piece(inout builder, in module, WIDE_COPY, elem, dst, src, src);
+    }
+}
+
+// The wide form of the lane-wise `op`, or nothing: the chunk lowering's
+// operation then stands.
+fn vx_wide_binary(op: u32, elem: u32) -> Option[u64] {
+    let kind = if elem_is_float(elem) {
+        if op == B_ADD {
+            WIDE_FLOAT_ADD
+        } else if op == B_SUB {
+            WIDE_FLOAT_SUB
+        } else if op == B_MUL {
+            WIDE_FLOAT_MUL
+        } else if op == B_DIV {
+            WIDE_FLOAT_DIV
+        } else {
+            return Option::None;
+        }
+    } else if op == B_ADD {
+        WIDE_ADD
+    } else if op == B_SUB {
+        WIDE_SUB
+    } else if op == B_MUL {
+        WIDE_MUL
+    } else if op == B_AND {
+        WIDE_AND
+    } else if op == B_OR {
+        WIDE_OR
+    } else if op == B_XOR {
+        WIDE_XOR
+    } else if op == B_SATURATING_ADD {
+        WIDE_UNSIGNED_SAT_ADD
+    } else if op == B_SATURATING_SUB {
+        WIDE_UNSIGNED_SAT_SUB
+    } else if op == B_MIN && !elem_is_signed(elem) {
+        WIDE_UNSIGNED_MIN
+    } else if op == B_MAX && !elem_is_signed(elem) {
+        WIDE_UNSIGNED_MAX
+    } else {
+        return Option::None;
+    };
+    vx_wide_if_supported(kind, elem)
+}
+
+fn vx_wide_compare(op: u32, elem: u32) -> Option[u64] {
+    let float = elem_is_float(elem);
+    let signed = elem_is_signed(elem);
+    let kind = if op == CM_EQ {
+        if float { WIDE_FLOAT_EQUAL } else { WIDE_EQUAL }
+    } else if op == CM_NE {
+        if float {
+            WIDE_FLOAT_NOT_EQUAL
+        } else {
+            WIDE_NOT_EQUAL
+        }
+    } else if op == CM_LT {
+        if float {
+            WIDE_FLOAT_LESS
+        } else if signed {
+            WIDE_SIGNED_LESS
+        } else {
+            WIDE_UNSIGNED_LESS
+        }
+    } else if op == CM_LE {
+        if float {
+            WIDE_FLOAT_LESS_EQUAL
+        } else if signed {
+            WIDE_SIGNED_LESS_EQUAL
+        } else {
+            WIDE_UNSIGNED_LESS_EQUAL
+        }
+    } else if op == CM_GT {
+        if float {
+            WIDE_FLOAT_GREATER
+        } else if signed {
+            WIDE_SIGNED_GREATER
+        } else {
+            WIDE_UNSIGNED_GREATER
+        }
+    } else if float {
+        WIDE_FLOAT_GREATER_EQUAL
+    } else if signed {
+        WIDE_SIGNED_GREATER_EQUAL
+    } else {
+        WIDE_UNSIGNED_GREATER_EQUAL
+    };
+    vx_wide_if_supported(kind, elem)
+}
+
+fn vx_wide_if_supported(kind: u64, elem: u32) -> Option[u64] {
+    if wide_supported(kind, vx_wide_lane(elem)) {
+        Option::Some(kind)
+    } else {
+        Option::None
+    }
+}
+
 fn full_lane_mask(lanes: u32) -> i64 {
     if lanes == ALL_LANES_64 {
         -1
@@ -508,10 +729,24 @@ fn full_lane_mask(lanes: u32) -> i64 {
 fn vx_bitmask(
     inout builder.{raw}: Builder,
     inout batch: ChunkSeq[u64],
+    in module: Module,
     ptr: Value,
     elem: u32,
     lanes: u32,
 ) -> Value {
+    if vx_is_wide(in module, elem, lanes) {
+        // Two chunks of lanes in each piece.
+        let per = widen_u64(lanes_per_chunk(elem) *% 2);
+        let mut bits = vx_wide_piece(inout builder, in module, WIDE_BITMASK, elem, ptr, ptr, ptr);
+        for piece in 1..vx_pieces(elem, lanes) {
+            let at = vx_piece(inout builder, ptr, piece);
+            let part = vx_wide_piece(inout builder, in module, WIDE_BITMASK, elem, at, at, at);
+            let shift = wrapping_i64(per *% piece);
+            let shifted = ins_binary_imm(inout builder, BinImm::IshlImm, part, shift);
+            bits = ins_binary(inout builder, Bin::Bor, bits, shifted);
+        }
+        return bits;
+    }
     let chunks = vx_load_chunks(inout builder, ptr, elem, lanes, true);
     let word = vx_i64();
     if chunks.len() <= 1 {
@@ -606,6 +841,23 @@ fn vx_active(
     batch_iconst(inout batch, vx_i64(), widen_i64(lanes));
     batch_icmp(inout batch, IntCc::Ult, available, lane_count);
     batch_select(inout batch, batch_ref(ACTIVE_IN_RANGE), available, lane_count);
+    if vx_is_wide(in module, elem, lanes) {
+        let count = vx_batch_result(inout builder, in batch.as_slice(), ACTIVE_CLAMPED);
+        let result = vx_alloc(inout builder, in module, shape_bytes(elem, lanes), false);
+        let per = widen_u64(lanes_per_chunk(elem) *% 2);
+        for piece in 0..vx_pieces(elem, lanes) {
+            // Negative in a piece past the last active lane: the compare is
+            // signed, so none of its lanes is set.
+            let left = if piece == 0 {
+                count
+            } else {
+                ins_iadd_imm(inout builder, count, wrapping_i64(0 -% per *% piece))
+            };
+            let at = vx_piece(inout builder, result, piece);
+            let done = vx_wide_piece(inout builder, in module, WIDE_ACTIVE, elem, at, left, left);
+        }
+        return result;
+    }
     let ty = mask_chunk_ty(elem);
     let lane_code = ty & 255;
     let bound = batch_ref(ACTIVE_CLAMPED);
@@ -659,22 +911,7 @@ fn vx_load_masked(
     ins_brif0(inout builder, full, fast, slow);
     switch_to_block(inout builder, fast);
     let start = ins_binary(inout builder, Bin::Iadd, base, offset);
-    for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
-        let chunk = ins_load(
-            inout builder,
-            vty(chunk_ty(E_U8)),
-            MemFlag::LittleEndian,
-            start,
-            vx_chunk_offset(chunk_index),
-        );
-        ins_store(
-            inout builder,
-            MemFlag::LittleEndian,
-            chunk,
-            result,
-            vx_chunk_offset(chunk_index),
-        );
-    }
+    vx_load_lanes_at(inout builder, in module, elem, lanes, start, result);
     ins_jump0(inout builder, join);
     switch_to_block(inout builder, slow);
     let zero = ins_iconst(inout builder, vx_i64(), 0);
@@ -730,11 +967,16 @@ pub fn vector_slice_full(
 // (`load_lanes_at`).
 fn vx_load_lanes_at(
     inout builder.{raw}: Builder,
+    in module: Module,
     elem: u32,
     lanes: u32,
     start: Value,
     r#out: Value,
 ) {
+    if vx_is_wide(in module, elem, lanes) {
+        vx_wide_copy(inout builder, in module, elem, lanes, start, r#out);
+        return;
+    }
     for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
         let chunk = ins_load(
             inout builder,
@@ -748,7 +990,18 @@ fn vx_load_lanes_at(
 }
 
 // The vector at `v` to the elements at `start` (`store_lanes_at`).
-fn vx_store_lanes_at(inout builder.{raw}: Builder, elem: u32, lanes: u32, v: Value, start: Value) {
+fn vx_store_lanes_at(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    elem: u32,
+    lanes: u32,
+    v: Value,
+    start: Value,
+) {
+    if vx_is_wide(in module, elem, lanes) {
+        vx_wide_copy(inout builder, in module, elem, lanes, v, start);
+        return;
+    }
     for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
         let chunk = ins_load(
             inout builder,
@@ -792,7 +1045,7 @@ pub fn vector_slice_io(
     let mut bits = Value { id: invalid() };
     let mut whole = full;
     if predicated {
-        bits = vx_bitmask(inout builder, inout batch, predicate, elem, lanes);
+        bits = vx_bitmask(inout builder, inout batch, in module, predicate, elem, lanes);
         let entire = ins_icmp_imm(inout builder, IntCc::Eq, bits, full_lane_mask(lanes));
         whole = ins_binary(inout builder, Bin::Band, full, entire);
     }
@@ -816,9 +1069,9 @@ pub fn vector_slice_io(
         switch_to_block(inout builder, fast);
     }
     if store {
-        vx_store_lanes_at(inout builder, elem, lanes, value, start);
+        vx_store_lanes_at(inout builder, in module, elem, lanes, value, start);
     } else {
-        vx_load_lanes_at(inout builder, elem, lanes, start, result);
+        vx_load_lanes_at(inout builder, in module, elem, lanes, start, result);
     }
     if masked {
         ins_jump0(inout builder, join);
@@ -976,6 +1229,23 @@ fn vx_emit(
     let n_chunks = widen_u64(shape_chunks(elem, lanes));
     r#out.clear();
     mask.clear();
+    if family == I_SPLAT && !elem_is_float(elem) && vx_is_wide(in module, elem, lanes) {
+        let scalar = vx_operand(in call, 0);
+        let result = vx_alloc(inout builder, in module, shape_bytes(elem, lanes), false);
+        for piece in 0..vx_pieces(elem, lanes) {
+            let at = vx_piece(inout builder, result, piece);
+            let done = vx_wide_piece(
+                inout builder,
+                in module,
+                WIDE_SPLAT,
+                elem,
+                at,
+                scalar,
+                scalar,
+            );
+        }
+        return result;
+    }
     if family == I_SPLAT {
         let lane = vx_lane_of(inout builder, vx_operand(in call, 0), elem);
         let chunk = ins_convert(inout builder, Cv::Splat, vty(chunk_ty(elem)), lane);
@@ -1003,6 +1273,26 @@ fn vx_emit(
             let _set = r#out.try_set(chunk_index, result.id);
         }
         return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
+    }
+    if (family == I_BINARY || family == I_COMPARE || family == I_MASK_BINARY)
+        && vx_is_wide(in module, elem, lanes)
+    {
+        let kind = if family == I_BINARY {
+            vx_wide_binary(sub_op, elem)
+        } else if family == I_COMPARE {
+            vx_wide_compare(sub_op, elem)
+        } else if sub_op == MO_AND {
+            Option::Some(WIDE_AND)
+        } else if sub_op == MO_OR {
+            Option::Some(WIDE_OR)
+        } else {
+            Option::Some(WIDE_XOR)
+        };
+        if let Option::Some(kind) = kind {
+            let a = vx_operand(in call, 0);
+            let b = vx_operand(in call, 1);
+            return vx_wide_vector(inout builder, in module, kind, elem, lanes, a, b);
+        }
     }
     if family == I_BINARY || family == I_COMPARE || family == I_MASK_BINARY {
         let mask = family == I_MASK_BINARY;
@@ -1217,14 +1507,45 @@ fn vx_emit(
         return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
     }
     if family == I_MASK_BITMASK {
-        return vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
+        return vx_bitmask(
+            inout builder,
+            inout batch,
+            in module,
+            vx_operand(in call, 0),
+            elem,
+            lanes,
+        );
+    }
+    if family == I_MASK_COUNT && vx_is_wide(in module, elem, lanes) {
+        let ptr = vx_operand(in call, 0);
+        let mut count = vx_wide_piece(inout builder, in module, WIDE_COUNT, elem, ptr, ptr, ptr);
+        for piece in 1..vx_pieces(elem, lanes) {
+            let at = vx_piece(inout builder, ptr, piece);
+            let part = vx_wide_piece(inout builder, in module, WIDE_COUNT, elem, at, at, at);
+            count = ins_iadd(inout builder, count, part);
+        }
+        return count;
     }
     if family == I_MASK_COUNT {
-        let bits = vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
+        let bits = vx_bitmask(
+            inout builder,
+            inout batch,
+            in module,
+            vx_operand(in call, 0),
+            elem,
+            lanes,
+        );
         return ins_unary(inout builder, Un::Popcnt, bits);
     }
     if family == I_MASK_ANY || family == I_MASK_ALL {
-        let bits = vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
+        let bits = vx_bitmask(
+            inout builder,
+            inout batch,
+            in module,
+            vx_operand(in call, 0),
+            elem,
+            lanes,
+        );
         let flag = if family == I_MASK_ANY {
             ins_icmp_imm(inout builder, IntCc::Ne, bits, 0)
         } else {
