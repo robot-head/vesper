@@ -1794,3 +1794,164 @@ impl [T: mod copy + portable + uncontended] LocalSnap[T] {
         acc
     }
 }
+
+test {
+    // How many elements a drawn step pushes or pops: enough to fill the rings
+    // and to give the middle more than one level.
+    const STEP_ELEMENTS: u64 = 150;
+
+    // One edit of a sequence. Positions are taken modulo the length.
+    @derive(Arbitrary)
+    copy enum SekEdit {
+        SekPushBack(u16),
+        SekPushFront(u16),
+        SekPopBack(u16),
+        SekPopFront(u16),
+        SekSet(u16),
+        // Cut at the position and join the halves the other way round.
+        SekRotate(u16),
+        // Append the sequence to a copy of itself.
+        SekDouble,
+        // Pass through a snapshot, with a clone of it still alive.
+        SekFreeze,
+    }
+
+    fn position(raw: u16, len: u64) -> u64 {
+        if len == 0 { 0 } else { widen_u64(raw) % len }
+    }
+
+    fn same_elements(in sek: Sek[u64], in model: ChunkSeq[u64]) -> bool {
+        if sek.len() != model.len() || !sek.is_well_formed() {
+            return false;
+        }
+        for i in 0..model.len() {
+            if sek.get(i) != model.try_get(i) {
+                return false;
+            }
+        }
+        sek.get(model.len()) == Option::None
+    }
+
+    fn edit(
+        inout sek: Sek[u64],
+        inout model: ChunkSeq[u64],
+        step: SekEdit,
+        inout next: u64,
+    ) -> bool {
+        match step {
+            SekEdit::SekPushBack(raw) => {
+                for _ in 0..(widen_u64(raw) % STEP_ELEMENTS) {
+                    sek.push_back(next);
+                    model.push(next);
+                    next = next +% 1;
+                }
+            },
+            SekEdit::SekPushFront(raw) => {
+                let count = widen_u64(raw) % STEP_ELEMENTS;
+                let mut joined = ChunkSeq::new[u64]();
+                for i in 0..count {
+                    sek.push_front(next +% i);
+                    joined.push(((next +% count) -% 1) -% i);
+                }
+                next = next +% count;
+                joined.extend(in model.as_slice());
+                model = joined;
+            },
+            SekEdit::SekPopBack(raw) => {
+                for _ in 0..(widen_u64(raw) % STEP_ELEMENTS) {
+                    if sek.pop_back() != model.pop() {
+                        return false;
+                    }
+                }
+            },
+            SekEdit::SekPopFront(raw) => {
+                let count = widen_u64(raw) % STEP_ELEMENTS;
+                for i in 0..count {
+                    if sek.pop_front() != model.try_get(i) {
+                        return false;
+                    }
+                }
+                let start = if count < model.len() {
+                    count
+                } else {
+                    model.len()
+                };
+                let mut rest = ChunkSeq::new[u64]();
+                rest.extend(in model.as_slice()[start..model.len()]);
+                model = rest;
+            },
+            SekEdit::SekSet(raw) => {
+                let at = position(raw, model.len());
+                if sek.set(at, next) != model.try_set(at, next) {
+                    return false;
+                }
+                next = next +% 1;
+            },
+            SekEdit::SekRotate(raw) => {
+                let at = position(raw, model.len());
+                let mut tail = sek.split_off(at);
+                let head = replace(inout sek, sink sek_new[u64]());
+                if !head.is_well_formed() || !tail.is_well_formed() {
+                    return false;
+                }
+                tail.concat(sink head);
+                sek = tail;
+                let mut turned = ChunkSeq::new[u64]();
+                turned.extend(in model.as_slice()[at..model.len()]);
+                turned.extend(in model.as_slice()[0..at]);
+                model = turned;
+            },
+            SekEdit::SekDouble => {
+                if model.len() < STEP_ELEMENTS {
+                    let snap = replace(inout sek, sink sek_new[u64]()).freeze();
+                    let mut twice = snap.thaw();
+                    twice.concat(sink snap.thaw());
+                    sek = twice;
+                    let once = model.len();
+                    for i in 0..once {
+                        match model.try_get(i) {
+                            Option::Some(v) => model.push(v),
+                            Option::None => return false,
+                        }
+                    }
+                }
+            },
+            SekEdit::SekFreeze => {
+                let snap = replace(inout sek, sink sek_new[u64]()).freeze();
+                let kept = snap.clone();
+                let mut edited = snap.thaw();
+                edited.push_back(next);
+                let _ = edited.pop_back();
+                sek = edited;
+                if kept.len() != model.len() {
+                    return false;
+                }
+                for i in 0..model.len() {
+                    if kept.get(i) != model.try_get(i) {
+                        return false;
+                    }
+                }
+            },
+        }
+        true
+    }
+
+    // Any edits leave the sequence with the elements of a plain one.
+    @fuzz_prop
+    fn prop_edits_match_a_plain_sequence(in steps: ChunkSeq[SekEdit]) -> bool {
+        let mut sek = sek_new[u64]();
+        let mut model = ChunkSeq::new[u64]();
+        let mut next: u64 = 0;
+        for i in 0..steps.len() {
+            match steps.try_get(i) {
+                Option::Some(step) => {
+                    if !edit(inout sek, inout model, step, inout next) || sek.len() != model.len() {
+                        return false;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        same_elements(in sek, in model)
+    }
+}
