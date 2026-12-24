@@ -12,6 +12,12 @@ const ANSWER: Str = "pub fn answer() -> i64 { 42 }\n";
 const LOCK: Str = "Loom.lock";
 const INVENTORY: Str = "publish\0.\0--solution\0Loom.lock\0--json\0";
 const ROOT_MISMATCH: Str = "solution_root_mismatch";
+const AUDITED: Str = "publish\0.\0--solution\0Loom.lock\0--advisories\0advisories.json\0--audit-policy\0audit-policy.json\0--json\0";
+const ADVISORIES: Str = "advisories.json";
+const POLICY: Str = "audit-policy.json";
+// A policy under which the root's Apache-2.0 license is a finding.
+const STRICT_POLICY: Str = "{\"schema_version\":1,\"minimum_severity\":\"low\",\"allowed_licenses\":[\"MIT\"]}\n";
+const AUDIT_REJECTED: Str = "audit_rejected";
 
 // Whether the receipt is a packaged release holding a CycloneDX SBOM.
 fn inventory(in doc: Doc) -> bool {
@@ -20,6 +26,26 @@ fn inventory(in doc: Doc) -> bool {
     let sbom = unique_field(in doc, gate, in "sbom");
     matches(in doc, top, in "status", in "packaged")
         && matches(in doc, sbom, in "bomFormat", in "CycloneDX")
+}
+
+// The snapshot is audited: a clean report is in the receipt, and a finding
+// refuses the release.
+fn audited(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in ADVISORIES, in include_str("data/advisories.json"));
+    put(in p, in POLICY, in include_str("data/audit-policy.json"));
+    let clean = match report(in p, in AUDITED, true) {
+        Option::Some(doc) => {
+            let gate = unique_field(in doc, root(in doc), in "gates");
+            let audit = unique_field(in doc, gate, in "audit");
+            matches(in doc, audit, in "outcome", in "clean")
+        },
+        Option::None => false,
+    };
+    if !clean {
+        return false;
+    }
+    put(in p, in POLICY, in STRICT_POLICY);
+    refused(in p, in AUDITED, in AUDIT_REJECTED)
 }
 
 // A package directory's receipt holds the SBOM of its solution snapshot, and a
@@ -35,7 +61,7 @@ pub fn inventoried(in p: Project) -> bool
         Option::Some(doc) => inventory(in doc),
         Option::None => false,
     };
-    if !inventoried {
+    if !inventoried || !audited(in p) {
         return false;
     }
     manifest(in p, in OTHER_VERSION, in "", in "");
