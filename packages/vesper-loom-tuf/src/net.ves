@@ -3,9 +3,45 @@
 // connect deadline, a deadline on every read and write, and nothing else.
 // Every descriptor is non-blocking and every wait is a `poll`, so a stalled
 // peer ends in the configured time and never in a hang.
-use self::{HttpDecoder, tuf_http_feed, tuf_http_get};
+use self::sys::tuf::{
+    AF_INET,
+    AI_ADDR,
+    AI_ADDRLEN,
+    AI_FAMILY,
+    CLOCK_MONOTONIC,
+    ClockTime,
+    EAGAIN,
+    EINPROGRESS,
+    EINTR,
+    FD_CLOEXEC,
+    F_SETFD,
+    F_SETFL,
+    Hints,
+    MSG_NOSIGNAL,
+    POLLIN,
+    POLLOUT,
+    PollFd,
+    SOCKADDR_HAS_LENGTH,
+    SOCK_STREAM,
+    SOL_SOCKET,
+    SO_ERROR,
+    SO_NOSIGPIPE,
+    clock_gettime,
+    connect,
+    fcntl,
+    freeaddrinfo,
+    getaddrinfo,
+    getsockopt,
+    poll,
+    recv,
+    send,
+    setsockopt,
+    socket,
+};
 use @vesper-std/fs::sys::{os as os, os_close, os_error_message};
-use self::errors::{TufError, error_of, error_with, fail};
+use @vesper/ffi::c_str;
+use self::{HttpDecoder, tuf_http_feed, tuf_http_get};
+use self::errors::{TufError, error_of, error_with, fail, os_code};
 use self::fetch::push_u64_dec;
 
 const HTTP_PORT_DEFAULT: u64 = 80;
@@ -336,7 +372,7 @@ fn parse_ipv4(in host: Slice[u8]) -> Option[ChunkSeq[u8]] {
 
 fn sockaddr_v4(in octets: Slice[u8], port: u64) -> ChunkSeq[u8] {
     let mut address = ChunkSeq::new[u8]();
-    if TufSys::SOCKADDR_HAS_LENGTH != 0 {
+    if SOCKADDR_HAS_LENGTH != 0 {
         address.push(wrapping_u8(SOCKADDR_IN_BYTES));
         address.push(SOCKADDR_FAMILY_V4);
     } else {
@@ -381,27 +417,33 @@ pub fn resolve(in host: Slice[u8], port: u64) -> Result[Resolved, TufError]
         Option::Some(octets) => {
             return Result::Ok(Resolved {
                 address: sockaddr_v4(in octets.as_slice(), port),
-                family: TufSys::AF_INET,
+                family: AF_INET,
             });
         },
         Option::None => {},
     }
     let hints = Hints {
         w0: 0,
-        w1: widen_u64(wrapping_u32(TufSys::SOCK_STREAM)),
+        w1: widen_u64(wrapping_u32(SOCK_STREAM)),
         w2: 0,
         w3: 0,
         w4: 0,
         w5: 0,
     };
     let mut head: u64 = 0;
-    let status = match TufSys::getaddrinfo(in host, in "".as_bytes(), in hints, inout head) {
-        Result::Ok(code) => code,
-        Result::Err(_) => -1,
+    let resolved = match c_str(in host) {
+        Option::Some(node) => match c_str(in "".as_bytes()) {
+            Option::Some(service) => match getaddrinfo(in node, in service, in hints, inout head) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            },
+            Option::None => false,
+        },
+        Option::None => false,
     };
     let mut why = ChunkSeq::new[u8]();
     why.extend(in "failed to lookup address information".as_bytes());
-    if status != 0 || head == 0 {
+    if !resolved || head == 0 {
         let mut text = ChunkSeq::new[u8]();
         text.extend(in "resolve ".as_bytes());
         let endpoint = endpoint_text(in host, port);
@@ -411,16 +453,16 @@ pub fn resolve(in host: Slice[u8], port: u64) -> Result[Resolved, TufError]
         return Result::Err(TufError { message: text });
     }
     let mut family_word: u64 = 0;
-    let _ = os::read_word(inout family_word, wrapping_usize(head +% TufSys::AI_FAMILY), 4);
+    let _ = os::read_word(inout family_word, wrapping_usize(head +% AI_FAMILY), 4);
     let mut length_word: u64 = 0;
-    let _ = os::read_word(inout length_word, wrapping_usize(head +% TufSys::AI_ADDRLEN), 4);
+    let _ = os::read_word(inout length_word, wrapping_usize(head +% AI_ADDRLEN), 4);
     let mut pointer: u64 = 0;
-    let _ = os::read_word(inout pointer, wrapping_usize(head +% TufSys::AI_ADDR), 8);
+    let _ = os::read_word(inout pointer, wrapping_usize(head +% AI_ADDR), 8);
     let size = length_word & 4294967295;
     let mut address = ChunkSeq::new[u8]();
     address.resize(size, 0);
     os::copy_from(wrapping_usize(pointer), inout address.as_slice_mut());
-    TufSys::freeaddrinfo(head);
+    freeaddrinfo(head);
     let family = wrapping_i32(family_word & 4294967295);
     // Set the port in place: bytes 2 and 3, after the family, on every
     // family `getaddrinfo` returns; a length byte shifts them on Darwin by
@@ -469,21 +511,22 @@ fn poll_millis(millis: u64) -> i32 {
 fn wait_ready(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[TufSys]] {
     loop {
         let mut entry = PollFd { fd, events, revents: 0 };
-        let (r, e) = TufSys::poll(inout entry, 1, poll_millis(millis));
-        if r < 0 {
-            if e == TufSys::EINTR {
-                continue;
-            }
-            return Result::Err(e);
+        match poll(inout entry, 1, poll_millis(millis)) {
+            Result::Ok(r) => return Result::Ok(r > 0),
+            Result::Err(error) => {
+                let e = os_code(error);
+                if e != EINTR {
+                    return Result::Err(e);
+                }
+            },
         }
-        return Result::Ok(r > 0);
     }
 }
 
 // Milliseconds on the monotonic clock.
 fn monotonic_millis() -> u64 eff [Ffi[TufSys]] {
     let mut ts = ClockTime { sec: 0, nsec: 0 };
-    let _ = TufSys::clock_gettime(TufSys::CLOCK_MONOTONIC, inout ts);
+    let _ = clock_gettime(CLOCK_MONOTONIC, inout ts);
     ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
 }
 
@@ -495,17 +538,20 @@ fn wait_until(fd: i32, events: i16, millis: u64) -> Result[bool, u32] eff [Ffi[T
         let spent = monotonic_millis() -% started;
         let left = if spent < millis { millis -% spent } else { 0 };
         let mut entry = PollFd { fd, events, revents: 0 };
-        let (r, e) = TufSys::poll(inout entry, 1, poll_millis(left));
-        if r < 0 {
-            if e == TufSys::EINTR {
-                continue;
-            }
-            return Result::Err(e);
+        match poll(inout entry, 1, poll_millis(left)) {
+            Result::Ok(r) => {
+                if r == 0 && spent < millis && left > MAX_POLL_MILLIS {
+                    continue;
+                }
+                return Result::Ok(r > 0);
+            },
+            Result::Err(error) => {
+                let e = os_code(error);
+                if e != EINTR {
+                    return Result::Err(e);
+                }
+            },
         }
-        if r == 0 && spent < millis && left > MAX_POLL_MILLIS {
-            continue;
-        }
-        return Result::Ok(r > 0);
     }
 }
 
@@ -515,49 +561,45 @@ pub fn tcp_connect(
     in endpoint: Slice[u8],
     connect_ms: u64,
 ) -> Result[i32, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
-    let (fd, e) = TufSys::socket(resolved.family, TufSys::SOCK_STREAM, 0);
-    if fd < 0 {
-        return Result::Err(io_error(in "connect ", in endpoint, e));
+    let fd = match socket(resolved.family, SOCK_STREAM, 0) {
+        Result::Ok(fd) => fd,
+        Result::Err(error) => {
+            return Result::Err(io_error(in "connect ", in endpoint, os_code(error)));
+        },
+    };
+    let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+    match fcntl(fd, F_SETFL, widen_i64(os::OpenFlags::nonblock().bits)) {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            os_close(fd);
+            return Result::Err(io_error(in "set non-blocking mode ", in endpoint, os_code(error)));
+        },
     }
-    let _ = TufSys::fcntl(fd, TufSys::F_SETFD, TufSys::FD_CLOEXEC);
-    let (flags, fe) = TufSys::fcntl(fd, TufSys::F_SETFL, widen_i64(os::OpenFlags::nonblock().bits));
-    if flags < 0 {
-        os_close(fd);
-        return Result::Err(io_error(in "set non-blocking mode ", in endpoint, fe));
-    }
-    if TufSys::SO_NOSIGPIPE != 0 {
+    if SO_NOSIGPIPE != 0 {
         let mut on = ChunkSeq::new[u8]();
         on.push(1);
         on.push(0);
         on.push(0);
         on.push(0);
-        let _ = TufSys::setsockopt(
-            fd,
-            TufSys::SOL_SOCKET,
-            TufSys::SO_NOSIGPIPE,
-            in on.as_slice(),
-            4,
-        );
+        let _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, in on.as_slice());
     }
     loop {
-        let (r, ce) = TufSys::connect(
-            fd,
-            in resolved.address.as_slice(),
-            wrapping_u32(resolved.address.len()),
-        );
-        if r == 0 {
-            return Result::Ok(fd);
+        match connect(fd, in resolved.address.as_slice()) {
+            Result::Ok(_) => return Result::Ok(fd),
+            Result::Err(error) => {
+                let ce = os_code(error);
+                if ce == EINTR {
+                    continue;
+                }
+                if ce != EINPROGRESS {
+                    os_close(fd);
+                    return Result::Err(io_error(in "connect ", in endpoint, ce));
+                }
+                break;
+            },
         }
-        if ce == TufSys::EINTR {
-            continue;
-        }
-        if ce != TufSys::EINPROGRESS {
-            os_close(fd);
-            return Result::Err(io_error(in "connect ", in endpoint, ce));
-        }
-        break;
     }
-    match wait_until(fd, TufSys::POLLOUT, connect_ms) {
+    match wait_until(fd, POLLOUT, connect_ms) {
         Result::Ok(true) => {},
         Result::Ok(false) => {
             os_close(fd);
@@ -570,16 +612,12 @@ pub fn tcp_connect(
     }
     let mut pending: i32 = 0;
     let mut size: u32 = 4;
-    let (g, ge) = TufSys::getsockopt(
-        fd,
-        TufSys::SOL_SOCKET,
-        TufSys::SO_ERROR,
-        inout pending,
-        inout size,
-    );
-    if g < 0 {
-        os_close(fd);
-        return Result::Err(io_error(in "connect ", in endpoint, ge));
+    match getsockopt(fd, SOL_SOCKET, SO_ERROR, inout pending, inout size) {
+        Result::Ok(_) => {},
+        Result::Err(error) => {
+            os_close(fd);
+            return Result::Err(io_error(in "connect ", in endpoint, os_code(error)));
+        },
     }
     if pending != 0 {
         os_close(fd);
@@ -598,16 +636,21 @@ pub fn send_all(
     let end = data.len();
     let mut done: u64 = 0;
     while done < end {
-        let (n, e) = TufSys::send(fd, in data[done..end], TufSys::MSG_NOSIGNAL);
-        if n > 0 {
-            done = done +% wrapping_u64(n);
+        let e = match send(fd, in data[done..end], MSG_NOSIGNAL) {
+            Result::Ok(n) => {
+                if n > 0 {
+                    done = done +% wrapping_u64(n);
+                    continue;
+                }
+                0
+            },
+            Result::Err(error) => os_code(error),
+        };
+        if e == EINTR {
             continue;
         }
-        if n < 0 && e == TufSys::EINTR {
-            continue;
-        }
-        if n < 0 && e == TufSys::EAGAIN {
-            match wait_ready(fd, TufSys::POLLOUT, io_ms) {
+        if e == EAGAIN {
+            match wait_ready(fd, POLLOUT, io_ms) {
                 Result::Ok(true) => continue,
                 Result::Ok(false) => {
                     return Result::Err(timed_out(in "write HTTP request ", in endpoint));
@@ -630,15 +673,15 @@ pub fn recv_some(
     in endpoint: Slice[u8],
 ) -> Result[u64, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
     loop {
-        let (n, e) = TufSys::recv(fd, inout buf.as_slice_mut(), 0);
-        if n >= 0 {
-            return Result::Ok(wrapping_u64(n));
-        }
-        if e == TufSys::EINTR {
+        let e = match recv(fd, inout buf.as_slice_mut(), 0) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(error) => os_code(error),
+        };
+        if e == EINTR {
             continue;
         }
-        if e == TufSys::EAGAIN {
-            match wait_ready(fd, TufSys::POLLIN, io_ms) {
+        if e == EAGAIN {
+            match wait_ready(fd, POLLIN, io_ms) {
                 Result::Ok(true) => continue,
                 Result::Ok(false) => {
                     return Result::Err(timed_out(in "read HTTP response ", in endpoint));

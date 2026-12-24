@@ -9,7 +9,7 @@
 // over the checkpoint and sync the directory. A write failure poisons the
 // store: reopen it to see what was recovered. The persistent lock file must
 // never be deleted.
-use self::{tuf_publish_checkpoint, tuf_read_checkpoint, tuf_staging_name};
+use self::sys::tuf::{EAGAIN, EINTR, LOCK_EX, LOCK_NB, LOCK_UN, flock, geteuid};
 use @vesper-std/fs::{error_of as io_error_of, error_text, kind_dir, kind_symlink};
 use @vesper-std/fs::sys::{
     LIST_TOO_MANY,
@@ -26,8 +26,9 @@ use @vesper-std/fs::sys::{
     os_sync_dir,
 };
 use @vesper/ffi::c_str;
+use self::{tuf_publish_checkpoint, tuf_read_checkpoint, tuf_staging_name};
 use self::ck::ck_normalize;
-use self::errors::{TufError, error_of, error_with, fail};
+use self::errors::{TufError, error_of, error_with, fail, os_code};
 use self::fetch::push_u64_dec;
 use self::snapshot::{absolute_path, join, list_entries};
 
@@ -80,7 +81,7 @@ fn fd_owner(fd: i32, inout err: u64) -> u64 eff [Ffi[StdFs]] {
             wrapping_u64(st.st_uid)
         },
         Result::Err(e) => {
-            err = os_error_word(wrapping_u32(e.code));
+            err = os_error_word(os_code(e));
             0
         },
     }
@@ -101,14 +102,14 @@ fn path_owner(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
             wrapping_u64(st.st_uid)
         },
         Result::Err(e) => {
-            err = os_error_word(wrapping_u32(e.code));
+            err = os_error_word(os_code(e));
             0
         },
     }
 }
 
 fn effective_uid() -> u64 eff [Ffi[TufSys]] {
-    widen_u64(TufSys::geteuid())
+    widen_u64(geteuid())
 }
 
 // A file must be the caller's and closed to everyone else.
@@ -183,15 +184,15 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
     let lock_path = join(in directory, in LOCK_NAME.as_bytes());
     let fd = open_private(in lock_path.as_slice(), create)?;
     loop {
-        let (r, e) = TufSys::flock(fd, TufSys::LOCK_EX | TufSys::LOCK_NB);
-        if r == 0 {
-            break;
-        }
-        if e == TufSys::EINTR {
+        let e = match flock(fd, LOCK_EX | LOCK_NB) {
+            Result::Ok(_) => break,
+            Result::Err(error) => os_code(error),
+        };
+        if e == EINTR {
             continue;
         }
         os_close(fd);
-        if e == TufSys::EAGAIN {
+        if e == EAGAIN {
             return Result::Err(store_text(
                 in "cannot acquire exclusive lock: try_lock failed because the operation would block",
             ));
@@ -260,7 +261,7 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
 // can briefly leak the open description to them, so the lock is ended
 // explicitly rather than by the last descriptor closing.
 fn release(fd: i32) eff [Ffi[StdFs], Ffi[TufSys]] {
-    let _ = TufSys::flock(fd, TufSys::LOCK_UN);
+    let _ = flock(fd, LOCK_UN);
     os_close(fd);
 }
 
