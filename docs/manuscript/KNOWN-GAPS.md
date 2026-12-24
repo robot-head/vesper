@@ -385,8 +385,8 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check, the SemVer gate over the package's interface, the SBOM and advisory
-gates over a solution snapshot and the Lean replay gate; its attestation gate
-applies to one source file only. A signature that holds a constant expression is not written,
+gates over a solution snapshot, the Lean replay gate and the builder quorum gate
+over the archive's source tree. A signature that holds a constant expression is not written,
 so a package that exports one cannot pass the gate after its first release. There is no OIDC or WebAuthn exchange, no
 `vesper login`, `yank`, `owner` or `add` command, no registry service and no
 `[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
