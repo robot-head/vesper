@@ -378,13 +378,18 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A registry is written only by `@vesper/loom-publish`, a library that holds it
   in memory and signs with seeds its caller supplies, for tests.
   `@vesper/loom-replay` publishes into it from the upload alone: the compiler
-  exports the interface `--as-published`, unconfined, against the newest
-  published release that meets each dependency, without backtracking. A release
+  exports the interface `--as-published`, against the newest published release
+  that meets each dependency, without backtracking. The caller may have the
+  compiler run under `vesper-confine`, which on Linux keeps it off the network
+  and, apart from what the run needs, off the file system. That is not the
+  gVisor or microVM isolation of the design: the compiler shares the host's
+  kernel, can read the system's directories and has no memory limit. A release
   whose interface the compiler cannot export is refused, among them one that
   depends on `@vesper-std/sugar`. Nothing yanks or tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
   plain HTTP on the loopback address, with fixed public test seeds. It runs on
-  Linux and macOS, takes one publisher at a time and authenticates nobody.
+  Linux and macOS, takes one publisher at a time and authenticates nobody. It
+  confines the compiler on Linux; elsewhere it publishes only `--unconfined`.
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
