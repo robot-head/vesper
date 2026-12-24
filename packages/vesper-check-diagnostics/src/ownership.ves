@@ -120,6 +120,7 @@ use self::linear::{
     linear_facts,
     linear_function,
     linear_proof,
+    loop_place_touch,
     loop_place_touched,
     marked,
     method_fn,
@@ -875,6 +876,21 @@ fn may_run_again(in ck: Ck, id: u32) -> bool {
 
 fn lent_argument_call(in ck: Ck, argument: u32) -> u32 {
     lent_argument(in ck, argument).call
+}
+
+// A literal lent to an `in` function parameter borrows the `in` parameters it
+// reads until the call returns.
+fn lent_in_capture(
+    in ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: FunctionSpans,
+    at: u64,
+    lent: Lent,
+    name: u32,
+) -> bool {
+    lent.call != NONE32
+        && lent.pass == P_IN
+        && borrowed_param(in ck, in user, in spans, at, name, false, true)
 }
 
 // A borrowed callback may be called from a lent literal. Prove each
@@ -4155,6 +4171,39 @@ fn access_writes(inout ck: Ck, idx: u32) -> bool {
     access_pass(inout ck, idx) != P_IN
 }
 
+// Whether the expression `idx` is an argument passed `in`.
+fn passed_in(inout ck: Ck, idx: u32) -> bool {
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(wrapping_u32(i));
+        if call.kind != E_CALL {
+            continue;
+        }
+        for j in 0..widen_u64(call.n) {
+            let arg = arg_at(in ck, widen_u64(call.a) +% j);
+            if arg.expr == idx {
+                return arg_pass(inout ck, call, j, arg) == P_IN;
+            }
+        }
+    }
+    false
+}
+
+// Whether the body `start..end` of a `for` over a view of `place` may write
+// or move it: what only reads it passes it, or a value around it, `in`.
+fn loop_place_changed(inout ck: Ck, place: u32, start: u64, end: u64) -> bool {
+    let mut from: u64 = 0;
+    loop {
+        let (at, next) = loop_place_touch(inout ck, place, from, start, end);
+        if at == NONE32 {
+            return false;
+        }
+        if !passed_in(inout ck, at) {
+            return true;
+        }
+        from = next;
+    }
+}
+
 // The pass of the access `idx` (a name): its argument's pass, or its receiver's.
 fn access_pass(inout ck: Ck, idx: u32) -> u8 {
     for i in 0..ck.exs.len() {
@@ -5105,7 +5154,7 @@ fn move_conflicts(
     if moved.kind == E_NAME && moved.start == site && let_else_transfer(in ck, e, moved) {
         return false;
     }
-    if moved.kind == E_NAME && reinitializes_whole_binding(in ck, e, moved, root, site) {
+    if reinitializes_whole_binding(in ck, e, moved, root, site) {
         return false;
     }
     let (scope, end) = function_at_span(in spans, moved.start, moved.end, site);
@@ -5118,6 +5167,7 @@ fn move_conflicts(
     } else {
         reinit_assign(in ck, e)
     };
+    let branched = reinit == NONE32 && !terminal && reinit_by_branches(in ck, e, root, site);
     if reinit != NONE32 {
         let assign = ck.ex(reinit);
         let value = ck.ex(assign.z);
@@ -5127,13 +5177,14 @@ fn move_conflicts(
             return true;
         }
     } else if !terminal
+        && !branched
         && names_binding_overlapping(in ck, root, site, resumes_at(in ck, e), reach, moved, e)
     {
         return true;
     }
     // A place given a new value in the move's own block has one again when a
     // loop around the block repeats.
-    move_blocked(in ck, e, root, terminal, scope, end, loops && reinit == NONE32)
+    move_blocked(in ck, e, root, terminal, scope, end, loops && reinit == NONE32 && !branched)
 }
 
 // Where execution goes on after the move `e`: past the loop when the move
@@ -5223,10 +5274,9 @@ fn same_place(in ck: Ck, a: u32, b: u32) -> bool {
     false
 }
 
-// The assignment that gives the moved place `e` a new value before anything
-// can read it: a later statement of the move's own block assigning exactly
-// that place, with no `break`, `continue` or closure in between.
-fn reinit_assign(in ck: Ck, e: u32) -> u32 {
+// The innermost block around the move `e` and the index of its statement that
+// holds the move, or NONE32 when a closure or `handle` is around the move.
+fn move_statement(in ck: Ck, e: u32) -> (u32, u64) {
     let moved = ck.ex(e);
     let mut block = NONE32;
     let mut width = NONE64;
@@ -5242,7 +5292,7 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
             continue;
         }
         if x.kind == E_CLOSURE || x.kind == E_HANDLE {
-            return NONE32;
+            return (NONE32, 0);
         }
         let span = x.end -% x.start;
         if x.kind == E_BLOCK && span < width {
@@ -5251,7 +5301,7 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
         }
     }
     if block == NONE32 {
-        return NONE32;
+        return (NONE32, 0);
     }
     let blk = ck.ex(block);
     let count = widen_u64(blk.n);
@@ -5259,7 +5309,7 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
     for j in 0..count {
         let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
             Option::Some(x) => x,
-            Option::None => return NONE32,
+            Option::None => return (NONE32, 0),
         };
         let v = ck.ex(stmt.value);
         if v.start <= moved.start && moved.end <= v.end {
@@ -5267,27 +5317,117 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
         }
     }
     if at == NONE64 {
+        return (NONE32, 0);
+    }
+    (block, at)
+}
+
+// Whether a `break` or `continue` lies between `from` and `to`.
+fn jumps_between(in ck: Ck, from: u64, to: u64) -> bool {
+    let mut i = ck.next_inside(0, from, to);
+    while i < ck.exs.len() {
+        let kind = ck.ex_kind(wrapping_u32(i));
+        if kind == E_BREAK || kind == E_CONTINUE {
+            return true;
+        }
+        i = ck.next_inside(i +% 1, from, to);
+    }
+    false
+}
+
+// The assignment that gives the moved place `e` a new value before anything
+// can read it: a later statement of the move's own block assigning exactly
+// that place, with no `break`, `continue` or closure in between.
+fn reinit_assign(in ck: Ck, e: u32) -> u32 {
+    let moved = ck.ex(e);
+    let (block, at) = move_statement(in ck, e);
+    if block == NONE32 {
         return NONE32;
     }
-    for j in (at +% 1)..count {
+    let blk = ck.ex(block);
+    for j in (at +% 1)..widen_u64(blk.n) {
         let stmt = match ck.stmts.try_get(widen_u64(blk.a) +% j) {
             Option::Some(x) => x,
             Option::None => return NONE32,
         };
         let v = ck.ex(stmt.value);
         if v.kind == E_ASSIGN && v.start >= moved.end && same_place(in ck, v.x, e) {
-            let mut i = ck.next_inside(0, moved.end, v.start);
-            while i < ck.exs.len() {
-                let kind = ck.ex_kind(wrapping_u32(i));
-                if kind == E_BREAK || kind == E_CONTINUE {
-                    return NONE32;
-                }
-                i = ck.next_inside(i +% 1, moved.end, v.start);
+            if jumps_between(in ck, moved.end, v.start) {
+                return NONE32;
             }
             return stmt.value;
         }
     }
     NONE32
+}
+
+// Statement `j` of the block `blk`, its tail after the last one, or NONE32.
+fn block_item(in ck: Ck, blk: Ex, j: u64) -> u32 {
+    if j >= widen_u64(blk.n) {
+        return blk.x;
+    }
+    match ck.stmts.try_get(widen_u64(blk.a) +% j) {
+        Option::Some(stmt) => stmt.value,
+        Option::None => NONE32,
+    }
+}
+
+// Whether every path through `at`, an `if` or a block, assigns the place moved
+// by `e` before anything on the path uses it.
+fn assigns_on_every_path(in ck: Ck, at: u32, e: u32, root: u32, site: u64) -> bool {
+    let x = ck.ex(at);
+    let moved = ck.ex(e);
+    if x.kind == E_IF && x.z != NONE32 {
+        let cond = ck.ex(x.x);
+        return !names_binding_overlapping(in ck, root, site, cond.start, cond.end, moved, e)
+            && assigns_on_every_path(in ck, x.y, e, root, site)
+            && assigns_on_every_path(in ck, x.z, e, root, site);
+    }
+    if x.kind != E_BLOCK {
+        return false;
+    }
+    for j in 0..(widen_u64(x.n) +% 1) {
+        let item = block_item(in ck, x, j);
+        if item == NONE32 {
+            continue;
+        }
+        let v = ck.ex(item);
+        if v.kind == E_ASSIGN && same_place(in ck, v.x, e) {
+            let value = ck.ex(v.z);
+            return !names_binding_overlapping(in ck, root, site, x.start, v.start, moved, e)
+                && !names_binding_overlapping(in ck, root, site, value.start, value.end, moved, e);
+        }
+        if v.kind == E_IF && assigns_on_every_path(in ck, item, e, root, site) {
+            return !names_binding_overlapping(in ck, root, site, x.start, v.start, moved, e);
+        }
+    }
+    false
+}
+
+// Whether a later `if` of the move's own block gives the moved place a new
+// value in every branch, with no use of it, `break` or `continue` before that.
+fn reinit_by_branches(in ck: Ck, e: u32, root: u32, site: u64) -> bool {
+    let moved = ck.ex(e);
+    let (block, at) = move_statement(in ck, e);
+    if block == NONE32 {
+        return false;
+    }
+    let blk = ck.ex(block);
+    for j in (at +% 1)..(widen_u64(blk.n) +% 1) {
+        let item = block_item(in ck, blk, j);
+        if item == NONE32 {
+            continue;
+        }
+        let v = ck.ex(item);
+        if v.kind == E_IF
+            && v.start >= moved.end
+            && assigns_on_every_path(in ck, item, e, root, site)
+        {
+            return !jumps_between(in ck, moved.end, v.end)
+                && !names_binding_overlapping(in ck, root, site, moved.end, v.start, moved, e);
+        }
+    }
+    false
 }
 
 // lower_let_else uses the same binder span for the match arm and the
@@ -5334,8 +5474,77 @@ fn tuple_holds(in ck: Ck, tuple: Ex, e: u32) -> bool {
     false
 }
 
+// Whether the move `e` is `value` itself, or a by-value operand of the calls
+// and literals that build it: `v = List::Cons(Box::new(v))`.
+fn built_from_move(in ck: Ck, value: u32, e: u32) -> bool {
+    if value == e {
+        return true;
+    }
+    if widen_u64(value) >= ck.exs.len() {
+        return false;
+    }
+    let x = ck.ex(value);
+    if x.kind == E_CALL {
+        for k in 0..widen_u64(x.n) {
+            if built_from_move(in ck, arg_at(in ck, widen_u64(x.a) +% k).expr, e) {
+                return true;
+            }
+        }
+    } else if x.kind == E_STRUCT || x.kind == E_TUPLE {
+        for k in 0..widen_u64(x.n) {
+            if built_from_move(in ck, ck.kid(widen_u64(x.a) +% k), e) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// What an assigned `value` evaluates to on the path of the move `moved`: the
+// branch of an `if` that holds it, or the result of a block. NONE32 when what
+// runs before that result uses the moved place.
+fn result_on_path(in ck: Ck, value: u32, e: u32, moved: Ex, root: u32, site: u64) -> u32 {
+    let mut at = value;
+    loop {
+        let x = ck.ex(at);
+        let mut before = x.start;
+        let mut next = NONE32;
+        if x.kind == E_IF && x.z != NONE32 {
+            let cond = ck.ex(x.x);
+            if names_binding_overlapping(in ck, root, site, cond.start, cond.end, moved, e) {
+                return NONE32;
+            }
+            for branch in [x.y, x.z] {
+                let b = ck.ex(branch);
+                if b.start <= moved.start && moved.end <= b.end {
+                    next = branch;
+                    before = b.start;
+                }
+            }
+        } else if x.kind == E_BLOCK {
+            next = x.x;
+        }
+        if next == NONE32 {
+            return at;
+        }
+        let result = ck.ex(next);
+        if result.start > moved.start || result.end < moved.end {
+            return at;
+        }
+        if names_binding_overlapping(in ck, root, site, before, result.start, moved, e) {
+            return NONE32;
+        }
+        at = next;
+    }
+}
+
+// Whether the assignment around the move `e` gives its whole binding, `root`,
+// a new value made from the moved place, with no other use of that place.
 fn reinitializes_whole_binding(in ck: Ck, e: u32, moved: Ex, root: u32, site: u64) -> bool {
-    if site == NONE64 || moved.kind != E_NAME || moved.y != 0 {
+    if site == NONE64
+        || (moved.kind == E_NAME && moved.y != 0)
+        || (moved.kind != E_NAME && moved.kind != E_FIELD)
+    {
         return false;
     }
     let mut next = ck.next_enclosing(0, moved.start, moved.end);
@@ -5354,20 +5563,15 @@ fn reinitializes_whole_binding(in ck: Ck, e: u32, moved: Ex, root: u32, site: u6
         {
             continue;
         }
-        let rhs = ck.ex(assign_ex.z);
-        let mut direct = assign_ex.z == e;
-        if !direct && rhs.kind == E_CALL {
-            for k in 0..widen_u64(rhs.n) {
-                let arg = arg_at(in ck, widen_u64(rhs.a) +% k);
-                if arg.expr == e {
-                    direct = true;
-                }
-            }
+        let value = result_on_path(in ck, assign_ex.z, e, moved, root, site);
+        if value == NONE32 {
+            continue;
         }
-        if direct
+        let rhs = ck.ex(value);
+        if built_from_move(in ck, value, e)
             && !names_binding_overlapping(in ck, root, site, rhs.start, moved.start, moved, e)
             && !names_binding_overlapping(in ck, root, site, moved.end, rhs.end, moved, e)
-            && !captured_later(in ck, root, rhs.start, rhs.end)
+            && !captured_later(in ck, root, ck.ex(assign_ex.z).start, ck.ex(assign_ex.z).end)
         {
             return true;
         }
@@ -6921,7 +7125,7 @@ pub fn maybe_ownership_error(
             let view_source = shared_view_base(in ck, ex.x);
             if view_source != NONE32
                 && bound_view_loop(in ck, ex.start)
-                && loop_place_touched(inout ck, view_source, body.start, body.end)
+                && loop_place_changed(inout ck, view_source, body.start, body.end)
             {
                 return OWNERSHIP_VIEW_SOURCE;
             }
@@ -6988,6 +7192,7 @@ pub fn maybe_ownership_error(
                         name,
                     )
                     && !lent_inout_capture(in ck, in user, in spans, wrapping_u32(i), name)
+                    && !lent_in_capture(in ck, in user, in spans, ex.start, lent, name)
                 {
                     return OWNERSHIP_CAPTURE;
                 }
