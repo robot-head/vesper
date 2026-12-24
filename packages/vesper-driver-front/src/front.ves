@@ -17,6 +17,7 @@ use @vesper/chroma-kit::ansi::{DiagnosticSpan, color_diagnostic_mapped};
 use @vesper/diagnostics::{Caps, Failure, Res, Sizes, Totals, prepare_check, terminal};
 use @vesper/driver::remap_diagnostics_stream;
 use @vesper/driver::diagnostics::diagnostic_map_coverage;
+use @vesper/driver::guidance::foreign_syntax_help;
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::{
@@ -248,7 +249,7 @@ pub fn cst_text(in source: Slice[u8], in file: Slice[u8], json: bool) -> CstOut 
     };
     if source.len() > max_source_bytes() {
         let words = parse_words(in text);
-        let fields = syntax_fields(in words);
+        let fields = syntax_fields_for(in source, in words);
         return CstOut {
             report: report_of(in text, in file, in fields, json),
             text: oversize_tree(in source),
@@ -266,7 +267,7 @@ pub fn cst_text(in source: Slice[u8], in file: Slice[u8], json: bool) -> CstOut 
         Option::None => (),
     }
     let words = parse_words(in text);
-    let fields = syntax_fields(in words);
+    let fields = syntax_fields_for(in source, in words);
     let report = report_of(in text, in file, in fields, json);
     CstOut { report, text: tree_text(in l.p.ev, in l.p.t, in source) }
 }
@@ -444,7 +445,7 @@ pub fn parse_front(
     let expanded = expand_words(in source, in imports_none(), include_tests);
     let outcome = word_at(in expanded.as_slice(), 0);
     if outcome == SUGAR_NONE {
-        let fields = syntax_fields(in words);
+        let fields = syntax_fields_for(in bytes, in words);
         return FrontParse::SyntaxErrors(count, report_of(in text, in file, in fields, json));
     }
     if outcome == SUGAR_EXPANDED {
@@ -505,7 +506,7 @@ pub fn syntax_probe(in source: ChunkSeq[u8]) -> SyntaxProbe {
     let expanded = expand_words(in source, in imports_none(), false);
     let outcome = word_at(in expanded.as_slice(), 0);
     if outcome == SUGAR_NONE {
-        return SyntaxProbe::SyntaxErrors(count, syntax_fields(in words));
+        return SyntaxProbe::SyntaxErrors(count, syntax_fields_for(in bytes, in words));
     }
     if outcome == SUGAR_ERROR {
         return SyntaxProbe::SyntaxErrors(1, expansion_fields(in expanded));
@@ -536,7 +537,7 @@ fn parse_expansion(
     if let Option::Some(start) = macro_start(in source.as_slice(), include_tests) {
         return macro_error(in text, in file, start, in map, json);
     }
-    let fields = syntax_fields(in words);
+    let fields = syntax_fields_for(in source.as_slice(), in words);
     if json {
         let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
         report.push(DIAG_JSON_SINGLE);
@@ -1104,6 +1105,13 @@ fn put_related(
 
 // The diagnostic fields of every parser diagnostic.
 pub fn syntax_fields(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    syntax_fields_for(in "".as_bytes(), in w)
+}
+
+// The diagnostic fields of every parser diagnostic, enriched with actionable
+// Vesper language-feature help when zero-collision foreign syntax appears near
+// the diagnostic span.
+pub fn syntax_fields_for(in source: Slice[u8], in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
     let count = diagnostic_count(in w);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_u64_le(inout r#out, count);
@@ -1140,8 +1148,14 @@ pub fn syntax_fields(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
         put_u64_le(inout r#out, d.start);
         put_u64_le(inout r#out, d.end);
         put_related(inout r#out, in w, owner, inout labels, inout remaining);
-        // Parser diagnostics carry no help.
-        put_u64_le(inout r#out, 0);
+        let help = foreign_syntax_help(in source, d.start, d.end);
+        if help.is_empty() {
+            put_u64_le(inout r#out, 0);
+        } else {
+            put_u64_le(inout r#out, 1);
+            put_u64_le(inout r#out, help.len());
+            r#out.extend(in help.as_bytes());
+        }
         at = at +% syntax_diag_words(d);
     }
     r#out
