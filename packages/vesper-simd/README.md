@@ -51,8 +51,24 @@ them as machine code and answers a `VectorUnit` with its lanes, whose
 predicates, masked loads and stores, comparisons, lane operations, XOR
 reduction and one-block scanner work on the program's own buffers. `lanes`
 answers what a kernel of the scalable profile gets and `vector_bytes` the
-register length. The compiler does not lower `VVec` source to these operations
+register length.
+
+## Scalable source kernels
+
+The compiler compiles `VVec[Sve2, u8]` and `VVec[Rvv1, u8]` source to the same
+machine code ([`@vesper/simd-code`](../vesper-simd-code)), which each object
+that uses it defines for itself. `Isa::supported[Sve2]()` and
+`Isa::supported[Rvv1]()` ask Linux for the running CPU's instruction sets and
+answer false on every other system. An RVV kernel uses register groups of one
+register.
+
+A scalable vector has these operations: `splat`, `P::active_mask`,
+`load_masked` and `store_masked` on a `u8` slice, the six comparisons,
+`wrapping_add`, `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `reduce_xor`, and on
+masks `and`, `or`, `xor`, `not`, `count_ones`, `any`, `all` and `P::lanes`.
+The compiler refuses to build the other operations
 ([#9122](https://github.com/robot-head/vesper/issues/9122)).
+`tests/executable/simd-scalable/src/kernel.ves` is one such kernel.
 
 ## Checks
 
