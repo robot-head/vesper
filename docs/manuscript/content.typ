@@ -4659,7 +4659,7 @@ theorem maskCount_block (c : Word) (chunk : Vec16) (d : Byte) (bytes : List Byte
 
 === 14.5 Self-Hosted SIMD Profile and Lowering Engine (`@vesper/simd`)
 <ch-13-5>
-`@vesper/simd` (`packages/vesper-simd`) and `packages/vesper-codegen-simd` implement profile capability dispatch (`Baseline128` for `x86_64` SSE4.2 and `AArch64` NEON, `Avx2`, `Avx512`, and portable strip-mining syntheses for `Sve2` and `Rvv1`), active tail-mask computation (`Mask::active`), and `Baseline128` byte-class scanners directly in Vesper. Fixed-width `128`/`256`/`512`-bit vectors lower to native SIMD instructions through Cranelift and `@vesper/cranelift-native`, while scalable `Sve2`/`Rvv1` profiles strip-mine over fixed-width vector quanta until dedicated VLA machine encoders land.
+`@vesper/simd` (`packages/vesper-simd`) and `packages/vesper-codegen-simd` implement profile capability dispatch (`Baseline128` for `x86_64` SSE4.2 and `AArch64` NEON, `Avx2`, `Avx512`, and portable strip-mining syntheses for `Sve2` and `Rvv1`), active tail-mask computation (`Mask::active`), and `Baseline128` byte-class scanners directly in Vesper. Fixed-width `128`/`256`/`512`-bit vectors lower to native SIMD instructions through Cranelift and `@vesper/cranelift-native`, while `u8` vectors of the scalable `Sve2`/`Rvv1` profiles call SVE and RVV machine code (`@vesper/simd-code`) that works on one register at the CPU's vector length.
 
 
 == 15. Vesper Pulse: Asynchronous Fiber Runtime and Deterministic Simulation

@@ -64,9 +64,11 @@ register.
 
 A scalable vector has these operations: `splat`, `P::active_mask`,
 `load_masked` and `store_masked` on a `u8` slice, the six comparisons,
-`wrapping_add`, `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `reduce_xor`, and on
-masks `and`, `or`, `xor`, `not`, `count_ones`, `any`, `all` and `P::lanes`.
-The compiler refuses to build the other operations
+`wrapping_add`, `sub`, `min`, `max`, `saturating_add`, `saturating_sub`, `shl`,
+`shr`, `select`, `bit_and`, `bit_or`, `bit_xor`, `bit_not`, the six reductions,
+and on masks `and`, `or`, `xor`, `not`, `count_ones`, `any`, `all` and
+`P::lanes`. A shift takes its amount modulo 8, and a reduction covers every lane
+of the register. The compiler refuses to build the other operations
 ([#9122](https://github.com/robot-head/vesper/issues/9122)).
 `tests/executable/simd-scalable/src/kernel.ves` is one such kernel.
 
