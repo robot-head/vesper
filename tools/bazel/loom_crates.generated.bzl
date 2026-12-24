@@ -288,8 +288,8 @@ LOOM_CRATES = {
                 "//packages/vesper-std/hash:package",
             ],
             vsys = [
-                "wasmtime.vsys",
-                "win32.vsys",
+                "sys/ignis_wasi_win32.vsys",
+                "sys/ignis_wasmtime.vsys",
             ],
         ),
         struct(
