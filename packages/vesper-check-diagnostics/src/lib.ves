@@ -7696,11 +7696,24 @@ fn try_words(in a: Ast, in ck: Ck) -> ChunkSeq[u64] {
     words
 }
 
+// What the scouts of `rewritten_module` ask the first typing run of `a`.
+struct FirstAnswers {
+    // Whether a kept run answered: the scouts run themselves otherwise.
+    known: bool,
+    // `vector_method_scout`'s module, `scouted_tries`' words, and whether the
+    // run records struct updates.
+    vectors: Option[Ast],
+    tries: ChunkSeq[u64],
+    updates: bool,
+}
+
+fn no_answers(known: bool) -> FirstAnswers {
+    FirstAnswers { known, vectors: Option::None, tries: ChunkSeq::new[u64](), updates: false }
+}
+
 // The first typing run of `a`, for all the steps of `checked_typed` that ask
-// for it: the checker's state and the input's type count, None when the module
-// does not reach the checker. The scouts type the module without a capability
-// ceiling (`capped`), so the run answers them only when the ceiling refused
-// nothing: whether it does.
+// for it, with its answers: the checker's state and the input's type count,
+// None when the module does not reach the checker.
 fn first_run(
     in source: Str,
     in a: Ast,
@@ -7708,60 +7721,35 @@ fn first_run(
     in original: Ast,
     resolving: bool,
     in capped: Slice[u64],
-) -> (bool, Option[(Ck, u64)]) {
+) -> (FirstAnswers, Option[(Ck, u64)]) {
     let mut scratch = diags_new();
     scratch.capped.extend(in capped);
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
         FirstRun::Built(ck, input_types) => {
-            let answers = !ck.ceiling_refused;
+            let answers = run_answers(in a, in ck);
             (answers, Option::Some((ck, input_types)))
         },
-        FirstRun::Finished(_) => (true, Option::None),
+        FirstRun::Finished(_) => (no_answers(true), Option::None),
     }
 }
 
-// `scouted_tries` over the kept run.
-fn kept_tries(in a: Ast, sink kept: Option[(Ck, u64)]) -> (ChunkSeq[u64], Option[(Ck, u64)]) {
-    match kept {
-        Option::Some((ck, input_types)) => {
-            let words = try_words(in a, in ck);
-            (words, Option::Some((ck, input_types)))
-        },
-        Option::None => {
-            let mut words = ChunkSeq::new[u64]();
-            words.push(SCOUT_KEEP);
-            (words, Option::None)
-        },
+// The scouts type the module without the capability ceiling of `first_run`
+// (`capped`), so the run answers them only when the ceiling refused nothing.
+fn run_answers(in a: Ast, in ck: Ck) -> FirstAnswers {
+    if ck.ceiling_refused {
+        return no_answers(false);
     }
-}
-
-// `vector_method_scout` over the kept run.
-fn kept_vector_methods(
-    in a: Ast,
-    sink kept: Option[(Ck, u64)],
-) -> (Option[Ast], Option[(Ck, u64)]) {
-    match kept {
-        Option::Some((ck, input_types)) => {
-            let sites = vector_method_sites(in ck);
-            let rewritten = if sites.is_empty() {
-                Option::None
-            } else {
-                vector_method_module(in a, in sites)
-            };
-            (rewritten, Option::Some((ck, input_types)))
-        },
-        Option::None => (Option::None, Option::None),
-    }
-}
-
-// Whether the kept run records struct updates, and the run.
-fn kept_struct_updates(sink kept: Option[(Ck, u64)]) -> (bool, Option[(Ck, u64)]) {
-    match kept {
-        Option::Some((ck, input_types)) => {
-            let updates = !ck.struct_updates.is_empty();
-            (updates, Option::Some((ck, input_types)))
-        },
-        Option::None => (false, Option::None),
+    let sites = vector_method_sites(in ck);
+    let vectors = if sites.is_empty() {
+        Option::None
+    } else {
+        vector_method_module(in a, in sites)
+    };
+    FirstAnswers {
+        known: true,
+        vectors,
+        tries: try_words(in a, in ck),
+        updates: !ck.struct_updates.is_empty(),
     }
 }
 
@@ -7789,6 +7777,147 @@ fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
     r#out
 }
 
+// The module the reference checker checks in place of `a`, with the first
+// span past the module its `for` loops were lowered in; None when it checks
+// `a` itself. `answers` are those of a kept first run.
+fn rewritten_module(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    second: bool,
+    loops_after: u64,
+    sink answers: FirstAnswers,
+    inout d: Diags,
+) -> Option[(Ast, u64)] {
+    let FirstAnswers { known, vectors, tries, updates } = answers;
+    // Method calls of profile vectors and masks are path calls. A scout run
+    // types their receivers; a receiver that is itself such a call settles on
+    // the next round.
+    if may_call_vector_methods(in a) {
+        let found = if known {
+            vectors
+        } else {
+            vector_method_scout(in source, in a, plain, in original, resolving)
+        };
+        if let Option::Some(rewritten) = found {
+            return Option::Some((rewritten, loops_after));
+        }
+    }
+    if second {
+        return Option::None;
+    }
+    // The reference checker checks the module again with each early-returning `?` as a match
+    // and return; its first round's diagnostics are dropped. A Pact module's
+    // first pass runs the same loop (`check_core_for_pact`) and hands the
+    // rewritten module on to pass 2; the instances' own `?` (pass 2) are not
+    // rewritten here.
+    if has_try(in a) {
+        let scouted = if known {
+            tries
+        } else {
+            scouted_tries(in source, in a, plain, in original, resolving)
+        };
+        if u64_at(in scouted, 0) == SCOUT_REWRITE {
+            let after = u64_at(in scouted, 1);
+            let first_try = SCOUT_WORDS;
+            let rewritten = desugar_option_tries(in a, in scouted[first_try..scouted.len()], after);
+            // The matches the rewrite adds have spans past every function;
+            // the linear proof of the function holding them walks them.
+            d.synthetic_from = recorded_span(d.synthetic_from, after);
+            // The loops' spans start past the module as it was before this
+            // rewrite (the scout's `after` is that, unless an outer rewrite
+            // already recorded one).
+            return Option::Some((rewritten, recorded_span(loops_after, after)));
+        }
+    }
+    // The reference checker checks the module again with each struct update as a destructuring
+    // `let` and a construction. The first typing run is scouted first, with
+    // the heap it held freed again: both runs would not fit the heap of a
+    // large package. A Pact module's rewrite goes on under the same session
+    // (`original` names its declarations, which the rewrite does not touch),
+    // as the `?` rewrite does. The rewrite changes the run's state, so it
+    // types the module itself.
+    if has_struct_update(in a) && (!known || updates) {
+        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
+        if let Option::Some(rewritten) = found {
+            d.synthetic_from = after;
+            return Option::Some((rewritten, recorded_span(loops_after, after)));
+        }
+    }
+    // The reference checker checks the module again with each path through a sequence element
+    // as a match on an element view (`element_paths::desugar`). The scout run
+    // types the assignments and receivers on those paths (a read of one is
+    // typed in every run); a module with one it rewrites is checked again
+    // until none is left, the rewritten module's rows being the answer.
+    if has_element_chain(in a) {
+        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+        if let Option::Some(rewritten) = found {
+            d.synthetic_from = recorded_span(d.synthetic_from, after);
+            return Option::Some((rewritten, recorded_span(loops_after, after)));
+        }
+    }
+    Option::None
+}
+
+// `recorded`, the first span past the module an outer rewrite recorded, or
+// `after` when none did.
+fn recorded_span(recorded: u64, after: u64) -> u64 {
+    if recorded != NONE64 { recorded } else { after }
+}
+
+// What `checked_typed` does with its module: check the rewritten one (with
+// its `loops_after`), go on from the typing run, or answer.
+enum FirstStep {
+    Rewritten(Ast, u64),
+    Typed(Ck, u64),
+    Finished(ChunkSeq[u8]),
+}
+
+fn first_step(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    second: bool,
+    loops_after: u64,
+    inout d: Diags,
+) -> FirstStep {
+    let asks = may_call_vector_methods(in a)
+        || (!second && (has_try(in a) || has_struct_update(in a)));
+    // A heap that frees by a mark can't hold the first run beside the next.
+    let (answers, kept) = if asks && stage2_heap_mark() == NO_HEAP_MARK {
+        first_run(in source, in a, plain, in original, resolving, in d.capped.as_slice())
+    } else {
+        (no_answers(false), Option::None)
+    };
+    let found = rewritten_module(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        second,
+        loops_after,
+        sink answers,
+        inout d,
+    );
+    if let Option::Some((rewritten, loops)) = found {
+        return FirstStep::Rewritten(rewritten, loops);
+    }
+    match kept {
+        Option::Some((ck, input_types)) => FirstStep::Typed(ck, input_types),
+        Option::None => {
+            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
+                FirstRun::Built(ck, input_types) => FirstStep::Typed(ck, input_types),
+                FirstRun::Finished(reason) => FirstStep::Finished(reason),
+            }
+        },
+    }
+}
+
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
 // `plain_conformance_module`, whose frontend syntax is already accounted for.
 // `original`, with `resolving`, is the module whose declarations the Pact
@@ -7809,90 +7938,17 @@ fn checked_typed(
     loops_after: u64,
     inout d: Diags,
 ) -> ChunkSeq[u8] {
-    let vectors = may_call_vector_methods(in a);
-    let tries = !second && has_try(in a);
-    let updates = !second && has_struct_update(in a);
-    // A heap that frees by a mark can't hold the first run beside the next.
-    let mut keeps = stage2_heap_mark() == NO_HEAP_MARK && (vectors || tries || updates);
-    let mut kept: Option[(Ck, u64)] = Option::None;
-    if keeps {
-        let (answers, run) = first_run(
-            in source,
-            in a,
-            plain,
-            in original,
-            resolving,
-            in d.capped.as_slice(),
-        );
-        keeps = answers;
-        kept = run;
-    }
-    // The reference checker checks the module again with each early-returning `?` as a match
-    // and return; its first round's diagnostics are dropped. A Pact module's
-    // first pass runs the same loop (`check_core_for_pact`) and hands the
-    // rewritten module on to pass 2; the instances' own `?` (pass 2) are not
-    // rewritten here.
-    // Method calls of profile vectors and masks are path calls. A scout run
-    // types their receivers; a receiver that is itself such a call settles on
-    // the next round.
-    if vectors {
-        let found = if keeps {
-            let (rewritten, next) = kept_vector_methods(in a, sink kept);
-            kept = next;
-            rewritten
-        } else {
-            vector_method_scout(in source, in a, plain, in original, resolving)
-        };
-        match found {
-            Option::Some(rewritten) => {
-                kept = Option::None;
-                let named = if !plain && !resolving {
-                    ast_clone_in_heap(in rewritten)
-                } else {
-                    ast_clone_in_heap(in original)
-                };
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    plain,
-                    in named,
-                    resolving,
-                    scan_len,
-                    telemetry_injected,
-                    second,
-                    loops_after,
-                    inout d,
-                );
-            },
-            Option::None => (),
-        }
-    }
-    if tries {
-        let scouted = if keeps {
-            let (words, next) = kept_tries(in a, sink kept);
-            kept = next;
-            words
-        } else {
-            scouted_tries(in source, in a, plain, in original, resolving)
-        };
-        if u64_at(in scouted, 0) == SCOUT_REWRITE {
-            kept = Option::None;
-            let after = u64_at(in scouted, 1);
-            let first_try = SCOUT_WORDS;
-            let rewritten = desugar_option_tries(in a, in scouted[first_try..scouted.len()], after);
-            // The matches the rewrite adds have spans past every function;
-            // the linear proof of the function holding them walks them.
-            if d.synthetic_from == NONE64 {
-                d.synthetic_from = after;
-            }
-            // The loops' spans start past the module as it was before this
-            // rewrite (the scout's `after` is that, unless an outer rewrite
-            // already recorded one).
-            let loops = if loops_after != NONE64 {
-                loops_after
-            } else {
-                after
-            };
+    match first_step(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        second,
+        loops_after,
+        inout d,
+    ) {
+        FirstStep::Rewritten(rewritten, loops) => {
             if !plain && !resolving {
                 return checked_typed(
                     in source,
@@ -7902,12 +7958,12 @@ fn checked_typed(
                     false,
                     scan_len,
                     telemetry_injected,
-                    false,
+                    second,
                     loops,
                     inout d,
                 );
             }
-            return checked_typed(
+            checked_typed(
                 in source,
                 in rewritten,
                 plain,
@@ -7915,130 +7971,48 @@ fn checked_typed(
                 resolving,
                 scan_len,
                 telemetry_injected,
-                false,
+                second,
                 loops,
                 inout d,
-            );
-        }
-    }
-    // The reference checker checks the module again with each struct update as a destructuring
-    // `let` and a construction. The first typing run is scouted first, with
-    // the heap it held freed again: both runs would not fit the heap of a
-    // large package. A Pact module's rewrite goes on under the same session
-    // (`original` names its declarations, which the rewrite does not touch),
-    // as the `?` rewrite does.
-    if updates {
-        let mut recorded = true;
-        if keeps {
-            let (found, next) = kept_struct_updates(sink kept);
-            kept = next;
-            recorded = found;
-        }
-        // The rewrite changes the run's state, so it types the module itself.
-        let (found, after) = if recorded {
-            struct_update_scout(in source, in a, plain, in original, resolving)
-        } else {
-            (Option::None, 0)
-        };
-        match found {
-            Option::Some(rewritten) => {
-                kept = Option::None;
-                d.synthetic_from = after;
-                let loops = if loops_after != NONE64 {
-                    loops_after
-                } else {
-                    after
-                };
-                if !plain && !resolving {
-                    return checked_typed(
-                        in source,
-                        in rewritten,
-                        false,
-                        in rewritten,
-                        false,
-                        scan_len,
-                        telemetry_injected,
-                        false,
-                        loops,
-                        inout d,
-                    );
-                }
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    plain,
-                    in original,
-                    resolving,
-                    scan_len,
-                    telemetry_injected,
-                    false,
-                    loops,
-                    inout d,
-                );
-            },
-            Option::None => (),
-        }
-    }
-    // The reference checker checks the module again with each path through a sequence element
-    // as a match on an element view (`element_paths::desugar`). The scout run
-    // types the assignments and receivers on those paths (a read of one is
-    // typed in every run); a module with one it rewrites is checked again
-    // until none is left, the rewritten module's rows being the answer.
-    if !second && has_element_chain(in a) {
-        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
-        match found {
-            Option::Some(rewritten) => {
-                kept = Option::None;
-                d.synthetic_from = if d.synthetic_from != NONE64 {
-                    d.synthetic_from
-                } else {
-                    after
-                };
-                let loops = if loops_after != NONE64 {
-                    loops_after
-                } else {
-                    after
-                };
-                if !plain && !resolving {
-                    return checked_typed(
-                        in source,
-                        in rewritten,
-                        false,
-                        in rewritten,
-                        false,
-                        scan_len,
-                        telemetry_injected,
-                        false,
-                        loops,
-                        inout d,
-                    );
-                }
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    plain,
-                    in original,
-                    resolving,
-                    scan_len,
-                    telemetry_injected,
-                    false,
-                    loops,
-                    inout d,
-                );
-            },
-            Option::None => (),
-        }
-    }
-    let (first, input_types) = match kept {
-        Option::Some(run) => run,
-        Option::None => {
-            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
-                FirstRun::Built(ck, input_types) => (ck, input_types),
-                FirstRun::Finished(reason) => return reason,
-            }
+            )
         },
-    };
-    let mut ck = first;
+        FirstStep::Typed(first, input_types) => {
+            let mut ck = first;
+            typed_answer(
+                in source,
+                in a,
+                plain,
+                in original,
+                resolving,
+                scan_len,
+                telemetry_injected,
+                second,
+                loops_after,
+                input_types,
+                inout ck,
+                inout d,
+            )
+        },
+        FirstStep::Finished(reason) => reason,
+    }
+}
+
+// `checked_typed` from the typing run `ck` of `a` on. The caller owns `ck`:
+// each of the many returns here would otherwise hold the code that drops it.
+fn typed_answer(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    scan_len: u64,
+    telemetry_injected: bool,
+    second: bool,
+    loops_after: u64,
+    input_types: u64,
+    inout ck: Ck,
+    inout d: Diags,
+) -> ChunkSeq[u8] {
     ck.synthetic_from = d.synthetic_from;
     if !marked_receivers_supported(in a, in ck) {
         return reason_text(in REASON_RECEIVER);
