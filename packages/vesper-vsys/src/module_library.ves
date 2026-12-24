@@ -13,9 +13,10 @@
 //
 // - A number (integer, float or `bool`), passed as it is.
 // - An `enum` or `flags` value, passed as its number.
-// - `in s: CStr`, the address of the bytes of a `CStr` of `@vesper/ffi`. It
-//   needs an error contract: the wrapper returns the error before the call
-//   when the bytes do not end in a NUL.
+// - `in s: CStr`, the address of the bytes of a `CStr` of `@vesper/ffi`. With
+//   an error contract the wrapper returns the error before the call when the
+//   bytes do not end in a NUL. A total function has no error to return, so its
+//   wrapper passes a copy that it ends in a NUL.
 // - `in s: CWStr`, the same for the UTF-16 units of a `CWStr`.
 // - `in v: CStrArray`, a `Slice[CStr]`, which C reads as an array of pointers
 //   ended by NULL. It needs an error contract: the wrapper returns the error
@@ -35,7 +36,8 @@
 //   whose predicate starts with `ret.is_none()`.
 // - A `callback` whose parameters are integers or floats and whose result is
 //   one or `Unit`. The wrapper takes a Vesper function and hands it on, so the
-//   caller passes a top-level function. A `nocapture` callback is used only
+//   caller passes a top-level function. It takes it at `eff [Ffi]`, so the
+//   function may call any foreign library. A `nocapture` callback is used only
 //   during the call; C may keep any other.
 // - A `fnptr` value, a C function pointer C handed out. A result is an `Option`
 //   or `AssumeValid` of it, and the module exports its name with a `call`
@@ -63,6 +65,12 @@
 //   address. A slice passes its length as a `Slice` does. A single integer
 //   needs an error contract: the wrapper returns the error before the call for
 //   an empty buffer.
+//
+// `link wasm_import "vesper:std/host@0.1.0"` names the host functions that the
+// Wasm backend itself provides to the standard library. The library imports no
+// component interface, and declares a slice whose `usize` length is the next
+// parameter as one `CSlice`, which passes C the same two words: the backend
+// reads a host function's arguments as Vesper declares them.
 //
 // A variadic function takes its variadic arguments as ordinary parameters,
 // and the library declares `...` before them. An `errno` contract with
@@ -137,6 +145,8 @@ use self::module_wire::{
     wire_mountable,
 };
 
+const STD_HOST_INTERFACE: Str = "vesper:std/host@0.1.0";
+const RAW_IDENTIFIER: Str = "r#";
 // The zero digest of a library the system provides.
 const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -164,6 +174,8 @@ const NEG_ERRNO_FLOOR: Str = "-4095";
 // arguments C cannot take: `EINVAL`, and Windows' `ERROR_INVALID_PARAMETER`.
 const COUNT_SUFFIX: Str = "__count";
 const BYTES_SUFFIX: Str = "__len";
+// A total function's copy of a text argument, which ends in a NUL.
+const TEXT_SUFFIX: Str = "__text";
 // A wrapper's local that joins the strings of a `CStrArray`.
 const LIST_SUFFIX: Str = "__list";
 // A wrapper's local `wire struct` of a `c struct` parameter, and the result it
@@ -235,6 +247,13 @@ pub fn put(inout text_out: ChunkSeq[u8], in text: Str) {
 
 pub fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
     text_out.extend(in ir.arena[name.start..name.end]);
+}
+
+// A field name in the module's Vesper source, written raw: C may name a
+// field after a Vesper keyword (`handle`, `state`).
+pub fn put_field_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
+    put(inout text_out, RAW_IDENTIFIER);
+    put_name(inout text_out, in ir, name);
 }
 
 fn put_quoted(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
@@ -1247,7 +1266,7 @@ fn import_of(in ir: SysModuleIr, fun: SysFun) -> Option[SysImport] {
 // The functions of the interface the module imports, empty unless it links one.
 pub fn library_imports(in ir: SysModuleIr) -> ChunkSeq[SysImport] eff [Fail[ModuleError]] {
     let mut imports: ChunkSeq[SysImport] = ChunkSeq::new[SysImport]();
-    if library_kind(in ir) != SysLinkKind::YlWasmImport {
+    if !links_component(in ir) {
         return imports;
     }
     for i in 0..ir.funs.len() {
@@ -1264,7 +1283,7 @@ pub fn library_imports(in ir: SysModuleIr) -> ChunkSeq[SysImport] eff [Fail[Modu
 // The interface a `wasm_import` module imports, else empty.
 pub fn library_interface(in ir: SysModuleIr) -> ChunkSeq[u8] eff [Fail[ModuleError]] {
     let mut interface: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if library_kind(in ir) == SysLinkKind::YlWasmImport {
+    if links_component(in ir) {
         put_name(inout interface, in ir, library_link(in ir).name);
     }
     interface
@@ -1289,10 +1308,10 @@ fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
             // take.
             Passing::PsLength =>
                 !total
+                    || carried_length(in ir, fun, i)
                     || (slice_total(in ir, fun, i) == 1
                         && length_limit(in ir, param.ty) == NO_LIMIT),
-            Passing::PsCStr | Passing::PsCWStr | Passing::PsCStrArray | Passing::PsPinnedPointer =>
-                !total,
+            Passing::PsCStrArray | Passing::PsPinnedPointer => !total,
             // A refused call would drop a linear resource the wrapper owns.
             Passing::PsHandle | Passing::PsValue | Passing::PsMapping =>
                 !(param.mode == SysMode::YmSink
@@ -1369,17 +1388,55 @@ fn linear_handle(in ir: SysModuleIr, ty: u64) -> bool {
 
 // Whether a wrapper returns an error before the call for some arguments.
 fn refuses_calls(in ir: SysModuleIr, fun: SysFun) -> bool {
+    let total = fun.contract == SysErrorContract::YeTotal;
     for i in fun.params.start..fun.params.start +% fun.params.count {
         match passing(in ir, fun, i) {
-            Passing::PsCStr
-            | Passing::PsCWStr
-            | Passing::PsCStrArray
-            | Passing::PsPinnedPointer
-            | Passing::PsLength => return true,
+            // A total function's wrapper terminates its own copy of the text.
+            Passing::PsCStr | Passing::PsCWStr => if !total {
+                return true;
+            },
+            Passing::PsCStrArray | Passing::PsPinnedPointer | Passing::PsLength => return true,
             _ => (),
         }
     }
     false
+}
+
+// Whether the module links the standard library's host functions, which the
+// Wasm backend provides rather than a component.
+fn links_std_host(in ir: SysModuleIr) -> bool {
+    match ir.links.try_get(0) {
+        Option::Some(link) =>
+            link.kind == SysLinkKind::YlWasmImport
+                && ir.arena[link.name.start..link.name.end].eq(in STD_HOST_INTERFACE.as_bytes()),
+        Option::None => false,
+    }
+}
+
+// Whether the module imports the functions of a component interface.
+fn links_component(in ir: SysModuleIr) -> bool eff [Fail[ModuleError]] {
+    library_kind(in ir) == SysLinkKind::YlWasmImport && !links_std_host(in ir)
+}
+
+// Whether the library declares slice `index` of `fun` as a `CSlice`, which
+// carries the length that follows it.
+fn lends_slice(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    let next = index +% 1;
+    if !links_std_host(in ir) || next >= fun.params.start +% fun.params.count {
+        return false;
+    }
+    match passing(in ir, fun, index) {
+        Passing::PsSlice => (),
+        _ => return false,
+    }
+    let length = type_at(in ir, param_at(in ir, next).ty);
+    fun.params.start +% param_at(in ir, index).length_param == next
+        && length.scalar == SysScalar::YcUsize
+}
+
+// Whether parameter `index` of `fun` is the length a `CSlice` carries.
+fn carried_length(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
+    index != fun.params.start && lends_slice(in ir, fun, index -% 1)
 }
 
 // Parameter `index` as the library declares it.
@@ -1422,12 +1479,7 @@ fn put_callback_declaration(
 
 // The Vesper type of a function a wrapper passes to C as the callback at
 // `item`.
-fn put_callback_type(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    item: u64,
-    in module: Slice[u8],
-) {
+fn put_callback_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
     let signature = signature_at(in ir, item);
     put(inout text_out, "fn(");
     for i in signature.params.start..signature.params.start +% signature.params.count {
@@ -1441,9 +1493,7 @@ fn put_callback_type(
         put(inout text_out, " -> ");
         put_spelled(inout text_out, wrapper_type(in ir, signature.result));
     }
-    put(inout text_out, " eff [Ffi[");
-    text_out.extend(in module);
-    put(inout text_out, "]]");
+    put(inout text_out, " eff [Ffi]");
 }
 
 fn put_library_parameter(
@@ -1491,7 +1541,14 @@ fn put_library_parameter(
     put(inout text_out, ": ");
     match kind {
         Passing::PsSlice | Passing::PsPinnedSlice | Passing::PsPinnedPointer => {
-            put(inout text_out, "CData[");
+            put(
+                inout text_out,
+                if lends_slice(in ir, fun, index) {
+                    "CSlice["
+                } else {
+                    "CData["
+                },
+            );
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
             put(inout text_out, "]");
         },
@@ -1592,6 +1649,9 @@ fn put_library_function(
     put_callee_name(inout text_out, in ir, fun, in module);
     put(inout text_out, "(");
     for i in fun.params.start..fun.params.start +% fun.params.count {
+        if carried_length(in ir, fun, i) {
+            continue;
+        }
         let param = param_at(in ir, i);
         if i != fun.params.start {
             put(inout text_out, ", ");
@@ -2603,22 +2663,27 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
     eff [Fail[ModuleError]] {
     let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !has_callables(in ir) {
+        // A module that names a capability declares it, although it has no
+        // functions on this target: a library that nothing links. A library
+        // declares at least one item.
+        if ir.capability.start != ir.capability.end {
+            put_library_head(inout text_out, in module);
+            put(inout text_out, "\",\n    link = ");
+            put(inout text_out, DYNAMIC_WORD);
+            put(inout text_out, ", name = \"");
+            put(inout text_out, c_library(target));
+            put(inout text_out, "\"");
+            put_library_artifact(inout text_out);
+            put(inout text_out, CAPABILITY_ONLY_ITEM);
+            put(inout text_out, "}\n");
+        }
         return text_out;
     }
     let link = library_link(in ir);
-    put(inout text_out, "sys library ");
-    text_out.extend(in module);
-    put(inout text_out, " (\n    target = \"");
-    put(inout text_out, TARGET_MARK);
-    put(inout text_out, "\", abi = \"");
-    put(inout text_out, ABI_MARK);
+    put_library_head(inout text_out, in module);
     // A bundled library is its module's own C sources, so it takes the module's
     // name and links as those of a package's objects do.
-    // A `wasm_import` library's functions are the host's, which the Wasm backend
-    // provides for the object as it does for a static archive.
-    let statically = link.kind == SysLinkKind::YlStatic
-        || link.kind == SysLinkKind::YlBundled
-        || link.kind == SysLinkKind::YlWasmImport;
+    let statically = link.kind == SysLinkKind::YlStatic || link.kind == SysLinkKind::YlBundled;
     put(inout text_out, "\",\n    link = ");
     put(
         inout text_out,
@@ -2639,19 +2704,10 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
         put_quoted(inout text_out, in ir, link.name);
     } else {
         put(inout text_out, "\"");
-        put(
-            inout text_out,
-            if target.os == SysOs::YoWindows {
-                WINDOWS_C_LIBRARY
-            } else {
-                C_LIBRARY
-            },
-        );
+        put(inout text_out, c_library(target));
         put(inout text_out, "\"");
     }
-    put(inout text_out, ",\n    artifact = \"");
-    put(inout text_out, UNPINNED_ARTIFACT);
-    put(inout text_out, "\"\n) {\n");
+    put_library_artifact(inout text_out);
     for item in 0..ir.enums.len() {
         if validates_enum(in ir, item) {
             put_wire_enum_declaration(inout text_out, in ir, item, in module);
@@ -2691,7 +2747,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
         check_function(in ir, fun);
         if indirect(fun) {
             // The component model imports functions, not addresses of them.
-            if link.kind == SysLinkKind::YlWasmImport {
+            if links_component(in ir) {
                 return refuse_name(SysRefusal::YrWasmImportFunction, fun.span, fun.name);
             }
             put_library_function(inout text_out, in ir, fun, in module, link.kind);
@@ -2699,7 +2755,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
     }
     for i in 0..ir.funs.len() {
         let fun = fun_at(in ir, i);
-        if link.kind == SysLinkKind::YlWasmImport {
+        if links_component(in ir) {
             match import_of(in ir, fun) {
                 Option::Some(_) => (),
                 Option::None =>
@@ -2717,17 +2773,52 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
     text_out
 }
 
-// The slice of a checked C string: `in name.field[0..name__len]`.
+// The one item of the library of a module with no functions.
+const CAPABILITY_ONLY_ITEM: Str = "    const VSYS_CAPABILITY_ONLY: u32 = 0;\n";
+
+// A library's header up to the end of its `abi` value.
+fn put_library_head(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(inout text_out, "sys library ");
+    text_out.extend(in module);
+    put(inout text_out, " (\n    target = \"");
+    put(inout text_out, TARGET_MARK);
+    put(inout text_out, "\", abi = \"");
+    put(inout text_out, ABI_MARK);
+}
+
+// A library's `artifact` value and the start of its body.
+fn put_library_artifact(inout text_out: ChunkSeq[u8]) {
+    put(inout text_out, ",\n    artifact = \"");
+    put(inout text_out, UNPINNED_ARTIFACT);
+    put(inout text_out, "\"\n) {\n");
+}
+
+// The C library of `target`.
+fn c_library(target: SysTarget) -> Str {
+    if target.os == SysOs::YoWindows {
+        WINDOWS_C_LIBRARY
+    } else {
+        C_LIBRARY
+    }
+}
+
+// The slice of a C string: the checked `in name.field[0..name__len]`, or a
+// total function's copy, `in name__text[0..name__len]`.
 fn put_c_string_slice(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
+    fun: SysFun,
     name: SysName,
     in field: Str,
 ) {
     put(inout text_out, "in ");
     put_name(inout text_out, in ir, name);
-    put(inout text_out, ".");
-    put(inout text_out, field);
+    if fun.contract == SysErrorContract::YeTotal {
+        put(inout text_out, TEXT_SUFFIX);
+    } else {
+        put(inout text_out, ".");
+        put(inout text_out, field);
+    }
     put(inout text_out, "[0..");
     put_name(inout text_out, in ir, name);
     put(inout text_out, BYTES_SUFFIX);
@@ -2754,6 +2845,9 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
         put(inout text_out, RECEIVER);
     }
     for i in fun.params.start..fun.params.start +% fun.params.count {
+        if carried_length(in ir, fun, i) {
+            continue;
+        }
         let param = param_at(in ir, i);
         if i != fun.params.start || indirect(fun) {
             put(inout text_out, ", ");
@@ -2800,8 +2894,10 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
                     put(inout text_out, ")");
                 }
             },
-            Passing::PsCStr => put_c_string_slice(inout text_out, in ir, param.name, in "bytes"),
-            Passing::PsCWStr => put_c_string_slice(inout text_out, in ir, param.name, in "units"),
+            Passing::PsCStr =>
+                put_c_string_slice(inout text_out, in ir, fun, param.name, in "bytes"),
+            Passing::PsCWStr =>
+                put_c_string_slice(inout text_out, in ir, fun, param.name, in "units"),
             Passing::PsCStrArray => {
                 put(inout text_out, "in ");
                 put_name(inout text_out, in ir, param.name);
@@ -2880,9 +2976,50 @@ fn put_refusal(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
     put(inout text_out, " });\n    }\n");
 }
 
+// Copies each `CStr` and `CWStr` of a total function, which has no error to
+// return for text without a NUL, and ends the copy in one. C reads either up to
+// its first NUL.
+fn put_c_string_copies(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        let (unit, field) = match passing(in ir, fun, index) {
+            Passing::PsCStr => ("u8", ".bytes"),
+            Passing::PsCWStr => ("u16", ".units"),
+            _ => continue,
+        };
+        let param = param_at(in ir, index);
+        put(inout text_out, "    let mut ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, TEXT_SUFFIX);
+        put(inout text_out, ": ChunkSeq[");
+        put(inout text_out, unit);
+        put(inout text_out, "] = ChunkSeq::new[");
+        put(inout text_out, unit);
+        put(inout text_out, "]();\n    ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, TEXT_SUFFIX);
+        put(inout text_out, ".extend(in ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, field);
+        put(inout text_out, ".as_slice());\n    ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, TEXT_SUFFIX);
+        put(inout text_out, ".push(0);\n    let ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, BYTES_SUFFIX);
+        put(inout text_out, " = ");
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, TEXT_SUFFIX);
+        put(inout text_out, ".len();\n");
+    }
+}
+
 // Binds the length of each `CStr` and `CWStr`, after checking that it ends in
 // a NUL.
 fn put_c_strings(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    if fun.contract == SysErrorContract::YeTotal {
+        put_c_string_copies(inout text_out, in ir, fun);
+        return;
+    }
     for index in fun.params.start..fun.params.start +% fun.params.count {
         let field = match passing(in ir, fun, index) {
             Passing::PsCStr => ".bytes",
@@ -2964,6 +3101,9 @@ fn put_lengths(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
         match passing(in ir, fun, index) {
             Passing::PsLength => (),
             _ => continue,
+        }
+        if carried_length(in ir, fun, index) {
+            continue;
         }
         let length = param_at(in ir, index);
         let mut first = true;
@@ -3447,7 +3587,7 @@ fn put_wrapper(
             Passing::PsCWStr => put(inout text_out, "CWStr"),
             Passing::PsCStrArray => put(inout text_out, "Slice[CStr]"),
             Passing::PsCallback =>
-                put_callback_type(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
+                put_callback_type(inout text_out, in ir, type_at(in ir, param.ty).item),
             Passing::PsFnptr => put_name(
                 inout text_out,
                 in ir,
