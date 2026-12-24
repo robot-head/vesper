@@ -9,10 +9,14 @@
 // (packages/vesper-check-names-packages/src/load.ves), which the
 // assembler decodes.
 //
+// A dependency without `path`, and every dependency of a registry package,
+// is read offline from the sources `vesper fetch` wrote beside the root
+// manifest, after @vesper/loom-verify checks them against its `Loom.lock`.
+//
 // The manifest decode and validation and a dependency's version match are
 // @vesper/loom-calculus's (`loader`), and a `.vsys` library's type names and
 // link mode @vesper/vsys's (`parse_library`). The manifest errors
-// (a cycle, a registry dependency, a missing `Loom.toml`, another package's
+// (a cycle, a registry release that cannot be read, a missing `Loom.toml`, another package's
 // name, version or requirement, a manifest that does not read) and the
 // loader's own errors (an I/O error, a source over the parser's byte
 // budget, an `include_str` call the loader rejects) are reported here, as
@@ -153,6 +157,8 @@ use @vesper/loom-calculus::loader::{
 use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
+use @vesper/loom-sources::{Pinned, root_releases};
+use @vesper/loom-verify::locked_source;
 use @vesper/sugar::driver::{
     HelperAlias,
     Imports,
@@ -246,6 +252,16 @@ struct Ld {
     segs: ChunkSeq[u64],
     // The packages being loaded, outermost first.
     stack: ChunkSeq[u64],
+    // The first package read: its directory and shown path. Its `Loom.lock`
+    // (read at most once, `lock_error` when it cannot be) selects every
+    // registry release.
+    root_dir: ChunkSeq[u8],
+    root_shown: ChunkSeq[u8],
+    lock_read: bool,
+    lock_error: ChunkSeq[u8],
+    locked: ChunkSeq[Pinned],
+    // Whether the package being read is a registry release.
+    in_registry: bool,
     // `.vsys` libraries: package (start, end), display (start, end), text
     // (start, end), first target, target count.
     vsys: ChunkSeq[u64],
@@ -483,7 +499,6 @@ const CYCLE: Str = "E0114";
 const INVALID_PACKAGE: Str = "E0115";
 
 // The message of a dependency with no `path`, after its name.
-const REGISTRY_DEPENDENCY: Str = " has no `path`; registry dependencies are not supported yet";
 
 // The manifest errors of `[package] vsys`, `vasm` and `objects` paths
 // (`package_vsys` and `package_objects`): each message is the field, the
@@ -2449,9 +2464,12 @@ fn load_standard_imports(
                 unix_zero(in dir.as_slice())
             };
             let already_standard = l.standard_profile;
+            let already_registry = l.in_registry;
             l.standard_profile = true;
+            l.in_registry = false;
             let dep = package(inout s, inout l, in dir.as_slice(), in shown.as_slice());
             l.standard_profile = already_standard;
+            l.in_registry = already_registry;
             if l.failed || dep == NO_PACKAGE {
                 return;
             }
@@ -2460,6 +2478,153 @@ fn load_standard_imports(
             add_dependency(inout l, owner, start, end, dep);
         }
     }
+}
+
+const NO_STANDARD_PACKAGE: Str = ": no standard package of that name is installed";
+const NO_SUITE_REGISTRY: Str = " has no `path`, and a lint suite reads no registry";
+
+// Where a dependency is read from.
+struct DependencySource {
+    dir: ChunkSeq[u8],
+    shown: ChunkSeq[u8],
+    // How an error about it spells the directory.
+    written: ChunkSeq[u8],
+    // The version Loom.lock records; empty when the lock does not select it.
+    version: ChunkSeq[u8],
+    registry: bool,
+    standard: bool,
+}
+
+fn record_root(inout l.{root_dir, root_shown}: Ld, in dir: Slice[u8], in shown: Slice[u8]) {
+    l.root_dir.clear();
+    if dir.is_empty() {
+        l.root_dir.extend(in ".".as_bytes());
+    } else {
+        l.root_dir.extend(in dir);
+    }
+    l.root_shown.clear();
+    l.root_shown.extend(in shown);
+}
+
+// An error about the dependency `name`, which reads after "dependency ".
+fn refused_source(in name: Slice[u8], in why: Slice[u8]) -> Result[DependencySource, ChunkSeq[u8]] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in name);
+    r#out.extend(in why);
+    Result::Err(r#out)
+}
+
+// The directory a `path` dependency names.
+fn path_source(
+    in l: Ld,
+    in dir: Slice[u8],
+    in nshown: Slice[u8],
+    in name: Slice[u8],
+    in path: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    // `dir.join(path)` is `path` itself when it is absolute.
+    let dep_dir = dependency_dir(in dir, in path, l.windows);
+    let dep_manifest = join(in dep_dir.as_slice(), in "Loom.toml".as_bytes(), l.windows);
+    if !is_file_path(in dep_manifest.as_slice()) {
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in ": no Loom.toml in '".as_bytes());
+        why.extend(in path);
+        why.extend(in "'".as_bytes());
+        return refused_source(in name, in why.as_slice());
+    }
+    let mut written: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    written.extend(in path);
+    Result::Ok(
+        DependencySource {
+            shown: dependency_shown(in nshown, in path, l.windows),
+            dir: dep_dir,
+            written,
+            version: ChunkSeq::new[u8](),
+            registry: false,
+            standard: false,
+        },
+    )
+}
+
+// Where a dependency the lock selects is: a standard package of a registry
+// package in the standard catalog, any other release in the workspace's
+// sources.
+fn registry_source(
+    inout l: Ld,
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    if l.in_registry && name.len() > prefix.len() && eq(in name[0..prefix.len()], in prefix) {
+        let folder = name[prefix.len()..name.len()];
+        load_standard_root(inout l);
+        if l.standard_root.is_empty() || !standard_folder(in folder) {
+            return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
+        }
+        let dir = join(in l.standard_root.as_slice(), in folder, l.windows);
+        if !standard_manifest_matches(in l, in dir.as_slice(), in name) {
+            return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
+        }
+        let shown = if l.windows {
+            win_to_zero(in dir.as_slice())
+        } else {
+            unix_zero(in dir.as_slice())
+        };
+        let written = copy(in dir.as_slice(), 0, dir.len());
+        return Result::Ok(
+            DependencySource {
+                dir,
+                shown,
+                written,
+                version: ChunkSeq::new[u8](),
+                registry: false,
+                standard: true,
+            },
+        );
+    }
+    // A lint suite's root is made up, so no lockfile is beside it.
+    if l.root_dir.is_empty() {
+        return refused_source(in name, in NO_SUITE_REGISTRY.as_bytes());
+    }
+    if !l.lock_read {
+        l.lock_read = true;
+        match root_releases(in l.root_dir.as_slice()) {
+            Result::Ok(releases) => l.locked = releases,
+            Result::Err(why) => l.lock_error = why,
+        }
+    }
+    if !l.lock_error.is_empty() {
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in " comes from a registry, and ".as_bytes());
+        why.extend(in l.lock_error.as_slice());
+        return refused_source(in name, in why.as_slice());
+    }
+    let found = locked_source(
+        in l.root_dir.as_slice(),
+        in l.locked.as_slice(),
+        in name,
+        in requirement,
+    );
+    let release = match found {
+        Result::Ok(release) => release,
+        // The refusal begins with the release's name.
+        Result::Err(refusal) => return Result::Err(refusal),
+    };
+    // The source is under the root directory, so it is shown under the
+    // root's shown path.
+    let below = l.root_dir.len() +% 1;
+    let relative = release.directory[below..release.directory.len()];
+    let written = copy(in relative, 0, relative.len());
+    Result::Ok(
+        DependencySource {
+            shown: dependency_shown(in l.root_shown.as_slice(), in relative, l.windows),
+            dir: copy(in release.directory.as_slice(), 0, release.directory.len()),
+            written,
+            version: copy(in release.version.as_slice(), 0, release.version.len()),
+            registry: true,
+            standard: false,
+        },
+    )
 }
 
 // The package at raw directory `dir`, shown as the path `shown` (the
@@ -3193,6 +3358,9 @@ fn package_with_buffers(
     let (vs0, ve0) = keep(inout l, in lp[lm.version_start..lm.version_end]);
     l.pkgs.push(vs0);
     l.pkgs.push(ve0);
+    if index == 0 {
+        record_root(inout l, in dir, in nshown.as_slice());
+    }
     let shown_text = display(in shown);
     let (ss0, se0) = keep(inout l, in shown_text.as_slice());
     l.pkgs.push(ss0);
@@ -3223,31 +3391,31 @@ fn package_with_buffers(
             continue;
         }
         let path_seq = copy(in ms, ps, pe);
-        let path = path_seq.as_slice();
-        // A registry dependency is a manifest error.
-        if !has_path {
-            message.clear();
-            message.extend(in "dependency ".as_bytes());
-            message.extend(in dep_name);
-            message.extend(in REGISTRY_DEPENDENCY.as_bytes());
-            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
-            continue;
-        }
-        // `dir.join(path)` is `path` itself when it is absolute.
-        let dep_dir = dependency_dir(in dir, in path, l.windows);
-        let dep_manifest = join(in dep_dir.as_slice(), in "Loom.toml".as_bytes(), l.windows);
-        if !is_file_path(in dep_manifest.as_slice()) {
-            message.clear();
-            message.extend(in "dependency ".as_bytes());
-            message.extend(in dep_name);
-            message.extend(in ": no Loom.toml in '".as_bytes());
-            message.extend(in path);
-            message.extend(in "'".as_bytes());
-            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
-            continue;
-        }
-        let dep_shown = dependency_shown(in nshown.as_slice(), in path, l.windows);
-        let d = package(inout s, inout l, in dep_dir.as_slice(), in dep_shown.as_slice());
+        let requirement = ms[qs..qe];
+        // A registry package's own `path`s name its author's directories.
+        let source = if has_path && !l.in_registry {
+            path_source(in l, in dir, in nshown.as_slice(), in dep_name, in path_seq.as_slice())
+        } else {
+            registry_source(inout l, in dep_name, in requirement)
+        };
+        let source = match source {
+            Result::Ok(source) => source,
+            Result::Err(why) => {
+                message.clear();
+                message.extend(in "dependency ".as_bytes());
+                message.extend(in why.as_slice());
+                manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+                continue;
+            },
+        };
+        let path = source.written.as_slice();
+        let already_standard = l.standard_profile;
+        let already_registry = l.in_registry;
+        l.standard_profile = already_standard || source.standard;
+        l.in_registry = source.registry;
+        let d = package(inout s, inout l, in source.dir.as_slice(), in source.shown.as_slice());
+        l.standard_profile = already_standard;
+        l.in_registry = already_registry;
         if l.failed {
             return 0;
         }
@@ -3274,7 +3442,19 @@ fn package_with_buffers(
             w(in l.pkgs.as_slice(), (d *% PKG) +% PKG_VERSION_END),
         );
         let found = found_seq.as_slice();
-        let requirement = ms[qs..qe];
+        if !source.version.is_empty() && !eq(in source.version.as_slice(), in found) {
+            message.clear();
+            message.extend(in "dependency ".as_bytes());
+            message.extend(in dep_name);
+            message.extend(in ": '".as_bytes());
+            message.extend(in path);
+            message.extend(in "' is version ".as_bytes());
+            message.extend(in found);
+            message.extend(in ", but Loom.lock records ".as_bytes());
+            message.extend(in source.version.as_slice());
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+            continue;
+        }
         if !version_matches(in requirement, in found) {
             // The message shows both as `semver` displays them: the version
             // is its own text, the requirement its comparators (`1.2` is
@@ -5648,6 +5828,12 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         capped_pkgs: ChunkSeq::new[u64](),
         segs: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[u64](),
+        root_dir: ChunkSeq::new[u8](),
+        root_shown: ChunkSeq::new[u8](),
+        lock_read: false,
+        lock_error: ChunkSeq::new[u8](),
+        locked: ChunkSeq::new[Pinned](),
+        in_registry: false,
         vsys: ChunkSeq::new[u64](),
         vt: ChunkSeq::new[u64](),
         objs: ChunkSeq::new[u64](),
