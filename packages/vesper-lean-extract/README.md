@@ -99,5 +99,6 @@ or that is mutually recursive with a function without one.
 
 A call that lends a `Slice` `inout` is written back into the sequence the
 slice views when the argument is a `ChunkSeq`, a range of one, or a `Slice`
-parameter. Any other slice argument is refused, as are slices of fixed arrays
-and writes through `try_set` on a slice.
+parameter. Any other slice argument is refused, as are slices of fixed arrays.
+A write through `try_set` on a slice is modeled in a function without effects
+and refused in one with them.
