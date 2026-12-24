@@ -75,8 +75,9 @@ another module declares needs the types of its fields imported and a type name
 that only one module declares, and a module that declares or imports one of the
 hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
 it a function resets the heap only when no argument can hold a hole or a
-callback and it performs no effect but `Fail` and host effects. `reuse_hole` is
-missing.
+callback and it performs no effect but `Fail` and host effects. A native build
+refuses a `reuse_hole` or `open_hole` body that captures a `Box` or another
+non-copy value, as it does any callback that does (#9486).
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
