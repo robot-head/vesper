@@ -56,7 +56,7 @@ private def withDependents (all : Array (Name × ConstantInfo)) (excluded : Name
 
 unsafe def run (exportPath manifestPath summaryPath excludePath : String)
     (modules : List String) : IO UInt32 := do
-  if Lean.versionString != "4.35.0" then
+  if Lean.versionString != "4.37.1" then
     throw <| IO.userError s!"unsupported Lean version {Lean.versionString}"
   initSearchPath (← findSysroot)
   let roots := modules.toArray.map String.toName

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-const IDENTITY_TAIL: &[u8] = br#"","4.35.0","eb6cafb7290e8bd5f2937522d8d804f58f02bafc",[4194304,262144,8,1000000,131072,2048,65,256,9999999999,20,4096,67108864]]"#;
+const IDENTITY_TAIL: &[u8] = br#"","4.37.1","6be762c4573d467cf3159beda61a8e74cc269a36",[4194304,262144,8,1000000,131072,2048,65,256,9999999999,20,4096,67108864]]"#;
 const EMPTY_BYE: &[u8] = br#"[1,"bye",0,[0,0,0,0,0,0,0]]"#;
 const WAIT: Duration = Duration::from_secs(10);
 

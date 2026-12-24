@@ -34,7 +34,7 @@
      and without it does not. Guarded slice prisms obey the lens laws, and a
      fuelled fold is `foldl` whenever the fuel covers the items.
 
-  Core Lean 4.35 only; zero imports, zero `sorry`, and no axioms beyond Lean's
+  Core Lean 4.37.1 only; zero imports, zero `sorry`, and no axioms beyond Lean's
   `propext`, `Classical.choice` and `Quot.sound`.
 -/
 

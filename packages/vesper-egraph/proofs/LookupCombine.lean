@@ -122,9 +122,11 @@ private theorem shift_frame (n : Nat) (i cp : UInt64) (kind : UInt32) (p q : P)
   | 0 => contradiction
   | 1 | 2 =>
     rw [«$block_start_node_at_1$fuel»] at run
+    dsimp only at run
     split at run <;> contradiction
   | n+3 =>
     rw [«$block_start_node_at_1$fuel»] at run
+    dsimp only at run
     split at run
     · have eq := congrArg Prod.snd (Option.some.inj run)
       change replaceEvent p cp (nodeEvent + kind) = q at eq

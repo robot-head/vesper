@@ -28,7 +28,8 @@ The helper sets an exact runtime search path, with the toolchain first. It loads
 target artifacts without plugins or environment-extension initialization and
 constructs an independent kernel environment containing only toolchain imports.
 It excludes compiler recursion companions whose safe owners and mutual groups
-match their metadata in the same imported module. It replays the remaining
+match their metadata in the same imported module, and the unsafe
+`T.ctorIdx._impl` companions of safe constructor indexes. It replays the remaining
 artifact declarations through the kernel and rejects references to the excluded
 companions. Other unsafe and partial declarations, toolchain declaration
 shadowing, missing or non-theorem requests, and incomplete or changed replay

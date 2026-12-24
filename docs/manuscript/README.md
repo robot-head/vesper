@@ -64,7 +64,7 @@ fonts.
 
 ## Verify
 
-Verification needs Aspect, Typst 0.15.1, Lean 4.35.0, a Vesper binary with
+Verification needs Aspect, Typst 0.15.1, Lean 4.37.1, a Vesper binary with
 `proof-audit`, Poppler utilities, QPDF and ICU's `uconv`. Run the fixture tests,
 then verify the compiled PDF:
 

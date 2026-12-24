@@ -605,6 +605,7 @@ theorem sequence_exact (s : Scope) (cursor : UInt64) (jobs : Schedule α)
       fun _ => ⟨[], cursor, answer, .done⟩⟩
   | alloc a next ih =>
     rw [along, requiredBytes]
+    dsimp only
     constructor
     · rintro ⟨_, last, answer, chosen⟩
       cases chosen with | step ok rest =>
@@ -650,7 +651,9 @@ theorem sequence_layout {s : Scope} {cursor last : UInt64} {jobs : Schedule α}
       rw [UInt64.le_iff_toNat_le, hn]
       omega
     obtain ⟨alignments, bounds, pairs⟩ := ih
-    rw [along, ← had, ← hn, List.pairwise_cons]
+    rw [along]
+    dsimp only
+    rw [← had, ← hn, List.pairwise_cons]
     refine ⟨⟨aligned _ _ ok, alignments⟩, ?_, ?_, pairs⟩
     · intro later mem
       rcases List.mem_cons.mp mem with rfl | tail

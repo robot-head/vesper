@@ -1,6 +1,6 @@
 # Local Lean artifact audits
 
-`proof-audit` kernel-replays existing local Lean 4.35.0 artifacts and checks named theorems against an explicit axiom policy. It does not compile Vesper, establish compiler preservation or termination, publish a certificate, or approve a package cache entry.
+`proof-audit` kernel-replays existing local Lean 4.37.1 artifacts and checks named theorems against an explicit axiom policy. It does not compile Vesper, establish compiler preservation or termination, publish a certificate, or approve a package cache entry.
 
 Compile a local proof module with the pinned toolchain, then audit its artifact:
 
@@ -17,15 +17,15 @@ vesper proof-audit Model --root /tmp/vesper-proofs \
 
 The generated auditor is elaborated using only the selected toolchain. It imports artifact data without plugins or package environment-extension initialization and constructs a separate base containing only trusted toolchain declarations. Requested names must be actual artifact theorems. The auditor replays logical declarations through Lean’s kernel and compares them with the original metadata, including reconstructed inductive constructors and recursors.
 
-Lean may generate a partial `_unsafe_rec` implementation alongside a total recursive definition. The auditor excludes that implementation only when the safe owner, type, universe parameters and mutual group match in the same imported module. It replays the logical definition and rejects references to the excluded implementation. Other unsafe and partial declarations fail the audit.
+Lean may generate a partial `_unsafe_rec` implementation alongside a total recursive definition. The auditor excludes that implementation only when the safe owner, type, universe parameters and mutual group match in the same imported module. Lean also implements each inductive type's `T.ctorIdx` with an unsafe `T.ctorIdx._impl`. The auditor excludes it only when `T`, a safe `T.ctorIdx` of the same type and universe parameters, and the implementation are in the same imported module. It replays the logical definitions and rejects references to the excluded implementations. Other unsafe and partial declarations fail the audit.
 
-The trusted base loads the artifact’s direct toolchain imports and their normal transitive closure. Lean 4.35 may store different proof realizations of a trusted theorem in separate toolchain modules; their theorem headers must agree. Artifact declarations retain exact comparisons, and raw package entries may never replace a trusted name.
+The trusted base loads the artifact’s direct toolchain imports and their normal transitive closure. Lean 4.37.1 may store different proof realizations of a trusted theorem in separate toolchain modules; their theorem headers must agree. Artifact declarations retain exact comparisons, and raw package entries may never replace a trusted name.
 
 Plain import, an empty axiom list, and `--trust=0` alone are insufficient for this purpose. A deliberately forged `.olean` can pass those steps while containing a false theorem. Kernel replay and the separate trusted base are required, and panic output is rejected even when Lean exits with status zero.
 
 ## Axiom policy and reports
 
-The default allowed-axiom set is empty. `--allow-axiom Example.assumption` explicitly admits that named assumption; it remains visible in the theorem's transitive axiom list. `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and Lean 4.35-generated axioms with a `_native` namespace component are always forbidden, including explicit whitelist attempts. This acceptance is conditional on the reported assumptions and trusted Lean toolchain, not a claim of unconditional truth.
+The default allowed-axiom set is empty. `--allow-axiom Example.assumption` explicitly admits that named assumption; it remains visible in the theorem's transitive axiom list. `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and Lean 4.37.1-generated axioms with a `_native` namespace component are always forbidden, including explicit whitelist attempts. This acceptance is conditional on the reported assumptions and trusted Lean toolchain, not a claim of unconditional truth.
 
 JSON reports include schema version 1, acceptance, kernel-replay status, theorem types/axioms, checked-constant count, the copied artifact inventory and its BLAKE3 digest, actual resolved import parts/digests, the auditor digest, and the real Lean binary version/digest. The inventory records implementation inputs, so changing an imported definition changes it even when theorem statements remain unchanged. Type representations are diagnostic Lean expressions, not canonical public interface hashes.
 
@@ -33,7 +33,7 @@ Every report has `cache_eligible: false`. The command does not establish namespa
 
 ## Execution limits
 
-Use `--lean PATH` or `VESPER_LEAN` to select Lean; the command resolves the real toolchain binary rather than hashing an elan proxy. Only Lean 4.35.0 is supported by this helper. `--timeout N` bounds the Lean checking process to 1–300 seconds (default 30). Checking runs with one worker, an 8 GiB Lean memory limit and bounded output capture. Artifact snapshots are limited to 256 MiB, 4,096 artifact files, 16,384 directory entries and depth 64; symlinks are rejected.
+Use `--lean PATH` or `VESPER_LEAN` to select Lean; the command resolves the real toolchain binary rather than hashing an elan proxy. Only Lean 4.37.1 is supported by this helper. `--timeout N` bounds the Lean checking process to 1–300 seconds (default 30). Checking runs with one worker, an 8 GiB Lean memory limit and bounded output capture. Artifact snapshots are limited to 256 MiB, 4,096 artifact files, 16,384 directory entries and depth 64; symlinks are rejected.
 
 The selected toolchain, kernel, artifact deserializer and host OS remain trusted. This command is not an OS sandbox or a safe way to execute arbitrary downloaded proof packages. Input directories are expected to be caller-owned, without hostile concurrent writers. Standard-library import fingerprinting also incurs local file I/O outside the checking-process timeout.
 

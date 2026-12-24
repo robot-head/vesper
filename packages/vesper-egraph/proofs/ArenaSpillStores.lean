@@ -26,7 +26,9 @@ theorem zero_store (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset : 
   · rw [(lit k (by omega)).1,same,(store k (by omega)).1]
     rfl
   · obtain ⟨j,rfl⟩ : ∃ j, k = j+1 := ⟨k-1,by omega⟩
-    rw [«zero$fuel»,(lit j (by omega)).2]
+    rw [«zero$fuel»]
+    dsimp only
+    rw [(lit j (by omega)).2]
     have eta : ({ raw := (made b ty_i64 0).2.raw, helpers := b.helpers } : SessionBuilder) =
         (made b ty_i64 0).2 := rfl
     simp only [Option.bind_eq_bind,Option.bind_some,pure,eta,same,(store (j+1) (by omega)).2]

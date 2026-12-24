@@ -231,7 +231,7 @@ fn inputs() -> Result<Inputs, Error> {
         || pins.profile != PROFILE
         || pins.upstream_commit != UPSTREAM
         || pins.exporter_commit != EXPORTER
-        || pins.lean_release != "leanprover/lean4:v4.35.0"
+        || pins.lean_release != "leanprover/lean4:v4.37.1"
         || pins.lean_commit != LEAN_COMMIT
         || pins.build_argv != ["{lake}", "build", "logos42"]
         || pins.checker_relative_path != ".lake/build/bin/logos42"
@@ -247,7 +247,7 @@ fn inputs() -> Result<Inputs, Error> {
         return Err(identity("embedded resource bundle association"));
     }
     if pins.patches.len() != 1
-        || pins.patches[0].path != "tools/logos42/patches/lean435-primitives.patch"
+        || pins.patches[0].path != "tools/logos42/patches/lean437-primitives.patch"
         || pins.patches[0].blake3 != digest(PATCHES[0])
     {
         return Err(identity("embedded primitive port association"));
@@ -308,7 +308,7 @@ fn inputs() -> Result<Inputs, Error> {
         || v["schema"] != 1
         || v["role"] != "review_evidence_not_success_receipt"
         || v["upstream_base"] != UPSTREAM
-        || v["lean_toolchain"] != "leanprover/lean4:v4.35.0"
+        || v["lean_toolchain"] != "leanprover/lean4:v4.37.1"
         || v["exporter_commit"] != EXPORTER
     {
         return Err(identity("known-fixes profile"));
@@ -878,8 +878,8 @@ fn compiler(
 ) -> Result<(PathBuf, PathBuf), Error> {
     let launcher = resolve_invocation(launcher)?;
     let v = probe(&launcher, "--version", cwd, limits, report.as_deref_mut())?;
-    if !v.contains("version 4.35.0") || !v.contains(&LEAN_COMMIT[..12]) {
-        return Err(identity("required Lean4.35 compiler commit"));
+    if !v.contains("version 4.37.1") || !v.contains(&LEAN_COMMIT[..12]) {
+        return Err(identity("required Lean4.37.1 compiler commit"));
     }
     let root = fs::canonicalize(probe(
         &launcher,
@@ -910,7 +910,7 @@ fn compiler(
     let lv = probe(&lake, "--version", cwd, limits, report)?;
     if lv
         != format!(
-            "Lake version 5.0.0-src+{} (Lean version 4.35.0)",
+            "Lake version 5.0.0-src+{} (Lean version 4.37.1)",
             &LEAN_COMMIT[..7]
         )
     {

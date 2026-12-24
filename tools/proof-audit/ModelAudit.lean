@@ -97,6 +97,14 @@ private def checkOriginals (root : System.FilePath) (replayed : Environment)
           fail s!"unmatched recursion companion in {mod}: {name}"
         companions := companions.push name
         continue
+      -- The auditor has checked the shape of each constructor-index companion.
+      if raw.isUnsafe then
+        let .str (.str owner "ctorIdx") "_impl" := name |
+          fail s!"unexpected unsafe declaration in {mod}: {name}"
+        unless additions.contains (.str owner "ctorIdx") && !additions.contains name do
+          fail s!"unmatched constructor index companion in {mod}: {name}"
+        companions := companions.push name
+        continue
       let some checked := additions[name]? | fail s!"missing original declaration in {mod}: {name}"
       unless sameInfo raw checked do
         let (record, deps) ← checkAlternate replayed mod aliases.size raw checked

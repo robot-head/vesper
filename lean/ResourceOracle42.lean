@@ -309,7 +309,7 @@ private def execute (r : Request) : String × Array Json × Nat :=
 private def bounds : Array Json :=
   #[4194304,262144,8,1000000,131072,2048,65,256,9999999999,20,4096,67108864].map jn
 private def ready : Json := ja #[jn 1,.str "ready",.str "vesper.resource-model42/1",
-  .str "4.35.0",.str "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",ja bounds]
+  .str "4.37.1",.str "6be762c4573d467cf3159beda61a8e74cc269a36",ja bounds]
 private def decodeBytes (bytes : ByteArray) : Except String Request := do
   lexical bytes
   let text ← match String.fromUTF8? bytes with

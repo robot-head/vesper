@@ -17,8 +17,8 @@ pub const MAX_DEPTH: usize = 256;
 pub const MAX_NESTING: usize = 8;
 pub const MAX_TOKENS: usize = 1_000_000;
 pub const PROTOCOL_ID: &str = "vesper.resource-model42/1";
-pub const LEAN_VERSION: &str = "4.35.0";
-pub const LEAN_COMMIT: &str = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
+pub const LEAN_VERSION: &str = "4.37.1";
+pub const LEAN_COMMIT: &str = "6be762c4573d467cf3159beda61a8e74cc269a36";
 pub const BOUNDS: [u64; 12] = [
     REQUEST_CAP as u64,
     RESPONSE_CAP as u64,
