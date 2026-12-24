@@ -1119,6 +1119,19 @@ pub struct Ck {
     pub answers: ChunkSeq[u64],
     pub answer_text: ChunkSeq[u8],
     pub queries: ChunkSeq[u64],
+    // The functions, by their place in the input, whose trait calls found no
+    // answer (once per call, so a function may repeat).
+    pub asked: ChunkSeq[u32],
+    // The functions to check, by their place in the input; empty checks all
+    // of them. The driver sets it to `asked` of a run before, to learn what
+    // those functions ask next. Such a run fills `queries` and `asked` and
+    // leaves out what describes the whole module.
+    pub only: ChunkSeq[u32],
+    // Whether any function's result differs from the one the input holds. Then
+    // its callers are to be checked with it.
+    pub results_changed: bool,
+    // The place in the input of the function under check.
+    place: u32,
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
     // The element view `match` scrutinees (`world.element_views`): per call
@@ -1322,6 +1335,10 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         answers: copy_seq[u64](in ck.answers),
         answer_text: copy_seq[u8](in ck.answer_text),
         queries: copy_seq[u64](in ck.queries),
+        asked: copy_seq[u32](in ck.asked),
+        only: copy_seq[u32](in ck.only),
+        results_changed: ck.results_changed,
+        place: ck.place,
         facts: facts_clone_in_heap(in ck.facts),
         views: copy_seq[u64](in ck.views),
         lent_gets: copy_seq[u64](in ck.lent_gets),
@@ -1794,6 +1811,10 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         answers: ChunkSeq::new[u64](),
         answer_text: ChunkSeq::new[u8](),
         queries: ChunkSeq::new[u64](),
+        asked: ChunkSeq::new[u32](),
+        only: ChunkSeq::new[u32](),
+        results_changed: false,
+        place: 0,
         facts: facts_new(),
         views: ChunkSeq::new[u64](),
         lent_gets: ChunkSeq::new[u64](),
@@ -10756,6 +10777,7 @@ fn trait_call_index_ext(
     if !path && !trait_method(in ck, method) {
         return NONE32;
     }
+    ck.asked.push(ck.place);
     let queried = ck.queries.len() / QUERY_WIDTH;
     for q in 0..queried {
         let row = q *% QUERY_WIDTH;
@@ -12451,6 +12473,11 @@ pub fn check_exprs_with_budgets(
         ck.capped_fns.truncate(0);
         ck.capped_fns.resize(ck.fns.len(), false);
     }
+    let mut wanted: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    wanted.resize(fn_count, ck.only.is_empty());
+    for place in ck.only.as_slice() {
+        let _ = wanted.try_set(w(place), true);
+    }
     let mut round: u64 = 0;
     let mut compacted_at = stage2_heap_mark();
     loop {
@@ -12476,6 +12503,10 @@ pub fn check_exprs_with_budgets(
         ck.alloc_edges.truncate(0);
         let mut updates: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for i in 0..fn_count {
+            if wanted.try_get(i) != Option::Some(true) {
+                continue;
+            }
+            ck.place = n32(i);
             let name = u32_at(in names, i);
             let start = u64_at(in spans, i *% 2);
             let end = u64_at(in spans, inc(i *% 2));
@@ -12531,6 +12562,7 @@ pub fn check_exprs_with_budgets(
                 let high_bodies = copy_seq[u32](in bodies);
                 let high_firsts = copy_seq[u32](in firsts);
                 let high_updates = copy_seq[u32](in updates);
+                let high_wanted = copy_seq[bool](in wanted);
                 let need = stage2_heap_mark() -% top;
                 if top >= base && need <= (top -% base) {
                     stage2_heap_reset(base);
@@ -12540,10 +12572,12 @@ pub fn check_exprs_with_budgets(
                     bodies = copy_seq[u32](in high_bodies);
                     firsts = copy_seq[u32](in high_firsts);
                     updates = copy_seq[u32](in high_updates);
+                    wanted = copy_seq[bool](in high_wanted);
                 }
                 compacted_at = stage2_heap_mark();
             }
         }
+        ck.results_changed = ck.results_changed || !updates.is_empty();
         let rows_changed = rows_differ(in ck);
         if updates.is_empty() && !rows_changed {
             break;
@@ -12569,6 +12603,9 @@ pub fn check_exprs_with_budgets(
             ck.row_spans.push(u64_at(in ck.next_spans, inc(i *% 2)));
             ck.row_types.push(u32_at(in ck.next_types, i));
         }
+    }
+    if !ck.only.is_empty() {
+        return;
     }
     if !ck.allocating.is_empty() && !ck.alloc_edges.is_empty() {
         propagate_realtime_allocations(inout ck);

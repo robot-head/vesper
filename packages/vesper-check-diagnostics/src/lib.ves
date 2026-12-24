@@ -190,6 +190,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{TyKind, TyMode, display};
 use @vesper/check-data::util::{
     add,
+    copy_seq,
     is_packed_niche,
     n32,
     push_decimal,
@@ -700,6 +701,8 @@ const CODE_DUPLICATE: Str = "E0100";
 const CODE_RELAX: Str = "E0105";
 const CODE_LINEAR_SUSPENSION: Str = "E0321";
 const CODE_UNKNOWN_TYPE: Str = "E0101";
+const SLASH_BYTE: u8 = 47;
+const OPEN_BRACKET_BYTE: u8 = 91;
 const CLOSE_BRACKET_BYTE: u8 = 93;
 const CODE_VECTOR_SHAPE: Str = "E1401";
 const CODE_ISA_ENTRY: Str = "E1404";
@@ -4588,6 +4591,23 @@ pub struct InjectedModule {
     second: bool,
     // The module is the one `tensor_types` lowers the source to.
     tensor: bool,
+    // The answers that typed `module` as it stands, over its own input words
+    // (`typed_answers`).
+    answered: Option[Answers],
+}
+
+// `Ck::answers` with their texts.
+struct Answers {
+    rows: ChunkSeq[u64],
+    texts: ChunkSeq[u8],
+}
+
+// `m` with its module replaced by `module`.
+pub fn with_module(sink m: InjectedModule, sink module: Ast) -> InjectedModule {
+    let mut r = m;
+    r.module = module;
+    r.answered = Option::None;
+    r
 }
 
 // What a `Telemetrable` source's post-checks need, or None for a source that is
@@ -4628,6 +4648,7 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 injected: true,
                 second: false,
                 tensor: false,
+                answered: Option::None,
             }),
         Option::None => (),
     }
@@ -4642,6 +4663,7 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 injected: true,
                 second: false,
                 tensor: false,
+                answered: Option::None,
             }),
         Option::None => (),
     }
@@ -4656,7 +4678,21 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
         injected: true,
         second: false,
         tensor: false,
+        answered: Option::None,
     })
+}
+
+// `injected_answers` for the input words the front end typed `m.module` with
+// (`checked_typing_input_words_of`, or `plain_conformance_input_words_of` of a
+// plain module): what the front end found, when it kept them.
+pub fn typed_answers(
+    in m: InjectedModule,
+    in words: ChunkSeq[u64],
+) -> (ChunkSeq[u64], ChunkSeq[u8]) {
+    if let Option::Some(own) = m.answered {
+        return (copy_words(in own.rows), copy_text(in own.texts.as_slice()));
+    }
+    injected_answers(in m, in words)
 }
 
 // The answers the Pact session of `m.original` gives the trait calls of the
@@ -4674,16 +4710,20 @@ pub fn injected_answers(
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let (first, _) = typed_run(in bytes, in answers, in texts, false);
-    let mut ck = first;
-    for _ in 0..MAX_RESOLVE_RUNS {
-        if ck.queries.is_empty()
-            || !answer_queries(in ck, in m.original, inout answers, inout texts)
-        {
-            break;
-        }
-        let (next, _) = typed_run(in bytes, in answers, in texts, false);
-        ck = next;
-    }
+    let unmarked = ChunkSeq::new[u64]();
+    let _ = resolved_run(
+        in bytes,
+        in m.original,
+        false,
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        NO_HEAP_MARK,
+        false,
+        sink first,
+        inout answers,
+        inout texts,
+    );
     (answers, texts)
 }
 
@@ -6216,6 +6256,7 @@ fn typed_run(
     elements: bool,
 ) -> (Ck, u64) {
     let empty = ChunkSeq::new[u64]();
+    let all = ChunkSeq::new[u32]();
     typed_run_with_budgets(
         in bytes,
         in answers,
@@ -6224,6 +6265,7 @@ fn typed_run(
         in empty.as_slice(),
         in empty.as_slice(),
         in empty.as_slice(),
+        in all.as_slice(),
     )
 }
 
@@ -6408,12 +6450,48 @@ fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}:
     false
 }
 
+// The first byte of `source` at or after `from` that is not whitespace.
+fn next_visible(in source: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < source.len() && byte_at(in source, at) <= SPACE {
+        at = at +% 1;
+    }
+    at
+}
+
+// Whether an `eff` of `header` may start an empty row: whitespace alone, or a
+// comment, stands between it, a `[` and a `]`. Most headers name an effect, so
+// this spares them the lexer.
+fn empty_row_text(in header: Slice[u8]) -> bool {
+    let keyword = EFFECT_KEYWORD.as_bytes().len();
+    let mut at = 0u64;
+    loop {
+        if at >= header.len() {
+            return false;
+        }
+        if !starts_with_at(in header, at, EFFECT_KEYWORD) {
+            at = at +% 1;
+            continue;
+        }
+        at = at +% keyword;
+        let open = next_visible(in header, at);
+        let inside = next_visible(in header, open +% 1);
+        if byte_at(in header, open) == SLASH_BYTE
+            || (byte_at(in header, open) == OPEN_BRACKET_BYTE
+                && (byte_at(in header, inside) == CLOSE_BRACKET_BYTE
+                    || byte_at(in header, inside) == SLASH_BYTE))
+        {
+            return true;
+        }
+    }
+}
+
 // Whether a function header writes `eff []` itself. The AST normalizes an
 // omitted row and an explicit eff [] to the same value, so this reads the
 // source. Ignore parameter and type argument lists. Each unparenthesized
 // function in the result type consumes its own row before the outer row.
 pub fn empty_effect_row(in header: Slice[u8]) -> bool {
-    if !contains_text(in header, in EFFECT_KEYWORD) {
+    if !empty_row_text(in header) {
         return false;
     }
     let tokens = toks(in header);
@@ -6528,6 +6606,8 @@ fn typed_run_with_budgets(
     in starts: Slice[u64],
     in reusing: Slice[u64],
     in capped: Slice[u64],
+    // `Ck::only`.
+    in only: Slice[u32],
 ) -> (Ck, u64) {
     // What `check_exprs_with_budgets` still reads after it compacts the heap (the
     // reader and the byte view) lies below the mark.
@@ -6541,6 +6621,7 @@ fn typed_run_with_budgets(
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
     ck.element_scout = elements;
+    ck.only.extend(in only);
     check_exprs_with_budgets(
         inout reader,
         in view,
@@ -6985,6 +7066,7 @@ fn typed_first(
     let starts = allocation_budgets(in source, in a);
     let reusing = fip_starts(in a);
     let capped_fns = capped_starts(in a, in d.capped.as_slice());
+    let every = ChunkSeq::new[u32]();
     let base = stage2_heap_mark();
     let (first, input_types) = typed_run_with_budgets(
         in bytes,
@@ -6994,6 +7076,7 @@ fn typed_first(
         in starts.as_slice(),
         in reusing.as_slice(),
         in capped_fns.as_slice(),
+        in every.as_slice(),
     );
     let mut ck = first;
     if plain && !resolving {
@@ -7012,34 +7095,86 @@ fn typed_first(
                 in starts.as_slice(),
                 in reusing.as_slice(),
                 in capped_fns.as_slice(),
+                in every.as_slice(),
             );
             ck = next;
         }
     }
     if resolving {
-        for _ in 0..MAX_RESOLVE_RUNS {
-            if ck.queries.is_empty()
-                || !answer_queries(in ck, in original, inout answers, inout texts)
-            {
-                break;
-            }
-            // The run that asked, and the session that answered it, are
-            // garbage once the answers are in: only they and the later runs
-            // sit above `base`.
-            free_superseded_run(base, inout answers, inout texts);
-            let (next, _) = typed_run_with_budgets(
-                in bytes,
-                in answers,
-                in texts,
-                elements,
-                in starts.as_slice(),
-                in reusing.as_slice(),
-                in capped_fns.as_slice(),
-            );
-            ck = next;
-        }
+        ck = resolved_run(
+            in bytes,
+            in original,
+            elements,
+            in starts.as_slice(),
+            in reusing.as_slice(),
+            in capped_fns.as_slice(),
+            base,
+            true,
+            sink ck,
+            inout answers,
+            inout texts,
+        );
     }
     FirstRun::Built(ck, input_types)
+}
+
+// Answers what `first`, a run over all of `bytes`, asks and runs core typing
+// again until it asks nothing the Pact session of `original` can answer. A
+// function stops at its first unanswered call, so a chain of trait calls takes
+// a run per call: those check only the functions that asked. The last one
+// covers the module again when `whole`; else only `answers` and `texts` count.
+fn resolved_run(
+    in bytes: ChunkSeq[u8],
+    in original: Ast,
+    elements: bool,
+    in starts: Slice[u64],
+    in reusing: Slice[u64],
+    in capped: Slice[u64],
+    base: u64,
+    whole: bool,
+    sink first: Ck,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8],
+) -> Ck {
+    let mut ck = first;
+    let mut part = false;
+    let mut runs: u64 = 0;
+    loop {
+        let mut only = ChunkSeq::new[u32]();
+        let settled = runs == MAX_RESOLVE_RUNS || ck.queries.is_empty();
+        if part && (ck.results_changed || (settled && whole)) {
+            // The functions outside the run may ask with its results, and a
+            // whole run confirms that nothing is left to answer.
+            part = false;
+        } else if settled || !answer_queries(in ck, in original, inout answers, inout texts) {
+            if !part || !whole {
+                break;
+            }
+            part = false;
+        } else {
+            runs = runs +% 1;
+            if !ck.results_changed {
+                only.extend(in ck.asked.as_slice());
+            }
+            part = !only.is_empty();
+        }
+        // The run that asked, and the session that answered it, are garbage
+        // once the answers are in: only they and the later runs sit above
+        // `base`.
+        free_superseded_run(base, inout answers, inout texts, inout only);
+        let (next, _) = typed_run_with_budgets(
+            in bytes,
+            in answers,
+            in texts,
+            elements,
+            in starts,
+            in reusing,
+            in capped,
+            in only.as_slice(),
+        );
+        ck = next;
+    }
+    ck
 }
 
 // Frees everything above `base` (the heap mark taken before the typing run
@@ -7047,13 +7182,19 @@ fn typed_first(
 // copied above the garbage, the heap is reset, and they are copied back, as
 // `scouted_tries` does. A heap that does not move (`NO_HEAP_MARK`), or one the
 // copy would overlap, keeps the garbage.
-fn free_superseded_run(base: u64, inout answers: ChunkSeq[u64], inout texts: ChunkSeq[u8]) {
+fn free_superseded_run(
+    base: u64,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8],
+    inout only: ChunkSeq[u32],
+) {
     if base == NO_HEAP_MARK {
         return;
     }
     let top = stage2_heap_mark();
     let high_answers = copy_words(in answers);
     let high_texts = copy_text(in texts.as_slice());
+    let high_only = copy_seq[u32](in only);
     let need = stage2_heap_mark() -% top;
     if top < base || need > (top -% base) {
         return;
@@ -7061,6 +7202,7 @@ fn free_superseded_run(base: u64, inout answers: ChunkSeq[u64], inout texts: Chu
     stage2_heap_reset(base);
     answers = copy_words(in high_answers);
     texts = copy_text(in high_texts.as_slice());
+    only = copy_seq[u32](in high_only);
 }
 
 // What `scouted_tries` carries out of the first typing run of a module with a
@@ -8148,6 +8290,10 @@ fn checked_typed(
                 injected: telemetry_module,
                 second,
                 tensor: d.tensor_lowered,
+                answered: Option::Some(Answers {
+                    rows: copy_words(in ck.answers),
+                    texts: copy_text(in ck.answer_text.as_slice()),
+                }),
             });
             return reason_text(in REASON_CLEAN);
         }
@@ -8687,6 +8833,13 @@ fn copy_module(in m: InjectedModule) -> InjectedModule {
         injected: m.injected,
         second: m.second,
         tensor: m.tensor,
+        answered: match m.answered {
+            Option::Some(own) => Option::Some(Answers {
+                rows: copy_words(in own.rows),
+                texts: copy_text(in own.texts.as_slice()),
+            }),
+            Option::None => Option::None,
+        },
     }
 }
 
@@ -9167,17 +9320,21 @@ pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
     let mut answers = words;
     answers.clear();
     let mut texts = ChunkSeq::new[u8]();
-    let (first, first_types) = typed_run(in bytes, in answers, in texts, false);
-    let mut ck = first;
-    let mut input_types = first_types;
-    for _ in 0..MAX_RESOLVE_RUNS {
-        if ck.queries.is_empty() || !answer_queries(in ck, in a, inout answers, inout texts) {
-            break;
-        }
-        let (next, next_types) = typed_run(in bytes, in answers, in texts, false);
-        ck = next;
-        input_types = next_types;
-    }
+    let (first, input_types) = typed_run(in bytes, in answers, in texts, false);
+    let unmarked = ChunkSeq::new[u64]();
+    let ck = resolved_run(
+        in bytes,
+        in a,
+        false,
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        in unmarked.as_slice(),
+        NO_HEAP_MARK,
+        true,
+        sink first,
+        inout answers,
+        inout texts,
+    );
     let (found, stage) = mono_plan_traced(in ck, in a, inout b, input_types);
     match found {
         Option::Some(plan) => {
