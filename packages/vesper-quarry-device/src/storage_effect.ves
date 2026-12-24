@@ -1,0 +1,576 @@
+// `@vesper-std/io::Storage` handlers backed by `SimDevice` (pure crash/tearing
+// simulation) and `FsDevice` (OS-locked data + WAL files with optional `O_DIRECT`).
+use @vesper/quarry-os::{HostStorage, os_direct_available, os_syncs_directories};
+use @vesper-std/io::{
+    IoError,
+    Storage,
+    StorageFile,
+    StorageOpenFlags,
+    invalid_input,
+    io_error,
+    not_found,
+    other,
+    permission_denied,
+    storage_file_consume,
+    storage_file_from_token,
+    storage_file_token,
+    unexpected_eof,
+    unsupported,
+};
+use self::fs::{DirectIo, FsDevice, direct_io, len, read_at, set_len, sync, write_at};
+use self::sim::{SimDevice, sim_len, sim_read_at, sim_set_len, sim_sync, sim_write_at};
+use self::types::{DeviceError, ErrorKind, FileId};
+
+const SLASH_SEP: u8 = 47;
+const BACKSLASH_SEP: u8 = 92;
+
+const DATA_FILE_NAME: Str = "quarry.data";
+const SHORT_DATA_NAME: Str = "data";
+const WAL_FILE_NAME: Str = "quarry.wal";
+const SHORT_WAL_NAME: Str = "wal";
+
+pub const QUARRY_DATA_PATH: Str = "quarry.data";
+pub const QUARRY_WAL_PATH: Str = "quarry.wal";
+
+fn map_device_err(err: DeviceError) -> IoError {
+    match err.kind {
+        ErrorKind::ShortRead => io_error(unexpected_eof(), 0),
+        ErrorKind::Locked => io_error(permission_denied(), 0),
+        ErrorKind::Crashed => io_error(other(), 0),
+        ErrorKind::Io => io_error(other(), 0),
+    }
+}
+
+fn slice_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn basename(in path: Slice[u8]) -> Slice[u8] {
+    let mut start: u64 = 0;
+    for i in 0..path.len() {
+        let b = path.try_get(i).unwrap_or(0);
+        if b == SLASH_SEP || b == BACKSLASH_SEP {
+            start = i +% 1;
+        }
+    }
+    path[start..path.len()]
+}
+
+fn classify_quarry_file(in path: Slice[u8]) -> Option[FileId] {
+    let base = basename(in path);
+    if slice_eq(in base, in DATA_FILE_NAME.as_bytes())
+        || slice_eq(in base, in SHORT_DATA_NAME.as_bytes())
+    {
+        return Option::Some(FileId::Data);
+    }
+    if slice_eq(in base, in WAL_FILE_NAME.as_bytes())
+        || slice_eq(in base, in SHORT_WAL_NAME.as_bytes())
+    {
+        return Option::Some(FileId::Wal);
+    }
+    Option::None
+}
+
+struct DeviceHandleSlot {
+    active: bool,
+    target: FileId,
+    can_read: bool,
+    can_write: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Pure `SimDevice` handler (`with_sim_device_storage`).
+
+struct SimStorageState {
+    sim: SimDevice,
+    handles: ChunkSeq[DeviceHandleSlot],
+}
+
+fn sim_handle_open(
+    inout state: SimStorageState,
+    in path: Slice[u8],
+    flags: StorageOpenFlags,
+) -> Result[StorageFile, IoError] {
+    if !flags.read && !flags.write {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let Option::Some(file_id) = classify_quarry_file(in path) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if flags.truncate {
+        if !flags.write {
+            return Result::Err(io_error(permission_denied(), 0));
+        }
+        match sim_set_len(inout state.sim, file_id, 0) {
+            Result::Ok(_) => {},
+            Result::Err(e) => return Result::Err(map_device_err(e)),
+        }
+    }
+    let token = state.handles.len();
+    state.handles.push(DeviceHandleSlot {
+        active: true,
+        target: file_id,
+        can_read: flags.read,
+        can_write: flags.write,
+    });
+    Result::Ok(storage_file_from_token(token))
+}
+
+fn sim_handle_close(inout state: SimStorageState, sink file: StorageFile) -> Result[Unit, IoError] {
+    let slot_id = storage_file_consume(sink file);
+    match state.handles.try_get_mut(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.active = false;
+            Result::Ok(())
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+fn sim_handle_read_at(
+    in state: SimStorageState,
+    inout file: StorageFile,
+    offset: u64,
+    inout dst: Slice[u8],
+) -> Result[u64, IoError] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active || !slot.can_read {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    let total_len = match sim_len(in state.sim, file_id) {
+        Result::Ok(n) => n,
+        Result::Err(e) => return Result::Err(map_device_err(e)),
+    };
+    if offset >= total_len {
+        return Result::Ok(0);
+    }
+    let avail = total_len -% offset;
+    let count = if avail < dst.len() { avail } else { dst.len() };
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(count, 0);
+    match sim_read_at(in state.sim, file_id, offset, inout scratch) {
+        Result::Ok(_) => {
+            for i in 0..count {
+                let _ = dst.try_set(i, scratch.try_get(i).unwrap_or(0));
+            }
+            Result::Ok(count)
+        },
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn sim_handle_write_at(
+    inout state: SimStorageState,
+    inout file: StorageFile,
+    offset: u64,
+    in src: Slice[u8],
+) -> Result[u64, IoError] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active || !slot.can_write {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if src.is_empty() {
+        return Result::Ok(0);
+    }
+    match sim_write_at(inout state.sim, file_id, offset, in src) {
+        Result::Ok(_) => Result::Ok(src.len()),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn sim_handle_sync(inout state: SimStorageState, inout file: StorageFile) -> Result[Unit, IoError] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match sim_sync(inout state.sim, file_id) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn sim_handle_set_len(
+    inout state: SimStorageState,
+    inout file: StorageFile,
+    size: u64,
+) -> Result[Unit, IoError] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active || !slot.can_write {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match sim_set_len(inout state.sim, file_id, size) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn sim_handle_length(in state: SimStorageState, in file: StorageFile) -> Result[u64, IoError] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match sim_len(in state.sim, file_id) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+pub fn with_sim_device_storage[T: mod affine, e: eff](
+    sink sim: SimDevice,
+    inout task: fn() -> T eff [Storage, e],
+) -> (T, SimDevice) eff [e] {
+    let initial = SimStorageState {
+        sim,
+        handles: ChunkSeq::new[DeviceHandleSlot](),
+    };
+    handle Storage state st = initial in {
+        task()
+    } with {
+        return (value, st) => {
+            let SimStorageState { sim: final_sim, handles: _ } = st;
+            (value, final_sim)
+        },
+        open(path, flags, st, resume) => {
+            let mut next = st;
+            let res = sim_handle_open(inout next, in path, flags);
+            resume(res, sink next)
+        },
+        open_dir(_, st, resume) => {
+            let err: Result[StorageFile, IoError] = Result::Err(io_error(unsupported(), 0));
+            resume(err, sink st)
+        },
+        close(file, st, resume) => {
+            let mut next = st;
+            let res = sim_handle_close(inout next, sink file);
+            resume(res, sink next)
+        },
+        read_at(file, offset, dst, st, resume) => {
+            let res = sim_handle_read_at(in st, inout file, offset, inout dst);
+            resume(res, sink st)
+        },
+        write_at(file, offset, src, st, resume) => {
+            let mut next = st;
+            let res = sim_handle_write_at(inout next, inout file, offset, in src);
+            resume(res, sink next)
+        },
+        sync_all(file, st, resume) => {
+            let mut next = st;
+            let res = sim_handle_sync(inout next, inout file);
+            resume(res, sink next)
+        },
+        sync_data(file, st, resume) => {
+            let mut next = st;
+            let res = sim_handle_sync(inout next, inout file);
+            resume(res, sink next)
+        },
+        set_len(file, size, st, resume) => {
+            let mut next = st;
+            let res = sim_handle_set_len(inout next, inout file, size);
+            resume(res, sink next)
+        },
+        length(file, st, resume) => {
+            let res = sim_handle_length(in st, in file);
+            resume(res, sink st)
+        },
+        try_lock_exclusive(_, st, resume) => resume(Result::Ok(true), sink st),
+        make_dir(_, st, resume) => resume(Result::Ok(()), sink st),
+        remove(_, st, resume) => {
+            let err: Result[Unit, IoError] = Result::Err(io_error(unsupported(), 0));
+            resume(err, sink st)
+        },
+        direct_io_available(st, resume) => resume(false, sink st),
+        syncs_directories(st, resume) => resume(false, sink st),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `FsDevice` handler (`with_fs_device_storage`).
+
+struct FsDeviceStorageState {
+    fs_dev: FsDevice,
+    handles: ChunkSeq[DeviceHandleSlot],
+}
+
+fn fs_dev_open(
+    inout state: FsDeviceStorageState,
+    in path: Slice[u8],
+    flags: StorageOpenFlags,
+) -> Result[StorageFile, IoError] eff [HostStorage] {
+    if !flags.read && !flags.write {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let Option::Some(file_id) = classify_quarry_file(in path) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if flags.direct && direct_io(in state.fs_dev) != DirectIo::Active {
+        return Result::Err(io_error(unsupported(), 0));
+    }
+    if flags.truncate {
+        if !flags.write {
+            return Result::Err(io_error(permission_denied(), 0));
+        }
+        match set_len(in state.fs_dev, file_id, 0) {
+            Result::Ok(_) => {},
+            Result::Err(e) => return Result::Err(map_device_err(e)),
+        }
+    }
+    let token = state.handles.len();
+    state.handles.push(DeviceHandleSlot {
+        active: true,
+        target: file_id,
+        can_read: flags.read,
+        can_write: flags.write,
+    });
+    Result::Ok(storage_file_from_token(token))
+}
+
+fn fs_dev_close(
+    inout state: FsDeviceStorageState,
+    sink file: StorageFile,
+) -> Result[Unit, IoError] {
+    let slot_id = storage_file_consume(sink file);
+    match state.handles.try_get_mut(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.active = false;
+            Result::Ok(())
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+fn fs_dev_read_at(
+    in state: FsDeviceStorageState,
+    inout file: StorageFile,
+    offset: u64,
+    inout dst: Slice[u8],
+) -> Result[u64, IoError] eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active || !slot.can_read {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    let total_len = match len(in state.fs_dev, file_id) {
+        Result::Ok(n) => n,
+        Result::Err(e) => return Result::Err(map_device_err(e)),
+    };
+    if offset >= total_len {
+        return Result::Ok(0);
+    }
+    let avail = total_len -% offset;
+    let count = if avail < dst.len() { avail } else { dst.len() };
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(count, 0);
+    match read_at(in state.fs_dev, file_id, offset, inout scratch) {
+        Result::Ok(_) => {
+            for i in 0..count {
+                let _ = dst.try_set(i, scratch.try_get(i).unwrap_or(0));
+            }
+            Result::Ok(count)
+        },
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn fs_dev_write_at(
+    in state: FsDeviceStorageState,
+    inout file: StorageFile,
+    offset: u64,
+    in src: Slice[u8],
+) -> Result[u64, IoError] eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active || !slot.can_write {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if src.is_empty() {
+        return Result::Ok(0);
+    }
+    match write_at(in state.fs_dev, file_id, offset, in src) {
+        Result::Ok(_) => Result::Ok(src.len()),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn fs_dev_sync(in state: FsDeviceStorageState, inout file: StorageFile) -> Result[Unit, IoError]
+    eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match sync(in state.fs_dev, file_id) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn fs_dev_set_len(
+    in state: FsDeviceStorageState,
+    inout file: StorageFile,
+    size: u64,
+) -> Result[Unit, IoError] eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active || !slot.can_write {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match set_len(in state.fs_dev, file_id, size) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+fn fs_dev_length(in state: FsDeviceStorageState, in file: StorageFile) -> Result[u64, IoError]
+    eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let file_id = match state.handles.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.target
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    match len(in state.fs_dev, file_id) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(e) => Result::Err(map_device_err(e)),
+    }
+}
+
+pub fn with_fs_device_storage[T: mod affine, e: eff](
+    sink fs_dev: FsDevice,
+    inout task: fn() -> T eff [Storage, e],
+) -> (T, FsDevice) eff [HostStorage, e] {
+    let initial = FsDeviceStorageState {
+        fs_dev,
+        handles: ChunkSeq::new[DeviceHandleSlot](),
+    };
+    handle Storage state st = initial in {
+        task()
+    } with {
+        return (value, st) => {
+            let FsDeviceStorageState { fs_dev: final_fs, handles: _ } = st;
+            (value, final_fs)
+        },
+        open(path, flags, st, resume) => {
+            let mut next = st;
+            let res = fs_dev_open(inout next, in path, flags);
+            resume(res, sink next)
+        },
+        open_dir(_, st, resume) => {
+            let err: Result[StorageFile, IoError] = Result::Err(io_error(unsupported(), 0));
+            resume(err, sink st)
+        },
+        close(file, st, resume) => {
+            let mut next = st;
+            let res = fs_dev_close(inout next, sink file);
+            resume(res, sink next)
+        },
+        read_at(file, offset, dst, st, resume) => {
+            let res = fs_dev_read_at(in st, inout file, offset, inout dst);
+            resume(res, sink st)
+        },
+        write_at(file, offset, src, st, resume) => {
+            let res = fs_dev_write_at(in st, inout file, offset, in src);
+            resume(res, sink st)
+        },
+        sync_all(file, st, resume) => {
+            let res = fs_dev_sync(in st, inout file);
+            resume(res, sink st)
+        },
+        sync_data(file, st, resume) => {
+            let res = fs_dev_sync(in st, inout file);
+            resume(res, sink st)
+        },
+        set_len(file, size, st, resume) => {
+            let res = fs_dev_set_len(in st, inout file, size);
+            resume(res, sink st)
+        },
+        length(file, st, resume) => {
+            let res = fs_dev_length(in st, in file);
+            resume(res, sink st)
+        },
+        try_lock_exclusive(_, st, resume) => resume(Result::Ok(true), sink st),
+        make_dir(_, st, resume) => resume(Result::Ok(()), sink st),
+        remove(_, st, resume) => {
+            let err: Result[Unit, IoError] = Result::Err(io_error(unsupported(), 0));
+            resume(err, sink st)
+        },
+        direct_io_available(st, resume) => {
+            let ok = os_direct_available() && direct_io(in st.fs_dev) == DirectIo::Active;
+            resume(ok, sink st)
+        },
+        syncs_directories(st, resume) => resume(os_syncs_directories(), sink st),
+    }
+}

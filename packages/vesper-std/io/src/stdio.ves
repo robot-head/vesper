@@ -1,0 +1,159 @@
+// Algebraic standard stream I/O (`linear effect Stdio`) and its deterministic
+// in-memory capture handler.
+use self::{IoError, copy_bytes};
+
+const STDIN_CHUNK_BYTES: u64 = 4096;
+const ASCII_LF: u8 = 10;
+
+pub linear effect Stdio {
+    fn read_stdin(inout dst: Slice[u8]) -> Result[u64, IoError];
+    fn write_stdout(in src: Slice[u8]) -> Result[Unit, IoError];
+    fn write_stderr(in src: Slice[u8]) -> Result[Unit, IoError];
+    fn flush_stdout() -> Result[Unit, IoError];
+    fn stdin_is_tty() -> bool;
+    fn stdout_is_tty() -> bool;
+    fn stderr_is_tty() -> bool;
+}
+
+pub fn print_bytes(in data: Slice[u8]) eff [Stdio, Fail[IoError]] {
+    match Stdio::write_stdout(in data) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn eprint_bytes(in data: Slice[u8]) eff [Stdio, Fail[IoError]] {
+    match Stdio::write_stderr(in data) {
+        Result::Ok(_) => {},
+        Result::Err(e) => Fail::raise(e),
+    }
+}
+
+pub fn print_str(in text: Str) eff [Stdio, Fail[IoError]] {
+    print_bytes(in text.as_bytes());
+}
+
+pub fn eprint_str(in text: Str) eff [Stdio, Fail[IoError]] {
+    eprint_bytes(in text.as_bytes());
+}
+
+pub fn println_str(in text: Str) eff [Stdio, Fail[IoError]] {
+    let mut line = copy_bytes(in text.as_bytes());
+    line.push(ASCII_LF);
+    print_bytes(in line.as_slice());
+}
+
+pub fn eprintln_str(in text: Str) eff [Stdio, Fail[IoError]] {
+    let mut line = copy_bytes(in text.as_bytes());
+    line.push(ASCII_LF);
+    eprint_bytes(in line.as_slice());
+}
+
+pub fn read_stdin_all() -> ChunkSeq[u8] eff [Stdio, Fail[IoError]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut scratch = ChunkSeq::new[u8]();
+    scratch.resize(STDIN_CHUNK_BYTES, 0);
+    loop {
+        let got = match Stdio::read_stdin(inout scratch.as_slice_mut()) {
+            Result::Ok(n) => n,
+            Result::Err(e) => return Fail::raise(e),
+        };
+        if got == 0 {
+            break;
+        }
+        let limit = if got < scratch.len() { got } else { scratch.len() };
+        let view = scratch.as_slice();
+        r#out.extend(in view[0..limit]);
+    }
+    r#out
+}
+
+// Deterministic in-memory standard streams for tests and sandboxed runs.
+pub struct CapturedStdio {
+    stdin_data: ChunkSeq[u8],
+    stdin_at: u64,
+    stdout_data: ChunkSeq[u8],
+    stderr_data: ChunkSeq[u8],
+    pub flushes: u64,
+    pub stdin_tty: bool,
+    pub stdout_tty: bool,
+    pub stderr_tty: bool,
+}
+
+pub fn captured_stdio_new(in stdin_bytes: Slice[u8]) -> CapturedStdio {
+    CapturedStdio {
+        stdin_data: copy_bytes(in stdin_bytes),
+        stdin_at: 0,
+        stdout_data: ChunkSeq::new[u8](),
+        stderr_data: ChunkSeq::new[u8](),
+        flushes: 0,
+        stdin_tty: false,
+        stdout_tty: false,
+        stderr_tty: false,
+    }
+}
+
+pub fn captured_stdout_bytes(in state: CapturedStdio) -> Slice[u8] {
+    state.stdout_data.as_slice()
+}
+
+pub fn captured_stderr_bytes(in state: CapturedStdio) -> Slice[u8] {
+    state.stderr_data.as_slice()
+}
+
+fn mem_read_stdin(inout state: CapturedStdio, inout dst: Slice[u8]) -> Result[u64, IoError] {
+    if state.stdin_at >= state.stdin_data.len() || dst.is_empty() {
+        return Result::Ok(0);
+    }
+    let avail = state.stdin_data.len() -% state.stdin_at;
+    let count = if avail < dst.len() { avail } else { dst.len() };
+    for i in 0..count {
+        let byte = state.stdin_data.try_get(state.stdin_at +% i).unwrap_or(0);
+        let _ = dst.try_set(i, byte);
+    }
+    state.stdin_at = state.stdin_at +% count;
+    Result::Ok(count)
+}
+
+pub fn with_captured_stdio[T: mod affine, e: eff](
+    sink initial: CapturedStdio,
+    inout task: fn() -> T eff [Stdio, e],
+) -> (T, CapturedStdio) eff [e] {
+    handle Stdio state io = initial in {
+        task()
+    } with {
+        return (value, io) => (value, io),
+        read_stdin(dst, io, resume) => {
+            let mut next = io;
+            let res = mem_read_stdin(inout next, inout dst);
+            resume(res, sink next)
+        },
+        write_stdout(src, io, resume) => {
+            let mut next = io;
+            next.stdout_data.extend(in src);
+            resume(Result::Ok(()), sink next)
+        },
+        write_stderr(src, io, resume) => {
+            let mut next = io;
+            next.stderr_data.extend(in src);
+            resume(Result::Ok(()), sink next)
+        },
+        flush_stdout(io, resume) => {
+            let mut next = io;
+            next.flushes = next.flushes +% 1;
+            resume(Result::Ok(()), sink next)
+        },
+        stdin_is_tty(io, resume) => {
+            let tty = io.stdin_tty;
+            resume(tty, sink io)
+        },
+        stdout_is_tty(io, resume) => {
+            let tty = io.stdout_tty;
+            resume(tty, sink io)
+        },
+        stderr_is_tty(io, resume) => {
+            let tty = io.stderr_tty;
+            resume(tty, sink io)
+        },
+    }
+}

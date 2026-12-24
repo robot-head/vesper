@@ -1,0 +1,93 @@
+// Default `Ffi[StdProcess]` handler for `@vesper-std/io::Process` (WASIP2).
+use @vesper-std/io::{
+    ExitStatus as EffExitStatus,
+    IoError as EffIoError,
+    ProcChild as EffProcChild,
+    ProcCommand as EffProcCommand,
+    Process,
+    command_into_parts,
+    invalid_input as eff_invalid_input,
+    io_error as eff_io_error,
+    proc_child_consume,
+    unsupported as eff_unsupported,
+};
+use self::HostProcess;
+
+fn has_nul_byte(in s: Slice[u8]) -> bool {
+    for i in 0..s.len() {
+        if s.try_get(i).unwrap_or(0) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn wasi_spawn(sink cmd: EffProcCommand) -> Result[EffProcChild, EffIoError] {
+    let parts = command_into_parts(sink cmd);
+    let kind = if parts.has_nul {
+        eff_invalid_input()
+    } else {
+        eff_unsupported()
+    };
+    Result::Err(eff_io_error(kind, 0))
+}
+
+fn wasi_spawn_to(
+    sink cmd: EffProcCommand,
+    in destination: Slice[u8],
+) -> Result[EffProcChild, EffIoError] {
+    if destination.is_empty() || has_nul_byte(in destination) {
+        let _ = command_into_parts(sink cmd);
+        return Result::Err(eff_io_error(eff_invalid_input(), 0));
+    }
+    wasi_spawn(sink cmd)
+}
+
+@allow(
+    unused_effect_capability,
+    reason = "native targets perform HostProcess; callers name one row for every target"
+)
+pub fn with_host_process[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Process, e],
+) -> T eff [HostProcess, e] {
+    handle Process in {
+        task()
+    } with {
+        return value => value,
+        spawn(cmd, resume) => resume(wasi_spawn(sink cmd)),
+        spawn_stdout_to(cmd, destination, resume) => {
+            resume(wasi_spawn_to(sink cmd, in destination))
+        },
+        send_input(_, _, _, resume) => {
+            let err: Result[u64, EffIoError] = Result::Err(eff_io_error(eff_unsupported(), 0));
+            resume(err)
+        },
+        close_input(_, resume) => resume(()),
+        wait(_, resume) => {
+            let err: Result[EffExitStatus, EffIoError] = Result::Err(
+                eff_io_error(eff_unsupported(), 0),
+            );
+            resume(err)
+        },
+        wait_timeout(_, _, resume) => {
+            let err: Result[Option[EffExitStatus], EffIoError] = Result::Err(
+                eff_io_error(eff_unsupported(), 0),
+            );
+            resume(err)
+        },
+        kill_tree(_, resume) => {
+            let err: Result[EffExitStatus, EffIoError] = Result::Err(
+                eff_io_error(eff_unsupported(), 0),
+            );
+            resume(err)
+        },
+        take_captured(_, resume) => {
+            resume((ChunkSeq::new[u8](), ChunkSeq::new[u8](), false))
+        },
+        child_id(_, resume) => resume(0),
+        release(child, resume) => {
+            let _ = proc_child_consume(sink child);
+            resume(())
+        },
+    }
+}

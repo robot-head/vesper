@@ -1,0 +1,1086 @@
+// Deterministic in-memory virtual filesystem handler (`MemoryFs`) for `Fs`.
+use self::{
+    DirEntry,
+    FileId,
+    IoError,
+    Metadata,
+    Opened,
+    WriteOpenMode,
+    already_exists,
+    copy_bytes,
+    directory_not_empty,
+    eq_bytes,
+    invalid_input,
+    io_error,
+    is_a_directory,
+    kind_dir,
+    kind_file,
+    not_a_directory,
+    not_found,
+};
+use self::fs::{
+    DirEntries,
+    FileReader,
+    FileWriter,
+    Fs,
+    dir_entries_consume,
+    dir_entries_from_token,
+    dir_entries_token,
+    file_reader_consume,
+    file_reader_from_token,
+    file_reader_token,
+    file_writer_consume,
+    file_writer_from_token,
+    file_writer_token,
+};
+
+const DEFAULT_FILE_PERM: u32 = 0o644;
+const PRIVATE_FILE_PERM: u32 = 0o600;
+const DEFAULT_DIR_PERM: u32 = 0o755;
+const EXEC_BITS_MASK: u32 = 0o111;
+const ASCII_SLASH: u8 = 47;
+const ASCII_DOT: u8 = 46;
+const ASCII_NUL: u8 = 0;
+
+struct VfsNode {
+    live: bool,
+    is_dir: bool,
+    path: ChunkSeq[u8],
+    data: ChunkSeq[u8],
+    mode: u32,
+    mtime_s: i64,
+    ino: u64,
+}
+
+struct OpenReadSlot {
+    active: bool,
+    data: ChunkSeq[u8],
+    at: u64,
+}
+
+struct OpenWriteSlot {
+    active: bool,
+    node_index: u64,
+}
+
+struct OpenDirSlot {
+    active: bool,
+    names: ChunkSeq[ChunkSeq[u8]],
+    kinds: ChunkSeq[u32],
+    at: u64,
+}
+
+pub struct MemoryFs {
+    nodes: ChunkSeq[VfsNode],
+    readers: ChunkSeq[OpenReadSlot],
+    writers: ChunkSeq[OpenWriteSlot],
+    dirs: ChunkSeq[OpenDirSlot],
+    next_ino: u64,
+    clock_s: i64,
+}
+
+pub fn memory_fs_new() -> MemoryFs {
+    let mut nodes = ChunkSeq::new[VfsNode]();
+    nodes.push(VfsNode {
+        live: true,
+        is_dir: true,
+        path: copy_bytes(in "/".as_bytes()),
+        data: ChunkSeq::new[u8](),
+        mode: DEFAULT_DIR_PERM,
+        mtime_s: 0,
+        ino: 1,
+    });
+    MemoryFs {
+        nodes,
+        readers: ChunkSeq::new[OpenReadSlot](),
+        writers: ChunkSeq::new[OpenWriteSlot](),
+        dirs: ChunkSeq::new[OpenDirSlot](),
+        next_ino: 2,
+        clock_s: 1,
+    }
+}
+
+fn has_nul(in path: Slice[u8]) -> bool {
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == ASCII_NUL {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_vfs_path(in raw: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if raw.is_empty() || has_nul(in raw) {
+        return Option::None;
+    }
+    if raw.len() == 1 && raw.try_get(0) == Option::Some(ASCII_DOT) {
+        return Option::Some(copy_bytes(in "/".as_bytes()));
+    }
+    let mut parts = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut i: u64 = 0;
+    while i < raw.len() {
+        while i < raw.len() && raw.try_get(i).unwrap_or(0) == ASCII_SLASH {
+            i = i +% 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        let start = i;
+        while i < raw.len() && raw.try_get(i).unwrap_or(0) != ASCII_SLASH {
+            i = i +% 1;
+        }
+        let seg = raw[start..i];
+        if seg.len() == 1 && seg.try_get(0) == Option::Some(ASCII_DOT) {
+            continue;
+        }
+        if seg.len() == 2
+            && seg.try_get(0) == Option::Some(ASCII_DOT)
+            && seg.try_get(1) == Option::Some(ASCII_DOT)
+        {
+            if !parts.is_empty() {
+                parts.truncate(parts.len() -% 1);
+            }
+            continue;
+        }
+        parts.push(copy_bytes(in seg));
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(ASCII_SLASH);
+    for p in 0..parts.len() {
+        if p > 0 {
+            r#out.push(ASCII_SLASH);
+        }
+        if let Option::Some(seg) = parts.try_get(p) {
+            r#out.extend(in seg.as_slice());
+        }
+    }
+    Option::Some(r#out)
+}
+
+fn parent_vfs_path(in norm: Slice[u8]) -> ChunkSeq[u8] {
+    if norm.len() <= 1 {
+        return copy_bytes(in "/".as_bytes());
+    }
+    let mut last_slash: u64 = 0;
+    for i in 0..norm.len() {
+        if norm.try_get(i).unwrap_or(0) == ASCII_SLASH {
+            last_slash = i;
+        }
+    }
+    if last_slash == 0 {
+        return copy_bytes(in "/".as_bytes());
+    }
+    copy_bytes(in norm[0..last_slash])
+}
+
+fn vfs_find(in vfs: MemoryFs, in norm: Slice[u8]) -> Option[u64] {
+    for i in 0..vfs.nodes.len() {
+        if let Option::Some(node) = vfs.nodes.try_get(i) {
+            if node.live && eq_bytes(in node.path.as_slice(), in norm) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn vfs_parent_is_dir(in vfs: MemoryFs, in norm: Slice[u8]) -> Result[Unit, IoError] {
+    let parent = parent_vfs_path(in norm);
+    match vfs_find(in vfs, in parent.as_slice()) {
+        Option::Some(idx) => {
+            match vfs.nodes.try_get(idx) {
+                Option::Some(node) => {
+                    if node.is_dir {
+                        Result::Ok(())
+                    } else {
+                        Result::Err(io_error(not_a_directory(), 0))
+                    }
+                },
+                Option::None => Result::Err(io_error(not_found(), 0)),
+            }
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+pub fn memory_fs_make_dir(inout vfs: MemoryFs, in path: Str) {
+    if let Option::Some(norm) = normalize_vfs_path(in path.as_bytes()) {
+        let _ = vfs_create_dir(inout vfs, in norm.as_slice(), true, Option::None);
+    }
+}
+
+pub fn memory_fs_put_file(inout vfs: MemoryFs, in path: Str, in data: Slice[u8]) {
+    if let Option::Some(norm) = normalize_vfs_path(in path.as_bytes()) {
+        let parent = parent_vfs_path(in norm.as_slice());
+        let _ = vfs_create_dir(inout vfs, in parent.as_slice(), true, Option::None);
+        if let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) {
+            if let Option::Some(existing) = vfs.nodes.try_get(idx) {
+                if !existing.is_dir {
+                    let updated = VfsNode {
+                        live: true,
+                        is_dir: false,
+                        path: copy_bytes(in existing.path.as_slice()),
+                        data: copy_bytes(in data),
+                        mode: existing.mode,
+                        mtime_s: vfs.clock_s,
+                        ino: existing.ino,
+                    };
+                    vfs.clock_s = vfs.clock_s +% 1;
+                    let _ = vfs.nodes.try_set(idx, sink updated);
+                }
+            }
+            return;
+        }
+        let ino = vfs.next_ino;
+        vfs.next_ino = vfs.next_ino +% 1;
+        let ts = vfs.clock_s;
+        vfs.clock_s = vfs.clock_s +% 1;
+        vfs.nodes.push(VfsNode {
+            live: true,
+            is_dir: false,
+            path: norm,
+            data: copy_bytes(in data),
+            mode: DEFAULT_FILE_PERM,
+            mtime_s: ts,
+            ino,
+        });
+    }
+}
+
+pub fn memory_fs_file_bytes(in vfs: MemoryFs, in path: Str) -> Option[ChunkSeq[u8]] {
+    let Option::Some(norm) = normalize_vfs_path(in path.as_bytes()) else {
+        return Option::None;
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Option::None;
+    };
+    match vfs.nodes.try_get(idx) {
+        Option::Some(node) => {
+            if node.is_dir {
+                Option::None
+            } else {
+                Option::Some(copy_bytes(in node.data.as_slice()))
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn vfs_open_reader(inout vfs: MemoryFs, in raw: Slice[u8]) -> Result[FileReader, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    let snapshot = match vfs.nodes.try_get(idx) {
+        Option::Some(node) => {
+            if node.is_dir {
+                return Result::Err(io_error(is_a_directory(), 0));
+            }
+            copy_bytes(in node.data.as_slice())
+        },
+        Option::None => return Result::Err(io_error(not_found(), 0)),
+    };
+    let token = vfs.readers.len();
+    vfs.readers.push(OpenReadSlot { active: true, data: snapshot, at: 0 });
+    Result::Ok(file_reader_from_token(token))
+}
+
+fn vfs_read_chunk(
+    inout vfs: MemoryFs,
+    inout reader: FileReader,
+    inout dst: Slice[u8],
+) -> Result[u64, IoError] {
+    let slot_id = file_reader_token(in reader);
+    let (count, next_at) = match vfs.readers.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            if slot.at >= slot.data.len() || dst.is_empty() {
+                return Result::Ok(0);
+            }
+            let avail = slot.data.len() -% slot.at;
+            let n = if avail < dst.len() { avail } else { dst.len() };
+            for i in 0..n {
+                let b = slot.data.try_get(slot.at +% i).unwrap_or(0);
+                let _ = dst.try_set(i, b);
+            }
+            (n, slot.at +% n)
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if let Option::Some(slot) = vfs.readers.try_get(slot_id) {
+        let updated = OpenReadSlot {
+            active: true,
+            data: copy_bytes(in slot.data.as_slice()),
+            at: next_at,
+        };
+        let _ = vfs.readers.try_set(slot_id, sink updated);
+    }
+    Result::Ok(count)
+}
+
+fn vfs_close_reader(inout vfs: MemoryFs, sink reader: FileReader) {
+    let slot_id = file_reader_consume(sink reader);
+    if slot_id < vfs.readers.len() {
+        let closed = OpenReadSlot { active: false, data: ChunkSeq::new[u8](), at: 0 };
+        let _ = vfs.readers.try_set(slot_id, sink closed);
+    }
+}
+
+fn vfs_open_writer(
+    inout vfs: MemoryFs,
+    in raw: Slice[u8],
+    mode: WriteOpenMode,
+) -> Result[FileWriter, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    if let Result::Err(e) = vfs_parent_is_dir(in vfs, in norm.as_slice()) {
+        return Result::Err(e);
+    }
+    let node_idx = match vfs_find(in vfs, in norm.as_slice()) {
+        Option::Some(idx) => {
+            let (is_dir, old_path, old_data, old_mode, old_ino) = match vfs.nodes.try_get(idx) {
+                Option::Some(n) => (
+                    n.is_dir,
+                    copy_bytes(in n.path.as_slice()),
+                    copy_bytes(in n.data.as_slice()),
+                    n.mode,
+                    n.ino,
+                ),
+                Option::None => return Result::Err(io_error(not_found(), 0)),
+            };
+            if is_dir {
+                return Result::Err(io_error(is_a_directory(), 0));
+            }
+            if mode == WriteOpenMode::CreateNew || mode == WriteOpenMode::CreatePrivate {
+                return Result::Err(io_error(already_exists(), 0));
+            }
+            let next_data = if mode == WriteOpenMode::Append {
+                old_data
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            let ts = vfs.clock_s;
+            vfs.clock_s = vfs.clock_s +% 1;
+            let updated = VfsNode {
+                live: true,
+                is_dir: false,
+                path: old_path,
+                data: next_data,
+                mode: old_mode,
+                mtime_s: ts,
+                ino: old_ino,
+            };
+            let _ = vfs.nodes.try_set(idx, sink updated);
+            idx
+        },
+        Option::None => {
+            let ino = vfs.next_ino;
+            vfs.next_ino = vfs.next_ino +% 1;
+            let ts = vfs.clock_s;
+            vfs.clock_s = vfs.clock_s +% 1;
+            let perm = if mode == WriteOpenMode::CreatePrivate {
+                PRIVATE_FILE_PERM
+            } else {
+                DEFAULT_FILE_PERM
+            };
+            let idx = vfs.nodes.len();
+            vfs.nodes.push(VfsNode {
+                live: true,
+                is_dir: false,
+                path: norm,
+                data: ChunkSeq::new[u8](),
+                mode: perm,
+                mtime_s: ts,
+                ino,
+            });
+            idx
+        },
+    };
+    let token = vfs.writers.len();
+    vfs.writers.push(OpenWriteSlot { active: true, node_index: node_idx });
+    Result::Ok(file_writer_from_token(token))
+}
+
+fn vfs_write_all(
+    inout vfs: MemoryFs,
+    inout writer: FileWriter,
+    in src: Slice[u8],
+) -> Result[Unit, IoError] {
+    let slot_id = file_writer_token(in writer);
+    let node_idx = match vfs.writers.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.node_index
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if let Option::Some(node) = vfs.nodes.try_get(node_idx) {
+        let mut combined = copy_bytes(in node.data.as_slice());
+        combined.extend(in src);
+        let ts = vfs.clock_s;
+        vfs.clock_s = vfs.clock_s +% 1;
+        let updated = VfsNode {
+            live: node.live,
+            is_dir: false,
+            path: copy_bytes(in node.path.as_slice()),
+            data: combined,
+            mode: node.mode,
+            mtime_s: ts,
+            ino: node.ino,
+        };
+        let _ = vfs.nodes.try_set(node_idx, sink updated);
+        return Result::Ok(());
+    }
+    Result::Err(io_error(invalid_input(), 0))
+}
+
+fn vfs_set_writer_perm(
+    inout vfs: MemoryFs,
+    inout writer: FileWriter,
+    perm: u32,
+) -> Result[Unit, IoError] {
+    let slot_id = file_writer_token(in writer);
+    let node_idx = match vfs.writers.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            slot.node_index
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if let Option::Some(node) = vfs.nodes.try_get(node_idx) {
+        let updated = VfsNode {
+            live: node.live,
+            is_dir: node.is_dir,
+            path: copy_bytes(in node.path.as_slice()),
+            data: copy_bytes(in node.data.as_slice()),
+            mode: perm,
+            mtime_s: node.mtime_s,
+            ino: node.ino,
+        };
+        let _ = vfs.nodes.try_set(node_idx, sink updated);
+        return Result::Ok(());
+    }
+    Result::Err(io_error(invalid_input(), 0))
+}
+
+fn vfs_close_writer(inout vfs: MemoryFs, sink writer: FileWriter) -> Result[Unit, IoError] {
+    let slot_id = file_writer_consume(sink writer);
+    if slot_id < vfs.writers.len() {
+        let closed = OpenWriteSlot { active: false, node_index: 0 };
+        let _ = vfs.writers.try_set(slot_id, sink closed);
+        return Result::Ok(());
+    }
+    Result::Err(io_error(invalid_input(), 0))
+}
+
+fn vfs_read_nofollow_limit(
+    in vfs: MemoryFs,
+    in raw: Slice[u8],
+    limit: u64,
+) -> Result[Opened, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    match vfs.nodes.try_get(idx) {
+        Option::Some(node) => {
+            let regular = !node.is_dir;
+            let size = if regular { node.data.len() } else { 0 };
+            let id = FileId {
+                regular,
+                size,
+                mtime_s: node.mtime_s,
+                mtime_ns: 0,
+                dev: 1,
+                ino: node.ino,
+                perm: node.mode,
+            };
+            let bytes = if regular && size < limit {
+                copy_bytes(in node.data.as_slice())
+            } else {
+                ChunkSeq::new[u8]()
+            };
+            Result::Ok(Opened { bytes, id })
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn vfs_metadata(in vfs: MemoryFs, in raw: Slice[u8]) -> Result[Metadata, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    match vfs.nodes.try_get(idx) {
+        Option::Some(node) => Result::Ok(Metadata {
+            size: if node.is_dir { 0 } else { node.data.len() },
+            mtime_s: node.mtime_s,
+            mtime_ns: 0,
+            kind: if node.is_dir { kind_dir() } else { kind_file() },
+            mode: node.mode,
+        }),
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+fn vfs_canonicalize(in vfs: MemoryFs, in raw: Slice[u8]) -> Result[ChunkSeq[u8], IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    if vfs_find(in vfs, in norm.as_slice()) == Option::None {
+        return Result::Err(io_error(not_found(), 0));
+    }
+    Result::Ok(norm)
+}
+
+fn vfs_is_executable(in vfs: MemoryFs, in raw: Slice[u8]) -> bool {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return false;
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return false;
+    };
+    match vfs.nodes.try_get(idx) {
+        Option::Some(node) => !node.is_dir && (node.mode & EXEC_BITS_MASK) != 0,
+        Option::None => false,
+    }
+}
+
+fn vfs_create_one_dir(inout vfs: MemoryFs, in norm: Slice[u8], perm: u32) -> Result[Unit, IoError] {
+    if let Option::Some(idx) = vfs_find(in vfs, in norm) {
+        return match vfs.nodes.try_get(idx) {
+            Option::Some(node) => {
+                if node.is_dir {
+                    Result::Err(io_error(already_exists(), 0))
+                } else {
+                    Result::Err(io_error(not_a_directory(), 0))
+                }
+            },
+            Option::None => Result::Err(io_error(not_found(), 0)),
+        };
+    }
+    if let Result::Err(e) = vfs_parent_is_dir(in vfs, in norm) {
+        return Result::Err(e);
+    }
+    let ino = vfs.next_ino;
+    vfs.next_ino = vfs.next_ino +% 1;
+    let ts = vfs.clock_s;
+    vfs.clock_s = vfs.clock_s +% 1;
+    vfs.nodes.push(VfsNode {
+        live: true,
+        is_dir: true,
+        path: copy_bytes(in norm),
+        data: ChunkSeq::new[u8](),
+        mode: perm,
+        mtime_s: ts,
+        ino,
+    });
+    Result::Ok(())
+}
+
+fn vfs_create_dir(
+    inout vfs: MemoryFs,
+    in raw: Slice[u8],
+    recursive: bool,
+    mode: Option[u32],
+) -> Result[Unit, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let perm = mode.unwrap_or(DEFAULT_DIR_PERM);
+    if !recursive {
+        return vfs_create_one_dir(inout vfs, in norm.as_slice(), perm);
+    }
+    let bytes = norm.as_slice();
+    if bytes.len() <= 1 {
+        return Result::Ok(());
+    }
+    let mut i: u64 = 1;
+    while i <= bytes.len() {
+        let boundary = i == bytes.len() || bytes.try_get(i) == Option::Some(ASCII_SLASH);
+        if boundary {
+            let prefix = bytes[0..i];
+            match vfs_find(in vfs, in prefix) {
+                Option::Some(idx) => {
+                    if let Option::Some(node) = vfs.nodes.try_get(idx) {
+                        if !node.is_dir {
+                            return Result::Err(io_error(not_a_directory(), 0));
+                        }
+                    }
+                },
+                Option::None => {
+                    if let Result::Err(e) = vfs_create_one_dir(inout vfs, in prefix, perm) {
+                        return Result::Err(e);
+                    }
+                },
+            }
+        }
+        i = i +% 1;
+    }
+    Result::Ok(())
+}
+
+fn is_strict_child(in dir: Slice[u8], in candidate: Slice[u8]) -> Option[Slice[u8]] {
+    if eq_bytes(in dir, in candidate) {
+        return Option::None;
+    }
+    if dir.len() == 1 && dir.try_get(0) == Option::Some(ASCII_SLASH) {
+        if candidate.len() > 1 && candidate.try_get(0) == Option::Some(ASCII_SLASH) {
+            return Option::Some(candidate[1..candidate.len()]);
+        }
+        return Option::None;
+    }
+    if candidate.len() <= dir.len() +% 1 {
+        return Option::None;
+    }
+    if !eq_bytes(in dir, in candidate[0..dir.len()]) {
+        return Option::None;
+    }
+    if candidate.try_get(dir.len()) != Option::Some(ASCII_SLASH) {
+        return Option::None;
+    }
+    Option::Some(candidate[(dir.len() +% 1)..candidate.len()])
+}
+
+fn is_direct_child(in dir: Slice[u8], in candidate: Slice[u8]) -> Option[Slice[u8]] {
+    let Option::Some(rel) = is_strict_child(in dir, in candidate) else {
+        return Option::None;
+    };
+    for i in 0..rel.len() {
+        if rel.try_get(i) == Option::Some(ASCII_SLASH) {
+            return Option::None;
+        }
+    }
+    Option::Some(rel)
+}
+
+fn vfs_read_dir(inout vfs: MemoryFs, in raw: Slice[u8]) -> Result[DirEntries, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(dir_idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if let Option::Some(dir_node) = vfs.nodes.try_get(dir_idx) {
+        if !dir_node.is_dir {
+            return Result::Err(io_error(not_a_directory(), 0));
+        }
+    }
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut kinds = ChunkSeq::new[u32]();
+    for i in 0..vfs.nodes.len() {
+        if let Option::Some(node) = vfs.nodes.try_get(i) {
+            if node.live {
+                if let Option::Some(child_name) = is_direct_child(
+                    in norm.as_slice(),
+                    in node.path.as_slice(),
+                ) {
+                    names.push(copy_bytes(in child_name));
+                    kinds.push(if node.is_dir { kind_dir() } else { kind_file() });
+                }
+            }
+        }
+    }
+    let token = vfs.dirs.len();
+    vfs.dirs.push(OpenDirSlot { active: true, names, kinds, at: 0 });
+    Result::Ok(dir_entries_from_token(token))
+}
+
+fn vfs_next_entry(
+    inout vfs: MemoryFs,
+    inout entries: DirEntries,
+) -> Result[Option[DirEntry], IoError] {
+    let slot_id = dir_entries_token(in entries);
+    let (item, next_at) = match vfs.dirs.try_get(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            if slot.at >= slot.names.len() {
+                return Result::Ok(Option::None);
+            }
+            let name = match slot.names.try_get(slot.at) {
+                Option::Some(n) => copy_bytes(in n.as_slice()),
+                Option::None => ChunkSeq::new[u8](),
+            };
+            let kind = slot.kinds.try_get(slot.at).unwrap_or(kind_file());
+            (DirEntry { name, kind }, slot.at +% 1)
+        },
+        Option::None => return Result::Err(io_error(invalid_input(), 0)),
+    };
+    if let Option::Some(slot) = vfs.dirs.try_get(slot_id) {
+        let mut copied_names = ChunkSeq::new[ChunkSeq[u8]]();
+        for i in 0..slot.names.len() {
+            if let Option::Some(n) = slot.names.try_get(i) {
+                copied_names.push(copy_bytes(in n.as_slice()));
+            }
+        }
+        let mut copied_kinds = ChunkSeq::new[u32]();
+        copied_kinds.extend(in slot.kinds.as_slice());
+        let updated = OpenDirSlot {
+            active: true,
+            names: copied_names,
+            kinds: copied_kinds,
+            at: next_at,
+        };
+        let _ = vfs.dirs.try_set(slot_id, sink updated);
+    }
+    Result::Ok(Option::Some(item))
+}
+
+fn vfs_close_dir(inout vfs: MemoryFs, sink entries: DirEntries) {
+    let slot_id = dir_entries_consume(sink entries);
+    if slot_id < vfs.dirs.len() {
+        let closed = OpenDirSlot {
+            active: false,
+            names: ChunkSeq::new[ChunkSeq[u8]](),
+            kinds: ChunkSeq::new[u32](),
+            at: 0,
+        };
+        let _ = vfs.dirs.try_set(slot_id, sink closed);
+    }
+}
+
+fn vfs_tombstone(inout vfs: MemoryFs, idx: u64) {
+    let dead = VfsNode {
+        live: false,
+        is_dir: false,
+        path: ChunkSeq::new[u8](),
+        data: ChunkSeq::new[u8](),
+        mode: 0,
+        mtime_s: 0,
+        ino: 0,
+    };
+    let _ = vfs.nodes.try_set(idx, sink dead);
+}
+
+fn vfs_remove_file(inout vfs: MemoryFs, in raw: Slice[u8]) -> Result[Unit, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if let Option::Some(node) = vfs.nodes.try_get(idx) {
+        if node.is_dir {
+            return Result::Err(io_error(is_a_directory(), 0));
+        }
+    }
+    vfs_tombstone(inout vfs, idx);
+    Result::Ok(())
+}
+
+fn vfs_remove_dir(inout vfs: MemoryFs, in raw: Slice[u8], recursive: bool) -> Result[Unit, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    if norm.len() == 1 && norm.try_get(0) == Option::Some(ASCII_SLASH) {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if let Option::Some(node) = vfs.nodes.try_get(idx) {
+        if !node.is_dir {
+            return Result::Err(io_error(not_a_directory(), 0));
+        }
+    }
+    let mut children = ChunkSeq::new[u64]();
+    for i in 0..vfs.nodes.len() {
+        if let Option::Some(node) = vfs.nodes.try_get(i) {
+            if node.live
+                && is_strict_child(in norm.as_slice(), in node.path.as_slice()) != Option::None
+            {
+                children.push(i);
+            }
+        }
+    }
+    if !children.is_empty() && !recursive {
+        return Result::Err(io_error(directory_not_empty(), 0));
+    }
+    for i in 0..children.len() {
+        if let Option::Some(child_idx) = children.try_get(i) {
+            vfs_tombstone(inout vfs, child_idx);
+        }
+    }
+    vfs_tombstone(inout vfs, idx);
+    Result::Ok(())
+}
+
+fn vfs_rename(inout vfs: MemoryFs, in from_raw: Slice[u8], in to_raw: Slice[u8]) -> Result[Unit, IoError] {
+    let Option::Some(from_norm) = normalize_vfs_path(in from_raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(to_norm) = normalize_vfs_path(in to_raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    if eq_bytes(in from_norm.as_slice(), in to_norm.as_slice()) {
+        return Result::Ok(());
+    }
+    let Option::Some(src_idx) = vfs_find(in vfs, in from_norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if let Result::Err(e) = vfs_parent_is_dir(in vfs, in to_norm.as_slice()) {
+        return Result::Err(e);
+    }
+    let src_is_dir = match vfs.nodes.try_get(src_idx) {
+        Option::Some(n) => n.is_dir,
+        Option::None => false,
+    };
+    if let Option::Some(dst_idx) = vfs_find(in vfs, in to_norm.as_slice()) {
+        let dst_is_dir = match vfs.nodes.try_get(dst_idx) {
+            Option::Some(n) => n.is_dir,
+            Option::None => false,
+        };
+        if src_is_dir != dst_is_dir {
+            return Result::Err(io_error(
+                if dst_is_dir { is_a_directory() } else { not_a_directory() },
+                0,
+            ));
+        }
+        vfs_tombstone(inout vfs, dst_idx);
+    }
+    if let Option::Some(src) = vfs.nodes.try_get(src_idx) {
+        let moved = VfsNode {
+            live: true,
+            is_dir: src.is_dir,
+            path: to_norm,
+            data: copy_bytes(in src.data.as_slice()),
+            mode: src.mode,
+            mtime_s: src.mtime_s,
+            ino: src.ino,
+        };
+        let _ = vfs.nodes.try_set(src_idx, sink moved);
+    }
+    Result::Ok(())
+}
+
+fn vfs_copy_file(inout vfs: MemoryFs, in from_raw: Slice[u8], in to_raw: Slice[u8]) -> Result[u64, IoError] {
+    let Option::Some(from_norm) = normalize_vfs_path(in from_raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(to_norm) = normalize_vfs_path(in to_raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(src_idx) = vfs_find(in vfs, in from_norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    let (data, mode) = match vfs.nodes.try_get(src_idx) {
+        Option::Some(n) => {
+            if n.is_dir {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            (copy_bytes(in n.data.as_slice()), n.mode)
+        },
+        Option::None => return Result::Err(io_error(not_found(), 0)),
+    };
+    if let Result::Err(e) = vfs_parent_is_dir(in vfs, in to_norm.as_slice()) {
+        return Result::Err(e);
+    }
+    let copied_len = data.len();
+    if let Option::Some(dst_idx) = vfs_find(in vfs, in to_norm.as_slice()) {
+        let old_ino = match vfs.nodes.try_get(dst_idx) {
+            Option::Some(n) => {
+                if n.is_dir {
+                    return Result::Err(io_error(is_a_directory(), 0));
+                }
+                n.ino
+            },
+            Option::None => 0,
+        };
+        let ts = vfs.clock_s;
+        vfs.clock_s = vfs.clock_s +% 1;
+        let updated = VfsNode {
+            live: true,
+            is_dir: false,
+            path: to_norm,
+            data,
+            mode,
+            mtime_s: ts,
+            ino: old_ino,
+        };
+        let _ = vfs.nodes.try_set(dst_idx, sink updated);
+        return Result::Ok(copied_len);
+    }
+    let ino = vfs.next_ino;
+    vfs.next_ino = vfs.next_ino +% 1;
+    let ts = vfs.clock_s;
+    vfs.clock_s = vfs.clock_s +% 1;
+    vfs.nodes.push(VfsNode {
+        live: true,
+        is_dir: false,
+        path: to_norm,
+        data,
+        mode,
+        mtime_s: ts,
+        ino,
+    });
+    Result::Ok(copied_len)
+}
+
+fn vfs_set_permissions(inout vfs: MemoryFs, in raw: Slice[u8], mode: u32) -> Result[Unit, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    if let Option::Some(node) = vfs.nodes.try_get(idx) {
+        let updated = VfsNode {
+            live: true,
+            is_dir: node.is_dir,
+            path: copy_bytes(in node.path.as_slice()),
+            data: copy_bytes(in node.data.as_slice()),
+            mode,
+            mtime_s: node.mtime_s,
+            ino: node.ino,
+        };
+        let _ = vfs.nodes.try_set(idx, sink updated);
+        return Result::Ok(());
+    }
+    Result::Err(io_error(not_found(), 0))
+}
+
+fn vfs_sync_dir(in vfs: MemoryFs, in raw: Slice[u8]) -> Result[Unit, IoError] {
+    let Option::Some(norm) = normalize_vfs_path(in raw) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let Option::Some(idx) = vfs_find(in vfs, in norm.as_slice()) else {
+        return Result::Err(io_error(not_found(), 0));
+    };
+    match vfs.nodes.try_get(idx) {
+        Option::Some(node) => {
+            if node.is_dir {
+                Result::Ok(())
+            } else {
+                Result::Err(io_error(not_a_directory(), 0))
+            }
+        },
+        Option::None => Result::Err(io_error(not_found(), 0)),
+    }
+}
+
+pub fn with_memory_fs[T: mod affine, e: eff](
+    sink initial: MemoryFs,
+    inout task: fn() -> T eff [Fs, e],
+) -> (T, MemoryFs) eff [e] {
+    handle Fs state vfs = initial in {
+        task()
+    } with {
+        return (value, vfs) => (value, vfs),
+        open_reader(path, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_open_reader(inout next, in path);
+            resume(res, sink next)
+        },
+        read_chunk(reader, dst, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_read_chunk(inout next, inout reader, inout dst);
+            resume(res, sink next)
+        },
+        close_reader(reader, vfs, resume) => {
+            let mut next = vfs;
+            vfs_close_reader(inout next, sink reader);
+            resume((), sink next)
+        },
+        open_writer(path, mode, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_open_writer(inout next, in path, mode);
+            resume(res, sink next)
+        },
+        write_all(writer, src, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_write_all(inout next, inout writer, in src);
+            resume(res, sink next)
+        },
+        set_writer_perm(writer, perm, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_set_writer_perm(inout next, inout writer, perm);
+            resume(res, sink next)
+        },
+        sync_writer(_writer, vfs, resume) => resume(Result::Ok(()), sink vfs),
+        close_writer(writer, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_close_writer(inout next, sink writer);
+            resume(res, sink next)
+        },
+        read_nofollow_limit(path, limit, vfs, resume) => {
+            let res = vfs_read_nofollow_limit(in vfs, in path, limit);
+            resume(res, sink vfs)
+        },
+        sync_dir(path, vfs, resume) => {
+            let res = vfs_sync_dir(in vfs, in path);
+            resume(res, sink vfs)
+        },
+        read_dir(path, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_read_dir(inout next, in path);
+            resume(res, sink next)
+        },
+        next_entry(entries, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_next_entry(inout next, inout entries);
+            resume(res, sink next)
+        },
+        close_dir(entries, vfs, resume) => {
+            let mut next = vfs;
+            vfs_close_dir(inout next, sink entries);
+            resume((), sink next)
+        },
+        metadata(path, _follow, vfs, resume) => {
+            let res = vfs_metadata(in vfs, in path);
+            resume(res, sink vfs)
+        },
+        canonicalize(path, vfs, resume) => {
+            let res = vfs_canonicalize(in vfs, in path);
+            resume(res, sink vfs)
+        },
+        is_executable(path, vfs, resume) => {
+            let res = vfs_is_executable(in vfs, in path);
+            resume(res, sink vfs)
+        },
+        create_dir(path, rec, mode, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_create_dir(inout next, in path, rec, mode);
+            resume(res, sink next)
+        },
+        remove_file(path, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_remove_file(inout next, in path);
+            resume(res, sink next)
+        },
+        remove_dir(path, rec, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_remove_dir(inout next, in path, rec);
+            resume(res, sink next)
+        },
+        rename(from, to, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_rename(inout next, in from, in to);
+            resume(res, sink next)
+        },
+        copy_file(from, to, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_copy_file(inout next, in from, in to);
+            resume(res, sink next)
+        },
+        set_permissions(path, mode, vfs, resume) => {
+            let mut next = vfs;
+            let res = vfs_set_permissions(inout next, in path, mode);
+            resume(res, sink next)
+        },
+    }
+}

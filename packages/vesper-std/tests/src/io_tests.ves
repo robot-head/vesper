@@ -1,0 +1,428 @@
+// Integration tests for `@vesper-std/io` and `@vesper-std/core::pulse::{Async, Scope}`:
+// exercises `Stdio`, `Env`, `Fs`, `Process`, `Net`, and `Storage` individually
+// and composed across a single multi-effect pipeline under deterministic
+// handlers (`with_captured_stdio`, `with_memory_env`, `with_memory_fs`,
+// `with_mock_process`, `with_loopback_net`, `with_memory_storage`).
+
+use @vesper-std/core::pulse::{Async, Scope};
+use @vesper-std/io::{
+    Env,
+    Fs,
+    IoError,
+    Net,
+    Process,
+    ShutdownHow,
+    Stdio,
+    Storage,
+    WriteOpenMode,
+    append,
+    captured_stderr_bytes,
+    captured_stdio_new,
+    captured_stdout_bytes,
+    command,
+    command_add_arg,
+    command_env,
+    copy_bytes,
+    eprint_str,
+    eq_bytes,
+    exists,
+    loopback_net_new,
+    memory_env_add_arg,
+    memory_env_new,
+    memory_env_set_cwd,
+    memory_env_set_var,
+    memory_fs_file_bytes,
+    memory_fs_make_dir,
+    memory_fs_new,
+    memory_fs_put_file,
+    memory_storage_durable_bytes,
+    memory_storage_inject_fault_after,
+    memory_storage_new,
+    memory_storage_simulate_crash,
+    mock_process_expect,
+    mock_process_new,
+    mock_process_spawned_count,
+    output,
+    parse_socket_addr_v4,
+    pipe_input,
+    print_bytes,
+    print_str,
+    read,
+    read_stdin_all,
+    replace,
+    socket_addr_v4_loopback,
+    storage_open_rw_create,
+    storage_read_exact_at,
+    storage_write_all_at,
+    success,
+    tcp_read_exact,
+    tcp_write_all,
+    with_captured_stdio,
+    with_loopback_net,
+    with_memory_env,
+    with_memory_fs,
+    with_memory_storage,
+    with_mock_process,
+};
+
+const CHECK_STDIO: u64 = 1;
+const CHECK_ENV: u64 = 2;
+const CHECK_FS: u64 = 3;
+const CHECK_PROCESS: u64 = 4;
+const CHECK_NET: u64 = 5;
+const CHECK_STORAGE: u64 = 6;
+const CHECK_ASYNC_SCOPE: u64 = 7;
+const CHECK_COMPOSED_PIPELINE: u64 = 8;
+
+fn verify_stdio() -> bool {
+    let initial = captured_stdio_new(in "payload-in".as_bytes());
+    let (ok, captured) = with_captured_stdio(
+        sink initial,
+        || {
+            handle Fail[IoError] in {
+                let got = read_stdin_all();
+                print_bytes(in got.as_slice());
+                eprint_str(in "diag");
+                let _ = Stdio::flush_stdout();
+                !Stdio::stdin_is_tty() && !Stdio::stdout_is_tty() && !Stdio::stderr_is_tty()
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        },
+    );
+    ok
+        && eq_bytes(in captured_stdout_bytes(in captured), in "payload-in".as_bytes())
+        && eq_bytes(in captured_stderr_bytes(in captured), in "diag".as_bytes())
+}
+
+fn verify_env() -> bool {
+    let mut env = memory_env_new();
+    memory_env_add_arg(inout env, in "vesper".as_bytes());
+    memory_env_add_arg(inout env, in "build".as_bytes());
+    memory_env_set_var(inout env, in "TARGET".as_bytes(), in "x86_64-linux".as_bytes());
+    memory_env_set_cwd(inout env, in "/workspace".as_bytes());
+    let (ok, _) = with_memory_env(
+        sink env,
+        || {
+            let args_ok = Env::arg_count() == 2;
+            let var_ok = match Env::var_bytes(in "TARGET".as_bytes()) {
+                Option::Some(v) => eq_bytes(in v.as_slice(), in "x86_64-linux".as_bytes()),
+                Option::None => false,
+            };
+            let missing_ok = Env::var_bytes(in "MISSING".as_bytes()).is_none();
+            let cwd_ok = match Env::current_dir_bytes() {
+                Result::Ok(d) => eq_bytes(in d.as_slice(), in "/workspace".as_bytes()),
+                Result::Err(_) => false,
+            };
+            args_ok && var_ok && missing_ok && cwd_ok
+        },
+    );
+    ok
+}
+
+fn verify_fs() -> bool {
+    let mut vfs = memory_fs_new();
+    memory_fs_make_dir(inout vfs, in "/proj");
+    memory_fs_put_file(inout vfs, in "/proj/main.ves", in "fn a() {}".as_bytes());
+    let (ok, after) = with_memory_fs(
+        sink vfs,
+        || {
+            handle Fail[IoError] in {
+                replace(in "/proj/main.ves", in "fn b() {}".as_bytes());
+                append(in "/proj/main.ves", in "\n".as_bytes());
+                let mut writer = match Fs::open_writer(
+                    in "/proj/out.bin".as_bytes(),
+                    WriteOpenMode::CreateNew,
+                ) {
+                    Result::Ok(w) => w,
+                    Result::Err(e) => return Fail::raise(e),
+                };
+                let _ = Fs::write_all(inout writer, in "1234".as_bytes());
+                let _ = Fs::sync_writer(inout writer);
+                let _ = Fs::close_writer(sink writer);
+
+                let mut dir = match Fs::read_dir(in "/proj".as_bytes()) {
+                    Result::Ok(d) => d,
+                    Result::Err(e) => return Fail::raise(e),
+                };
+                let mut count: u64 = 0;
+                loop {
+                    match Fs::next_entry(inout dir) {
+                        Result::Ok(Option::Some(_)) => {
+                            count = count +% 1;
+                        },
+                        _ => break,
+                    }
+                }
+                Fs::close_dir(sink dir);
+                let main_bytes = read(in "/proj/main.ves");
+                count == 2
+                    && exists(in "/proj/out.bin")
+                    && eq_bytes(in main_bytes.as_slice(), in "fn b() {}\n".as_bytes())
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        },
+    );
+    let out_ok = match memory_fs_file_bytes(in after, in "/proj/out.bin") {
+        Option::Some(b) => eq_bytes(in b.as_slice(), in "1234".as_bytes()),
+        Option::None => false,
+    };
+    ok && out_ok
+}
+
+fn verify_process() -> bool {
+    let mut mock = mock_process_new();
+    mock_process_expect(inout mock, in "ld", 0, in "linked".as_bytes(), in "".as_bytes());
+    let (ok, after) = with_mock_process(
+        sink mock,
+        || {
+            handle Fail[IoError] in {
+                let mut cmd = command(in "ld");
+                command_add_arg(inout cmd, in "-o");
+                command_add_arg(inout cmd, in "a.out");
+                command_env(inout cmd, in "LANG", in "C");
+                let _ = pipe_input(inout cmd);
+                let mut child = match Process::spawn(sink cmd) {
+                    Result::Ok(ch) => ch,
+                    Result::Err(e) => return Fail::raise(e),
+                };
+                let sent_ok = match Process::send_input(inout child, in "obj".as_bytes(), 100) {
+                    Result::Ok(n) => n == 3,
+                    Result::Err(_) => false,
+                };
+                Process::close_input(inout child);
+                let status_ok = match Process::wait(inout child) {
+                    Result::Ok(s) => success(s),
+                    Result::Err(_) => false,
+                };
+                let (out_b, _err_b, _cut) = Process::take_captured(inout child);
+                Process::release(sink child);
+                sent_ok && status_ok && !out_b.is_empty()
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        },
+    );
+    ok && mock_process_spawned_count(in after) == 1
+}
+
+fn verify_net() -> bool {
+    guard_addr_parse() && verify_loopback_session()
+}
+
+fn guard_addr_parse() -> bool {
+    match parse_socket_addr_v4(in "127.0.0.1:9090") {
+        Option::Some(a) => a.port == 9090 && a == socket_addr_v4_loopback(9090),
+        Option::None => false,
+    }
+}
+
+fn verify_loopback_session() -> bool {
+    let net = loopback_net_new();
+    let (ok, _) = with_loopback_net(
+        sink net,
+        || {
+            handle Fail[IoError] in {
+                let resolved = match Net::resolve(in "localhost", 0) {
+                    Result::Ok(list) => list,
+                    Result::Err(e) => return Fail::raise(e),
+                };
+                let bind_addr = resolved.try_get(0).unwrap_or(socket_addr_v4_loopback(0));
+                let mut listener = match Net::tcp_bind(bind_addr) {
+                    Result::Ok(l) => l,
+                    Result::Err(e) => return Fail::raise(e),
+                };
+                let listen_addr = match Net::tcp_local_addr(in listener) {
+                    Result::Ok(a) => a,
+                    Result::Err(e) => {
+                        Net::tcp_close_listener(sink listener);
+                        return Fail::raise(e);
+                    },
+                };
+                let mut client = match Net::tcp_connect(listen_addr) {
+                    Result::Ok(c) => c,
+                    Result::Err(e) => {
+                        Net::tcp_close_listener(sink listener);
+                        return Fail::raise(e);
+                    },
+                };
+                let (srv, _) = match Net::tcp_accept(inout listener) {
+                    Result::Ok(pair) => pair,
+                    Result::Err(e) => {
+                        Net::tcp_close(sink client);
+                        Net::tcp_close_listener(sink listener);
+                        return Fail::raise(e);
+                    },
+                };
+                let mut server = srv;
+                let _ = Net::tcp_set_nodelay(inout client, true);
+                tcp_write_all(inout client, in "hello-pulse".as_bytes());
+                let _ = Net::tcp_shutdown(inout client, ShutdownHow::Write);
+                let mut buf = ChunkSeq::new[u8]();
+                buf.resize(11, 0);
+                tcp_read_exact(inout server, inout buf.as_slice_mut());
+                Net::tcp_close(sink server);
+                Net::tcp_close(sink client);
+                Net::tcp_close_listener(sink listener);
+                eq_bytes(in buf.as_slice(), in "hello-pulse".as_bytes())
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        },
+    );
+    ok
+}
+
+fn verify_storage() -> bool {
+    let mut store = memory_storage_new();
+    let (first_ok, mut mid) = with_memory_storage(
+        sink store,
+        || {
+            handle Fail[IoError] in {
+                let _ = Storage::make_dir(in "/wal".as_bytes());
+                let mut f = match Storage::open(
+                    in "/wal/segment-0".as_bytes(),
+                    storage_open_rw_create(),
+                ) {
+                    Result::Ok(f) => f,
+                    Result::Err(e) => return Fail::raise(e),
+                };
+                let locked = match Storage::try_lock_exclusive(inout f) {
+                    Result::Ok(ok) => ok,
+                    Result::Err(_) => false,
+                };
+                storage_write_all_at(inout f, 0, in "header".as_bytes());
+                let _ = Storage::sync_all(inout f);
+                storage_write_all_at(inout f, 6, in "+tail".as_bytes());
+                let mut read_back = ChunkSeq::new[u8]();
+                read_back.resize(11, 0);
+                storage_read_exact_at(inout f, 0, inout read_back.as_slice_mut());
+                let _ = Storage::close(sink f);
+                locked && eq_bytes(in read_back.as_slice(), in "header+tail".as_bytes())
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            }
+        },
+    );
+    memory_storage_simulate_crash(inout mid);
+    let crash_ok = match memory_storage_durable_bytes(in mid, in "/wal/segment-0") {
+        Option::Some(b) => eq_bytes(in b.as_slice(), in "header".as_bytes()),
+        Option::None => false,
+    };
+    memory_storage_inject_fault_after(inout mid, 0);
+    let (fault_ok, _) = with_memory_storage(
+        sink mid,
+        || Storage::open(in "/wal/segment-0".as_bytes(), storage_open_rw_create()).is_err(),
+    );
+    first_ok && crash_ok && fault_ok
+}
+
+fn verify_async_and_scope_effects() -> bool {
+    let yields = handle Async state count = 0 in {
+        handle Scope state joins = 0 in {
+            Async::yield_now();
+            Async::yield_now();
+            Scope::join_point();
+            10
+        } with {
+            return (v, joins) => v +% joins,
+            join_point(joins, resume) => resume((), joins +% 1),
+        }
+    } with {
+        return (v, count) => v +% count,
+        yield_now(count, resume) => resume((), count +% 1),
+    };
+    yields == 13
+}
+
+fn pipeline_step() -> bool eff [Stdio, Env, Fs, Process, Fail[IoError]] {
+    let target_mode = match Env::var_bytes(in "BUILD_TARGET".as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => copy_bytes(in "default".as_bytes()),
+    };
+    replace(in "/out/target.txt", in target_mode.as_slice());
+    let mut cmd = command(in "vesper-cc");
+    let res = output(sink cmd);
+    print_str(in "done:");
+    print_bytes(in res.stdout.as_slice());
+    success(res.status)
+}
+
+fn verify_composed_pipeline() -> bool {
+    let stdio_st = captured_stdio_new(in "".as_bytes());
+    let mut env_st = memory_env_new();
+    memory_env_set_var(inout env_st, in "BUILD_TARGET".as_bytes(), in "wasm32".as_bytes());
+    let mut fs_st = memory_fs_new();
+    memory_fs_make_dir(inout fs_st, in "/out");
+    let mut proc_st = mock_process_new();
+    mock_process_expect(inout proc_st, in "vesper-cc", 0, in "ok".as_bytes(), in "".as_bytes());
+
+    let (ok, after_stdio) = with_captured_stdio(
+        sink stdio_st,
+        || {
+            let (ok_env, _) = with_memory_env(
+                sink env_st,
+                || {
+                    let (ok_fs, after_fs) = with_memory_fs(
+                        sink fs_st,
+                        || {
+                            let (ok_proc, _) = with_mock_process(
+                                sink proc_st,
+                                || {
+                                    handle Fail[IoError] in {
+                                        pipeline_step()
+                                    } with {
+                                        return v => v,
+                                        raise(_, _) => false,
+                                    }
+                                },
+                            );
+                            ok_proc
+                        },
+                    );
+                    let file_ok = match memory_fs_file_bytes(in after_fs, in "/out/target.txt") {
+                        Option::Some(b) => eq_bytes(in b.as_slice(), in "wasm32".as_bytes()),
+                        Option::None => false,
+                    };
+                    ok_fs && file_ok
+                },
+            );
+            ok_env
+        },
+    );
+    ok && eq_bytes(in captured_stdout_bytes(in after_stdio), in "done:ok".as_bytes())
+}
+
+pub fn check_io_effects() -> u64 {
+    if !verify_stdio() {
+        return CHECK_STDIO;
+    }
+    if !verify_env() {
+        return CHECK_ENV;
+    }
+    if !verify_fs() {
+        return CHECK_FS;
+    }
+    if !verify_process() {
+        return CHECK_PROCESS;
+    }
+    if !verify_net() {
+        return CHECK_NET;
+    }
+    if !verify_storage() {
+        return CHECK_STORAGE;
+    }
+    if !verify_async_and_scope_effects() {
+        return CHECK_ASYNC_SCOPE;
+    }
+    if !verify_composed_pipeline() {
+        return CHECK_COMPOSED_PIPELINE;
+    }
+    0
+}

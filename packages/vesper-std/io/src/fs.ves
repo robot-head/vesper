@@ -1,0 +1,362 @@
+// Algebraic filesystem I/O (`linear effect Fs`), streaming linear handles,
+// high-level helpers, and the deterministic in-memory `MemoryFs` handler.
+use self::{
+    DirEntry,
+    FileId,
+    IoError,
+    Metadata,
+    Opened,
+    WriteOpenMode,
+    already_exists,
+    copy_bytes,
+    directory_not_empty,
+    eq_bytes,
+    invalid_input,
+    io_error,
+    is_a_directory,
+    kind_dir,
+    kind_file,
+    not_a_directory,
+    not_found,
+    raise_kind,
+};
+
+const READ_CHUNK_STEP: u64 = 4096;
+const MAX_LIMIT_U64: u64 = 18446744073709551615;
+const DEFAULT_FILE_PERM: u32 = 0o644;
+const PRIVATE_FILE_PERM: u32 = 0o600;
+const DEFAULT_DIR_PERM: u32 = 0o755;
+const EXEC_BITS_MASK: u32 = 0o111;
+const ASCII_SLASH: u8 = 47;
+const ASCII_DOT: u8 = 46;
+const ASCII_NUL: u8 = 0;
+const HEX_RADIX_SHIFT_START: u64 = 60;
+const HEX_RADIX_STEP: u64 = 4;
+const HEX_NIBBLE_MASK: u64 = 15;
+const HEX_DECIMAL_LIMIT: u8 = 10;
+const ASCII_DIGIT_ZERO: u8 = 48;
+const ASCII_HEX_LOWER_OFFSET: u8 = 87;
+const STAGED_PREFIX: Str = ".vst-";
+const STAGED_SUFFIX: Str = ".tmp";
+const MAX_STAGED_TRIES: u64 = 65536;
+
+pub linear struct FileReader {
+    token: u64,
+}
+
+pub linear struct FileWriter {
+    token: u64,
+}
+
+pub linear struct DirEntries {
+    token: u64,
+}
+
+pub fn file_reader_from_token(token: u64) -> FileReader {
+    FileReader { token }
+}
+
+pub fn file_reader_token(in reader: FileReader) -> u64 {
+    reader.token
+}
+
+pub fn file_reader_consume(sink reader: FileReader) -> u64 {
+    let FileReader { token } = reader;
+    token
+}
+
+pub fn file_writer_from_token(token: u64) -> FileWriter {
+    FileWriter { token }
+}
+
+pub fn file_writer_token(in writer: FileWriter) -> u64 {
+    writer.token
+}
+
+pub fn file_writer_consume(sink writer: FileWriter) -> u64 {
+    let FileWriter { token } = writer;
+    token
+}
+
+pub fn dir_entries_from_token(token: u64) -> DirEntries {
+    DirEntries { token }
+}
+
+pub fn dir_entries_token(in entries: DirEntries) -> u64 {
+    entries.token
+}
+
+pub fn dir_entries_consume(sink entries: DirEntries) -> u64 {
+    let DirEntries { token } = entries;
+    token
+}
+
+pub linear effect Fs {
+    fn open_reader(in path: Slice[u8]) -> Result[FileReader, IoError];
+    fn read_chunk(inout reader: FileReader, inout dst: Slice[u8]) -> Result[u64, IoError];
+    fn close_reader(sink reader: FileReader) -> Unit;
+
+    fn open_writer(in path: Slice[u8], mode: WriteOpenMode) -> Result[FileWriter, IoError];
+    fn write_all(inout writer: FileWriter, in src: Slice[u8]) -> Result[Unit, IoError];
+    fn set_writer_perm(inout writer: FileWriter, perm: u32) -> Result[Unit, IoError];
+    fn sync_writer(inout writer: FileWriter) -> Result[Unit, IoError];
+    fn close_writer(sink writer: FileWriter) -> Result[Unit, IoError];
+
+    fn read_nofollow_limit(in path: Slice[u8], limit: u64) -> Result[Opened, IoError];
+    fn sync_dir(in path: Slice[u8]) -> Result[Unit, IoError];
+
+    fn read_dir(in path: Slice[u8]) -> Result[DirEntries, IoError];
+    fn next_entry(inout entries: DirEntries) -> Result[Option[DirEntry], IoError];
+    fn close_dir(sink entries: DirEntries) -> Unit;
+
+    fn metadata(in path: Slice[u8], follow_symlinks: bool) -> Result[Metadata, IoError];
+    fn canonicalize(in path: Slice[u8]) -> Result[ChunkSeq[u8], IoError];
+    fn is_executable(in path: Slice[u8]) -> bool;
+    fn create_dir(in path: Slice[u8], recursive: bool, mode: Option[u32]) -> Result[Unit, IoError];
+    fn remove_file(in path: Slice[u8]) -> Result[Unit, IoError];
+    fn remove_dir(in path: Slice[u8], recursive: bool) -> Result[Unit, IoError];
+    fn rename(in from: Slice[u8], in to: Slice[u8]) -> Result[Unit, IoError];
+    fn copy_file(in from: Slice[u8], in to: Slice[u8]) -> Result[u64, IoError];
+    fn set_permissions(in path: Slice[u8], mode: u32) -> Result[Unit, IoError];
+}
+
+// ---------------------------------------------------------------------------
+// High-level operations composed over `linear effect Fs`.
+
+pub fn read(in path: Str) -> ChunkSeq[u8] eff [Fs, Fail[IoError]] {
+    read_path(in path.as_bytes())
+}
+
+pub fn read_path(in path: Slice[u8]) -> ChunkSeq[u8] eff [Fs, Fail[IoError]] {
+    read_path_limit(in path, MAX_LIMIT_U64)
+}
+
+pub fn read_path_limit(in path: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Fs, Fail[IoError]] {
+    let mut reader = match Fs::open_reader(in path) {
+        Result::Ok(r) => r,
+        Result::Err(e) => return Fail::raise(e),
+    };
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut scratch = ChunkSeq::new[u8]();
+    let mut failed: Option[IoError] = Option::None;
+    loop {
+        if r#out.len() >= limit {
+            break;
+        }
+        let rem = limit -% r#out.len();
+        let step = if rem < READ_CHUNK_STEP { rem } else { READ_CHUNK_STEP };
+        scratch.resize(step, 0);
+        match Fs::read_chunk(inout reader, inout scratch.as_slice_mut()) {
+            Result::Ok(got) => {
+                if got == 0 {
+                    break;
+                }
+                let count = if got < step { got } else { step };
+                let view = scratch.as_slice();
+                r#out.extend(in view[0..count]);
+            },
+            Result::Err(e) => {
+                failed = Option::Some(e);
+                break;
+            },
+        }
+    }
+    Fs::close_reader(sink reader);
+    if let Option::Some(err) = failed {
+        return Fail::raise(err);
+    }
+    r#out
+}
+
+pub fn read_string(in path: Str) -> String eff [Fs, Fail[IoError]] {
+    let bytes = read_path(in path.as_bytes());
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => raise_kind(invalid_input()),
+    }
+}
+
+fn write_with_mode(in path: Slice[u8], in data: Slice[u8], mode: WriteOpenMode, sync: bool)
+    eff [Fs, Fail[IoError]] {
+    let mut writer = match Fs::open_writer(in path, mode) {
+        Result::Ok(w) => w,
+        Result::Err(e) => return Fail::raise(e),
+    };
+    let mut first_err: Option[IoError] = Option::None;
+    if let Result::Err(e) = Fs::write_all(inout writer, in data) {
+        first_err = Option::Some(e);
+    }
+    if first_err == Option::None && sync {
+        if let Result::Err(e) = Fs::sync_writer(inout writer) {
+            first_err = Option::Some(e);
+        }
+    }
+    if let Result::Err(e) = Fs::close_writer(sink writer) {
+        if first_err == Option::None {
+            first_err = Option::Some(e);
+        }
+    }
+    if let Option::Some(err) = first_err {
+        Fail::raise(err)
+    }
+}
+
+pub fn write(in path: Str, in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    write_with_mode(in path.as_bytes(), in data, WriteOpenMode::Truncate, false);
+}
+
+pub fn write_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    write_with_mode(in path, in data, WriteOpenMode::Truncate, false);
+}
+
+pub fn append(in path: Str, in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    write_with_mode(in path.as_bytes(), in data, WriteOpenMode::Append, false);
+}
+
+pub fn append_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    write_with_mode(in path, in data, WriteOpenMode::Append, false);
+}
+
+pub fn create_new(in path: Str, in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    write_with_mode(in path.as_bytes(), in data, WriteOpenMode::CreateNew, false);
+}
+
+pub fn create_staged(in path: Slice[u8], in data: Slice[u8], perm: u32) eff [Fs, Fail[IoError]] {
+    let mut writer = match Fs::open_writer(in path, WriteOpenMode::CreatePrivate) {
+        Result::Ok(w) => w,
+        Result::Err(e) => return Fail::raise(e),
+    };
+    let mut first_err: Option[IoError] = Option::None;
+    if let Result::Err(e) = Fs::write_all(inout writer, in data) {
+        first_err = Option::Some(e);
+    }
+    if first_err == Option::None {
+        if let Result::Err(e) = Fs::set_writer_perm(inout writer, perm) {
+            first_err = Option::Some(e);
+        }
+    }
+    if first_err == Option::None {
+        if let Result::Err(e) = Fs::sync_writer(inout writer) {
+            first_err = Option::Some(e);
+        }
+    }
+    if let Result::Err(e) = Fs::close_writer(sink writer) {
+        if first_err == Option::None {
+            first_err = Option::Some(e);
+        }
+    }
+    if let Option::Some(err) = first_err {
+        remove_staged(in path);
+        Fail::raise(err)
+    }
+}
+
+pub fn remove_staged(in path: Slice[u8]) eff [Fs] {
+    let _ = Fs::remove_file(in path);
+}
+
+fn parent_cut(in path: Slice[u8]) -> u64 {
+    let mut cut: u64 = 0;
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == ASCII_SLASH {
+            cut = i +% 1;
+        }
+    }
+    cut
+}
+
+fn push_hex64(inout dst: ChunkSeq[u8], n: u64) {
+    let mut shift = HEX_RADIX_SHIFT_START;
+    loop {
+        let d = wrapping_u8(wrapping_shr_u64(n, wrapping_u32(shift)) & HEX_NIBBLE_MASK);
+        if d < HEX_DECIMAL_LIMIT {
+            dst.push(d +% ASCII_DIGIT_ZERO);
+        } else {
+            dst.push(d +% ASCII_HEX_LOWER_OFFSET);
+        }
+        if shift == 0 {
+            break;
+        }
+        shift = shift -% HEX_RADIX_STEP;
+    }
+}
+
+pub fn replace(in path: Str, in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    replace_path(in path.as_bytes(), in data);
+}
+
+pub fn replace_path(in path: Slice[u8], in data: Slice[u8]) eff [Fs, Fail[IoError]] {
+    let cut = parent_cut(in path);
+    let mut temp = ChunkSeq::new[u8]();
+    let mut attempt: u64 = 0;
+    loop {
+        temp.truncate(0);
+        temp.extend(in path[0..cut]);
+        temp.extend(in STAGED_PREFIX.as_bytes());
+        push_hex64(inout temp, attempt);
+        temp.extend(in STAGED_SUFFIX.as_bytes());
+        match Fs::open_writer(in temp.as_slice(), WriteOpenMode::CreateNew) {
+            Result::Ok(writer) => {
+                let mut w = writer;
+                let mut err: Option[IoError] = Option::None;
+                if let Result::Err(e) = Fs::write_all(inout w, in data) {
+                    err = Option::Some(e);
+                }
+                if err == Option::None {
+                    if let Result::Err(e) = Fs::sync_writer(inout w) {
+                        err = Option::Some(e);
+                    }
+                }
+                if let Result::Err(e) = Fs::close_writer(sink w) {
+                    if err == Option::None {
+                        err = Option::Some(e);
+                    }
+                }
+                if err == Option::None {
+                    if let Result::Err(e) = Fs::rename(in temp.as_slice(), in path) {
+                        err = Option::Some(e);
+                    }
+                }
+                if let Option::Some(failure) = err {
+                    let _ = Fs::remove_file(in temp.as_slice());
+                    return Fail::raise(failure);
+                }
+                let mut dir = ChunkSeq::new[u8]();
+                if cut == 0 {
+                    dir.push(ASCII_DOT);
+                } else {
+                    dir.extend(in path[0..cut]);
+                }
+                let _ = Fs::sync_dir(in dir.as_slice());
+                return;
+            },
+            Result::Err(e) => {
+                if e.kind != already_exists() || attempt >= MAX_STAGED_TRIES {
+                    return Fail::raise(e);
+                }
+                attempt = attempt +% 1;
+            },
+        }
+    }
+}
+
+pub fn exists(in path: Str) -> bool eff [Fs] {
+    match Fs::metadata(in path.as_bytes(), true) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn is_dir_path(in path: Slice[u8]) -> bool eff [Fs] {
+    match Fs::metadata(in path, true) {
+        Result::Ok(m) => m.kind == kind_dir(),
+        Result::Err(_) => false,
+    }
+}
+
+pub fn is_file_path(in path: Slice[u8]) -> bool eff [Fs] {
+    match Fs::metadata(in path, true) {
+        Result::Ok(m) => m.kind == kind_file(),
+        Result::Err(_) => false,
+    }
+}

@@ -26,9 +26,10 @@ ceiling.
 | `@vesper-std/unicode` | `unicode/` | Unicode normalization and case mapping over UTF-8 bytes and the alphabetic and numeric properties of code points, from tables generated from the Unicode Character Database |
 | `@vesper-std/verify` | `verify/` | Mathematical integers for verification, and the `ghost_calc`, `while_verified`, and `assert_because` sugars |
 | `@vesper-std/test` | `test/` | Assertion helpers for Vesper Anvil tests |
-| `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory, over `StdEnv` |
-| `@vesper-std/fs` | `fs/` | Files and directories, over `StdFs` |
-| `@vesper-std/process` | `process/` | Child processes, over `StdProcess` (see [its README](process/README.md)) |
+| `@vesper-std/io` | `io/` | Pure algebraic I/O effects (`Stdio`, `Env`, `Fs`, `Process`, `Net`, `Storage`), shared `IoError`, `Metadata`, `SocketAddr` and linear handle tokens, and deterministic test handlers (`with_captured_stdio`, `with_memory_env`, `with_memory_fs`, `with_mock_process`, `with_loopback_net`, `with_memory_storage`) |
+| `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory over `StdEnv`, plus `HostEnv` and `with_host_env` |
+| `@vesper-std/fs` | `fs/` | Files and directories over `StdFs`, plus `HostFs`, `with_host_stdio`, and `with_host_fs` |
+| `@vesper-std/process` | `process/` | Child processes over `StdProcess`, plus `HostProcess` and `with_host_process` (see [its README](process/README.md)) |
 | `@vesper-std/sync` | `sync/` | Concurrency primitives (`Park`, `SpinLock`, `RawMutex`, `Mutex[T]`, `Condvar`, `RawRwLock`, `RwLock[T]`, `Once`, `OnceLock[T]`, `Barrier`, `Semaphore`, `BoundedQueue[T]`), over `StdSync` (see [its README](sync/README.md)) |
 | `@vesper-std/terminal` | `terminal/` | Terminal access, over `StdTerminal` |
 | `@vesper-std/script` | `script/` | Owned OS strings (uninterpreted bytes on POSIX, WTF-8 on Windows) for scripts |

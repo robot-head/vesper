@@ -1,0 +1,381 @@
+// Dynamic `ws2_32.dll` symbol table, `sockaddr` packing, and `getaddrinfo`
+// resolver for `with_pulse_net` on Windows (requiring no import library beyond
+// `kernel32`).
+use @vesper/ffi::{CStr, c_str};
+use @vesper-std/io::{
+    IoError,
+    SocketAddr,
+    addr_family_v6,
+    invalid_input,
+    io_error,
+    not_found,
+    out_of_memory,
+    socket_addr_from_v6_slice,
+    socket_addr_v4,
+    socket_addr_v4_octets,
+    socket_addr_v6_octets,
+    unsupported,
+};
+use self::HostPulse;
+use self::storage_host::{map_win32_code, os_err_code};
+use self::sys::pulse_sys::{
+    SocketMode,
+    SocketOption,
+    SocketTransfer,
+    WsaAcceptFn,
+    WsaAddrOpFn,
+    WsaCloseFn,
+    WsaFreeAddrInfoFn,
+    WsaGetAddrInfoFn,
+    WsaLastError,
+    WsaListenFn,
+    WsaNameOpFn,
+    WsaPollFn,
+    WsaRecvFromFn,
+    WsaSendToFn,
+    WsaSetOptFn,
+    WsaShutdownFn,
+    WsaSocketFn,
+    WsaStartupFn,
+    free_library,
+    get_bytes,
+    get_process_heap,
+    get_word,
+    heap_alloc,
+    heap_free,
+    load_library_ex_a,
+    put_bytes,
+    resolve_getsockopt,
+    resolve_ioctlsocket,
+    resolve_socket_transfer,
+    resolve_wsa_accept,
+    resolve_wsa_addr_op,
+    resolve_wsa_close,
+    resolve_wsa_freeaddrinfo,
+    resolve_wsa_get_last_error,
+    resolve_wsa_getaddrinfo,
+    resolve_wsa_listen,
+    resolve_wsa_name_op,
+    resolve_wsa_poll,
+    resolve_wsa_recvfrom,
+    resolve_wsa_sendto,
+    resolve_wsa_setopt,
+    resolve_wsa_shutdown,
+    resolve_wsa_socket,
+    resolve_wsa_startup,
+};
+
+pub const AF_INET_WIN: i32 = 2;
+pub const AF_INET6_WIN: i32 = 23;
+pub const SOCK_STREAM_WIN: i32 = 1;
+pub const SOCK_DGRAM_WIN: i32 = 2;
+pub const IPPROTO_TCP_WIN: i32 = 6;
+pub const SOL_SOCKET_WIN: i32 = 65535;
+pub const SO_REUSEADDR_WIN: i32 = 4;
+pub const SO_ERROR_WIN: i32 = 4103;
+pub const TCP_NODELAY_WIN: i32 = 1;
+pub const FIONBIO_CMD: i32 = -2147195266;
+pub const INVALID_SOCKET_WIN: u64 = 18446744073709551615;
+pub const SOCKADDR_V4_LEN: i32 = 16;
+pub const SOCKADDR_V6_LEN: i32 = 28;
+pub const SOCKADDR_BUF_BYTES: u64 = 28;
+pub const WSA_EWOULDBLOCK_CODE: u32 = 10035;
+pub const WSA_EINTR_CODE: u32 = 10004;
+pub const WSAPOLLIN_EVENTS: u64 = 768;
+pub const WSAPOLLOUT_EVENTS: u64 = 16;
+
+const WINSOCK_VERSION_2_2: u16 = 514;
+const WSADATA_BYTES: u64 = 416;
+const HEAP_ZERO_MEMORY: u32 = 8;
+const AI_ADDR_OFFSET_WIN: u64 = 32;
+const AI_NEXT_OFFSET_WIN: u64 = 40;
+const HINTS_BYTES_WIN: u64 = 48;
+const WORD_BYTES: u64 = 8;
+
+const SHIFT_8: u32 = 8;
+const BYTE_MASK_U16: u16 = 255;
+
+pub struct WsaApi {
+    pub module: u64,
+    pub fn_socket: WsaSocketFn,
+    pub fn_bind: WsaAddrOpFn,
+    pub fn_connect: WsaAddrOpFn,
+    pub fn_listen: WsaListenFn,
+    pub fn_accept: WsaAcceptFn,
+    pub fn_getsockname: WsaNameOpFn,
+    pub fn_getpeername: WsaNameOpFn,
+    pub fn_setsockopt: WsaSetOptFn,
+    pub fn_getsockopt: SocketOption,
+    pub fn_ioctlsocket: SocketMode,
+    pub fn_shutdown: WsaShutdownFn,
+    pub fn_closesocket: WsaCloseFn,
+    pub fn_send: SocketTransfer,
+    pub fn_recv: SocketTransfer,
+    pub fn_sendto: WsaSendToFn,
+    pub fn_recvfrom: WsaRecvFromFn,
+    pub fn_poll: WsaPollFn,
+    pub fn_last_error: WsaLastError,
+    pub fn_getaddrinfo: WsaGetAddrInfoFn,
+    pub fn_freeaddrinfo: WsaFreeAddrInfoFn,
+}
+
+fn cstr_lit(in s: Str) -> Result[CStr, IoError] {
+    match c_str(in s.as_bytes()) {
+        Option::Some(cs) => Result::Ok(cs),
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+pub fn alloc_zeroed(size: u64) -> Result[u64, IoError] eff [HostPulse] {
+    let ptr = heap_alloc(get_process_heap(), HEAP_ZERO_MEMORY, size);
+    if ptr == 0 {
+        Result::Err(io_error(out_of_memory(), 0))
+    } else {
+        Result::Ok(ptr)
+    }
+}
+
+pub fn free_block(ptr: u64) eff [HostPulse] {
+    if ptr != 0 {
+        let _ = heap_free(get_process_heap(), 0, ptr);
+    }
+}
+
+pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
+    let dll_name = cstr_lit(in "ws2_32.dll")?;
+    let module = match load_library_ex_a(in dll_name, 0, 0) {
+        Result::Ok(m) => m,
+        Result::Err(e) => return Result::Err(map_win32_code(os_err_code(e))),
+    };
+    let n_startup = cstr_lit(in "WSAStartup")?;
+    let n_socket = cstr_lit(in "socket")?;
+    let n_bind = cstr_lit(in "bind")?;
+    let n_connect = cstr_lit(in "connect")?;
+    let n_listen = cstr_lit(in "listen")?;
+    let n_accept = cstr_lit(in "accept")?;
+    let n_sockname = cstr_lit(in "getsockname")?;
+    let n_peername = cstr_lit(in "getpeername")?;
+    let n_setopt = cstr_lit(in "setsockopt")?;
+    let n_getopt = cstr_lit(in "getsockopt")?;
+    let n_ioctl = cstr_lit(in "ioctlsocket")?;
+    let n_shutdown = cstr_lit(in "shutdown")?;
+    let n_close = cstr_lit(in "closesocket")?;
+    let n_send = cstr_lit(in "send")?;
+    let n_recv = cstr_lit(in "recv")?;
+    let n_sendto = cstr_lit(in "sendto")?;
+    let n_recvfrom = cstr_lit(in "recvfrom")?;
+    let n_poll = cstr_lit(in "WSAPoll")?;
+    let n_lasterr = cstr_lit(in "WSAGetLastError")?;
+    let n_gai = cstr_lit(in "getaddrinfo")?;
+    let n_fai = cstr_lit(in "freeaddrinfo")?;
+
+    let (
+        Result::Ok(Option::Some(fn_startup)),
+        Result::Ok(Option::Some(fn_socket)),
+        Result::Ok(Option::Some(fn_bind)),
+        Result::Ok(Option::Some(fn_connect)),
+        Result::Ok(Option::Some(fn_listen)),
+        Result::Ok(Option::Some(fn_accept)),
+        Result::Ok(Option::Some(fn_getsockname)),
+        Result::Ok(Option::Some(fn_getpeername)),
+        Result::Ok(Option::Some(fn_setsockopt)),
+        Result::Ok(Option::Some(fn_getsockopt)),
+        Result::Ok(Option::Some(fn_ioctlsocket)),
+        Result::Ok(Option::Some(fn_shutdown)),
+        Result::Ok(Option::Some(fn_closesocket)),
+        Result::Ok(Option::Some(fn_send)),
+        Result::Ok(Option::Some(fn_recv)),
+        Result::Ok(Option::Some(fn_sendto)),
+        Result::Ok(Option::Some(fn_recvfrom)),
+        Result::Ok(Option::Some(fn_poll)),
+        Result::Ok(Option::Some(fn_last_error)),
+        Result::Ok(Option::Some(fn_getaddrinfo)),
+        Result::Ok(Option::Some(fn_freeaddrinfo)),
+    ) = (
+        resolve_wsa_startup(module, in n_startup),
+        resolve_wsa_socket(module, in n_socket),
+        resolve_wsa_addr_op(module, in n_bind),
+        resolve_wsa_addr_op(module, in n_connect),
+        resolve_wsa_listen(module, in n_listen),
+        resolve_wsa_accept(module, in n_accept),
+        resolve_wsa_name_op(module, in n_sockname),
+        resolve_wsa_name_op(module, in n_peername),
+        resolve_wsa_setopt(module, in n_setopt),
+        resolve_getsockopt(module, in n_getopt),
+        resolve_ioctlsocket(module, in n_ioctl),
+        resolve_wsa_shutdown(module, in n_shutdown),
+        resolve_wsa_close(module, in n_close),
+        resolve_socket_transfer(module, in n_send),
+        resolve_socket_transfer(module, in n_recv),
+        resolve_wsa_sendto(module, in n_sendto),
+        resolve_wsa_recvfrom(module, in n_recvfrom),
+        resolve_wsa_poll(module, in n_poll),
+        resolve_wsa_get_last_error(module, in n_lasterr),
+        resolve_wsa_getaddrinfo(module, in n_gai),
+        resolve_wsa_freeaddrinfo(module, in n_fai),
+    ) else {
+        let _ = free_library(module);
+        return Result::Err(io_error(unsupported(), 0));
+    };
+
+    let wsa_buf = match alloc_zeroed(WSADATA_BYTES) {
+        Result::Ok(p) => p,
+        Result::Err(e) => {
+            let _ = free_library(module);
+            return Result::Err(e);
+        },
+    };
+    let startup_rc = fn_startup.call(WINSOCK_VERSION_2_2, wsa_buf);
+    free_block(wsa_buf);
+    if startup_rc != 0 {
+        let _ = free_library(module);
+        return Result::Err(map_win32_code(wrapping_u32(startup_rc)));
+    }
+    Result::Ok(WsaApi {
+        module,
+        fn_socket,
+        fn_bind,
+        fn_connect,
+        fn_listen,
+        fn_accept,
+        fn_getsockname,
+        fn_getpeername,
+        fn_setsockopt,
+        fn_getsockopt,
+        fn_ioctlsocket,
+        fn_shutdown,
+        fn_closesocket,
+        fn_send,
+        fn_recv,
+        fn_sendto,
+        fn_recvfrom,
+        fn_poll,
+        fn_last_error,
+        fn_getaddrinfo,
+        fn_freeaddrinfo,
+    })
+}
+
+pub fn unload_wsa_api(in api: WsaApi) eff [HostPulse] {
+    if api.module != 0 {
+        let _ = free_library(api.module);
+    }
+}
+
+pub fn pack_sockaddr_bytes(addr: SocketAddr) -> (ChunkSeq[u8], i32) {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(SOCKADDR_BUF_BYTES, 0);
+    let port_hi = wrapping_u8(wrapping_shr_u16(addr.port, SHIFT_8) & BYTE_MASK_U16);
+    let port_lo = wrapping_u8(addr.port & BYTE_MASK_U16);
+    let _ = buf.try_set(2, port_hi);
+    let _ = buf.try_set(3, port_lo);
+    if addr.family == addr_family_v6() {
+        let _ = buf.try_set(0, wrapping_u8(AF_INET6_WIN));
+        let octets = socket_addr_v6_octets(addr);
+        for i in 0..16 {
+            let _ = buf.try_set(8 +% i, octets.try_get(i).unwrap_or(0));
+        }
+        return (buf, SOCKADDR_V6_LEN);
+    }
+    let _ = buf.try_set(0, wrapping_u8(AF_INET_WIN));
+    let (a, b, c, d) = socket_addr_v4_octets(addr);
+    let _ = buf.try_set(4, a);
+    let _ = buf.try_set(5, b);
+    let _ = buf.try_set(6, c);
+    let _ = buf.try_set(7, d);
+    (buf, SOCKADDR_V4_LEN)
+}
+
+pub fn unpack_sockaddr_bytes(in buf: Slice[u8], port_override: Option[u16]) -> Option[SocketAddr] {
+    let fam = widen_i32(
+        widen_u16(buf.try_get(0).unwrap_or(0))
+            | wrapping_shl_u16(widen_u16(buf.try_get(1).unwrap_or(0)), SHIFT_8),
+    );
+    let raw_port = wrapping_shl_u16(widen_u16(buf.try_get(2).unwrap_or(0)), SHIFT_8)
+        | widen_u16(buf.try_get(3).unwrap_or(0));
+    let port = match port_override {
+        Option::Some(p) => p,
+        Option::None => raw_port,
+    };
+    if fam == AF_INET_WIN {
+        return Option::Some(socket_addr_v4(
+            buf.try_get(4).unwrap_or(0),
+            buf.try_get(5).unwrap_or(0),
+            buf.try_get(6).unwrap_or(0),
+            buf.try_get(7).unwrap_or(0),
+            port,
+        ));
+    }
+    if fam == AF_INET6_WIN {
+        return socket_addr_from_v6_slice(in buf[8..24], port, 0, 0);
+    }
+    Option::None
+}
+
+pub fn wsa_resolve(
+    in api: WsaApi,
+    in host: Str,
+    port: u16,
+) -> Result[ChunkSeq[SocketAddr], IoError] eff [HostPulse] {
+    let hb = host.as_bytes();
+    for i in 0..hb.len() {
+        if hb.try_get(i).unwrap_or(0) == 0 {
+            return Result::Err(io_error(invalid_input(), 0));
+        }
+    }
+    let node_ptr = alloc_zeroed(hb.len() +% 1)?;
+    put_bytes(node_ptr, in hb);
+    let hints_ptr = match alloc_zeroed(HINTS_BYTES_WIN) {
+        Result::Ok(p) => p,
+        Result::Err(e) => {
+            free_block(node_ptr);
+            return Result::Err(e);
+        },
+    };
+    let res_cell = match alloc_zeroed(WORD_BYTES) {
+        Result::Ok(p) => p,
+        Result::Err(e) => {
+            free_block(hints_ptr);
+            free_block(node_ptr);
+            return Result::Err(e);
+        },
+    };
+    let rc = api.fn_getaddrinfo.call(node_ptr, 0, hints_ptr, res_cell);
+    free_block(hints_ptr);
+    free_block(node_ptr);
+    if rc != 0 {
+        free_block(res_cell);
+        return Result::Err(io_error(not_found(), wrapping_u32(rc)));
+    }
+    let mut head: u64 = 0;
+    get_word(inout head, res_cell, WORD_BYTES);
+    free_block(res_cell);
+
+    let mut out_addrs = ChunkSeq::new[SocketAddr]();
+    let mut cur = head;
+    let mut raw_addr = ChunkSeq::new[u8]();
+    raw_addr.resize(SOCKADDR_BUF_BYTES, 0);
+    while cur != 0 {
+        let mut addr_ptr: u64 = 0;
+        get_word(inout addr_ptr, cur +% AI_ADDR_OFFSET_WIN, WORD_BYTES);
+        if addr_ptr != 0 {
+            get_bytes(inout raw_addr.as_slice_mut(), addr_ptr, SOCKADDR_BUF_BYTES);
+            if let Option::Some(decoded) = unpack_sockaddr_bytes(
+                in raw_addr.as_slice(),
+                Option::Some(port),
+            ) {
+                out_addrs.push(decoded);
+            }
+        }
+        let mut next_ptr: u64 = 0;
+        get_word(inout next_ptr, cur +% AI_NEXT_OFFSET_WIN, WORD_BYTES);
+        cur = next_ptr;
+    }
+    if head != 0 {
+        api.fn_freeaddrinfo.call(head);
+    }
+    if out_addrs.is_empty() {
+        return Result::Err(io_error(not_found(), 0));
+    }
+    Result::Ok(out_addrs)
+}

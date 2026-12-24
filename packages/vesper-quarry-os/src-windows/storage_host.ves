@@ -1,0 +1,407 @@
+// Default `Ffi[QuarryOs]` handler for `@vesper-std/io::Storage` (Windows).
+use @vesper/ffi::{OsError, c_wstr};
+use @vesper-std/fs::{IoError as FsIoError, error_of, wide_path};
+use @vesper-std/io::{
+    IoError,
+    Storage,
+    StorageFile,
+    StorageOpenFlags,
+    invalid_input,
+    io_error,
+    storage_file_consume,
+    storage_file_from_token,
+    storage_file_token,
+    unsupported,
+};
+use self::{
+    HostStorage,
+    os_close,
+    os_direct_available,
+    os_length,
+    os_lock,
+    os_make_directory,
+    os_open_directory,
+    os_read,
+    os_seek,
+    os_set_len,
+    os_sync,
+    os_syncs_directories,
+    os_write,
+};
+use self::sys::quarry_os::{
+    CREATE_ALWAYS,
+    CREATE_NEW,
+    FILE_ATTRIBUTE_NORMAL,
+    FILE_SHARE_ALL,
+    GENERIC_READ,
+    GENERIC_WRITE,
+    OPEN_ALWAYS,
+    OPEN_EXISTING,
+    TRUNCATE_EXISTING,
+    create_file_w,
+    delete_file_w,
+};
+
+const CLOSED_HANDLE: i64 = -1;
+
+struct QuarryFileSlot {
+    handle: i64,
+    is_dir: bool,
+}
+
+struct QuarryStorageTable {
+    slots: ChunkSeq[QuarryFileSlot],
+}
+
+fn map_win32(code: u32) -> IoError {
+    let host = error_of(widen_u64(code));
+    io_error(host.kind, host.os)
+}
+
+fn os_code(err: OsError) -> u32 {
+    wrapping_u32(widen_i64(err.code))
+}
+
+fn encode_wide_path(in path: Slice[u8]) -> Result[ChunkSeq[u16], IoError] {
+    handle Fail[FsIoError] in {
+        let wp = wide_path(in path);
+        let ok: Result[ChunkSeq[u16], IoError] = Result::Ok(wp);
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err(io_error(e.kind, e.os)),
+    }
+}
+
+fn table_close_remaining(sink table: QuarryStorageTable) eff [HostStorage] {
+    let QuarryStorageTable { slots } = table;
+    for i in 0..slots.len() {
+        if let Option::Some(slot) = slots.try_get(i) {
+            if slot.handle >= 0 {
+                os_close(slot.handle);
+            }
+        }
+    }
+}
+
+fn quarry_open(
+    inout table: QuarryStorageTable,
+    in path: Slice[u8],
+    flags: StorageOpenFlags,
+) -> Result[StorageFile, IoError] eff [HostStorage] {
+    if (!flags.read && !flags.write) || path.is_empty() {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if flags.direct {
+        return Result::Err(io_error(unsupported(), 0));
+    }
+    let units = match encode_wide_path(in path) {
+        Result::Ok(u) => u,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let Option::Some(name) = c_wstr(in units.as_slice()) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    let mut access: u32 = 0;
+    if flags.read {
+        access = access | GENERIC_READ;
+    }
+    if flags.write {
+        access = access | GENERIC_WRITE;
+    }
+    let disp = if flags.create_new {
+        CREATE_NEW
+    } else if flags.create && flags.truncate {
+        CREATE_ALWAYS
+    } else if flags.create {
+        OPEN_ALWAYS
+    } else if flags.truncate {
+        TRUNCATE_EXISTING
+    } else {
+        OPEN_EXISTING
+    };
+    match create_file_w(in name, access, FILE_SHARE_ALL, 0, disp, FILE_ATTRIBUTE_NORMAL, 0) {
+        Result::Ok(raw_handle) => {
+            let token = table.slots.len();
+            table.slots.push(QuarryFileSlot {
+                handle: wrapping_i64(raw_handle),
+                is_dir: false,
+            });
+            Result::Ok(storage_file_from_token(token))
+        },
+        Result::Err(e) => Result::Err(map_win32(os_code(e))),
+    }
+}
+
+fn quarry_open_dir(
+    inout table: QuarryStorageTable,
+    in path: Slice[u8],
+) -> Result[StorageFile, IoError] eff [HostStorage] {
+    match os_open_directory(in path) {
+        Result::Ok(h) => {
+            let token = table.slots.len();
+            table.slots.push(QuarryFileSlot { handle: h, is_dir: true });
+            Result::Ok(storage_file_from_token(token))
+        },
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_close(inout table: QuarryStorageTable, sink file: StorageFile) -> Result[Unit, IoError]
+    eff [HostStorage] {
+    let slot_id = storage_file_consume(sink file);
+    match table.slots.try_get_mut(slot_id) {
+        Option::Some(slot) => {
+            if slot.handle < 0 {
+                return Result::Err(io_error(invalid_input(), 0));
+            }
+            os_close(slot.handle);
+            slot.handle = CLOSED_HANDLE;
+            Result::Ok(())
+        },
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+fn quarry_read_at(
+    in table: QuarryStorageTable,
+    inout file: StorageFile,
+    offset: u64,
+    inout dst: Slice[u8],
+) -> Result[u64, IoError] eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let h = match table.slots.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.is_dir {
+                CLOSED_HANDLE
+            } else {
+                slot.handle
+            }
+        },
+        Option::None => CLOSED_HANDLE,
+    };
+    if h < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    match os_seek(h, offset) {
+        Result::Ok(_) => {},
+        Result::Err(code) => return Result::Err(map_win32(code)),
+    }
+    match os_read(h, inout dst) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_write_at(
+    in table: QuarryStorageTable,
+    inout file: StorageFile,
+    offset: u64,
+    in src: Slice[u8],
+) -> Result[u64, IoError] eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let h = match table.slots.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.is_dir {
+                CLOSED_HANDLE
+            } else {
+                slot.handle
+            }
+        },
+        Option::None => CLOSED_HANDLE,
+    };
+    if h < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if src.is_empty() {
+        return Result::Ok(0);
+    }
+    match os_seek(h, offset) {
+        Result::Ok(_) => {},
+        Result::Err(code) => return Result::Err(map_win32(code)),
+    }
+    match os_write(h, in src) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_sync(in table: QuarryStorageTable, inout file: StorageFile) -> Result[Unit, IoError]
+    eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let h = match table.slots.try_get(slot_id) {
+        Option::Some(slot) => slot.handle,
+        Option::None => CLOSED_HANDLE,
+    };
+    if h < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    match os_sync(h) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_set_len(
+    in table: QuarryStorageTable,
+    inout file: StorageFile,
+    size: u64,
+) -> Result[Unit, IoError] eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let h = match table.slots.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.is_dir {
+                CLOSED_HANDLE
+            } else {
+                slot.handle
+            }
+        },
+        Option::None => CLOSED_HANDLE,
+    };
+    if h < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    match os_set_len(h, size) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_length(in table: QuarryStorageTable, in file: StorageFile) -> Result[u64, IoError]
+    eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let h = match table.slots.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.is_dir {
+                CLOSED_HANDLE
+            } else {
+                slot.handle
+            }
+        },
+        Option::None => CLOSED_HANDLE,
+    };
+    if h < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    match os_length(h) {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_lock(in table: QuarryStorageTable, inout file: StorageFile) -> Result[bool, IoError]
+    eff [HostStorage] {
+    let slot_id = storage_file_token(in file);
+    let h = match table.slots.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.is_dir {
+                CLOSED_HANDLE
+            } else {
+                slot.handle
+            }
+        },
+        Option::None => CLOSED_HANDLE,
+    };
+    if h < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    match os_lock(h) {
+        Result::Ok(acquired) => Result::Ok(acquired),
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_make_dir(in path: Slice[u8]) -> Result[Unit, IoError] eff [HostStorage] {
+    match os_make_directory(in path) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(code) => Result::Err(map_win32(code)),
+    }
+}
+
+fn quarry_remove(in path: Slice[u8]) -> Result[Unit, IoError] eff [HostStorage] {
+    let units = match encode_wide_path(in path) {
+        Result::Ok(u) => u,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let Option::Some(name) = c_wstr(in units.as_slice()) else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    match delete_file_w(in name) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(e) => Result::Err(map_win32(os_code(e))),
+    }
+}
+
+pub fn with_quarry_storage[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Storage, e],
+) -> T eff [HostStorage, e] {
+    let initial = QuarryStorageTable { slots: ChunkSeq::new[QuarryFileSlot]() };
+    handle Storage state table = initial in {
+        task()
+    } with {
+        return (value, table) => {
+            table_close_remaining(sink table);
+            value
+        },
+        open(path, flags, table, resume) => {
+            let mut next = table;
+            let res = quarry_open(inout next, in path, flags);
+            resume(res, sink next)
+        },
+        open_dir(path, table, resume) => {
+            let mut next = table;
+            let res = quarry_open_dir(inout next, in path);
+            resume(res, sink next)
+        },
+        close(file, table, resume) => {
+            let mut next = table;
+            let res = quarry_close(inout next, sink file);
+            resume(res, sink next)
+        },
+        read_at(file, offset, dst, table, resume) => {
+            let res = quarry_read_at(in table, inout file, offset, inout dst);
+            resume(res, sink table)
+        },
+        write_at(file, offset, src, table, resume) => {
+            let res = quarry_write_at(in table, inout file, offset, in src);
+            resume(res, sink table)
+        },
+        sync_all(file, table, resume) => {
+            let res = quarry_sync(in table, inout file);
+            resume(res, sink table)
+        },
+        sync_data(file, table, resume) => {
+            let res = quarry_sync(in table, inout file);
+            resume(res, sink table)
+        },
+        set_len(file, size, table, resume) => {
+            let res = quarry_set_len(in table, inout file, size);
+            resume(res, sink table)
+        },
+        length(file, table, resume) => {
+            let res = quarry_length(in table, in file);
+            resume(res, sink table)
+        },
+        try_lock_exclusive(file, table, resume) => {
+            let res = quarry_lock(in table, inout file);
+            resume(res, sink table)
+        },
+        make_dir(path, table, resume) => {
+            let res = quarry_make_dir(in path);
+            resume(res, sink table)
+        },
+        remove(path, table, resume) => {
+            let res = quarry_remove(in path);
+            resume(res, sink table)
+        },
+        direct_io_available(table, resume) => {
+            resume(os_direct_available(), sink table)
+        },
+        syncs_directories(table, resume) => {
+            resume(os_syncs_directories(), sink table)
+        },
+    }
+}
