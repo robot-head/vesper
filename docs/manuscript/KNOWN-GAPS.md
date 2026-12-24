@@ -364,13 +364,14 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
 
-`vesper publish` is an offline gate that uploads nothing. Given a package
-directory it builds the `.vpkg` archive and derives no `interface_id` or SemVer
-verdict. There is no OIDC or WebAuthn exchange, no `vesper
-login`, `yank`, `owner` or `add` command, no registry service and no
-`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
-`@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
-proofs.
+No tool uploads a package. For a package directory `vesper publish` runs the
+check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
+replay and attestation gates apply to one source file only, and a package with
+`.vsys` libraries, generators or traits has no interface export. There is no
+OIDC or WebAuthn exchange, no `vesper login`, `yank`, `owner` or `add` command,
+no registry service and no `[L-RegPublish]` implementation.
+`@vesper/loom-tuf`, `@vesper/loom-quorum`, `@vesper/loom-admission` and
+`@vesper/tool-publish` have no Lean refinement proofs.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
