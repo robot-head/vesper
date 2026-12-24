@@ -61,14 +61,59 @@ use @vesper/simd-code::{
     HWCAP_SVE,
     INSTRUCTION_BYTES,
     Layout,
+    RVV_ADD,
+    RVV_AND,
+    RVV_MAX,
+    RVV_MIN,
+    RVV_OR,
+    RVV_REDUCE_ADD,
+    RVV_REDUCE_AND,
+    RVV_REDUCE_MAX,
+    RVV_REDUCE_MIN,
+    RVV_REDUCE_OR,
+    RVV_REDUCE_XOR,
+    RVV_SATURATING_ADD,
+    RVV_SATURATING_SUB,
+    RVV_SHL,
+    RVV_SHR,
+    RVV_SUB,
+    RVV_XOR,
+    SVE_ADD,
+    SVE_AND,
+    SVE_MAX,
+    SVE_MIN,
+    SVE_OR,
+    SVE_REDUCE_ADD,
+    SVE_REDUCE_AND,
+    SVE_REDUCE_MAX,
+    SVE_REDUCE_MIN,
+    SVE_REDUCE_OR,
+    SVE_REDUCE_XOR,
+    SVE_SATURATING_ADD,
+    SVE_SATURATING_SUB,
+    SVE_SHL,
+    SVE_SHR,
+    SVE_SUB,
+    SVE_XOR,
     rvv_code,
+    rvv_pair,
+    rvv_reduce,
+    rvv_select,
     sve_code,
+    sve_pair,
+    sve_reduce,
+    sve_select,
 };
 use super::rt::vals4;
 use super::shapes::{
     B_ADD,
     B_AND,
+    B_MAX,
+    B_MIN,
     B_OR,
+    B_SATURATING_ADD,
+    B_SATURATING_SUB,
+    B_SUB,
     B_XOR,
     I_ACTIVE,
     I_BINARY,
@@ -80,10 +125,18 @@ use super::shapes::{
     I_MASK_NOT,
     I_NOT,
     I_REDUCE,
+    I_SELECT,
+    I_SHIFT,
     I_SPLAT,
     P_RVV1,
     P_SVE2,
+    RD_ADD,
+    RD_AND,
+    RD_MAX,
+    RD_MIN,
+    RD_OR,
     RD_XOR,
+    SH_SHL,
     family_of,
     op_of,
 };
@@ -104,6 +157,8 @@ const WORD_BYTES: u64 = 8;
 const WORD_BITS: u64 = 64;
 const ALL_ONES: i64 = -1;
 const BYTE_MASK: i64 = 255;
+// A shift of a `u8` lane takes its amount modulo the lane's bits.
+const SHIFT_AMOUNT_MASK: i64 = 7;
 // The `vtype` of an RVV register group of one register: e8, m1, tail and mask
 // undisturbed. The SVE functions ignore it.
 const RVV_VTYPE_M1: i64 = 0;
@@ -127,18 +182,33 @@ const CM_GT: u32 = 4;
 const MO_AND: u32 = 0;
 const MO_OR: u32 = 1;
 
-// The functions of the machine code a plan calls.
+// The functions of the machine code a plan calls: those of the code
+// `@vesper/simd-host` maps, the selection, the lane operations from ROUTINE_XOR
+// and the reductions from ROUTINE_REDUCE_XOR.
 const ROUTINE_BYTES: u32 = 0;
 const ROUTINE_SPLAT: u32 = 1;
 const ROUTINE_LOAD_MASKED: u32 = 2;
 const ROUTINE_STORE_MASKED: u32 = 3;
 const ROUTINE_COMPARE_EQ: u32 = 4;
 const ROUTINE_COMPARE_LT: u32 = 5;
-const ROUTINE_XOR: u32 = 6;
-const ROUTINE_AND: u32 = 7;
-const ROUTINE_OR: u32 = 8;
-const ROUTINE_ADD: u32 = 9;
-const ROUTINE_REDUCE_XOR: u32 = 10;
+const ROUTINE_SELECT: u32 = 6;
+const ROUTINE_XOR: u32 = 7;
+const ROUTINE_AND: u32 = 8;
+const ROUTINE_OR: u32 = 9;
+const ROUTINE_ADD: u32 = 10;
+const ROUTINE_SUB: u32 = 11;
+const ROUTINE_MIN: u32 = 12;
+const ROUTINE_MAX: u32 = 13;
+const ROUTINE_SATURATING_ADD: u32 = 14;
+const ROUTINE_SATURATING_SUB: u32 = 15;
+const ROUTINE_SHL: u32 = 16;
+const ROUTINE_SHR: u32 = 17;
+const ROUTINE_REDUCE_XOR: u32 = 18;
+const ROUTINE_REDUCE_ADD: u32 = 19;
+const ROUTINE_REDUCE_AND: u32 = 20;
+const ROUTINE_REDUCE_OR: u32 = 21;
+const ROUTINE_REDUCE_MIN: u32 = 22;
+const ROUTINE_REDUCE_MAX: u32 = 23;
 
 fn routine_name(routine: u32) -> Str {
     if routine == ROUTINE_BYTES {
@@ -153,6 +223,8 @@ fn routine_name(routine: u32) -> Str {
         "compare_eq"
     } else if routine == ROUTINE_COMPARE_LT {
         "compare_lt"
+    } else if routine == ROUTINE_SELECT {
+        "select"
     } else if routine == ROUTINE_XOR {
         "xor"
     } else if routine == ROUTINE_AND {
@@ -161,14 +233,115 @@ fn routine_name(routine: u32) -> Str {
         "or"
     } else if routine == ROUTINE_ADD {
         "add"
-    } else {
+    } else if routine == ROUTINE_SUB {
+        "sub"
+    } else if routine == ROUTINE_MIN {
+        "min"
+    } else if routine == ROUTINE_MAX {
+        "max"
+    } else if routine == ROUTINE_SATURATING_ADD {
+        "saturating_add"
+    } else if routine == ROUTINE_SATURATING_SUB {
+        "saturating_sub"
+    } else if routine == ROUTINE_SHL {
+        "shl"
+    } else if routine == ROUTINE_SHR {
+        "shr"
+    } else if routine == ROUTINE_REDUCE_XOR {
         "reduce_xor"
+    } else if routine == ROUTINE_REDUCE_ADD {
+        "reduce_add"
+    } else if routine == ROUTINE_REDUCE_AND {
+        "reduce_and"
+    } else if routine == ROUTINE_REDUCE_OR {
+        "reduce_or"
+    } else if routine == ROUTINE_REDUCE_MIN {
+        "reduce_min"
+    } else {
+        "reduce_max"
     }
 }
 
-// The first word of `routine` and the one past its last: where the next
-// function of the code starts.
-fn routine_words(in layout: Layout, routine: u32) -> (u64, u64) {
+// The operation word of a lane operation or a reduction.
+fn sve_operation(routine: u32) -> u32 {
+    if routine == ROUTINE_XOR {
+        SVE_XOR
+    } else if routine == ROUTINE_AND {
+        SVE_AND
+    } else if routine == ROUTINE_OR {
+        SVE_OR
+    } else if routine == ROUTINE_ADD {
+        SVE_ADD
+    } else if routine == ROUTINE_SUB {
+        SVE_SUB
+    } else if routine == ROUTINE_MIN {
+        SVE_MIN
+    } else if routine == ROUTINE_MAX {
+        SVE_MAX
+    } else if routine == ROUTINE_SATURATING_ADD {
+        SVE_SATURATING_ADD
+    } else if routine == ROUTINE_SATURATING_SUB {
+        SVE_SATURATING_SUB
+    } else if routine == ROUTINE_SHL {
+        SVE_SHL
+    } else if routine == ROUTINE_SHR {
+        SVE_SHR
+    } else if routine == ROUTINE_REDUCE_XOR {
+        SVE_REDUCE_XOR
+    } else if routine == ROUTINE_REDUCE_ADD {
+        SVE_REDUCE_ADD
+    } else if routine == ROUTINE_REDUCE_AND {
+        SVE_REDUCE_AND
+    } else if routine == ROUTINE_REDUCE_OR {
+        SVE_REDUCE_OR
+    } else if routine == ROUTINE_REDUCE_MIN {
+        SVE_REDUCE_MIN
+    } else {
+        SVE_REDUCE_MAX
+    }
+}
+
+fn rvv_operation(routine: u32) -> u32 {
+    if routine == ROUTINE_XOR {
+        RVV_XOR
+    } else if routine == ROUTINE_AND {
+        RVV_AND
+    } else if routine == ROUTINE_OR {
+        RVV_OR
+    } else if routine == ROUTINE_ADD {
+        RVV_ADD
+    } else if routine == ROUTINE_SUB {
+        RVV_SUB
+    } else if routine == ROUTINE_MIN {
+        RVV_MIN
+    } else if routine == ROUTINE_MAX {
+        RVV_MAX
+    } else if routine == ROUTINE_SATURATING_ADD {
+        RVV_SATURATING_ADD
+    } else if routine == ROUTINE_SATURATING_SUB {
+        RVV_SATURATING_SUB
+    } else if routine == ROUTINE_SHL {
+        RVV_SHL
+    } else if routine == ROUTINE_SHR {
+        RVV_SHR
+    } else if routine == ROUTINE_REDUCE_XOR {
+        RVV_REDUCE_XOR
+    } else if routine == ROUTINE_REDUCE_ADD {
+        RVV_REDUCE_ADD
+    } else if routine == ROUTINE_REDUCE_AND {
+        RVV_REDUCE_AND
+    } else if routine == ROUTINE_REDUCE_OR {
+        RVV_REDUCE_OR
+    } else if routine == ROUTINE_REDUCE_MIN {
+        RVV_REDUCE_MIN
+    } else {
+        RVV_REDUCE_MAX
+    }
+}
+
+// The first word of `routine` and the one past its last, for those of the
+// mapped code: where the next function of the code starts.
+fn mapped_words(in layout: Layout, routine: u32) -> (u64, u64) {
     if routine == ROUTINE_BYTES {
         (layout.bytes_at, layout.while_lt_at)
     } else if routine == ROUTINE_SPLAT {
@@ -179,18 +352,34 @@ fn routine_words(in layout: Layout, routine: u32) -> (u64, u64) {
         (layout.store_masked_at, layout.compare_eq_at)
     } else if routine == ROUTINE_COMPARE_EQ {
         (layout.compare_eq_at, layout.compare_lt_at)
-    } else if routine == ROUTINE_COMPARE_LT {
-        (layout.compare_lt_at, layout.xor_at)
-    } else if routine == ROUTINE_XOR {
-        (layout.xor_at, layout.and_at)
-    } else if routine == ROUTINE_AND {
-        (layout.and_at, layout.or_at)
-    } else if routine == ROUTINE_OR {
-        (layout.or_at, layout.add_at)
-    } else if routine == ROUTINE_ADD {
-        (layout.add_at, layout.reduce_xor_at)
     } else {
-        (layout.reduce_xor_at, layout.scan_at)
+        (layout.compare_lt_at, layout.xor_at)
+    }
+}
+
+// The machine code of `routine` of the instruction set `isa`.
+fn routine_code(isa: u64, routine: u32) -> ChunkSeq[u8] {
+    let rvv = isa == SCALABLE_RVV1;
+    if routine == ROUTINE_SELECT {
+        if rvv { rvv_select() } else { sve_select() }
+    } else if routine >= ROUTINE_REDUCE_XOR {
+        if rvv {
+            rvv_reduce(rvv_operation(routine))
+        } else {
+            sve_reduce(sve_operation(routine))
+        }
+    } else if routine >= ROUTINE_XOR {
+        if rvv {
+            rvv_pair(rvv_operation(routine))
+        } else {
+            sve_pair(sve_operation(routine))
+        }
+    } else {
+        let (code, layout) = if rvv { rvv_code() } else { sve_code() };
+        let (from, to) = mapped_words(in layout, routine);
+        let mut part = ChunkSeq::new[u8]();
+        part.extend(in code.as_slice()[(from *% INSTRUCTION_BYTES)..(to *% INSTRUCTION_BYTES)]);
+        part
     }
 }
 
@@ -214,14 +403,7 @@ fn routine_function(inout module: Module, isa: u64, routine: u32, params: u64) -
             }
             sig_return(inout module, sig, ty_i64());
             let function = declare_function(inout module, name.as_slice(), linkage_local(), sig);
-            let (code, layout) = if isa == SCALABLE_RVV1 {
-                rvv_code()
-            } else {
-                sve_code()
-            };
-            let (from, to) = routine_words(in layout, routine);
-            let start = from *% INSTRUCTION_BYTES;
-            let end = to *% INSTRUCTION_BYTES;
+            let code = routine_code(isa, routine);
             let relocs = ChunkSeq::new[u64]();
             // A refused definition is the module's error, which writing the
             // object reports.
@@ -229,7 +411,7 @@ fn routine_function(inout module: Module, isa: u64, routine: u32, params: u64) -
                 inout module,
                 function,
                 INSTRUCTION_BYTES,
-                in code.as_slice()[start..end],
+                in code.as_slice(),
                 in relocs.as_slice(),
             );
             function
@@ -498,6 +680,50 @@ fn unreachable_result(inout builder.{raw}: Builder, in module: Module, unit: Uni
     vx_alloc(inout builder, in module, wrapping_u32(unit.capacity), true)
 }
 
+// The lane operation of a binary operation, or `None` for one a `u8` vector
+// does not have.
+fn binary_routine(op: u32) -> Option[u32] {
+    if op == B_ADD {
+        Option::Some(ROUTINE_ADD)
+    } else if op == B_SUB {
+        Option::Some(ROUTINE_SUB)
+    } else if op == B_MIN {
+        Option::Some(ROUTINE_MIN)
+    } else if op == B_MAX {
+        Option::Some(ROUTINE_MAX)
+    } else if op == B_AND {
+        Option::Some(ROUTINE_AND)
+    } else if op == B_OR {
+        Option::Some(ROUTINE_OR)
+    } else if op == B_XOR {
+        Option::Some(ROUTINE_XOR)
+    } else if op == B_SATURATING_ADD {
+        Option::Some(ROUTINE_SATURATING_ADD)
+    } else if op == B_SATURATING_SUB {
+        Option::Some(ROUTINE_SATURATING_SUB)
+    } else {
+        Option::None
+    }
+}
+
+fn reduce_routine(op: u32) -> Option[u32] {
+    if op == RD_ADD {
+        Option::Some(ROUTINE_REDUCE_ADD)
+    } else if op == RD_XOR {
+        Option::Some(ROUTINE_REDUCE_XOR)
+    } else if op == RD_OR {
+        Option::Some(ROUTINE_REDUCE_OR)
+    } else if op == RD_AND {
+        Option::Some(ROUTINE_REDUCE_AND)
+    } else if op == RD_MIN {
+        Option::Some(ROUTINE_REDUCE_MIN)
+    } else if op == RD_MAX {
+        Option::Some(ROUTINE_REDUCE_MAX)
+    } else {
+        Option::None
+    }
+}
+
 // One lanes operation of a scalable vector, from the request words of
 // `vector_lane_op`, or `None` when the request is malformed or names an
 // operation this file does not emit.
@@ -520,12 +746,17 @@ pub fn scalable_lane_op(
     let a = value_of_word(request.try_get(first).unwrap_or(0));
     let b = value_of_word(request.try_get(first +% 1).unwrap_or(0));
     let binary = family == I_BINARY
+        || family == I_SHIFT
         || family == I_COMPARE
         || family == I_MASK_BINARY
         || family == I_ACTIVE;
     if binary && count <= first +% 1 {
         return Option::None;
     }
+    if family == I_SELECT && count <= first +% 2 {
+        return Option::None;
+    }
+    let c = value_of_word(request.try_get(first +% 2).unwrap_or(0));
     if !has_isa(in module, isa) {
         return Option::Some(unreachable_result(inout builder, in module, unit));
     }
@@ -548,19 +779,30 @@ pub fn scalable_lane_op(
     } else if family == I_COMPARE {
         compare(inout builder, inout module, unit, op, lanes, a, b)
     } else if family == I_BINARY {
-        let routine = if op == B_ADD {
-            ROUTINE_ADD
-        } else if op == B_AND {
-            ROUTINE_AND
-        } else if op == B_OR {
-            ROUTINE_OR
-        } else if op == B_XOR {
-            ROUTINE_XOR
+        match binary_routine(op) {
+            Option::Some(routine) => {
+                let made = vector_slot(inout builder, in module, unit);
+                call_pair(inout builder, inout module, isa, routine, lanes, a, b, made);
+                made
+            },
+            Option::None => return Option::None,
+        }
+    } else if family == I_SHIFT {
+        let amount = ins_band_imm(inout builder, b, SHIFT_AMOUNT_MASK);
+        let amounts = splat(inout builder, inout module, unit, amount, lanes);
+        let routine = if op == SH_SHL {
+            ROUTINE_SHL
         } else {
-            return Option::None;
+            ROUTINE_SHR
         };
         let made = vector_slot(inout builder, in module, unit);
-        call_pair(inout builder, inout module, isa, routine, lanes, a, b, made);
+        call_pair(inout builder, inout module, isa, routine, lanes, a, amounts, made);
+        made
+    } else if family == I_SELECT {
+        let made = vector_slot(inout builder, in module, unit);
+        let vtype = iconst(inout builder, RVV_VTYPE_M1);
+        let args = vals6(lanes, a, b, c, made, vtype);
+        let _ = call_routine(inout builder, inout module, isa, ROUTINE_SELECT, in args);
         made
     } else if family == I_NOT {
         let ones = iconst(inout builder, BYTE_MASK);
@@ -572,12 +814,17 @@ pub fn scalable_lane_op(
         mask_not(inout builder, in module, unit, a, lanes)
     } else if family == I_MASK_ANY || family == I_MASK_ALL {
         mask_test(inout builder, unit, a, lanes, family == I_MASK_ALL)
-    } else if family == I_REDUCE && op == RD_XOR {
-        let vtype = iconst(inout builder, RVV_VTYPE_M1);
-        let args = vals3(lanes, a, vtype);
-        let value = call_routine(inout builder, inout module, isa, ROUTINE_REDUCE_XOR, in args);
-        // RVV sign-extends the lane into the register.
-        ins_band_imm(inout builder, value, BYTE_MASK)
+    } else if family == I_REDUCE {
+        match reduce_routine(op) {
+            Option::Some(routine) => {
+                let vtype = iconst(inout builder, RVV_VTYPE_M1);
+                let args = vals3(lanes, a, vtype);
+                let value = call_routine(inout builder, inout module, isa, routine, in args);
+                // RVV sign-extends the lane into the register.
+                ins_band_imm(inout builder, value, BYTE_MASK)
+            },
+            Option::None => return Option::None,
+        }
     } else {
         return Option::None;
     };
