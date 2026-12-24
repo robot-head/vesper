@@ -115,14 +115,17 @@ checked against; and the release of what a failed block wrote.
 
 **Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
 strict one with a function for its body, and a `match` whose first arm names a
-variant of the enum forces its scrutinee first. A force takes constant stack
+variant of the enum forces its scrutinee first, as do `if let`, `while let` and
+`let else` with such a pattern. A force takes constant stack
 where one lazy value is another's body, and where a body is a `match` of its
 `!` child: that child is forced before the body runs, with the variants that
 wait for it on a heap list, where Section 13.4 reverses pointers in place. A
-body that forces a lazy value anywhere else recurses. An owned scrutinee is
+body that forces a lazy value anywhere else recurses; one that instead returns
+another lazy variant, whose body starts with that `match`, takes constant
+stack. An owned scrutinee is
 consumed. A place lent `inout`, and the operand of `match inout`, is forced by
-moving the value out and writing the result back. `if let`, a forcing match
-through a shared borrow and a nested pattern of such an enum are refused.
+moving the value out and writing the result back. A forcing match through a
+shared borrow and a nested pattern of such an enum are refused.
 There is no lock on the cell: the exclusive loan keeps other code out. An enum
 with lazy variants cannot be `pub` or derive traits. A body may allocate, where
 Section 13.4 admits only an empty or `Div` row.
@@ -370,16 +373,18 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - Requests are HTTP/1.1, one at a time.
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
+- A registry is written only by `@vesper/loom-publish`, a library that holds it
+  in memory and signs with seeds its caller supplies, for tests. It takes a
+  release's interface from its caller instead of exporting it from the
+  uploaded archive, and it neither yanks nor tombstones a release.
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
-replay and attestation gates apply to one source file only. `vesper emit --emit
-interface` declines a package with a generator that borrows a parameter, so such
-a package cannot be published. A signature that holds a constant expression is
-not written, so a package that exports one cannot pass the gate after its first
-release. There is no OIDC or WebAuthn exchange, no `vesper login`, `yank`,
-`owner` or `add` command, no registry service and no `[L-RegPublish]`
-implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+replay and attestation gates apply to one source file only. A signature that
+holds a constant expression is not written, so a package that exports one cannot
+pass the gate after its first release. There is no OIDC or WebAuthn exchange, no
+`vesper login`, `yank`, `owner` or `add` command, no registry service and no
+`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 

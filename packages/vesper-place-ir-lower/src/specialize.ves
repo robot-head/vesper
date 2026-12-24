@@ -26,6 +26,7 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{World, bounds_new, is_copy_type};
+use @vesper/place-ir::codes::Pat;
 use self::ast::{
     Ast,
     Ex,
@@ -58,8 +59,8 @@ use self::lower::{
     L,
     closure_free_names,
     closure_written_names,
+    collecting_names_new,
     expression_nodes,
-    free_names_new,
     free_pattern,
 };
 
@@ -71,6 +72,9 @@ const FORWARD_LIMIT: u64 = 16;
 const COPY_DEPTH_LIMIT: u64 = 512;
 // The room a copied function's parameters start with.
 const PARAM_ROOM: u64 = 16;
+// The words of a block item: its kind, pattern and expression.
+const BLOCK_ITEM_WORDS: u64 = 3;
+const LET_ITEM: u64 = 1;
 const LIFTED_PREFIX: Str = "$lifted_";
 const COPY_INFIX: Str = "$spec";
 const CAPTURE_SUFFIX: Str = "$capture";
@@ -141,7 +145,7 @@ fn nodes_of(in l: L, root: u64) -> ChunkSeq[u64] {
 
 // The names `f`'s parameters and patterns bind.
 fn bound_names(in l: L, f: FnR) -> ChunkSeq[u32] {
-    let mut state = free_names_new();
+    let mut state = collecting_names_new();
     let nodes = nodes_of(in l, f.body);
     for n in 0..nodes.len() {
         let node = l.ast.ex(u64_at(in nodes, n));
@@ -498,7 +502,7 @@ fn binding_type(inout l: L, f: FnR, name: u32) -> u32 {
             if l.ast.x(item) != 1 {
                 continue;
             }
-            let mut state = free_names_new();
+            let mut state = collecting_names_new();
             free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
             if state.bound_trail.len() == 1 && u32_at(in state.bound_trail, 0) == name {
                 return expr_known_type(
@@ -916,6 +920,9 @@ fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound 
             bindings = inc(bindings);
         }
     }
+    if bindings != 1 {
+        return none;
+    }
     let nodes = nodes_of(in l, f.body);
     let mut uses: u64 = 0;
     let mut found = none;
@@ -934,18 +941,14 @@ fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound 
             if l.ast.x(item) != 1 || l.ast.ex(value).kind != X_CLOSURE {
                 continue;
             }
-            let mut state = free_names_new();
+            let mut state = collecting_names_new();
             free_pattern(in l.ast, inout state, l.ast.x(inc(item)));
             if state.bound_trail.len() == 1 && u32_at(in state.bound_trail, 0) == name {
                 found = Bound { block: id, item: i, literal: value };
             }
         }
     }
-    if bindings == 1 && uses == 1 {
-        found
-    } else {
-        none
-    }
+    if uses == 1 { found } else { none }
 }
 
 fn remove_statement(inout a: Ast, block: u64, item: u64) {
@@ -987,14 +990,72 @@ fn writes_a_copy(inout l: L, f: FnR, literal: u64, in captures: Slice[Capture]) 
     false
 }
 
+// A closure literal and the one name a `let` binds it to.
+copy struct NamedClosure {
+    name: u32,
+    literal: u64,
+}
+
+// The closures the `let`s among `nodes` bind, in order.
+fn named_closures(in l: L, in nodes: ChunkSeq[u64]) -> ChunkSeq[NamedClosure] {
+    let mut found = ChunkSeq::new[NamedClosure]();
+    for n in 0..nodes.len() {
+        let block = l.ast.ex(u64_at(in nodes, n));
+        if block.kind != X_BLOCK {
+            continue;
+        }
+        for i in 0..block.n {
+            let item = add(block.a, i *% BLOCK_ITEM_WORDS);
+            if l.ast.x(item) != LET_ITEM {
+                continue;
+            }
+            let literal = l.ast.x(add(item, 2));
+            if l.ast.ex(literal).kind != X_CLOSURE {
+                continue;
+            }
+            // A closure can only be bound whole, by one name.
+            let pattern = l.ast.pt(l.ast.x(inc(item)));
+            if pattern.kind == Pat::Bind {
+                found.push(NamedClosure { name: n32(pattern.a), literal });
+            }
+        }
+    }
+    found
+}
+
+// The first closure literal `closures` binds to `name`, or NONE.
+fn first_named(in closures: Slice[NamedClosure], name: u32) -> u64 {
+    for i in 0..closures.len() {
+        if let Option::Some(closure) = closures.try_get(i) {
+            if closure.name == name {
+                return closure.literal;
+            }
+        }
+    }
+    NONE64
+}
+
 // Builds the closure passed as argument `k` of the call at `id`, in function
 // `from`, into its callee, when the callee cannot expand it.
-fn specialize_argument(inout l: L, from: FnR, id: u64, k: u64, in locals: ChunkSeq[u32]) {
+//
+// `closures` are those the `let`s of `from` bind before any call is rewritten.
+// Rewriting binds no more, so another name holds none.
+fn specialize_argument(
+    inout l: L,
+    from: FnR,
+    id: u64,
+    k: u64,
+    in locals: ChunkSeq[u32],
+    in closures: Slice[NamedClosure],
+) {
     let node = l.ast.ex(id);
     let mut value = call_arg_value(in l, node, k);
     let mut statement = Bound { block: NONE64, item: 0, literal: NONE64 };
     let passed = l.ast.ex(value);
     if passed.kind == X_NAME {
+        if first_named(in closures, n32(passed.a)) == NONE64 {
+            return;
+        }
         statement = bound_closure(in l, from, n32(passed.a), in locals);
         value = statement.literal;
     }
@@ -1080,6 +1141,7 @@ pub fn specialize_closures(inout l: L) {
         }
         let nodes = nodes_of(in l, f.body);
         let locals = bound_names(in l, f);
+        let closures = named_closures(in l, in nodes);
         // Innermost first: a rewritten call inside a closure adds to what that
         // closure captures.
         let mut n = nodes.len();
@@ -1093,7 +1155,7 @@ pub fn specialize_closures(inout l: L) {
             let mut k = node.n;
             while k > 0 {
                 k = k -% 1;
-                specialize_argument(inout l, f, id, k, in locals);
+                specialize_argument(inout l, f, id, k, in locals, in closures.as_slice());
             }
         }
     }
