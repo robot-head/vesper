@@ -2,7 +2,8 @@
 // published tree, what it refuses from copies of it, and the release rows a
 // lockfile takes from the catalog. The exit status is the verdict.
 use @vesper/loom-calculus::lock_json::{solution_from_json};
-use @vesper/loom-sync::{SyncRequest, sync};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/loom-sync::{SyncRequest, fetch_sources, sync};
 use @vesper/manifest-core::registry_releases::{add_releases, locked_releases};
 
 use self::check::{Report, check, exit_status, new_report};
@@ -12,10 +13,12 @@ use self::serve::{
     FORKED_LOG,
     GROWN_LOG,
     Listener,
+    MISSING_ARCHIVE,
     PUBLISHED,
     UNLOGGED_RECORD,
     UNVOUCHED_RECORD,
     UNWITNESSED_LOG,
+    WRONG_ARCHIVE,
     listen_loopback,
     push_decimal,
     start_server,
@@ -28,6 +31,12 @@ const WRONG_PIN: Str = "00000000000000000000000000000000000000000000000000000000
 // The registry's address as data/ spells it; the run's has its own port.
 const PLACEHOLDER_URL: Str = "http://registry";
 const EXIT_NO_SERVER: u64 = 2;
+// The digests of the registry's source archives.
+const FMT_SOURCE: Str = "2b35bf440f819cbbe13328c2b2a2e16b2214396a7cd6565482c4a13d4a46ece5";
+const YANKED_SOURCE: Str = "61032d7cf24315b95309e914c215c29641863e2cd7c10d35afd9fe476ffebd1c";
+const STR_SOURCE: Str = "916c3dbba691086c245643272e493480b17736d6d4d0ef3a7ace0c8be781e807";
+const SHARD_DIGITS: u64 = 2;
+const BYTE_SLASH: u8 = 47;
 
 const LIB_MANIFEST: Str = "[package]\nname = \"@me/lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = []\n\n[dependencies]\n\"@acme/str\" = { version = \"^1\" }\n";
 
@@ -138,7 +147,8 @@ fn fetch(
     let answer = sync(in request);
     stop_server(pid);
     match answer {
-        Result::Ok(catalog) => {
+        Result::Ok(synced) => {
+            let catalog = synced.catalog;
             let placeholder = bytes_of(in PLACEHOLDER_URL);
             Fetched {
                 ok: true,
@@ -162,6 +172,137 @@ fn accepted(inout report: Report, in what: Str, in got: Fetched) eff [Ffi[StdFs]
 fn refused(inout report: Report, in what: Str, in got: Fetched, in why: Str) eff [Ffi[StdFs]] {
     let ok = !got.ok && contains(in got.text.as_slice(), in why);
     check(inout report, ok, in what, in got.text.as_slice());
+}
+
+// The sample lockfile with @acme/fmt at the yanked 1.2.0.
+fn yanked_lock() -> ChunkSeq[u8] {
+    let lock = bytes_of(in include_str("data/Loom.lock"));
+    let old = bytes_of(in "1.1.0");
+    let yanked = bytes_of(in "1.2.0");
+    let old_source = bytes_of(
+        in "b3v1:source:blob:2b35bf440f819cbbe13328c2b2a2e16b2214396a7cd6565482c4a13d4a46ece5",
+    );
+    let yanked_source = bytes_of(
+        in "b3v1:source:blob:61032d7cf24315b95309e914c215c29641863e2cd7c10d35afd9fe476ffebd1c",
+    );
+    let renamed = replaced(in lock.as_slice(), in old.as_slice(), in yanked.as_slice());
+    let pinned = replaced(
+        in renamed.as_slice(),
+        in old_source.as_slice(),
+        in yanked_source.as_slice(),
+    );
+    pinned
+}
+
+// One fetch of the catalog and then of the sources `lock` holds, into the
+// store numbered `store`. The text is the directories added, one a line.
+fn sources_of(in run: Run, mode: u64, state: u64, store: u64, in lock: Slice[u8]) -> Fetched
+    eff [
+        Ffi[StdFs],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[HostTest]
+    ] {
+    let url = registry_url(run.port);
+    let pid = start_server(run.listener, mode);
+    let mut held = ChunkSeq::new[u8]();
+    held.extend(in lock);
+    let request = SyncRequest {
+        directory: path_of(in run.root.as_slice(), in "app"),
+        manifest: app_manifest(in url.as_slice(), in ROOT_PIN, in PUBLISHED_DEPENDENCIES),
+        lock: held,
+        home: numbered(in run.root.as_slice(), in "state", state),
+    };
+    let got = match sync(in request) {
+        Result::Ok(synced) => {
+            let into = numbered(in run.root.as_slice(), in "store", store);
+            match fetch_sources(
+                in synced.archives.as_slice(),
+                in synced.roots,
+                in into.as_slice(),
+            ) {
+                Result::Ok(added) => {
+                    let mut text = ChunkSeq::new[u8]();
+                    for i in 0..added.len() {
+                        if let Option::Some(directory) = added.try_get(i) {
+                            text.extend(in directory.as_slice());
+                            text.extend(in "\n".as_bytes());
+                        }
+                    }
+                    Fetched { ok: true, text }
+                },
+                Result::Err(message) => Fetched { ok: false, text: message },
+            }
+        },
+        Result::Err(message) => Fetched { ok: false, text: message },
+    };
+    stop_server(pid);
+    got
+}
+
+// The manifest of the unpacked source `digest` in the store numbered `store`,
+// empty when it is not there.
+fn unpacked(in run: Run, store: u64, in digest: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut path = numbered(in run.root.as_slice(), in "store", store);
+    path.extend(in "/sources/".as_bytes());
+    path.extend(in digest.as_bytes()[0..SHARD_DIGITS]);
+    path.push(BYTE_SLASH);
+    path.extend(in digest.as_bytes());
+    path.extend(in "/Loom.toml".as_bytes());
+    handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn source_cases(inout report: Report, in run: Run)
+    eff [
+        Ffi[StdFs],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[HostTest]
+    ] {
+    let lock = bytes_of(in include_str("data/Loom.lock"));
+    let first = sources_of(in run, PUBLISHED, 7, 1, in lock.as_slice());
+    accepted(inout report, in "the locked releases' sources", in first);
+    let fmt = unpacked(in run, 1, in FMT_SOURCE);
+    let right = contains(in fmt.as_slice(), in "version = \"1.1.0\"");
+    check(inout report, right, in "the unpacked @acme/fmt", in fmt.as_slice());
+    let str = unpacked(in run, 1, in STR_SOURCE);
+    let whole = contains(in str.as_slice(), in "name = \"@acme/str\"");
+    check(inout report, whole, in "the unpacked @acme/str", in str.as_slice());
+    // A source the store holds is not asked for again.
+    let again = sources_of(in run, MISSING_ARCHIVE, 7, 1, in lock.as_slice());
+    let kept = again.ok && again.text.is_empty();
+    check(inout report, kept, in "a second fetch of sources", in again.text.as_slice());
+    refused(
+        inout report,
+        in "an archive that is not the signed source",
+        in sources_of(in run, WRONG_ARCHIVE, 8, 2, in lock.as_slice()),
+        in "the archive is not the source the registry signed",
+    );
+    let other = unpacked(in run, 2, in FMT_SOURCE);
+    check(inout report, other.is_empty(), in "nothing is unpacked from it", in other.as_slice());
+    refused(
+        inout report,
+        in "an archive the registry does not serve",
+        in sources_of(in run, MISSING_ARCHIVE, 9, 3, in lock.as_slice()),
+        in "HTTP status 404",
+    );
+    let pinned = yanked_lock();
+    let held = sources_of(in run, PUBLISHED, 10, 4, in pinned.as_slice());
+    accepted(inout report, in "a locked yanked release's source", in held);
+    let yanked = unpacked(in run, 4, in YANKED_SOURCE);
+    let found = contains(in yanked.as_slice(), in "version = \"1.2.0\"");
+    check(inout report, found, in "the unpacked yanked release", in yanked.as_slice());
 }
 
 fn published_cases(inout report: Report, in run: Run)
@@ -201,21 +342,7 @@ fn published_cases(inout report: Report, in run: Run)
         in "the registry has no such package",
     );
     // A yanked release is offered only to a lockfile that holds it.
-    let lock = bytes_of(in include_str("data/Loom.lock"));
-    let old = bytes_of(in "1.1.0");
-    let yanked = bytes_of(in "1.2.0");
-    let old_source = bytes_of(
-        in "b3v1:source:blob:68efc051713f8ac05088774fb2c4a3a52c75259d02bf1020015636b20b94e693",
-    );
-    let yanked_source = bytes_of(
-        in "b3v1:source:blob:da622e33939ec1c45b52cd31a8fa64b6a2191f06d45f9039cf976caf29657273",
-    );
-    let renamed = replaced(in lock.as_slice(), in old.as_slice(), in yanked.as_slice());
-    let pinned = replaced(
-        in renamed.as_slice(),
-        in old_source.as_slice(),
-        in yanked_source.as_slice(),
-    );
+    let pinned = yanked_lock();
     let held = fetch(
         in run,
         PUBLISHED,
@@ -378,7 +505,16 @@ fn lock_cases(inout report: Report) eff [Ffi[StdFs]] {
     check(inout report, added, in "the rows added to a solution", in solved.as_slice());
 }
 
-fn main() -> u64 eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+fn main() -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[HostTest]
+    ] {
     let mut report = new_report();
     lock_cases(inout report);
 
@@ -396,6 +532,7 @@ fn main() -> u64 eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto], Ffi[H
     let run = Run { listener, port: listener.port, root };
     check(inout report, laid, in "the run's directories", in run.root.as_slice());
     published_cases(inout report, in run);
+    source_cases(inout report, in run);
     refusal_cases(inout report, in run);
     remove_tree(in run.root.as_slice());
     exit_status(in report)

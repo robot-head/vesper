@@ -52,6 +52,7 @@ use self::remote::{
     signed_target,
     tlog_message,
 };
+use self::sources::Archive;
 use self::text::{about, about_bytes, copy_of, join, join_text, put, text_of, unhex};
 
 // The most packages one resolution may reach, local ones included.
@@ -217,6 +218,7 @@ fn config(in manifest: Manifest, at: u64) -> Result[RegistryConfig, ChunkSeq[u8]
                     scopes,
                     index_url: copy_of(in found.index_url.as_slice()),
                     tlog_url: copy_of(in found.tlog_url.as_slice()),
+                    cas_url: copy_of(in found.cas_url.as_slice()),
                     root_sha256: copy_of(in found.root_sha256.as_slice()),
                 },
             )
@@ -524,6 +526,17 @@ fn is_pinned(in pins: Slice[Pinned], in record: Record) -> bool {
     false
 }
 
+fn archive_of(in record: Record, in cas_url: Slice[u8]) -> Archive {
+    let mut subject = copy_of(in record.name.as_slice());
+    put(inout subject, " ");
+    subject.extend(in record.vers.as_slice());
+    Archive {
+        subject,
+        cas_url: copy_of(in cas_url),
+        source_id: copy_of(in record.source_id.as_slice()),
+    }
+}
+
 fn pins_of(in lock: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]] {
     if lock.is_empty() {
         return Result::Ok(ChunkSeq::new[Pinned]());
@@ -549,10 +562,18 @@ fn add_locals(inout catalog: ChunkSeq[u8], in locals: Slice[Local]) {
     put(inout catalog, "]}");
 }
 
+// What a sync found: the catalog, and the source archives of the releases the
+// lockfile holds, which `fetch_sources` downloads with the same roots.
+pub struct Synced {
+    pub catalog: ChunkSeq[u8],
+    pub archives: ChunkSeq[Archive],
+    pub roots: Roots,
+}
+
 // The catalog of a manifest: its local packages and every release its
 // registry dependencies can reach, each verified, with a `releases` row that
 // states what was verified.
-pub fn sync(in request: SyncRequest) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
+pub fn sync(in request: SyncRequest) -> Result[Synced, ChunkSeq[u8]]
     eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let json = parse(in request.manifest.as_slice(), in MANIFEST_FILE.as_bytes())?;
     let manifest = read_manifest(in json.as_slice())?;
@@ -613,6 +634,7 @@ pub fn sync(in request: SyncRequest) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
     };
     let mut locked: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut releases: ChunkSeq[Release] = ChunkSeq::new[Release]();
+    let mut archives: ChunkSeq[Archive] = ChunkSeq::new[Archive]();
     for i in 0..served.len() {
         if let Option::Some(package) = served.try_get(i) {
             let held = match trusted_at(in trusted.as_slice(), package.registry) {
@@ -632,6 +654,9 @@ pub fn sync(in request: SyncRequest) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
                         let pinned = is_pinned(in pins.as_slice(), in record);
                         if pinned {
                             locked.push(at);
+                        }
+                        if pinned && !record.tombstone {
+                            archives.push(archive_of(in record, in found.cas_url.as_slice()));
                         }
                         if !record.tombstone && (!record.yanked || pinned) {
                             releases.push(
@@ -654,5 +679,5 @@ pub fn sync(in request: SyncRequest) -> Result[ChunkSeq[u8], ChunkSeq[u8]]
     };
     add_locals(inout catalog, in locals.as_slice());
     add_releases(inout catalog, in releases.as_slice());
-    Result::Ok(catalog)
+    Result::Ok(Synced { catalog, archives, roots })
 }
