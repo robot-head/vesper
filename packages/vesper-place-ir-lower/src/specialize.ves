@@ -906,10 +906,10 @@ copy struct Bound {
     literal: u64,
 }
 
-// The statement of `f` that binds the local `name` to a closure literal, when
-// it is the local's only binding and the body reads the local once. A block
-// of 0 statements stands for none.
-fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound {
+// The statement of `f` that binds the local `name` to an expression of kind
+// `kind`, when it is the local's only binding and the body reads the local
+// once. A block of `NONE64` stands for none.
+fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
     let none = Bound { block: NONE64, item: 0, literal: NONE64 };
     let mut bindings: u64 = 0;
     for i in 0..locals.len() {
@@ -935,7 +935,7 @@ fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound 
         for i in 0..node.n {
             let item = add(node.a, i *% 3);
             let value = l.ast.x(add(item, 2));
-            if l.ast.x(item) != 1 || l.ast.ex(value).kind != X_CLOSURE {
+            if l.ast.x(item) != 1 || l.ast.ex(value).kind != kind {
                 continue;
             }
             let mut state = collecting_names_new();
@@ -946,6 +946,49 @@ fn bound_closure(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32]) -> Bound 
         }
     }
     if uses == 1 { found } else { none }
+}
+
+// Whether the expression `id` comes after statement `item` of the block
+// expression `block`, so it sees what that statement binds.
+fn follows(in l: L, block: u64, item: u64, id: u64) -> bool {
+    let node = l.ast.ex(block);
+    for i in inc(item)..node.n {
+        let value = l.ast.x(add(add(node.a, i *% 3), 2));
+        let nodes = nodes_of(in l, value);
+        if has_node(in nodes, id) {
+            return true;
+        }
+    }
+    if node.b == NONE64 {
+        return false;
+    }
+    let tail = nodes_of(in l, node.b);
+    has_node(in tail, id)
+}
+
+// Rewrites the call at `id` to name its function, where it calls a local that
+// a `let` binds to a function and nothing else reads, and drops the `let`.
+fn resolve_alias(inout l: L, from: FnR, id: u64, in locals: ChunkSeq[u32]) {
+    let node = l.ast.ex(id);
+    let mut callee = l.ast.ex(node.a);
+    if callee.kind != X_NAME || !has_name(in locals, n32(callee.a)) {
+        return;
+    }
+    let statement = bound_value(in l, from, n32(callee.a), in locals, X_NAME);
+    if statement.block == NONE64 || !follows(in l, statement.block, statement.item, id) {
+        return;
+    }
+    let value = l.ast.ex(statement.literal);
+    let function = l.ast.fn_index(n32(value.a));
+    if has_name(in locals, n32(value.a)) || function == NONE64 {
+        return;
+    }
+    if l.ast.function(function).generic_count != 0 {
+        return;
+    }
+    callee.a = value.a;
+    let _ = l.ast.exs.try_set(node.a, callee);
+    remove_statement(inout l.ast, statement.block, statement.item);
 }
 
 fn remove_statement(inout a: Ast, block: u64, item: u64) {
@@ -1000,6 +1043,7 @@ fn specialize_argument(
     in locals: ChunkSeq[u32],
     in closures: Slice[NamedClosure],
 ) {
+    resolve_alias(inout l, from, id, in locals);
     let node = l.ast.ex(id);
     let mut value = call_arg_value(in l, node, k);
     let mut statement = Bound { block: NONE64, item: 0, literal: NONE64 };
@@ -1008,7 +1052,7 @@ fn specialize_argument(
         if first_named(in closures, n32(passed.a)) == NONE64 {
             return;
         }
-        statement = bound_closure(in l, from, n32(passed.a), in locals);
+        statement = bound_value(in l, from, n32(passed.a), in locals, X_CLOSURE);
         value = statement.literal;
     }
     if value == NONE64 {
