@@ -241,10 +241,7 @@ snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
 beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
 shared block. Its `par_map`, `par_filter` and `par_reduce` split a snapshot by
 index into at most eight parts, not by `split` and `concat` of the tree, and take
-pure functions with no effect row. The native build does not compile a generic
-function that takes a function value and is recursive, or whose type argument
-only a closure literal decides
-([#9918](https://github.com/robot-head/vesper/issues/9918)). Also open are
+pure functions with no effect row. Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
