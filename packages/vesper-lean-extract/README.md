@@ -27,12 +27,14 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    Lean must then prove the loop terminates from its branch conditions and
    the comparisons in its `invariant`.
 
-   A function with effects takes this path when it has a loop, names every
-   effect in a closed row and takes no `inout` parameter. Its block
-   definitions are polymorphic in the monad `m`, with one capability per
-   effect, and `decreases` means what it does without effects. A `handle`, a
-   closure or a call through a function value in such a function is refused.
-   A generator's loops are `partial`.
+   A function with effects takes this path when it has a loop and names every
+   effect in a closed row. Its block definitions are polymorphic in the monad
+   `m`, with one capability per effect, and `decreases` means what it does
+   without effects. Where the row can abort, the definitions report the
+   `inout` parameters to the caller's `$sync` before each statement that may,
+   so a handler sees the writes made so far. A `handle`, a closure, a call
+   through a function value or a call that passes `inout` to a function with
+   effects is refused in such a function. A generator's loops are `partial`.
 
    In a function that calls itself the block definitions are `partial`, so
    a measured loop there becomes a definition of its own, as a held loop

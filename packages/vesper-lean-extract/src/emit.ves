@@ -213,6 +213,8 @@ pub struct S {
     monadic: bool,
     explicit_caps: bool,
     sync: bool,
+    // whether `sync` reports the `inout` parameters and not a generator's frame
+    sync_inout: bool,
     frame_slot: u64,
     // the loops written with a termination proof
     plan: LoopPlan,
@@ -439,7 +441,21 @@ fn sync_param(inout builder: B, in types: Types, in env: X, in emitter: S, optio
         builder.arg();
     }
     builder.w(T_ARROW);
-    typ(inout builder, in types, in env, emitter.func.param(0).ty);
+    if emitter.sync_inout {
+        let count = inout_count(in emitter.func);
+        if count > 1 {
+            builder.w(T_PRODUCT);
+            builder.w(count);
+        }
+        for k in 0..emitter.func.params.len() {
+            let param_row = emitter.func.param(k);
+            if param_row.pass == TyPass::Inout {
+                typ(inout builder, in types, in env, param_row.ty);
+            }
+        }
+    } else {
+        typ(inout builder, in types, in env, emitter.func.param(0).ty);
+    }
     let mark = builder.app(1);
     builder.named(in MONAD_PARAM);
     builder.args(mark);
@@ -511,6 +527,21 @@ fn live_count(in emitter: S, block_index: u64) -> u64 {
     count
 }
 
+// Whether every block keeps local `bit`, live or not, for the sync callback to
+// report.
+fn synced(in emitter: S, bit: u64) -> bool {
+    if !emitter.sync_inout {
+        return bit == emitter.frame_slot;
+    }
+    for k in 0..emitter.func.params.len() {
+        let param_row = emitter.func.param(k);
+        if param_row.pass == TyPass::Inout && emitter.func.slot_bit(param_row.name) == bit {
+            return true;
+        }
+    }
+    false
+}
+
 // The next live local of block `block_index` at or after bit `from`, or NONE64.
 fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
     let mut bit = from;
@@ -518,7 +549,7 @@ fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
         if bit >= emitter.func.set_bits {
             return NONE64;
         }
-        if bit == emitter.frame_slot
+        if synced(in emitter, bit)
             || block_has(in emitter.live, block_index, emitter.func.set_words, bit)
         {
             return bit;
@@ -1584,9 +1615,9 @@ fn float_intrinsic(in builder: B, name: u32) -> bool {
         || float_kind_after(in builder, name, in "from_bits_")
 }
 
-// Publish the current frame so the handler observes its writes on abort.
-// Publishes a generator's frame before a statement that may abort, and returns
-// the number of statements written.
+// Publishes a generator's frame, or the `inout` parameters, before a statement
+// that may abort, so that a handler observes the writes made so far. Returns the
+// number of statements written.
 fn sync_frame(inout builder: B, in emitter: S) -> u64 {
     if !emitter.sync {
         return 0;
@@ -1597,8 +1628,23 @@ fn sync_frame(inout builder: B, in emitter: S) -> u64 {
     builder.named(in SYNC);
     builder.args(sync);
     builder.arg();
-    let local = builder.local_symbol(emitter.monadic, emitter.func.param(0).name);
-    builder.sref(local);
+    if !emitter.sync_inout {
+        let local = builder.local_symbol(emitter.monadic, emitter.func.param(0).name);
+        builder.sref(local);
+        return 1;
+    }
+    let count = inout_count(in emitter.func);
+    if count > 1 {
+        builder.w(T_TUPLE);
+        builder.w(count);
+    }
+    for k in 0..emitter.func.params.len() {
+        let param_row = emitter.func.param(k);
+        if param_row.pass == TyPass::Inout {
+            let local = builder.local_symbol(emitter.monadic, param_row.name);
+            builder.sref(local);
+        }
+    }
     1
 }
 
@@ -3424,7 +3470,8 @@ pub fn extract(
     let row = types.row(types.node(func.effects).r2);
     let effects = row.n != 0 || row.tail != 0;
     let generator = generator_row(in builder.names, in types, in env.world, in func);
-    let sync = generator && row_aborts(in types, in env.world, in func);
+    let sync_inout = !fuel && !generator && effects && inout_count(in func) > 0;
+    let sync = (generator || sync_inout) && row_aborts(in types, in env.world, in func);
     let monadic = fuel || effects;
     let mut explicit_caps = false;
     for i in 0..w(row.n) {
@@ -3464,6 +3511,7 @@ pub fn extract(
         monadic,
         explicit_caps,
         sync,
+        sync_inout: sync && sync_inout,
         frame_slot,
         plan,
         unchecked: NONE64,
