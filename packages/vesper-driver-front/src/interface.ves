@@ -10,8 +10,10 @@
 use @vesper-std/fmt::{write_u64};
 // The marks of `unrepresented_exports`' records.
 use @vesper/check-collect::{
+    BLANKET_SUBJECT,
     EXPORT_ADDED,
     EXPORT_ADDED_SIGNATURE,
+    EXPORT_FALLBACK_SIGNATURE,
     EXPORT_HEAP_FREE,
     EXPORT_REPLACED_SIGNATURE,
 };
@@ -378,10 +380,13 @@ struct J {
     depth: u64,
     // Whether each open container has an element yet.
     open: ChunkSeq[u8],
+    // Whether the schema failed to describe something written since this was
+    // last cleared.
+    partial: bool,
 }
 
 fn writer(pretty: bool) -> J {
-    J { r#out: ChunkSeq::new[u8](), pretty, depth: 0, open: ChunkSeq::new[u8]() }
+    J { r#out: ChunkSeq::new[u8](), pretty, depth: 0, open: ChunkSeq::new[u8](), partial: false }
 }
 
 fn newline(inout j.{r#out, depth}: J) {
@@ -633,6 +638,7 @@ fn cmp_path(in b: Slice[u8], p: u64, q: u64) -> i64 {
 // ---------------------------------------------------------- types
 
 fn unsupported_type(inout j: J, in description: Str) {
+    j.partial = true;
     begin_object(inout j);
     member(inout j, "kind", "unsupported");
     member(inout j, "description", in description);
@@ -1208,6 +1214,7 @@ fn signature_bytes(inout j: J, in t: Slice[u8]) {
 }
 
 fn unsupported_bytes(inout j: J, in t: Slice[u8]) {
+    j.partial = true;
     begin_object(inout j);
     member(inout j, "declaration", "unsupported");
     key(inout j, "description");
@@ -1723,6 +1730,8 @@ fn interface_render(
             }
             continue;
         }
+        let written = j.r#out.len();
+        j.partial = false;
         put_declaration(
             inout j,
             in b,
@@ -1732,6 +1741,18 @@ fn interface_render(
             word(in aux.as_slice(), e),
             promises_heap_free(in marks, in pool.as_slice(), item, end -% item),
         );
+        // A declaration the schema cannot describe is compared as written.
+        if j.partial {
+            if let Option::Some(mark) = fallback_of(
+                in marks,
+                in pool.as_slice(),
+                item,
+                end -% item,
+            ) {
+                j.r#out.truncate(written);
+                signature_bytes(inout j, in marks[mark.reason..mark.reason_end]);
+            }
+        }
     }
     end_object(inout j);
     key(inout j, "external_types");
@@ -1828,6 +1849,8 @@ copy struct Mark {
     signature: bool,
     // Says of an export that it does not grow the heap.
     heap_free: bool,
+    // Holds an export's signature for when the schema cannot describe it.
+    fallback: bool,
     name: u64,
     name_end: u64,
     reason: u64,
@@ -1845,7 +1868,34 @@ fn mark_at(in marks: Slice[u8], from: u64) -> Mark {
     let reason = name_end +% 1;
     let reason_end = record_end(in marks, reason);
     let heap_free = tag == wrapping_u64(EXPORT_HEAP_FREE);
-    Mark { added, signature, heap_free, name, name_end, reason, reason_end, next: reason_end +% 1 }
+    let fallback = tag == wrapping_u64(EXPORT_FALLBACK_SIGNATURE);
+    Mark {
+        added,
+        signature,
+        heap_free,
+        fallback,
+        name,
+        name_end,
+        reason,
+        reason_end,
+        next: reason_end +% 1,
+    }
+}
+
+// The fallback signature of export `t[s..s + l]`.
+fn fallback_of(in marks: Slice[u8], in t: Slice[u8], s: u64, l: u64) -> Option[Mark] {
+    let mut at: u64 = 0;
+    while at < marks.len() {
+        let mark = mark_at(in marks, at);
+        if mark.fallback
+            && (mark.name_end -% mark.name) == l
+            && cmp_bytes(in marks, mark.name, l, in t, s, l) == 0
+        {
+            return Option::Some(mark);
+        }
+        at = mark.next;
+    }
+    Option::None
 }
 
 // Whether `marks` says export `t[s..s + l]` does not grow the heap.
@@ -1871,6 +1921,7 @@ fn mark_of(in marks: Slice[u8], in t: Slice[u8], s: u64, l: u64) -> Option[Mark]
         let mark = mark_at(in marks, at);
         if !mark.added
             && !mark.heap_free
+            && !mark.fallback
             && (mark.name_end -% mark.name) == l
             && cmp_bytes(in marks, mark.name, l, in t, s, l) == 0
         {
@@ -1907,7 +1958,20 @@ fn add_marked(
         let name_end = mark.name_end;
         let first = colons(in marks, name, name_end) +% PATH_LENGTH;
         let second = colons(in marks, first, name_end);
-        let public = is_export(in publics, in "".as_bytes(), in marks, first, second -% first)
+        // A conformance for every type has no subject to be public: the
+        // export records it only for a trait a caller can name.
+        let blanket = (second -% first) == BLANKET_SUBJECT.len()
+            && cmp_bytes(
+                in marks,
+                first,
+                second -% first,
+                in BLANKET_SUBJECT.as_bytes(),
+                0,
+                BLANKET_SUBJECT.len(),
+            )
+                == 0;
+        let public = blanket
+            || is_export(in publics, in "".as_bytes(), in marks, first, second -% first)
             || (second < name_end
                 && is_export(
                     in publics,
