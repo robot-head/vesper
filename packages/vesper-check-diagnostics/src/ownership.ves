@@ -1082,20 +1082,23 @@ fn shared_param_site(in ck: Ck, in user: ChunkSeq[u8], site: u64) -> bool {
     false
 }
 
+// Whether parameter `i` is a callback a checked function takes `inout`.
+fn inout_callback_param(in ck: Ck, in user: ChunkSeq[u8], i: u64) -> bool {
+    let p = ck.param(i);
+    p.pass == P_INOUT
+        && p.projections == 0
+        && p.ty != NONE32
+        && marked(in user, wrapping_u32(i))
+        && is_lent_callback_type(in ck, p.ty)
+}
+
 // Whether the parameter declared at `site` is a callback lent `inout`.
 fn inout_callback_site(in ck: Ck, in user: ChunkSeq[u8], site: u64) -> bool {
     if site == NONE64 {
         return false;
     }
     for i in 0..ck.params.len() {
-        let p = ck.param(i);
-        if p.start == site
-            && p.pass == P_INOUT
-            && p.projections == 0
-            && p.ty != NONE32
-            && marked(in user, wrapping_u32(i))
-            && is_lent_callback_type(in ck, p.ty)
-        {
+        if ck.param(i).start == site && inout_callback_param(in ck, in user, i) {
             return true;
         }
     }
@@ -1119,16 +1122,24 @@ fn owned_capture(in ck: Ck, e: Ex, site: u64) -> bool {
     false
 }
 
+// The declaration sites of the callbacks lent `inout`. Found once: asking every
+// name for every parameter is quadratic.
+fn inout_callback_sites(in ck: Ck, in user: ChunkSeq[u8]) -> ChunkSeq[u64] {
+    let mut sites: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ck.params.len() {
+        let site = ck.param(i).start;
+        if site != NONE64 && inout_callback_param(in ck, in user, i) {
+            sites.push(site);
+        }
+    }
+    sites
+}
+
 // A callback parameter passed `inout` is second class (§4.2): the body calls
 // it or lends it on to another `inout` callback parameter, and nothing else.
 fn inout_callback_uses(in ck: Ck, in user: ChunkSeq[u8], inout found: ChunkSeq[FailUnwind]) {
-    let mut any = false;
-    for i in 0..ck.params.len() {
-        if ck.param(i).pass == P_INOUT && inout_callback_site(in ck, in user, ck.param(i).start) {
-            any = true;
-        }
-    }
-    if !any {
+    let sites = inout_callback_sites(in ck, in user);
+    if sites.is_empty() {
         return;
     }
     for i in 0..ck.exs.len() {
@@ -1137,7 +1148,7 @@ fn inout_callback_uses(in ck: Ck, in user: ChunkSeq[u8], inout found: ChunkSeq[F
             continue;
         }
         let site = ex_site(in ck, id);
-        if !inout_callback_site(in ck, in user, site) {
+        if !holds_site(in sites.as_slice(), site) {
             continue;
         }
         let e = ck.ex(id);
@@ -1162,6 +1173,15 @@ fn inout_callback_uses(in ck: Ck, in user: ChunkSeq[u8], inout found: ChunkSeq[F
             use_end: e.end,
         });
     }
+}
+
+fn holds_site(in sites: Slice[u64], site: u64) -> bool {
+    for i in 0..sites.len() {
+        if sites.try_get(i) == Option::Some(site) {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether another argument of the same call, or its receiver, conflicts with
