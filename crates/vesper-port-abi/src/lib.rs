@@ -91,17 +91,12 @@ pub trait Abi: Sized {
     fn get(words: &[u64]) -> Self;
     /// Bytes per element inside a Vesper sequence buffer
     /// (`vesper::seq::elem_bytes`): 1 for `u8`, `i8` and `bool`, 2 for `u16`
-    /// and `i16`, 4 for `u32` and `i32`, and the word size of the value for
-    /// every other type. The sequence helpers check it against
+    /// and `i16`, 4 for `u32`, `i32` and `f32`, and the word size of the value
+    /// for every other type. The sequence helpers check it against
     /// [`Abi::WORDS`] before any raw access (a stride of 1, 2 or 4 needs one
     /// word, any other stride is `WORDS * 8`) and panic on a
     /// mismatch, so a wrong implementation cannot reach out of bounds.
     const STRIDE: usize = Self::WORDS * WORD_BYTES;
-    /// Whether the value is only the low four bytes of its one word, as an
-    /// `f32` is. Vesper stores only those bytes into a sequence slot, so
-    /// sequence reads must not touch the high half (it may be
-    /// uninitialized memory).
-    const LOW_HALF: bool = false;
 }
 
 /// `max(a, b)` in constant context.
@@ -174,12 +169,11 @@ impl Abi for f64 {
 }
 
 /// An `f32` is the low half of its word (the high half is unspecified, so
-/// `get` ignores it), and takes a whole word in a sequence buffer
-/// (`vesper::seq::elem_bytes`): a `[f32]` is copied at the boundary, not
-/// lent in place.
+/// `get` ignores it) and four bytes in a sequence buffer
+/// (`vesper::seq::elem_bytes`), so a `[f32]` is lent in place.
 impl Abi for f32 {
     const WORDS: usize = 1;
-    const LOW_HALF: bool = true;
+    const STRIDE: usize = QUARTER_STRIDE;
     fn put(&self, out: &mut [u64]) {
         out[0] = u64::from(self.to_bits());
     }
@@ -416,7 +410,7 @@ mod tests {
             f32::get(&[0xdead_beef_0000_0000 | u64::from(3.0f32.to_bits())]),
             3.0
         );
-        assert_eq!(<f32 as Abi>::STRIDE, 8);
+        assert_eq!(<f32 as Abi>::STRIDE, 4);
     }
 
     #[test]
