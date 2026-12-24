@@ -123,14 +123,21 @@ use self::module_ir::{
     variant_at,
 };
 use self::module_mapping::{
-    BASE_FIELD,
-    LENGTH_FIELD,
     MAPPING_OPTION_PREFIX,
+    put_mapping_carrier,
     put_mapping_declaration,
     put_mapping_imports,
     put_view_imports,
 };
-use self::module_memory::{CARRIER_INTO, CARRIER_RAW, CARRIER_WRAP, LINK_INTO, LINK_RAW, LINK_WRAP};
+use self::module_memory::{
+    CARRIER_INTO,
+    CARRIER_RAW,
+    CARRIER_SECOND,
+    CARRIER_WRAP,
+    LINK_INTO,
+    LINK_RAW,
+    LINK_WRAP,
+};
 use self::module_target::{SysOs, SysTarget, scalar_name};
 use self::module_wasm::{
     SysImport,
@@ -2170,7 +2177,7 @@ fn put_wire_locals(
 }
 
 // The `extern type` the library gives the resource at `item`.
-fn put_handle_name(
+pub fn put_handle_name(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
     item: u64,
@@ -2235,7 +2242,7 @@ fn put_carrier_import_name(
 }
 
 // Writes `module::<prefix><name>(`, a call of a carrier import.
-fn put_carrier_call(
+pub fn put_carrier_call(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
     item: u64,
@@ -2331,46 +2338,42 @@ fn put_mapping_local(
 }
 
 // The address of each mapping parameter, and the length its function passes
-// for it. A `sink` parameter is taken apart, which consumes it.
-fn put_mapping_locals(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+// for it. A `sink` parameter is read for its length, then consumed.
+fn put_mapping_locals(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
     for index in fun.params.start..fun.params.start +% fun.params.count {
         match passing(in ir, fun, index) {
             Passing::PsMapping => (),
             _ => continue,
         }
         let param = param_at(in ir, index);
+        let item = type_at(in ir, param.ty).item;
         let measured = param.map_length_name.end != 0;
-        if param.mode == SysMode::YmSink {
+        if measured {
             put(inout text_out, "    let ");
-            put_name(
-                inout text_out,
-                in ir,
-                resource_at(in ir, type_at(in ir, param.ty).item).name,
-            );
-            put(inout text_out, " { ");
-            put(inout text_out, BASE_FIELD);
-            put(inout text_out, ": ");
-            put_mapping_local(inout text_out, in ir, param.name, in MAPPING_ADDRESS_SUFFIX);
-            put(inout text_out, ", ");
-            put(inout text_out, LENGTH_FIELD);
-            put(inout text_out, ": ");
-            if measured {
-                put_mapping_local(inout text_out, in ir, param.name, in SIZE_SUFFIX);
-            } else {
-                put(inout text_out, "_");
-            }
-            put(inout text_out, " } = ");
-            put_name(inout text_out, in ir, param.name);
-            put(inout text_out, ";\n");
-        } else {
-            put(inout text_out, "    let ");
-            put_mapping_local(inout text_out, in ir, param.name, in MAPPING_ADDRESS_SUFFIX);
+            put_mapping_local(inout text_out, in ir, param.name, in SIZE_SUFFIX);
             put(inout text_out, " = ");
+            put_carrier_call(inout text_out, in ir, item, in CARRIER_SECOND, in module);
+            put(inout text_out, "in ");
             put_name(inout text_out, in ir, param.name);
-            put(inout text_out, ".");
-            put(inout text_out, BASE_FIELD);
-            put(inout text_out, ";\n");
+            put(inout text_out, ");\n");
         }
+        put(inout text_out, "    let ");
+        put_mapping_local(inout text_out, in ir, param.name, in MAPPING_ADDRESS_SUFFIX);
+        put(inout text_out, " = ");
+        if param.mode == SysMode::YmSink {
+            put_carrier_call(inout text_out, in ir, item, in CARRIER_INTO, in module);
+            put(inout text_out, "sink ");
+        } else {
+            put_carrier_call(inout text_out, in ir, item, in CARRIER_RAW, in module);
+            put(inout text_out, "in ");
+        }
+        put_name(inout text_out, in ir, param.name);
+        put(inout text_out, ");\n");
         if !measured {
             continue;
         }
@@ -2989,6 +2992,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
     }
     for item in 0..ir.resources.len() {
         if resource_at(in ir, item).mapping && uses_resource(in ir, item) {
+            put_mapping_carrier(inout text_out, in ir, item, in module);
             put_view_imports(inout text_out, in ir, item, in module);
         }
     }
@@ -4007,7 +4011,7 @@ fn put_wrapper(
     put_lengths(inout text_out, in ir, fun);
     put_resource_pointees(inout text_out, in ir, fun);
     put_carriers(inout text_out, in ir, fun, in module);
-    put_mapping_locals(inout text_out, in ir, fun);
+    put_mapping_locals(inout text_out, in ir, fun, in module);
     if total {
         put_total_body(inout text_out, in ir, fun, in module);
     } else {
