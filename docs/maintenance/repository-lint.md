@@ -60,6 +60,5 @@ lint-rule, and compiler-diagnostic guidance directly from the CLI:
 Frontend syntax diagnostics in `@vesper/driver-front` also attach targeted
 `help` notes when foreign-language syntax appears near a parse error span (for
 example `<T>` generics, `::<T>` turbofish, `&T`/`&mut T` references, scalar
-`as` casts, or `fn f(mut x: T)` parameter mutability). Checked `L0623` rewrites
-cover `wrapping_shl`/`wrapping_shr` (`<<%`/`>>%`), and `L0621` covers
+`as` casts, or `fn f(mut x: T)` parameter mutability). `L0621` covers
 redundant boolean `if`/`else` returns and boolean `match` expressions.
