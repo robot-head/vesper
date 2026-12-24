@@ -47,6 +47,7 @@ use @vesper/check-diagnostics::match_writes::{
 };
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
+use @vesper/check-diagnostics::profiles::drop_profile_bounds;
 use @vesper/check-diagnostics::source_contracts::contract_erased;
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
@@ -82,6 +83,7 @@ use @vesper/driver::{
     cmd_check,
     cmd_jit,
     exclusive,
+    native_output,
     parse,
     parsed_ok,
     slot_entry,
@@ -291,6 +293,8 @@ pub struct HostSession {
     // package with `.vsys` libraries (`exclusive`) was given.
     command: u32,
     exclusive: bool,
+    // The command hands the source to the native backend (`native_output`).
+    native: bool,
     // The load reports no diagnostics itself: an engine that loads a
     // package (@vesper/test-engine) words them its own way.
     quiet: bool,
@@ -335,6 +339,7 @@ pub fn host_session_new() -> HostSession {
         vsys_target: VSYS_REFERENCE_TARGET,
         inline_vsys: ChunkSeq::new[ChunkSeq[u8]](),
         command: 0,
+        native: false,
         exclusive: false,
         quiet: false,
         first: ChunkSeq::new[u8](),
@@ -461,7 +466,8 @@ impl HostSession {
             fuel,
             include_tests,
             ir_optimize,
-            json
+            json,
+            native
         },
         in record: Slice[u8],
     ) -> bool eff [Ffi[StdEnv]] {
@@ -487,7 +493,8 @@ pub fn dh_open_args(
         fuel,
         include_tests,
         ir_optimize,
-        json
+        json,
+        native
     }: HostSession,
     in args: Args,
 ) -> bool {
@@ -507,6 +514,7 @@ pub fn dh_open_args(
     s.fuel = o.fuel;
     s.command = o.command;
     s.exclusive = exclusive(in o);
+    s.native = native_output(in o);
     true
 }
 
@@ -721,7 +729,7 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
             Option::Some(t) => t,
             Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
         };
-        let parsed = if !s.expansion.is_empty() {
+        let mut parsed = if !s.expansion.is_empty() {
             lower_source(in text.as_str()).ast
         } else {
             match session_ast(in s, in text.as_str()) {
@@ -729,6 +737,11 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
                 Option::None => return declined(inout s, WHY_WORLD_NO_DECLARATIONS),
             }
         };
+        // The native paths read only the entry signature here, and the
+        // backend specializes `IsaProfile` kernels itself.
+        if s.native {
+            drop_profile_bounds(inout parsed);
+        }
         if has_generator(in parsed) {
             // The native build reads only the entry signature here. The
             // package backend lowers and checks the generator bodies.
