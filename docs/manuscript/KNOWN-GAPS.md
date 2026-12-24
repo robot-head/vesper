@@ -82,13 +82,20 @@ that only one module declares, and a module that declares or imports one of the
 hole names uses no holes. A Wasm module that uses holes is unoptimized, and in
 it a function resets the heap only when no argument can hold a hole or a
 callback and it performs no effect but `Fail` and host effects. A `reuse_hole`
-or `open_hole` body, like any closure written at a call for a `sink` function
-parameter, may capture a `Box` or a value that holds one. A native build takes
-such a closure only when the function that receives it cannot fail and calls it,
-or passes it on to a function that does, before it branches, since a closure
-that is never called would not free what it owns. It refuses a closure that
-captures any other value that owns memory, and one bound to a local that
-captures such a value (#9486).
+or `open_hole` body may capture a `Box` or a value that holds one; a native
+build refuses one that captures any other value that owns memory (#9486).
+
+**Closures in native builds.** A native build expands a closure in the function
+that receives it, or, where it cannot, compiles a copy of that function with the
+closure built in. It copies only a function without type parameters that calls
+its function parameter or passes it on to such a function, and that holds no
+closure or handler of its own. It does this for a closure literal written at the
+call, or bound by a `let` that the call alone reads, where no `handle` or closure
+separates the two and nothing writes a `copy` variable the closure captures. It
+refuses any other call with a closure it cannot expand, such as a generic
+function given a closure that captures a struct, and it refuses a value that is
+a named function on one path and a closure on another (#9681).
+
 `@vesper-std/core::fip` is a library arena of lazy catenable lists, separate
 from `lazy` constructors.
 
@@ -270,11 +277,10 @@ by field path, and the explicit capture clause is not parsed. A generic adapter 
 lent to the function that builds it only in a single-file program, where the
 struct is bound by a `let` and only its fields are used; a use of the adapter
 itself is refused (`E0324`), and an adapter cannot hold a closure that
-captures a handler capability. `vesper build` refuses a struct that holds
-a function value in a field. It also refuses a lent closure that
-writes a captured field or aggregate, one that writes from inside another lent
-closure, and a writing closure passed through a function value, all of which
-`vesper run` executes. `FunctionalBehavior` proves properties of
+captures a handler capability. `vesper build` holds in a plain
+`fn` struct field a closure that captures at most three words, each a number or
+`bool` it only reads; a `Box[dyn Fn(..)]` field holds any closure.
+`FunctionalBehavior` proves properties of
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
