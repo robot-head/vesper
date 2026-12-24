@@ -112,6 +112,8 @@ const CHAR_LITERAL_LEN: u64 = 3;
 const ESCAPED_CHAR_LITERAL_LEN: u64 = 4;
 const SEMICOLON: u8 = 59;
 const USE_KEYWORD: Str = "use";
+const IMPL_KEYWORD: Str = "impl";
+const OPEN_BRACE: u8 = 123;
 const AS_KEYWORD: Str = "as";
 const BACKSLASH: u8 = 92;
 const NEWLINE: u8 = 10;
@@ -293,11 +295,40 @@ fn fns_end(in a: Ast, list: u32, from: u64) -> u64 {
     end
 }
 
+// Where the header of the first `impl` at or after `from` ends: its `{`. A
+// header holds no brace.
+fn impl_header_end(in source: Slice[u8], from: u64) -> u64 {
+    let word = IMPL_KEYWORD.as_bytes();
+    let mut at = from;
+    let mut inside_header = false;
+    for guard in from..source.len() {
+        if at >= source.len() {
+            break;
+        }
+        let c = byte_at(in source, at);
+        if c == SLASH && byte_at(in source, at +% 1) == SLASH {
+            at = find_byte(in source, at, source.len(), NEWLINE);
+        } else if ident_byte(c) {
+            let end = identifier_end(in source, at);
+            if end -% at == word.len() && same_bytes(in source, at, in word) {
+                inside_header = true;
+            }
+            at = end;
+        } else {
+            if inside_header && c == OPEN_BRACE {
+                return at;
+            }
+            at = at +% 1;
+        }
+    }
+    source.len()
+}
+
 // Whether a declaration around the source offset `at` declares `name`
 // (`receiver`: `name` is `Self`, which a block with a receiver declares).
 // An `impl` block has no span of its own: it spans from the item before
-// it to the end of its last method.
-fn declared_at(in a: Ast, at: u64, name: u32, receiver: bool) -> bool {
+// it to the end of its last method, or of its header when it has none.
+fn declared_at(in a: Ast, in source: Slice[u8], at: u64, name: u32, receiver: bool) -> bool {
     let mut previous: u64 = 0;
     for i in 0..a.m_items.len() {
         let it = item_at(in a, i);
@@ -323,7 +354,11 @@ fn declared_at(in a: Ast, at: u64, name: u32, receiver: bool) -> bool {
             previous = widen_u64(n.end);
         } else if it.kind == ITEM_IMPL {
             let n = impl_at(in a, it.node);
-            let end = fns_end(in a, n.methods, previous);
+            let end = if list_len(in a, n.methods) == 0 {
+                impl_header_end(in source, previous)
+            } else {
+                fns_end(in a, n.methods, previous)
+            };
             if at >= previous && at < end {
                 if receiver || declares(in a, n.generics, name) {
                     return true;
@@ -752,7 +787,7 @@ fn outside_uses(
             && same_bytes(in source, from, in word)
             && !(bracketed && depth == 0)
             && !(bracketed && !label && !row_argument(in source, from, at))
-            && !declared_at(in items, from, name, receiver)
+            && !declared_at(in items, in source, from, name, receiver)
             && !path_member(in source, from)
             && !declares_member(in items, in source, from)
             && !in_pruned_item(in items, in source, from)
