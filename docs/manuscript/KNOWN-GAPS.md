@@ -364,10 +364,11 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
-replay and attestation gates apply to one source file only. The interface schema
-and the SemVer rules do not cover traits, implementations, trait bounds or
-generator functions, so a package that exports one cannot pass the gate after its
-first release. There is no OIDC or WebAuthn exchange, no `vesper login`, `yank`,
+replay and attestation gates apply to one source file only. `vesper emit --emit
+interface` declines a package with a generator that borrows a parameter, so such
+a package cannot be published. A signature that holds a constant expression is
+not written, so a package that exports one cannot pass the gate after its first
+release. There is no OIDC or WebAuthn exchange, no `vesper login`, `yank`,
 `owner` or `add` command, no registry service and no `[L-RegPublish]`
 implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement

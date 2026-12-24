@@ -4234,6 +4234,18 @@ The closed-field rule below governs source signatures only. Public opaque types 
   $(q_(upright("new")) upright(" effect ") E) prec.curly.eq_(upright("pub")) (q_(upright("old")) upright(" effect ") E)$,
 )
 
+#_infer(
+  "[SV-Signature]",
+  $D in {upright("trait"), upright("conformance"), upright("generator"), upright("bounded declaration")} quad upright("sig")(D_(upright("new"))) = upright("sig")(D_(upright("old")))$,
+  $D_(upright("new")) prec.curly.eq_(upright("pub")) D_(upright("old"))$,
+)
+
+A public trait, a conformance, a generator function and a declaration with a trait bound are compared by $upright("sig")$, the written signature. So is a function, type or effect that the rest of the interface cannot describe, such as a function that takes a function with an effect row or an enum with named payloads. It names generic parameters by position, items by their full path, and ignores the order of methods, associated types, effects and bounds. A conformance signature holds those of its methods, a generator signature holds its parameters, item type, effect row and whether it is linear, and a type signature holds its mode, generic parameters, bounds and fields or variants. Any difference is *Major-breaking*, including an added trait method, because every implementer must write it. Adding a trait, conformance or generator is *Minor-compatible*, and removing one is *Major-breaking*. A conformance for every type is the exception: adding one for a trait that the previous release already had, or for a dependency's trait, is *Major-breaking*, because a caller's own conformance clashes with it. A conformance of a private trait is not part of the interface.
+
+A function that omits `eff` may grow the heap (#link(<ch-12>)[Chapter 13]), so the interface marks each function that does not: one that writes `eff []`, is `@fip`, or is `@realtime` or lists `Realtime` without `Alloc`, and every function of a package whose `capability_ceiling` omits `Alloc`. Dropping the mark is *Major-breaking* under `[SV-EffRow]`, because a caller that may not grow the heap can no longer call the function. Adding it is *Minor-compatible*.
+
+A signature that holds a constant expression, or a projection whose fields have different passing modes, cannot be written. The interface lists that declaration as unsupported, and no version bump certifies a release that has one.
+
 Refinement predicates and pomonoid resource budgets check via Sundance bit-vector implications:
 
 - *`[SV-Refine-Pre]` (Contravariant Preconditions):* Weakening a `where` clause or input refinement ($upright("Valid")_(upright("SMT"))(phi.alt_(upright("old")) arrow.r.double.long phi.alt_(upright("new")))$) is *Minor-compatible*. Strengthening an input refinement is *Major-breaking*, and Sundance's satisfying assignment for $phi.alt_(upright("old")) and not phi.alt_(upright("new"))$ fills in the concrete counterexample literal in `vesper semver`'s broken-caller witness.
@@ -4260,6 +4272,10 @@ Refinement predicates and pomonoid resource budgets check via Sundance bit-vecto
     [Change `sink x: T` to `in x: T` on potentially `linear` `T`], [*Major*], [Leaves linear argument unconsumed at call site, violating *Theorem 2*.],
     [Weaken parameter refinement or tighten `ensures` / `Stack` grade], [*Minor*], [Discharged by `[SV-Refine-Pre]`, `[SV-Refine-Post]`, and `[SV-Grade]` in Sundance.],
     [Strengthen parameter refinement or raise `Region` / `Stack` grade], [*Major*], [Sundance `SAT` model synthesizes concrete broken-caller counterexample.],
+    [Add a public trait, conformance or generator], [*Minor*], [No existing caller or implementer names it.],
+    [Add a conformance for every type to an existing trait], [*Major*], [A caller's own conformance clashes with it.],
+    [Change a declaration compared by its written signature], [*Major*], [`[SV-Signature]` requires equal signatures.],
+    [Let a function that did not grow the heap grow it], [*Major*], [`[SV-EffRow]` breaks callers that declare `eff []`.],
   ),
   kind: table,
 )
