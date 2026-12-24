@@ -318,15 +318,25 @@ effect graph that has no matching code: the checker tests declared effect rows a
 each call, `vesper publish` compares reported effects with `capability_ceiling`,
 and the unused-capability lint takes one union over the whole package.
 
-**Package registry (Chapter 11).** No tool reads a registry. No tool acts on a
-`[registries]` table or a dependency's `registry` key; `vesper check`, `run`,
-`jit`, `build` and `emit` reject a dependency without `path` (`E0115`), and
-`vesper resolve` reads candidates only from a `--catalog` file. No tool fetches a
-sparse index, checks a registry countersignature, verifies transparency-log
-inclusion, reads a C2SP checkpoint or witness cosignature, or applies
-`[L-RegAdmit]`. `Loom.lock` records selected manifests and features, system
-packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
-`effective_capabilities` or `provenance`.
+**Package registry (Chapter 11).** `vesper-fetch`
+(`packages/vesper-tool-fetch`) reads a manifest's `[registries]`, verifies the
+releases its registry dependencies can reach and writes them to a catalog, from
+which `vesper resolve --catalog` selects and records a `releases` row per
+package in `Loom.lock`. These parts of Chapter 11 are missing:
+
+- `vesper resolve`, `check`, `run`, `jit`, `build` and `emit` do not reach a
+  registry. The last five reject a dependency without `path` (`E0115`).
+- No tool downloads a `.vpkg` from `cas_url`, so the source of a registry
+  release is neither compared with its `source_id` nor built.
+- `vesper-fetch` is not among the tools the compiler ships, and it builds on
+  Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
+  Windows bindings.
+- `@vesper/loom-tuf` reads every delegated role of a repository for each target
+  and accepts at most 256 roles, so a registry cannot delegate more packages
+  than that leaves room for.
+- Requests are HTTP/1.1, one at a time.
+- A `releases` row records no builder receipt or `.olean` certificate digest,
+  and no tool verifies either.
 
 `vesper publish` is an offline gate over one source file: it builds no `.vpkg`
 archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
