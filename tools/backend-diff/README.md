@@ -39,8 +39,11 @@ Each finding prints `seed N KIND: ...` and saves the program as
 | `wasm-trap` | the component trapped |
 
 A backend that declines a program as not yet supported is counted, not reported,
-and the other backends are still compared. The last line counts the programs, how
-many had at least two answers, and the declines of each backend. A `run-crash`
+and the other backends are still compared. A package build takes another path
+through the compiler than a build of one file, so when a native or Wasm build
+declines a program the tool builds the same text as a package. The last line
+counts the programs, how many had at least two answers, and the declines of each
+backend. A `run-crash`
 or a `wasm-build` can also come from a checker or lowering gap, so read the
 program before treating it as a wrong answer.
 
@@ -50,15 +53,21 @@ program before treating it as a wrong answer.
 `match`, loops, `ChunkSeq`, `Box` and structs and enums that own one, closures
 (also held in structs), lazy variants, sequences of packed options, effect
 handlers with and without state, `Fail`, `Option` with `?`, fixed arrays and
-128-bit vectors.
+128-bit vectors. It also writes sequences of boxes, generic functions that take
+callbacks, `unbox` and `reuse_hole`, and closures that perform an effect stored
+in struct fields.
 
 - Half the seeds leave out every type that owns a `Box`.
 - Some of the seeds with boxes also use destination holes, writes through
   `Box(inout x)` patterns and lazy variants that own a sequence or a box.
-- Sequences of packed options sit behind structs, because in a function that
-  holds one `vesper check` declines a `for` over a sequence and `unwrap_or` on
-  an option of them ([#9922](https://github.com/robot-head/vesper/issues/9922)).
+- Sequences of packed options sit behind structs.
 - Closure bodies call no generic function. The native build does not infer the
   type of an unannotated closure that calls one.
 - The program size is set by the constants at the top of `src/gen.ves`. Larger
   programs are declined more often.
+- Some of the seeds with boxes keep boxed closures in a sequence. Those leave
+  out `?`, which `vesper check` declines beside a boxed closure
+  ([#10173](https://github.com/robot-head/vesper/issues/10173)).
+- A stored closure of a loop element is called through a function that borrows
+  the element, because `vesper check` refuses the direct call
+  ([#10174](https://github.com/robot-head/vesper/issues/10174)).

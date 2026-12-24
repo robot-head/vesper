@@ -1037,6 +1037,9 @@ pub const ALIAS_PAIR_WORDS: u64 = 2;
 // Marks a captured local (or a closure graph's capture name) that a lent
 // closure writes (§4.2): the closure borrows the caller's variable `inout`.
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// Where a closure call's `inout` parameter name keeps the caller's local it
+// shares, above the name's symbol and marked `CAPTURE_LENT`.
+const LENT_LOCAL_SHIFT: u64 = 32;
 // The mark on an inline call's slot in the plan's builtin list, which the
 // emitter reads to refuse a call the walk and the plan disagree on.
 const INLINE_CALL_SLOT: u64 = 4611686018427387904;
@@ -2093,6 +2096,7 @@ impl Gen {
             field_base = widen_u64(v.fa);
             field_count = widen_u64(v.fc);
         }
+        let tag_width = widen_u64(self.layouts.tag_bytes(l));
         let n = if data {
             self.program.op(inc(i.a))
         } else {
@@ -2217,13 +2221,15 @@ impl Gen {
         let zero_count = extra.len() -% inc(zero_count_at);
         set(inout extra, zero_count_at, zero_count);
         extra.push(tag);
+        extra.push(tag_width);
         extra.extend(in fields.as_slice());
         self.recycle_words(sink covered);
         self.recycle_words(sink fields);
         true
     }
 
-    // Append the enum word count including the tag, then the field offsets.
+    // Append the enum word count including the tag, the tag's bytes, then
+    // the field offsets.
     // A type without an encodable shape writes and returns a zero count.
     fn body_enum_shape(inout self, t: u32, inout r#out: ChunkSeq[u64]) -> u64 {
         let count_at = r#out.len();
@@ -2238,6 +2244,13 @@ impl Gen {
             d,
         );
         let mut ok = l != NONE32 && self.layouts.node(l).kind == L_ENUM;
+        r#out.push(
+            if ok {
+                widen_u64(self.layouts.tag_bytes(l))
+            } else {
+                0
+            }
+        );
         if ok {
             let node = self.layouts.node(l);
             for k in 0..widen_u64(node.n) {
@@ -2252,7 +2265,8 @@ impl Gen {
             }
         }
         self.layouts.reset(mark);
-        let count = r#out.len() -% count_at;
+        // The words appended, less the tag's bytes.
+        let count = r#out.len() -% inc(count_at);
         if !ok || count > MAX_ENUM_WORDS {
             r#out.truncate(inc(count_at));
             return 0;
@@ -3272,10 +3286,18 @@ impl Gen {
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             // Every parameter's type is copy (checked above), so one taken
-            // `sink` passes as one taken `in` does.
+            // `sink` passes as one taken `in` does. An `inout` argument is a
+            // scalar variable of the caller's, which the parameter shares.
             let pass = self.program.op(at);
-            if pass != u64_at(in ch.ppass, add(captured, k)) || pass == PASS_INOUT {
+            if pass != u64_at(in ch.ppass, add(captured, k)) {
                 return false;
+            }
+            if pass == PASS_INOUT {
+                let ty = n32(u64_at(in ch.pty, add(captured, k)));
+                let param_def = default_type(inout self.ctx.types, ty);
+                if !self.inline_scalar_loan(in h, at, param_def) {
+                    return false;
+                }
             }
             if !self.body_operand(in h, inc(at), inout ops) {
                 return false;
@@ -3287,10 +3309,17 @@ impl Gen {
         extra.push(captured);
         extra.push(n);
         for k in 0..ch.params.len() {
-            if k < captured && u64_at(in ch.ppass, k) == PASS_INOUT {
-                extra.push(u64_at(in ch.params, k) | CAPTURE_LENT);
+            let name = u64_at(in ch.params, k);
+            if u64_at(in ch.ppass, k) != PASS_INOUT {
+                extra.push(name);
+            } else if k < captured {
+                extra.push(name | CAPTURE_LENT);
             } else {
-                extra.push(u64_at(in ch.params, k));
+                // The argument's local goes above the name.
+                let at = add(add(i.a, CALL_ARGS), (k -% captured) *% CALL_ARG_WORDS);
+                let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+                let local = self.body_local(in h, root -% 1);
+                extra.push(name | CAPTURE_LENT | (local << LENT_LOCAL_SHIFT));
             }
         }
         // The closure's graph binds the functions its captures were bound to
@@ -6069,6 +6098,7 @@ impl Gen {
             } else if node.kind == L_SENTINEL && v.fc == 0 {
                 o.push(PNODE_TAG);
                 o.push(v.sentinel);
+                o.push(widen_u64(self.layouts.tag_bytes(l)));
             } else if node.kind == L_SENTINEL {
                 o.push(PNODE_PAYLOAD);
                 o.push(widen_u64(node.n) -% 1);
@@ -6081,6 +6111,7 @@ impl Gen {
             } else {
                 o.push(PNODE_TAG);
                 o.push(variant);
+                o.push(widen_u64(self.layouts.tag_bytes(l)));
             }
         } else {
             // A destructuring bind loads each field as `bind_ir` does (an
@@ -10459,6 +10490,7 @@ impl Gen {
             none = self.layouts.lvariant(add(widen_u64(ln.a), none)).sentinel;
         }
         let size = widen_u64(ln.size);
+        let tag_width = widen_u64(self.layouts.tag_bytes(l));
         let mut payload = NONE64;
         if some != NONE64 {
             let v = self.layouts.lvariant(add(widen_u64(ln.a), some));
@@ -10479,6 +10511,7 @@ impl Gen {
         extra.push(size);
         extra.push(some);
         extra.push(none);
+        extra.push(tag_width);
         extra.push(payload);
         extra.push(end);
         extra.push(
@@ -12466,7 +12499,7 @@ impl Gen {
 
     // Whether graph `f` assigns to the local `name` or a field of it, which
     // frees what it held.
-    fn body_written(in self, f: FnRow, name: u64) -> bool {
+    fn body_written(inout self, f: FnRow, name: u64) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
@@ -12831,6 +12864,7 @@ impl Gen {
             return false;
         }
         extra.push(SHAPE_ENUM);
+        extra.push(widen_u64(self.layouts.tag_bytes(l)));
         extra.push(widen_u64(node.n));
         for k in 0..widen_u64(node.n) {
             let v = self.layouts.lvariant(add(widen_u64(node.a), k));

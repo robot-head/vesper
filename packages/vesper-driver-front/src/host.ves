@@ -10,6 +10,7 @@ use @vesper-std/env::var_bytes;
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
 use @vesper/check-collect::{
+    SIGNATURE_NAME_QUOTE,
     TYPING_BOUNDS,
     TYPING_CONFORMANCE,
     TYPING_GENERATOR,
@@ -19,9 +20,11 @@ use @vesper/check-collect::{
     checked_declarations,
     decls_bytes_of,
     has_generator,
+    interface_declarations_of,
     name_text,
     typing_declined,
     typing_declined_with_lowered_generators,
+    unrepresented_exports,
 };
 use @vesper/check-collect::widths::width_source;
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -30,6 +33,7 @@ use @vesper/check-diagnostics::{
     CheckedFields,
     REASON_PUSH_GENERATOR,
     contract_free_module,
+    empty_effect_row,
     has_source_contracts,
     module_above_garbage,
     option_try_module,
@@ -71,6 +75,7 @@ use @vesper/check-lower-input::{
     pact_with_module,
     recheck_pact_run,
     record_checked_effect_arguments,
+    resource_domain_words,
     run_lower_input_package_of,
     run_lowering_lowered_of,
     run_lowering_of,
@@ -106,6 +111,7 @@ use @vesper/ffi-rewrite::{
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vsys::{library_name, parse_library};
 use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -116,6 +122,7 @@ use @vesper/ast::{
     StmtNode,
     TYPE_NAMED,
     ast_clone_in_heap,
+    expr_at,
     find_local_trait_node,
     none,
     type_at,
@@ -160,7 +167,7 @@ use super::{
     value,
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
-use super::interface::{interface_projections, public_interface};
+use super::interface::{interface_projections, marked_interface};
 use super::ir::{IrStatus, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
@@ -273,7 +280,8 @@ pub struct HostSession {
     graph: ChunkSeq[u8],
     packaged: bool,
     retry_package_check: bool,
-    // The check of a source file declined for the Stage 2 typer to answer.
+    // The check of a source file or a package declined for the Stage 2 typer
+    // to answer.
     typer_check: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
@@ -755,18 +763,16 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
                 Option::None => return declined(inout s, WHY_WORLD_NO_DECLARATIONS),
             }
         };
-        // The native paths read only the entry signature here, and the
-        // backend specializes `IsaProfile` kernels itself.
+        // The native paths read only the entry signature here, which needs
+        // no elaboration. The package backend lowers and checks the rest,
+        // generator bodies, trait impls and function objects included, and
+        // specializes `IsaProfile` kernels itself.
         if s.native {
             drop_profile_bounds(inout parsed);
+            s.text = checked_declarations(sink parsed);
+            return PASS_DONE;
         }
         if has_generator(in parsed) {
-            // The native build reads only the entry signature here. The
-            // package backend lowers and checks the generator bodies.
-            if s.command == cmd_build() {
-                s.text = checked_declarations(sink parsed);
-                return PASS_DONE;
-            }
             return declined(inout s, WHY_WORLD_GENERATORS);
         }
         return match decls_bytes_of(in text.as_str(), sink parsed) {
@@ -980,24 +986,38 @@ pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 
 }
 
 fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSeq[u8]] {
-    let text = match session_text(in s) {
-        Option::Some(t) => t,
-        Option::None => return Option::None,
+    // A package with `.vsys` libraries exports the module they lower to, as
+    // the check reads it.
+    let (text, parsed) = if s.vsys {
+        match library_lowering(in s) {
+            Lowering::LowerModule(text, module) => (text, module),
+            _ => return Option::None,
+        }
+    } else {
+        let text = match session_text(in s) {
+            Option::Some(t) => t,
+            Option::None => return Option::None,
+        };
+        let parsed = match session_ast(in s, in text.as_str()) {
+            Option::Some(a) => a,
+            Option::None => return Option::None,
+        };
+        (text, parsed)
     };
-    let parsed = match session_ast(in s, in text.as_str()) {
-        Option::Some(a) => a,
-        Option::None => return Option::None,
-    };
-    if has_generator(in parsed) {
-        return Option::None;
-    }
-    let d = match decls_bytes_of(in text.as_str(), sink parsed) {
+    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
+    let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+    let marks = unrepresented_exports(in parsed, in bounded.as_slice());
+    let d = match interface_declarations_of(in text.as_str(), sink parsed) {
         Option::Some(d) => d,
         Option::None => return Option::None,
     };
     let w = world_of(sink d);
     let input = interface_stream(in w, in package);
-    let joined = public_interface(in input.as_slice(), in s.root_public.as_slice());
+    let joined = marked_interface(
+        in input.as_slice(),
+        in s.root_public.as_slice(),
+        in marks.as_slice(),
+    );
     Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
 }
 
@@ -1051,6 +1071,20 @@ fn written_names(in json: Slice[u8], in package: Slice[u8], in pairs: Slice[u8])
     let mut at: u64 = 0;
     while at < json.len() {
         let byte = json.try_get(at).unwrap_or(0);
+        if byte == SIGNATURE_NAME_QUOTE {
+            // An item's name in a signature: write it in full.
+            let from = at +% 1;
+            let mut to = from;
+            while to < json.len() && json.try_get(to).unwrap_or(0) != SIGNATURE_NAME_QUOTE {
+                to = to +% 1;
+            }
+            match shown_of(in pairs, in json[from..to]) {
+                Option::Some((shown, shown_end)) => r#out.extend(in pairs[shown..shown_end]),
+                Option::None => r#out.extend(in json[from..to]),
+            }
+            at = to +% 1;
+            continue;
+        }
         r#out.push(byte);
         at = at +% 1;
         let kind_at = at +% package.len() +% PATH_SEPARATOR.len();
@@ -1069,16 +1103,31 @@ fn written_names(in json: Slice[u8], in package: Slice[u8], in pairs: Slice[u8])
         if name_end <= name_at {
             continue;
         }
-        let (shown, shown_end) = match shown_of(in pairs, in json[name_at..name_end]) {
-            Option::Some(range) => range,
-            Option::None => continue,
-        };
-        let owner_end = separator_at(in pairs[0..shown_end], shown);
-        r#out.extend(in pairs[shown..owner_end]);
-        r#out.extend(in PATH_SEPARATOR.as_bytes());
-        r#out.extend(in json[kind_at..kind_end]);
-        r#out.extend(in pairs[owner_end..shown_end]);
+        match shown_of(in pairs, in json[name_at..name_end]) {
+            Option::Some((shown, shown_end)) => {
+                let owner_end = separator_at(in pairs[0..shown_end], shown);
+                r#out.extend(in pairs[shown..owner_end]);
+                r#out.extend(in PATH_SEPARATOR.as_bytes());
+                r#out.extend(in json[kind_at..kind_end]);
+                r#out.extend(in pairs[owner_end..shown_end]);
+            },
+            Option::None => r#out.extend(in json[at..name_end]),
+        }
         at = name_end;
+        // A conformance's key names a second item, the trait.
+        while holds_at(in json, at, in PATH_SEPARATOR.as_bytes()) {
+            let from = at +% PATH_SEPARATOR.len();
+            let mut to = from;
+            while name_byte(in json, to) {
+                to = to +% 1;
+            }
+            r#out.extend(in PATH_SEPARATOR.as_bytes());
+            match shown_of(in pairs, in json[from..to]) {
+                Option::Some((shown, shown_end)) => r#out.extend(in pairs[shown..shown_end]),
+                Option::None => r#out.extend(in json[from..to]),
+            }
+            at = to;
+        }
     }
     r#out
 }
@@ -1476,6 +1525,9 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     }
     if let Option::Some(original) = String::from_utf8(in s.original.as_slice()) {
         words.extend(in loop_measure_words(in original.as_str(), in text.as_str()).as_slice());
+    }
+    if s.vsys {
+        words.extend(in resource_domain_words(in resource_domains(in s)).as_slice());
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words.as_slice(), 1);
@@ -2562,6 +2614,8 @@ copy enum GraphText {
     // The ranges of `JoinedSource` that belong to the packages whose
     // `capability_ceiling` omits `Alloc`, as start and end words.
     CappedRanges,
+    // One byte when the root package is one of them, else nothing.
+    RootCapped,
 }
 
 // Stage 2 compiler input has no driver envelope. Keep module indices for
@@ -2612,6 +2666,29 @@ fn capped_ranges(in graph: Slice[u8]) -> ChunkSeq[u64] {
     ranges
 }
 
+// The functions of `a`, by id, whose header writes `eff []`, or all of them
+// when `capped`: the package's `capability_ceiling` omits `Alloc`.
+fn heap_bounded(in text: Str, in a: Ast, capped: bool) -> ChunkSeq[bool] {
+    let source = text.as_bytes();
+    let mut marked = ChunkSeq::new[bool]();
+    for f in a.fns.items.as_slice() {
+        let start = widen_u64(f.start);
+        // A lowered generator's constructor has a body that was not written,
+        // so it begins no later than the header does.
+        let body = if f.body == none() {
+            start
+        } else {
+            widen_u64(expr_at(in a, f.body).start)
+        };
+        let end = if body > start { body } else { widen_u64(f.end) };
+        marked.push(
+            capped
+                || (start < end && end <= source.len() && empty_effect_row(in source[start..end])),
+        );
+    }
+    marked
+}
+
 const MOUNTED_MODULE_SUFFIX: Str = ".vsys";
 
 // Whether a module's file is a mounted `[vsys.<name>]` module, whose path is
@@ -2655,7 +2732,10 @@ fn graph_text_for(
     let mut root_files = ChunkSeq::new[u64]();
     let mut roots: u64 = 0;
     let inspect_root = kind == GraphText::RootDeclarations || kind == GraphText::RootExpansion;
-    if kind == GraphText::RootModules || inspect_root {
+    let lists_roots = kind == GraphText::RootModules
+        || kind == GraphText::RootCapped
+        || inspect_root;
+    if lists_roots {
         root_files.resize(modules, 0);
     }
     let mut compiler = ChunkSeq::new[u8]();
@@ -2668,7 +2748,7 @@ fn graph_text_for(
             let _ = read_range(in input, inout at);
         }
         let module_file = read_word(in input, inout at);
-        if (kind == GraphText::RootModules || inspect_root) && package == 0 && module_file < files {
+        if lists_roots && package == 0 && module_file < files {
             let _ = root_files.try_set(roots, module_file);
             roots = roots +% 1;
         }
@@ -2836,7 +2916,7 @@ fn graph_text_for(
     if inspect_root {
         return result;
     }
-    if kind == GraphText::CappedRanges {
+    if kind == GraphText::CappedRanges || kind == GraphText::RootCapped {
         let mut marked = ChunkSeq::new[bool]();
         marked.resize(files, false);
         // A graph built without the trailing list caps no file.
@@ -2845,6 +2925,15 @@ fn graph_text_for(
             for _ in 0..capped {
                 let _ = marked.try_set(read_word(in graph, inout tail), true);
             }
+        }
+        if kind == GraphText::RootCapped {
+            for file in root_files[0..roots] {
+                if marked.try_get(file) == Option::Some(true) {
+                    result.push(1);
+                    break;
+                }
+            }
+            return result;
         }
         // `JoinedSource` holds each file's text and a line feed.
         let mut offset: u64 = 0;
@@ -2957,7 +3046,8 @@ fn check_package(
         text,
         graph,
         include_tests,
-        retry_package_check
+        retry_package_check,
+        typer_check
     }: HostSession
 ) -> i64 {
     if s.include_tests {
@@ -2969,7 +3059,7 @@ fn check_package(
 }
 
 fn check_joined_package(
-    inout s.{count, explain, fields, text, merged, retry_package_check}: HostSession,
+    inout s.{count, explain, fields, text, merged, retry_package_check, typer_check}: HostSession,
     in joined: Slice[u8],
     in capped: ChunkSeq[u64],
 ) -> i64 {
@@ -2991,6 +3081,7 @@ fn check_joined_package(
         },
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
+            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
@@ -3112,6 +3203,12 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
 // the typer models the borrow a generator holds across its consuming loop.
 pub fn dh_typer_check(in s: HostSession) -> bool {
     s.typer_check && !s.packaged && !s.include_tests
+}
+
+// The same before an interface is exported, of a source file or a package:
+// the export reads the declarations once the typer has accepted them.
+pub fn dh_typer_interface(in s: HostSession) -> bool {
+    s.typer_check && !s.include_tests
 }
 
 pub fn dh_retry_package_check(in s: HostSession) -> bool {
@@ -3707,9 +3804,18 @@ fn library_lowering(in s: HostSession) -> Lowering {
         Option::None => return Lowering::LowerDeclined,
     };
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
-    match String::from_utf8(in joined.as_slice()) {
-        Option::Some(text) => Lowering::LowerModule(text, module),
-        Option::None => Lowering::LowerDeclined,
+    let text = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return Lowering::LowerDeclined,
+    };
+    // The lowering reads a handle by the name of its type, so an alias of one,
+    // such as the name a `sys module` gives a resource, is expanded first.
+    if module.type_aliases.len() == 0 {
+        return Lowering::LowerModule(text, module);
+    }
+    match expand_type_aliases(in module) {
+        AliasExpansion::AliasExpanded(expanded) => Lowering::LowerModule(text, expanded),
+        _ => Lowering::LowerDeclined,
     }
 }
 
@@ -3722,6 +3828,7 @@ fn library_lowering(in s: HostSession) -> Lowering {
 fn vsys_run(
     inout s.{
         retry_package_check,
+        typer_check,
         explain,
         text,
         command,
@@ -3766,6 +3873,7 @@ fn vsys_run(
 fn check_libraries(
     inout s.{
         retry_package_check,
+        typer_check,
         explain,
         text,
         count,
@@ -3832,6 +3940,7 @@ fn check_libraries(
         },
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
+            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
@@ -3855,6 +3964,41 @@ fn check_libraries(
         },
         ForeignDrops::DropsDeclined => declined(inout s, WHY_VSYS_DROPS_DECLINED),
     }
+}
+
+// The bytes that end and indent a line of a library's text.
+const LINE_END: u8 = 10;
+const INDENT_BYTE: u8 = 32;
+
+// The `DOMAIN_DIRECTIVE` lines of the session's library texts, without their
+// indentation and prefix.
+fn resource_domains(in s: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut domains = ChunkSeq::new[ChunkSeq[u8]]();
+    let texts = match session_vsys_sources(in s) {
+        Option::Some(texts) => texts,
+        Option::None => return domains,
+    };
+    let prefix = DOMAIN_DIRECTIVE.as_bytes();
+    for body in texts.as_slice() {
+        let mut start: u64 = 0;
+        for end in 0..body.len() {
+            if body.try_get(end).unwrap_or(0) != LINE_END {
+                continue;
+            }
+            while start < end && body.try_get(start).unwrap_or(0) == INDENT_BYTE {
+                start = start +% 1;
+            }
+            if end -% start > prefix.len()
+                && body.as_slice()[start..(start +% prefix.len())].eq(in prefix)
+            {
+                let mut line = ChunkSeq::new[u8]();
+                line.extend(in body.as_slice()[(start +% prefix.len())..end]);
+                domains.push(sink line);
+            }
+            start = end +% 1;
+        }
+    }
+    domains
 }
 
 // The declarations a standalone file's directives hold.
