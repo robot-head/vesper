@@ -2475,6 +2475,182 @@ pub fn has_generator(in a: Ast) -> bool {
     false
 }
 
+// ------------------------------------------------- interface declarations
+
+// The `WorldDecls` stream an interface export reads. It takes a module with
+// traits, conformances, trait bounds and generators, none of which the world
+// holds: `unrepresented_exports` lists what the export marks as outside its
+// schema.
+pub fn interface_declarations_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
+    if probe.m_model_uses.len() > 0
+        || needs_other_frontend_with_builtins(in source, in probe)
+        || wants_stream_prelude(in probe)
+        || passes_region_argument(in probe)
+    {
+        return Option::None;
+    }
+    Option::Some(checked_declarations(sink probe))
+}
+
+// A record of `unrepresented_exports` is a mark, the export's `kind::name` and
+// the reason, each of the last two ended by NUL.
+pub const EXPORT_ADDED: u8 = b'+';
+pub const EXPORT_REPLACED: u8 = b'=';
+const GENERATOR_REASON: Str = "generator functions are not representable in this interface schema";
+const BOUND_REASON: Str = "trait bounds are not representable in this interface schema";
+const TRAIT_REASON: Str = "trait contracts are not representable in this interface schema";
+const CONFORMANCE_REASON: Str = "conformances are not representable in this interface schema";
+const FN_KIND: Str = "fn::";
+const TYPE_KIND: Str = "type::";
+const EFFECT_KIND: Str = "effect::";
+const TRAIT_KIND: Str = "trait::";
+const MODEL_KIND: Str = "model::";
+const IMPL_KIND: Str = "impl::";
+const MEMBER_SEPARATOR: Str = "::";
+
+fn put_record(inout o: ChunkSeq[u8], mark: u8, in kind: Str, in name: Str, in reason: Str) {
+    o.push(mark);
+    o.extend(in kind.as_bytes());
+    o.extend(in name.as_bytes());
+    o.push(0);
+    o.extend(in reason.as_bytes());
+    o.push(0);
+}
+
+// The name of function `f`: `Type::method` for a method of an `impl`.
+fn exported_fn_name(in a: Ast, f: u32) -> String {
+    let mut name = String::new();
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_IMPL {
+            continue;
+        }
+        let block = impl_node(in a, it.node);
+        for j in 0..list_len(in a, block.methods) {
+            if list_at(in a, block.methods, j) == f {
+                let owner = type_name(in a, block.ty);
+                if owner != none() {
+                    name.push_str(in name_text(in a, owner).as_str());
+                    name.push_str(in MEMBER_SEPARATOR);
+                }
+            }
+        }
+    }
+    name.push_str(in name_text(in a, fn_node(in a, f).name).as_str());
+    name
+}
+
+// Whether function `f` is a lowered generator: it answers its frame.
+fn answers_frame(in a: Ast, f: u32) -> bool {
+    let head = type_name(in a, fn_node(in a, f).result);
+    if head == none() {
+        return false;
+    }
+    let text = name_text(in a, head);
+    starts_with_text(in text.as_bytes(), in GENERATOR_FRAME_PREFIX.as_bytes())
+}
+
+// Marks every lowered generator of the module.
+fn put_generator_records(inout o: ChunkSeq[u8], in a: Ast) {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == I_FN && answers_frame(in a, it.node) {
+            let name = exported_fn_name(in a, it.node);
+            put_record(inout o, EXPORT_REPLACED, in FN_KIND, in name.as_str(), in GENERATOR_REASON);
+        } else if it.kind == I_IMPL {
+            let block = impl_node(in a, it.node);
+            for j in 0..list_len(in a, block.methods) {
+                let method = list_at(in a, block.methods, j);
+                if answers_frame(in a, method) {
+                    let name = exported_fn_name(in a, method);
+                    put_record(
+                        inout o,
+                        EXPORT_REPLACED,
+                        in FN_KIND,
+                        in name.as_str(),
+                        in GENERATOR_REASON,
+                    );
+                }
+            }
+        }
+    }
+}
+
+// The exports of `a` the interface schema cannot describe: generator functions
+// and everything with a trait bound replace their declaration, and traits and
+// conformances are added.
+pub fn unrepresented_exports(in a: Ast) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    put_generator_records(inout o, in a);
+    let shells: ChunkSeq[GeneratorShell] = generator_shells(in a);
+    for i in 0..shells.len() {
+        if let Option::Some(shell) = shells.try_get(i) {
+            let name = exported_fn_name(in a, shell.id);
+            put_record(inout o, EXPORT_REPLACED, in FN_KIND, in name.as_str(), in GENERATOR_REASON);
+        }
+    }
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(bound) = a.bounds.at(widen_u64(word32(in a.m_bounds, i))) {
+            if bound.owner != none() {
+                let name = name_text(in a, bound.owner);
+                put_record(inout o, EXPORT_REPLACED, in FN_KIND, in name.as_str(), in BOUND_REASON);
+                put_record(
+                    inout o,
+                    EXPORT_REPLACED,
+                    in TYPE_KIND,
+                    in name.as_str(),
+                    in BOUND_REASON,
+                );
+                put_record(
+                    inout o,
+                    EXPORT_REPLACED,
+                    in EFFECT_KIND,
+                    in name.as_str(),
+                    in BOUND_REASON,
+                );
+            }
+        }
+    }
+    for i in 0..a.m_items.len() {
+        let id = word32(in a.m_items, i);
+        let it = item_node(in a, id);
+        if it.kind == I_TRAIT {
+            let name = name_text(in a, trait_node(in a, it.node).name);
+            put_record(inout o, EXPORT_ADDED, in TRAIT_KIND, in name.as_str(), in TRAIT_REASON);
+        } else if it.kind == I_CONFORMANCE && !generator_stream_conformance(in a, it.node) {
+            let conf = conf_node(in a, it.node);
+            if conf.model != none() {
+                let name = name_text(in a, conf.model);
+                put_record(
+                    inout o,
+                    EXPORT_ADDED,
+                    in MODEL_KIND,
+                    in name.as_str(),
+                    in CONFORMANCE_REASON,
+                );
+                continue;
+            }
+            let mut name = String::new();
+            let subject = type_name(in a, conf.self_ty);
+            if subject != none() {
+                name.push_str(in name_text(in a, subject).as_str());
+            }
+            name.push_str(in MEMBER_SEPARATOR);
+            if let Option::Some(r) = a.trait_refs.get(idx_from_raw[TraitRefNode](conf.trait_ref)) {
+                name.push_str(in name_text(in a, r.name).as_str());
+            }
+            put_record(
+                inout o,
+                EXPORT_ADDED,
+                in IMPL_KIND,
+                in name.as_str(),
+                in CONFORMANCE_REASON,
+            );
+        }
+    }
+    o
+}
+
 // The symbols that are a string literal's value. The name table holds them
 // beside the names, and a string that spells a generator's name is not one.
 fn string_values(in a: Ast) -> ChunkSeq[bool] {
