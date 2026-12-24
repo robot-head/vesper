@@ -142,12 +142,14 @@ bit-blasting, bounded qualifier inference and loop verification conditions,
 apart from the shipped checker.
 
 The refinement solver covers less than the logic of Section 4.5
-([#9907](https://github.com/robot-head/vesper/issues/9907)). Its terms
-are at most 64 bits wide, so the checker declines `u128` refinements. Its
-proof budget leaves some true bounds undecided, among them some products of two
-variables, and an undecided obligation is rejected. `vesper semver` compares
-constant integer ranges itself, calls no solver and builds no witness from a
-solver model.
+([#9907](https://github.com/robot-head/vesper/issues/9907)). A `u128` or
+`i128` term adds, subtracts, compares and applies bitwise operators, and has
+no circuit for multiplication, division or remainder, so the checker declines
+a refinement that needs one, or that writes a literal past `u64::MAX`. Its
+proof budget leaves some true bounds undecided, among them some products of
+two variables, and an undecided obligation is rejected. `vesper semver`
+compares constant integer ranges itself, calls no solver and builds no witness
+from a solver model.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
