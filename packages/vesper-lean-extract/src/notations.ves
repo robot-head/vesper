@@ -360,6 +360,35 @@ fn is_pass_modifier(in src: Slice[u8], in toks: ChunkSeq[Tok], idx: u64) -> bool
         || tok_is(in src, in toks, idx, in "sink")
 }
 
+// The token after the optional group `$( .. )?` that starts at `at`, if one
+// does. A Lean notation leaves the group out, as a use may.
+fn optional_group_end(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    at: u64,
+    pat_end: u64,
+) -> Option[u64] {
+    if !tok_is(in src, in toks, at, in "$") || !tok_is(in src, in toks, inc(at), in "(") {
+        return Option::None;
+    }
+    let mut depth: u64 = 0;
+    for i in inc(at)..pat_end {
+        if tok_is(in src, in toks, i, in "(") {
+            depth = inc(depth);
+        } else if tok_is(in src, in toks, i, in ")") {
+            depth = depth -% 1;
+            if depth == 0 {
+                let quantifier = inc(i);
+                if quantifier < pat_end && tok_is(in src, in toks, quantifier, in "?") {
+                    return Option::Some(inc(quantifier));
+                }
+                return Option::None;
+            }
+        }
+    }
+    Option::None
+}
+
 fn parse_pattern_items(
     in src: Slice[u8],
     in toks: ChunkSeq[Tok],
@@ -369,6 +398,10 @@ fn parse_pattern_items(
     let mut items = ChunkSeq::new[PatItem]();
     let mut i = pat_start;
     while i < pat_end {
+        if let Option::Some(after) = optional_group_end(in src, in toks, i, pat_end) {
+            i = after;
+            continue;
+        }
         if is_pass_modifier(in src, in toks, i)
             && add(i, 1) < pat_end
             && tok_is(in src, in toks, add(i, 1), in "$")
@@ -1178,6 +1211,20 @@ test {
     fn test_plain_sugar_without_annotation_emits_no_notations() -> bool {
         let src = "// @lean_notation in a comment does not trigger\n/* outer /* inner */ @lean_notation pub sugar hidden: expr { rule (hidden $x:expr) => { $x } } */\npub sugar keep: call { rule (keep!($x:expr)) => { $x } }\n";
         extract_notations_lean(in src).is_none()
+    }
+
+    fn test_optional_groups_are_left_out_of_a_notation() -> bool {
+        let fixed = "@lean_notation\npub sugar pick: expr {\n    rule (pick $a:expr, $b:expr) => {\n        choose($a, $b)\n    }\n}\n";
+        let optional = "@lean_notation\npub sugar pick: expr {\n    rule (pick $a:expr, $b:expr $(,)?) => {\n        choose($a, $b)\n    }\n}\n";
+        let left = extract_notations_bytes_with_import(
+            in fixed.as_bytes(),
+            in "«MyPkg».Funs".as_bytes(),
+        );
+        let right = extract_notations_bytes_with_import(
+            in optional.as_bytes(),
+            in "«MyPkg».Funs".as_bytes(),
+        );
+        contains_str(in left.as_slice(), in "choose") && left.as_slice().eq(in right.as_slice())
     }
 
     fn test_direct_app_and_pipeline_and_ensure_synthesize_notations_lean() -> bool {
