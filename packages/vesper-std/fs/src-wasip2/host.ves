@@ -29,6 +29,7 @@ use self::{
     IoError as HostIoError,
     Reader,
     canonicalize_path,
+    clear_reader,
     close_reader,
     copy,
     create_dir,
@@ -144,9 +145,9 @@ struct HostFsTable {
 
 fn host_table_new() -> HostFsTable {
     HostFsTable {
-        readers: ChunkSeq::new[HostReaderSlot](),
-        writers: ChunkSeq::new[HostWriterSlot](),
-        dirs: ChunkSeq::new[HostDirSlot](),
+        readers: ChunkSeq::with_capacity[HostReaderSlot](64),
+        writers: ChunkSeq::with_capacity[HostWriterSlot](64),
+        dirs: ChunkSeq::with_capacity[HostDirSlot](64),
     }
 }
 
@@ -171,12 +172,31 @@ fn host_open_reader(inout table: HostFsTable, in path: Slice[u8]) -> Result[File
     };
     match opened {
         Result::Ok(reader) => {
-            let token = table.readers.len();
             let fid = match host_read_nofollow(in path, 0) {
                 Result::Ok(o) => o.id,
                 Result::Err(_) => IoFileId { regular: true, size: 0, mtime_s: 0, mtime_ns: 0, dev: 0, ino: 0, perm: 420 },
             };
-            table.readers.push(HostReaderSlot { active: true, reader, id: fid });
+            let mut reuse: Option[u64] = Option::None;
+            for i in 0..table.readers.len() {
+                if let Option::Some(slot) = table.readers.try_get(i) {
+                    if !slot.active {
+                        reuse = Option::Some(i);
+                        break;
+                    }
+                }
+            }
+            let token = match reuse {
+                Option::Some(idx) => {
+                    let updated = HostReaderSlot { active: true, reader, id: fid };
+                    let _ = table.readers.try_set(idx, sink updated);
+                    idx
+                },
+                Option::None => {
+                    let idx = table.readers.len();
+                    table.readers.push(HostReaderSlot { active: true, reader, id: fid });
+                    idx
+                },
+            };
             Result::Ok(file_reader_from_token(token))
         },
         Result::Err(e) => Result::Err(e),
@@ -213,6 +233,7 @@ fn host_close_reader(inout table: HostFsTable, sink reader_handle: FileReader) {
     let slot_id = file_reader_consume(sink reader_handle);
     if let Option::Some(slot) = table.readers.try_get_mut(slot_id) {
         slot.active = false;
+        clear_reader(inout slot.reader);
     }
 }
 
@@ -235,8 +256,27 @@ fn host_open_writer(
     StdFs::vstd_fs_close(sink f);
     let mut saved = ChunkSeq::with_capacity[u8](path.len());
     saved.extend(in path);
-    let token = table.writers.len();
-    table.writers.push(HostWriterSlot { active: true, path: saved });
+    let mut reuse: Option[u64] = Option::None;
+    for i in 0..table.writers.len() {
+        if let Option::Some(slot) = table.writers.try_get(i) {
+            if !slot.active {
+                reuse = Option::Some(i);
+                break;
+            }
+        }
+    }
+    let token = match reuse {
+        Option::Some(idx) => {
+            let updated = HostWriterSlot { active: true, path: saved };
+            let _ = table.writers.try_set(idx, sink updated);
+            idx
+        },
+        Option::None => {
+            let idx = table.writers.len();
+            table.writers.push(HostWriterSlot { active: true, path: saved });
+            idx
+        },
+    };
     Result::Ok(file_writer_from_token(token))
 }
 
@@ -381,8 +421,27 @@ fn host_read_dir(inout table: HostFsTable, in path: Slice[u8]) -> Result[DirEntr
     };
     match listed {
         Result::Ok(entries) => {
-            let token = table.dirs.len();
-            table.dirs.push(HostDirSlot { active: true, entries, at: 0 });
+            let mut reuse: Option[u64] = Option::None;
+            for i in 0..table.dirs.len() {
+                if let Option::Some(slot) = table.dirs.try_get(i) {
+                    if !slot.active {
+                        reuse = Option::Some(i);
+                        break;
+                    }
+                }
+            }
+            let token = match reuse {
+                Option::Some(idx) => {
+                    let updated = HostDirSlot { active: true, entries, at: 0 };
+                    let _ = table.dirs.try_set(idx, sink updated);
+                    idx
+                },
+                Option::None => {
+                    let idx = table.dirs.len();
+                    table.dirs.push(HostDirSlot { active: true, entries, at: 0 });
+                    idx
+                },
+            };
             Result::Ok(dir_entries_from_token(token))
         },
         Result::Err(e) => Result::Err(e),
@@ -571,7 +630,7 @@ pub fn with_host_fs[T: mod affine, e: eff](
         open_reader_nofollow(path, table, resume) => {
             let mut next = table;
             let res = host_open_reader(inout next, in path);
-            resume(res, sink next)
+            resume(sink res, sink next)
         },
         reader_file_id(reader, table, resume) => {
             let slot = file_reader_token(in reader);
@@ -584,7 +643,7 @@ pub fn with_host_fs[T: mod affine, e: eff](
         open_reader(path, table, resume) => {
             let mut next = table;
             let res = host_open_reader(inout next, in path);
-            resume(res, sink next)
+            resume(sink res, sink next)
         },
         read_chunk(reader, dst, table, resume) => {
             let mut next = table;
@@ -599,7 +658,7 @@ pub fn with_host_fs[T: mod affine, e: eff](
         open_writer(path, mode, table, resume) => {
             let mut next = table;
             let res = host_open_writer(inout next, in path, mode);
-            resume(res, sink next)
+            resume(sink res, sink next)
         },
         write_all(writer, src, table, resume) => {
             let res = host_write_all(in table, inout writer, in src);
@@ -620,7 +679,7 @@ pub fn with_host_fs[T: mod affine, e: eff](
         },
         read_nofollow_limit(path, limit, table, resume) => {
             let res = host_read_nofollow(in path, limit);
-            resume(res, sink table)
+            resume(sink res, sink table)
         },
         sync_dir(path, table, resume) => {
             let res = host_sync_dir(in path);
@@ -629,12 +688,12 @@ pub fn with_host_fs[T: mod affine, e: eff](
         read_dir(path, table, resume) => {
             let mut next = table;
             let res = host_read_dir(inout next, in path);
-            resume(res, sink next)
+            resume(sink res, sink next)
         },
         next_entry(entries, table, resume) => {
             let mut next = table;
             let res = host_next_entry(inout next, inout entries);
-            resume(res, sink next)
+            resume(sink res, sink next)
         },
         close_dir(entries, table, resume) => {
             let mut next = table;
@@ -647,7 +706,7 @@ pub fn with_host_fs[T: mod affine, e: eff](
         },
         canonicalize(path, table, resume) => {
             let res: Result[ChunkSeq[u8], EffIoError] = Result::Ok(canonicalize_path(in path));
-            resume(res, sink table)
+            resume(sink res, sink table)
         },
         is_executable(path, table, resume) => resume(is_executable_path(in path), sink table),
         create_dir(path, rec, mode, table, resume) => {
