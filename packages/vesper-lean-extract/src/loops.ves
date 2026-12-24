@@ -1,6 +1,9 @@
 // Loops with a written measure. A loop's header block becomes a definition
 // carrying `termination_by`, with the rest of the loop's body written inside
-// it, so that Lean proves the loop terminates. A loop this does not cover
+// it, so that Lean proves the loop terminates. The comparisons its invariant
+// states become a hypothesis of that proof: the definition tests them, and
+// runs an unchecked `partial` copy of the loop where they do not hold. A loop
+// this does not cover
 // extracts as the `partial` block definitions of any other loop:
 //
 // - the function needs no monad and does not call itself;
@@ -18,12 +21,19 @@ use self::build::B;
 use self::cfg::{Fun, NONE32, NONE64, block_has, fun, pattern_end};
 use self::fn_input::Fns;
 use self::input::{LoopMeasure, Measures};
+use self::ty::spells;
 
 pub const MEASURE_OPEN: Str = "(";
 pub const MEASURE_CLOSE: Str = ")";
 pub const MEASURE_SPACE: Str = " ";
 const MEASURE_NAME_OPEN: Str = "«";
 const MEASURE_NAME_CLOSE: Str = "».toNat";
+// The comparisons Lean spells differently as propositions.
+const SOURCE_EQUALS: Str = "==";
+const LEAN_EQUALS: Str = "=";
+const SOURCE_DIFFERS: Str = "!=";
+const LEAN_DIFFERS: Str = "≠";
+const LEAN_AND: Str = " ∧ ";
 // The spelling of a slot: `$slot<digits>_<name>`.
 const SLOT_PREFIX: Str = "$slot";
 const SLOT_SEPARATOR: u8 = 95;
@@ -36,18 +46,29 @@ const MAX_INLINED_BLOCKS: u64 = 64;
 pub struct LoopPlan {
     // per block: the symbol of its `termination_by` term plus one, or zero
     terms: ChunkSeq[u64],
+    // per block: the symbol of its invariant's condition plus one, or zero
+    conditions: ChunkSeq[u64],
     // per block: whether it is written inside its loop header's definition
     inlined: ChunkSeq[bool],
 }
 
 pub fn empty_plan() -> LoopPlan {
-    LoopPlan { terms: ChunkSeq::new[u64](), inlined: ChunkSeq::new[bool]() }
+    LoopPlan {
+        terms: ChunkSeq::new[u64](),
+        conditions: ChunkSeq::new[u64](),
+        inlined: ChunkSeq::new[bool](),
+    }
 }
 
 impl LoopPlan {
     // The `termination_by` term of loop header `block` plus one, or zero.
     pub fn term_of(in self, block: u64) -> u64 {
         self.terms.try_get(block).unwrap_or(0)
+    }
+
+    // The condition that loop header `block` tests, plus one, or zero.
+    pub fn condition_of(in self, block: u64) -> u64 {
+        self.conditions.try_get(block).unwrap_or(0)
     }
 
     pub fn is_inlined(in self, block: u64) -> bool {
@@ -369,9 +390,56 @@ fn local_named(in builder: B, in func: Fun, source: u32) -> u64 {
     found
 }
 
-// The `termination_by` term of the loop at `header` plus one, or zero when a
-// name in the measure is not an unsigned integer live there.
-fn loop_term(
+// The natural number expression `tokens[start..start+count]` of the loop at
+// `header` in parentheses, or none when a name in it is not an unsigned
+// integer live there.
+fn nat_term(
+    inout builder: B,
+    in types: Types,
+    in func: Fun,
+    in live: ChunkSeq[u64],
+    header: u64,
+    in measures: Measures,
+    start: u64,
+    count: u64,
+) -> Option[ChunkSeq[u8]] {
+    let mut term = ChunkSeq::new[u8]();
+    term.extend(in MEASURE_OPEN.as_bytes());
+    for i in start..add(start, count) {
+        let token = measures.token(i);
+        if i != start {
+            term.extend(in MEASURE_SPACE.as_bytes());
+        }
+        if !token.parameter {
+            if spells(in builder, token.text, in SOURCE_EQUALS) {
+                term.extend(in LEAN_EQUALS.as_bytes());
+            } else if spells(in builder, token.text, in SOURCE_DIFFERS) {
+                term.extend(in LEAN_DIFFERS.as_bytes());
+            } else {
+                builder.names.write(token.text, inout term);
+            }
+            continue;
+        }
+        let bit = local_named(in builder, in func, token.text);
+        if bit == NONE64 || !block_has(in live, header, func.set_words, bit) {
+            return Option::None;
+        }
+        // An unsigned kind is its width, which `UInt64.toNat` and the like
+        // read; 128 bits has no Lean word type.
+        let kind = int_kind(in builder, in types, func.bit_ty(bit));
+        if kind != 8 && kind != 16 && kind != 32 && kind != 64 {
+            return Option::None;
+        }
+        let lean_name = builder.local_symbol(false, u32_at(in func.local_names, bit));
+        put_measure_name(in builder, inout term, lean_name);
+    }
+    term.extend(in MEASURE_CLOSE.as_bytes());
+    Option::Some(term)
+}
+
+// The symbol of the invariant's condition at `header` plus one, or zero when
+// none of its comparisons can be stated there.
+fn condition(
     inout builder: B,
     in types: Types,
     in func: Fun,
@@ -380,32 +448,34 @@ fn loop_term(
     in measures: Measures,
     measure: LoopMeasure,
 ) -> u64 {
-    let mut term = ChunkSeq::new[u8]();
-    term.extend(in MEASURE_OPEN.as_bytes());
-    for i in measure.start..add(measure.start, measure.count) {
-        let token = measures.token(i);
-        if i != measure.start {
-            term.extend(in MEASURE_SPACE.as_bytes());
+    let mut text = ChunkSeq::new[u8]();
+    for i in measure.first_check..add(measure.first_check, measure.check_count) {
+        let check = measures.check(i);
+        let found = nat_term(
+            inout builder,
+            in types,
+            in func,
+            in live,
+            header,
+            in measures,
+            check.start,
+            check.count,
+        );
+        if let Option::Some(conjunct) = found {
+            let join = if text.is_empty() {
+                MEASURE_OPEN
+            } else {
+                LEAN_AND
+            };
+            text.extend(in join.as_bytes());
+            text.extend(in conjunct.as_slice());
         }
-        if !token.parameter {
-            builder.names.write(token.text, inout term);
-            continue;
-        }
-        let bit = local_named(in builder, in func, token.text);
-        if bit == NONE64 || !block_has(in live, header, func.set_words, bit) {
-            return 0;
-        }
-        // An unsigned kind is its width, which `UInt64.toNat` and the like
-        // read; 128 bits has no Lean word type.
-        let kind = int_kind(in builder, in types, func.bit_ty(bit));
-        if kind != 8 && kind != 16 && kind != 32 && kind != 64 {
-            return 0;
-        }
-        let lean_name = builder.local_symbol(false, u32_at(in func.local_names, bit));
-        put_measure_name(in builder, inout term, lean_name);
     }
-    term.extend(in MEASURE_CLOSE.as_bytes());
-    inc(w(builder.names.intern(in term.as_slice())))
+    if text.is_empty() {
+        return 0;
+    }
+    text.extend(in MEASURE_CLOSE.as_bytes());
+    inc(w(builder.names.intern(in text.as_slice())))
 }
 
 // The block of the `n`th loop header, counting from zero.
@@ -459,6 +529,7 @@ pub fn loop_plan(
         }
     }
     plan.terms.resize(count, 0);
+    plan.conditions.resize(count, 0);
     plan.inlined.resize(count, false);
     for measure in written {
         if measure.loops != loops || measure.ordinal >= loops {
@@ -486,7 +557,22 @@ pub fn loop_plan(
         {
             continue;
         }
-        let term = loop_term(
+        let term = nat_term(
+            inout builder,
+            in types,
+            in func,
+            in live,
+            header,
+            in measures,
+            measure.start,
+            measure.count,
+        );
+        let Option::Some(term) = term else {
+            continue;
+        };
+        let symbol = builder.names.intern(in term.as_slice());
+        let _ = plan.terms.try_set(header, inc(w(symbol)));
+        let checked = condition(
             inout builder,
             in types,
             in func,
@@ -495,10 +581,7 @@ pub fn loop_plan(
             in measures,
             measure,
         );
-        if term == 0 {
-            continue;
-        }
-        let _ = plan.terms.try_set(header, term);
+        let _ = plan.conditions.try_set(header, checked);
         for k in 0..count {
             if k != header && body.try_get(k).unwrap_or(false) {
                 let _ = plan.inlined.try_set(k, true);
