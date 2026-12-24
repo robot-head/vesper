@@ -33,6 +33,11 @@
 //   passed as its carrier, and a result is an `Option` of it, which the wrapper
 //   makes after checking the carrier. Only an `Option` takes an error contract,
 //   whose predicate starts with `ret.is_none()`.
+// - A `*const` pointer to a resource or an `Option` of one, taken `in`: C reads
+//   the carrier, the first invalid value for `None`, from a local the wrapper
+//   makes. With `@len_elems(n)` or `@len_bytes(n)` the wrapper takes a `Slice`
+//   and makes a sequence of the carriers, and passes its length as a `Slice`
+//   of integers does.
 // - A `callback` whose parameters are integers or floats and whose result is
 //   one or `Unit`. The wrapper takes a Vesper function and hands it on, so the
 //   caller passes a top-level function. A `nocapture` callback is used only
@@ -177,6 +182,9 @@ const CARRIER_LOCAL: Str = "raw";
 const CARRIER_DROP: Str = "carrier_drop__";
 // A wrapper's local for the carrier it passes for a carried resource.
 const CARRIER_SUFFIX: Str = "__raw";
+// What the `match` and the loop that make a carrier bind.
+const HELD_LOCAL: Str = "held__";
+const ELEMENT_LOCAL: Str = "element__";
 // Starts the name of a wrap import's parameter, before the word `None`
 // stores in an `Option` of the resource.
 const CARRIER_NONE_PREFIX: Str = "none_";
@@ -740,6 +748,10 @@ copy enum Passing {
     PsCStrArray,
     PsPointer,
     PsNullablePointer,
+    // A `*const` pointer to a resource or an `Option` of one.
+    PsResourcePointer,
+    // The same with a length.
+    PsResourceSlice,
     // A pointer to a `c struct`.
     PsStruct,
     // A resource, passed as its handle.
@@ -975,6 +987,19 @@ fn passing(in ir: SysModuleIr, fun: SysFun, index: u64) -> Passing {
             let node = type_at(in ir, target);
             if !borrowed {
                 Passing::PsRefused
+            } else if resource_element(in ir, param.ty) != SYS_NONE {
+                let read = param.mode == SysMode::YmIn
+                    && !nullable
+                    && declared.kind == SysTypeKind::YtPointerConst
+                    && carrier_spelled(in ir, param.ty);
+                let sliced = node.kind == SysTypeKind::YtSlice;
+                if !read || sliced != coupled {
+                    Passing::PsRefused
+                } else if sliced {
+                    Passing::PsResourceSlice
+                } else {
+                    Passing::PsResourcePointer
+                }
             } else if node.kind == SysTypeKind::YtSlice {
                 if coupled && !nullable && element_scalar(in ir, node.inner).is_some() {
                     Passing::PsSlice
@@ -1049,7 +1074,62 @@ fn target_scalar(in ir: SysModuleIr, ty: u64) -> SysScalar {
     if node.kind == SysTypeKind::YtSlice {
         target = node.inner;
     }
+    let item = resource_pointee(in ir, target);
+    if item != SYS_NONE {
+        target = resource_at(in ir, item).ty;
+    }
     type_at(in ir, target).scalar
+}
+
+// The resource the type `ty` is, bare or in an `Option`, when the wrapper can
+// pass it as its carrier, else `SYS_NONE`.
+fn resource_pointee(in ir: SysModuleIr, ty: u64) -> u64 {
+    let mut node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtOption {
+        node = type_at(in ir, node.inner);
+    }
+    if node.kind == SysTypeKind::YtResource
+        && (handle_resource(in ir, node.item) || carried_resource(in ir, node.item))
+    {
+        node.item
+    } else {
+        SYS_NONE
+    }
+}
+
+// The type of the values a pointer of type `ty` reads, each element of a
+// slice, else `SYS_NONE`.
+fn element_type(in ir: SysModuleIr, ty: u64) -> u64 {
+    match pointer_target(in ir, ty) {
+        Option::Some((target, _)) => {
+            let node = type_at(in ir, target);
+            if node.kind == SysTypeKind::YtSlice {
+                node.inner
+            } else {
+                target
+            }
+        },
+        Option::None => SYS_NONE,
+    }
+}
+
+// The resource a pointer of type `ty` reads values of, else `SYS_NONE`.
+fn resource_element(in ir: SysModuleIr, ty: u64) -> u64 {
+    let element = element_type(in ir, ty);
+    if element == SYS_NONE {
+        SYS_NONE
+    } else {
+        resource_pointee(in ir, element)
+    }
+}
+
+// Whether the library can spell what a pointer of type `ty` to a resource
+// reads: its carrier, and a value for `None` of an `Option`.
+fn carrier_spelled(in ir: SysModuleIr, ty: u64) -> bool {
+    let item = resource_element(in ir, ty);
+    let scalar = type_at(in ir, resource_at(in ir, item).ty);
+    let optional = type_at(in ir, element_type(in ir, ty)).kind == SysTypeKind::YtOption;
+    scalar.scalar != SysScalar::YcIsize && (!optional || none_word(in ir, item) != Option::None)
 }
 
 // How many slices take their length from parameter `index`.
@@ -1145,6 +1225,8 @@ fn pointer_call_passes(in ir: SysModuleIr, fun: SysFun, index: u64) -> bool {
     }
     match passing(in ir, fun, index) {
         Passing::PsSlice
+        | Passing::PsResourcePointer
+        | Passing::PsResourceSlice
         | Passing::PsCStr
         | Passing::PsCWStr
         | Passing::PsCStrArray
@@ -1467,6 +1549,8 @@ fn put_library_parameter(
         | Passing::PsCStrArray
         | Passing::PsPointer
         | Passing::PsNullablePointer
+        | Passing::PsResourcePointer
+        | Passing::PsResourceSlice
         | Passing::PsStruct => true,
         _ => false,
     };
@@ -1493,7 +1577,10 @@ fn put_library_parameter(
     put_name(inout text_out, in ir, param.name);
     put(inout text_out, ": ");
     match kind {
-        Passing::PsSlice | Passing::PsPinnedSlice | Passing::PsPinnedPointer => {
+        Passing::PsSlice
+        | Passing::PsResourceSlice
+        | Passing::PsPinnedSlice
+        | Passing::PsPinnedPointer => {
             put(inout text_out, "CData[");
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
             put(inout text_out, "]");
@@ -1512,7 +1599,8 @@ fn put_library_parameter(
         Passing::PsCWStr => put(inout text_out, "CData[u16]"),
         // The strings, each ended by its NUL, in one buffer.
         Passing::PsCStrArray => put(inout text_out, "CStrList"),
-        Passing::PsPointer => put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
+        Passing::PsPointer | Passing::PsResourcePointer =>
+            put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
         Passing::PsNullablePointer => {
             put(inout text_out, "Option[");
             put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
@@ -2494,7 +2582,7 @@ fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
         for j in fun.params.start..fun.params.start +% fun.params.count {
             let node = type_at(in ir, param_at(in ir, j).ty);
             let held = node.kind == SysTypeKind::YtResource || node.kind == SysTypeKind::YtMapping;
-            if held && node.item == item {
+            if held && node.item == item || resource_element(in ir, param_at(in ir, j).ty) == item {
                 return true;
             }
         }
@@ -2838,6 +2926,17 @@ fn put_call(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in mo
             Passing::PsStruct => {
                 put(inout text_out, lend(param));
                 put_wire_local(inout text_out, in ir, param.name);
+            },
+            Passing::PsResourcePointer => {
+                put(inout text_out, "in ");
+                put_carrier_local(inout text_out, in ir, param.name);
+            },
+            Passing::PsResourceSlice => {
+                put(inout text_out, "in ");
+                put_carrier_local(inout text_out, in ir, param.name);
+                put(inout text_out, "[0..");
+                put_carrier_local(inout text_out, in ir, param.name);
+                put(inout text_out, ".len()]");
             },
             Passing::PsPinnedSlice | Passing::PsPinnedPointer => {
                 put(inout text_out, lend(param));
@@ -3432,6 +3531,95 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
 
 // The wrapper of `fun`: a `pub fn` of its name, or for one called through a
 // pointer the `call` method of the pointer type.
+// `R` or `Option[R]`, the type `ty`, as a wrapper spells it: by the mounted
+// name, since the Bridge lowering types a wrapper before aliases expand.
+fn put_resource_type(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in module: Slice[u8],
+) {
+    let optional = type_at(in ir, ty).kind == SysTypeKind::YtOption;
+    if optional {
+        put(inout text_out, "Option[");
+    }
+    put_handle_name(inout text_out, in ir, resource_pointee(in ir, ty), in module);
+    if optional {
+        put(inout text_out, "]");
+    }
+}
+
+// The carrier C reads for the `R` or `Option[R]`, of type `ty`, at `place`.
+fn put_read_carrier(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    ty: u64,
+    in place: ChunkSeq[u8],
+) {
+    if type_at(in ir, ty).kind != SysTypeKind::YtOption {
+        text_out.extend(in place.as_slice());
+        put(inout text_out, ".");
+        put(inout text_out, AS_RAW);
+        put(inout text_out, "()");
+        return;
+    }
+    let item = resource_pointee(in ir, ty);
+    put(inout text_out, "match ");
+    text_out.extend(in place.as_slice());
+    put(inout text_out, " {\n        Option::Some(");
+    put(inout text_out, HELD_LOCAL);
+    put(inout text_out, ") => ");
+    put(inout text_out, HELD_LOCAL);
+    put(inout text_out, ".");
+    put(inout text_out, AS_RAW);
+    put(inout text_out, "(),\n        Option::None => ");
+    let word = SysInt { negative: false, magnitude: none_word(in ir, item).unwrap_or(0) };
+    put_sentinel(inout text_out, word, type_at(in ir, resource_at(in ir, item).ty).scalar);
+    put(inout text_out, ",\n    }");
+}
+
+// Binds what C is given for each pointer to a resource: its carrier, or for a
+// slice a sequence of the carriers.
+fn put_resource_pointees(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
+    for index in fun.params.start..fun.params.start +% fun.params.count {
+        let sliced = match passing(in ir, fun, index) {
+            Passing::PsResourcePointer => false,
+            Passing::PsResourceSlice => true,
+            _ => continue,
+        };
+        let param = param_at(in ir, index);
+        let element = element_type(in ir, param.ty);
+        let scalar = scalar_name(target_scalar(in ir, param.ty));
+        let mut place: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_name(inout place, in ir, param.name);
+        put(inout text_out, if sliced { "    let mut " } else { "    let " });
+        put_carrier_local(inout text_out, in ir, param.name);
+        put(inout text_out, ": ");
+        if !sliced {
+            put(inout text_out, scalar);
+            put(inout text_out, " = ");
+            put_read_carrier(inout text_out, in ir, element, in place);
+            put(inout text_out, ";\n");
+            continue;
+        }
+        put(inout text_out, "ChunkSeq[");
+        put(inout text_out, scalar);
+        put(inout text_out, "] = ChunkSeq::new[");
+        put(inout text_out, scalar);
+        put(inout text_out, "]();\n    for ");
+        put(inout text_out, ELEMENT_LOCAL);
+        put(inout text_out, " in ");
+        text_out.extend(in place.as_slice());
+        put(inout text_out, " {\n        ");
+        put_carrier_local(inout text_out, in ir, param.name);
+        put(inout text_out, ".push(");
+        let mut each: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout each, ELEMENT_LOCAL);
+        put_read_carrier(inout text_out, in ir, element, in each);
+        put(inout text_out, ");\n    }\n");
+    }
+}
+
 fn put_wrapper(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -3476,6 +3664,8 @@ fn put_wrapper(
             | Passing::PsCStr
             | Passing::PsCWStr
             | Passing::PsCStrArray
+            | Passing::PsResourcePointer
+            | Passing::PsResourceSlice
             | Passing::PsPinnedSlice
             | Passing::PsPinnedPointer => put(inout text_out, declared_mode(in ir, fun, j)),
             Passing::PsHandle | Passing::PsValue => put(inout text_out, handle_mode(param)),
@@ -3499,6 +3689,13 @@ fn put_wrapper(
             Passing::PsNullablePointer => {
                 put(inout text_out, "Option[");
                 put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
+                put(inout text_out, "]");
+            },
+            Passing::PsResourcePointer =>
+                put_resource_type(inout text_out, in ir, element_type(in ir, param.ty), in module),
+            Passing::PsResourceSlice => {
+                put(inout text_out, "Slice[");
+                put_resource_type(inout text_out, in ir, element_type(in ir, param.ty), in module);
                 put(inout text_out, "]");
             },
             Passing::PsStruct => put_name(
@@ -3548,6 +3745,7 @@ fn put_wrapper(
     put_c_string_lists(inout text_out, in ir, fun);
     put_pinned_checks(inout text_out, in ir, fun);
     put_lengths(inout text_out, in ir, fun);
+    put_resource_pointees(inout text_out, in ir, fun);
     put_carriers(inout text_out, in ir, fun, in module);
     put_mapping_locals(inout text_out, in ir, fun);
     if total {
