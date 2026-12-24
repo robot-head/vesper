@@ -930,9 +930,11 @@ pub struct L {
     // The module uses destination holes, which write new blocks into old ones
     // (`may_outlive_mark`).
     module_holes: bool,
-    // The module appends blocks through `AppendBuffer` handles
-    // (`appends_blocks`), so it resets no heap mark.
+    // How appends of blocks through `AppendBuffer` handles stay alive
+    // (`plan_appends`): copied into the buffer's arena, or by resetting no
+    // heap mark.
     module_appends: bool,
+    module_arenas: bool,
     cur_fn: Em,
 }
 
@@ -1384,6 +1386,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         heap_movers: ChunkSeq::new[u8](),
         module_holes: false,
         module_appends: false,
+        module_arenas: false,
         cur_fn,
     }
 }
@@ -1444,6 +1447,7 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         heap_movers: copy_seq[u8](in src.heap_movers),
         module_holes: src.module_holes,
         module_appends: src.module_appends,
+        module_arenas: src.module_arenas,
         cur_fn: em_new(plan_inst0(), info0(), false),
     }
 }
@@ -8792,8 +8796,9 @@ impl L {
                 capacity
             };
             let dest = self.dest(dest_val);
+            let per_slot = self.slot_bytes(ty, cap, stride);
             self.cur_fn.code.get(cap);
-            self.cur_fn.code.u64_const(stride);
+            self.cur_fn.code.u64_const(per_slot);
             self.cur_fn.code.op(OP_I64_MUL);
             self.cur_fn.code.i64_const(8);
             self.cur_fn.code.op(OP_I64_ADD);
@@ -8899,7 +8904,8 @@ impl L {
             self.cur_fn.code.i64_const(8);
             self.cur_fn.code.op(OP_I64_ADD);
             self.cur_fn.code.set(grown_addr);
-            self.elem_store(grown_addr, n, stride, val);
+            let stored = self.appended_value(recv_ty, grown, n, val, stride);
+            self.elem_store(grown_addr, n, stride, stored);
             self.bump_len(grown, one);
             self.unit_into(dest_val);
         } else if seq_op == SQ_POP || seq_op == SQ_LAST {
