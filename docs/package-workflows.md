@@ -70,6 +70,7 @@ Packing fails on a symbolic link or special file that is not left out, on a path
 
 ```sh
 vesper build packages/vesper-loom-local -o loom-local --link-search <crypto> --link-search <warp-keys>
+vesper build packages/vesper-tool-confine -o vesper-confine   # Linux; keep it beside the compiler
 loom-local init /tmp/registry
 loom-local publish /tmp/registry path/to/package
 loom-local serve /tmp/registry --port 8787
@@ -78,10 +79,20 @@ loom-local serve /tmp/registry --port 8787
 The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
 
 - `init` makes an empty registry.
-- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`.
+- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
-The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. It refuses a release whose interface the compiler cannot export, among them a package that depends on `@vesper-std/sugar`.
+The tool runs on Linux and macOS, takes one publisher at a time and authenticates nobody. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export, among them a package that depends on `@vesper-std/sugar`.
+
+## Running a program confined
+
+```sh
+vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...
+```
+
+`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
+
+It needs Linux with Landlock on x86-64 or AArch64. It does not bound memory or the number of processes, the program shares the host's kernel, and signals stay inside the confinement only on Linux 6.12 and later.
 
 ## Offline resolution
 
