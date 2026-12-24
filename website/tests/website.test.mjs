@@ -8,6 +8,10 @@ import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
 import { createRunner, formatMode } from '../tour-client.js';
 import { bindFormatting, formattedOffset } from '../editor-format.js';
+import { traceProgram } from '../vesper-trace.js';
+import { hasSimdConstructs, lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from '../compiler-explorer.js';
+import { computeStructLayout } from '../layout-explorer.js';
+import { MACRO_PRESETS, SIMD_PRESET, evaluateProjectionRule } from '../explorers-extra.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
@@ -622,3 +626,150 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
 
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));
 test('browser compiler agrees with the tour regression corpus', () => compareTour(wasm));
+
+test('debugger traces every runnable listing to its documented output and inspects check-only listings', async () => {
+  for (const asset of [
+    'debugger-ui.js', 'vesper-trace.js', 'vesper-parse.js',
+    'vesper-sugar.js', 'vesper-runtime.js', 'vesper-heap.js', 'vesper-builtins.js',
+  ]) {
+    await access(resolve(dist, asset));
+  }
+  const siteJs = await readFile(resolve(dist, 'site.js'), 'utf8');
+  const siteCss = await readFile(resolve(dist, 'site.css'), 'utf8');
+  assert(siteJs.includes('./debugger-ui.js') && siteJs.includes('attachDebugger'));
+  assert(siteCss.includes('.ves-debugger') && siteCss.includes('.dbg-seq-strip'));
+
+  const failures = [];
+  let tracedCount = 0;
+  let inspectedCount = 0;
+  for (const file of pages.keys()) {
+    if (file === referenceFile) continue;
+    for (const { name, expected, program } of listings(file)) {
+      const result = traceProgram(program);
+      if (expected !== undefined) {
+        tracedCount++;
+        if (!result.ok || result.mode !== 'trace' || !result.steps.length || result.output !== expected) {
+          failures.push({ file, name, expected, actual: result.ok ? result.output : result.error });
+        }
+      } else {
+        inspectedCount++;
+        if (!result.ok || !result.declarations) {
+          failures.push({ file, name, expected: 'inspect', actual: result.error });
+        }
+      }
+    }
+  }
+  assert.deepEqual(failures, []);
+  assert(tracedCount >= 170, `Expected >= 170 traced runnable listings, got ${tracedCount}`);
+  assert(inspectedCount >= 20, `Expected >= 20 inspected declaration listings, got ${inspectedCount}`);
+});
+
+test('memory inspector tracks linear moves, disjoint projections, @fip reuse, lazy WHNF, regions, and handlers', () => {
+  const findListing = (page, name) => listings(page).find(x => x.name === name).program;
+
+  // 1. Disjoint slice borrows on ChunkSeq (`disjoint_slices.ves`)
+  const slicesTrace = traceProgram(findListing('borrowing.html', 'disjoint_slices.ves'));
+  assert.equal(slicesTrace.output, '42');
+  assert(slicesTrace.steps.some(st => st.heap.some(h => h.kind === 'ChunkSeq' && h.slices.length === 2)));
+
+  // 2. Disjoint field projections (`deep_projections.ves`)
+  const projTrace = traceProgram(findListing('borrowing.html', 'deep_projections.ves'));
+  assert.equal(projTrace.output, '142');
+  assert(projTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.locks?.['hdr.seq'] === 'inout' && b.locks?.['stats.sent'] === 'inout'))));
+
+  // 3. `out` uninit -> initialized destination & linear `sink` move (`frame_fill.ves`)
+  const outTrace = traceProgram(findListing('functions.html', 'frame_fill.ves'));
+  assert.equal(outTrace.output, '142');
+  assert(outTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.name === 'hdr' && b.status === 'uninit'))));
+  assert(outTrace.steps.some(st => st.frames.some(fr => fr.bindings.some(b => b.name === 'hdr' && b.status === 'live'))));
+
+  // 4. `@fip` in-place Box cell reuse (`fip_tree.ves`)
+  const fipTrace = traceProgram(findListing('data.html', 'fip_tree.ves'));
+  assert.equal(fipTrace.output, '42');
+  assert(fipTrace.steps.some(st => st.heap.some(h => h.kind === 'Box' && h.reusedCount > 0)));
+
+  // 5. In-place `lazy` WHNF forcing (`lazy_catenable_list.ves`)
+  const lazyTrace = traceProgram(findListing('data.html', 'lazy_catenable_list.ves'));
+  assert.equal(lazyTrace.output, '42');
+  assert(lazyTrace.steps.some(st => st.kind === 'lazy'));
+
+  // 6. Scoped region bump arena, checkpoint & rewind (`region_commit_order.ves`)
+  const regTrace = traceProgram(findListing('regions.html', 'region_commit_order.ves'));
+  assert.equal(regTrace.output, '32');
+  assert(regTrace.steps.some(st => st.regions.some(r => r.slots.some(s => s.status === 'rewound'))));
+
+  // 7. Stateful & non-tail algebraic effect handlers (`stateful_entropy.ves`, `resumable_ask.ves`)
+  const effTrace = traceProgram(findListing('effects.html', 'stateful_entropy.ves'));
+  assert.equal(effTrace.output, '42');
+  assert(effTrace.steps.some(st => st.handlers.some(h => h.hasState && h.opsHandled > 0)));
+  assert.equal(traceProgram(findListing('effects.html', 'resumable_ask.ves')).output, '42');
+});
+
+test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory layouts, and projection rules', async () => {
+  for (const asset of ['compiler-explorer.js', 'layout-explorer.js', 'explorers-extra.js', 'explorers-ui.js']) {
+    await access(resolve(dist, asset));
+  }
+  const explorersPage = pages.get('explorers.html');
+  assert(explorersPage, 'Missing built dist/explorers.html');
+  for (const kind of ['macro', 'simd', 'arena', 'projection', 'effects']) {
+    assert(explorersPage.source.includes(`data-explorer="${kind}"`), `Missing ${kind} explorer host`);
+  }
+  assert(pages.get('index.html').source.includes('href="explorers.html"'), 'Missing topbar link to explorers.html');
+
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+
+  // 1. Macro expansion stepper & Stage-2 agreement
+  for (const preset of MACRO_PRESETS) {
+    const tr = traceProgram(preset.code);
+    assert(tr.ok && tr.mode === 'trace', `Macro preset ${preset.id} failed trace: ${tr.error}`);
+    assert(tr.expansionSites.length > 0 && tr.expandedSource.length > 0, `Missing expansion sites on ${preset.id}`);
+    assert(tr.steps.some(s => s.isMacroStep && s.expansionId > 0 && s.expLine > 0), `Expected macro steps on ${preset.id}`);
+    const stage2Run = await interpret({ source: preset.code, mode: 'run' });
+    assert(stage2Run.ok, `Stage-2 run failed on ${preset.id}: ${stage2Run.output}`);
+    assert.equal(tr.output, stage2Run.output, `Output mismatch on macro preset ${preset.id}`);
+    const stage2Expand = await interpret({ source: preset.code, mode: 'expand' });
+    assert(stage2Expand.ok && stage2Expand.output.length > 0, `Stage-2 expand failed on ${preset.id}`);
+  }
+  const hygTrace = traceProgram(MACRO_PRESETS[0].code);
+  assert.equal(hygTrace.output, '42');
+  assert(hygTrace.steps.some(st => st.frames.some(fr => fr.hygienicBindings?.some(hb => hb.name.startsWith('total (hyg#')))));
+  const cbvTrace = traceProgram(MACRO_PRESETS[1].code);
+  assert.equal(cbvTrace.output, '46');
+  assert(cbvTrace.steps.some(st => st.frames.some(fr => fr.hygienicBindings?.some(hb => hb.name.startsWith('$val (arg#')))));
+
+  // 2. SIMD compiler explorer & Codex zero-heap classifier
+  assert(hasSimdConstructs(SIMD_PRESET));
+  const lowered = lowerSimdToTargets(SIMD_PRESET);
+  assert(lowered.hasSimd && lowered.avx2.length >= 6 && lowered.avx2.length === lowered.neon.length && lowered.neon.length === lowered.wasm.length);
+  const sim128 = simulateSimdKernel({ profile: 'Baseline128', needle: 36, maskLo: 0, maskHi: 10, opMode: 'eq_count' });
+  assert.equal(sim128.width, 16);
+  assert.equal(sim128.bits, 128);
+  assert.equal(sim128.hitMask.filter(Boolean).length, 4);
+  const sim256 = simulateSimdKernel({ profile: 'Avx2', needle: 36, maskLo: 0, maskHi: 22, opMode: 'eq_count' });
+  assert.equal(sim256.width, 32);
+  assert.equal(sim256.bits, 256);
+  assert.equal(sim256.hitMask.filter(Boolean).length, 8);
+  const simdTrace = traceProgram(SIMD_PRESET);
+  const dispatchFn = simdTrace.declarations.functions.find(f => f.name === 'scan_dispatch');
+  const badges = classifyFunctionCapabilities(dispatchFn, SIMD_PRESET.split('\n'));
+  assert(badges.some(b => b.label === 'Zero-Alloc (eff [])'));
+
+  // 3. Static struct & wire byte-layout calculations + [T-CallProj] projection matrix
+  const aligned = computeStructLayout(
+    { name: 'P', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32' }] },
+    'struct P { a: u8, b: u64, c: u8, d: u32 }',
+  );
+  assert.equal(aligned.totalSize, 24);
+  assert(aligned.totalPadding > 0);
+  const wireLayout = computeStructLayout(
+    { name: 'W', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64be' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32be' }] },
+    'wire copy struct W { a: u8, b: u64be, c: u8, d: u32be }',
+  );
+  assert.equal(wireLayout.isWire, true);
+  assert.equal(wireLayout.totalSize, 14);
+  assert.equal(wireLayout.totalPadding, 0);
+
+  assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, false).ok, true);
+  assert.equal(evaluateProjectionRule({ path: 'b.net', pass: 'inout' }, { path: 'b.net.rx', pass: 'in' }, false).code, 'E0301');
+  assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, true).code, 'E0402');
+});
