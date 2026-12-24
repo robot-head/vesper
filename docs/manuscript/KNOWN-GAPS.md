@@ -376,9 +376,12 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
 - A registry is written only by `@vesper/loom-publish`, a library that holds it
-  in memory and signs with seeds its caller supplies, for tests. It takes a
-  release's interface from its caller instead of exporting it from the
-  uploaded archive, and it neither yanks nor tombstones a release.
+  in memory and signs with seeds its caller supplies, for tests.
+  `@vesper/loom-replay` publishes into it from the upload alone: the compiler
+  exports the interface `--as-published`, unconfined, against the newest
+  published release that meets each dependency, without backtracking. A release
+  whose interface the compiler cannot export is refused, among them one that
+  depends on `@vesper-std/sugar`. Nothing yanks or tombstones a release.
 
 No tool uploads a package. For a package directory `vesper publish` runs the
 check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
