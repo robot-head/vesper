@@ -36,6 +36,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
+use @vesper/loom-sources::{Pinned, root_releases, selected_release, source_tree};
 use @vesper/preludes::{
     append_buffer_source,
     atomic_box_source,
@@ -474,7 +475,11 @@ fn normalize_dir(in base: Slice[u8], in rel: Slice[u8]) -> ChunkSeq[u8] {
 
 struct DepSpec {
     name: ChunkSeq[u8],
+    // Empty for a dependency without `path`, which the lockfile selects.
     path: ChunkSeq[u8],
+    // The `version` requirement, and whether `optional = true`.
+    requirement: ChunkSeq[u8],
+    optional: bool,
 }
 
 const OBJECT_LIST_END: u8 = 93;
@@ -652,6 +657,9 @@ const MANIFEST_MODULE_PREFIX: Str = "[vsys.";
 const MANIFEST_MODULES_SECTION: u8 = 4;
 const MANIFEST_MODULE_SECTION: u8 = 5;
 const MANIFEST_PATH_KEY: Str = "path";
+const MANIFEST_VERSION_KEY: Str = "version";
+const MANIFEST_OPTIONAL_KEY: Str = "optional";
+const MANIFEST_TRUE: Str = "true";
 const MANIFEST_SOURCES_KEY: Str = "c_sources";
 const MANIFEST_VISIBILITY_KEY: Str = "visibility";
 const MANIFEST_PUBLIC: Str = "pub";
@@ -678,6 +686,23 @@ fn inline_value(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> (u64, 
         }
         at = at +% 1;
     }
+}
+
+// Whether the inline table of `text[start..end]` sets `wanted` to `true`.
+fn inline_flag(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> bool {
+    let key = wanted.len();
+    let mut at = start;
+    while (at +% key) <= end {
+        if eq_bytes(in text[at..(at +% key)], in wanted.as_bytes()) {
+            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
+            if equals < end {
+                let (a, z) = trim_range(in text, equals +% 1, end);
+                return starts_with(in text[a..z], in MANIFEST_TRUE.as_bytes());
+            }
+        }
+        at = at +% 1;
+    }
+    false
 }
 
 fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in path: Slice[u8]) {
@@ -922,13 +947,24 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     push_unique_name(inout dependency_names, in text[da..dz]);
                 }
                 let (pa, pz, found_path) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
+                let (ra, rz, found_version) = inline_value(
+                    in text,
+                    eq +% 1,
+                    lz,
+                    MANIFEST_VERSION_KEY,
+                );
+                let mut dn = ChunkSeq::new[u8]();
+                dn.extend(in text[da..dz]);
+                let mut dp = ChunkSeq::new[u8]();
                 if found_path {
-                    let mut dn = ChunkSeq::new[u8]();
-                    dn.extend(in text[da..dz]);
-                    let mut dp = ChunkSeq::new[u8]();
                     dp.extend(in text[pa..pz]);
-                    deps.push(sink DepSpec { name: dn, path: dp });
                 }
+                let mut requirement = ChunkSeq::new[u8]();
+                if found_version {
+                    requirement.extend(in text[ra..rz]);
+                }
+                let optional = inline_flag(in text, eq +% 1, lz, MANIFEST_OPTIONAL_KEY);
+                deps.push(sink DepSpec { name: dn, path: dp, requirement, optional });
             }
         }
     }
@@ -1080,7 +1116,7 @@ pub struct PackageGraph {
 pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
     let mut packages = ChunkSeq::new[PkgNode]();
     let mut keys = package_keys();
-    match load_pkg_graph(in root_dir, inout keys, inout packages) {
+    match load_pkg_graph(in root_dir, false, inout keys, inout packages) {
         Option::Some(_) => Option::Some(PackageGraph {
             root: normalize_dir(in ".".as_bytes(), in root_dir),
             packages,
@@ -1571,13 +1607,29 @@ fn add_generated_modules(
 struct PackageKeys {
     directories: GraphKeys,
     names: GraphKeys,
+    // The first package read: its directory, whose `Loom.lock` (read at
+    // most once) selects every registry release.
+    root: ChunkSeq[u8],
+    lock_read: bool,
+    locked: ChunkSeq[Pinned],
 }
 
 fn package_keys() -> PackageKeys {
-    PackageKeys { directories: graph_keys(), names: graph_keys() }
+    PackageKeys {
+        directories: graph_keys(),
+        names: graph_keys(),
+        root: ChunkSeq::new[u8](),
+        lock_read: false,
+        locked: ChunkSeq::new[Pinned](),
+    }
 }
 
-fn record_package(inout keys: PackageKeys, index: u64, in dir: Slice[u8], in name: Slice[u8]) {
+fn record_package(
+    inout keys.{directories, names}: PackageKeys,
+    index: u64,
+    in dir: Slice[u8],
+    in name: Slice[u8],
+) {
     keys.directories.index_row(in dir, index);
     keys.names.index_row(in name, index);
 }
@@ -1591,8 +1643,13 @@ fn resolved_deps(in base: Slice[u8], in deps: Slice[DepSpec]) -> ChunkSeq[DepSpe
             Option::Some(d) => {
                 let mut name = ChunkSeq::new[u8]();
                 name.extend(in d.name.as_slice());
-                let path = normalize_dir(in base, in d.path.as_slice());
-                r#out.push(sink DepSpec { name, path });
+                let path = if d.path.is_empty() {
+                    ChunkSeq::new[u8]()
+                } else {
+                    normalize_dir(in base, in d.path.as_slice())
+                };
+                let requirement = copy_bytes_seq(in d.requirement);
+                r#out.push(sink DepSpec { name, path, requirement, optional: d.optional });
             },
             Option::None => {},
         }
@@ -1627,7 +1684,10 @@ fn override_deps(in pkgs: Slice[PkgNode], in name: Slice[u8], inout deps: ChunkS
                         n.extend(in d.name.as_slice());
                         let mut q = ChunkSeq::new[u8]();
                         q.extend(in d.path.as_slice());
-                        deps.push(sink DepSpec { name: n, path: q });
+                        let requirement = copy_bytes_seq(in d.requirement);
+                        deps.push(
+                            sink DepSpec { name: n, path: q, requirement, optional: d.optional },
+                        );
                     },
                     Option::None => {},
                 }
@@ -1637,8 +1697,49 @@ fn override_deps(in pkgs: Slice[PkgNode], in name: Slice[u8], inout deps: ChunkS
     }
 }
 
+// The directory of the release the lockfile selects for `dependency`. Every
+// build has checked the source there against the lockfile (`@vesper/loom-verify`).
+fn registry_directory(
+    in dependency: DepSpec,
+    inout keys.{root, lock_read, locked}: PackageKeys,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !keys.lock_read {
+        keys.lock_read = true;
+        match root_releases(in keys.root.as_slice()) {
+            Result::Ok(releases) => keys.locked = releases,
+            Result::Err(_) => {},
+        }
+    }
+    let found = selected_release(
+        in keys.locked.as_slice(),
+        in dependency.name.as_slice(),
+        in dependency.requirement.as_slice(),
+    );
+    match found {
+        Result::Ok(release) => Option::Some(
+            source_tree(in keys.root.as_slice(), in release.digest.as_slice()),
+        ),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// The directory of a standard package that a registry package names.
+fn standard_directory(in name: Slice[u8], in keys: PackageKeys) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let root = standard_root(in keys.root.as_slice());
+    if root.is_empty() {
+        return Option::None;
+    }
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    Option::Some(join_path(in root.as_slice(), in name[prefix.len()..name.len()]))
+}
+
+// The graph of the package at `root_dir`. A `registry` package names its
+// author's directories in its `path`s, so the lockfile selects all of its
+// dependencies.
 fn load_pkg_graph(
     in root_dir: Slice[u8],
+    registry: bool,
     inout keys: PackageKeys,
     inout pkgs: ChunkSeq[PkgNode],
 ) -> Option[u64] eff [Ffi[StdFs]] {
@@ -1654,6 +1755,10 @@ fn load_pkg_graph(
         return Option::None;
     };
     let manifest = parse_manifest(in mbytes.as_slice());
+    if pkgs.is_empty() {
+        keys.root.clear();
+        keys.root.extend(in norm.as_slice());
+    }
     let mut vsys_paths = ChunkSeq::new[ChunkSeq[u8]]();
     let mut vsys_types = ChunkSeq::new[ChunkSeq[u8]]();
     for vi in 0..manifest.vsys.len() {
@@ -1726,7 +1831,25 @@ fn load_pkg_graph(
         let i = order.try_get(k).unwrap_or(0);
         match deps.try_get(i) {
             Option::Some(d) => {
-                match load_pkg_graph(in d.path.as_slice(), inout keys, inout pkgs) {
+                let selected = registry || d.path.is_empty();
+                if selected && d.optional {
+                    continue;
+                }
+                let standard = registry
+                    && starts_with(in d.name.as_slice(), in STANDARD_PACKAGE_PREFIX.as_bytes());
+                let loaded = if standard {
+                    let directory = standard_directory(in d.name.as_slice(), in keys)?;
+                    load_pkg_graph(in directory.as_slice(), false, inout keys, inout pkgs)
+                } else if selected {
+                    // A release that cannot be read fails the whole graph.
+                    let directory = registry_directory(in d, inout keys)?;
+                    Option::Some(
+                        load_pkg_graph(in directory.as_slice(), true, inout keys, inout pkgs)?,
+                    )
+                } else {
+                    load_pkg_graph(in d.path.as_slice(), false, inout keys, inout pkgs)
+                };
+                match loaded {
                     Option::Some(di) => {
                         let mut dn = ChunkSeq::new[u8]();
                         dn.extend(in d.name.as_slice());
@@ -2388,7 +2511,7 @@ fn standard_dependency(
     if keys.names.find_row(in name) != Option::None {
         return keys.directories.find_row(in norm.as_slice());
     }
-    load_pkg_graph(in norm.as_slice(), inout keys, inout pkgs)
+    load_pkg_graph(in norm.as_slice(), false, inout keys, inout pkgs)
 }
 
 struct StandardRoot {
