@@ -144,12 +144,14 @@ bit-blasting, bounded qualifier inference and loop verification conditions,
 apart from the shipped checker.
 
 The refinement solver covers less than the logic of Section 4.5
-([#9907](https://github.com/robot-head/vesper/issues/9907)). Its terms
-are at most 64 bits wide, so the checker declines `u128` refinements. Its
-proof budget leaves some true bounds undecided, among them some products of two
-variables, and an undecided obligation is rejected. `vesper semver` compares
-constant integer ranges itself, calls no solver and builds no witness from a
-solver model.
+([#9907](https://github.com/robot-head/vesper/issues/9907)). A `u128` or
+`i128` term adds, subtracts, compares and applies bitwise operators, and has
+no circuit for multiplication, division or remainder, so the checker declines
+a refinement that needs one, or that writes a literal past `u64::MAX`. Its
+proof budget leaves some true bounds undecided, among them some products of
+two variables, and an undecided obligation is rejected. `vesper semver`
+compares constant integer ranges itself, calls no solver and builds no witness
+from a solver model.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
@@ -233,7 +235,12 @@ open between the specification and the shipped self-hosted toolchain.
 `@vesper-std/collections::sek` implements that tree as a library. Its
 snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
 beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
-shared block. It has no `par_map`, `par_filter` or `par_reduce` reductions. Also open are
+shared block. Its `par_map`, `par_filter` and `par_reduce` split a snapshot by
+index into at most eight parts, not by `split` and `concat` of the tree, and take
+pure functions with no effect row. The native build does not compile a generic
+function that takes a function value and is recursive, or whose type argument
+only a closure literal decides
+([#9918](https://github.com/robot-head/vesper/issues/9918)). Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
 extrusion in `sugar` expansions (`E0412`), work and span grades across
@@ -332,13 +339,12 @@ sparse index, checks a registry countersignature, verifies transparency-log
 inclusion, reads a C2SP checkpoint or witness cosignature, or applies
 `[L-RegAdmit]`. `Loom.lock` records selected manifests and features, system
 packages and `.vsys` artifacts, and none of `source_blake3`, `interface_mif`,
-`effective_capabilities` or `provenance`. `@vesper/loom-tuf` fetches over plain
-HTTP only, so it cannot reach an `https` registry.
+`effective_capabilities` or `provenance`.
 
-`vesper publish` is an offline gate over one source file: it builds no `.vpkg`
-archive and uploads nothing. There is no OIDC or WebAuthn exchange, no `vesper
-login`, `yank`, `owner` or `add` command, no registry service and no
-`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+No tool uploads a package, and the release gates of `vesper publish` apply to one
+source file only. There is no OIDC or WebAuthn exchange, no `vesper login`,
+`yank`, `owner` or `add` command, no registry service and no `[L-RegPublish]`
+implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
