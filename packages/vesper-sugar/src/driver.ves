@@ -1095,6 +1095,9 @@ fn empty_surface() -> P {
 const DW: u64 = 14;
 const RULE_SPACED_BRACE: u64 = 9;
 const RW: u64 = 10;
+// The field of a `Reg.defs` row that names the definition's import (`NONE` for
+// one the module declares).
+const DEF_IMPORT: u64 = 13;
 
 struct Reg {
     scratch: WorkVectors,
@@ -1514,11 +1517,13 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
                 cat_range(inout message, in registry.pool, key_first, add(key_first, key_len));
                 message.push(96);
                 let rule = def_rule(in registry, id, 0);
-                let diagnostic = diag_seq(
-                    in message,
-                    rf(in registry, rule, 6),
-                    rf(in registry, rule, 7),
-                );
+                // An imported rule's span is not in this module's text.
+                let (start, end) = if df(in registry, id, DEF_IMPORT) == NONE {
+                    (rf(in registry, rule, 6), rf(in registry, rule, 7))
+                } else {
+                    (0, 0)
+                };
+                let diagnostic = diag_seq(in message, start, end);
                 return_vector[u8](inout registry.scratch.bytes, sink message);
                 return diagnostic;
             }
@@ -3106,12 +3111,14 @@ fn mapped_diag(in state: St, in parsed: Parsed, i: u64, with_related: bool) -> D
         }
         region = sub(region, 1);
         if rg(in state, region, 0) <= start && start <= rg(in state, region, 1) {
-            related(
-                inout result,
-                rg(in state, region, 9),
-                rg(in state, region, 10),
-                in "expanded from this sugar rule",
-            );
+            if rg(in state, region, 11) == NONE {
+                related(
+                    inout result,
+                    rg(in state, region, 9),
+                    rg(in state, region, 10),
+                    in "expanded from this sugar rule",
+                );
+            }
             break;
         }
     }
@@ -3500,10 +3507,15 @@ fn step_msg(
     orig_end: u64,
     rule_start: u64,
     rule_end: u64,
+    local: bool,
     in label: Str,
 ) -> Step {
     let mut result = diag_seq(in msg, orig_start, orig_end);
-    related(inout result, rule_start, rule_end, in label);
+    // A rule's span is an offset into the text that declares it, so only a
+    // rule of this module can be pointed at.
+    if local {
+        related(inout result, rule_start, rule_end, in label);
+    }
     step_err(sink result)
 }
 
@@ -3580,6 +3592,7 @@ fn expand_call(
             orig_end,
             rf(in registry, first_rule, 6),
             rf(in registry, first_rule, 7),
+            df(in registry, def, DEF_IMPORT) == NONE,
             in "declared by this rule",
         );
     }
@@ -3684,6 +3697,7 @@ fn expand_call(
                 orig_end,
                 rf(in registry, rule, 6),
                 rf(in registry, rule, 7),
+                df(in registry, def, DEF_IMPORT) == NONE,
                 in "while matching this sugar rule",
             );
             return_vector[u8](inout edits.scratch.bytes, sink message);
@@ -3710,6 +3724,7 @@ fn expand_call(
             orig_end,
             rf(in registry, first_rule, 6),
             rf(in registry, first_rule, 7),
+            df(in registry, def, DEF_IMPORT) == NONE,
             in "candidate sugar rule",
         );
     }
@@ -3797,7 +3812,7 @@ fn expand_call(
     }
     let (head_start, head_end) = head_range(in cst, node);
     for region in 0..nregs(in state) {
-        if rg(in state, region, 11) != df(in registry, def, 13) {
+        if rg(in state, region, 11) != df(in registry, def, DEF_IMPORT) {
             continue;
         }
         if rg(in state, region, 9) == rf(in registry, rule, 6)
@@ -3821,12 +3836,14 @@ fn expand_call(
                     orig_start,
                     orig_end,
                 );
-                related(
-                    inout err,
-                    rf(in registry, rule, 6),
-                    rf(in registry, rule, 7),
-                    in "this rule occurs earlier in the same expansion",
-                );
+                if df(in registry, def, DEF_IMPORT) == NONE {
+                    related(
+                        inout err,
+                        rf(in registry, rule, 6),
+                        rf(in registry, rule, 7),
+                        in "this rule occurs earlier in the same expansion",
+                    );
+                }
                 return step_err(sink err);
             }
         }
@@ -3844,6 +3861,7 @@ fn expand_call(
             orig_end,
             rf(in registry, rule, 6),
             rf(in registry, rule, 7),
+            df(in registry, def, DEF_IMPORT) == NONE,
             in "in this sugar template",
         );
     }
@@ -3855,6 +3873,7 @@ fn expand_call(
             orig_end,
             rf(in registry, rule, 6),
             rf(in registry, rule, 7),
+            df(in registry, def, DEF_IMPORT) == NONE,
             in "in this sugar template",
         );
     }
@@ -3867,6 +3886,7 @@ fn expand_call(
                 orig_end,
                 rf(in registry, rule, 6),
                 rf(in registry, rule, 7),
+                df(in registry, def, DEF_IMPORT) == NONE,
                 in "in this pattern template",
             );
         }
@@ -3901,6 +3921,7 @@ fn expand_call(
             orig_end,
             rf(in registry, rule, 6),
             rf(in registry, rule, 7),
+            df(in registry, def, DEF_IMPORT) == NONE,
             in "in this scope template",
         );
     }
@@ -4024,7 +4045,7 @@ fn expand_call(
     edits.rows.push(origin_count);
     edits.rows.push(orig_start);
     edits.rows.push(orig_end);
-    edits.rows.push(df(in registry, def, 13));
+    edits.rows.push(df(in registry, def, DEF_IMPORT));
     skip_to = end;
     step_ok()
 }
@@ -5857,6 +5878,72 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
     Option::Some(free)
 }
 
+const NAME_LOWER_A: u8 = 97;
+const NAME_LOWER_Z: u8 = 122;
+const NAME_UPPER_A: u8 = 65;
+const NAME_UPPER_Z: u8 = 90;
+const NAME_DIGIT_0: u8 = 48;
+const NAME_DIGIT_9: u8 = 57;
+const NAME_UNDERSCORE: u8 = 95;
+
+fn is_name_byte(c: u8) -> bool {
+    (c >= NAME_LOWER_A && c <= NAME_LOWER_Z)
+        || (c >= NAME_UPPER_A && c <= NAME_UPPER_Z)
+        || (c >= NAME_DIGIT_0 && c <= NAME_DIGIT_9)
+        || c == NAME_UNDERSCORE
+}
+
+// The distinct names written in `holes` (start and end pairs into `text`), as
+// start and end pairs into `text`. A type node has no span of its own, so the
+// name pass reads these to tell a type the caller wrote in a hole from one the
+// sugar's template names.
+pub fn hole_names(in text: Slice[u8], in holes: Slice[u64]) -> ChunkSeq[u64] {
+    let mut names = ChunkSeq::new[u64]();
+    for h in 0..(holes.len() / 2) {
+        let mut i = holes.try_get(h *% 2).unwrap_or(0);
+        let end = holes.try_get(h *% 2 +% 1).unwrap_or(0);
+        loop {
+            if i >= end {
+                break;
+            }
+            if !is_name_byte(text.try_get(i).unwrap_or(0)) {
+                i = i +% 1;
+                continue;
+            }
+            let start = i;
+            loop {
+                i = i +% 1;
+                if i >= end || !is_name_byte(text.try_get(i).unwrap_or(0)) {
+                    break;
+                }
+            }
+            let first = text.try_get(start).unwrap_or(0);
+            if first >= NAME_DIGIT_0 && first <= NAME_DIGIT_9 {
+                continue;
+            }
+            let mut seen = false;
+            for k in 0..(names.len() / 2) {
+                let from = names.try_get(k *% 2).unwrap_or(0);
+                let to = names.try_get(k *% 2 +% 1).unwrap_or(0);
+                if to -% from == i -% start {
+                    let mut same = true;
+                    for at in 0..(i -% start) {
+                        same = same
+                            && text.try_get(from +% at).unwrap_or(0)
+                                == text.try_get(start +% at).unwrap_or(0);
+                    }
+                    seen = seen || same;
+                }
+            }
+            if !seen {
+                names.push(start);
+                names.push(i);
+            }
+        }
+    }
+    names
+}
+
 pub struct ModuleSugarOutput {
     pub source: ChunkSeq[u8],
     // Rows of (expanded start/end, original start/end, copied).
@@ -5936,6 +6023,44 @@ pub fn expand_module_bounded(
 }
 
 test {
+    // A rule's span is an offset into the text that declares it, so a
+    // diagnostic of the calling module points only at the call.
+    fn test_an_imported_rule_is_not_labelled_in_the_caller() -> bool {
+        let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
+        let mut name = ChunkSeq::new[u8]();
+        cat(inout name, in "unless");
+        let mut declaration = ChunkSeq::new[u8]();
+        cat(
+            inout declaration,
+            in "sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } }",
+        );
+        definitions.push(sink PackageSugarDefinition {
+            module_index: 0,
+            name: name,
+            declaration: declaration,
+        });
+        let mut bindings = ChunkSeq::new[PackageSugarBinding]();
+        let mut alias = ChunkSeq::new[u8]();
+        cat(inout alias, in "unless");
+        bindings.push(sink PackageSugarBinding { module_index: 0, alias: alias, definition: 0 });
+        let Option::Some(imports) = plan_bootstrap_sugars(0, 1, in definitions, in bindings) else {
+            return false;
+        };
+        let mut imported_call = ChunkSeq::new[u8]();
+        cat(inout imported_call, in "fn run() { unless true; }");
+        let imported = expand(in imported_call, in imports, false);
+        let mut local_call = ChunkSeq::new[u8]();
+        cat(
+            inout local_call,
+            in "sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } } fn run() { unless true; }",
+        );
+        let local = expand(in local_call, in imports_none(), false);
+        imported.diag.failed
+            && imported.diag.labels.is_empty()
+            && local.diag.failed
+            && !local.diag.labels.is_empty()
+    }
+
     fn test_bootstrap_scope_budget_is_local_to_the_caller() -> bool {
         let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
         let mut name = ChunkSeq::new[u8]();
