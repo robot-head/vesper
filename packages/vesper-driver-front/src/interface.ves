@@ -8,8 +8,8 @@
 // payloads, effectful arrows and the like export as `unsupported`, as the
 // Rust exporter does.
 use @vesper-std/fmt::{write_u64};
-// The mark of a record that adds an export (`unrepresented_exports`).
-use @vesper/check-collect::EXPORT_ADDED;
+// The marks of `unrepresented_exports`' records.
+use @vesper/check-collect::{EXPORT_ADDED, EXPORT_ADDED_SIGNATURE, EXPORT_REPLACED_SIGNATURE};
 // The world's declaration stream and its readers (world.ves, #2024).
 use self::world::{
     byte_at,
@@ -57,6 +57,8 @@ const E_CONFORMANCE: u64 = 3;
 const E_FUNCTION: u64 = 4;
 // An export the schema cannot describe, added from the caller's records.
 const E_UNREPRESENTED: u64 = 5;
+// An export compared by its written signature, from the caller's records.
+const E_SIGNATURE: u64 = 6;
 
 // ---------------------------------------------------------- the stream
 
@@ -1181,6 +1183,14 @@ fn function(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
 
 // ---------------------------------------------------------- declarations
 
+fn signature_bytes(inout j: J, in t: Slice[u8]) {
+    begin_object(inout j);
+    member(inout j, "declaration", "signature");
+    key(inout j, "signature");
+    bytes_value(inout j, in t, 0, t.len());
+    end_object(inout j);
+}
+
 fn unsupported_bytes(inout j: J, in t: Slice[u8]) {
     begin_object(inout j);
     member(inout j, "declaration", "unsupported");
@@ -1645,6 +1655,7 @@ fn interface_render(
         // An added export was chosen as public already.
         if public_only
             && word(in kinds.as_slice(), e) != E_UNREPRESENTED
+            && word(in kinds.as_slice(), e) != E_SIGNATURE
             && !dependency_declares(
                 in publics,
                 in "".as_bytes(),
@@ -1669,11 +1680,22 @@ fn interface_render(
             );
             continue;
         }
+        if word(in kinds.as_slice(), e) == E_SIGNATURE {
+            signature_bytes(
+                inout j,
+                in marks[word(in at.as_slice(), e)..word(in aux.as_slice(), e)],
+            );
+            continue;
+        }
         let start = word(in starts.as_slice(), e);
         let item = start +% x.pkg_len +% PATH_LENGTH;
         let end = start +% word(in lens.as_slice(), e);
         if let Option::Some(mark) = mark_of(in marks, in pool.as_slice(), item, end -% item) {
-            unsupported_bytes(inout j, in marks[mark.reason..mark.reason_end]);
+            if mark.signature {
+                signature_bytes(inout j, in marks[mark.reason..mark.reason_end]);
+            } else {
+                unsupported_bytes(inout j, in marks[mark.reason..mark.reason_end]);
+            }
             continue;
         }
         put_declaration(
@@ -1777,6 +1799,7 @@ fn external_types(inout j: J, in b: Slice[u8], in x: X, in publics: Slice[u8]) {
 // `kind::name` and its reason, and where the next record starts.
 copy struct Mark {
     added: bool,
+    signature: bool,
     name: u64,
     name_end: u64,
     reason: u64,
@@ -1785,12 +1808,15 @@ copy struct Mark {
 }
 
 fn mark_at(in marks: Slice[u8], from: u64) -> Mark {
-    let added = byte_at(in marks, from) == wrapping_u64(EXPORT_ADDED);
+    let tag = byte_at(in marks, from);
+    let added = tag == wrapping_u64(EXPORT_ADDED) || tag == wrapping_u64(EXPORT_ADDED_SIGNATURE);
+    let signature = tag == wrapping_u64(EXPORT_ADDED_SIGNATURE)
+        || tag == wrapping_u64(EXPORT_REPLACED_SIGNATURE);
     let name = from +% 1;
     let name_end = record_end(in marks, name);
     let reason = name_end +% 1;
     let reason_end = record_end(in marks, reason);
-    Mark { added, name, name_end, reason, reason_end, next: reason_end +% 1 }
+    Mark { added, signature, name, name_end, reason, reason_end, next: reason_end +% 1 }
 }
 
 // The record of `marks` that replaces export `t[s..s + l]`.
@@ -1853,7 +1879,13 @@ fn add_marked(
         pool.extend(in marks[name..name_end]);
         starts.push(start);
         lens.push(pool.len() -% start);
-        kinds.push(E_UNREPRESENTED);
+        kinds.push(
+            if mark.signature {
+                E_SIGNATURE
+            } else {
+                E_UNREPRESENTED
+            }
+        );
         at.push(mark.reason);
         aux.push(mark.reason_end);
     }

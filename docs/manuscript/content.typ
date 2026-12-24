@@ -4225,6 +4225,16 @@ The closed-field rule below governs source signatures only. Public opaque types 
   $(q_(upright("new")) upright(" effect ") E) prec.curly.eq_(upright("pub")) (q_(upright("old")) upright(" effect ") E)$,
 )
 
+#_infer(
+  "[SV-Signature]",
+  $D in {upright("trait"), upright("conformance"), upright("generator"), upright("bounded fn")} quad upright("sig")(D_(upright("new"))) = upright("sig")(D_(upright("old")))$,
+  $D_(upright("new")) prec.curly.eq_(upright("pub")) D_(upright("old"))$,
+)
+
+A public trait, a conformance, a generator function and a function with a trait bound are compared by $upright("sig")$, the written signature. It names generic parameters by position, items by their full path, and ignores the order of methods, associated types, effects and bounds. A conformance signature holds those of its methods, and a generator signature holds its parameters, item type, effect row and whether it is linear. Any difference is *Major-breaking*, including an added trait method, because every implementer must write it. Adding a trait, conformance or generator is *Minor-compatible*, and removing one is *Major-breaking*. A conformance of a private trait is not part of the interface.
+
+Some declarations have no signature: a conformance for every type, a bounded struct, enum or effect, a generator with a borrowed parameter, and a signature that holds a constant expression. The interface lists them as unsupported, and no version bump certifies a release that has one.
+
 Refinement predicates and pomonoid resource budgets check via Sundance bit-vector implications:
 
 - *`[SV-Refine-Pre]` (Contravariant Preconditions):* Weakening a `where` clause or input refinement ($upright("Valid")_(upright("SMT"))(phi.alt_(upright("old")) arrow.r.double.long phi.alt_(upright("new")))$) is *Minor-compatible*. Strengthening an input refinement is *Major-breaking*, and Sundance's satisfying assignment for $phi.alt_(upright("old")) and not phi.alt_(upright("new"))$ fills in the concrete counterexample literal in `vesper semver`'s broken-caller witness.
@@ -4251,6 +4261,8 @@ Refinement predicates and pomonoid resource budgets check via Sundance bit-vecto
     [Change `sink x: T` to `in x: T` on potentially `linear` `T`], [*Major*], [Leaves linear argument unconsumed at call site, violating *Theorem 2*.],
     [Weaken parameter refinement or tighten `ensures` / `Stack` grade], [*Minor*], [Discharged by `[SV-Refine-Pre]`, `[SV-Refine-Post]`, and `[SV-Grade]` in Sundance.],
     [Strengthen parameter refinement or raise `Region` / `Stack` grade], [*Major*], [Sundance `SAT` model synthesizes concrete broken-caller counterexample.],
+    [Add a public trait, conformance or generator], [*Minor*], [No existing caller or implementer names it.],
+    [Change a trait, conformance, generator or bounded function signature], [*Major*], [`[SV-Signature]` requires equal signatures.],
   ),
   kind: table,
 )
