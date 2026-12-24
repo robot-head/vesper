@@ -295,9 +295,11 @@ use self::generators::{
     constructor_refusal,
     drain_key_surplus,
     lower_package_shells,
+    lower_shells,
     lowered_standalone,
     lowered_standalone_with_limit,
     marked_receivers_supported,
+    typed_push_shells,
 };
 use self::ghost::project;
 use self::index_check::check_ghost;
@@ -650,9 +652,12 @@ const GENERATOR_BORROW_CODE: Str = "E0320";
 const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borrow of a non-copy parameter";
 // A generator constructor drops a non-copy owned parameter (the reference checker's E0302).
 const REASON_GENERATOR_DROP: Str = "generator-drop";
-// A package that holds a push-style generator and in which this checker finds
-// nothing, or cannot view: the Stage 2 typer answers for it.
-const REASON_PUSH_GENERATOR: Str = "push-generator";
+// A module that holds a push-style generator, all of it read by this checker
+// with nothing found: the Stage 2 typer answers for it.
+pub const REASON_PUSH_GENERATOR: Str = "push-generator";
+// A push-style generator the checker cannot read, or a module it could not
+// read all of beside one: no source file is accepted on the typer's word.
+const REASON_PUSH_UNREAD: Str = "push-generator-unread";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 const REASON_REGION_ARGUMENT: Str = "region-argument";
@@ -4328,6 +4333,16 @@ pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
+    let parsed = lower_source(in source).ast;
+    // A push-style generator the checker can read in place is checked as a
+    // package's is. One it cannot read is lowered below and refused there.
+    let mut parsed = parsed;
+    if has_push_shells(in parsed) {
+        parsed = typed_push_shells(in source, sink parsed);
+        if push_shells_viewable(in parsed) {
+            return checked_package(in source, in parsed, inout d);
+        }
+    }
     match builtins_of(in source) {
         Builtins::NotInjected => (),
         Builtins::Rejected(errors) => {
@@ -4336,7 +4351,7 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
         },
         Builtins::Injected(injection) => return checked_injected(in injection, inout d),
     }
-    match lowered_standalone(in source) {
+    match lower_shells(in source, sink parsed) {
         ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
         ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
     }
@@ -8897,10 +8912,14 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
     // A generator left deferred has no typed body, so lower it before any check.
     if !generator_shells(in a).is_empty() {
         let pushed = has_push_shells(in a);
-        if pushed && !push_shells_viewable(in a) {
-            return reason_text(in REASON_PUSH_GENERATOR);
+        let mut module = ast_clone_in_heap(in a);
+        if pushed {
+            module = typed_push_shells(in source, sink module);
+            if !push_shells_viewable(in module) {
+                return reason_text(in REASON_PUSH_UNREAD);
+            }
         }
-        let reason = match lower_package_shells(in source, ast_clone_in_heap(in a)) {
+        let reason = match lower_package_shells(in source, sink module) {
             ShellLowering::Lowered(lowered) => checked_package(in source, in lowered, inout d),
             ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
         };
@@ -8908,10 +8927,20 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         // Stage 2 typer (`view_push_shells`), so with nothing found, decline
         // for that to answer.
         if pushed && d.rows.is_empty() {
+            let read = (reason.is_empty() || is_clean_decline(in reason.as_slice()))
+                && d.world_pending.is_empty()
+                && !d.unported
+                && !d.unhandled;
             d.world_pending.clear();
             d.unported = false;
             d.unhandled = false;
-            return reason_text(in REASON_PUSH_GENERATOR);
+            return reason_text(
+                in if read {
+                    REASON_PUSH_GENERATOR
+                } else {
+                    REASON_PUSH_UNREAD
+                }
+            );
         }
         return reason;
     }
