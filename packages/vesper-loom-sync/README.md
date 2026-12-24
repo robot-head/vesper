@@ -10,6 +10,10 @@ transparency log holds it under a checkpoint the witness policy accepts, and,
 unless it is tombstoned, the package's signed TUF role lists its `source_id` and
 `interface_id`.
 
+A registry delegates one TUF role to each package. The client fetches only the
+roles of the packages it resolves, and accepts repositories with up to 32,768
+of them.
+
 ## State
 
 The state directory holds one directory per pinned root, with the trusted TUF
