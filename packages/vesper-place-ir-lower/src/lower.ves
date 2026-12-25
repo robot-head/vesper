@@ -82,9 +82,12 @@ use @vesper/place-ir::tiled::{
     TILED_RT_COLD_STORE,
     TILED_RT_HOT_LOAD,
     TILED_RT_HOT_STORE,
+    TILED_RT_LANE_LOAD,
     TILED_RT_LEN,
     TILED_RT_NEW,
     TILED_RT_PUSH_BEGIN,
+    TILED_RT_REGION_CLOSE,
+    TILED_RT_REGION_OPEN,
     TILED_RT_TILE_COUNT,
     tiled_runtime_name,
 };
@@ -133,6 +136,7 @@ use self::ops::{
     SeqRes,
     TiledRes,
     VecRes,
+    elem_from_type,
     has_stream_dispatch,
     is_region_seq,
     is_sequence_owner,
@@ -147,6 +151,7 @@ use self::ops::{
     stream_object,
     tiled_new_adt,
     tiled_seq_adt,
+    vector_from_label,
     vector_method,
 };
 use self::scalar_abort::{
@@ -219,6 +224,8 @@ const TRY_GET_MUT_METHOD: Str = "try_get_mut";
 // Expression kinds (ast.ves).
 // `$`, which ends a closed foreign operation's open name.
 const DOLLAR: u8 = 36;
+// The callee of a region-backed `TiledSeq` constructor.
+const WITH_REGION_CALL: Str = "TiledSeq::with_region";
 const X_FOREIGN: u8 = 0;
 const X_LITERAL: u8 = 1;
 pub const X_NAME: u8 = 2;
@@ -477,12 +484,14 @@ pub copy struct Tail {
 }
 
 // A `region` block a native build lowers in its own function, so each box is
-// a stack slot: the block's label, the loops open around it, and the boxes
-// lowered into it.
+// a stack slot: the block's label, the loops open around it, the boxes
+// lowered into it, and the runtime region record a `TiledSeq` of the block
+// allocates from, or NONE32.
 pub copy struct WordRegion {
     label: u32,
     loops: u64,
     boxes: u64,
+    record: u32,
 }
 
 pub struct L {
@@ -3797,7 +3806,9 @@ fn lower_seq_call(inout l: L, ex: Ex, callee: Ex, seq_res: SeqRes) -> u32 {
 fn native_tiled_row(inout l: L, ex: Ex, receiver: u64, tiled_res: TiledRes) -> u32 {
     let index = match tiled_native_op(in l.ctx, tiled_res.label) {
         TiledNativeOp::NativeUnsupported => return NONE32,
-        TiledNativeOp::NativeNew | TiledNativeOp::NativeWithCapacity => {
+        TiledNativeOp::NativeNew
+        | TiledNativeOp::NativeWithCapacity
+        | TiledNativeOp::NativeWithRegion => {
             let name = tiled_new_adt(in l.ctx, in l.ast, ex);
             if name == NONE32 {
                 return NONE32;
@@ -3845,8 +3856,25 @@ fn native_tiled_call(
     let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
     let result = type_at(inout l, ex.s0, ex.s1);
     match tiled_native_op(in l.ctx, tiled_res.label) {
-        TiledNativeOp::NativeNew => tiled_runtime_new(inout l, ex, in layout, NONE32, result),
-        TiledNativeOp::NativeWithCapacity => tiled_runtime_new(inout l, ex, in layout, seq, result),
+        TiledNativeOp::NativeNew => {
+            let none = tiled_word(inout l, ex, 0);
+            tiled_runtime_new(inout l, ex, in layout, NONE32, none, result)
+        },
+        TiledNativeOp::NativeWithCapacity => {
+            let none = tiled_word(inout l, ex, 0);
+            tiled_runtime_new(inout l, ex, in layout, seq, none, result)
+        },
+        // The one argument left after the region is the capacity. A region
+        // that another function opened is not a value here.
+        TiledNativeOp::NativeWithRegion => {
+            let record = region_record(in l, tiled_res.region_cap);
+            if record == NONE32 {
+                l.skip = true;
+                tiled_unit(inout l, ex)
+            } else {
+                tiled_runtime_new(inout l, ex, in layout, seq, record, result)
+            }
+        },
         TiledNativeOp::NativeLen => {
             let values = tiled_operands(inout l, seq);
             tiled_runtime(inout l, ex, TILED_RT_LEN, sink values, u64_ty)
@@ -3882,17 +3910,15 @@ fn native_tiled_call(
             tiled_store_row(inout l, ex, in layout, seq, first, second);
             tiled_unit(inout l, ex)
         },
-        TiledNativeOp::NativeColGet | TiledNativeOp::NativeColSet => {
-            let mut found: Option[TiledColumn] = Option::None;
-            for i in 0..layout.columns.len() {
-                match layout.columns.try_get(i) {
-                    Option::Some(column) => if column.name == tiled_res.receiver_proj {
-                        found = Option::Some(column);
-                    },
-                    Option::None => {},
-                }
+        TiledNativeOp::NativeLoadTileVec => {
+            match tiled_column(in layout, tiled_res.receiver_proj) {
+                Option::Some(column) =>
+                    tiled_lane_vector(inout l, ex, column, seq, first, layout.width),
+                Option::None => tiled_unit(inout l, ex),
             }
-            match found {
+        },
+        TiledNativeOp::NativeColGet | TiledNativeOp::NativeColSet => {
+            match tiled_column(in layout, tiled_res.receiver_proj) {
                 Option::Some(column) => match tiled_native_op(in l.ctx, tiled_res.label) {
                     TiledNativeOp::NativeColGet =>
                         tiled_load_column(inout l, ex, column, seq, first),
@@ -3913,6 +3939,56 @@ fn native_tiled_call(
 fn tiled_unit(inout l: L, ex: Ex) -> u32 {
     let ops_start = l.operands.len();
     emit_at(inout l, Op::Unit, ops_start, ex.s0, ex.s1, l.ctx.types.unit)
+}
+
+// The column of the field `name`.
+fn tiled_column(in layout: TiledLayout, name: u32) -> Option[TiledColumn] {
+    for i in 0..layout.columns.len() {
+        match layout.columns.try_get(i) {
+            Option::Some(column) => if column.name == name {
+                return Option::Some(column);
+            },
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+// `load_tile_vec`: the lanes of tile `tile` of a hot column, each loaded by a
+// runtime call, as a vector. A `bool` column loads as bytes.
+fn tiled_lane_vector(
+    inout l: L,
+    ex: Ex,
+    column: TiledColumn,
+    seq: u32,
+    tile: u32,
+    width: u64,
+) -> u32 {
+    let lane_ty = if l.ctx.types.name(column.ty) == l.ctx.world.k.bool_ {
+        l.ctx.types.named0(l.ctx.world.k.u8_)
+    } else {
+        column.ty
+    };
+    let mut lanes = take_vector[u32](inout l.ctx.types.work.ids);
+    for lane in 0..width {
+        let mut values = tiled_operands(inout l, seq);
+        values.push(tile);
+        values.push(tiled_word(inout l, ex, column.offset));
+        values.push(tiled_word(inout l, ex, column.size));
+        values.push(tiled_word(inout l, ex, lane));
+        lanes.push(tiled_runtime(inout l, ex, TILED_RT_LANE_LOAD, sink values, lane_ty));
+    }
+    let elem = elem_from_type(in l.ctx, lane_ty);
+    let label = vector_from_label(inout l.ctx.names, elem, width);
+    let pool_id = pool_entry(inout l, PoolKind::MakeVector, label);
+    let ops_start = l.operands.len();
+    put(inout l, pool_id, Tag::Pool);
+    put(inout l, lanes.len(), Tag::Raw);
+    for i in 0..lanes.len() {
+        put(inout l, w(u32_at(in lanes, i)), Tag::Value);
+    }
+    return_vector[u32](inout l.ctx.types.work.ids, sink lanes);
+    emit(inout l, Op::Vector, ops_start, ex.s0, ex.s1)
 }
 
 fn arg_value(in args: Slice[Arg], i: u64) -> u32 {
@@ -3951,14 +4027,21 @@ fn tiled_word(inout l: L, ex: Ex, word: u64) -> u32 {
     emit_scalar(inout l, ex, word, u64_ty)
 }
 
-// A new sequence of the capacity `capacity`, or empty for NONE32.
-fn tiled_runtime_new(inout l: L, ex: Ex, in layout: TiledLayout, capacity: u32, ty: u32) -> u32 {
+// A new sequence of the capacity `capacity`, or empty for NONE32, that
+// allocates from the region record `region`, or from the heap for zero.
+fn tiled_runtime_new(
+    inout l: L,
+    ex: Ex,
+    in layout: TiledLayout,
+    capacity: u32,
+    region: u32,
+    ty: u32,
+) -> u32 {
     let width = tiled_word(inout l, ex, layout.width);
     let mut values = tiled_operands(inout l, width);
     values.push(tiled_word(inout l, ex, layout.stride));
     values.push(tiled_word(inout l, ex, layout.cold_words));
-    // No region.
-    values.push(tiled_word(inout l, ex, 0));
+    values.push(region);
     values.push(
         if capacity == NONE32 {
             tiled_word(inout l, ex, 0)
@@ -9119,8 +9202,12 @@ fn lower_word_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     // A tail call that jumps back would reuse the slots of a live box.
     l.tail = Tail { name: NONE32, header: 0 };
     let depth = l.word_regions.len();
-    l.word_regions.push(WordRegion { label: h.label, loops: l.loops.len(), boxes: 0 });
+    let record = open_tiled_region(inout l, ex, h.label, marker);
+    l.word_regions.push(WordRegion { label: h.label, loops: l.loops.len(), boxes: 0, record });
     let value = expr(inout l, h.body);
+    if record != NONE32 {
+        close_tiled_region(inout l, ex, record);
+    }
     let boxes = match l.word_regions.try_get(depth) {
         Option::Some(row) => row.boxes,
         Option::None => 0,
@@ -9139,6 +9226,67 @@ fn lower_word_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     value
 }
 
+// Whether a `TiledSeq::with_region` call inside `block` names its region,
+// `label`.
+fn holds_tiled_sequence(in l: L, block: Ex, label: u32) -> bool {
+    // NONE32 when the program spells no such call, which no callee matches.
+    let wanted = l.ctx.names.lookup(in WITH_REGION_CALL.as_bytes());
+    for i in 0..l.ast.exs.len() {
+        let call = l.ast.ex(i);
+        if call.kind != X_CALL || call.n == 0 || call.s0 < block.s0 || call.s1 > block.s1 {
+            continue;
+        }
+        let callee = l.ast.ex(call.a);
+        let region = l.ast.ex(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)));
+        if callee.kind == X_NAME
+            && n32(callee.a) == wanted
+            && region.kind == X_NAME
+            && inc(region.a) == w(label)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The record of a runtime region of the block's capacity, for a native block
+// that holds a region-backed `TiledSeq`, else NONE32. A block is left only
+// past its end (`E0213`), where the region closes.
+fn open_tiled_region(inout l: L, ex: Ex, label: u32, marker: u32) -> u32 {
+    if !l.native_tiled || !holds_tiled_sequence(in l, ex, label) {
+        return NONE32;
+    }
+    let capacity = match verification_region_capacity(in l.ctx.names, marker) {
+        Option::Some(found) => found,
+        Option::None => return NONE32,
+    };
+    let bytes = tiled_word(inout l, ex, capacity);
+    let values = tiled_operands(inout l, bytes);
+    let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    tiled_runtime(inout l, ex, TILED_RT_REGION_OPEN, sink values, u64_ty)
+}
+
+fn close_tiled_region(inout l: L, ex: Ex, record: u32) {
+    let values = tiled_operands(inout l, record);
+    let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    let _closed = tiled_runtime(inout l, ex, TILED_RT_REGION_CLOSE, sink values, u64_ty);
+}
+
+// The region record of the enclosing block `region_cap` names, or NONE32.
+fn region_record(in l: L, region_cap: u32) -> u32 {
+    let mut at = l.word_regions.len();
+    while at != 0 {
+        at = at -% 1;
+        match l.word_regions.try_get(at) {
+            Option::Some(row) => if row.label == region_cap {
+                return row.record;
+            },
+            Option::None => {},
+        }
+    }
+    NONE32
+}
+
 fn is_region_box(in l: L, eff: u32, method: u32) -> bool {
     l.ctx.names.spells(eff, in REGION_EFFECT.as_bytes())
         && l.ctx.names.spells(method, in REGION_BOX_METHOD.as_bytes())
@@ -9155,7 +9303,12 @@ fn note_word_box(inout l.{loops, skip, word_regions}: L, label: u32) {
                 if row.loops != l.loops.len() {
                     l.skip = true;
                 }
-                let counted = WordRegion { label, loops: row.loops, boxes: inc(row.boxes) };
+                let counted = WordRegion {
+                    label,
+                    loops: row.loops,
+                    boxes: inc(row.boxes),
+                    record: row.record,
+                };
                 let stored = l.word_regions.try_set(at, counted);
                 return;
             },
