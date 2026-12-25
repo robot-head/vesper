@@ -729,6 +729,9 @@ pub struct M {
     // binder's label: triples of (function index, slot, label symbol).
     slot_labels: ChunkSeq[u64],
     dyn_site: u64,
+    // The next call's first argument is a boxed object lent `inout`: the
+    // callee's parameter is the value in the box.
+    lend_boxed: bool,
     // `vesper run` of a package with `.vsys` imports (foreign.ves): the
     // libraries' descriptors; whether an unhandled `Ffi$` operation stops
     // the machine for its caller to answer; and the operation it stopped at.
@@ -897,6 +900,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         vtab_slots: ChunkSeq::new[u64](),
         slot_labels: ChunkSeq::new[u64](),
         dyn_site: 0,
+        lend_boxed: false,
         fs: s_new(),
         link_names: ChunkSeq::new[u8](),
         link_starts: ChunkSeq::new[u64](),
@@ -6098,6 +6102,8 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
     let env_base = machine.env.len();
     let cell_base = machine.cells.len();
     let seg_base = machine.segs.len();
+    let lend_boxed = machine.lend_boxed;
+    machine.lend_boxed = false;
     // The `inout` places resolve in the caller's environment.
     let mut slots: ChunkSeq[En] = ChunkSeq::new[En]();
     for i in 0..arg_count {
@@ -6121,6 +6127,9 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                     if u64_at(in machine.arg_elems, i) == ARG_DYNAMIC_ELEMENT {
                         machine.segs.push(u32_at(in machine.arg_elem_segs, i));
                     }
+                    if lend_boxed && i == 0 {
+                        machine.segs.push(machine.zero_sym);
+                    }
                     slots.push(En {
                         name: param_row.name,
                         cell: env_entry.cell,
@@ -6135,7 +6144,15 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
                 // An element view: the sequence's cell and the element's segment.
                 let seg_start = machine.segs.len();
                 machine.segs.push(u32_at(in machine.arg_elem_segs, i));
-                slots.push(En { name: param_row.name, cell: elem -% 1, seg_start, seg_count: 1 });
+                if lend_boxed && i == 0 {
+                    machine.segs.push(machine.zero_sym);
+                }
+                slots.push(En {
+                    name: param_row.name,
+                    cell: elem -% 1,
+                    seg_start,
+                    seg_count: machine.segs.len() -% seg_start,
+                });
                 found = true;
             }
             let value = val_at(in machine.arg_vals, i);
@@ -6294,10 +6311,6 @@ fn stub_call(inout machine: M, at: u64) {
     let receiver = val_at(in machine.arg_vals, 0);
     if boxed_object(in machine, receiver) {
         // A boxed receiver is called with its value, through its own vtable.
-        if u64_at(in machine.arg_passes, 0) == PASS_INOUT {
-            decline(inout machine, "an inout call of a boxed object", NONE32);
-            return;
-        }
         let aggregate = agg(in machine, receiver);
         let object_vtable = kid(in machine, inc(aggregate.kid_start)).payload;
         let object_start = u64_at(in machine.vtab_starts, object_vtable);
@@ -6307,6 +6320,7 @@ fn stub_call(inout machine: M, at: u64) {
             return;
         }
         let ok = machine.arg_vals.try_set(0, kid(in machine, aggregate.kid_start));
+        machine.lend_boxed = u64_at(in machine.arg_passes, 0) == PASS_INOUT;
         invoke(inout machine, u64_at(in machine.vtab_slots, add(inc(object_start), object_slot)));
         return;
     }
