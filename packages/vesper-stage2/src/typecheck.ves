@@ -4516,6 +4516,81 @@ fn record_unpack(inout tc.{names, spans, types, world.k.option}: Tc, pm: Pm, at:
     }
 }
 
+// An integer literal argument would bind its open type parameter to the
+// default `i64` before a later closure's annotations are read. A parameter
+// those annotations give an integer type takes it first.
+fn bind_literal_parameters(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex,
+    p_off: u64,
+    in gnames: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    for ai in 0..e.n {
+        let pi = ai +% p_off;
+        if pi >= f.param_count || !is_int_lit_expr(in tc, in a, call_arg_expr(in a, e, ai)) {
+            continue;
+        }
+        let formal = a.param(f.param_start +% pi).ty;
+        if tc.types.kind(formal) != TyKind::Named || tc.types.arity(formal) != 0 {
+            continue;
+        }
+        let name = tc.types.name(formal);
+        if vars.get(name) != NONE32 {
+            continue;
+        }
+        let mut only = ChunkSeq::new[u32]();
+        for gi in 0..gnames.len() {
+            if u32_at(in gnames, gi) == name {
+                only.push(name);
+            }
+        }
+        if !only.is_empty() {
+            infer_closure_annotations(inout tc, in a, f, e, p_off, in only, inout vars);
+        }
+    }
+}
+
+// Binds the type parameter `only` names from the integer types written on the
+// closure arguments of the call `e`.
+fn infer_closure_annotations(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex,
+    p_off: u64,
+    in only: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    for ai in 0..e.n {
+        let pi = ai +% p_off;
+        let closure = a.ex(call_arg_expr(in a, e, ai));
+        if pi >= f.param_count || closure.kind != X_CLOSURE {
+            continue;
+        }
+        let formal = a.param(f.param_start +% pi).ty;
+        if tc.types.kind(formal) != TyKind::Fn {
+            continue;
+        }
+        let signature = tc.types.node(formal);
+        for i in 0..closure.n {
+            if i < tc.types.arity(formal) {
+                let written = region_annotation(inout tc, a.param(closure.b +% i).ty);
+                if is_int_ty(in tc, written) {
+                    let expected = tc.types.arg(formal, i);
+                    infer(inout tc.types, tc.world.k, expected, written, in only, inout vars);
+                }
+            }
+        }
+        let result = region_annotation(inout tc, n32(a.x(closure.x)));
+        if is_int_ty(in tc, result) {
+            infer(inout tc.types, tc.world.k, signature.r, result, in only, inout vars);
+        }
+    }
+}
+
 fn check_fn_call_with_buffers(
     inout tc: Tc,
     in a: Ast,
@@ -4663,6 +4738,9 @@ fn check_fn_call_with_buffers(
             Option::None => {},
         }
         p_off = 1;
+    }
+    if infer_remaining {
+        bind_literal_parameters(inout tc, in a, f, e, p_off, in gnames, inout vars);
     }
     for ai in 0..e.n {
         let av = call_arg_expr(in a, e, ai);
