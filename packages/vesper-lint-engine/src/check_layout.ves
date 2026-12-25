@@ -1,0 +1,327 @@
+// The layout check of `vesper lint`: a `for` loop over large copy structs that
+// uses few of their fields loads the others with them. A `tiled(N) struct`
+// keeps its `hot` fields in columns of their own (§13.5).
+use @vesper/ast::{Ast, EX_CALL, EX_FIELD, EX_NAME, ExprNode, expr_at, list_len, none};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/lint::checks::{CheckedRule, LargeCopyCheck, check_id};
+use self::check_support::{
+    EX_BLOCK,
+    EX_INDEX,
+    EX_RANGE,
+    STMT_LET,
+    advise,
+    binding,
+    has_elements,
+    is_place,
+    method,
+    same_bytes,
+    spells,
+    squeeze_expr,
+    statement,
+    type_head,
+    type_of,
+};
+use self::idioms::{IdiomFinding, expression_walk};
+use self::substructural_lints::copy_product_bytes;
+
+// An element at least this large fills a cache line by itself.
+const CACHE_LINE_BYTES: u64 = 64;
+// A scalar field takes one word of a native element.
+const SCALAR_FIELD_BYTES: u64 = 8;
+// A loop is sparse when it uses less than one part in this many of an element.
+const SPARSE_ACCESS_DIVISOR: u64 = 4;
+
+// What a loop's body does with the sequence it scans and with its elements.
+struct Scan {
+    // The source text of the sequence, without trivia.
+    subject: ChunkSeq[u8],
+    subject_kind: u8,
+    // The loop variable of `for x in s`, or `none()`.
+    item: u32,
+    // The names a `let x = s[i];` of the body gives to elements.
+    names: ChunkSeq[u32],
+    // The values of those `let`s.
+    bound: ChunkSeq[u32],
+}
+
+pub fn sparse_field_scan(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let iterable = expr_at(in ast, e.b);
+    let mut subject_id = e.b;
+    let mut index = none();
+    let mut item = none();
+    if iterable.kind == EX_RANGE {
+        // `for i in a..s.len()`.
+        if iterable.c != 0 {
+            return;
+        }
+        let length = expr_at(in ast, iterable.b);
+        let name = method(in ast, length);
+        if name == none() || !spells(in ast, name, in "len") || list_len(in ast, length.c) != 0 {
+            return;
+        }
+        subject_id = expr_at(in ast, length.a).a;
+        index = binding(in ast, e.a);
+        if index == none() {
+            return;
+        }
+    } else {
+        let name = method(in ast, iterable);
+        if name != none()
+            && (spells(in ast, name, in "as_slice") || spells(in ast, name, in "as_slice_mut"))
+            && list_len(in ast, iterable.c) == 0
+        {
+            subject_id = expr_at(in ast, iterable.a).a;
+        }
+        item = binding(in ast, e.a);
+        if item == none() {
+            return;
+        }
+    }
+    if !is_place(in ast, subject_id) {
+        return;
+    }
+    let subject = expr_at(in ast, subject_id);
+    let ty = type_of(in world, subject);
+    if !has_elements(in world, ty) {
+        return;
+    }
+    let element = world.l.ctx.types.arg(ty, 0);
+    let size = tileable_bytes(in world, element);
+    if size < CACHE_LINE_BYTES {
+        return;
+    }
+    let mut scan = Scan {
+        subject: squeeze_expr(in tokens, in bytes, subject),
+        subject_kind: subject.kind,
+        item,
+        names: ChunkSeq::new[u32](),
+        bound: ChunkSeq::new[u32](),
+    };
+    bind_elements(in ast, in tokens, in bytes, e.c, inout scan);
+    report_sparse(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        fi,
+        e,
+        element,
+        size,
+        index,
+        in scan,
+        inout found,
+    );
+}
+
+// The size of `ty` when it is a copy struct that `tiled(N)` can annotate, or 0.
+fn tileable_bytes(in world: LintWorld, ty: u32) -> u64 {
+    if ty == none() {
+        return 0;
+    }
+    let node = world.l.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return 0;
+    }
+    let id = world.l.ctx.world.lookup(node.name);
+    if id == none() {
+        return 0;
+    }
+    let adt = world.l.ctx.world.adt(id);
+    if adt.is_enum || adt.gn != 0 || adt.tile != 0 {
+        return 0;
+    }
+    copy_product_bytes(in world, ty)
+}
+
+fn bind_elements(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    root: u32,
+    inout scan: Scan,
+) {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, e.a) {
+            let s = statement(in ast, e, i);
+            if s.kind != STMT_LET || s.value == none() {
+                continue;
+            }
+            let name = binding(in ast, s.pat);
+            if name != none() && indexes(in ast, in tokens, in bytes, s.value, in scan) {
+                scan.names.push(name);
+                scan.bound.push(s.value);
+            }
+        }
+    }
+}
+
+// Whether `id` is the scanned sequence.
+fn is_subject(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    id: u32,
+    in scan: Scan,
+) -> bool {
+    let e = expr_at(in ast, id);
+    e.kind == scan.subject_kind
+        && same_bytes(in squeeze_expr(in tokens, in bytes, e), in scan.subject)
+}
+
+// Whether `id` is `subject[i]` for one element.
+fn indexes(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], id: u32, in scan: Scan) -> bool {
+    let e = expr_at(in ast, id);
+    e.kind == EX_INDEX
+        && expr_at(in ast, e.b).kind != EX_RANGE
+        && is_subject(in ast, in tokens, in bytes, e.a, in scan)
+}
+
+// Whether `id` is an element of the scanned sequence.
+fn is_element(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    id: u32,
+    in scan: Scan,
+) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_NAME {
+        e.a == scan.item || listed(in scan.names, e.a)
+    } else {
+        indexes(in ast, in tokens, in bytes, id, in scan)
+    }
+}
+
+fn listed(in list: ChunkSeq[u32], value: u32) -> bool {
+    for x in list.as_slice() {
+        if x == value {
+            return true;
+        }
+    }
+    false
+}
+
+// Reports the loop when every use of an element reads or writes a field, the
+// sequence is used only through its elements and `len`, and those fields are a
+// small part of the element that a tiled struct can mark `hot`.
+fn report_sparse(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    element: u32,
+    size: u64,
+    index: u32,
+    in scan: Scan,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let mut places = ChunkSeq::new[u32]();
+    let mut through = ChunkSeq::new[u32]();
+    let mut elements = ChunkSeq::new[u32]();
+    let mut fielded = ChunkSeq::new[u32]();
+    let mut fields = ChunkSeq::new[u32]();
+    let mut scanned = index == none();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(e.c);
+    while let Option::Some(id) = walk.next(in ast) {
+        let x = expr_at(in ast, id);
+        if x.kind == scan.subject_kind && is_subject(in ast, in tokens, in bytes, id, in scan) {
+            places.push(id);
+        }
+        if (x.kind == EX_NAME || x.kind == EX_INDEX)
+            && is_element(in ast, in tokens, in bytes, id, in scan)
+        {
+            elements.push(id);
+            if x.kind == EX_INDEX {
+                through.push(x.a);
+                let at = expr_at(in ast, x.b);
+                if at.kind == EX_NAME && at.a == index {
+                    scanned = true;
+                }
+            }
+        } else if x.kind == EX_CALL {
+            let callee = expr_at(in ast, x.a);
+            if callee.kind == EX_FIELD {
+                if is_element(in ast, in tokens, in bytes, callee.a, in scan) {
+                    // A method takes the whole element.
+                    return;
+                }
+                if spells(in ast, callee.b, in "len") {
+                    through.push(callee.a);
+                }
+            }
+        } else if x.kind == EX_FIELD && is_element(in ast, in tokens, in bytes, x.a, in scan) {
+            fielded.push(x.a);
+            if !listed(in fields, x.b) {
+                fields.push(x.b);
+            }
+        }
+    }
+    if !scanned || fields.is_empty() {
+        return;
+    }
+    if fields.len() *% SCALAR_FIELD_BYTES *% SPARSE_ACCESS_DIVISOR >= size {
+        return;
+    }
+    for id in places.as_slice() {
+        if !listed(in through, id) {
+            return;
+        }
+    }
+    for id in elements.as_slice() {
+        if !listed(in fielded, id) && !listed(in scan.bound, id) {
+            return;
+        }
+    }
+    for name in fields.as_slice() {
+        if !can_be_hot(in ast, in world, element, name) {
+            return;
+        }
+    }
+    let check = check_id(CheckedRule::LargeCopy, LargeCopyCheck::SparseFieldScan);
+    advise(inout found, check, fi, widen_u64(e.start), widen_u64(e.end));
+}
+
+// Whether the field `name` of the struct `ty` has a type a `hot` field may have.
+fn can_be_hot(in ast: Ast, in world: LintWorld, ty: u32, name: u32) -> bool {
+    let id = world.l.ctx.world.lookup(world.l.ctx.types.node(ty).name);
+    let adt = world.l.ctx.world.adt(id);
+    let wanted = lint_name_bytes(in ast, name);
+    let variant = world.l.ctx.world.variant(widen_u64(adt.va));
+    for i in 0..widen_u64(variant.fc) {
+        let field = world.l.ctx.world.field(widen_u64(variant.fa) +% i);
+        let mut declared = ChunkSeq::new[u8]();
+        for at in 0..world.l.ctx.names.size(field.name) {
+            declared.push(world.l.ctx.names.byte(field.name, at));
+        }
+        if same_bytes(in declared, in wanted) {
+            let head = type_head(in world, field.ty);
+            let k = world.l.ctx.world.k;
+            return head == k.u8_
+                || head == k.bool_
+                || head == k.u32_
+                || head == k.u64_
+                || head == k.i64_
+                || head == k.f64_;
+        }
+    }
+    false
+}
