@@ -253,10 +253,16 @@ const INST_DISARM_TEMPS: u64 = 162;
 const PENDING_LIVE: u64 = 1;
 const PENDING_DEAD: u64 = 2;
 const PENDING_DROP: u64 = 4;
+// Added to a pending entry's value index when the value is dropped before the
+// slot's instruction rather than armed.
+const PENDING_ENTRY_DROP: u64 = 4294967296;
 
 // The pending temporaries of one function (`body_abort_temps`). Instruction
 // slots number the function's instructions block by block from `bases`.
 struct PendingTemps {
+    // Whether an instruction here can fail; only then are temporaries armed
+    // around anything but an early return.
+    fails: bool,
     bases: ChunkSeq[u64],
     // Per slot: its last entry plus one in `entries`, (value index, previous
     // entry) pairs.
@@ -273,10 +279,13 @@ struct PendingTemps {
     starts: ChunkSeq[u64],
     ends: ChunkSeq[u64],
     live: ChunkSeq[u64],
+    // The other blocks the walk from the definition entered.
+    reached: ChunkSeq[u64],
 }
 
 fn pending_temps() -> PendingTemps {
     PendingTemps {
+        fails: false,
         bases: ChunkSeq::new[u64](),
         heads: ChunkSeq::new[u64](),
         entries: ChunkSeq::new[u64](),
@@ -288,6 +297,7 @@ fn pending_temps() -> PendingTemps {
         starts: ChunkSeq::new[u64](),
         ends: ChunkSeq::new[u64](),
         live: ChunkSeq::new[u64](),
+        reached: ChunkSeq::new[u64](),
     }
 }
 
@@ -11828,9 +11838,11 @@ impl Gen {
     }
 
     // The owned temporaries still pending at each instruction that can leave
-    // the function by a failure (#9106). A temporary is pending from its
-    // definition to its first use or drop; a `sink` move out of a drop slot
-    // defines one too.
+    // the function: by a failure, or by an early return (`Op::Exit`, a
+    // `return` or a `?`), and where a branch abandons one. A temporary is
+    // pending from its definition to the use that consumes it, or to its
+    // scheduled drop; a `sink` move out of a drop slot defines one too. One
+    // that holds a box is pending to its first use, and only for a failure.
     fn body_abort_temps(inout self, f: FnRow, in h: Header, inout found: PendingTemps) {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -11851,7 +11863,7 @@ impl Gen {
                     let value = self.program.op(add(inc(params), k));
                     let index = self.body_droppable(in h, value, inout tree);
                     if index != NONE64 && self.body_pending_value(in h, f, value, 0) {
-                        self.body_pending_uses(f, value, index, bi, 0, inout found);
+                        self.body_pend(in h, f, value, index, bi, 0, inout found);
                     }
                 }
             }
@@ -11861,11 +11873,49 @@ impl Gen {
                 let value = widen_u64(inst.dest);
                 let index = self.body_droppable(in h, value, inout tree);
                 if index != NONE64 && self.body_makes_owned(in h, f, x) {
-                    self.body_pending_uses(f, value, index, bi, inc(ii), inout found);
+                    self.body_pend(in h, f, value, index, bi, inc(ii), inout found);
                 }
             }
         }
         self.recycle_words(sink tree);
+    }
+
+    // Records where `value`, defined at instruction `def_at` of `def_block`,
+    // is pending. The box release schedule frees a value that holds a box, so
+    // that one is only armed for a failure.
+    fn body_pend(
+        inout self,
+        in h: Header,
+        f: FnRow,
+        value: u64,
+        index: u64,
+        def_block: u64,
+        def_at: u64,
+        inout found: PendingTemps,
+    ) {
+        let boxed = self.body_boxed_index(in h, index);
+        if boxed && !found.fails {
+            return;
+        }
+        self.body_pending_uses(f, value, index, !boxed, def_block, def_at, inout found);
+    }
+
+    // Whether the value at `index` holds a box.
+    fn body_boxed_index(inout self.{ctx}, in h: Header, index: u64) -> bool {
+        contains_box(inout self.ctx, n32(u64_at(in h.vty, index)))
+    }
+
+    // Whether graph `f` returns early somewhere (`Op::Exit`).
+    fn body_returns_early(in self, f: FnRow) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).op == Op::Exit {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     // The value index of `value` when it owns memory the plan can drop, else
@@ -12004,6 +12054,7 @@ impl Gen {
         f: FnRow,
         value: u64,
         index: u64,
+        unboxed: bool,
         def_block: u64,
         def_at: u64,
         inout found.{
@@ -12011,9 +12062,11 @@ impl Gen {
             blocks,
             ends,
             entries,
+            fails,
             heads,
             live,
             marks,
+            reached,
             seen,
             starts,
             touched,
@@ -12021,6 +12074,8 @@ impl Gen {
         }: PendingTemps,
     ) {
         found.clear_marks();
+        // A value with a drop scheduled is only borrowed by its other uses.
+        let mut scheduled = false;
         for k in 0..self.temps.len() / TEMP_WORDS {
             let at = k *% TEMP_WORDS;
             if u64_at(in self.temps, add(at, 2)) == index {
@@ -12031,6 +12086,7 @@ impl Gen {
                     return;
                 }
                 found.mark(add(u64_at(in found.bases, bi), ii), PENDING_DROP);
+                scheduled = unboxed;
             }
         }
         // Pending: every path from the definition to its first use or drop.
@@ -12059,12 +12115,17 @@ impl Gen {
                 let slot = add(u64_at(in found.bases, bi), ii);
                 let inst = self.program.inst(add(row.i0, ii));
                 let dropped = (u64_at(in found.marks, slot) & PENDING_DROP) != 0;
-                let used = self.body_reads_value(inst.a, inst.n, value);
+                let used = !scheduled && self.body_reads_value(inst.a, inst.n, value);
                 // A temporary lent to an instruction that drops it
                 // afterwards is still owned while that instruction runs.
                 if dropped || !used {
                     let op = inst.op;
-                    if op != Op::Const && op != Op::Unit && op != Op::Bind && op != Op::Tuple {
+                    let leaves = if found.fails {
+                        op != Op::Const && op != Op::Unit && op != Op::Bind && op != Op::Tuple
+                    } else {
+                        op == Op::Exit
+                    };
+                    if leaves {
                         found.live.push(slot);
                         found.mark(slot, PENDING_LIVE);
                     }
@@ -12079,16 +12140,27 @@ impl Gen {
             if stopped || around {
                 continue;
             }
-            if self.body_reads_value(row.ta, row.tn, value) {
+            if !scheduled && self.body_reads_value(row.ta, row.tn, value) {
                 found.ends.push(bi);
                 found.ends.push(row.ic);
                 continue;
             }
             self.body_queue_successors(row.ta, row.tn, inout found);
         }
+        // Whether some branch from the definition might abandon the value.
+        let branches = unboxed && found.blocks.len() > 1;
         // A value nothing uses is dropped, or discarded, where it is made.
-        if found.live.is_empty() || self.body_operand_uses(f, value) == 0 {
+        if (found.live.is_empty() && !branches) || self.body_operand_uses(f, value) == 0 {
             return;
+        }
+        found.reached.clear();
+        if branches {
+            for k in 1..found.blocks.len() {
+                let bi = u64_at(in found.blocks, k);
+                if bi != def_block {
+                    found.reached.push(bi);
+                }
+            }
         }
         // A use or drop on any path to an instruction excludes it: the value
         // may no longer be there.
@@ -12121,11 +12193,148 @@ impl Gen {
                 self.body_queue_successors(row.ta, row.tn, inout found);
             }
         }
+        // Where the value is still owned on a branch that never uses it, as
+        // on an inlined callee's early `return`, it is dropped as that
+        // branch starts.
+        for k in 0..found.reached.len() {
+            let bi = u64_at(in found.reached, k);
+            if self.body_dies_at(f, bi, def_block, inout found) {
+                found.add(u64_at(in found.bases, bi), add(index, PENDING_ENTRY_DROP));
+                self.body_bury(f, bi, def_block, inout found);
+            }
+        }
         for k in 0..found.live.len() {
             let slot = u64_at(in found.live, k);
             if (u64_at(in found.marks, slot) & PENDING_DEAD) == 0 {
                 found.add(slot, index);
             }
+        }
+    }
+
+    // Whether block `bi` is where a value defined in `def_block` is
+    // abandoned: the value reaches it unused on every path, no path from it
+    // uses the value, and each block entering it still can.
+    fn body_dies_at(
+        in self,
+        f: FnRow,
+        bi: u64,
+        def_block: u64,
+        inout found.{bases, blocks, ends, marks, reached, seen, starts, walk}: PendingTemps,
+    ) -> bool {
+        let row = self.program.block(add(f.b0, bi));
+        if row.ic == 0 || (u64_at(in found.marks, u64_at(in found.bases, bi)) & PENDING_DEAD) != 0 {
+            return false;
+        }
+        // A failure or an early return here frees what is pending itself.
+        for ii in 0..row.ic {
+            if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
+                return false;
+            }
+        }
+        if self.body_reaches_end(f, bi, def_block, inout found) {
+            return false;
+        }
+        for p in 0..f.bc {
+            if p == def_block || !self.body_enters(f, p, bi) {
+                continue;
+            }
+            if !word_in(in found.reached, p)
+                || !self.body_reaches_end(f, p, def_block, inout found)
+            {
+                return false;
+            }
+        }
+        // The definition dominates the block.
+        if def_block == 0 {
+            return true;
+        }
+        found.start_walk();
+        set(inout found.seen, def_block, found.walk);
+        set(inout found.seen, 0, found.walk);
+        found.queue(0, 0);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let at = u64_at(in found.blocks, next);
+            next = inc(next);
+            if at == bi {
+                return false;
+            }
+            let from = self.program.block(add(f.b0, at));
+            self.body_queue_successors(from.ta, from.tn, inout found);
+        }
+        true
+    }
+
+    // Whether block `from` ends by entering block `to`.
+    fn body_enters(in self, f: FnRow, from: u64, to: u64) -> bool {
+        let row = self.program.block(add(f.b0, from));
+        for k in 0..row.tn {
+            let at = add(row.ta, k);
+            if self.program.tag(at) == Tag::Block && self.program.op(at) == to {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether a path from block `from`, short of defining the value again,
+    // reaches a use or drop of it.
+    fn body_reaches_end(
+        in self,
+        f: FnRow,
+        from: u64,
+        def_block: u64,
+        inout found.{blocks, ends, seen, starts, walk}: PendingTemps,
+    ) -> bool {
+        found.start_walk();
+        set(inout found.seen, def_block, found.walk);
+        set(inout found.seen, from, found.walk);
+        found.queue(from, 0);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let at = u64_at(in found.blocks, next);
+            next = inc(next);
+            for k in 0..found.ends.len() / 2 {
+                if u64_at(in found.ends, k *% 2) == at {
+                    return true;
+                }
+            }
+            let row = self.program.block(add(f.b0, at));
+            self.body_queue_successors(row.ta, row.tn, inout found);
+        }
+        false
+    }
+
+    // Marks every instruction from block `from` on as past the value.
+    fn body_bury(
+        in self,
+        f: FnRow,
+        from: u64,
+        def_block: u64,
+        inout found.{bases, blocks, marks, seen, starts, touched, walk}: PendingTemps,
+    ) {
+        found.start_walk();
+        set(inout found.seen, def_block, found.walk);
+        set(inout found.seen, from, found.walk);
+        found.queue(from, 0);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let at = u64_at(in found.blocks, next);
+            next = inc(next);
+            let row = self.program.block(add(f.b0, at));
+            for ii in 0..row.ic {
+                found.mark(add(u64_at(in found.bases, at), ii), PENDING_DEAD);
+            }
+            self.body_queue_successors(row.ta, row.tn, inout found);
         }
     }
 
@@ -14361,7 +14570,9 @@ impl Gen {
         self.body_yield_temporaries(in schedule);
         self.body_tmc_plan(f, in h);
         let mut pending = pending_temps();
-        if !h.fails.is_empty() || self.nested_depth != 0 {
+        pending.fails = !h.fails.is_empty() || self.nested_depth != 0;
+        // A graph of one block that cannot fail or return early keeps none.
+        if pending.fails || f.bc > 1 || self.body_returns_early(f) {
             self.body_abort_temps(f, in h, inout pending);
         }
         if !schedule.releases.is_empty() || !pending.entries.is_empty() {
@@ -14425,22 +14636,34 @@ impl Gen {
                 } else {
                     u64_at(in pending.heads, add(u64_at(in pending.bases, bi), ii))
                 };
+                // An early return and an abandoning branch free what is
+                // pending at once; a failure frees what is armed.
+                let returns = self.program.inst(x).op == Op::Exit;
                 loop {
                     if entry == 0 {
                         break;
                     }
                     let at = (entry -% 1) *% 2;
-                    let index = u64_at(in pending.entries, at);
+                    let word = u64_at(in pending.entries, at);
                     entry = u64_at(in pending.entries, inc(at));
+                    let abandoned = word >= PENDING_ENTRY_DROP;
+                    let index = if abandoned {
+                        word -% PENDING_ENTRY_DROP
+                    } else {
+                        word
+                    };
+                    let now = abandoned || (returns && !self.body_boxed_index(in h, index));
                     tree.clear();
                     let _ = self.body_temp_tree(n32(u64_at(in h.vty, index)), inout tree);
-                    block_words.push(INST_ARM_TEMP);
+                    block_words.push(if now { INST_DROP_TEMP } else { INST_ARM_TEMP });
                     block_words.push(index);
                     block_words.push(0);
                     block_words.push(NONE64);
                     block_words.push(tree.len());
                     block_words.extend(in tree.as_slice());
-                    held = inc(held);
+                    if !now {
+                        held = inc(held);
+                    }
                     replayed = inc(replayed);
                 }
                 let inst_op = self.program.inst(x).op;
