@@ -116,6 +116,16 @@ def sameTrustedInfo (left right : ConstantInfo) : Bool :=
   | .thmInfo a, .thmInfo b => a.toConstantVal == b.toConstantVal && a.all == b.all
   | _, _ => sameInfo left right
 
+/-- Lean declares a matcher's congruence equations on demand, in whichever
+module first asks, so an artifact can carry its own copy of one that the
+toolchain already has. Accept that copy only when it states the same theorem;
+replay uses the toolchain's declaration. -/
+def matcherEquationCopy (trusted raw : ConstantInfo) : Bool :=
+  match trusted, raw, raw.name with
+  | .thmInfo _, .thmInfo _, .str _ suffix =>
+    Meta.Match.isCongrEqnReservedNameSuffix suffix && sameTrustedInfo trusted raw
+  | _, _, _ => false
+
 def modulePath (name : Name) : IO System.FilePath := do
   unless validName name.toString do fail s!"unsupported imported module name: {name}"
   IO.FS.realPath (← findOLean name)
@@ -407,8 +417,9 @@ def auditWithInspection (request : Request)
   for name in imported.header.moduleNames, data in imported.header.moduleData do
     if targetModules.contains name then
       for constant in data.constants do
-        if base.contains constant.name then
-          fail s!"artifact shadows a trusted declaration: {constant.name}"
+        if let some trusted := base.find? constant.name then
+          unless matcherEquationCopy trusted constant do
+            fail s!"artifact shadows a trusted declaration: {constant.name}"
 
   let mut additions : Std.HashMap Name ConstantInfo := {}
   for (name, info) in imported.constants.toList do

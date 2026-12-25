@@ -83,6 +83,7 @@ private def checkOriginals (root : System.FilePath) (replayed : Environment)
     let data ← readOriginal root mod
     let mut theorems : Array Name := #[]
     let mut companions : Array Name := #[]
+    let mut toolchainCopies : Nat := 0
     unless data.constNames.size == data.constants.size do
       fail s!"inconsistent declaration inventory in {mod}"
     for name in data.constNames, raw in data.constants do
@@ -105,7 +106,15 @@ private def checkOriginals (root : System.FilePath) (replayed : Environment)
           fail s!"unmatched constructor index companion in {mod}: {name}"
         companions := companions.push name
         continue
-      let some checked := additions[name]? | fail s!"missing original declaration in {mod}: {name}"
+      let some checked := additions[name]? | do
+        -- A matcher equation that the toolchain also declares belongs to the
+        -- toolchain: replay uses that declaration.
+        let some trusted := replayed.toKernelEnv.find? name |
+          fail s!"missing original declaration in {mod}: {name}"
+        unless matcherEquationCopy trusted raw do
+          fail s!"missing original declaration in {mod}: {name}"
+        toolchainCopies := toolchainCopies + 1
+        continue
       unless sameInfo raw checked do
         let (record, deps) ← checkAlternate replayed mod aliases.size raw checked
         aliases := aliases.push (record, deps)
@@ -116,7 +125,7 @@ private def checkOriginals (root : System.FilePath) (replayed : Environment)
     -- The same name may occur in two modules or in several root reports.
     inventory := inventory.push <| Json.mkObj [
       ("module", toJson mod.toString),
-      ("logical_declarations", toJson (data.constants.size - companions.size)),
+      ("logical_declarations", toJson (data.constants.size - companions.size - toolchainCopies)),
       ("compiler_companions", toJson <| (companions.qsort Name.lt).map Name.toString),
       ("theorems", toJson <| (theorems.qsort Name.lt).map Name.toString)]
   unless seen.size == additions.size do fail "incomplete original declaration inventory"
