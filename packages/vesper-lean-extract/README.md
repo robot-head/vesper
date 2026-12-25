@@ -136,9 +136,10 @@ A function without blocks takes the structured extractor for its element
 writes. A function with a loop, or a `return` before its tail expression, has
 its blocks written: they read an element by a chain over the positions and
 rebuild the tuple for a write, both up to 48 elements. An element index the
-checker cannot prove in range is refused there. So is a compound operator that
-can abort: `a[i] = a[i] + v` extracts where `a[i] += v` does not, as for a
-local.
+checker cannot prove in range is refused there. A `+=`, `-=` or `*=` that can
+overflow, on an element, a field or a local, tests the range first and raises
+`ArithOverflow`, in a function with that effect. A compound operator that can
+fail another way, such as `/=` by a divisor that may be zero, is refused.
 
 ## Refusals
 
