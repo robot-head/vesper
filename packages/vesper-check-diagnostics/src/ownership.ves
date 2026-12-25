@@ -92,6 +92,7 @@ use self::linear::{
     drain_checkpoint,
     never_of,
     FINDING_BORROWED_MOVE,
+    FINDING_CLAUSE_MOVE,
     FINDING_GUARD,
     FINDING_LENT_MOVE,
     FINDING_LENT_USE,
@@ -110,6 +111,7 @@ use self::linear::{
     FINDING_SHARED_WRITE,
     FINDING_SLICE_OVERLAP,
     FINDING_VIEW_SOURCE,
+    clause_resumes,
     FailUnwind,
     VIEW_SOURCE_MOVED,
     VIEW_SOURCE_WRITTEN,
@@ -6656,6 +6658,133 @@ fn loop_move_finding(
     true
 }
 
+// The clause of the handler `around` whose body holds `e`, or NONE64 when
+// `e` is in its state or handled body.
+fn clause_holding(in ck: Ck, around: Ex, e: Ex) -> u64 {
+    for c in 0..widen_u64(around.n) {
+        match ck.clauses.try_get(widen_u64(around.a) +% c) {
+            Option::Some(cl) => {
+                if within(e, ck.ex(cl.body)) {
+                    return c;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    NONE64
+}
+
+// The first use of the binding of `root` at `site` in a clause of `around`
+// that resumes, other than clause `but`, or NONE32.
+fn resumed_use(in ck: Ck, around: Ex, but: u64, root: u32, site: u64) -> u32 {
+    let mut first = NONE32;
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        next = id_at(in ck.name_previous, widen_u64(use_id));
+        let use_ex = ck.ex(use_id);
+        if use_ex.y != 0 || ex_site(in ck, use_id) != site {
+            continue;
+        }
+        let c = clause_holding(in ck, around, use_ex);
+        if c != NONE64
+            && c != but
+            && clause_resumes(in ck, around, c)
+            && (first == NONE32 || use_ex.start < ck.ex_start(first))
+        {
+            first = use_id;
+        }
+    }
+    first
+}
+
+// A move in a handler clause of an affine binding from outside the `handle`.
+// A clause that resumes runs once for each operation, so it would free the
+// value once per run. Another clause runs at most once, but a clause that
+// resumes may go on to use the value after the operation that took it. Answers
+// whether the move is one of these (E0312).
+fn clause_move_finding(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: FunctionSpans,
+    e: u32,
+    root: u32,
+    inout found: ChunkSeq[FailUnwind],
+) -> bool {
+    let moved = ck.ex(e);
+    let site = root_site(in ck, e);
+    // A move out of a borrowed binding has its own finding (E0305), and a
+    // write of the whole binding may give the next run a value again.
+    if root == NONE32
+        || borrowed_param_site(in ck, in user, in spans, moved.start, root, site, false, false)
+        || borrowed_view(in ck, root, site)
+        || arm_binder_borrowed(in ck, in user, in spans, root, site, moved.start, true)
+        || reinitializes_whole_binding(in ck, e, moved, root, site)
+    {
+        return false;
+    }
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    while next < ck.exs.len() {
+        let i = next;
+        next = ck.next_enclosing(i +% 1, moved.start, moved.end);
+        let around = ck.ex(wrapping_u32(i));
+        if around.kind != E_HANDLE
+            || !within(moved, around)
+            || bound_inside(in ck, root, site, around.start, around.end)
+        {
+            continue;
+        }
+        let at = clause_holding(in ck, around, moved);
+        if at == NONE64 {
+            continue;
+        }
+        let mut used = NONE32;
+        if !clause_resumes(in ck, around, at) {
+            used = resumed_use(in ck, around, at, root, site);
+            if used == NONE32 {
+                continue;
+            }
+        }
+        let (binding_start, binding_end) = binder_span(in ck, root, site);
+        if binding_start == NONE64 {
+            return false;
+        }
+        // One finding for a binding, at its first move.
+        for k in 0..found.len() {
+            match found.try_get(k) {
+                Option::Some(x) => {
+                    if x.kind == FINDING_CLAUSE_MOVE && x.binding_start == binding_start {
+                        return true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+        place_of(in ck, e, inout path);
+        let name = place_name(inout ck, root, in path);
+        return_vector[u32](inout ck.work.ids, sink path);
+        let mut use_start: u64 = 0;
+        let mut use_end: u64 = 0;
+        if used != NONE32 {
+            use_start = ck.ex(used).start;
+            use_end = ck.ex(used).end;
+        }
+        found.push(FailUnwind {
+            kind: FINDING_CLAUSE_MOVE,
+            effect: NONE32,
+            start: moved.start,
+            end: moved.end,
+            name,
+            binding_start,
+            binding_end,
+            use_start,
+            use_end,
+        });
+        return true;
+    }
+    false
+}
+
 // Whether a finding is a move of a bound view's source.
 fn has_view_move(in found: Slice[FailUnwind]) -> bool {
     for i in 0..found.len() {
@@ -7564,6 +7693,7 @@ pub fn maybe_ownership_error(
                 && mode_at(in ck, ex_type(in ck, ex.x), callee.start) != TyMode::Copy
                 && mode_at(in ck, ex_type(in ck, ex.x), callee.start) != TyMode::Linear
                 && !lent_param(in ck, in user, in spans, callee.start, callee.x)
+                && !clause_move_finding(inout ck, in user, in spans, ex.x, callee.x, inout found)
                 && move_conflicts(in ck, in user, in spans, ex.x, callee.x, false, false, true)
             {
                 deferred.push(ex.x);
@@ -7880,6 +8010,9 @@ pub fn maybe_ownership_error(
         )
             && borrowed_move_out(inout ck, in user, in spans, e, root, matched, inout found)
         {
+            continue;
+        }
+        if !linear && clause_move_finding(inout ck, in user, in spans, e, root, inout found) {
             continue;
         }
         // `affine_findings` reads a closure's field access as a use of that
