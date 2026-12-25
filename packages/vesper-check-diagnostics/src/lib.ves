@@ -456,7 +456,9 @@ use self::telemetry::telemetry_rows;
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, push_env_arg, trait_scope};
 use self::unknown_types::{
+    RowAsType,
     profile_spelling,
+    row_as_type_argument,
     slice_placement_sound,
     static_results_sound,
     unknown_names,
@@ -728,6 +730,7 @@ const CODE_LINEAR_SUSPENSION: Str = "E0321";
 const CODE_UNKNOWN_TYPE: Str = "E0101";
 const SLASH_BYTE: u8 = 47;
 const OPEN_BRACKET_BYTE: u8 = 91;
+const COMMA_SEPARATOR: u8 = 44;
 const CLOSE_BRACKET_BYTE: u8 = 93;
 const CODE_VECTOR_SHAPE: Str = "E1401";
 const CODE_ISA_ENTRY: Str = "E1404";
@@ -916,6 +919,60 @@ fn add_text(inout d.{text}: Diags, in bytes: Slice[u8]) -> (u64, u64) {
     let a = d.text.len();
     d.text.extend(in bytes);
     (a, d.text.len())
+}
+
+// E0101 for `found`, at the first place its declaration or handler writes
+// the name after a `[` or `,`.
+fn report_row_as_type(
+    inout d.{text, rels, rows}: Diags,
+    in source: Str,
+    in a: Ast,
+    found: RowAsType,
+) {
+    let unknown = name_text(in a, found.name);
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "unknown type '".as_bytes());
+    message.extend(in unknown.as_bytes());
+    message.extend(in "'".as_bytes());
+    let (start, end) = type_argument_span(in source.as_bytes(), in unknown.as_bytes(), found);
+    let row = new_diag(
+        inout d,
+        in CODE_UNKNOWN_TYPE.as_bytes(),
+        in message.as_slice(),
+        start,
+        end,
+    );
+    d.rows.push(row);
+}
+
+// The span of the first whole word `word` of `found`'s range that follows a
+// `[` or `,`, else the start of the range.
+fn type_argument_span(in b: Slice[u8], in word: Slice[u8], found: RowAsType) -> (u64, u64) {
+    let mut opens = false;
+    let mut i = found.start;
+    while i < found.end && i < b.len() {
+        let c = b.try_get(i).unwrap_or(0);
+        if opens && word_at(in b, in word, i) {
+            return (i, i +% word.len());
+        }
+        if c == OPEN_BRACKET_BYTE || c == COMMA_SEPARATOR {
+            opens = true;
+        } else if c != SPACE && c != NEWLINE {
+            opens = false;
+        }
+        i = i +% 1;
+    }
+    (found.start, found.start)
+}
+
+// Whether `word` stands at `at` in `b` and no identifier byte follows it.
+fn word_at(in b: Slice[u8], in word: Slice[u8], at: u64) -> bool {
+    for i in 0..word.len() {
+        if b.try_get(at +% i) != word.try_get(i) {
+            return false;
+        }
+    }
+    !ident_byte(b.try_get(at +% word.len()).unwrap_or(0))
 }
 
 // A diagnostic with no related labels and no help yet.
@@ -3918,6 +3975,17 @@ fn arity_row(in d: Diags) -> bool {
     false
 }
 
+// Whether a typing row reports an unknown name or sequence method.
+fn unknown_callee_row(in d: Diags) -> bool {
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if code_is(in d, row, in CODE_UNKNOWN_NAME) || code_is(in d, row, in CODE_UNKNOWN_METHOD) {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the row's code is `want`.
 fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
     let bytes = want.as_bytes();
@@ -3941,6 +4009,8 @@ const CODE_TYPE_ARITY: Str = "E0205";
 // Pattern rows, which the reference checker writes after the initializer they bind.
 const CODE_PATTERN_IRREFUTABLE: Str = "E0210";
 const CODE_PATTERN_SHAPE: Str = "E0211";
+const CODE_UNKNOWN_NAME: Str = "E0201";
+const CODE_UNKNOWN_METHOD: Str = "E1525";
 
 // Whether a row that encloses a scope was written before the scope closed.
 fn opens_scope(in d: Diags, row: Diag) -> bool {
@@ -8223,6 +8293,17 @@ fn typed_answer(
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
     let collect_end = d.rows.len();
+    // The parser reads an unknown lower-case type argument as a row variable,
+    // so nothing below can name it.
+    if !second {
+        match row_as_type_argument(in a, in ck) {
+            Option::Some(found) => {
+                report_row_as_type(inout d, in source, in a, found);
+                return ChunkSeq::new[u8]();
+            },
+            Option::None => {},
+        }
+    }
     // The omitted constructor checks its declaration before moving the
     // capture into the frame. Keep the generated name's span for the move.
     if borrows.len() > 1 {
@@ -8450,6 +8531,10 @@ fn typed_answer(
         }
     }
     if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
+        // A reported error can leave an instance with an open argument.
+        if d.rows.len() > collect_end && !diagnostic_past_source(in d, source.len()) {
+            return ChunkSeq::new[u8]();
+        }
         return reason_text(in REASON_TYPE_BOUNDS);
     }
     // Pass 1 checked every generic name's scope in the functions the
@@ -8621,7 +8706,12 @@ fn typed_answer(
     {
         // The ownership walk runs separately from core typing. Mixed diagnostics
         // need their original evaluation order before the driver can print them.
-        return reason_text(in REASON_UNWIND_ORDER);
+        // The value of an unknown call has no type, so the walk's findings
+        // beside that error say nothing: the typing rows answer alone.
+        if !unknown_callee_row(in d) {
+            return reason_text(in REASON_UNWIND_ORDER);
+        }
+        unwinds = ChunkSeq::new[FailUnwind]();
     }
     if !found.is_empty() || place_moved_uses || place_scope_exits {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
