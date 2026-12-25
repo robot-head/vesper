@@ -5,9 +5,9 @@ use @vesper/json-doc::json::{
     ARRAY,
     BOOL,
     Doc,
-    NONE,
     NULL,
     NUMBER,
+    Node,
     OBJECT,
     STRING,
     entries,
@@ -23,7 +23,7 @@ use @vesper/json-doc::json::{
 };
 
 pub struct Issue {
-    node: u64,
+    node: Node,
     // Reuse table row storage for the nesting stack when reporting an error.
     scratch: ChunkSeq[u64],
     detail: ChunkSeq[u8],
@@ -33,7 +33,7 @@ pub struct Issue {
 
 pub fn issue_new() -> Issue {
     Issue {
-        node: NONE,
+        node: Option::None,
         scratch: ChunkSeq::new[u64](),
         detail: ChunkSeq::new[u8](),
         expected: ChunkSeq::new[u8](),
@@ -41,7 +41,7 @@ pub fn issue_new() -> Issue {
     }
 }
 
-pub fn wrong(inout issue.{expected, node}: Issue, node: u64, in expected: Str) -> bool {
+pub fn wrong(inout issue.{expected, node}: Issue, node: Node, in expected: Str) -> bool {
     issue.node = node;
     issue.expected.extend(in expected.as_bytes());
     false
@@ -49,7 +49,7 @@ pub fn wrong(inout issue.{expected, node}: Issue, node: u64, in expected: Str) -
 
 pub fn bad_number(
     inout issue.{expected, node, unsigned}: Issue,
-    node: u64,
+    node: Node,
     in expected: Str,
 ) -> bool {
     issue.unsigned = true;
@@ -59,8 +59,9 @@ pub fn bad_number(
 // Collect each accepted key and the expected spellings as the decoder
 // asks for fields. This keeps the diagnostic and the schema in sync.
 pub struct Fields {
+    // The node ids of the accepted keys.
     keys: ChunkSeq[u64],
-    duplicate: u64,
+    duplicate: Node,
     count: u64,
     first_len: u64,
     labels: ChunkSeq[u8],
@@ -69,14 +70,14 @@ pub struct Fields {
 pub fn fields_new() -> Fields {
     Fields {
         keys: ChunkSeq::new[u64](),
-        duplicate: NONE,
+        duplicate: Option::None,
         count: 0,
         first_len: 0,
         labels: ChunkSeq::new[u8](),
     }
 }
 
-pub fn member(in doc: Doc, node: u64, in key: Str, inout fields: Fields) -> u64 {
+pub fn member(in doc: Doc, node: Node, in key: Str, inout fields: Fields) -> Node {
     if fields.count != 0 {
         put(inout fields.labels, ", ");
     }
@@ -87,18 +88,28 @@ pub fn member(in doc: Doc, node: u64, in key: Str, inout fields: Fields) -> u64 
         fields.first_len = fields.labels.len();
     }
     fields.count = fields.count +% 1;
-    let mut id = NONE;
+    let mut id: Node = Option::None;
     for i in 0..entries(in doc, node) {
         let label = entry_key(in doc, node, i);
         if str_is(in doc, label, in key.as_bytes()) {
-            if id != NONE && label < fields.duplicate {
+            if id.is_some() && comes_before(label, fields.duplicate) {
                 fields.duplicate = label;
             }
-            fields.keys.push(label);
+            if let Option::Some(found) = label {
+                fields.keys.push(found);
+            }
             id = entry_value(in doc, node, i);
         }
     }
     id
+}
+
+// Whether `label` comes before the first repeated label found so far.
+fn comes_before(label: Node, first: Node) -> bool {
+    match first {
+        Option::Some(found) => label.unwrap_or(found) < found,
+        Option::None => true,
+    }
 }
 
 const TWO_CHOICES: u64 = 2;
@@ -106,7 +117,7 @@ const LABEL_SEPARATOR_BYTES: u64 = 2;
 
 pub fn closed(
     in doc: Doc,
-    node: u64,
+    node: Node,
     in fields: Fields,
     in expected: Str,
     inout issue.{detail, expected, node}: Issue,
@@ -114,7 +125,7 @@ pub fn closed(
     if kind(in doc, node) != OBJECT {
         return wrong(inout issue, node, in expected);
     }
-    if fields.duplicate == NONE && entries(in doc, node) == fields.keys.len() {
+    if fields.duplicate.is_none() && entries(in doc, node) == fields.keys.len() {
         return true;
     }
     for i in 0..entries(in doc, node) {
@@ -126,7 +137,7 @@ pub fn closed(
             put(inout issue.detail, "`");
             return false;
         }
-        if !contains(in fields.keys, key) {
+        if !contains(in fields.keys, key.unwrap_or(0)) {
             issue.node = key;
             put(inout issue.detail, "unknown field `");
             put_str_of(inout issue.detail, in doc, key);
@@ -213,7 +224,7 @@ fn span(in text: Slice[u8], wanted: u64, inout nested: ChunkSeq[u64]) -> (u64, u
     }
 }
 
-fn integer(in doc: Doc, node: u64, in token: Slice[u8]) -> bool {
+fn integer(in doc: Doc, node: Node, in token: Slice[u8]) -> bool {
     if u64_value(in doc, node) != Option::None {
         return true;
     }
@@ -268,11 +279,11 @@ fn describe(in doc: Doc, in issue: Issue, in token: Slice[u8], inout dst: ChunkS
 pub fn render(in doc: Doc, in text: Slice[u8], inout issue: Issue) -> ChunkSeq[u8] {
     let mut dst = ChunkSeq::new[u8]();
     put(inout dst, "verifier policy: ");
-    if issue.node == NONE {
+    let Option::Some(failed_node) = issue.node else {
         dst.extend(in issue.detail.as_slice());
         return dst;
-    }
-    let (start, end) = span(in text, issue.node, inout issue.scratch);
+    };
+    let (start, end) = span(in text, failed_node, inout issue.scratch);
     let mut pos = end;
     if issue.expected.try_get(0).is_some() {
         describe(in doc, in issue, in text[start..end], inout dst);
