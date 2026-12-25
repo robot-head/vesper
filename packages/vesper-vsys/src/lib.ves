@@ -824,12 +824,12 @@ const PUNCT_RBRACE: u8 = 125;
 const PUNCT_COLON: u8 = 58;
 const PUNCT_EQUALS: u8 = 61;
 const PUNCT_MINUS: u8 = 45;
-const CMP_EQ: u8 = 1;
-const CMP_NE: u8 = 2;
-const CMP_LT: u8 = 3;
-const CMP_LE: u8 = 4;
-const CMP_GT: u8 = 5;
-const CMP_GE: u8 = 6;
+pub const CMP_EQ: u8 = 1;
+pub const CMP_NE: u8 = 2;
+pub const CMP_LT: u8 = 3;
+pub const CMP_LE: u8 = 4;
+pub const CMP_GT: u8 = 5;
+pub const CMP_GE: u8 = 6;
 // The most comparisons one predicate may hold.
 pub const MAX_COMPARISONS: u64 = 16;
 
@@ -877,38 +877,45 @@ fn parse_comparison(inout parser: P) -> u8 eff [Fail[VsysError]] {
 
 // A literal as its position in the scalar's order, counted as an unsigned 64-bit word: a signed
 // scalar's values are shifted by `SIGN_BIT`, so every comparison below is an unsigned one.
-fn parse_bound_key(inout parser: P, signed: bool) -> u64 eff [Fail[VsysError]] {
-    let negative = eat_punct(inout parser, PUNCT_MINUS);
-    let magnitude = take_num(inout parser);
+// `Option::None` for a literal the scalar's order does not hold.
+fn bound_key(negative: bool, magnitude: u64, signed: bool) -> Option[u64] {
     if !signed {
         if negative {
-            return err_at(in parser, err_unsupported(), E_REFINED_LITERAL);
+            return Option::None;
         }
-        return magnitude;
+        return Option::Some(magnitude);
     }
     if negative {
         if magnitude > SIGN_BIT {
-            return err_at(in parser, err_unsupported(), E_REFINED_LITERAL);
+            return Option::None;
         }
-        return 0 -% magnitude +% SIGN_BIT;
+        return Option::Some(0 -% magnitude +% SIGN_BIT);
     }
     if magnitude >= SIGN_BIT {
-        return err_at(in parser, err_unsupported(), E_REFINED_LITERAL);
+        return Option::None;
     }
-    magnitude +% SIGN_BIT
+    Option::Some(magnitude +% SIGN_BIT)
 }
 
-// `{ v: T | v OP N && ... }`: a `ValTy` of tag `TAG_RANGE`.
-fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
-    expect_punct(inout parser, PUNCT_LBRACE);
-    let (binder_start, binder_end) = take_word(inout parser);
-    expect_punct(inout parser, PUNCT_COLON);
-    let (base_start, base_end) = take_word(inout parser);
-    let scalar = parse_scalar(in parser.arena[base_start..base_end]);
-    if scalar == 0 {
-        return err_at(in parser, err_unsupported(), E_REFINED_BASE);
+fn parse_bound_key(inout parser: P, signed: bool) -> u64 eff [Fail[VsysError]] {
+    let negative = eat_punct(inout parser, PUNCT_MINUS);
+    let magnitude = take_num(inout parser);
+    match bound_key(negative, magnitude, signed) {
+        Option::Some(key) => key,
+        Option::None => err_at(in parser, err_unsupported(), E_REFINED_LITERAL),
     }
-    expect_punct(inout parser, PUNCT_PIPE);
+}
+
+// The `ValTy` of tag `TAG_RANGE` of the scalar `scalar` that the comparisons
+// `operators` with the literals `keys` (`bound_key`) allow. An error points at
+// `at_start..at_end`.
+fn refined_range(
+    scalar: u8,
+    in operators: Slice[u8],
+    in keys: Slice[u64],
+    at_start: u64,
+    at_end: u64,
+) -> ValTy eff [Fail[VsysError]] {
     let signed = scalar_signed(scalar);
     let bits = widen_u64(scalar_bits(scalar));
     let half = wrapping_shl_u64(1, wrapping_u32(bits -% 1));
@@ -920,26 +927,11 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
     } else if bits != BITS_PER_WORD {
         high = wrapping_shl_u64(1, wrapping_u32(bits)) -% 1;
     }
-    let mut count: u64 = 0;
     let mut empty = false;
-    parser.excluded.clear();
-    loop {
-        let name = cur(in parser);
-        if name.kind != tok_word()
-            || !eq_bytes(
-                in parser.arena[name.text_start..name.text_end],
-                in parser.arena[binder_start..binder_end],
-            )
-        {
-            return err_at(in parser, err_syntax(), E_REFINED_BINDER);
-        }
-        let _ = bump(inout parser);
-        let op = parse_comparison(inout parser);
-        let key = parse_bound_key(inout parser, signed);
-        if count >= MAX_COMPARISONS {
-            return err_at(in parser, err_limit(), E_REFINED_TOO_MANY);
-        }
-        count = count +% 1;
+    let mut excluded = ChunkSeq::new[u64]();
+    for i in 0..operators.len() {
+        let op = operators.try_get(i).unwrap_or(0);
+        let key = keys.try_get(i).unwrap_or(0);
         if op == CMP_EQ {
             if key > low {
                 low = key;
@@ -966,8 +958,75 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
         } else if op == CMP_GE && key > low {
             low = key;
         } else if op == CMP_NE {
-            parser.excluded.push(key);
+            excluded.push(key);
         }
+    }
+    // A `!=` trims an end of the interval; the rounds let `v != 1 && v != 0` settle whichever
+    // order they come in.
+    for _ in 0..excluded.len() {
+        for i in 0..excluded.len() {
+            if low > high {
+                continue;
+            }
+            let key = excluded.try_get(i).unwrap_or(0);
+            if key == low && key == high {
+                empty = true;
+            } else if key == low {
+                low = low +% 1;
+            } else if key == high {
+                high = high -% 1;
+            }
+        }
+    }
+    if empty || low > high {
+        return fail_vsys(err_unsupported(), at_start, at_end, E_REFINED_EMPTY);
+    }
+    for i in 0..excluded.len() {
+        let key = excluded.try_get(i).unwrap_or(0);
+        if key > low && key < high {
+            return fail_vsys(err_unsupported(), at_start, at_end, E_REFINED_HOLE);
+        }
+    }
+    // The interval's ends as the scalar's own values.
+    if signed {
+        low = low -% SIGN_BIT;
+        high = high -% SIGN_BIT;
+    }
+    ValTy { tag: TAG_RANGE, num_kind: scalar, name_start: low, name_end: high }
+}
+
+// `{ v: T | v OP N && ... }`: a `ValTy` of tag `TAG_RANGE`.
+fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
+    expect_punct(inout parser, PUNCT_LBRACE);
+    let (binder_start, binder_end) = take_word(inout parser);
+    expect_punct(inout parser, PUNCT_COLON);
+    let (base_start, base_end) = take_word(inout parser);
+    let scalar = parse_scalar(in parser.arena[base_start..base_end]);
+    if scalar == 0 {
+        return err_at(in parser, err_unsupported(), E_REFINED_BASE);
+    }
+    expect_punct(inout parser, PUNCT_PIPE);
+    let signed = scalar_signed(scalar);
+    let mut operators = ChunkSeq::new[u8]();
+    let mut keys = ChunkSeq::new[u64]();
+    loop {
+        let name = cur(in parser);
+        if name.kind != tok_word()
+            || !eq_bytes(
+                in parser.arena[name.text_start..name.text_end],
+                in parser.arena[binder_start..binder_end],
+            )
+        {
+            return err_at(in parser, err_syntax(), E_REFINED_BINDER);
+        }
+        let _ = bump(inout parser);
+        let op = parse_comparison(inout parser);
+        let key = parse_bound_key(inout parser, signed);
+        if operators.len() >= MAX_COMPARISONS {
+            return err_at(in parser, err_limit(), E_REFINED_TOO_MANY);
+        }
+        operators.push(op);
+        keys.push(key);
         if cur(in parser).kind != tok_punct()
             || cur(in parser).text_start != widen_u64(PUNCT_AMPERSAND)
         {
@@ -979,38 +1038,8 @@ fn parse_refined_val_type(inout parser: P) -> ValTy eff [Fail[VsysError]] {
         }
     }
     expect_punct(inout parser, PUNCT_RBRACE);
-    // A `!=` trims an end of the interval; the rounds let `v != 1 && v != 0` settle whichever
-    // order they come in.
-    for _ in 0..parser.excluded.len() {
-        for i in 0..parser.excluded.len() {
-            if low > high {
-                continue;
-            }
-            let key = parser.excluded.try_get(i).unwrap_or(0);
-            if key == low && key == high {
-                empty = true;
-            } else if key == low {
-                low = low +% 1;
-            } else if key == high {
-                high = high -% 1;
-            }
-        }
-    }
-    if empty || low > high {
-        return err_at(in parser, err_unsupported(), E_REFINED_EMPTY);
-    }
-    for i in 0..parser.excluded.len() {
-        let key = parser.excluded.try_get(i).unwrap_or(0);
-        if key > low && key < high {
-            return err_at(in parser, err_unsupported(), E_REFINED_HOLE);
-        }
-    }
-    // The interval's ends as the scalar's own values.
-    if signed {
-        low = low -% SIGN_BIT;
-        high = high -% SIGN_BIT;
-    }
-    ValTy { tag: TAG_RANGE, num_kind: scalar, name_start: low, name_end: high }
+    let at = cur(in parser);
+    refined_range(scalar, in operators.as_slice(), in keys.as_slice(), at.span_start, at.span_end)
 }
 
 // The extern types a library declares itself, not its callback types.
@@ -2175,6 +2204,11 @@ const ACCESS_INOUT: u8 = 2;
 const ACCESS_SINK: u8 = 4;
 const LINEAR: u8 = 1;
 const TAG_UNIT: u8 = 1;
+const TAG_OPTION_CSTR: u8 = 11;
+const TAG_OPTION_CWSTR: u8 = 12;
+const LINEARITY_LINEAR: u8 = 1;
+const LINEARITY_AFFINE: u8 = 2;
+const KIND_CSTR_LIST: u8 = 7;
 const CALLEE_NAME: Str = "callee";
 const KIND_SLICE: u8 = 2;
 const KIND_POINTER: u8 = 3;
@@ -3488,6 +3522,7 @@ fn parse_library_impl(
         arena: parser.arena,
         excluded: parser.excluded,
         blake3_bytes,
+        lp64d: false,
         end_start: end.span_start,
         end_end: end.span_end,
         lib_start,
@@ -3521,7 +3556,7 @@ fn parse_library_impl(
 
 // A library's header values and declarations, from which its canonical
 // bytes are computed. Each `*_start`/`*_end` pair is a range of `arena`.
-struct Library {
+pub struct Library {
     limits: VsysLimits,
     arena: ChunkSeq[u8],
     excluded: ChunkSeq[u64],
@@ -3543,6 +3578,9 @@ struct Library {
     has_header: bool,
     has_pkg_config: bool,
     is_asm: bool,
+    // Whether a built library is for the LP64D ABI, which its `abi` mark does
+    // not say.
+    lp64d: bool,
     // Where an error about the whole library points.
     end_start: u64,
     end_end: u64,
@@ -3592,6 +3630,7 @@ fn finish_library(sink library: Library, output: LibraryOutput, inout info: Libr
     let has_header = library.has_header;
     let has_pkg_config = library.has_pkg_config;
     let is_asm = library.is_asm;
+    let lp64d = library.lp64d;
     let mut enums = library.enums;
     let mut enum_vars = library.enum_vars;
     let mut consts = library.consts;
@@ -3901,7 +3940,7 @@ fn finish_library(sink library: Library, output: LibraryOutput, inout info: Libr
         }
         // LP64D spills a ninth float argument into an integer register,
         // where the native backend puts it on the stack: refuse it.
-        if eq_bytes(in parser.arena[abi_start..abi_end], in ABI_LP64D.as_bytes())
+        if (lp64d || eq_bytes(in parser.arena[abi_start..abi_end], in ABI_LP64D.as_bytes()))
             && float_arguments > LP64D_FLOAT_ARGUMENT_REGISTERS
         {
             return fail_vsys_with(
@@ -4326,6 +4365,537 @@ fn finish_library(sink library: Library, output: LibraryOutput, inout info: Libr
     encoder.r#out
 }
 
+// ---------------------------------------------------------------------------
+// Building a library from a lowering's declarations. Names are copied into the
+// library's arena, and the target and ABI are the marks a loader fills.
+
+const TARGET_PLACEHOLDER: Str = "@TARGET@";
+const ABI_PLACEHOLDER: Str = "@ABI@";
+const ARTIFACT_DIGEST_BYTES: u64 = 32;
+const LINK_STATIC: Str = "static";
+const LINK_DYNAMIC: Str = "dynamic";
+
+fn keep(inout library: Library, in bytes: Slice[u8]) -> (u64, u64) {
+    let start = library.arena.len();
+    library.arena.extend(in bytes);
+    (start, library.arena.len())
+}
+
+fn empty_library(in name: Slice[u8]) -> Library {
+    let mut library = Library {
+        limits: default_limits(),
+        arena: ChunkSeq::new[u8](),
+        excluded: ChunkSeq::new[u64](),
+        blake3_bytes: ChunkSeq::new[u8](),
+        lib_start: 0,
+        lib_end: 0,
+        target_start: 0,
+        target_end: 0,
+        abi_start: 0,
+        abi_end: 0,
+        link_start: 0,
+        link_end: 0,
+        name_start: 0,
+        name_end: 0,
+        header_start: 0,
+        header_end: 0,
+        pkg_config_start: 0,
+        pkg_config_end: 0,
+        has_header: false,
+        has_pkg_config: false,
+        is_asm: false,
+        lp64d: false,
+        end_start: 0,
+        end_end: 0,
+        enums: ChunkSeq::new[EnumDef](),
+        enum_vars: ChunkSeq::new[EnumVar](),
+        consts: ChunkSeq::new[ConstDef](),
+        externs: ChunkSeq::new[ExternDef](),
+        wires: ChunkSeq::new[WireStructDef](),
+        wire_fields: ChunkSeq::new[WireField](),
+        funs: ChunkSeq::new[FunDef](),
+        pars: ChunkSeq::new[ParDef](),
+    };
+    let (start, end) = keep(inout library, in name);
+    library.lib_start = start;
+    library.lib_end = end;
+    let (start, end) = keep(inout library, in TARGET_PLACEHOLDER.as_bytes());
+    library.target_start = start;
+    library.target_end = end;
+    let (start, end) = keep(inout library, in ABI_PLACEHOLDER.as_bytes());
+    library.abi_start = start;
+    library.abi_end = end;
+    library
+}
+
+// A library that links `link_name`, statically or not.
+pub fn new_library(in name: Slice[u8], statically: bool, in link_name: Slice[u8]) -> Library {
+    let mut library = empty_library(in name);
+    let link = if statically { LINK_STATIC } else { LINK_DYNAMIC };
+    let (start, end) = keep(inout library, in link.as_bytes());
+    library.link_start = start;
+    library.link_end = end;
+    let (start, end) = keep(inout library, in link_name);
+    library.name_start = start;
+    library.name_end = end;
+    library.blake3_bytes.resize(ARTIFACT_DIGEST_BYTES, 0);
+    library
+}
+
+// The library the objects of a `.vasm` file provide: no file is linked.
+pub fn new_assembly_library(in name: Slice[u8]) -> Library {
+    let mut library = empty_library(in name);
+    let (start, end) = keep(inout library, in WORD_ASM.as_bytes());
+    library.link_start = start;
+    library.link_end = end;
+    library.is_asm = true;
+    library
+}
+
+// Refuses the float arguments LP64D passes in integer registers.
+pub fn for_lp64d(inout library: Library) {
+    library.lp64d = true;
+}
+
+pub fn add_u32_constant(inout library: Library, in name: Slice[u8], value: u64) {
+    let (name_start, name_end) = keep(inout library, in name);
+    library.consts.push(
+        ConstDef { name_start, name_end, scalar: SCALAR_U32, negative: false, magnitude: value },
+    );
+}
+
+// An `enum` of the scalar `scalar`; `add_variant` adds its variants and
+// `end_enum` closes it.
+pub fn add_enum(inout library: Library, in name: Slice[u8], in scalar: Slice[u8]) {
+    let (name_start, name_end) = keep(inout library, in name);
+    let variant_start = library.enum_vars.len();
+    library.enums.push(
+        EnumDef {
+            name_start,
+            name_end,
+            scalar: parse_scalar(in scalar),
+            variant_start,
+            variant_count: 0,
+        },
+    );
+}
+
+pub fn add_variant(inout library: Library, in name: Slice[u8], value: u64) {
+    let (name_start, name_end) = keep(inout library, in name);
+    library.enum_vars.push(EnumVar { name_start, name_end, value });
+    let last = library.enums.len() -% 1;
+    if let Option::Some(mut current) = library.enums.try_get(last) {
+        current.variant_count = current.variant_count +% 1;
+        let _ = library.enums.try_set(last, current);
+    }
+}
+
+pub fn end_enum(inout library: Library) {
+    let last = library.enums.len() -% 1;
+    if let Option::Some(current) = library.enums.try_get(last) {
+        sort_vars(
+            inout library.enum_vars,
+            current.variant_start,
+            current.variant_count,
+            in library.arena.as_slice(),
+        );
+    }
+}
+
+fn push_extern(
+    inout library: Library,
+    in name: Slice[u8],
+    linearity: u8,
+    in drop: Slice[u8],
+    mapping: u8,
+) {
+    let (name_start, name_end) = keep(inout library, in name);
+    let (drop_start, drop_end) = keep(inout library, in drop);
+    library.externs.push(
+        ExternDef {
+            name_start,
+            name_end,
+            linearity,
+            has_drop: !drop.is_empty(),
+            drop_start,
+            drop_end,
+            mapping,
+        },
+    );
+}
+
+// An `extern type`, whose `drop` is the import that releases it, else empty.
+pub fn add_handle(inout library: Library, in name: Slice[u8], linear: bool, in drop: Slice[u8]) {
+    push_extern(
+        inout library,
+        in name,
+        if linear {
+            LINEARITY_LINEAR
+        } else {
+            LINEARITY_AFFINE
+        },
+        in drop,
+        0,
+    );
+}
+
+// A `linear extern mapping` of bytes.
+pub fn add_byte_mapping(inout library: Library, in name: Slice[u8]) {
+    push_extern(inout library, in name, LINEARITY_LINEAR, in "".as_bytes(), SCALAR_U8);
+}
+
+fn new_wire(name_start: u64, name_end: u64, field_start: u64) -> WireStructDef {
+    WireStructDef {
+        name_start,
+        name_end,
+        field_start,
+        field_count: 0,
+        size: 0,
+        alignment: 0,
+        cost: 0,
+        span_start: 0,
+        span_end: 0,
+    }
+}
+
+// A `wire struct`; `add_wire_integer` and `add_wire_pad` add its fields.
+pub fn add_wire_struct(inout library: Library, in name: Slice[u8]) {
+    let (name_start, name_end) = keep(inout library, in name);
+    let field_start = library.wire_fields.len();
+    library.wires.push(new_wire(name_start, name_end, field_start));
+}
+
+fn push_wire_field(inout library: Library, field: WireField) {
+    library.wire_fields.push(field);
+    let last = library.wires.len() -% 1;
+    if let Option::Some(mut current) = library.wires.try_get(last) {
+        current.field_count = current.field_count +% 1;
+        let _ = library.wires.try_set(last, current);
+    }
+}
+
+// A field of the integer type `scalar`, in the byte order of the target.
+pub fn add_wire_integer(inout library: Library, in name: Slice[u8], in scalar: Str) {
+    let (name_start, name_end) = keep(inout library, in name);
+    let code = parse_scalar(in scalar.as_bytes());
+    let mut field = wire_field(name_start, name_end, 0, 0, wt_int());
+    field.signed = scalar_signed(code);
+    field.bits = scalar_bits(code);
+    field.endian = endian_native();
+    push_wire_field(inout library, field);
+}
+
+pub fn add_wire_pad(inout library: Library, in name: Slice[u8], count: u64) {
+    let (name_start, name_end) = keep(inout library, in name);
+    let mut field = wire_field(name_start, name_end, 0, 0, wt_pad());
+    field.count = count;
+    push_wire_field(inout library, field);
+}
+
+fn no_type() -> ValTy {
+    ValTy { tag: TAG_UNIT, num_kind: 0, name_start: 0, name_end: 0 }
+}
+
+// The value type a word spells: `Unit`, `bool`, a scalar, a float, or the
+// name of an enum or handle.
+fn value_type(inout library: Library, in word: Slice[u8]) -> ValTy {
+    let (start, end) = keep(inout library, in word);
+    named_val_type(in word, start, end)
+}
+
+fn tagged_type(inout library: Library, tag: u8, in name: Slice[u8]) -> ValTy {
+    let (name_start, name_end) = keep(inout library, in name);
+    ValTy { tag, num_kind: 0, name_start, name_end }
+}
+
+// The result of a function, as `end_function` takes it.
+pub enum LibraryResult {
+    // `Unit`, `bool`, a scalar, a float, or an enum or handle by name.
+    LrWord(ChunkSeq[u8]),
+    LrOptionHandle(ChunkSeq[u8]),
+    LrNonNullHandle(ChunkSeq[u8]),
+    LrOptionCStr,
+    LrOptionCWStr,
+    // An integer checked against an interval: the scalar and the comparisons.
+    LrRefined(ChunkSeq[u8], Refinement),
+    // An `Option` of a mapping, by name, whose length is the named parameter.
+    LrOptionMapping(ChunkSeq[u8], ChunkSeq[u8]),
+}
+
+// The comparisons of a refinement's binder with literals.
+pub struct Refinement {
+    pub operators: ChunkSeq[u8],
+    pub negatives: ChunkSeq[bool],
+    pub magnitudes: ChunkSeq[u64],
+}
+
+fn parameter(inout library: Library, in name: Slice[u8], kind: u8, access: u8) -> ParDef {
+    let (name_start, name_end) = keep(inout library, in name);
+    ParDef {
+        name_start,
+        name_end,
+        kind,
+        access,
+        flag: false,
+        val_ty: no_type(),
+        pointee_scalar: 0,
+        pointee_start: 0,
+        pointee_end: 0,
+        is_struct: false,
+        type_span_start: 0,
+        type_span_end: 0,
+        decl_span_start: 0,
+        decl_span_end: 0,
+    }
+}
+
+fn push_parameter(inout library: Library, sink param: ParDef) {
+    library.pars.push(param);
+    let last = library.funs.len() -% 1;
+    if let Option::Some(mut current) = library.funs.try_get(last) {
+        current.param_count = current.param_count +% 1;
+        let _ = library.funs.try_set(last, current);
+    }
+}
+
+// Starts a function, which `add_*_parameter` and `end_function` complete.
+// `link_name` is the C symbol, else empty for its own name; a `callback` is
+// called through a pointer.
+pub fn add_function(
+    inout library: Library,
+    in name: Slice[u8],
+    in link_name: Slice[u8],
+    callback: bool,
+) {
+    let (sym_start, sym_end) = keep(inout library, in name);
+    let (link_name_start, link_name_end) = keep(inout library, in link_name);
+    let param_start = library.pars.len();
+    library.funs.push(
+        FunDef {
+            sym_start,
+            sym_end,
+            param_start,
+            param_count: 0,
+            result: no_type(),
+            has_len: false,
+            len_name_start: 0,
+            len_name_end: 0,
+            mapping_len: 0,
+            has_mapping_len: false,
+            errno: false,
+            has_variadic: false,
+            variadic_from: 0,
+            has_link: !link_name.is_empty(),
+            link_name_start,
+            link_name_end,
+            indirect: callback,
+        },
+    );
+    if callback {
+        // A callback's call takes the pointer first.
+        let mut callee = parameter(inout library, in CALLEE_NAME.as_bytes(), KIND_HANDLE, ACCESS_IN);
+        callee.pointee_start = sym_start;
+        callee.pointee_end = sym_end;
+        push_parameter(inout library, sink callee);
+    }
+}
+
+// The parameters after this one are variadic.
+pub fn begin_variadic(inout library: Library) {
+    let last = library.funs.len() -% 1;
+    if let Option::Some(mut current) = library.funs.try_get(last) {
+        current.has_variadic = true;
+        current.variadic_from = current.param_count;
+        let _ = library.funs.try_set(last, current);
+    }
+}
+
+pub fn add_value_parameter(inout library: Library, in name: Slice[u8], in word: Slice[u8]) {
+    let mut param = parameter(inout library, in name, KIND_VALUE, 0);
+    param.val_ty = value_type(inout library, in word);
+    push_parameter(inout library, sink param);
+}
+
+fn lent(write: bool) -> u8 {
+    if write {
+        ACCESS_INOUT
+    } else {
+        ACCESS_IN
+    }
+}
+
+// A slice of the scalar `element`: its pointer and length, or with `data_only`
+// its pointer.
+pub fn add_slice_parameter(
+    inout library: Library,
+    in name: Slice[u8],
+    write: bool,
+    in element: Str,
+    data_only: bool,
+) {
+    let kind = if data_only { KIND_SLICE_DATA } else { KIND_SLICE };
+    let mut param = parameter(inout library, in name, kind, lent(write));
+    param.pointee_scalar = parse_scalar(in element.as_bytes());
+    push_parameter(inout library, sink param);
+}
+
+pub fn add_cstr_list_parameter(inout library: Library, in name: Slice[u8]) {
+    let param = parameter(inout library, in name, KIND_CSTR_LIST, ACCESS_IN);
+    push_parameter(inout library, sink param);
+}
+
+// A pointer to the scalar `pointee`, `NULL` allowed with `nullable`.
+pub fn add_pointer_parameter(
+    inout library: Library,
+    in name: Slice[u8],
+    write: bool,
+    in pointee: Str,
+    nullable: bool,
+) {
+    let mut param = parameter(inout library, in name, KIND_POINTER, lent(write));
+    param.flag = nullable;
+    param.pointee_scalar = parse_scalar(in pointee.as_bytes());
+    push_parameter(inout library, sink param);
+}
+
+// A pointer to the `wire struct` named `wire`.
+pub fn add_struct_parameter(
+    inout library: Library,
+    in name: Slice[u8],
+    write: bool,
+    in wire: Slice[u8],
+) {
+    let mut param = parameter(inout library, in name, KIND_POINTER, lent(write));
+    let (start, end) = keep(inout library, in wire);
+    param.is_struct = true;
+    param.pointee_start = start;
+    param.pointee_end = end;
+    push_parameter(inout library, sink param);
+}
+
+// How a handle parameter is passed.
+pub copy enum LibraryAccess {
+    LaIn,
+    LaInout,
+    LaSink,
+}
+
+fn access_of(access: LibraryAccess) -> u8 {
+    match access {
+        LibraryAccess::LaIn => ACCESS_IN,
+        LibraryAccess::LaInout => ACCESS_INOUT,
+        LibraryAccess::LaSink => ACCESS_SINK,
+    }
+}
+
+pub fn add_handle_parameter(
+    inout library: Library,
+    in name: Slice[u8],
+    access: LibraryAccess,
+    in handle: Slice[u8],
+) {
+    let mut param = parameter(inout library, in name, KIND_HANDLE, access_of(access));
+    let (start, end) = keep(inout library, in handle);
+    param.pointee_start = start;
+    param.pointee_end = end;
+    push_parameter(inout library, sink param);
+}
+
+// A function C is given to call, of the callback type `callback`, which it
+// keeps with `retain`.
+pub fn add_callback_parameter(
+    inout library: Library,
+    in name: Slice[u8],
+    retain: bool,
+    in callback: Slice[u8],
+) {
+    let mut param = parameter(inout library, in name, KIND_FUNCTION, 0);
+    param.flag = retain;
+    let (start, end) = keep(inout library, in callback);
+    param.pointee_start = start;
+    param.pointee_end = end;
+    push_parameter(inout library, sink param);
+}
+
+fn refined_type(in scalar: Slice[u8], in refinement: Refinement) -> ValTy eff [Fail[VsysError]] {
+    let code = parse_scalar(in scalar);
+    let signed = scalar_signed(code);
+    let mut keys = ChunkSeq::new[u64]();
+    for i in 0..refinement.operators.len() {
+        let negative = refinement.negatives.try_get(i).unwrap_or(false);
+        let magnitude = refinement.magnitudes.try_get(i).unwrap_or(0);
+        match bound_key(negative, magnitude, signed) {
+            Option::Some(key) => keys.push(key),
+            Option::None => return fail_vsys(err_unsupported(), 0, 0, E_REFINED_LITERAL),
+        }
+    }
+    refined_range(code, in refinement.operators.as_slice(), in keys.as_slice(), 0, 0)
+}
+
+// Completes the last function: its result, and whether it reports `errno`.
+pub fn end_function(inout library: Library, in result: LibraryResult, errno: bool)
+    eff [Fail[VsysError]] {
+    let val = match result {
+        LibraryResult::LrWord(word) => value_type(inout library, in word.as_slice()),
+        LibraryResult::LrOptionHandle(name) =>
+            tagged_type(inout library, TAG_OPTION_HANDLE, in name.as_slice()),
+        LibraryResult::LrNonNullHandle(name) =>
+            tagged_type(inout library, TAG_NON_NULL_HANDLE, in name.as_slice()),
+        LibraryResult::LrOptionMapping(name, length) => {
+            let (len_start, len_end) = keep(inout library, in length.as_slice());
+            let at = library.funs.len() -% 1;
+            if let Option::Some(mut current) = library.funs.try_get(at) {
+                current.has_len = true;
+                current.len_name_start = len_start;
+                current.len_name_end = len_end;
+                let _ = library.funs.try_set(at, current);
+            }
+            tagged_type(inout library, TAG_OPTION_HANDLE, in name.as_slice())
+        },
+        LibraryResult::LrOptionCStr => ValTy { tag: TAG_OPTION_CSTR, num_kind: 0, name_start: 0, name_end: 0 },
+        LibraryResult::LrOptionCWStr => ValTy { tag: TAG_OPTION_CWSTR, num_kind: 0, name_start: 0, name_end: 0 },
+        LibraryResult::LrRefined(scalar, refinement) =>
+            refined_type(in scalar.as_slice(), in refinement),
+    };
+    let last = library.funs.len() -% 1;
+    if let Option::Some(mut current) = library.funs.try_get(last) {
+        current.result = val;
+        current.errno = errno;
+        let _ = library.funs.try_set(last, current);
+        if current.indirect {
+            library.externs.push(
+                ExternDef {
+                    name_start: current.sym_start,
+                    name_end: current.sym_end,
+                    linearity: LINEARITY_CALLBACK,
+                    has_drop: false,
+                    drop_start: 0,
+                    drop_end: 0,
+                    mapping: 0,
+                },
+            );
+        }
+        let declared = current.param_start +% (if current.indirect { 1 } else { 0 });
+        if has_duplicate_parameter(
+            in library.pars.as_slice(),
+            in library.arena.as_slice(),
+            declared,
+            current.param_start +% current.param_count,
+        ) {
+            fail_vsys(err_duplicate(), 0, 0, E_PARAMETER_DUPLICATE)
+        }
+    }
+}
+
+// The canonical bytes of the library built, and whether it links statically.
+pub fn encode_library(sink library: Library, inout statically: bool) -> ChunkSeq[u8]
+    eff [Fail[VsysError]] {
+    let mut info = empty_library_info();
+    let bytes = finish_library(sink library, LibraryOutput::CanonicalLibraryBytes, inout info);
+    statically = info.statically;
+    bytes
+}
+
 // The canonical bytes of the library `source`.
 // The name a `sys library <name> (..)` descriptor declares, read from the
 // lexer's tokens so comments and any whitespace between the words are handled
@@ -4488,4 +5058,48 @@ pub fn run_vsys_names(in source: Str) -> ChunkSeq[u64] {
         raise(_err, _) => ChunkSeq::new[u8](),
     };
     pack_bytes(in raw.as_slice())
+}
+
+// The canonical header fields before the target triple and ABI: the schema and
+// the library's name.
+const FIELDS_BEFORE_TARGET: u64 = 2;
+const FIELD_LENGTH_BYTES: u64 = 4;
+
+// The end of the canonical field that starts at `at`: its little-endian length
+// and its bytes.
+fn field_end(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut length: u64 = 0;
+    for i in 0..FIELD_LENGTH_BYTES {
+        let byte = bytes.try_get(at +% i).unwrap_or(0);
+        length = length | wrapping_shl_u64(widen_u64(byte), wrapping_u32(i *% widen_u64(BITS_8)));
+    }
+    at +% FIELD_LENGTH_BYTES +% length
+}
+
+fn put_field(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    for i in 0..FIELD_LENGTH_BYTES {
+        r#out.push(wrapping_u8(wrapping_shr_u64(text.len(), wrapping_u32(i *% widen_u64(BITS_8)))));
+    }
+    r#out.extend(in text);
+}
+
+// The canonical bytes `bytes` of a built library with its target and ABI marks
+// filled in.
+pub fn with_target(in bytes: Slice[u8], in triple: Str, in abi: Str) -> ChunkSeq[u8] {
+    let mut at: u64 = 0;
+    for _ in 0..FIELDS_BEFORE_TARGET {
+        at = field_end(in bytes, at);
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    if at > bytes.len() {
+        return r#out;
+    }
+    r#out.extend(in bytes[0..at]);
+    put_field(inout r#out, in triple.as_bytes());
+    put_field(inout r#out, in abi.as_bytes());
+    at = field_end(in bytes, field_end(in bytes, at));
+    if at <= bytes.len() {
+        r#out.extend(in bytes[at..bytes.len()]);
+    }
+    r#out
 }

@@ -25,6 +25,7 @@ use self::module_ir::{
 };
 use self::module_library::{carrier, carrier_repr, element_bytes, put_field_name, put_integer};
 use self::module_target::scalar_name;
+use self::{Library, add_wire_integer, add_wire_pad, add_wire_struct};
 
 // The most fields and paddings of one `wire struct` the library parser takes.
 const MAX_WIRE_FIELDS: u64 = 256;
@@ -243,6 +244,90 @@ pub fn put_wire_declaration(
     let mut cursor = Cursor { offset: 0, fields: 0, pads: 0 };
     let _ = put_struct_fields(inout text_out, in ir, item, 0, inout cursor);
     put(inout text_out, " }\n");
+}
+
+// The builder's `put_pad` and `put_fields`: the integers and paddings of a
+// value of type `ty` at `offset`; false when a field would start inside the one
+// before it.
+fn add_pad(inout library: Library, inout cursor: Cursor, offset: u64) {
+    if offset == cursor.offset {
+        return;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    put(inout name, "p");
+    put_count(inout name, cursor.pads);
+    add_wire_pad(inout library, in name.as_slice(), offset -% cursor.offset);
+    cursor.pads = cursor.pads +% 1;
+    cursor.offset = offset;
+}
+
+fn add_fields(
+    inout library: Library,
+    in ir: SysModuleIr,
+    ty: u64,
+    offset: u64,
+    inout cursor: Cursor,
+) -> bool {
+    let node = type_at(in ir, ty);
+    if node.kind == SysTypeKind::YtStruct {
+        return add_struct_fields(inout library, in ir, node.item, offset, inout cursor);
+    }
+    if node.kind == SysTypeKind::YtArray {
+        let size = type_size(in ir, node.inner);
+        for i in 0..node.length {
+            if !add_fields(inout library, in ir, node.inner, offset +% i *% size, inout cursor) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if offset < cursor.offset {
+        return false;
+    }
+    add_pad(inout library, inout cursor, offset);
+    let mut name = ChunkSeq::new[u8]();
+    put(inout name, "f");
+    put_count(inout name, cursor.fields);
+    add_wire_integer(inout library, in name.as_slice(), scalar_name(wire_scalar(in ir, ty)));
+    cursor.fields = cursor.fields +% 1;
+    cursor.offset = offset +% wire_bytes(in ir, ty);
+    true
+}
+
+fn add_struct_fields(
+    inout library: Library,
+    in ir: SysModuleIr,
+    item: u64,
+    offset: u64,
+    inout cursor: Cursor,
+) -> bool {
+    let declaration = struct_at(in ir, item);
+    for i in 0..declaration.fields.count {
+        let field = field_at(in ir, declaration.fields.start +% i);
+        if !add_fields(inout library, in ir, field.ty, offset +% field.offset, inout cursor) {
+            return false;
+        }
+    }
+    let end = offset +% declaration.size;
+    if end < cursor.offset {
+        return false;
+    }
+    add_pad(inout library, inout cursor, end);
+    true
+}
+
+// `wire struct S__module` of the struct at `item` (`put_wire_declaration`).
+pub fn add_wire_declaration(
+    inout library: Library,
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) {
+    let mut name = ChunkSeq::new[u8]();
+    put_wire_name(inout name, in ir, item, in module);
+    add_wire_struct(inout library, in name.as_slice());
+    let mut cursor = Cursor { offset: 0, fields: 0, pads: 0 };
+    let _ = add_struct_fields(inout library, in ir, item, 0, inout cursor);
 }
 
 // One field of the `wire struct` literal: the scalar at `path` of the module's
