@@ -4,11 +4,13 @@ use @vesper-codegen/core::proto_compat::{
     compatible_descriptor_fields_and_services,
 };
 use @vesper-codegen/core::proto_descriptor_graph::DescriptorLimits;
-use @vesper-codegen/schema-contract::JsonBudget;
+use @vesper-codegen/schema-contract::{JsonBudget, lookup_checked, parsed, parser_limits};
+use @vesper-codegen/schema-contract::asyncapi_compat::preserves_kafka_channel_bindings;
 use @vesper-codegen/schema-contract::openapi_release::preserves_scalar_release_contract;
 use @vesper-std/fs::{IoError, error_text, is_file_path, read_path_limit};
 use @vesper-std/sugar::guard;
 use @vesper/driver::{Args, args_count, args_new, args_push, eq};
+use @vesper/serde::doc_new;
 use super::{Ascii, PrintFailed, arg, byte_at, fail, print, stdout_stream};
 
 pub const SEMVER_COMMAND: Str = "semver";
@@ -21,6 +23,9 @@ const SHORT_HELP: Str = "-h";
 const EXT_PROTO: Str = ".proto";
 const EXT_PB: Str = ".pb";
 const EXT_BINPB: Str = ".binpb";
+const JSON_ROOT: u64 = 0;
+const ASYNCAPI_KEY: Str = "asyncapi";
+const MAX_ASYNCAPI_CHANNELS: u64 = 256;
 const MAX_SCHEMA_BYTES: u64 = 1048576;
 const MAX_JSON_DEPTH: u64 = 128;
 const MAX_JSON_TOKENS: u64 = 65536;
@@ -49,6 +54,13 @@ copy enum SchemaFormat {
     OpenApiJson,
     ProtobufSource,
     ProtobufDescriptor,
+}
+
+copy enum JsonSchemaAudit {
+    Compatible,
+    FormatMismatch,
+    OpenApiIncompatible,
+    AsyncApiIncompatible,
 }
 
 pub struct SchemaComparison {
@@ -153,6 +165,58 @@ pub fn check_schema_comparison(in compared: SchemaComparison) -> bool
     }
 }
 
+fn is_asyncapi_document(in bytes: Slice[u8], budget: JsonBudget) -> bool {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in bytes, parser_limits(budget)) {
+        return false;
+    }
+    let (checked, found) = lookup_checked(
+        in doc,
+        in bytes,
+        JSON_ROOT,
+        in ASYNCAPI_KEY.as_bytes(),
+        budget.max_work,
+    );
+    if !checked {
+        return false;
+    }
+    match found {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn audit_json_schema_pair(
+    in old: Slice[u8],
+    in new: Slice[u8],
+    budget: JsonBudget,
+) -> JsonSchemaAudit {
+    let old_async = is_asyncapi_document(in old, budget);
+    let new_async = is_asyncapi_document(in new, budget);
+    if old_async != new_async {
+        return JsonSchemaAudit::FormatMismatch;
+    }
+    if old_async {
+        if preserves_kafka_channel_bindings(in old, in new, budget, MAX_ASYNCAPI_CHANNELS) {
+            return JsonSchemaAudit::Compatible;
+        }
+        return JsonSchemaAudit::AsyncApiIncompatible;
+    }
+    if preserves_scalar_release_contract(
+        in old,
+        in new,
+        budget,
+        MAX_PATHS,
+        MAX_PATH_MEMBERS,
+        MAX_OPERATIONS,
+        MAX_RESPONSES,
+        MAX_PARAMETERS,
+    ) {
+        return JsonSchemaAudit::Compatible;
+    }
+    JsonSchemaAudit::OpenApiIncompatible
+}
+
 fn check_openapi_comparison(in old: Slice[u8], in new: Slice[u8]) -> bool
     eff [Ffi[StdFs], Fail[PrintFailed]] {
     let budget = JsonBudget {
@@ -164,23 +228,30 @@ fn check_openapi_comparison(in old: Slice[u8], in new: Slice[u8]) -> bool
         max_work: MAX_JSON_WORK,
         max_index_bytes: MAX_JSON_INDEX_BYTES,
     };
-    if !preserves_scalar_release_contract(
-        in old,
-        in new,
-        budget,
-        MAX_PATHS,
-        MAX_PATH_MEMBERS,
-        MAX_OPERATIONS,
-        MAX_RESPONSES,
-        MAX_PARAMETERS,
-    ) {
-        let _ = fail(
-            in "OpenAPI schemas are incompatible or outside the supported scalar release profile"
-                .as_bytes()
-        );
-        return false;
+    match audit_json_schema_pair(in old, in new, budget) {
+        JsonSchemaAudit::Compatible => true,
+        JsonSchemaAudit::FormatMismatch => {
+            let _ = fail(
+                in "--schema-baseline and --schema-candidate must use the same schema format"
+                    .as_bytes()
+            );
+            false
+        },
+        JsonSchemaAudit::AsyncApiIncompatible => {
+            let _ = fail(
+                in "AsyncAPI schemas are incompatible or outside the supported Kafka channel profile"
+                    .as_bytes()
+            );
+            false
+        },
+        JsonSchemaAudit::OpenApiIncompatible => {
+            let _ = fail(
+                in "OpenAPI schemas are incompatible or outside the supported scalar release profile"
+                    .as_bytes()
+            );
+            false
+        },
     }
-    true
 }
 
 fn check_protobuf_source_comparison(in old: Slice[u8], in new: Slice[u8]) -> bool
@@ -342,6 +413,28 @@ test {
             && schema_format(in "ledger.pb".as_bytes()) == SchemaFormat::ProtobufDescriptor
             && schema_format(in "ledger.binpb".as_bytes()) == SchemaFormat::ProtobufDescriptor
             && schema_format(in "pb".as_bytes()) == SchemaFormat::OpenApiJson
+    }
+
+    fn test_asyncapi_audit_routes_and_rejects_mismatch() -> bool {
+        let budget = JsonBudget {
+            max_input_bytes: 4096,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 4096,
+            max_work: 50000,
+            max_index_bytes: 32768,
+        };
+        let old = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\",\"bindings\":{\"kafka\":{\"topic\":\"events\",\"partitions\":4,\"replicas\":3}}}}}"; // json-literal-allow: AsyncAPI compatibility test fixture
+        let compat = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\",\"bindings\":{\"kafka\":{\"topic\":\"events\",\"partitions\":4,\"replicas\":3}}},\"audit\":{\"address\":\"audit\"}}}"; // json-literal-allow: AsyncAPI compatibility test fixture
+        let broken = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\",\"bindings\":{\"kafka\":{\"topic\":\"events\",\"partitions\":2,\"replicas\":3}}}}}"; // json-literal-allow: AsyncAPI compatibility test fixture
+        let openapi = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"t\",\"version\":\"1.0.0\"},\"paths\":{}}"; // json-literal-allow: OpenAPI format mismatch test fixture
+        audit_json_schema_pair(in old.as_bytes(), in compat.as_bytes(), budget)
+            == JsonSchemaAudit::Compatible
+            && audit_json_schema_pair(in old.as_bytes(), in broken.as_bytes(), budget)
+                == JsonSchemaAudit::AsyncApiIncompatible
+            && audit_json_schema_pair(in old.as_bytes(), in openapi.as_bytes(), budget)
+                == JsonSchemaAudit::FormatMismatch
     }
 
     fn argument_is(in args: Args, index: u64, in expected: Str) -> bool {
