@@ -4375,6 +4375,12 @@ const ARTIFACT_DIGEST_BYTES: u64 = 32;
 const LINK_STATIC: Str = "static";
 const LINK_DYNAMIC: Str = "dynamic";
 
+fn copy_arena(in arena: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in arena);
+    r#out
+}
+
 fn keep(inout library: Library, in bytes: Slice[u8]) -> (u64, u64) {
     let start = library.arena.len();
     library.arena.extend(in bytes);
@@ -4575,9 +4581,9 @@ fn push_wire_field(inout library: Library, field: WireField) {
 }
 
 // A field of the integer type `scalar`, in the byte order of the target.
-pub fn add_wire_integer(inout library: Library, in name: Slice[u8], in scalar: Str) {
+pub fn add_wire_integer(inout library: Library, in name: Slice[u8], in scalar: Slice[u8]) {
     let (name_start, name_end) = keep(inout library, in name);
-    let code = parse_scalar(in scalar.as_bytes());
+    let code = parse_scalar(in scalar);
     let mut field = wire_field(name_start, name_end, 0, 0, wt_int());
     field.signed = scalar_signed(code);
     field.bits = scalar_bits(code);
@@ -4896,6 +4902,35 @@ pub fn encode_library(sink library: Library, inout statically: bool) -> ChunkSeq
     bytes
 }
 
+// What encoding a built library gives.
+enum EncodeAttempt {
+    LibraryBytes(ChunkSeq[u8]),
+    LibraryRefused(VsysError),
+}
+
+fn attempt(sink library: Library) -> EncodeAttempt {
+    let mut statically = false;
+    handle Fail[VsysError] in {
+        EncodeAttempt::LibraryBytes(encode_library(sink library, inout statically))
+    } with {
+        return v => v,
+        raise(error, _) => EncodeAttempt::LibraryRefused(error),
+    }
+}
+
+// The canonical bytes of the library built, or why it is refused in `why`.
+pub fn encode_or_refuse(sink library: Library, inout why: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    // The names a message quotes, which encoding consumes.
+    let arena = copy_arena(in library.arena.as_slice());
+    match attempt(sink library) {
+        EncodeAttempt::LibraryBytes(bytes) => bytes,
+        EncodeAttempt::LibraryRefused(error) => {
+            why.extend(in render_message(error, in arena.as_slice()).as_slice());
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
 // The canonical bytes of the library `source`.
 // The name a `sys library <name> (..)` descriptor declares, read from the
 // lexer's tokens so comments and any whitespace between the words are handled
@@ -5085,7 +5120,7 @@ fn put_field(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
 
 // The canonical bytes `bytes` of a built library with its target and ABI marks
 // filled in.
-pub fn with_target(in bytes: Slice[u8], in triple: Str, in abi: Str) -> ChunkSeq[u8] {
+pub fn with_target(in bytes: Slice[u8], in triple: Slice[u8], in abi: Slice[u8]) -> ChunkSeq[u8] {
     let mut at: u64 = 0;
     for _ in 0..FIELDS_BEFORE_TARGET {
         at = field_end(in bytes, at);
@@ -5095,8 +5130,8 @@ pub fn with_target(in bytes: Slice[u8], in triple: Str, in abi: Str) -> ChunkSeq
         return r#out;
     }
     r#out.extend(in bytes[0..at]);
-    put_field(inout r#out, in triple.as_bytes());
-    put_field(inout r#out, in abi.as_bytes());
+    put_field(inout r#out, in triple);
+    put_field(inout r#out, in abi);
     at = field_end(in bytes, field_end(in bytes, at));
     if at <= bytes.len() {
         r#out.extend(in bytes[at..bytes.len()]);
@@ -5125,7 +5160,8 @@ pub fn mounted_domains(in mounted: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // The canonical descriptor of a mounted library for one target.
-pub fn mounted_descriptor(in mounted: Slice[u8], in triple: Str, in abi: Str) -> ChunkSeq[u8] {
+pub fn mounted_descriptor(in mounted: Slice[u8], in triple: Slice[u8], in abi: Slice[u8])
+    -> ChunkSeq[u8] {
     let start = field_end(in mounted, 0);
     if start > mounted.len() {
         return ChunkSeq::new[u8]();
