@@ -1092,7 +1092,11 @@ fn track_home(
     if is_vector_stack_operation(record.op) {
         let offset = stack_access_offset(in record);
         for known in 0..frame.vector_offsets.len() {
-            if frame.vector_offsets.try_get(known).unwrap_or(NO_VALUE) == offset {
+            let mut off = NO_VALUE;
+            if let Option::Some(v) = frame.vector_offsets.try_get(known) {
+                off = v;
+            }
+            if off == offset {
                 return;
             }
         }
@@ -1144,22 +1148,30 @@ fn peak_float_values(
     in reads: Slice[u64],
 ) -> u64 {
     // How the live count changes at each record.
-    let mut changes = ChunkSeq::new[u64]();
+    let mut changes = ChunkSeq::with_capacity[u64](count);
     changes.resize(count, 0);
     for index in 0..count {
         let end = last_read(in reads, arguments +% index);
         if end == NEVER_READ || !is_float_result(read_record(in words, index).op) {
             continue;
         }
-        let _ = changes.try_set(index, changes.try_get(index).unwrap_or(0) +% 1);
+        if let Option::Some(cur) = changes.try_get(index) {
+            let _ = changes.try_set(index, cur +% 1);
+        }
         // A value that leaves the block ends past the last record.
         let stop = end -% arguments;
-        let _ = changes.try_set(stop, changes.try_get(stop).unwrap_or(0) -% 1);
+        if let Option::Some(cur) = changes.try_get(stop) {
+            let _ = changes.try_set(stop, cur -% 1);
+        }
     }
     let mut live: u64 = 0;
     let mut peak: u64 = 0;
     for index in 0..count {
-        live = live +% changes.try_get(index).unwrap_or(0);
+        let mut delta: u64 = 0;
+        if let Option::Some(v) = changes.try_get(index) {
+            delta = v;
+        }
+        live = live +% delta;
         peak = if live > peak { live } else { peak };
     }
     peak
@@ -1181,11 +1193,20 @@ fn assign_vector_homes(
     peak_values: u64,
 ) {
     for k in 1..frame.vector_offsets.len() {
-        let x = frame.vector_offsets.try_get(k).unwrap_or(0);
+        let mut x: u64 = 0;
+        if let Option::Some(v) = frame.vector_offsets.try_get(k) {
+            x = v;
+        }
         let mut j = k;
-        while j != 0 && frame.vector_offsets.try_get(j -% 1).unwrap_or(0) > x {
-            let _ = frame.vector_offsets
-                .try_set(j, frame.vector_offsets.try_get(j -% 1).unwrap_or(0));
+        while j != 0 {
+            let mut prev: u64 = 0;
+            if let Option::Some(v) = frame.vector_offsets.try_get(j -% 1) {
+                prev = v;
+            }
+            if prev <= x {
+                break;
+            }
+            let _ = frame.vector_offsets.try_set(j, prev);
             j = j -% 1;
         }
         let _ = frame.vector_offsets.try_set(j, x);
@@ -1202,7 +1223,10 @@ fn assign_vector_homes(
     let mut overlap = false;
     let mut end: u64 = 0;
     for k in 0..frame.vector_offsets.len() {
-        let offset = frame.vector_offsets.try_get(k).unwrap_or(0);
+        let mut offset: u64 = 0;
+        if let Option::Some(v) = frame.vector_offsets.try_get(k) {
+            offset = v;
+        }
         overlap = overlap || offset % SPILL_SLOT_BYTES != 0 || offset < end;
         end = offset +% VECTOR_SLOT_BYTES;
     }
@@ -1219,7 +1243,10 @@ fn assign_vector_homes(
         if frame.promoted == 0 || overlap || frame.vector_registers.len() == limit {
             break;
         }
-        let offset = frame.vector_offsets.try_get(k).unwrap_or(0);
+        let mut offset: u64 = 0;
+        if let Option::Some(v) = frame.vector_offsets.try_get(k) {
+            offset = v;
+        }
         let cell = offset / SPILL_SLOT_BYTES;
         if (cell < frame.promoted && (scalar_homes & register_bit(wrapping_u8(cell))) != 0)
             || ((cell +% 1) < frame.promoted
@@ -1248,8 +1275,15 @@ fn promoted_vector_home(in frame: FrameLayout, in record: Record) -> u8 {
     }
     let offset = stack_access_offset(in record);
     for k in 0..frame.vector_offsets.len() {
-        if frame.vector_offsets.try_get(k).unwrap_or(NO_VALUE) == offset {
-            return frame.vector_registers.try_get(k).unwrap_or(UNASSIGNED);
+        let mut off = NO_VALUE;
+        if let Option::Some(v) = frame.vector_offsets.try_get(k) {
+            off = v;
+        }
+        if off == offset {
+            if let Option::Some(reg) = frame.vector_registers.try_get(k) {
+                return reg;
+            }
+            return UNASSIGNED;
         }
     }
     UNASSIGNED
@@ -1263,12 +1297,20 @@ fn preserve_vector_homes(
     local_frame: u64,
     restoring: bool,
 ) {
-    let home = frame.slots.try_get(frame.home_slot).unwrap_or(FrameSlot { offset: 0, size: 0 });
+    let mut home = FrameSlot { offset: 0, size: 0 };
+    if let Option::Some(s) = frame.slots.try_get(frame.home_slot) {
+        home = s;
+    }
     for k in 0..frame.vector_offsets.len() {
-        let reg = frame.vector_registers.try_get(k).unwrap_or(UNASSIGNED);
-        let offset = wrapping_u32(
-            local_frame +% home.offset +% frame.vector_offsets.try_get(k).unwrap_or(0),
-        );
+        let mut reg = UNASSIGNED;
+        if let Option::Some(r) = frame.vector_registers.try_get(k) {
+            reg = r;
+        }
+        let mut voff: u64 = 0;
+        if let Option::Some(v) = frame.vector_offsets.try_get(k) {
+            voff = v;
+        }
+        let offset = wrapping_u32(local_frame +% home.offset +% voff);
         let instruction = if restoring {
             Instruction::Load(reg, RSP, offset, VECTOR_BITS)
         } else {
@@ -1943,9 +1985,7 @@ fn find_last_reads(
 ) -> Option[ChunkSeq[u64]] {
     let values = arguments +% count;
     let mut reads = ChunkSeq::with_capacity[u64](values);
-    for i in 0..values {
-        reads.push(NEVER_READ);
-    }
+    reads.resize(values, NEVER_READ);
     if result != NO_VALUE {
         let _ = reads.try_set(result, values);
     }
@@ -1963,30 +2003,55 @@ fn find_last_reads(
         let index = (count -% 1) -% reverse_index;
         let value = arguments +% index;
         let record = read_record(in words, index);
-        let tail_call = record.op == TAIL_CALL;
-        let bit_operation = is_scalar_bit_operation(record.op);
-        let bit_mix = is_bit_mix(record.op);
-        let cas = is_atomic_cas(record.op);
-        let atomic_retry = atomic_uses_retry(record.op);
-        if (record.op > BYTE_SWAP
-            && record.op != CALL_FLOAT_PAIR
-            && record.op != FUNCTION_GOT
-            && record.op != STACK_POINTER
-            && record.op != READ_FRAME_POINTER
-            && record.op != FLOAT_TO_INTEGER_TRUNC
-            && !is_float_to_integer(record.op)
-            && !is_conditional_trap(record.op)
-            && !is_float_conversion(record.op)
-            && !(record.op >= FLOAT_CEIL && record.op <= FLOAT_FMA64)
-            && !(windows_abi && record.op == FLOAT_STACK_ARGUMENT)
-            && !tail_call
-            && !bit_operation
-            && !bit_mix
-            && !cas
-            && !atomic_retry
-            && !is_power_division(record.op)
-            && !is_vector_operation(record.op))
-            || (!labeled && is_cfg_record(record.op))
+        let mut tail_call = false;
+        let mut bit_operation = false;
+        let mut bit_mix = false;
+        let mut cas = false;
+        let mut atomic_retry = false;
+        if record.op > BYTE_SWAP {
+            tail_call = record.op == TAIL_CALL;
+            bit_operation = is_scalar_bit_operation(record.op);
+            bit_mix = is_bit_mix(record.op);
+            cas = is_atomic_cas(record.op);
+            atomic_retry = atomic_uses_retry(record.op);
+            if (record.op != CALL_FLOAT_PAIR
+                && record.op != FUNCTION_GOT
+                && record.op != STACK_POINTER
+                && record.op != READ_FRAME_POINTER
+                && record.op != FLOAT_TO_INTEGER_TRUNC
+                && !is_float_to_integer(record.op)
+                && !is_conditional_trap(record.op)
+                && !is_float_conversion(record.op)
+                && !(record.op >= FLOAT_CEIL && record.op <= FLOAT_FMA64)
+                && !(windows_abi && record.op == FLOAT_STACK_ARGUMENT)
+                && !tail_call
+                && !bit_operation
+                && !bit_mix
+                && !cas
+                && !atomic_retry
+                && !is_power_division(record.op)
+                && !is_vector_operation(record.op))
+                || (windows_abi && (tail_call || record.op == CALL_FLOAT32))
+                || (tail_call
+                    && (reverse_index != 0
+                        || labeled
+                        || result != NO_VALUE
+                        || arguments > ARGUMENTS))
+            {
+                return Option::None;
+            }
+            if record.op == FLOAT_STACK_ARGUMENT {
+                if record.left < WIN64_ARGUMENTS
+                    || record.left >= arguments
+                    || record.right != 0
+                    || !vector_float_width(record.extra)
+                {
+                    return Option::None;
+                }
+                frame.floating = true;
+            }
+        }
+        if (!labeled && is_cfg_record(record.op))
             || (record.op == STACK_SLOT && index >= frame.slots.len())
             || (record.op == RETURN_PAIR
                 && (reverse_index != 0
@@ -1995,9 +2060,6 @@ fn find_last_reads(
                     || (record.extra != 0 && record.extra != FLOAT_PAIR_LAYOUT)))
             || (record.op == TRAP && (reverse_index != 0 || result != NO_VALUE))
             || (record.op == FLOAT_RETURN && (reverse_index != 0 || result == NO_VALUE))
-            || (windows_abi && (tail_call || record.op == CALL_FLOAT32))
-            || (tail_call
-                && (reverse_index != 0 || labeled || result != NO_VALUE || arguments > ARGUMENTS))
         {
             return Option::None;
         }
@@ -2044,194 +2106,211 @@ fn find_last_reads(
                 return Option::None;
             }
         }
-        if record.op == FLOAT_STACK_ARGUMENT {
-            if record.left < WIN64_ARGUMENTS
-                || record.left >= arguments
-                || record.right != 0
-                || !vector_float_width(record.extra)
-            {
-                return Option::None;
-            }
-            frame.floating = true;
-        }
         let last = last_read(in reads.as_slice(), value);
-        let live = last != NEVER_READ || live_overflow_flag(in reads, value, record.op);
-        if bit_operation {
-            let hardware = record.op == POPULATION_COUNT && record.right == X86_HARDWARE_POPCOUNT;
-            if !valid_width(record.extra) || (record.right != 0 && !hardware) {
-                return Option::None;
-            }
-            if live && !hardware {
-                frame.temporary_registers = frame.temporary_registers | register_bit(THIRD_SCRATCH);
-                if record.op == POPULATION_COUNT || record.op == REVERSE_BITS {
+        let live = last != NEVER_READ
+            || (record.op >= UNSIGNED_ADD_OVERFLOW
+                && record.op <= SIGNED_MUL_OVERFLOW
+                && live_overflow_flag(in reads, value, record.op));
+        if record.op > BYTE_SWAP {
+            if bit_operation {
+                let hardware = record.op == POPULATION_COUNT
+                    && record.right == X86_HARDWARE_POPCOUNT;
+                if !valid_width(record.extra) || (record.right != 0 && !hardware) {
+                    return Option::None;
+                }
+                if live && !hardware {
                     frame.temporary_registers = frame.temporary_registers
-                        | register_bit(RIGHT_SCRATCH);
+                        | register_bit(THIRD_SCRATCH);
+                    if record.op == POPULATION_COUNT || record.op == REVERSE_BITS {
+                        frame.temporary_registers = frame.temporary_registers
+                            | register_bit(RIGHT_SCRATCH);
+                    }
                 }
             }
-        }
-        if bit_mix {
-            let valid = if record.op == FUNNEL_RIGHT {
-                record.extra < QWORD_BITS
-            } else {
-                valid_width(record.extra)
-            };
-            if !valid {
-                return Option::None;
+            if bit_mix {
+                let valid = if record.op == FUNNEL_RIGHT {
+                    record.extra < QWORD_BITS
+                } else {
+                    valid_width(record.extra)
+                };
+                if !valid {
+                    return Option::None;
+                }
+                if live && record.op >= AND_NOT {
+                    frame.temporary_registers = frame.temporary_registers
+                        | register_bit(THIRD_SCRATCH);
+                }
             }
-            if live && record.op >= AND_NOT {
-                frame.temporary_registers = frame.temporary_registers | register_bit(THIRD_SCRATCH);
-            }
-        }
-        if is_vector_operation(record.op) {
-            let valid = match record.op {
-                VECTOR_CONSTANT | VECTOR_AND | VECTOR_OR | VECTOR_XOR => record.extra == 0,
-                VECTOR_LOAD => record.right <= DISP32_MASK && record.extra == 0,
-                VECTOR_STACK_LOAD => record.extra == VECTOR_BITS,
-                VECTOR_STACK_STORE => record.extra <= DISP32_MASK,
-                VECTOR_STORE => record.extra <= DISP32_MASK,
-                VECTOR_SPLAT => record.right == 0 && valid_width(record.extra),
-                VECTOR_ADD | VECTOR_SUB => valid_width(record.extra),
-                VECTOR_SHL | VECTOR_SHR | VECTOR_SAR => valid_vector_shift(in record),
-                VECTOR_INTEGER_MIN_MAX =>
-                    valid_vector_min_max(record.extra)
-                        && (record.extra & VECTOR_LANE_WIDTH_MASK) != QWORD_BITS,
-                VECTOR_WIDEN =>
-                    record.right == 0 && valid_vector_widen(record.extra & ~X86_VECTOR_WIDEN_SSE41),
-                VECTOR_NARROW =>
-                    valid_vector_narrow(record.extra)
-                        && (record.extra & VECTOR_NARROW_UNSIGNED_INPUT) == 0
-                        && ((record.extra & VECTOR_LANE_WIDTH_MASK) != QWORD_BITS
-                            || record.extra == QWORD_BITS),
-                VECTOR_MUL => {
-                    let width = record.extra & VECTOR_LANE_WIDTH_MASK;
-                    valid_width(width)
-                        && (record.extra & ~(VECTOR_LANE_WIDTH_MASK | X86_VECTOR_MUL_SSE41)) == 0
-                        && ((record.extra & X86_VECTOR_MUL_SSE41) == 0 || width >= DWORD_BITS)
-                },
-                VECTOR_FLOAT_ADD
-                | VECTOR_FLOAT_SUB
-                | VECTOR_FLOAT_MUL
-                | VECTOR_FLOAT_DIV
-                | VECTOR_FLOAT_COPY_SIGN
-                | VECTOR_FLOAT_MIN
-                | VECTOR_FLOAT_MAX => vector_float_width(record.extra),
-                VECTOR_FLOAT_SQRT
-                | VECTOR_FLOAT_NEG
-                | VECTOR_FLOAT_ABS
-                | VECTOR_FLOAT_CEIL
-                | VECTOR_FLOAT_FLOOR
-                | VECTOR_FLOAT_TRUNC
-                | VECTOR_FLOAT_NEAREST => record.right == 0 && vector_float_width(record.extra),
-                VECTOR_FLOAT_COMPARE => valid_vector_float_condition(record.extra),
-                VECTOR_FLOAT_FMA32 | VECTOR_FLOAT_FMA64 => true,
-                VECTOR_PAIRWISE_ADD =>
-                    record.extra == BYTE_BITS
-                        || record.extra == WORD_BITS
-                        || record.extra == DWORD_BITS,
-                VECTOR_SWIZZLE => record.extra == 0 || record.extra == X86_SWIZZLE_ZERO_HIGH,
-                VECTOR_SHUFFLE_DWORDS => record.extra <= SHUFFLE_DWORDS_IMMEDIATE_MAX,
-                VECTOR_INTEGER_COMPARE =>
-                    valid_width(record.extra & VECTOR_LANE_WIDTH_MASK)
-                        && wrapping_shr_u64(record.extra, VECTOR_CONDITION_SHIFT)
-                            <= UNSIGNED_LESS_EQUAL,
-                VECTOR_PROMOTE_LOW | VECTOR_DEMOTE | VECTOR_SIGNED_DWORDS_TO_FLOAT =>
-                    record.right == 0 && record.extra == 0,
-                VECTOR_INSERT => valid_vector_lane(
-                    wrapping_shr_u64(record.extra, VECTOR_LANE_INDEX_SHIFT),
-                    record.extra & VECTOR_LANE_WIDTH_MASK,
-                ),
-                VECTOR_EXTRACT => valid_vector_lane(record.right, record.extra),
-                VECTOR_ANY_TRUE | VECTOR_ALL_TRUE | VECTOR_HIGH_BITS => {
-                    record.right == 0 && valid_width(record.extra)
-                },
-                _ => record.extra == BYTE_BITS || record.extra == WORD_BITS,
-            };
-            if !valid {
-                return Option::None;
-            }
-            frame.floating = true;
-            frame.vectors = true;
-            frame.xmm_aux = frame.xmm_aux
-                || record.op == VECTOR_INTEGER_COMPARE
-                || (record.op == VECTOR_WIDEN
-                    && (record.extra & X86_VECTOR_WIDEN_SSE41) == 0
-                    && ((record.extra & VECTOR_CONVERSION_SIGNED) == 0
-                        || (record.extra & VECTOR_LANE_WIDTH_MASK) == DWORD_BITS))
-                || is_vector_float_min_max(record.op)
-                || (record.op == VECTOR_FLOAT_COMPARE
-                    && packed_float_compare_needs_temp(record.extra))
-                || (record.op == VECTOR_PAIRWISE_ADD && record.extra == BYTE_BITS)
-                || (record.op == VECTOR_SWIZZLE && record.extra == 0);
-            if record.op == VECTOR_MUL {
-                let width = record.extra & VECTOR_LANE_WIDTH_MASK;
-                let hardware = (record.extra & X86_VECTOR_MUL_SSE41) != 0;
+            if is_vector_operation(record.op) {
+                let valid = match record.op {
+                    VECTOR_CONSTANT | VECTOR_AND | VECTOR_OR | VECTOR_XOR => record.extra == 0,
+                    VECTOR_LOAD => record.right <= DISP32_MASK && record.extra == 0,
+                    VECTOR_STACK_LOAD => record.extra == VECTOR_BITS,
+                    VECTOR_STACK_STORE => record.extra <= DISP32_MASK,
+                    VECTOR_STORE => record.extra <= DISP32_MASK,
+                    VECTOR_SPLAT => record.right == 0 && valid_width(record.extra),
+                    VECTOR_ADD | VECTOR_SUB => valid_width(record.extra),
+                    VECTOR_SHL | VECTOR_SHR | VECTOR_SAR => valid_vector_shift(in record),
+                    VECTOR_INTEGER_MIN_MAX =>
+                        valid_vector_min_max(record.extra)
+                            && (record.extra & VECTOR_LANE_WIDTH_MASK) != QWORD_BITS,
+                    VECTOR_WIDEN =>
+                        record.right == 0
+                            && valid_vector_widen(record.extra & ~X86_VECTOR_WIDEN_SSE41),
+                    VECTOR_NARROW =>
+                        valid_vector_narrow(record.extra)
+                            && (record.extra & VECTOR_NARROW_UNSIGNED_INPUT) == 0
+                            && ((record.extra & VECTOR_LANE_WIDTH_MASK) != QWORD_BITS
+                                || record.extra == QWORD_BITS),
+                    VECTOR_MUL => {
+                        let width = record.extra & VECTOR_LANE_WIDTH_MASK;
+                        valid_width(width)
+                            && (record.extra & ~(VECTOR_LANE_WIDTH_MASK | X86_VECTOR_MUL_SSE41))
+                                == 0
+                            && ((record.extra & X86_VECTOR_MUL_SSE41) == 0 || width >= DWORD_BITS)
+                    },
+                    VECTOR_FLOAT_ADD
+                    | VECTOR_FLOAT_SUB
+                    | VECTOR_FLOAT_MUL
+                    | VECTOR_FLOAT_DIV
+                    | VECTOR_FLOAT_COPY_SIGN
+                    | VECTOR_FLOAT_MIN
+                    | VECTOR_FLOAT_MAX => vector_float_width(record.extra),
+                    VECTOR_FLOAT_SQRT
+                    | VECTOR_FLOAT_NEG
+                    | VECTOR_FLOAT_ABS
+                    | VECTOR_FLOAT_CEIL
+                    | VECTOR_FLOAT_FLOOR
+                    | VECTOR_FLOAT_TRUNC
+                    | VECTOR_FLOAT_NEAREST => record.right == 0 && vector_float_width(record.extra),
+                    VECTOR_FLOAT_COMPARE => valid_vector_float_condition(record.extra),
+                    VECTOR_FLOAT_FMA32 | VECTOR_FLOAT_FMA64 => true,
+                    VECTOR_PAIRWISE_ADD =>
+                        record.extra == BYTE_BITS
+                            || record.extra == WORD_BITS
+                            || record.extra == DWORD_BITS,
+                    VECTOR_SWIZZLE => record.extra == 0 || record.extra == X86_SWIZZLE_ZERO_HIGH,
+                    VECTOR_SHUFFLE_DWORDS => record.extra <= SHUFFLE_DWORDS_IMMEDIATE_MAX,
+                    VECTOR_INTEGER_COMPARE =>
+                        valid_width(record.extra & VECTOR_LANE_WIDTH_MASK)
+                            && wrapping_shr_u64(record.extra, VECTOR_CONDITION_SHIFT)
+                                <= UNSIGNED_LESS_EQUAL,
+                    VECTOR_PROMOTE_LOW | VECTOR_DEMOTE | VECTOR_SIGNED_DWORDS_TO_FLOAT =>
+                        record.right == 0 && record.extra == 0,
+                    VECTOR_INSERT => valid_vector_lane(
+                        wrapping_shr_u64(record.extra, VECTOR_LANE_INDEX_SHIFT),
+                        record.extra & VECTOR_LANE_WIDTH_MASK,
+                    ),
+                    VECTOR_EXTRACT => valid_vector_lane(record.right, record.extra),
+                    VECTOR_ANY_TRUE | VECTOR_ALL_TRUE | VECTOR_HIGH_BITS => {
+                        record.right == 0 && valid_width(record.extra)
+                    },
+                    _ => record.extra == BYTE_BITS || record.extra == WORD_BITS,
+                };
+                if !valid {
+                    return Option::None;
+                }
+                frame.floating = true;
+                frame.vectors = true;
                 frame.xmm_aux = frame.xmm_aux
-                    || (width != WORD_BITS && !(hardware && width == DWORD_BITS));
-                if width == QWORD_BITS && !hardware {
+                    || record.op == VECTOR_INTEGER_COMPARE
+                    || (record.op == VECTOR_WIDEN
+                        && (record.extra & X86_VECTOR_WIDEN_SSE41) == 0
+                        && ((record.extra & VECTOR_CONVERSION_SIGNED) == 0
+                            || (record.extra & VECTOR_LANE_WIDTH_MASK) == DWORD_BITS))
+                    || is_vector_float_min_max(record.op)
+                    || (record.op == VECTOR_FLOAT_COMPARE
+                        && packed_float_compare_needs_temp(record.extra))
+                    || (record.op == VECTOR_PAIRWISE_ADD && record.extra == BYTE_BITS)
+                    || (record.op == VECTOR_SWIZZLE && record.extra == 0);
+                if record.op == VECTOR_MUL {
+                    let width = record.extra & VECTOR_LANE_WIDTH_MASK;
+                    let hardware = (record.extra & X86_VECTOR_MUL_SSE41) != 0;
+                    frame.xmm_aux = frame.xmm_aux
+                        || (width != WORD_BITS && !(hardware && width == DWORD_BITS));
+                    if width == QWORD_BITS && !hardware {
+                        frame.temporary_registers = frame.temporary_registers
+                            | register_bit(R10)
+                            | register_bit(R11);
+                    }
+                }
+            }
+            if is_vector_shift(record.op) {
+                frame.xmm_aux = frame.xmm_aux || (record.extra & VECTOR_SHIFT_IMMEDIATE) == 0;
+            }
+            if is_conditional_trap(record.op) && (record.right != 0 || record.extra != 0) {
+                return Option::None;
+            }
+            if record.op == STACK_POINTER || record.op == READ_FRAME_POINTER {
+                if record.left != 0 || record.right != 0 || record.extra != 0 {
+                    return Option::None;
+                }
+                if live {
+                    frame.promoted = 0;
+                    frame.used = true;
+                }
+            }
+            if record.op == FLOAT_TO_INTEGER_TRUNC || is_float_to_integer(record.op) {
+                let valid_width = if record.op == FLOAT_TO_INTEGER_TRUNC {
+                    record.extra == DWORD_BITS || record.extra == QWORD_BITS
+                } else {
+                    valid_width(record.extra)
+                };
+                if (record.right != DWORD_BITS && record.right != QWORD_BITS) || !valid_width {
+                    return Option::None;
+                }
+                frame.floating = true;
+            }
+            if is_float_conversion(record.op) {
+                let valid = match record.op {
+                    FLOAT_PROMOTE => record.right == DWORD_BITS && record.extra == QWORD_BITS,
+                    FLOAT_DEMOTE => record.right == QWORD_BITS && record.extra == DWORD_BITS,
+                    _ =>
+                        valid_width(record.right)
+                            && (record.extra == DWORD_BITS || record.extra == QWORD_BITS),
+                };
+                if !valid {
+                    return Option::None;
+                }
+                frame.floating = true;
+            }
+            if record.op >= FLOAT_CEIL && record.op <= FLOAT_MAX {
+                if (record.extra != DWORD_BITS && record.extra != QWORD_BITS)
+                    || (!is_float_min_max(record.op) && record.right != 0)
+                {
+                    return Option::None;
+                }
+                frame.floating = true;
+            }
+            if is_fused_float(record.op) {
+                frame.floating = true;
+                frame.xmm_aux = true;
+            }
+            if cas || atomic_retry {
+                frame.fixed = true;
+                frame.temporary_registers = frame.temporary_registers
+                    | register_bit(RIGHT_SCRATCH)
+                    | register_bit(THIRD_SCRATCH);
+            }
+            if is_power_division(record.op) {
+                let shift = record.right & POWER_SHIFT_MASK;
+                let signed = (record.right & POWER_SIGNED) != 0;
+                if (record.extra != DWORD_BITS && record.extra != QWORD_BITS)
+                    || shift == 0
+                    || shift >= record.extra
+                    || (record.right & ~POWER_DIVISOR_MASK) != 0
+                    || ((record.right & POWER_NEGATIVE) != 0
+                        && (!signed || record.op == POWER_REMAINDER))
+                {
+                    return Option::None;
+                }
+                if signed {
                     frame.temporary_registers = frame.temporary_registers
-                        | register_bit(R10)
-                        | register_bit(R11);
+                        | register_bit(THIRD_SCRATCH);
                 }
             }
         }
-        if is_vector_shift(record.op) {
-            frame.xmm_aux = frame.xmm_aux || (record.extra & VECTOR_SHIFT_IMMEDIATE) == 0;
-        }
-        if is_conditional_trap(record.op) && (record.right != 0 || record.extra != 0) {
-            return Option::None;
-        }
-        if record.op == STACK_POINTER || record.op == READ_FRAME_POINTER {
-            if record.left != 0 || record.right != 0 || record.extra != 0 {
-                return Option::None;
-            }
-            if live {
-                frame.promoted = 0;
-                frame.used = true;
-            }
-        }
-        if record.op == FLOAT_TO_INTEGER_TRUNC || is_float_to_integer(record.op) {
-            let valid_width = if record.op == FLOAT_TO_INTEGER_TRUNC {
-                record.extra == DWORD_BITS || record.extra == QWORD_BITS
-            } else {
-                valid_width(record.extra)
-            };
-            if (record.right != DWORD_BITS && record.right != QWORD_BITS) || !valid_width {
-                return Option::None;
-            }
-            frame.floating = true;
-        }
-        if is_float_conversion(record.op) {
-            let valid = match record.op {
-                FLOAT_PROMOTE => record.right == DWORD_BITS && record.extra == QWORD_BITS,
-                FLOAT_DEMOTE => record.right == QWORD_BITS && record.extra == DWORD_BITS,
-                _ =>
-                    valid_width(record.right)
-                        && (record.extra == DWORD_BITS || record.extra == QWORD_BITS),
-            };
-            if !valid {
-                return Option::None;
-            }
-            frame.floating = true;
-        }
-        if record.op >= FLOAT_CEIL && record.op <= FLOAT_MAX {
-            if (record.extra != DWORD_BITS && record.extra != QWORD_BITS)
-                || (!is_float_min_max(record.op) && record.right != 0)
-            {
-                return Option::None;
-            }
-            frame.floating = true;
-        }
-        if is_fused_float(record.op) {
-            frame.floating = true;
-            frame.xmm_aux = true;
-        }
-        let atomic = is_atomic_update(record.op);
-        if cas || atomic_retry {
-            frame.fixed = true;
-            frame.temporary_registers = frame.temporary_registers
-                | register_bit(RIGHT_SCRATCH)
-                | register_bit(THIRD_SCRATCH);
-        }
+        let atomic = record.op >= ATOMIC_ADD && is_atomic_update(record.op);
         if atomic {
             if !valid_width(record.extra) {
                 return Option::None;
@@ -2250,59 +2329,46 @@ fn find_last_reads(
                 return Option::None;
             }
         }
-        if is_fixed_arithmetic(record.op) || is_checked_arithmetic(record.op) {
-            if record.extra != DWORD_BITS && record.extra != QWORD_BITS {
-                return Option::None;
+        if record.op >= SIGNED_DIV && record.op <= SUB_BORROW {
+            let fixed_arith = is_fixed_arithmetic(record.op);
+            let checked_arith = is_checked_arithmetic(record.op);
+            if fixed_arith || checked_arith {
+                if record.extra != DWORD_BITS && record.extra != QWORD_BITS {
+                    return Option::None;
+                }
+                if fixed_arith {
+                    frame.fixed = frame.fixed || live || is_integer_division(record.op);
+                }
             }
-            if is_fixed_arithmetic(record.op) {
-                frame.fixed = frame.fixed || live || is_integer_division(record.op);
-            }
-        }
-        if is_power_division(record.op) {
-            let shift = record.right & POWER_SHIFT_MASK;
-            let signed = (record.right & POWER_SIGNED) != 0;
-            if (record.extra != DWORD_BITS && record.extra != QWORD_BITS)
-                || shift == 0
-                || shift >= record.extra
-                || (record.right & ~POWER_DIVISOR_MASK) != 0
-                || ((record.right & POWER_NEGATIVE) != 0
-                    && (!signed || record.op == POWER_REMAINDER))
+            if checked_arith
+                && ((index +% 1) == count || read_record(in words, index +% 1).op != OVERFLOW_FLAG)
             {
                 return Option::None;
             }
-            if signed {
-                frame.temporary_registers = frame.temporary_registers | register_bit(THIRD_SCRATCH);
-            }
-        }
-        if is_checked_arithmetic(record.op)
-            && ((index +% 1) == count || read_record(in words, index +% 1).op != OVERFLOW_FLAG)
-        {
-            return Option::None;
-        }
-        if record.op == OVERFLOW_FLAG
-            && (index == 0 || !is_checked_arithmetic(read_record(in words, index -% 1).op))
-        {
-            return Option::None;
-        }
-        let carry = consumes_carry(record.op);
-        if carry {
-            if index < CHECKED_ARITHMETIC_RECORDS
-                || record.extra != (value -% 1)
-                || read_record(in words, index -% 1).op != OVERFLOW_FLAG
+            if record.op == OVERFLOW_FLAG
+                && (index == 0 || !is_checked_arithmetic(read_record(in words, index -% 1).op))
             {
                 return Option::None;
             }
-            let low = read_record(in words, index -% CHECKED_ARITHMETIC_RECORDS);
-            let expected = if record.op == ADD_CARRY {
-                UNSIGNED_ADD_OVERFLOW
-            } else {
-                UNSIGNED_SUB_OVERFLOW
-            };
-            if low.op != expected || low.extra != QWORD_BITS {
-                return Option::None;
+            if consumes_carry(record.op) {
+                if index < CHECKED_ARITHMETIC_RECORDS
+                    || record.extra != (value -% 1)
+                    || read_record(in words, index -% 1).op != OVERFLOW_FLAG
+                {
+                    return Option::None;
+                }
+                let low = read_record(in words, index -% CHECKED_ARITHMETIC_RECORDS);
+                let expected = if record.op == ADD_CARRY {
+                    UNSIGNED_ADD_OVERFLOW
+                } else {
+                    UNSIGNED_SUB_OVERFLOW
+                };
+                if low.op != expected || low.extra != QWORD_BITS {
+                    return Option::None;
+                }
             }
         }
-        if is_symbol(record.op)
+        if (record.op == SYMBOL_RELATIVE || record.op == SYMBOL_GOT || record.op == FUNCTION_GOT)
             && (!allow_relocations
                 || (windows_abi && record.op == SYMBOL_GOT)
                 || record.left > DISP32_MASK
@@ -2328,7 +2394,7 @@ fn find_last_reads(
             pending_arguments = pending_arguments -% 1;
             continue;
         }
-        if is_stack_operation(record.op) {
+        if record.op >= STACK_ADDRESS && is_stack_operation(record.op) {
             match stack_displacement(in frame, in record) {
                 Option::Some(_) => {},
                 Option::None => return Option::None,
@@ -2343,13 +2409,17 @@ fn find_last_reads(
         if record.op >= ADD && record.op <= SAR && !valid_width(record.extra) {
             return Option::None;
         }
-        if (is_immediate_arithmetic(record.op)
+        if (record.op >= ADD_IMMEDIATE
+            && record.op <= XOR_IMMEDIATE
             && (!valid_width(record.extra) || record.right > DISP32_MASK))
-            || (is_immediate_comparison(record.op) && record.right > DISP32_MASK)
+            || (record.op >= COMPARE_IMMEDIATE
+                && record.op <= COMPARE_DWORD_IMMEDIATE
+                && record.right > DISP32_MASK)
         {
             return Option::None;
         }
-        if is_register_shift(record.op)
+        if record.op >= SHL_REGISTER
+            && record.op <= SAR_REGISTER
             && record.extra != DWORD_BITS
             && record.extra != QWORD_BITS
         {
@@ -2374,7 +2444,12 @@ fn find_last_reads(
         {
             return Option::None;
         }
-        let arm = arms.try_get(depth -% 1).unwrap_or(BranchArm { start: NO_VALUE, end: values });
+        let mut arm = BranchArm { start: NO_VALUE, end: values };
+        if depth != 0 {
+            if let Option::Some(a) = arms.try_get(depth -% 1) {
+                arm = a;
+            }
+        }
         if record.op == EARLY_RETURN {
             if (record.left != TRAP_VALUE && (record.left == NO_VALUE) != (return_arity == 0))
                 || record.extra < arguments
@@ -2405,7 +2480,7 @@ fn find_last_reads(
         {
             return Option::None;
         }
-        if is_call(record.op) || tail_call {
+        if record.op >= CALL && (is_call(record.op) || tail_call) {
             let valid = if windows_abi {
                 allow_relocations
                     && prepare_win64_call(
@@ -2616,7 +2691,10 @@ fn latest_read_register(
     let mut found = UNASSIGNED;
     for code in 0..holders.len() {
         let reg = wrapping_u8(code);
-        let holder = holders.try_get(code).unwrap_or(NO_VALUE);
+        let mut holder = NO_VALUE;
+        if let Option::Some(v) = holders.try_get(code) {
+            holder = v;
+        }
         if (held & register_bit(reg)) == 0 || holder == NO_VALUE || is_xmm(reg) != floating {
             continue;
         }
@@ -2696,7 +2774,11 @@ fn allocate(
         }
     }
     for k in 0..frame.vector_registers.len() {
-        reserved = reserved | register_bit(frame.vector_registers.try_get(k).unwrap_or(UNASSIGNED));
+        let mut vreg = UNASSIGNED;
+        if let Option::Some(r) = frame.vector_registers.try_get(k) {
+            vreg = r;
+        }
+        reserved = reserved | register_bit(vreg);
     }
     let mut used = reserved | callee_save_mask;
     let callee_saved = callee_saved_registers() | if windows_abi {
@@ -2724,6 +2806,7 @@ fn allocate(
     let mut save_slots: u64 = 0;
     let mut has_calls = false;
     let mut next_call: u64 = 0;
+    let reads_s = reads.as_slice();
     for argument in 0..arguments {
         if argument < register_arguments {
             let reg = if windows_abi {
@@ -2732,7 +2815,7 @@ fn allocate(
                 arg_register(argument)
             };
             locations.push(Location::Register(reg));
-            if last_read(in reads.as_slice(), argument) != NEVER_READ {
+            if last_read(in reads_s, argument) != NEVER_READ {
                 used = used | register_bit(reg);
             }
         } else {
@@ -2744,19 +2827,19 @@ fn allocate(
     for index in 0..count {
         let value = arguments +% index;
         let record = read_record(in words, index);
-        let end = last_read(in reads.as_slice(), value);
+        let op = record.op;
+        let end = last_read(in reads_s, value);
         let result_live = end != NEVER_READ;
-        if !emits_instruction(
-            in record,
-            result_live || live_overflow_flag(in reads, value, record.op),
-            frame.home_slot,
-        ) {
+        let overflow_live = op >= UNSIGNED_ADD_OVERFLOW
+            && op <= SIGNED_MUL_OVERFLOW
+            && live_overflow_flag(in reads, value, op);
+        if !emits_instruction(in record, result_live || overflow_live, frame.home_slot) {
             locations.push(Location::NoHome);
             continue;
         }
-        let call = is_call(record.op);
-        let fixed = uses_fixed_registers(record.op);
-        let atomic = is_atomic_rmw(record.op);
+        let call = is_call(op);
+        let fixed = uses_fixed_registers(op);
+        let atomic = op >= ATOMIC_ADD && is_atomic_rmw(op);
         if call {
             has_calls = true;
             if indirect_call(record.extra) {
@@ -2784,7 +2867,7 @@ fn allocate(
         } else {
             UNASSIGNED
         };
-        let third = if reads_third(record.op) {
+        let third = if reads_third(op) {
             dying_register(in reads, in locations, record.extra, value)
         } else {
             UNASSIGNED
@@ -2796,7 +2879,7 @@ fn allocate(
         if call || fixed {
             let clobbers = if call {
                 ~callee_saved
-            } else if is_atomic_cas(record.op) {
+            } else if is_atomic_cas(op) {
                 register_bit(RAX)
             } else {
                 register_bit(RAX) | register_bit(RDX)
@@ -2813,17 +2896,15 @@ fn allocate(
             }
             saved_masks.push(saved);
         }
-        let fp_call = record.op == CALL_FLOAT || record.op == CALL_FLOAT_PAIR;
-        let implicit_result = if fp_call {
-            XMM0
-        } else {
-            fixed_result(record.op)
-        };
-        let floating = is_float_result(record.op);
+        let fp_call = op == CALL_FLOAT || op == CALL_FLOAT_PAIR;
+        let implicit_result = if fp_call { XMM0 } else { fixed_result(op) };
+        let floating = op >= FLOAT_ARGUMENT && is_float_result(op);
+        let is_min_max = op >= FLOAT_ARGUMENT && is_float_min_max(op);
+        let is_fused = op >= FLOAT_ARGUMENT && is_fused_float(op);
         let left = compatible_register(left, floating);
         let right = compatible_register(right, floating);
         let third = compatible_register(third, floating);
-        let register = if record.op == FLOAT_ARGUMENT {
+        let register = if op == FLOAT_ARGUMENT {
             XMM0 +% wrapping_u8(record.left)
         } else if atomic && (used & register_bit(RAX)) == 0 {
             RAX
@@ -2831,24 +2912,22 @@ fn allocate(
             right
         } else if (fixed || fp_call) && (survivors & register_bit(implicit_result)) == 0 {
             implicit_result
-        } else if (record.op == SELECT || record.op == FLOAT_SELECT || is_float_min_max(record.op))
-            && right != UNASSIGNED
-        {
+        } else if (op == SELECT || op == FLOAT_SELECT || is_min_max) && right != UNASSIGNED {
             right
-        } else if is_fused_float(record.op) && left != UNASSIGNED {
+        } else if is_fused && left != UNASSIGNED {
             left
         } else if third != UNASSIGNED {
             third
         } else if left != UNASSIGNED {
             left
-        } else if right != UNASSIGNED && can_reuse_right(record.op) {
+        } else if right != UNASSIGNED && can_reuse_right(op) {
             right
         } else if floating {
             find_float_register(used)
         } else {
             find_register(used)
         };
-        if record.op == CONSTANT {
+        if op == CONSTANT {
             let next = index +% 1;
             let fold_store = if next < count && end == (value +% 1) {
                 let consumer = read_record(in words, next);
@@ -2867,7 +2946,7 @@ fn allocate(
         // its source. Keep it in a nonvolatile register when available.
         // Advance this cursor only for loads; the tape is scanned once.
         let mut preserved = UNASSIGNED;
-        if record.op == LOAD && result_live {
+        if op == LOAD && result_live {
             if next_call <= index {
                 next_call = index +% 1;
                 while next_call < count && !is_call(read_record(in words, next_call).op) {
@@ -2908,7 +2987,10 @@ fn allocate(
                 end,
             );
             if victim != UNASSIGNED {
-                let holder = holders.try_get(widen_u64(victim)).unwrap_or(NO_VALUE);
+                let mut holder = NO_VALUE;
+                if let Option::Some(v) = holders.try_get(widen_u64(victim)) {
+                    holder = v;
+                }
                 let Option::Some(offset) = spill_slot(
                     inout spill_ends,
                     holder,
@@ -4312,6 +4394,11 @@ fn emit_scalar_fp(
     emit(inout output, in instruction);
 }
 
+const BYTES_PER_RECORD_EST: u64 = 8;
+const OUTPUT_BASE_BYTES: u64 = 64;
+const FIXUP_RECORD_DIVISOR: u64 = 4;
+const FIXUP_BASE_CAP: u64 = 8;
+
 fn encode_block_pass(
     in words: Slice[u64],
     allow_relocations: bool,
@@ -4355,7 +4442,10 @@ fn encode_block_pass(
             return ChunkSeq::new[u8]();
         }
         frame.home_slot = first.right -% 1;
-        let home = frame.slots.try_get(frame.home_slot).unwrap_or(FrameSlot { offset: 0, size: 0 });
+        let mut home = FrameSlot { offset: 0, size: 0 };
+        if let Option::Some(s) = frame.slots.try_get(frame.home_slot) {
+            home = s;
+        }
         let count = home.size / SPILL_SLOT_BYTES;
         // Windows keeps CFG homes on the stack until the encoder can save XMM homes.
         frame.promoted = if windows_abi {
@@ -4506,7 +4596,9 @@ fn encode_block_pass(
         return ChunkSeq::new[u8]();
     }
 
-    let mut output = ChunkSeq::new[u8]();
+    let mut output = ChunkSeq::with_capacity[u8](
+        (count *% BYTES_PER_RECORD_EST) +% OUTPUT_BASE_BYTES,
+    );
     if windows_abi && windows_frames {
         if !emit_win64_prologue(inout output, in allocation, inout unwind, inout work.cfi) {
             return ChunkSeq::new[u8]();
@@ -4529,8 +4621,14 @@ fn encode_block_pass(
     let mut branch_depth: u64 = 0;
     let mut clobber_index: u64 = 0;
     let mut ignored_events = frame_events(false);
-    let mut labels = ChunkSeq::new[Label]();
-    let mut fixups = ChunkSeq::new[Fixup]();
+    let mut labels = ChunkSeq::with_capacity[Label](if labeled { count } else { 0 });
+    let mut fixups = ChunkSeq::with_capacity[Fixup](
+        if labeled {
+            (count / FIXUP_RECORD_DIVISOR) +% FIXUP_BASE_CAP
+        } else {
+            0
+        },
+    );
     let mut table_fixups = ChunkSeq::new[TableFixup]();
     if labeled {
         for index in 0..count {
@@ -4538,11 +4636,13 @@ fn encode_block_pass(
         }
     }
 
+    let reads_s = reads.as_slice();
+    let locs_s = allocation.locations.as_slice();
     for index in 0..count {
         let value = arguments +% index;
         let record = read_record(in words, index);
-        let result_live = last_read(in reads.as_slice(), value) != NEVER_READ;
-        match assigned(in allocation.locations.as_slice(), value) {
+        let result_live = last_read(in reads_s, value) != NEVER_READ;
+        match assigned(in locs_s, value) {
             Location::Rematerialized(_) => continue,
             _ => (),
         };
@@ -4558,7 +4658,10 @@ fn encode_block_pass(
             continue;
         }
         if record.op == BLOCK_LABEL || record.op == EDGE_LABEL {
-            let old = labels.try_get(record.left).unwrap_or(Label { address: 0, block: false });
+            let mut old = Label { address: 0, block: false };
+            if let Option::Some(l) = labels.try_get(record.left) {
+                old = l;
+            }
             if old.address != NO_VALUE {
                 return ChunkSeq::new[u8]();
             }
@@ -4768,7 +4871,10 @@ fn encode_block_pass(
                 continue;
             }
             branch_depth = branch_depth -% 1;
-            let offset = branch_ends.try_get(branch_depth).unwrap_or(0);
+            let mut offset: u64 = 0;
+            if let Option::Some(v) = branch_ends.try_get(branch_depth) {
+                offset = v;
+            }
             if !patch_forward_branch(inout output, offset) {
                 return ChunkSeq::new[u8]();
             }
@@ -5047,10 +5153,14 @@ fn encode_block_pass(
     }
     if labeled {
         for index in 0..fixups.len() {
-            let fixup = fixups.try_get(index)
-                .unwrap_or(Fixup { target: NO_VALUE, end: 0, block: false });
-            let target = labels.try_get(fixup.target)
-                .unwrap_or(Label { address: NO_VALUE, block: false });
+            let mut fixup = Fixup { target: NO_VALUE, end: 0, block: false };
+            if let Option::Some(f) = fixups.try_get(index) {
+                fixup = f;
+            }
+            let mut target = Label { address: NO_VALUE, block: false };
+            if let Option::Some(l) = labels.try_get(fixup.target) {
+                target = l;
+            }
             if target.address == NO_VALUE
                 || target.block != fixup.block
                 || !patch_relative_branch(inout output, fixup.end, target.address)
@@ -5059,11 +5169,14 @@ fn encode_block_pass(
             }
         }
         for index in 0..table_fixups.len() {
-            let fixup = table_fixups
-                .try_get(index)
-                .unwrap_or(TableFixup { target: NO_VALUE, offset: 0, base: 0 });
-            let target = labels.try_get(fixup.target)
-                .unwrap_or(Label { address: NO_VALUE, block: false });
+            let mut fixup = TableFixup { target: NO_VALUE, offset: 0, base: 0 };
+            if let Option::Some(f) = table_fixups.try_get(index) {
+                fixup = f;
+            }
+            let mut target = Label { address: NO_VALUE, block: false };
+            if let Option::Some(l) = labels.try_get(fixup.target) {
+                target = l;
+            }
             if target.address == NO_VALUE
                 || !target.block
                 || !patch_relative_offset(inout output, fixup.offset, fixup.base, target.address)

@@ -65,7 +65,12 @@ use @vesper/place-ir::codes::{Lit, Op, Tag, Term};
 use self::blocks::block_layout;
 use self::body::{NO_LOCAL, fn_rows, inline_rows};
 use self::foreign::{ForeignFacts, read_foreign_facts};
-use self::handlers::{HandlerFacts, nested_call_insts, read_handler_facts, read_pool_handler_facts};
+use self::handlers::{
+    HandlerFacts,
+    nested_call_insts_with,
+    read_handler_facts,
+    read_pool_handler_facts,
+};
 use self::heap::{RESPINE_HALF_BYTES, respine};
 use self::refusals::WHY_NONE;
 use self::splits::{Splits, splits_new};
@@ -886,6 +891,41 @@ impl Ops {
     }
 }
 
+pub const SCAN_READS_INOUT: u8 = 1;
+pub const SCAN_BOUND: u8 = 2;
+pub const SCAN_LEND_IN: u8 = 4;
+pub const SCAN_LEND_INOUT: u8 = 8;
+pub const SCAN_USED: u8 = 16;
+pub const SCAN_EMPTY_KEY: u64 = 18446744073709551615;
+pub const SCAN_BOUND_MULTI: u64 = 0;
+pub const SCAN_TABLE_MIN: u64 = 16;
+pub const SCAN_TABLE_FACTOR: u64 = 4;
+pub const SCAN_HASH_MULT: u64 = 11400714819323198485;
+pub const SCAN_HASH_SHIFT: u32 = 32;
+pub const SCAN_MAX_VALS: u64 = 1048576;
+
+pub struct FnScan {
+    fi: u64,
+    b0: u64,
+    val_flags: ChunkSeq[u8],
+    val_def: ChunkSeq[u64],
+    bound_keys: ChunkSeq[u64],
+    bound_vals: ChunkSeq[u64],
+    bound_mask: u64,
+}
+
+pub fn fn_scan_empty() -> FnScan {
+    FnScan {
+        fi: SCAN_EMPTY_KEY,
+        b0: 0,
+        val_flags: ChunkSeq::new[u8](),
+        val_def: ChunkSeq::new[u64](),
+        bound_keys: ChunkSeq::new[u64](),
+        bound_vals: ChunkSeq::new[u64](),
+        bound_mask: 0,
+    }
+}
+
 // The decisions of one program.
 pub struct Gen {
     // Nested instructions borrow independent buffers. Finished work is
@@ -900,6 +940,7 @@ pub struct Gen {
     program: Program,
     // value id -> its IR type + 1 (0: no type) for the current function
     value_types: ChunkSeq[u32],
+    fn_scan: FnScan,
     r#out: ChunkSeq[u8],
     // The emission plan (`codegen_scalar_plan`).
     plan: ChunkSeq[u64],
@@ -2086,6 +2127,7 @@ fn read_gen_with_options(
             layouts: layouts_new(),
             program,
             value_types: ChunkSeq::new[u32](),
+            fn_scan: fn_scan_empty(),
             r#out: ChunkSeq::new[u8](),
             plan: ChunkSeq::new[u64](),
             enums,
@@ -2235,8 +2277,9 @@ fn nested_entries_of(
     in fns: ChunkSeq[u64],
 ) -> ChunkSeq[u64] {
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut scan = fn_scan_empty();
     for fi in 0..program.fn_count() {
-        let insts = nested_call_insts(
+        let insts = nested_call_insts_with(
             in program,
             in ctx,
             assign,
@@ -2244,6 +2287,7 @@ fn nested_entries_of(
             in inline,
             in fns,
             fi,
+            inout scan,
         );
         if insts.is_empty() {
             continue;
@@ -2547,6 +2591,12 @@ fn body_plans_why(sink codegen: Gen, report: bool) -> (ChunkSeq[u64], ChunkSeq[u
         };
         r#out.reserve(body_room);
         out_room = body_room;
+    } else {
+        let native_body_words_per_fn: u64 = 1024;
+        let estimate = add(codegen.plan.len(), count *% native_body_words_per_fn);
+        if estimate != 0 {
+            r#out.reserve(estimate);
+        }
     }
     for func_index in 0..count {
         if freeing && add(r#out.len(), BODY_WORDS_AHEAD) > out_room {

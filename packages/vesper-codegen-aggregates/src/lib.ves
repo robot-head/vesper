@@ -38,6 +38,7 @@ use @vesper/check-data::util::{
     push_decimal,
     push_signed,
     return_vector,
+    stage2_heap_mark,
     take_vector,
     u32_at,
     u64_at,
@@ -1322,54 +1323,69 @@ fn args_at(op: u8, operands: u64) -> u64 {
     }
 }
 
-// `ir_inline::operands` of the instruction at global index `ii`.
-pub fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
-    let inst = p.inst(ii);
+const INIT_OPS_PER_INST: u64 = 2;
+const ARG_WORDS: u64 = 4;
+
+fn op_s(in ops_s: Slice[u64], i: u64) -> u64 {
+    if let Option::Some(v) = ops_s.try_get(i) {
+        return v;
+    }
+    0
+}
+
+fn push_inst_operands(in ops_s: Slice[u64], inst: InstRow, inout r#out: ChunkSeq[u32]) {
     let operands = inst.a;
     let op = inst.op;
     if op == Op::Handle {
-        if p.op(operands) != 0 {
-            r#out.push(n32(p.op(inc(operands))));
+        if op_s(in ops_s, operands) != 0 {
+            r#out.push(n32(op_s(in ops_s, inc(operands))));
         }
     } else if op == Op::Bind || op == Op::Exit || op == Op::Project || op == Op::Try {
-        r#out.push(n32(p.op(operands)));
+        r#out.push(n32(op_s(in ops_s, operands)));
     } else if op == Op::Write {
-        r#out.push(n32(p.op(add(operands, 2))));
+        r#out.push(n32(op_s(in ops_s, add(operands, 2))));
     } else if op == Op::Unary {
-        r#out.push(n32(p.op(inc(operands))));
+        r#out.push(n32(op_s(in ops_s, inc(operands))));
     } else if op == Op::Binary {
-        r#out.push(n32(p.op(inc(operands))));
-        r#out.push(n32(p.op(add(operands, 2))));
+        r#out.push(n32(op_s(in ops_s, inc(operands))));
+        r#out.push(n32(op_s(in ops_s, add(operands, 2))));
     } else if op == Op::Index {
-        r#out.push(n32(p.op(operands)));
-        r#out.push(n32(p.op(inc(operands))));
+        r#out.push(n32(op_s(in ops_s, operands)));
+        r#out.push(n32(op_s(in ops_s, inc(operands))));
     } else if op == Op::Tuple {
-        let n = p.op(operands);
+        let n = op_s(in ops_s, operands);
         for i in 0..n {
-            r#out.push(n32(p.op(add(inc(operands), i))));
+            r#out.push(n32(op_s(in ops_s, add(inc(operands), i))));
         }
     } else if op == Op::Vector {
-        let n = p.op(inc(operands));
+        let n = op_s(in ops_s, inc(operands));
         for i in 0..n {
-            r#out.push(n32(p.op(add(add(operands, 2), i))));
+            r#out.push(n32(op_s(in ops_s, add(add(operands, 2), i))));
         }
     } else if op == Op::Data {
-        let n = p.op(inc(operands));
+        let n = op_s(in ops_s, inc(operands));
         for i in 0..n {
-            r#out.push(n32(p.op(add(add(operands, 3), i *% 2))));
+            r#out.push(n32(op_s(in ops_s, add(add(operands, 3), i *% 2))));
         }
     } else if op == Op::Call || op == Op::Tiled || op == Op::Seq || op == Op::Fip {
         let at = inc(operands);
-        for j in 0..arg_count(in p, at) {
-            r#out.push(n32(p.op(arg_word(at, j, 1))));
+        let n = op_s(in ops_s, at);
+        for j in 0..n {
+            r#out.push(n32(op_s(in ops_s, add(add(inc(at), j *% ARG_WORDS), 1))));
         }
     } else if op == Op::Indirect {
         let at = inc(operands);
-        for j in 0..arg_count(in p, at) {
-            r#out.push(n32(p.op(arg_word(at, j, 1))));
+        let n = op_s(in ops_s, at);
+        for j in 0..n {
+            r#out.push(n32(op_s(in ops_s, add(add(inc(at), j *% ARG_WORDS), 1))));
         }
-        r#out.push(n32(p.op(operands)));
+        r#out.push(n32(op_s(in ops_s, operands)));
     }
+}
+
+// `ir_inline::operands` of the instruction at global index `ii`.
+pub fn push_operands(in p: Program, ii: u64, inout r#out: ChunkSeq[u32]) {
+    push_inst_operands(in p.ops.as_slice(), p.inst(ii), inout r#out);
 }
 
 // The block's parameter values: after the entry token, the incoming
@@ -1406,6 +1422,8 @@ pub fn graph_of(
     fi: u64,
 ) -> G {
     let func = p.function(fi);
+    let insts_s = p.insts.as_slice();
+    let ops_s = p.ops.as_slice();
     let first = p.block(func.b0);
     let last = p.block(add(func.b0, func.bc -% 1));
     let i0 = first.i0;
@@ -1417,51 +1435,56 @@ pub fn graph_of(
     // The header: params, result, effects, bounds, captures, values,
     // locals.
     let mut at = func.ha;
-    let param_count = p.op(at);
+    let param_count = op_s(in ops_s, at);
     at = inc(at);
     for i in 0..param_count {
-        syms.flag(n32(p.op(at)), S_PARAM);
-        if p.op(inc(at)) == TyPass::Sink {
-            syms.flag(n32(p.op(at)), S_SINK);
-        } else if p.op(inc(at)) == TyPass::Inout {
-            syms.flag(n32(p.op(at)), S_INOUT);
+        let param_name = n32(op_s(in ops_s, at));
+        let pass = op_s(in ops_s, inc(at));
+        syms.flag(param_name, S_PARAM);
+        if pass == TyPass::Sink {
+            syms.flag(param_name, S_SINK);
+        } else if pass == TyPass::Inout {
+            syms.flag(param_name, S_INOUT);
         }
-        let k = p.op(add(at, 2));
+        let k = op_s(in ops_s, add(at, 2));
         at = add(at, add(6, k));
     }
-    let result = default_type(inout c.types, n32(p.op(at)));
+    let result = default_type(inout c.types, n32(op_s(in ops_s, at)));
     at = add(at, 2);
-    let nbounds = p.op(at);
+    let nbounds = op_s(in ops_s, at);
     at = add(inc(at), nbounds *% 2);
-    let ncap = p.op(at);
+    let ncap = op_s(in ops_s, at);
     at = inc(at);
     for i in 0..ncap {
-        syms.flag(n32(p.op(at)), S_CAPTURE);
+        syms.flag(n32(op_s(in ops_s, at)), S_CAPTURE);
         at = inc(at);
     }
-    let nvals = p.op(at);
+    let nvals = op_s(in ops_s, at);
     let values_at = inc(at);
     at = add(values_at, nvals *% 2);
-    let nlocals = p.op(at);
+    let nlocals = op_s(in ops_s, at);
     let locals_at = inc(at);
     // The largest value id.
     let mut top: u64 = 0;
     for i in 0..nvals {
-        let v = p.op(add(values_at, i *% 2));
+        let v = op_s(in ops_s, add(values_at, i *% 2));
         if v > top {
             top = v;
         }
     }
-    let mut ops: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut ops: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](ni *% INIT_OPS_PER_INST);
     let mut oa: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ni);
     let mut on: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ni);
     for k in 0..ni {
         let ii = add(i0, k);
         let start = ops.len();
-        push_operands(in p, ii, inout ops);
+        let mut dest: u64 = 0;
+        if let Option::Some(inst) = insts_s.try_get(ii) {
+            push_inst_operands(in ops_s, inst, inout ops);
+            dest = w(inst.dest);
+        }
         oa.push(start);
         on.push(ops.len() -% start);
-        let dest = w(p.inst(ii).dest);
         if dest > top {
             top = dest;
         }
@@ -1472,32 +1495,33 @@ pub fn graph_of(
             top = v;
         }
     }
-    let mut tv: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut ta: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut tn: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut pa: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut pn: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut tv: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](func.bc);
+    let mut ta: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
+    let mut tn: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
+    let mut params: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](func.bc);
+    let mut pa: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
+    let mut pn: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
     for b in 0..func.bc {
         let blk = p.block(add(func.b0, b));
         let start = tv.len();
         let term_at = blk.ta;
         if blk.term == Term::Return || blk.term == Term::Branch || blk.term == Term::Match {
-            tv.push(n32(p.op(term_at)));
+            tv.push(n32(op_s(in ops_s, term_at)));
         } else if blk.term == Term::Jump {
-            let n = p.op(inc(term_at));
+            let n = op_s(in ops_s, inc(term_at));
             for i in 0..n {
-                tv.push(n32(p.op(add(add(term_at, 2), i))));
+                tv.push(n32(op_s(in ops_s, add(add(term_at, 2), i))));
             }
         }
         ta.push(start);
         tn.push(tv.len() -% start);
-        let params_at = block_params_at(in p, blk.ha);
-        let n = p.op(params_at);
+        let incoming_count = op_s(in ops_s, inc(blk.ha));
+        let params_at = add(add(blk.ha, 2), add(incoming_count *% 2, 1));
+        let n = op_s(in ops_s, params_at);
         pa.push(params.len());
         pn.push(n);
         for i in 0..n {
-            let v = p.op(add(inc(params_at), i));
+            let v = op_s(in ops_s, add(inc(params_at), i));
             params.push(n32(v));
             if v > top {
                 top = v;
@@ -1535,13 +1559,13 @@ pub fn graph_of(
         pa,
         pn,
         params,
-        qa: ChunkSeq::new[u64](),
-        qn: ChunkSeq::new[u64](),
+        qa: ChunkSeq::with_capacity[u64](func.bc),
+        qn: ChunkSeq::with_capacity[u64](func.bc),
         preds: ChunkSeq::new[u32](),
         only_jumps: filled8(func.bc, 1),
         cyclic: filled8(func.bc, 0),
-        lsym: ChunkSeq::new[u32](),
-        lty: ChunkSeq::new[u32](),
+        lsym: ChunkSeq::with_capacity[u32](nlocals),
+        lty: ChunkSeq::with_capacity[u32](nlocals),
         mentions: filled64(nlocals, 0),
         split: filled8(nlocals, 0),
         hk: filled8(nv, H_NONE),
@@ -1549,32 +1573,44 @@ pub fn graph_of(
         hb: filled64(nv, 0),
         hc: filled64(nv, 0),
     };
+    let blocks_s = p.blocks.as_slice();
     for i in 0..nvals {
-        let v = p.op(add(values_at, i *% 2));
-        let value_ty = n32(p.op(add(inc(values_at), i *% 2)));
+        let v = op_s(in ops_s, add(values_at, i *% 2));
+        let value_ty = n32(op_s(in ops_s, add(inc(values_at), i *% 2)));
         set32(inout g.vty, v, value_ty);
     }
     for i in 0..nlocals {
-        let sym = n32(p.op(add(locals_at, i *% 2)));
+        let sym = n32(op_s(in ops_s, add(locals_at, i *% 2)));
         g.lsym.push(sym);
-        g.lty.push(n32(p.op(add(inc(locals_at), i *% 2))));
+        g.lty.push(n32(op_s(in ops_s, add(inc(locals_at), i *% 2))));
         syms.set_local(sym, i);
     }
-    for i in 0..g.opv.len() {
-        let v = w(u32_at(in g.opv, i));
+    let opv_s = g.opv.as_slice();
+    for i in 0..opv_s.len() {
+        let mut v: u64 = 0;
+        if let Option::Some(x) = opv_s.try_get(i) {
+            v = w(x);
+        }
         set32(inout g.uses, v, u32_at(in g.uses, v) +% 1);
     }
-    for i in 0..g.tv.len() {
-        let v = w(u32_at(in g.tv, i));
+    let tv_s = g.tv.as_slice();
+    for i in 0..tv_s.len() {
+        let mut v: u64 = 0;
+        if let Option::Some(x) = tv_s.try_get(i) {
+            v = w(x);
+        }
         set32(inout g.uses, v, u32_at(in g.uses, v) +% 1);
     }
     // Definitions and block parameters.
     for b in 0..func.bc {
-        let blk = p.block(add(func.b0, b));
-        for k in 0..blk.ic {
-            let dest = w(p.inst(add(blk.i0, k)).dest);
-            set32(inout g.def_b, dest, n32(b));
-            set32(inout g.def_i, dest, n32(k));
+        if let Option::Some(blk) = blocks_s.try_get(add(func.b0, b)) {
+            for k in 0..blk.ic {
+                if let Option::Some(inst) = insts_s.try_get(add(blk.i0, k)) {
+                    let dest = w(inst.dest);
+                    set32(inout g.def_b, dest, n32(b));
+                    set32(inout g.def_i, dest, n32(k));
+                }
+            }
         }
         for k in 0..u64_at(in g.pn, b) {
             let v = w(g.param(b, k));
@@ -1589,7 +1625,10 @@ pub fn graph_of(
         succ_start.push(succ.len());
         let before = succ.len();
         successors(in p, add(func.b0, b), inout succ);
-        let jump = p.block(add(func.b0, b)).term == Term::Jump;
+        let mut jump = false;
+        if let Option::Some(blk) = blocks_s.try_get(add(func.b0, b)) {
+            jump = blk.term == Term::Jump;
+        }
         for i in before..succ.len() {
             let target = w(u32_at(in succ, i));
             set64(inout count, target, inc(u64_at(in count, target)));
@@ -1615,11 +1654,13 @@ pub fn graph_of(
             set64(inout fill, target, inc(u64_at(in fill, target)));
         }
     }
-    let mut path = take_vector[u32](inout c.types.work.ids);
-    let mut open = take_vector[u32](inout c.types.work.ids);
-    mark_cycles(in succ, in succ_start, inout g.cyclic, inout path, inout open);
-    return_vector(inout c.types.work.ids, sink open);
-    return_vector(inout c.types.work.ids, sink path);
+    if total != 0 {
+        let mut path = take_vector[u32](inout c.types.work.ids);
+        let mut open = take_vector[u32](inout c.types.work.ids);
+        mark_cycles(in succ, in succ_start, inout g.cyclic, inout path, inout open);
+        return_vector(inout c.types.work.ids, sink open);
+        return_vector(inout c.types.work.ids, sink path);
+    }
     return_vector(inout c.types.work.ids, sink succ);
     return_vector(inout c.types.work.words, sink succ_start);
     g
@@ -2433,7 +2474,10 @@ fn drop_unsafe_once(
             if j <= at {
                 break;
             }
-            let prev = groups.try_get(j -% 1).unwrap_or(new_group);
+            let mut prev = new_group;
+            if let Option::Some(entry) = groups.try_get(j -% 1) {
+                prev = entry;
+            }
             let ok = groups.try_set(j, prev);
             j = j -% 1;
         }
@@ -4361,7 +4405,10 @@ fn shapes_new() -> Shapes {
 }
 
 fn i32_at(in seq: Slice[i32], i: u64) -> i32 {
-    seq.try_get(i).unwrap_or(0)
+    if let Option::Some(v) = seq.try_get(i) {
+        return v;
+    }
+    0
 }
 
 impl Shapes {
@@ -4590,7 +4637,10 @@ fn label_is(in p: Program, in names: Names, pool: u64, in text: Str, prefix: boo
 }
 
 fn u8_at_slice(in slice: Slice[u8], i: u64) -> u8 {
-    slice.try_get(i).unwrap_or(0)
+    if let Option::Some(v) = slice.try_get(i) {
+        return v;
+    }
+    0
 }
 
 // Whether the label of pool row `pool` contains `text`.
@@ -6139,9 +6189,11 @@ pub fn scalar_enum_words(
     let mut syms = syms_new();
     let mut sh = shapes_new();
     let mut r#out = enum_words_none();
-    r#out.reserve_rows(ROOM_ROWS);
-    p.reserve_rows(ROOM_ROWS);
-    sh.reserve_rows(ROOM_ROWS);
+    if stage2_heap_mark() != 0 {
+        r#out.reserve_rows(ROOM_ROWS);
+        p.reserve_rows(ROOM_ROWS);
+        sh.reserve_rows(ROOM_ROWS);
+    }
     let mut room = room_new(inout e, inout syms, add(r#out.rows(), p.rows()));
     room.shapes_at = sh.rows();
     for fi in 0..p.fn_count() {
@@ -6161,14 +6213,16 @@ pub fn scalar_enum_words(
             p.respine();
             leave(inout room, outside, b.mark);
         }
-        keep_arena(inout room);
-        if keep_room(inout room, inout e, inout syms, kept) {
-            r#out.reserve_rows(ROOM_ROWS);
-            p.reserve_rows(ROOM_ROWS);
-        }
-        if sh.rows() > add(room.shapes_at, ROOM_ROWS / HALF) {
-            sh.reserve_rows(ROOM_ROWS);
-            room.shapes_at = sh.rows();
+        if room.freeing {
+            keep_arena(inout room);
+            if keep_room(inout room, inout e, inout syms, kept) {
+                r#out.reserve_rows(ROOM_ROWS);
+                p.reserve_rows(ROOM_ROWS);
+            }
+            if sh.rows() > add(room.shapes_at, ROOM_ROWS / HALF) {
+                sh.reserve_rows(ROOM_ROWS);
+                room.shapes_at = sh.rows();
+            }
         }
     }
     graph_temporaries(inout e, inout c, in p, inout syms, inout r#out);

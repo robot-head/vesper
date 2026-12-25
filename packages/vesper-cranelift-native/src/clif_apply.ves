@@ -84,7 +84,7 @@ use @vesper/clif::codes::{
     OP_UMULHI,
     OP_USHR_IMM,
 };
-use self::builder::{CC_SLE, CC_SLT, bits_of, mask, pair, row, sign_extend_32, single};
+use self::builder::{CC_SLE, CC_SLT, bits_of, mask, pair, row, sign_extend_32};
 use self::clif_codes::{
     BIN_BAND,
     BIN_BOR,
@@ -150,6 +150,13 @@ const LOW_32: u64 = 4294967295;
 // A float constant's 32 bits.
 const F32_BITS: u64 = 4294967295;
 
+fn u32_slice_at(in s: Slice[u32], i: u64, fallback: u32) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => fallback,
+    }
+}
+
 pub struct Reader {
     at: u64,
     err: u64,
@@ -166,13 +173,25 @@ pub fn next(in words: Slice[u64], inout rd: Reader) -> u64 {
         fail(inout rd, EDIT_SHORT);
         return 0;
     }
-    let x = words.try_get(rd.at).unwrap_or(0);
+    let x = match words.try_get(rd.at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
     rd.at = rd.at +% 1;
     x
 }
 
 pub fn next32(in words: Slice[u64], inout rd: Reader) -> u32 {
-    n32(next(in words, inout rd))
+    if rd.at >= words.len() {
+        fail(inout rd, EDIT_SHORT);
+        return 0;
+    }
+    let mut x: u64 = 0;
+    if let Option::Some(v) = words.try_get(rd.at) {
+        x = v;
+    }
+    rd.at = rd.at +% 1;
+    wrapping_u32(x)
 }
 
 // `n` then `n` values.
@@ -231,14 +250,46 @@ pub fn made(
     i
 }
 
-// `dfg.replace(i)`: the new data lands on the old instruction, which keeps
-// its place, results and source location; an instruction without results
-// gets the ones the new data makes.
-fn replace_row(inout f: Func, i: u32, data: InstData, in args: Slice[u32], in types: Slice[u32]) {
+fn made1(inout f: Func, data: InstData, ty: u32, block: u32, before: u32) -> u32 {
+    let i = f.make_inst(data);
+    f.make_result(i, ty);
+    place(inout f, i, block, before);
+    i
+}
+
+fn made1_arg1(inout f: Func, data: InstData, a0: u32, ty: u32, block: u32, before: u32) -> u32 {
+    let mut r = data;
+    r.a0 = f.push_arg1(a0);
+    r.an = 1;
+    let i = f.make_inst(r);
+    f.make_result(i, ty);
+    place(inout f, i, block, before);
+    i
+}
+
+fn made1_arg2(
+    inout f: Func,
+    data: InstData,
+    a0: u32,
+    a1: u32,
+    ty: u32,
+    block: u32,
+    before: u32,
+) -> u32 {
+    let mut r = data;
+    r.a0 = f.push_arg2(a0, a1);
+    r.an = 2;
+    let i = f.make_inst(r);
+    f.make_result(i, ty);
+    place(inout f, i, block, before);
+    i
+}
+
+fn replace_row_fixed(inout f: Func, i: u32, data: InstData, a0: u32, an: u32, res_ty: u32) {
     let old = f.inst(i);
     let mut r = data;
-    r.a0 = f.push_args(in args);
-    r.an = n32(args.len());
+    r.a0 = a0;
+    r.an = an;
     r.r0 = old.r0;
     r.rn = old.rn;
     r.block = old.block;
@@ -246,8 +297,8 @@ fn replace_row(inout f: Func, i: u32, data: InstData, in args: Slice[u32], in ty
     r.next = old.next;
     r.srcloc = old.srcloc;
     f.put_inst(i, r);
-    if old.rn == 0 {
-        f.make_results(i, in types);
+    if old.rn == 0 && res_ty != NONE {
+        f.make_result(i, res_ty);
     }
 }
 
@@ -381,8 +432,6 @@ fn build_row(
     let a0 = if nargs > 0 { u32_at(in args, 0) } else { NONE };
     let a1 = if nargs > 1 { u32_at(in args, 1) } else { NONE };
     let a2 = if nargs > 2 { u32_at(in args, 2) } else { NONE };
-    let none = ChunkSeq::new[u32]();
-    let no_values = none.as_slice();
     if code == OP_STACK_ADDR {
         if nargs != 0 {
             fail(inout rd, EDIT_SHAPE);
@@ -395,8 +444,7 @@ fn build_row(
         let mut r = row(Cat::StackAddr, 0, ty);
         r.ent = n32(imm);
         r.offset = offset;
-        let t = single(ty);
-        return made(inout f, r, in no_values, in t.as_slice(), block, before);
+        return made1(inout f, r, ty, block, before);
     }
     if code == OP_ICONST {
         if nargs != 0 {
@@ -409,8 +457,7 @@ fn build_row(
         }
         let mut r = row(Cat::Iconst, 0, ty);
         r.imm = mask(imm, lane_bits(lane(ty)));
-        let t = single(ty);
-        return made(inout f, r, in no_values, in t.as_slice(), block, before);
+        return made1(inout f, r, ty, block, before);
     }
     if code == OP_IADD_IMM || code == OP_IMUL_IMM {
         if nargs != 1 {
@@ -420,8 +467,7 @@ fn build_row(
         let tx = f.value_type(a0);
         let mut r = row(Cat::BinaryImm, imm_op(code), tx);
         r.imm = imm;
-        let t = single(tx);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, tx, block, before);
     }
     if code == OP_ICMP_IMM {
         let cc = shim_cond(cond);
@@ -435,8 +481,7 @@ fn build_row(
         }
         let tx = f.value_type(a0);
         let r = icmp_imm_row(cc, tx, imm);
-        let t = single(truthy(tx));
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, truthy(tx), block, before);
     }
     if code == OP_ICMP {
         let cc = shim_cond(cond);
@@ -451,8 +496,7 @@ fn build_row(
         let tx = f.value_type(a0);
         let mut r = row(Cat::Icmp, 0, tx);
         r.flags = cc;
-        let t = single(truthy(tx));
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg2(inout f, r, a0, a1, truthy(tx), block, before);
     }
     let bop = binary_op(code);
     if bop != 0 {
@@ -462,8 +506,7 @@ fn build_row(
         }
         let tx = f.value_type(a0);
         let r = row(Cat::Binary, bop, tx);
-        let t = single(tx);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg2(inout f, r, a0, a1, tx, block, before);
     }
     if code == OP_UADD_OVERFLOW {
         if nargs != 2 {
@@ -482,8 +525,7 @@ fn build_row(
         }
         let tx = f.value_type(a0);
         let r = row(Cat::Unary, UN_BNOT, tx);
-        let t = single(tx);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, tx, block, before);
     }
     if code == OP_SELECT {
         if nargs != 3 {
@@ -491,9 +533,13 @@ fn build_row(
             return NONE;
         }
         let tx = f.value_type(a1);
-        let r = row(Cat::Ternary, TE_SELECT, tx);
-        let t = single(tx);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        let mut r = row(Cat::Ternary, TE_SELECT, tx);
+        r.a0 = f.push_arg3(a0, a1, a2);
+        r.an = 3;
+        let i = f.make_inst(r);
+        f.make_result(i, tx);
+        place(inout f, i, block, before);
+        return i;
     }
     if code == OP_UEXTEND || code == OP_IREDUCE || code == OP_SPLAT || code == OP_FCVT_FROM_SINT {
         if nargs != 1 {
@@ -514,8 +560,7 @@ fn build_row(
             CV_FCVT_FROM_SINT
         };
         let r = row(Cat::Convert, op, ty);
-        let t = single(ty);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, ty, block, before);
     }
     if code == OP_BITCAST {
         let op = bitcast_op(mem);
@@ -528,8 +573,7 @@ fn build_row(
             return NONE;
         }
         let r = row(Cat::Convert, op, ty);
-        let t = single(ty);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, ty, block, before);
     }
     if code == OP_SCALAR_TO_VECTOR {
         if nargs != 1 {
@@ -541,8 +585,7 @@ fn build_row(
             return NONE;
         }
         let r = row(Cat::Unary, UN_SCALAR_TO_VECTOR, ty);
-        let t = single(ty);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, ty, block, before);
     }
     if code == OP_SWIDEN_LOW || code == OP_SWIDEN_HIGH {
         if nargs != 1 {
@@ -558,8 +601,7 @@ fn build_row(
             UN_SWIDEN_HIGH
         };
         let r = row(Cat::Unary, op, tx);
-        let t = single(wide);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, wide, block, before);
     }
     if code == OP_LOAD {
         let flags = shim_mem(mem);
@@ -574,8 +616,7 @@ fn build_row(
         let mut r = row(Cat::Load, LD_LOAD, ty);
         r.flags = flags;
         r.offset = offset;
-        let t = single(ty);
-        return made(inout f, r, in args.as_slice(), in t.as_slice(), block, before);
+        return made1_arg1(inout f, r, a0, ty, block, before);
     }
     if code == OP_STORE {
         let flags = shim_mem(mem);
@@ -639,18 +680,18 @@ fn build_row(
 // A `brif`'s two destinations from the flat (block, count, arguments...)
 // list: the blocks and their argument lists.
 fn split_two(in dests: Slice[u32]) -> (u32, ChunkSeq[u32], u32, ChunkSeq[u32]) {
-    let tb = dests.try_get(0).unwrap_or(NONE);
-    let tn = w(dests.try_get(1).unwrap_or(0));
+    let tb = u32_slice_at(in dests, 0, NONE);
+    let tn = w(u32_slice_at(in dests, 1, 0));
     let mut ta = ChunkSeq::new[u32]();
     for k in 0..tn {
-        ta.push(dests.try_get(2 +% k).unwrap_or(NONE));
+        ta.push(u32_slice_at(in dests, 2 +% k, NONE));
     }
     let at = 2 +% tn;
-    let eb = dests.try_get(at).unwrap_or(NONE);
-    let en = w(dests.try_get(at +% 1).unwrap_or(0));
+    let eb = u32_slice_at(in dests, at, NONE);
+    let en = w(u32_slice_at(in dests, at +% 1, 0));
     let mut ea = ChunkSeq::new[u32]();
     for k in 0..en {
-        ea.push(dests.try_get((at +% 2) +% k).unwrap_or(NONE));
+        ea.push(u32_slice_at(in dests, (at +% 2) +% k, NONE));
     }
     (tb, ta, eb, ea)
 }
@@ -666,28 +707,26 @@ fn dest_of(in f: Func, inout rd.{err}: Reader, i: u32, k: u32) -> u32 {
 
 // A new constant instruction `0` of type `ty` before `before`.
 fn zero_before(inout f: Func, ty: u32, before: u32) -> u32 {
-    let none = ChunkSeq::new[u32]();
-    let t = single(ty);
     if lanes_log2(ty) != 0 {
         let mut bytes = take_vector[u8](inout f.work.bytes);
         bytes.resize(ZERO_VECTOR_BYTES, 0);
         let c = f.insert_constant(in bytes.as_slice());
         let mut r = row(Cat::Vconst, 0, ty);
         r.ent = c;
-        let result_value = made(inout f, r, in none.as_slice(), in t.as_slice(), NONE, before);
+        let result_value = made1(inout f, r, ty, NONE, before);
         return_vector(inout f.work.bytes, sink bytes);
         return result_value;
     }
     if ty == TY_F32 {
         let r = row(Cat::F32const, 0, TY_F32);
-        return made(inout f, r, in none.as_slice(), in t.as_slice(), NONE, before);
+        return made1(inout f, r, ty, NONE, before);
     }
     if ty == TY_F64 {
         let r = row(Cat::F64const, 0, TY_F64);
-        return made(inout f, r, in none.as_slice(), in t.as_slice(), NONE, before);
+        return made1(inout f, r, ty, NONE, before);
     }
     let r = row(Cat::Iconst, 0, ty);
-    made(inout f, r, in none.as_slice(), in t.as_slice(), NONE, before)
+    made1(inout f, r, ty, NONE, before)
 }
 
 // The values of `i` in the order `map_inst_values` visits them: its
@@ -704,14 +743,14 @@ fn remap_values(inout f: Func, i: u32, in vals: Slice[u32]) {
     let row = f.inst(i);
     let mut at: u64 = 0;
     for k in 0..w(row.an) {
-        f.set_arg(i, n32(k), vals.try_get(at).unwrap_or(NONE));
+        f.set_arg(i, n32(k), u32_slice_at(in vals, at, NONE));
         at = at +% 1;
     }
     for d in 0..w(f.ndests(i)) {
         let id = f.dest_id(i, n32(d));
         let dest = f.dest(id);
         for k in 0..w(dest.an) {
-            f.set_dest_arg(id, n32(k), vals.try_get(at).unwrap_or(NONE));
+            f.set_dest_arg(id, n32(k), u32_slice_at(in vals, at, NONE));
             at = at +% 1;
         }
     }
@@ -772,9 +811,13 @@ fn set_op(inout f: Func, in words: Slice[u64], inout rd: Reader, binary: bool) {
     } else {
         f.value_type(a)
     };
-    let args = if binary { pair(a, b) } else { single(a) };
-    let types = single(ty);
-    replace_row(inout f, i, row(cat, op, ty), in args.as_slice(), in types.as_slice());
+    let a0 = if binary {
+        f.push_arg2(a, b)
+    } else {
+        f.push_arg1(a)
+    };
+    let an: u32 = if binary { 2 } else { 1 };
+    replace_row_fixed(inout f, i, row(cat, op, ty), a0, an, ty);
 }
 
 // `E_REPLACE_IMM inst op arg imm`.
@@ -794,9 +837,8 @@ fn replace_imm(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     let tx = f.value_type(a);
     let mut r = row(Cat::BinaryImm, op, tx);
     r.imm = imm;
-    let args = single(a);
-    let types = single(tx);
-    replace_row(inout f, i, r, in args.as_slice(), in types.as_slice());
+    let a0 = f.push_arg1(a);
+    replace_row_fixed(inout f, i, r, a0, 1, tx);
 }
 
 // `E_REPLACE_BITCAST inst ty mem arg`.
@@ -812,9 +854,8 @@ fn replace_bitcast(inout f: Func, in words: Slice[u64], inout rd: Reader) {
         fail(inout rd, EDIT_CODE);
         return;
     }
-    let args = single(a);
-    let types = single(ty);
-    replace_row(inout f, i, row(Cat::Convert, op, ty), in args.as_slice(), in types.as_slice());
+    let a0 = f.push_arg1(a);
+    replace_row_fixed(inout f, i, row(Cat::Convert, op, ty), a0, 1, ty);
 }
 
 // `E_REPLACE_STORE inst mem value addr offset`.
@@ -834,9 +875,8 @@ fn replace_store(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     let mut r = row(Cat::Store, ST_STORE, 0);
     r.flags = flags;
     r.offset = offset;
-    let args = pair(value, addr);
-    let types = ChunkSeq::new[u32]();
-    replace_row(inout f, i, r, in args.as_slice(), in types.as_slice());
+    let a0 = f.push_arg2(value, addr);
+    replace_row_fixed(inout f, i, r, a0, 2, NONE);
 }
 
 // `E_JUMP inst block values`.
@@ -851,8 +891,7 @@ fn replace_jump(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     let mut r = row(Cat::Jump, 0, 0);
     r.d0 = f.push_dest(b, in vals.as_slice());
     r.dn = 1;
-    let none = ChunkSeq::new[u32]();
-    replace_row(inout f, i, r, in none.as_slice(), in none.as_slice());
+    replace_row_fixed(inout f, i, r, 0, 0, NONE);
     return_vector(inout f.work.ids, sink vals);
 }
 
@@ -873,9 +912,8 @@ fn replace_brif(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     r.d0 = f.push_dest(t, in ta.as_slice());
     let second = f.push_dest(e, in ea.as_slice());
     r.dn = 2;
-    let args = single(cond);
-    let none = ChunkSeq::new[u32]();
-    replace_row(inout f, i, r, in args.as_slice(), in none.as_slice());
+    let a0 = f.push_arg1(cond);
+    replace_row_fixed(inout f, i, r, a0, 1, NONE);
     return_vector(inout f.work.ids, sink ea);
     return_vector(inout f.work.ids, sink ta);
 }
@@ -888,16 +926,14 @@ fn replace_fconst(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     if rd.err != EDIT_APPLIED {
         return;
     }
-    let none = ChunkSeq::new[u32]();
-    let types = single(ty);
     if ty == TY_F64 {
         let mut r = row(Cat::F64const, 0, TY_F64);
         r.imm = bits;
-        replace_row(inout f, i, r, in none.as_slice(), in types.as_slice());
+        replace_row_fixed(inout f, i, r, 0, 0, ty);
     } else if ty == TY_F32 {
         let mut r = row(Cat::F32const, 0, TY_F32);
         r.imm = bits & F32_BITS;
-        replace_row(inout f, i, r, in none.as_slice(), in types.as_slice());
+        replace_row_fixed(inout f, i, r, 0, 0, ty);
     } else {
         fail(inout rd, EDIT_CODE);
     }
@@ -917,9 +953,7 @@ fn replace_iconst(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     }
     let mut r = row(Cat::Iconst, 0, ty);
     r.imm = mask(imm, lane_bits(lane(ty)));
-    let none = ChunkSeq::new[u32]();
-    let types = single(ty);
-    replace_row(inout f, i, r, in none.as_slice(), in types.as_slice());
+    replace_row_fixed(inout f, i, r, 0, 0, ty);
 }
 
 // `E_REPLACE_ICMP_IMM inst cond arg imm`.
@@ -936,9 +970,8 @@ fn replace_icmp_imm(inout f: Func, in words: Slice[u64], inout rd: Reader) {
         return;
     }
     let tx = f.value_type(a);
-    let args = single(a);
-    let types = single(truthy(tx));
-    replace_row(inout f, i, icmp_imm_row(cc, tx, imm), in args.as_slice(), in types.as_slice());
+    let a0 = f.push_arg1(a);
+    replace_row_fixed(inout f, i, icmp_imm_row(cc, tx, imm), a0, 1, truthy(tx));
 }
 
 // `E_MEM_ADDR inst addr offset`: a load or store's address folds.
@@ -964,7 +997,118 @@ fn mem_addr(inout f: Func, in words: Slice[u64], inout rd: Reader) {
 
 // One op after its code. Returns false at `E_END`.
 fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) {
-    if op == E_BLOCK {
+    if op == E_REMOVE_INST {
+        let i = next32(in words, inout rd);
+        f.remove_inst(i);
+    } else if op == E_ALIAS {
+        let dest = next32(in words, inout rd);
+        let src = next32(in words, inout rd);
+        f.change_to_alias(dest, src);
+    } else if op == E_DETACH_RESULTS {
+        let i = next32(in words, inout rd);
+        f.detach_results(i);
+    } else if op == E_ARGS {
+        let i = next32(in words, inout rd);
+        let mut vals = take_vector[u32](inout f.work.ids);
+        next_values(in words, inout rd, inout vals);
+        if rd.err == EDIT_APPLIED && f.inst(i).an != n32(vals.len()) {
+            fail(inout rd, EDIT_SHAPE);
+        }
+        if rd.err == EDIT_APPLIED {
+            for k in 0..vals.len() {
+                f.set_arg(i, n32(k), u32_at(in vals, k));
+            }
+        }
+        return_vector(inout f.work.ids, sink vals);
+    } else if op == E_MOVE_INST {
+        let i = next32(in words, inout rd);
+        let b = next32(in words, inout rd);
+        f.remove_inst(i);
+        f.append_inst(i, b);
+    } else if op == E_REMOVE_BLOCK {
+        let b = next32(in words, inout rd);
+        f.remove_block(b);
+    } else if op == E_SET_DEST {
+        let i = next32(in words, inout rd);
+        let k = next32(in words, inout rd);
+        let b = next32(in words, inout rd);
+        let mut vals = take_vector[u32](inout f.work.ids);
+        next_block_args(in words, inout rd, inout vals);
+        let d = dest_of(in f, inout rd, i, k);
+        if d != NONE && rd.err == EDIT_APPLIED {
+            f.replace_dest(d, b, in vals.as_slice());
+        }
+        return_vector(inout f.work.ids, sink vals);
+    } else if op == E_JUMP {
+        replace_jump(inout f, in words, inout rd);
+    } else if op == E_RETARGET {
+        let i = next32(in words, inout rd);
+        let from = next32(in words, inout rd);
+        let to = next32(in words, inout rd);
+        for k in 0..w(f.ndests(i)) {
+            let d = f.dest_id(i, n32(k));
+            if f.dest(d).block == from {
+                f.set_dest_block(d, to);
+            }
+        }
+    } else if op == E_ICONST {
+        replace_iconst(inout f, in words, inout rd);
+    } else if op == E_SET_UNARY {
+        set_op(inout f, in words, inout rd, false);
+    } else if op == E_SET_BINARY {
+        set_op(inout f, in words, inout rd, true);
+    } else if op == E_REMOVE_PARAM {
+        let p = next32(in words, inout rd);
+        f.remove_param(p);
+    } else if op == E_INS {
+        let b = next32(in words, inout rd);
+        let i = build(inout f, in words, inout rd, b, NONE);
+        let want = next32(in words, inout rd);
+        expect(inout rd, i, want);
+    } else if op == E_INS_BEFORE {
+        let before = next32(in words, inout rd);
+        let i = build(inout f, in words, inout rd, NONE, before);
+        let want = next32(in words, inout rd);
+        expect(inout rd, i, want);
+    } else if op == E_MEM_ADDR {
+        mem_addr(inout f, in words, inout rd);
+    } else if op == E_TRUST_LOAD {
+        let i = next32(in words, inout rd);
+        let mut r = f.inst(i);
+        if r.cat != Cat::Load {
+            fail(inout rd, EDIT_TARGET);
+            return;
+        }
+        r.flags = trusted_mem();
+        f.put_inst(i, r);
+    } else if op == E_REPLACE_IMM {
+        replace_imm(inout f, in words, inout rd);
+    } else if op == E_REPLACE_ICMP_IMM {
+        replace_icmp_imm(inout f, in words, inout rd);
+    } else if op == E_BRIF {
+        replace_brif(inout f, in words, inout rd);
+    } else if op == E_REMOVE_DEST_ARG {
+        let i = next32(in words, inout rd);
+        let k = next32(in words, inout rd);
+        let a = next32(in words, inout rd);
+        let d = dest_of(in f, inout rd, i, k);
+        if d != NONE {
+            f.remove_dest_arg(d, a);
+        }
+    } else if op == E_APPEND_DEST_ARG {
+        let i = next32(in words, inout rd);
+        let k = next32(in words, inout rd);
+        let v = next32(in words, inout rd);
+        let d = dest_of(in f, inout rd, i, k);
+        if d != NONE {
+            f.append_dest_arg(d, v);
+        }
+    } else if op == E_MOVE_BEFORE {
+        let i = next32(in words, inout rd);
+        let before = next32(in words, inout rd);
+        f.remove_inst(i);
+        f.insert_inst_before(i, before);
+    } else if op == E_BLOCK {
         let want = next32(in words, inout rd);
         let b = f.make_block();
         expect(inout rd, b, want);
@@ -986,75 +1130,10 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) {
         let b = next32(in words, inout rd);
         let after = next32(in words, inout rd);
         f.insert_block_after(b, after);
-    } else if op == E_RETARGET {
-        let i = next32(in words, inout rd);
-        let from = next32(in words, inout rd);
-        let to = next32(in words, inout rd);
-        for k in 0..w(f.ndests(i)) {
-            let d = f.dest_id(i, n32(k));
-            if f.dest(d).block == from {
-                f.set_dest_block(d, to);
-            }
-        }
     } else if op == E_CLONE {
         clone_op(inout f, in words, inout rd);
-    } else if op == E_INS {
-        let b = next32(in words, inout rd);
-        let i = build(inout f, in words, inout rd, b, NONE);
-        let want = next32(in words, inout rd);
-        expect(inout rd, i, want);
-    } else if op == E_INS_BEFORE {
-        let before = next32(in words, inout rd);
-        let i = build(inout f, in words, inout rd, NONE, before);
-        let want = next32(in words, inout rd);
-        expect(inout rd, i, want);
-    } else if op == E_REMOVE_INST {
-        let i = next32(in words, inout rd);
-        f.remove_inst(i);
-    } else if op == E_REMOVE_BLOCK {
-        let b = next32(in words, inout rd);
-        f.remove_block(b);
-    } else if op == E_JUMP {
-        replace_jump(inout f, in words, inout rd);
     } else if op == E_FCONST {
         replace_fconst(inout f, in words, inout rd);
-    } else if op == E_ARGS {
-        let i = next32(in words, inout rd);
-        let mut vals = take_vector[u32](inout f.work.ids);
-        next_values(in words, inout rd, inout vals);
-        if rd.err == EDIT_APPLIED && f.inst(i).an != n32(vals.len()) {
-            fail(inout rd, EDIT_SHAPE);
-        }
-        if rd.err == EDIT_APPLIED {
-            for k in 0..vals.len() {
-                f.set_arg(i, n32(k), u32_at(in vals, k));
-            }
-        }
-        return_vector(inout f.work.ids, sink vals);
-    } else if op == E_REMOVE_PARAM {
-        let p = next32(in words, inout rd);
-        f.remove_param(p);
-    } else if op == E_ALIAS {
-        let dest = next32(in words, inout rd);
-        let src = next32(in words, inout rd);
-        f.change_to_alias(dest, src);
-    } else if op == E_MOVE_INST {
-        let i = next32(in words, inout rd);
-        let b = next32(in words, inout rd);
-        f.remove_inst(i);
-        f.append_inst(i, b);
-    } else if op == E_REMOVE_DEST_ARG {
-        let i = next32(in words, inout rd);
-        let k = next32(in words, inout rd);
-        let a = next32(in words, inout rd);
-        let d = dest_of(in f, inout rd, i, k);
-        if d != NONE {
-            f.remove_dest_arg(d, a);
-        }
-    } else if op == E_SET_UNARY {
-        set_op(inout f, in words, inout rd, false);
-    } else if op == E_SET_BINARY {
-        set_op(inout f, in words, inout rd, true);
     } else if op == E_NEW_SLOT {
         let size = next32(in words, inout rd);
         let align = next32(in words, inout rd);
@@ -1075,52 +1154,6 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) {
         replace_bitcast(inout f, in words, inout rd);
     } else if op == E_REPLACE_STORE {
         replace_store(inout f, in words, inout rd);
-    } else if op == E_MOVE_BEFORE {
-        let i = next32(in words, inout rd);
-        let before = next32(in words, inout rd);
-        f.remove_inst(i);
-        f.insert_inst_before(i, before);
-    } else if op == E_TRUST_LOAD {
-        let i = next32(in words, inout rd);
-        let mut r = f.inst(i);
-        if r.cat != Cat::Load {
-            fail(inout rd, EDIT_TARGET);
-            return;
-        }
-        r.flags = trusted_mem();
-        f.put_inst(i, r);
-    } else if op == E_APPEND_DEST_ARG {
-        let i = next32(in words, inout rd);
-        let k = next32(in words, inout rd);
-        let v = next32(in words, inout rd);
-        let d = dest_of(in f, inout rd, i, k);
-        if d != NONE {
-            f.append_dest_arg(d, v);
-        }
-    } else if op == E_SET_DEST {
-        let i = next32(in words, inout rd);
-        let k = next32(in words, inout rd);
-        let b = next32(in words, inout rd);
-        let mut vals = take_vector[u32](inout f.work.ids);
-        next_block_args(in words, inout rd, inout vals);
-        let d = dest_of(in f, inout rd, i, k);
-        if d != NONE && rd.err == EDIT_APPLIED {
-            f.replace_dest(d, b, in vals.as_slice());
-        }
-        return_vector(inout f.work.ids, sink vals);
-    } else if op == E_BRIF {
-        replace_brif(inout f, in words, inout rd);
-    } else if op == E_DETACH_RESULTS {
-        let i = next32(in words, inout rd);
-        f.detach_results(i);
-    } else if op == E_ICONST {
-        replace_iconst(inout f, in words, inout rd);
-    } else if op == E_REPLACE_IMM {
-        replace_imm(inout f, in words, inout rd);
-    } else if op == E_REPLACE_ICMP_IMM {
-        replace_icmp_imm(inout f, in words, inout rd);
-    } else if op == E_MEM_ADDR {
-        mem_addr(inout f, in words, inout rd);
     } else if op == E_SLOT_SIZE {
         let s = next32(in words, inout rd);
         let size = next32(in words, inout rd);

@@ -1,20 +1,6 @@
 // Interned names: the names table every other table refers to.
 
-use self::util::{
-    add,
-    copy_seq,
-    fold,
-    inc,
-    inc32,
-    le_word_at,
-    n32,
-    push_decimal,
-    put_text_words,
-    u32_at,
-    u64_at,
-    u8_at,
-    w,
-};
+use self::util::{add, copy_seq, fold, inc, inc32, n32, push_decimal, put_text_words, w};
 
 // Only the checked destination pass can produce this marker or the
 // private assignment opcode. No source operator has this code.
@@ -373,15 +359,19 @@ pub fn hash_bytes(in bytes: Slice[u8]) -> u64 {
         if at >= whole {
             break;
         }
-        hash = (hash ^ le_word_at(in bytes, at)) *% HASH_PRIME;
+        let mut word: u64 = 0;
+        if let Option::Some(x) = bytes.try_read_u64_le(at) {
+            word = x;
+        }
+        hash = (hash ^ word) *% HASH_PRIME;
         hash = hash ^ (hash >> HASH_FOLD_BITS);
         at = at +% HASH_WORD_BYTES;
     }
     for i in whole..len {
-        let byte = match bytes.try_get(i) {
-            Option::Some(byte) => byte,
-            Option::None => 0,
-        };
+        let mut byte: u8 = 0;
+        if let Option::Some(x) = bytes.try_get(i) {
+            byte = x;
+        }
         hash = (hash ^ widen_u64(byte)) *% HASH_PRIME;
     }
     hash ^ (hash >> HASH_FOLD_BITS)
@@ -462,21 +452,25 @@ impl Names {
     }
 
     pub fn snapshot_text(in self) -> Names {
-        let mut text = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::with_capacity[u8](self.text.len());
         text.extend(in self.text.as_slice());
-        let mut starts = ChunkSeq::new[u64]();
-        for i in 0..self.starts.len() {
-            starts.push(u64_at(in self.starts, i));
-        }
+        let mut starts = ChunkSeq::with_capacity[u64](self.starts.len());
+        starts.extend(in self.starts.as_slice());
         Names { text, starts, hashes: ChunkSeq::new[u64](), slots: ChunkSeq::new[u32](), mask: 0 }
     }
 
     pub fn start(in self, sym: u32) -> u64 {
-        u64_at(in self.starts, widen_u64(sym))
+        if let Option::Some(v) = self.starts.try_get(widen_u64(sym)) {
+            return v;
+        }
+        0
     }
 
     pub fn end(in self, sym: u32) -> u64 {
-        u64_at(in self.starts, widen_u64(sym) +% 1)
+        if let Option::Some(v) = self.starts.try_get(widen_u64(sym) +% 1) {
+            return v;
+        }
+        0
     }
 
     pub fn size(in self, sym: u32) -> u64 {
@@ -493,8 +487,16 @@ impl Names {
 
     // Whether symbol `sym` spells `bytes`.
     pub fn spells(in self, sym: u32, in bytes: Slice[u8]) -> bool {
-        let start = self.start(sym);
-        let len = self.end(sym) -% start;
+        let idx = widen_u64(sym);
+        let mut start: u64 = 0;
+        if let Option::Some(v) = self.starts.try_get(idx) {
+            start = v;
+        }
+        let mut end: u64 = 0;
+        if let Option::Some(v) = self.starts.try_get(idx +% 1) {
+            end = v;
+        }
+        let len = end -% start;
         if len != bytes.len() {
             return false;
         }
@@ -506,7 +508,15 @@ impl Names {
             if i >= whole {
                 break;
             }
-            if le_word_at(in text, start +% i) != le_word_at(in bytes, i) {
+            let mut actual: u64 = 0;
+            if let Option::Some(x) = text.try_read_u64_le(start +% i) {
+                actual = x;
+            }
+            let mut expected: u64 = 0;
+            if let Option::Some(x) = bytes.try_read_u64_le(i) {
+                expected = x;
+            }
+            if actual != expected {
                 return false;
             }
             i = i +% HASH_WORD_BYTES;
@@ -515,11 +525,14 @@ impl Names {
             if i >= len {
                 break;
             }
-            let actual = u8_at(in self.text, start +% i);
-            let expected = match bytes.try_get(i) {
-                Option::Some(byte) => byte,
-                Option::None => 0,
-            };
+            let mut actual: u8 = 0;
+            if let Option::Some(x) = text.try_get(start +% i) {
+                actual = x;
+            }
+            let mut expected: u8 = 0;
+            if let Option::Some(x) = bytes.try_get(i) {
+                expected = x;
+            }
             if actual != expected {
                 return false;
             }
@@ -534,12 +547,17 @@ impl Names {
         if len < bytes.len() {
             return false;
         }
+        let text = self.text.as_slice();
         for i in 0..bytes.len() {
-            let expected = match bytes.try_get(i) {
-                Option::Some(byte) => byte,
-                Option::None => 0,
-            };
-            if u8_at(in self.text, add(start, i)) != expected {
+            let mut actual: u8 = 0;
+            if let Option::Some(x) = text.try_get(start +% i) {
+                actual = x;
+            }
+            let mut expected: u8 = 0;
+            if let Option::Some(x) = bytes.try_get(i) {
+                expected = x;
+            }
+            if actual != expected {
                 return false;
             }
         }
@@ -555,7 +573,11 @@ impl Names {
         for start in 0..limit {
             let mut same = true;
             for i in 0..bytes.len() {
-                if self.byte(sym, add(start, i)) != bytes.try_get(i).unwrap_or(0) {
+                let mut expected: u8 = 0;
+                if let Option::Some(x) = bytes.try_get(i) {
+                    expected = x;
+                }
+                if self.byte(sym, add(start, i)) != expected {
                     same = false;
                     break;
                 }
@@ -577,10 +599,19 @@ impl Names {
         let mut slots: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](cap);
         slots.resize(cap, 0);
         let mask = cap -% 1;
-        for id in 0..self.hashes.len() {
-            let mut probe = u64_at(in self.hashes, id) & mask;
+        let hashes_s = self.hashes.as_slice();
+        for id in 0..hashes_s.len() {
+            let mut h: u64 = 0;
+            if let Option::Some(x) = hashes_s.try_get(id) {
+                h = x;
+            }
+            let mut probe = h & mask;
             loop {
-                if u32_at(in slots, probe) == 0 {
+                let mut occupied: u32 = 0;
+                if let Option::Some(x) = slots.try_get(probe) {
+                    occupied = x;
+                }
+                if occupied == 0 {
                     break;
                 }
                 probe = inc(probe) & mask;
@@ -594,13 +625,22 @@ impl Names {
     pub fn lookup(in self, in bytes: Slice[u8]) -> u32 {
         let hash = hash_bytes(in bytes);
         let mut probe = hash & self.mask;
+        let slots_s = self.slots.as_slice();
+        let hashes_s = self.hashes.as_slice();
         loop {
-            let slot = u32_at(in self.slots, probe);
+            let mut slot: u32 = 0;
+            if let Option::Some(x) = slots_s.try_get(probe) {
+                slot = x;
+            }
             if slot == 0 {
                 return 4294967295;
             }
             let id = slot -% 1;
-            if u64_at(in self.hashes, widen_u64(id)) == hash && self.spells(id, in bytes) {
+            let mut entry_hash: u64 = 0;
+            if let Option::Some(x) = hashes_s.try_get(widen_u64(id)) {
+                entry_hash = x;
+            }
+            if entry_hash == hash && self.spells(id, in bytes) {
                 return id;
             }
             probe = (probe +% 1) & self.mask;
@@ -614,12 +654,19 @@ impl Names {
     fn intern_hashed(inout self, in bytes: Slice[u8], hash: u64) -> u32 {
         let mut probe = hash & self.mask;
         loop {
-            let slot = u32_at(in self.slots, probe);
+            let mut slot: u32 = 0;
+            if let Option::Some(x) = self.slots.try_get(probe) {
+                slot = x;
+            }
             if slot == 0 {
                 break;
             }
             let id = slot -% 1;
-            if u64_at(in self.hashes, widen_u64(id)) == hash && self.spells(id, in bytes) {
+            let mut entry_hash: u64 = 0;
+            if let Option::Some(x) = self.hashes.try_get(widen_u64(id)) {
+                entry_hash = x;
+            }
+            if entry_hash == hash && self.spells(id, in bytes) {
                 return id;
             }
             probe = (probe +% 1) & self.mask;
@@ -702,8 +749,13 @@ impl Names {
         let mut hash = seed;
         let start = self.start(sym);
         let end = self.end(sym);
+        let text = self.text.as_slice();
         for i in start..end {
-            hash = fold(hash, widen_u64(u8_at(in self.text, i)));
+            let mut byte: u8 = 0;
+            if let Option::Some(x) = text.try_get(i) {
+                byte = x;
+            }
+            hash = fold(hash, widen_u64(byte));
         }
         fold(hash, 255)
     }

@@ -186,110 +186,140 @@ fn is_narrow_binary(op: u64) -> bool {
 pub fn fold_narrow_extends(inout f: Func) {
     for _ in 0..MAX_NARROW_ROUNDS {
         let mut changed = false;
-        let all = layout_insts(in f);
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
-            let opcode = f.op(inst);
-            if opcode != OP_IREDUCE && opcode != OP_UEXTEND && opcode != OP_SEXTEND {
-                continue;
+        let mut b = f.first_block();
+        loop {
+            if b == NONE {
+                break;
             }
-            let dest = f.result(inst, 0);
-            let dst_ty = f.value_type(dest);
-            if !is_int_scalar(dst_ty) {
-                continue;
-            }
-            let src = f.resolve(f.arg(inst, 0));
-            let src_ty = f.value_type(src);
-            if !is_int_scalar(src_ty) {
-                continue;
-            }
-            let def = first_def(in f, src);
-            if def == NONE {
-                continue;
-            }
-            let inner_op = f.op(def);
-            if inner_op == OP_ICONST {
-                let imm = f.inst(w(def)).imm;
-                let v = if opcode == OP_IREDUCE {
-                    imm & mask_of(dst_ty)
-                } else if opcode == OP_UEXTEND {
-                    imm & mask_of(src_ty)
-                } else {
-                    sext_from(imm, type_bits(src_ty)) & mask_of(dst_ty)
+            let (first, next_blk) = match f.blks.try_get(w(b)) {
+                Option::Some(blk) => (blk.first, blk.next),
+                Option::None => break,
+            };
+            let mut inst = first;
+            loop {
+                if inst == NONE {
+                    break;
+                }
+                let (next, opcode) = match f.insts.try_get(w(inst)) {
+                    Option::Some(r) => (r.next, r.op),
+                    Option::None => break,
                 };
-                f.replace_iconst(inst, dst_ty, v);
-                changed = true;
-                continue;
-            }
-            if inner_op == OP_UEXTEND || inner_op == OP_SEXTEND || inner_op == OP_IREDUCE {
-                let inner = f.resolve(f.arg(def, 0));
-                let inner_ty = f.value_type(inner);
-                let inner_bits = type_bits(inner_ty);
-                if opcode == OP_IREDUCE && inner_op != OP_IREDUCE {
-                    if inner_ty == dst_ty {
-                        alias_away(inout f, inst, dest, inner);
-                        changed = true;
-                    } else if inner_bits < type_bits(dst_ty) {
-                        f.set_unary(inst, inner_op, inner);
-                        changed = true;
-                    } else if inner_op == OP_SEXTEND && is_int_scalar(inner_ty) {
-                        f.set_unary(inst, OP_IREDUCE, inner);
+                if opcode != OP_IREDUCE && opcode != OP_UEXTEND && opcode != OP_SEXTEND {
+                    inst = next;
+                    continue;
+                }
+                let dest = f.result(inst, 0);
+                let dst_ty = f.value_type(dest);
+                if !is_int_scalar(dst_ty) {
+                    inst = next;
+                    continue;
+                }
+                let src = f.resolve(f.arg(inst, 0));
+                let src_ty = f.value_type(src);
+                if !is_int_scalar(src_ty) {
+                    inst = next;
+                    continue;
+                }
+                let def = first_def(in f, src);
+                if def == NONE {
+                    inst = next;
+                    continue;
+                }
+                let inner_op = f.op(def);
+                if inner_op == OP_ICONST {
+                    let imm = f.inst(w(def)).imm;
+                    let v = if opcode == OP_IREDUCE {
+                        imm & mask_of(dst_ty)
+                    } else if opcode == OP_UEXTEND {
+                        imm & mask_of(src_ty)
+                    } else {
+                        sext_from(imm, type_bits(src_ty)) & mask_of(dst_ty)
+                    };
+                    f.replace_iconst(inst, dst_ty, v);
+                    changed = true;
+                    inst = next;
+                    continue;
+                }
+                if inner_op == OP_UEXTEND || inner_op == OP_SEXTEND || inner_op == OP_IREDUCE {
+                    let inner = f.resolve(f.arg(def, 0));
+                    let inner_ty = f.value_type(inner);
+                    let inner_bits = type_bits(inner_ty);
+                    if opcode == OP_IREDUCE && inner_op != OP_IREDUCE {
+                        if inner_ty == dst_ty {
+                            alias_away(inout f, inst, dest, inner);
+                            changed = true;
+                        } else if inner_bits < type_bits(dst_ty) {
+                            f.set_unary(inst, inner_op, inner);
+                            changed = true;
+                        } else if inner_op == OP_SEXTEND && is_int_scalar(inner_ty) {
+                            f.set_unary(inst, OP_IREDUCE, inner);
+                            changed = true;
+                        }
+                    } else if opcode == OP_SEXTEND && inner_op == OP_UEXTEND {
+                        if inner_bits < type_bits(src_ty) {
+                            f.set_unary(inst, OP_UEXTEND, inner);
+                            changed = true;
+                        }
+                    } else if opcode == inner_op && is_int_scalar(inner_ty) {
+                        f.set_unary(inst, opcode, inner);
                         changed = true;
                     }
-                } else if opcode == OP_SEXTEND && inner_op == OP_UEXTEND {
-                    if inner_bits < type_bits(src_ty) {
-                        f.set_unary(inst, OP_UEXTEND, inner);
-                        changed = true;
+                    inst = next;
+                    continue;
+                }
+                if opcode != OP_IREDUCE {
+                    inst = next;
+                    continue;
+                }
+                if inner_op == OP_USHR || inner_op == OP_SSHR {
+                    let a = f.resolve(f.arg(def, 0));
+                    let ad = first_def(in f, a);
+                    if ad == NONE {
+                        inst = next;
+                        continue;
                     }
-                } else if opcode == inner_op && is_int_scalar(inner_ty) {
-                    f.set_unary(inst, opcode, inner);
+                    let want = if inner_op == OP_USHR {
+                        OP_UEXTEND
+                    } else {
+                        OP_SEXTEND
+                    };
+                    if f.op(ad) != want {
+                        inst = next;
+                        continue;
+                    }
+                    let va = f.resolve(f.arg(ad, 0));
+                    if f.value_type(va) != dst_ty {
+                        inst = next;
+                        continue;
+                    }
+                    let nb = narrow_operand(in f, f.arg(def, 1), dst_ty);
+                    if !shift_in_range(nb, dst_ty) {
+                        inst = next;
+                        continue;
+                    }
+                    let vb = iconst_before(inout f, inst, TY_I32, nb.c);
+                    f.set_binary(inst, inner_op, va, vb);
+                    changed = true;
+                } else if is_narrow_binary(inner_op) {
+                    let na = narrow_operand(in f, f.arg(def, 0), dst_ty);
+                    let nb = narrow_operand(in f, f.arg(def, 1), dst_ty);
+                    if !na.ok || !nb.ok {
+                        inst = next;
+                        continue;
+                    }
+                    if inner_op == OP_ISHL && !shift_in_range(nb, dst_ty) {
+                        inst = next;
+                        continue;
+                    }
+                    let va = materialize(inout f, inst, na, dst_ty);
+                    let b_ty = if inner_op == OP_ISHL { TY_I32 } else { dst_ty };
+                    let vb = materialize(inout f, inst, nb, b_ty);
+                    f.set_binary(inst, inner_op, va, vb);
                     changed = true;
                 }
-                continue;
+                inst = next;
             }
-            if opcode != OP_IREDUCE {
-                continue;
-            }
-            if inner_op == OP_USHR || inner_op == OP_SSHR {
-                let a = f.resolve(f.arg(def, 0));
-                let ad = first_def(in f, a);
-                if ad == NONE {
-                    continue;
-                }
-                let want = if inner_op == OP_USHR {
-                    OP_UEXTEND
-                } else {
-                    OP_SEXTEND
-                };
-                if f.op(ad) != want {
-                    continue;
-                }
-                let va = f.resolve(f.arg(ad, 0));
-                if f.value_type(va) != dst_ty {
-                    continue;
-                }
-                let nb = narrow_operand(in f, f.arg(def, 1), dst_ty);
-                if !shift_in_range(nb, dst_ty) {
-                    continue;
-                }
-                let vb = iconst_before(inout f, inst, TY_I32, nb.c);
-                f.set_binary(inst, inner_op, va, vb);
-                changed = true;
-            } else if is_narrow_binary(inner_op) {
-                let na = narrow_operand(in f, f.arg(def, 0), dst_ty);
-                let nb = narrow_operand(in f, f.arg(def, 1), dst_ty);
-                if !na.ok || !nb.ok {
-                    continue;
-                }
-                if inner_op == OP_ISHL && !shift_in_range(nb, dst_ty) {
-                    continue;
-                }
-                let va = materialize(inout f, inst, na, dst_ty);
-                let b_ty = if inner_op == OP_ISHL { TY_I32 } else { dst_ty };
-                let vb = materialize(inout f, inst, nb, b_ty);
-                f.set_binary(inst, inner_op, va, vb);
-                changed = true;
-            }
+            b = next_blk;
         }
         if !changed {
             break;
@@ -475,196 +505,241 @@ fn binary_alias(in f: Func, op: u64, ty: u64, lhs: u32, rhs: u32, lc: Konst, rc:
 // same-operand integer operations, `select`, and zero comparisons or
 // branches on `uextend`/`sextend` of narrower values fold.
 pub fn fold_trivial_arith_and_bool_extends(inout f: Func) {
+    let mut brif_args = ChunkSeq::with_capacity[u32](1);
     for _ in 0..MAX_TRIVIAL_ROUNDS {
         let mut changed = false;
-        let all = layout_insts(in f);
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
-            let op = f.op(inst);
-            let row = f.inst(w(inst));
-            if op == OP_BNOT || op == OP_INEG {
-                let arg = f.resolve(f.arg(inst, 0));
-                let dest = f.result(inst, 0);
-                let ty = f.value_type(dest);
-                if !is_int_scalar(ty) {
+        let mut b = f.first_block();
+        loop {
+            if b == NONE {
+                break;
+            }
+            let (first, next_blk) = match f.blks.try_get(w(b)) {
+                Option::Some(blk) => (blk.first, blk.next),
+                Option::None => break,
+            };
+            let mut inst = first;
+            loop {
+                if inst == NONE {
+                    break;
+                }
+                let row = match f.insts.try_get(w(inst)) {
+                    Option::Some(r) => r,
+                    Option::None => break,
+                };
+                let next = row.next;
+                let op = row.op;
+                if (op < OP_IADD || op > OP_ICMP_IMM)
+                    && op != OP_SELECT
+                    && op != OP_BRIF
+                    && op != OP_BNOT
+                    && (op < OP_SSHR || op > OP_INEG)
+                {
+                    inst = next;
                     continue;
                 }
-                let mask = mask_of(ty);
-                let a = constant(in f, arg, FOLD_CONST_DEPTH);
-                if a.some {
-                    let ua = a.v & mask;
-                    let res = if op == OP_BNOT {
-                        (ua ^ ALL_ONES) & mask
+                if op == OP_ICMP {
+                    let lhs = f.resolve(f.arg(inst, 0));
+                    let rhs = f.resolve(f.arg(inst, 1));
+                    let ty = f.value_type(lhs);
+                    let mut res = none();
+                    if lhs == rhs {
+                        res = eval_icmp(row.cond, ty, 0, 0);
                     } else {
-                        (0 -% ua) & mask
-                    };
-                    f.replace_iconst(inst, ty, res);
-                    changed = true;
-                } else {
-                    let d = first_def(in f, arg);
-                    if d != NONE && f.op(d) == op {
-                        let inner = f.resolve(f.arg(d, 0));
-                        alias_away(inout f, inst, dest, inner);
-                        changed = true;
+                        let a = constant(in f, lhs, FOLD_CONST_DEPTH);
+                        let b = constant(in f, rhs, FOLD_CONST_DEPTH);
+                        if a.some && b.some {
+                            res = eval_icmp(row.cond, ty, a.v, b.v);
+                        }
                     }
-                }
-            } else if binary_of_imm(op) != 0 {
-                let bin_op = binary_of_imm(op);
-                let arg = f.resolve(f.arg(inst, 0));
-                let dest = f.result(inst, 0);
-                let ty = f.value_type(dest);
-                if !is_int_scalar(ty) {
-                    continue;
-                }
-                let a = constant(in f, arg, FOLD_CONST_DEPTH);
-                if a.some {
-                    let folded = eval_binary_int(bin_op, ty, a.v, row.imm);
-                    if folded.some {
-                        f.replace_iconst(inst, ty, folded.v);
-                        changed = true;
-                        continue;
-                    }
-                }
-                let all_ones = mask_of(ty);
-                let imm_bits = row.imm & all_ones;
-                let is_identity = if op == OP_IMUL_IMM {
-                    imm_bits == 1
-                } else if op == OP_BAND_IMM {
-                    imm_bits == all_ones
-                } else {
-                    imm_bits == 0
-                };
-                if is_identity {
-                    alias_away(inout f, inst, dest, arg);
-                    changed = true;
-                } else if (op == OP_IMUL_IMM || op == OP_BAND_IMM) && imm_bits == 0 {
-                    f.replace_iconst(inst, ty, 0);
-                    changed = true;
-                } else if op == OP_BOR_IMM && imm_bits == all_ones {
-                    f.replace_iconst(inst, ty, all_ones);
-                    changed = true;
-                }
-            } else if is_trivial_binary(op) {
-                let lhs = f.resolve(f.arg(inst, 0));
-                let rhs = f.resolve(f.arg(inst, 1));
-                let dest = f.result(inst, 0);
-                let ty = f.value_type(dest);
-                if !is_int_scalar(ty) {
-                    continue;
-                }
-                let lc = constant(in f, lhs, FOLD_CONST_DEPTH);
-                let rc = constant(in f, rhs, FOLD_CONST_DEPTH);
-                if lc.some && rc.some {
-                    let folded = eval_binary_int(op, ty, lc.v, rc.v);
-                    if folded.some {
-                        f.replace_iconst(inst, ty, folded.v);
-                        changed = true;
-                        continue;
-                    }
-                }
-                let all_ones = mask_of(ty);
-                let target = binary_alias(in f, op, ty, lhs, rhs, lc, rc);
-                if target != NONE {
-                    alias_away(inout f, inst, dest, target);
-                    changed = true;
-                } else if ((op == OP_IMUL || op == OP_BAND) && (is_konst(lc, 0) || is_konst(rc, 0)))
-                    || (lhs == rhs && (op == OP_ISUB || op == OP_BXOR))
-                {
-                    f.replace_iconst(inst, ty, 0);
-                    changed = true;
-                } else if op == OP_BOR && (is_konst(lc, all_ones) || is_konst(rc, all_ones)) {
-                    f.replace_iconst(inst, ty, all_ones);
-                    changed = true;
-                }
-            } else if op == OP_SELECT {
-                let cond = f.resolve(f.arg(inst, SELECT_COND_ARG));
-                let t = f.resolve(f.arg(inst, SELECT_THEN_ARG));
-                let e = f.resolve(f.arg(inst, SELECT_ELSE_ARG));
-                let dest = f.result(inst, 0);
-                let cond_is_cmp = is_cmp_value(in f, cond);
-                let tc = constant(in f, t, FOLD_CONST_DEPTH);
-                let fc = constant(in f, e, FOLD_CONST_DEPTH);
-                let dest_ty = f.value_type(dest);
-                let cc = constant(in f, cond, FOLD_CONST_DEPTH);
-                let one_zero = is_konst(tc, 1) && is_konst(fc, 0);
-                let target = if t == e {
-                    t
-                } else if cc.some {
-                    if cc.v != 0 { t } else { e }
-                } else if cond_is_cmp && dest_ty == TY_I8 && one_zero {
-                    cond
-                } else {
-                    NONE
-                };
-                if target != NONE {
-                    alias_away(inout f, inst, dest, target);
-                    changed = true;
-                } else if cond_is_cmp
-                    && (dest_ty == TY_I16 || dest_ty == TY_I32 || dest_ty == TY_I64)
-                    && one_zero
-                {
-                    f.set_unary(inst, OP_UEXTEND, cond);
-                    changed = true;
-                } else if cond_is_cmp && dest_ty == TY_I8 && is_konst(tc, 0) && is_konst(fc, 1) {
-                    f.replace_icmp_imm(inst, CC_EQ, cond, 0);
-                    changed = true;
-                }
-            } else if op == OP_ICMP {
-                let lhs = f.resolve(f.arg(inst, 0));
-                let rhs = f.resolve(f.arg(inst, 1));
-                let ty = f.value_type(lhs);
-                let mut res = none();
-                if lhs == rhs {
-                    res = eval_icmp(row.cond, ty, 0, 0);
-                } else {
-                    let a = constant(in f, lhs, FOLD_CONST_DEPTH);
-                    let b = constant(in f, rhs, FOLD_CONST_DEPTH);
-                    if a.some && b.some {
-                        res = eval_icmp(row.cond, ty, a.v, b.v);
-                    }
-                }
-                if res.some {
-                    f.replace_iconst(inst, TY_I8, res.v);
-                    changed = true;
-                }
-            } else if op == OP_ICMP_IMM {
-                let arg = f.resolve(f.arg(inst, 0));
-                let ty = f.value_type(arg);
-                let a = constant(in f, arg, FOLD_CONST_DEPTH);
-                if a.some {
-                    let res = eval_icmp(row.cond, ty, a.v, row.imm);
                     if res.some {
                         f.replace_iconst(inst, TY_I8, res.v);
                         changed = true;
+                    }
+                } else if op == OP_ICMP_IMM {
+                    let arg = f.resolve(f.arg(inst, 0));
+                    let ty = f.value_type(arg);
+                    let a = constant(in f, arg, FOLD_CONST_DEPTH);
+                    if a.some {
+                        let res = eval_icmp(row.cond, ty, a.v, row.imm);
+                        if res.some {
+                            f.replace_iconst(inst, TY_I8, res.v);
+                            changed = true;
+                            inst = next;
+                            continue;
+                        }
+                    }
+                    if row.imm != 0 || (row.cond != CC_EQ && row.cond != CC_NE) {
+                        inst = next;
                         continue;
                     }
-                }
-                if row.imm != 0 || (row.cond != CC_EQ && row.cond != CC_NE) {
-                    continue;
-                }
-                let inner = unwrap_ext(in f, arg);
-                if inner == NONE {
-                    continue;
-                }
-                let dest = f.result(inst, 0);
-                if row.cond == CC_NE
-                    && is_cmp_value(in f, inner)
-                    && f.value_type(inner) == f.value_type(dest)
-                {
-                    alias_away(inout f, inst, dest, inner);
-                } else {
-                    f.replace_icmp_imm(inst, row.cond, inner, row.imm);
-                }
-                changed = true;
-            } else if op == OP_BRIF {
-                let inner = unwrap_ext(in f, f.arg(inst, 0));
-                if inner != NONE {
-                    let mut args = ChunkSeq::new[u32]();
-                    args.push(inner);
-                    f.set_args(inst, in args);
+                    let inner = unwrap_ext(in f, arg);
+                    if inner == NONE {
+                        inst = next;
+                        continue;
+                    }
+                    let dest = f.result(inst, 0);
+                    if row.cond == CC_NE
+                        && is_cmp_value(in f, inner)
+                        && f.value_type(inner) == f.value_type(dest)
+                    {
+                        alias_away(inout f, inst, dest, inner);
+                    } else {
+                        f.replace_icmp_imm(inst, row.cond, inner, row.imm);
+                    }
                     changed = true;
+                } else if op == OP_BRIF {
+                    let inner = unwrap_ext(in f, f.arg(inst, 0));
+                    if inner != NONE {
+                        brif_args.clear();
+                        brif_args.push(inner);
+                        f.set_args(inst, in brif_args);
+                        changed = true;
+                    }
+                } else if op == OP_SELECT {
+                    let cond = f.resolve(f.arg(inst, SELECT_COND_ARG));
+                    let t = f.resolve(f.arg(inst, SELECT_THEN_ARG));
+                    let e = f.resolve(f.arg(inst, SELECT_ELSE_ARG));
+                    let dest = f.result(inst, 0);
+                    let cond_is_cmp = is_cmp_value(in f, cond);
+                    let tc = constant(in f, t, FOLD_CONST_DEPTH);
+                    let fc = constant(in f, e, FOLD_CONST_DEPTH);
+                    let dest_ty = f.value_type(dest);
+                    let cc = constant(in f, cond, FOLD_CONST_DEPTH);
+                    let one_zero = is_konst(tc, 1) && is_konst(fc, 0);
+                    let target = if t == e {
+                        t
+                    } else if cc.some {
+                        if cc.v != 0 { t } else { e }
+                    } else if cond_is_cmp && dest_ty == TY_I8 && one_zero {
+                        cond
+                    } else {
+                        NONE
+                    };
+                    if target != NONE {
+                        alias_away(inout f, inst, dest, target);
+                        changed = true;
+                    } else if cond_is_cmp
+                        && (dest_ty == TY_I16 || dest_ty == TY_I32 || dest_ty == TY_I64)
+                        && one_zero
+                    {
+                        f.set_unary(inst, OP_UEXTEND, cond);
+                        changed = true;
+                    } else if cond_is_cmp
+                        && dest_ty == TY_I8
+                        && is_konst(tc, 0)
+                        && is_konst(fc, 1)
+                    {
+                        f.replace_icmp_imm(inst, CC_EQ, cond, 0);
+                        changed = true;
+                    }
+                } else if op == OP_BNOT || op == OP_INEG {
+                    let arg = f.resolve(f.arg(inst, 0));
+                    let dest = f.result(inst, 0);
+                    let ty = f.value_type(dest);
+                    if !is_int_scalar(ty) {
+                        inst = next;
+                        continue;
+                    }
+                    let mask = mask_of(ty);
+                    let a = constant(in f, arg, FOLD_CONST_DEPTH);
+                    if a.some {
+                        let ua = a.v & mask;
+                        let res = if op == OP_BNOT {
+                            (ua ^ ALL_ONES) & mask
+                        } else {
+                            (0 -% ua) & mask
+                        };
+                        f.replace_iconst(inst, ty, res);
+                        changed = true;
+                    } else {
+                        let d = first_def(in f, arg);
+                        if d != NONE && f.op(d) == op {
+                            let inner = f.resolve(f.arg(d, 0));
+                            alias_away(inout f, inst, dest, inner);
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let bin_op = binary_of_imm(op);
+                    if bin_op != 0 {
+                        let arg = f.resolve(f.arg(inst, 0));
+                        let dest = f.result(inst, 0);
+                        let ty = f.value_type(dest);
+                        if !is_int_scalar(ty) {
+                            inst = next;
+                            continue;
+                        }
+                        let a = constant(in f, arg, FOLD_CONST_DEPTH);
+                        if a.some {
+                            let folded = eval_binary_int(bin_op, ty, a.v, row.imm);
+                            if folded.some {
+                                f.replace_iconst(inst, ty, folded.v);
+                                changed = true;
+                                inst = next;
+                                continue;
+                            }
+                        }
+                        let all_ones = mask_of(ty);
+                        let imm_bits = row.imm & all_ones;
+                        let is_identity = if op == OP_IMUL_IMM {
+                            imm_bits == 1
+                        } else if op == OP_BAND_IMM {
+                            imm_bits == all_ones
+                        } else {
+                            imm_bits == 0
+                        };
+                        if is_identity {
+                            alias_away(inout f, inst, dest, arg);
+                            changed = true;
+                        } else if (op == OP_IMUL_IMM || op == OP_BAND_IMM) && imm_bits == 0 {
+                            f.replace_iconst(inst, ty, 0);
+                            changed = true;
+                        } else if op == OP_BOR_IMM && imm_bits == all_ones {
+                            f.replace_iconst(inst, ty, all_ones);
+                            changed = true;
+                        }
+                    } else if is_trivial_binary(op) {
+                        let lhs = f.resolve(f.arg(inst, 0));
+                        let rhs = f.resolve(f.arg(inst, 1));
+                        let dest = f.result(inst, 0);
+                        let ty = f.value_type(dest);
+                        if !is_int_scalar(ty) {
+                            inst = next;
+                            continue;
+                        }
+                        let lc = constant(in f, lhs, FOLD_CONST_DEPTH);
+                        let rc = constant(in f, rhs, FOLD_CONST_DEPTH);
+                        if lc.some && rc.some {
+                            let folded = eval_binary_int(op, ty, lc.v, rc.v);
+                            if folded.some {
+                                f.replace_iconst(inst, ty, folded.v);
+                                changed = true;
+                                inst = next;
+                                continue;
+                            }
+                        }
+                        let all_ones = mask_of(ty);
+                        let target = binary_alias(in f, op, ty, lhs, rhs, lc, rc);
+                        if target != NONE {
+                            alias_away(inout f, inst, dest, target);
+                            changed = true;
+                        } else if ((op == OP_IMUL || op == OP_BAND)
+                            && (is_konst(lc, 0) || is_konst(rc, 0)))
+                            || (lhs == rhs && (op == OP_ISUB || op == OP_BXOR))
+                        {
+                            f.replace_iconst(inst, ty, 0);
+                            changed = true;
+                        } else if op == OP_BOR
+                            && (is_konst(lc, all_ones) || is_konst(rc, all_ones))
+                        {
+                            f.replace_iconst(inst, ty, all_ones);
+                            changed = true;
+                        }
+                    }
                 }
+                inst = next;
             }
+            b = next_blk;
         }
         if !changed {
             break;

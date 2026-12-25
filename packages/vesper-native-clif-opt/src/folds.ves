@@ -51,7 +51,16 @@ use @vesper/clif::codes::{
     TY_I8,
 };
 use super::{layout_insts, type_bits};
-use super::branches::{block_insts, cfg_of, constant, dom_kids, dom_of, sext, use_count, use_counts};
+use super::branches::{
+    block_insts_into,
+    cfg_of,
+    constant,
+    dom_kids,
+    dom_of,
+    sext,
+    use_count,
+    use_counts,
+};
 
 // `canonicalize_imm_ops` stops after this many rounds.
 const MAX_IMM_CANON_ROUNDS: u64 = 4;
@@ -394,11 +403,12 @@ const KEY_ICMP: u64 = 5;
 const KEY_ICMP_IMM: u64 = 6;
 
 // The buckets of the key table: a power of two.
+const MIN_KEY_BUCKETS: u64 = 16;
 const KEY_BUCKETS: u64 = 4096;
-const KEY_BUCKET_MASK: u64 = 4095;
 // Multipliers that spread a key's words over the buckets.
 const HASH_MUL: u64 = 11400714819323198485;
 const HASH_SHIFT: u64 = 52;
+const KEY_BUCKET_LOAD: u64 = 2;
 
 // `PureKey`: the kind, then up to four words.
 copy struct Key {
@@ -417,13 +427,13 @@ fn same_key(x: Key, y: Key) -> bool {
     x.kind == y.kind && x.a == y.a && x.b == y.b && x.c == y.c && x.d == y.d
 }
 
-fn key_bucket(k: Key) -> u64 {
+fn key_bucket(k: Key, mask: u64) -> u64 {
     let mut h = k.kind;
     h = (h ^ k.a) *% HASH_MUL;
     h = (h ^ k.b) *% HASH_MUL;
     h = (h ^ k.c) *% HASH_MUL;
     h = (h ^ k.d) *% HASH_MUL;
-    (h >> HASH_SHIFT) & KEY_BUCKET_MASK
+    (h >> HASH_SHIFT) & mask
 }
 
 fn is_unary_key(op: u64) -> bool {
@@ -506,6 +516,7 @@ fn pure_key(in f: Func, inst: u32, dest: u32) -> Key {
 // it. An entry counts only after the last clear.
 struct Seen {
     head: ChunkSeq[u64],
+    mask: u64,
     keys: ChunkSeq[Key],
     vals: ChunkSeq[u32],
     next: ChunkSeq[u64],
@@ -516,14 +527,21 @@ struct Seen {
 // No entry: the end of a bucket's chain.
 const NO_ENTRY: u64 = 18446744073709551615;
 
+fn g64_or(in s: Slice[u64], i: u64, default: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}
+
 fn seen_find(in s: Seen, k: Key) -> u32 {
     let n = s.clears.len();
     let floor = if n == 0 {
         0
     } else {
-        s.clears.try_get(n -% 1).unwrap_or(0)
+        g64_or(in s.clears.as_slice(), n -% 1, 0)
     };
-    let mut e = s.head.try_get(key_bucket(k)).unwrap_or(NO_ENTRY);
+    let mut e = g64_or(in s.head.as_slice(), key_bucket(k, s.mask), NO_ENTRY);
     loop {
         if e == NO_ENTRY || e < floor {
             return NONE;
@@ -534,21 +552,21 @@ fn seen_find(in s: Seen, k: Key) -> u32 {
         if same_key(x, k) {
             return u32_at(in s.vals, e);
         }
-        e = s.next.try_get(e).unwrap_or(NO_ENTRY);
+        e = g64_or(in s.next.as_slice(), e, NO_ENTRY);
     }
 }
 
-fn seen_put(inout s.{head, keys, next, vals}: Seen, k: Key, v: u32) {
-    let b = key_bucket(k);
+fn seen_put(inout s.{head, keys, mask, next, vals}: Seen, k: Key, v: u32) {
+    let b = key_bucket(k, s.mask);
     let e = s.keys.len();
-    s.next.push(s.head.try_get(b).unwrap_or(NO_ENTRY));
+    s.next.push(g64_or(in s.head.as_slice(), b, NO_ENTRY));
     s.keys.push(k);
     s.vals.push(v);
     let ok = s.head.try_set(b, e);
 }
 
 // Back to `mark` entries and `clears` clears.
-fn seen_undo(inout s.{clears, head, keys, next, vals}: Seen, mark: u64, clears: u64) {
+fn seen_undo(inout s.{clears, head, keys, mask, next, vals}: Seen, mark: u64, clears: u64) {
     loop {
         if s.keys.len() <= mark {
             break;
@@ -562,7 +580,7 @@ fn seen_undo(inout s.{clears, head, keys, next, vals}: Seen, mark: u64, clears: 
             Option::Some(x) => x,
             Option::None => NO_ENTRY,
         };
-        let ok = s.head.try_set(key_bucket(k), n);
+        let ok = s.head.try_set(key_bucket(k, s.mask), n);
     }
     loop {
         if s.clears.len() <= clears {
@@ -581,6 +599,15 @@ copy struct Step {
     clears: u64,
 }
 
+fn seen_buckets(ninsts: u64) -> u64 {
+    let want = ninsts *% KEY_BUCKET_LOAD;
+    let mut size = MIN_KEY_BUCKETS;
+    while size < want && size < KEY_BUCKETS {
+        size = size *% KEY_BUCKET_LOAD;
+    }
+    size
+}
+
 // `cse_dom_pure`: walking the dominator tree, a pure integer operation (or
 // `stack_addr`) equal to one a dominating block already computed, with no
 // call between, becomes an alias of it.
@@ -592,15 +619,18 @@ pub fn cse_dom_pure(inout f: Func) {
     let cfg = cfg_of(in f);
     let dom = dom_of(in f, in cfg);
     let kids = dom_kids(in dom, f.nblocks());
+    let buckets = seen_buckets(f.ninsts());
     let mut seen = Seen {
         head: ChunkSeq::new[u64](),
+        mask: buckets -% 1,
         keys: ChunkSeq::new[Key](),
         vals: ChunkSeq::new[u32](),
         next: ChunkSeq::new[u64](),
         clears: ChunkSeq::new[u64](),
         work: ChunkSeq::with_capacity[Step](dom.post.len()),
     };
-    seen.head.resize(KEY_BUCKETS, NO_ENTRY);
+    seen.head.resize(buckets, NO_ENTRY);
+    let mut body = ChunkSeq::new[u32]();
 
     seen.work.push(Step { visit: true, block: entry, mark: 0, clears: 0 });
     loop {
@@ -616,7 +646,7 @@ pub fn cse_dom_pure(inout f: Func) {
         let mark = seen.keys.len();
         let clears = seen.clears.len();
         seen.work.push(Step { visit: false, block, mark, clears });
-        let body = block_insts(in f, block);
+        block_insts_into(in f, block, inout body);
         for q in 0..body.len() {
             let inst = u32_at(in body, q);
             let op = f.op(inst);
