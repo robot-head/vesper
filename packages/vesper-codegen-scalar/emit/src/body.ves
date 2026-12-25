@@ -10,7 +10,7 @@ use @vesper/codegen-control-emit::{
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
-use @vesper/codegen-numeric::shapes::elem_bits;
+use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
@@ -234,7 +234,7 @@ use @vesper/cranelift-native::clif_fork::{
     FORK_MID_MARK,
     FORK_SERIAL_MARK,
 };
-use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, Overflow, TyCode, Un};
+use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, MemFlag, Overflow, TyCode, Un};
 use @vesper/ffi-emit::{
     CWSTR_UNIT_BYTES,
     foreign_cstr_list,
@@ -435,6 +435,9 @@ const INST_RAISE: u64 = 44;
 const INST_INOUT_CALL: u64 = 48;
 const ARG_IN: u64 = 0;
 const ARG_INOUT: u64 = 1;
+// The planner's `READ_VECTOR_COPY`, and the bytes of one vector chunk.
+const READ_VECTOR_COPY: u64 = 4294967296;
+const VECTOR_CHUNK_BYTES: u64 = 16;
 const ARG_PLACE: u64 = 2;
 // An argument passed from its `ir_temp` copied into fresh storage: a
 // slice view with no place lent `inout` (#2653), or a struct handed on
@@ -2210,7 +2213,24 @@ fn body_coerce(inout b.{raw}: Builder, v: Value, kind: u64, optimize: bool) -> V
 
 fn body_operand(inout b.{raw}: Builder, var: Var, kind: u64, optimize: bool) -> Value {
     let v = use_var(inout b, var);
+    if kind > READ_VECTOR_COPY {
+        return vector_copy(inout b, v, kind -% READ_VECTOR_COPY);
+    }
     body_coerce(inout b, v, kind, optimize)
+}
+
+// The address of a fresh copy of the `bytes` bytes of vectors at `from`, a
+// chunk at a time.
+fn vector_copy(inout b.{raw}: Builder, from: Value, bytes: u64) -> Value {
+    let slot = create_stack_slot(inout b, wrapping_u32(bytes), SLOT_ALIGN_SHIFT);
+    let to = ins_stack_addr(inout b, ty_i64(), slot, 0);
+    let chunk = Ty { code: chunk_ty(E_U8) };
+    for k in 0..bytes / VECTOR_CHUNK_BYTES {
+        let offset = wrapping_i32(k *% VECTOR_CHUNK_BYTES);
+        let part = ins_load(inout b, chunk, MemFlag::LittleEndian, from, offset);
+        ins_store(inout b, MemFlag::LittleEndian, part, to, offset);
+    }
+    to
 }
 
 // The Cranelift type of an atomic cell `bits` wide.
