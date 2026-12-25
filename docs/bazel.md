@@ -87,6 +87,10 @@ toolchain depends on a tool that it compiles itself. On such a host, `clang-cl`
 takes every assembly action, so a MASM (`.asm`) source in a C or C++ target
 does not assemble. The workspace has none.
 
+`tools/bazel/rules_rust-msvc-linker.patch` links MSVC Rust with `lld-link`
+where the C toolchain's linker is `clang-cl`, which does not read the
+`link.exe` arguments that `rustc` writes.
+
 ### Continuation workers on real hardware
 
 On Linux x86-64 with io_uring enabled, run
