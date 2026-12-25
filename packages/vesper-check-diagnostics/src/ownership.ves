@@ -107,6 +107,7 @@ use self::linear::{
     FINDING_MOVED,
     FINDING_NESTED_LOAN,
     FINDING_OVERLAP,
+    FINDING_PROJECTED_OVERLAP,
     FINDING_PROJECTION_MISMATCH,
     FINDING_PROJECTION_OUTSIDE,
     FINDING_SHARED_WRITE,
@@ -4510,6 +4511,9 @@ fn projected_pair_with_buffers(
     }
     let one = ck.ex(first.expr);
     let two = ck.ex(second.expr);
+    if one.kind == E_NAME && one.y == 0 && two.kind == E_NAME && two.y == 0 && one.x == two.x {
+        return projected_columns(in ck, in proj, e, first.expr, second.expr, inout found);
+    }
     if one.kind != E_NAME || one.y != 0 || two.kind != E_FIELD {
         return false;
     }
@@ -4581,6 +4585,73 @@ fn projected_pair_with_buffers(
         binding_end,
         use_start: one.start,
         use_end: one.end,
+    });
+    true
+}
+
+// `f(inout s, in s)` where both parameters project their argument and lend
+// one same field, one of them `inout`: E0301 at the second argument. `one`
+// and `two` are the two arguments, names of one parameter passed `sink` or
+// `inout`. Answers whether that is the call's one conflict.
+fn projected_columns(
+    in ck: Ck,
+    in proj: Projections,
+    e: u32,
+    one: u32,
+    two: u32,
+    inout found: ChunkSeq[FailUnwind],
+) -> bool {
+    let first = ck.ex(one);
+    let second = ck.ex(two);
+    let site = ex_site(in ck, one);
+    if site == NONE64 || site != ex_site(in ck, two) {
+        return false;
+    }
+    let pa = argument_projection(in ck, in proj, e, 0);
+    let pb = argument_projection(in ck, in proj, e, 1);
+    if pa == NONE64 || pb == NONE64 {
+        return false;
+    }
+    let mut column = NONE32;
+    for i in 0..path_count(in proj, pa) {
+        let full_a = declared_path(in proj, pa, i);
+        for j in 0..path_count(in proj, pb) {
+            let full_b = declared_path(in proj, pb, j);
+            if !overlaps(in full_a, in full_b)
+                || (path_pass(in proj, pa, i) == P_IN && path_pass(in proj, pb, j) == P_IN)
+            {
+                continue;
+            }
+            if column != NONE32 || full_a.len() != 1 || full_b.len() != 1 {
+                return false;
+            }
+            column = u32_at(in full_a, 0);
+        }
+    }
+    if column == NONE32 {
+        return false;
+    }
+    let mut owned = false;
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start == site && p.name == first.x {
+            owned = p.pass == P_SINK || p.pass == P_INOUT;
+        }
+    }
+    let (binding_start, binding_end) = binder_span(in ck, first.x, site);
+    if !owned || binding_start == NONE64 {
+        return false;
+    }
+    found.push(FailUnwind {
+        kind: FINDING_PROJECTED_OVERLAP,
+        effect: column,
+        start: second.start,
+        end: second.end,
+        name: first.x,
+        binding_start,
+        binding_end,
+        use_start: first.start,
+        use_end: first.end,
     });
     true
 }
