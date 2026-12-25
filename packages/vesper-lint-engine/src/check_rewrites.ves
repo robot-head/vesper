@@ -2,6 +2,7 @@
 // language: casts and operators (§2.2), total indexing and element loops
 // (§4.3, §5.6), library comprehensions (§7.6 to §7.8), and struct updates and
 // patterns (§4.2).
+use @vesper-std/sugar::guard;
 use @vesper/ast::{
     Ast,
     EX_BINARY,
@@ -94,13 +95,87 @@ use self::check_support::{
     uses,
     writes_through_calls,
 };
-use self::idioms::{expression_walk, token_at, tokens_start};
+use self::idioms::{IdiomFinding, expression_walk, token_at, tokens_start};
 
 const MIN_FMT_WRITES: u64 = 3;
 const MIN_COPIED_FIELDS: u64 = 2;
 const MIN_RANGES: u64 = 2;
 const WIDEN_PREFIX_BYTES: u64 = 6;
 const WRAPPING_PREFIX_BYTES: u64 = 9;
+
+// `value` cast to the `suffix` type by `operator`.
+fn cast_text(
+    in bytes: Slice[u8],
+    value: ExprNode,
+    in operator: Str,
+    in suffix: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put_operand(inout text, in bytes, value);
+    put(inout text, in operator);
+    text.extend(in suffix);
+    text
+}
+
+fn infix_text(
+    in bytes: Slice[u8],
+    left: ExprNode,
+    in operator: Str,
+    right: ExprNode,
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put_operand(inout text, in bytes, left);
+    put(inout text, in operator);
+    put_operand(inout text, in bytes, right);
+    text
+}
+
+fn complement_text(in bytes: Slice[u8], value: ExprNode) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in "~");
+    put_operand(inout text, in bytes, value);
+    text
+}
+
+// The `any` or `all` comprehension for the loop `looped`, whose body is `test`.
+fn quantifier_text(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    looped: ExprNode,
+    test: ExprNode,
+    any: bool,
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in if any { "any" } else { "all" });
+    put(inout text, in "{ { ");
+    if any {
+        put_expr(inout text, in bytes, expr_at(in ast, test.a));
+    } else {
+        put_negated(inout text, in ast, in bytes, expr_at(in ast, test.a));
+    }
+    put(inout text, in " } | ");
+    put_pattern(inout text, in ast, in bytes, looped.a);
+    put(inout text, in " in ");
+    put_expr(inout text, in bytes, expr_at(in ast, looped.b));
+    put(inout text, in " }");
+    text
+}
+
+// The operands of the `||` chain `e`, left to right.
+fn collect_disjuncts(in ast: Ast, e: ExprNode, inout operands: ChunkSeq[ExprNode]) {
+    if is_binary(in ast, e, in "||") {
+        collect_disjuncts(in ast, expr_at(in ast, e.b), inout operands);
+        collect_disjuncts(in ast, expr_at(in ast, e.c), inout operands);
+    } else {
+        operands.push(e);
+    }
+}
+
+fn disjuncts(in ast: Ast, e: ExprNode) -> ChunkSeq[ExprNode] {
+    let mut operands = ChunkSeq::new[ExprNode]();
+    collect_disjuncts(in ast, e, inout operands);
+    operands
+}
 
 // Whether an expression can stand at `[start, end)` without parentheses.
 fn bare(in tokens: Tokens, in bytes: Slice[u8], start: u64, end: u64) -> bool {
@@ -162,7 +237,7 @@ fn replace_expr(
     let start = widen_u64(e.start);
     let end = widen_u64(e.end);
     if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
-        advise(inout checks, check, fi, start, end);
+        advise(inout checks.found, check, fi, start, end);
         return;
     }
     if bare(in tokens, in bytes, start, end) {
@@ -212,7 +287,7 @@ fn suffix_bits(in suffix: Slice[u8]) -> u64 {
 }
 
 fn signed_suffix(in suffix: Slice[u8]) -> bool {
-    suffix.len() != 0 && suffix[0..1].eq(in "i".as_bytes())
+    !suffix.is_empty() && suffix[0..1].eq(in "i".as_bytes())
 }
 
 // The single plain argument of a call without type arguments, or `none()`.
@@ -270,10 +345,8 @@ fn conversion_call(
     if widen && (from_bits >= bits || is_signed(in world, from) != signed_suffix(in suffix)) {
         return;
     }
-    let mut text = ChunkSeq::new[u8]();
-    put_operand(inout text, in bytes, value);
-    put(inout text, in if widen { " :> " } else { " as% " });
-    text.extend(in suffix);
+    let operator = if widen { " :> " } else { " as% " };
+    let text = cast_text(in bytes, value, in operator, in suffix);
     replace_expr(
         inout checks,
         in tokens,
@@ -349,10 +422,12 @@ fn saturating_call(
     if left.pass != 0 || right.pass != 0 {
         return;
     }
-    let mut text = ChunkSeq::new[u8]();
-    put_operand(inout text, in bytes, expr_at(in ast, left.expr));
-    put(inout text, in op);
-    put_operand(inout text, in bytes, expr_at(in ast, right.expr));
+    let text = infix_text(
+        in bytes,
+        expr_at(in ast, left.expr),
+        in op,
+        expr_at(in ast, right.expr),
+    );
     replace_expr(
         inout checks,
         in tokens,
@@ -469,10 +544,7 @@ fn clamp_cast(
         call.extend(in subject.as_slice());
         put(inout call, in ")");
         if same_bytes(in no, in cast) || same_bytes(in no, in call) {
-            let mut text = ChunkSeq::new[u8]();
-            put_operand(inout text, in bytes, value);
-            put(inout text, in " as| ");
-            put(inout text, in ty);
+            let text = cast_text(in bytes, value, in " as| ", in ty.as_bytes());
             replace_expr(
                 inout checks,
                 in tokens,
@@ -512,9 +584,7 @@ fn complement(
     if !same_bytes(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.c)), in mask) {
         return;
     }
-    let mut text = ChunkSeq::new[u8]();
-    put(inout text, in "~");
-    put_operand(inout text, in bytes, value);
+    let text = complement_text(in bytes, value);
     replace_expr(
         inout checks,
         in tokens,
@@ -583,7 +653,7 @@ fn compound_assignment(
     // A parenthesized right operand leaves its closer outside the node.
     if next_is(in tokens, in bytes, end, in ")") {
         advise(
-            inout checks,
+            inout checks.found,
             check_id(CheckedRule::Operator, OperatorCheck::AssignOpPattern),
             fi,
             start,
@@ -684,7 +754,7 @@ fn guarded_index(
     let end = widen_u64(e.end);
     if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
         advise(
-            inout checks,
+            inout checks.found,
             check_id(CheckedRule::Container, ContainerCheck::GuardedIndex),
             fi,
             start,
@@ -735,7 +805,7 @@ fn checked_read(
     put(inout text, in "]");
     if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
         advise(
-            inout checks,
+            inout checks.found,
             check_id(CheckedRule::Container, ContainerCheck::ManualTotalIndex),
             fi,
             start,
@@ -806,6 +876,52 @@ fn unused_word(in tokens: Tokens, in bytes: Slice[u8], f: FnNode) -> Str {
     }
 }
 
+// The `subject[index]` reads in the body of the loop `e`, or nothing when one
+// is more than a scalar read or the body may change the subject.
+fn indexed_reads(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    index: u32,
+) -> Option[ChunkSeq[ExprNode]] {
+    let length = expr_at(in ast, expr_at(in ast, e.b).b);
+    let subject = expr_at(in ast, length.a).a;
+    let root = root_name(in ast, subject);
+    let wanted = squeeze_expr(in tokens, in bytes, expr_at(in ast, subject));
+    let mut reads = ChunkSeq::new[ExprNode]();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(e.c);
+    while let Option::Some(id) = walk.next(in ast) {
+        let x = expr_at(in ast, id);
+        if x.kind == EX_INDEX {
+            let at = expr_at(in ast, x.b);
+            if at.kind == EX_NAME
+                && at.a == index
+                && same_bytes(in squeeze_expr(in tokens, in bytes, expr_at(in ast, x.a)), in wanted)
+            {
+                if !is_scalar(in world, type_of(in world, x))
+                    || next_is(in tokens, in bytes, widen_u64(x.end), in "=")
+                {
+                    return Option::None;
+                }
+                reads.push(x);
+            }
+        } else if x.kind == EX_CALL {
+            for i in 0..list_len(in ast, x.c) {
+                let arg = argument(in ast, x, i);
+                if arg.pass != 0 && root_name(in ast, arg.expr) == root {
+                    return Option::None;
+                }
+            }
+        } else if x.kind == EX_ASSIGN && root_name(in ast, x.b) == root {
+            return Option::None;
+        }
+    }
+    Option::Some(reads)
+}
+
 // `for i in 0..s.len()` whose body only reads `s[i]` loops over `s`.
 fn index_loop(
     in ast: Ast,
@@ -843,39 +959,17 @@ fn index_loop(
     }
     let view = slice_view(in world, type_of(in world, receiver));
     let root = root_name(in ast, subject);
-    let wanted = squeeze_expr(in tokens, in bytes, receiver);
-    let mut starts = ChunkSeq::new[u64]();
-    let mut ends = ChunkSeq::new[u64]();
-    let mut walk = expression_walk(in ast, true);
-    walk.start(e.c);
-    while let Option::Some(id) = walk.next(in ast) {
-        let x = expr_at(in ast, id);
-        if x.kind == EX_INDEX {
-            let at = expr_at(in ast, x.b);
-            if at.kind == EX_NAME
-                && at.a == index
-                && same_bytes(in squeeze_expr(in tokens, in bytes, expr_at(in ast, x.a)), in wanted)
-            {
-                if !is_scalar(in world, type_of(in world, x))
-                    || next_is(in tokens, in bytes, widen_u64(x.end), in "=")
-                {
-                    return;
-                }
-                starts.push(widen_u64(x.start));
-                ends.push(widen_u64(x.end));
-            }
-        } else if x.kind == EX_CALL {
-            for i in 0..list_len(in ast, x.c) {
-                let arg = argument(in ast, x, i);
-                if arg.pass != 0 && root_name(in ast, arg.expr) == root {
-                    return;
-                }
-            }
-        } else if x.kind == EX_ASSIGN && root_name(in ast, x.b) == root {
-            return;
-        }
-    }
-    let reads = starts.len();
+    guard let Option::Some(elements) = indexed_reads(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        e,
+        index,
+    ) else {
+        return;
+    };
+    let reads = elements.len();
     if reads == 0 || uses(in ast, e.c, index) != reads || uses(in ast, e.c, root) != reads {
         return;
     }
@@ -890,7 +984,7 @@ fn index_loop(
         || !next_is(in tokens, in bytes, body_start, in "{")
     {
         advise(
-            inout checks,
+            inout checks.found,
             check_id(CheckedRule::Container, ContainerCheck::NeedlessRangeLoop),
             fi,
             start,
@@ -909,10 +1003,10 @@ fn index_loop(
     while at < widen_u64(body.end) {
         let mut next = at +% 1;
         let mut replaced = false;
-        for i in 0..reads {
-            if starts.try_get(i) == Option::Some(at) {
+        for x in elements.as_slice() {
+            if widen_u64(x.start) == at {
                 put(inout text, in item);
-                next = ends.try_get(i).unwrap_or(next);
+                next = widen_u64(x.end);
                 replaced = true;
                 break;
             }
@@ -1028,7 +1122,7 @@ fn push_loop(
         || !balanced(in bytes, start, end)
     {
         advise(
-            inout checks,
+            inout checks.found,
             check_id(CheckedRule::Container, ContainerCheck::PushInLoop),
             fi,
             start,
@@ -1113,9 +1207,8 @@ fn quantifier(
         return;
     }
     let looped = expr_at(in ast, last.value);
-    let fallback = match literal_bool(in ast, body.b) {
-        Option::Some(value) => value,
-        Option::None => return,
+    guard let Option::Some(fallback) = literal_bool(in ast, body.b) else {
+        return;
     };
     if looped.kind != EX_FOR {
         return;
@@ -1128,9 +1221,8 @@ fn quantifier(
     if test.kind != EX_IF || test.c != none() || exits(in ast, test.a) {
         return;
     }
-    let found = match returned_bool(in ast, sole(in ast, test.b)) {
-        Option::Some(value) => value,
-        Option::None => return,
+    guard let Option::Some(found) = returned_bool(in ast, sole(in ast, test.b)) else {
+        return;
     };
     if found == fallback {
         return;
@@ -1146,24 +1238,12 @@ fn quantifier(
     );
     let start = widen_u64(looped.start);
     let end = widen_u64(expr_at(in ast, body.b).end);
-    let mut text = ChunkSeq::new[u8]();
-    put(inout text, in name);
-    put(inout text, in "{ { ");
-    if found {
-        put_expr(inout text, in bytes, expr_at(in ast, test.a));
-    } else {
-        put_negated(inout text, in ast, in bytes, expr_at(in ast, test.a));
-    }
-    put(inout text, in " } | ");
-    put_pattern(inout text, in ast, in bytes, looped.a);
-    put(inout text, in " in ");
-    put_expr(inout text, in bytes, expr_at(in ast, looped.b));
-    put(inout text, in " }");
+    let text = quantifier_text(in ast, in bytes, looped, test, found);
     if !imports(in tokens, in bytes, in "core::iter", in name)
         || has_comment(in tokens, start, end)
         || !balanced(in bytes, start, end)
     {
-        advise(inout checks, check, fi, start, end);
+        advise(inout checks.found, check, fi, start, end);
     } else {
         repair(inout checks, check, fi, start, end, in text.as_slice());
     }
@@ -1334,7 +1414,7 @@ fn running_maximum(
             || !balanced(in bytes, start, end)
         {
             advise(
-                inout checks,
+                inout checks.found,
                 check_id(CheckedRule::Comprehension, ComprehensionCheck::ManualMax),
                 fi,
                 start,
@@ -1471,7 +1551,7 @@ fn append_run(
             || !balanced(in bytes, start, end)
         {
             advise(
-                inout checks,
+                inout checks.found,
                 check_id(CheckedRule::Comprehension, ComprehensionCheck::UnfoldedFmtAppend),
                 fi,
                 start,
@@ -1517,7 +1597,7 @@ fn partial_base(
     f: FnNode,
     fi: u64,
     e: ExprNode,
-    inout checks: Checks,
+    inout found: ChunkSeq[IdiomFinding],
 ) {
     let fields = list_len(in ast, e.b) / PAIR_WORDS;
     let mut copied: u64 = 0;
@@ -1558,7 +1638,7 @@ fn partial_base(
     // Advice only: lint declines typed rules for a module with a struct
     // update, so no rewrite to one passes the recheck.
     advise(
-        inout checks,
+        inout found,
         check_id(CheckedRule::Flow, FlowCheck::CopiedUnchangedFields),
         fi,
         widen_u64(e.start),
@@ -1566,28 +1646,29 @@ fn partial_base(
     );
 }
 
-// The names a pattern binds, in source order.
-fn pattern_names(in ast: Ast, root: u32) -> ChunkSeq[u32] {
-    let mut names = ChunkSeq::new[u32]();
-    let mut pending = ChunkSeq::new[u32]();
-    pending.push(root);
-    while let Option::Some(id) = pending.pop() {
-        if id == none() {
-            continue;
+// Adds the names the pattern `id` binds to `names`, in source order.
+fn collect_names(in ast: Ast, id: u32, inout names: ChunkSeq[u32]) {
+    if id == none() {
+        return;
+    }
+    let p = pat_at(in ast, id);
+    if p.kind == PAT_BIND {
+        names.push(p.a);
+    } else if p.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, p.a) {
+            collect_names(in ast, list_at(in ast, p.a, i), inout names);
         }
-        let p = pat_at(in ast, id);
-        if p.kind == PAT_BIND {
-            names.push(p.a);
-        } else if p.kind == PAT_TUPLE {
-            for i in 0..list_len(in ast, p.a) {
-                pending.push(list_at(in ast, p.a, i));
-            }
-        } else if p.kind == PAT_CONSTRUCTOR {
-            for i in 0..list_len(in ast, p.b) / PAIR_WORDS {
-                pending.push(list_at(in ast, p.b, (i *% PAIR_WORDS) +% PAIR_SECOND));
-            }
+    } else if p.kind == PAT_CONSTRUCTOR {
+        for i in 0..list_len(in ast, p.b) / PAIR_WORDS {
+            let sub = list_at(in ast, p.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
+            collect_names(in ast, sub, inout names);
         }
     }
+}
+
+fn pattern_names(in ast: Ast, root: u32) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    collect_names(in ast, root, inout names);
     names
 }
 
@@ -1717,7 +1798,7 @@ fn or_arms(
             let end = widen_u64(expr_at(in ast, last).end);
             if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
                 advise(
-                    inout checks,
+                    inout checks.found,
                     check_id(CheckedRule::Flow, FlowCheck::MatchSameArms),
                     fi,
                     start,
@@ -1786,18 +1867,12 @@ fn range_chain(
     if !is_binary(in ast, e, in "||") {
         return;
     }
-    let mut pending = ChunkSeq::new[ExprNode]();
-    pending.push(e);
     let mut subject = none();
     let mut ranges: u64 = 0;
     let mut patterns = ChunkSeq::new[u8]();
     let mut subject_text = ChunkSeq::new[u8]();
-    while let Option::Some(node) = pending.pop() {
-        if is_binary(in ast, node, in "||") {
-            pending.push(expr_at(in ast, node.c));
-            pending.push(expr_at(in ast, node.b));
-            continue;
-        }
+    let operands = disjuncts(in ast, e);
+    for node in operands.as_slice() {
         if !is_binary(in ast, node, in "&&") {
             return;
         }
@@ -1905,7 +1980,7 @@ pub fn rewrite_expression(
         running_maximum(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
         append_run(in ast, in tokens, in bytes, fi, e, inout checks);
     } else if e.kind == EX_STRUCT {
-        partial_base(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
+        partial_base(in ast, in world, in tokens, in bytes, f, fi, e, inout checks.found);
     } else if e.kind == EX_MATCH {
         or_arms(in ast, in world, in tokens, in bytes, fi, e, inout checks);
     }

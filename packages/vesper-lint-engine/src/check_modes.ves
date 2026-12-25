@@ -2,6 +2,7 @@
 // is only written (§4.4), and a match that rebuilds the variant it reads
 // (§4.6).
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/sugar::guard;
 use @vesper/ast::{
     AdtNode,
     Ast,
@@ -15,6 +16,7 @@ use @vesper/ast::{
     FnNode,
     ItemNode,
     PAT_CONSTRUCTOR,
+    PatNode,
     VariantNode,
     expr_at,
     list_at,
@@ -69,7 +71,7 @@ use self::check_support::{
     uses,
     writes_through_calls,
 };
-use self::idioms::{expression_walk, token_at, tokens_start};
+use self::idioms::{IdiomFinding, expression_walk, token_at, tokens_start};
 
 const INDENT_STEP: Str = "    ";
 
@@ -97,9 +99,8 @@ fn add_edit(inout edits: Edits, start: u64, end: u64, in text: Slice[u8]) {
     edits.text_ends.push(edits.text.len());
 }
 
-// The one text that applies every edit, over `[first start, last end)`, or
-// nothing when two edits overlap.
-fn merge(in edits: Edits, in bytes: Slice[u8], inout o: ChunkSeq[u8]) -> Option[(u64, u64)] {
+// The edits, by where they start.
+fn start_order(in edits: Edits) -> Option[ChunkSeq[u64]] {
     let count = edits.starts.len();
     let mut order = ChunkSeq::new[u64]();
     for i in 0..count {
@@ -116,6 +117,14 @@ fn merge(in edits: Edits, in bytes: Slice[u8], inout o: ChunkSeq[u8]) -> Option[
             at = at -% 1;
         }
     }
+    Option::Some(order)
+}
+
+// The one text that applies every edit, over `[first start, last end)`, or
+// nothing when two edits overlap.
+fn merge(in edits: Edits, in bytes: Slice[u8], inout o: ChunkSeq[u8]) -> Option[(u64, u64)] {
+    let count = edits.starts.len();
+    let order = start_order(in edits)?;
     let first = edits.starts.try_get(order.try_get(0)?)?;
     let mut done = first;
     for k in 0..count {
@@ -180,7 +189,7 @@ fn only_assigned(
     in bytes: Slice[u8],
     body: u32,
     name: u32,
-    in fields: ChunkSeq[u32],
+    in fields: Slice[u32],
 ) -> bool {
     let block = expr_at(in ast, body);
     if block.kind != EX_BLOCK || exits(in ast, body) {
@@ -235,7 +244,7 @@ fn only_assigned(
             return false;
         }
     }
-    set.len() != 0
+    !set.is_empty()
 }
 
 // Whether evaluating `root` does nothing but build a value.
@@ -315,7 +324,7 @@ fn caller_edits(
     in ast: Ast,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    in sorted: ChunkSeq[u32],
+    in sorted: Slice[u32],
     function: u32,
     index: u64,
     inout edits: Edits,
@@ -374,9 +383,11 @@ fn caller_edits(
                         return false;
                     }
                 }
-                let keyword = match previous_token(in tokens, widen_u64(value.start)) {
-                    Option::Some(k) => k,
-                    Option::None => return false,
+                guard let Option::Some(keyword) = previous_token(
+                    in tokens,
+                    widen_u64(value.start),
+                ) else {
+                    return false;
                 };
                 if !token_is(in tokens, in bytes, keyword, in "inout")
                     || !caller_placeholder(
@@ -450,7 +461,7 @@ fn write_only_parameters(
         }
         let fields = struct_fields(in ast, in world, head);
         if fields.is_empty()
-            || !only_assigned(in ast, in tokens, in bytes, f.body, p.name, in fields)
+            || !only_assigned(in ast, in tokens, in bytes, f.body, p.name, in fields.as_slice())
         {
             continue;
         }
@@ -458,7 +469,7 @@ fn write_only_parameters(
         add_edit(inout edits, start, token_end(in tokens, keyword), in "out".as_bytes());
         let mut text = ChunkSeq::new[u8]();
         let end = widen_u64(p.end);
-        if caller_edits(in ast, in tokens, in bytes, in sorted, f.name, i, inout edits) {
+        if caller_edits(in ast, in tokens, in bytes, in sorted.as_slice(), f.name, i, inout edits) {
             if let Option::Some((from, to)) = merge(in edits, in bytes, inout text) {
                 repair_span(
                     inout checks,
@@ -474,7 +485,7 @@ fn write_only_parameters(
             }
         }
         advise(
-            inout checks,
+            inout checks.found,
             check_id(CheckedRule::Mode, ModeCheck::WriteOnlyInout),
             fi,
             start,
@@ -499,7 +510,7 @@ fn indentation(in bytes: Slice[u8], at: u64) -> ChunkSeq[u8] {
 }
 
 // The text of a variant before its arguments.
-fn constructor_head(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
+fn constructor_head(in text: Slice[u8]) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     for i in 0..text.len() {
         if text[i..(i +% 1)].eq(in "(".as_bytes()) {
@@ -518,6 +529,19 @@ fn compound(in ast: Ast, value: ExprNode) -> ChunkSeq[u8] {
         }
     }
     found
+}
+
+// The names the `fields` of `pattern` bind, when each is a plain binding.
+fn bound_names(in ast: Ast, pattern: PatNode, fields: u64) -> Option[ChunkSeq[u32]] {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..fields {
+        let sub = pat_at(in ast, list_at(in ast, pattern.b, (i *% PAIR_WORDS) +% PAIR_SECOND));
+        if sub.kind != PAT_BIND {
+            return Option::None;
+        }
+        names.push(sub.a);
+    }
+    Option::Some(names)
 }
 
 // The block that does in place what the arm's rebuilt variant does, or nothing
@@ -557,19 +581,14 @@ fn arm_in_place(
     if value.kind != EX_CALL || list_len(in ast, value.c) != fields {
         return false;
     }
-    let pattern_head = constructor_head(in shown);
-    let value_head = constructor_head(in written);
+    let pattern_head = constructor_head(in shown.as_slice());
+    let value_head = constructor_head(in written.as_slice());
     if !same_bytes(in pattern_head, in value_head) {
         return false;
     }
-    let mut names = ChunkSeq::new[u32]();
-    for i in 0..fields {
-        let sub = pat_at(in ast, list_at(in ast, p.b, (i *% PAIR_WORDS) +% PAIR_SECOND));
-        if sub.kind != PAT_BIND {
-            return false;
-        }
-        names.push(sub.a);
-    }
+    guard let Option::Some(names) = bound_names(in ast, p, fields) else {
+        return false;
+    };
     let mut lines = ChunkSeq::new[u8]();
     for i in 0..fields {
         let name = names.try_get(i).unwrap_or(none());
@@ -717,7 +736,13 @@ fn rebuild_match(
     text.extend(in indent.as_slice());
     put(inout text, in "}");
     if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
-        advise(inout checks, check_id(CheckedRule::Fip, FipCheck::RebuiltVariant), fi, start, end);
+        advise(
+            inout checks.found,
+            check_id(CheckedRule::Fip, FipCheck::RebuiltVariant),
+            fi,
+            start,
+            end,
+        );
     } else {
         repair(
             inout checks,
@@ -737,7 +762,7 @@ fn rebox(
     in bytes: Slice[u8],
     fi: u64,
     block: ExprNode,
-    inout checks: Checks,
+    inout found: ChunkSeq[IdiomFinding],
 ) {
     let count = list_len(in ast, block.a);
     for i in 0..count {
@@ -764,11 +789,11 @@ fn rebox(
             }
             let made = expr_at(in ast, e.c);
             let written = squeeze_expr(in tokens, in bytes, made);
-            let head = constructor_head(in written);
+            let head = constructor_head(in written.as_slice());
             if text_is(in head, in "Box::new") {
                 let start = widen_u64(expr_at(in ast, e.b).start);
                 advise(
-                    inout checks,
+                    inout found,
                     check_id(CheckedRule::Fip, FipCheck::ReallocatedBox),
                     fi,
                     start,
@@ -805,6 +830,6 @@ pub fn mode_expression(
     if e.kind == EX_ASSIGN {
         rebuild_match(in ast, in world, in tokens, in bytes, fi, e, inout checks);
     } else if e.kind == EX_BLOCK {
-        rebox(in ast, in tokens, in bytes, fi, e, inout checks);
+        rebox(in ast, in tokens, in bytes, fi, e, inout checks.found);
     }
 }
