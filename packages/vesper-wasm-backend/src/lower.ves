@@ -321,6 +321,8 @@ const SQ_TRY_RESERVE_EXACT: u64 = 46;
 // `copy_within` / `try_copy_within` (`SeqOp::CopyWithin`).
 const SQ_COPY_WITHIN: u64 = 47;
 const SQ_TRY_COPY_WITHIN: u64 = 48;
+// What the labels the compiler makes up start with (`$cap`, `$fncap:`).
+const COMPILER_LABEL_PREFIX: Str = "$";
 const RESERVE_EXACT_LABEL: Str = "ReserveExact";
 const TRY_RESERVE_EXACT_LABEL: Str = "TryReserveExact";
 const SQ_WIDE: u64 = 64;
@@ -6111,6 +6113,10 @@ impl L {
             if !ambient && label == NONE32 {
                 continue;
             }
+            // A label the program writes may name a handler installed after
+            // the value is bound: each call of the value binds it, so the value
+            // records nothing under the effect.
+            let deferred = self.written_label(eff_row.label);
             let (src_exact, src_fallback) = if label != NONE32 {
                 let label_key = prefixed_key(inout self.ctx, true, label);
                 (self.env_global(label_key), NONE32)
@@ -6118,7 +6124,7 @@ impl L {
                 let name_key = prefixed_key(inout self.ctx, false, eff_row.name);
                 (self.env_global(exact), self.env_global(name_key))
             };
-            if src_exact == NONE32 && src_fallback == NONE32 {
+            if !deferred && src_exact == NONE32 && src_fallback == NONE32 {
                 continue;
             }
             let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
@@ -6141,7 +6147,7 @@ impl L {
                 {
                     let ok1 = first.try_set(n, src_exact);
                     let ok2 = fallback.try_set(n, src_fallback);
-                    let ok3 = has.try_set(n, true);
+                    let ok3 = has.try_set(n, !deferred);
                     let ok4 = claimed.try_set(n, label != NONE32);
                 }
             }
@@ -7239,6 +7245,98 @@ impl L {
         saved
     }
 
+    // Before a call of a function value of type `ty`: each effect its row
+    // labels with a written `l` takes the handler `l` names now, the last such
+    // label of an effect winning, as in `vesper run`. A value's captured
+    // handlers still come first (its trampoline installs them). Returns the
+    // (global, local) pairs to restore after the call.
+    fn bind_written_labels(inout self, ty: u32) -> ChunkSeq[u32] {
+        let mut replaced = ChunkSeq::new[u32]();
+        let fn_ty = self.ctx.default_ty(ty);
+        let node = self.ctx.types.node(fn_ty);
+        if node.kind != TyKind::Fn || self.env_globals.is_empty() {
+            return replaced;
+        }
+        let row = self.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            let eff_row = self.ctx.types.effect_at(add(w(row.a), i));
+            if !self.written_label(eff_row.label) {
+                continue;
+            }
+            let mut later = false;
+            for k in inc(i)..w(row.n) {
+                let other = self.ctx.types.effect_at(add(w(row.a), k));
+                if other.name == eff_row.name && self.written_label(other.label) {
+                    later = true;
+                }
+            }
+            if later {
+                continue;
+            }
+            let label_key = prefixed_key(inout self.ctx, true, eff_row.label -% 1);
+            let source = self.env_global(label_key);
+            if source == NONE32 {
+                continue;
+            }
+            let mut args = checkout(inout self.cur_fn.work.ids);
+            for k in 0..w(eff_row.n) {
+                args.push(u32_at(in self.ctx.types.items, add(w(eff_row.a), k)));
+            }
+            let exact = instance_key(inout self.ctx, eff_row.name, in args);
+            recycle(inout self.cur_fn.work.ids, sink args);
+            let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
+            let by_name = self.env_global(eff_key);
+            let by_instance = self.env_global(exact);
+            if by_name != NONE32 {
+                self.rebind_global(by_name, source, inout replaced);
+            }
+            if by_instance != NONE32 && by_instance != by_name {
+                self.rebind_global(by_instance, source, inout replaced);
+            }
+        }
+        replaced
+    }
+
+    // Whether the type label `label` (a symbol plus one, or zero) is one the
+    // program writes.
+    fn written_label(in self, label: u32) -> bool {
+        label != 0 && !self.has_prefix(label -% 1, COMPILER_LABEL_PREFIX)
+    }
+
+    // Give `target` the value of `source` when that holds a handler, saving
+    // what `target` held.
+    fn rebind_global(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count},
+        target: u32,
+        source: u32,
+        inout replaced: ChunkSeq[u32],
+    ) {
+        let old = self.local();
+        self.cur_fn.code.global_get(target);
+        self.cur_fn.code.set(old);
+        replaced.push(target);
+        replaced.push(old);
+        self.cur_fn.code.global_get(source);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.op(OP_I32_EQZ);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.global_get(source);
+        self.cur_fn.code.global_set(target);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn restore_globals(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count},
+        in replaced: ChunkSeq[u32],
+    ) {
+        let mut at: u64 = 0;
+        while inc(at) < replaced.len() {
+            self.cur_fn.code.get(u32_at(in replaced, inc(at)));
+            self.cur_fn.code.global_set(u32_at(in replaced, at));
+            at = add(at, 2);
+        }
+    }
+
     fn indirect(inout self, at: u64) eff [Fail[WErr]] {
         let instr = self.ctx.ir.program.inst(at);
         let operands = instr.a;
@@ -7264,6 +7362,8 @@ impl L {
         } else {
             0
         };
+        let callee_ty = self.subst(raw_ty);
+        let replaced = self.bind_written_labels(callee_ty);
         self.cur_fn.code.get(callee);
         for k in 0..vals.len() {
             self.cur_fn.code.get(u32_at(in vals, k));
@@ -7281,6 +7381,7 @@ impl L {
         }
         self.cur_fn.code.call_indirect(ty);
         self.cur_fn.code.set(dest);
+        self.restore_globals(in replaced);
         self.writeback(in cells);
         self.abort_check();
     }
