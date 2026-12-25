@@ -1,0 +1,655 @@
+// The pedantic and nursery checks of declarations: structs, enums, `impl`
+// headers, bounds and written types, and the expressions that need them.
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    BoundNode,
+    ExprNode,
+    FieldNode,
+    GenericNode,
+    ImplNode,
+    ItemNode,
+    PAT_CONSTRUCTOR,
+    TYPE_NAMED,
+    VariantNode,
+    WhereNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    type_at,
+};
+use @vesper/ast::generators::{EX_MATCH, EX_STRUCT, PAT_WILD};
+use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{
+    k_colon_colon,
+    k_comma,
+    k_dot,
+    k_l_bracket,
+    k_l_paren,
+    k_r_bracket,
+    k_r_paren,
+    k_upper,
+};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::pedantic::{PedanticContainer, PedanticRestriction};
+
+use @vesper-std/arena::idx_from_raw;
+
+use @vesper-std/sugar::guard;
+
+use self::check_syntax::item_start;
+use self::idioms::{IdiomFinding, token_at, token_kind, tokens_start};
+use self::pedantic_util::{
+    NO_FUNCTION,
+    byte_at,
+    ends_in,
+    find_text,
+    is_name,
+    next_significant,
+    previous_significant,
+    report,
+    same_name,
+    same_text_squeezed,
+    starts_at,
+    token_bytes_are,
+    underscore_name,
+};
+
+const ITEM_ADT: u8 = 1;
+const ITEM_IMPL: u8 = 4;
+// Clippy's default thresholds.
+const MAX_STRUCT_BOOLS: u64 = 3;
+const MIN_NAMED_FIELDS: u64 = 3;
+const ARM_PAIR_WORDS: u64 = 2;
+const UNDERSCORE: u8 = 95;
+const COLON: u8 = 58;
+const BOOL_TYPE: Str = "bool";
+
+/// A method of an inherent `impl`: its `FnNode` id and the type's name.
+pub copy struct Method {
+    id: u32,
+    owner: u32,
+}
+
+fn restriction(inout r#out: ChunkSeq[IdiomFinding], slot: u64, start: u64, end: u64) {
+    report(inout r#out, CheckedRule::Restriction, slot, NO_FUNCTION, start, end);
+}
+
+fn item_at(in ast: Ast, i: u64) -> ItemNode {
+    ast.items.get_or(
+        idx_from_raw[ItemNode](ast.m_items.try_get(i).unwrap_or(none())),
+        ItemNode { kind: 0, node: none() },
+    )
+}
+
+pub fn inherent_methods(in ast: Ast) -> ChunkSeq[Method] {
+    let mut methods = ChunkSeq::new[Method]();
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        if let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+            let target = type_at(in ast, block.ty);
+            if target.kind == TYPE_NAMED {
+                for j in 0..list_len(in ast, block.methods) {
+                    methods.push(Method { id: list_at(in ast, block.methods, j), owner: target.a });
+                }
+            }
+        }
+    }
+    methods
+}
+
+fn contains_name(in bytes: Slice[u8], start: u64, end: u64, in name: Slice[u8]) -> bool {
+    if name.is_empty() || end > bytes.len() || end <= start +% name.len() {
+        return false;
+    }
+    for i in start..(end -% name.len()) {
+        if bytes[i..(i +% name.len())].eq(in name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The declarations this text writes. An injected one has its span elsewhere.
+fn declared(in ast: Ast, in bytes: Slice[u8]) -> ChunkSeq[AdtNode] {
+    let mut found = ChunkSeq::new[AdtNode]();
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](item.node)) {
+            let text = lint_name_bytes(in ast, adt.name);
+            let name = text.as_slice()[item_start(in text.as_slice())..text.len()];
+            let start = widen_u64(adt.start);
+            if contains_name(in bytes, start, widen_u64(adt.end), in name) {
+                found.push(adt);
+            }
+        }
+    }
+    found
+}
+
+fn variant(in ast: Ast, adt: AdtNode, i: u64) -> Option[VariantNode] {
+    ast.variants.get(idx_from_raw[VariantNode](list_at(in ast, adt.variants, i)))
+}
+
+// The fields of a struct's one variant.
+fn struct_fields(in ast: Ast, adt: AdtNode) -> ChunkSeq[FieldNode] {
+    let mut fields = ChunkSeq::new[FieldNode]();
+    if let Option::Some(only) = variant(in ast, adt, 0) {
+        for i in 0..list_len(in ast, only.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in ast, only.fields, i));
+            if let Option::Some(field) = ast.fields.get(id) {
+                fields.push(field);
+            }
+        }
+    }
+    fields
+}
+
+fn public_name(in ast: Ast, name: u32) -> bool {
+    for i in 0..ast.m_public.len() {
+        if ast.m_public.try_get(i) == Option::Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The declaration up to its body.
+fn header_end(in bytes: Slice[u8], adt: AdtNode) -> u64 {
+    let end = widen_u64(adt.end);
+    find_text(in bytes, widen_u64(adt.start), end, in "{")
+}
+
+// The text before the first `_`, or after the last one.
+fn affix(in name: Slice[u8], leading: bool) -> (u64, u64) {
+    let mut first = name.len();
+    let mut last = name.len();
+    for i in 0..name.len() {
+        if byte_at(in name, i) == UNDERSCORE {
+            if first == name.len() {
+                first = i;
+            }
+            last = i;
+        }
+    }
+    if first == name.len() {
+        (0, 0)
+    } else if leading {
+        (0, first +% 1)
+    } else {
+        (last, name.len())
+    }
+}
+
+fn shares_affix(in ast: Ast, in fields: ChunkSeq[FieldNode], leading: bool) -> bool {
+    let head = match fields.try_get(0) {
+        Option::Some(field) => lint_name_bytes(in ast, field.name),
+        Option::None => return false,
+    };
+    let (from, to) = affix(in head.as_slice(), leading);
+    if to <= from +% 1 {
+        return false;
+    }
+    let shared = head.as_slice()[from..to];
+    for field in fields.as_slice() {
+        let name = lint_name_bytes(in ast, field.name);
+        let n = shared.len();
+        if name.len() <= n {
+            return false;
+        }
+        let at = if leading { 0 } else { name.len() -% n };
+        if !name.as_slice()[at..(at +% n)].eq(in shared) {
+            return false;
+        }
+    }
+    true
+}
+
+fn struct_checks(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    adt: AdtNode,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let start = widen_u64(adt.start);
+    let end = header_end(in bytes, adt);
+    let fields = struct_fields(in ast, adt);
+    let public = public_name(in ast, adt.name);
+    let mut bools: u64 = 0;
+    let mut hidden = false;
+    for field in fields.as_slice() {
+        let ty = type_at(in ast, field.ty);
+        if ty.kind == TYPE_NAMED && is_name(in ast, ty.a, in BOOL_TYPE) {
+            bools = bools +% 1;
+        }
+        let name = lint_name_bytes(in ast, field.name);
+        hidden = hidden || underscore_name(in name.as_slice());
+    }
+    if bools > MAX_STRUCT_BOOLS {
+        restriction(inout r#out, PedanticRestriction::StructExcessiveBools, start, end);
+    }
+    if public && hidden {
+        restriction(inout r#out, PedanticRestriction::PubUnderscoreFields, start, end);
+    }
+    if fields.len() >= MIN_NAMED_FIELDS
+        && (shares_affix(in ast, in fields, true) || shares_affix(in ast, in fields, false))
+    {
+        restriction(inout r#out, PedanticRestriction::StructFieldNames, start, end);
+    }
+}
+
+// The `impl` keyword before the block's first method.
+fn impl_start(in ast: Ast, in bytes: Slice[u8], block: ImplNode) -> Option[u64] {
+    if list_len(in ast, block.methods) == 0 {
+        return Option::None;
+    }
+    let first = ast.fns.get(idx_from_raw[@vesper/ast::FnNode](list_at(in ast, block.methods, 0)))?;
+    let mut at = widen_u64(first.start);
+    if at >= bytes.len() {
+        return Option::None;
+    }
+    while at > 0 {
+        at = at -% 1;
+        if starts_at(in bytes, at, in "impl") {
+            return Option::Some(at);
+        }
+    }
+    Option::None
+}
+
+// Whether `impl[..] Name[B, A]` lists the declaration's parameters reordered.
+fn reordered(in ast: Ast, adt: AdtNode, target: u32) -> bool {
+    let target_type = type_at(in ast, target);
+    let count = list_len(in ast, adt.generics);
+    if count < 2 || list_len(in ast, target_type.b) != count {
+        return false;
+    }
+    let mut moved = false;
+    for i in 0..count {
+        let arg = type_at(in ast, list_at(in ast, target_type.b, i));
+        if arg.kind != TYPE_NAMED || list_len(in ast, arg.b) != 0 {
+            return false;
+        }
+        let mut found = count;
+        for j in 0..count {
+            let id = idx_from_raw[GenericNode](list_at(in ast, adt.generics, j));
+            if let Option::Some(generic) = ast.generics.get(id) {
+                if same_name(in ast, generic.name, arg.a) {
+                    found = j;
+                }
+            }
+        }
+        if found == count {
+            return false;
+        }
+        moved = moved || found != i;
+    }
+    moved
+}
+
+fn impl_checks(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    in adts: ChunkSeq[AdtNode],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let block = match ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+            Option::Some(block) => block,
+            Option::None => continue,
+        };
+        let target = type_at(in ast, block.ty);
+        if target.kind != TYPE_NAMED {
+            continue;
+        }
+        for adt in adts.as_slice() {
+            if same_name(in ast, adt.name, target.a) && reordered(in ast, adt, block.ty) {
+                if let Option::Some(at) = impl_start(in ast, in bytes, block) {
+                    let slot = PedanticRestriction::MismatchingTypeParamOrder;
+                    let end = find_text(in bytes, at, bytes.len(), in "{");
+                    restriction(inout r#out, slot, at, end);
+                }
+            }
+        }
+    }
+}
+
+fn bound_checks(in ast: Ast, in bytes: Slice[u8], inout r#out: ChunkSeq[IdiomFinding]) {
+    let none_bound = BoundNode {
+        param: none(),
+        trait_ref: none(),
+        start: 0,
+        end: 0,
+        owner: none(),
+    };
+    let count = ast.m_bounds.len();
+    for j in 0..count {
+        let later = ast.bounds.get_or(
+            idx_from_raw[BoundNode](ast.m_bounds.try_get(j).unwrap_or(none())),
+            none_bound,
+        );
+        if later.start >= later.end || widen_u64(later.end) > bytes.len() {
+            continue;
+        }
+        for i in 0..j {
+            let earlier = ast.bounds.get_or(
+                idx_from_raw[BoundNode](ast.m_bounds.try_get(i).unwrap_or(none())),
+                none_bound,
+            );
+            if earlier.param == later.param
+                && earlier.owner == later.owner
+                && earlier.start < later.start
+                && widen_u64(earlier.end) <= bytes.len()
+                && same_text_squeezed(
+                    in bytes,
+                    widen_u64(earlier.start),
+                    widen_u64(earlier.end),
+                    widen_u64(later.start),
+                    widen_u64(later.end),
+                )
+                // Two signatures may write one bound; one signature has no `{`.
+            && find_text(in bytes, widen_u64(earlier.end), widen_u64(later.start), in "{")
+                == widen_u64(later.start)
+            {
+                let slot = PedanticRestriction::TraitDuplicationInBounds;
+                restriction(inout r#out, slot, widen_u64(later.start), widen_u64(later.end));
+                break;
+            }
+        }
+    }
+}
+
+fn where_checks(in ast: Ast, in bytes: Slice[u8], inout r#out: ChunkSeq[IdiomFinding]) {
+    let empty = WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 };
+    for j in 0..ast.wheres.len() {
+        let later = ast.wheres.at(j).unwrap_or(empty);
+        if later.start >= later.end || widen_u64(later.end) > bytes.len() {
+            continue;
+        }
+        let ty = type_at(in ast, later.ty);
+        if ty.kind != TYPE_NAMED || list_len(in ast, ty.b) != 0 {
+            continue;
+        }
+        for i in 0..j {
+            let earlier = ast.wheres.at(i).unwrap_or(empty);
+            let other = type_at(in ast, earlier.ty);
+            if earlier.start < later.start
+                && widen_u64(earlier.end) <= widen_u64(later.start)
+                && other.kind == TYPE_NAMED
+                && list_len(in ast, other.b) == 0
+                && same_name(in ast, ty.a, other.a)
+                && find_text(in bytes, widen_u64(earlier.end), widen_u64(later.start), in "{")
+                    == widen_u64(later.start)
+            {
+                let slot = PedanticRestriction::TypeRepetitionInBounds;
+                restriction(inout r#out, slot, widen_u64(later.start), widen_u64(later.end));
+                break;
+            }
+        }
+    }
+}
+
+fn token_is(in tokens: Tokens, in bytes: Slice[u8], at: u64, in text: Str) -> bool {
+    token_bytes_are(in tokens, in bytes, at, in text)
+}
+
+fn following(in tokens: Tokens, at: u64) -> u64 {
+    next_significant(in tokens, at +% 1)
+}
+
+// Whether the brackets opening at `open` end in a last argument of `()`.
+fn unit_last_argument(in tokens: Tokens, open: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut at = open;
+    while at < tokens.start.len() {
+        let kind = token_kind(in tokens, at);
+        if kind == k_l_bracket() || kind == k_l_paren() {
+            depth = depth +% 1;
+        } else if kind == k_r_bracket() || kind == k_r_paren() {
+            depth = if depth == 0 { 0 } else { depth -% 1 };
+            if depth == 0 {
+                let close = previous_significant(in tokens, at);
+                let start = previous_significant(in tokens, close);
+                let comma = previous_significant(in tokens, start);
+                return token_kind(in tokens, close) == k_r_paren()
+                    && token_kind(in tokens, start) == k_l_paren()
+                    && token_kind(in tokens, comma) == k_comma();
+            }
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+// `Map[K, ()]` and `Option[Option[T]]`, wherever a type is written.
+fn type_text_checks(in tokens: Tokens, in bytes: Slice[u8], inout r#out: ChunkSeq[IdiomFinding]) {
+    for at in 0..tokens.start.len() {
+        if token_kind(in tokens, at) != k_upper() {
+            continue;
+        }
+        let start = tokens_start(in tokens, at);
+        let end = token_end(in tokens, at);
+        if end > bytes.len() {
+            break;
+        }
+        let open = following(in tokens, at);
+        if token_kind(in tokens, open) != k_l_bracket() {
+            continue;
+        }
+        if ends_in(in bytes[start..end], in "Map") && unit_last_argument(in tokens, open) {
+            let slot = PedanticContainer::ZeroSizedMapValues;
+            report(inout r#out, CheckedRule::ContainerMath, slot, NO_FUNCTION, start, end);
+        }
+        if token_is(in tokens, in bytes, at, in "Option")
+            && token_is(in tokens, in bytes, following(in tokens, open), in "Option")
+            && token_kind(in tokens, following(in tokens, following(in tokens, open)))
+                == k_l_bracket()
+        {
+            restriction(inout r#out, PedanticRestriction::OptionOption, start, end);
+        }
+    }
+}
+
+pub fn declaration_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let adts = declared(in ast, in bytes);
+    for adt in adts.as_slice() {
+        if !adt.is_enum {
+            struct_checks(in ast, in bytes, adt, inout r#out);
+        } else if list_len(in ast, adt.variants) == 0 {
+            let start = widen_u64(adt.start);
+            let slot = PedanticRestriction::EmptyEnums;
+            restriction(inout r#out, slot, start, header_end(in bytes, adt));
+        }
+    }
+    impl_checks(in ast, in bytes, in adts, inout r#out);
+    bound_checks(in ast, in bytes, inout r#out);
+    where_checks(in ast, in bytes, inout r#out);
+    type_text_checks(in tokens, in bytes, inout r#out);
+}
+
+/// The type's name written inside its own `impl`.
+pub fn own_name_uses(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    owner: u32,
+    start: u64,
+    end: u64,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let text = lint_name_bytes(in ast, owner);
+    let name = text.as_slice()[item_start(in text.as_slice())..text.len()];
+    let mut at = token_at(in tokens, start);
+    while at < tokens.start.len() && tokens_start(in tokens, at) < end {
+        let from = tokens_start(in tokens, at);
+        let to = token_end(in tokens, at);
+        if token_kind(in tokens, at) == k_upper()
+            && to <= bytes.len()
+            && bytes[from..to].eq(in name)
+        {
+            let before = previous_significant(in tokens, at);
+            let kind = token_kind(in tokens, before);
+            if before == at || (kind != k_dot() && kind != k_colon_colon()) {
+                let slot = PedanticRestriction::UseSelf;
+                report(inout r#out, CheckedRule::Restriction, slot, fi, from, to);
+            }
+        }
+        at = at +% 1;
+    }
+}
+
+// The declaration named `name`.
+fn lookup(in ast: Ast, in adts: ChunkSeq[AdtNode], in name: Slice[u8]) -> Option[AdtNode] {
+    for adt in adts.as_slice() {
+        if lint_name_bytes(in ast, adt.name).as_slice().eq(in name) {
+            return Option::Some(adt);
+        }
+    }
+    Option::None
+}
+
+pub fn declarations(in ast: Ast, in bytes: Slice[u8]) -> ChunkSeq[AdtNode] {
+    declared(in ast, in bytes)
+}
+
+// A literal that lists every field, but not in the declared order.
+fn constructor_order(in ast: Ast, in adts: ChunkSeq[AdtNode], e: ExprNode) -> bool {
+    let name = lint_name_bytes(in ast, e.a);
+    guard let Option::Some(adt) = lookup(in ast, in adts, in name.as_slice()) else {
+        return false;
+    };
+    let fields = struct_fields(in ast, adt);
+    let count = list_len(in ast, e.b) / ARM_PAIR_WORDS;
+    if adt.is_enum || count != fields.len() {
+        return false;
+    }
+    let mut moved = false;
+    for i in 0..count {
+        let written = lint_name_bytes(in ast, list_at(in ast, e.b, i *% ARM_PAIR_WORDS));
+        let mut found = count;
+        for j in 0..count {
+            if let Option::Some(field) = fields.try_get(j) {
+                if lint_name_bytes(in ast, field.name).as_slice().eq(in written.as_slice()) {
+                    found = j;
+                }
+            }
+        }
+        if found == count {
+            return false;
+        }
+        moved = moved || found != i;
+    }
+    moved
+}
+
+// Where the `Enum` of an `Enum::Variant` path ends.
+fn enum_prefix(in name: Slice[u8]) -> u64 {
+    for i in 0..name.len() {
+        if byte_at(in name, i) == COLON {
+            return i;
+        }
+    }
+    name.len()
+}
+
+// Whether an arm before `arm` matches the variant that `arm` matches.
+fn matched_before(in ast: Ast, e: ExprNode, arm: u64, variant_path: u32) -> bool {
+    for i in 0..arm {
+        let pat = pat_at(in ast, list_at(in ast, e.b, i *% ARM_PAIR_WORDS));
+        if pat.kind == PAT_CONSTRUCTOR && same_name(in ast, pat.a, variant_path) {
+            return true;
+        }
+    }
+    false
+}
+
+// A `_` arm beside arms for every variant but one.
+fn single_wildcard(in ast: Ast, in adts: ChunkSeq[AdtNode], e: ExprNode) -> bool {
+    let arms = list_len(in ast, e.b) / ARM_PAIR_WORDS;
+    let mut wildcard = false;
+    let mut matched: u64 = 0;
+    let mut owner = ChunkSeq::new[u8]();
+    for i in 0..arms {
+        let pat = pat_at(in ast, list_at(in ast, e.b, i *% ARM_PAIR_WORDS));
+        if pat.kind == PAT_WILD {
+            wildcard = true;
+            continue;
+        }
+        if pat.kind != PAT_CONSTRUCTOR {
+            return false;
+        }
+        let path = lint_name_bytes(in ast, pat.a);
+        let split = enum_prefix(in path.as_slice());
+        if split == path.len() {
+            return false;
+        }
+        if owner.is_empty() {
+            owner.extend(in path.as_slice()[0..split]);
+        }
+        if !matched_before(in ast, e, i, pat.a) {
+            matched = matched +% 1;
+        }
+    }
+    if !wildcard || matched == 0 {
+        return false;
+    }
+    match lookup(in ast, in adts, in owner.as_slice()) {
+        Option::Some(adt) => adt.is_enum && list_len(in ast, adt.variants) == matched +% 1,
+        Option::None => false,
+    }
+}
+
+// Whether the literal's text starts with its struct's name.
+fn writes_name(in ast: Ast, in bytes: Slice[u8], e: ExprNode) -> bool {
+    let text = lint_name_bytes(in ast, e.a);
+    let name = text.as_slice()[item_start(in text.as_slice())..text.len()];
+    let start = widen_u64(e.start);
+    let end = start +% name.len();
+    end <= bytes.len() && bytes[start..end].eq(in name)
+}
+
+pub fn declared_expression_checks(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    in adts: ChunkSeq[AdtNode],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    let slot = if e.kind == EX_STRUCT
+        && writes_name(in ast, in bytes, e)
+        && constructor_order(in ast, in adts, e)
+    {
+        PedanticRestriction::InconsistentStructConstructor
+    } else if e.kind == EX_MATCH
+        && starts_at(in bytes, start, in "match")
+        && single_wildcard(in ast, in adts, e)
+    {
+        PedanticRestriction::MatchWildcardForSingleVariants
+    } else {
+        return;
+    };
+    report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+}

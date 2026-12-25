@@ -1,0 +1,289 @@
+// The pedantic and nursery checks of `///` documentation comments.
+use @vesper/front::Tokens;
+use @vesper/front::kinds::k_comment;
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::pedantic::PedanticRestriction;
+
+use self::idioms::{IdiomFinding, token_kind, tokens_start};
+use self::pedantic_util::{NO_FUNCTION, byte_at, find_text, report, starts_at};
+
+// A longer first paragraph is one that did not open with a short summary.
+const MAX_FIRST_PARAGRAPH: u64 = 300;
+const SLASH: u8 = 47;
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const TAB: u8 = 9;
+const BACKTICK: u8 = 96;
+const UNDERSCORE: u8 = 95;
+const COLON: u8 = 58;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const LEFT_PAREN: u8 = 40;
+const RIGHT_PAREN: u8 = 41;
+const DOC_MARK_LENGTH: u64 = 3;
+const FENCE: Str = "```";
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+
+// Where one documentation block stands.
+copy struct Block {
+    // Whether the lines are inside a fenced code block.
+    fenced: bool,
+    // The first paragraph's start, end and length so far.
+    start: u64,
+    end: u64,
+    length: u64,
+    // Whether the first paragraph has ended.
+    summarised: bool,
+}
+
+fn new_block(start: u64) -> Block {
+    Block { fenced: false, start, end: start, length: 0, summarised: false }
+}
+
+fn blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == CARRIAGE_RETURN || b == NEWLINE
+}
+
+fn lower(b: u8) -> bool {
+    b >= LOWER_A && b <= LOWER_Z
+}
+
+fn upper(b: u8) -> bool {
+    b >= UPPER_A && b <= UPPER_Z
+}
+
+fn word(b: u8) -> bool {
+    lower(b) || upper(b) || b == UNDERSCORE || (b >= DIGIT_0 && b <= DIGIT_9)
+}
+
+fn doc_line(in bytes: Slice[u8], start: u64) -> bool {
+    starts_at(in bytes, start, in "///") && byte_at(in bytes, start +% DOC_MARK_LENGTH) != SLASH
+}
+
+// Whether only the end of one line stands between two comments.
+fn adjacent(in bytes: Slice[u8], end: u64, start: u64) -> bool {
+    let mut lines: u64 = 0;
+    for i in end..start {
+        let b = byte_at(in bytes, i);
+        if !blank(b) {
+            return false;
+        }
+        if b == NEWLINE {
+            lines = lines +% 1;
+        }
+    }
+    lines <= 1
+}
+
+fn finding(inout r#out: ChunkSeq[IdiomFinding], slot: u64, start: u64, end: u64) {
+    report(inout r#out, CheckedRule::Restriction, slot, NO_FUNCTION, start, end);
+}
+
+// A `snake_case`, `a::b` or `CamelCase` word, which names code.
+fn code_word(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let mut joined = false;
+    let mut humps = false;
+    let mut path = false;
+    for i in (start +% 1)..end {
+        let before = byte_at(in bytes, i -% 1);
+        let b = byte_at(in bytes, i);
+        let after = byte_at(in bytes, i +% 1);
+        joined = joined || (b == UNDERSCORE && word(before) && i +% 1 < end && word(after));
+        humps = humps || (upper(b) && lower(before) && lower(after));
+        path = path || (b == COLON && before == COLON);
+    }
+    joined || humps || path
+}
+
+fn closes(in bytes: Slice[u8], from: u64, to: u64, wanted: u8) -> u64 {
+    for i in from..to {
+        if byte_at(in bytes, i) == wanted {
+            return i;
+        }
+    }
+    to
+}
+
+// Words that name code but sit outside backticks, links and URLs.
+fn unticked(in bytes: Slice[u8], from: u64, to: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut at = from;
+    while at < to {
+        let b = byte_at(in bytes, at);
+        if b == BACKTICK {
+            at = closes(in bytes, at +% 1, to, BACKTICK) +% 1;
+        } else if b == LEFT_BRACKET {
+            let close = closes(in bytes, at +% 1, to, RIGHT_BRACKET);
+            at = if byte_at(in bytes, close +% 1) == LEFT_PAREN {
+                closes(in bytes, close +% 1, to, RIGHT_PAREN) +% 1
+            } else {
+                close +% 1
+            };
+        } else if starts_at(in bytes, at, in "http") {
+            while at < to && !blank(byte_at(in bytes, at)) {
+                at = at +% 1;
+            }
+        } else if word(b) {
+            let start = at;
+            while at < to && (word(byte_at(in bytes, at)) || byte_at(in bytes, at) == COLON) {
+                at = at +% 1;
+            }
+            let mut end = at;
+            while end > start && byte_at(in bytes, end -% 1) == COLON {
+                end = end -% 1;
+            }
+            if code_word(in bytes, start, end) {
+                finding(inout r#out, PedanticRestriction::DocMarkdown, start, end);
+            }
+        } else {
+            at = at +% 1;
+        }
+    }
+}
+
+// A code span or code link written right against another.
+fn gapped_code(in bytes: Slice[u8], from: u64, to: u64) -> bool {
+    let mut ticks: u64 = 0;
+    for i in from..to {
+        if byte_at(in bytes, i) != BACKTICK {
+            continue;
+        }
+        let closing = (ticks & 1) == 1;
+        // "`[`x`]" after a closing tick, or "`]`" followed by an opening one.
+        if closing && starts_at(in bytes, i, in "`[`") {
+            return true;
+        }
+        if closing && starts_at(in bytes, i, in "`]`") {
+            return true;
+        }
+        ticks = ticks +% 1;
+    }
+    false
+}
+
+fn unclosed_link(in bytes: Slice[u8], from: u64, to: u64) -> bool {
+    let mut ticked = false;
+    for i in from..to {
+        let b = byte_at(in bytes, i);
+        if b == BACKTICK {
+            ticked = !ticked;
+        } else if !ticked
+            && starts_at(in bytes, i, in "](")
+            && closes(in bytes, i +% 2, to, RIGHT_PAREN) == to
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_checks(
+    in bytes: Slice[u8],
+    start: u64,
+    end: u64,
+    continued: bool,
+    inout block.{fenced, end, length, summarised}: Block,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut from = start +% DOC_MARK_LENGTH;
+    while from < end && blank(byte_at(in bytes, from)) {
+        from = from +% 1;
+    }
+    let mut to = end;
+    while to > from
+        && (byte_at(in bytes, to -% 1) == NEWLINE || byte_at(in bytes, to -% 1) == CARRIAGE_RETURN)
+    {
+        to = to -% 1;
+    }
+    if starts_at(in bytes, from, in FENCE) {
+        block.fenced = !block.fenced;
+        block.summarised = true;
+        return;
+    }
+    if block.fenced {
+        return;
+    }
+    if from == to {
+        block.summarised = block.summarised || block.length != 0;
+    } else if !block.summarised {
+        block.length = block.length +% (to -% from);
+        block.end = to;
+    }
+    if continued
+        && to >= from +% 2
+        && byte_at(in bytes, to -% 1) == SPACE
+        && byte_at(in bytes, to -% 2) == SPACE
+    {
+        let slot = PedanticRestriction::DocCommentDoubleSpaceLinebreaks;
+        finding(inout r#out, slot, to -% 2, to);
+    }
+    let quoted = find_text(in bytes, from, to, in "['");
+    if quoted != to && find_text(in bytes, quoted, to, in "']") != to {
+        finding(inout r#out, PedanticRestriction::DocLinkWithQuotes, quoted, to);
+    }
+    if unclosed_link(in bytes, from, to) {
+        finding(inout r#out, PedanticRestriction::DocBrokenLink, from, to);
+    }
+    if gapped_code(in bytes, from, to) {
+        finding(inout r#out, PedanticRestriction::DocLinkCode, from, to);
+    }
+    unticked(in bytes, from, to, inout r#out);
+}
+
+fn close_block(block: Block, inout r#out: ChunkSeq[IdiomFinding]) {
+    if block.length > MAX_FIRST_PARAGRAPH {
+        let slot = PedanticRestriction::TooLongFirstDocParagraph;
+        finding(inout r#out, slot, block.start, block.end);
+    }
+}
+
+// The next `///` comment at or after token `at`, else the token count.
+fn next_doc(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    while i < tokens.start.len() {
+        if token_kind(in tokens, i) == k_comment() {
+            let start = tokens_start(in tokens, i);
+            if start < bytes.len() && doc_line(in bytes, start) {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+    i
+}
+
+pub fn documentation_checks(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = tokens.start.len();
+    let mut at = next_doc(in tokens, in bytes, 0);
+    let mut block = new_block(0);
+    let mut open = false;
+    while at < count {
+        let start = tokens_start(in tokens, at);
+        let end = token_end(in tokens, at);
+        if end > bytes.len() {
+            break;
+        }
+        if !open {
+            block = new_block(start);
+            open = true;
+        }
+        let next = next_doc(in tokens, in bytes, at +% 1);
+        let continued = next < count && adjacent(in bytes, end, tokens_start(in tokens, next));
+        line_checks(in bytes, start, end, continued, inout block, inout r#out);
+        if !continued {
+            close_block(block, inout r#out);
+            open = false;
+        }
+        at = next;
+    }
+}
