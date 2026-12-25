@@ -6505,7 +6505,7 @@ A check has the severity of its rule unless something names the check. At one sc
     [`L0601`], [`almost_swapped`], [`a = b; b = a;` in sequence.],
     [`L0603`], [`match_overlapping_arm`], [An integer `match` arm shares a value with an earlier unguarded arm without covering all of that arm and more.],
     [`L0603`], [`out_of_bounds_indexing`], [A constant index is at or past the length of a fixed array.],
-    [`L0603`], [`iterator_step_by_zero`], [`step_by` receives a constant zero, so the range yields nothing.],
+    [`L0603`], [`iterator_step_by_zero`], [`step_by` receives a constant zero, so the stream yields nothing.],
     [`L0606`], [`mut_range_bound`], [A `for` loop body assigns a bound of its range, or lends it `inout`.],
     [`L0633`], [`wildcard_enum_match_arm`], [Opt-in. A `match` that names enum variants has a `_` arm.],
   ),
