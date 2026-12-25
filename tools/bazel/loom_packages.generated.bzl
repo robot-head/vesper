@@ -267,6 +267,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-loom-fetch",
     "packages/vesper-loom-host",
     "packages/vesper-loom-local",
+    "packages/vesper-loom-os",
     "packages/vesper-loom-publish",
     "packages/vesper-loom-quorum",
     "packages/vesper-loom-registry",
