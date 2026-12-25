@@ -1455,6 +1455,14 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         } else if is_text(in ck, inner_ty) {
             let u8_ty = named(inout ck, known.u8_);
             base_ty = slice_of(inout ck, u8_ty);
+        } else if array_element(in ck, inner_ty) != NONE32 && view_receiver(in ck, base) != NONE32 {
+            // Return before the skip of a write through a view.
+            let elem_ty = array_element(in ck, inner_ty);
+            let _ = whole_array_view(inout ck, base, elem_ty);
+            for i in 0..w(ex.n) {
+                let _ = expr(inout ck, actual_arg(in ck, ex, i).expr);
+            }
+            return typed_as(hole);
         }
     }
     // A read of the result of a call (`make(in words).len()`): the temporary is
@@ -1468,6 +1476,12 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         }
     }
     if !is_seq_or_slice(in ck, base_ty) {
+        if array_element(in ck, base_ty) != NONE32
+            && (is_method(in ck, callee.y, AS_SLICE) || is_method(in ck, callee.y, AS_SLICE_MUT))
+        {
+            let elem_ty = array_element(in ck, base_ty);
+            return typed_as(whole_array_view(inout ck, ex.x, elem_ty));
+        }
         if is_checked_index(in ck, callee.y) || is_checked_index_mut(in ck, callee.y) {
             if base_ty == hole && !place {
                 ck.skip = true;
@@ -1609,7 +1623,11 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if elem_known && element_atomic {
         let defaulted = default_type(inout ck.ctx.types, elem_ty);
         let kind = integer_kind(in ck, defaulted);
-        if kind == NONE32 || is_wide(in ck, kind) {
+        let single_word = match kind {
+            Option::Some(k) => !is_wide(in ck, k),
+            Option::None => false,
+        };
+        if !single_word {
             fail(
                 inout ck,
                 "E1525 '$n' requires a single-word integer element type, found '$t'",
@@ -1838,6 +1856,21 @@ fn wide_type(inout ck.{ctx.types, ctx.world.k}: Ck, op: SeqOp) -> u32 {
     } else {
         named(inout ck, known.u64_)
     }
+}
+
+// A fixed array has interval views (`a[lo..hi]`) and no whole view. The
+// result is the view's type, so the function is checked on and keeps the
+// diagnostic: skipping it would let a package pass a front end that checks no
+// ownership.
+fn whole_array_view(inout ck: Ck, at: u32, elem_ty: u32) -> u32 {
+    let ex = ck.ex(at);
+    error(
+        inout ck,
+        "E1525 a fixed array has no whole view; view an interval, such as a[0..a.len()]",
+        ex.start,
+        ex.end,
+    );
+    slice_of(inout ck, elem_ty)
 }
 
 // `Checker::slice_view`: a `Slice` view of the sequence place `base`,
@@ -2197,20 +2230,16 @@ fn conv_prefix(family: u8) -> Str {
 // `numeric::conversion`: `widen_k`, `narrow_k` or `wrapping_k` for an
 // integer kind `k`.
 pub fn conversion_of(in ck: Ck, name: u32) -> Conv {
-    let widen = integer_after(in ck, name, conv_prefix(CONV_WIDEN));
-    if widen != NONE32 {
+    if let Option::Some(widen) = integer_after(in ck, name, conv_prefix(CONV_WIDEN)) {
         return Conv { family: CONV_WIDEN, to: widen };
     }
-    let narrow = integer_after(in ck, name, conv_prefix(CONV_NARROW));
-    if narrow != NONE32 {
+    if let Option::Some(narrow) = integer_after(in ck, name, conv_prefix(CONV_NARROW)) {
         return Conv { family: CONV_NARROW, to: narrow };
     }
-    let wrapping = integer_after(in ck, name, conv_prefix(CONV_WRAPPING));
-    if wrapping != NONE32 {
+    if let Option::Some(wrapping) = integer_after(in ck, name, conv_prefix(CONV_WRAPPING)) {
         return Conv { family: CONV_WRAPPING, to: wrapping };
     }
-    let saturating = integer_after(in ck, name, conv_prefix(CONV_SATURATING));
-    if saturating != NONE32 {
+    if let Option::Some(saturating) = integer_after(in ck, name, conv_prefix(CONV_SATURATING)) {
         return Conv { family: CONV_SATURATING, to: saturating };
     }
     Conv { family: CONV_NONE, to: NONE32 }

@@ -53,7 +53,7 @@ int32_t bridge_split(uint64_t value, bridge_pair *out) {
     return 1;
 }
 
-/* wire struct Hdr { magic: u32be, version: u8, tag: ByteArray[3], length: u64 } */
+/* `magic` is big-endian. */
 typedef struct bridge_hdr {
     uint8_t magic[4];
     uint8_t version;
@@ -77,7 +77,6 @@ void bridge_hdr_bump(bridge_hdr *h) {
     h->length *= 2;
 }
 
-/* wire struct Rec { id: u64, value: i64 }: the same layout as the source struct. */
 typedef struct bridge_rec { uint64_t id; int64_t value; } bridge_rec;
 int64_t bridge_rec_total(const bridge_rec *r, size_t n) {
     int64_t total = 0;

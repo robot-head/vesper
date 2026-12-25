@@ -62,6 +62,7 @@ use self::host::{
     dh_set_vsys,
     dh_text,
     dh_typer_check,
+    dh_typer_interface,
     host_session_new,
 };
 // The I/O error text and path joins (@vesper/cli-commands).
@@ -72,6 +73,7 @@ use self::includes::NOT_UTF8;
 use @vesper/driver::{package_diagnostics_json};
 // `--package` validation for `vesper emit --emit interface`.
 use @vesper/loom-calculus::{lock_graph_focus_error};
+use @vesper/loom-verify::changed_release;
 // A package directory's manifest name for `vesper emit --format interface`.
 use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load.
@@ -313,6 +315,9 @@ fn load_with_proofs(
 ) -> i64 eff [Ffi[StdFs]] {
     let input = value(in o, slot_input());
     package = is_package(in input.as_slice());
+    if o.as_published && !package {
+        return error(in "--as-published takes a package directory".as_bytes());
+    }
     let r = if package {
         let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
         package_checks(in o, inout err);
@@ -499,7 +504,14 @@ fn load_package_graph(
             return fail_code();
         },
         GraphRead::GraphSourceLimit => return fail_code(),
-        GraphRead::GraphHandedBack => {},
+        // The graph handed back is assembled without the release rules,
+        // which would follow a release's `path` dependencies.
+        GraphRead::GraphHandedBack => {
+            if s.loads_as_published() {
+                failure.extend(in "this package cannot be loaded --as-published".as_bytes());
+                return fail_code();
+            }
+        },
     }
     let r = step(inout s, step_load_package());
     let r = finish_load(inout s, r);
@@ -669,6 +681,11 @@ pub enum FrontEnd {
     // `FrontChecked` once the Stage 2 typer has accepted the source file too
     // (`dh_typer_check`).
     FrontTyped(ChunkSeq[u8], bool),
+    // The interface export that waits for the Stage 2 typer to accept the
+    // input (`dh_typer_interface`): the source, whether the input is a
+    // package and whether the driver holds its parse, which `emit_interface`
+    // takes.
+    FrontTypedInterface(ChunkSeq[u8], bool, bool),
 }
 
 // The compile command from loading the input through the check, pass by
@@ -733,6 +750,11 @@ fn lean_emit(in o: Options) -> bool {
     o.command == cmd_emit()
         && (is(in o, slot_format(), in FORMAT_LEAN)
             || is(in o, slot_format(), in FORMAT_LEAN_REPORT))
+}
+
+// Whether `emit` asks for the interface export.
+fn interface_emit(in o: Options) -> bool {
+    o.command == cmd_emit() && is(in o, slot_format(), in "interface")
 }
 
 fn drive_front_with_jit(
@@ -841,12 +863,17 @@ fn drive_front_with_jit(
             return FrontEnd::FrontChecked(source, held);
         }
         let extract = lean_emit(in o);
-        let checking = if extract {
+        let interface = interface_emit(in o);
+        // The extraction and the interface export read the checked module.
+        let checking = if extract || interface {
             step_vsys_extract()
         } else {
             step_vsys_run()
         };
         let result = step(inout s, checking);
+        if interface && result == fail_code() && dh_typer_interface(in s) {
+            return FrontEnd::FrontTypedInterface(source, package, held);
+        }
         if package_jit && result == fail_code() && dh_retry_package_check(in s) {
             return FrontEnd::FrontPackageCheck(result);
         }
@@ -859,6 +886,15 @@ fn drive_front_with_jit(
         }
         if extract {
             return FrontEnd::FrontChecked(source, held);
+        }
+        if interface {
+            return FrontEnd::FrontDone(emit_interface(
+                inout s,
+                in o,
+                in source.as_slice(),
+                package,
+                held,
+            ));
         }
         return FrontEnd::FrontDone(0);
     }
@@ -879,6 +915,9 @@ fn drive_front_with_jit(
     let interface = c == cmd_emit() && is(in o, slot_format(), in "interface");
     if r == fail_code() && !lib && !interface && dh_typer_check(in s) {
         return FrontEnd::FrontTyped(source, held);
+    }
+    if r == fail_code() && !lib && interface && dh_typer_interface(in s) {
+        return FrontEnd::FrontTypedInterface(source, package, held);
     }
     if package_jit && r == fail_code() && dh_retry_package_check(in s) {
         // Package JIT reloads and checks the graph before verifying and evaluating it.
@@ -928,7 +967,7 @@ fn drive_front_with_jit(
         }
         return FrontEnd::FrontDone(0);
     }
-    if c == cmd_emit() && is(in o, slot_format(), in "interface") {
+    if interface_emit(in o) {
         return FrontEnd::FrontDone(emit_interface(
             inout s,
             in o,
@@ -980,7 +1019,14 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
         return BuildCheck::BuildProceeds;
     }
     let o = p.options;
-    if o.command != cmd_build() || lib_mode(in o) {
+    if o.command != cmd_build() {
+        return BuildCheck::BuildProceeds;
+    }
+    let refused = changed_sources(in o);
+    if let Option::Some(code) = refused {
+        return BuildCheck::BuildFails(code);
+    }
+    if lib_mode(in o) {
         return BuildCheck::BuildProceeds;
     }
     let target = value(in o, slot_target());
@@ -997,6 +1043,30 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
     }
     let mark = stage2_heap_mark();
     let found = package_check_code(in o);
+    stage2_heap_reset(mark);
+    found
+}
+
+// What a build's refusal of a changed registry source begins with.
+const CHANGED_SOURCE: Str = "E0115: dependency ";
+
+// A library, freestanding, BPF or other-entry build reads a package's registry
+// sources without the load below, so every build refuses a changed one first.
+fn changed_sources(in o: Options) -> Option[i64] eff [Ffi[StdFs]] {
+    let input = value(in o, slot_input());
+    if !is_package(in input.as_slice()) {
+        return Option::None;
+    }
+    let mark = stage2_heap_mark();
+    let found = match changed_release(in input.as_slice()) {
+        Option::Some(why) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            message.extend(in CHANGED_SOURCE.as_bytes());
+            message.extend(in why.as_slice());
+            Option::Some(error(in message.as_slice()))
+        },
+        Option::None => Option::None,
+    };
     stage2_heap_reset(mark);
     found
 }
@@ -1061,7 +1131,7 @@ pub fn warn_unchecked_build(in why: Slice[u8]) eff [Ffi[StdFs]] {
 // `vesper emit --emit interface` of the checked input. An explicit
 // `--package` is validated in Vesper (`@vesper/loom-calculus`); a package
 // directory without `--package` exports under its manifest name.
-fn emit_interface(
+pub fn emit_interface(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],

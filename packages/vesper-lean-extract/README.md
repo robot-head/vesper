@@ -27,7 +27,8 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    Lean must then prove the loop terminates from its branch conditions and
    the comparisons in its `invariant`.
 
-   A function with effects takes this path when it has a loop and names every
+   A function with effects takes this path when it has a loop, or a `return`
+   the source form cannot write such as one inside a `match`, and names every
    effect in a closed row. Its block definitions are polymorphic in the monad
    `m`, with one capability per effect, and `decreases` means what it does
    without effects. Where the row can abort, the definitions report the
@@ -119,3 +120,11 @@ effectful function fields, names Lean cannot spell) is refused with an
 error; the first error ends the extraction. So is a function with a
 `decreases` clause that has a loop or returns before its tail expression,
 or that is mutually recursive with a function without one.
+
+A call that lends a `Slice` `inout` is written back into the sequence the
+slice views when the argument is a `ChunkSeq` or a fixed array, a range of
+one, or a `Slice` parameter. Any other slice argument is refused. A fixed
+array is a tuple in the model, so a slice of one is an `Array` holding its
+elements and a write-back rebuilds the tuple.
+A write through `try_set` on a slice is modeled in a function without effects
+and refused in one with them.

@@ -5,6 +5,7 @@ load("./lib/stage2_exe_builder.axl", "plan_from_guest")
 
 # The job of each workflow that calls ci-approval.yml.
 _APPROVAL_JOB = "approval"
+_APPROVAL_WORKFLOW = "./.github/workflows/ci-approval.yml"
 
 def _require(condition, detail = "Workflow invariant"):
     if not condition:
@@ -89,7 +90,7 @@ def _required_check_names_and_events_are_preserved(h):
         first = job["steps"][0]
         _equal(first["if"], "needs.plan.result != 'success'")
         _equal(first["run"], "exit 1")
-        checkout = _first([s for s in job["steps"] if s.get("uses") == "actions/checkout@v4"])
+        checkout = _first([s for s in job["steps"] if s.get("uses") == "actions/checkout@v7"])
         _equal(checkout["with"]["ref"], "${{ needs.plan.outputs.sha }}")
         _require(any([s.get("name") == "Verify exact checkout" for s in job["steps"]]))
     _equal(mac["timeout-minutes"], 120)
@@ -179,7 +180,7 @@ def _linux_checks_run_bazel_via_aspect(h):
         _equal(job["if"], "${{ !github.event.pull_request.draft }}", name)
         # The merge gate's checkout into .gate comes first (the merge-gate test
         # checks it); this one is the workspace's.
-        checkout = _unique([i for i, step in enumerate(steps) if step.get("uses") == "actions/checkout@v4" and "path" not in step["with"]])
+        checkout = _unique([i for i, step in enumerate(steps) if step.get("uses") == "actions/checkout@v7" and "path" not in step["with"]])
         _equal(steps[checkout]["with"]["fetch-depth"], 0, name)
         _equal(steps[checkout + 1]["uses"], "./.github/actions/linux-check", name)
         _equal(steps[checkout + 1]["with"]["cache-name"], key, name)
@@ -379,18 +380,18 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
         _equal(flow["permissions"].get("actions"), "write", path)
         _equal(flow["permissions"].get("pull-requests"), "read", path)
         for name, job in flow["jobs"].items():
-            if name == _APPROVAL_JOB:
+            if name == _APPROVAL_JOB or job.get("uses") == _APPROVAL_WORKFLOW:
                 continue
             if "github.event_name != 'pull_request'" in job.get("if", ""):
                 continue
             checkout, setup, gate = job["steps"][:3]
-            _equal(checkout["uses"], "actions/checkout@v4", (path, name))
+            _equal(checkout["uses"], "actions/checkout@v7", (path, name))
             _equal(checkout["with"]["path"], ".gate")
             _equal(checkout["with"]["ref"], "${{ github.event.pull_request.head.sha }}")
             _equal(checkout["with"]["fetch-depth"], 0)
             _contains(".aspect", checkout["with"]["sparse-checkout"].splitlines())
             _require(setup["uses"].startswith("aspect-build/setup-aspect@"))
-            _equal(setup["with"]["launcher-version"], "2026.47.12")
+            _equal(setup["with"]["launcher-version"], "2026.52.3")
             _equal(gate["uses"], "./.gate/.github/actions/merge-gate", (path, name))
             _equal(gate["with"]["head-sha"], "${{ github.event.pull_request.head.sha }}")
             for step in (checkout, setup, gate):
@@ -417,11 +418,11 @@ def _every_run_waits_for_manual_approval(h):
         flow = h.workflow(name)
         jobs = flow["jobs"]
         _contains(_APPROVAL_JOB, jobs, name)
-        _equal(jobs[_APPROVAL_JOB]["uses"], "./.github/workflows/ci-approval.yml", name)
+        _equal(jobs[_APPROVAL_JOB]["uses"], _APPROVAL_WORKFLOW, name)
         for permission in ["actions", "contents"]:
             _contains(permission, flow["permissions"], name)
         for key, gated in jobs.items():
-            if key == _APPROVAL_JOB:
+            if key == _APPROVAL_JOB or gated.get("uses") == _APPROVAL_WORKFLOW:
                 continue
             needs = gated.get("needs", [])
             needs = [needs] if type(needs) == "string" else needs
@@ -434,6 +435,19 @@ def _every_run_waits_for_manual_approval(h):
                     ("needs.%s.result != 'skipped'" % need) in gated["if"]
                     for need in needs
                 ]), "%s: %s runs when approval is rejected" % (name, key))
+    _website_push_publishes_without_approval(h)
+
+def _website_push_publishes_without_approval(h):
+    # The one exception: a push to main builds and deploys the site without an
+    # approval. Every other event, and the manuscript proofs, wait for one.
+    jobs = h.workflow("website.yml")["jobs"]
+    _equal(jobs["site-approval"]["uses"], _APPROVAL_WORKFLOW)
+    _equal(jobs["site-approval"]["if"], "github.event_name != 'push'")
+    _equal(jobs["build"]["needs"], "site-approval")
+    _equal(jobs["build"]["if"], "${{ !cancelled() && (needs.site-approval.result == 'success' || (github.event_name == 'push' && needs.site-approval.result == 'skipped')) }}")
+    _equal(jobs["deploy"]["needs"], "build")
+    _equal(jobs["deploy"]["if"], "${{ !cancelled() && needs.build.result == 'success' && github.event_name != 'pull_request' }}")
+    _equal(jobs["manuscript"]["needs"], _APPROVAL_JOB)
 
 def _linux_check_budgets_fit_a_github_runner(h):
     # On one runner the corpus differentials would push "Test all
@@ -662,7 +676,7 @@ def _interop_workflows_select_after_merge_gate(h):
         _equal(steps[selected]["run"], "aspect ci interop-affected -- " + lane)
         _equal(steps[selected]["env"]["INTEROP_CHANGED_PATHS"], steps[captured]["env"]["INTEROP_CHANGED_PATHS"])
         for step in steps[selected + 1:]:
-            if step.get("uses") != "actions/upload-artifact@v4":
+            if step.get("uses") != "actions/upload-artifact@v7":
                 _equal(step.get("if"), condition)
         if lane == "kafka_kraft":
             install = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci install-kafka"])
