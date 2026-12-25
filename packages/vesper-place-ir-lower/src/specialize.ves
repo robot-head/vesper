@@ -65,6 +65,7 @@ use self::lower::{
     collecting_names_new,
     expression_nodes,
     free_pattern,
+    scalar_literal,
     shadowed_at,
 };
 
@@ -84,6 +85,8 @@ const COPY_INFIX: Str = "$spec";
 const CAPTURE_SUFFIX: Str = "$capture";
 const COPY_SUFFIX: Str = "$copy";
 const HELD_SUFFIX: Str = "$held";
+// Between a local and the fields in the name of a captured field's copy.
+const FIELD_SEPARATOR: Str = "$";
 const ATOMIC_NAME: Str = "Atomic";
 
 // One captured local of the closure being built in: the name its body reads,
@@ -1358,6 +1361,194 @@ fn hold_written_captures(inout l: L, from: FnR, literal: u64, inout locals: Chun
     }
 }
 
+// Whether `node` indexes a fixed array, a tuple, by a literal within it.
+fn constant_element(inout l: L, node: Ex) -> bool {
+    if node.kind != X_INDEX {
+        return false;
+    }
+    let base = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, node.a);
+    if base == NONE32 || l.ctx.types.kind(base) != TyKind::Tuple {
+        return false;
+    }
+    match scalar_literal(in l, l.ast.ex(node.b)) {
+        Option::Some(index) => index < l.ctx.types.arity(base),
+        Option::None => false,
+    }
+}
+
+// The name, fields and elements that the read at `id` reads, spelled
+// `name$field$..`, or nothing when it does not start at `name`.
+fn field_spelling(inout l: L, id: u64, name: u32) -> ChunkSeq[u8] {
+    let none = ChunkSeq::new[u8]();
+    let node = l.ast.ex(id);
+    if node.kind == X_NAME {
+        return if n32(node.a) == name {
+            text_of(in l, name)
+        } else {
+            none
+        };
+    }
+    let element = constant_element(inout l, node);
+    if node.kind != X_FIELD && !element {
+        return none;
+    }
+    let mut spelled = field_spelling(inout l, node.a, name);
+    if !spelled.is_empty() {
+        spelled.extend(in FIELD_SEPARATOR.as_bytes());
+        if element {
+            push_decimal(inout spelled, scalar_literal(in l, l.ast.ex(node.b)).unwrap_or(0));
+        } else {
+            spelled.extend(in text_of(in l, n32(node.b)).as_slice());
+        }
+    }
+    spelled
+}
+
+// The reads of `copy` fields and array elements through which the closure body
+// `root` uses the local `name`, or none where it uses the local in any other
+// way.
+fn copy_field_reads(inout l: L, root: u64, name: u32) -> ChunkSeq[u64] {
+    let nodes = nodes_of(in l, root);
+    let mut reads = ChunkSeq::new[u64]();
+    // The expressions a read already found reaches through.
+    let mut covered = ChunkSeq::new[u64]();
+    let bounds = bounds_new();
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if has_node(in covered, id) {
+            continue;
+        }
+        if node.kind == X_NAME && n32(node.a) == name {
+            if shadowed_at(in l, in nodes, name, node.s0) {
+                continue;
+            }
+            reads.clear();
+            return reads;
+        }
+        if (node.kind != X_FIELD && node.kind != X_INDEX)
+            || field_spelling(inout l, id, name).is_empty()
+        {
+            continue;
+        }
+        let ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, id);
+        if ty == NONE32
+            || !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds)
+        {
+            continue;
+        }
+        let mut at = node.a;
+        let mut base = l.ast.ex(at);
+        covered.push(at);
+        while base.kind == X_FIELD || base.kind == X_INDEX {
+            at = base.a;
+            base = l.ast.ex(at);
+            covered.push(at);
+        }
+        // A read of a local the body itself binds stays as it is.
+        if !shadowed_at(in l, in nodes, name, base.s0) {
+            reads.push(id);
+        }
+    }
+    reads
+}
+
+// Takes the captured names `dropped` out of the moves of the closure at
+// `literal`.
+fn keep_moves(inout a.{exs, xs}: Ast, literal: u64, in dropped: ChunkSeq[u32]) {
+    let mut closure = match a.exs.try_get(literal) {
+        Option::Some(row) => row,
+        Option::None => return,
+    };
+    let start = a.xs.len();
+    let mut kept: u64 = 0;
+    for i in 0..closure.m {
+        let pair = add(closure.x, i *% 2);
+        let root = u64_at(in a.xs, pair);
+        if has_name(in dropped, n32(root)) {
+            continue;
+        }
+        let path = u64_at(in a.xs, inc(pair));
+        a.xs.push(root);
+        a.xs.push(path);
+        kept = inc(kept);
+    }
+    closure.x = start;
+    closure.m = kept;
+    let _ = a.exs.try_set(literal, closure);
+}
+
+// A closure that only reads `copy` fields of a local takes those fields and
+// leaves the local where it is (§4.2): a `let` ahead of the closure's takes
+// each field, and the closure captures that.
+fn hold_field_captures(inout l: L, from: FnR, literal: u64, in locals: ChunkSeq[u32]) {
+    let closure = l.ast.ex(literal);
+    let (names, known) = closure_free_names(in l.ast, in l.ctx.names, inout l.free_names, closure);
+    let statement = binding_of(in l, from, literal);
+    if !known || statement.block == NONE64 {
+        return;
+    }
+    let written = closure_written_names(inout l, closure);
+    let mut items = ChunkSeq::new[u64]();
+    let mut dropped = ChunkSeq::new[u32]();
+    let mut held = ChunkSeq::new[u32]();
+    for i in 0..names.len() {
+        let name = u32_at(in names, i);
+        if !has_name(in locals, name) || has_name(in written, name) {
+            continue;
+        }
+        let reads = copy_field_reads(inout l, closure.c, name);
+        for r in 0..reads.len() {
+            let id = u64_at(in reads, r);
+            let spelled = field_spelling(inout l, id, name);
+            let symbol = intern_text(inout l, in spelled);
+            let mut read = l.ast.ex(id);
+            if !has_name(in held, symbol) {
+                held.push(symbol);
+                let value = l.ast.exs.len();
+                l.ast.exs.push(read);
+                let pattern = add_binding(inout l.ast, symbol, closure, 0);
+                items.push(LET_ITEM);
+                items.push(pattern);
+                items.push(value);
+            }
+            read.kind = X_NAME;
+            read.a = w(symbol);
+            read.b = 0;
+            read.c = 0;
+            let _ = l.ast.exs.try_set(id, read);
+        }
+        if !reads.is_empty() {
+            dropped.push(name);
+        }
+    }
+    if !items.is_empty() {
+        keep_moves(inout l.ast, literal, in dropped);
+        insert_statements(inout l.ast, statement.block, statement.item, in items);
+    }
+}
+
+// Rewrites every bound closure that only reads fields of a local, ahead of
+// lowering. A second run finds nothing left to rewrite.
+pub fn copy_field_captures(inout l: L) {
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if !f.has_body || f.constant || f.body == NONE64 {
+            continue;
+        }
+        let nodes = nodes_of(in l, f.body);
+        let locals = bound_names(in l, f);
+        let closures = named_closures(in l, in nodes);
+        let mut bound = closures.len();
+        while bound > 0 {
+            bound = bound -% 1;
+            if let Option::Some(closure) = closures.try_get(bound) {
+                hold_field_captures(inout l, f, closure.literal, in locals);
+            }
+        }
+    }
+}
+
 // Whether closures in `f` are rewritten and its calls specialized.
 fn specializes(f: FnR) -> bool {
     f.has_body && !f.constant && f.generic_count == 0 && f.body != NONE64
@@ -1381,6 +1572,7 @@ fn rewrite_bound_closures(inout l: L, f: FnR) {
 // Rewrites the calls of the source functions that pass a closure literal their
 // callee cannot expand.
 pub fn specialize_closures(inout l: L) {
+    copy_field_captures(inout l);
     let count = l.ast.fns.len();
     // Every function is rewritten before any is copied, so that a copy of a
     // callee holds its closures as rewritten.
