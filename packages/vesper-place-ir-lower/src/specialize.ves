@@ -59,6 +59,7 @@ use self::ast::{
 };
 use self::lower::{
     L,
+    all_written_names,
     closure_free_names,
     closure_written_names,
     collecting_names_new,
@@ -82,6 +83,7 @@ const LIFTED_PREFIX: Str = "$lifted_";
 const COPY_INFIX: Str = "$spec";
 const CAPTURE_SUFFIX: Str = "$capture";
 const COPY_SUFFIX: Str = "$copy";
+const HELD_SUFFIX: Str = "$held";
 const ATOMIC_NAME: Str = "Atomic";
 
 // One captured local of the closure being built in: the name its body reads,
@@ -1060,28 +1062,6 @@ fn remove_statement(inout a: Ast, block: u64, item: u64) {
     let _ = a.exs.try_set(block, node);
 }
 
-// Whether the body of `f` writes a `copy` local that a closure bound before
-// the call would have copied.
-fn writes_a_copy(inout l: L, f: FnR, literal: u64, in captures: Slice[Capture]) -> bool {
-    let mut whole = l.ast.ex(literal);
-    whole.c = f.body;
-    let written = closure_written_names(inout l, whole);
-    for i in 0..captures.len() {
-        match captures.try_get(i) {
-            Option::Some(c) => {
-                let bounds = bounds_new();
-                if has_name(in written, c.name)
-                    && is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, c.ty, in bounds)
-                {
-                    return true;
-                }
-            },
-            Option::None => {},
-        }
-    }
-    false
-}
-
 // Builds the closure passed as argument `k` of the call at `id`, in function
 // `from`, into its callee, when the callee cannot expand it.
 //
@@ -1139,11 +1119,9 @@ fn specialize_argument(
         return;
     }
     // A bound closure is built from where it is passed, which holds only when
-    // it would capture the same values and handlers there.
-    if statement.block != NONE64
-        && (writes_a_copy(inout l, from, value, in captures.as_slice())
-            || !same_handlers(in l, from, statement.block, id))
-    {
+    // it would capture the same handlers there. It captures the same values:
+    // none of them is written (`hold_written_captures`).
+    if statement.block != NONE64 && !same_handlers(in l, from, statement.block, id) {
         return;
     }
     let mut target = Target {
@@ -1205,6 +1183,47 @@ fn takes_parameter(in a: Ast, closure: Ex, name: u32) -> bool {
     false
 }
 
+// A read of `name` among `nodes` whose local has a `copy` type, or NONE.
+fn copy_use(inout l: L, from: FnR, in nodes: ChunkSeq[u64], name: u32) -> u64 {
+    let mut use_id = NONE64;
+    let mut ty = NONE32;
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        if !names_param(in l, id, name) {
+            continue;
+        }
+        use_id = id;
+        ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, id);
+        if ty != NONE32 {
+            break;
+        }
+    }
+    if use_id != NONE64 && ty == NONE32 {
+        ty = binding_type(inout l, from, name);
+    }
+    let bounds = bounds_new();
+    if ty == NONE32
+        || !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds)
+    {
+        return NONE64;
+    }
+    use_id
+}
+
+// The symbol spelled as `name` followed by `suffix`.
+fn suffixed_symbol(inout l: L, name: u32, in suffix: Str) -> u32 {
+    let mut spelled = text_of(in l, name);
+    spelled.extend(in suffix.as_bytes());
+    intern_text(inout l, in spelled)
+}
+
+// Appends a binding pattern of `name` spanning `at`, and returns its id.
+fn add_binding(inout a: Ast, name: u32, at: Ex, flags: u64) -> u64 {
+    let pattern = a.pts.len();
+    a.pts.push(Pt { kind: Pat::Bind, s0: at.s0, s1: at.s1, a: w(name), b: flags, c: 0, n: 0 });
+    pattern
+}
+
 // A closure bound by a `let` owns its captures (`[T-Abs]`), so a write it
 // makes of a captured `copy` local changes a copy that one call holds. Its
 // body becomes `{ let mut copy = name; .. body }`, with the body reading and
@@ -1224,27 +1243,8 @@ fn copy_written_captures(inout l: L, from: FnR, literal: u64, in locals: ChunkSe
         {
             continue;
         }
-        let mut use_id = NONE64;
-        let mut ty = NONE32;
-        for n in 0..nodes.len() {
-            let id = u64_at(in nodes, n);
-            if !names_param(in l, id, name) {
-                continue;
-            }
-            use_id = id;
-            ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, id);
-            if ty != NONE32 {
-                break;
-            }
-        }
-        if use_id != NONE64 && ty == NONE32 {
-            ty = binding_type(inout l, from, name);
-        }
-        let bounds = bounds_new();
-        if use_id == NONE64
-            || ty == NONE32
-            || !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds)
-        {
+        let use_id = copy_use(inout l, from, in nodes, name);
+        if use_id == NONE64 {
             continue;
         }
         copied.push(name);
@@ -1252,22 +1252,9 @@ fn copy_written_captures(inout l: L, from: FnR, literal: u64, in locals: ChunkSe
         let value = name_ex(inout l.ast, name, use_id);
         // The copy takes a symbol of its own, which the body reads and
         // writes in the capture's place.
-        let mut spelled = text_of(in l, name);
-        spelled.extend(in COPY_SUFFIX.as_bytes());
-        let copy_sym = intern_text(inout l, in spelled);
+        let copy_sym = suffixed_symbol(inout l, name, in COPY_SUFFIX);
         rename_uses(inout l, closure.c, name, copy_sym);
-        let pattern = l.ast.pts.len();
-        l.ast.pts.push(
-            Pt {
-                kind: Pat::Bind,
-                s0: body.s0,
-                s1: body.s1,
-                a: w(copy_sym),
-                b: PT_MUTABLE,
-                c: 0,
-                n: 0,
-            },
-        );
+        let pattern = add_binding(inout l.ast, copy_sym, body, PT_MUTABLE);
         items.push(LET_ITEM);
         items.push(pattern);
         items.push(value);
@@ -1293,6 +1280,84 @@ fn copy_written_captures(inout l: L, from: FnR, literal: u64, in locals: ChunkSe
     let _ = l.ast.exs.try_set(literal, closure);
 }
 
+// Inserts the block items `items` before item `at` of the block `block`.
+fn insert_statements(inout a: Ast, block: u64, at: u64, in items: ChunkSeq[u64]) {
+    let mut node = a.ex(block);
+    let start = a.xs.len();
+    for i in 0..node.n {
+        if i == at {
+            for j in 0..items.len() {
+                a.xs.push(u64_at(in items, j));
+            }
+        }
+        for j in 0..BLOCK_ITEM_WORDS {
+            let word = a.x(add(node.a, add(i *% BLOCK_ITEM_WORDS, j)));
+            a.xs.push(word);
+        }
+    }
+    node.a = start;
+    node.n = add(node.n, items.len() / BLOCK_ITEM_WORDS);
+    let _ = a.exs.try_set(block, node);
+}
+
+// The `let` of `f` whose initializer is the closure literal `literal`. A block
+// of `NONE64` stands for none.
+fn binding_of(in l: L, f: FnR, literal: u64) -> Bound {
+    let nodes = nodes_of(in l, f.body);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if node.kind != X_BLOCK {
+            continue;
+        }
+        for i in 0..node.n {
+            let item = add(node.a, i *% BLOCK_ITEM_WORDS);
+            if l.ast.x(item) == LET_ITEM && l.ast.x(add(item, 2)) == literal {
+                return Bound { block: id, item: i, literal };
+            }
+        }
+    }
+    Bound { block: NONE64, item: 0, literal: NONE64 }
+}
+
+// A closure bound by a `let` holds the values its captures had when it was
+// made. Where the function writes a captured `copy` local, a `let` ahead of
+// the closure's takes its value and the closure captures that one, so a call
+// or a pass further on reads it. Adds the names it binds to `locals`.
+fn hold_written_captures(inout l: L, from: FnR, literal: u64, inout locals: ChunkSeq[u32]) {
+    let closure = l.ast.ex(literal);
+    let (names, known) = closure_free_names(in l.ast, in l.ctx.names, inout l.free_names, closure);
+    let statement = binding_of(in l, from, literal);
+    if !known || statement.block == NONE64 {
+        return;
+    }
+    let written = all_written_names(inout l, from.body);
+    let nodes = nodes_of(in l, closure.c);
+    let mut items = ChunkSeq::new[u64]();
+    for i in 0..names.len() {
+        let name = u32_at(in names, i);
+        if !has_name(in locals, name) || !has_name(in written, name) {
+            continue;
+        }
+        let use_id = copy_use(inout l, from, in nodes, name);
+        if use_id == NONE64 {
+            continue;
+        }
+        // Read under the captured name before the closure's reads change.
+        let value = name_ex(inout l.ast, name, use_id);
+        let held = suffixed_symbol(inout l, name, in HELD_SUFFIX);
+        rename_uses(inout l, closure.c, name, held);
+        let pattern = add_binding(inout l.ast, held, closure, 0);
+        items.push(LET_ITEM);
+        items.push(pattern);
+        items.push(value);
+        locals.push(held);
+    }
+    if items.len() != 0 {
+        insert_statements(inout l.ast, statement.block, statement.item, in items);
+    }
+}
+
 // Rewrites the calls of the source functions that pass a closure literal their
 // callee cannot expand.
 pub fn specialize_closures(inout l: L) {
@@ -1303,13 +1368,14 @@ pub fn specialize_closures(inout l: L) {
             continue;
         }
         let nodes = nodes_of(in l, f.body);
-        let locals = bound_names(in l, f);
+        let mut locals = bound_names(in l, f);
         let closures = named_closures(in l, in nodes);
         let mut bound = closures.len();
         while bound > 0 {
             bound = bound -% 1;
             if let Option::Some(closure) = closures.try_get(bound) {
                 copy_written_captures(inout l, f, closure.literal, in locals);
+                hold_written_captures(inout l, f, closure.literal, inout locals);
             }
         }
         let nodes = nodes_of(in l, f.body);
