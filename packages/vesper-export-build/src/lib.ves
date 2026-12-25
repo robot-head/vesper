@@ -14,7 +14,7 @@
 // the planner skips every other function (generated, private, or qualified
 // with `::`), so they add nothing to its answer.
 //
-// A package's `.vsys` libraries (`[package] vsys`) are read for the target
+// A package's `.vsys` modules (`[vsys.<name>]`) are read for the target
 // and scanned for their name and linked symbols, and `// @export vsys
 // <Library>` links name their handlers and Rust paths.
 //
@@ -113,8 +113,8 @@ pub const DECLINE_NONE: u8 = 0;
 pub const DECLINE_LOAD: u8 = 1;
 // A `.vsys` library of the graph does not read or scan.
 pub const DECLINE_VSYS: u8 = 2;
-// The directives name instances, hold an inline `.vsys` body that does not
-// scan, link a library the graph does not import, or do not parse.
+// The directives name instances, link a library the graph does not import,
+// or do not parse.
 pub const DECLINE_DIRECTIVES: u8 = 3;
 // The program names a `Box` type that Stage 2 does not declare.
 pub const DECLINE_BOX: u8 = 4;
@@ -192,7 +192,6 @@ const DIGIT_NINE: u8 = 57;
 const DECIMAL: u64 = 10;
 const OPTIONS_ON: u8 = 49;
 const DUMP_LINK: Str = "link ";
-const DUMP_VSYS: Str = "vsys ";
 const DUMP_INSTANCE: Str = "instance ";
 // Ends a directive line.
 const DIRECTIVE_LINE_END: u8 = 10;
@@ -254,7 +253,7 @@ const OS_WINDOWS: Str = "windows";
 const ARCH_X86_64: Str = "x86_64";
 const ARCH_AARCH64: Str = "aarch64";
 const ARCH_RISCV64: Str = "riscv64";
-// The calling conventions `@ABI@` stands for in an inline `.vsys` body.
+// The calling conventions `@ABI@` stands for in a `.vsys` library.
 const ABI_SYSV64: Str = "sysv64";
 const ABI_AAPCS64: Str = "aapcs64";
 const ABI_DARWIN64: Str = "darwin64";
@@ -655,15 +654,6 @@ struct Link {
     has_rust: bool,
 }
 
-// An inline `// @export vsys <handler>` body: its handler, Rust path and
-// descriptor text with `@TARGET@` and `@ABI@` filled in.
-struct Inline {
-    handler: u8,
-    rust: ChunkSeq[u8],
-    has_rust: bool,
-    body: ChunkSeq[u8],
-}
-
 // An `// @export instance` directive: the generic function, its export
 // name, its spelling `f[T, ..]` and its type arguments (each a bare type
 // name; anything else declines).
@@ -680,7 +670,6 @@ struct Plain {
     options: u64,
     instances: ChunkSeq[Inst],
     links: ChunkSeq[Link],
-    inline: ChunkSeq[Inline],
 }
 
 fn sub_bytes(in s: ChunkSeq[u8], a: u64, e: u64) -> ChunkSeq[u8] {
@@ -713,43 +702,6 @@ fn handler_of(in word: ChunkSeq[u8]) -> Option[u8] {
         return Option::Some(HANDLER_NONE);
     }
     Option::None
-}
-
-// One `vsys <handler> <rust path> <length>` line of the dump at `a..e`
-// and the body that follows it; the body and the index after it.
-fn vsys_section(in dump: ChunkSeq[u8], a: u64, e: u64) -> Option[(Inline, u64)] {
-    let handler_start = add(a, str_len(DUMP_VSYS));
-    let handler_end = find_space(in dump, handler_start, e);
-    let rust_start = inc(handler_end);
-    let rust_end = find_space(in dump, rust_start, e);
-    let len_start = inc(rust_end);
-    if len_start > e {
-        return Option::None;
-    }
-    guard let Option::Some(h) = handler_of(in sub_bytes(in dump, handler_start, handler_end)) else {
-        return Option::None;
-    };
-    let mut len: u64 = 0;
-    for i in len_start..e {
-        let c = u8_at(in dump, i);
-        if c < DIGIT_ZERO || c > DIGIT_NINE {
-            return Option::None;
-        }
-        len = add(len *% DECIMAL, widen_u64(c -% DIGIT_ZERO));
-    }
-    let body_start = inc(e);
-    let body_end = add(body_start, len);
-    if body_end > dump.len() {
-        return Option::None;
-    }
-    let rust = sub_bytes(in dump, rust_start, rust_end);
-    let has_rust = !same_bytes(in rust, DUMP_NONE);
-    Option::Some(
-        (
-            Inline { handler: h, rust, has_rust, body: sub_bytes(in dump, body_start, body_end) },
-            body_end,
-        )
-    )
 }
 
 // One `instance <name|-> <function> <spelling> <alias>` line of the dump at
@@ -842,8 +794,7 @@ fn same_bytes(in a: ChunkSeq[u8], in b: Str) -> bool {
     starts_with_at(in a, 0, b)
 }
 
-// The abi, option words, instances, links and inline `.vsys` bodies of a
-// directives dump, or None.
+// The abi, option words, instances and links of a directives dump, or None.
 fn plain_directives(in dump: ChunkSeq[u8]) -> Option[Plain] {
     if !starts_with_at(in dump, 0, DUMP_ABI) {
         return Option::None;
@@ -872,7 +823,6 @@ fn plain_directives(in dump: ChunkSeq[u8]) -> Option[Plain] {
     };
     let mut instances = ChunkSeq::new[Inst]();
     let mut links = ChunkSeq::new[Link]();
-    let mut inline = ChunkSeq::new[Inline]();
     let mut at = inc(line_end(in dump, flag_at));
     loop {
         if at >= dump.len() {
@@ -895,21 +845,11 @@ fn plain_directives(in dump: ChunkSeq[u8]) -> Option[Plain] {
                 },
             }
             at = inc(e);
-        } else if starts_with_at(in dump, at, DUMP_VSYS) {
-            match vsys_section(in dump, at, e) {
-                Option::Some((body, next)) => {
-                    inline.push(sink body);
-                    at = next;
-                },
-                Option::None => {
-                    return Option::None;
-                },
-            }
         } else {
             return Option::None;
         }
     }
-    Option::Some(Plain { abi, options, instances, links, inline })
+    Option::Some(Plain { abi, options, instances, links })
 }
 
 // A `.vsys` descriptor's library name and the C symbols its direct calls
@@ -1410,17 +1350,6 @@ fn put_import(inout head: ChunkSeq[u64], in d: Descriptor, in links: Slice[Link]
             Option::None => {},
         }
     }
-    put_import_as(inout head, in d, handler, in rust, has_rust);
-}
-
-// One `.vsys` import with its handler and Rust path.
-fn put_import_as(
-    inout head: ChunkSeq[u64],
-    in d: Descriptor,
-    handler: u8,
-    in rust: ChunkSeq[u8],
-    has_rust: bool,
-) {
     put_text_words(inout head, in d.name.as_slice());
     if handler == HANDLER_ISOLATED {
         put_text_words(inout head, in ISOLATED_HANDLER.as_bytes());
@@ -1958,11 +1887,9 @@ fn tier_of(handler: u8) -> u64 {
 }
 
 // The `.vsys` descriptors the package at `root_dir` imports for a native
-// build on OS `os`, with their handler tiers: its root module's inline
-// `// @export vsys` bodies, then its manifest `vsys` files (the order
-// `Directives::parse` and `add_packages` list them). An empty list when
-// the OS has no `.vsys` target; None when a directive or file does not
-// read.
+// build on OS `os`, with their handler tiers: its mounted modules, then its
+// manifest files. An empty list when the OS has no `.vsys` target; None when a
+// directive or file does not read.
 pub fn foreign_sources(in root_dir: Slice[u8], in os: Slice[u8]) -> Option[ChunkSeq[ForeignSource]]
     eff [Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
@@ -1986,46 +1913,6 @@ pub fn foreign_inputs(
         Option::Some(sources) => Option::Some((sources, discovered)),
         Option::None => Option::None,
     }
-}
-
-fn mentions_vsys(in source: ChunkSeq[u8]) -> bool {
-    for i in 0..source.len() {
-        if starts_with_at(in source, i, "vsys") {
-            return true;
-        }
-    }
-    false
-}
-
-// Inline imports of the root module as the native build reads them. The
-// ordinary Bridge checker only checks direct handlers: never silently
-// downgrade an isolated import or link to the direct tier.
-pub fn direct_inline_sources(
-    in source: ChunkSeq[u8],
-    in triple: Slice[u8],
-) -> Option[ChunkSeq[ChunkSeq[u8]]] {
-    if !mentions_vsys(in source) {
-        return Option::Some(ChunkSeq::new[ChunkSeq[u8]]());
-    }
-    let target = target_of(in triple)?;
-    let none = ChunkSeq::new[u8]();
-    let dump = directives_text(in source, in target.triple, in target.abi, in none);
-    let plain = plain_directives(in dump)?;
-    for link in plain.links.as_slice() {
-        if link.handler == HANDLER_ISOLATED {
-            return Option::None;
-        }
-    }
-    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
-    for body in plain.inline.as_slice() {
-        if body.handler != HANDLER_DIRECT {
-            return Option::None;
-        }
-        let mut copy = ChunkSeq::new[u8]();
-        copy.extend(in body.body.as_slice());
-        texts.push(sink copy);
-    }
-    Option::Some(texts)
 }
 
 pub fn foreign_inputs_with_discovery(
@@ -2054,7 +1941,7 @@ pub fn foreign_inputs_with_discovery(
 }
 
 // The overlay lives only in the loader. Reopening src/lib.ves here would
-// miss inline imports on the selected platform, or inspect stale directives.
+// inspect stale directives.
 pub fn lint_foreign_inputs(
     in root_dir: Slice[u8],
     in os: Slice[u8],
@@ -2062,8 +1949,7 @@ pub fn lint_foreign_inputs(
     in source: ChunkSeq[u8],
     inout discovered: Option[PackageGraph],
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
-    let descriptors = @vesper/stage2::loader::lint_has_descriptors(in discovered)?;
-    if !descriptors && !mentions_vsys(in source) {
+    if !@vesper/stage2::loader::lint_has_descriptors(in discovered)? {
         return Option::Some(ChunkSeq::new[ForeignSource]());
     }
     // WASI selects its own descriptor files just as the component loader
@@ -2110,17 +1996,10 @@ fn foreign_inputs_of(
     wasi: bool,
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let mut r#out = ChunkSeq::new[ForeignSource]();
-    let none = ChunkSeq::new[u8]();
-    let dump = directives_text(in source, in target.triple, in target.abi, in none);
+    let dump = directives_text(in source);
     guard let Option::Some(plain) = plain_directives(in dump) else {
         return Option::None;
     };
-    for ii in 0..plain.inline.len() {
-        match plain.inline.try_get(ii) {
-            Option::Some(body) => r#out.push(foreign_source(tier_of(body.handler), in body.body)),
-            Option::None => {},
-        }
-    }
     let needs_discovery = match discovered {
         Option::Some(_) => false,
         Option::None => true,
@@ -2192,8 +2071,8 @@ const PLAN_STATIC: u8 = 115;
 const PLAN_DYNAMIC: u8 = 100;
 const PLAN_SPACE: u8 = 32;
 const PLAN_NEWLINE: u8 = 10;
-// A called library no manifest descriptor names (an inline `@export vsys`
-// descriptor, say): the plan cannot link it, so the exe builder declines.
+// A called library no descriptor names: the plan cannot link it, so the exe
+// builder declines.
 const PLAN_UNRESOLVED: Str = "unresolved ";
 // The library `vesper_std_cpu` (`ffi_lowering::cpu::LINK_NAME`) is the
 // compiler's own: nothing links it.
@@ -2265,7 +2144,7 @@ struct StaticImport {
 }
 
 // Reuse the exact descriptors the checker read. foreign_inputs_with_discovery
-// puts inline imports before the graph's manifest imports, in package order.
+// puts mounted modules before the graph's manifest imports, in package order.
 fn static_imports(
     in packages: Slice[NativePackage],
     in sources: Slice[ForeignSource],
@@ -3020,34 +2899,19 @@ fn export_plan_input_discovered(
     guard let Option::Some(source) = read_file(in root_path.as_slice()) else {
         return declined(DECLINE_LOAD);
     };
-    let none = ChunkSeq::new[u8]();
     let dump = if reuse.instances.is_empty() {
-        directives_text(in source, in target.triple, in target.abi, in none)
+        directives_text(in source)
     } else {
         let mut with_flags = ChunkSeq::new[u8]();
         with_flags.extend(in source.as_slice());
         with_flags.push(DIRECTIVE_LINE_END);
         with_flags.extend(in reuse.instances.as_slice());
-        directives_text(in with_flags, in target.triple, in target.abi, in none)
+        directives_text(in with_flags)
     };
     guard let Option::Some(plain) = plain_directives(in dump) else {
         return declined(DECLINE_DIRECTIVES);
     };
-    // The inline bodies come first, as `Directives::parse` lists them.
     let mut imports = ChunkSeq::new[Descriptor]();
-    for ii in 0..plain.inline.len() {
-        match plain.inline.try_get(ii) {
-            Option::Some(body) => {
-                match scan_descriptor(in body.body) {
-                    Option::Some(d) => imports.push(sink d),
-                    Option::None => {
-                        return declined(DECLINE_DIRECTIVES);
-                    },
-                }
-            },
-            Option::None => {},
-        }
-    }
     let vsys_paths = match discovery {
         Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return declined(DECLINE_LOAD),
@@ -3056,9 +2920,7 @@ fn export_plan_input_discovered(
         Option::Some(graph) => mounted_libraries(in graph),
         Option::None => return declined(DECLINE_LOAD),
     };
-    if target.abi.is_empty()
-        && (!plain.inline.is_empty() || !vsys_paths.is_empty() || !modules.is_empty())
-    {
+    if target.abi.is_empty() && (!vsys_paths.is_empty() || !modules.is_empty()) {
         return declined(DECLINE_TARGET);
     }
     for mi in 0..modules.len() {
@@ -3342,13 +3204,7 @@ fn export_plan_input_discovered(
     head.push(imports.len());
     for k in 0..imports.len() {
         match imports.try_get(k) {
-            Option::Some(d) => {
-                match plain.inline.try_get(k) {
-                    Option::Some(body) =>
-                        put_import_as(inout head, in d, body.handler, in body.rust, body.has_rust),
-                    Option::None => put_import(inout head, in d, in plain.links.as_slice()),
-                }
-            },
+            Option::Some(d) => put_import(inout head, in d, in plain.links.as_slice()),
             Option::None => {},
         }
     }
@@ -3729,7 +3585,7 @@ test {
         objects.push(text_of(in "runtime.o"));
         let mut packages = ChunkSeq::new[NativePackage]();
         packages.push(NativePackage { name: text_of(in "@app/runtime"), vsys: paths, objects });
-        // Two inline imports precede the graph's imports. Only one shares
+        // Two mounted modules precede the graph's imports. Only one shares
         // the static link name provided by the package's objects.
         let mut sources = ChunkSeq::new[ForeignSource]();
         sources.push(library_source(in "Alias", in "static", in "clock"));
