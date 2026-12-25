@@ -8,7 +8,6 @@ use @vesper/ast::{
     Ast,
     EX_CALL,
     EX_FIELD,
-    EX_LITERAL,
     EX_NAME,
     EffectsNode,
     ExprNode,
@@ -24,7 +23,7 @@ use @vesper/ast::{
     none,
     pat_at,
 };
-use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
 use @vesper/check-lower-input::lint_input::lint_checked_parameter_type;
 use @vesper/front::Tokens;
 use @vesper/front::lex::token_end;
@@ -34,7 +33,6 @@ use self::check_support::{
     EX_ASSIGN,
     EX_BLOCK,
     EX_MATCH,
-    EX_STRUCT,
     ITEM_ADT,
     PAIR_SECOND,
     PAIR_WORDS,
@@ -49,15 +47,12 @@ use self::check_support::{
     has_comment,
     is_binary,
     is_scalar,
-    mentions,
     next_is,
     parameter,
-    previous_token,
     put,
     put_expr,
     put_range,
     repair,
-    repair_span,
     root_name,
     same_bytes,
     significant,
@@ -71,80 +66,9 @@ use self::check_support::{
     uses,
     writes_through_calls,
 };
-use self::idioms::{IdiomFinding, expression_walk, token_at, tokens_start};
+use self::idioms::{IdiomFinding, token_at};
 
 const INDENT_STEP: Str = "    ";
-
-// One replacement of the source text `[start, end)`.
-struct Edits {
-    starts: ChunkSeq[u64],
-    ends: ChunkSeq[u64],
-    text_ends: ChunkSeq[u64],
-    text: ChunkSeq[u8],
-}
-
-fn edits_new() -> Edits {
-    Edits {
-        starts: ChunkSeq::new[u64](),
-        ends: ChunkSeq::new[u64](),
-        text_ends: ChunkSeq::new[u64](),
-        text: ChunkSeq::new[u8](),
-    }
-}
-
-fn add_edit(inout edits: Edits, start: u64, end: u64, in text: Slice[u8]) {
-    edits.starts.push(start);
-    edits.ends.push(end);
-    edits.text.extend(in text);
-    edits.text_ends.push(edits.text.len());
-}
-
-// The edits, by where they start.
-fn start_order(in edits: Edits) -> Option[ChunkSeq[u64]] {
-    let count = edits.starts.len();
-    let mut order = ChunkSeq::new[u64]();
-    for i in 0..count {
-        let start = edits.starts.try_get(i)?;
-        let mut at = order.len();
-        order.push(i);
-        while at > 0 {
-            let before = order.try_get(at -% 1)?;
-            if edits.starts.try_get(before)? <= start {
-                break;
-            }
-            let _ = order.try_set(at, before);
-            let _ = order.try_set(at -% 1, i);
-            at = at -% 1;
-        }
-    }
-    Option::Some(order)
-}
-
-// The one text that applies every edit, over `[first start, last end)`, or
-// nothing when two edits overlap.
-fn merge(in edits: Edits, in bytes: Slice[u8], inout o: ChunkSeq[u8]) -> Option[(u64, u64)] {
-    let count = edits.starts.len();
-    let order = start_order(in edits)?;
-    let first = edits.starts.try_get(order.try_get(0)?)?;
-    let mut done = first;
-    for k in 0..count {
-        let i = order.try_get(k)?;
-        let start = edits.starts.try_get(i)?;
-        if start < done {
-            return Option::None;
-        }
-        put_range(inout o, in bytes, done, start);
-        let from = if i == 0 {
-            0
-        } else {
-            edits.text_ends.try_get(i -% 1)?
-        };
-        let to = edits.text_ends.try_get(i)?;
-        o.extend(in edits.text[from..to]);
-        done = edits.ends.try_get(i)?;
-    }
-    Option::Some((first, done))
-}
 
 // The fields of the struct whose checked type is named `head`.
 fn struct_fields(in ast: Ast, in world: LintWorld, head: u32) -> ChunkSeq[u32] {
@@ -247,176 +171,6 @@ fn only_assigned(
     !set.is_empty()
 }
 
-// Whether evaluating `root` does nothing but build a value.
-fn pure_value(in ast: Ast, root: u32) -> bool {
-    let mut walk = expression_walk(in ast, false);
-    walk.start(root);
-    while let Option::Some(id) = walk.next(in ast) {
-        let e = expr_at(in ast, id);
-        if e.kind != EX_STRUCT && e.kind != EX_LITERAL && e.kind != EX_NAME && e.kind != EX_FIELD {
-            return false;
-        }
-    }
-    true
-}
-
-// Whether the call `id` passes the local it fills from a `let mut x = T {..};`
-// earlier in `block`, with no use of `x` in between. Adds the edit that leaves
-// the local uninitialized.
-fn caller_placeholder(
-    in ast: Ast,
-    in tokens: Tokens,
-    in bytes: Slice[u8],
-    block: ExprNode,
-    at: u64,
-    name: u32,
-    inout edits: Edits,
-) -> bool {
-    let mut i = at;
-    while i > 0 {
-        i = i -% 1;
-        let s = statement(in ast, block, i);
-        if s.kind == STMT_LET && s.pat != none() {
-            let pattern = pat_at(in ast, s.pat);
-            if pattern.kind == PAT_BIND && pattern.a == name {
-                if !s.mutable || s.value == none() {
-                    return false;
-                }
-                let value = expr_at(in ast, s.value);
-                if value.kind != EX_STRUCT || !pure_value(in ast, s.value) {
-                    return false;
-                }
-                let start = widen_u64(pattern.start);
-                let end = widen_u64(value.end);
-                let mut brace = token_at(in tokens, widen_u64(value.start));
-                while brace < tokens.start.len() && !token_is(in tokens, in bytes, brace, in "{") {
-                    brace = brace +% 1;
-                }
-                if brace >= tokens.start.len()
-                    || has_comment(in tokens, start, end)
-                    || !balanced(in bytes, start, end)
-                {
-                    return false;
-                }
-                let mut text = ChunkSeq::new[u8]();
-                put_range(inout text, in bytes, start, widen_u64(pattern.end));
-                put(inout text, in ": ");
-                let named = match previous_token(in tokens, tokens_start(in tokens, brace)) {
-                    Option::Some(last) => token_end(in tokens, last),
-                    Option::None => return false,
-                };
-                put_range(inout text, in bytes, widen_u64(value.start), named);
-                add_edit(inout edits, start, end, in text.as_slice());
-                return true;
-            }
-        }
-        if s.value != none() && uses(in ast, s.value, name) != 0 {
-            return false;
-        }
-    }
-    false
-}
-
-// Every call of `function`, each found as a statement of a block that declares
-// the argument it passes at `index`. Returns false when one is not of that
-// shape.
-fn caller_edits(
-    in ast: Ast,
-    in tokens: Tokens,
-    in bytes: Slice[u8],
-    in sorted: Slice[u32],
-    function: u32,
-    index: u64,
-    inout edits: Edits,
-) -> bool {
-    let mut calls: u64 = 0;
-    let mut total: u64 = 0;
-    for i in 0..ast.exprs.len() {
-        let e = expr_at(in ast, wrapping_u32(i));
-        if e.kind == EX_CALL
-            && expr_at(in ast, e.a).kind == EX_NAME
-            && expr_at(in ast, e.a).a == function
-        {
-            total = total +% 1;
-        }
-    }
-    let spelled = lint_name_bytes(in ast, function);
-    if mentions(in tokens, in bytes, 0, bytes.len(), in spelled.as_slice()) != total +% 1 {
-        return false;
-    }
-    for fi in 0..sorted.len() {
-        let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(0));
-        let mut walk = expression_walk(in ast, true);
-        walk.start(f.body);
-        while let Option::Some(id) = walk.next(in ast) {
-            let block = expr_at(in ast, id);
-            if block.kind != EX_BLOCK {
-                continue;
-            }
-            for s in 0..list_len(in ast, block.a) {
-                let held = statement(in ast, block, s);
-                if held.value == none() {
-                    continue;
-                }
-                let call = expr_at(in ast, held.value);
-                if call.kind != EX_CALL
-                    || expr_at(in ast, call.a).kind != EX_NAME
-                    || expr_at(in ast, call.a).a != function
-                {
-                    continue;
-                }
-                if index >= list_len(in ast, call.c) {
-                    return false;
-                }
-                let passed = argument(in ast, call, index);
-                let value = expr_at(in ast, passed.expr);
-                if !passed.explicit
-                    || value.kind != EX_NAME
-                    || list_len(in ast, passed.projections) != 0
-                {
-                    return false;
-                }
-                for other in 0..list_len(in ast, call.c) {
-                    if other != index
-                        && uses(in ast, argument(in ast, call, other).expr, value.a) != 0
-                    {
-                        return false;
-                    }
-                }
-                guard let Option::Some(keyword) = previous_token(
-                    in tokens,
-                    widen_u64(value.start),
-                ) else {
-                    return false;
-                };
-                if !token_is(in tokens, in bytes, keyword, in "inout")
-                    || !caller_placeholder(
-                        in ast,
-                        in tokens,
-                        in bytes,
-                        block,
-                        s,
-                        value.a,
-                        inout edits,
-                    )
-                {
-                    return false;
-                }
-                add_edit(
-                    inout edits,
-                    tokens_start(in tokens, keyword),
-                    token_end(in tokens, keyword),
-                    in "out".as_bytes(),
-                );
-                calls = calls +% 1;
-            }
-        }
-    }
-    calls == total
-}
-
-// A private function that only writes a struct it borrows `inout` can take it
-// `out`.
 // Whether the function's row names an effect or a row variable, so that it may
 // abort before it writes.
 fn declares_effects(in ast: Ast, f: FnNode) -> bool {
@@ -426,15 +180,17 @@ fn declares_effects(in ast: Ast, f: FnNode) -> bool {
     }
 }
 
-fn write_only_parameters(
+// A private function that only writes a struct it borrows `inout` can take it
+// `out`. The callers' rewrite leaves a `let` without a value, which `vesper run`
+// refuses in a package, so this is advice.
+pub fn write_only_parameters(
     in ast: Ast,
     in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    in sorted: ChunkSeq[u32],
     f: FnNode,
     fi: u64,
-    inout checks: Checks,
+    inout found: ChunkSeq[IdiomFinding],
 ) {
     if declares_effects(in ast, f) {
         return;
@@ -465,31 +221,12 @@ fn write_only_parameters(
         {
             continue;
         }
-        let mut edits = edits_new();
-        add_edit(inout edits, start, token_end(in tokens, keyword), in "out".as_bytes());
-        let mut text = ChunkSeq::new[u8]();
-        let end = widen_u64(p.end);
-        if caller_edits(in ast, in tokens, in bytes, in sorted.as_slice(), f.name, i, inout edits) {
-            if let Option::Some((from, to)) = merge(in edits, in bytes, inout text) {
-                repair_span(
-                    inout checks,
-                    check_id(CheckedRule::Mode, ModeCheck::WriteOnlyInout),
-                    fi,
-                    start,
-                    end,
-                    from,
-                    to,
-                    in text.as_slice(),
-                );
-                continue;
-            }
-        }
         advise(
-            inout checks.found,
+            inout found,
             check_id(CheckedRule::Mode, ModeCheck::WriteOnlyInout),
             fi,
             start,
-            end,
+            widen_u64(p.end),
         );
     }
 }
@@ -803,19 +540,6 @@ fn rebox(
             break;
         }
     }
-}
-
-pub fn mode_function(
-    in ast: Ast,
-    in world: LintWorld,
-    in tokens: Tokens,
-    in bytes: Slice[u8],
-    in sorted: ChunkSeq[u32],
-    f: FnNode,
-    fi: u64,
-    inout checks: Checks,
-) {
-    write_only_parameters(in ast, in world, in tokens, in bytes, in sorted, f, fi, inout checks);
 }
 
 pub fn mode_expression(
