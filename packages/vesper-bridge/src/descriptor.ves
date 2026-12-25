@@ -1,10 +1,14 @@
-// The descriptor of one `.vsys` library (manuscript section 16). `@vesper/vsys` parses and
-// validates the source and writes the canonical bytes its identity digests; the descriptor is
-// read back from those bytes. Every name is a `Span` of the canonical bytes.
+// The descriptor of one `sys module`'s library (manuscript section 16). `@vesper/vsys` reads
+// and validates the module and writes the canonical bytes its identity digests; the descriptor
+// is read back from those bytes. Every name is a `Span` of the canonical bytes.
 
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
-use @vesper/vsys::{error_message, parse_and_encode_with};
-use @vesper/vsys::lexer::{VsysError, VsysLimits, default_limits};
+use @vesper/vsys::mounted_descriptor;
+use @vesper/vsys::module_check::read_sys_module;
+use @vesper/vsys::module_dump::describe_refusal;
+use @vesper/vsys::module_error::ModuleError;
+use @vesper/vsys::module_source::{SysMount, mount_of};
+use @vesper/vsys::module_target::{SysTarget, target_of};
 use self::layout::{
     Declarations,
     LayoutError,
@@ -835,63 +839,69 @@ pub fn decode(in bytes: Slice[u8]) -> Result[Library, Refusal] {
     )
 }
 
-fn error_kind(kind: u8) -> ErrorKind {
-    if kind == VSYS_LIMIT {
-        ErrorKind::Limit
-    } else if kind == VSYS_TYPE {
-        ErrorKind::Type
-    } else if kind == VSYS_DUPLICATE {
-        ErrorKind::Duplicate
-    } else if kind == VSYS_UNSUPPORTED {
-        ErrorKind::Unsupported
-    } else if kind == VSYS_TARGET {
-        ErrorKind::Target
-    } else if kind == VSYS_LINK {
-        ErrorKind::Link
-    } else {
-        ErrorKind::Syntax
-    }
+fn refused(kind: ErrorKind, in message: Slice[u8]) -> Result[Library, Refusal] {
+    let mut owned: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    owned.extend(in message);
+    Result::Err[Library, Refusal](Refusal { kind, start: 0, end: 0, message: owned })
 }
 
-fn outside(value: u64, cap: u64) -> bool {
-    value == 0 || value > cap
+// The library of the module `source` for `target`, or why there is none.
+enum Mounting {
+    BridgeMounted(SysMount),
+    BridgeUnmounted(ChunkSeq[u8]),
 }
 
-// Limits may be lowered, never raised above the defaults or set to zero.
-fn limits_valid(limits: VsysLimits) -> bool {
-    let hard = default_limits();
-    !(outside(limits.source_bytes, hard.source_bytes)
-        || outside(limits.tokens, hard.tokens)
-        || outside(limits.functions, hard.functions)
-        || outside(limits.parameters, hard.parameters)
-        || outside(limits.enums, hard.enums)
-        || outside(limits.variants, hard.variants)
-        || outside(limits.string_bytes, hard.string_bytes)
-        || outside(limits.canonical_bytes, hard.canonical_bytes)
-        || outside(limits.wire_structs, hard.wire_structs)
-        || outside(limits.wire_fields, hard.wire_fields))
-}
-
-// Parse, validate and canonicalize one bounded `.vsys` library.
-pub fn parse(in source: Slice[u8], limits: VsysLimits) -> Result[Library, Refusal] {
-    if !limits_valid(limits) {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_text(inout message, in "invalid parser limits");
-        return Result::Err[Library, Refusal](
-            Refusal { kind: ErrorKind::Limit, start: 0, end: 0, message },
-        );
-    }
-    handle Fail[VsysError] in {
-        let canonical = parse_and_encode_with(in source, in limits);
-        decode(in canonical.as_slice())
+fn mounting(in source: Slice[u8], target: SysTarget) -> Mounting {
+    handle Fail[ModuleError] in {
+        let ir = read_sys_module(in source, target);
+        Mounting::BridgeMounted(
+            mount_of(in ir, in ir.arena[ir.name.start..ir.name.end], target),
+        )
     } with {
         return v => v,
-        raise(err, _) => {
-            let message = error_message(in source, limits, err);
-            Result::Err[Library, Refusal](
-                Refusal { kind: error_kind(err.kind), start: err.start, end: err.end, message },
-            )
-        }
+        raise(error, _) => Mounting::BridgeUnmounted(describe_refusal(in source, error)),
+    }
+}
+
+// Read, validate and canonicalize the library of the `sys module` `source` for the target
+// `triple`.
+pub fn parse(in source: Slice[u8], triple: Str) -> Result[Library, Refusal] {
+    let target = match target_of(triple) {
+        Option::Some(target) => target,
+        Option::None => return refused(ErrorKind::Target, in "unsupported target".as_bytes()),
+    };
+    match mounting(in source, target) {
+        Mounting::BridgeUnmounted(why) => refused(ErrorKind::Syntax, in why.as_slice()),
+        Mounting::BridgeMounted(mount) => {
+            if !mount.refusal.is_empty() {
+                return refused(ErrorKind::Type, in mount.refusal.as_slice());
+            }
+            if mount.library.is_empty() {
+                return refused(ErrorKind::Link, in "the module declares no library".as_bytes());
+            }
+            let abi = convention_text(target_convention(target_named(triple)));
+            let canonical = mounted_descriptor(
+                in mount.library.as_slice(),
+                in triple.as_bytes(),
+                in abi.as_bytes(),
+            );
+            decode(in canonical.as_slice())
+        },
+    }
+}
+
+fn target_named(triple: Str) -> Target {
+    let spelled = triple.as_bytes();
+    if spelled.eq(in target_triple(Target::LinuxAarch64).as_bytes()) {
+        Target::LinuxAarch64
+    } else if spelled.eq(in target_triple(Target::DarwinAarch64).as_bytes()) {
+        Target::DarwinAarch64
+    } else if spelled.eq(in target_triple(Target::WindowsX86_64).as_bytes()) {
+        Target::WindowsX86_64
+    } else if spelled.eq(in target_triple(Target::LinuxRiscv64).as_bytes()) {
+        Target::LinuxRiscv64
+    } else {
+        Target::LinuxX86_64
     }
 }
 
