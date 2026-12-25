@@ -1,0 +1,219 @@
+// The checks of a written literal: how a number is grouped and what a string
+// holds.
+use @vesper/ast::{Ast, EX_LITERAL, ExprNode, LIT_INT, LIT_STRING, LIT_WIDE_INT, lit_at};
+use @vesper/lint::checks::{CheckedRule, FlowCheck, RestrictionCheck, TautologyCheck, check_id};
+
+use self::idioms::{IdiomFinding, add_finding};
+
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const MINUS: u8 = 45;
+const UNDERSCORE: u8 = 95;
+const LOWER_A: u8 = 97;
+const LOWER_B: u8 = 98;
+const LOWER_F: u8 = 102;
+const LOWER_I: u8 = 105;
+const LOWER_O: u8 = 111;
+const LOWER_U: u8 = 117;
+const LOWER_X: u8 = 120;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const HIGH_BYTE: u8 = 128;
+// The longest run of digits read without a separator.
+const MAX_UNGROUPED_DIGITS: u64 = 4;
+const DECIMAL_GROUP: u64 = 3;
+const RADIX_GROUP: u64 = 4;
+
+pub fn literal_checks(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind != EX_LITERAL {
+        return;
+    }
+    let kind = lit_at(in ast, e.a).kind;
+    let text = bytes[widen_u64(e.start)..widen_u64(e.end)];
+    if kind == LIT_STRING {
+        string_checks(in text, e, fi, inout r#out);
+    } else if kind == LIT_INT || kind == LIT_WIDE_INT {
+        number_checks(in text, e, fi, inout r#out);
+    }
+}
+
+fn byte(in text: Slice[u8], i: u64) -> u8 {
+    text.try_get(i).unwrap_or(0)
+}
+
+// Zero-width space, soft hyphen and word joiner in UTF-8.
+fn invisible_at(in text: Slice[u8], i: u64) -> bool {
+    let first = byte(in text, i);
+    let second = byte(in text, i +% 1);
+    let third = byte(in text, i +% 2);
+    (first == 226 && second == 128 && third == 139)
+        || (first == 194 && second == 173)
+        || (first == 226 && second == 129 && third == 160)
+}
+
+fn string_checks(in text: Slice[u8], e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut invisible = false;
+    let mut wide = false;
+    for i in 0..text.len() {
+        invisible = invisible || invisible_at(in text, i);
+        wide = wide || byte(in text, i) >= HIGH_BYTE;
+    }
+    if invisible {
+        let code = check_id(CheckedRule::Tautology, TautologyCheck::InvisibleCharacters);
+        report(inout r#out, code, fi, e);
+    }
+    if wide {
+        let code = check_id(CheckedRule::Restriction, RestrictionCheck::NonAsciiLiteral);
+        report(inout r#out, code, fi, e);
+    }
+}
+
+fn digit(b: u8) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+// What a number's text holds apart from its value.
+copy struct Shape {
+    radix: bool,
+    digits: u64,
+    // The groups after the first: their length when all share it, and the
+    // count of them.
+    first_group: u64,
+    group: u64,
+    groups: u64,
+    uneven: bool,
+    last_group: u64,
+    lower: bool,
+    upper: bool,
+}
+
+// The number without its sign and type suffix.
+fn shape_of(in text: Slice[u8]) -> Shape {
+    let mut shape = Shape {
+        radix: false,
+        digits: 0,
+        first_group: 0,
+        group: 0,
+        groups: 0,
+        uneven: false,
+        last_group: 0,
+        lower: false,
+        upper: false,
+    };
+    let mut at: u64 = if byte(in text, 0) == MINUS { 1 } else { 0 };
+    let marker = byte(in text, at +% 1);
+    if byte(in text, at) == DIGIT_0
+        && (marker == LOWER_X || marker == LOWER_B || marker == LOWER_O)
+    {
+        shape.radix = true;
+        at = at +% 2;
+    }
+    let mut run: u64 = 0;
+    let mut separated = false;
+    while at < text.len() {
+        let b = byte(in text, at);
+        if b == LOWER_U || b == LOWER_I {
+            break;
+        }
+        at = at +% 1;
+        if b == UNDERSCORE {
+            // A separator right before the suffix closes no group.
+            let next = byte(in text, at);
+            if next == LOWER_U || next == LOWER_I {
+                break;
+            }
+            if separated {
+                close_group(inout shape, run);
+            } else {
+                shape.first_group = run;
+                separated = true;
+            }
+            run = 0;
+            continue;
+        }
+        shape.lower = shape.lower || (b >= LOWER_A && b <= LOWER_F);
+        shape.upper = shape.upper || (b >= UPPER_A && b <= UPPER_F);
+        shape.digits = shape.digits +% 1;
+        run = run +% 1;
+    }
+    if separated {
+        close_group(inout shape, run);
+    }
+    shape
+}
+
+fn close_group(inout shape.{group, groups, last_group, uneven}: Shape, length: u64) {
+    if shape.groups != 0 && length != shape.group {
+        shape.uneven = true;
+    }
+    shape.group = length;
+    shape.last_group = length;
+    shape.groups = shape.groups +% 1;
+}
+
+// `2_32` for `2u32`: a lone group that reads as a type's width.
+fn mistyped_suffix(in text: Slice[u8], shape: Shape) -> bool {
+    if shape.radix || shape.groups != 1 || shape.last_group == DECIMAL_GROUP || text.len() < 3 {
+        return false;
+    }
+    let end = text.len();
+    let width = if shape.last_group == 1 {
+        byte(in text, end -% 1) == DIGIT_0 +% 8
+    } else if shape.last_group == 2 {
+        let tens = byte(in text, end -% 2);
+        let ones = byte(in text, end -% 1);
+        (tens == DIGIT_0 +% 1 && ones == DIGIT_0 +% 6)
+            || (tens == DIGIT_0 +% 3 && ones == DIGIT_0 +% 2)
+            || (tens == DIGIT_0 +% 6 && ones == DIGIT_0 +% 4)
+    } else {
+        false
+    };
+    width
+}
+
+fn number_checks(in text: Slice[u8], e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let start: u64 = if byte(in text, 0) == MINUS { 1 } else { 0 };
+    if !digit(byte(in text, start)) {
+        return;
+    }
+    let shape = shape_of(in text);
+    if mistyped_suffix(in text, shape) {
+        let code = check_id(CheckedRule::Tautology, TautologyCheck::MistypedLiteralSuffixes);
+        report(inout r#out, code, fi, e);
+        return;
+    }
+    let size = if shape.radix {
+        RADIX_GROUP
+    } else {
+        DECIMAL_GROUP
+    };
+    if shape.groups == 0 {
+        if shape.digits > MAX_UNGROUPED_DIGITS {
+            report(inout r#out, flow(FlowCheck::UnreadableLiteral), fi, e);
+        }
+    } else if shape.uneven || shape.first_group > shape.group {
+        report(inout r#out, flow(FlowCheck::InconsistentDigitGrouping), fi, e);
+    } else if shape.group > size {
+        report(inout r#out, flow(FlowCheck::LargeDigitGroups), fi, e);
+    }
+    if shape.radix && shape.lower && shape.upper {
+        report(inout r#out, flow(FlowCheck::MixedCaseHexLiterals), fi, e);
+    }
+    if !shape.radix && byte(in text, start) == DIGIT_0 && digit(byte(in text, start +% 1)) {
+        report(inout r#out, flow(FlowCheck::ZeroPrefixedLiteral), fi, e);
+    }
+}
+
+fn flow(slot: u64) -> u64 {
+    check_id(CheckedRule::RedundantFlow, slot)
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], code: u64, fi: u64, e: ExprNode) {
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}
