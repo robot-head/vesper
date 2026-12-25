@@ -23,7 +23,7 @@ pub enum TeeEvidence {
 pub enum RewriteEvidence {
     /// The build carries no rewrite certificates.
     None,
-    /// Encoded certificates. No checker is wired here, so these are rejected.
+    /// Encoded `VRWC\x01` rewrite certificates verified by [`crate::rewrite_cert`].
     Certificates(Vec<u8>),
 }
 
@@ -94,10 +94,10 @@ pub fn expected_build_identity(
     })
 }
 
-/// Placeholder for the Stage 4 rewrite-certificate check. The checker lives
-/// in the root package's optimizer and is not reachable from a library crate.
-pub fn verify_rewrite_certificate_chain(_certificates: &[u8]) -> Result<(), BootstrapVerifyError> {
-    Err(BootstrapVerifyError::RewriteCheckerNotWired)
+/// Replay a `VRWC\x01` Stage 4 rewrite-certificate chain independently of the
+/// Vesper checker in `@vesper/rewrite-cert`.
+pub fn verify_rewrite_certificate_chain(certificates: &[u8]) -> Result<(), BootstrapVerifyError> {
+    crate::rewrite_cert::verify_certificates(certificates)
 }
 
 /// Run the whole gate. Checks run in a fixed order so each failure reports
