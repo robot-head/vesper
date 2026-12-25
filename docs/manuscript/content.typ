@@ -6476,6 +6476,31 @@ $ upright("sev")(L, s) = cases(
 
 Suppressing a rule whose workspace severity is `"deny"` requires an explicit rationale attribute `@allow(lint_name, reason = "...")`; bare `@allow` attributes without `reason` are rejected under `correctness` so audit trails remain machine-queryable in code review.
 
+==== Named Checks <sec:vesper-lint-checks>
+
+A rule can hold named checks. A check is one detection under its rule, named after the `cargo clippy` lint it covers. Its findings carry the rule's code, and their messages end with the check's name. A check's name is written wherever a rule's name is, in `[lints.vesper]` and in `@allow`, `@warn`, and `@deny`:
+
+```toml
+[lints.vesper]
+tautological_or_identical_op = "warn"
+self_assignment = "deny"   # this check of L0601 only
+```
+
+A check has the severity of its rule unless something names the check. At one scope the check's own name wins over its rule's, and otherwise the innermost attribute decides. An opt-in check is `allow` until its own name turns it on: the severity of its rule or group does not enable it, although an `@allow` of the rule silences it. Where a check is denied by name, `@allow` of the check or of its rule requires a `reason`.
+
+#figure(
+  table(
+    columns: (0.5fr, 1.3fr, 3.2fr),
+    align: (left, left, left),
+    table.header([*Code*], [*Check*], [*Checked Condition*]),
+    [`L0601`], [`self_assignment`], [An assignment writes a name or field path back to itself.],
+    [`L0601`], [`erasing_op`], [An integer `*`, `*%`, `*|`, or `&` has a literal `0` operand, or `0` is divided by a value, so a result that exists is zero.],
+    [`L0601`], [`modulo_one`], [An integer remainder by the literal `1` or `-1`.],
+  ),
+  caption: [Named checks under the lint rules.],
+  kind: table,
+) <tab:lint-checks>
+
 ==== Compile-Graph Sugar Discovery and Automatic Template Inversion <sec:vesper-lint-sugar-fold>
 
 Because every Vesper `sugar` declaration (#link(<ch-6-sugar>)[Section 7.5]) lowers a fixed `PhraseSkeleton` slot into core syntax under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` without arbitrary WASI procedural execution, `vesper-lint` inverts `sugar` rules automatically. It detects verbose hand-written expansions and suggests their compact surface forms without hand-authored per-sugar lint passes.
