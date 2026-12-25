@@ -65,6 +65,7 @@ use @vesper/lsp-features::{
 };
 use @vesper/lsp-features::benchmark::benchmark_key;
 use @vesper/lsp-features::json::put_string as put_json_string;
+use @vesper/lsp-features::semantic_tokens::semantic_tokens;
 use @vesper/lsp-proof-run::run_benchmark;
 use @vesper/lsp-proof-run::source::{Lens, premise_title, title};
 use @vesper/lsp-proof-run::source_documents::{
@@ -100,7 +101,15 @@ use @vesper/serde::{Doc, Kind};
 use @vesper/span::Position;
 use @vesper/vsys::module_parse::reads_as_sys_module;
 use self::mirrors::{mirror_forget, mirror_pack, mirror_ready, mirror_set};
-use self::schema::{SchemaViews, blocks_edits, has_views, is_preview, no_views, schema_definition};
+use self::schema::{
+    SchemaViews,
+    blocks_edits,
+    has_views,
+    is_preview,
+    no_views,
+    register_adjacent_schema_view,
+    schema_definition,
+};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
@@ -265,6 +274,7 @@ struct Server {
     benchmark: BenchJob,
     refreshes: u64,
     method: ChunkSeq[u8],
+    dynamic_views: SchemaViews,
     client: Client,
 }
 
@@ -1196,6 +1206,7 @@ fn frame(
         hierarchical,
         last_benchmark,
         method,
+        dynamic_views,
         mirrors_lost,
         r#out,
         pending_action,
@@ -1262,14 +1273,16 @@ fn frame(
             _ => return refuse_request(inout s, in doc, in body, env, r, limits),
         }
         // Apply the preview policy before either live or buffered dispatch.
-        if has_views(in schema) {
+        if has_views(in schema) || has_views(in s.dynamic_views) {
             let td = get(in doc, in body, env.params, in "textDocument");
             let at = get(in doc, in body, td, in "uri");
             if kind_is(in doc, at, Kind::String) {
                 let mut uri = ChunkSeq::new[u8]();
                 decoded(in doc, in body, at, inout uri);
+                let in_static = is_preview(in schema, in uri.as_slice());
+                let in_dynamic = !in_static && is_preview(in s.dynamic_views, in uri.as_slice());
                 if method_is(in s.method.as_slice(), in "textDocument/definition")
-                    && is_preview(in schema, in uri.as_slice())
+                    && (in_static || in_dynamic)
                 {
                     let mut line: u32 = 0;
                     let mut character: u32 = 0;
@@ -1297,14 +1310,26 @@ fn frame(
                         return answer_null(inout s, in doc, in body, env, limits);
                     }
                     let cursor = Position { line, character };
-                    if !schema_definition(
-                        in schema,
-                        in s.snapshots,
-                        in preview_uri.as_slice(),
-                        in source.as_slice(),
-                        cursor,
-                        inout s.payload,
-                    ) {
+                    let resolved = if in_static {
+                        schema_definition(
+                            in schema,
+                            in s.snapshots,
+                            in preview_uri.as_slice(),
+                            in source.as_slice(),
+                            cursor,
+                            inout s.payload,
+                        )
+                    } else {
+                        schema_definition(
+                            in s.dynamic_views,
+                            in s.snapshots,
+                            in preview_uri.as_slice(),
+                            in source.as_slice(),
+                            cursor,
+                            inout s.payload,
+                        )
+                    };
+                    if !resolved {
                         return answer_null(inout s, in doc, in body, env, limits);
                     }
                     let id = token(in doc, env.id);
@@ -1318,7 +1343,9 @@ fn frame(
                     }
                     return Next::NextGo;
                 }
-                if blocks_edits(in schema, in uri.as_slice(), in s.method.as_slice()) {
+                if blocks_edits(in schema, in uri.as_slice(), in s.method.as_slice())
+                    || blocks_edits(in s.dynamic_views, in uri.as_slice(), in s.method.as_slice())
+                {
                     let mut words = ChunkSeq::new[u64]();
                     let mut pool = ChunkSeq::new[u8]();
                     array_result(in doc, in body, env, 0, inout words, inout pool);
@@ -1357,6 +1384,34 @@ fn frame(
                     return answer_json_result(inout s, env, limits, in s.payload.as_slice());
                 }
             }
+        }
+        if method_is(in s.method.as_slice(), in "textDocument/semanticTokens/full") {
+            let mut doc_uri = ChunkSeq::new[u8]();
+            let mut doc_src = ChunkSeq::new[u8]();
+            if lookup_text(
+                in s.snapshots,
+                in doc,
+                in body,
+                env.params,
+                inout doc_uri,
+                inout doc_src,
+            ) {
+                if let Option::Some(src) = String::from_utf8(in doc_src.as_slice()) {
+                    if let Option::Some(tokens) = semantic_tokens(in src.as_str()) {
+                        let id = token(in doc, env.id);
+                        if !preview_reply(
+                            inout s.r#out,
+                            in body[id.start..id.end],
+                            in tokens.as_slice(),
+                            limits,
+                        ) {
+                            return fail(inout s, in "LSP OutputLimit");
+                        }
+                        return Next::NextGo;
+                    }
+                }
+            }
+            return answer_null(inout s, in doc, in body, env, limits);
         }
         if method_is(in s.method.as_slice(), in "textDocument/definition")
             && env.id_tag == Id::Int
@@ -1561,6 +1616,7 @@ fn serve_stream(
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
+        dynamic_views: no_views(),
         client: no_client(native),
     };
     let mut cursor = Cursor { pos: 0 };
@@ -1708,6 +1764,7 @@ fn serve_live_with_views(
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
+        dynamic_views: no_views(),
         client,
     };
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
@@ -1763,6 +1820,32 @@ fn serve_live_with_views(
         let end = from +% read.len;
         start = start +% cursor.pos;
         let mut next = frame(in schema, inout s, inout doc, in pending[from..end], limits);
+        if s.client.native && method_is(in s.method.as_slice(), in "textDocument/didOpen") {
+            let open_parsed = parse_step(inout doc, in pending[from..end], limits);
+            if open_parsed.ok && open_parsed.env.kind == Envelope::Notification {
+                let td = get(
+                    in doc,
+                    in pending[from..end],
+                    open_parsed.env.params,
+                    in "textDocument",
+                );
+                let at = get(in doc, in pending[from..end], td, in "uri");
+                if kind_is(in doc, at, Kind::String) {
+                    let mut open_uri = ChunkSeq::new[u8]();
+                    decoded(in doc, in pending[from..end], at, inout open_uri);
+                    let mut open_src = ChunkSeq::new[u8]();
+                    if !is_preview(in schema, in open_uri.as_slice())
+                        && text_by_uri(in s.snapshots, in open_uri.as_slice(), inout open_src)
+                    {
+                        let _ = register_adjacent_schema_view(
+                            inout s.dynamic_views,
+                            in open_uri.as_slice(),
+                            in open_src.as_slice(),
+                        );
+                    }
+                }
+            }
+        }
         if !s.benchmark.source.is_empty() {
             next = finish_benchmark(inout s, limits);
         }
@@ -2024,5 +2107,20 @@ test {
                 in "\"\"",
                 in "Content-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":\"\",\"result\":null}",
             )
+    }
+
+    fn test_semantic_tokens_reply_frames_data() -> bool {
+        guard let Option::Some(tokens) = semantic_tokens(in "fn f() {}") else {
+            return false;
+        };
+        let mut dst = ChunkSeq::new[u8]();
+        let limits = default_limits();
+        if !preview_reply(inout dst, in "\"tok-1\"".as_bytes(), in tokens.as_slice(), limits) {
+            return false;
+        }
+        let prefix = "{\"data\":[";
+        tokens.len() >= prefix.len()
+            && tokens.as_slice()[0..prefix.len()].eq(in prefix.as_bytes())
+            && dst.len() > tokens.len()
     }
 }
