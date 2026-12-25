@@ -2552,16 +2552,22 @@ fn spill_slot(
     Option::Some(wrapping_u32(offset))
 }
 
-// The register among `held` whose value is read last, when that is after
-// `end`; UNASSIGNED when no value there outlives it. `holders` gives the value
-// last put in each register.
-fn latest_read_register(in reads: Slice[u64], in holders: Slice[u64], held: u32, end: u64) -> u8 {
+// The register of the wanted class among `held` whose value is read last,
+// when that is after `end`; UNASSIGNED when no value there outlives it.
+// `holders` gives the value last put in each register.
+fn latest_read_register(
+    in reads: Slice[u64],
+    in holders: Slice[u64],
+    held: u32,
+    floating: bool,
+    end: u64,
+) -> u8 {
     let mut latest = end;
     let mut found = UNASSIGNED;
     for code in 0..holders.len() {
         let reg = wrapping_u8(code);
         let holder = holders.try_get(code).unwrap_or(NO_VALUE);
-        if (held & register_bit(reg)) == 0 || holder == NO_VALUE {
+        if (held & register_bit(reg)) == 0 || holder == NO_VALUE || is_xmm(reg) != floating {
             continue;
         }
         let last = last_read(in reads, holder);
@@ -2830,22 +2836,25 @@ fn allocate(
         } else {
             register
         };
-        // With every XMM register taken, the value read last is the one to
-        // spill: a short-lived result then stays out of memory.
+        // With every register of the result's class taken, the value read last
+        // is the one to spill: a short-lived result then stays out of memory.
+        // A pair call's second result takes none, because it lands before the
+        // saved registers are restored.
         let register = if register == UNASSIGNED
             && spills
             && !windows_abi
-            && floating
             && result_live
             && !has_no_result(record.op)
             && !call
             && !fixed
             && !atomic
+            && record.op != CALL_HIGH
         {
             let victim = latest_read_register(
                 in reads.as_slice(),
                 in holders.as_slice(),
                 survivors & ~reserved,
+                floating,
                 end,
             );
             if victim != UNASSIGNED {
@@ -2874,7 +2883,7 @@ fn allocate(
             if result_live {
                 used = used | bit;
                 // A float argument's register is fixed by the convention.
-                let movable = floating && record.op != FLOAT_ARGUMENT;
+                let movable = record.op != FLOAT_ARGUMENT;
                 let _ = holders.try_set(
                     widen_u64(register),
                     if movable { value } else { NO_VALUE },
