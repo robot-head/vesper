@@ -6437,7 +6437,7 @@ To scale across bare-metal kernels, deterministic simulators, and application se
     [Probable logic bugs: tautological comparisons, empty ranges, inclusive length OOB, and non-progressing loops.],
     [`suspicious`],
     [`warn`],
-    [`L0301`, `L0602`, `L0605`–`L0606`, `L0631`],
+    [`L0301`, `L0602`, `L0605`–`L0606`, `L0631`, `L0641`–`L0642`],
     [Code whose operational meaning diverges from visual structure: float `==`, operator-precedence traps, dead handler clauses, and vacuous ghost specs.],
     [`substructural`],
     [`warn`],
@@ -6481,7 +6481,7 @@ Suppressing a rule whose workspace severity is `"deny"` requires an explicit rat
 
 ==== Named Checks <sec:vesper-lint-checks>
 
-A rule can hold named checks. A check is one detection under its rule, named after the `cargo clippy` lint it covers. Its findings carry the rule's code, and their messages end with the check's name. A check's name is written wherever a rule's name is, in `[lints.vesper]` and in `@allow`, `@warn`, and `@deny`:
+A rule can hold named checks. A check is one detection under its rule, named after the `cargo clippy` lint it covers or after what it detects. Its findings carry the rule's code, and their messages end with the check's name. A check's name is written wherever a rule's name is, in `[lints.vesper]` and in `@allow`, `@warn`, and `@deny`:
 
 ```toml
 [lints.vesper]
@@ -6603,7 +6603,7 @@ Porting `cargo clippy` wholesale into Vesper would duplicate checks already enfo
     [`await_holding_lock`, `future_not_send`],
     [Holding `MutexGuard` or IRQ masks across `.await` deadlocks or drops cancel safety.],
     [`@ lifo` stack guards (`E0315`), `Mode::Linear` frame rules (`E0402`), and `escrow`/`reap` (#link(<ch-fission>)[Chapter 6]).],
-    [`early_cancel_checkpoint` hoists `Cancel::check()?` before expensive linear acquisitions.],
+    [`L0641` flags loops and lock acquisitions ahead of the first `Cancel::check()`.],
     [`borrow_deref_ref`, `needless_pass_by_ref_mut`],
     [`&mut T` locks the entire struct, forcing split-struct workarounds.],
     [Disjoint `FieldTree` projections (`inout x.{a, b}`, `[T-CallProj]`, #link(<ch-4-3>)[Section 4.3]).],
@@ -6713,6 +6713,93 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
   caption: [Compile-graph sugar (`L05xx`) and curated Clippy-parity (`L06xx`) diagnostic catalog.],
   kind: table,
 ) <tab:vesper-clippy-catalog>
+
+==== Checks for Vesper's Own Forms <sec:vesper-lint-forms>
+
+Several rules also hold named checks for code that a form of the language writes more directly. A check marked `--fix` has a mechanical repair, which `vesper lint --fix` applies to a single source file; the rest are advice. Each of these checks is opt-in except `work_before_cancel_check` and `unredacted_sensitive_value`, which have the severity of their rules.
+
+#figure(
+  table(
+    columns: (0.5fr, 1.8fr, 3fr, 0.7fr),
+    align: (left, left, left, left),
+    table.header(
+      [*Code*],
+      [*Checks*],
+      [*Checked Condition*],
+      [*Repair*],
+    ),
+    [`L0102`],
+    [`entry_guard_refinement`],
+    [An entry guard on a scalar parameter is an `is` refinement of that parameter.],
+    [advice],
+    [`L0102`],
+    [`ungraded_resource_effect`],
+    [A straight-line function declares `Alloc` without an `@<= k` bound.],
+    [advice],
+    [`L0103`],
+    [`write_only_inout`],
+    [A private function only writes an `inout` struct, so the parameter can be `out` and its callers need no placeholder value.],
+    [advice],
+    [`L0103`],
+    [`colorless_callback`],
+    [A callback parameter with no effect row is only called, so the function can take a row variable `[e: eff]`.],
+    [advice],
+    [`L0205`],
+    [`rebuilt_variant`],
+    [`x = match x { .. }` rebuilds the variant it reads and can update it through `match inout`.],
+    [`--fix`],
+    [`L0205`],
+    [`reallocated_box`, `unmarked_fip`, `recursive_box_builder`],
+    [A box is taken apart and allocated again; a consuming function that rebuilds every variant can be `@fip`; a builder that recurses inside `Box::new` can fill a destination hole.],
+    [advice],
+    [`L0503`],
+    [`manual_any`, `manual_all`, `manual_max`, `unfolded_fmt_append`],
+    [A search loop is `any{..}` or `all{..}`; a running maximum is `max{..}`; a run of writes to a new sequence is `fmt{ new; .. }`.],
+    [advice],
+    [`L0606`],
+    [`captured_handler_state`],
+    [A handler clause assigns a captured local that `handle E state s = init` can hold.],
+    [advice],
+    [`L0612`],
+    [`single_pass_sequence`],
+    [A private function returns a sequence that every caller iterates once, which a `gen fn` can yield.],
+    [advice],
+    [`L0615`],
+    [`guarded_index`, `manual_total_index`, `needless_range_loop`, `push_in_loop`],
+    [A bounds guard or `try_get` of a scalar element is `s[?i]`; an index loop over a slice or sequence that only reads `s[i]` is `for x in s`, and one that writes `s[i]` is `for x in inout s`; a loop that pushes every element is `extend`.],
+    [`--fix`],
+    [`L0621`],
+    [`match_same_arms`, `comparison_range_chain`],
+    [Adjacent match arms with one body join with `|`; comparisons that test ranges match range patterns.],
+    [`--fix`],
+    [`L0621`],
+    [`copied_unchanged_fields`, `wrapper_only_for_traits`],
+    [A struct literal copies most fields from one value and can use `..base`; a one-field private struct carries only trait implementations that a named `model` can carry.],
+    [advice],
+    [`L0623`],
+    [`manual_widening_cast`, `manual_modular_cast`, `manual_saturating_operator`, `manual_saturating_cast`, `manual_complement`, `assign_op_pattern`],
+    [`widen_` and `wrapping_` calls, saturating calls, clamp-then-truncate, `x ^ MAX` and `p = p + d` are `:>`, `as%`, `+|`, `as|`, `~x` and `p += d`.],
+    [`--fix`],
+    [`L0631`],
+    [`contract_only_value`],
+    [A parameter read only by contracts and assertions can be `ghost`.],
+    [advice],
+    [`L0641`],
+    [`work_before_cancel_check`],
+    [A function that can be cancelled loops or takes a lock before its first `Cancel::check()`.],
+    [advice],
+    [`L0641`],
+    [`copied_io_buffer`],
+    [A function that can be cancelled copies a buffer only to hand it to I/O.],
+    [advice],
+    [`L0642`],
+    [`unredacted_sensitive_value`],
+    [A value named as a credential or as personal data reaches a writer or a log without redaction.],
+    [advice],
+  ),
+  caption: [Rules that report code a form of the language writes more directly.],
+  kind: table,
+) <tab:vesper-lint-forms>
 
 ==== End-to-End Autofix Showcase: Compile-Graph Sugar Folding and Idiomatic Repair <sec:vesper-lint-sugar-showcase>
 
