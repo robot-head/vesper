@@ -20,12 +20,19 @@ use @vesper/ast::{
     none,
     stmt_at,
 };
-use @vesper/ast::generators::STMT_EXPR;
+use @vesper/ast::generators::{EX_CLOSURE, STMT_EXPR};
 use @vesper/check-data::types::TyKind;
 use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
 use @vesper/front::Tokens;
+
+use @vesper-std/unicode::norm::is_nfc;
 use @vesper/lint::checks::CheckedRule;
-use @vesper/lint::pedantic::{PedanticContainer, PedanticTautology};
+use @vesper/lint::pedantic::{
+    PedanticContainer,
+    PedanticFlow,
+    PedanticRestriction,
+    PedanticTautology,
+};
 
 use self::check_syntax::{constant_of, names_item, same_pure_tree, unsigned_place};
 use self::idioms::{IdiomFinding, same_place_ast};
@@ -57,6 +64,7 @@ const MIN_GROUP: u64 = 3;
 // The longest extension a file name test is read for.
 const MAX_EXTENSION: u64 = 6;
 const DOT: u8 = 46;
+const LEFT_BRACE: u8 = 123;
 const QUOTE: u8 = 34;
 const DIGIT_0: u8 = 48;
 const U8_MAX: i64 = 255;
@@ -80,6 +88,8 @@ pub fn operator_pedantic(
         call_shapes(in ast, in world, in bytes, e, fi, inout r#out);
     } else if e.kind == EX_IF {
         contains_then_insert(in ast, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_LITERAL {
+        literal_form(in ast, in bytes, e, fi, inout r#out);
     }
 }
 
@@ -308,6 +318,65 @@ fn operator_grouping(
     }
 }
 
+// A string literal whose characters are not composed.
+fn literal_form(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if lit_at(in ast, e.a).kind != LIT_STRING
+        || e.start >= e.end
+        || widen_u64(e.end) > bytes.len()
+    {
+        return;
+    }
+    if !is_nfc(in bytes[widen_u64(e.start)..widen_u64(e.end)]) {
+        let slot = PedanticRestriction::UnicodeNotNfc;
+        report_expr(inout r#out, CheckedRule::Restriction, slot, fi, e);
+    }
+}
+
+// Whether the expression is a sequence with nothing in it yet.
+fn new_sequence(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, peeled(in ast, id));
+    let name = called_name(in ast, e);
+    name != none()
+        && (is_name(in ast, name, in "ChunkSeq::new")
+            || is_name(in ast, name, in "ChunkSeq::with_capacity"))
+}
+
+// `seq_stream(ChunkSeq::new())` and `for_each(inout s, |x| { .. })`.
+fn std_stream_calls(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    free: u32,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = argument_count(in ast, e);
+    if count == 1
+        && (names_item(in ast, free, in "seq_stream") || names_item(in ast, free, in "seq_source"))
+        && new_sequence(in ast, argument(in ast, e, 0))
+    {
+        container(inout r#out, PedanticContainer::IterOnEmptyCollections, fi, e);
+    } else if count == 2 && names_item(in ast, free, in "for_each") {
+        let visit = expr_at(in ast, argument(in ast, e, 1));
+        if visit.kind == EX_CLOSURE && visit.start < visit.end {
+            let body = expr_at(in ast, visit.e);
+            if body.kind == EX_BLOCK
+                && byte_at(in bytes, widen_u64(body.start)) == LEFT_BRACE
+                && list_len(in ast, body.a) != 0
+            {
+                let slot = PedanticFlow::NeedlessForEach;
+                report_expr(inout r#out, CheckedRule::RedundantFlow, slot, fi, e);
+            }
+        }
+    }
+}
+
 fn call_shapes(
     in ast: Ast,
     in world: LintWorld,
@@ -332,6 +401,7 @@ fn call_shapes(
     if free == none() {
         return;
     }
+    std_stream_calls(in ast, in bytes, e, free, fi, inout r#out);
     let text = lint_name_bytes(in ast, free);
     if names_item(in ast, free, in "ends_with") && count == 2 {
         extension_test(in ast, in bytes, e, argument(in ast, e, 1), fi, inout r#out);

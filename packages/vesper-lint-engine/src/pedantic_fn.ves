@@ -42,6 +42,7 @@ use @vesper/front::kinds::{k_dot, k_lower};
 use @vesper/front::lex::token_end;
 use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::pedantic::{
+    PedanticBounds,
     PedanticContainer,
     PedanticFlow,
     PedanticIgnored,
@@ -93,6 +94,8 @@ const SPACE: u8 = 32;
 const UNDERSCORE: u8 = 95;
 const DOT: u8 = 46;
 const LEFT_PAREN: u8 = 40;
+// A name written twice: where it is declared and where one call is lent it.
+const DECLARED_AND_LENT: u64 = 2;
 const SELF_LENGTH: u64 = 4;
 const TAB: u8 = 9;
 const CARRIAGE_RETURN: u8 = 13;
@@ -481,6 +484,59 @@ fn cast_everywhere(in ast: Ast, body: u32, name: u32) -> u64 {
     casts
 }
 
+// Whether the value is the name, or a view of it.
+fn views(in ast: Ast, value: u32, name: u32) -> bool {
+    let e = expr_at(in ast, value);
+    if e.kind == EX_NAME {
+        return same_name(in ast, e.a, name);
+    }
+    let viewed = is_method_call(in ast, e, in "as_slice")
+        || is_method_call(in ast, e, in "as_slice_mut");
+    if !viewed {
+        return false;
+    }
+    let receiver = expr_at(in ast, method_receiver(in ast, e));
+    receiver.kind == EX_NAME && same_name(in ast, receiver.a, name)
+}
+
+// Whether a short-circuiting consumer of streams is lent the name.
+fn lent_to_search(in ast: Ast, body: u32, name: u32) -> bool {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        let callee = called_name(in ast, e);
+        if callee == none() || argument_count(in ast, e) == 0 {
+            continue;
+        }
+        let searches = names_item(in ast, callee, in "find")
+            || names_item(in ast, callee, in "any_stream")
+            || names_item(in ast, callee, in "all_stream");
+        if searches && views(in ast, argument(in ast, e, 0), name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a `read_wait` is lent a view of the name.
+fn read_while_empty(in ast: Ast, body: u32, name: u32) -> bool {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        let callee = called_name(in ast, e);
+        if callee != none()
+            && names_item(in ast, callee, in "read_wait")
+            && argument_count(in ast, e) > 1
+            && views(in ast, argument(in ast, e, 1), name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn binding_uses(
     in ast: Ast,
     in tokens: Tokens,
@@ -515,6 +571,19 @@ fn binding_uses(
                 let slot = PedanticIgnored::CollectionIsNeverRead;
                 report(inout r#out, CheckedRule::IgnoredValue, slot, fi, start, end);
             }
+        }
+        if call_of(in ast, binding.value, in "counter")
+            && lent_to_search(in ast, f.body, binding.name)
+        {
+            let slot = PedanticBounds::MaybeInfiniteIter;
+            report(inout r#out, CheckedRule::EmptyBounds, slot, fi, start, end);
+        }
+        if new_collection(in ast, binding.value)
+            && name_tokens(in ast, in tokens, in bytes, f, binding.name) == DECLARED_AND_LENT
+            && read_while_empty(in ast, f.body, binding.name)
+        {
+            let slot = PedanticContainer::ReadZeroByteVec;
+            report(inout r#out, CheckedRule::ContainerMath, slot, fi, start, end);
         }
         if call_of(in ast, binding.value, in "peekable") {
             let used = name_uses(in ast, f.body, binding.name);

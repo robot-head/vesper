@@ -9,7 +9,9 @@ use @vesper/ast::{
     GenericNode,
     ImplNode,
     ItemNode,
+    EX_NAME,
     PAT_CONSTRUCTOR,
+    ParamNode,
     TYPE_NAMED,
     VariantNode,
     WhereNode,
@@ -20,8 +22,8 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
-use @vesper/ast::generators::{EX_MATCH, EX_STRUCT, PAT_WILD};
-use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/ast::generators::{EX_CLOSURE, EX_MATCH, EX_STRUCT, PAT_WILD};
+use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
 use @vesper/front::Tokens;
 use @vesper/front::kinds::{
     k_colon_colon,
@@ -35,7 +37,7 @@ use @vesper/front::kinds::{
 };
 use @vesper/front::lex::token_end;
 use @vesper/lint::checks::CheckedRule;
-use @vesper/lint::pedantic::{PedanticContainer, PedanticRestriction};
+use @vesper/lint::pedantic::{PedanticContainer, PedanticFlow, PedanticRestriction};
 
 use @vesper-std/arena::idx_from_raw;
 
@@ -45,13 +47,18 @@ use self::check_syntax::item_start;
 use self::idioms::{IdiomFinding, token_at, token_kind, tokens_start};
 use self::pedantic_util::{
     NO_FUNCTION,
+    argument_count,
     byte_at,
     ends_in,
     find_text,
     is_name,
+    method_name,
+    method_receiver,
     next_significant,
+    peeled,
     previous_significant,
     report,
+    report_expr,
     same_name,
     same_text_squeezed,
     starts_at,
@@ -628,14 +635,55 @@ fn writes_name(in ast: Ast, in bytes: Slice[u8], e: ExprNode) -> bool {
     end <= bytes.len() && bytes[start..end].eq(in name)
 }
 
+// Whether this module's inherent `impl`s declare `name` as a method that takes
+// only its receiver.
+fn receiver_only_method(in ast: Ast, in methods: Slice[Method], name: u32) -> bool {
+    let wanted = lint_name_bytes(in ast, name);
+    for method in methods {
+        let f = lint_fn_node(in ast, method.id);
+        let text = lint_name_bytes(in ast, f.name);
+        let own = text.as_slice()[item_start(in text.as_slice())..text.len()];
+        if list_len(in ast, f.params) == 1 && own.eq(in wanted.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// `|v| v.method()`, which the method's path says alone.
+fn method_closure(in ast: Ast, in methods: Slice[Method], e: ExprNode) -> bool {
+    if list_len(in ast, e.a) != 1 {
+        return false;
+    }
+    let body = expr_at(in ast, peeled(in ast, e.e));
+    let method = method_name(in ast, body);
+    if method == none() || argument_count(in ast, body) != 0 {
+        return false;
+    }
+    let receiver = expr_at(in ast, method_receiver(in ast, body));
+    let param = ast.params.get(idx_from_raw[ParamNode](list_at(in ast, e.a, 0)));
+    guard let Option::Some(only) = param else {
+        return false;
+    };
+    receiver.kind == EX_NAME
+        && same_name(in ast, receiver.a, only.name)
+        && receiver_only_method(in ast, in methods, method)
+}
+
 pub fn declared_expression_checks(
     in ast: Ast,
     in bytes: Slice[u8],
     in adts: ChunkSeq[AdtNode],
+    in methods: ChunkSeq[Method],
     e: ExprNode,
     fi: u64,
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
+    if e.kind == EX_CLOSURE && method_closure(in ast, in methods.as_slice(), e) {
+        let slot = PedanticFlow::RedundantClosureForMethodCalls;
+        report_expr(inout r#out, CheckedRule::RedundantFlow, slot, fi, e);
+        return;
+    }
     let start = widen_u64(e.start);
     let end = widen_u64(e.end);
     let slot = if e.kind == EX_STRUCT
