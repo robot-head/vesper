@@ -5061,6 +5061,8 @@ fn stamp_batch_header(
 }
 ```
 
+_Source values:_ the compiler checks the layout of a source `wire struct` and builds its values. A field of an explicit-endian type holds the integer of the same sign and width (a `u32be` field holds a `u32`, an `i64le` field an `i64`), and a `ByteArray[N]` or `ZeroPad[N]` field holds `()`. The byte order and the offsets are those of the declared layout, which no operation on a source value observes. The projections `view_wire` and `split_wire_mut` and the conversions `to_native`, `to_be` and `to_le` that the listing above uses are not implemented.
+
 === 16.3 Declarative `.vsys` Bindings, `ForeignVal[T]`, and Linear Foreign Handles
 <ch-15-3>
 C and Rust ABI bindings live in declarative *`.vsys` manifests* lowered directly into *Vesper Loom's Package Calculus* (#link(<ch-10>)[Chapter 11]), without imperative `build.rs` scripts or `bindgen` macros:

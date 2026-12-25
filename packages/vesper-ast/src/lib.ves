@@ -2722,6 +2722,86 @@ pub fn ast_rows(in source: Str) -> ChunkSeq[u64] {
     r
 }
 
+// The field types only a `wire struct` writes: the byte arrays, and the
+// explicit-endian integers.
+const WIRE_BYTE_ARRAY: Str = "ByteArray";
+const WIRE_ZERO_PAD: Str = "ZeroPad";
+
+// The integer a value of the explicit-endian type `sym` is: the one of the
+// same sign and width, the byte order being one of its layout only.
+pub fn wire_integer_carrier(in a: Ast, sym: u32) -> Option[Str] {
+    if symbol_eq(in a, sym, in "u16le") || symbol_eq(in a, sym, in "u16be") {
+        Option::Some("u16")
+    } else if symbol_eq(in a, sym, in "u32le") || symbol_eq(in a, sym, in "u32be") {
+        Option::Some("u32")
+    } else if symbol_eq(in a, sym, in "u64le") || symbol_eq(in a, sym, in "u64be") {
+        Option::Some("u64")
+    } else if symbol_eq(in a, sym, in "i16le") || symbol_eq(in a, sym, in "i16be") {
+        Option::Some("i16")
+    } else if symbol_eq(in a, sym, in "i32le") || symbol_eq(in a, sym, in "i32be") {
+        Option::Some("i32")
+    } else if symbol_eq(in a, sym, in "i64le") || symbol_eq(in a, sym, in "i64be") {
+        Option::Some("i64")
+    } else {
+        Option::None
+    }
+}
+
+// Whether `sym` names `ByteArray[N]` or `ZeroPad[N]`, whose value is `()`.
+pub fn is_wire_bytes(in a: Ast, sym: u32) -> bool {
+    symbol_eq(in a, sym, in WIRE_BYTE_ARRAY) || symbol_eq(in a, sym, in WIRE_ZERO_PAD)
+}
+
+// Makes each `wire struct` of `a` the plain struct of its values, each field
+// having the type of its value, for a compiler stage that reads the module
+// without the tensor lowering.
+pub fn lower_wire_fields(inout a: Ast) {
+    for k in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(k) else {
+            continue;
+        };
+        if !adt.wire {
+            continue;
+        }
+        for v in 0..list_len(in a, adt.variants) {
+            let at = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
+            let Option::Some(variant) = a.variants.get(at) else {
+                continue;
+            };
+            for f in 0..list_len(in a, variant.fields) {
+                lower_wire_field(inout a, list_at(in a, variant.fields, f));
+            }
+        }
+        // The typed world takes a `wire` declaration for a module still to be
+        // lowered.
+        let mut plain = adt;
+        plain.wire = false;
+        let _ = a.adts.set(idx_from_raw[AdtNode](wrapping_u32(k)), plain);
+    }
+}
+
+fn lower_wire_field(inout a: Ast, id: u32) {
+    let at = idx_from_raw[FieldNode](id);
+    let Option::Some(field) = a.fields.get(at) else {
+        return;
+    };
+    let ty = type_at(in a, field.ty);
+    if ty.kind != TYPE_NAMED {
+        return;
+    }
+    let value = if is_wire_bytes(in a, ty.a) {
+        TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 }
+    } else {
+        let Option::Some(carrier) = wire_integer_carrier(in a, ty.a) else {
+            return;
+        };
+        let name = a.names.intern(in carrier).id();
+        TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }
+    };
+    // In place: the checker reads every type node, referenced or not.
+    let _ = a.types.set(idx_from_raw[TypeNode](field.ty), value);
+}
+
 test {
     fn test_nested_list_builders_keep_order_and_recycle_empty_buffers() -> bool {
         let mut ast = ast_new();
