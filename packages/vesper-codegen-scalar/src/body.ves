@@ -1028,7 +1028,7 @@ pub const INST_CLOSURE_CALL: u64 = 143;
 // closure's `INST_CLOSURE_CALL` words.
 pub const INST_DISPATCH: u64 = 163;
 // A call of a vtable stub expanded for a method's handled effect (§7.3).
-pub const INST_DYN_DISPATCH: u64 = 170;
+pub const INST_DYN_DISPATCH: u64 = 175;
 // How `INST_DYN_DISPATCH` binds a method's `self`: the address of the boxed
 // value, a copy of it in fresh storage, or the loaded scalar.
 const SELF_ADDRESS: u64 = 0;
@@ -1175,7 +1175,7 @@ pub const INST_WRITE_FIELD: u64 = 37;
 // A compound assignment of a scalar field of a parameter or local: the
 // local, `WOP_*`, the value's read kind, the field's kind and lane, the
 // statement's kind, the field offsets, then a `WOP_CHECKED` write's words.
-pub const INST_FIELD_OP: u64 = 170;
+pub const INST_FIELD_OP: u64 = 176;
 // `INST_WRITE_FIELD`'s word saying whether the write first frees the
 // sequence handle the field held (`drop_replaced`).
 pub const WRITE_KEEP_OLD: u64 = 0;
@@ -1488,6 +1488,10 @@ pub const ARG_PLACE: u64 = 2;
 // lent `inout` (#2653), or a struct handed on `sink`. Its value joins
 // `ops` as an `in` argument's does, then the size copied.
 pub const ARG_COPY: u64 = 3;
+// A fixed array element lent `inout` by an index that names no field
+// (`body_element_loan`): the index, the local, its path's field offsets
+// and the element's stride, whose address the callee takes.
+pub const ARG_ELEMENT: u64 = 4;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
@@ -14268,7 +14272,8 @@ impl Gen {
     // The arguments of a direct call with `inout` scalar locals (#2563),
     // after the argument count: `[ARG_IN, kind]` for an `in` argument
     // (whose value joins `ops`), `[ARG_INOUT, local, lane]` for a local
-    // lent `inout` (`Codegen::address`, restored after the call).
+    // lent `inout` (`Codegen::address`, restored after the call), or one of
+    // the other `ARG_*` forms.
     fn body_inout_args(
         inout self,
         in h: Header,
@@ -14326,6 +14331,9 @@ impl Gen {
             let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
             let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
             if root == 0 {
+                if self.body_element_loan(in h, at, inout extra) {
+                    return true;
+                }
                 if !self.body_operand(in h, inc(at), inout ops) {
                     return false;
                 }
@@ -14376,6 +14384,71 @@ impl Gen {
         } else {
             return false;
         }
+        true
+    }
+
+    // `f(inout a[i])` of a fixed array: the argument at `at` names no place,
+    // only the element's value, the `Index` of a `Read` of `a` or of a field
+    // path of it. The callee takes the element's own address, so what it
+    // writes stays written when it fails. `Index` has checked the bounds.
+    // Writes `[ARG_ELEMENT, index, local, path offsets, stride]`, or nothing
+    // and returns false for any other value.
+    fn body_element_loan(inout self, in h: Header, at: u64, inout extra: ChunkSeq[u64]) -> bool {
+        let f = self.program.function(self.fi);
+        let element_at = self.table_def(f, self.program.op(inc(at)));
+        if element_at == NONE64 || self.program.inst(element_at).op != Op::Index {
+            return false;
+        }
+        let element = self.program.inst(element_at);
+        let read_at = self.table_def(f, self.program.op(element.a));
+        if read_at == NONE64 {
+            return false;
+        }
+        let read = self.program.inst(read_at);
+        if read.op != Op::Read || self.program.op(add(read.a, READ_PROJECTIONS)) != 0 {
+            return false;
+        }
+        let l = self.body_local(in h, self.program.op(read.a));
+        if l == NONE64 || self.split_of(l) != NONE64 {
+            return false;
+        }
+        let index = self.body_value(in h, self.program.op(inc(element.a)));
+        if index == NONE64 {
+            return false;
+        }
+        let index_ty = n32(u64_at(in h.vty, index));
+        if self.body_lane(index_ty) != LANE_I64 || self.body_kind(index_ty) != 0 {
+            return false;
+        }
+        let path_id = self.program.op(inc(read.a));
+        let mut array_ty = self.body_local_type(in h, l);
+        for k in 0..self.program.path(path_id).n {
+            let (next, _) = self.body_field_step(array_ty, self.program.path_name(path_id, k));
+            if next == NONE32 {
+                return false;
+            }
+            array_ty = next;
+        }
+        let mut len: u64 = 0;
+        let mut lane: u64 = 0;
+        let mut stride: u64 = 0;
+        if !self.array_elements(array_ty, inout len, inout lane, inout stride) {
+            return false;
+        }
+        // The callee loads and stores a whole scalar, so the element must
+        // fill its slot: a narrower or product element is not lent this way.
+        let element_lane = self.body_lane(element.ty);
+        let filled = (element_lane == LANE_I64 || element_lane == LANE_F64) && stride == WORD_BYTES;
+        if !filled || element_lane != lane {
+            return false;
+        }
+        extra.push(ARG_ELEMENT);
+        extra.push(index);
+        extra.push(l);
+        if !self.body_path_offsets(self.body_local_type(in h, l), path_id, inout extra) {
+            return false;
+        }
+        extra.push(stride);
         true
     }
 
