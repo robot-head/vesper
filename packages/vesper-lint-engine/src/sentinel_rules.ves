@@ -1,0 +1,341 @@
+// L0607 `adhoc_sentinel_protocol` and L0634 `unexplained_magic_literal`.
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    FnNode,
+    LIT_INT,
+    LIT_WIDE_INT,
+    TYPE_NAMED,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    type_at,
+};
+use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
+
+use self::check_support::{EX_INDEX, EX_LOOP, EX_MATCH, EX_RETURN, PAIR_SECOND, PAIR_WORDS};
+use self::idioms::{IdiomFinding, add_finding, ast_symbol_is, expression_walk};
+
+/// The code numbers of the two rules.
+pub const ADHOC_SENTINEL: u64 = 607;
+pub const MAGIC_LITERAL: u64 = 634;
+
+// A constant is a function named `const$NAME`, behind its package and module
+// in a package graph.
+const CONST_PREFIX: Str = "const$";
+const CONST_PREFIX_INFIX: Str = "__const$";
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_MINUS: u8 = 45;
+const ASCII_SPACE: u8 = 32;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_B: u8 = 98;
+const ASCII_LOWER_O: u8 = 111;
+const ASCII_LOWER_X: u8 = 120;
+// The radices L0634 leaves unnamed; 0, 1 and 2 are single digits.
+const DECIMAL_RADIX: u64 = 10;
+const HEX_RADIX: u64 = 16;
+// The greatest value of each unsigned kind.
+const U8_MAX: u64 = 255;
+const U16_MAX: u64 = 65535;
+const U32_MAX: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+
+pub fn sentinel_message(item: IdiomFinding) -> Str {
+    if item.code == ADHOC_SENTINEL {
+        "a reserved integer answers \"none\" here; return Option"
+    } else {
+        "unnamed number; bind it to a `const`"
+    }
+}
+
+/// The findings of both rules in the body of function `fi`.
+pub fn sentinel_findings(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let name = lint_name_bytes(in ast, f.name);
+    if is_constant(in name.as_slice()) {
+        return;
+    }
+    adhoc_sentinel(in ast, f, fi, inout r#out);
+    magic_literals(in ast, in bytes, f, fi, inout r#out);
+}
+
+fn is_constant(in name: Slice[u8]) -> bool {
+    starts_at(in name, 0, in CONST_PREFIX.as_bytes()) || contains_infix(in name)
+}
+
+fn starts_at(in text: Slice[u8], at: u64, in prefix: Slice[u8]) -> bool {
+    if at +% prefix.len() > text.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.try_get(at +% i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_infix(in name: Slice[u8]) -> bool {
+    let infix = CONST_PREFIX_INFIX.as_bytes();
+    for i in 0..name.len() {
+        if starts_at(in name, i, in infix) {
+            return true;
+        }
+    }
+    false
+}
+
+// ----- L0607 -------------------------------------------------------------------
+
+// The value a function of result type `ty` would reserve: the greatest of an
+// unsigned kind, or -1 of a signed one.
+copy struct Reserved {
+    signed: bool,
+    max: u64,
+}
+
+fn unsigned(max: u64) -> Option[Reserved] {
+    Option::Some(Reserved { signed: false, max })
+}
+
+fn reserved_of(in ast: Ast, ty: u32) -> Option[Reserved] {
+    if ty == none() {
+        return Option::None;
+    }
+    let node = type_at(in ast, ty);
+    if node.kind != TYPE_NAMED {
+        return Option::None;
+    }
+    if ast_symbol_is(in ast, node.a, in "u8") {
+        unsigned(U8_MAX)
+    } else if ast_symbol_is(in ast, node.a, in "u16") {
+        unsigned(U16_MAX)
+    } else if ast_symbol_is(in ast, node.a, in "u32") {
+        unsigned(U32_MAX)
+    } else if ast_symbol_is(in ast, node.a, in "u64") || ast_symbol_is(in ast, node.a, in "usize") {
+        unsigned(U64_MAX)
+    } else if ast_symbol_is(in ast, node.a, in "i8")
+        || ast_symbol_is(in ast, node.a, in "i16")
+        || ast_symbol_is(in ast, node.a, in "i32")
+        || ast_symbol_is(in ast, node.a, in "i64")
+        || ast_symbol_is(in ast, node.a, in "isize")
+    {
+        Option::Some(Reserved { signed: true, max: 0 })
+    } else {
+        Option::None
+    }
+}
+
+fn is_reserved_literal(in ast: Ast, id: u32, reserved: Reserved) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in ast, e.a);
+    if lit.kind != LIT_INT || lit.hi != 0 {
+        return false;
+    }
+    if reserved.signed {
+        lit.neg && lit.bits == 1
+    } else {
+        !lit.neg && lit.bits == reserved.max
+    }
+}
+
+// A constant is written in capitals, so only such a name is looked up: among
+// the module's `const` declarations, then among the `const$NAME` functions a
+// package graph binds them as.
+fn names_reserved_constant(in ast: Ast, sym: u32, reserved: Reserved) -> bool {
+    let name = lint_name_bytes(in ast, sym);
+    let first = name.try_get(0).unwrap_or(ASCII_SPACE);
+    if first < ASCII_UPPER_A || first > ASCII_UPPER_Z {
+        return false;
+    }
+    for i in 0..ast.constants.len() {
+        if let Option::Some(constant) = ast.constants.try_get(i) {
+            let declared = lint_name_bytes(in ast, constant.name);
+            if declared.len() == name.len()
+                && starts_at(in declared.as_slice(), 0, in name.as_slice())
+            {
+                return is_reserved_literal(in ast, constant.initializer, reserved);
+            }
+        }
+    }
+    for i in 0..ast.fns.len() {
+        let f = lint_fn_node(in ast, wrapping_u32(i));
+        if f.body == none() {
+            continue;
+        }
+        let full = lint_name_bytes(in ast, f.name);
+        if !constant_is(in full.as_slice(), in name.as_slice()) {
+            continue;
+        }
+        let mut body = f.body;
+        let outer = expr_at(in ast, body);
+        if outer.kind == EX_BLOCK && list_len(in ast, outer.a) == 0 && outer.b != none() {
+            body = outer.b;
+        }
+        return is_reserved_literal(in ast, body, reserved);
+    }
+    false
+}
+
+// Whether `full` is the function of the constant `name`.
+fn constant_is(in full: Slice[u8], in name: Slice[u8]) -> bool {
+    let prefix = CONST_PREFIX.as_bytes();
+    let tail = prefix.len() +% name.len();
+    if full.len() < tail {
+        return false;
+    }
+    let at = full.len() -% tail;
+    starts_at(in full, at, in prefix) && starts_at(in full, at +% prefix.len(), in name)
+}
+
+// Reports a function that answers the reserved value on one path and
+// something else on another.
+fn adhoc_sentinel(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let Option::Some(reserved) = reserved_of(in ast, f.result) else {
+        return;
+    };
+    // The expressions that give the function its value.
+    let mut values = ChunkSeq::new[u32]();
+    values.push(f.body);
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_RETURN && e.a != none() {
+            values.push(e.a);
+        }
+    }
+    let mut found = none();
+    let mut other = false;
+    while let Option::Some(id) = values.pop() {
+        if id == none() {
+            continue;
+        }
+        let e = expr_at(in ast, id);
+        if e.kind == EX_BLOCK {
+            values.push(e.b);
+        } else if e.kind == EX_IF {
+            values.push(e.b);
+            values.push(e.c);
+        } else if e.kind == EX_MATCH {
+            for i in 0..list_len(in ast, e.b) / PAIR_WORDS {
+                values.push(list_at(in ast, e.b, (i *% PAIR_WORDS) +% PAIR_SECOND));
+            }
+        } else if e.kind == EX_RETURN || e.kind == EX_LOOP {
+            // Its values are the returns, which the walk above collected.
+        } else if is_reserved_literal(in ast, id, reserved)
+            || (e.kind == EX_NAME && names_reserved_constant(in ast, e.a, reserved))
+        {
+            found = id;
+        } else {
+            other = true;
+        }
+    }
+    if found != none() && other {
+        let e = expr_at(in ast, found);
+        add_finding(inout r#out, ADHOC_SENTINEL, fi, widen_u64(e.start), widen_u64(e.end), 0);
+    }
+}
+
+// ----- L0634 -------------------------------------------------------------------
+
+fn is_shift(in ast: Ast, operator: u32) -> bool {
+    ast_symbol_is(in ast, operator, in "<<")
+        || ast_symbol_is(in ast, operator, in ">>")
+        || ast_symbol_is(in ast, operator, in "<<%")
+        || ast_symbol_is(in ast, operator, in ">>%")
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= ASCII_ZERO && byte <= ASCII_NINE
+}
+
+// Whether the literal written at `start..end` has more than one digit, or a
+// radix prefix.
+fn written_long(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let mut at = start;
+    while at < end {
+        let byte = bytes.try_get(at).unwrap_or(ASCII_ZERO);
+        if byte != ASCII_MINUS && byte != ASCII_SPACE {
+            break;
+        }
+        at = at +% 1;
+    }
+    if at +% 1 >= end || !is_digit(bytes.try_get(at).unwrap_or(ASCII_SPACE)) {
+        return false;
+    }
+    let second = bytes.try_get(at +% 1).unwrap_or(ASCII_SPACE);
+    is_digit(second)
+        || second == ASCII_UNDERSCORE
+        || second == ASCII_LOWER_X
+        || second == ASCII_LOWER_O
+        || second == ASCII_LOWER_B
+}
+
+fn magic_literals(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut candidates = ChunkSeq::new[u32]();
+    // Shift amounts and constant indices say what they are where they stand.
+    let mut exempt = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_BINARY && is_shift(in ast, e.a) {
+            exempt.push(e.c);
+        } else if e.kind == EX_INDEX {
+            exempt.push(e.b);
+        } else if e.kind == EX_LITERAL {
+            let lit = lit_at(in ast, e.a);
+            let radix = !lit.neg
+                && (lit.bits == DECIMAL_RADIX || lit.bits == HEX_RADIX)
+                && lit.hi == 0;
+            if (lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT)
+                && !radix
+                && e.start < e.end
+                && written_long(in bytes, widen_u64(e.start), widen_u64(e.end))
+            {
+                candidates.push(id);
+            }
+        }
+    }
+    for i in 0..candidates.len() {
+        let id = candidates.try_get(i).unwrap_or(none());
+        if holds(in exempt, id) {
+            continue;
+        }
+        let e = expr_at(in ast, id);
+        add_finding(inout r#out, MAGIC_LITERAL, fi, widen_u64(e.start), widen_u64(e.end), 0);
+    }
+}
+
+fn holds(in ids: ChunkSeq[u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids.try_get(i) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
+}
