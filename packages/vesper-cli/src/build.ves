@@ -199,7 +199,7 @@ use @vesper/port-builder::steps::{
     request_step_shared,
     request_step_tensor,
 };
-use @vesper/stage2-native::{entry_object, hosted_target};
+use @vesper/stage2-native::{SHARED_UNSUPPORTED, entry_object, hosted_target};
 use @vesper/stage2::loader::discovered_vsys_paths;
 use self::bridge_inspect::inspect_archive;
 use self::embedded::{bridge_linux_script, bridge_linux_source};
@@ -2372,8 +2372,10 @@ pub fn build_single(
 
 // Regions are built-in handlers, not user-defined effect clauses. Use the
 // same layout-aware backend as hosted object emission, while keeping the
-// executable's front checks, target selection and normal linker.
-fn region_object(in root: Slice[u8], in object: Slice[u8], target: u8) -> Built eff [Ffi[StdFs]] {
+// executable's front checks, target selection and normal linker. The flag
+// beside the result tells that the backend refused the program for `Shared`.
+fn region_object(in root: Slice[u8], in object: Slice[u8], target: u8) -> (Built, bool)
+    eff [Ffi[StdFs]] {
     let mut bytes = ChunkSeq::new[u8]();
     if let Option::Some(dir) = String::from_utf8(in root) {
         if let Option::Some(path) = String::from_utf8(in object) {
@@ -2386,20 +2388,22 @@ fn region_object(in root: Slice[u8], in object: Slice[u8], target: u8) -> Built 
             );
             if code == 0 && size != 0 && size == bytes.len() {
                 let wrote = rewrite_request(in object, in bytes.as_slice());
-                return Built {
+                let built = Built {
                     reason: if wrote { OBJECT_BUILT } else { STEP_IO },
                     error: ChunkSeq::new[u8](),
                 };
+                return (built, false);
             }
             let sidecar = beside(in object, in DIAGNOSTIC_SUFFIX);
             let message = parked_text(in sidecar.as_slice());
             remove_quietly(in sidecar.as_slice());
             if !message.is_empty() {
-                return Built { reason: OBJECT_FAILED, error: message };
+                let refused = Built { reason: OBJECT_FAILED, error: message };
+                return (refused, code == SHARED_UNSUPPORTED);
             }
         }
     }
-    Built { reason: OBJECT_FAILED, error: str_bytes(in ENTRY_FAILED) }
+    (Built { reason: OBJECT_FAILED, error: str_bytes(in ENTRY_FAILED) }, false)
 }
 
 // The executable of the package at `root` for the parsed options `o`
@@ -2544,9 +2548,27 @@ fn build_executable(
     } else {
         Option::None
     };
+    let mut by_region_backend = hosted.is_some();
     let (built, origin) = match hosted {
-        Option::Some(target) =>
-            (region_object(in root, in object.as_slice(), target), ChunkSeq::new[u8]()),
+        Option::Some(target) => {
+            let (region, shared_refused) = region_object(in root, in object.as_slice(), target);
+            if shared_refused {
+                // The module backend has `Shared`. It compiles the program if
+                // no region code is left for it to take.
+                let (module, origin) = object_from_request_with_origin(
+                    in object.as_slice(),
+                    inout stats,
+                );
+                if module.reason == OBJECT_BUILT {
+                    by_region_backend = false;
+                    (module, origin)
+                } else {
+                    (region, ChunkSeq::new[u8]())
+                }
+            } else {
+                (region, ChunkSeq::new[u8]())
+            }
+        },
         Option::None => object_from_request_with_origin(in object.as_slice(), inout stats),
     };
     end_codegen_progress(inout ui, progress);
@@ -2573,7 +2595,7 @@ fn build_executable(
         return error(in built.error.as_slice());
     }
     // Only the module backend reports per-function codegen statistics.
-    if hosted.is_none() {
+    if !by_region_backend {
         build_codegen_metrics(inout ui, in stats);
     }
     build_file_size(inout ui, Event::BuildVizCodegen, in object.as_slice(), in "object bytes");
