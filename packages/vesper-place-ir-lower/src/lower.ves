@@ -145,6 +145,7 @@ use self::scalar_abort::{
     scalar_abort_for,
     scalar_abort_row,
 };
+use self::specialize::copy_field_captures;
 
 use self::recursive_state::{
     RecursiveFrames,
@@ -1797,6 +1798,9 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     }
     if kind == X_ASSIGN {
         let target = l.ast.ex(ex.b);
+        if is_element_write_op(in l, n32(ex.a)) && is_nested_array_target(in l, ex.b) {
+            return nested_array_assign(inout l, ex);
+        }
         if target.kind == X_INDEX && array_type(in l, l.ast.ex(target.a)) != NONE32 {
             let mut check_syms = take_vector[u32](inout l.ctx.types.work.ids);
             let root = place(inout l, target.a, inout check_syms, false);
@@ -2419,6 +2423,24 @@ fn is_nested_array_target(in l: L, target_id: u64) -> bool {
     }
 }
 
+// Whether `op` already spells an element write (`[]=`): the checker rewrites
+// `a[i] op= v` to the array place `a` and the pair `(i, v)` before a native
+// build lowers it.
+fn is_element_write_op(in l: L, op: u32) -> bool {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name_bytes(in l, op, inout text);
+    let prefix = ARRAY_WRITE_PREFIX.as_bytes();
+    if text.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
 fn format_place_display(inout l: L, root: u32, in syms: ChunkSeq[u32]) -> u32 {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if root != NONE32 {
@@ -2489,7 +2511,8 @@ fn rmw_nested_array(
     let step_id = steps.try_get(step_idx).unwrap_or(NONE64);
     let step_ex = l.ast.ex(step_id);
     let idx_val = u32_at(in eval_indices, step_idx);
-    if step_idx == 0 {
+    // A rewritten write's pair goes into the innermost element itself.
+    if step_idx == 0 && !is_element_write_op(in l, assign_op) {
         let mut op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         op_text.extend(in ARRAY_WRITE_PREFIX.as_bytes());
         name_bytes(in l, assign_op, inout op_text);
@@ -2509,33 +2532,34 @@ fn rmw_nested_array(
     }
     let base_ex = l.ast.ex(step_ex.a);
     let base_path = l.program.add_path(in base_syms);
-    let base_val = read(inout l, base_name, base_path, TyPass::In, 0, 0, base_ex.s0, base_ex.s1);
+    // Array elements are `copy` (`E0311`), so the element is taken from a
+    // value of the base: a borrow of a `copy` value lasts to the end of its
+    // block and would overlap the write back.
+    let base_val = read(inout l, base_name, base_path, TyPass::Sink, 0, 0, base_ex.s0, base_ex.s1);
     let elem_ty = span_type(in l, step_ex.s0, step_ex.s1);
     let idx_ops = l.operands.len();
     put(inout l, w(base_val), Tag::Value);
     put(inout l, w(idx_val), Tag::Value);
-    let elem_val = emit_at(inout l, Op::Index, idx_ops, step_ex.s0, step_ex.s1, elem_ty);
+    // The checker records an index that can fail on the whole assignment, so
+    // the read carries that span and a native build raises there, not traps.
+    let elem_val = emit_at(inout l, Op::Index, idx_ops, ex.s0, ex.s1, elem_ty);
     let number = fresh(inout l);
     let tmp_name = slot_name(inout l, NESTED_ARRAY_TMP_PREFIX, number, NONE32, "");
     set_local(inout l, tmp_name, elem_ty);
     bind_slot(inout l, tmp_name, elem_val, step_ex.s0, step_ex.s1, l.ctx.types.unit);
-    let mut next_idx = step_idx -% 1;
+    let mut next_idx = step_idx;
     let mut next_syms = take_vector[u32](inout l.ctx.types.work.ids);
-    let mut leaf_is_field = false;
-    loop {
+    let mut writes_here = step_idx == 0;
+    while !writes_here {
+        next_idx = next_idx -% 1;
         let next_ex = l.ast.ex(steps.try_get(next_idx).unwrap_or(NONE64));
-        if next_ex.kind == X_FIELD {
-            next_syms.push(n32(next_ex.b));
-            if next_idx == 0 {
-                leaf_is_field = true;
-                break;
-            }
-            next_idx = next_idx -% 1;
-        } else {
+        if next_ex.kind != X_FIELD {
             break;
         }
+        next_syms.push(n32(next_ex.b));
+        writes_here = next_idx == 0;
     }
-    if leaf_is_field {
+    if writes_here {
         let display = format_place_display(inout l, tmp_name, in next_syms);
         let ops_start = l.operands.len();
         put(inout l, w(display), Tag::Name);
@@ -2558,7 +2582,7 @@ fn rmw_nested_array(
     return_vector[u32](inout l.ctx.types.work.ids, sink next_syms);
     let empty_syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let empty_path = l.program.add_path(in empty_syms);
-    let updated = read(inout l, tmp_name, empty_path, TyPass::In, 0, 0, step_ex.s0, step_ex.s1);
+    let updated = read(inout l, tmp_name, empty_path, TyPass::Sink, 0, 0, step_ex.s0, step_ex.s1);
     let mut plain_op_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     plain_op_text.extend(in ARRAY_WRITE_OP.as_bytes());
     let plain_op = intern_bytes(inout l, in plain_op_text);
@@ -5558,8 +5582,20 @@ pub fn shadowed_at(in l: L, in nodes: ChunkSeq[u64], name: u32, at: u64) -> bool
 // and `inout` arguments and receivers (any nested closure included), leaving
 // out the writes to names the body binds itself (`shadowed_at`).
 pub fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
+    written_roots(inout l, ex.c, true)
+}
+
+// Every root name an expression under `root` writes, the names `root` binds
+// among them.
+pub fn all_written_names(inout l: L, root: u64) -> ChunkSeq[u32] {
+    written_roots(inout l, root, false)
+}
+
+// The root names written under `root`; with `free_only`, without the writes to
+// names bound under it.
+fn written_roots(inout l: L, root: u64, free_only: bool) -> ChunkSeq[u32] {
     let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let nodes = match expression_nodes(in l.ast, ex.c) {
+    let nodes = match expression_nodes(in l.ast, root) {
         Option::Some(found) => found,
         Option::None => return written,
     };
@@ -5574,7 +5610,7 @@ pub fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
         }
         for j in 0..roots.len() {
             let name = u32_at(in roots, j);
-            if !shadowed_at(in l, in nodes, name, node.s0) {
+            if !free_only || !shadowed_at(in l, in nodes, name, node.s0) {
                 written.push(name);
             }
         }
@@ -9224,6 +9260,7 @@ fn lower_defined_fn(inout l: L, index: u64) {
 }
 
 pub fn lower_all(inout l: L) {
+    copy_field_captures(inout l);
     let _ = lower_range(inout l, 0, NONE64);
 }
 

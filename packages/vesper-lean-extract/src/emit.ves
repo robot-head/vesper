@@ -26,7 +26,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{BlockRow, InstRow, Program};
-use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper/place-ir::codes::{LITERAL_BODY_WORDS, Lit, Op, PATTERN_HEAD_WORDS, Pat, Term};
 use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW, CARRIER_SECOND};
 use self::arithmetic::{
     decide,
@@ -150,6 +150,7 @@ use self::tm::{
     CLASS_SCAN_ARITY,
     binary,
     class_scan,
+    empty,
     gapp1,
     gapp2,
     gapp3,
@@ -158,7 +159,9 @@ use self::tm::{
     ite,
     nat_u64 as term_nat,
     project_fixed,
+    range_test,
     unit as term_unit,
+    within,
 };
 use self::ty::{emit_ty, primitive, spells, ty_check};
 
@@ -167,6 +170,8 @@ pub const BYTE_STRING_REFUSAL: Str = "byte strings are unsupported in Lean extra
 pub const BYTE_STRING_PATTERN_REFUSAL: Str = "byte string pattern";
 // The name of a branch's condition hypothesis, which no source name spells.
 const BRANCH_HYPOTHESIS: Str = "_$branch";
+// The names a range test binds, before their index.
+const RANGE_VALUE: Str = "$range";
 // The hypothesis that a measured loop's invariant holds.
 const INVARIANT_HYPOTHESIS: Str = "_$invariant";
 // Marks the `partial` copy of a measured loop's header.
@@ -1346,19 +1351,110 @@ fn box_pattern(in builder: B, in env: X, i: u64) -> bool {
     spells(in builder, n32(env.program.op(add(i, 6))), in "0")
 }
 
-// `Emitter::pattern` of the pattern at `i`.
-fn pattern(inout builder: B, in types: Types, in env: X, monadic: bool, i: u64) {
+// A range pattern's words after its head: whether it holds its last value,
+// then its first and last values as literal patterns.
+const RANGE_INCLUSIVE_AT: u64 = PATTERN_HEAD_WORDS;
+const RANGE_FIRST_AT: u64 = PATTERN_HEAD_WORDS + 1;
+const RANGE_LAST_AT: u64 = RANGE_FIRST_AT + PATTERN_HEAD_WORDS + LITERAL_BODY_WORDS;
+
+// Whether the pattern at `i` is a range or holds one.
+fn holds_range(in program: Program, i: u64) -> bool {
+    let kind = program.op(i);
+    let payload = add(i, PATTERN_HEAD_WORDS);
+    if kind == Pat::Range {
+        return true;
+    }
+    if kind == Pat::Tuple {
+        let mut cursor = inc(payload);
+        for m in 0..program.op(payload) {
+            if holds_range(in program, cursor) {
+                return true;
+            }
+            cursor = pattern_end(in program, cursor);
+        }
+    } else if kind == Pat::Constructor {
+        let mut cursor = add(payload, 3);
+        for m in 0..program.op(add(payload, 2)) {
+            if holds_range(in program, inc(cursor)) {
+                return true;
+            }
+            cursor = pattern_end(in program, inc(cursor));
+        }
+    }
+    false
+}
+
+// The test that selects the arm with pattern `i` for value `scrutinee`, which
+// `range_test` describes.
+fn arm_range_test(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    monadic: bool,
+    scrutinee: u64,
+    i: u64,
+) {
+    let mark = builder.at();
+    let mut ranges = take_vector[u64](inout builder.work.words);
+    pattern(inout builder, in types, in env, monadic, i, true, inout ranges);
+    let tested = builder.since(mark);
+    let mut bounds = empty();
+    for k in 0..ranges.len() {
+        let at = u64_at(in ranges, k);
+        let first_at = add(at, add(RANGE_FIRST_AT, PATTERN_HEAD_WORDS));
+        let last_at = add(at, add(RANGE_LAST_AT, PATTERN_HEAD_WORDS));
+        let inclusive = env.program.op(add(at, RANGE_INCLUSIVE_AT)) != 0;
+        let name = builder.numbered(in RANGE_VALUE, k);
+        let name_mark = builder.at();
+        builder.sref(name);
+        let bound_value = builder.since(name_mark);
+        let first_mark = builder.at();
+        literal(inout builder, in types, in env, first_at, NONE32);
+        let first = builder.since(first_mark);
+        let last_mark = builder.at();
+        literal(inout builder, in types, in env, last_at, NONE32);
+        let last = builder.since(last_mark);
+        let bound = within(inout builder, bound_value, first, last, inclusive);
+        bounds.push(bound);
+    }
+    return_vector[u64](inout builder.work.words, sink ranges);
+    let value_mark = builder.at();
+    value(inout builder, scrutinee);
+    let tested_value = builder.since(value_mark);
+    let test = range_test(inout builder, tested_value, tested, in bounds);
+    let words = builder.cut(test.a);
+    builder.words.truncate(mark);
+    builder.paste(in words);
+}
+
+// `Emitter::pattern` of the pattern at `i`. A range is `_`, or, in the pattern
+// of a range test (`testing`), the name numbered by the range's position in
+// `ranges`, which receives the pattern's index; a test binds no other name.
+fn pattern(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    monadic: bool,
+    i: u64,
+    testing: bool,
+    inout ranges: ChunkSeq[u64],
+) {
     if box_pattern(in builder, in env, i) {
-        pattern(inout builder, in types, in env, monadic, add(i, 7));
+        pattern(inout builder, in types, in env, monadic, add(i, 7), testing, inout ranges);
         return;
     }
     let kind = env.program.op(i);
     let payload = add(i, 3);
-    if kind == Pat::Bind {
+    if kind == Pat::Bind && !testing {
         builder.w(P_BIND);
         let name = builder.local_symbol(monadic, n32(env.program.op(payload)));
         builder.ident(name);
-    } else if kind == Pat::Wild {
+    } else if kind == Pat::Range && testing {
+        let name = builder.numbered(in RANGE_VALUE, ranges.len());
+        ranges.push(i);
+        builder.w(P_BIND);
+        builder.ident(name);
+    } else if kind == Pat::Wild || kind == Pat::Bind || kind == Pat::Range {
         builder.w(P_WILD);
     } else if kind == Pat::Literal {
         let lit_kind = env.program.op(payload);
@@ -1390,7 +1486,7 @@ fn pattern(inout builder: B, in types: Types, in env: X, monadic: bool, i: u64) 
         }
         let mut cursor = inc(payload);
         for m in 0..count {
-            pattern(inout builder, in types, in env, monadic, cursor);
+            pattern(inout builder, in types, in env, monadic, cursor, testing, inout ranges);
             cursor = pattern_end(in env.program, cursor);
         }
     } else if kind == Pat::Constructor {
@@ -1421,7 +1517,7 @@ fn pattern(inout builder: B, in types: Types, in env: X, monadic: bool, i: u64) 
                 builder.fail(in "missing pattern field");
                 builder.w(P_WILD);
             } else {
-                pattern(inout builder, in types, in env, monadic, at);
+                pattern(inout builder, in types, in env, monadic, at, testing, inout ranges);
             }
         }
         constructor_check(inout builder, in env.world, ctor);
@@ -2020,7 +2116,17 @@ fn instruction(
     if op == Op::Bind {
         builder.w(S_LET);
         builder.w(0);
-        pattern(inout builder, in types, in env, emitter.monadic, inc(operand_at));
+        let mut ranges = take_vector[u64](inout builder.work.words);
+        pattern(
+            inout builder,
+            in types,
+            in env,
+            emitter.monadic,
+            inc(operand_at),
+            false,
+            inout ranges,
+        );
+        return_vector[u64](inout builder.work.words, sink ranges);
         builder.w(0);
         value(inout builder, env.program.op(operand_at));
         let_dest(inout builder, in types, in env, inst);
@@ -3271,22 +3377,60 @@ fn terminator(
         if failure_arm || gap_arm {
             written_arms = inc(arm_count);
         }
+        // The patterns of the arms that hold a range.
+        let mut tested = take_vector[u64](inout builder.work.words);
+        let mut pattern_at = add(term_at, 2);
+        for m in 0..arm_count {
+            if holds_range(in env.program, pattern_at) {
+                tested.push(pattern_at);
+            }
+            pattern_at = inc(pattern_end(in env.program, pattern_at));
+        }
         builder.w(T_MATCH);
         builder.w(written_arms);
-        value(inout builder, env.program.op(term_at));
-        let mut pattern_at = add(term_at, 2);
+        let scrutinee = env.program.op(term_at);
+        if !tested.is_empty() {
+            builder.w(T_TUPLE);
+            builder.w(inc(tested.len()));
+            for k in 0..tested.len() {
+                let at = u64_at(in tested, k);
+                arm_range_test(inout builder, in types, in env, emitter.monadic, scrutinee, at);
+            }
+        }
+        value(inout builder, scrutinee);
+        pattern_at = add(term_at, 2);
         for m in 0..arm_count {
             let end = pattern_end(in env.program, pattern_at);
             let target = env.program.op(end);
             let bound = u64_at(in emitter.arms, target);
-            if bound == NONE64 {
-                pattern(inout builder, in types, in env, emitter.monadic, pattern_at);
-            } else {
-                pattern(inout builder, in types, in env, emitter.monadic, bound);
+            if !tested.is_empty() {
+                // The arm's own test must hold; the others may be either.
+                builder.w(P_TUPLE);
+                builder.w(inc(tested.len()));
+                for k in 0..tested.len() {
+                    if u64_at(in tested, k) == pattern_at {
+                        builder.w(P_BOOL);
+                        builder.w(1);
+                    } else {
+                        builder.w(P_WILD);
+                    }
+                }
             }
+            let mut ranges = take_vector[u64](inout builder.work.words);
+            pattern(
+                inout builder,
+                in types,
+                in env,
+                emitter.monadic,
+                if bound == NONE64 { pattern_at } else { bound },
+                false,
+                inout ranges,
+            );
+            return_vector[u64](inout builder.work.words, sink ranges);
             jump_block(inout builder, in env, in emitter, target, NONE64);
             pattern_at = inc(end);
         }
+        return_vector[u64](inout builder.work.words, sink tested);
         if failure_arm {
             builder.w(P_WILD);
             pure_app(inout builder);

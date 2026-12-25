@@ -558,7 +558,15 @@ fn compared_text(inout ck: Ck, e: u32) {
     let ty = expr(inout ck, e);
     if !ck.skip && ty != hole && !is_text(in ck, ty) {
         let ex = ck.ex(e);
-        error(inout ck, "E0200", ex.start, ex.end);
+        fail(
+            inout ck,
+            "E0200 a string compares only with a String or Str, found '$t'",
+            w(ty),
+            0,
+            0,
+            ex.start,
+            ex.end,
+        );
     }
 }
 
@@ -657,8 +665,11 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         // E1532 (a `String` update on a `Str`) never reaches the corpus.
         return unhandled();
     }
-    if ex.m != 0 || ex.n != arity(op) {
-        error(inout ck, "E0207", ex.start, ex.end);
+    if ex.m != 0 {
+        type_arguments_error(inout ck, callee.y, ex.start, ex.end);
+    }
+    if ex.n != arity(op) {
+        argument_count_error(inout ck, callee.y, arity(op), ex.n, ex.start, ex.end);
     } else if op == OP_PUSH_STR || op == OP_PUSH_CHAR || op == OP_RESERVE {
         check_realtime_allocation(inout ck, ex);
     }
@@ -692,7 +703,12 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if mutates(op) {
         if !is_place(in ck, base) {
             let base_ex = ck.ex(base);
-            error(inout ck, "E0300", base_ex.start, base_ex.end);
+            error(
+                inout ck,
+                "E0300 this string operation updates its receiver, which must be a place",
+                base_ex.start,
+                base_ex.end,
+            );
             expr(inout ck, base);
             return typed_as(ck.ctx.types.unit);
         }
@@ -704,8 +720,17 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
         let arg_ex = ck.ex(arg.expr);
-        if arg.explicit && arg.pass != P_IN && i < w(arity(op)) {
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+        if i < w(arity(op)) && op == OP_PUSH_STR {
+            if arg.explicit && arg.pass != P_IN {
+                error(
+                    inout ck,
+                    "E0308 push_str borrows its source by 'in'",
+                    arg_ex.start,
+                    arg_ex.end,
+                );
+            }
+        } else if i < w(arity(op)) {
+            by_value(inout ck, arg, callee.y);
         }
         if i >= w(arity(op)) {
             expr(inout ck, arg.expr);
@@ -1300,11 +1325,36 @@ fn view_receiver(in ck: Ck, e: u32) -> u32 {
     NONE32
 }
 
-fn by_value(inout ck: Ck, arg: Arg) {
+// An operand a built-in method takes by value, written with a pass mode.
+fn by_value(inout ck: Ck, arg: Arg, method: u32) {
     if arg.explicit && arg.pass != P_IN {
         let arg_ex = ck.ex(arg.expr);
-        error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+        fail(
+            inout ck,
+            "E0308 '$n' takes this argument by value",
+            w(method),
+            0,
+            0,
+            arg_ex.start,
+            arg_ex.end,
+        );
     }
+}
+
+fn type_arguments_error(inout ck: Ck, name: u32, start: u64, end: u64) {
+    fail(inout ck, "E0207 '$n' takes no type arguments", w(name), 0, 0, start, end);
+}
+
+fn argument_count_error(inout ck: Ck, name: u32, expected: u32, found: u32, start: u64, end: u64) {
+    fail(
+        inout ck,
+        "E0207 '$n' expects $d arguments, found $d",
+        w(name),
+        w(expected),
+        w(found),
+        start,
+        end,
+    );
 }
 
 fn arg_of_type(inout ck: Ck, e: u32, goal: u32) {
@@ -1467,8 +1517,14 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     }
     // A read of the result of a call (`make(in words).len()`): the temporary is
     // typed by the callee's declared result, which the reference checker's `receiver_type` reads.
+    // A temporary typed once already (the receiver of a chained method is typed
+    // ahead of its own check) is still the call's result.
     let mut call_base = false;
-    if base_ty == hole && view == NONE32 && !place && ck.ex(base).kind == E_CALL {
+    if (base_ty == hole || is_seq_or_slice(in ck, base_ty))
+        && view == NONE32
+        && !place
+        && ck.ex(base).kind == E_CALL
+    {
         let declared = receiver_type(inout ck, base);
         if !ck.skip && is_seq_or_slice(in ck, declared) {
             base_ty = declared;
@@ -1487,7 +1543,12 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
                 ck.skip = true;
                 return typed_as(hole);
             }
-            error(inout ck, "E1525", ex.start, ex.end);
+            error(
+                inout ck,
+                "E1525 checked indexing requires a ChunkSeq or Slice",
+                ex.start,
+                ex.end,
+            );
             return typed_as(hole);
         }
         return unhandled();
@@ -1565,7 +1626,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         return typed_as(hole);
     }
     if ex.m != 0 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        type_arguments_error(inout ck, callee.y, ex.start, ex.end);
     }
     if op.code == SEQ_AS_SLICE {
         return typed_as(slice_view(inout ck, base, NONE32, NONE32));
@@ -1650,7 +1711,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     }
     let arity = seq_arity(op);
     if ex.n != arity {
-        error(inout ck, "E0207", ex.start, ex.end);
+        argument_count_error(inout ck, callee.y, arity, ex.n, ex.start, ex.end);
     } else if seq && !regional && grows && ex.m == 0 {
         check_realtime_allocation(inout ck, ex);
     }
@@ -1688,12 +1749,20 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
         if seq_index_arg(op, i) {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             arg_of_type(inout ck, arg.expr, u64_ty);
         } else if seq_source_arg(op, i) {
             let arg_ex = ck.ex(arg.expr);
             if arg.explicit && arg.pass != P_IN {
-                error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+                fail(
+                    inout ck,
+                    "E0308 $n borrows its source slice by 'in'",
+                    w(callee.y),
+                    0,
+                    0,
+                    arg_ex.start,
+                    arg_ex.end,
+                );
             }
             let ty = expr(inout ck, arg.expr);
             if !ck.skip {
@@ -1725,7 +1794,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
                 }
             }
         } else if c == SEQ_FIND_NOT_IN {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             let want = if i < 2 {
                 u64_ty
             } else {
@@ -1737,11 +1806,11 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         } else if c == SEQ_ATOMIC_STORE && i == w(arity) -% 1 {
             memory_order(inout ck, arg, callee.y, true);
         } else if byte_store && i == ATOMIC_STORE_VALUE {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             let int_ty = wide_type(inout ck, op);
             arg_of_type(inout ck, arg.expr, int_ty);
         } else if c == SEQ_WIDE && i == 1 {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             let int_ty = wide_type(inout ck, op);
             arg_of_type(inout ck, arg.expr, int_ty);
         } else if i < w(arity) {
@@ -1806,7 +1875,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
 // The order argument of an atomic `method`: a literal `MemoryOrder` that a
 // load (`store` false) or a store may use (manuscript section 14.4).
 fn memory_order(inout ck: Ck, arg: Arg, method: u32, store: bool) {
-    by_value(inout ck, arg);
+    by_value(inout ck, arg, method);
     let order = ck.ex(arg.expr);
     let refused = if store { LOAD_ACQUIRE } else { ORDER_RELEASE };
     let allowed = if store { ORDER_RELEASE } else { LOAD_ACQUIRE };
@@ -2115,7 +2184,7 @@ pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
 pub fn seq_finish(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     if ex.m != 0 || ex.n != 1 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        error(inout ck, "E0207 ChunkSeq::finish takes one sequence argument", ex.start, ex.end);
     }
     if ex.n == 0 {
         return ck.ctx.types.unit;
@@ -2124,7 +2193,12 @@ pub fn seq_finish(inout ck: Ck, ex: Ex) -> u32 {
         let arg = actual_arg(in ck, ex, i);
         let arg_ex = ck.ex(arg.expr);
         if i == 0 && arg.explicit && arg.pass != P_SINK {
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+            error(
+                inout ck,
+                "E0308 ChunkSeq::finish consumes its sequence: pass it by 'sink'",
+                arg_ex.start,
+                arg_ex.end,
+            );
         }
         let ty = expr(inout ck, arg.expr);
         if i == 0 && !arg.explicit {
@@ -2134,7 +2208,15 @@ pub fn seq_finish(inout ck: Ck, ex: Ex) -> u32 {
             return hole;
         }
         if i == 0 && !is_seq(in ck, ty) && ty != hole {
-            error(inout ck, "E1525", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E1525 ChunkSeq::finish expects a ChunkSeq, found '$t'",
+                w(ty),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end,
+            );
         }
     }
     mark_partial(inout ck.facts, ex.start, ex.end);
@@ -2145,8 +2227,26 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let arity: u32 = if capacity { 1 } else { 0 };
-    if ex.n != arity {
-        error(inout ck, "E0207", ex.start, ex.end);
+    if ex.n != arity && capacity {
+        fail(
+            inout ck,
+            "E0207 'ChunkSeq::with_capacity' expects $d arguments, found $d",
+            w(arity),
+            w(ex.n),
+            0,
+            ex.start,
+            ex.end,
+        );
+    } else if ex.n != arity {
+        fail(
+            inout ck,
+            "E0207 'ChunkSeq::new' expects $d arguments, found $d",
+            w(arity),
+            w(ex.n),
+            0,
+            ex.start,
+            ex.end,
+        );
     } else if capacity {
         check_realtime_allocation(inout ck, ex);
     }
@@ -2156,7 +2256,12 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
         let arg_ex = ck.ex(arg.expr);
         if i < w(arity) {
             if arg.explicit && arg.pass != P_IN {
-                error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+                error(
+                    inout ck,
+                    "E0308 'ChunkSeq::with_capacity' takes this argument by value",
+                    arg_ex.start,
+                    arg_ex.end,
+                );
             }
             let ty = expr_expected(inout ck, arg.expr, u64_ty);
             if !ck.skip {
@@ -2176,10 +2281,20 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
     } else if ex.m == 0 && is_seq(in ck, expected) {
         seq_elem(in ck, expected)
     } else if ex.m == 0 {
-        error(inout ck, "E0208", ex.start, ex.end);
+        let template = if capacity {
+            "E0208 cannot infer the element type; write ChunkSeq::with_capacity[T](...)"
+        } else {
+            "E0208 cannot infer the element type; write ChunkSeq::new[T](...)"
+        };
+        error(inout ck, template, ex.start, ex.end);
         hole
     } else {
-        error(inout ck, "E0205", ex.start, ex.end);
+        let template = if capacity {
+            "E0205 'ChunkSeq::with_capacity' expects 1 type argument, found $d"
+        } else {
+            "E0205 'ChunkSeq::new' expects 1 type argument, found $d"
+        };
+        fail(inout ck, template, w(ex.m), 0, 0, ex.start, ex.end);
         hole
     };
     if ck.skip {
@@ -2312,7 +2427,7 @@ pub fn conversion_expr(inout ck: Ck, ex: Ex, conv: Conv, name: u32, operand: u32
         let settled = if conv.family == CONV_WIDEN && fits(known, conv.to, value) {
             conv.to
         } else {
-            default_of(known, value)
+            default_of(in ck.ctx.types, value)
         };
         let settled_ty = named(inout ck, settled);
         record(inout ck, operand, settled_ty);
@@ -2328,9 +2443,11 @@ pub fn conversion_expr(inout ck: Ck, ex: Ex, conv: Conv, name: u32, operand: u32
         float_to_integer(
             inout ck,
             ex,
+            name,
             conv.family == CONV_NARROW,
             conv.family == CONV_SATURATING,
             conv.to,
+            node.name,
             operand,
         );
         return to_ty;
