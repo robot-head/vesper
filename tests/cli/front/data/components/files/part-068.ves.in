@@ -1,0 +1,67 @@
+// In a program with `eff [DetFloat]` code, a vector operation's NaN lane is the
+// canonical NaN, as a scalar result is, and `abs` and negation keep the payload.
+// `main` answers the number of results that differ.
+// output: 0
+const NAN32: u32 = 2143289344;
+const NAN64: u64 = 9221120237041090560;
+const PAYLOAD32: u32 = 2143289345;
+
+fn scalar_sum(x: f32) -> f32 eff [DetFloat] {
+    x + 0.0
+}
+
+fn wrong32(x: f32) -> u64 {
+    if to_bits_f32(x) == NAN32 { 0 } else { 1 }
+}
+
+fn lane(x: Vec[f32, 4]) -> u64 eff [Isa[Baseline128]] {
+    let bits = Vec::to_bits(x);
+    wrong32(from_bits_f32(Vec::extract(bits, 3)))
+}
+
+fn kept(x: Vec[f32, 4]) -> u64 eff [Isa[Baseline128]] {
+    let bits = Vec::to_bits(x);
+    if Vec::extract(bits, 3) << 1 == PAYLOAD32 << 1 {
+        0
+    } else {
+        1
+    }
+}
+
+fn narrow_vectors(x: f32) -> u64 eff [Isa[Baseline128]] {
+    let v = Vec::splat[f32, 4](x);
+    let one = Vec::splat[f32, 4](1.0);
+    let mut wrong: u64 = lane(Vec::add(v, one));
+    wrong = wrapping_add(wrong, lane(Vec::sub(v, one)));
+    wrong = wrapping_add(wrong, lane(Vec::mul(v, v)));
+    wrong = wrapping_add(wrong, lane(Vec::div(v, one)));
+    wrong = wrapping_add(wrong, lane(Vec::sqrt(v)));
+    wrong = wrapping_add(wrong, lane(Vec::mul_add(v, one, one)));
+    wrong = wrapping_add(wrong, wrong32(Vec::reduce_add(v)));
+    wrong = wrapping_add(wrong, kept(Vec::abs(v)));
+    wrapping_add(wrong, kept(Vec::neg(v)))
+}
+
+// The conversions between the float kinds.
+fn wide_vectors(x: f32) -> u64 eff [Isa[Avx2]] {
+    let wide = Vec::widen_f64(Vec::splat[f32, 4](x));
+    let widened = if to_bits_f64(Vec::extract(wide, 3)) == NAN64 {
+        0
+    } else {
+        1
+    };
+    let narrowed = Vec::to_bits(Vec::nearest_f32(wide));
+    wrapping_add(widened, wrong32(from_bits_f32(Vec::extract(narrowed, 3))))
+}
+
+fn main() -> u64 {
+    let x = from_bits_f32(PAYLOAD32);
+    let mut wrong = wrong32(scalar_sum(x));
+    if Isa::supported[Baseline128]() {
+        wrong = wrapping_add(wrong, narrow_vectors(x));
+    }
+    if Isa::supported[Avx2]() {
+        wrong = wrapping_add(wrong, wide_vectors(x));
+    }
+    wrong
+}

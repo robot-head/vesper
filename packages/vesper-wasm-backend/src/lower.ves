@@ -5996,7 +5996,8 @@ impl L {
 
     // For a closure of function type `ty`: per evidence key, the global of the
     // label its row binds that key's effect to (`eff [l: E]` performs `E` to
-    // `l`'s handler, not to the innermost one), or NONE32.
+    // `l`'s handler, not to the innermost one), or NONE32. Of two labels for
+    // one effect the first takes the unqualified operations.
     fn labelled_evidence(inout self, ty: u32) -> ChunkSeq[u32] {
         let mut sources = ChunkSeq::new[u32]();
         let fn_ty = self.ctx.default_ty(ty);
@@ -6013,18 +6014,6 @@ impl L {
             }
             let label = eff_row.label -% 1;
             if self.has_prefix(label, "$latent:") {
-                continue;
-            }
-            // With two labels for one effect the body names each operation's
-            // handler itself.
-            let mut shared = false;
-            for k in 0..w(row.n) {
-                let other = self.ctx.types.effect_at(add(w(row.a), k));
-                if k != i && other.name == eff_row.name && other.label != 0 {
-                    shared = true;
-                }
-            }
-            if shared {
                 continue;
             }
             let label_key = prefixed_key(inout self.ctx, true, label);
@@ -6045,7 +6034,9 @@ impl L {
                     sources.push(NONE32);
                 }
                 let key = u32_at(in self.env_keys, n);
-                if key == eff_key || (exact != NONE32 && key == exact) {
+                if (key == eff_key || (exact != NONE32 && key == exact))
+                    && u32_at(in sources, n) == NONE32
+                {
                     let ok = sources.try_set(n, global);
                 }
             }
@@ -6069,10 +6060,13 @@ impl L {
         let mut first = checkout(inout self.cur_fn.work.ids);
         let mut fallback = checkout(inout self.cur_fn.work.ids);
         let mut has = checkout(inout self.cur_fn.work.flags);
+        // claimed[n]: an earlier labelled instance binds the key.
+        let mut claimed = checkout(inout self.cur_fn.work.flags);
         for n in 0..nkeys {
             first.push(NONE32);
             fallback.push(NONE32);
             has.push(false);
+            claimed.push(false);
         }
         let row = self.ctx.types.row(node.r2);
         // The value takes only the handlers in scope where it is passed on:
@@ -6137,6 +6131,9 @@ impl L {
                 if let Option::Some(false) = visible.try_get(n) {
                     continue;
                 }
+                if let Option::Some(true) = claimed.try_get(n) {
+                    continue;
+                }
                 let key = u32_at(in self.env_keys, n);
                 if key == eff_key
                     || (exact != NONE32 && key == exact)
@@ -6145,6 +6142,7 @@ impl L {
                     let ok1 = first.try_set(n, src_exact);
                     let ok2 = fallback.try_set(n, src_fallback);
                     let ok3 = has.try_set(n, true);
+                    let ok4 = claimed.try_set(n, label != NONE32);
                 }
             }
         }
@@ -6160,6 +6158,7 @@ impl L {
             }
         }
         if !any {
+            recycle(inout self.cur_fn.work.flags, sink claimed);
             recycle(inout self.cur_fn.work.flags, sink has);
             recycle(inout self.cur_fn.work.ids, sink fallback);
             recycle(inout self.cur_fn.work.ids, sink first);
@@ -6212,6 +6211,7 @@ impl L {
             }
             self.store(evidence, 8 *% n, scratch);
         }
+        recycle(inout self.cur_fn.work.flags, sink claimed);
         recycle(inout self.cur_fn.work.flags, sink has);
         recycle(inout self.cur_fn.work.ids, sink fallback);
         recycle(inout self.cur_fn.work.ids, sink first);
@@ -7172,10 +7172,12 @@ impl L {
 
     // `bind_row_labels`: rebinds the keys of the callee's labelled row
     // instances to the caller's handlers for the call; returns the saved
-    // (global, local) pairs to restore after it.
+    // (global, local) pairs to restore after it. A key two rows bind takes
+    // the handler of the first labelled one, as in `vesper run`.
     fn bind_row_labels(inout self, callee: u32) -> ChunkSeq[u32] eff [Fail[WErr]] {
         let bindings = self.row_label_bindings(callee, true);
         let mut sets = checkout(inout self.cur_fn.work.ids);
+        let mut unlabelled = checkout(inout self.cur_fn.work.ids);
         for i in 0..bindings.labels.len() {
             let label = u32_at(in bindings.labels, i);
             if label != NONE32 && !self.plan.has_label(self.cur_fn.inst, label) {
@@ -7189,10 +7191,20 @@ impl L {
             self.cur_fn.code.global_get(source);
             self.cur_fn.code.set(val_local);
             for k in 0..u64_at(in bindings.tn, i) {
-                sets.push(u32_at(in bindings.targets, add(u64_at(in bindings.t0, i), k)));
-                sets.push(val_local);
+                let target = u32_at(in bindings.targets, add(u64_at(in bindings.t0, i), k));
+                if label != NONE32 {
+                    sets.push(target);
+                    sets.push(val_local);
+                } else {
+                    unlabelled.push(target);
+                    unlabelled.push(val_local);
+                }
             }
         }
+        for i in 0..unlabelled.len() {
+            sets.push(u32_at(in unlabelled, i));
+        }
+        recycle(inout self.cur_fn.work.ids, sink unlabelled);
         let mut saved = ChunkSeq::new[u32]();
         let mut k: u64 = 0;
         loop {
@@ -7218,9 +7230,9 @@ impl L {
                 self.cur_fn.code.set(old);
                 saved.push(global);
                 saved.push(old);
+                self.cur_fn.code.get(val_local);
+                self.cur_fn.code.global_set(global);
             }
-            self.cur_fn.code.get(val_local);
-            self.cur_fn.code.global_set(global);
             k = add(k, 2);
         }
         recycle(inout self.cur_fn.work.ids, sink sets);
