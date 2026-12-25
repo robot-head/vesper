@@ -3649,6 +3649,12 @@ fn branch_scoped_reads(
     true
 }
 
+// Whether `pattern` binds `name` again, so the reads under it are of the new
+// binding.
+fn branch_rebinds(in l: L, pattern: u32, name: u32) -> bool {
+    name != none() && binding_matches(in l.ast, pattern, name, true)
+}
+
 fn branch_local_reads(
     in l: L,
     id: u32,
@@ -3664,7 +3670,11 @@ fn branch_local_reads(
         EX_RETURN => node.a == none(),
         EX_BREAK => node.a == none(),
         EX_CONTINUE | EX_LITERAL => true,
-        EX_LOOP => node.d != none() && branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_LOOP => branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_FOR =>
+            branch_local_reads(in l, node.b, name, allowed, inout uses)
+                && (branch_rebinds(in l, node.a, name)
+                    || branch_local_reads(in l, node.c, name, allowed, inout uses)),
         EX_NAME => {
             if name == none() || node.a != name {
                 return true;
@@ -3699,10 +3709,16 @@ fn branch_local_reads(
                 let pattern = pat_at(in l.ast, statement.pat);
                 let poll = statement.kind == STMT_LET
                     && branch_binding_order(in l, pattern.a) == BranchBindingOrder::ArrayPoll;
-                if (statement.kind != STMT_EXPR && !poll)
+                if (statement.kind != STMT_EXPR && statement.kind != STMT_LET)
                     || !branch_local_reads(in l, statement.value, name, allowed, inout uses)
                 {
                     return false;
+                }
+                if statement.kind == STMT_LET
+                    && !poll
+                    && branch_rebinds(in l, statement.pat, name)
+                {
+                    return true;
                 }
             }
             branch_local_reads(in l, node.b, name, allowed, inout uses)
@@ -3722,7 +3738,7 @@ fn branch_local_reads(
             true
         },
         EX_FIELD | EX_TRY => branch_local_reads(in l, node.a, name, allowed, inout uses),
-        EX_INDEX =>
+        EX_INDEX | EX_RANGE =>
             branch_local_reads(in l, node.a, name, allowed, inout uses)
                 && branch_local_reads(in l, node.b, name, allowed, inout uses),
         EX_MATCH => {
@@ -3731,9 +3747,8 @@ fn branch_local_reads(
             }
             for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
                 let at = i *% GENERATOR_MATCH_ARM_WORDS;
-                if (node.d == none()
-                    && binding_matches(in l.ast, list_at(in l.ast, node.b, at), none(), false))
-                    || !branch_local_reads(
+                if !(node.d == none() && branch_rebinds(in l, list_at(in l.ast, node.b, at), name))
+                    && !branch_local_reads(
                         in l,
                         list_at(in l.ast, node.b, inc(at)),
                         name,
