@@ -165,6 +165,7 @@ use @vesper/check-core-typing::floats::is_float_intrinsic;
 use @vesper/check-core-typing::methods::{
     NO_RECEIVER_PASS,
     builtin_receiver_pass,
+    element_loop_call,
     inherent_index,
     is_method,
     is_seq_or_slice,
@@ -343,6 +344,7 @@ use self::linear::{
     FINDING_LOAN,
     FINDING_LOOP_MOVE,
     FINDING_LOOP_PLACE,
+    FINDING_ELEMENT_LOOP,
     FINDING_MATCH_BORROW,
     FINDING_MOVED,
     FINDING_GUARD,
@@ -593,6 +595,8 @@ const SLICE_OVERLAP_HELP: Str = "Split a sequence at a shared bound, as in s[0..
 const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
 const LOOP_PLACE_MIDDLE: Str = "' conflicts with the 'for' loop that iterates '";
 const LOOP_PLACE_ORIGIN: Str = "this loop reads the elements of the place";
+const ELEMENT_LOOP_ORIGIN: Str = "this loop lends the elements of the place";
+const ELEMENT_LOOP_HELP: Str = "A 'for x in inout' loop holds the sequence until it ends; its body may not read, write, lend or move it. Iterate the indices instead.";
 const MATCH_BORROW_MIDDLE: Str = "' conflicts with the borrow of '";
 const MATCH_BORROW_END: Str = "' by an enclosing match";
 const MATCH_BORROW_ORIGIN: Str = "this match lends the place to its arms";
@@ -3152,7 +3156,17 @@ fn borrows_frozen(
                 continue;
             }
         }
-        if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
+        if ex.kind == E_CALL && element_loop_call(in ck, ex) {
+            // A `for p in inout s` loop lends `s` `inout` (E0313).
+            let lent = ck.ex(ex.x).x;
+            if possibly_frozen(in ck, in binders, lent) {
+                let place = ck.ex(lent);
+                match frozen_finding(in ck, in binders, lent, place.start, place.end) {
+                    Option::Some(finding) => found.push(finding),
+                    Option::None => return true,
+                }
+            }
+        } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             if possibly_frozen(in ck, in binders, ex.x) {
                 let place = ck.ex(ex.x);
                 match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
@@ -3558,7 +3572,8 @@ fn report_slice_overlap(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fa
 }
 
 // The row for a write, `inout` loan or move of a sequence in the body of the
-// `for` loop that iterates it (`use_start..use_end` is the iterable).
+// `for` loop that iterates it (`use_start..use_end` is the iterable), and for
+// any use of a sequence whose elements the loop lends.
 fn report_loop_place(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut row = new_diag(
         inout d,
@@ -3573,10 +3588,21 @@ fn report_loop_place(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailU
     write_place(in ck, unwind.effect, inout d.text);
     d.text.extend(in NAME_QUOTE.as_bytes());
     row.msg_b = d.text.len();
-    let (origin_a, origin_b) = add_text(inout d, in LOOP_PLACE_ORIGIN.as_bytes());
+    let elements = unwind.kind == FINDING_ELEMENT_LOOP;
+    let origin = if elements {
+        ELEMENT_LOOP_ORIGIN
+    } else {
+        LOOP_PLACE_ORIGIN
+    };
+    let help = if elements {
+        ELEMENT_LOOP_HELP
+    } else {
+        LOOP_PLACE_HELP
+    };
+    let (origin_a, origin_b) = add_text(inout d, in origin.as_bytes());
     d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
     row.rel_n = 1;
-    let (help_a, help_b) = add_text(inout d, in LOOP_PLACE_HELP.as_bytes());
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
@@ -4183,7 +4209,7 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
         report_slice_overlap(inout d, in ck, unwind);
         return;
     }
-    if unwind.kind == FINDING_LOOP_PLACE {
+    if unwind.kind == FINDING_LOOP_PLACE || unwind.kind == FINDING_ELEMENT_LOOP {
         report_loop_place(inout d, in ck, unwind);
         return;
     }
