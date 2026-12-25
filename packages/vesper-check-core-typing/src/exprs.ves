@@ -6490,6 +6490,27 @@ fn borrowed_scrutinee(in ck: Ck, e: u32, ty: u32) -> bool {
     mode(in ck, ty) != TyMode::Copy
 }
 
+// Whether one of the patterns `pats` is a constructor of a type other than
+// the named type `ty`.
+fn matches_another_type(in ck: Ck, in pats: ChunkSeq[u32], ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    for i in 0..pats.len() {
+        let pat = ck.pats.pat(u32_at(in pats, i));
+        if pat.kind != P_CTOR {
+            continue;
+        }
+        let extra = ck.patx(u32_at(in pats, i));
+        let ctor = ctor_of(in ck, extra.qualifier, pat.name);
+        if ctor != NONE64
+            && node.kind == TyKind::Named
+            && ck.ctx.world.adt(n32(ctor >> 32)).name != node.name
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -6537,14 +6558,18 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             coverage.push(u32_at(in arm_pats, i));
         }
     }
-    if !arms_cover(
-        inout ck.ctx.types,
-        inout ck.ctx.names,
-        in ck.ctx.world,
-        inout ck.pats,
-        in coverage,
-        scrutinee_ty,
-    ) {
+    // A constructor of another type is E0211 (`bind_mode`), and coverage
+    // says nothing about such a match.
+    if !matches_another_type(in ck, in arm_pats, scrutinee_ty)
+        && !arms_cover(
+            inout ck.ctx.types,
+            inout ck.ctx.names,
+            in ck.ctx.world,
+            inout ck.pats,
+            in coverage,
+            scrutinee_ty,
+        )
+    {
         error(
             inout ck,
             "E0212 non-exhaustive match; cover every variant and payload or add a wildcard",
@@ -10203,6 +10228,33 @@ fn has_prefix(in text: Slice[u8], prefix: Str) -> bool {
     true
 }
 
+const PRIMITIVE_NAMES: Str = "|bool|char|str|u8|u16|u32|u64|u128|i8|i16|i32|i64|i128|f16|f32|f64|bf16|";
+const NAME_SEPARATOR: u8 = 124;
+const FROM_BITS: Str = "::from_bits";
+
+fn primitive_name(in name: Slice[u8]) -> bool {
+    let mut wanted = ChunkSeq::new[u8]();
+    wanted.push(NAME_SEPARATOR);
+    wanted.extend(in name);
+    wanted.push(NAME_SEPARATOR);
+    let names = PRIMITIVE_NAMES.as_bytes();
+    let want = wanted.as_slice();
+    if want.len() > names.len() {
+        return false;
+    }
+    for at in 0..(names.len() -% want.len()) +% 1 {
+        if names[at..at +% want.len()].eq(in want) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_suffix(in text: Slice[u8], suffix: Str) -> bool {
+    let want = suffix.as_bytes();
+    text.len() >= want.len() && text[text.len() -% want.len()..text.len()].eq(in want)
+}
+
 fn unknown_callee(in ck: Ck, name: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout text);
@@ -10251,7 +10303,11 @@ fn unknown_callee(in ck: Ck, name: u32) -> bool {
     // A type of another module is declared under its mangled path
     // (`vesper__zz_1a__b__T`), which starts lowercase.
     let declared = known != NONE32 && ck.ctx.world.lookup(known) != NONE32;
-    if !declared && (first < UPPER_A || first > UPPER_Z) {
+    // `u64::from(..)` and `str::from_utf8(..)`: no primitive has an
+    // associated function but the float types' `from_bits`.
+    let primitive_path = primitive_name(in head.as_slice())
+        && !has_suffix(in text.as_slice(), FROM_BITS);
+    if !declared && !primitive_path && (first < UPPER_A || first > UPPER_Z) {
         return false;
     }
     if known != NONE32 && effect_decl(in ck, known).name != NONE32 {
