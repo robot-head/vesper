@@ -38,6 +38,9 @@ const INST_ARM_DROP_BOXED: u64 = 164;
 // A sequence drop slot freed and left empty, where the scope of its binding
 // ends.
 const INST_FREE_SLOT: u64 = 170;
+// A sequence field of a struct drop slot, freed and left empty there. It
+// takes `INST_DROP_BOXED`'s operands.
+const INST_FREE_FIELD: u64 = 171;
 // The deepest type argument searched for a `Slice`; a deeper type counts as
 // one that may hold a view.
 const SLICE_SEARCH_DEPTH: u64 = 16;
@@ -512,16 +515,28 @@ impl Gen {
         }
         // A sequence local or field of a local with an owned slot releases its
         // elements through that slot's validated drop tree, which runs early
-        // where the local's scope ends. A field of an `inout` parameter is only
-        // released where a write replaces it, and the write frees it through
-        // the same tree. A whole sequence local without a slot owns nothing
-        // to release here.
+        // where the local's or field's scope ends. A field of an `inout`
+        // parameter is only released where a write replaces it, and the write
+        // frees it through the same tree. A whole sequence local without a slot
+        // owns nothing to release here.
         if place && self.body_seq_type(actual) && contains_box(inout self.ctx, actual) {
             let root = u64_at(in h.lname, id);
-            if !projected && self.body_drop_bit(root) != 0 && self.frees_early(found) {
+            if self.body_drop_bit(root) != 0 && self.frees_early(found) {
                 release.id = id;
-                release.kind = INST_FREE_SLOT;
                 release.source = Source::Place;
+                // A one-field struct held as the sequence is the whole slot.
+                if !projected || direct {
+                    release.kind = INST_FREE_SLOT;
+                } else {
+                    release.tree_at = schedule.trees.len();
+                    if !self.body_seq_release_tree(actual, inout schedule.trees) {
+                        schedule.trees.truncate(release.tree_at);
+                        return Fate::Skipped;
+                    }
+                    release.tree_len = schedule.trees.len() -% release.tree_at;
+                    release.offset = offset;
+                    release.kind = INST_FREE_FIELD;
+                }
                 schedule.releases[? slot] = release;
                 return Fate::Kept;
             }
@@ -691,7 +706,10 @@ pub fn append_releases(
             words.push(r.id);
             words.push(0);
             words.push(ABSENT);
-            if r.kind == INST_DROP_BOXED || r.kind == INST_ARM_DROP_BOXED {
+            if r.kind == INST_DROP_BOXED
+                || r.kind == INST_ARM_DROP_BOXED
+                || r.kind == INST_FREE_FIELD
+            {
                 // The operands: the value's source, the field offset and
                 // the drop tree.
                 words.push(add(DROP_BOXED_HEADER, r.tree_len));
