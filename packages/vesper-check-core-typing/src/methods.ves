@@ -48,6 +48,7 @@ use self::exprs::{
     note_place_marker,
     place_of,
     previous_pass_type,
+    push_ex,
     record,
     trait_call_index,
     trait_method,
@@ -71,6 +72,8 @@ const E_NAME: u8 = 5;
 const E_STRUCT: u8 = 7;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
+const E_MATCH: u8 = 14;
+const E_BREAK: u8 = 20;
 const E_INDEX: u8 = 40;
 
 // Argument passing (keep equal to exprs.ves).
@@ -1315,6 +1318,101 @@ fn arg_of_type(inout ck: Ck, e: u32, goal: u32) {
     }
 }
 
+// The arms of the match a `for p in inout s` loop steps with: `Some(p)` and
+// the break.
+const LOOP_STEP_ARMS: u32 = 2;
+
+// Whether the match `ex` is the step of a `for p in inout s` loop: the parser
+// writes `match (inout s).next() { Some(p) => .., None => break }` with an
+// empty `break`, which source text cannot spell.
+pub fn inout_loop_step(in ck: Ck, ex: Ex) -> bool {
+    if ex.kind != E_MATCH || ex.n != LOOP_STEP_ARMS {
+        return false;
+    }
+    let last = ck.ex(ck.arm(add(w(ex.a), 1)).body);
+    last.kind == E_BREAK && last.start == last.end
+}
+
+// Whether `element_loop_step` typed the call: its index is the empty literal
+// at the call's end, which source text cannot spell.
+pub fn element_loop_call(in ck: Ck, call: Ex) -> bool {
+    if call.kind != E_CALL || call.n != 1 || ck.ex_kind(call.x) != E_FIELD {
+        return false;
+    }
+    let index = ck.ex(actual_arg(in ck, call, 0).expr);
+    index.kind == E_INT && index.start == call.end && index.end == call.end
+}
+
+// Whether the match `ex` steps a `for p in inout s` loop that lends the
+// elements of a sequence or array.
+pub fn element_loop(in ck: Ck, ex: Ex) -> bool {
+    inout_loop_step(in ck, ex) && element_loop_call(in ck, ck.ex(ex.x))
+}
+
+// Over a sequence or array, `for p in inout s` lends each element in turn:
+// its step is typed as `match s.try_get_mut(0)`. The index is not read here;
+// lowering counts it. A stream keeps its `next` call.
+pub fn element_loop_step(inout ck: Ck, m: u32) {
+    let ex = ck.ex(m);
+    if !inout_loop_step(in ck, ex) {
+        return;
+    }
+    let mut call = ck.ex(ex.x);
+    if call.kind != E_CALL {
+        return;
+    }
+    let mut callee = ck.ex(call.x);
+    if callee.kind != E_FIELD {
+        return;
+    }
+    let base_ty = peek_type(inout ck, callee.x);
+    if !is_seq_or_slice(in ck, base_ty) && array_element(in ck, base_ty) == NONE32 {
+        return;
+    }
+    let some = ck.pats.pat(ck.arm(w(ex.a)).pat);
+    let payload = ck.pats.kid(w(some.kid_start));
+    let bound = ck.pats.pat(payload);
+    if bound.kind != P_BIND && bound.kind != P_WILD {
+        let at = ck.patx(ck.arm(w(ex.a)).pat);
+        error(
+            inout ck,
+            "E0213 'for … in inout' binds each element to a name or '_'",
+            at.start,
+            at.end,
+        );
+        // An element view binds no sub-pattern, so the step would be declined
+        // and the error above lost with it.
+        ck.pats.discard(payload);
+    }
+    if call.n != 0 {
+        return;
+    }
+    let index = push_ex(
+        inout ck,
+        Ex {
+            kind: E_INT,
+            start: call.end,
+            end: call.end,
+            a: 0,
+            n: 0,
+            b: 0,
+            m: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            neg: false,
+            mag: 0,
+            hi: 0,
+        },
+    );
+    call.a = n32(ck.args.len());
+    call.n = 1;
+    ck.args.push(Arg { pass: P_SINK, explicit: false, expr: index });
+    callee.y = ck.ctx.names.intern(in TRY_GET_MUT.as_bytes());
+    let renamed = ck.exs.try_set(w(call.x), callee);
+    let stepped = ck.exs.try_set(w(ex.x), call);
+}
+
 // `Checker::element_view_scrutinee`: the pass of an element view `match`
 // (§13), `match s.try_get(i)` on a place `s` whose element type is not
 // copy (`in`) or `match s.try_get_mut(i)` on any place (`inout`), else
@@ -1337,10 +1435,16 @@ pub fn element_view_scrutinee(inout ck: Ck, ex: Ex) -> u8 {
         return NO_ELEMENT_VIEW;
     };
     let base_ty = peek_type(inout ck, callee.x);
-    if !is_seq_or_slice(in ck, base_ty) {
+    // A `for p in inout s` loop also lends the elements of an array.
+    let array = array_element(in ck, base_ty) != NONE32 && inout_loop_step(in ck, ex);
+    if !is_seq_or_slice(in ck, base_ty) && !array {
         return NO_ELEMENT_VIEW;
     }
-    let elem_ty = seq_elem(in ck, base_ty);
+    let elem_ty = if array {
+        array_element(in ck, base_ty)
+    } else {
+        seq_elem(in ck, base_ty)
+    };
     if pass == P_IN && (elem_ty == ck.ctx.types.infer || mode(in ck, elem_ty) == TyMode::Copy) {
         return NO_ELEMENT_VIEW;
     }
@@ -1481,6 +1585,22 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         {
             let elem_ty = array_element(in ck, base_ty);
             return typed_as(whole_array_view(inout ck, ex.x, elem_ty));
+        }
+        // The step of a `for p in inout a` loop over an array.
+        if ck.element_view != NO_ELEMENT_VIEW
+            && array_element(in ck, base_ty) != NONE32
+            && is_method(in ck, callee.y, TRY_GET_MUT)
+        {
+            ck.views.push(ex.start);
+            ck.views.push(ex.end);
+            ck.views.push(widen_u64(ck.element_view));
+            ck.element_view = NO_ELEMENT_VIEW;
+            record(inout ck, base, base_ty);
+            let u64_ty = named(inout ck, known.u64_);
+            let index = actual_arg(in ck, ex, 0);
+            arg_of_type(inout ck, index.expr, u64_ty);
+            let element = array_element(in ck, base_ty);
+            return typed_as(option_of(inout ck, element));
         }
         if is_checked_index(in ck, callee.y) || is_checked_index_mut(in ck, callee.y) {
             if base_ty == hole && !place {
