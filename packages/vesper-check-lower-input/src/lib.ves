@@ -1843,7 +1843,7 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
             return Option::None;
         }
         let verification_regions = false;
-        let mut ck = run_core_typing(
+        let mut ck = run_lowering_typing(
             in typing,
             false,
             verification_regions,
@@ -1851,7 +1851,7 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
             in answer_texts,
         );
         if let Option::Some(resolved) = generator_step_answers(in ck, in a) {
-            ck = run_core_typing(
+            ck = run_lowering_typing(
                 in typing,
                 false,
                 verification_regions,
@@ -1979,6 +1979,7 @@ fn run_core_typing(
     verification_regions: bool,
     in answers: ChunkSeq[u64],
     in answer_texts: ChunkSeq[u8],
+    element_paths: bool,
 ) -> Ck {
     let buf = le_bytes(in typing, 1);
     let bytes = buf.as_slice();
@@ -1993,8 +1994,43 @@ fn run_core_typing(
     ck.verification_scalar_handlers = verification;
     ck.verification_region_returns = verification_regions;
     ck.check_rewind_moves = true;
+    ck.element_scout = element_paths;
     check_exprs_from(inout reader, in bytes, inout ck, base);
     free_typing_garbage(base, sink ck)
+}
+
+// `run_core_typing` for a lowering. A module that typing is not clean for is
+// typed again with paths through sequence elements (`xs[i].f = v`,
+// `f(inout xs[i].f)`) typed in place: the lowering takes them from the module
+// as written.
+fn run_lowering_typing(
+    in typing: ChunkSeq[u64],
+    verification: bool,
+    verification_regions: bool,
+    in answers: ChunkSeq[u64],
+    in answer_texts: ChunkSeq[u8],
+) -> Ck {
+    let ck = run_core_typing(
+        in typing,
+        verification,
+        verification_regions,
+        in answers,
+        in answer_texts,
+        false,
+    );
+    let text = copy_seq(in ck.r#out);
+    let rows = read_rows(in ck.ctx, in text);
+    if rows.skipped == 0 && rows.diagnostics == 0 {
+        return ck;
+    }
+    run_core_typing(
+        in typing,
+        verification,
+        verification_regions,
+        in answers,
+        in answer_texts,
+        true,
+    )
 }
 
 fn finish_typed_from_ck(
@@ -2051,13 +2087,25 @@ fn typed_from_in(
         return Option::None;
     }
     let verification_regions = verification_regions && lexical_regions_only(in w);
-    let ck = run_core_typing(
-        in typing,
-        verification,
-        verification_regions,
-        in answers,
-        in answer_texts,
-    );
+    // A caller that takes skipped functions reads what that one run found.
+    let ck = if with_skipped {
+        run_core_typing(
+            in typing,
+            verification,
+            verification_regions,
+            in answers,
+            in answer_texts,
+            false,
+        )
+    } else {
+        run_lowering_typing(
+            in typing,
+            verification,
+            verification_regions,
+            in answers,
+            in answer_texts,
+        )
+    };
     finish_typed_from_ck(sink w, sink ck, with_errors, with_skipped, inout code)
 }
 
