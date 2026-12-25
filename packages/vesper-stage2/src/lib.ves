@@ -32,7 +32,7 @@ use @vesper/ast::generators::{
     lower_deferred_generators,
 };
 use @vesper/ast::lower::lower_source;
-use @vesper/ast::merge::copy_effect_decl_into;
+use @vesper/ast::merge::{ast_merge, ast_merge_public, copy_effect_decl_into};
 use @vesper/ast::region_calls::{
     passes_region_argument,
     region_argument_message,
@@ -64,7 +64,12 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol, sort_span_rows};
-use @vesper/check-diagnostics::dyn_lower::{DynStage, lower_dyn_module, native_fn_module};
+use @vesper/check-diagnostics::dyn_lower::{
+    DynStage,
+    lower_dyn_module,
+    native_fn_module,
+    writes_fn_objects,
+};
 use @vesper/check-diagnostics::fn_instances::{Instanced, instanced_source};
 use @vesper/check-lower-input::{
     OptimizerTypes,
@@ -91,6 +96,7 @@ use @vesper/check-names-packages::{
     assembly_begin_extended_bytes,
     assembly_begin_given_bytes,
     assembly_file_is,
+    assembly_mark_merged,
     assembly_metadata,
     assembly_module_count,
     assembly_module_packages,
@@ -232,6 +238,7 @@ use self::sugar_policy::{
     explicit_access_valid,
     has_failure,
     policy_inputs,
+    policy_modules,
     resolve_rows,
 };
 use self::typecheck::{UNPACK_ROW, typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
@@ -1458,13 +1465,23 @@ fn begin_front_assembly(in encoded: Slice[u8], in tensor_source: Slice[u8]) -> A
 
 // The assembly of `encoded`. A root module that writes function objects is
 // assembled from their executable form, and every other module has its `dyn`
-// parameters lowered.
+// parameters lowered. A package with function objects past the root is
+// assembled as written: they are lowered once its modules are merged.
 fn program_assembly(in encoded: Slice[u8]) -> Assembly {
     let mut assembly = match function_object_assembly(in encoded) {
-        Option::Some(assembly) => assembly,
+        Option::Some(rooted) => {
+            let mut rooted = rooted;
+            if parsed_writes_fn_objects(inout rooted) {
+                assembly_begin_bytes(in encoded)
+            } else {
+                rooted
+            }
+        },
         Option::None => assembly_begin_bytes(in encoded),
     };
-    lower_module_objects(inout assembly);
+    if !parsed_writes_fn_objects(inout assembly) {
+        lower_module_objects(inout assembly);
+    }
     assembly
 }
 
@@ -1520,6 +1537,114 @@ fn reserve_heap_slab(size: u64) -> u64 {
     end
 }
 
+// A module past the root that writes function objects has them lowered with
+// the rest of the package: each function type is one closed set of the
+// closures written for it, so the modules become one. A module with sugar
+// regions keeps its place, since their policies are per module: the merged
+// module then takes the first free place and leaves the others empty.
+// `span_end` is past every position the modules write.
+fn merge_function_objects(
+    inout mods: ChunkSeq[AssembledModule],
+    inout a: Assembly,
+    span_end: u64,
+) {
+    if !any_writes_fn_objects(in mods.as_slice()) {
+        return;
+    }
+    let Option::Some(kept) = policy_modules(in a, in mods) else {
+        return;
+    };
+    // The merged modules, and the first place one of them holds.
+    let count = mods.len();
+    let mut asts = ChunkSeq::with_capacity[Ast](count);
+    let mut first = count;
+    for i in 0..count {
+        if holds(in kept.as_slice(), i) {
+            continue;
+        }
+        if let Option::Some(m) = mods.try_get_mut(i) {
+            if first == count {
+                first = i;
+            }
+            asts.push(replace(inout m.ast, sink ast_new()));
+        }
+    }
+    let mut merged = ast_merge(in asts);
+    for i in 0..asts.len() {
+        if let Option::Some(module) = asts.try_get(i) {
+            ast_merge_public(inout merged, in module.names, in module.m_public);
+        }
+    }
+    if let Option::Some(lowered) = native_fn_module(in merged, span_end) {
+        let Instanced { module, copies } = lowered;
+        // Copies of generic functions would write past the modules' text.
+        if copies.is_empty() {
+            let file = match mods.try_get(first) {
+                Option::Some(m) => m.file,
+                Option::None => 0,
+            };
+            // Its positions are the whole package's, so its base is 0.
+            if kept.is_empty() {
+                let mut one = ChunkSeq::new[AssembledModule]();
+                one.push(AssembledModule { ast: module, file, base: 0 });
+                mods = one;
+            } else if let Option::Some(m) = mods.try_get_mut(first) {
+                m.ast = module;
+                m.base = 0;
+            }
+            assembly_mark_merged(inout a);
+            return;
+        }
+    }
+    let mut next = 0;
+    for i in 0..mods.len() {
+        if holds(in kept.as_slice(), i) {
+            continue;
+        }
+        if let Option::Some(m) = mods.try_get_mut(i) {
+            if let Option::Some(module) = asts.try_get_mut(next) {
+                m.ast = replace(inout module, sink ast_new());
+            }
+            next = next +% 1;
+        }
+    }
+}
+
+fn holds(in modules: Slice[u64], module: u64) -> bool {
+    for i in 0..modules.len() {
+        if modules.try_get(i) == Option::Some(module) {
+            return true;
+        }
+    }
+    false
+}
+
+fn any_writes_fn_objects(in mods: Slice[AssembledModule]) -> bool {
+    if mods.len() < 2 {
+        return false;
+    }
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if writes_fn_objects(in m.ast) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `any_writes_fn_objects` of the modules not yet assembled.
+fn parsed_writes_fn_objects(inout assembly: Assembly) -> bool {
+    let mut found = false;
+    for module in 0..assembly_module_count(in assembly) {
+        if let Option::Some(parsed) = assembly_take_parsed(inout assembly, module) {
+            found = found || writes_fn_objects(in parsed);
+            assembly_put_parsed(inout assembly, module, sink parsed);
+        }
+    }
+    found
+}
+
 fn assemble_front(
     in encoded: Slice[u8],
     retain: bool,
@@ -1568,6 +1693,7 @@ fn assemble_front(
     } else {
         Option::None
     };
+    merge_function_objects(inout mods, inout a, encoded.len());
     append_foreign_drops(inout mods, in foreign);
     LibraryFront {
         assembly: a,
@@ -1793,7 +1919,7 @@ fn optimize_library_front_with(
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     let mut projected = ChunkSeq::new[AssembledModule]();
-    if had_ghosts {
+    if had_ghosts || parsed_writes_fn_objects(inout a) {
         loop {
             match assemble_next_bytes(inout a, in encoded.as_slice()) {
                 Option::Some(m) => projected.push(sink m),
@@ -1801,9 +1927,12 @@ fn optimize_library_front_with(
             }
         }
         let mut why = ChunkSeq::new[u8]();
-        if !check_package_ghosts(in a, in encoded.as_slice(), inout projected, inout why) {
+        if had_ghosts
+            && !check_package_ghosts(in a, in encoded.as_slice(), inout projected, inout why)
+        {
             return (Option::None, why);
         }
+        merge_function_objects(inout projected, inout a, encoded.len());
     }
     loop {
         match next_optimizer_module(inout a, in encoded.as_slice(), inout projected, mods.len()) {
