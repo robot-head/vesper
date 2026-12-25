@@ -15,7 +15,8 @@ GTK under Xvfb, scalable vectors under QEMU, the website and others) run
 alongside them.
 
 Every workflow run that tests or builds anything [waits for a manual
-approval](#manual-approval) before it takes a runner.
+approval](#manual-approval) before it takes a runner. The website build and
+deployment of a push to `main` are the exception.
 
 ## Manual approval
 
@@ -26,6 +27,12 @@ without a runner, until a reviewer approves it: open the run and choose
 **Review deployments**. One approval releases every job of the run. Each
 workflow is a run of its own, so a pull request push needs one approval per
 workflow it starts, and Platforms, which Linux checks start, needs another.
+
+A push to `main` builds and deploys the website without an approval. The
+`Website` workflow's site jobs wait for a second call of `ci-approval.yml`,
+`site-approval`, which a push skips. Its `Manuscript proofs` job waits for
+approval on every event, so the run of a push shows as waiting until someone
+approves the proofs, while the site is already published.
 
 Matt approves runs. Claude may approve the runs of a pull request that is ready
 to land, and no other run.
@@ -59,7 +66,7 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | --- | --- |
 | Test all targets | Build-file sync check, Cranelift dependency checks, `aspect ci check-sh7-compiler`, and every Bazel test except the tags the other jobs own |
 | Self-host differentials | Tests tagged `self_host` |
-| Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, `aspect acceptance test-stage2-fixed-point`, `aspect acceptance test-stage2-runner --seed`, `aspect acceptance test-native-objects`, and tests tagged `stage2_gate` |
+| Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, `aspect acceptance test-stage2-fixed-point`, `aspect acceptance test-stage2-runner --seed` and `aspect acceptance test-native-objects` |
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |

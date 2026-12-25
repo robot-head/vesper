@@ -257,8 +257,7 @@ and emitted machine code remains open.
 `ArenaCorrespondence` compares extracted and modeled monads; relating general
 extractor output—including defunctionalized `inout` callback lenses across
 abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
-for fuelled stream loops—to accepted source programs is open. Semantic
-`Linear PlaceIR` edge tokens (`E0414`),
+for fuelled stream loops—to accepted source programs is open.
 Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
 unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
 open between the specification and the shipped self-hosted toolchain.
@@ -270,8 +269,12 @@ index into at most eight parts, not by `split` and `concat` of the tree, and tak
 pure functions with no effect row. Also open are
 per-effect handler lowering with
 abortive stack hoppers, the classifier check against capability scope
-extrusion in `sugar` expansions (`E0412`), work and span grades across
-`split_out` and `par_reduce` (the grade inference follows `Pulse::scope` only),
+extrusion in `sugar` expansions (`E0412`), a proof that the split index of a
+`split_out` lies within the slice (an index out of range traps when the program
+runs), a `par_reduce` span bound below the snapshot's whole length, a work bound
+for the two halves of a `split_out` below twice the slice's length, grades for
+`par_reduce` with a combining function that is not a closure literal or on a
+snapshot that is not a parameter, grades for `fill` on an `inout` slice,
 and parts of function-object coercion after monomorphization. The checker
 copies a generic function that lowers a closure to `dyn` once for each list of
 type arguments it is called with, and refuses the closure (`E0633`) where the
@@ -295,12 +298,17 @@ captures a handler capability. `vesper build` holds in a plain
 small models of `$sync` write-back, slice prisms, fuelled folds, case-of-case
 token traces, chunk merge density and snapshot isolation. The models are written
 apart from the compiler, so they do not show that an implementation matches
-them. `@vesper/lean-extract`, `@vesper/place-ir` (`E0414`) and `@vesper/sugar`
+them. `@vesper/lean-extract` and `@vesper/sugar`
 (`E0412`) hold functions for these rules that no compiler stage calls. A
 `sugar` expansion is checked as source written in place, so the handler and
 borrow rules apply to it under their own codes. `@vesper/ir-check` validates
-ownership in the program as lowered (`E0410`), and no stage re-validates it
-after the optimizer's rewrites.
+ownership in the program as lowered (`E0410`). A native build re-checks linear
+balance after the optimizer's rewrites (`E0414`, `@vesper/place-ir::balance`):
+it refuses a program in which more functions fail to balance after the
+rewrites than before. The re-check follows only values a function owns, so it
+does not follow `in` and `inout` parameters, or the parameters of closure and
+handler bodies. `vesper run`, `jit` and `emit` only forward scalar reads and
+are not re-checked.
 `@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
 one, and the bootstrap auditor refuses certificates
 (`RewriteCheckerNotWired`). The sequential extractor model is not
@@ -363,11 +371,11 @@ releases its registry dependencies can reach and writes them to a catalog, from
 which `vesper resolve --catalog` selects and records a `releases` row per
 package in `Loom.lock`. These parts of Chapter 11 are missing:
 
-- `vesper fetch` writes its own copy of each locked source into the workspace.
-  It makes no copy-on-write reflink to the content store.
-- `vesper-fetch` is not among the tools the compiler ships, and it builds on
-  Linux and macOS only: `@vesper/loom-fetch` and `@vesper/loom-tuf` have no
-  Windows bindings.
+- `vesper-fetch` ships and builds on Linux and macOS only: `@vesper/loom-fetch`
+  and `@vesper/loom-tuf` have no Windows bindings.
+- Nothing removes what `vesper fetch` keeps in the content store, which every
+  workspace shares and which does not record who uses a blob; `vesper cas`
+  maintains a store.
 - `vesper fetch` accepts at most 32,768 delegated roles, which bounds the
   packages of one registry. It fetches only the roles of the packages it
   resolves, and reads the whole `targets.json` and snapshot, which list every
@@ -378,21 +386,37 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A registry is written only by `@vesper/loom-publish`, a library that holds it
   in memory and signs with seeds its caller supplies, for tests.
   `@vesper/loom-replay` publishes into it from the upload alone: the compiler
-  exports the interface `--as-published`, unconfined, against the newest
-  published release that meets each dependency, without backtracking. A release
-  whose interface the compiler cannot export is refused, among them one that
-  depends on `@vesper-std/sugar`. Nothing yanks or tombstones a release.
+  exports the interface `--as-published`, against the newest published release
+  that meets each dependency, without backtracking. The caller may have the
+  compiler run under `vesper-confine`, which on Linux keeps it off the network
+  and, apart from what the run needs, off the file system. That is not the
+  gVisor or microVM isolation of the design: the compiler shares the host's
+  kernel, can read the system's directories and has no memory limit. A release
+  whose interface the compiler cannot export is refused. It yanks a release
+  by logging a new revision of its record, which carries no withdrawal reason and
+  asks for no token; the library's caller is trusted. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
   plain HTTP on the loopback address, with fixed public test seeds. It runs on
-  Linux and macOS, takes one publisher at a time and authenticates nobody.
+  Linux and macOS, takes one request at a time and confines the compiler on
+  Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
+  and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
+  the client's key, and a proof of that key on every request. The identity
+  provider is a test one whose seed is public, so the server authenticates
+  nobody. It does not read a real provider's OIDC token or JWKS and does not do
+  WebAuthn, its accounts and grants are lines in a file, and it remembers the
+  proofs it has taken only while it runs. A yank's reason is kept beside the
+  journal and is not in the log or the index. The directory commands `publish`
+  and `yank` ask for no token.
 
-No tool uploads a package. For a package directory `vesper publish` runs the
-check and the SemVer gate over the package's interface; its SBOM, advisory, Lean
-replay and attestation gates apply to one source file only. A signature that
-holds a constant expression is not written, so a package that exports one cannot
-pass the gate after its first release. There is no OIDC or WebAuthn exchange, no
-`vesper login`, `yank`, `owner` or `add` command, no registry service and no
-`[L-RegPublish]` implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+Only `loom-local` uploads a package, and only to itself. For a package directory
+`vesper publish` runs the
+check, the SemVer gate over the package's interface, the SBOM and advisory
+gates over a solution snapshot, the Lean replay gate and the builder quorum gate
+over the archive's source tree. A signature that holds a constant expression is not written,
+so a package that exports one cannot pass the gate after its first release. There is
+no exchange with a real OIDC or WebAuthn provider, no `vesper login`, `yank`, `owner`
+or `add` command, no hosted registry service and no `[L-RegPublish]`
+implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 

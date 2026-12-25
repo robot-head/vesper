@@ -5,6 +5,7 @@ load("./lib/stage2_exe_builder.axl", "plan_from_guest")
 
 # The job of each workflow that calls ci-approval.yml.
 _APPROVAL_JOB = "approval"
+_APPROVAL_WORKFLOW = "./.github/workflows/ci-approval.yml"
 
 def _require(condition, detail = "Workflow invariant"):
     if not condition:
@@ -136,8 +137,8 @@ def _linux_checks_run_bazel_via_aspect(h):
     flow = h.workflow("linux-checks.yml")
     jobs = {key: job for key, job in flow["jobs"].items() if key != _APPROVAL_JOB}
     lanes = {
-        "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-hybrid_tests",
-        "Stage 2 gate tests": "--test_tag_filters=stage2_gate,-lean_replay",
+        "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-hybrid_tests",
+        "Stage 2 gate tests": "",
         "Hybrid driver tests": "--test_tag_filters=hybrid_tests,-lean_replay",
         "Lean replay": "",
         "Lean replay 2": "",
@@ -216,6 +217,9 @@ def _linux_checks_run_bazel_via_aspect(h):
             _equal(job["env"]["VESPER_REPLAY_PART"], "1/2" if first else "2/2")
             _contains("--config=gha", job["env"]["BAZEL_FLAGS"].split())
             _absent("--config=rbe_build", job["env"]["BAZEL_FLAGS"].split())
+        elif name == "Stage 2 gate tests":
+            for task in ("test-wasm-probes", "test-stage2-fixed-point", "test-stage2-runner --seed", "test-native-objects"):
+                _contains("aspect acceptance %s" % task, commands)
         else:
             _contains("aspect acceptance test-format-proof", commands)
             for task in ("check-lean-models", "test-certificate-replay", "verify-source-receipt-export", "test-lean-replay"):
@@ -379,7 +383,7 @@ def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
         _equal(flow["permissions"].get("actions"), "write", path)
         _equal(flow["permissions"].get("pull-requests"), "read", path)
         for name, job in flow["jobs"].items():
-            if name == _APPROVAL_JOB:
+            if name == _APPROVAL_JOB or job.get("uses") == _APPROVAL_WORKFLOW:
                 continue
             if "github.event_name != 'pull_request'" in job.get("if", ""):
                 continue
@@ -417,11 +421,11 @@ def _every_run_waits_for_manual_approval(h):
         flow = h.workflow(name)
         jobs = flow["jobs"]
         _contains(_APPROVAL_JOB, jobs, name)
-        _equal(jobs[_APPROVAL_JOB]["uses"], "./.github/workflows/ci-approval.yml", name)
+        _equal(jobs[_APPROVAL_JOB]["uses"], _APPROVAL_WORKFLOW, name)
         for permission in ["actions", "contents"]:
             _contains(permission, flow["permissions"], name)
         for key, gated in jobs.items():
-            if key == _APPROVAL_JOB:
+            if key == _APPROVAL_JOB or gated.get("uses") == _APPROVAL_WORKFLOW:
                 continue
             needs = gated.get("needs", [])
             needs = [needs] if type(needs) == "string" else needs
@@ -434,6 +438,19 @@ def _every_run_waits_for_manual_approval(h):
                     ("needs.%s.result != 'skipped'" % need) in gated["if"]
                     for need in needs
                 ]), "%s: %s runs when approval is rejected" % (name, key))
+    _website_push_publishes_without_approval(h)
+
+def _website_push_publishes_without_approval(h):
+    # The one exception: a push to main builds and deploys the site without an
+    # approval. Every other event, and the manuscript proofs, wait for one.
+    jobs = h.workflow("website.yml")["jobs"]
+    _equal(jobs["site-approval"]["uses"], _APPROVAL_WORKFLOW)
+    _equal(jobs["site-approval"]["if"], "github.event_name != 'push'")
+    _equal(jobs["build"]["needs"], "site-approval")
+    _equal(jobs["build"]["if"], "${{ !cancelled() && (needs.site-approval.result == 'success' || (github.event_name == 'push' && needs.site-approval.result == 'skipped')) }}")
+    _equal(jobs["deploy"]["needs"], "build")
+    _equal(jobs["deploy"]["if"], "${{ !cancelled() && needs.build.result == 'success' && github.event_name != 'pull_request' }}")
+    _equal(jobs["manuscript"]["needs"], _APPROVAL_JOB)
 
 def _linux_check_budgets_fit_a_github_runner(h):
     # On one runner the corpus differentials would push "Test all
@@ -445,8 +462,8 @@ def _linux_check_budgets_fit_a_github_runner(h):
     # Building everything four actions at a time starves the runner.
     _contains("--config=gha_all", everything)
     _contains("--test_tag_filters=-lean_replay,-self_host", everything)
-    _contains("--build_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-hybrid_tests", everything)
-    _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-stage2_gate,-hybrid_tests", everything)
+    _contains("--build_tag_filters=-lean_replay,-self_host,-stage2_builder,-hybrid_tests", everything)
+    _contains("--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-hybrid_tests", everything)
     # Split self-host and codegen checks would compare Stage 2 with the Rust
     # compiler, which main does not have, so none of them is a job.
     for name in ("Self-host differentials", "Self-host differentials 2", "Self-host differentials 3", "Self-host differentials 4",
@@ -454,11 +471,6 @@ def _linux_check_budgets_fit_a_github_runner(h):
                  "Self-host codegen differentials 2", "Self-host codegen differentials 3",
                  "Self-host codegen differentials 4"):
         _require(name not in jobs)
-    # The Stage 2 gate would take "Test all targets" past the hour, so it runs
-    # on a runner of its own.
-    gate = command("Stage 2 gate tests")
-    _contains("--build_tests_only", gate)
-    _contains("--test_tag_filters=stage2_gate,-lean_replay", gate)
     # stage2_builder compares against a Cranelift reference compiler, which is
     # built by hand, so no check runs it.
     _require("Stage 2 builder differentials" not in jobs)
@@ -469,10 +481,9 @@ def _linux_check_budgets_fit_a_github_runner(h):
     # With four actions at once the check loses its runner after about
     # an hour, as "Test all targets" does, so it builds two at a time too.
     _contains("--config=gha_all", hybrid)
-    for name in ("Stage 2 gate tests", "Hybrid driver tests"):
-        # Per-target times, to balance the split on.
-        _contains("--test_summary=short", command(name))
-        _contains("--config=ci_opt", command(name).split())
+    # Per-target times, to balance the split on.
+    _contains("--test_summary=short", hybrid)
+    _contains("--config=ci_opt", hybrid.split())
     _contains("--config=ci_opt", everything.split())
     native_flags = jobs["Native and acceptance scripts"]["env"]["BAZEL_FLAGS"].split()
     _contains("--config=ci_opt", native_flags)
