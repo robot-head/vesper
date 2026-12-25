@@ -161,6 +161,22 @@ pub const PARAM_ENV_FUNCTION: u64 = 19;
 // The context C hands that callback (`BODY_PARAM_USERDATA`): the record of
 // the argument at the position in its word.
 const PARAM_USERDATA: u64 = 20;
+// The second word of a two-word handle, a mapping's length; planned as a
+// `PARAM_HANDLE` read at that word.
+const PARAM_HANDLE_SECOND: u64 = 21;
+// The bytes of a two-word handle, a mapping's address and length.
+const PAIR_BYTES: u64 = 16;
+// `PARAM_ENV_FUNCTION` for a callback C keeps and calls once
+// (`BODY_PARAM_OWNED_ENV_FUNCTION`): the record must outlive the call.
+pub const PARAM_OWNED_ENV_FUNCTION: u64 = 22;
+// `PARAM_ENV_FUNCTION` for a callback C keeps until it frees the context
+// (`BODY_PARAM_KEPT_ENV_FUNCTION`).
+pub const PARAM_KEPT_ENV_FUNCTION: u64 = 23;
+// The function C calls to free that record (`BODY_PARAM_DESTROY`).
+const PARAM_DESTROY: u64 = 24;
+// Or-ed into the argument position of an `INST_FN_ARGS` entry whose record C
+// keeps, for `PARAM_OWNED_ENV_FUNCTION` and `PARAM_KEPT_ENV_FUNCTION`.
+const OWNED_ENV_ARGUMENT: u64 = 4611686018427387904;
 // A slice parameter's table words: flags, then the element kind.
 const SLICE_NULLABLE: u64 = 1;
 const SLICE_WRITES: u64 = 2;
@@ -376,15 +392,23 @@ impl Gen {
     // and of the code, then the refusal words of a call taking a C string
     // (`REFUSAL`) or `NO_REFUSAL`. False for a call the plan does not
     // cover.
-    // Whether argument `k` of a call of the foreign operation `callee` is a
-    // function C is given a context for.
-    fn body_context_function(in self, callee: u32, k: u64) -> bool {
-        match self.foreign.row(callee) {
-            Option::Some(row) =>
-                k < self.foreign.word(row, 1)
-                    && (self.foreign.word(row, add(2, k *% FORM_WORDS)) & PARAM_FORM_MASK)
-                        == PARAM_ENV_FUNCTION,
-            Option::None => false,
+    // The position that names argument `k` of a call of the foreign operation
+    // `callee` in `INST_FN_ARGS` when it is a function C is given a context
+    // for, or NONE64.
+    fn body_context_argument(in self, callee: u32, k: u64) -> u64 {
+        let Option::Some(row) = self.foreign.row(callee) else {
+            return NONE64;
+        };
+        if k >= self.foreign.word(row, 1) {
+            return NONE64;
+        }
+        let form = self.foreign.word(row, add(2, k *% FORM_WORDS)) & PARAM_FORM_MASK;
+        if form == PARAM_ENV_FUNCTION {
+            k
+        } else if form == PARAM_OWNED_ENV_FUNCTION || form == PARAM_KEPT_ENV_FUNCTION {
+            k | OWNED_ENV_ARGUMENT
+        } else {
+            NONE64
         }
     }
 
@@ -488,7 +512,12 @@ impl Gen {
                 }
                 extra.push(SOURCE_TEMP);
                 extra.push(0);
-            } else if form == PARAM_ENV_FUNCTION || form == PARAM_USERDATA {
+            } else if form == PARAM_ENV_FUNCTION
+                || form == PARAM_OWNED_ENV_FUNCTION
+                || form == PARAM_KEPT_ENV_FUNCTION
+                || form == PARAM_USERDATA
+                || form == PARAM_DESTROY
+            {
                 // The record stands for the function value while the call is
                 // emitted; the context's own value is not read.
                 if (pass != PASS_IN && pass != PASS_INOUT && pass != PASS_SINK)
@@ -541,6 +570,10 @@ impl Gen {
                 }
                 extra.push(SOURCE_FUNCTION);
                 extra.push(call_index);
+            } else if form == PARAM_HANDLE_SECOND {
+                if !self.body_second_word(in h, at, pass, root, inout extra) {
+                    return false;
+                }
             } else if form == PARAM_HANDLE || form == PARAM_PINNED || form == PARAM_MAPPING_SINK {
                 if !self.body_foreign_handle(in h, at, pass, root, in ops, inout extra) {
                     return false;
@@ -680,6 +713,8 @@ impl Gen {
             extra.push(
                 if tuple_slice {
                     (marked_form -% form) | PARAM_TUPLE_SLICE
+                } else if form == PARAM_HANDLE_SECOND {
+                    (marked_form -% form) | PARAM_HANDLE
                 } else {
                     marked_form
                 }
@@ -782,14 +817,21 @@ impl Gen {
                     enum_at = inc(enum_at);
                 }
             }
-            if form == PARAM_ENV_FUNCTION {
+            if form == PARAM_ENV_FUNCTION
+                || form == PARAM_OWNED_ENV_FUNCTION
+                || form == PARAM_KEPT_ENV_FUNCTION
+            {
                 if enum_at >= enum_end {
                     return false;
                 }
                 extra.push(self.foreign.word(row, enum_at));
                 enum_at = inc(enum_at);
             }
-            if form == PARAM_FUNCTION || form == PARAM_ENV_FUNCTION {
+            if form == PARAM_FUNCTION
+                || form == PARAM_ENV_FUNCTION
+                || form == PARAM_OWNED_ENV_FUNCTION
+                || form == PARAM_KEPT_ENV_FUNCTION
+            {
                 // The callback's signature: its parameters' words, then
                 // whether it returns and the result's word.
                 if enum_at >= enum_end {
@@ -1163,9 +1205,9 @@ impl Gen {
         false
     }
 
-    // The source words of a handle argument at call words `at`: a whole
-    // local of a one-word product (the handle struct), lent `in` or
-    // `inout`, or a `sink` temporary.
+    // The source words of a handle argument at call words `at`: the first
+    // word of a whole local (the handle struct), lent `in` or `inout`, or of
+    // a `sink` temporary.
     fn body_foreign_handle(
         inout self,
         in h: Header,
@@ -1223,7 +1265,7 @@ impl Gen {
             let field = self.body_field(in h, l, path);
             if field.offset == NONE64
                 || self.body_lane(field.ty) != LANE_PRODUCT
-                || self.body_product_size(field.ty) != WORD_BYTES
+                || !self.body_handle_size(field.ty)
             {
                 return false;
             }
@@ -1233,7 +1275,7 @@ impl Gen {
             return true;
         }
         let ty = self.body_local_type(in h, l);
-        if self.body_lane(ty) != LANE_PRODUCT || self.body_product_size(ty) != WORD_BYTES {
+        if self.body_lane(ty) != LANE_PRODUCT || !self.body_handle_size(ty) {
             return false;
         }
         extra.push(
@@ -1244,6 +1286,49 @@ impl Gen {
             }
         );
         extra.push(l);
+        true
+    }
+
+    // Whether type `ty` has the size of a handle: one word, or a mapping's two.
+    fn body_handle_size(inout self.{ctx.names, ctx.types, layouts, ctx.world}, ty: u32) -> bool {
+        let size = self.body_product_size(ty);
+        size == WORD_BYTES || size == PAIR_BYTES
+    }
+
+    // The source of the second word of the two-word handle lent `in` at `at`,
+    // a whole local or a field of one, read as a handle field is.
+    fn body_second_word(
+        inout self,
+        in h: Header,
+        at: u64,
+        pass: u64,
+        root: u64,
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        if pass != PASS_IN || root == 0 {
+            return false;
+        }
+        let l = self.body_local(in h, root -% 1);
+        if l == NONE64 {
+            return false;
+        }
+        let path = self.program.op(add(at, ARG_PATH));
+        let mut offset: u64 = 0;
+        let mut ty = self.body_local_type(in h, l);
+        if self.program.path(path).n != 0 {
+            let field = self.body_field(in h, l, path);
+            if field.offset == NONE64 {
+                return false;
+            }
+            offset = field.offset;
+            ty = field.ty;
+        }
+        if self.body_lane(ty) != LANE_PRODUCT || self.body_product_size(ty) != PAIR_BYTES {
+            return false;
+        }
+        extra.push(SOURCE_HANDLE_FIELD);
+        extra.push(l);
+        extra.push(add(offset, WORD_BYTES));
         true
     }
 

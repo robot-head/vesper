@@ -237,10 +237,18 @@ use @vesper/check-world::{
     without_generated_bodies,
 };
 use @vesper/ir-check::standalone_ir_check;
-use @vesper/place-ir::{Op, Program, program_new, put_names, put_program, put_types};
+use @vesper/place-ir::{
+    Op,
+    Program,
+    program_new,
+    put_names,
+    put_program,
+    put_types,
+    remove_scope_ends,
+};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, expand_source_matches, read_ast};
 use @vesper/place-ir-lower::effect_args::record_effect_arguments;
-use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
+use @vesper/place-ir-lower::lower::{L, l_new, lower_all, reads_counts};
 use self::atomics::{
     atomics_as_written,
     atomics_cell,
@@ -576,6 +584,9 @@ pub const MEASURE_TEXT: u64 = 0;
 pub const MEASURE_PARAMETER: u64 = 1;
 // The section of the loops' measures (`loop_measure_words`).
 pub const LOOP_MEASURE_LEAN_SECTION_MAGIC: u64 = 0x4d454153_4c4f4f50;
+// The section of the invalid values of `.vsys` handles
+// (`resource_domain_words`).
+pub const RESOURCE_LEAN_SECTION_MAGIC: u64 = 0x52455344_4f4d4149;
 const MEMBER_SEPARATOR: Str = "::";
 const MEASURE_KEYWORD: Str = "decreases";
 // The byte the verifier writes over an erased clause.
@@ -594,8 +605,8 @@ fn mentions_measure(in bytes: Slice[u8]) -> bool {
     false
 }
 
-// A literal's spelling without its type suffix.
-fn unsuffixed(in literal: Slice[u8]) -> Slice[u8] {
+// The length of a literal's spelling without its type suffix.
+fn unsuffixed_len(in literal: Slice[u8]) -> u64 {
     let mut end = 0u64;
     while end < literal.len() {
         let b = literal.try_get(end).unwrap_or(0);
@@ -604,7 +615,7 @@ fn unsuffixed(in literal: Slice[u8]) -> Slice[u8] {
         }
         end = end +% 1;
     }
-    literal[0..end]
+    end
 }
 
 // The type that declares each function of `a` as a method, by function index,
@@ -656,7 +667,7 @@ fn put_measure_tokens(
             put_pact_bytes(inout words, in spelling);
         } else {
             words.push(MEASURE_TEXT);
-            put_pact_bytes(inout words, in unsuffixed(in spelling));
+            put_pact_bytes(inout words, in spelling[0..unsuffixed_len(in spelling)]);
         }
     }
 }
@@ -688,6 +699,22 @@ fn blanked_from(in erased: Slice[u8], in original: Slice[u8]) -> bool {
         }
     }
     true
+}
+
+// The section of `domains`, one line of @vesper/vsys's `DOMAIN_DIRECTIVE`
+// without its prefix per handle with invalid values. It ends the extractor's
+// input. Empty when no handle has one.
+pub fn resource_domain_words(in domains: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    if domains.is_empty() {
+        return words;
+    }
+    words.push(RESOURCE_LEAN_SECTION_MAGIC);
+    words.push(domains.len());
+    for line in domains.as_slice() {
+        put_pact_bytes(inout words, in line.as_slice());
+    }
+    words
 }
 
 // The loops' measures of `text`, the source that is lowered, read from
@@ -1337,7 +1364,7 @@ fn lint_world_from_typed(
         code = DECLINED_LINT_TYPE_COMPLEXITY;
         return Option::None;
     }
-    let l = lowered_world_from(inout t, false, false, after, native_regions, inout code)?;
+    let l = lowered_world_from(inout t, false, false, after, native_regions, false, inout code)?;
     Option::Some(
         self::lint_input::indexed_world(
             sink l,
@@ -2404,7 +2431,15 @@ fn lowered_world(
     verification_regions: bool,
     inout code: u64,
 ) -> Option[L] {
-    lowered_world_from(inout t, verification_matches, verification_regions, 0, false, inout code)
+    lowered_world_from(
+        inout t,
+        verification_matches,
+        verification_regions,
+        0,
+        false,
+        false,
+        inout code,
+    )
 }
 
 // `lowered_world` whose first hidden `$for{k}` loop binding is `hidden_for`
@@ -2415,6 +2450,7 @@ fn lowered_world_from(
     verification_regions: bool,
     hidden_for: u64,
     native_regions: bool,
+    releases_counted: bool,
     inout code: u64,
 ) -> Option[L] {
     if !t.ck.struct_updates.is_empty() {
@@ -2428,6 +2464,7 @@ fn lowered_world_from(
         verification_regions && lexical_regions_only(in t.w),
         hidden_for,
         native_regions,
+        releases_counted,
         inout code,
     )
 }
@@ -2469,6 +2506,7 @@ fn lower_input_world(
     verification_regions: bool,
     hidden_for: u64,
     native_regions: bool,
+    releases_counted: bool,
     inout code: u64,
 ) -> Option[L] {
     let first = word_at(in lowering.words.as_slice(), 0);
@@ -2490,6 +2528,7 @@ fn lower_input_world(
     l.verification_matches = verification_matches;
     l.verification_regions = verification_regions;
     l.native_scalar_regions = native_regions;
+    l.scope_ends = releases_counted && l.ctx.world.counts_shared();
     if hidden_for != 0 {
         l.hidden_for = hidden_for;
     }
@@ -2497,6 +2536,11 @@ fn lower_input_world(
     if l.skipped != 0 {
         code = DECLINED_LOWERING;
         return Option::None;
+    }
+    // The drop planner releases at the marks, which only a program that can
+    // read a count needs.
+    if l.scope_ends && !reads_counts(in l) {
+        remove_scope_ends(inout l.program);
     }
     Option::Some(l)
 }
@@ -3086,7 +3130,7 @@ fn post_checks_injected(in m: InjectedModule) -> CheckedFields {
 fn post_atomics(in lowering: LowerInput, in w: Collected, checked: u64) -> ChunkSeq[u64] {
     let base = stage2_heap_mark();
     let mut code = PRODUCED;
-    let mut l = match lower_input_world(in lowering, false, false, 0, false, inout code) {
+    let mut l = match lower_input_world(in lowering, false, false, 0, false, false, inout code) {
         Option::Some(l) => l,
         Option::None => return status(code),
     };
@@ -4027,7 +4071,8 @@ fn finish_with_calls(
     inout code: u64,
     inout calls: ChunkSeq[u64],
 ) -> Option[L] {
-    let mut l = lowered_world(inout t, false, false, inout code)?;
+    // The Wasm backend counts handles, so it wants them released at scope ends.
+    let mut l = lowered_world_from(inout t, false, false, 0, false, wasm_views, inout code)?;
     if wasm_views {
         mark_element_views(inout l, in t.ck.views);
     }

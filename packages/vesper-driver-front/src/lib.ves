@@ -62,6 +62,7 @@ use self::host::{
     dh_set_vsys,
     dh_text,
     dh_typer_check,
+    dh_typer_interface,
     host_session_new,
 };
 // The I/O error text and path joins (@vesper/cli-commands).
@@ -314,6 +315,9 @@ fn load_with_proofs(
 ) -> i64 eff [Ffi[StdFs]] {
     let input = value(in o, slot_input());
     package = is_package(in input.as_slice());
+    if o.as_published && !package {
+        return error(in "--as-published takes a package directory".as_bytes());
+    }
     let r = if package {
         let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
         package_checks(in o, inout err);
@@ -500,7 +504,14 @@ fn load_package_graph(
             return fail_code();
         },
         GraphRead::GraphSourceLimit => return fail_code(),
-        GraphRead::GraphHandedBack => {},
+        // The graph handed back is assembled without the release rules,
+        // which would follow a release's `path` dependencies.
+        GraphRead::GraphHandedBack => {
+            if s.loads_as_published() {
+                failure.extend(in "this package cannot be loaded --as-published".as_bytes());
+                return fail_code();
+            }
+        },
     }
     let r = step(inout s, step_load_package());
     let r = finish_load(inout s, r);
@@ -670,6 +681,11 @@ pub enum FrontEnd {
     // `FrontChecked` once the Stage 2 typer has accepted the source file too
     // (`dh_typer_check`).
     FrontTyped(ChunkSeq[u8], bool),
+    // The interface export that waits for the Stage 2 typer to accept the
+    // input (`dh_typer_interface`): the source, whether the input is a
+    // package and whether the driver holds its parse, which `emit_interface`
+    // takes.
+    FrontTypedInterface(ChunkSeq[u8], bool, bool),
 }
 
 // The compile command from loading the input through the check, pass by
@@ -855,6 +871,9 @@ fn drive_front_with_jit(
             step_vsys_run()
         };
         let result = step(inout s, checking);
+        if interface && result == fail_code() && dh_typer_interface(in s) {
+            return FrontEnd::FrontTypedInterface(source, package, held);
+        }
         if package_jit && result == fail_code() && dh_retry_package_check(in s) {
             return FrontEnd::FrontPackageCheck(result);
         }
@@ -896,6 +915,9 @@ fn drive_front_with_jit(
     let interface = c == cmd_emit() && is(in o, slot_format(), in "interface");
     if r == fail_code() && !lib && !interface && dh_typer_check(in s) {
         return FrontEnd::FrontTyped(source, held);
+    }
+    if r == fail_code() && !lib && interface && dh_typer_interface(in s) {
+        return FrontEnd::FrontTypedInterface(source, package, held);
     }
     if package_jit && r == fail_code() && dh_retry_package_check(in s) {
         // Package JIT reloads and checks the graph before verifying and evaluating it.
@@ -1109,7 +1131,7 @@ pub fn warn_unchecked_build(in why: Slice[u8]) eff [Ffi[StdFs]] {
 // `vesper emit --emit interface` of the checked input. An explicit
 // `--package` is validated in Vesper (`@vesper/loom-calculus`); a package
 // directory without `--package` exports under its manifest name.
-fn emit_interface(
+pub fn emit_interface(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],
