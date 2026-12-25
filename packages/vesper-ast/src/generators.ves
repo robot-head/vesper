@@ -237,6 +237,8 @@ const RESULT_FAILURE_BARE: Str = "Err";
 const PAYLOAD_FIELD: Str = "0";
 // The built-in box type, whose pattern `Box(v)` binds the boxed value.
 const BOX_TYPE: Str = "Box";
+// The type of an expression that does not complete.
+const NEVER_TYPE: Str = "Never";
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
@@ -2149,6 +2151,29 @@ fn plan_generator_block(
             Option::Some(step) => step.restore,
             Option::None => return,
         };
+        // A jump that ends a block, and a `let` of type `Never` (the other
+        // path of a `let ... else`), leave nothing after them to run or bind:
+        // the value is planned as the block's own.
+        let jumps = block.b == none()
+            && inc(i) == list_len(in l.ast, block.a)
+            && node.kind == STMT_EXPR
+            && generator_is_jump(in ex(in l, node.value));
+        let never = node.kind == STMT_LET
+            && generator_is_never(in l, node.ty)
+            && generator_contains_control(in l, in flow, ex(in l, node.value));
+        if jumps || never {
+            plan_generator_value(
+                inout l,
+                inout flow,
+                pc,
+                node.value,
+                target,
+                loop_,
+                yield_symbol,
+                destination,
+            );
+            return;
+        }
         if node.kind == STMT_LET {
             let pattern = pat_at(in l.ast, node.pat);
             let ty = generator_local_type(
@@ -2187,6 +2212,39 @@ fn plan_generator_block(
                 let next = open_generator_step(inout flow, after);
                 if let Option::Some(step) = flow.steps.try_get_mut(pc) {
                     step.statements.push(stmt);
+                    step.save = after;
+                    step.action = GeneratorAction::JumpGenerator(next);
+                }
+                pc = next;
+                continue;
+            }
+            if pattern_ty != none()
+                && (pattern.kind == PAT_CONSTRUCTOR || pattern.kind == PAT_TUPLE)
+            {
+                // A value that suspends or jumps is held in a slot of its own
+                // and destructured once it is complete.
+                let (finish, held) = plan_generator_operand(
+                    inout l,
+                    inout flow,
+                    pc,
+                    live,
+                    node.value,
+                    pattern_ty,
+                    loop_,
+                    yield_symbol,
+                );
+                let mut after = match flow.steps.try_get(finish) {
+                    Option::Some(step) => step.restore,
+                    Option::None => return,
+                };
+                plan_generator_pattern(inout l, inout flow, node.pat, pattern_ty, inout after);
+                if !flow.supported {
+                    return;
+                }
+                let next = open_generator_step(inout flow, after);
+                let destructure = let_stmt(inout l, node.pat, node.ty, held, node.mutable);
+                if let Option::Some(step) = flow.steps.try_get_mut(finish) {
+                    step.statements.push(destructure);
                     step.save = after;
                     step.action = GeneratorAction::JumpGenerator(next);
                 }
@@ -2287,6 +2345,18 @@ fn plan_generator_block(
             step.action = GeneratorAction::JumpGenerator(target);
         }
     }
+}
+
+fn generator_is_never(in l: L, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let kind = type_at(in l.ast, ty);
+    kind.kind == TYPE_NAMED && generator_name_is(in l, kind.a, NEVER_TYPE)
+}
+
+fn generator_is_jump(in node: ExprNode) -> bool {
+    node.kind == EX_BREAK || node.kind == EX_CONTINUE || node.kind == EX_RETURN
 }
 
 fn plan_generator_bind(inout flow: GeneratorFlow, pc: u64, statement: u32, slot: u64, target: u64) {
