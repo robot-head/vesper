@@ -864,6 +864,9 @@ const CK_SUB: u64 = 2;
 const CK_MUL: u64 = 3;
 const CK_DIV: u64 = 4;
 const CK_REM: u64 = 5;
+// Shifts, which only a compound write names; the kind picks `>>`'s form.
+const CK_SHL: u64 = 6;
+const CK_SHR: u64 = 7;
 // Checked shifts and negation carry a Fail[ArithOverflow] raise descriptor.
 const INTEGER_CHECKED: u64 = 1;
 const SHIFT_WRAPPING: u64 = 2;
@@ -1135,6 +1138,10 @@ pub const INST_READ_FIELD_COPY: u64 = 36;
 // A struct field of a parameter or local assigned (#2811, #2895): the
 // value stored at the field's address, a struct's words copied.
 pub const INST_WRITE_FIELD: u64 = 37;
+// A compound assignment of a scalar field of a parameter or local: the
+// local, `WOP_*`, the value's read kind, the field's kind and lane, the
+// statement's kind, the field offsets, then a `WOP_CHECKED` write's words.
+pub const INST_FIELD_OP: u64 = 170;
 // `INST_WRITE_FIELD`'s word saying whether the write first frees the
 // sequence handle the field held (`drop_replaced`).
 pub const WRITE_KEEP_OLD: u64 = 0;
@@ -1225,6 +1232,10 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// A compound write that may raise, shifts, or divides 128 bits: `CK_*`, the
+// place's kind, a divisor raise and an overflow raise (each NO_RAISE or its
+// words) end the instruction.
+const WOP_CHECKED: u64 = 15;
 // Set on a float sub-operation or write operation planned in
 // `eff [ConstDenorm]` code: subnormal operands and results are zeros of the
 // same sign. emit/src/body.ves reads it.
@@ -6369,7 +6380,7 @@ impl Gen {
         inout extra: ChunkSeq[u64],
     ) -> bool {
         let assign = n32(self.program.op(inc(i.a)));
-        if assign != self.ops.assign || parts.is_empty() {
+        if parts.is_empty() {
             return false;
         }
         let k = self.body_local(in h, u64_at(in parts, 0));
@@ -6385,6 +6396,31 @@ impl Gen {
         let field_ty = self.body_field_offsets(local_ty, in parts[1..parts.len()], inout offs);
         if field_ty == NONE32 {
             return false;
+        }
+        if assign != self.ops.assign {
+            let val = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+            let lane = self.body_lane(field_ty);
+            let temp = self.body_kind(val);
+            let stated = self.body_expr_kind(i.s0, i.s1);
+            if lane == LANE_PRODUCT || temp == NONE64 || stated == NONE64 {
+                return false;
+            }
+            let mut tail = self.take_words();
+            let wop = self.body_compound_op(in h, i, assign, field_ty, val, inout tail);
+            if wop != 0 {
+                kind = INST_FIELD_OP;
+                extra.push(k);
+                extra.push(wop);
+                extra.push(temp);
+                extra.push(self.body_kind(field_ty));
+                extra.push(lane);
+                extra.push(stated);
+                extra.push(offs.len());
+                extra.extend(in offs.as_slice());
+                extra.extend(in tail.as_slice());
+            }
+            self.recycle_words(sink tail);
+            return wop != 0;
         }
         // A place that owns something frees what it replaces first
         // (`drop_replaced`); a whole drop slot is freed by the write itself
@@ -6669,47 +6705,53 @@ impl Gen {
         }
         let local_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
         let local_kind = self.body_kind(local_ty);
-        let wop = self.body_compound_op(i, assign, local_ty, val_ty);
-        if local_kind == NONE64 || wop == 0 {
-            return false;
+        let mut tail = self.take_words();
+        let wop = self.body_compound_op(in h, i, assign, local_ty, val_ty, inout tail);
+        if wop != 0 {
+            kind = INST_WRITE_OP;
+            extra.push(k);
+            extra.push(wop);
+            extra.push(temp);
+            extra.push(local_kind);
+            extra.push(stated);
+            extra.extend(in tail.as_slice());
         }
-        kind = INST_WRITE_OP;
-        extra.push(k);
-        extra.push(wop);
-        extra.push(temp);
-        extra.push(local_kind);
-        extra.push(stated);
-        true
+        self.recycle_words(sink tail);
+        wop != 0
     }
 
     // The `emit_write_op` code of compound assignment `i` (operator
-    // `assign`) of a `val_ty` value to a place of type `local_ty`, or 0 when
-    // the walk's checks (a partial divisor, a checked overflow) or the
-    // operator leave it to the walk.
+    // `assign`) of a `val_ty` value to a place of type `place_ty`, or 0 for
+    // an operator or type the plan does not cover. `WOP_CHECKED`'s own words
+    // go in `tail`.
     pub fn body_compound_op(
         inout self,
+        in h: Header,
         i: InstRow,
         assign: u32,
-        local_ty: u32,
+        place_ty: u32,
         val_ty: u32,
+        inout tail: ChunkSeq[u64],
     ) -> u64 {
         let ops_s = self.ops;
-        let local_lane = self.body_lane(local_ty);
-        let local_kind = self.body_kind(local_ty);
-        if local_lane == 0
-            || local_kind == NONE64
-            || self.body_lane(val_ty) != local_lane
-            || ((assign == ops_s.slash_eq || assign == ops_s.percent_eq)
-                && self.ctx.world.is_partial(i.s0, i.s1))
-        {
+        let lane = self.body_lane(place_ty);
+        if lane == 0 || self.body_kind(place_ty) == NONE64 {
             return 0;
         }
-        let ik = self.kind_of(local_ty);
-        if ik != 0 && self.ctx.world.may_overflow(i.s0, i.s1) {
+        let ik = self.kind_of(place_ty);
+        let val_lane = self.body_lane(val_ty);
+        let shift = assign == ops_s.shl_eq || assign == ops_s.shr_eq;
+        // A shift's amount is an integer of any kind.
+        let matched = if shift {
+            val_lane == LANE_I64 || val_lane == LANE_I128
+        } else {
+            val_lane == lane
+        };
+        if !matched {
             return 0;
         }
-        if local_lane == LANE_F32 || local_lane == LANE_F64 {
-            if assign == ops_s.plus_eq {
+        if lane == LANE_F32 || lane == LANE_F64 {
+            return if assign == ops_s.plus_eq {
                 self.float_op(WOP_FADD)
             } else if assign == ops_s.minus_eq {
                 self.float_op(WOP_FSUB)
@@ -6719,38 +6761,76 @@ impl Gen {
                 self.float_op(WOP_FDIV)
             } else {
                 0
-            }
-        } else if assign == ops_s.amp_eq {
-            WOP_BAND
-        } else if assign == ops_s.pipe_eq {
-            WOP_BOR
-        } else if assign == ops_s.caret_eq {
-            WOP_BXOR
-        } else if ik == 0 {
-            0
-        } else if assign == ops_s.plus_eq {
-            WOP_IADD
+            };
+        }
+        if assign == ops_s.amp_eq {
+            return WOP_BAND;
+        }
+        if assign == ops_s.pipe_eq {
+            return WOP_BOR;
+        }
+        if assign == ops_s.caret_eq {
+            return WOP_BXOR;
+        }
+        let op = if assign == ops_s.plus_eq {
+            CK_ADD
         } else if assign == ops_s.minus_eq {
-            WOP_ISUB
+            CK_SUB
         } else if assign == ops_s.star_eq {
-            WOP_IMUL
-        } else if kind_wide(ik) {
-            0
+            CK_MUL
         } else if assign == ops_s.slash_eq {
-            if kind_unsigned(ik) {
-                WOP_UDIV
-            } else {
-                WOP_SDIV
-            }
+            CK_DIV
         } else if assign == ops_s.percent_eq {
-            if kind_unsigned(ik) {
+            CK_REM
+        } else if assign == ops_s.shl_eq {
+            CK_SHL
+        } else if assign == ops_s.shr_eq {
+            CK_SHR
+        } else {
+            0
+        };
+        if ik == 0 || op == 0 {
+            return 0;
+        }
+        let division = op == CK_DIV || op == CK_REM;
+        let divisor = division && self.ctx.world.is_partial(i.s0, i.s1);
+        let overflow = self.ctx.world.may_overflow(i.s0, i.s1);
+        if !divisor && !overflow && !shift && !(division && kind_wide(ik)) {
+            return if op == CK_ADD {
+                WOP_IADD
+            } else if op == CK_SUB {
+                WOP_ISUB
+            } else if op == CK_MUL {
+                WOP_IMUL
+            } else if op == CK_DIV {
+                if kind_unsigned(ik) {
+                    WOP_UDIV
+                } else {
+                    WOP_SDIV
+                }
+            } else if kind_unsigned(ik) {
                 WOP_UREM
             } else {
                 WOP_SREM
+            };
+        }
+        tail.push(op);
+        tail.push(widen_u64(ik));
+        if divisor {
+            if !self.body_raise(in h, ops_s.runtime_error, ops_s.division_by_zero, inout tail) {
+                return 0;
             }
         } else {
-            0
+            tail.push(NO_RAISE);
         }
+        if overflow {
+            if !self.body_raise(in h, ops_s.arith_overflow, 0, inout tail) {
+                return 0;
+            }
+        } else {
+            tail.push(NO_RAISE);
+        }
+        WOP_CHECKED
     }
 
     // Whether `t`, defaulted, is the generated `Pinned[T]` (#5959):

@@ -413,6 +413,9 @@ pub const CK_SUB: u64 = 2;
 pub const CK_MUL: u64 = 3;
 pub const CK_DIV: u64 = 4;
 pub const CK_REM: u64 = 5;
+// Shifts, which only a compound write names.
+const CK_SHL: u64 = 6;
+const CK_SHR: u64 = 7;
 // Checked shifts and negation carry a Fail[ArithOverflow] raise descriptor.
 const INTEGER_CHECKED: u64 = 1;
 const SHIFT_WRAPPING: u64 = 2;
@@ -611,6 +614,7 @@ const SHAPE_ENUM: u64 = 5;
 // An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
 // a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
 const AW_STORE: u64 = 0;
+const AW_OP: u64 = 4;
 const TABLE_READ_ONLY: u64 = 1;
 const INDEX_RAISES: u64 = 1;
 const INDEX_UNCHECKED: u64 = 2;
@@ -1094,6 +1098,8 @@ const ATOMIC_ORDERS: u64 = 1;
 const ATOMIC_CAS_ORDERS: u64 = 2;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
+// A compound assignment of a scalar field.
+const INST_FIELD_OP: u64 = 170;
 // `INST_WRITE_FIELD`'s `drop_old` word: free the field's old sequence handle.
 const WRITE_FREE_OLD: u64 = 1;
 const WRITE_DROP_TREE: u64 = 2;
@@ -1188,6 +1194,8 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// A compound write whose own words follow (`compound_value`).
+const WOP_CHECKED: u64 = 15;
 // The planner's mark on a float sub-operation or write operation of
 // `eff [ConstDenorm]` code (../src/body.ves).
 const FLOAT_FLUSH: u64 = 4294967296;
@@ -2243,6 +2251,17 @@ fn has_call(in list: ChunkSeq[u64], idx: u64) -> bool {
 }
 
 // `Codegen::binary`'s guarded signed 64-bit division (`i64::MIN / -1` wraps).
+// Whether a shift amount is not below `bits` (negative amounts are huge
+// unsigned); `high` is a 128-bit amount's high word, else invalid.
+fn shift_out_of_range(inout b.{raw}: Builder, bits: u64, amount: Value, high: Value) -> Value {
+    let bad = ins_icmp_imm(inout b, cc_uge(), amount, wrapping_i64(bits));
+    if is_invalid(high) {
+        return bad;
+    }
+    let set = ins_icmp_imm(inout b, cc_ne(), high, 0);
+    ins_bor(inout b, bad, set)
+}
+
 fn emit_sdiv_guarded(inout b.{raw}: Builder, lhs: Value, rhs: Value) -> Value {
     let is_min = ins_icmp_imm(inout b, cc_eq(), lhs, I64_MIN_IMM);
     let minus_one = ins_icmp_imm(inout b, cc_eq(), rhs, -1);
@@ -6166,12 +6185,114 @@ impl Body {
         let index = w.next();
         let size = w.next();
         let tag = w.next();
-        let mut bad = ins_icmp_imm(inout b, cc_uge(), amount, wrapping_i64(bits));
-        if !is_invalid(high) {
-            let set = ins_icmp_imm(inout b, cc_ne(), high, 0);
-            bad = ins_bor(inout b, bad, set);
-        }
+        let bad = shift_out_of_range(inout b, bits, amount, high);
         self.raising(inout b, inout m, inout w, bad, true, index, size, tag)
+    }
+
+    // What a compound write of operator `wop` stores: the place's `old`
+    // value combined with `rhs`. Invalid when the module refuses a raise.
+    fn compound(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        wop: u64,
+        old: Value,
+        rhs: Value,
+    ) -> Value {
+        if wop == WOP_CHECKED {
+            self.compound_checked(inout b, inout m, inout w, old, rhs)
+        } else {
+            emit_write_op(inout b, wop, old, rhs)
+        }
+    }
+
+    // A `WOP_CHECKED` write, whose words are next in `w`: `CK_*`, the
+    // place's kind, the divisor raise of a partial `/=` or `%=`, the raise
+    // of a possible overflow or shift amount out of range; then the
+    // operation, as `INST_CHECKED` does it.
+    fn compound_checked(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        old: Value,
+        rhs: Value,
+    ) -> Value {
+        let op = w.next();
+        let ik = w.next();
+        let shift = op == CK_SHL || op == CK_SHR;
+        // A 128-bit shift amount counts by its low word.
+        let mut amount = rhs;
+        let mut high = Value { id: invalid() };
+        if shift && value_type(inout b, rhs).code == TyCode::I128 {
+            amount = ins_isplit(inout b, rhs);
+            high = inst_result(inout b, 1);
+        }
+        let divisor = w.next();
+        if divisor != NO_RAISE {
+            let size = w.next();
+            let tag = w.next();
+            let nonzero = ins_icmp_imm(inout b, cc_ne(), rhs, 0);
+            if !self.raising(inout b, inout m, inout w, nonzero, false, divisor, size, tag) {
+                return Value { id: invalid() };
+            }
+        }
+        let wide = is_wide_kind(ik);
+        let overflow = w.next();
+        let mut product = Value { id: invalid() };
+        if overflow != NO_RAISE {
+            let size = w.next();
+            let tag = w.next();
+            let flag = if shift {
+                let bits = if wide { WIDE_BITS } else { word_kind_bits(ik) };
+                shift_out_of_range(inout b, bits, amount, high)
+            } else if wide {
+                wide_checked_test(inout b, op, ik, old, rhs, inout product)
+            } else {
+                emit_overflow_test(inout b, op, ik, old, rhs)
+            };
+            if !is_invalid(flag)
+                && !self.raising(inout b, inout m, inout w, flag, true, overflow, size, tag)
+            {
+                return Value { id: invalid() };
+            }
+        }
+        if !is_invalid(product) {
+            return product;
+        }
+        let unsigned = kind_unsigned(ik) || ik == KIND_WIDE_U128;
+        if op == CK_ADD {
+            ins_iadd(inout b, old, rhs)
+        } else if op == CK_SUB {
+            ins_isub(inout b, old, rhs)
+        } else if op == CK_MUL {
+            ins_imul(inout b, old, rhs)
+        } else if op == CK_DIV {
+            if wide {
+                let wb = if unsigned { WBIN_UDIV } else { WBIN_SDIV };
+                emit_wide_surface(inout b, wb, old, rhs, ik, ik)
+            } else if unsigned {
+                ins_udiv(inout b, old, rhs)
+            } else {
+                emit_sdiv_guarded(inout b, old, rhs)
+            }
+        } else if op == CK_REM {
+            if wide {
+                let wb = if unsigned { WBIN_UREM } else { WBIN_SREM };
+                emit_wide_surface(inout b, wb, old, rhs, ik, ik)
+            } else if unsigned {
+                ins_urem(inout b, old, rhs)
+            } else {
+                ins_srem(inout b, old, rhs)
+            }
+        } else if op == CK_SHL {
+            ins_ishl(inout b, old, amount)
+        } else if unsigned {
+            ins_ushr(inout b, old, amount)
+        } else {
+            ins_sshr(inout b, old, amount)
+        }
     }
 
     // `Codegen::constant_table` (#2789): the table's words as anonymous
@@ -6279,9 +6400,19 @@ impl Body {
             // `store` coerces to the element's kind.
             let stored = body_coerce(inout b, value, kind, self.optimize);
             ins_store(inout b, PLAIN, stored, address, 0);
+        } else if write_op == AW_OP {
+            let wop = w.next();
+            let rhs = body_coerce(inout b, value, w.next(), self.optimize);
+            let old = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
+            if is_invalid(raw) {
+                return raw;
+            }
+            let stored = body_coerce(inout b, raw, kind, self.optimize);
+            ins_store(inout b, PLAIN, stored, address, 0);
         } else {
-            // A compound write: the element, `checked_arithmetic`'s overflow
-            // test when the words name a raise, then `binary`.
+            // `+=`, `-=` or `*=` of a word: the element, `checked_arithmetic`'s
+            // overflow test when the words name a raise, then `binary`.
             let ik = w.next();
             let overflow = w.next();
             let old = ins_load(inout b, ty_i64(), PLAIN, address, 0);
@@ -9102,6 +9233,27 @@ impl Body {
             self.store_local(inout b, local, value);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
+        } else if kind == INST_FIELD_OP {
+            // A compound assignment of a scalar field: the field's value
+            // combined with the operand, stored back.
+            let local = w.next();
+            let wop = w.next();
+            let temp_kind = w.next();
+            let store = w.next();
+            let lane = w.next();
+            let stated = w.next();
+            let t = temp(inout b, x);
+            let rhs = body_operand(inout b, t, temp_kind, self.optimize);
+            let field = self.place(inout b, inout w, local);
+            let old = ins_load(inout b, lane_type(lane), PLAIN, field, 0);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
+            if is_invalid(raw) {
+                return false;
+            }
+            let updated = body_coerce(inout b, raw, store, self.optimize);
+            ins_store(inout b, PLAIN, updated, field, 0);
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_WRITE_FIELD {
             // A parameter's or local's struct field assigned (#2811,
             // #2895). The optimize path stores the value's own words at the
@@ -10297,7 +10449,7 @@ impl Body {
             let t = temp(inout b, x);
             let rhs = body_operand(inout b, t, temp_kind, self.optimize);
             let old = self.use_local(inout b, local);
-            let raw = emit_write_op(inout b, wop, old, rhs);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return false;
             }
@@ -11088,8 +11240,9 @@ impl Body {
             let t = temp(inout b, x);
             let rhs = body_operand(inout b, t, w.next(), self.optimize);
             let store = w.next();
+            let stated = w.next();
             let old = use_var(inout b, leaf);
-            let raw = emit_write_op(inout b, wop, old, rhs);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return false;
             }
@@ -11097,7 +11250,7 @@ impl Body {
             let word = body_coerce(inout b, updated, store, self.optimize);
             def_var(inout b, leaf, word);
             let zero = ins_iconst(inout b, ty_i64(), 0);
-            body_coerce(inout b, zero, w.next(), self.optimize)
+            body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_SPLIT_SET {
             // `split_write` of a scalar field: the temporary read back,
             // coerced to the word's type, the word defined.
