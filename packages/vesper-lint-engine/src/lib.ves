@@ -6508,6 +6508,71 @@ pub fn lexical_sugar_choices(
     choices
 }
 
+pub const LINT_DIVERGE_ENV: Str = "VESPER_LINT_DIVERGE";
+pub const DIVERGE_NONE: u64 = 0;
+pub const DIVERGE_PARSE: u64 = 1;
+pub const DIVERGE_CHECK: u64 = 2;
+pub const DIVERGE_FORMAT: u64 = 3;
+pub const DIVERGE_IDEMPOTENCE: u64 = 4;
+
+const DIVERGE_PARSE_NAME: Str = "parse";
+const DIVERGE_CHECK_NAME: Str = "check";
+const DIVERGE_FORMAT_NAME: Str = "format";
+const DIVERGE_IDEMPOTENCE_NAME: Str = "idempotence";
+
+const DIVERGE_PARSE_ERR: Str = "autofix rejected: injected parse divergence";
+const DIVERGE_CHECK_ERR: Str = "autofix rejected: injected check divergence";
+const DIVERGE_FORMAT_ERR: Str = "autofix rejected: injected format divergence";
+const DIVERGE_IDEMPOTENCE_ERR: Str = "autofix rejected: injected idempotence divergence";
+
+pub fn parse_lint_diverge(in value: Slice[u8]) -> u64 {
+    if value.is_empty() {
+        DIVERGE_NONE
+    } else if bytes_equal(in value, in DIVERGE_PARSE_NAME.as_bytes()) {
+        DIVERGE_PARSE
+    } else if bytes_equal(in value, in DIVERGE_CHECK_NAME.as_bytes()) {
+        DIVERGE_CHECK
+    } else if bytes_equal(in value, in DIVERGE_FORMAT_NAME.as_bytes()) {
+        DIVERGE_FORMAT
+    } else if bytes_equal(in value, in DIVERGE_IDEMPOTENCE_NAME.as_bytes()) {
+        DIVERGE_IDEMPOTENCE
+    } else {
+        // Unknown non-empty value fails closed at the check gate.
+        DIVERGE_CHECK
+    }
+}
+
+pub fn lint_diverge_error(diverge: u64) -> Str {
+    if diverge == DIVERGE_PARSE {
+        DIVERGE_PARSE_ERR
+    } else if diverge == DIVERGE_FORMAT {
+        DIVERGE_FORMAT_ERR
+    } else if diverge == DIVERGE_IDEMPOTENCE {
+        DIVERGE_IDEMPOTENCE_ERR
+    } else {
+        DIVERGE_CHECK_ERR
+    }
+}
+
+pub fn lint_prepare_with_diverge(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    fix: bool,
+    semver_safe: bool,
+    diverge: u64,
+) -> LintRun {
+    let run = lint_prepare_with_semver(in bytes, json, in config, fix, semver_safe);
+    if fix
+        && diverge != DIVERGE_NONE
+        && !run.candidate.is_empty()
+        && !bytes_equal(in run.candidate.as_slice(), in bytes)
+    {
+        return failed_run(in lint_diverge_error(diverge));
+    }
+    run
+}
+
 pub fn lint_prepare(in bytes: Slice[u8], json: bool, in config: Str, fix: bool) -> LintRun {
     lint_prepare_with_semver(in bytes, json, in config, fix, false)
 }
@@ -9078,5 +9143,67 @@ test {
             && repeat.candidate.len() == 0
             && portable.error.as_bytes().len() == 0
             && portable.candidate.len() == 0
+    }
+
+    fn test_lint_diverge_gates() -> bool {
+        let source = "fn f(x: u64) -> u64 eff [Fail] { x +% 1 }";
+        let clean = lint_prepare_with_diverge(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            false,
+            DIVERGE_NONE,
+        );
+        if !clean.error.as_bytes().is_empty()
+            || clean.candidate.is_empty()
+            || bytes_equal(in clean.candidate.as_slice(), in source.as_bytes())
+        {
+            return false;
+        }
+        let p = lint_prepare_with_diverge(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            false,
+            parse_lint_diverge(in "parse".as_bytes()),
+        );
+        let c = lint_prepare_with_diverge(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            false,
+            parse_lint_diverge(in "check".as_bytes()),
+        );
+        let f = lint_prepare_with_diverge(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            false,
+            parse_lint_diverge(in "format".as_bytes()),
+        );
+        let id = lint_prepare_with_diverge(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            false,
+            parse_lint_diverge(in "idempotence".as_bytes()),
+        );
+        let unknown = parse_lint_diverge(in "bogus".as_bytes());
+        let empty = parse_lint_diverge(in "".as_bytes());
+        p.candidate.is_empty()
+            && c.candidate.is_empty()
+            && f.candidate.is_empty()
+            && id.candidate.is_empty()
+            && bytes_equal(in p.error.as_bytes(), in DIVERGE_PARSE_ERR.as_bytes())
+            && bytes_equal(in c.error.as_bytes(), in DIVERGE_CHECK_ERR.as_bytes())
+            && bytes_equal(in f.error.as_bytes(), in DIVERGE_FORMAT_ERR.as_bytes())
+            && bytes_equal(in id.error.as_bytes(), in DIVERGE_IDEMPOTENCE_ERR.as_bytes())
+            && unknown == DIVERGE_CHECK
+            && empty == DIVERGE_NONE
     }
 }
