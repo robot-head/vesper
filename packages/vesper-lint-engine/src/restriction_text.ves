@@ -1,0 +1,645 @@
+// The checks of Clippy's `restriction` group that the source text decides:
+// literal spelling, punctuation and the tokens of a construct.
+use @vesper/ast::{Ast, none};
+use @vesper/check-lower-input::lint_fn_node;
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{
+    k_at,
+    k_colon,
+    k_colon_colon,
+    k_comma,
+    k_float,
+    k_fn,
+    k_int,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_lower,
+    k_mod,
+    k_question,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_self_kw,
+    k_semi,
+    k_suffixed_float,
+    k_suffixed_int,
+};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::restriction::GroupRestriction;
+
+use self::idioms::{IdiomFinding, token_kind, tokens_start};
+use self::pedantic_util::{
+    NO_FUNCTION,
+    byte_at,
+    find_text,
+    next_significant,
+    previous_significant,
+    report,
+    starts_at,
+    token_bytes_are,
+};
+
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const DOT: u8 = 46;
+const UNDERSCORE: u8 = 95;
+const LOWER_B: u8 = 98;
+const LOWER_F: u8 = 102;
+const LOWER_I: u8 = 105;
+const LOWER_O: u8 = 111;
+const LOWER_U: u8 = 117;
+const LOWER_X: u8 = 120;
+const DECIMAL: u64 = 10;
+const HEX: u64 = 16;
+const HEX_TOP_DIGIT: u64 = 15;
+// Clippy's threshold for `decimal_literal_representation`.
+const HEX_THRESHOLD: u64 = 16384;
+// Past this, one more decimal digit can leave `u64`.
+const MAX_BEFORE_DIGIT: u64 = 1844674407370955160;
+// The whole numbers each float kind holds exactly run up to these.
+const F64_EXACT: u64 = 9007199254740992;
+const F32_EXACT: u64 = 16777216;
+const NEVER_RESULT: Str = "-> Never";
+
+// The function (by its position in `sorted`) holding the byte, or none.
+pub fn owner(in ast: Ast, in sorted: Slice[u32], at: u64) -> u64 {
+    let mut found = NO_FUNCTION;
+    let mut width = NO_FUNCTION;
+    for fi in 0..sorted.len() {
+        let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+        let (start, end) = (widen_u64(f.start), widen_u64(f.end));
+        if start <= at && at < end && end -% start < width {
+            found = fi;
+            width = end -% start;
+        }
+    }
+    found
+}
+
+fn found_at(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    slot: u64,
+    start: u64,
+    end: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let fi = owner(in ast, in sorted, start);
+    report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+}
+
+/// The closing token that matches the opening token at `open`, or the end.
+pub fn matching(in tokens: Tokens, open: u64, opens: u8, closes: u8) -> u64 {
+    let mut depth: u64 = 0;
+    let mut at = open;
+    while at < tokens.start.len() {
+        let kind = token_kind(in tokens, at);
+        if kind == opens {
+            depth = depth +% 1;
+        } else if kind == closes {
+            depth = depth -| 1;
+            if depth == 0 {
+                return at;
+            }
+        }
+        at = at +% 1;
+    }
+    at
+}
+
+// The `(` that the `)` at `close` ends, or `close` itself.
+fn opening_paren(in tokens: Tokens, close: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut at = close;
+    loop {
+        let kind = token_kind(in tokens, at);
+        if kind == k_r_paren() {
+            depth = depth +% 1;
+        } else if kind == k_l_paren() {
+            depth = depth -| 1;
+            if depth == 0 {
+                return at;
+            }
+        }
+        if at == 0 {
+            return close;
+        }
+        at = at -% 1;
+    }
+}
+
+fn after(in tokens: Tokens, at: u64) -> u64 {
+    next_significant(in tokens, at +% 1)
+}
+
+fn digit(b: u8) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+// Where the suffix of a typed literal starts, or `text.len()`.
+fn suffix_start(in text: Slice[u8], floating: bool) -> u64 {
+    let mut at = text.len();
+    while at > 0 {
+        at = at -% 1;
+        let b = byte_at(in text, at);
+        if b == LOWER_F && floating {
+            return at;
+        }
+        if (b == LOWER_U || b == LOWER_I) && !floating {
+            return at;
+        }
+    }
+    text.len()
+}
+
+// The value of a whole decimal number, or none: another radix, a fraction
+// other than zeros, an exponent, or a value past `u64`.
+fn decimal_value(in text: Slice[u8], end: u64) -> Option[u64] {
+    let second = byte_at(in text, 1);
+    if byte_at(in text, 0) == DIGIT_0
+        && (second == LOWER_X || second == LOWER_B || second == LOWER_O)
+    {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    let mut fraction = false;
+    for i in 0..end {
+        let b = byte_at(in text, i);
+        if b == UNDERSCORE {
+            continue;
+        }
+        if b == DOT {
+            fraction = true;
+        } else if !digit(b) || value > MAX_BEFORE_DIGIT || (fraction && b != DIGIT_0) {
+            return Option::None;
+        } else if !fraction {
+            value = value *% DECIMAL +% widen_u64(b -% DIGIT_0);
+        }
+    }
+    Option::Some(value)
+}
+
+// Whether every hexadecimal digit after the first is `0`, or every one `F`.
+fn round_in_hex(value: u64) -> bool {
+    let low = value % HEX;
+    if low != 0 && low != HEX_TOP_DIGIT {
+        return false;
+    }
+    let mut rest = value;
+    while rest >= HEX {
+        if rest % HEX != low {
+            return false;
+        }
+        rest = rest / HEX;
+    }
+    true
+}
+
+fn inexact(value: u64, limit: u64) -> bool {
+    if value <= limit {
+        return false;
+    }
+    let mut odd = value;
+    while odd != 0 && odd & 1 == 0 {
+        odd = odd >> 1;
+    }
+    odd >= limit
+}
+
+fn literal_token(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let kind = token_kind(in tokens, at);
+    let start = tokens_start(in tokens, at);
+    let end = token_end(in tokens, at);
+    if end > bytes.len() || start >= end {
+        return;
+    }
+    let text = bytes[start..end];
+    let floating = kind == k_float() || kind == k_suffixed_float();
+    let typed = kind == k_suffixed_int() || kind == k_suffixed_float();
+    let suffix = if typed {
+        suffix_start(in text, floating)
+    } else {
+        text.len()
+    };
+    if typed && suffix > 0 && suffix < text.len() {
+        let slot = if byte_at(in text, suffix -% 1) == UNDERSCORE {
+            GroupRestriction::SeparatedLiteralSuffix
+        } else {
+            GroupRestriction::UnseparatedLiteralSuffix
+        };
+        found_at(in ast, in sorted, slot, start, end, inout r#out);
+    }
+    let value = decimal_value(in text, suffix);
+    if let Option::Some(value) = value {
+        if !floating && value >= HEX_THRESHOLD && round_in_hex(value) {
+            let slot = GroupRestriction::DecimalLiteralRepresentation;
+            found_at(in ast, in sorted, slot, start, end, inout r#out);
+        }
+        let single = find_text(in bytes, start +% suffix, end, "f32") < end;
+        let limit = if single { F32_EXACT } else { F64_EXACT };
+        if floating && inexact(value, limit) {
+            let slot = GroupRestriction::LossyFloatLiteral;
+            found_at(in ast, in sorted, slot, start, end, inout r#out);
+        }
+    }
+}
+
+// `?`, and `?` applied to a written error.
+fn question(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let start = tokens_start(in tokens, at);
+    let slot = GroupRestriction::QuestionMarkUsed;
+    found_at(in ast, in sorted, slot, start, start +% 1, inout r#out);
+    let before = previous_significant(in tokens, at);
+    let error = if token_kind(in tokens, before) == k_r_paren() {
+        let callee = previous_significant(in tokens, opening_paren(in tokens, before));
+        token_bytes_are(in tokens, in bytes, callee, "Err")
+    } else {
+        token_bytes_are(in tokens, in bytes, before, "None")
+    };
+    if error {
+        let slot = GroupRestriction::TryErr;
+        found_at(in ast, in sorted, slot, start, start +% 1, inout r#out);
+    }
+}
+
+// `self::` and `super::` written outside a `use`.
+fn absolute_path(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    at: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let next = after(in tokens, at);
+    let before = previous_significant(in tokens, at);
+    if token_kind(in tokens, next) != k_colon_colon()
+        || (before != at && token_kind(in tokens, before) == k_colon_colon())
+    {
+        return;
+    }
+    let start = tokens_start(in tokens, at);
+    let slot = GroupRestriction::AbsolutePaths;
+    found_at(in ast, in sorted, slot, start, token_end(in tokens, at), inout r#out);
+}
+
+// The last token of the `use` that starts at `at`.
+fn use_end(in tokens: Tokens, at: u64) -> u64 {
+    let mut end = at;
+    while end < tokens.start.len() && token_kind(in tokens, end) != k_semi() {
+        end = end +% 1;
+    }
+    end
+}
+
+// Whether a statement can begin after the token.
+fn ends_statement(in tokens: Tokens, at: u64) -> bool {
+    let kind = token_kind(in tokens, at);
+    kind == k_l_brace() || kind == k_r_brace() || kind == k_semi()
+}
+
+// Where the `;` of the block opened at `open` sits.
+fn block_semicolon(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    open: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if owner(in ast, in sorted, tokens_start(in tokens, open)) == NO_FUNCTION {
+        return;
+    }
+    let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+    if close >= tokens.start.len() {
+        return;
+    }
+    let next = after(in tokens, close);
+    let last = previous_significant(in tokens, close);
+    let next_kind = token_kind(in tokens, next);
+    let (slot, at): (u64, u64) = if next_kind == k_semi() && !ends_statement(in tokens, last) {
+        (GroupRestriction::SemicolonInsideBlock, next)
+    } else if next_kind != k_semi()
+        && next_kind != k_r_brace()
+        && token_kind(in tokens, last) == k_semi()
+    {
+        (GroupRestriction::SemicolonOutsideBlock, close)
+    } else {
+        return;
+    };
+    let start = tokens_start(in tokens, at);
+    found_at(in ast, in sorted, slot, start, token_end(in tokens, at), inout r#out);
+}
+
+// The `{` of the block that the `region` at `at` opens, or the end.
+fn region_block(in tokens: Tokens, at: u64) -> u64 {
+    let mut i = after(in tokens, at);
+    let mut depth: u64 = 0;
+    while i < tokens.start.len() {
+        let kind = token_kind(in tokens, i);
+        if kind == k_l_paren() {
+            depth = depth +% 1;
+        } else if kind == k_r_paren() {
+            depth = depth -| 1;
+        } else if depth == 0 && (kind == k_l_brace() || ends_statement(in tokens, i)) {
+            return i;
+        }
+        i = i +% 1;
+    }
+    i
+}
+
+// A `loop` or `while true` with nothing that leaves it.
+fn endless(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    open: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if token_kind(in tokens, open) != k_l_brace() {
+        return;
+    }
+    let start = tokens_start(in tokens, at);
+    let fi = owner(in ast, in sorted, start);
+    if fi == NO_FUNCTION {
+        return;
+    }
+    let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+    let head = widen_u64(f.start);
+    if find_text(in bytes, head, start, NEVER_RESULT) < start {
+        return;
+    }
+    let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+    for i in open..close {
+        if token_kind(in tokens, i) == k_question()
+            || token_bytes_are(in tokens, in bytes, i, "break")
+            || token_bytes_are(in tokens, in bytes, i, "return")
+        {
+            return;
+        }
+    }
+    let end = token_end(in tokens, at);
+    report(inout r#out, CheckedRule::Restriction, GroupRestriction::InfiniteLoop, fi, start, end);
+}
+
+// `@test` marks: a `test_` prefix they make redundant, and one outside a
+// `test` block, which ends at the token `inside`.
+fn test_mark(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    inside: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let word = after(in tokens, at);
+    if !token_bytes_are(in tokens, in bytes, word, "test") {
+        return;
+    }
+    let mut next = after(in tokens, word);
+    if token_kind(in tokens, next) == k_l_paren() {
+        next = after(in tokens, matching(in tokens, next, k_l_paren(), k_r_paren()));
+    }
+    if token_bytes_are(in tokens, in bytes, next, "pub") {
+        next = after(in tokens, next);
+    }
+    if token_kind(in tokens, next) != k_fn() {
+        return;
+    }
+    let name = after(in tokens, next);
+    let start = tokens_start(in tokens, name);
+    let end = token_end(in tokens, name);
+    if starts_at(in bytes, start, in "test_") {
+        let slot = GroupRestriction::RedundantTestPrefix;
+        found_at(in ast, in sorted, slot, start, end, inout r#out);
+    }
+    if at >= inside {
+        let slot = GroupRestriction::TestsOutsideTestModule;
+        found_at(in ast, in sorted, slot, start, end, inout r#out);
+    }
+}
+
+fn integer_word(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    token_bytes_are(in tokens, in bytes, at, "u8")
+        || token_bytes_are(in tokens, in bytes, at, "u16")
+        || token_bytes_are(in tokens, in bytes, at, "u32")
+        || token_bytes_are(in tokens, in bytes, at, "u64")
+        || token_bytes_are(in tokens, in bytes, at, "i8")
+        || token_bytes_are(in tokens, in bytes, at, "i16")
+        || token_bytes_are(in tokens, in bytes, at, "i32")
+        || token_bytes_are(in tokens, in bytes, at, "i64")
+}
+
+// `Mutex[bool]` and `Mutex[u64]`, which atomics replace.
+fn mutex_type(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let open = after(in tokens, at);
+    let held = after(in tokens, open);
+    let close = after(in tokens, held);
+    if token_kind(in tokens, open) != k_l_bracket()
+        || token_kind(in tokens, close) != k_r_bracket()
+    {
+        return;
+    }
+    let slot = if token_bytes_are(in tokens, in bytes, held, "bool") {
+        GroupRestriction::MutexAtomic
+    } else if integer_word(in tokens, in bytes, held) {
+        GroupRestriction::MutexInteger
+    } else {
+        return;
+    };
+    let start = tokens_start(in tokens, at);
+    found_at(in ast, in sorted, slot, start, token_end(in tokens, close), inout r#out);
+}
+
+// `fn f[T: Bound]`: each bound written among the parameters. `copy`, `affine`
+// and `mod` bounds name a mode, which a `where` clause does not take.
+fn inline_bounds(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let open = after(in tokens, after(in tokens, at));
+    if token_kind(in tokens, open) != k_l_bracket() {
+        return;
+    }
+    let close = matching(in tokens, open, k_l_bracket(), k_r_bracket());
+    let mut i = after(in tokens, open);
+    while i < close {
+        if token_kind(in tokens, i) == k_colon() {
+            let bound = after(in tokens, i);
+            let start = tokens_start(in tokens, bound);
+            let first = byte_at(in bytes, start);
+            if token_kind(in tokens, bound) != k_mod() && first >= UPPER_A && first <= UPPER_Z {
+                let slot = GroupRestriction::InlineTraitBounds;
+                found_at(in ast, in sorted, slot, start, token_end(in tokens, bound), inout r#out);
+            }
+        }
+        i = after(in tokens, i);
+    }
+}
+
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+
+// The `()` or `{}` of a variant between `open` and `close` that holds nothing.
+pub fn empty_variants(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    open: u64,
+    close: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut at = after(in tokens, open);
+    while at < close {
+        let bracket = after(in tokens, at);
+        let kind = token_kind(in tokens, bracket);
+        let end = after(in tokens, bracket);
+        let end_kind = token_kind(in tokens, end);
+        let before = token_kind(in tokens, previous_significant(in tokens, at));
+        if (before == k_l_brace() || before == k_comma())
+            && ((kind == k_l_paren() && end_kind == k_r_paren())
+                || (kind == k_l_brace() && end_kind == k_r_brace()))
+        {
+            let slot = GroupRestriction::EmptyEnumVariantsWithBrackets;
+            let start = tokens_start(in tokens, at);
+            found_at(in ast, in sorted, slot, start, token_end(in tokens, end), inout r#out);
+        }
+        at = bracket;
+    }
+}
+
+// A call of a byte-order conversion, `to_be_bytes_k` and the like.
+fn byte_order(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let before = previous_significant(in tokens, at);
+    if token_kind(in tokens, after(in tokens, at)) != k_l_paren()
+        || token_kind(in tokens, before) == k_fn()
+    {
+        return;
+    }
+    let start = tokens_start(in tokens, at);
+    let slot = if starts_at(in bytes, start, in "to_be_bytes")
+        || starts_at(in bytes, start, in "from_be_bytes")
+    {
+        GroupRestriction::BigEndianBytes
+    } else if starts_at(in bytes, start, in "to_le_bytes")
+        || starts_at(in bytes, start, in "from_le_bytes")
+    {
+        GroupRestriction::LittleEndianBytes
+    } else {
+        return;
+    };
+    found_at(in ast, in sorted, slot, start, token_end(in tokens, at), inout r#out);
+}
+
+/// One walk of the file's tokens.
+pub fn restriction_text(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    // The last token of the `test` block being read.
+    let mut inside: u64 = 0;
+    let mut at: u64 = 0;
+    while at < tokens.start.len() {
+        let kind = token_kind(in tokens, at);
+        let before = previous_significant(in tokens, at);
+        if kind == k_int()
+            || kind == k_float()
+            || kind == k_suffixed_int()
+            || kind == k_suffixed_float()
+        {
+            literal_token(in ast, in sorted, in tokens, in bytes, at, inout r#out);
+        } else if kind == k_question() {
+            question(in ast, in sorted, in tokens, in bytes, at, inout r#out);
+        } else if kind == k_self_kw() {
+            absolute_path(in ast, in sorted, in tokens, at, inout r#out);
+        } else if kind == k_at() {
+            test_mark(in ast, in sorted, in tokens, in bytes, at, inside, inout r#out);
+        } else if kind == k_fn() {
+            inline_bounds(in ast, in sorted, in tokens, in bytes, at, inout r#out);
+        } else if kind == k_l_brace() && before != at && ends_statement(in tokens, before) {
+            block_semicolon(in ast, in sorted, in tokens, at, inout r#out);
+        } else if token_bytes_are(in tokens, in bytes, at, "use") {
+            at = use_end(in tokens, at);
+        } else if token_bytes_are(in tokens, in bytes, at, "pub") {
+            if token_bytes_are(in tokens, in bytes, after(in tokens, at), "use") {
+                let start = tokens_start(in tokens, at);
+                let slot = GroupRestriction::PubUse;
+                let end = token_end(in tokens, at);
+                found_at(in ast, in sorted, slot, start, end, inout r#out);
+            }
+        } else if token_bytes_are(in tokens, in bytes, at, "test") {
+            let mut open = after(in tokens, at);
+            while open < tokens.start.len()
+                && token_kind(in tokens, open) != k_l_brace()
+                && !ends_statement(in tokens, open)
+                && token_kind(in tokens, open) != k_l_paren()
+            {
+                open = after(in tokens, open);
+            }
+            if token_kind(in tokens, open) == k_l_brace() {
+                inside = matching(in tokens, open, k_l_brace(), k_r_brace());
+            }
+        } else if token_bytes_are(in tokens, in bytes, at, "super") {
+            absolute_path(in ast, in sorted, in tokens, at, inout r#out);
+        } else if token_bytes_are(in tokens, in bytes, at, "region") {
+            if before != at && ends_statement(in tokens, before) {
+                let open = region_block(in tokens, at);
+                if token_kind(in tokens, open) == k_l_brace() {
+                    block_semicolon(in ast, in sorted, in tokens, open, inout r#out);
+                }
+            }
+        } else if token_bytes_are(in tokens, in bytes, at, "loop") {
+            endless(in ast, in sorted, in tokens, in bytes, at, after(in tokens, at), inout r#out);
+        } else if token_bytes_are(in tokens, in bytes, at, "while") {
+            let condition = after(in tokens, at);
+            if token_bytes_are(in tokens, in bytes, condition, "true") {
+                let open = after(in tokens, condition);
+                endless(in ast, in sorted, in tokens, in bytes, at, open, inout r#out);
+            }
+        } else if token_bytes_are(in tokens, in bytes, at, "Mutex") {
+            mutex_type(in ast, in sorted, in tokens, in bytes, at, inout r#out);
+        } else if kind == k_lower() {
+            byte_order(in ast, in sorted, in tokens, in bytes, at, inout r#out);
+        }
+        at = at +% 1;
+    }
+}
