@@ -129,10 +129,12 @@ use @vesper/place-ir-lower::ops::{
     OwnedStream,
     STREAM_NEXT,
     StreamTarget,
+    col_name_from_type_args,
     generator_arguments_match_bounds,
     generator_cursor,
     has_stream_dispatch,
     is_stream_poll_stub,
+    load_vec_col_name,
     owned_stream,
     owned_stream_targets,
     resolve_seq_call,
@@ -267,6 +269,7 @@ use self::vector_types::{
     check_array_set,
     check_vector_call,
     check_vector_method,
+    vector_type,
 };
 
 pub const NONE32: u32 = 4294967295;
@@ -3719,13 +3722,114 @@ fn check_projection_access(inout tc: Tc, in a: Ast, id: u64, pass: u8) {
     }
 }
 
+// The type of the call `e` of `method` on a `TiledSeq` of type `receiver`, or
+// NONE32 when its element or the column it names is unknown. The typed spans of
+// these results give the native build the types of the values it computes.
+fn tiled_method_result(
+    inout tc.{names, scratch1, types, u64_ty, unit_ty, world}: Tc,
+    in a: Ast,
+    e: Ex,
+    receiver: u32,
+    method: u32,
+) -> u32 {
+    if tc.names.spells(method, in "len".as_bytes())
+        || tc.names.spells(method, in "tile_count".as_bytes())
+    {
+        return tc.u64_ty;
+    }
+    if tc.names.spells(method, in "push".as_bytes())
+        || tc.names.spells(method, in "set".as_bytes())
+        || tc.names.spells(method, in "col_set".as_bytes())
+    {
+        return tc.unit_ty;
+    }
+    if tc.types.arity(receiver) == 0 {
+        return NONE32;
+    }
+    let element = tc.types.arg(receiver, 0);
+    if tc.names.spells(method, in "get".as_bytes()) {
+        return element;
+    }
+    let loads = tc.names.spells(method, in "load_tile_vec".as_bytes());
+    let column = if loads {
+        load_vec_col_name(in tc.types, in a, e, false)
+    } else if tc.names.spells(method, in "col_get".as_bytes()) {
+        col_name_from_type_args(in tc.types, in a, e, false)
+    } else {
+        NONE32
+    };
+    if column == NONE32 || tc.types.kind(element) != TyKind::Named {
+        return NONE32;
+    }
+    let field = field_step(inout tc.types, in tc.names, in tc.world, element, column, false);
+    if field == NONE32 || !loads {
+        return field;
+    }
+    let adt = tc.world.lookup(tc.types.name(element));
+    if adt == NONE32 || tc.world.adt(adt).tile == 0 {
+        return NONE32;
+    }
+    // One lane for each row of a tile: `tile` holds the width plus one.
+    let mut digits = take_vector[u8](inout tc.types.work.bytes);
+    push_decimal(inout digits, widen_u64(tc.world.adt(adt).tile -% 1));
+    let count = tc.names.intern(in digits.as_slice());
+    return_vector[u8](inout tc.types.work.bytes, sink digits);
+    let lanes = tc.types.named0(count);
+    vector_type(inout tc, tc.world.k.vec, field, lanes)
+}
+
 // Builtin method modes are available after the typed spans have been installed.
-fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex) {
+// A `TiledSeq` method that reads no column (`len`, `tile_count`) or one
+// column needs permission for that column alone, which this checks. False for
+// a method of the whole sequence.
+fn check_tiled_projection(
+    inout tc: Tc,
+    in a: Ast,
+    id: u64,
+    callee: Ex,
+    root: u32,
+    in fields: ChunkSeq[u32],
+) -> bool {
+    let method = n32(callee.b);
+    if tc.names.spells(method, in "len".as_bytes())
+        || tc.names.spells(method, in "tile_count".as_bytes())
+    {
+        return true;
+    }
+    let call = a.ex(id);
+    let writes = tc.names.spells(method, in "col_set".as_bytes());
+    let column = if writes || tc.names.spells(method, in "col_get".as_bytes()) {
+        col_name_from_type_args(in tc.types, in a, call, false)
+    } else if tc.names.spells(method, in "load_tile_vec".as_bytes()) {
+        load_vec_col_name(in tc.types, in a, call, false)
+    } else {
+        NONE32
+    };
+    if column == NONE32 {
+        return false;
+    }
+    let mut path = take_vector[u32](inout tc.types.work.ids);
+    for i in 0..fields.len() {
+        path.push(u32_at(in fields, i));
+    }
+    path.push(column);
+    let pass = if writes { TyPass::Inout } else { TyPass::In };
+    check_projection_fields(inout tc, in a, root, in path, pass, a.ex(callee.a));
+    return_vector[u32](inout tc.types.work.ids, sink path);
+    true
+}
+
+fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex, receiver_ty: u32) {
     if tc.projected_methods.is_empty() || tc.projection_fault.is_some() || tc.lit_probe {
         return;
     }
     let (root, fields) = projection_fields(in a, callee.a);
     if root == NONE32 {
+        return;
+    }
+    if tc.types.name(receiver_ty) == tc.world.k.tiled_seq
+        && check_tiled_projection(inout tc, in a, id, callee, root, in fields)
+    {
         return;
     }
     match projection_permission(in tc, in a, root, in fields, TyPass::Sink) {
@@ -8385,7 +8489,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             return check_fn_call(inout tc, in a, f, bt, e, ce, expected);
                         },
                         Option::None => {
-                            record_projected_method(inout tc, in a, eid, ce);
+                            record_projected_method(inout tc, in a, eid, ce, bt);
                             if tc.tr.active {
                                 match trait_call(
                                     inout tc,
@@ -8535,7 +8639,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 }
                             }
                             let seq_result = seq_method_result(inout tc, bt, mname);
-                            let rty = if regional && is_op(in tc, mname, in TRY_RESERVE_EXACT) {
+                            let tiled_result = if tname == tc.world.k.tiled_seq {
+                                tiled_method_result(inout tc, in a, e, bt, mname)
+                            } else {
+                                NONE32
+                            };
+                            let rty = if tiled_result != NONE32 {
+                                tiled_result
+                            } else if regional && is_op(in tc, mname, in TRY_RESERVE_EXACT) {
                                 tc.bool_ty
                             } else if regional && is_op(in tc, mname, in RESERVE_EXACT) {
                                 tc.unit_ty
