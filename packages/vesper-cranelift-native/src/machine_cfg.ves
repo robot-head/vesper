@@ -788,6 +788,48 @@ fn cfg_order(
     true
 }
 
+// Reorders the blocks depth first, so that the first successor of a block
+// follows it where it can: a jump to the next block takes no instruction.
+fn fallthrough_order(in f: Func, entry: u32, inout c.{order}: Cfg, inout work.{ids}: WorkVectors) {
+    let nblocks = f.nblocks();
+    let mut seen = filled_u8(nblocks);
+    let mut taken = filled_u64(nblocks, 0);
+    let mut path = take_vector[u32](inout work.ids);
+    let mut left = take_vector[u32](inout work.ids);
+    path.push(entry);
+    let entered = seen.try_set(w(entry), ON_PATH);
+    loop {
+        if path.is_empty() {
+            break;
+        }
+        let block = u32_at(in path, path.len() -% 1);
+        let end = f.last_inst(block);
+        let count = w(f.ndests(end));
+        let at = u64_at(in taken.as_slice(), w(block));
+        if at >= count {
+            left.push(block);
+            let _ = path.pop();
+            continue;
+        }
+        set_u64(inout taken, w(block), at +% 1);
+        // The successor visited last comes first in the reversed order.
+        let target = f.dest(f.dest_id(end, n32((count -% 1) -% at))).block;
+        if seen.try_get(w(target)).unwrap_or(ON_PATH) == NOT_VISITED {
+            let entered = seen.try_set(w(target), ON_PATH);
+            path.push(target);
+        }
+    }
+    c.order.clear();
+    loop {
+        match left.pop() {
+            Option::Some(block) => c.order.push(block),
+            Option::None => break,
+        };
+    }
+    return_vector(inout work.ids, sink left);
+    return_vector(inout work.ids, sink path);
+}
+
 // A jump into a block with one predecessor keeps its SSA values in the
 // same machine block; conditional edges and joins start a new one.
 fn cfg_groups(in f: Func, inout c.{continuation, groups, label_count, labels, order, preds}: Cfg) {
@@ -1486,6 +1528,11 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     let mut c = new_cfg(nblocks, f.nvalues());
     if !cfg_order(in f, entry, inout c, inout m.work) {
         return false;
+    }
+    // AArch64 keeps the breadth-first order: its conditional branches reach
+    // only so far.
+    if m.t.x86 {
+        fallthrough_order(in f, entry, inout c, inout m.work);
     }
     cfg_groups(in f, inout c);
     if !cfg_incoming(in f, entry, inout c) {
