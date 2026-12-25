@@ -20,12 +20,24 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    be in any parameter position and must agree on both edges of a
    two-function cycle. A `while` loop with a `decreases` clause becomes one
    `termination_by` definition at its header, with the loop's body written
-   inside it, when the function declares no effects, neither the loop nor a
-   loop it holds has a `match` or closure,
+   inside it, when neither the loop nor a loop it holds has a `match` or
+   closure,
    and each name in the measure is an unsigned integer of at most 64 bits
    that is live where the loop starts and that no loop it holds writes.
    Lean must then prove the loop terminates from its branch conditions and
    the comparisons in its `invariant`.
+
+   A function with effects takes this path when it has a loop, or a `return`
+   the source form cannot write such as one inside a `match`, and names every
+   effect in a closed row. Its block definitions are polymorphic in the monad
+   `m`, with one capability per effect, and `decreases` means what it does
+   without effects. Where the row can abort, the definitions report the
+   `inout` parameters to the caller's `$sync` before each statement that may,
+   so a handler sees the writes made so far. A `handle`, a closure, a call
+   through a function value is refused in such a function. A call that lends an
+   `inout` parameter on to a function with effects passes a `$sync` that stores
+   the callee's report and reports the caller's parameters in turn. A
+   generator's loops are `partial`.
 
    In a function that calls itself the block definitions are `partial`, so
    a measured loop there becomes a definition of its own, as a held loop
@@ -108,3 +120,11 @@ effectful function fields, names Lean cannot spell) is refused with an
 error; the first error ends the extraction. So is a function with a
 `decreases` clause that has a loop or returns before its tail expression,
 or that is mutually recursive with a function without one.
+
+A call that lends a `Slice` `inout` is written back into the sequence the
+slice views when the argument is a `ChunkSeq` or a fixed array, a range of
+one, or a `Slice` parameter. Any other slice argument is refused. A fixed
+array is a tuple in the model, so a slice of one is an `Array` holding its
+elements and a write-back rebuilds the tuple.
+A write through `try_set` on a slice is modeled in a function without effects
+and refused in one with them.
