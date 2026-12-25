@@ -6738,7 +6738,7 @@ Several rules also hold named checks for code that a form of the language writes
     [advice],
     [`L0615`],
     [`guarded_index`, `manual_total_index`, `needless_range_loop`, `push_in_loop`],
-    [A bounds guard or `try_get` of a scalar element is `s[?i]`; an index loop that only reads `s[i]` is `for x in s`; a loop that pushes every element is `extend`.],
+    [A bounds guard or `try_get` of a scalar element is `s[?i]`; an index loop that only reads `s[i]` is `for x in s`, and one that also writes it is `for x in inout s`; a loop that pushes every element is `extend`.],
     [`--fix`],
     [`L0621`],
     [`match_same_arms`, `comparison_range_chain`],
