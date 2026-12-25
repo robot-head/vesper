@@ -76,6 +76,7 @@ use @vesper/check-data::world::{
     bounds_clone,
     bounds_new,
     constructor,
+    default_literals_to_result,
     field_step,
     generic_rows_clone,
     mode_of,
@@ -1125,6 +1126,9 @@ pub struct Ck {
     // open literal binding (`LiteralTyping::open`).
     errors: u64,
     open_literal: bool,
+    // Whether the function has an unsuffixed literal that its context gives
+    // no kind where it is written.
+    free_literal: bool,
     // Whether `failure_here` reports the top-level failing operations as the
     // body is typed (a function with other errors), not after it.
     inline_failures: bool,
@@ -1368,6 +1372,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         fn_actual: ck.fn_actual,
         errors: ck.errors,
         open_literal: ck.open_literal,
+        free_literal: ck.free_literal,
         inline_failures: ck.inline_failures,
         lt_open: copy_seq[u32](in ck.lt_open),
         lt_uses: copy_seq[u32](in ck.lt_uses),
@@ -1852,6 +1857,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         fn_actual: NONE32,
         errors: 0,
         open_literal: false,
+        free_literal: false,
         inline_failures: false,
         lt_open: ChunkSeq::new[u32](),
         lt_uses: ChunkSeq::new[u32](),
@@ -3214,7 +3220,7 @@ fn int_kind(in ck: Ck, ty: u32) -> Option[u32] {
     let node = ck.ctx.types.node(ty);
     let known = ck.ctx.world.k;
     if node.kind == TyKind::Lit {
-        return Option::Some(default_of(known, lit_of(node)));
+        return Option::Some(default_of(in ck.ctx.types, lit_of(node)));
     }
     if node.kind == TyKind::Named && known.is_integer(node.name) {
         return Option::Some(node.name);
@@ -3223,7 +3229,7 @@ fn int_kind(in ck: Ck, ty: u32) -> Option[u32] {
 }
 
 fn default_kind(in ck: Ck, value: Lit) -> u32 {
-    default_of(ck.ctx.world.k, value)
+    default_of(in ck.ctx.types, value)
 }
 
 fn bounds_of(in ck: Ck, sig: FnSig) -> Bounds {
@@ -3586,9 +3592,10 @@ fn int_literal(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
         return named(inout ck, kind);
     }
-    if !default_fits(known, value, value) {
+    if !default_fits(in ck.ctx.types, known, value, value) {
         error(inout ck, "E0209 integer literal is outside the supported ranges", ex.start, ex.end);
     }
+    ck.free_literal = true;
     mk_lit(inout ck.ctx.types, value)
 }
 
@@ -12844,6 +12851,7 @@ fn run_body_once(
     ck.returned = NONE32;
     ck.errors = 0;
     ck.open_literal = false;
+    ck.free_literal = false;
     ck.lt_open.truncate(0);
     ck.lt_uses.truncate(0);
     ck.lt_hints.truncate(0);
@@ -12987,9 +12995,10 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     // `function_with_literal_typing`: a failing function with an open
     // literal binding is checked again, its open bindings annotated with
     // the kinds probe runs find for their uses.
+    let mut hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut hinted = false;
     if !ck.skip && ck.errors != 0 && ck.open_literal {
         let first_errors = ck.errors;
-        let mut hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for round in 0..PROBE_ROUNDS {
             if !ck.skip {
                 run_body(inout ck, sig_index, body, first, body_mark, in hints, true);
@@ -13007,12 +13016,33 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
                 run_body(inout ck, sig_index, body, first, body_mark, in hints, false);
                 better = ck.errors < first_errors;
             }
+            hinted = better;
             if !ck.skip && !better {
                 run_body(inout ck, sig_index, body, first, body_mark, in no_hints, false);
             }
         }
     }
+    // A function that still fails is checked once more, its literals that
+    // nothing constrains taking the integer kind its result names. That
+    // typing stands only if it has no errors.
+    if !ck.skip && ck.errors != 0 && ck.free_literal {
+        let known = ck.ctx.world.k;
+        if default_literals_to_result(inout ck.ctx.types, known, sig.result) {
+            run_body(inout ck, sig_index, body, first, body_mark, in hints, false);
+            if ck.skip || ck.errors != 0 {
+                ck.ctx.types.clear_literal_default();
+                if !ck.skip {
+                    if hinted {
+                        run_body(inout ck, sig_index, body, first, body_mark, in hints, false);
+                    } else {
+                        run_body(inout ck, sig_index, body, first, body_mark, in no_hints, false);
+                    }
+                }
+            }
+        }
+    }
     if ck.skip {
+        ck.ctx.types.clear_literal_default();
         ck.r#out.truncate(mark);
         put(inout ck.r#out, "S ");
         put_u64(inout ck.r#out, start);
@@ -13057,6 +13087,8 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     }
     write_ops(inout ck);
     write_calls(inout ck);
+    // The rows above name the kinds of this function's literals.
+    ck.ctx.types.clear_literal_default();
 }
 
 // The task: the function table, then each checked function (name, span,
