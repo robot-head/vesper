@@ -33,8 +33,8 @@
 // record size and, per callee instance, the caller instance that raises it
 // again. An explicit `Fail::raise` (`INST_RAISE`, #2657) of a one-word
 // error or an aggregate one carries the instance (or handler) that takes
-// it. A body with any other raise (checked compound writes, negations,
-// narrowing or shifts) stays on the Rust walk.
+// it. A checked `<<` or `>>` carries the raise of `ArithOverflow`. A body
+// with any other raise (a checked compound write) is refused.
 
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{Names, OUT_STORAGE, SHARED_NAME};
@@ -1426,6 +1426,11 @@ const WBIN_SAT_MUL: u64 = 29;
 const WBIN_SHL_BY: u64 = 30;
 const WBIN_USHR_BY: u64 = 31;
 const WBIN_SSHR_BY: u64 = 32;
+// `<<` and `>>` by an amount that may be out of range: a raise descriptor
+// follows the instruction (`wide_shift_checked`).
+const WBIN_SHL_CHECKED: u64 = 33;
+const WBIN_USHR_CHECKED: u64 = 34;
+const WBIN_SSHR_CHECKED: u64 = 35;
 // The bits of a wide integer.
 const WIDE_BITS: u64 = 128;
 
@@ -5261,17 +5266,37 @@ impl Gen {
                 return true;
             }
             if op == ops_s.shl || op == ops_s.shr {
-                // `Codegen::shift`: an amount the checker could not prove
-                // below the width is tested first, which stays with the walk.
-                if l1 != LANE_I64 || self.ctx.world.may_overflow(i.s0, i.s1) {
+                // The amount is an integer of any kind. One the checker could
+                // not prove below the width is tested first and raises
+                // `Fail[ArithOverflow]`.
+                if l1 != LANE_I64 && l1 != LANE_I128 {
                     return false;
                 }
+                let checked = self.ctx.world.may_overflow(i.s0, i.s1);
                 let amount = self.body_literal_amount(self.program.op(add(i.a, 2)));
-                let by = amount != NONE64 && amount != 0 && amount < WIDE_BITS;
+                let by = !checked
+                    && l1 == LANE_I64
+                    && amount != NONE64
+                    && amount != 0
+                    && amount < WIDE_BITS;
                 let wb = if op == ops_s.shl {
-                    if by { WBIN_SHL_BY } else { WBIN_SHL }
+                    if checked {
+                        WBIN_SHL_CHECKED
+                    } else if by {
+                        WBIN_SHL_BY
+                    } else {
+                        WBIN_SHL
+                    }
                 } else if unsigned {
-                    if by { WBIN_USHR_BY } else { WBIN_USHR }
+                    if checked {
+                        WBIN_USHR_CHECKED
+                    } else if by {
+                        WBIN_USHR_BY
+                    } else {
+                        WBIN_USHR
+                    }
+                } else if checked {
+                    WBIN_SSHR_CHECKED
                 } else if by {
                     WBIN_SSHR_BY
                 } else {
@@ -5282,6 +5307,9 @@ impl Gen {
                 extra.push(k0);
                 extra.push(k1);
                 extra.push(rk);
+                if checked {
+                    return self.body_raise(in h, ops_s.arith_overflow, 0, inout extra);
+                }
                 if by {
                     extra.push(amount);
                 }
@@ -5466,7 +5494,9 @@ impl Gen {
             extra.push(self.body_expr_kind(i.s0, i.s1));
             return true;
         }
-        if l0 != l1 {
+        // A one-word value shifts by a 128-bit amount too.
+        let wide_amount = l0 == LANE_I64 && l1 == LANE_I128 && (op == ops_s.shl || op == ops_s.shr);
+        if l0 != l1 && !wide_amount {
             return false;
         }
         if l0 == LANE_PRODUCT {
@@ -5477,7 +5507,7 @@ impl Gen {
             }
             return self.body_equal(t0, t1, op, inout kind, inout extra);
         }
-        if select_planned_binary(planned, l0, inout kind) {
+        if !wide_amount && select_planned_binary(planned, l0, inout kind) {
             return true;
         }
         if l0 == LANE_F32 || l0 == LANE_F64 {

@@ -152,6 +152,7 @@ use @vesper/cranelift-native::api::{
     ins_ineg,
     ins_ireduce,
     ins_ishl,
+    ins_isplit,
     ins_istore16,
     ins_istore32,
     ins_istore8,
@@ -271,6 +272,8 @@ use super::wide::{
     wide_negation_overflow,
     wide_result,
     wide_shift_by,
+    wide_shift_checked,
+    wide_shift_op,
 };
 // The `body` hook's emission (#2094, parts 6a-6c of #1509): a whole scalar
 // function's body on the lent builder, from @vesper/codegen-scalar's body
@@ -1326,6 +1329,13 @@ pub const WBIN_SAT_MUL: u64 = 29;
 pub const WBIN_SHL_BY: u64 = 30;
 pub const WBIN_USHR_BY: u64 = 31;
 pub const WBIN_SSHR_BY: u64 = 32;
+// A `<<` or `>>` of a wide integer by an amount that may be out of range: a
+// raise descriptor follows the instruction.
+pub const WBIN_SHL_CHECKED: u64 = 33;
+pub const WBIN_USHR_CHECKED: u64 = 34;
+pub const WBIN_SSHR_CHECKED: u64 = 35;
+// The bits of a wide integer.
+const WIDE_BITS: u64 = 128;
 // The 32-bit digits of `wide_div_words` (`Codegen::wide_div_words`): a
 // digit's bits, its base and mask, and the 64-bit word's top bit index.
 pub const DIGIT_BITS: i64 = 32;
@@ -6369,20 +6379,26 @@ impl Body {
 
     // `Codegen::shift`'s range test of a checked `<<` or `>>` amount:
     // `Fail[ArithOverflow]` (the raise descriptor next in `w`) when it is
-    // not below the kind's width (negative amounts are huge unsigned).
+    // not below `bits`, the shifted kind's width (negative amounts are huge
+    // unsigned). `high` is the high word of a 128-bit amount, whose low word
+    // is `amount`, and invalid for a one-word amount.
     fn shift_range(
         inout self,
         inout b: Builder,
         inout m: Module,
         inout w: Words,
-        ik: u64,
+        bits: u64,
         amount: Value,
+        high: Value,
     ) -> bool {
         let index = w.next();
         let size = w.next();
         let tag = w.next();
-        let bits = wrapping_i64(word_kind_bits(ik));
-        let bad = ins_icmp_imm(inout b, cc_uge(), amount, bits);
+        let mut bad = ins_icmp_imm(inout b, cc_uge(), amount, wrapping_i64(bits));
+        if !is_invalid(high) {
+            let set = ins_icmp_imm(inout b, cc_ne(), high, 0);
+            bad = ins_bor(inout b, bad, set);
+        }
         self.raising(inout b, inout m, inout w, bad, true, index, size, tag)
     }
 
@@ -10365,14 +10381,26 @@ impl Body {
                 let lv = temp(inout b, x);
                 let rv = temp(inout b, y);
                 let lhs = operand(inout b, lv, k0, self.optimize);
-                let rhs = if sub == SHIFT_WRAPPING && is_wide_kind(k1) {
+                // A 128-bit amount counts by its low word; a checked one
+                // is in range only when its high word is zero.
+                let mut high = Value { id: invalid() };
+                let rhs = if is_wide_kind(k1) {
                     let wide_count = use_var(inout b, rv);
-                    ins_ireduce(inout b, ty_i64(), wide_count)
+                    if sub == INTEGER_CHECKED {
+                        let low = ins_isplit(inout b, wide_count);
+                        high = inst_result(inout b, 1);
+                        low
+                    } else {
+                        ins_ireduce(inout b, ty_i64(), wide_count)
+                    }
                 } else {
                     operand(inout b, rv, k1, self.optimize)
                 };
-                if sub == INTEGER_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
-                    return false;
+                if sub == INTEGER_CHECKED {
+                    let bits = word_kind_bits(ik);
+                    if !self.shift_range(inout b, inout m, inout w, bits, rhs, high) {
+                        return false;
+                    }
                 }
                 let count = if sub == SHIFT_WRAPPING {
                     let mask = wrapping_i64(word_kind_bits(ik) -% 1);
@@ -10752,10 +10780,23 @@ impl Body {
                     }
                 }
             }
+            // A `<<` or `>>` amount of either 128-bit kind counts by its
+            // low word, after a checked one's range test.
+            let op = wide_shift_op(wb);
+            let checked = wide_shift_checked(wb);
+            let mut count = rhs;
+            let mut high = Value { id: invalid() };
+            if (op == WBIN_SHL || op == WBIN_USHR || op == WBIN_SSHR) && is_wide_kind(k1) {
+                count = ins_isplit(inout b, rhs);
+                high = inst_result(inout b, 1);
+            }
+            if checked && !self.shift_range(inout b, inout m, inout w, WIDE_BITS, count, high) {
+                return false;
+            }
             let raw = if wide_shift_by(wb) {
                 emit_wide_shift_by(inout b, wb, lhs, by)
             } else {
-                emit_wide_surface(inout b, wb, lhs, rhs, k0, k1)
+                emit_wide_surface(inout b, op, lhs, count, k0, k1)
             };
             if is_invalid(raw) {
                 return false;
