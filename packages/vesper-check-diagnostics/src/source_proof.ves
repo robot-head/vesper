@@ -34,6 +34,8 @@ use @vesper/ast::{
     LIT_BOOL,
     LIT_INT,
     LIT_STRING,
+    LIT_WIDE_INT,
+    Lit,
     TYPE_PART_I_EXPR,
     TYPE_TUPLE,
     TYPE_NAMED,
@@ -242,6 +244,9 @@ const NEGATIVE: u64 = 1;
 // then the value (a placeholder while it holds none).
 // The width of the placeholder payload of `None`: unlike a written literal, it fits any type.
 const ABSENT_PAYLOAD: u64 = 2;
+const WIDE_POSITIVE: u64 = 3;
+const WIDE_NEGATIVE: u64 = 4;
+const U64_ALL_ONES: u64 = 18446744073709551615;
 // The most field and index steps a place is followed through.
 const PLACE_DEPTH: u64 = 64;
 const OPTION_NAME: Str = "Option";
@@ -423,6 +428,11 @@ copy struct OwnedLocal {
     index: u64,
 }
 
+copy struct WideLit {
+    lo: u64,
+    hi: u64,
+}
+
 struct Prover {
     loan_path: ChunkSeq[u64],
     arithmetic: ChunkSeq[ArithmeticProof],
@@ -430,6 +440,7 @@ struct Prover {
     call_args: ChunkSeq[Val],
     ctx: Context,
     wires: ChunkSeq[u64],
+    wide_lits: ChunkSeq[WideLit],
     kids: ChunkSeq[Val],
     labels: ChunkSeq[u32],
     pending_kids: ChunkSeq[Val],
@@ -1839,11 +1850,50 @@ fn copy_locals(in source: Slice[Local]) -> ChunkSeq[Local] {
 
 // A literal becomes a word of the width that its other operand or its
 // declared type gives it. A literal that does not fit declines.
-fn fit(inout p.{wires, ctx}: Prover, v: Val, want: Shape) -> Val {
+fn fit(inout p.{wires, ctx, wide_lits}: Prover, v: Val, want: Shape) -> Val {
     if v.kind != V_LITERAL {
         return v;
     }
     if want.kind != KIND_UNSIGNED && want.kind != KIND_SIGNED {
+        return unknown();
+    }
+    if v.width == WIDE_POSITIVE || v.width == WIDE_NEGATIVE {
+        if let Option::Some(wl) = p.wide_lits.try_get(v.at) {
+            if want.width <= DOUBLE_BITS {
+                return unknown();
+            }
+            let high_bits = want.width -% DOUBLE_BITS;
+            let high_mask = if high_bits == DOUBLE_BITS {
+                U64_ALL_ONES
+            } else {
+                wrapping_shl_u64(1, wrapping_u32(high_bits)) -% 1
+            };
+            let high_top = wrapping_shl_u64(1, wrapping_u32(high_bits -% 1));
+            let negative = v.width == WIDE_NEGATIVE;
+            let (pattern, above) = if want.kind == KIND_UNSIGNED {
+                if negative || wl.hi > high_mask {
+                    return unknown();
+                }
+                (wl.lo, wl.hi)
+            } else if negative {
+                if wl.hi > high_top || (wl.hi == high_top && wl.lo != 0) {
+                    return unknown();
+                }
+                let neg_lo = 0 -% wl.lo;
+                let borrow = if wl.lo == 0 { 0u64 } else { 1u64 };
+                let neg_hi = (0 -% wl.hi -% borrow) & high_mask;
+                (neg_lo, neg_hi)
+            } else {
+                if wl.hi >= high_top {
+                    return unknown();
+                }
+                (wl.lo, wl.hi)
+            };
+            return match wide_constant(in p.ctx, want.kind, want.width, pattern, above) {
+                Option::Some(t) => intern(inout p, in t),
+                Option::None => unknown(),
+            };
+        }
         return unknown();
     }
     let negative = v.width == NEGATIVE;
@@ -1853,7 +1903,7 @@ fn fit(inout p.{wires, ctx}: Prover, v: Val, want: Shape) -> Val {
     let wide = want.width > DOUBLE_BITS;
     let bits = if wide { DOUBLE_BITS } else { want.width };
     let mask = if bits == DOUBLE_BITS {
-        18446744073709551615
+        U64_ALL_ONES
     } else {
         wrapping_shl_u64(1, wrapping_u32(bits)) -% 1
     };
@@ -1875,7 +1925,7 @@ fn fit(inout p.{wires, ctx}: Prover, v: Val, want: Shape) -> Val {
         magnitude
     };
     let above = if negative && magnitude != 0 {
-        18446744073709551615
+        U64_ALL_ONES
     } else {
         0
     };
@@ -2091,12 +2141,28 @@ fn post_slot(in p: Prover, slot: u64) -> bool {
     false
 }
 
-fn literal_value(in a: Ast, e: ExprNode) -> Val {
-    let lit = lit_at(in a, e.a);
-    if lit.kind == LIT_INT && lit.hi == 0 {
+fn lit_to_val(inout p.{wide_lits}: Prover, lit: Lit) -> Val {
+    if lit.kind != LIT_INT && lit.kind != LIT_WIDE_INT {
+        return unknown();
+    }
+    if lit.hi == 0 {
         return Val { kind: V_LITERAL, width: if lit.neg { NEGATIVE } else { 0 }, at: lit.bits };
     }
-    unknown()
+    let idx = p.wide_lits.len();
+    p.wide_lits.push(WideLit { lo: lit.bits, hi: lit.hi });
+    Val {
+        kind: V_LITERAL,
+        width: if lit.neg {
+            WIDE_NEGATIVE
+        } else {
+            WIDE_POSITIVE
+        },
+        at: idx,
+    }
+}
+
+fn literal_value(in a: Ast, inout p.{wide_lits}: Prover, e: ExprNode) -> Val {
+    lit_to_val(inout p, lit_at(in a, e.a))
 }
 
 // Evaluate one expression. `want` is the machine type the context expects,
@@ -2120,7 +2186,7 @@ fn evaluate(
 // `None`: no value, with a placeholder payload that settles to the type's width. A unit
 // variant of a modelled enum is the same kind of value.
 // An integer constant read by name, as its value. Another constant declines.
-fn constant_value(in a: Ast, inout p.{ctx, wires}: Prover, name: u32) -> Val {
+fn constant_value(in a: Ast, inout p.{ctx, wide_lits, wires}: Prover, name: u32) -> Val {
     for i in 0..a.constants.len() {
         if let Option::Some(constant) = a.constants.try_get(i) {
             if constant.name != name {
@@ -2130,7 +2196,11 @@ fn constant_value(in a: Ast, inout p.{ctx, wires}: Prover, name: u32) -> Val {
             if declared.kind == V_OPAQUE {
                 return opaque();
             }
-            if constant.literal == none() || lit_at(in a, constant.literal).kind != LIT_INT {
+            if constant.literal == none() {
+                return unknown();
+            }
+            let lit_kind = lit_at(in a, constant.literal).kind;
+            if lit_kind != LIT_INT && lit_kind != LIT_WIDE_INT {
                 return unknown();
             }
             if !typed(declared) {
@@ -2146,7 +2216,8 @@ fn constant_value(in a: Ast, inout p.{ctx, wires}: Prover, name: u32) -> Val {
                 d: none(),
                 e: none(),
             };
-            return fit(inout p, literal_value(in a, spelled), declared);
+            let lit_val = literal_value(in a, inout p, spelled);
+            return fit(inout p, lit_val, declared);
         }
     }
     unknown()
@@ -3000,15 +3071,11 @@ fn literal_match(
         return unknown();
     }
     let literal = lit_at(in a, pat.a);
-    if literal.kind != LIT_INT || literal.hi != 0 {
+    let lit_val = lit_to_val(inout p, literal);
+    if lit_val.kind == V_UNKNOWN {
         return unknown();
     }
-    let sign = if literal.neg { NEGATIVE } else { 0 };
-    let wanted = fit(
-        inout p,
-        Val { kind: V_LITERAL, width: sign, at: literal.bits },
-        shape_of(value),
-    );
+    let wanted = fit(inout p, lit_val, shape_of(value));
     let hit = apply(inout p, Op::TermEq, value, wanted, fr.reach, none());
     let wire = match term_of(in p, hit) {
         Option::Some(t) => match t.bits.try_get(0) {
@@ -3082,7 +3149,7 @@ fn step(
         if lit.kind == LIT_STRING || lit.kind == LIT_FLOAT {
             return opaque();
         }
-        let v = literal_value(in a, e);
+        let v = literal_value(in a, inout p, e);
         if want.kind == V_LITERAL {
             // A tuple element waits for the type that the context gives it.
             return v;
@@ -3459,6 +3526,12 @@ fn unary_value(
     let minus = named(in a, e.a, in MINUS);
     let operand = evaluate(in a, inout p, inout fr, in entry, e.b, want, depth);
     if minus && operand.kind == V_LITERAL {
+        if operand.width == WIDE_POSITIVE {
+            return Val { kind: V_LITERAL, width: WIDE_NEGATIVE, at: operand.at };
+        }
+        if operand.width == WIDE_NEGATIVE {
+            return Val { kind: V_LITERAL, width: WIDE_POSITIVE, at: operand.at };
+        }
         // A negated bare literal keeps waiting for its width.
         if operand.at == 0 {
             return operand;
@@ -3864,7 +3937,7 @@ fn add_bounds(inout qs: ChunkSeq[Qualifier], slot: u64, peer: u64, bound: Val) {
 
 fn candidates(
     in a: Ast,
-    inout p.{ctx, declined, fuel, wires}: Prover,
+    inout p.{ctx, declined, fuel, wide_lits, wires}: Prover,
     in fr: Frame,
     guard: ExprNode,
 ) -> Option[ChunkSeq[Qualifier]] {
@@ -3895,7 +3968,8 @@ fn candidates(
                 && lookup(in fr.locals, left.a) == i
                 && right.kind == EX_LITERAL
             {
-                let bound = fit(inout p, literal_value(in a, right), s);
+                let lit_val = literal_value(in a, inout p, right);
+                let bound = fit(inout p, lit_val, s);
                 if same_shape(s, shape_of(bound)) {
                     add_bounds(inout qs, i, i, bound);
                 }
@@ -4623,7 +4697,11 @@ fn constant_term(in a: Ast, inout p: Prover, e: ExprNode, want: Shape) -> Option
         if c.name != e.a {
             continue;
         }
-        if c.literal == none() || lit_at(in a, c.literal).kind != LIT_INT {
+        if c.literal == none() {
+            return Option::None;
+        }
+        let lit_kind = lit_at(in a, c.literal).kind;
+        if lit_kind != LIT_INT && lit_kind != LIT_WIDE_INT {
             return Option::None;
         }
         let value = ExprNode {
@@ -4638,7 +4716,8 @@ fn constant_term(in a: Ast, inout p: Prover, e: ExprNode, want: Shape) -> Option
         };
         let declared = type_shape(in a, c.ty);
         let s = if typed(declared) { declared } else { want };
-        let v = fit(inout p, literal_value(in a, value), s);
+        let lit_val = literal_value(in a, inout p, value);
+        let v = fit(inout p, lit_val, s);
         return term_of(in p, v);
     }
     Option::None
@@ -4684,7 +4763,8 @@ fn encode(
         if inner.kind != EX_LITERAL {
             return Option::None;
         }
-        let v = fit(inout p, literal_value(in a, inner), s);
+        let lit_val = literal_value(in a, inout p, inner);
+        let v = fit(inout p, lit_val, s);
         return term_of(in p, v);
     }
     if e.kind == EX_LITERAL {
@@ -4692,7 +4772,8 @@ fn encode(
         if lit.kind == LIT_BOOL {
             return Option::Some(boolean(in p.ctx, lit.bits != 0));
         }
-        let v = fit(inout p, literal_value(in a, e), want);
+        let lit_val = literal_value(in a, inout p, e);
+        let v = fit(inout p, lit_val, want);
         return term_of(in p, v);
     }
     if e.kind == EX_NAME {
@@ -8840,6 +8921,7 @@ fn verify_function(
         call_args: ChunkSeq::new[Val](),
         ctx,
         wires: ChunkSeq::new[u64](),
+        wide_lits: ChunkSeq::new[WideLit](),
         kids: ChunkSeq::new[Val](),
         labels: ChunkSeq::new[u32](),
         pending_kids: ChunkSeq::new[Val](),
