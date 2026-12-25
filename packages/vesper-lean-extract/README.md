@@ -132,9 +132,13 @@ literal is held in a local and compared with each position. The terms grow
 with the square of the length, so a write to an array longer than 48 elements
 is refused.
 
-The structured extractor writes element writes; the CFG gate refuses a
-function that has one. The structured extractor has no loops, so a function
-with both a loop and an element write is refused.
+A function without blocks takes the structured extractor for its element
+writes. A function with a loop, or a `return` before its tail expression, has
+its blocks written: they read an element by a chain over the positions and
+rebuild the tuple for a write, both up to 48 elements. An element index the
+checker cannot prove in range is refused there. So is a compound operator that
+can abort: `a[i] = a[i] + v` extracts where `a[i] += v` does not, as for a
+local.
 
 ## Refusals
 
