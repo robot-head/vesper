@@ -1,0 +1,286 @@
+// The checks of L0633 about documentation comments and attribute lines.
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_at, k_comment};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::{CheckedRule, RestrictionCheck, check_id};
+
+use self::idioms::{IdiomFinding, add_finding, token_kind, tokens_start};
+use self::pedantic_util::{NO_FUNCTION, byte_at, starts_at};
+
+const SLASH: u8 = 47;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const BANG: u8 = 33;
+const DOT: u8 = 46;
+const QUESTION: u8 = 63;
+const COLON: u8 = 58;
+const BACKTICK: u8 = 96;
+const RIGHT_PAREN: u8 = 41;
+const DASH: u8 = 45;
+const STAR: u8 = 42;
+const DOC_MARK_LENGTH: u64 = 3;
+const FENCE: Str = "```";
+
+// Where one run of documentation lines stands.
+copy struct Run {
+    start: u64,
+    words: bool,
+    fenced: bool,
+    // The content column of the list item that the next line may continue,
+    // else 0.
+    item: u64,
+    // The end of the open paragraph's last line, else 0.
+    paragraph: u64,
+}
+
+fn new_run(start: u64) -> Run {
+    Run { start, words: false, fenced: false, item: 0, paragraph: 0 }
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], slot: u64, start: u64, end: u64) {
+    let code = check_id(CheckedRule::Restriction, slot);
+    add_finding(inout r#out, code, NO_FUNCTION, start, end, 0);
+}
+
+fn blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == CARRIAGE_RETURN || b == NEWLINE
+}
+
+// Where the line holding `at` starts, if only blanks come before `at` on it.
+fn leads_line(in bytes: Slice[u8], at: u64) -> bool {
+    let mut i = at;
+    while i > 0 {
+        i = i -% 1;
+        let b = byte_at(in bytes, i);
+        if b == NEWLINE {
+            return true;
+        }
+        if !blank(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn line_end(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    while i < bytes.len() && byte_at(in bytes, i) != NEWLINE {
+        i = i +% 1;
+    }
+    i
+}
+
+// The first byte that is not blank at or after `at`, and the line breaks
+// passed to reach it.
+fn next_text(in bytes: Slice[u8], at: u64) -> (u64, u64) {
+    let mut i = at;
+    let mut lines: u64 = 0;
+    while i < bytes.len() && blank(byte_at(in bytes, i)) {
+        if byte_at(in bytes, i) == NEWLINE {
+            lines = lines +% 1;
+        }
+        i = i +% 1;
+    }
+    (i, lines)
+}
+
+fn documentation(in bytes: Slice[u8], at: u64) -> bool {
+    (starts_at(in bytes, at, in "///") && byte_at(in bytes, at +% DOC_MARK_LENGTH) != SLASH)
+        || starts_at(in bytes, at, in "//!")
+}
+
+fn declares(in bytes: Slice[u8], at: u64) -> bool {
+    starts_at(in bytes, at, in "pub ")
+        || starts_at(in bytes, at, in "fn ")
+        || starts_at(in bytes, at, in "struct ")
+        || starts_at(in bytes, at, in "enum ")
+        || starts_at(in bytes, at, in "impl ")
+        || starts_at(in bytes, at, in "trait ")
+        || starts_at(in bytes, at, in "const ")
+        || starts_at(in bytes, at, in "@")
+}
+
+// The bytes of the content column that a list marker at `at` opens, else 0.
+fn marker(in bytes: Slice[u8], at: u64) -> u64 {
+    let first = byte_at(in bytes, at);
+    if (first == DASH || first == STAR) && byte_at(in bytes, at +% 1) == SPACE {
+        return 2;
+    }
+    let mut digits: u64 = 0;
+    while byte_at(in bytes, at +% digits) >= DIGIT_0 && byte_at(in bytes, at +% digits) <= DIGIT_9 {
+        digits = digits +% 1;
+    }
+    if digits != 0
+        && byte_at(in bytes, at +% digits) == DOT
+        && byte_at(in bytes, at +% digits +% 1) == SPACE
+    {
+        digits +% 2
+    } else {
+        0
+    }
+}
+
+fn ends_sentence(b: u8) -> bool {
+    b == DOT || b == BANG || b == QUESTION || b == COLON || b == BACKTICK || b == RIGHT_PAREN
+}
+
+fn close_paragraph(in bytes: Slice[u8], inout run: Run, inout r#out: ChunkSeq[IdiomFinding]) {
+    if run.paragraph != 0 && !ends_sentence(byte_at(in bytes, run.paragraph -% 1)) {
+        let slot = RestrictionCheck::DocParagraphsMissingPunctuation;
+        report(inout r#out, slot, run.paragraph -% 1, run.paragraph);
+    }
+    run.paragraph = 0;
+}
+
+fn doc_line(
+    in bytes: Slice[u8],
+    start: u64,
+    end: u64,
+    inout run: Run,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut to = end;
+    while to > start && blank(byte_at(in bytes, to -% 1)) {
+        to = to -% 1;
+    }
+    for i in start..to {
+        if byte_at(in bytes, i) == TAB {
+            report(inout r#out, RestrictionCheck::TabsInDocComments, i, i +% 1);
+            break;
+        }
+    }
+    if starts_at(in bytes, start, in "///!") {
+        report(inout r#out, RestrictionCheck::SuspiciousDocComments, start, to);
+    }
+    // The text after the mark and one space.
+    let mut from = start +% DOC_MARK_LENGTH;
+    if from < to && byte_at(in bytes, from) == SPACE {
+        from = from +% 1;
+    }
+    let mut indent: u64 = 0;
+    while from +% indent < to && byte_at(in bytes, from +% indent) == SPACE {
+        indent = indent +% 1;
+    }
+    let text = from +% indent;
+    if text >= to {
+        close_paragraph(in bytes, inout run, inout r#out);
+        run.item = 0;
+        return;
+    }
+    run.words = true;
+    if starts_at(in bytes, text, in FENCE) {
+        run.fenced = !run.fenced;
+        run.paragraph = 0;
+        run.item = 0;
+        return;
+    }
+    if run.fenced {
+        return;
+    }
+    let item = marker(in bytes, text);
+    let heading = starts_at(in bytes, text, in "#") || starts_at(in bytes, text, in "|");
+    if item != 0 || heading {
+        close_paragraph(in bytes, inout run, inout r#out);
+        run.item = if item != 0 { indent +% item } else { 0 };
+        return;
+    }
+    if run.item != 0 {
+        if indent == 0 {
+            report(inout r#out, RestrictionCheck::DocLazyContinuation, text, to);
+        } else if indent > run.item {
+            report(inout r#out, RestrictionCheck::DocOverindentedListItems, text, to);
+        }
+        return;
+    }
+    run.paragraph = to;
+}
+
+fn close_run(in bytes: Slice[u8], end: u64, inout run: Run, inout r#out: ChunkSeq[IdiomFinding]) {
+    close_paragraph(in bytes, inout run, inout r#out);
+    if !run.words {
+        report(inout r#out, RestrictionCheck::EmptyDocs, run.start, end);
+    }
+    let (next, lines) = next_text(in bytes, end);
+    if lines > 1
+        && next < bytes.len()
+        && byte_at(in bytes, next) != SLASH
+        && starts_at(in bytes, run.start, in "///")
+    {
+        report(inout r#out, RestrictionCheck::EmptyLineAfterDocComments, run.start, end);
+    }
+}
+
+// An attribute line: one with a blank line after it, or written twice.
+fn attribute_line(in bytes: Slice[u8], start: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let end = line_end(in bytes, start);
+    let (next, lines) = next_text(in bytes, end);
+    if next >= bytes.len() {
+        return;
+    }
+    if lines > 1 && declares(in bytes, next) {
+        report(inout r#out, RestrictionCheck::EmptyLineAfterOuterAttr, start, end);
+    }
+    let length = end -% start;
+    if length != 0
+        && next +% length <= bytes.len()
+        && bytes[next..(next +% length)].eq(
+            in bytes[start..end],
+        )
+    {
+        report(inout r#out, RestrictionCheck::DuplicatedAttributes, next, next +% length);
+    }
+}
+
+pub fn comment_checks(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut run = new_run(0);
+    let mut open = false;
+    let mut last: u64 = 0;
+    for at in 0..tokens.start.len() {
+        let kind = token_kind(in tokens, at);
+        if kind != k_comment() && kind != k_at() {
+            continue;
+        }
+        let start = tokens_start(in tokens, at);
+        let end = token_end(in tokens, at);
+        if end > bytes.len() || !leads_line(in bytes, start) {
+            continue;
+        }
+        if kind == k_at() {
+            attribute_line(in bytes, start, inout r#out);
+            continue;
+        }
+        if starts_at(in bytes, start, in "//// ") {
+            let (next, lines) = next_text(in bytes, line_end(in bytes, start));
+            if lines == 1 && declares(in bytes, next) {
+                report(inout r#out, RestrictionCheck::FourForwardSlashes, start, end);
+            }
+        }
+        if !documentation(in bytes, start) {
+            continue;
+        }
+        if open {
+            let (next, lines) = next_text(in bytes, last);
+            if next != start || lines > 1 {
+                close_run(in bytes, last, inout run, inout r#out);
+                open = false;
+            }
+        }
+        if !open {
+            run = new_run(start);
+            open = true;
+        }
+        last = line_end(in bytes, start);
+        doc_line(in bytes, start, last, inout run, inout r#out);
+    }
+    if open {
+        close_run(in bytes, last, inout run, inout r#out);
+    }
+}
