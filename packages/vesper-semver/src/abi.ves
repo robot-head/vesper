@@ -60,6 +60,8 @@ pub fn export_compatible(
 }
 
 test {
+    use self::version::{cmp_precedence, parse, put_error, put_version};
+
     fn self_compatible(in fields: Str, layout: Layout, in offsets: Slice[u64]) -> bool {
         export_compatible(
             in "x64/C/f",
@@ -174,5 +176,143 @@ test {
             return false;
         }
         true
+    }
+
+    const SV_OK: u64 = 0;
+    const SV_DECIMAL_BASE: u64 = 10;
+    const SV_DOT: u8 = 46;
+    const SV_DASH: u8 = 45;
+    const SV_PLUS: u8 = 43;
+    const SV_LOWER_A: u8 = 97;
+    const SV_ZERO: u8 = 48;
+    const SV_ALPHA_COUNT: u8 = 26;
+    const SV_DIGIT_COUNT: u8 = 10;
+    const SV_ONE: u8 = 49;
+    const SV_NONZERO_COUNT: u8 = 9;
+    const SV_MAX_MOD: u64 = 10000;
+
+    @derive(Arbitrary)
+    copy enum PreTag {
+        PreNone,
+        PreNum(u16),
+        PreAlpha(u8, u8),
+        PreMixed(u8, u8),
+    }
+
+    @derive(Arbitrary)
+    copy struct VerSpec {
+        major: u16,
+        minor: u16,
+        patch: u16,
+        pre: PreTag,
+        has_build: bool,
+        build_a: u8,
+        build_b: u8,
+    }
+
+    fn rem_or_zero(a: u64, b: u64) -> u64 {
+        if b == 0 { 0 } else { a % b }
+    }
+
+    fn push_dec(inout buf: ChunkSeq[u8], v: u64) {
+        if v >= SV_DECIMAL_BASE {
+            push_dec(inout buf, v / SV_DECIMAL_BASE);
+        }
+        buf.push(SV_ZERO +% wrapping_u8(v % SV_DECIMAL_BASE));
+    }
+
+    fn format_spec(spec: VerSpec, with_build: bool) -> ChunkSeq[u8] {
+        let mut buf = ChunkSeq::new[u8]();
+        push_dec(inout buf, rem_or_zero(widen_u64(spec.major), SV_MAX_MOD));
+        buf.push(SV_DOT);
+        push_dec(inout buf, rem_or_zero(widen_u64(spec.minor), SV_MAX_MOD));
+        buf.push(SV_DOT);
+        push_dec(inout buf, rem_or_zero(widen_u64(spec.patch), SV_MAX_MOD));
+        match spec.pre {
+            PreTag::PreNone => {},
+            PreTag::PreNum(n) => {
+                buf.push(SV_DASH);
+                push_dec(inout buf, widen_u64(n));
+            },
+            PreTag::PreAlpha(a, b) => {
+                buf.push(SV_DASH);
+                buf.push(SV_LOWER_A +% (a % SV_ALPHA_COUNT));
+                buf.push(SV_LOWER_A +% (b % SV_ALPHA_COUNT));
+            },
+            PreTag::PreMixed(a, b) => {
+                buf.push(SV_DASH);
+                buf.push(SV_ONE +% (a % SV_NONZERO_COUNT));
+                buf.push(SV_DOT);
+                buf.push(SV_LOWER_A +% (b % SV_ALPHA_COUNT));
+            },
+        };
+        if with_build && spec.has_build {
+            buf.push(SV_PLUS);
+            buf.push(SV_ZERO +% (spec.build_a % SV_DIGIT_COUNT));
+            buf.push(SV_LOWER_A +% (spec.build_b % SV_ALPHA_COUNT));
+        }
+        buf
+    }
+
+    @fuzz_prop
+    fn prop_semver_format_parse_and_build_invariance(spec: VerSpec) -> bool {
+        let full = format_spec(spec, true);
+        let core = format_spec(spec, false);
+        let vf = parse(in full);
+        let vc = parse(in core);
+        if vf.err != SV_OK || vc.err != SV_OK {
+            return false;
+        }
+        let mut rendered = ChunkSeq::new[u8]();
+        put_version(inout rendered, in full, vf);
+        if !rendered.as_slice().eq(in full.as_slice()) {
+            return false;
+        }
+        let vr = parse(in rendered);
+        vr.err == SV_OK
+            && cmp_precedence(in full, vf, in rendered, vr) == 0
+            && cmp_precedence(in full, vf, in core, vc) == 0
+    }
+
+    @fuzz_prop
+    fn prop_semver_precedence_total_order(sa: VerSpec, sb: VerSpec, sc: VerSpec) -> bool {
+        let a = format_spec(sa, true);
+        let b = format_spec(sb, true);
+        let c = format_spec(sc, true);
+        let va = parse(in a);
+        let vb = parse(in b);
+        let vc = parse(in c);
+        if va.err != SV_OK || vb.err != SV_OK || vc.err != SV_OK {
+            return false;
+        }
+        if cmp_precedence(in a, va, in a, va) != 0 {
+            return false;
+        }
+        let ab = cmp_precedence(in a, va, in b, vb);
+        let ba = cmp_precedence(in b, vb, in a, va);
+        if ab != (0 -% ba) {
+            return false;
+        }
+        let bc = cmp_precedence(in b, vb, in c, vc);
+        let ac = cmp_precedence(in a, va, in c, vc);
+        if ab <= 0 && bc <= 0 && ac > 0 {
+            return false;
+        }
+        !(ab >= 0 && bc >= 0 && ac < 0)
+    }
+
+    @fuzz_prop
+    fn prop_semver_parse_arbitrary_is_total(in raw: ChunkSeq[u8]) -> bool {
+        let v = parse(in raw);
+        if v.err == SV_OK {
+            let mut rendered = ChunkSeq::new[u8]();
+            put_version(inout rendered, in raw, v);
+            let v2 = parse(in rendered);
+            v2.err == SV_OK && cmp_precedence(in raw, v, in rendered, v2) == 0
+        } else {
+            let mut msg = ChunkSeq::new[u8]();
+            put_error(inout msg, in raw, v);
+            !msg.is_empty()
+        }
     }
 }
