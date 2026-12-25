@@ -1,6 +1,5 @@
 // Layouts and checked views over byte buffers, and artifact verification.
 
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use @vesper/bridge::{
     ByteRange,
     Declarations,
@@ -17,6 +16,7 @@ use @vesper/bridge::{
     compile,
     declarations_new,
     declare,
+    decode,
     field,
     find_function,
     initialize_wire,
@@ -39,11 +39,11 @@ use @vesper/bridge::{
     view_write_i64,
     view_write_u64,
 };
-use @vesper/vsys::lexer::default_limits;
-use self::text::{Tally, expect, is, put, put_hex};
+use self::text::{Tally, expect, from_hex, is, put, put_hex};
 
 const ASCII_DOT: u8 = 46;
 // The Kafka record batch header: its size and the offset of each field.
+const LINUX_TRIPLE: Str = "x86_64-unknown-linux-gnu";
 const TCP_HEADER_SIZE: u64 = 20;
 const TCP_OFFSETS: Str = "0,2,4,8,12,13,14,16,18";
 const KAFKA_SIZE: u64 = 61;
@@ -776,21 +776,16 @@ fn budgets(inout tally: Tally) eff [Ffi[StdFs]] {
     );
 }
 
+// The canonical descriptor of a library that declares the blake3 digest of the bytes
+// "the foreign library" as its artifact.
+const ARTIFACT_LIBRARY: Str = "0d0000007665737065722e767379732f310700000046697874757265180000007838365f36342d756e6b6e6f776e2d6c696e75782d676e750600000073797376363417000000706f696e74657236342d6c6974746c652d656e6469616e060000007374617469630700000066697874757265200000000858030448f004a6b2092bbdd78fe90504f5bfdf64c11ee683f08e347ba0c06c040000006e6f6e65040000006e6f6e650800000000000000000000000800000001000000000000000100000066080000000000000000000000060000007363616c617203000000753332";
+
 // A library's declared digest accepts its artifact and no other content.
 fn artifacts(inout tally: Tally) eff [Ffi[StdFs]] {
-    let artifact = "the foreign library".as_bytes();
-    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    digest_bytes(blake3(in artifact), inout digest);
-    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(
-        inout source,
-        in "sys library Fixture (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", ",
-    );
-    put(inout source, in "link = \"static\", name = \"fixture\", artifact = \"blake3:");
-    put_hex(inout source, in digest.as_slice());
-    put(inout source, in "\") { fn f() -> ForeignVal[u32]; }");
-    match parse(in source.as_slice(), default_limits()) {
+    let canonical = from_hex(in ARTIFACT_LIBRARY.as_bytes());
+    match decode(in canonical.as_slice()) {
         Result::Ok(library) => {
+            let artifact = "the foreign library".as_bytes();
             expect(inout tally, in "its artifact", verify_artifact(in library, in artifact));
             expect(
                 inout tally,
@@ -798,7 +793,7 @@ fn artifacts(inout tally: Tally) eff [Ffi[StdFs]] {
                 !verify_artifact(in library, in "different foreign library".as_bytes()),
             );
         },
-        Result::Err(_) => expect(inout tally, in "artifact library parses", false),
+        Result::Err(_) => expect(inout tally, in "artifact library decodes", false),
     }
 }
 
@@ -811,8 +806,8 @@ fn accepted(in library: Library, contract: ValueType, bits: u64) -> bool {
 
 // A refined scalar result is accepted inside its interval only, signed or not.
 fn refinements(inout tally: Tally) eff [Ffi[StdFs]] {
-    let source = "sys library Fixture (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"fixture\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { fn level() -> ForeignVal[{ v: i32 | v >= -5 && v <= 5 }]; fn nonzero() -> ForeignVal[{ v: u64 | v != 0 }]; }";
-    match parse(in source.as_bytes(), default_limits()) {
+    let source = "sys module fixture; link system \"c\"; fn level() -> Validated[(v: i32 where v >= -5 && v <= 5)]; fn nonzero() -> Validated[(v: u64 where v != 0)];";
+    match parse(in source.as_bytes(), LINUX_TRIPLE) {
         Result::Ok(library) => {
             match find_function(in library, in "level".as_bytes()) {
                 Option::Some(f) => expect(
@@ -839,6 +834,11 @@ fn refinements(inout tally: Tally) eff [Ffi[StdFs]] {
             }
         },
         Result::Err(_) => expect(inout tally, in "refined library parses", false),
+    }
+    let unknown = "sys module fixture; link system \"c\"; fn level() -> Missing;";
+    match parse(in unknown.as_bytes(), LINUX_TRIPLE) {
+        Result::Ok(_) => expect(inout tally, in "an unknown type is refused", false),
+        Result::Err(_) => expect(inout tally, in "an unknown type is refused", true),
     }
 }
 

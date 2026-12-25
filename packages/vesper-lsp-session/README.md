@@ -57,7 +57,7 @@ is declined.
 ### `sys module` documents
 
 A `.vsys` document is read by the `.vsys` reader (`@vesper/vsys`), not the
-Vesper checker, unless it opens as a `sys library`. `publish_sys_module`
+Vesper checker. `publish_sys_module`
 (`sys_module.ves`) reports the refusal the compiler would report for the file
 on the host's target, or `checked` when the compiler accepts it. A refusal the
 manuscript does not number has the code `E0115`.
