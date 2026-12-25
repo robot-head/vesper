@@ -46,6 +46,22 @@ struct Scan {
     bound: ChunkSeq[u32],
 }
 
+// The expressions of a loop body that use the sequence, by id.
+struct Uses {
+    // The sequence itself, and those of them that read an element or `len`.
+    places: ChunkSeq[u32],
+    through: ChunkSeq[u32],
+    // The elements, and those of them that a field is taken from.
+    elements: ChunkSeq[u32],
+    fielded: ChunkSeq[u32],
+    // The names of those fields.
+    fields: ChunkSeq[u32],
+    // Whether the loop variable indexes the sequence, or names its elements.
+    scanned: bool,
+    // Whether an element is used whole by a method.
+    taken: bool,
+}
+
 pub fn sparse_field_scan(
     in ast: Ast,
     in world: LintWorld,
@@ -233,28 +249,67 @@ fn report_sparse(
     in scan: Scan,
     inout found: ChunkSeq[IdiomFinding],
 ) {
-    let mut places = ChunkSeq::new[u32]();
-    let mut through = ChunkSeq::new[u32]();
-    let mut elements = ChunkSeq::new[u32]();
-    let mut fielded = ChunkSeq::new[u32]();
-    let mut fields = ChunkSeq::new[u32]();
-    let mut scanned = index == none();
+    let mut uses = Uses {
+        places: ChunkSeq::new[u32](),
+        through: ChunkSeq::new[u32](),
+        elements: ChunkSeq::new[u32](),
+        fielded: ChunkSeq::new[u32](),
+        fields: ChunkSeq::new[u32](),
+        scanned: index == none(),
+        taken: false,
+    };
+    collect_uses(in ast, in tokens, in bytes, e.c, index, in scan, inout uses);
+    if uses.taken || !uses.scanned || uses.fields.is_empty() {
+        return;
+    }
+    if uses.fields.len() *% SCALAR_FIELD_BYTES *% SPARSE_ACCESS_DIVISOR >= size {
+        return;
+    }
+    for id in uses.places.as_slice() {
+        if !listed(in uses.through, id) {
+            return;
+        }
+    }
+    for id in uses.elements.as_slice() {
+        if !listed(in uses.fielded, id) && !listed(in scan.bound, id) {
+            return;
+        }
+    }
+    for name in uses.fields.as_slice() {
+        if !can_be_hot(in ast, in world, element, name) {
+            return;
+        }
+    }
+    let check = check_id(CheckedRule::LargeCopy, LargeCopyCheck::SparseFieldScan);
+    advise(inout found, check, fi, widen_u64(e.start), widen_u64(e.end));
+}
+
+// Sorts the expressions of the loop body `root` into `uses`.
+fn collect_uses(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    root: u32,
+    index: u32,
+    in scan: Scan,
+    inout uses: Uses,
+) {
     let mut walk = expression_walk(in ast, true);
-    walk.start(e.c);
+    walk.start(root);
     while let Option::Some(id) = walk.next(in ast) {
         let x = expr_at(in ast, id);
         if x.kind == scan.subject_kind && is_subject(in ast, in tokens, in bytes, id, in scan) {
-            places.push(id);
+            uses.places.push(id);
         }
         if (x.kind == EX_NAME || x.kind == EX_INDEX)
             && is_element(in ast, in tokens, in bytes, id, in scan)
         {
-            elements.push(id);
+            uses.elements.push(id);
             if x.kind == EX_INDEX {
-                through.push(x.a);
+                uses.through.push(x.a);
                 let at = expr_at(in ast, x.b);
                 if at.kind == EX_NAME && at.a == index {
-                    scanned = true;
+                    uses.scanned = true;
                 }
             }
         } else if x.kind == EX_CALL {
@@ -262,42 +317,19 @@ fn report_sparse(
             if callee.kind == EX_FIELD {
                 if is_element(in ast, in tokens, in bytes, callee.a, in scan) {
                     // A method takes the whole element.
-                    return;
+                    uses.taken = true;
                 }
                 if spells(in ast, callee.b, in "len") {
-                    through.push(callee.a);
+                    uses.through.push(callee.a);
                 }
             }
         } else if x.kind == EX_FIELD && is_element(in ast, in tokens, in bytes, x.a, in scan) {
-            fielded.push(x.a);
-            if !listed(in fields, x.b) {
-                fields.push(x.b);
+            uses.fielded.push(x.a);
+            if !listed(in uses.fields, x.b) {
+                uses.fields.push(x.b);
             }
         }
     }
-    if !scanned || fields.is_empty() {
-        return;
-    }
-    if fields.len() *% SCALAR_FIELD_BYTES *% SPARSE_ACCESS_DIVISOR >= size {
-        return;
-    }
-    for id in places.as_slice() {
-        if !listed(in through, id) {
-            return;
-        }
-    }
-    for id in elements.as_slice() {
-        if !listed(in fielded, id) && !listed(in scan.bound, id) {
-            return;
-        }
-    }
-    for name in fields.as_slice() {
-        if !can_be_hot(in ast, in world, element, name) {
-            return;
-        }
-    }
-    let check = check_id(CheckedRule::LargeCopy, LargeCopyCheck::SparseFieldScan);
-    advise(inout found, check, fi, widen_u64(e.start), widen_u64(e.end));
 }
 
 // Whether the field `name` of the struct `ty` has a type a `hot` field may have.
