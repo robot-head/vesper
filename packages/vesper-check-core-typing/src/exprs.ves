@@ -7,8 +7,8 @@
 //
 // The checker reports a function it cannot check as skipped: one that
 // reaches an expression kind not handled here, a type checked elsewhere
-// (tiled sequences, vectors, boxes, regions, function types and
-// effect rows), an effectful callee or an intrinsic. String literals and
+// (vectors, boxes, regions, function types and effect rows), an
+// effectful callee or an intrinsic. String literals and
 // the string and sequence methods are methods.ves's. Modes, moves and
 // loans, effects and literal typing are checked elsewhere; the clean
 // corpus needs none of them for its expression types.
@@ -181,6 +181,7 @@ use self::report::{
     mismatch,
     reported,
 };
+use self::tiled::{check_tiled_annotation, is_tiled_seq, tiled_method, tiled_path_call};
 use self::unhandled::{
     callee_rows_unported,
     cannot_infer_row,
@@ -908,6 +909,10 @@ pub struct Ck {
     // arguments and their labels (symbol + 1), which the diagnostics check
     // against the callee's source (`region_capture`).
     pub region_calls: ChunkSeq[u32],
+    // For each tile load of a known column: the call's start and end, the
+    // struct's name symbol and the column's, which the diagnostics check
+    // against the struct's source (E1505).
+    pub tile_loads: ChunkSeq[u64],
     handlers: u64,
     // Clauses and region bodies being checked, which a `return` cannot
     // leave (E0213), and handled bodies with handler state, whose linear
@@ -1274,6 +1279,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         region_from: copy_seq[u32](in ck.region_from),
         region_to: copy_seq[u32](in ck.region_to),
         region_calls: copy_seq[u32](in ck.region_calls),
+        tile_loads: copy_seq[u64](in ck.tile_loads),
         handlers: ck.handlers,
         no_return: ck.no_return,
         verification_scalar_handlers: ck.verification_scalar_handlers,
@@ -1756,6 +1762,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         region_from: ChunkSeq::new[u32](),
         region_to: ChunkSeq::new[u32](),
         region_calls: ChunkSeq::new[u32](),
+        tile_loads: ChunkSeq::new[u64](),
         handlers: 0,
         no_return: 0,
         verification_scalar_handlers: false,
@@ -2966,8 +2973,8 @@ pub fn fn_index(in ck: Ck, name: u32) -> u32 {
 
 // ----- checker state ---------------------------------------------------------
 
-// Whether `ty` belongs to rules checked elsewhere (tiled sequences,
-// vectors, boxes, regions, atomics, function types, effect rows).
+// Whether `ty` belongs to rules checked elsewhere (vectors, boxes, regions,
+// atomics, function types, effect rows).
 fn foreign(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Row {
@@ -3005,7 +3012,7 @@ fn foreign(in ck: Ck, ty: u32) -> bool {
     if node.kind == TyKind::Named {
         let known = ck.ctx.world.k;
         let name = node.name;
-        if name == known.tiled_seq || name == known.dyn_ {
+        if name == known.dyn_ {
             return true;
         }
         let object = boxed_object(in ck, ty);
@@ -5027,6 +5034,41 @@ fn private_projection(
     false
 }
 
+// The first segment of `path` from `ty` that reads a field of a `TiledSeq`,
+// or NONE32. Its columns are fields only to a parameter's projections.
+fn tiled_column_read(inout ck: Ck, ty: u32, in path: ChunkSeq[u32]) -> u32 {
+    let mut base = ty;
+    let mut column = NONE32;
+    let mut step: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    for i in 0..path.len() {
+        let name = u32_at(in path, i);
+        if is_tiled_seq(in ck, base) {
+            column = name;
+            break;
+        }
+        step.clear();
+        step.push(name);
+        base = field_path(inout ck, base, in step);
+        if base == NONE32 {
+            break;
+        }
+    }
+    return_vector[u32](inout ck.work.ids, sink step);
+    column
+}
+
+fn tiled_field_error(inout ck: Ck, column: u32, ex: Ex) {
+    fail(
+        inout ck,
+        "E0202 a TiledSeq has no field; use col_get[@$n], col_set[@$n], or load_tile_vec[@$n]",
+        w(column),
+        w(column),
+        w(column),
+        ex.start,
+        ex.end,
+    );
+}
+
 fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
@@ -5046,9 +5088,13 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
             ck.skip = true;
             return hole;
         }
-        // `peek_type(base)`: a TiledSeq base is checked elsewhere.
         let root_ty = binding(in ck, bind_index).ty;
         note(inout ck, root_ty);
+        let column = tiled_column_read(inout ck, root_ty, in path);
+        if column != NONE32 {
+            tiled_field_error(inout ck, column, ex);
+            return hole;
+        }
         let path_ty = field_path(inout ck, root_ty, in path);
         if path_ty == NONE32 {
             if private_projection(inout ck, root_ty, in path) {
@@ -5085,6 +5131,10 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
             ex.start,
             ex.end,
         );
+    }
+    if is_tiled_seq(in ck, base_ty) {
+        tiled_field_error(inout ck, ex.y, ex);
+        return hole;
     }
     let mut step: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     step.push(ex.y);
@@ -10449,6 +10499,12 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         return seq_finish(inout ck, ex);
     }
     if callee_index == NONE32 {
+        let tiled_ty = tiled_path_call(inout ck, ex, callee.x, expected);
+        if tiled_ty != NONE32 {
+            return tiled_ty;
+        }
+    }
+    if callee_index == NONE32 {
         let vector_ty = vector_call(inout ck, ex, callee.x, expected);
         if vector_ty != NONE32 {
             return vector_ty;
@@ -10822,6 +10878,13 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
     }
     if text.handled {
         return text.ty;
+    }
+    let tiled = tiled_method(inout ck, ex, callee);
+    if ck.skip {
+        return hole;
+    }
+    if tiled.handled {
+        return tiled.ty;
     }
     let elements = seq_method(inout ck, ex, callee);
     if ck.skip {
@@ -12667,6 +12730,11 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     put_u64(inout ck.r#out, end);
     ck.r#out.push(10);
     declared_effect_rows(inout ck, sig, start, end);
+    for i in 0..w(sig.param_count) {
+        let param = ck.param(add(w(sig.param_start), i));
+        check_tiled_annotation(inout ck, param.ty, param.start, param.end);
+    }
+    check_tiled_annotation(inout ck, sig.result, start, end);
     ck.inline_failures = false;
     let body_mark = ck.r#out.len();
     let mut no_hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
