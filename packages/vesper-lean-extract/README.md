@@ -119,6 +119,23 @@ AST section (`src/ast.ves`) and the contract section (per contract the
 function, its `requires_` predicate or none and its `ensures_` predicate,
 then per function its generics).
 
+## Range patterns and array elements
+
+Lean has no range pattern, so a match with one (`1..=5`, `0..10`) takes a
+tuple: one test per arm that holds a range, then the value. A test matches the
+arm's pattern with a fresh name at each range and checks the bounds, and the
+arm requires its own test.
+
+A fixed array is a tuple in the model, so a write of one element, by assignment
+or through an element lent `inout`, rebuilds the tuple. An index that is not a
+literal is held in a local and compared with each position. The terms grow
+with the square of the length, so a write to an array longer than 48 elements
+is refused.
+
+The structured extractor writes element writes; the CFG gate refuses a
+function that has one. The structured extractor has no loops, so a function
+with both a loop and an element write is refused.
+
 ## Refusals
 
 A function whose types Lean cannot represent (128-bit fields, rows,
@@ -133,4 +150,4 @@ one, or a `Slice` parameter. Any other slice argument is refused. A fixed
 array is a tuple in the model, so a slice of one is an `Array` holding its
 elements and a write-back rebuilds the tuple.
 A write through `try_set` on a slice is modeled in a function without effects
-and refused in one with them.
+and refused in one with them. A fallible write of an array element is refused.
