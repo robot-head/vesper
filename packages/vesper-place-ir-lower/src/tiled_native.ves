@@ -1,0 +1,171 @@
+// What a native build needs to know to lower a `TiledSeq` operation to calls of
+// the tiled runtime: which operation a tiled label names, and where each field
+// of the row struct lives.
+
+use @vesper/check-data::input::Ctx;
+use @vesper/check-data::types::{TyKind, default_type};
+use @vesper/check-data::util::{add, inc, w};
+use @vesper/check-data::world::{FIELD_HOT, World};
+use @vesper/check-regions-seqs::tiled::hot_elem_bytes;
+use self::lower::NONE32;
+
+// The alignment of each hot column within a tile, in bytes.
+const HOT_COLUMN_ALIGN: u64 = 64;
+
+// An unsupported value: no word count.
+const UNSUPPORTED: u64 = 0xffffffffffffffff;
+
+pub copy enum TiledNativeOp {
+    NativeNew,
+    NativeWithCapacity,
+    NativeLen,
+    NativeTileCount,
+    NativePush,
+    NativeGet,
+    NativeSet,
+    NativeColGet,
+    NativeColSet,
+    // `with_region` and `load_tile_vec` have no native lowering.
+    NativeUnsupported,
+}
+
+// A field of the row struct. A hot field is at byte `offset` of each tile and
+// takes `size` bytes a lane; a cold field is at word `offset` of each row and
+// takes `size` words.
+pub copy struct TiledColumn {
+    pub name: u32,
+    pub ty: u32,
+    pub hot: bool,
+    pub offset: u64,
+    pub size: u64,
+}
+
+pub struct TiledLayout {
+    // The row struct's name.
+    pub adt: u32,
+    // Lanes a tile.
+    pub width: u64,
+    // Bytes a tile of hot columns.
+    pub stride: u64,
+    // Words a row of cold fields.
+    pub cold_words: u64,
+    pub columns: ChunkSeq[TiledColumn],
+}
+
+// The operation of the tiled label `label`: its text up to the first space.
+pub fn tiled_native_op(in ctx: Ctx, label: u32) -> TiledNativeOp {
+    if ctx.names.has_prefix(label, in "New ".as_bytes()) {
+        TiledNativeOp::NativeNew
+    } else if ctx.names.has_prefix(label, in "WithCapacity ".as_bytes()) {
+        TiledNativeOp::NativeWithCapacity
+    } else if ctx.names.spells(label, in "Len".as_bytes()) {
+        TiledNativeOp::NativeLen
+    } else if ctx.names.has_prefix(label, in "TileCount ".as_bytes()) {
+        TiledNativeOp::NativeTileCount
+    } else if ctx.names.has_prefix(label, in "Push ".as_bytes()) {
+        TiledNativeOp::NativePush
+    } else if ctx.names.has_prefix(label, in "Get ".as_bytes()) {
+        TiledNativeOp::NativeGet
+    } else if ctx.names.has_prefix(label, in "Set ".as_bytes()) {
+        TiledNativeOp::NativeSet
+    } else if ctx.names.has_prefix(label, in "ColGet ".as_bytes()) {
+        TiledNativeOp::NativeColGet
+    } else if ctx.names.has_prefix(label, in "ColSet ".as_bytes()) {
+        TiledNativeOp::NativeColSet
+    } else {
+        TiledNativeOp::NativeUnsupported
+    }
+}
+
+// The fields of the struct named `name`, when it is a struct the tiled runtime
+// can hold the values of: not generic and not an enum.
+pub fn struct_fields(in world: World, name: u32) -> Option[(u64, u64)] {
+    let index = world.lookup(name);
+    if index == NONE32 {
+        return Option::None;
+    }
+    let adt = world.adt(index);
+    if adt.is_enum || adt.gn != 0 || adt.vn != 1 {
+        return Option::None;
+    }
+    let variant = world.variant(w(adt.va));
+    Option::Some((w(variant.fa), w(variant.fc)))
+}
+
+// The words a cold value of type `ty` takes, or `UNSUPPORTED`. A number or a
+// `bool` is one word and a struct is the words of its fields.
+pub fn value_words(inout ctx.{types, world}: Ctx, ty: u32) -> u64 {
+    let d = default_type(inout ctx.types, ty);
+    let node = ctx.types.node(d);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return UNSUPPORTED;
+    }
+    let k = ctx.world.k;
+    if (k.is_integer(node.name) && !k.is_wide(node.name))
+        || node.name == k.f32_
+        || node.name == k.f64_
+        || node.name == k.bool_
+    {
+        return 1;
+    }
+    let (start, count) = match struct_fields(in ctx.world, node.name) {
+        Option::Some(found) => found,
+        Option::None => return UNSUPPORTED,
+    };
+    let mut words: u64 = 0;
+    for i in 0..count {
+        let field = value_words(inout ctx, ctx.world.field(add(start, i)).ty);
+        if field == UNSUPPORTED {
+            return UNSUPPORTED;
+        }
+        words = add(words, field);
+    }
+    words
+}
+
+// The layout of the tiled struct at world row `index`, or `Option::None` when
+// the runtime cannot hold one of its fields.
+pub fn tiled_layout(inout ctx.{types, world}: Ctx, index: u32) -> Option[TiledLayout] {
+    let adt = ctx.world.adt(index);
+    if adt.tile == 0 {
+        return Option::None;
+    }
+    let (start, count) = match struct_fields(in ctx.world, adt.name) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let width = w(adt.tile -% 1);
+    let mut columns = ChunkSeq::new[TiledColumn]();
+    let mut stride: u64 = 0;
+    let mut cold_words: u64 = 0;
+    for i in 0..count {
+        let field = ctx.world.field(add(start, i));
+        let hot = field.temperature == FIELD_HOT;
+        let size = if hot {
+            let d = default_type(inout ctx.types, field.ty);
+            hot_elem_bytes(in ctx.types, ctx.world.k, d)
+        } else {
+            value_words(inout ctx, field.ty)
+        };
+        if size == 0 || size == UNSUPPORTED {
+            return Option::None;
+        }
+        let offset = if hot {
+            let at = stride;
+            let bytes = size *% width;
+            let rounded = if bytes % HOT_COLUMN_ALIGN == 0 {
+                bytes
+            } else {
+                inc(bytes / HOT_COLUMN_ALIGN) *% HOT_COLUMN_ALIGN
+            };
+            stride = add(stride, rounded);
+            at
+        } else {
+            let at = cold_words;
+            cold_words = add(cold_words, size);
+            at
+        };
+        columns.push(TiledColumn { name: field.name, ty: field.ty, hot, offset, size });
+    }
+    Option::Some(TiledLayout { adt: adt.name, width, stride, cold_words, columns })
+}

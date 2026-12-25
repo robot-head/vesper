@@ -77,6 +77,17 @@ use @vesper/check-data::world::{
 use @vesper/check-regions-seqs::regions::box_label;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
+use @vesper/place-ir::tiled::{
+    TILED_RT_COLD_LOAD,
+    TILED_RT_COLD_STORE,
+    TILED_RT_HOT_LOAD,
+    TILED_RT_HOT_STORE,
+    TILED_RT_LEN,
+    TILED_RT_NEW,
+    TILED_RT_PUSH_BEGIN,
+    TILED_RT_TILE_COUNT,
+    tiled_runtime_name,
+};
 use self::ast::{
     Ast,
     BLOCK_STATEMENT_PATTERN_OFFSET,
@@ -133,6 +144,8 @@ use self::ops::{
     resolve_vector,
     seq_arg_pass,
     stream_object,
+    tiled_new_adt,
+    tiled_seq_adt,
     vector_method,
 };
 use self::scalar_abort::{
@@ -144,6 +157,15 @@ use self::scalar_abort::{
     scalar_abort_call_shape,
     scalar_abort_for,
     scalar_abort_row,
+};
+use self::tiled_native::{
+    TiledColumn,
+    TiledLayout,
+    TiledNativeOp,
+    struct_fields,
+    tiled_layout,
+    tiled_native_op,
+    value_words,
 };
 
 use self::recursive_state::{
@@ -483,6 +505,9 @@ pub struct L {
     scope_ends: bool,
     // The function being lowered is `Pulse::scope` itself.
     scope_body: bool,
+    // A native build lowers `TiledSeq` operations to calls of the tiled
+    // runtime.
+    native_tiled: bool,
     // Stage 2 stores row IDs in the original functions. Lifted functions
     // and functions from the checked wire store Row type IDs.
     native_effect_row_limit: u64,
@@ -614,6 +639,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         scope_marks: false,
         scope_ends: false,
         scope_body: false,
+        native_tiled: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -3733,29 +3759,332 @@ fn lower_seq_call(inout l: L, ex: Ex, callee: Ex, seq_res: SeqRes) -> u32 {
     emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, seq_res.label, in args, ex.s0, ex.s1)
 }
 
+// The world row of the tiled struct whose operation `tiled_res` a native build
+// lowers to runtime calls, else NONE32.
+fn native_tiled_row(inout l: L, ex: Ex, receiver: u64, tiled_res: TiledRes) -> u32 {
+    let index = match tiled_native_op(in l.ctx, tiled_res.label) {
+        TiledNativeOp::NativeUnsupported => return NONE32,
+        TiledNativeOp::NativeNew | TiledNativeOp::NativeWithCapacity => {
+            let name = tiled_new_adt(in l.ctx, in l.ast, ex);
+            if name == NONE32 {
+                return NONE32;
+            }
+            l.ctx.world.lookup(name)
+        },
+        _ => {
+            if receiver == NONE64 && ex.n == 0 {
+                return NONE32;
+            }
+            let base = if receiver != NONE64 {
+                l.ast.ex(receiver)
+            } else {
+                l.ast.ex(l.ast.x(inc(ex.b)))
+            };
+            let base_ty = type_at(inout l, base.s0, base.s1);
+            tiled_seq_adt(in l.ctx, base_ty)
+        },
+    };
+    if index == NONE32 {
+        return NONE32;
+    }
+    match tiled_layout(inout l.ctx, index) {
+        Option::Some(_) => index,
+        Option::None => NONE32,
+    }
+}
+
+// The operation `tiled_res` on the tiled struct at world row `index`, as calls
+// of the runtime over its operands `args`.
+fn native_tiled_call(
+    inout l: L,
+    ex: Ex,
+    tiled_res: TiledRes,
+    index: u32,
+    in args: Slice[Arg],
+) -> u32 {
+    let layout = match tiled_layout(inout l.ctx, index) {
+        Option::Some(found) => found,
+        Option::None => return tiled_unit(inout l, ex),
+    };
+    let seq = arg_value(in args, 0);
+    let first = arg_value(in args, 1);
+    let second = arg_value(in args, 2);
+    let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    let result = type_at(inout l, ex.s0, ex.s1);
+    match tiled_native_op(in l.ctx, tiled_res.label) {
+        TiledNativeOp::NativeNew => tiled_runtime_new(inout l, ex, in layout, NONE32, result),
+        TiledNativeOp::NativeWithCapacity => tiled_runtime_new(inout l, ex, in layout, seq, result),
+        TiledNativeOp::NativeLen => {
+            let values = tiled_operands(inout l, seq);
+            tiled_runtime(inout l, ex, TILED_RT_LEN, sink values, u64_ty)
+        },
+        TiledNativeOp::NativeTileCount => {
+            let values = tiled_operands(inout l, seq);
+            tiled_runtime(inout l, ex, TILED_RT_TILE_COUNT, sink values, u64_ty)
+        },
+        TiledNativeOp::NativePush => {
+            let values = tiled_operands(inout l, seq);
+            let row = tiled_runtime(inout l, ex, TILED_RT_PUSH_BEGIN, sink values, u64_ty);
+            tiled_store_row(inout l, ex, in layout, seq, row, first);
+            tiled_unit(inout l, ex)
+        },
+        TiledNativeOp::NativeGet => {
+            let mut names = take_vector[u32](inout l.ctx.types.work.ids);
+            let mut values = take_vector[u32](inout l.ctx.types.work.ids);
+            for i in 0..layout.columns.len() {
+                match layout.columns.try_get(i) {
+                    Option::Some(column) => {
+                        names.push(column.name);
+                        values.push(tiled_load_column(inout l, ex, column, seq, first));
+                    },
+                    Option::None => {},
+                }
+            }
+            let record = tiled_record_value(inout l, ex, layout.adt, in names, in values);
+            return_vector[u32](inout l.ctx.types.work.ids, sink values);
+            return_vector[u32](inout l.ctx.types.work.ids, sink names);
+            record
+        },
+        TiledNativeOp::NativeSet => {
+            tiled_store_row(inout l, ex, in layout, seq, first, second);
+            tiled_unit(inout l, ex)
+        },
+        TiledNativeOp::NativeColGet | TiledNativeOp::NativeColSet => {
+            let mut found: Option[TiledColumn] = Option::None;
+            for i in 0..layout.columns.len() {
+                match layout.columns.try_get(i) {
+                    Option::Some(column) => if column.name == tiled_res.receiver_proj {
+                        found = Option::Some(column);
+                    },
+                    Option::None => {},
+                }
+            }
+            match found {
+                Option::Some(column) => match tiled_native_op(in l.ctx, tiled_res.label) {
+                    TiledNativeOp::NativeColGet =>
+                        tiled_load_column(inout l, ex, column, seq, first),
+                    _ => {
+                        tiled_store_column(inout l, ex, column, seq, first, second);
+                        tiled_unit(inout l, ex)
+                    },
+                },
+                Option::None => tiled_unit(inout l, ex),
+            }
+        },
+        TiledNativeOp::NativeUnsupported => tiled_unit(inout l, ex),
+    }
+}
+
+// The result of an operation that returns nothing. The call's source span
+// does not always carry a type, so the unit type is written.
+fn tiled_unit(inout l: L, ex: Ex) -> u32 {
+    let ops_start = l.operands.len();
+    emit_at(inout l, Op::Unit, ops_start, ex.s0, ex.s1, l.ctx.types.unit)
+}
+
+fn arg_value(in args: Slice[Arg], i: u64) -> u32 {
+    match args.try_get(i) {
+        Option::Some(arg) => arg.value,
+        Option::None => 0,
+    }
+}
+
+// A pooled operand list for `tiled_runtime`, holding `first`.
+fn tiled_operands(inout l.{ctx.types.work.ids}: L, first: u32) -> ChunkSeq[u32] {
+    let mut values = take_vector[u32](inout l.ctx.types.work.ids);
+    values.push(first);
+    values
+}
+
+// One call of the tiled runtime function `function`, a `TILED_RT_*`.
+fn tiled_runtime(inout l: L, ex: Ex, function: u32, sink values: ChunkSeq[u32], ty: u32) -> u32 {
+    let mut args = ChunkSeq::new[Arg]();
+    for i in 0..values.len() {
+        let value = u32_at(in values, i);
+        args.push(Arg { pass: TyPass::In, value, root: 0, path: 0 });
+    }
+    let label = l.ctx.names.intern(in tiled_runtime_name(function).as_bytes());
+    let pool_id = pool_entry(inout l, PoolKind::MakeTiled, label);
+    let ops_start = l.operands.len();
+    put(inout l, pool_id, Tag::Pool);
+    put_args(inout l, in args.as_slice());
+    put(inout l, 0, Tag::OptName);
+    return_vector[u32](inout l.ctx.types.work.ids, sink values);
+    emit_at(inout l, Op::Tiled, ops_start, ex.s0, ex.s1, ty)
+}
+
+fn tiled_word(inout l: L, ex: Ex, word: u64) -> u32 {
+    let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    emit_scalar(inout l, ex, word, u64_ty)
+}
+
+// A new sequence of the capacity `capacity`, or empty for NONE32.
+fn tiled_runtime_new(inout l: L, ex: Ex, in layout: TiledLayout, capacity: u32, ty: u32) -> u32 {
+    let width = tiled_word(inout l, ex, layout.width);
+    let mut values = tiled_operands(inout l, width);
+    values.push(tiled_word(inout l, ex, layout.stride));
+    values.push(tiled_word(inout l, ex, layout.cold_words));
+    // No region.
+    values.push(tiled_word(inout l, ex, 0));
+    values.push(
+        if capacity == NONE32 {
+            tiled_word(inout l, ex, 0)
+        } else {
+            capacity
+        }
+    );
+    tiled_runtime(inout l, ex, TILED_RT_NEW, sink values, ty)
+}
+
+// The struct `adt` of the fields `names` with the values `values`.
+fn tiled_record_value(
+    inout l: L,
+    ex: Ex,
+    adt: u32,
+    in names: ChunkSeq[u32],
+    in values: ChunkSeq[u32],
+) -> u32 {
+    let ty = l.ctx.types.named0(adt);
+    let ops_start = l.operands.len();
+    put(inout l, w(adt), Tag::Name);
+    put(inout l, values.len(), Tag::Raw);
+    for i in 0..values.len() {
+        put(inout l, w(u32_at(in names, i)), Tag::Name);
+        put(inout l, w(u32_at(in values, i)), Tag::Value);
+    }
+    emit_at(inout l, Op::Data, ops_start, ex.s0, ex.s1, ty)
+}
+
+fn tiled_project(inout l: L, ex: Ex, value: u32, field: u32, ty: u32) -> u32 {
+    let ops_start = l.operands.len();
+    put(inout l, w(value), Tag::Value);
+    put(inout l, w(field), Tag::Name);
+    emit_at(inout l, Op::Project, ops_start, ex.s0, ex.s1, ty)
+}
+
+// The cold value of type `ty` at word `offset` of row `row`.
+fn tiled_load_words(inout l: L, ex: Ex, seq: u32, row: u32, offset: u64, ty: u32) -> u32 {
+    let name = l.ctx.types.name(ty);
+    match struct_fields(in l.ctx.world, name) {
+        Option::Some(found) => {
+            let (start, count) = found;
+            let mut names = take_vector[u32](inout l.ctx.types.work.ids);
+            let mut values = take_vector[u32](inout l.ctx.types.work.ids);
+            let mut at = offset;
+            for i in 0..count {
+                let field = l.ctx.world.field(add(start, i));
+                names.push(field.name);
+                values.push(tiled_load_words(inout l, ex, seq, row, at, field.ty));
+                at = add(at, value_words(inout l.ctx, field.ty));
+            }
+            let record = tiled_record_value(inout l, ex, name, in names, in values);
+            return_vector[u32](inout l.ctx.types.work.ids, sink values);
+            return_vector[u32](inout l.ctx.types.work.ids, sink names);
+            record
+        },
+        Option::None => {
+            let mut values = tiled_operands(inout l, seq);
+            values.push(row);
+            values.push(tiled_word(inout l, ex, offset));
+            tiled_runtime(inout l, ex, TILED_RT_COLD_LOAD, sink values, ty)
+        },
+    }
+}
+
+fn tiled_store_words(inout l: L, ex: Ex, seq: u32, row: u32, offset: u64, value: u32, ty: u32) {
+    let name = l.ctx.types.name(ty);
+    match struct_fields(in l.ctx.world, name) {
+        Option::Some(found) => {
+            let (start, count) = found;
+            let mut at = offset;
+            for i in 0..count {
+                let field = l.ctx.world.field(add(start, i));
+                let part = tiled_project(inout l, ex, value, field.name, field.ty);
+                tiled_store_words(inout l, ex, seq, row, at, part, field.ty);
+                at = add(at, value_words(inout l.ctx, field.ty));
+            }
+        },
+        Option::None => {
+            let mut values = tiled_operands(inout l, seq);
+            values.push(row);
+            values.push(tiled_word(inout l, ex, offset));
+            values.push(value);
+            let unit_ty = l.ctx.types.unit;
+            let _stored = tiled_runtime(inout l, ex, TILED_RT_COLD_STORE, sink values, unit_ty);
+        },
+    }
+}
+
+fn tiled_load_column(inout l: L, ex: Ex, column: TiledColumn, seq: u32, row: u32) -> u32 {
+    if !column.hot {
+        return tiled_load_words(inout l, ex, seq, row, column.offset, column.ty);
+    }
+    let mut values = tiled_operands(inout l, seq);
+    values.push(row);
+    values.push(tiled_word(inout l, ex, column.offset));
+    values.push(tiled_word(inout l, ex, column.size));
+    tiled_runtime(inout l, ex, TILED_RT_HOT_LOAD, sink values, column.ty)
+}
+
+fn tiled_store_column(inout l: L, ex: Ex, column: TiledColumn, seq: u32, row: u32, value: u32) {
+    if !column.hot {
+        tiled_store_words(inout l, ex, seq, row, column.offset, value, column.ty);
+        return;
+    }
+    let mut values = tiled_operands(inout l, seq);
+    values.push(row);
+    values.push(tiled_word(inout l, ex, column.offset));
+    values.push(tiled_word(inout l, ex, column.size));
+    values.push(value);
+    let unit_ty = l.ctx.types.unit;
+    let _stored = tiled_runtime(inout l, ex, TILED_RT_HOT_STORE, sink values, unit_ty);
+}
+
+// Stores each field of the row struct `record` into row `row`.
+fn tiled_store_row(inout l: L, ex: Ex, in layout: TiledLayout, seq: u32, row: u32, record: u32) {
+    for i in 0..layout.columns.len() {
+        match layout.columns.try_get(i) {
+            Option::Some(column) => {
+                let part = tiled_project(inout l, ex, record, column.name, column.ty);
+                tiled_store_column(inout l, ex, column, seq, row, part);
+            },
+            Option::None => {},
+        }
+    }
+}
+
 fn lower_tiled_call(inout l: L, ex: Ex, receiver: u64, tiled_res: TiledRes) -> u32 {
+    let native = if l.native_tiled {
+        native_tiled_row(inout l, ex, receiver, tiled_res)
+    } else {
+        NONE32
+    };
+    // The runtime takes the handle by value, whichever columns it touches.
+    let receiver_pass = if native != NONE32 {
+        TyPass::In
+    } else {
+        tiled_res.receiver_pass
+    };
+    let receiver_proj = if native != NONE32 {
+        NONE32
+    } else {
+        tiled_res.receiver_proj
+    };
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     if receiver != NONE64 && tiled_res.is_receiver_first {
-        args.push(argument_proj(
-            inout l,
-            receiver,
-            tiled_res.receiver_pass,
-            tiled_res.receiver_proj,
-        ));
+        args.push(argument_proj(inout l, receiver, receiver_pass, receiver_proj));
     }
     let start: u64 = if tiled_res.skip_first { 1 } else { 0 };
     for i in start..ex.n {
         let arg_id = l.ast.x(add(ex.b, inc(i *% 2)));
         if receiver == NONE64 && tiled_res.is_receiver_first && i == 0 {
-            args.push(argument_proj(
-                inout l,
-                arg_id,
-                tiled_res.receiver_pass,
-                tiled_res.receiver_proj,
-            ));
+            args.push(argument_proj(inout l, arg_id, receiver_pass, receiver_proj));
         } else {
             args.push(argument(inout l, arg_id, TyPass::Sink, 0, 0));
         }
+    }
+    if native != NONE32 {
+        return native_tiled_call(inout l, ex, tiled_res, native, in args.as_slice());
     }
     let pool_id = pool_entry(inout l, PoolKind::MakeTiled, tiled_res.label);
     let ops_start = l.operands.len();
@@ -8881,6 +9210,7 @@ fn dummy_low() -> L {
         scope_marks: false,
         scope_ends: false,
         scope_body: false,
+        native_tiled: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -8973,6 +9303,7 @@ fn rebuild_low(
         scope_marks,
         scope_ends,
         scope_body,
+        native_tiled,
         native_effect_row_limit,
         verification_region_labels: _verification_region_labels,
         expand_effect_tries,
@@ -9062,6 +9393,7 @@ fn rebuild_low(
         scope_marks,
         scope_ends,
         scope_body,
+        native_tiled,
         native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries,
