@@ -511,7 +511,7 @@ pub copy struct Sl {
     len: u64,
 }
 
-// Write-back link for an `inout` slice view over a fixed-size array (`T_TUPLE`):
+// Write-back link for a slice view over a fixed-size array (`T_TUPLE`):
 // writes to sequence `seq` propagate to `cell` at path `arr_back_segs[seg_start..]`
 // plus element index `base_lo + view.start + i`.
 pub copy struct ArrBack {
@@ -7565,30 +7565,39 @@ pub fn item(in machine: M, view: Sl, i: u64) -> Val {
 pub fn set_item(inout machine: M, view: Sl, i: u64, value: Val) {
     let at = add(add(sq_at(in machine, view.seq).at, view.start), i);
     let ok = machine.seq_items.try_set(at, value);
-    let mut bi = machine.arr_backs.len();
-    while bi != 0 {
-        bi = bi -% 1;
-        match machine.arr_backs.try_get(bi) {
-            Option::Some(back) => {
-                if back.seq == view.seq {
-                    let mut saved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                    swap(inout saved_path, inout machine.path);
-                    for si in 0..back.seg_count {
-                        machine.path
-                            .push(u32_at(in machine.arr_back_segs, add(back.seg_start, si)));
-                    }
-                    let elem_idx = add(add(back.base_lo, view.start), i);
-                    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                    push_decimal(inout text, elem_idx);
-                    machine.path.push(machine.ctx.names.intern(in text[0..text.len()]));
-                    write_path(inout machine, back.cell, value);
-                    swap(inout saved_path, inout machine.path);
-                    break;
-                }
-            },
-            Option::None => {},
+    if let Option::Some(back) = array_back(in machine, view.seq) {
+        let mut saved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        swap(inout saved_path, inout machine.path);
+        for si in 0..back.seg_count {
+            machine.path.push(u32_at(in machine.arr_back_segs, add(back.seg_start, si)));
+        }
+        let elem_idx = add(add(back.base_lo, view.start), i);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_decimal(inout text, elem_idx);
+        machine.path.push(machine.ctx.names.intern(in text[0..text.len()]));
+        write_path(inout machine, back.cell, value);
+        swap(inout saved_path, inout machine.path);
+    }
+}
+
+// The write-back link of the sequence `seq`. A link is made as its sequence
+// is, so the links are in the order of the sequence ids.
+fn array_back(in machine: M, seq: u64) -> Option[ArrBack] {
+    let mut low: u64 = 0;
+    let mut high = machine.arr_backs.len();
+    while low < high {
+        let middle = low +% ((high -% low) >> 1);
+        let back = machine.arr_backs.try_get(middle)?;
+        if back.seq == seq {
+            return Option::Some(back);
+        }
+        if back.seq < seq {
+            low = middle +% 1;
+        } else {
+            high = middle;
         }
     }
+    Option::None
 }
 
 // Room for `extra` more elements of sequence `id`, moving it to the end of
@@ -8201,10 +8210,9 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
                 for i in lo..hi {
                     push_item(inout machine, sid, kid(in machine, add(aggregate.kid_start, i)));
                 }
-                if !machine.arg_passes.is_empty()
-                    && u64_at(in machine.arg_passes, 0) == PASS_INOUT
-                    && !machine.arg_roots.is_empty()
-                {
+                // The slice is a view of the array, whichever pass reads it:
+                // `let mut v = a[0..n]` writes through to `a`.
+                if !machine.arg_roots.is_empty() {
                     let root = u64_at(in machine.arg_roots, 0);
                     if root != 0 {
                         let bound_index = binding(in machine, n32(root -% 1));
