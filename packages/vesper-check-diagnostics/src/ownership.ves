@@ -245,8 +245,10 @@ fn guard_findings(
             // A nested clause, closure, or guarded arm may use a private
             // copy of this environment. Its writes cannot be attributed
             // to this guard by span alone.
-            let scope = covering_signature(in ck, guard.start);
-            if scope == NONE32 || scope != covering_signature(in ck, write.start) {
+            let Option::Some(scope) = covering_signature(in ck, guard.start) else {
+                return false;
+            };
+            if covering_signature(in ck, write.start) != Option::Some(scope) {
                 return false;
             }
             for nested in ck.exs.as_slice() {
@@ -1633,7 +1635,7 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                     // borrows it for as long as the view lives: it is a
                     // borrow when the view itself is only borrowed.
                     let at_ty = ex_type(in ck, at);
-                    if shared_view_base(in ck, c) == at
+                    if shared_view_base(in ck, c) == Option::Some(at)
                         && at_ty != NONE32
                         && (is_seq_or_slice(in ck, at_ty) || is_text(in ck, at_ty))
                     {
@@ -1816,7 +1818,7 @@ fn lent_view_bound(inout ck: Ck, e: u32) -> bool {
                 },
             };
             let at_ty = ex_type(in ck, at);
-            return shared_view_base(in ck, c) == at
+            return shared_view_base(in ck, c) == Option::Some(at)
                 && at_ty != NONE32
                 && (is_seq_or_slice(in ck, at_ty) || is_text(in ck, at_ty))
                 && let_initializer_of(in ck, c);
@@ -2863,8 +2865,7 @@ fn copy_or_text_value(in ck: Ck, e: u32) -> bool {
 // The sequence whose elements `e` reads: the place a shared view
 // (`s.f.as_slice()`, `s.f.as_bytes()`) is taken of, or `e` itself.
 fn read_source(in ck: Ck, e: u32) -> u32 {
-    let viewed = shared_view_base(in ck, e);
-    if viewed == NONE32 { e } else { viewed }
+    shared_view_base(in ck, e).unwrap_or(e)
 }
 
 // A scalar sequence element is read out before a reserved loan activates.
@@ -3209,7 +3210,7 @@ fn borrows_view(in ck: Ck, e: u32) -> bool {
     // A function returning Str returns static text. The builtin whole
     // views are loans instead (Checker::seq_view_place).
     if ty != NONE32 && is_str(in ck, ty) && ck.ex_kind(e) == E_CALL {
-        return text_view_base(in ck, e) != NONE32 || shared_view_base(in ck, e) != NONE32;
+        return text_view_base(in ck, e).is_some() || shared_view_base(in ck, e).is_some();
     }
     ty == NONE32 || is_text(in ck, ty) || is_seq_or_slice(in ck, ty)
 }
@@ -3445,8 +3446,10 @@ fn match_borrows_write_with_buffers(
 fn independent_view_parameters(in ck: Ck, receiver: u32, source: u32) -> bool {
     let write = ck.ex(receiver);
     let read = ck.ex(source);
-    let owner = covering_signature(in ck, write.start);
-    if owner == NONE32 || owner != covering_signature(in ck, read.start) || write.x == read.x {
+    let Option::Some(owner) = covering_signature(in ck, write.start) else {
+        return false;
+    };
+    if covering_signature(in ck, read.start) != Option::Some(owner) || write.x == read.x {
         return false;
     }
     let write_site = ex_site(in ck, receiver);
@@ -3501,10 +3504,10 @@ fn disjoint_field_arg(
     }
     // A view (`o.text.as_slice()`, `rig.ring.as_slice_mut()`) borrows the
     // field it is taken of.
-    let mut viewed = shared_view_base(in ck, place_id);
-    if viewed == NONE32 {
-        viewed = exclusive_view_base(in ck, place_id);
-    }
+    let viewed = match shared_view_base(in ck, place_id) {
+        Option::Some(base) => base,
+        Option::None => exclusive_view_base(in ck, place_id),
+    };
     if viewed != NONE32 {
         place_id = viewed;
     }
@@ -7178,7 +7181,7 @@ fn use_place(inout ck: Ck, in callees: ChunkSeq[u8], u: u32) -> u32 {
             }
             let mut step: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
             step.push(up.y);
-            if field_path(inout ck, receiver, in step) != NONE32 {
+            if field_path(inout ck, receiver, in step).is_some() {
                 return NONE32;
             }
             let checked_result = at;
@@ -7811,12 +7814,12 @@ pub fn maybe_ownership_error(
             }
             // The hidden view binding keeps its source lent: a move or write
             // of the source in the body is E1531.
-            let view_source = shared_view_base(in ck, ex.x);
-            if view_source != NONE32
-                && bound_view_loop(in ck, ex.start)
-                && loop_place_changed(inout ck, view_source, body.start, body.end)
-            {
-                return OWNERSHIP_VIEW_SOURCE;
+            if let Option::Some(view_source) = shared_view_base(in ck, ex.x) {
+                if bound_view_loop(in ck, ex.start)
+                    && loop_place_changed(inout ck, view_source, body.start, body.end)
+                {
+                    return OWNERSHIP_VIEW_SOURCE;
+                }
             }
             if !lent_uses_ok(inout ck, ex, body, inout found) {
                 declined_expr = wrapping_u32(i);
