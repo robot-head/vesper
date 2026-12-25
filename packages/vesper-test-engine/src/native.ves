@@ -90,6 +90,8 @@ const DIGIT_ZERO: u64 = 48;
 
 const NO_SCRATCH: Str = "the native run cannot write its scratch directory";
 const NO_COPY: Str = "the native run cannot copy the package";
+// The harness was written.
+const NO_REFUSAL: Str = "";
 const NO_TEST: Str = "the native run does not find the test in its source";
 const UNSUPPORTED_SIGNATURE: Str = "the native run takes a test with no parameters that returns nothing, `bool` or `Result`";
 const BUILD_FAILED: Str = "the native build failed";
@@ -269,13 +271,14 @@ fn rooted_manifest(in text: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
-// The line that starts at `from`, without its newline.
-fn line_at(in text: Slice[u8], from: u64) -> (Slice[u8], u64) {
+// Where the line that starts at `from` ends, before its newline, and where
+// the next one starts.
+fn line_at(in text: Slice[u8], from: u64) -> (u64, u64) {
     let mut end = from;
     while end < text.len() && byte(in text, end) != NEWLINE {
         end = end +% 1;
     }
-    (text[from..end], end +% 1)
+    (end, end +% 1)
 }
 
 // The formatted `test { ... }` block around `at`, as the offsets of its
@@ -284,7 +287,8 @@ fn test_block_around(in text: Slice[u8], at: u64) -> Option[(u64, u64)] {
     let mut from: u64 = 0;
     let mut opening: Option[u64] = Option::None;
     while from < text.len() {
-        let (line, next) = line_at(in text, from);
+        let (end, next) = line_at(in text, from);
+        let line = text[from..end];
         if same_bytes(in line, in TEST_OPENING.as_bytes()) && from < at {
             opening = Option::Some(from);
         }
@@ -438,16 +442,16 @@ fn declaration_of(in name: Slice[u8]) -> ChunkSeq[u8] {
 
 // Write the program that runs test `name` of the source `display` into the
 // copy at `copy`: why not, when it cannot.
-fn write_harness(in copy: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Option[Str]
+fn write_harness(in copy: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Str
     eff [Ffi[StdFs], Fail[IoError]] {
     let module_file = join(in copy, in display);
     let source = read_path(in module_file.as_slice());
     let declared = declaration_of(in name);
     let Option::Some(at) = find(in source.as_slice(), 0, in declared.as_slice()) else {
-        return Option::Some(NO_TEST);
+        return NO_TEST;
     };
     let Option::Some(signature) = signature_after(in source.as_slice(), at +% declared.len()) else {
-        return Option::Some(UNSUPPORTED_SIGNATURE);
+        return UNSUPPORTED_SIGNATURE;
     };
     let opened = block_opened(in source.as_slice(), at);
     let is_library = same_bytes(in display, in ROOT_LIBRARY.as_bytes());
@@ -456,7 +460,7 @@ fn write_harness(in copy: Slice[u8], in display: Slice[u8], in name: Slice[u8]) 
     let mut module = without_main(in opened.as_slice());
     function_header(inout module, in ENTRY, in signature.effects.as_slice());
     if !entry_body(inout module, in name, in signature.returned.as_slice()) {
-        return Option::Some(UNSUPPORTED_SIGNATURE);
+        return UNSUPPORTED_SIGNATURE;
     }
     module.extend(in "}\n".as_bytes());
     write_path(in module_file.as_slice(), in module.as_slice());
@@ -486,7 +490,7 @@ fn write_harness(in copy: Slice[u8], in display: Slice[u8], in name: Slice[u8]) 
     root.extend(in ENTRY.as_bytes());
     root.extend(in "()\n}\n".as_bytes());
     write_path(in root_file.as_slice(), in root.as_slice());
-    Option::None
+    NO_REFUSAL
 }
 
 // How a child ended: its exit code when it exited by itself within `limit`
@@ -533,9 +537,9 @@ fn run_limited(sink cmd: ProcCommand, limit: u64) -> Ran eff [Ffi[StdProcess]] {
 fn build_reason(in said: Slice[u8]) -> ChunkSeq[u8] {
     let mut reason = text_of(in BUILD_FAILED);
     if let Option::Some(at) = find(in said, 0, in DIAGNOSTIC_MARK.as_bytes()) {
-        let (line, _) = line_at(in said, at);
+        let (end, _) = line_at(in said, at);
         reason.extend(in ": ".as_bytes());
-        reason.extend(in line);
+        reason.extend(in said[at..end]);
     }
     reason
 }
@@ -567,8 +571,9 @@ fn build_and_run(
     let text = read_path(in manifest.as_slice());
     let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
     write_path(in manifest.as_slice(), in rooted.as_slice());
-    if let Option::Some(why) = write_harness(in copy.as_slice(), in display, in name) {
-        return not_run(in why);
+    let refusal = write_harness(in copy.as_slice(), in display, in name);
+    if !refusal.is_empty() {
+        return not_run(in refusal);
     }
     let compiler = current_exe_bytes();
     let program = joined(in scratch, in PROGRAM);
