@@ -1,7 +1,9 @@
 // The folder registry's command line: built with the compiler under test
 // (`VESPER`), then run over sample packages. Each publication reads the
-// journal the ones before it wrote.
-use @vesper-std/env::var;
+// journal the ones before it wrote. It then serves the registry and publishes
+// and yanks through it. On Linux the compiler runs under `vesper-confine`,
+// built here too and tried on what it must refuse.
+use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{
     IoError,
     create_dir,
@@ -11,15 +13,47 @@ use @vesper-std/fs::{
     write_path,
     write_stderr,
 };
-use @vesper-std/process::{ProcCommand, arg_bytes, command_path, env_bytes, output, success};
+use @vesper-std/process::{
+    ExitStatus,
+    ProcCommand,
+    arg_bytes,
+    command_path,
+    env_bytes,
+    null,
+    output,
+    process_group,
+    release,
+    spawn,
+    stderr_stream,
+    stdio,
+    stdout_stream,
+    success,
+    unix_seconds,
+};
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
 // Where the libraries the tool links are, when the system does not have them.
 const CRYPTO: Str = "VESPER_CRYPTO_SYS_DIR";
 const WARP_KEYS: Str = "VESPER_WARP_KEYS_DIR";
-// The variable the tool reads the compiler from.
+// The variables the tool reads the compiler and the program that confines it
+// from.
 const TOOL_COMPILER: Str = "VESPER_COMPILER";
+const TOOL_CONFINE: Str = "VESPER_CONFINE";
+const UNCONFINED_FLAG: Str = "--unconfined";
+const CONFINE_PACKAGE: Str = "/packages/vesper-tool-confine";
+const READ_FLAG: Str = "--read";
+const WRITE_FLAG: Str = "--write";
+const END_FLAG: Str = "--";
+// What `vesper-confine` leaves with when it did not run the program.
+const NOT_RUN: i64 = 125;
+// Seconds before a server that was able to listen is stopped.
+const SERVE_SECONDS: Str = "20";
+const SERVE: Str = "serve";
+const DENIED: Str = "Permission denied";
+const CANNOT_LISTEN: Str = "cannot listen on the port";
+const SECRET_NAME: Str = "VESPER_TEST_SECRET";
+const SECRET: Str = "not-for-the-compiler";
 const TEMPORARY: Str = "TMPDIR";
 const TEMPORARY_DEFAULT: Str = "/tmp";
 const SCRATCH_PREFIX: Str = "/vesper-loom-local-";
@@ -35,6 +69,33 @@ const OUTPUT_FLAG: Str = "-o";
 const LINK_SEARCH_FLAG: Str = "--link-search";
 const INIT: Str = "init";
 const PUBLISH: Str = "publish";
+const YANK: Str = "yank";
+const PACKAGE_NAME: Str = "@acme/str";
+const YANKED_VERSION: Str = "1.0.0";
+const YANKED: Str = "\"yanked\":true";
+const ALREADY_YANKED: Str = "already yanked";
+// The server's commands and what they say.
+const GRANT: Str = "grant";
+const LOGIN: Str = "login";
+const UPLOAD: Str = "upload";
+const PORT_FLAG: Str = "--port";
+const ID_TOKEN: Str = "VESPER_ID_TOKEN";
+const PUBLISHER: Str = "alice";
+const STRANGER: Str = "mallory";
+const THIRD_VERSION: Str = "1.2.0";
+const SERVED_VERSION: Str = "1.1.0";
+const REASON: Str = "a bad build";
+const FORBIDDEN: Str = "403";
+const PUBLISHED: Str = "published @acme/str 1.2.0";
+const NOT_ANSWERED: Str = "did not answer";
+const ELSEWHERE: Str = "http://example.com";
+const LOCAL_ONLY: Str = "must be at http://127.0.0.1";
+const URL_PREFIX: Str = "http://127.0.0.1:";
+// The server's port: one of these, chosen by the clock.
+const FIRST_PORT: u64 = 20000;
+const PORTS: u64 = 20000;
+// How many times to ask a server that has not started listening.
+const START_ATTEMPTS: u64 = 200;
 const DUPLICATE: Str = "already published";
 const INDEX: Str = "/registry/public/index/@acme/str/records.ndjson";
 const FIRST_VERSION: Str = "\"vers\":\"1.0.0\"";
@@ -141,11 +202,13 @@ fn write_package(in directory: Slice[u8], in version: Str, in source: Str)
     write_path(in library.as_slice(), in source.as_bytes());
 }
 
-// Runs `program` with up to three arguments and `compiler` as the tool's
-// compiler; `said` takes what it prints.
+// Runs `program` with up to three arguments, `compiler` as the tool's compiler
+// and `confine` to confine it, or `--unconfined` when that is empty; `said`
+// takes what it prints.
 fn run(
     in program: Slice[u8],
     in compiler: Slice[u8],
+    in confine: Slice[u8],
     in first: Slice[u8],
     in second: Slice[u8],
     in third: Slice[u8],
@@ -157,7 +220,11 @@ fn run(
     if !third.is_empty() {
         arg_bytes(inout c, in third);
     }
+    if confine.is_empty() && first.eq(in PUBLISH.as_bytes()) {
+        arg_bytes(inout c, in UNCONFINED_FLAG.as_bytes());
+    }
     env_bytes(inout c, in TOOL_COMPILER, in compiler);
+    env_bytes(inout c, in TOOL_CONFINE, in confine);
     let finished = output(sink c);
     said.clear();
     said.extend(in finished.stdout.as_slice());
@@ -193,11 +260,12 @@ fn link_search(inout c.{args, nul}: ProcCommand, in directory: Slice[u8]) {
 fn builds(
     in compiler: Slice[u8],
     in repository: Slice[u8],
+    in source: Str,
     in libraries: Libraries,
     in tool: Slice[u8],
     inout said: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
-    let package = under(in repository, in PACKAGE);
+    let package = under(in repository, in source);
     let mut c = command_path(in compiler);
     arg_bytes(inout c, in BUILD.as_bytes());
     arg_bytes(inout c, in package.as_slice());
@@ -211,6 +279,347 @@ fn builds(
     success(finished.status)
 }
 
+// An argument of the confining program: a flag and, unless it is empty, its
+// value.
+fn option(inout c.{args, nul}: ProcCommand, in flag: Str, in value: Slice[u8]) {
+    arg_bytes(inout c, in flag.as_bytes());
+    if !value.is_empty() {
+        arg_bytes(inout c, in value);
+    }
+}
+
+// `confine` told to let a program read the system and `readable`.
+fn confining(in confine: Slice[u8], in readable: Slice[u8]) -> ProcCommand {
+    let mut c = command_path(in confine);
+    option(inout c, in READ_FLAG, in "/usr".as_bytes());
+    option(inout c, in READ_FLAG, in "/bin".as_bytes());
+    option(inout c, in READ_FLAG, in "/lib".as_bytes());
+    option(inout c, in READ_FLAG, in "/lib64".as_bytes());
+    option(inout c, in READ_FLAG, in "/etc/ld.so.cache".as_bytes());
+    option(inout c, in READ_FLAG, in readable);
+    c
+}
+
+// Runs `c`; `said` takes what it prints.
+fn finish(sink c: ProcCommand, inout said: ChunkSeq[u8]) -> ExitStatus
+    eff [Ffi[StdProcess], Fail[IoError]] {
+    env_bytes(inout c, in SECRET_NAME, in SECRET.as_bytes());
+    let finished = output(sink c);
+    said.clear();
+    said.extend(in finished.stdout.as_slice());
+    said.extend(in finished.stderr.as_slice());
+    finished.status
+}
+
+// Tries `confine` on what it must allow and refuse. `tool` is the registry
+// command and `registry` one it has made.
+fn confinement(
+    in confine: Slice[u8],
+    in tool: Slice[u8],
+    in registry: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let open = under(in work, in "/open");
+    create_dir_all_path(in open.as_slice());
+    let note = under(in open.as_slice(), in "/note");
+    write_path(in note.as_slice(), in "readable".as_bytes());
+    let secret = under(in work, in "/secret");
+    write_path(in secret.as_slice(), in SECRET.as_bytes());
+    let made = under(in open.as_slice(), in "/made");
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in note.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in "readable"),
+        in "confined: a file it may read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in secret.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in DENIED),
+        in "confined: a file it may not read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in made.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in DENIED),
+        in "confined: writing where it may only read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in WRITE_FLAG, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in made.as_slice());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "confined: writing where it may", in said.as_slice(), inout all);
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in END_FLAG, in "/usr/bin/env".as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && !holds(in said.as_slice(), in SECRET),
+        in "confined: no environment",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // The registry's own server needs a socket, which the program is refused.
+    // `timeout` stops it if it gets one.
+    let mut c = confining(in confine, in work);
+    option(inout c, in END_FLAG, in "/usr/bin/timeout".as_bytes());
+    arg_bytes(inout c, in SERVE_SECONDS.as_bytes());
+    arg_bytes(inout c, in tool);
+    arg_bytes(inout c, in SERVE.as_bytes());
+    arg_bytes(inout c, in registry);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in CANNOT_LISTEN),
+        in "confined: no socket",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in END_FLAG, in note.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        status.exited && status.code == NOT_RUN,
+        in "confined: a program that cannot be run",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Yanks the first release with `tool`; `said` takes what it prints.
+fn withdraws(in tool: Slice[u8], in registry: Slice[u8], inout said: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = command_path(in tool);
+    arg_bytes(inout c, in YANK.as_bytes());
+    arg_bytes(inout c, in registry);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in YANKED_VERSION.as_bytes());
+    let finished = output(sink c);
+    said.clear();
+    said.extend(in finished.stdout.as_slice());
+    said.extend(in finished.stderr.as_slice());
+    success(finished.status)
+}
+
+fn decimal(value: u64) -> ChunkSeq[u8] {
+    let mut digits = text(in "");
+    let mut rest = value;
+    loop {
+        digits.push(wrapping_u8(wrapping_u64(DIGIT_ZERO) +% rest % DECIMAL));
+        rest = rest / DECIMAL;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..digits.len() {
+        r#out.push(digits.try_get(digits.len() -% 1 -% i).unwrap_or(DIGIT_ZERO));
+    }
+    r#out
+}
+
+// `tool`, with `token` as the identity token it signs in with.
+fn client(
+    in tool: Slice[u8],
+    in token: Slice[u8],
+    in command: Str,
+    in target: Slice[u8],
+) -> ProcCommand {
+    let mut c = command_path(in tool);
+    env_bytes(inout c, in ID_TOKEN, in token);
+    arg_bytes(inout c, in command.as_bytes());
+    arg_bytes(inout c, in target);
+    c
+}
+
+// An identity token for `account`, without its line feed.
+fn signs_in(in tool: Slice[u8], in account: Str, inout token: ChunkSeq[u8])
+    eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = command_path(in tool);
+    arg_bytes(inout c, in LOGIN.as_bytes());
+    arg_bytes(inout c, in account.as_bytes());
+    let finished = output(sink c);
+    token.clear();
+    token.extend(in finished.stdout.as_slice());
+    let _ = token.pop();
+}
+
+// Publishes and yanks through the server at `url`, which is running.
+fn served_cases(
+    in tool: Slice[u8],
+    in registry: Slice[u8],
+    in url: Slice[u8],
+    in package: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut publisher = ChunkSeq::new[u8]();
+    signs_in(in tool, in PUBLISHER, inout publisher);
+    let mut stranger = ChunkSeq::new[u8]();
+    signs_in(in tool, in STRANGER, inout stranger);
+
+    // The first request waits for the server to listen.
+    for _attempt in 0..START_ATTEMPTS {
+        let mut c = client(in tool, in stranger.as_slice(), in UPLOAD, in url);
+        arg_bytes(inout c, in package);
+        let _ = finish(sink c, inout said);
+        if !holds(in said.as_slice(), in NOT_ANSWERED) {
+            break;
+        }
+    }
+    expect(
+        holds(in said.as_slice(), in FORBIDDEN),
+        in "served: an account without the package",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in PUBLISHED),
+        in "served: an upload",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in DUPLICATE),
+        in "served: the same version twice",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in stranger.as_slice(), in YANK, in url);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in SERVED_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in FORBIDDEN),
+        in "served: a stranger's yank",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in publisher.as_slice(), in YANK, in url);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in SERVED_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "served: a yank", in said.as_slice(), inout all);
+
+    let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in ELSEWHERE.as_bytes());
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in LOCAL_ONLY),
+        in "served: only this machine",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // A reload of the journal holds the yank the server made.
+    let mut c = client(in tool, in publisher.as_slice(), in YANK, in registry);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in SERVED_VERSION.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in ALREADY_YANKED),
+        in "served: the yank is journalled",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Grants the publisher the package, serves the registry and runs the cases
+// against it.
+fn serving(
+    in tool: Slice[u8],
+    in compiler: Slice[u8],
+    in confine: Slice[u8],
+    in registry: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = command_path(in tool);
+    arg_bytes(inout c, in GRANT.as_bytes());
+    arg_bytes(inout c, in registry);
+    arg_bytes(inout c, in PUBLISHER.as_bytes());
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "a grant", in said.as_slice(), inout all);
+
+    let package = under(in work, in "/third");
+    write_package(in package.as_slice(), in THIRD_VERSION, in SECOND_SOURCE);
+    let time = unix_seconds().unwrap_or(0);
+    let port = decimal(FIRST_PORT +% time % PORTS);
+    let mut server = command_path(in tool);
+    env_bytes(inout server, in TOOL_COMPILER, in compiler);
+    env_bytes(inout server, in TOOL_CONFINE, in confine);
+    arg_bytes(inout server, in SERVE.as_bytes());
+    arg_bytes(inout server, in registry);
+    arg_bytes(inout server, in PORT_FLAG.as_bytes());
+    arg_bytes(inout server, in port.as_slice());
+    if confine.is_empty() {
+        arg_bytes(inout server, in UNCONFINED_FLAG.as_bytes());
+    }
+    stdio(inout server, stdout_stream(), null());
+    stdio(inout server, stderr_stream(), null());
+    process_group(inout server);
+    let mut url = text(in URL_PREFIX);
+    url.extend(in port.as_slice());
+    match spawn(sink server) {
+        Result::Ok(started) => {
+            let mut child = started;
+            // A failure must not leave the server running.
+            let ran = handle Fail[IoError] in {
+                served_cases(
+                    in tool,
+                    in registry,
+                    in url.as_slice(),
+                    in package.as_slice(),
+                    inout all,
+                );
+                true
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            };
+            release(sink child);
+            expect(ran, in "the server cases run", in said.as_slice(), inout all);
+        },
+        Result::Err(_) => {
+            expect(false, in "the server starts", in said.as_slice(), inout all);
+        },
+    }
+}
+
 fn cases(
     in compiler: Slice[u8],
     in repository: Slice[u8],
@@ -220,10 +629,34 @@ fn cases(
     let mut all = true;
     let mut said = ChunkSeq::new[u8]();
     let tool = under(in work, in "/loom-local");
-    let built = builds(in compiler, in repository, in libraries, in tool.as_slice(), inout said);
+    let built = builds(
+        in compiler,
+        in repository,
+        in PACKAGE,
+        in libraries,
+        in tool.as_slice(),
+        inout said,
+    );
     expect(built, in "the tool builds", in said.as_slice(), inout all);
     if !built {
         return false;
+    }
+    // Only Linux can confine the compiler; elsewhere `confine` stays empty.
+    let mut confine = ChunkSeq::new[u8]();
+    if os() == os_linux() {
+        confine = under(in work, in "/vesper-confine");
+        let built = builds(
+            in compiler,
+            in repository,
+            in CONFINE_PACKAGE,
+            in libraries,
+            in confine.as_slice(),
+            inout said,
+        );
+        expect(built, in "the confining program builds", in said.as_slice(), inout all);
+        if !built {
+            return false;
+        }
     }
     let first = under(in work, in "/first");
     write_package(in first.as_slice(), in "1.0.0", in FIRST_SOURCE);
@@ -234,6 +667,7 @@ fn cases(
     let made = run(
         in tool.as_slice(),
         in compiler,
+        in confine.as_slice(),
         in INIT.as_bytes(),
         in registry.as_slice(),
         in "".as_bytes(),
@@ -243,6 +677,7 @@ fn cases(
     let published = run(
         in tool.as_slice(),
         in compiler,
+        in confine.as_slice(),
         in PUBLISH.as_bytes(),
         in registry.as_slice(),
         in first.as_slice(),
@@ -252,6 +687,7 @@ fn cases(
     let again = run(
         in tool.as_slice(),
         in compiler,
+        in confine.as_slice(),
         in PUBLISH.as_bytes(),
         in registry.as_slice(),
         in first.as_slice(),
@@ -266,6 +702,7 @@ fn cases(
     let next = run(
         in tool.as_slice(),
         in compiler,
+        in confine.as_slice(),
         in PUBLISH.as_bytes(),
         in registry.as_slice(),
         in second.as_slice(),
@@ -289,6 +726,45 @@ fn cases(
         in records.as_slice(),
         inout all,
     );
+    let yanked = withdraws(in tool.as_slice(), in registry.as_slice(), inout said);
+    expect(yanked, in "a yank", in said.as_slice(), inout all);
+    let twice = withdraws(in tool.as_slice(), in registry.as_slice(), inout said);
+    expect(
+        !twice && holds(in said.as_slice(), in ALREADY_YANKED),
+        in "a second yank",
+        in said.as_slice(),
+        inout all,
+    );
+    let records = read_path(in index.as_slice());
+    let mut lines: u64 = 0;
+    for i in 0..records.len() {
+        if records.try_get(i) == Option::Some(LINE_FEED) {
+            lines = lines +% 1;
+        }
+    }
+    expect(
+        lines == 3 && holds(in records.as_slice(), in YANKED),
+        in "the index logs the yank as a new record",
+        in records.as_slice(),
+        inout all,
+    );
+    serving(
+        in tool.as_slice(),
+        in compiler,
+        in confine.as_slice(),
+        in registry.as_slice(),
+        in work,
+        inout all,
+    );
+    if !confine.is_empty() {
+        confinement(
+            in confine.as_slice(),
+            in tool.as_slice(),
+            in registry.as_slice(),
+            in work,
+            inout all,
+        );
+    }
     all
 }
 
