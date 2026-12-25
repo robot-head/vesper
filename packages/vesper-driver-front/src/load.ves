@@ -15,7 +15,7 @@
 //
 // The manifest decode and validation and a dependency's version match are
 // @vesper/loom-calculus's (`loader`), and a `.vsys` library's type names and
-// link mode @vesper/vsys's (`parse_library`). The manifest errors
+// link mode @vesper/vsys's (`facts`). The manifest errors
 // (a cycle, a registry release that cannot be read, a missing `Loom.toml`, another package's
 // name, version or requirement, a manifest that does not read) and the
 // loader's own errors (an I/O error, a source over the parser's byte
@@ -95,8 +95,7 @@ use @vesper/verify-source::boolean_contract::{
 };
 use @vesper/verify-source::trusted::{empty as empty_trust_policy, parse_pin};
 use @vesper/verify-source::trusted_axiom::{Axiom, describe_unpinned};
-use @vesper/vsys::{error_message, library_name, parse_library};
-use @vesper/vsys::lexer::{VsysError, default_limits};
+use @vesper/vsys::facts::mounted_facts;
 use @vesper/vsys::module_check::read_sys_module;
 use @vesper/vsys::module_dump::describe_refusal;
 use @vesper/vsys::module_error::ModuleError;
@@ -360,16 +359,6 @@ const WORD: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const WORD_MASK: u64 = 18446744073709551608;
 
-// `vsys_names`' answers: the library does not parse, links dynamically,
-// links statically.
-const VSYS_NO_PARSE: i64 = 0;
-const VSYS_DYNAMIC: i64 = 1;
-const VSYS_STATIC: i64 = 2;
-// Whether a package has a static `.vsys` library: not asked yet, no, yes.
-const STATIC_UNKNOWN: u64 = 0;
-const STATIC_NO: u64 = 1;
-const STATIC_YES: u64 = 2;
-
 // Path and name bytes.
 const SLASH: u8 = 47;
 const BACKSLASH: u8 = 92;
@@ -616,36 +605,42 @@ fn wire_check(inout l: Ld, in dir: Slice[u8], in source: Slice[u8]) -> Lowered e
             return checked;
         }
     }
-    Lowered { ok: true, text: ChunkSeq::new[u8](), line: 0, message: ChunkSeq::new[u8]() }
+    Lowered { ok: true, library: ChunkSeq::new[u8](), line: 0, message: ChunkSeq::new[u8]() }
 }
 
-// The text of one `.vasm` file as @vesper/vsys reads it, lowered. False, with
-// the manifest error recorded, for a file that is refused.
+// The mounted library of one `.vasm` file `source` for target `t`. False, with
+// the manifest error recorded, for a file that is refused. With `wires`, its
+// pinned layouts are checked too.
 fn library_text(
     inout l: Ld,
     in dir: Slice[u8],
     in shown: Slice[u8],
     in field: Str,
     in written: Slice[u8],
-    inout text: ChunkSeq[u8],
+    in source: Slice[u8],
+    t: u64,
+    wires: bool,
+    inout library: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
-    let mut lowered = lower(in text.as_slice());
-    if lowered.ok {
-        let wires = wire_check(inout l, in dir, in text.as_slice());
-        if !wires.ok {
-            lowered = wires;
+    let mut lowered = lower(in source, in target_triple(t).as_bytes());
+    if lowered.ok && wires {
+        let checked = wire_check(inout l, in dir, in source);
+        if !checked.ok {
+            lowered = checked;
         }
     }
     if !lowered.ok {
         let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        why.extend(in "line ".as_bytes());
-        put_line(inout why, lowered.line);
-        why.extend(in ": ".as_bytes());
+        if lowered.line != 0 {
+            why.extend(in "line ".as_bytes());
+            put_line(inout why, lowered.line);
+            why.extend(in ": ".as_bytes());
+        }
         why.extend(in lowered.message.as_slice());
         refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_slice());
         return false;
     }
-    text = lowered.text;
+    library = lowered.library;
     true
 }
 
@@ -1511,64 +1506,17 @@ fn inc(x: u64) -> u64 {
 
 // ---------------------------------------------------------- host steps
 
-// The library `text` with `@TARGET@` and `@ABI@` filled in for target `t`.
-fn library_source(t: u64, in text: Slice[u8]) -> ChunkSeq[u8] {
-    let a = replace(in text, in "@TARGET@".as_bytes(), in target_triple(t).as_bytes());
-    replace(in a.as_slice(), in "@ABI@".as_bytes(), in vsys_target_abi(wrapping_u32(t)).as_bytes())
-}
+const LINK_STATIC: Str = "static";
 
-// The manifest error of the library `file`, if @vesper/vsys refuses its
-// `text` for target `t`.
-fn library_error(
-    inout l.{manifest_errors, manifest_json, manifest_text}: Ld,
-    in shown: Slice[u8],
-    field: Str,
-    in file: Slice[u8],
-    t: u64,
-    in text: Slice[u8],
-) {
-    let source = library_source(t, in text);
-    let mut declared: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut statically = false;
-    let why = handle Fail[VsysError] in {
-        let _ = parse_library(in source.as_slice(), inout declared, inout statically);
-        ChunkSeq::new[u8]()
-    } with {
-        return v => v,
-        // A `.vasm` file is parsed as its lowered text, whose lines are not
-        // the file's, so the message names no line.
-        raise(err, _) => error_message(in source.as_slice(), default_limits(), err),
-    };
-    if why.is_empty() {
-        return ();
-    }
-    refused_file(inout l, in shown, in field.as_bytes(), in file, in why.as_slice());
-}
-
-// The `.vsys` library names (`vsys_names`), over @vesper/vsys:
-// 0 when the library `text` does not parse for target `t` (`@TARGET@` and
-// `@ABI@` filled in), 1, or 2 when it links statically; with `names`, its
+// Whether the mounted library `library` links statically; with `names`, its
 // type names go to package `pkg`'s foreign types.
-fn vsys_names(inout l: Ld, t: u64, in text: Slice[u8], pkg: u64, names: bool) -> i64 {
-    if t >= target_count() {
-        return VSYS_NO_PARSE;
-    }
-    let source = library_source(t, in text);
-    let mut declared: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut statically = false;
-    let parsed = handle Fail[VsysError] in {
-        let _ = parse_library(in source.as_slice(), inout declared, inout statically);
-        true
-    } with {
-        return v => v,
-        raise(_e, _) => false,
+fn library_types(inout l: Ld, in library: Slice[u8], pkg: u64, names: bool) -> bool {
+    let Option::Some(facts) = mounted_facts(in library) else {
+        return false;
     };
-    if !parsed {
-        return VSYS_NO_PARSE;
-    }
     if names {
-        for k in 0..declared.len() {
-            match declared.try_get(k) {
+        for k in 0..facts.types.len() {
+            match facts.types.try_get(k) {
                 Option::Some(n) => {
                     let (ks, ke) = keep(inout l, in n.as_slice());
                     l.foreign.push(pkg);
@@ -1579,11 +1527,8 @@ fn vsys_names(inout l: Ld, t: u64, in text: Slice[u8], pkg: u64, names: bool) ->
             }
         }
     }
-    if statically {
-        VSYS_STATIC
-    } else {
-        VSYS_DYNAMIC
-    }
+    let linked = facts.link.as_slice();
+    linked.eq(in LINK_STATIC.as_bytes())
 }
 
 // ---------------------------------------------------------- `[vsys]`
@@ -1834,12 +1779,9 @@ fn library_taken(in l: Ld, in name: Slice[u8]) -> bool {
             w(in l.vsys.as_slice(), at +% VSYS_TEXT),
             w(in l.vsys.as_slice(), at +% VSYS_TEXT_END),
         );
-        let taken = handle Fail[VsysError] in {
-            let declared = library_name(in text.as_slice());
-            eq(in declared.as_slice(), in name)
-        } with {
-            return v => v,
-            raise(_e, _) => false,
+        let taken = match mounted_facts(in text.as_slice()) {
+            Option::Some(facts) => eq(in facts.name.as_slice(), in name),
+            Option::None => false,
         };
         if taken {
             return true;
@@ -1956,6 +1898,11 @@ fn mount_sys_modules(
                     in mount.declarations.as_slice(),
                     !eq(in visibility.as_slice(), in VISIBILITY_PUBLIC.as_bytes()),
                 );
+                if !mount.refusal.is_empty() {
+                    let why = mount.refusal.as_slice();
+                    refused_file(inout l, in shown, in field.as_slice(), in ps, in why);
+                    continue;
+                }
                 if mount.library.is_empty() {
                     continue;
                 }
@@ -3100,10 +3047,22 @@ fn package_with_buffers(
                 if l.failed {
                     return 0;
                 }
-                if !library_text(inout l, in dir, in shown, VASM_FIELD, in written, inout ttext) {
+                let mut library = ChunkSeq::new[u8]();
+                if !library_text(
+                    inout l,
+                    in dir,
+                    in shown,
+                    VASM_FIELD,
+                    in written,
+                    in ttext.as_slice(),
+                    t,
+                    true,
+                    inout library,
+                ) {
                     refused = true;
                     break;
                 }
+                ttext = library;
                 let mut tshown: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 tshown.extend(in nshown.as_slice());
                 push_path(inout tshown, in expanded.as_slice(), l.windows);
@@ -3138,20 +3097,9 @@ fn package_with_buffers(
                 let a2 = w(in l.vt.as_slice(), (k2 *% VT) +% VT_TEXT);
                 let e2 = w(in l.vt.as_slice(), (k2 *% VT) +% VT_TEXT_END);
                 let tt = tx(in l, a2, e2);
-                let named = vsys_names(inout l, t, in tt.as_slice(), index, true);
+                let _ = library_types(inout l, in tt.as_slice(), index, true);
                 if l.failed {
                     return 0;
-                }
-                if named == VSYS_NO_PARSE && t == l.host {
-                    let file = expand(in ps, t);
-                    library_error(
-                        inout l,
-                        in shown,
-                        VASM_FIELD,
-                        in file.as_slice(),
-                        t,
-                        in tt.as_slice(),
-                    );
                 }
             }
         } else {
@@ -3160,29 +3108,46 @@ fn package_with_buffers(
                 path_error(inout l, in shown, VASM_FIELD, in written, NO_FILE);
                 continue;
             }
-            text = read_text(inout l, in file.as_slice());
+            let source = read_text(inout l, in file.as_slice());
             if l.failed {
                 return 0;
             }
-            if !library_text(inout l, in dir, in shown, VASM_FIELD, in written, inout text) {
+            let mut refused = false;
+            for t in 0..target_count() {
+                let mut library = ChunkSeq::new[u8]();
+                if !library_text(
+                    inout l,
+                    in dir,
+                    in shown,
+                    VASM_FIELD,
+                    in written,
+                    in source.as_slice(),
+                    t,
+                    t == 0,
+                    inout library,
+                ) {
+                    refused = true;
+                    break;
+                }
+                if t == 0 || t == l.host {
+                    text.clear();
+                    text.extend(in library.as_slice());
+                }
+                let (tds, tde) = keep(inout l, in vdisplay.as_slice());
+                let (tts, tte) = keep(inout l, in library.as_slice());
+                l.vt.push(t);
+                l.vt.push(tds);
+                l.vt.push(tde);
+                l.vt.push(tts);
+                l.vt.push(tte);
+            }
+            if refused {
                 continue;
             }
             if l.host != no_target() {
-                let host = l.host;
-                let named = vsys_names(inout l, host, in text.as_slice(), index, true);
+                let _ = library_types(inout l, in text.as_slice(), index, true);
                 if l.failed {
                     return 0;
-                }
-                if named == VSYS_NO_PARSE {
-                    library_error(
-                        inout l,
-                        in shown,
-                        VASM_FIELD,
-                        in written,
-                        host,
-                        in text.as_slice(),
-                    );
-                    continue;
                 }
             }
         }
@@ -3279,11 +3244,11 @@ fn package_with_buffers(
                     )
                 };
                 let vt2 = tx(in l, a, e);
-                let r = vsys_names(inout l, t, in vt2.as_slice(), index, false);
+                let r = library_types(inout l, in vt2.as_slice(), index, false);
                 if l.failed {
                     return 0;
                 }
-                if r == VSYS_STATIC {
+                if r {
                     statically = STATIC_YES;
                     break;
                 }

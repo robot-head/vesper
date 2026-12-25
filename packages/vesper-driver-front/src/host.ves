@@ -108,8 +108,8 @@ use @vesper/ffi-rewrite::{
     decline_name,
 };
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
-use @vesper/vsys::{library_name, parse_library};
-use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::{mounted_descriptor, mounted_domains};
+use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
@@ -3416,11 +3416,6 @@ impl HostSession {
     }
 }
 
-const VSYS_TARGET_MARK: Str = "@TARGET@";
-const VSYS_ABI_MARK: Str = "@ABI@";
-
-// Whether `from` is the bytes of `text` at `at` (the caller has checked the
-// bounds).
 // The byte at `at`, or 0 past the end (the native body hook refuses `text[at]`
 // on a slice).
 fn byte_at(in text: Slice[u8], at: u64) -> u8 {
@@ -3430,6 +3425,8 @@ fn byte_at(in text: Slice[u8], at: u64) -> u8 {
     }
 }
 
+// Whether `from` is the bytes of `text` at `at` (the caller has checked the
+// bounds).
 fn same_bytes(in text: Slice[u8], at: u64, in from: Slice[u8]) -> bool {
     for k in 0..from.len() {
         if byte_at(in text, at +% k) != byte_at(in from, k) {
@@ -3439,32 +3436,10 @@ fn same_bytes(in text: Slice[u8], at: u64, in from: Slice[u8]) -> bool {
     true
 }
 
-// `text` with each `from` replaced by `to`.
-fn replace_all(in text: Slice[u8], in from: Slice[u8], in to: Slice[u8]) -> ChunkSeq[u8] {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut at: u64 = 0;
-    let n = text.len();
-    let m = from.len();
-    for _ in 0..n {
-        if at >= n {
-            break;
-        }
-        let end = at +% m;
-        if m != 0 && end <= n && same_bytes(in text, at, in from) {
-            r#out.extend(in to);
-            at = end;
-        } else {
-            r#out.push(byte_at(in text, at));
-            at = at +% 1;
-        }
-    }
-    r#out
-}
-
-// The `.vsys` libraries of a package graph as `PackageVsys::source_for` reads
-// them for the selected target, in graph order; `None` when a per-target
-// import has no file for it.
-fn graph_vsys_sources(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+// The mounted libraries (@vesper/vsys `mounted_library`) of a package graph
+// for the selected target, in graph order; `None` when a per-target import has
+// no file for it.
+fn graph_mounted_libraries(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     let mut at: u64 = 0;
     let input_len = read_word(in graph, inout at);
     at = at +% input_len;
@@ -3493,19 +3468,27 @@ fn graph_vsys_sources(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[Chu
                 return Option::None;
             }
         }
-        let with_target = replace_all(
-            in graph[start..end],
-            in VSYS_TARGET_MARK.as_bytes(),
-            in target_triple(selected).as_bytes(),
-        );
-        let with_abi = replace_all(
-            in with_target.as_slice(),
-            in VSYS_ABI_MARK.as_bytes(),
-            in vsys_target_abi(wrapping_u32(selected)).as_bytes(),
-        );
-        texts.push(sink with_abi);
+        let mut library = ChunkSeq::new[u8]();
+        library.extend(in graph[start..end]);
+        texts.push(sink library);
     }
     Option::Some(texts)
+}
+
+// The canonical descriptors of the graph's libraries for the selected target.
+fn graph_descriptors(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    let libraries = graph_mounted_libraries(in graph, selected)?;
+    let mut descriptors = ChunkSeq::new[ChunkSeq[u8]]();
+    for library in libraries.as_slice() {
+        descriptors.push(
+            mounted_descriptor(
+                in library.as_slice(),
+                in target_triple(selected).as_bytes(),
+                in vsys_target_abi(wrapping_u32(selected)).as_bytes(),
+            ),
+        );
+    }
+    Option::Some(descriptors)
 }
 
 // How many `.vsys` libraries a graph has: the count after its input. A graph
@@ -3547,7 +3530,7 @@ pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
 pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     if let Option::Some(s) = sessions.try_get(0) {
         if s.vsys {
-            return graph_vsys_sources(in s.graph.as_slice(), s.vsys_target);
+            return graph_descriptors(in s.graph.as_slice(), s.vsys_target);
         }
     }
     Option::Some(ChunkSeq::new[ChunkSeq[u8]]())
@@ -3558,24 +3541,8 @@ pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[
 const LIBRARY_HANDLER_DIRECT: u64 = 0;
 const WORD_SHIFT_STEP: u32 = 8;
 const WORD_SHIFT_END: u32 = 64;
-
-// A descriptor's canonical bytes and whether it links statically.
-struct EncodedLibrary {
-    bytes: ChunkSeq[u8],
-    statically: bool,
-}
-
-fn encoded_library(in text: Slice[u8]) -> Option[EncodedLibrary] {
-    handle Fail[VsysError] in {
-        let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
-        let mut statically = false;
-        let bytes = parse_library(in text, inout names, inout statically);
-        Option::Some(EncodedLibrary { bytes, statically })
-    } with {
-        return v => v,
-        raise(_e, _k) => Option::None,
-    }
-}
+// The link mode a static library's descriptor records.
+const LINK_STATIC: Str = "static";
 
 // `bytes` as a length word and its bytes packed little-endian into words.
 fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
@@ -3607,37 +3574,30 @@ pub struct VsysLibrary {
     statically: bool,
 }
 
-// The name `sys library <name> (` declares in `text`, or none.
-fn library_name_of(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
-    handle Fail[VsysError] in {
-        Option::Some(library_name(in text))
-    } with {
-        return v => v,
-        raise(_e, _k) => Option::None,
-    }
-}
-
 // The `.vsys` libraries of the session's package and its dependencies, for
 // the evaluator's host. None when the package has none or one does not parse.
 pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
-    let texts = graph_vsys_sources(in s.graph.as_slice(), s.vsys_target)?;
-    if texts.is_empty() {
+    let descriptors = graph_descriptors(in s.graph.as_slice(), s.vsys_target)?;
+    if descriptors.is_empty() {
         return Option::None;
     }
     let mut libraries = ChunkSeq::new[VsysLibrary]();
-    for text in texts.as_slice() {
-        let name = library_name_of(in text.as_slice())?;
-        let encoded = encoded_library(in text.as_slice())?;
+    for descriptor in descriptors.as_slice() {
+        let facts = descriptor_facts(in descriptor.as_slice())?;
+        let linked = facts.link.as_slice();
+        let statically = linked.eq(in LINK_STATIC.as_bytes());
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in facts.name.as_slice());
         let mut words = ChunkSeq::new[u64]();
         words.push(LIBRARY_HANDLER_DIRECT);
-        push_text_words(inout words, in encoded.bytes);
-        libraries.push(VsysLibrary { name, words, statically: encoded.statically });
+        push_text_words(inout words, in descriptor);
+        libraries.push(VsysLibrary { name, words, statically });
     }
     Option::Some(libraries)
 }
 
 fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
-    let texts = match graph_vsys_sources(in s.graph.as_slice(), s.vsys_target) {
+    let texts = match graph_descriptors(in s.graph.as_slice(), s.vsys_target) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
@@ -3760,7 +3720,7 @@ fn check_libraries(
     }: HostSession,
     keep: bool,
 ) -> i64 eff [Ffi[StdFs]] {
-    let texts = match graph_vsys_sources(in s.graph.as_slice(), s.vsys_target) {
+    let texts = match graph_descriptors(in s.graph.as_slice(), s.vsys_target) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
     };
@@ -3841,16 +3801,17 @@ fn check_libraries(
 const LINE_END: u8 = 10;
 const INDENT_BYTE: u8 = 32;
 
-// The `DOMAIN_DIRECTIVE` lines of the session's library texts, without their
+// The `DOMAIN_DIRECTIVE` lines of the session's libraries, without their
 // indentation and prefix.
 fn resource_domains(in s: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
     let mut domains = ChunkSeq::new[ChunkSeq[u8]]();
-    let texts = match graph_vsys_sources(in s.graph.as_slice(), s.vsys_target) {
-        Option::Some(texts) => texts,
+    let libraries = match graph_mounted_libraries(in s.graph.as_slice(), s.vsys_target) {
+        Option::Some(libraries) => libraries,
         Option::None => return domains,
     };
     let prefix = DOMAIN_DIRECTIVE.as_bytes();
-    for body in texts.as_slice() {
+    for library in libraries.as_slice() {
+        let body = mounted_domains(in library.as_slice());
         let mut start: u64 = 0;
         for end in 0..body.len() {
             if body.try_get(end).unwrap_or(0) != LINE_END {
@@ -4338,16 +4299,16 @@ test {
         graph_test_bytes(inout graph, in "wrong");
         put_u64(inout graph, 3);
         graph_test_bytes(inout graph, in "lib-windows.vsys");
-        graph_test_bytes(inout graph, in "@TARGET@ @ABI@");
-        let chosen = match graph_vsys_sources(in graph.as_slice(), 3) {
+        graph_test_bytes(inout graph, in "windows");
+        let chosen = match graph_mounted_libraries(in graph.as_slice(), 3) {
             Option::Some(texts) => match texts.try_get(0) {
                 Option::Some(text) =>
-                    text.as_slice().eq(in "x86_64-pc-windows-msvc win64".as_bytes()),
+                    text.as_slice().eq(in "windows".as_bytes()),
                 Option::None => false,
             },
             Option::None => false,
         };
-        chosen && match graph_vsys_sources(in graph.as_slice(), 2) {
+        chosen && match graph_mounted_libraries(in graph.as_slice(), 2) {
             Option::Some(_) => false,
             Option::None => true,
         }

@@ -1,6 +1,7 @@
 // What a build reads back from a library's canonical descriptor: its name, how
 // it links, the types it declares and its functions. The fields are those
 // `finish_library` writes, in its order.
+use self::{mounted_descriptor};
 const LENGTH_BYTES: u64 = 4;
 const BYTE_BITS: u32 = 8;
 // The schema, then the name.
@@ -17,10 +18,10 @@ pub struct DescriptorFunction {
     pub name: ChunkSeq[u8],
     // The symbol the function links to.
     pub symbol: ChunkSeq[u8],
-    // The first parameter's name, and the handle its `NonNull` value or its
-    // handle type names: empty when there is none.
+    // The first parameter's name, and the handle the result names: empty when
+    // there is none.
     pub first_parameter: ChunkSeq[u8],
-    pub first_handle: ChunkSeq[u8],
+    pub result_handle: ChunkSeq[u8],
 }
 
 pub struct DescriptorFacts {
@@ -145,24 +146,15 @@ fn take_value(in bytes: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
     ChunkSeq::new[u8]()
 }
 
-// Skips a parameter's type, returning the handle it names.
-fn take_parameter(in bytes: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+// Skips a parameter's type.
+fn skip_parameter(in bytes: Slice[u8], inout r: Reader) {
     let tag = take(in bytes, inout r);
     if is_text(in bytes, tag, in "value") {
-        return take_value(in bytes, inout r);
-    }
-    if is_text(in bytes, tag, in "extern-handle") {
-        skip(in bytes, inout r, ONE_OPERAND);
-        return take_owned(in bytes, inout r);
-    }
-    if is_text(in bytes, tag, in "nocapture-cstr")
+        let _ = take_value(in bytes, inout r);
+    } else if is_text(in bytes, tag, in "nocapture-cstr")
         || is_text(in bytes, tag, in "nocapture-cwstr")
         || is_text(in bytes, tag, in "nocapture-cstr-list")
     {
-        return ChunkSeq::new[u8]();
-    }
-    if is_text(in bytes, tag, in "nocapture-slice") {
-        skip(in bytes, inout r, TWO_OPERANDS);
     } else if is_text(in bytes, tag, in "nocapture-slice/2")
         || is_text(in bytes, tag, in "nocapture-pointer")
     {
@@ -170,26 +162,24 @@ fn take_parameter(in bytes: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
         skip(in bytes, inout r, TWO_OPERANDS);
         skip(in bytes, inout r, TWO_OPERANDS);
     } else {
-        // `nocapture-slice-data`, `callback-function` and `pinned-buffer`.
+        // `extern-handle`, `nocapture-slice`, `nocapture-slice-data`,
+        // `callback-function` and `pinned-buffer`.
         skip(in bytes, inout r, TWO_OPERANDS);
     }
-    ChunkSeq::new[u8]()
 }
 
 fn take_function(in bytes: Slice[u8], inout r: Reader) -> DescriptorFunction {
     let name = take_owned(in bytes, inout r);
     let mut first_parameter = ChunkSeq::new[u8]();
-    let mut first_handle = ChunkSeq::new[u8]();
     let count = take_count(in bytes, inout r);
     for i in 0..count {
         let parameter = take_owned(in bytes, inout r);
-        let handle = take_parameter(in bytes, inout r);
+        skip_parameter(in bytes, inout r);
         if i == 0 {
             first_parameter = parameter;
-            first_handle = handle;
         }
     }
-    let _ = take_value(in bytes, inout r);
+    let result_handle = take_value(in bytes, inout r);
     if eat(in bytes, inout r, in "mapping/length-from") {
         skip(in bytes, inout r, ONE_OPERAND);
     }
@@ -204,7 +194,7 @@ fn take_function(in bytes: Slice[u8], inout r: Reader) -> DescriptorFunction {
         own.extend(in name.as_slice());
         own
     };
-    DescriptorFunction { name, symbol, first_parameter, first_handle }
+    DescriptorFunction { name, symbol, first_parameter, result_handle }
 }
 
 // Skips the fields of one wire struct field after its name.
@@ -312,4 +302,10 @@ pub fn descriptor_facts(in bytes: Slice[u8]) -> Option[DescriptorFacts] {
     Option::Some(
         DescriptorFacts { name, link, link_name, types, handles, linear, callbacks, functions },
     )
+}
+
+// The facts of a mounted library (`mounted_library`).
+pub fn mounted_facts(in mounted: Slice[u8]) -> Option[DescriptorFacts] {
+    let bytes = mounted_descriptor(in mounted, in "".as_bytes(), in "".as_bytes());
+    descriptor_facts(in bytes.as_slice())
 }

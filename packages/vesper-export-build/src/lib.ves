@@ -82,8 +82,8 @@ use @vesper/vasm::{
     name_of,
     wire_modules,
 };
-use @vesper/vsys::parse_and_encode;
-use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::mounted_descriptor;
+use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_ir::SysLinkKind;
 use @vesper/vsys::module_library::carrier_none_value;
 use @vesper/vsys::module_memory::{LINK_PAIR, LINK_WRAP, is_compiler_import};
@@ -205,19 +205,7 @@ const DIRECT_HANDLER: Str = "direct";
 const ISOLATED_HANDLER: Str = "isolated(mpk)";
 
 // The descriptor tokens the scan reads, and the bytes it splits on.
-const SYS_WORD: Str = "sys";
-const LIBRARY_WORD: Str = "library";
-const FN_WORD: Str = "fn";
-const CALLBACK_WORD: Str = "callback";
-const LINEAR_WORD: Str = "linear";
-const AFFINE_WORD: Str = "affine";
-const EXTERN_WORD: Str = "extern";
-const TYPE_WORD: Str = "type";
-const LINK_NAME_WORD: Str = "link_name";
-const HASH: Str = "#";
-const AT_TOKEN: Str = "@";
 const OPEN_BRACKET_TOKEN: Str = "[";
-const EQUALS_TOKEN: Str = "=";
 const SPACE: u8 = 32;
 const COMMA: u8 = 44;
 const OPEN_BRACKET: u8 = 91;
@@ -852,12 +840,9 @@ fn plain_directives(in dump: ChunkSeq[u8]) -> Option[Plain] {
     Option::Some(Plain { abi, options, instances, links })
 }
 
-// A `.vsys` descriptor's library name and the C symbols its direct calls
-// import, once each in descriptor order, leaving out the memory and carrier
-// operations of a `sys module`, which no library defines: a
-// `@link_name("..")` (or the older `#[link_name = ".."]`) names the symbol
-// of the `fn` after it, and a
-// `callback` type's call imports none. A token scan that skips comments.
+// What the link plan reads of a library's descriptor: its name and the symbols
+// its functions link to, without the memory and carrier operations of a
+// `sys module`, which no library defines.
 struct Descriptor {
     name: ChunkSeq[u8],
     symbols: ChunkSeq[ChunkSeq[u8]],
@@ -884,53 +869,6 @@ fn is_space_byte(c: u8) -> bool {
     c == SPACE || c == NEWLINE || c == TAB || c == CARRIAGE_RETURN
 }
 
-// The tokens of a descriptor: words, string literals (with their quotes)
-// and single punctuation bytes.
-fn tokens(in src: ChunkSeq[u8]) -> ChunkSeq[ChunkSeq[u8]] {
-    let mut r#out = ChunkSeq::new[ChunkSeq[u8]]();
-    let n = src.len();
-    let mut i: u64 = 0;
-    loop {
-        if i >= n {
-            break;
-        }
-        let c = u8_at(in src, i);
-        if is_space_byte(c) {
-            i = inc(i);
-        } else if c == SLASH && inc(i) < n && u8_at(in src, inc(i)) == SLASH {
-            i = line_end(in src, i);
-        } else if c == QUOTE {
-            let mut j = inc(i);
-            loop {
-                if j >= n || u8_at(in src, j) == QUOTE {
-                    break;
-                }
-                if u8_at(in src, j) == BACKSLASH {
-                    j = inc(j);
-                }
-                j = inc(j);
-            }
-            let end = if j < n { inc(j) } else { n };
-            r#out.push(sub_bytes(in src, i, end));
-            i = end;
-        } else if is_word_byte(c) {
-            let mut j = i;
-            loop {
-                if j >= n || !is_word_byte(u8_at(in src, j)) {
-                    break;
-                }
-                j = inc(j);
-            }
-            r#out.push(sub_bytes(in src, i, j));
-            i = j;
-        } else {
-            r#out.push(sub_bytes(in src, i, inc(i)));
-            i = inc(i);
-        }
-    }
-    r#out
-}
-
 fn token(in ts: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     match ts.try_get(i) {
@@ -952,220 +890,72 @@ fn same_seq(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
     true
 }
 
-// Whether `a` sorts before `b` (byte order).
-fn bytes_before(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() };
-    for i in 0..n {
-        let x = u8_at(in a, i);
-        let y = u8_at(in b, i);
-        if x != y {
-            return x < y;
-        }
-    }
-    a.len() < b.len()
-}
-
-// Whether function `a` comes after function `b` in (name, source index)
-// order.
-fn after(in names: ChunkSeq[ChunkSeq[u8]], a: u64, b: u64) -> bool {
-    let x = token(in names.as_slice(), a);
-    let y = token(in names.as_slice(), b);
-    if bytes_before(in y, in x) {
-        return true;
-    }
-    !bytes_before(in x, in y) && a > b
-}
-
-// Token offsets of the descriptor's shapes, from their first token:
-// `sys library <Name>`, `# [ link_name = "<symbol>" ]` (the scan resumes
-// after the literal) and `fn <name>`; a literal's quotes are a byte each.
-const HEADER_LIBRARY_AT: u64 = 1;
-const HEADER_NAME_AT: u64 = 2;
-const HEADER_TOKENS: u64 = 3;
-const ATTR_OPEN_AT: u64 = 1;
-const ATTR_NAME_AT: u64 = 2;
-const ATTR_EQUALS_AT: u64 = 3;
-const ATTR_LITERAL_AT: u64 = 4;
-const ATTR_TOKENS: u64 = 5;
-// The canonical spelling `@ link_name ( "<symbol>" )`.
-const CALL_ATTR_NAME_AT: u64 = 1;
-const CALL_ATTR_OPEN_AT: u64 = 2;
-const CALL_ATTR_LITERAL_AT: u64 = 3;
-const CALL_ATTR_TOKENS: u64 = 5;
-const FN_NAME_AT: u64 = 1;
-// `callback <Name>` and `<linear|affine> extern type <Name>`.
-const CALLBACK_NAME_AT: u64 = 1;
-const EXTERN_AT: u64 = 1;
-const EXTERN_TYPE_AT: u64 = 2;
-const EXTERN_NAME_AT: u64 = 3;
-// The first parameter of `fn <name>(<parameter>: ..)`, and the handle of
-// `NonNull[<handle>]` after its first token.
-const FIRST_PARAMETER_AT: u64 = 3;
-const NONNULL_HANDLE_AT: u64 = 2;
-const NONNULL_WORD: Str = "NonNull";
-const QUOTE_BYTES: u64 = 1;
-
-// Whether `text` is a valid `.vsys` descriptor (as @vesper/vsys
-// parses it).
-fn valid_descriptor(in text: ChunkSeq[u8]) -> bool {
-    handle Fail[VsysError] in {
-        let _ = parse_and_encode(in text.as_slice());
-        true
-    } with {
-        return v => v,
-        raise(_e, _k) => false,
-    }
-}
-
-// The descriptor's name and linked symbols, or None when it is not a
-// valid descriptor.
+// The descriptor's name, linked symbols and handles, or None when it is not a
+// canonical descriptor.
 fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
-    if !valid_descriptor(in src) {
+    let facts = descriptor_facts(in src.as_slice())?;
+    let name = copy_bytes(in facts.name.as_slice());
+    if name.is_empty() {
         return Option::None;
     }
-    let ts = tokens(in src);
-    let mut name = ChunkSeq::new[u8]();
-    let mut named = false;
     let mut symbols = ChunkSeq::new[ChunkSeq[u8]]();
-    // The functions' names and link symbols, in source order.
-    let mut fn_names = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut links = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut pending = ChunkSeq::new[u8]();
-    let mut has_pending = false;
     let mut handles = ChunkSeq::new[ChunkSeq[u8]]();
     let mut handle_modes = ChunkSeq::new[u8]();
     let mut packed_handles = ChunkSeq::new[ChunkSeq[u8]]();
     let mut none_words = ChunkSeq::new[u64]();
     let mut pair_handles = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut i: u64 = 0;
-    loop {
-        if i >= ts.len() {
-            break;
-        }
-        let t = token(in ts.as_slice(), i);
-        if !named
-            && same_bytes(in t, SYS_WORD)
-            && same_bytes(in token(in ts.as_slice(), add(i, HEADER_LIBRARY_AT)), LIBRARY_WORD)
-        {
-            name = token(in ts.as_slice(), add(i, HEADER_NAME_AT));
-            named = true;
-            i = add(i, HEADER_TOKENS);
-            continue;
-        }
-        let bracketed = same_bytes(in t, HASH)
-            && same_bytes(in token(in ts.as_slice(), add(i, ATTR_OPEN_AT)), OPEN_BRACKET_TOKEN)
-            && same_bytes(in token(in ts.as_slice(), add(i, ATTR_NAME_AT)), LINK_NAME_WORD)
-            && same_bytes(in token(in ts.as_slice(), add(i, ATTR_EQUALS_AT)), EQUALS_TOKEN);
-        let called = same_bytes(in t, AT_TOKEN)
-            && same_bytes(in token(in ts.as_slice(), add(i, CALL_ATTR_NAME_AT)), LINK_NAME_WORD)
-            && same_bytes(in token(in ts.as_slice(), add(i, CALL_ATTR_OPEN_AT)), OPEN_PAREN);
-        if bracketed || called {
-            let lit = token(
-                in ts.as_slice(),
-                add(
-                    i,
-                    if called {
-                        CALL_ATTR_LITERAL_AT
+    for k in 0..facts.handles.len() {
+        match facts.handles.try_get(k) {
+            Option::Some(handle) => {
+                handles.push(sink copy_bytes(in handle.as_slice()));
+                handle_modes.push(
+                    if facts.linear.try_get(k).unwrap_or(false) {
+                        MODE_LINEAR
                     } else {
-                        ATTR_LITERAL_AT
-                    },
-                ),
-            );
-            if lit.len() < add(QUOTE_BYTES, QUOTE_BYTES) {
-                return Option::None;
-            }
-            pending.clear();
-            let inner = sub_bytes(in lit, QUOTE_BYTES, lit.len() -% QUOTE_BYTES);
-            pending.extend(in inner.as_slice());
-            has_pending = true;
-            i = add(
-                i,
-                if called {
-                    CALL_ATTR_TOKENS
-                } else {
-                    ATTR_TOKENS
-                },
-            );
-            continue;
+                        MODE_AFFINE
+                    }
+                );
+            },
+            Option::None => {},
         }
-        // `callback <Name>(..)`: a copy handle; `<linear|affine> extern
-        // type <Name>;`: a handle of that mode.
-        if same_bytes(in t, CALLBACK_WORD) {
-            handles.push(token(in ts.as_slice(), add(i, CALLBACK_NAME_AT)));
-            handle_modes.push(MODE_COPY);
-            i = add(i, CALLBACK_NAME_AT);
-            continue;
+    }
+    for k in 0..facts.callbacks.len() {
+        match facts.callbacks.try_get(k) {
+            Option::Some(callback) => {
+                handles.push(sink copy_bytes(in callback.as_slice()));
+                handle_modes.push(MODE_COPY);
+            },
+            Option::None => {},
         }
-        if (same_bytes(in t, LINEAR_WORD) || same_bytes(in t, AFFINE_WORD))
-            && same_bytes(in token(in ts.as_slice(), add(i, EXTERN_AT)), EXTERN_WORD)
-            && same_bytes(in token(in ts.as_slice(), add(i, EXTERN_TYPE_AT)), TYPE_WORD)
-        {
-            handles.push(token(in ts.as_slice(), add(i, EXTERN_NAME_AT)));
-            handle_modes.push(
-                if same_bytes(in t, LINEAR_WORD) {
-                    MODE_LINEAR
-                } else {
-                    MODE_AFFINE
-                }
-            );
-            i = add(i, EXTERN_NAME_AT);
-            continue;
-        }
-        if same_bytes(in t, FN_WORD) {
-            let f = token(in ts.as_slice(), add(i, FN_NAME_AT));
-            if f.len() > 0 && is_word_byte(u8_at(in f, 0)) {
-                let mut symbol = ChunkSeq::new[u8]();
-                if has_pending {
-                    symbol.extend(in pending.as_slice());
-                } else {
-                    symbol.extend(in f.as_slice());
-                }
-                pending.clear();
-                has_pending = false;
-                if symbol.as_slice().eq(in LINK_WRAP.as_bytes()) {
-                    let parameter = token(in ts.as_slice(), add(i, FIRST_PARAMETER_AT));
+    }
+    // The functions come in name order.
+    for k in 0..facts.functions.len() {
+        match facts.functions.try_get(k) {
+            Option::Some(function) => {
+                let symbol = function.symbol.as_slice();
+                if symbol.eq(in LINK_WRAP.as_bytes()) {
+                    let parameter = copy_bytes(in function.first_parameter.as_slice());
                     if let Option::Some(word) = carrier_none_value(in parameter) {
-                        let resource = nonnull_handle(in ts.as_slice(), add(i, FIRST_PARAMETER_AT));
-                        packed_handles.push(sink resource);
+                        packed_handles.push(sink copy_bytes(in function.result_handle.as_slice()));
                         none_words.push(word);
                     }
-                } else if symbol.as_slice().eq(in LINK_PAIR.as_bytes()) {
-                    let first = add(i, FIRST_PARAMETER_AT);
-                    pair_handles.push(nonnull_handle(in ts.as_slice(), first));
+                } else if symbol.eq(in LINK_PAIR.as_bytes()) {
+                    pair_handles.push(sink copy_bytes(in function.result_handle.as_slice()));
                 }
-                fn_names.push(sink f);
-                links.push(sink symbol);
-            }
-        }
-        i = inc(i);
-    }
-    if !named || name.is_empty() {
-        return Option::None;
-    }
-    // Visit the functions in name order, keeping source order among equal
-    // names (the parser stable-sorts its functions by name).
-    let n = links.len();
-    let mut prev = n;
-    for _ in 0..n {
-        let mut best = n;
-        for j in 0..n {
-            if prev != n && !after(in fn_names, j, prev) {
-                continue;
-            }
-            if best == n || after(in fn_names, best, j) {
-                best = j;
-            }
-        }
-        prev = best;
-        let symbol = token(in links.as_slice(), best);
-        let mut seen = false;
-        for j in 0..symbols.len() {
-            if same_seq(in token(in symbols.as_slice(), j), in symbol) {
-                seen = true;
-            }
-        }
-        if !seen && !is_compiler_import(in symbol.as_slice()) {
-            symbols.push(sink symbol);
+                let mut seen = false;
+                for j in 0..symbols.len() {
+                    match symbols.try_get(j) {
+                        Option::Some(other) => if other.as_slice().eq(in symbol) {
+                            seen = true;
+                        },
+                        Option::None => {},
+                    }
+                }
+                if !seen && !is_compiler_import(in symbol) {
+                    symbols.push(sink copy_bytes(in symbol));
+                }
+            },
+            Option::None => {},
         }
     }
     Option::Some(Descriptor {
@@ -1177,6 +967,12 @@ fn scan_descriptor(in src: ChunkSeq[u8]) -> Option[Descriptor] {
         none_words,
         pair_handles,
     })
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
 }
 
 // A manifest `.vsys` path with `@TARGET@`, `@OS@` and `@ARCH@` replaced
@@ -1205,27 +1001,9 @@ fn expand_path(in path: ChunkSeq[u8], in t: Target) -> ChunkSeq[u8] {
     r#out
 }
 
-// A package `.vsys` file's text with `@TARGET@` and `@ABI@` replaced
-// (Rust `PackageVsys::source_for`).
-fn fill_descriptor(in text: ChunkSeq[u8], in t: Target) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::new[u8]();
-    let mut i: u64 = 0;
-    loop {
-        if i >= text.len() {
-            break;
-        }
-        if starts_with_at(in text, i, TARGET_TOKEN) {
-            r#out.extend(in t.triple.as_slice());
-            i = add(i, str_len(TARGET_TOKEN));
-        } else if starts_with_at(in text, i, ABI_TOKEN) {
-            r#out.extend(in t.abi.as_slice());
-            i = add(i, str_len(ABI_TOKEN));
-        } else {
-            r#out.push(u8_at(in text, i));
-            i = inc(i);
-        }
-    }
-    r#out
+// The canonical descriptor of a mounted library for the target `t`.
+fn fill_descriptor(in library: ChunkSeq[u8], in t: Target) -> ChunkSeq[u8] {
+    mounted_descriptor(in library.as_slice(), in t.triple.as_slice(), in t.abi.as_slice())
 }
 
 // An object target `.vsys` libraries support (Rust `VSYS_TARGETS`).
@@ -1443,21 +1221,19 @@ fn wire_layouts_match(in path: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi
     true
 }
 
-// The file at `path`; a `.vasm` file as the library it lowers to.
-fn read_file(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let text = try_read(in path);
-    match text {
-        Option::Some(source) => if is_assembly_path(in path) {
-            let lowered = lower(in source.as_slice());
-            if lowered.ok && wire_layouts_match(in path, in source.as_slice()) {
-                Option::Some(lowered.text)
-            } else {
-                Option::None
-            }
-        } else {
-            Option::Some(source)
-        },
-        Option::None => Option::None,
+// The mounted library of the `.vasm` file at `path` for the target `triple`;
+// None for any other file.
+fn read_assembly(in path: Slice[u8], in triple: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    if !is_assembly_path(in path) {
+        return Option::None;
+    }
+    let source = try_read(in path)?;
+    let lowered = lower(in source.as_slice(), in triple);
+    if lowered.ok && wire_layouts_match(in path, in source.as_slice()) {
+        Option::Some(lowered.library)
+    } else {
+        Option::None
     }
 }
 
@@ -1771,18 +1547,6 @@ fn add_instance(
     true
 }
 
-// The handle named by the first `NonNull[..]` from token `from`.
-fn nonnull_handle(in ts: Slice[ChunkSeq[u8]], from: u64) -> ChunkSeq[u8] {
-    let mut at = from;
-    loop {
-        if at >= ts.len() || same_bytes(in token(in ts, at), NONNULL_WORD) {
-            break;
-        }
-        at = inc(at);
-    }
-    token(in ts, add(at, NONNULL_HANDLE_AT))
-}
-
 // The handle types the imported `.vsys` libraries declare, as the FFI
 // lowering appends them (`types::Generated`): a carrier type of the declared
 // mode (copy for a `callback` type), span 0..0.
@@ -1929,9 +1693,9 @@ pub fn foreign_inputs_with_discovery(
     let mut main_path = ChunkSeq::new[u8]();
     main_path.extend(in root_dir);
     main_path.extend(in MAIN_MODULE.as_bytes());
-    let source = match read_file(in root_path.as_slice()) {
+    let source = match try_read(in root_path.as_slice()) {
         Option::Some(s) => s,
-        Option::None => match read_file(in main_path.as_slice()) {
+        Option::None => match try_read(in main_path.as_slice()) {
             Option::Some(s) => s,
             Option::None => return Option::None,
         },
@@ -2037,7 +1801,7 @@ fn foreign_inputs_of(
         } else {
             expand_path(in pattern, in target)
         };
-        guard let Option::Some(text) = read_file(in path.as_slice()) else {
+        guard let Option::Some(text) = read_assembly(in path.as_slice(), in target.triple.as_slice()) else {
             return Option::None;
         };
         let filled = fill_descriptor(in text, in target);
@@ -2076,59 +1840,27 @@ const PLAN_UNRESOLVED: Str = "unresolved ";
 // The library `vesper_std_cpu` (`ffi_lowering::cpu::LINK_NAME`) is the
 // compiler's own: nothing links it.
 const CPU_LINK_NAME: Str = "vesper_std_cpu";
-// A descriptor header's `link = "static"` and `name = "lib"`.
-const LINK_WORD: Str = "link";
-const NAME_WORD: Str = "name";
-const STATIC_TOKEN: Str = "\"static\"";
+// The link modes a descriptor records.
+const LINK_ASSEMBLY: Str = "asm";
+const LINK_STATIC: Str = "static";
 // How far into a descriptor the header's attributes can be: `sys library
 // Name (` and then five `key = "value",` entries.
-const HEADER_SCAN_TOKENS: u64 = 40;
-const KEY_VALUE_TOKENS: u64 = 3;
-const VALUE_AT: u64 = 2;
 
-// A library's link name and whether it links statically, from its
-// descriptor's header; None when the header has neither.
+// A library's link name and whether it links statically, from its descriptor;
+// None for an assembly file's, which links no library.
 struct LibraryLink {
     name: ChunkSeq[u8],
     statically: bool,
 }
 
 fn library_link(in src: ChunkSeq[u8]) -> Option[LibraryLink] {
-    let ts = tokens(in src);
-    let mut name = ChunkSeq::new[u8]();
-    let mut named = false;
-    let mut statically = false;
-    let mut linked = false;
-    let limit = if ts.len() < HEADER_SCAN_TOKENS {
-        ts.len()
-    } else {
-        HEADER_SCAN_TOKENS
-    };
-    let mut i: u64 = 0;
-    loop {
-        if add(i, KEY_VALUE_TOKENS) > limit {
-            break;
-        }
-        let key = token(in ts.as_slice(), i);
-        let equals = token(in ts.as_slice(), inc(i));
-        if same_bytes(in equals, "=") {
-            let value = token(in ts.as_slice(), add(i, VALUE_AT));
-            if same_bytes(in key, LINK_WORD) {
-                statically = same_bytes(in value, STATIC_TOKEN);
-                linked = true;
-            } else if same_bytes(in key, NAME_WORD)
-                && !named
-                && value.len() >= add(QUOTE_BYTES, QUOTE_BYTES)
-            {
-                name = sub_bytes(in value, QUOTE_BYTES, value.len() -% QUOTE_BYTES);
-                named = true;
-            }
-        }
-        i = inc(i);
-    }
-    if !named || !linked {
+    let facts = descriptor_facts(in src.as_slice())?;
+    let link = facts.link.as_slice();
+    if link.eq(in LINK_ASSEMBLY.as_bytes()) {
         return Option::None;
     }
+    let statically = link.eq(in LINK_STATIC.as_bytes());
+    let name = copy_bytes(in facts.link_name.as_slice());
     Option::Some(LibraryLink { name, statically })
 }
 
@@ -2157,7 +1889,7 @@ fn static_imports(
     }
     for i in 0..sources.len() {
         if let Option::Some(source) = sources.try_get(i) {
-            let d = match scan_descriptor(in source.text) {
+            let d = match scan_descriptor(in source.descriptor) {
                 Option::Some(d) => d,
                 Option::None => continue,
             };
@@ -2183,7 +1915,7 @@ fn static_imports(
                 imports.push(StaticImport { library: d.name, link, provider, assembly });
                 continue;
             }
-            let link = match library_link(in source.text) {
+            let link = match library_link(in source.descriptor) {
                 Option::Some(l) => l,
                 Option::None => continue,
             };
@@ -2633,7 +2365,7 @@ fn link_plan(
             Option::Some(package) => {
                 for vi in 0..package.vsys.len() {
                     let path = expand_path(in token(in package.vsys.as_slice(), vi), in target);
-                    let text = match read_file(in path.as_slice()) {
+                    let text = match read_assembly(in path.as_slice(), in target.triple.as_slice()) {
                         Option::Some(t) => t,
                         Option::None => continue,
                     };
@@ -2895,7 +2627,7 @@ fn export_plan_input_discovered(
     let mut root_path = ChunkSeq::new[u8]();
     root_path.extend(in root_dir);
     root_path.extend(in ROOT_MODULE.as_bytes());
-    guard let Option::Some(source) = read_file(in root_path.as_slice()) else {
+    guard let Option::Some(source) = try_read(in root_path.as_slice()) else {
         return declined(DECLINE_LOAD);
     };
     let dump = if reuse.instances.is_empty() {
@@ -2931,7 +2663,7 @@ fn export_plan_input_discovered(
     }
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths.as_slice(), vi), in target);
-        guard let Option::Some(text) = read_file(in path.as_slice()) else {
+        guard let Option::Some(text) = read_assembly(in path.as_slice(), in target.triple.as_slice()) else {
             return declined(DECLINE_VSYS);
         };
         let filled = fill_descriptor(in text, in target);
@@ -3508,28 +3240,44 @@ fn refused_files(in answer: ChunkSeq[u64]) -> ExportFiles {
 }
 
 test {
-    fn library_source(in name: Str, in kind: Str, in link: Str) -> ForeignSource {
-        let mut text = text_of(in "sys library ");
-        text.extend(in name.as_bytes());
-        text.extend(
-            in " (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"".as_bytes()
+    use @vesper/vsys::{
+        LibraryResult,
+        add_function,
+        encode_or_refuse,
+        end_function,
+        new_library,
+        with_target,
+    };
+    use @vesper/vsys::lexer::VsysError;
+
+    // The descriptor of a library `name` of one function, linked `statically`
+    // or not to `link`, for x86-64 Linux.
+    fn library_source(in name: Str, statically: bool, in link: Str) -> ForeignSource {
+        let mut library = new_library(in name.as_bytes(), statically, in link.as_bytes());
+        handle Fail[VsysError] in {
+            add_function(inout library, in "tick".as_bytes(), in "".as_bytes(), false);
+            let word = text_of(in "u64");
+            end_function(inout library, in LibraryResult::LrWord(sink word), false);
+        } with {
+            return v => v,
+            raise(_error, _) => (),
+        };
+        let mut why = ChunkSeq::new[u8]();
+        let bytes = encode_or_refuse(sink library, inout why);
+        let filled = with_target(
+            in bytes.as_slice(),
+            in "x86_64-unknown-linux-gnu".as_bytes(),
+            in "sysv64".as_bytes(),
         );
-        text.extend(in kind.as_bytes());
-        text.extend(in "\", name = \"".as_bytes());
-        text.extend(in link.as_bytes());
-        text.extend(
-            in "\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { fn tick() -> ForeignVal[u64]; }"
-                .as_bytes()
-        );
-        foreign_source(tier_of(HANDLER_DIRECT), in text)
+        foreign_source(tier_of(HANDLER_DIRECT), in filled)
     }
 
     fn test_jit_encodes_checked_libraries_in_name_order() -> bool {
         let mut sources = ChunkSeq::new[ForeignSource]();
-        let mut second = library_source(in "Timer", in "dynamic", in "timer");
+        let mut second = library_source(in "Timer", false, in "timer");
         second.handler = TIER_ISOLATED;
         sources.push(sink second);
-        sources.push(library_source(in "Clock", in "dynamic", in "clock"));
+        sources.push(library_source(in "Clock", false, in "clock"));
         guard let Option::Some(imports) = foreign_read(in sources) else {
             return false;
         };
@@ -3558,14 +3306,8 @@ test {
         for i in 0..sources.len() {
             let index = wrapping_sub(wrapping_sub(sources.len(), 1), i);
             if let Option::Some(src) = sources.try_get(index) {
-                let descriptor = handle Fail[VsysError] in {
-                    parse_and_encode(in src.text.as_slice())
-                } with {
-                    return v => v,
-                    raise(_e, _k) => ChunkSeq::new[u8](),
-                };
                 expected.push(src.handler);
-                put_text_words(inout expected, in descriptor.as_slice());
+                put_text_words(inout expected, in src.descriptor.as_slice());
             }
         }
         for i in 0..expected.len() {
@@ -3587,10 +3329,10 @@ test {
         // Two mounted modules precede the graph's imports. Only one shares
         // the static link name provided by the package's objects.
         let mut sources = ChunkSeq::new[ForeignSource]();
-        sources.push(library_source(in "Alias", in "static", in "clock"));
-        sources.push(library_source(in "Other", in "static", in "other"));
-        sources.push(library_source(in "Clock", in "static", in "clock"));
-        sources.push(library_source(in "Dynamic", in "dynamic", in "clock"));
+        sources.push(library_source(in "Alias", true, in "clock"));
+        sources.push(library_source(in "Other", true, in "other"));
+        sources.push(library_source(in "Clock", true, in "clock"));
+        sources.push(library_source(in "Dynamic", false, in "clock"));
         let imports = static_imports(in packages.as_slice(), in sources.as_slice());
         let mut called = ChunkSeq::new[ChunkSeq[u8]]();
         called.push(text_of(in "Dynamic"));
