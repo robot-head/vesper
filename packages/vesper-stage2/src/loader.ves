@@ -3450,7 +3450,6 @@ copy struct PreludeMasks {
     options: u64,
     option_defs: u64,
     streams: u64,
-    stream_defs: u64,
     generators: bool,
     flags: u64,
 }
@@ -3464,7 +3463,6 @@ fn empty_prelude_masks() -> PreludeMasks {
         options: 0,
         option_defs: 0,
         streams: 0,
-        stream_defs: 0,
         generators: false,
         flags: 0,
     }
@@ -3478,7 +3476,6 @@ fn merge_preludes(inout all: PreludeMasks, part: PreludeMasks) {
     all.options = all.options | part.options;
     all.option_defs = all.option_defs | part.option_defs;
     all.streams = all.streams | part.streams;
-    all.stream_defs = all.stream_defs | part.stream_defs;
     all.generators = all.generators || part.generators;
     all.flags = all.flags | part.flags;
 }
@@ -3490,11 +3487,8 @@ const BEACON_USES: u64 = 31;
 const ATOMICS_USED: u64 = 64;
 const WORKERS_USED: u64 = 256;
 const SHARED_USED: u64 = 1024;
-const SHARED_DEFINED: u64 = 2048;
 const ATOMIC_BOX_USED: u64 = 4096;
-const ATOMIC_BOX_DEFINED: u64 = 8192;
 const APPEND_BUFFER_USED: u64 = 16384;
-const APPEND_BUFFER_DEFINED: u64 = 32768;
 
 // Parsing and walking a large module can exceed parallel_for's ordinary
 // scratch space. Give each parser its own arena and send larger inputs
@@ -3560,8 +3554,8 @@ fn scan_lexical_preludes(
         float_defs,
         options,
         option_defs,
-        streams,
-        stream_defs,
+        // A stream name this module declares means its own item.
+        streams: streams & ~stream_defs,
         generators,
         flags: schedule | flags | atomic,
     }
@@ -3722,6 +3716,8 @@ fn block_comment_end(in src: Slice[u8], pos: u64) -> u64 {
 fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u64) -> u64 {
     let mut after_decl = false;
     let mut atomic: u64 = 0;
+    // The prelude types this module declares, which it means by its own item.
+    let mut own_types: u64 = 0;
     let n = src.len();
     let mut pos: u64 = 0;
     let mut after_dot = false;
@@ -3767,30 +3763,24 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
                 atomic = atomic | ATOMICS_USED;
             }
             if b == b'A' && eq_bytes(in tok, in ATOMIC_BOX_TYPE_NAME.as_bytes()) {
-                atomic = atomic
-                    | (
-                        if after_decl {
-                            ATOMIC_BOX_DEFINED
-                        } else {
-                            ATOMIC_BOX_USED
-                        }
-                    );
+                if after_decl {
+                    own_types = own_types | ATOMIC_BOX_USED;
+                } else {
+                    atomic = atomic | ATOMIC_BOX_USED;
+                }
             }
             if b == b'A' && eq_bytes(in tok, in APPEND_BUFFER_TYPE_NAME.as_bytes()) {
-                atomic = atomic
-                    | (
-                        if after_decl {
-                            APPEND_BUFFER_DEFINED
-                        } else {
-                            APPEND_BUFFER_USED
-                        }
-                    );
+                if after_decl {
+                    own_types = own_types | APPEND_BUFFER_USED;
+                } else {
+                    atomic = atomic | APPEND_BUFFER_USED;
+                }
             }
             if b == b'S' && eq_bytes(in tok, in SHARED_TYPE_NAME.as_bytes()) {
                 // A bare `Shared` is often a user's own variant: the built-in
                 // type is named in a type (`Shared[..]`) or a path.
                 if after_decl {
-                    atomic = atomic | SHARED_DEFINED;
+                    own_types = own_types | SHARED_USED;
                 } else if pos < n {
                     let next = byte_at(in src, pos);
                     if next == b'[' || next == b':' {
@@ -3857,7 +3847,7 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
             header = 0;
         }
     }
-    atomic
+    atomic & ~own_types
 }
 
 // Whether the code after `pos` starts with a single `:` (a type
@@ -4049,15 +4039,14 @@ fn append_string_prelude(in mods: Slice[ModEntry], inout r#out: ChunkSeq[u8]) {
 }
 
 fn append_concurrency_preludes(flags: u64, inout r#out: ChunkSeq[u8]) {
-    let atomic_box = (flags & (ATOMIC_BOX_USED | ATOMIC_BOX_DEFINED)) == ATOMIC_BOX_USED;
-    let append_buffer = (flags & (APPEND_BUFFER_USED | APPEND_BUFFER_DEFINED))
-        == APPEND_BUFFER_USED;
+    let atomic_box = (flags & ATOMIC_BOX_USED) != 0;
+    let append_buffer = (flags & APPEND_BUFFER_USED) != 0;
     // The atomic box's operations take a `MemoryOrder`.
     if (flags & ATOMICS_USED) != 0 || atomic_box {
         r#out.extend(in atomics_source().as_bytes());
     }
     // The append buffer holds its elements in a `Shared`.
-    if (flags & SHARED_DEFINED) == 0 && ((flags & SHARED_USED) != 0 || append_buffer) {
+    if (flags & SHARED_USED) != 0 || append_buffer {
         r#out.extend(in shared_source().as_bytes());
     }
     if atomic_box {
@@ -4196,15 +4185,25 @@ fn append_streaming_declarations(
     }
 }
 
-fn append_streaming_prelude(masks: PreludeMasks, inout dst: ChunkSeq[u8]) -> bool {
-    let mentions = masks.streams;
-    let declares = masks.stream_defs;
+// The stream names the root module declares. Its items keep their plain
+// names, so the prelude leaves those names to them.
+fn root_stream_declarations(in mods: Slice[ModEntry]) -> u64 {
+    for m in mods {
+        if m.pkg == 0 && m.segs.is_empty() {
+            let (_, declares, _) = scan_streaming_names(in m.text.as_slice());
+            return declares;
+        }
+    }
+    0
+}
+
+fn append_streaming_prelude(masks: PreludeMasks, declares: u64, inout dst: ChunkSeq[u8]) -> bool {
     let implicit = if masks.generators {
         StreamingName::PullStream | StreamingName::EffectfulStream | StreamingName::FallibleStream
     } else {
         StreamingName::NoStreamName
     };
-    let wanted = (mentions & ~declares) | implicit;
+    let wanted = (masks.streams & ~declares) | implicit;
     if wanted == 0 {
         return false;
     }
@@ -5451,7 +5450,8 @@ fn finish_graph(
     append_concurrency_preludes(masks.flags, inout sp_src);
     append_option_methods(masks, inout sp_src, inout scratch);
     append_beacon_prelude(masks.flags, inout sp_src);
-    let streaming = append_streaming_prelude(masks, inout sp_src);
+    let root_streams = root_stream_declarations(in mods.as_slice());
+    let streaming = append_streaming_prelude(masks, root_streams, inout sp_src);
     share = share && !streaming;
     if with_builtins {
         append_builtin_prelude(scope, inout sp_src);
@@ -7162,7 +7162,6 @@ test {
         let text = "/* Stream Trace Atomic .unwrap_or() */ type Sink {} gen // comment\nfn items() {}";
         let masks = scan_lexical_preludes(in text.as_bytes(), 0, 0, 0);
         masks.streams == StreamingName::PullStream
-            && masks.stream_defs == StreamingName::StreamSink
             && masks.generators
             && masks.flags == wrapping_shl_u64(1, wrapping_u32(TRACE_SLOT))
             && masks.options == 0
