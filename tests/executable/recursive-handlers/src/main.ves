@@ -1,5 +1,6 @@
-// Recursive functions under handlers that resume last. The exit status is the
-// number of the first check that does not hold, or 0.
+// Recursive functions under handlers whose clauses resume last or never
+// resume. The exit status is the number of the first check that does not hold,
+// or 0.
 
 effect Tick {
     fn tick(v: u64) -> u64;
@@ -8,6 +9,15 @@ effect Tick {
 effect Note {
     fn note(v: u64) -> ();
     fn weigh() -> u64;
+}
+
+effect Stop {
+    fn stop(v: u64) -> Never;
+}
+
+effect Search {
+    fn found(v: u64) -> bool;
+    fn step(v: u64) -> u64;
 }
 
 copy struct Scale {
@@ -22,6 +32,7 @@ enum Tree {
 
 const TREE_DEPTH: u64 = 5;
 const TREE_ROUNDS: u64 = 50;
+const SEARCH_ROUNDS: u64 = 40;
 
 fn sum(n: u64) -> u64 eff [Tick] {
     if n == 0 {
@@ -84,6 +95,67 @@ fn leaves(sink tree: Tree) -> u64 eff [Tick] {
                 Box(right) => leaves(sink left) +% leaves(sink right),
             },
         },
+    }
+}
+
+fn descend(n: u64) -> u64 eff [Stop] {
+    if n == 0 {
+        Stop::stop(9)
+    } else {
+        n +% descend(n -% 1)
+    }
+}
+
+fn hunt(n: u64, goal: u64) -> u64 eff [Search] {
+    if n == goal {
+        if Search::found(n) { 1 } else { 2 }
+    } else if n == 0 {
+        0
+    } else {
+        let at = Search::step(n);
+        at +% hunt(n -% 1, goal)
+    }
+}
+
+fn odd_after(n: u64) -> u64 eff [Stop] {
+    if n == 0 {
+        Stop::stop(0)
+    } else {
+        even_after(n -% 1)
+    }
+}
+
+fn even_after(n: u64) -> u64 eff [Stop] {
+    if n == 0 {
+        Stop::stop(1)
+    } else {
+        odd_after(n -% 1)
+    }
+}
+
+fn search(sink tree: Tree, goal: u64) -> u64 eff [Stop] {
+    match tree {
+        Tree::Leaf(v) => {
+            if v == goal {
+                Stop::stop(v)
+            }
+            0
+        },
+        Tree::Node(a, b) => match a {
+            Box(left) => match b {
+                Box(right) => search(sink left, goal) +% search(sink right, goal),
+            },
+        },
+    }
+}
+
+fn numbered(depth: u64, id: u64) -> Tree eff [Alloc] {
+    if depth == 0 {
+        Tree::Leaf(id)
+    } else {
+        let left = numbered(depth -% 1, id *% 2);
+        let right = numbered(depth -% 1, id *% 2 +% 1);
+        Tree::Node(Box::new(sink left), Box::new(sink right))
     }
 }
 
@@ -202,6 +274,64 @@ fn owned_trees() -> bool eff [Alloc] {
     all == 4800
 }
 
+// The abort leaves every frame, and the return clause does not apply.
+fn abandons_the_recursion() -> bool {
+    let bonus: u64 = 100;
+    let got = handle Stop in {
+        descend(4)
+    } with {
+        return x => x +% 1000,
+        stop(v, _) => v +% bonus,
+    };
+    got == 109
+}
+
+fn aborts_or_returns(goal: u64) -> u64 {
+    let scale: u64 = 10;
+    handle Search in {
+        hunt(6, goal)
+    } with {
+        return x => x +% 1000,
+        found(v, _) => v *% 100,
+        step(v, k) => k(v *% scale),
+    }
+}
+
+fn mixes_clauses() -> bool {
+    aborts_or_returns(3) == 300 && aborts_or_returns(9) == 1210
+}
+
+// The handled body drops the recursion's value.
+fn drops_the_value(n: u64) -> u64 {
+    handle Stop in {
+        let _ = even_after(n);
+        7
+    } with {
+        return x => x,
+        stop(v, _) => v,
+    }
+}
+
+fn aborts_across_two_functions() -> bool {
+    drops_the_value(10) == 1 && drops_the_value(7) == 0
+}
+
+// The abort drops the trees the frames between still own.
+fn abandons_owned_trees() -> bool eff [Alloc] {
+    let mut all: u64 = 0;
+    for i in 0..SEARCH_ROUNDS {
+        let tree = numbered(TREE_DEPTH, 1);
+        let got = handle Stop in {
+            search(sink tree, 32 +% i)
+        } with {
+            return x => x,
+            stop(v, _) => v,
+        };
+        all = all +% got;
+    }
+    all == 1520
+}
+
 pub fn main() -> u64 eff [Alloc] {
     if !captured_scalar() {
         return 1;
@@ -226,6 +356,18 @@ pub fn main() -> u64 eff [Alloc] {
     }
     if !owned_trees() {
         return 8;
+    }
+    if !abandons_the_recursion() {
+        return 9;
+    }
+    if !mixes_clauses() {
+        return 10;
+    }
+    if !aborts_across_two_functions() {
+        return 11;
+    }
+    if !abandons_owned_trees() {
+        return 12;
     }
     0
 }
