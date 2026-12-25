@@ -32,6 +32,7 @@ use @vesper/check-data::names::{
     SEQUENCE_IS_EMPTY,
 };
 use @vesper/check-data::types::{
+    EffNode,
     RESULT_ARITY,
     RESULT_ERROR_ARG,
     RESULT_ERROR_CTOR,
@@ -9285,6 +9286,62 @@ fn region_record(in l: L, region_cap: u32) -> u32 {
         }
     }
     NONE32
+}
+
+// A native build has no value for a region, so a function that only carries
+// regions, naming none of their capabilities in its body, is compiled without
+// its `Region` effects. A function that does name one keeps them, and the
+// code generator refuses its calls. Runs after the effect rows are
+// normalized.
+pub fn erase_carried_regions(inout l: L) {
+    if !l.native_word_regions {
+        return;
+    }
+    let effects = ChunkSeq::new[EffNode]();
+    let arguments = ChunkSeq::new[u32]();
+    let empty = l.ctx.types.mk_row(in effects, in arguments, 0);
+    for fi in 0..l.ast.fns.len() {
+        match l.ast.fns.try_get(fi) {
+            Option::Some(f) => if carries_regions_only(in l, f) {
+                let mut carried = f;
+                carried.effects = empty;
+                carried.cap_count = 0;
+                let _set = l.ast.fns.try_set(fi, carried);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Whether `f` declares only `Region` effects, each with a capability that its
+// body does not name.
+fn carries_regions_only(in l: L, f: FnR) -> bool {
+    if f.cap_count == 0 || !f.has_body {
+        return false;
+    }
+    let row = l.ctx.types.row(f.effects);
+    if row.tail != 0 || w(row.n) != f.cap_count {
+        return false;
+    }
+    for i in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), i));
+        if !l.ctx.names.spells(effect.name, in REGION_EFFECT.as_bytes()) {
+            return false;
+        }
+    }
+    let body = l.ast.ex(f.body);
+    for i in 0..l.ast.exs.len() {
+        let e = l.ast.ex(i);
+        if e.kind != X_NAME || e.s0 < body.s0 || e.s1 > body.s1 {
+            continue;
+        }
+        for c in 0..f.cap_count {
+            if n32(e.a) == l.ast.cap(f.cap_start +% (c *% CAPABILITY_WORDS)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn is_region_box(in l: L, eff: u32, method: u32) -> bool {
