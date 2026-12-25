@@ -1,0 +1,455 @@
+// Translates verified `@vesper/optimize` rewrite certificates into `VRWC\x01`
+// chains and replays them through `@vesper/rewrite-cert` before an AST rewrite
+// is installed (manuscript §10.1, §10.5).
+
+use @vesper-std/sugar::guard;
+use @vesper/rewrite-cert::{
+    ArithOp,
+    IntRule,
+    IntWidth,
+    MAX_CERT_BYTES,
+    MAX_STEPS,
+    MAX_TERM_DEPTH,
+    cert_new,
+    push_checked,
+    push_const,
+    push_int_step,
+    push_var,
+    push_wrapping,
+    verify_certificates,
+};
+use self::input::{Cert, ProofRow, TermRow};
+
+const PROOF_TAG_RULE: u8 = 1;
+
+const TERM_TAG_CONST: u8 = 0;
+const TERM_TAG_INPUT: u8 = 1;
+const TERM_TAG_CHECKED: u8 = 2;
+const TERM_TAG_WRAPPING: u8 = 3;
+
+const KIND_U8: u8 = 0;
+const KIND_U32: u8 = 1;
+const KIND_U64: u8 = 2;
+const KIND_I64: u8 = 3;
+
+const OP_ADD: u8 = 0;
+const OP_SUB: u8 = 1;
+const OP_MUL: u8 = 2;
+
+const RULE_ADD_ZERO: u32 = 1;
+const RULE_ZERO_ADD: u32 = 2;
+const RULE_SUB_ZERO: u32 = 3;
+const RULE_MUL_ONE: u32 = 4;
+const RULE_ONE_MUL: u32 = 5;
+const RULE_MUL_ZERO_TOTAL: u32 = 6;
+const RULE_ZERO_MUL_TOTAL: u32 = 7;
+const RULE_SELF_SUB_TOTAL: u32 = 8;
+const RULE_W_ADD_ZERO: u32 = 9;
+const RULE_W_SUB_ZERO: u32 = 10;
+const RULE_W_MUL_ONE: u32 = 11;
+const RULE_W_ADD_COMM: u32 = 12;
+const RULE_W_MUL_COMM: u32 = 13;
+const RULE_W_ADD_ASSOC: u32 = 14;
+const RULE_W_MUL_ASSOC: u32 = 15;
+const RULE_W_ADD_CANCEL_TOTAL: u32 = 16;
+const RULE_W_MUL_ZERO_TOTAL: u32 = 17;
+const RULE_W_SELF_SUB_TOTAL: u32 = 18;
+const RULE_CHECKED_FOLD_ADD: u32 = 19;
+const RULE_CHECKED_FOLD_SUB: u32 = 20;
+const RULE_CHECKED_FOLD_MUL: u32 = 21;
+const RULE_WRAPPING_FOLD_ADD: u32 = 22;
+const RULE_WRAPPING_FOLD_SUB: u32 = 23;
+const RULE_WRAPPING_FOLD_MUL: u32 = 24;
+
+const HEADER_BYTES: u64 = 7;
+const CONST_STEP_BYTES: u64 = 17;
+const VAR_STEP_BYTES: u64 = 5;
+const BINARY_STEP_BYTES: u64 = 2;
+
+fn vrwc_width(kind: u8) -> Option[IntWidth] {
+    match kind {
+        KIND_U8 => Option::Some(IntWidth::CertU8),
+        KIND_U32 => Option::Some(IntWidth::CertU32),
+        KIND_U64 => Option::Some(IntWidth::CertU64),
+        KIND_I64 => Option::Some(IntWidth::CertI64),
+        _ => Option::None,
+    }
+}
+
+fn vrwc_op(op: u8) -> Option[ArithOp] {
+    match op {
+        OP_ADD => Option::Some(ArithOp::CertAdd),
+        OP_SUB => Option::Some(ArithOp::CertSub),
+        OP_MUL => Option::Some(ArithOp::CertMul),
+        _ => Option::None,
+    }
+}
+
+fn vrwc_rule(rule: u32) -> Option[IntRule] {
+    match rule {
+        RULE_ADD_ZERO => Option::Some(IntRule::AddZero),
+        RULE_ZERO_ADD => Option::Some(IntRule::ZeroAdd),
+        RULE_SUB_ZERO => Option::Some(IntRule::SubZero),
+        RULE_MUL_ONE => Option::Some(IntRule::MulOne),
+        RULE_ONE_MUL => Option::Some(IntRule::OneMul),
+        RULE_MUL_ZERO_TOTAL => Option::Some(IntRule::MulZeroTotal),
+        RULE_ZERO_MUL_TOTAL => Option::Some(IntRule::ZeroMulTotal),
+        RULE_SELF_SUB_TOTAL => Option::Some(IntRule::SelfSubTotal),
+        RULE_W_ADD_ZERO => Option::Some(IntRule::WAddZero),
+        RULE_W_SUB_ZERO => Option::Some(IntRule::WSubZero),
+        RULE_W_MUL_ONE => Option::Some(IntRule::WMulOne),
+        RULE_W_ADD_COMM => Option::Some(IntRule::WAddComm),
+        RULE_W_MUL_COMM => Option::Some(IntRule::WMulComm),
+        RULE_W_ADD_ASSOC => Option::Some(IntRule::WAddAssoc),
+        RULE_W_MUL_ASSOC => Option::Some(IntRule::WMulAssoc),
+        RULE_W_ADD_CANCEL_TOTAL => Option::Some(IntRule::WAddCancelTotal),
+        RULE_W_MUL_ZERO_TOTAL => Option::Some(IntRule::WMulZeroTotal),
+        RULE_W_SELF_SUB_TOTAL => Option::Some(IntRule::WSelfSubTotal),
+        RULE_CHECKED_FOLD_ADD | RULE_CHECKED_FOLD_SUB | RULE_CHECKED_FOLD_MUL =>
+            Option::Some(IntRule::CheckedConstFold),
+        RULE_WRAPPING_FOLD_ADD | RULE_WRAPPING_FOLD_SUB | RULE_WRAPPING_FOLD_MUL =>
+            Option::Some(IntRule::WrappingConstFold),
+        _ => Option::None,
+    }
+}
+
+fn vrwc_erased_term(step: ProofRow) -> Option[u32] {
+    match step.rule {
+        RULE_MUL_ZERO_TOTAL
+        | RULE_ZERO_MUL_TOTAL
+        | RULE_SELF_SUB_TOTAL
+        | RULE_W_MUL_ZERO_TOTAL
+        | RULE_W_SELF_SUB_TOTAL => Option::Some(step.b0),
+        RULE_W_ADD_CANCEL_TOTAL => Option::Some(step.b1),
+        _ => Option::None,
+    }
+}
+
+fn vrwc_term_depth(in terms: Slice[TermRow], id: u32, depth: u64) -> Option[u64] {
+    if depth > MAX_TERM_DEPTH {
+        return Option::None;
+    }
+    guard let Option::Some(term) = terms.try_get(widen_u64(id)) else {
+        return Option::None;
+    };
+    if term.tag == TERM_TAG_CONST || term.tag == TERM_TAG_INPUT {
+        return Option::Some(depth);
+    }
+    if term.tag != TERM_TAG_CHECKED && term.tag != TERM_TAG_WRAPPING {
+        return Option::None;
+    }
+    guard let Option::Some(left) = vrwc_term_depth(in terms, term.a, depth +% 1) else {
+        return Option::None;
+    };
+    guard let Option::Some(right) = vrwc_term_depth(in terms, term.b, depth +% 1) else {
+        return Option::None;
+    };
+    Option::Some(if left >= right { left } else { right })
+}
+
+fn vrwc_term_is_total(in terms: Slice[TermRow], id: u32, depth: u64) -> bool {
+    if depth > MAX_TERM_DEPTH {
+        return false;
+    }
+    guard let Option::Some(term) = terms.try_get(widen_u64(id)) else {
+        return false;
+    };
+    if term.tag == TERM_TAG_CONST || term.tag == TERM_TAG_INPUT {
+        return true;
+    }
+    if term.tag != TERM_TAG_WRAPPING {
+        return false;
+    }
+    vrwc_term_is_total(in terms, term.a, depth +% 1)
+        && vrwc_term_is_total(in terms, term.b, depth +% 1)
+}
+
+fn push_vrwc_term(
+    inout r#out: ChunkSeq[u8],
+    in terms: Slice[TermRow],
+    id: u32,
+    depth: u64,
+    byte_limit: u64,
+) -> bool {
+    if depth > MAX_TERM_DEPTH {
+        return false;
+    }
+    guard let Option::Some(term) = terms.try_get(widen_u64(id)) else {
+        return false;
+    };
+    if term.tag == TERM_TAG_CONST {
+        if r#out.len() > byte_limit || (byte_limit -% r#out.len()) < CONST_STEP_BYTES {
+            return false;
+        }
+        push_const(inout r#out, term.value);
+        return true;
+    }
+    if term.tag == TERM_TAG_INPUT {
+        if r#out.len() > byte_limit || (byte_limit -% r#out.len()) < VAR_STEP_BYTES {
+            return false;
+        }
+        push_var(inout r#out, term.a);
+        return true;
+    }
+    if term.tag != TERM_TAG_CHECKED && term.tag != TERM_TAG_WRAPPING {
+        return false;
+    }
+    guard let Option::Some(op) = vrwc_op(term.op) else {
+        return false;
+    };
+    if r#out.len() > byte_limit || (byte_limit -% r#out.len()) < BINARY_STEP_BYTES {
+        return false;
+    }
+    if term.tag == TERM_TAG_CHECKED {
+        push_checked(inout r#out, op);
+    } else {
+        push_wrapping(inout r#out, op);
+    }
+    push_vrwc_term(inout r#out, in terms, term.a, depth +% 1, byte_limit)
+        && push_vrwc_term(inout r#out, in terms, term.b, depth +% 1, byte_limit)
+}
+
+pub struct VrwcChain {
+    steps: u16,
+    body: ChunkSeq[u8],
+}
+
+pub fn vrwc_chain_new() -> VrwcChain {
+    VrwcChain { steps: 0, body: ChunkSeq::new[u8]() }
+}
+
+// Translates every rule step of a verified optimizer `Cert` that fits
+// `VRWC\x01`'s syntactic totality and size bounds into a bundle, replays it
+// with `@vesper/rewrite-cert`, and appends accepted steps to `chain`.
+pub fn emit_and_verify_cert(in cert: Cert, inout chain: VrwcChain) -> bool {
+    let terms = cert.terms.as_slice();
+    let mut local_steps: u16 = 0;
+    let mut local_body = ChunkSeq::new[u8]();
+    let max_body = MAX_CERT_BYTES -% HEADER_BYTES;
+    for i in 0..cert.proofs.len() {
+        if local_steps >= MAX_STEPS {
+            break;
+        }
+        guard let Option::Some(step) = cert.proofs.try_get(i) else {
+            return false;
+        };
+        if step.tag != PROOF_TAG_RULE {
+            continue;
+        }
+        guard let Option::Some(rule) = vrwc_rule(step.rule) else {
+            return false;
+        };
+        guard let Option::Some(from_term) = terms.try_get(widen_u64(step.from)) else {
+            return false;
+        };
+        guard let Option::Some(width) = vrwc_width(from_term.kind) else {
+            return false;
+        };
+        if vrwc_term_depth(in terms, step.from, 0).is_none()
+            || vrwc_term_depth(in terms, step.to, 0).is_none()
+        {
+            continue;
+        }
+        if let Option::Some(erased) = vrwc_erased_term(step) {
+            if !vrwc_term_is_total(in terms, erased, 0) {
+                if step.has_guard {
+                    continue;
+                }
+                return false;
+            }
+        }
+        if local_body.len() >= max_body {
+            break;
+        }
+        let step_limit = max_body -% local_body.len();
+        let mut step_bytes = ChunkSeq::new[u8]();
+        push_int_step(inout step_bytes, width, rule);
+        if !push_vrwc_term(inout step_bytes, in terms, step.from, 0, step_limit)
+            || !push_vrwc_term(inout step_bytes, in terms, step.to, 0, step_limit)
+        {
+            continue;
+        }
+        if step_bytes.len() > step_limit {
+            break;
+        }
+        local_body.extend(in step_bytes.as_slice());
+        local_steps = local_steps +% 1;
+    }
+    if local_steps == 0 {
+        return true;
+    }
+    let mut bundle = cert_new(local_steps);
+    bundle.extend(in local_body.as_slice());
+    match verify_certificates(in bundle.as_slice()) {
+        Result::Err(_) => return false,
+        Result::Ok(()) => {},
+    }
+    if widen_u64(chain.steps) +% widen_u64(local_steps) <= widen_u64(MAX_STEPS)
+        && chain.body.len() <= max_body
+        && local_body.len() <= (max_body -% chain.body.len())
+    {
+        chain.body.extend(in local_body.as_slice());
+        chain.steps = chain.steps +% local_steps;
+    }
+    true
+}
+
+// Serializes and replays the accumulated `VRWC\x01` chain. Returns an empty
+// sequence if no steps were recorded or if replay fails.
+pub fn vrwc_chain_finish(in chain: VrwcChain) -> ChunkSeq[u8] {
+    if chain.steps == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut r#out = cert_new(chain.steps);
+    r#out.extend(in chain.body.as_slice());
+    match verify_certificates(in r#out.as_slice()) {
+        Result::Ok(()) => r#out,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+test {
+    fn const_row(kind: u8, value: i128) -> TermRow {
+        TermRow { kind, tag: TERM_TAG_CONST, op: 0, value, a: 0, b: 0 }
+    }
+
+    fn var_row(kind: u8, id: u32) -> TermRow {
+        TermRow { kind, tag: TERM_TAG_INPUT, op: 0, value: 0, a: id, b: 0 }
+    }
+
+    fn bin_row(kind: u8, wrapping: bool, op: u8, a: u32, b: u32) -> TermRow {
+        TermRow {
+            kind,
+            tag: if wrapping {
+                TERM_TAG_WRAPPING
+            } else {
+                TERM_TAG_CHECKED
+            },
+            op,
+            value: 0,
+            a,
+            b,
+        }
+    }
+
+    fn rule_row(from: u32, to: u32, rule: u32, b0: u32, b1: u32, has_guard: bool) -> ProofRow {
+        ProofRow {
+            from,
+            to,
+            tag: PROOF_TAG_RULE,
+            rule,
+            b0,
+            b1,
+            b2: 0,
+            len: 0,
+            has_guard,
+            guard: 0,
+            p0: 0,
+            p1: 0,
+        }
+    }
+
+    fn cert_of(sink terms: ChunkSeq[TermRow], sink proofs: ChunkSeq[ProofRow]) -> Cert {
+        Cert {
+            schema_version: 1,
+            arithmetic_version: 1,
+            terms_cap: terms.len(),
+            proofs_cap: proofs.len(),
+            input: 0,
+            output: 0,
+            conclusion: 0,
+            terms,
+            proofs,
+        }
+    }
+
+    fn replay_ok(in chain: VrwcChain) -> bool {
+        let bytes = vrwc_chain_finish(in chain);
+        if bytes.is_empty() {
+            return false;
+        }
+        match verify_certificates(in bytes.as_slice()) {
+            Result::Ok(()) => true,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_emits_and_replays_valid_rule_chain() -> bool {
+        let mut terms = ChunkSeq::new[TermRow]();
+        let mut proofs = ChunkSeq::new[ProofRow]();
+        // 0: x, 1: y, 2: 0u64, 3: x + 0
+        terms.push(var_row(KIND_U64, 0));
+        terms.push(var_row(KIND_U64, 1));
+        terms.push(const_row(KIND_U64, 0));
+        terms.push(bin_row(KIND_U64, false, OP_ADD, 0, 2));
+        proofs.push(rule_row(3, 0, RULE_ADD_ZERO, 0, 0, false));
+        // 4: x +% y, 5: y +% x
+        terms.push(bin_row(KIND_U64, true, OP_ADD, 0, 1));
+        terms.push(bin_row(KIND_U64, true, OP_ADD, 1, 0));
+        proofs.push(rule_row(4, 5, RULE_W_ADD_COMM, 0, 1, false));
+        // 6: 2u64, 7: 3u64, 8: 2 + 3, 9: 5u64
+        terms.push(const_row(KIND_U64, 2));
+        terms.push(const_row(KIND_U64, 3));
+        terms.push(bin_row(KIND_U64, false, OP_ADD, 6, 7));
+        terms.push(const_row(KIND_U64, 5));
+        proofs.push(rule_row(8, 9, RULE_CHECKED_FOLD_ADD, 6, 7, false));
+        // 10: 200u8, 11: 100u8, 12: 200 +% 100, 13: 44u8
+        terms.push(const_row(KIND_U8, 200));
+        terms.push(const_row(KIND_U8, 100));
+        terms.push(bin_row(KIND_U8, true, OP_ADD, 10, 11));
+        terms.push(const_row(KIND_U8, 44));
+        proofs.push(rule_row(12, 13, RULE_WRAPPING_FOLD_ADD, 10, 11, false));
+        // 14: 1u64, 15: x +% 1, 16: (x +% 1) * 0
+        terms.push(const_row(KIND_U64, 1));
+        terms.push(bin_row(KIND_U64, true, OP_ADD, 0, 14));
+        terms.push(bin_row(KIND_U64, false, OP_MUL, 15, 2));
+        proofs.push(rule_row(16, 2, RULE_MUL_ZERO_TOTAL, 15, 0, false));
+        let cert = cert_of(sink terms, sink proofs);
+        let mut chain = vrwc_chain_new();
+        emit_and_verify_cert(in cert, inout chain) && chain.steps == 5 && replay_ok(in chain)
+    }
+
+    fn test_refuses_tampered_rules() -> bool {
+        let mut bad_fold_terms = ChunkSeq::new[TermRow]();
+        let mut bad_fold_proofs = ChunkSeq::new[ProofRow]();
+        bad_fold_terms.push(const_row(KIND_U64, 2));
+        bad_fold_terms.push(const_row(KIND_U64, 3));
+        bad_fold_terms.push(bin_row(KIND_U64, false, OP_ADD, 0, 1));
+        bad_fold_terms.push(const_row(KIND_U64, 6));
+        bad_fold_proofs.push(rule_row(2, 3, RULE_CHECKED_FOLD_ADD, 0, 1, false));
+        let bad_fold = cert_of(sink bad_fold_terms, sink bad_fold_proofs);
+
+        let mut bad_add_terms = ChunkSeq::new[TermRow]();
+        let mut bad_add_proofs = ChunkSeq::new[ProofRow]();
+        bad_add_terms.push(var_row(KIND_U64, 0));
+        bad_add_terms.push(const_row(KIND_U64, 1));
+        bad_add_terms.push(bin_row(KIND_U64, false, OP_ADD, 0, 1));
+        bad_add_proofs.push(rule_row(2, 0, RULE_ADD_ZERO, 0, 0, false));
+        let bad_add = cert_of(sink bad_add_terms, sink bad_add_proofs);
+
+        let mut chain1 = vrwc_chain_new();
+        let mut chain2 = vrwc_chain_new();
+        !emit_and_verify_cert(in bad_fold, inout chain1)
+            && !emit_and_verify_cert(in bad_add, inout chain2)
+            && chain1.steps == 0
+            && chain2.steps == 0
+    }
+
+    fn test_skips_guarded_non_total_erased_term() -> bool {
+        let mut terms = ChunkSeq::new[TermRow]();
+        let mut proofs = ChunkSeq::new[ProofRow]();
+        // 0: x, 1: 1u64, 2: 0u64, 3: x + 1, 4: (x + 1) * 0 (guarded)
+        terms.push(var_row(KIND_U64, 0));
+        terms.push(const_row(KIND_U64, 1));
+        terms.push(const_row(KIND_U64, 0));
+        terms.push(bin_row(KIND_U64, false, OP_ADD, 0, 1));
+        terms.push(bin_row(KIND_U64, false, OP_MUL, 3, 2));
+        proofs.push(rule_row(4, 2, RULE_MUL_ZERO_TOTAL, 3, 0, true));
+        // 5: x + 0 => x (valid step in same cert)
+        terms.push(bin_row(KIND_U64, false, OP_ADD, 0, 2));
+        proofs.push(rule_row(5, 0, RULE_ADD_ZERO, 0, 0, false));
+        let cert = cert_of(sink terms, sink proofs);
+        let mut chain = vrwc_chain_new();
+        emit_and_verify_cert(in cert, inout chain) && chain.steps == 1 && replay_ok(in chain)
+    }
+}
