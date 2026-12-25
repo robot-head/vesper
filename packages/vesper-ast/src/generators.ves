@@ -7288,7 +7288,83 @@ fn load_oracle(inout l: L, in oracle: GeneratorOracle) {
 // Lower every deferred shell of `ast` with the types the probe pass found.
 // The failure text is empty when every shell lowered.
 pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
+    lower_shell_set(sink ast, in oracle, false)
+}
+
+// `lower_deferred_generators` of only the shells that call no other waiting
+// one. The probe pass types a call of a shell as the item it yields, so a
+// shell calling one is left for a later pass over the lowered module.
+pub fn lower_ready_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
+    lower_shell_set(sink ast, in oracle, true)
+}
+
+// Which of `shells` call no other shell that is still waiting, by name. When
+// each waits on another, all of them.
+fn ready_shells(in ast: Ast, in shells: ChunkSeq[GeneratorShell]) -> ChunkSeq[bool] {
+    let mut ready = ChunkSeq::new[bool]();
+    let mut any = false;
+    for i in 0..shells.len() {
+        let free = match shells.try_get(i) {
+            Option::Some(shell) =>
+                shell.mode != PUSH_AST_MODE && !calls_shell(in ast, shell, in shells),
+            Option::None => false,
+        };
+        any = any || free;
+        ready.push(free);
+    }
+    if !any {
+        ready.truncate(0);
+        ready.resize(shells.len(), true);
+    }
+    ready
+}
+
+fn shell_name(in ast: Ast, id: u32) -> u32 {
+    match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) => f.name,
+        Option::None => none(),
+    }
+}
+
+fn calls_shell(in ast: Ast, shell: GeneratorShell, in shells: ChunkSeq[GeneratorShell]) -> bool {
+    for id in shell.first..shell.end {
+        let x = expr_at(in ast, n32(id));
+        if x.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, x.a);
+        let name = if callee.kind == EX_NAME {
+            callee.a
+        } else if callee.kind == EX_FIELD {
+            callee.b
+        } else {
+            none()
+        };
+        for i in 0..shells.len() {
+            if let Option::Some(other) = shells.try_get(i) {
+                if other.id != shell.id
+                    && other.mode != PUSH_AST_MODE
+                    && shell_name(in ast, other.id) == name
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn lower_shell_set(
+    sink ast: Ast,
+    in oracle: GeneratorOracle,
+    only_ready: bool,
+) -> (Ast, ChunkSeq[u8]) {
     let shells = generator_shells(in ast);
+    let ready = if only_ready {
+        ready_shells(in ast, in shells)
+    } else {
+        ChunkSeq::new[bool]()
+    };
     let mut l = l_for_assembled(sink ast);
     let mut failure = ChunkSeq::new[u8]();
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
@@ -7304,7 +7380,7 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             Option::Some(shell) => shell,
             Option::None => continue,
         };
-        if shell.mode == PUSH_AST_MODE {
+        if shell.mode == PUSH_AST_MODE || !ready.try_get(i).unwrap_or(true) {
             continue;
         }
         let mut constructor = fn_at(in l, shell.id);
