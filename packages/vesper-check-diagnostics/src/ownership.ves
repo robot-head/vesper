@@ -44,6 +44,7 @@ use @vesper/check-core-typing::methods::{
     AS_SLICE_MUT,
     borrows_source_operand,
     builtin_receiver_pass,
+    element_loop,
     inherent_index,
     is_method,
     is_seq,
@@ -101,6 +102,7 @@ use self::linear::{
     FINDING_LOAN,
     FINDING_LOOP_MOVE,
     FINDING_LOOP_PLACE,
+    FINDING_ELEMENT_LOOP,
     FINDING_MATCH_BORROW,
     FINDING_MOVED,
     FINDING_NESTED_LOAN,
@@ -4170,7 +4172,8 @@ fn shared_write(
             break;
         }
         // A scrutinee acquires its loan before the pattern lends it.
-        if ck.ex_kind(k) == E_MATCH && ck.ex_x(k) != place {
+        // The step of a `for p in inout s` loop holds the place for itself.
+        if ck.ex_kind(k) == E_MATCH && ck.ex_x(k) != place && !element_loop(in ck, ck.ex(k)) {
             return false;
         }
     }
@@ -4259,7 +4262,7 @@ fn shared_receiver_write(
         return param_pass(in ck, method, 0) == P_INOUT
             && shared_write(in ck, in user, callee.x, false, inout found);
     }
-    if !is_seq_or_slice(in ck, ty) {
+    if !is_seq_or_slice(in ck, ty) && ck.ctx.types.node(ty).kind != TyKind::Tuple {
         return false;
     }
     let mutable_view = (is_method(in ck, callee.y, "try_get_mut")
@@ -5066,6 +5069,68 @@ fn lends_elsewhere(in ck: Ck, in proj: Projections, pi: u64, place: u32) -> bool
         }
     }
     true
+}
+
+// Each use of the sequence or array a `for p in inout s` loop lends, in the
+// loop's body (E0301): the loop holds the place until it leaves.
+fn element_loop_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
+    let mut lent = take_vector[u32](inout ck.work.ids);
+    let mut path = take_vector[u32](inout ck.work.ids);
+    for i in 0..ck.exs.len() {
+        let step = ck.ex(wrapping_u32(i));
+        if step.kind != E_MATCH || !element_loop(in ck, step) {
+            continue;
+        }
+        let place = ck.ex(ck.ex(step.x).x).x;
+        let root = @vesper/check-core-typing::opfacts::place_root(in ck, place);
+        if root == NONE32 {
+            continue;
+        }
+        let site = root_site(in ck, place);
+        let whole = ck.ex(place);
+        let body = ck.ex(ck.arm(widen_u64(step.a)).body);
+        lent.clear();
+        place_of(in ck, place, inout lent);
+        let mut inside = ck.inside(body.start, body.end);
+        while let Option::Some(k) = ck.step_inside(inout inside) {
+            let used = wrapping_u32(k);
+            let name = ck.ex(used);
+            if name.kind != E_NAME
+                || name.y != 0
+                || name.x != root
+                || name.start < body.start
+                || name.end > body.end
+            {
+                continue;
+            }
+            // A binding of the same name declared in the body is another place.
+            let used_site = root_site(in ck, used);
+            if site != NONE64 && used_site != NONE64 && used_site != site {
+                continue;
+            }
+            let at = mention_place(in ck, used);
+            path.clear();
+            place_of(in ck, at, inout path);
+            // A disjoint field of the binding is no access of the place.
+            if !paths_overlap(in path, in lent) {
+                continue;
+            }
+            let span = ck.ex(at);
+            found.push(FailUnwind {
+                kind: FINDING_ELEMENT_LOOP,
+                effect: place,
+                start: span.start,
+                end: span.end,
+                name: at,
+                binding_start: whole.start,
+                binding_end: whole.end,
+                use_start: whole.start,
+                use_end: whole.end,
+            });
+        }
+    }
+    return_vector[u32](inout ck.work.ids, sink lent);
+    return_vector[u32](inout ck.work.ids, sink path);
 }
 
 // The writes, `inout` loans and moves of a sequence place in the body of the
@@ -7381,8 +7446,14 @@ fn affine_findings(
 fn element_view_call(in ck: Ck, call: Ex) -> bool {
     let callee = ck.ex(call.x);
     let receiver_type = ex_type(in ck, callee.x);
-    if call.n != 1 || receiver_type == NONE32 || !is_seq_or_slice(in ck, receiver_type) {
+    if call.n != 1 || receiver_type == NONE32 {
         return false;
+    }
+    // An array lends an element only to a `for p in inout a` loop, which core
+    // typing types as `try_get_mut`.
+    if !is_seq_or_slice(in ck, receiver_type) {
+        return ck.ctx.types.node(receiver_type).kind == TyKind::Tuple
+            && is_method(in ck, callee.y, "try_get_mut");
     }
     // `try_get_mut` lends its sequence whatever the elements are; `try_get` only
     // for elements that are not copy (a copy element is read out of the place).
@@ -7425,6 +7496,7 @@ pub fn maybe_ownership_error(
     let mut reborrows = take_vector[u32](inout ck.work.ids);
     let mut outside = take_vector[u32](inout ck.work.ids);
     let spans = function_spans(in ck);
+    element_loop_findings(inout ck, inout unwinds);
     // Projections of parameters (E0300, E0304). The use maps are built once
     // for every projected parameter.
     let uses = name_uses(in ck);
@@ -8084,7 +8156,8 @@ pub fn maybe_ownership_error(
             let here = wrapping_u32(k);
             let m = ck.ex(here);
             k = ck.next_enclosing(k +% 1, wr.start, wr.end);
-            if m.kind != E_MATCH {
+            // `element_loop_findings` reports each use of a looped sequence.
+            if m.kind != E_MATCH || element_loop(in ck, m) {
                 continue;
             }
             // The scrutinee's own access precedes the borrow.
