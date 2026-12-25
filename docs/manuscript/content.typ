@@ -6686,7 +6686,7 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
 
 ==== Checks for Vesper's Own Forms <sec:vesper-lint-forms>
 
-Several rules also hold named checks for code that a form of the language writes more directly. A check marked `--fix` has a mechanical repair; the rest are advice. Each of these checks is opt-in except `work_before_cancel_check` and `unredacted_sensitive_value`, which have the severity of their rules.
+Several rules also hold named checks for code that a form of the language writes more directly. A check marked `--fix` has a mechanical repair, which `vesper lint --fix` applies to a single source file; the rest are advice. Each of these checks is opt-in except `work_before_cancel_check` and `unredacted_sensitive_value`, which have the severity of their rules.
 
 #figure(
   table(
@@ -6709,7 +6709,7 @@ Several rules also hold named checks for code that a form of the language writes
     [`L0103`],
     [`write_only_inout`],
     [A private function only writes an `inout` struct, so the parameter can be `out` and its callers need no placeholder value.],
-    [`--fix` in packages],
+    [advice],
     [`L0103`],
     [`colorless_callback`],
     [A callback parameter with no effect row is only called, so the function can take a row variable `[e: eff]`.],
@@ -6725,7 +6725,7 @@ Several rules also hold named checks for code that a form of the language writes
     [`L0503`],
     [`manual_any`, `manual_all`, `manual_max`, `unfolded_fmt_append`],
     [A search loop is `any{..}` or `all{..}`; a running maximum is `max{..}`; a run of writes to a new sequence is `fmt{ new; .. }`.],
-    [`--fix`],
+    [advice],
     [`L0606`],
     [`captured_handler_state`],
     [A handler clause assigns a captured local that `handle E state s = init` can hold.],
