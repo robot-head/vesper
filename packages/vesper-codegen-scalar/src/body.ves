@@ -827,6 +827,8 @@ const EXIT_OWNER_AT: u64 = 1;
 const BOX_NEW_LABEL: Str = "BoxNew";
 // A vtable stub's name starts `vtable$` (`dyn_trait::VTABLE_STUB`).
 const VTABLE_STUB: Str = "vtable$";
+// What separates a stub's name from the `self` type in a method's name.
+const VTABLE_SEPARATOR: u8 = b'$';
 // `fnv1a64` (src/native.rs) and the `|` between the vtable key's types.
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
@@ -1012,6 +1014,17 @@ pub const INST_CLOSURE_CALL: u64 = 143;
 // `INST_INDIRECT`: the number of closures, the result's lane, then each
 // closure's `INST_CLOSURE_CALL` words.
 pub const INST_DISPATCH: u64 = 163;
+// A call of a vtable stub expanded for a method's handled effect (§7.3).
+pub const INST_DYN_DISPATCH: u64 = 170;
+// How `INST_DYN_DISPATCH` binds a method's `self`: the address of the boxed
+// value, a copy of it in fresh storage, or the loaded scalar.
+const SELF_ADDRESS: u64 = 0;
+const SELF_COPY: u64 = 1;
+const SELF_VALUE: u64 = 2;
+// `SELF_VALUE` of a method that takes `self` `sink`.
+const SELF_TAKEN: u64 = 3;
+// A scalar lent `inout` in the box, which the method writes to.
+const SELF_LENT: u64 = 4;
 // A call that passes a function value to a function compiled to take one as a
 // record's address (`value_taking`). The words are a count, then for each such
 // argument its position, its value, what it names (`RECORD_CLOSURE` with the literal's
@@ -2567,25 +2580,255 @@ impl Gen {
             }
             kind = INST_DYN_BOX_NEW;
             extra.push(site);
-            extra.push(self.body_vtable_hash(inner, vty));
-            extra.push(self.body_debug_hash(vty));
-            let length_at = extra.len();
-            extra.push(0);
-            if type_needs_drop(inout self.ctx, vty) || contains_box(inout self.ctx, vty) {
-                // The helper owns the whole value, boxes included.
-                let owned = self.owned_boxes;
-                self.owned_boxes = true;
-                let mut tree_size: u64 = 0;
-                let built = self.body_fields_tree(vty, inout extra, inout tree_size);
-                self.owned_boxes = owned;
-                if !built {
-                    return false;
-                }
-                let length = extra.len() -% inc(length_at);
-                set(inout extra, length_at, length);
+            if !self.body_vtable_data(inner, vty, inout extra) {
+                return false;
             }
         }
         true
+    }
+
+    // What names and builds the vtable of self type `vty` behind `object`:
+    // the symbol's hash, the drop helper's, then the helper's drop tree after
+    // its length, 0 for a type that owns nothing.
+    fn body_vtable_data(inout self, object: u32, vty: u32, inout extra: ChunkSeq[u64]) -> bool {
+        extra.push(self.body_vtable_hash(object, vty));
+        extra.push(self.body_debug_hash(vty));
+        let length_at = extra.len();
+        extra.push(0);
+        if type_needs_drop(inout self.ctx, vty) || contains_box(inout self.ctx, vty) {
+            // The helper owns the whole value, boxes included.
+            let owned = self.owned_boxes;
+            self.owned_boxes = true;
+            let mut tree_size: u64 = 0;
+            let built = self.body_fields_tree(vty, inout extra, inout tree_size);
+            self.owned_boxes = owned;
+            if !built {
+                return false;
+            }
+            let length = extra.len() -% inc(length_at);
+            set(inout extra, length_at, length);
+        }
+        true
+    }
+
+    // Whether the instruction being planned is a stub call whose methods the
+    // body expands (`dyn_methods`).
+    fn body_dispatches(in self) -> bool {
+        !dyn_methods(in self.program, in self.ctx.names, in self.inline_by_name, self.site_inst)
+            .is_empty()
+    }
+
+    // The words of `INST_DYN_DISPATCH` after its header (§7.3): the call's
+    // slot, the local the receiver is read from again, the other arguments
+    // as `INST_INLINE_CALL` lends them, the result's lane, then for each
+    // method a record after its length: its call slot, how `self` binds,
+    // the value's store kind and size, the vtable a box holds for it
+    // (`body_vtable_data`), each parameter's name and its graph.
+    fn body_dyn_dispatch(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let methods = dyn_methods(
+            in self.program,
+            in self.ctx.names,
+            in self.inline_by_name,
+            self.site_inst,
+        );
+        let n = self.program.op(inc(i.a));
+        let lane = self.body_lane(i.ty);
+        if n == 0
+            || self.nested_depth >= INLINE_CALL_DEPTH
+            || lane == LANE_PRODUCT
+            || !self.body_inline_type(i.ty)
+        {
+            return false;
+        }
+        let first = add(i.a, CALL_ARGS);
+        let pass = self.program.op(first);
+        if !self.body_operand(in h, inc(first), inout ops) {
+            return false;
+        }
+        let receiver = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+        if !self.is_box(receiver) {
+            return false;
+        }
+        let object = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        if !self.body_is_object(object) {
+            return false;
+        }
+        extra.push(call);
+        builtin_calls.push(call);
+        // An `inout` receiver that names a whole local is read again at the
+        // call, as a call through the vtable reads it.
+        let root = self.program.op(add(first, CALL_ARG_ROOT_OFFSET));
+        let path = self.program.path(self.program.op(add(first, CALL_ARG_PATH_OFFSET)));
+        let mut reread = NONE64;
+        if root != 0 && path.n == 0 && pass == PASS_INOUT {
+            reread = self.body_local(in h, root -% 1);
+            if reread == NONE64 {
+                return false;
+            }
+        }
+        extra.push(reread);
+        extra.push(n -% 1);
+        for k in 1..n {
+            if !self.body_inout_arg(in h, i, k, inout ops, inout extra) {
+                return false;
+            }
+        }
+        extra.push(lane);
+        extra.push(methods.len());
+        let mut slot = self.handle_base;
+        for m in 0..methods.len() {
+            let fi = u64_at(in methods, m);
+            let f = self.program.function(fi);
+            let ch = self.body_header(f);
+            if !ch.plain
+                || n != ch.params.len()
+                || self.body_lane(ch.result) != lane
+                || u64_at(in ch.ppass, 0) != pass
+            {
+                return false;
+            }
+            for k in 1..n {
+                let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                let param_ty = n32(u64_at(in ch.pty, k));
+                if !self.body_expanded_arg(
+                    in h,
+                    at,
+                    u64_at(in ch.ppass, k),
+                    param_ty,
+                    false,
+                    true,
+                    false,
+                ) {
+                    return false;
+                }
+            }
+            let self_ty = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, 0)));
+            let self_lane = self.body_lane(self_ty);
+            let size = self.body_product_size(self_ty);
+            let mut mode = SELF_ADDRESS;
+            let mut store: u64 = 0;
+            if self_lane == LANE_PRODUCT {
+                if size == 0 || size % WORD_BYTES != 0 {
+                    return false;
+                }
+                store = add(STORE_AGGREGATE, size);
+                if pass == PASS_SINK {
+                    mode = SELF_COPY;
+                }
+            } else {
+                store = self.body_kind(self_ty);
+                if self_lane != LANE_I64 || store == NONE64 {
+                    return false;
+                }
+                // A write through the loan stores a whole word, which
+                // only a word-sized value has room for.
+                if pass == PASS_INOUT && size != WORD_BYTES {
+                    return false;
+                }
+                mode = if pass == PASS_SINK {
+                    SELF_TAKEN
+                } else if pass == PASS_INOUT {
+                    SELF_LENT
+                } else {
+                    SELF_VALUE
+                };
+            }
+            let length_at = extra.len();
+            extra.push(0);
+            extra.push(slot);
+            builtin_calls.push(slot);
+            extra.push(mode);
+            extra.push(store);
+            extra.push(size);
+            if !self.body_vtable_data(object, self_ty, inout extra) {
+                return false;
+            }
+            for k in 0..n {
+                extra.push(u64_at(in ch.params, k));
+            }
+            // The method's graph binds no function values.
+            let mut env: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut records = ChunkSeq::new[u64]();
+            let mut taken = ChunkSeq::new[u64]();
+            swap(inout env, inout self.fn_env);
+            swap(inout records, inout self.record_names);
+            swap(inout taken, inout self.taken_names);
+            let outer_scope = self.scope_fn;
+            let outer_base = self.scope_base;
+            self.scope_fn = fi;
+            self.scope_base = self.hstack.len();
+            let count = self.graph_call_count(fi);
+            let planned = self.body_nested(fi, inc(slot), in h, inout builtin_calls, inout extra);
+            self.scope_fn = outer_scope;
+            self.scope_base = outer_base;
+            swap(inout taken, inout self.taken_names);
+            swap(inout records, inout self.record_names);
+            swap(inout env, inout self.fn_env);
+            if !planned {
+                return false;
+            }
+            let length = extra.len() -% inc(length_at);
+            set(inout extra, length_at, length);
+            slot = add(inc(slot), count);
+        }
+        true
+    }
+
+    // Whether an argument at `at` of a call that expands its callee can bind
+    // the parameter of pass `param_pass` and type `param_ty`, other than a
+    // function value: the flags say what the callee is expanded for.
+    fn body_expanded_arg(
+        inout self,
+        in h: Header,
+        at: u64,
+        param_pass: u64,
+        param_ty: u32,
+        worker: bool,
+        handler_inline: bool,
+        fn_inline: bool,
+    ) -> bool {
+        let pass = self.program.op(at);
+        let param_def = default_type(inout self.ctx.types, param_ty);
+        // The data a worker loop or handled effect helper hands on stays
+        // in the caller's storage and is passed by address (#7144).
+        let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
+            && param_pass == pass
+            && (self.body_inline_type(param_ty)
+                || ((worker || handler_inline || fn_inline)
+                    && pass == PASS_IN
+                    && self.body_lane(param_ty) == LANE_PRODUCT)
+                || ((handler_inline || fn_inline)
+                    && pass == PASS_SINK
+                    && self.body_lane(param_def) == LANE_PRODUCT)
+                || ((handler_inline || fn_inline)
+                    && (self.is_shared(param_def) || self.body_is_sequence(param_def))));
+        let scalar_inout = pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.inline_scalar_loan(in h, at, param_def);
+        let slice_inout = pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.body_is_slice(param_def);
+        // The `inout` sequence of a callee expanded for its handler effects or
+        // its function parameter is the caller's local.
+        let sequence_inout = (handler_inline || fn_inline)
+            && pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.body_is_sequence(param_def)
+            && self.inline_whole_local(in h, at);
+        let product_inout = (self.session_active || handler_inline || fn_inline)
+            && pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.body_lane(param_def) == LANE_PRODUCT;
+        let slice_in = pass == PASS_IN && param_pass == PASS_IN && self.body_is_slice(param_def);
+        scalar_in || scalar_inout || slice_inout || sequence_inout || product_inout || slice_in
     }
 
     // Whether `t`, defaulted, is the object type `dyn T`.
@@ -3120,39 +3363,6 @@ impl Gen {
             let param_pass = u64_at(in ch.ppass, k);
             let param_ty = n32(u64_at(in ch.pty, k));
             let param_def = default_type(inout self.ctx.types, param_ty);
-            // The data a worker loop or handled effect helper hands on stays
-            // in the caller's storage and is passed by address (#7144).
-            let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
-                && param_pass == pass
-                && (self.body_inline_type(param_ty)
-                    || ((worker || handler_inline || fn_inline)
-                        && pass == PASS_IN
-                        && self.body_lane(param_ty) == LANE_PRODUCT)
-                    || ((handler_inline || fn_inline)
-                        && pass == PASS_SINK
-                        && self.body_lane(param_def) == LANE_PRODUCT)
-                    || ((handler_inline || fn_inline)
-                        && (self.is_shared(param_def) || self.body_is_sequence(param_def))));
-            let scalar_inout = pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.inline_scalar_loan(in h, at, param_def);
-            let slice_inout = pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.body_is_slice(param_def);
-            // The `inout` sequence of a callee expanded for its handler effects or
-            // its function parameter is the caller's local.
-            let sequence_inout = (handler_inline || fn_inline)
-                && pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.body_is_sequence(param_def)
-                && self.inline_whole_local(in h, at);
-            let product_inout = (self.session_active || handler_inline || fn_inline)
-                && pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.body_lane(param_def) == LANE_PRODUCT;
-            let slice_in = pass == PASS_IN
-                && param_pass == PASS_IN
-                && self.body_is_slice(param_def);
             // A function value taken `in` that the call names statically is
             // bound to its tag.
             let function_in = (pass == PASS_IN || pass == PASS_SINK)
@@ -3170,13 +3380,16 @@ impl Gen {
             if function_in {
                 has_function = true;
             }
-            if !scalar_in
-                && !scalar_inout
-                && !slice_inout
-                && !sequence_inout
-                && !product_inout
-                && !slice_in
-                && !function_in
+            if !function_in
+                && !self.body_expanded_arg(
+                    in h,
+                    at,
+                    param_pass,
+                    param_ty,
+                    worker,
+                    handler_inline,
+                    fn_inline,
+                )
             {
                 return false;
             }
@@ -4502,6 +4715,17 @@ impl Gen {
             i = add(add(i, 6), nproj);
         }
         self.program.op(add(i, 2))
+    }
+
+    // A method of the vtable stub `stub`, as a function index, or `NONE64`
+    // for a program that boxes no type behind it.
+    fn body_dyn_method(in self, stub: u32) -> u64 {
+        let methods = stub_methods(in self.program, in self.ctx.names, stub);
+        if methods.is_empty() {
+            NONE64
+        } else {
+            u64_at(in methods, 0)
+        }
     }
 
     // Callee summary (`plain`, `result`, `fails`) without reading `nv`/`nl`.
@@ -8495,6 +8719,20 @@ impl Gen {
             if !self.body_resume(in h, i, inout ops, inout extra) {
                 return false;
             }
+        } else if i.op == Op::Call && self.body_dispatches() {
+            kind = INST_DYN_DISPATCH;
+            if kept != 0
+                || !self.body_dyn_dispatch(
+                    in h,
+                    i,
+                    call,
+                    inout builtin_calls,
+                    inout ops,
+                    inout extra,
+                )
+            {
+                return false;
+            }
         } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_INLINE_CALL;
             let callee = self.inline_callee(n32(self.program.op(i.a)));
@@ -8646,8 +8884,14 @@ impl Gen {
                     ops.truncate(before);
                     // Part 6b: a direct call (`Codegen::plain_call`); a
                     // `fail_only` callee's failures raised again (#2425).
+                    // A call through a vtable stub (#3987) has no graph of
+                    // its own: a method a slot holds has its effects.
+                    let dyn_stub = self.ctx.names
+                        .has_prefix(n32(self.program.op(i.a)), in VTABLE_STUB.as_bytes());
                     let callee = if h.fails.is_empty() && self.hstack.is_empty() {
                         NONE64
+                    } else if dyn_stub {
+                        self.body_dyn_method(n32(self.program.op(i.a)))
                     } else {
                         self.body_function(n32(self.program.op(i.a)))
                     };
@@ -8679,10 +8923,8 @@ impl Gen {
                     // receiver as the block, `inout` or not: the arguments
                     // are plain operands, and the scalar result's lane
                     // follows the size word.
-                    let dyn_stub = self.ctx.names
-                        .has_prefix(n32(self.program.op(i.a)), in VTABLE_STUB.as_bytes());
                     if dyn_stub
-                        && (kind != INST_CALL
+                        && ((kind != INST_CALL && kind != INST_FAIL_CALL)
                             || self.body_lane(i.ty) == LANE_PRODUCT
                             || self.body_kind(i.ty) != 0)
                     {
@@ -8881,6 +9123,7 @@ impl Gen {
                 && kind != INST_CLOSURE_CALL
                 && kind != INST_VALUE_CALL
                 && kind != INST_DISPATCH
+                && kind != INST_DYN_DISPATCH
                 && kind != INST_ATOMIC
                 && kind != INST_SHARED
                 && kind != INST_HOLE
@@ -13678,87 +13921,102 @@ impl Gen {
     ) -> bool {
         extra.push(n);
         for k in 0..n {
-            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-            let pass = self.program.op(at);
-            // A scalar handed on `sink` (#2962) is an operand, as an `in`
-            // one is.
-            if pass == PASS_IN || pass == PASS_SINK {
+            if !self.body_inout_arg(in h, i, k, inout ops, inout extra) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Argument `k` of a call as it lends it: its tag and words.
+    fn body_inout_arg(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        k: u64,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+        let pass = self.program.op(at);
+        // A scalar handed on `sink` (#2962) is an operand, as an `in`
+        // one is.
+        if pass == PASS_IN || pass == PASS_SINK {
+            if !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+            let arg_ty = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
+            // A struct handed on `sink` is passed from a copy in fresh
+            // storage, as `call_function_into` reads the argument's
+            // `ir_temp` (`expr`).
+            if pass == PASS_SINK && self.body_lane(arg_ty) == LANE_PRODUCT {
+                let copied = self.body_product_size(arg_ty);
+                if copied == 0 || copied % WORD_BYTES != 0 {
+                    return false;
+                }
+                extra.push(ARG_COPY);
+                extra.push(copied);
+                return true;
+            }
+            let read = self.body_kind(arg_ty);
+            if read == NONE64 {
+                return false;
+            }
+            extra.push(ARG_IN);
+            extra.push(read);
+        } else if pass == PASS_INOUT {
+            let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+            let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
+            if root == 0 {
                 if !self.body_operand(in h, inc(at), inout ops) {
                     return false;
                 }
-                let arg_ty = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
-                // A struct handed on `sink` is passed from a copy in fresh
-                // storage, as `call_function_into` reads the argument's
-                // `ir_temp` (`expr`).
-                if pass == PASS_SINK && self.body_lane(arg_ty) == LANE_PRODUCT {
-                    let copied = self.body_product_size(arg_ty);
-                    if copied == 0 || copied % WORD_BYTES != 0 {
-                        return false;
-                    }
-                    extra.push(ARG_COPY);
-                    extra.push(copied);
-                    continue;
-                }
-                let read = self.body_kind(arg_ty);
-                if read == NONE64 {
+                let view = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
+                let view_ty = default_type(inout self.ctx.types, view);
+                let copied = self.body_product_size(view_ty);
+                if !self.body_is_slice(view_ty) || copied == 0 || copied % WORD_BYTES != 0 {
                     return false;
                 }
-                extra.push(ARG_IN);
-                extra.push(read);
-            } else if pass == PASS_INOUT {
-                let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
-                let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
-                if root == 0 {
-                    if !self.body_operand(in h, inc(at), inout ops) {
-                        return false;
-                    }
-                    let view = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
-                    let view_ty = default_type(inout self.ctx.types, view);
-                    let copied = self.body_product_size(view_ty);
-                    if !self.body_is_slice(view_ty) || copied == 0 || copied % WORD_BYTES != 0 {
-                        return false;
-                    }
-                    extra.push(ARG_COPY);
-                    extra.push(copied);
-                    continue;
-                }
-                let l = self.body_local(in h, root -% 1);
-                if l == NONE64 {
-                    return false;
-                }
-                let local_ty = self.body_local_type(in h, l);
-                let lane = self.body_lane(local_ty);
-                if lane == LANE_PRODUCT {
-                    // A struct or slice place lent its address (#2829):
-                    // `Codegen::address` of the place again.
-                    let path_id = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
-                    // A slice view passes a fresh copy of its header
-                    // (`call_function_into`'s `expr` of the local).
-                    let copied = if self.body_is_slice(local_ty) {
-                        self.body_product_size(local_ty)
-                    } else {
-                        0
-                    };
-                    if self.body_is_slice(local_ty) && (path.n != 0 || copied % WORD_BYTES != 0) {
-                        return false;
-                    }
-                    extra.push(ARG_PLACE);
-                    extra.push(l);
-                    extra.push(copied);
-                    if !self.body_path_offsets(local_ty, path_id, inout extra) {
-                        return false;
-                    }
-                    continue;
-                }
-                if path.n != 0 || lane == 0 {
-                    return false;
-                }
-                extra.push(ARG_INOUT);
-                extra.push(l);
-                extra.push(lane);
-            } else {
+                extra.push(ARG_COPY);
+                extra.push(copied);
+                return true;
+            }
+            let l = self.body_local(in h, root -% 1);
+            if l == NONE64 {
                 return false;
             }
+            let local_ty = self.body_local_type(in h, l);
+            let lane = self.body_lane(local_ty);
+            if lane == LANE_PRODUCT {
+                // A struct or slice place lent its address (#2829):
+                // `Codegen::address` of the place again.
+                let path_id = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
+                // A slice view passes a fresh copy of its header
+                // (`call_function_into`'s `expr` of the local).
+                let copied = if self.body_is_slice(local_ty) {
+                    self.body_product_size(local_ty)
+                } else {
+                    0
+                };
+                if self.body_is_slice(local_ty) && (path.n != 0 || copied % WORD_BYTES != 0) {
+                    return false;
+                }
+                extra.push(ARG_PLACE);
+                extra.push(l);
+                extra.push(copied);
+                if !self.body_path_offsets(local_ty, path_id, inout extra) {
+                    return false;
+                }
+                return true;
+            }
+            if path.n != 0 || lane == 0 {
+                return false;
+            }
+            extra.push(ARG_INOUT);
+            extra.push(l);
+            extra.push(lane);
+        } else {
+            return false;
         }
         true
     }
@@ -15080,6 +15338,57 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
         }
     }
     false
+}
+
+// Whether name `name` is `head`, then `separator`, then more.
+fn names_extend(in names: Names, name: u32, head: u32, separator: u8) -> bool {
+    let n = names.size(head);
+    if names.size(name) <= n || names.byte(name, n) != separator {
+        return false;
+    }
+    for i in 0..n {
+        if names.byte(name, i) != names.byte(head, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The methods a vtable stub named `stub` stands for, as function indexes in
+// program order: each is named by the stub and then its `self` type.
+fn stub_methods(in program: Program, in names: Names, stub: u32) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if names.has_prefix(stub, in VTABLE_STUB.as_bytes()) {
+        for k in 0..program.fn_count() {
+            if names_extend(in names, program.function(k).name, stub, VTABLE_SEPARATOR) {
+                found.push(k);
+            }
+        }
+    }
+    found
+}
+
+// The methods the call `x` may run when the body expands them where it is
+// made, because one of them performs a handled effect (§7.3): the call then
+// compares the box's vtable with each one's. Empty for any other instruction.
+pub fn dyn_methods(
+    in program: Program,
+    in names: Names,
+    in rows: ChunkSeq[u64],
+    x: u64,
+) -> ChunkSeq[u64] {
+    let i = program.inst(x);
+    if i.op != Op::Call {
+        return ChunkSeq::new[u64]();
+    }
+    let found = stub_methods(in program, in names, n32(program.op(i.a)));
+    for k in 0..found.len() {
+        let name = program.function(u64_at(in found, k)).name;
+        if inline_callee_in(in rows, name) != NONE64 {
+            return found;
+        }
+    }
+    ChunkSeq::new[u64]()
 }
 
 // Read the effect row from the graph header without interning a type.
