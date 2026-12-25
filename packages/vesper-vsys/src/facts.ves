@@ -1,0 +1,315 @@
+// What a build reads back from a library's canonical descriptor: its name, how
+// it links, the types it declares and its functions. The fields are those
+// `finish_library` writes, in its order.
+const LENGTH_BYTES: u64 = 4;
+const BYTE_BITS: u32 = 8;
+// The schema, then the name.
+const FIELDS_BEFORE_NAME: u64 = 1;
+// The target, the ABI and the pointer layout, between the name and the link.
+const FIELDS_AFTER_NAME: u64 = 3;
+// How a value or a parameter is spelled: the tag, then this many fields.
+const NO_OPERANDS: u64 = 0;
+const ONE_OPERAND: u64 = 1;
+const TWO_OPERANDS: u64 = 2;
+const RANGE_OPERANDS: u64 = 3;
+
+pub struct DescriptorFunction {
+    pub name: ChunkSeq[u8],
+    // The symbol the function links to.
+    pub symbol: ChunkSeq[u8],
+    // The first parameter's name, and the handle its `NonNull` value or its
+    // handle type names: empty when there is none.
+    pub first_parameter: ChunkSeq[u8],
+    pub first_handle: ChunkSeq[u8],
+}
+
+pub struct DescriptorFacts {
+    pub name: ChunkSeq[u8],
+    // `static`, `dynamic` or `asm`.
+    pub link: ChunkSeq[u8],
+    pub link_name: ChunkSeq[u8],
+    // The names of the enums, wire structs and extern types, in that order.
+    pub types: ChunkSeq[ChunkSeq[u8]],
+    // The names of the extern types, and whether each is linear.
+    pub handles: ChunkSeq[ChunkSeq[u8]],
+    pub linear: ChunkSeq[bool],
+    // The names of the callback types.
+    pub callbacks: ChunkSeq[ChunkSeq[u8]],
+    // The functions, in descriptor order.
+    pub functions: ChunkSeq[DescriptorFunction],
+}
+
+struct Reader {
+    at: u64,
+    failed: bool,
+}
+
+copy struct Field {
+    start: u64,
+    end: u64,
+}
+
+fn length_at(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut length: u64 = 0;
+    for i in 0..LENGTH_BYTES {
+        let byte = widen_u64(bytes.try_get(at +% i).unwrap_or(0));
+        length = length | wrapping_shl_u64(byte, wrapping_u32(i) *% BYTE_BITS);
+    }
+    length
+}
+
+fn take(in bytes: Slice[u8], inout r: Reader) -> Field {
+    if r.failed || bytes.len() < LENGTH_BYTES || r.at > bytes.len() -% LENGTH_BYTES {
+        r.failed = true;
+        return Field { start: 0, end: 0 };
+    }
+    let start = r.at +% LENGTH_BYTES;
+    let length = length_at(in bytes, r.at);
+    if length > bytes.len() -% start {
+        r.failed = true;
+        return Field { start: 0, end: 0 };
+    }
+    r.at = start +% length;
+    Field { start, end: r.at }
+}
+
+fn skip(in bytes: Slice[u8], inout r: Reader, count: u64) {
+    for _ in 0..count {
+        let _ = take(in bytes, inout r);
+    }
+}
+
+fn is_text(in bytes: Slice[u8], field: Field, in text: Str) -> bool {
+    let found = bytes[field.start..field.end];
+    found.eq(in text.as_bytes())
+}
+
+fn owned(in bytes: Slice[u8], field: Field) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes[field.start..field.end]);
+    r#out
+}
+
+fn take_owned(in bytes: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+    let field = take(in bytes, inout r);
+    owned(in bytes, field)
+}
+
+// Consumes the next field when it is `tag`.
+fn eat(in bytes: Slice[u8], inout r: Reader, in tag: Str) -> bool {
+    let before = r.at;
+    let failed = r.failed;
+    let field = take(in bytes, inout r);
+    if !r.failed && is_text(in bytes, field, in tag) {
+        return true;
+    }
+    r.at = before;
+    r.failed = failed;
+    false
+}
+
+// A count of items that each take at least one field.
+fn take_count(in bytes: Slice[u8], inout r: Reader) -> u64 {
+    let field = take(in bytes, inout r);
+    let mut count: u64 = 0;
+    for i in 0..field.end -% field.start {
+        let byte = widen_u64(bytes.try_get(field.start +% i).unwrap_or(0));
+        count = count | wrapping_shl_u64(byte, wrapping_u32(i) *% BYTE_BITS);
+    }
+    if count > bytes.len() {
+        r.failed = true;
+        return 0;
+    }
+    count
+}
+
+// Skips a result or `value` type, returning the handle a `nonnull-handle` or
+// `handle` names.
+fn take_value(in bytes: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+    let tag = take(in bytes, inout r);
+    if is_text(in bytes, tag, in "nonnull-handle") || is_text(in bytes, tag, in "handle") {
+        return take_owned(in bytes, inout r);
+    }
+    let operands = if is_text(in bytes, tag, in "unit")
+        || is_text(in bytes, tag, in "bool-u8")
+        || is_text(in bytes, tag, in "nullable-cstr-copy")
+        || is_text(in bytes, tag, in "nullable-cwstr-copy")
+    {
+        NO_OPERANDS
+    } else if is_text(in bytes, tag, in "range") {
+        RANGE_OPERANDS
+    } else {
+        ONE_OPERAND
+    };
+    skip(in bytes, inout r, operands);
+    ChunkSeq::new[u8]()
+}
+
+// Skips a parameter's type, returning the handle it names.
+fn take_parameter(in bytes: Slice[u8], inout r: Reader) -> ChunkSeq[u8] {
+    let tag = take(in bytes, inout r);
+    if is_text(in bytes, tag, in "value") {
+        return take_value(in bytes, inout r);
+    }
+    if is_text(in bytes, tag, in "extern-handle") {
+        skip(in bytes, inout r, ONE_OPERAND);
+        return take_owned(in bytes, inout r);
+    }
+    if is_text(in bytes, tag, in "nocapture-cstr")
+        || is_text(in bytes, tag, in "nocapture-cwstr")
+        || is_text(in bytes, tag, in "nocapture-cstr-list")
+    {
+        return ChunkSeq::new[u8]();
+    }
+    if is_text(in bytes, tag, in "nocapture-slice") {
+        skip(in bytes, inout r, TWO_OPERANDS);
+    } else if is_text(in bytes, tag, in "nocapture-slice/2")
+        || is_text(in bytes, tag, in "nocapture-pointer")
+    {
+        // The access and nullability, then the pointee's kind and name.
+        skip(in bytes, inout r, TWO_OPERANDS);
+        skip(in bytes, inout r, TWO_OPERANDS);
+    } else {
+        // `nocapture-slice-data`, `callback-function` and `pinned-buffer`.
+        skip(in bytes, inout r, TWO_OPERANDS);
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn take_function(in bytes: Slice[u8], inout r: Reader) -> DescriptorFunction {
+    let name = take_owned(in bytes, inout r);
+    let mut first_parameter = ChunkSeq::new[u8]();
+    let mut first_handle = ChunkSeq::new[u8]();
+    let count = take_count(in bytes, inout r);
+    for i in 0..count {
+        let parameter = take_owned(in bytes, inout r);
+        let handle = take_parameter(in bytes, inout r);
+        if i == 0 {
+            first_parameter = parameter;
+            first_handle = handle;
+        }
+    }
+    let _ = take_value(in bytes, inout r);
+    if eat(in bytes, inout r, in "mapping/length-from") {
+        skip(in bytes, inout r, ONE_OPERAND);
+    }
+    let _ = eat(in bytes, inout r, in "errno/after-call");
+    if eat(in bytes, inout r, in "variadic/from") {
+        skip(in bytes, inout r, ONE_OPERAND);
+    }
+    let symbol = if eat(in bytes, inout r, in "link-name") {
+        take_owned(in bytes, inout r)
+    } else {
+        let mut own = ChunkSeq::new[u8]();
+        own.extend(in name.as_slice());
+        own
+    };
+    DescriptorFunction { name, symbol, first_parameter, first_handle }
+}
+
+// Skips the fields of one wire struct field after its name.
+fn skip_wire_field(in bytes: Slice[u8], inout r: Reader) {
+    let kind = take(in bytes, inout r);
+    // An integer's signedness, width and byte order; else one count or name.
+    let operands = if is_text(in bytes, kind, in "integer") {
+        RANGE_OPERANDS
+    } else {
+        ONE_OPERAND
+    };
+    skip(in bytes, inout r, operands);
+}
+
+// The facts of the canonical bytes `bytes`, or None when they are not a
+// descriptor.
+pub fn descriptor_facts(in bytes: Slice[u8]) -> Option[DescriptorFacts] {
+    let mut r = Reader { at: 0, failed: false };
+    skip(in bytes, inout r, FIELDS_BEFORE_NAME);
+    let name = take_owned(in bytes, inout r);
+    skip(in bytes, inout r, FIELDS_AFTER_NAME);
+    let link = take_owned(in bytes, inout r);
+    let link_name = take_owned(in bytes, inout r);
+    // The artifact digest.
+    skip(in bytes, inout r, ONE_OPERAND);
+    // The header, then the pkg-config name, each `none` or `some` and a name.
+    for _ in 0..TWO_OPERANDS {
+        if eat(in bytes, inout r, in "some") {
+            skip(in bytes, inout r, ONE_OPERAND);
+        } else {
+            let _ = eat(in bytes, inout r, in "none");
+        }
+    }
+    let mut types = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut handles = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut linear = ChunkSeq::new[bool]();
+    let mut callbacks = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut functions = ChunkSeq::new[DescriptorFunction]();
+    let enums = take_count(in bytes, inout r);
+    for _ in 0..enums {
+        types.push(take_owned(in bytes, inout r));
+        // The scalar.
+        skip(in bytes, inout r, ONE_OPERAND);
+        let variants = take_count(in bytes, inout r);
+        for _ in 0..variants {
+            skip(in bytes, inout r, TWO_OPERANDS);
+        }
+    }
+    let direct = take_count(in bytes, inout r);
+    for _ in 0..direct {
+        functions.push(take_function(in bytes, inout r));
+    }
+    if eat(in bytes, inout r, in "callbacks") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            let function = take_function(in bytes, inout r);
+            let mut callback = ChunkSeq::new[u8]();
+            callback.extend(in function.name.as_slice());
+            callbacks.push(sink callback);
+        }
+    }
+    if eat(in bytes, inout r, in "wire-structs") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            types.push(take_owned(in bytes, inout r));
+            // The size and alignment.
+            skip(in bytes, inout r, TWO_OPERANDS);
+            let fields = take_count(in bytes, inout r);
+            for _ in 0..fields {
+                // The field's name.
+                skip(in bytes, inout r, ONE_OPERAND);
+                skip_wire_field(in bytes, inout r);
+            }
+        }
+    }
+    if eat(in bytes, inout r, in "extern-types") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            let handle = take_owned(in bytes, inout r);
+            let mut kept = ChunkSeq::new[u8]();
+            kept.extend(in handle.as_slice());
+            types.push(sink kept);
+            handles.push(sink handle);
+            linear.push(eat(in bytes, inout r, in "linear"));
+            let _ = eat(in bytes, inout r, in "affine");
+        }
+        if eat(in bytes, inout r, in "drop-imports") {
+            skip(in bytes, inout r, count);
+        }
+        // One mapping for each extern type and each callback type.
+        if eat(in bytes, inout r, in "mappings") {
+            skip(in bytes, inout r, count +% callbacks.len());
+        }
+    }
+    if eat(in bytes, inout r, in "consts") {
+        let count = take_count(in bytes, inout r);
+        for _ in 0..count {
+            // The name, scalar and value.
+            skip(in bytes, inout r, RANGE_OPERANDS);
+        }
+    }
+    if r.failed || r.at != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(
+        DescriptorFacts { name, link, link_name, types, handles, linear, callbacks, functions },
+    )
+}
