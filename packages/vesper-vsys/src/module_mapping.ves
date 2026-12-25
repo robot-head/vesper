@@ -14,6 +14,19 @@ use self::module_library::{
     put_sentinel,
     sentinel_bits,
 };
+use self::{
+    Library,
+    LibraryAccess,
+    LibraryResult,
+    add_byte_mapping,
+    add_function,
+    add_handle,
+    add_handle_parameter,
+    add_slice_parameter,
+    add_value_parameter,
+    end_function,
+};
+use self::lexer::VsysError;
 use self::module_memory::{
     ADDRESS,
     ADD_32,
@@ -115,6 +128,153 @@ pub fn put_mapping_imports(inout text_out: ChunkSeq[u8]) {
         in "memcpy",
         in "mem_write__(to: u64, nocapture in from: CData[u8], size: u64)",
     );
+}
+
+// An import the accessors of a mapping use, of an address and `words` further
+// words, which returns a word.
+fn add_memory_import(inout library: Library, in link: Str, in name: Str, words: u64)
+    eff [Fail[VsysError]] {
+    add_function(inout library, in name.as_bytes(), in link.as_bytes(), false);
+    add_value_parameter(inout library, in "address".as_bytes(), in "u64".as_bytes());
+    if words == SWAP_WORDS {
+        add_value_parameter(inout library, in "expected".as_bytes(), in "u64".as_bytes());
+    }
+    if words != 0 {
+        add_value_parameter(inout library, in "value".as_bytes(), in "u64".as_bytes());
+    }
+    end_word_function(inout library);
+}
+
+fn end_word_function(inout library: Library) eff [Fail[VsysError]] {
+    let mut word = ChunkSeq::new[u8]();
+    word.extend(in "u64".as_bytes());
+    end_function(inout library, in LibraryResult::LrWord(word), false);
+}
+
+// The imports the accessors of every mapping of a module share
+// (`put_mapping_imports`).
+pub fn add_mapping_imports(inout library: Library) eff [Fail[VsysError]] {
+    add_memory_import(inout library, in LOAD_8, in "mem_load_u8__", 0);
+    add_memory_import(inout library, in LOAD_16, in "mem_load_u16__", 0);
+    add_memory_import(inout library, in LOAD_32, in "mem_load_u32__", 0);
+    add_memory_import(inout library, in LOAD_64, in "mem_load_u64__", 0);
+    add_memory_import(inout library, in STORE_8, in "mem_store_u8__", 1);
+    add_memory_import(inout library, in STORE_16, in "mem_store_u16__", 1);
+    add_memory_import(inout library, in STORE_32, in "mem_store_u32__", 1);
+    add_memory_import(inout library, in STORE_64, in "mem_store_u64__", 1);
+    add_memory_import(inout library, in SWAP_32, in "mem_cas_u32__", SWAP_WORDS);
+    add_memory_import(inout library, in SWAP_64, in "mem_cas_u64__", SWAP_WORDS);
+    add_memory_import(inout library, in ADD_32, in "mem_add_u32__", 1);
+    add_memory_import(inout library, in SUB_32, in "mem_sub_u32__", 1);
+    add_memory_import(inout library, in AND_32, in "mem_and_u32__", 1);
+    add_memory_import(inout library, in OR_32, in "mem_or_u32__", 1);
+    add_memory_import(inout library, in XOR_32, in "mem_xor_u32__", 1);
+    add_memory_import(inout library, in XCHG_32, in "mem_xchg_u32__", 1);
+    add_memory_import(inout library, in ADD_64, in "mem_add_u64__", 1);
+    add_memory_import(inout library, in SUB_64, in "mem_sub_u64__", 1);
+    add_memory_import(inout library, in AND_64, in "mem_and_u64__", 1);
+    add_memory_import(inout library, in OR_64, in "mem_or_u64__", 1);
+    add_memory_import(inout library, in XOR_64, in "mem_xor_u64__", 1);
+    add_memory_import(inout library, in XCHG_64, in "mem_xchg_u64__", 1);
+    add_function(inout library, in "mem_address__".as_bytes(), in ADDRESS.as_bytes(), false);
+    add_slice_parameter(inout library, in "data".as_bytes(), false, "u8", true);
+    end_word_function(inout library);
+    add_function(inout library, in "mem_read__".as_bytes(), in "memcpy".as_bytes(), false);
+    add_slice_parameter(inout library, in "to".as_bytes(), true, "u8", true);
+    add_value_parameter(inout library, in "from".as_bytes(), in "u64".as_bytes());
+    add_value_parameter(inout library, in "size".as_bytes(), in "u64".as_bytes());
+    end_word_function(inout library);
+    add_function(inout library, in "mem_write__".as_bytes(), in "memcpy".as_bytes(), false);
+    add_value_parameter(inout library, in "to".as_bytes(), in "u64".as_bytes());
+    add_slice_parameter(inout library, in "from".as_bytes(), false, "u8", true);
+    add_value_parameter(inout library, in "size".as_bytes(), in "u64".as_bytes());
+    end_word_function(inout library);
+}
+
+// The words a compare-and-swap takes after the address.
+const SWAP_WORDS: u64 = 2;
+
+// The name the library gives the view of the mapping at `item`.
+fn view_word(in ir: SysModuleIr, item: u64, in module: Slice[u8]) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    put_library_view_name(inout word, in ir, item, in module);
+    word
+}
+
+fn mapping_word(in prefix: Str, in ir: SysModuleIr, item: u64, in suffix: Str) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    word.extend(in prefix.as_bytes());
+    let name = resource_at(in ir, item).name;
+    word.extend(in ir.arena[name.start..name.end]);
+    word.extend(in suffix.as_bytes());
+    word
+}
+
+// The library's opaque type of the mapping at `item`, and the imports that make
+// one from its two words and read them (`put_mapping_carrier`).
+pub fn add_mapping_carrier(
+    inout library: Library,
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) eff [Fail[VsysError]] {
+    let mut handle = ChunkSeq::new[u8]();
+    put_handle_name(inout handle, in ir, item, in module);
+    let linear = resource_at(in ir, item).modality.linear;
+    add_handle(inout library, in handle.as_slice(), linear, in "".as_bytes());
+    let wrap = mapping_word(in CARRIER_WRAP, in ir, item, in "");
+    add_function(inout library, in wrap.as_slice(), in LINK_PAIR.as_bytes(), false);
+    add_value_parameter(inout library, in "base".as_bytes(), in "u64".as_bytes());
+    add_value_parameter(inout library, in "byte_len".as_bytes(), in "u64".as_bytes());
+    let mut made = ChunkSeq::new[u8]();
+    made.extend(in handle.as_slice());
+    end_function(inout library, in LibraryResult::LrNonNullHandle(made), false);
+    let raw = mapping_word(in CARRIER_RAW, in ir, item, in "");
+    add_function(inout library, in raw.as_slice(), in LINK_RAW.as_bytes(), false);
+    add_handle_parameter(inout library, in "h".as_bytes(), LibraryAccess::LaIn, in handle.as_slice());
+    end_word_function(inout library);
+    let second = mapping_word(in CARRIER_SECOND, in ir, item, in "");
+    add_function(inout library, in second.as_slice(), in LINK_SECOND.as_bytes(), false);
+    add_handle_parameter(inout library, in "h".as_bytes(), LibraryAccess::LaIn, in handle.as_slice());
+    end_word_function(inout library);
+    let into = mapping_word(in CARRIER_INTO, in ir, item, in "");
+    add_function(inout library, in into.as_slice(), in LINK_INTO.as_bytes(), false);
+    add_handle_parameter(
+        inout library,
+        in "h".as_bytes(),
+        LibraryAccess::LaSink,
+        in handle.as_slice(),
+    );
+    end_word_function(inout library);
+}
+
+// The library's view of the mapping at `item`, and the imports that make and
+// end one (`put_view_imports`).
+pub fn add_view_imports(
+    inout library: Library,
+    in ir: SysModuleIr,
+    item: u64,
+    in module: Slice[u8],
+) eff [Fail[VsysError]] {
+    let view = view_word(in ir, item, in module);
+    add_byte_mapping(inout library, in view.as_slice());
+    let make = mapping_word(in "mem_view_", in ir, item, in "__");
+    add_function(inout library, in make.as_slice(), in VIEW.as_bytes(), false);
+    add_value_parameter(inout library, in "address".as_bytes(), in "u64".as_bytes());
+    add_value_parameter(inout library, in "length".as_bytes(), in "u64".as_bytes());
+    let mut length = ChunkSeq::new[u8]();
+    length.extend(in "length".as_bytes());
+    end_function(
+        inout library,
+        in LibraryResult::LrOptionMapping(view_word(in ir, item, in module), length),
+        false,
+    );
+    let drop = mapping_word(in "mem_unview_", in ir, item, in "__");
+    add_function(inout library, in drop.as_slice(), in UNVIEW.as_bytes(), false);
+    add_handle_parameter(inout library, in "view".as_bytes(), LibraryAccess::LaSink, in view.as_slice());
+    let mut word = ChunkSeq::new[u8]();
+    word.extend(in "i32".as_bytes());
+    end_function(inout library, in LibraryResult::LrWord(word), false);
 }
 
 // The name of the view of the mapping at `item`, as the wrapper module has it.
