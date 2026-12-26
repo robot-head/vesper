@@ -31,7 +31,7 @@ use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-core-typing::exprs::Ck;
 use @vesper/check-core-typing::regions::region_active;
 use @vesper/check-data::util::{find_byte, identifier_end, return_vector, take_vector};
-use @vesper/check-data::world::profile_vector;
+use @vesper/check-data::world::{REGION_GENERIC_BOUND, profile_vector};
 use self::effects::isa_profile_uses;
 
 const NONE32: u32 = 4294967295;
@@ -1168,6 +1168,7 @@ pub fn unscoped_generic(
             && !contains32(in projected.as_slice(), wrapping_u32(i))
             && !name_is(in a, t.a, PROJECTION_TYPE)
             && !name_is(in a, t.a, ASSOC_EQ_TYPE_NAME)
+            && !(list_len(in a, t.b) == 0 && region_generic_name(in a, t.a))
         {
             names.push(t.a);
         }
@@ -1373,6 +1374,7 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
             continue;
         }
+        push_adt_label_rows(in a, t, inout rows);
         // The region argument of a handle is its first, of a `TiledSeq[T, r]`
         // its second.
         let tiled = text_is(in a, t.a, TILED_SEQ_NAME) && list_len(in a, t.b) == TILED_REGION_ARITY;
@@ -1387,19 +1389,55 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         {
             continue;
         }
-        let region = type_at(in a, list_at(in a, t.b, if tiled { TILED_REGION_ARG } else { 0 }));
-        if region.kind != TYPE_ROW {
-            continue;
-        }
-        let e = a.effects.get_or(
-            idx_from_raw[EffectsNode](region.a),
-            EffectsNode { instances: 0, tail: none() },
-        );
-        if e.tail != none() && list_len(in a, e.instances) == 0 {
-            rows.push(region.a);
-        }
+        let at = if tiled { TILED_REGION_ARG } else { 0 };
+        push_label_row(in a, list_at(in a, t.b, at), inout rows);
     }
     rows
+}
+
+fn generic_at(in a: Ast, id: u32) -> GenericNode {
+    a.generics.get_or(idx_from_raw[GenericNode](id), GenericNode { name: 0, bound: 0, row: false })
+}
+
+// The labels `t` passes for the region parameters of a struct or enum.
+fn push_adt_label_rows(in a: Ast, t: TypeNode, inout rows: ChunkSeq[u32]) {
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, wrapping_u32(i));
+        if adt.name != t.a {
+            continue;
+        }
+        for j in 0..list_len(in a, adt.generics) {
+            let generic = generic_at(in a, list_at(in a, adt.generics, j));
+            if generic.bound == REGION_GENERIC_BOUND && j < list_len(in a, t.b) {
+                push_label_row(in a, list_at(in a, t.b, j), inout rows);
+            }
+        }
+    }
+}
+
+// Add the row of the type `ty` when it is a row of only a tail, a label.
+fn push_label_row(in a: Ast, ty: u32, inout rows: ChunkSeq[u32]) {
+    let region = type_at(in a, ty);
+    if region.kind != TYPE_ROW {
+        return;
+    }
+    let e = a.effects
+        .get_or(idx_from_raw[EffectsNode](region.a), EffectsNode { instances: 0, tail: none() });
+    if e.tail != none() && list_len(in a, e.instances) == 0 {
+        rows.push(region.a);
+    }
+}
+
+// Whether a struct or enum declares a region parameter `name`, whose uses
+// as a type `vesper-ast` writes.
+fn region_generic_name(in a: Ast, name: u32) -> bool {
+    for i in 0..a.generics.len() {
+        let generic = generic_at(in a, wrapping_u32(i));
+        if generic.name == name && generic.bound == REGION_GENERIC_BOUND {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the effect row `row` declares `name` as the label of a `Region`
