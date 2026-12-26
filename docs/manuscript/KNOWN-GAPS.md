@@ -393,9 +393,10 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   exports the interface `--as-published`, against the newest published release
   that meets each dependency, without backtracking. The caller may have the
   compiler run under `vesper-confine`, which on Linux keeps it off the network
-  and, apart from what the run needs, off the file system. That is not the
-  gVisor or microVM isolation of the design: the compiler shares the host's
-  kernel, can read the system's directories and has no memory limit. A release
+  and, apart from what the run needs, off the file system, or under
+  `vesper-gvisor`, which runs it in gVisor where `runsc` is installed. Neither
+  limits its memory, it can read the system's directories, and nothing makes a
+  registry use gVisor rather than the host's own kernel. A release
   whose interface the compiler cannot export is refused. It yanks a release
   by logging a new revision of its record, which carries no withdrawal reason and
   asks for no token; the library's caller is trusted. Nothing tombstones a release.
