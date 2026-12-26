@@ -14,15 +14,16 @@ use @vesper/ast::{
 };
 use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
 use @vesper/front::Tokens;
-use @vesper/front::kinds::{k_comma, k_l_brace, k_l_paren, k_r_brace};
+use @vesper/front::kinds::{k_at, k_comma, k_l_brace, k_l_paren, k_r_brace, k_r_paren};
 use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::restriction::GroupRestriction;
 
 use @vesper-std/arena::idx_from_raw;
 
-use self::check_syntax::item_start;
+use @vesper/front::lex::token_end;
+use self::check_syntax::{item_is, item_start};
 use self::idioms::{IdiomFinding, token_at, token_kind, tokens_start};
-use self::pedantic_items::{contains_name, declarations};
+use self::pedantic_items::declarations;
 use self::pedantic_util::{
     NO_FUNCTION,
     after_blanks,
@@ -38,6 +39,10 @@ use self::restriction_text::{matching, owner};
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_IMPL: u8 = 4;
 const ITEM_TRAIT: u8 = 5;
+const OPEN_PAREN_BYTE: u8 = 40;
+const CLOSE_PAREN_BYTE: u8 = 41;
+// A test block's span is stored as its start, then its end.
+const SPAN_WIDTH: u64 = 2;
 
 // What stands above a declaration.
 copy struct Above {
@@ -45,19 +50,44 @@ copy struct Above {
     test: bool,
 }
 
+// The `(` still to be opened above the line at `at`, which has `below` of
+// them open under it.
+fn unopened(in bytes: Slice[u8], at: u64, below: u64) -> u64 {
+    let line = find_text(in bytes, at, bytes.len(), "\n");
+    let mut opens: u64 = 0;
+    let mut closes = below;
+    for i in at..find_text(in bytes, at, line, "//") {
+        if bytes.try_get(i) == Option::Some(OPEN_PAREN_BYTE) {
+            opens = opens +% 1;
+        } else if bytes.try_get(i) == Option::Some(CLOSE_PAREN_BYTE) {
+            closes = closes +% 1;
+        }
+    }
+    closes -| opens
+}
+
 // The attributes and comments on the lines above `at`, and on its own line.
 fn above(in bytes: Slice[u8], at: u64) -> Above {
     let mut found = Above { documented: false, test: false };
     let mut line = line_start(in bytes, at);
     found.test = starts_at(in bytes, after_blanks(in bytes, line), in "@test");
+    let mut open: u64 = 0;
     while line > 0 {
         line = line_start(in bytes, line -% 1);
         let first = after_blanks(in bytes, line);
-        if starts_at(in bytes, first, in "///") {
-            found.documented = true;
-        } else if starts_at(in bytes, first, in "@test") {
+        if starts_at(in bytes, first, in "//") {
+            found.documented = found.documented
+                || open == 0 && starts_at(in bytes, first, in "///");
+            continue;
+        }
+        open = unopened(in bytes, first, open);
+        // A line inside an attribute's arguments.
+        if open > 0 {
+            continue;
+        }
+        if starts_at(in bytes, first, in "@test") {
             found.test = true;
-        } else if !starts_at(in bytes, first, in "@") && !starts_at(in bytes, first, in "//") {
+        } else if !starts_at(in bytes, first, in "@") {
             break;
         }
     }
@@ -84,9 +114,9 @@ fn test_blocks(in tokens: Tokens, in bytes: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 fn in_test(in blocks: Slice[u64], at: u64) -> bool {
-    for i in 0..(blocks.len() / 2) {
-        let open = blocks.try_get(i *% 2).unwrap_or(0);
-        let close = blocks.try_get(i *% 2 +% 1).unwrap_or(0);
+    for i in 0..(blocks.len() / SPAN_WIDTH) {
+        let open = blocks.try_get(i *% SPAN_WIDTH).unwrap_or(0);
+        let close = blocks.try_get(i *% SPAN_WIDTH +% 1).unwrap_or(0);
         if at > open && at < close {
             return true;
         }
@@ -123,19 +153,30 @@ fn require(
 }
 
 // Whether the text at `start..end` declares `name`, not an injected item.
-fn declares(in ast: Ast, in bytes: Slice[u8], name: u32, start: u64, end: u64) -> bool {
+fn declares(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    name: u32,
+    start: u64,
+    end: u64,
+) -> bool {
     let text = lint_name_bytes(in ast, name);
-    contains_name(
-        in bytes,
-        start,
-        end,
-        in text.as_slice()[item_start(in text.as_slice())..text.len()],
-    )
+    let mut at = token_at(in tokens, start);
+    while at < tokens.start.len() && tokens_start(in tokens, at) < end {
+        let (from, to) = (tokens_start(in tokens, at), token_end(in tokens, at));
+        if from < to && to <= end && item_is(in text.as_slice(), in bytes[from..to]) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
 }
 
 fn function(
     in ast: Ast,
     in sorted: Slice[u32],
+    in tokens: Tokens,
     in bytes: Slice[u8],
     in blocks: ChunkSeq[u64],
     f: FnNode,
@@ -148,7 +189,7 @@ fn function(
     let stop = header(in bytes, start, end, "(");
     let text = lint_name_bytes(in ast, f.name);
     let name = text.as_slice()[item_start(in text.as_slice())..text.len()];
-    if name.eq(in "main".as_bytes()) || !declares(in ast, in bytes, f.name, start, end) {
+    if name.eq(in "main".as_bytes()) || !declares(in ast, in tokens, in bytes, f.name, start, end) {
         return;
     }
     require(in bytes, in blocks, owner(in ast, in sorted, start), start, stop, inout r#out);
@@ -157,6 +198,7 @@ fn function(
 fn functions(
     in ast: Ast,
     in sorted: Slice[u32],
+    in tokens: Tokens,
     in bytes: Slice[u8],
     in blocks: ChunkSeq[u64],
     list: u32,
@@ -164,13 +206,14 @@ fn functions(
 ) {
     for i in 0..list_len(in ast, list) {
         let f = lint_fn_node(in ast, list_at(in ast, list, i));
-        function(in ast, in sorted, in bytes, in blocks, f, inout r#out);
+        function(in ast, in sorted, in tokens, in bytes, in blocks, f, inout r#out);
     }
 }
 
 fn contract(
     in ast: Ast,
     in sorted: Slice[u32],
+    in tokens: Tokens,
     in bytes: Slice[u8],
     in blocks: ChunkSeq[u64],
     decl: TraitNode,
@@ -185,7 +228,7 @@ fn contract(
     }
     let stop = header(in bytes, start, end, "{");
     require(in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
-    functions(in ast, in sorted, in bytes, in blocks, decl.methods, inout r#out);
+    functions(in ast, in sorted, in tokens, in bytes, in blocks, decl.methods, inout r#out);
 }
 
 // The fields or variants between an `open` brace and its `close`.
@@ -229,6 +272,28 @@ fn members(
     }
 }
 
+// Where the declaration at `start` begins once its attributes are passed.
+fn keyword_start(in tokens: Tokens, start: u64) -> u64 {
+    let mut at = token_at(in tokens, start);
+    // A declaration of another file has no tokens here.
+    if tokens_start(in tokens, at) != start {
+        return start;
+    }
+    while at < tokens.start.len() && token_kind(in tokens, at) == k_at() {
+        // `@name`, then its arguments if it has any.
+        at = next_significant(in tokens, next_significant(in tokens, at +% 1) +% 1);
+        if token_kind(in tokens, at) == k_l_paren() {
+            let close = matching(in tokens, at, k_l_paren(), k_r_paren());
+            at = next_significant(in tokens, close +% 1);
+        }
+    }
+    if at < tokens.start.len() {
+        tokens_start(in tokens, at)
+    } else {
+        start
+    }
+}
+
 fn data(
     in tokens: Tokens,
     in bytes: Slice[u8],
@@ -236,7 +301,8 @@ fn data(
     adt: AdtNode,
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
-    let (start, end) = (widen_u64(adt.start), widen_u64(adt.end));
+    let (first, end) = (widen_u64(adt.start), widen_u64(adt.end));
+    let start = keyword_start(in tokens, first);
     let stop = header(in bytes, start, end, "{");
     let private = find_text(in bytes, line_start(in bytes, start), stop, "pub ") == stop;
     require(in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
@@ -245,16 +311,30 @@ fn data(
         return;
     }
     let brace = find_text(in bytes, start, end, "{");
-    if brace >= end {
+    let open = token_at(in tokens, brace);
+    if brace >= end || tokens_start(in tokens, open) != brace {
         return;
     }
-    let open = token_at(in tokens, brace);
     let close = matching(in tokens, open, k_l_brace(), k_r_brace());
     members(in tokens, in bytes, in blocks, open, close, inout r#out);
+    if !adt.is_enum {
+        return;
+    }
+    // A variant with named fields holds members of its own.
+    let mut at = next_significant(in tokens, open +% 1);
+    while at < close {
+        if token_kind(in tokens, at) == k_l_brace() {
+            let inner = matching(in tokens, at, k_l_brace(), k_r_brace());
+            members(in tokens, in bytes, in blocks, at, inner, inout r#out);
+            at = inner;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
 }
 
 fn constants(
     in ast: Ast,
+    in tokens: Tokens,
     in bytes: Slice[u8],
     in blocks: ChunkSeq[u64],
     inout r#out: ChunkSeq[IdiomFinding],
@@ -265,7 +345,7 @@ fn constants(
             if c.public || start >= end || end > bytes.len() {
                 continue;
             }
-            if declares(in ast, in bytes, c.name, start, end) {
+            if declares(in ast, in tokens, in bytes, c.name, start, end) {
                 let stop = header(in bytes, start, end, "=");
                 require(in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
             }
@@ -293,14 +373,15 @@ pub fn missing_docs(
         let item = item_at(in ast, i);
         if item.kind == ITEM_FUNCTION {
             let f = lint_fn_node(in ast, item.node);
-            function(in ast, in sorted, in bytes, in blocks, f, inout r#out);
+            function(in ast, in sorted, in tokens, in bytes, in blocks, f, inout r#out);
         } else if item.kind == ITEM_IMPL {
             if let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](item.node)) {
-                functions(in ast, in sorted, in bytes, in blocks, block.methods, inout r#out);
+                let methods = block.methods;
+                functions(in ast, in sorted, in tokens, in bytes, in blocks, methods, inout r#out);
             }
         } else if item.kind == ITEM_TRAIT {
             if let Option::Some(decl) = ast.traits.get(idx_from_raw[TraitNode](item.node)) {
-                contract(in ast, in sorted, in bytes, in blocks, decl, inout r#out);
+                contract(in ast, in sorted, in tokens, in bytes, in blocks, decl, inout r#out);
             }
         }
     }
@@ -308,5 +389,5 @@ pub fn missing_docs(
     for adt in adts.as_slice() {
         data(in tokens, in bytes, in blocks, adt, inout r#out);
     }
-    constants(in ast, in bytes, in blocks, inout r#out);
+    constants(in ast, in tokens, in bytes, in blocks, inout r#out);
 }
