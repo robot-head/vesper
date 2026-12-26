@@ -93,10 +93,6 @@ const WORD_BYTES: u64 = 8;
 const EXACT_READ_MIN_WORDS: u64 = 4194304;
 // `stage2_heap_mark` where Stage 2's heap is not in use (a native build).
 const NO_HEAP_MARK: u64 = 0;
-const INST_WORDS_EST: u64 = 16;
-const BLOCK_WORDS_EST: u64 = 64;
-const READ_OPS_DIVISOR: u64 = 2;
-const PATH_SYMS_PER_PATH: u64 = 2;
 // The room an exactly read table keeps past its row count: a fixed number of
 // rows, and a share of the count (one in `EXACT_READ_ROOM_SHARE`). The passes
 // that rewrite a program in place add rows (the small-enum rewrite of
@@ -611,136 +607,23 @@ impl Program {
 fn next_word(inout pos: u64, in b: Slice[u8]) -> u64 {
     let at = pos;
     pos = at +% WORD_BYTES;
-    if let Option::Some(x) = b.try_read_u64_le(at) {
-        return x;
-    }
-    0
-}
-
-fn raw(inout pos: u64, in b: Slice[u8], inout p.{ops, tags}: Program) -> u64 {
-    let at = pos;
-    pos = at +% WORD_BYTES;
-    let mut x: u64 = 0;
-    if let Option::Some(v) = b.try_read_u64_le(at) {
-        x = v;
-    }
-    p.ops.push(x);
-    p.tags.push(Tag::Raw);
-    x
-}
-
-fn take_plain(inout pos: u64, in b: Slice[u8], inout p.{ops, tags}: Program, tag: u8) -> u64 {
-    let at = pos;
-    pos = at +% WORD_BYTES;
-    let mut x: u64 = 0;
-    if let Option::Some(v) = b.try_read_u64_le(at) {
-        x = v;
-    }
-    p.ops.push(x);
-    p.tags.push(tag);
-    x
-}
-
-fn take_name(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-) -> u64 {
-    let at = pos;
-    pos = at +% WORD_BYTES;
-    let mut x: u64 = 0;
-    if let Option::Some(v) = b.try_read_u64_le(at) {
-        x = v;
-    }
-    let mut y: u64 = 0;
-    if let Option::Some(s) = nmap.try_get(x) {
-        y = w(s);
-    }
-    p.ops.push(y);
-    p.tags.push(Tag::Name);
-    y
-}
-
-fn take_type(
-    inout pos: u64,
-    in b: Slice[u8],
-    in tmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-) -> u64 {
-    let at = pos;
-    pos = at +% WORD_BYTES;
-    let mut x: u64 = 0;
-    if let Option::Some(v) = b.try_read_u64_le(at) {
-        x = v;
-    }
-    let mut y: u64 = 0;
-    if let Option::Some(t) = tmap.try_get(x) {
-        y = w(t);
-    }
-    p.ops.push(y);
-    p.tags.push(Tag::Type);
-    y
-}
-
-fn take_opt_name(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-) -> u64 {
-    let at = pos;
-    pos = at +% WORD_BYTES;
-    let mut x: u64 = 0;
-    if let Option::Some(v) = b.try_read_u64_le(at) {
-        x = v;
-    }
-    let mut y: u64 = 0;
-    if x != 0 {
-        let mut s: u32 = 0;
-        if let Option::Some(v) = nmap.try_get(x -% 1) {
-            s = v;
-        }
-        y = inc(w(s));
-    }
-    p.ops.push(y);
-    p.tags.push(Tag::OptName);
-    y
+    le_word_at(in b, at)
 }
 
 // A word of the input copied with its tag; name and type indices become
 // symbols and type ids (an optional name: symbol + 1, or 0).
-fn take(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-    tag: u8,
-) -> u64 {
+fn take(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program, tag: u8) -> u64 {
     let x = next_word(inout pos, in b);
     let y = if tag == Tag::Name {
-        let mut s: u32 = 0;
-        if let Option::Some(v) = nmap.try_get(x) {
-            s = v;
-        }
-        w(s)
+        w(u32_at(in c.nmap, x))
     } else if tag == Tag::OptName {
         if x == 0 {
             0
         } else {
-            let mut s: u32 = 0;
-            if let Option::Some(v) = nmap.try_get(x -% 1) {
-                s = v;
-            }
-            inc(w(s))
+            inc(w(u32_at(in c.nmap, x -% 1)))
         }
     } else if tag == Tag::Type {
-        let mut t: u32 = 0;
-        if let Option::Some(v) = tmap.try_get(x) {
-            t = v;
-        }
-        w(t)
+        w(u32_at(in c.tmap, x))
     } else {
         x
     };
@@ -748,50 +631,54 @@ fn take(
     y
 }
 
-fn values(inout pos: u64, in b: Slice[u8], inout p.{ops, tags}: Program) {
-    let n = raw(inout pos, in b, inout p);
+fn raw(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) -> u64 {
+    take(inout pos, in b, in c, inout p, Tag::Raw)
+}
+
+fn values(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
+    let n = raw(inout pos, in b, in c, inout p);
     for i in 0..n {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
     }
 }
 
-fn literal(inout pos: u64, in b: Slice[u8], in nmap: Slice[u32], inout p.{ops, tags}: Program) {
-    let kind = raw(inout pos, in b, inout p);
+fn literal(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
+    let kind = raw(inout pos, in b, in c, inout p);
     if kind == Lit::String || kind == Lit::ByteString {
-        let s = take_name(inout pos, in b, in nmap, inout p);
+        let s = take(inout pos, in b, in c, inout p, Tag::Name);
     } else {
-        let lo = raw(inout pos, in b, inout p);
+        let lo = raw(inout pos, in b, in c, inout p);
     }
-    let hi = raw(inout pos, in b, inout p);
+    let hi = raw(inout pos, in b, in c, inout p);
 }
 
-fn pattern(inout pos: u64, in b: Slice[u8], in nmap: Slice[u32], inout p: Program, depth: u64) {
-    let kind = raw(inout pos, in b, inout p);
-    let s0 = raw(inout pos, in b, inout p);
-    let s1 = raw(inout pos, in b, inout p);
+fn pattern(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p: Program, depth: u64) {
+    let kind = raw(inout pos, in b, in c, inout p);
+    let s0 = raw(inout pos, in b, in c, inout p);
+    let s1 = raw(inout pos, in b, in c, inout p);
     if depth > MAX_DEPTH {
         return;
     }
     if kind == Pat::Bind {
-        let n = take_name(inout pos, in b, in nmap, inout p);
+        let n = take(inout pos, in b, in c, inout p, Tag::Name);
     } else if kind == Pat::Literal {
-        literal(inout pos, in b, in nmap, inout p);
+        literal(inout pos, in b, in c, inout p);
     } else if kind == Pat::Range {
-        let _inclusive = raw(inout pos, in b, inout p);
-        pattern(inout pos, in b, in nmap, inout p, inc(depth));
-        pattern(inout pos, in b, in nmap, inout p, inc(depth));
+        let _inclusive = raw(inout pos, in b, in c, inout p);
+        pattern(inout pos, in b, in c, inout p, inc(depth));
+        pattern(inout pos, in b, in c, inout p, inc(depth));
     } else if kind == Pat::Tuple {
-        let n = raw(inout pos, in b, inout p);
+        let n = raw(inout pos, in b, in c, inout p);
         for i in 0..n {
-            pattern(inout pos, in b, in nmap, inout p, inc(depth));
+            pattern(inout pos, in b, in c, inout p, inc(depth));
         }
     } else if kind == Pat::Constructor {
-        let name = take_name(inout pos, in b, in nmap, inout p);
-        let named = raw(inout pos, in b, inout p);
-        let n = raw(inout pos, in b, inout p);
+        let name = take(inout pos, in b, in c, inout p, Tag::Name);
+        let named = raw(inout pos, in b, in c, inout p);
+        let n = raw(inout pos, in b, in c, inout p);
         for i in 0..n {
-            let f = take_name(inout pos, in b, in nmap, inout p);
-            pattern(inout pos, in b, in nmap, inout p, inc(depth));
+            let f = take(inout pos, in b, in c, inout p, Tag::Name);
+            pattern(inout pos, in b, in c, inout p, inc(depth));
         }
     }
 }
@@ -827,338 +714,246 @@ pub fn pattern_end(in p: Program, at: u64) -> u64 {
     }
 }
 
-fn args(inout pos: u64, in b: Slice[u8], in nmap: Slice[u32], inout p.{ops, tags}: Program) {
-    let n = raw(inout pos, in b, inout p);
+fn args(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
+    let n = raw(inout pos, in b, in c, inout p);
     for i in 0..n {
-        let pass = raw(inout pos, in b, inout p);
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let root = take_opt_name(inout pos, in b, in nmap, inout p);
-        let path = take_plain(inout pos, in b, inout p, Tag::Path);
+        let pass = raw(inout pos, in b, in c, inout p);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let root = take(inout pos, in b, in c, inout p, Tag::OptName);
+        let path = take(inout pos, in b, in c, inout p, Tag::Path);
     }
 }
 
 // n, then n (name, second) pairs.
-fn pairs(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-    second: u8,
-) {
-    let n = raw(inout pos, in b, inout p);
+fn pairs(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program, second: u8) {
+    let n = raw(inout pos, in b, in c, inout p);
     for i in 0..n {
-        let k = take_name(inout pos, in b, in nmap, inout p);
-        let v = take(inout pos, in b, in nmap, in tmap, inout p, second);
+        let k = take(inout pos, in b, in c, inout p, Tag::Name);
+        let v = take(inout pos, in b, in c, inout p, second);
     }
 }
 
-fn names(inout pos: u64, in b: Slice[u8], in nmap: Slice[u32], inout p.{ops, tags}: Program) {
-    let n = raw(inout pos, in b, inout p);
+fn names(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
+    let n = raw(inout pos, in b, in c, inout p);
     for i in 0..n {
-        let k = take_name(inout pos, in b, in nmap, inout p);
+        let k = take(inout pos, in b, in c, inout p, Tag::Name);
     }
 }
 
-fn operands(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p: Program,
-    op: u8,
-) {
-    if op == Op::Read {
-        let root = take_name(inout pos, in b, in nmap, inout p);
-        let path = take_plain(inout pos, in b, inout p, Tag::Path);
-        let pass = raw(inout pos, in b, inout p);
-        let n = raw(inout pos, in b, inout p);
+fn operands(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p: Program, op: u8) {
+    if op == Op::Const {
+        literal(inout pos, in b, in c, inout p);
+    } else if op == Op::Read {
+        let root = take(inout pos, in b, in c, inout p, Tag::Name);
+        let path = take(inout pos, in b, in c, inout p, Tag::Path);
+        let pass = raw(inout pos, in b, in c, inout p);
+        let n = raw(inout pos, in b, in c, inout p);
         for i in 0..n {
-            let q = take_plain(inout pos, in b, inout p, Tag::Path);
+            let q = take(inout pos, in b, in c, inout p, Tag::Path);
         }
-    } else if op == Op::Const {
-        literal(inout pos, in b, in nmap, inout p);
     } else if op == Op::Bind {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        pattern(inout pos, in b, in nmap, inout p, 0);
-    } else if op == Op::Binary {
-        let o = take_name(inout pos, in b, in nmap, inout p);
-        let x = take_plain(inout pos, in b, inout p, Tag::Value);
-        let y = take_plain(inout pos, in b, inout p, Tag::Value);
-    } else if op == Op::Call {
-        let callee = take_name(inout pos, in b, in nmap, inout p);
-        args(inout pos, in b, in nmap, inout p);
-        let n = raw(inout pos, in b, inout p);
-        for i in 0..n {
-            let t = take_type(inout pos, in b, in tmap, inout p);
-        }
-        let cap = take_opt_name(inout pos, in b, in nmap, inout p);
-    } else if op == Op::Seq {
-        let o = take_plain(inout pos, in b, inout p, Tag::Pool);
-        args(inout pos, in b, in nmap, inout p);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        pattern(inout pos, in b, in c, inout p, 0);
     } else if op == Op::Write {
-        let place = take_name(inout pos, in b, in nmap, inout p);
-        let o = take_name(inout pos, in b, in nmap, inout p);
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-    } else if op == Op::Project {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let f = take_name(inout pos, in b, in nmap, inout p);
-    } else if op == Op::Index {
-        let x = take_plain(inout pos, in b, inout p, Tag::Value);
-        let y = take_plain(inout pos, in b, inout p, Tag::Value);
-    } else if op == Op::Data {
-        let name = take_name(inout pos, in b, in nmap, inout p);
-        pairs(inout pos, in b, in nmap, in tmap, inout p, Tag::Value);
+        let place = take(inout pos, in b, in c, inout p, Tag::Name);
+        let o = take(inout pos, in b, in c, inout p, Tag::Name);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
     } else if op == Op::Unary {
-        let o = take_name(inout pos, in b, in nmap, inout p);
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
+        let o = take(inout pos, in b, in c, inout p, Tag::Name);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+    } else if op == Op::Binary {
+        let o = take(inout pos, in b, in c, inout p, Tag::Name);
+        let x = take(inout pos, in b, in c, inout p, Tag::Value);
+        let y = take(inout pos, in b, in c, inout p, Tag::Value);
     } else if op == Op::Tuple {
-        values(inout pos, in b, inout p);
-    } else if op == Op::Try {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
+        values(inout pos, in b, in c, inout p);
+    } else if op == Op::Data {
+        let name = take(inout pos, in b, in c, inout p, Tag::Name);
+        pairs(inout pos, in b, in c, inout p, Tag::Value);
+    } else if op == Op::Project {
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let f = take(inout pos, in b, in c, inout p, Tag::Name);
+    } else if op == Op::Index {
+        let x = take(inout pos, in b, in c, inout p, Tag::Value);
+        let y = take(inout pos, in b, in c, inout p, Tag::Value);
+    } else if op == Op::Call {
+        let callee = take(inout pos, in b, in c, inout p, Tag::Name);
+        args(inout pos, in b, in c, inout p);
+        let n = raw(inout pos, in b, in c, inout p);
+        for i in 0..n {
+            let t = take(inout pos, in b, in c, inout p, Tag::Type);
+        }
+        let cap = take(inout pos, in b, in c, inout p, Tag::OptName);
     } else if op == Op::Indirect {
-        let callee = take_plain(inout pos, in b, inout p, Tag::Value);
-        args(inout pos, in b, in nmap, inout p);
+        let callee = take(inout pos, in b, in c, inout p, Tag::Value);
+        args(inout pos, in b, in c, inout p);
+    } else if op == Op::Try {
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
     } else if op == Op::Closure || op == Op::Handle {
         if op == Op::Handle {
-            let has = raw(inout pos, in b, inout p);
-            let v = take_plain(inout pos, in b, inout p, Tag::Value);
+            let has = raw(inout pos, in b, in c, inout p);
+            let v = take(inout pos, in b, in c, inout p, Tag::Value);
         }
-        let e = take_plain(inout pos, in b, inout p, Tag::Pool);
-        pairs(inout pos, in b, in nmap, in tmap, inout p, Tag::Name);
+        let e = take(inout pos, in b, in c, inout p, Tag::Pool);
+        pairs(inout pos, in b, in c, inout p, Tag::Name);
         // moves: n places (root, path)
-        pairs(inout pos, in b, in nmap, in tmap, inout p, Tag::Path);
+        pairs(inout pos, in b, in c, inout p, Tag::Path);
     } else if op == Op::Vector {
-        let o = take_plain(inout pos, in b, inout p, Tag::Pool);
-        values(inout pos, in b, inout p);
+        let o = take(inout pos, in b, in c, inout p, Tag::Pool);
+        values(inout pos, in b, in c, inout p);
     } else if op == Op::Tiled {
-        let o = take_plain(inout pos, in b, inout p, Tag::Pool);
-        args(inout pos, in b, in nmap, inout p);
-        let cap = take_opt_name(inout pos, in b, in nmap, inout p);
-    } else if op == Op::Fip {
-        let o = take_plain(inout pos, in b, inout p, Tag::Pool);
-        args(inout pos, in b, in nmap, inout p);
+        let o = take(inout pos, in b, in c, inout p, Tag::Pool);
+        args(inout pos, in b, in c, inout p);
+        let cap = take(inout pos, in b, in c, inout p, Tag::OptName);
+    } else if op == Op::Seq || op == Op::Fip {
+        let o = take(inout pos, in b, in c, inout p, Tag::Pool);
+        args(inout pos, in b, in c, inout p);
     } else if op == Op::Exit {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let owner = take_name(inout pos, in b, in nmap, inout p);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let owner = take(inout pos, in b, in c, inout p, Tag::Name);
     } else if op == Op::ScopeEnd {
-        names(inout pos, in b, in nmap, inout p);
+        names(inout pos, in b, in c, inout p);
     }
 }
 
-fn terminator(inout pos: u64, in b: Slice[u8], in nmap: Slice[u32], inout p: Program, term: u8) {
+fn terminator(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p: Program, term: u8) {
     if term == Term::Return {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
     } else if term == Term::Jump {
-        let t = take_plain(inout pos, in b, inout p, Tag::Block);
-        values(inout pos, in b, inout p);
+        let t = take(inout pos, in b, in c, inout p, Tag::Block);
+        values(inout pos, in b, in c, inout p);
     } else if term == Term::Branch {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let yes = take_plain(inout pos, in b, inout p, Tag::Block);
-        let no = take_plain(inout pos, in b, inout p, Tag::Block);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let yes = take(inout pos, in b, in c, inout p, Tag::Block);
+        let no = take(inout pos, in b, in c, inout p, Tag::Block);
     } else if term == Term::Match {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let n = raw(inout pos, in b, inout p);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let n = raw(inout pos, in b, in c, inout p);
         for i in 0..n {
-            pattern(inout pos, in b, in nmap, inout p, 0);
-            let t = take_plain(inout pos, in b, inout p, Tag::Block);
+            pattern(inout pos, in b, in c, inout p, 0);
+            let t = take(inout pos, in b, in c, inout p, Tag::Block);
         }
     }
 }
 
-fn header(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-) {
-    let np = raw(inout pos, in b, inout p);
+fn header(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
+    let np = raw(inout pos, in b, in c, inout p);
     for i in 0..np {
-        let name = take_name(inout pos, in b, in nmap, inout p);
-        let pass = raw(inout pos, in b, inout p);
-        let k = raw(inout pos, in b, inout p);
+        let name = take(inout pos, in b, in c, inout p, Tag::Name);
+        let pass = raw(inout pos, in b, in c, inout p);
+        let k = raw(inout pos, in b, in c, inout p);
         for j in 0..k {
-            let q = take_plain(inout pos, in b, inout p, Tag::Path);
+            let q = take(inout pos, in b, in c, inout p, Tag::Path);
         }
-        let t = take_type(inout pos, in b, in tmap, inout p);
-        let s0 = raw(inout pos, in b, inout p);
-        let s1 = raw(inout pos, in b, inout p);
+        let t = take(inout pos, in b, in c, inout p, Tag::Type);
+        let s0 = raw(inout pos, in b, in c, inout p);
+        let s1 = raw(inout pos, in b, in c, inout p);
     }
-    let result = take_type(inout pos, in b, in tmap, inout p);
-    let effects = take_type(inout pos, in b, in tmap, inout p);
+    let result = take(inout pos, in b, in c, inout p, Tag::Type);
+    let effects = take(inout pos, in b, in c, inout p, Tag::Type);
     // bounds: (name, mode)
-    pairs(inout pos, in b, in nmap, in tmap, inout p, Tag::Raw);
-    names(inout pos, in b, in nmap, inout p);
+    pairs(inout pos, in b, in c, inout p, Tag::Raw);
+    names(inout pos, in b, in c, inout p);
     // values: (value, type)
-    let nv = raw(inout pos, in b, inout p);
+    let nv = raw(inout pos, in b, in c, inout p);
     for i in 0..nv {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let t = take_type(inout pos, in b, in tmap, inout p);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let t = take(inout pos, in b, in c, inout p, Tag::Type);
     }
     // locals: (name, type)
-    pairs(inout pos, in b, in nmap, in tmap, inout p, Tag::Type);
+    pairs(inout pos, in b, in c, inout p, Tag::Type);
 }
 
-fn fip_drop(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-) {
-    let kind = drop_kind(raw(inout pos, in b, inout p));
+fn fip_drop(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
+    let kind = drop_kind(raw(inout pos, in b, in c, inout p));
     if kind == 1 {
-        let root = take_name(inout pos, in b, in nmap, inout p);
-        let path = take_plain(inout pos, in b, inout p, Tag::Path);
-        let t = take_type(inout pos, in b, in tmap, inout p);
+        let root = take(inout pos, in b, in c, inout p, Tag::Name);
+        let path = take(inout pos, in b, in c, inout p, Tag::Path);
+        let t = take(inout pos, in b, in c, inout p, Tag::Type);
     } else {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let t = take_type(inout pos, in b, in tmap, inout p);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let t = take(inout pos, in b, in c, inout p, Tag::Type);
         if kind == 2 {
-            let keep = take_name(inout pos, in b, in nmap, inout p);
+            let keep = take(inout pos, in b, in c, inout p, Tag::Name);
         }
     }
 }
 
-fn inst_drops(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-) {
-    let n = raw(inout pos, in b, inout p);
+fn inst_drops(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
+    let n = raw(inout pos, in b, in c, inout p);
     for i in 0..n {
-        let blk = take_plain(inout pos, in b, inout p, Tag::Block);
-        let k = raw(inout pos, in b, inout p);
+        let blk = take(inout pos, in b, in c, inout p, Tag::Block);
+        let k = raw(inout pos, in b, in c, inout p);
         for j in 0..k {
-            let at = raw(inout pos, in b, inout p);
-            fip_drop(inout pos, in b, in nmap, in tmap, inout p);
+            let at = raw(inout pos, in b, in c, inout p);
+            fip_drop(inout pos, in b, in c, inout p);
         }
     }
 }
 
-fn trailer(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p.{ops, tags}: Program,
-) {
+fn trailer(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p.{ops, tags}: Program) {
     // call slots: (value, kind, bind dest, slot index, size)
-    let ns = raw(inout pos, in b, inout p);
+    let ns = raw(inout pos, in b, in c, inout p);
     for i in 0..ns {
-        let v = take_plain(inout pos, in b, inout p, Tag::Value);
-        let kind = raw(inout pos, in b, inout p);
-        let d = take_plain(inout pos, in b, inout p, Tag::Value);
-        let slot = raw(inout pos, in b, inout p);
-        let size = raw(inout pos, in b, inout p);
+        let v = take(inout pos, in b, in c, inout p, Tag::Value);
+        let kind = raw(inout pos, in b, in c, inout p);
+        let d = take(inout pos, in b, in c, inout p, Tag::Value);
+        let slot = raw(inout pos, in b, in c, inout p);
+        let size = raw(inout pos, in b, in c, inout p);
     }
     // join slots: block, k x (value, slot, m x (block, value, slot))
-    let nj = raw(inout pos, in b, inout p);
+    let nj = raw(inout pos, in b, in c, inout p);
     for i in 0..nj {
-        let blk = take_plain(inout pos, in b, inout p, Tag::Block);
-        let k = raw(inout pos, in b, inout p);
+        let blk = take(inout pos, in b, in c, inout p, Tag::Block);
+        let k = raw(inout pos, in b, in c, inout p);
         for j in 0..k {
-            let v = take_plain(inout pos, in b, inout p, Tag::Value);
-            let slot = raw(inout pos, in b, inout p);
-            let m = raw(inout pos, in b, inout p);
+            let v = take(inout pos, in b, in c, inout p, Tag::Value);
+            let slot = raw(inout pos, in b, in c, inout p);
+            let m = raw(inout pos, in b, in c, inout p);
             for q in 0..m {
-                let pb = take_plain(inout pos, in b, inout p, Tag::Block);
-                let pv = take_plain(inout pos, in b, inout p, Tag::Value);
-                let ps = raw(inout pos, in b, inout p);
+                let pb = take(inout pos, in b, in c, inout p, Tag::Block);
+                let pv = take(inout pos, in b, in c, inout p, Tag::Value);
+                let ps = raw(inout pos, in b, in c, inout p);
             }
         }
     }
-    inst_drops(inout pos, in b, in nmap, in tmap, inout p);
-    inst_drops(inout pos, in b, in nmap, in tmap, inout p);
-    let nt = raw(inout pos, in b, inout p);
+    inst_drops(inout pos, in b, in c, inout p);
+    inst_drops(inout pos, in b, in c, inout p);
+    let nt = raw(inout pos, in b, in c, inout p);
     for i in 0..nt {
-        let blk = take_plain(inout pos, in b, inout p, Tag::Block);
-        let k = raw(inout pos, in b, inout p);
+        let blk = take(inout pos, in b, in c, inout p, Tag::Block);
+        let k = raw(inout pos, in b, in c, inout p);
         for j in 0..k {
-            fip_drop(inout pos, in b, in nmap, in tmap, inout p);
+            fip_drop(inout pos, in b, in c, inout p);
         }
     }
 }
 
-fn read_block(
-    inout pos: u64,
-    in b: Slice[u8],
-    in nmap: Slice[u32],
-    in tmap: Slice[u32],
-    inout p: Program,
-) {
+fn read_block(inout pos: u64, in b: Slice[u8], in c: Ctx, inout p: Program) {
     let ha = p.ops.len();
-    let entry = raw(inout pos, in b, inout p);
-    let ni = raw(inout pos, in b, inout p);
+    let entry = raw(inout pos, in b, in c, inout p);
+    let ni = raw(inout pos, in b, in c, inout p);
     for i in 0..ni {
-        let s = take_plain(inout pos, in b, inout p, Tag::Block);
-        let t = raw(inout pos, in b, inout p);
+        let s = take(inout pos, in b, in c, inout p, Tag::Block);
+        let t = raw(inout pos, in b, in c, inout p);
     }
-    let r#out = raw(inout pos, in b, inout p);
-    values(inout pos, in b, inout p);
+    let r#out = raw(inout pos, in b, in c, inout p);
+    values(inout pos, in b, in c, inout p);
     let hn = p.ops.len() -% ha;
     let i0 = p.insts.len();
     let ic = next_word(inout pos, in b);
     for k in 0..ic {
-        let mut p0 = pos;
-        let mut dest_w: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            dest_w = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut ty_idx: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            ty_idx = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut ty: u32 = 0;
-        if let Option::Some(t) = tmap.try_get(ty_idx) {
-            ty = t;
-        }
-        let mut s0: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            s0 = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut s1: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            s1 = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut has: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            has = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut tin: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            tin = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut tout: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            tout = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut fallible: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            fallible = v;
-        }
-        p0 = p0 +% WORD_BYTES;
-        let mut op_w: u64 = 0;
-        if let Option::Some(v) = b.try_read_u64_le(p0) {
-            op_w = v;
-        }
-        pos = p0 +% WORD_BYTES;
-        let dest = n32(dest_w);
-        let op = wrapping_u8(op_w);
+        let dest = n32(next_word(inout pos, in b));
+        let ty = u32_at(in c.tmap, next_word(inout pos, in b));
+        let s0 = next_word(inout pos, in b);
+        let s1 = next_word(inout pos, in b);
+        let has = next_word(inout pos, in b);
+        let tin = next_word(inout pos, in b);
+        let tout = next_word(inout pos, in b);
+        let fallible = next_word(inout pos, in b);
+        let op = wrapping_u8(next_word(inout pos, in b));
         let a = p.ops.len();
-        if op != Op::Unit && op != Op::Loop {
-            operands(inout pos, in b, in nmap, in tmap, inout p, op);
-        }
+        operands(inout pos, in b, in c, inout p, op);
         p.insts.push(InstRow {
             dest,
             ty,
@@ -1175,7 +970,7 @@ fn read_block(
     }
     let term = wrapping_u8(next_word(inout pos, in b));
     let ta = p.ops.len();
-    terminator(inout pos, in b, in nmap, inout p, term);
+    terminator(inout pos, in b, in c, inout p, term);
     p.blocks.push(BlockRow { ha, hn, i0, ic, term, ta, tn: p.ops.len() -% ta });
 }
 
@@ -1184,15 +979,7 @@ pub fn read_program(inout r: Reader, in b: Slice[u8], in c: Ctx) -> Program {
     if exact_read_applies(in r, in b) {
         return read_program_exact(inout r, in b, in c);
     }
-    let mut p = program_new();
-    if stage2_heap_mark() == NO_HEAP_MARK {
-        let left = words_left(in r, in b);
-        p.ops.reserve(left / READ_OPS_DIVISOR);
-        p.tags.reserve(left / READ_OPS_DIVISOR);
-        p.insts.reserve(left / INST_WORDS_EST);
-        p.blocks.reserve(left / BLOCK_WORDS_EST);
-    }
-    read_program_at(inout r, in b, in c, sink p)
+    read_program_at(inout r, in b, in c, program_new())
 }
 
 // `read_program` with its operand tables sized up front from the words
@@ -1210,15 +997,8 @@ pub fn read_program_sized(inout r: Reader, in b: Slice[u8], in c: Ctx) -> Progra
 fn read_program_reserved(inout r: Reader, in b: Slice[u8], in c: Ctx) -> Program {
     let mut p = program_new();
     let left = words_left(in r, in b);
-    let ops_reserve = if stage2_heap_mark() == NO_HEAP_MARK {
-        left / READ_OPS_DIVISOR
-    } else {
-        left
-    };
-    p.ops.reserve(ops_reserve);
-    p.tags.reserve(ops_reserve);
-    p.insts.reserve(left / INST_WORDS_EST);
-    p.blocks.reserve(left / BLOCK_WORDS_EST);
+    p.ops.reserve(left);
+    p.tags.reserve(left);
     read_program_at(inout r, in b, in c, sink p)
 }
 
@@ -1303,10 +1083,7 @@ fn read_program_at(inout r: Reader, in b: Slice[u8], in c: Ctx, sink p0: Program
 
 fn read_program_into(inout pos: u64, in b: Slice[u8], in c: Ctx, sink p0: Program) -> Program {
     let mut p = p0;
-    let nmap_s = c.nmap.as_slice();
-    let tmap_s = c.tmap.as_slice();
     let np = next_word(inout pos, in b);
-    p.pool.reserve(np);
     for i in 0..np {
         let kind = next_word(inout pos, in b);
         let word = next_word(inout pos, in b);
@@ -1314,48 +1091,32 @@ fn read_program_into(inout pos: u64, in b: Slice[u8], in c: Ctx, sink p0: Progra
         let label = if kind == PoolKind::Hoisted || kind == PoolKind::Guard {
             n32(word)
         } else {
-            let mut s: u32 = 0;
-            if let Option::Some(v) = nmap_s.try_get(word) {
-                s = v;
-            }
-            s
+            u32_at(in c.nmap, word)
         };
         p.pool.push(PoolRow { kind, label });
     }
     let npaths = next_word(inout pos, in b);
-    p.paths.reserve(npaths);
-    p.path_syms.reserve(npaths *% PATH_SYMS_PER_PATH);
     for i in 0..npaths {
         let k = next_word(inout pos, in b);
         let a = p.path_syms.len();
         for j in 0..k {
-            let idx = next_word(inout pos, in b);
-            let mut s: u32 = 0;
-            if let Option::Some(v) = nmap_s.try_get(idx) {
-                s = v;
-            }
-            p.path_syms.push(s);
+            p.path_syms.push(u32_at(in c.nmap, next_word(inout pos, in b)));
         }
         p.paths.push(PathRow { a, n: k });
     }
     let nf = next_word(inout pos, in b);
-    p.fns.reserve(nf);
     for fi in 0..nf {
-        let idx = next_word(inout pos, in b);
-        let mut name: u32 = 0;
-        if let Option::Some(v) = nmap_s.try_get(idx) {
-            name = v;
-        }
+        let name = u32_at(in c.nmap, next_word(inout pos, in b));
         let ha = p.ops.len();
-        header(inout pos, in b, in nmap_s, in tmap_s, inout p);
+        header(inout pos, in b, in c, inout p);
         let hn = p.ops.len() -% ha;
         let b0 = p.blocks.len();
         let bc = next_word(inout pos, in b);
         for bi in 0..bc {
-            read_block(inout pos, in b, in nmap_s, in tmap_s, inout p);
+            read_block(inout pos, in b, in c, inout p);
         }
         let ta = p.ops.len();
-        trailer(inout pos, in b, in nmap_s, in tmap_s, inout p);
+        trailer(inout pos, in b, in c, inout p);
         p.fns.push(FnRow { name, ha, hn, b0, bc, ta, tn: p.ops.len() -% ta });
     }
     p
