@@ -31,6 +31,7 @@ use @vesper/ast::{
     SUBSET_REFINEMENT_TYPE_NAME,
     TraitNode,
     TraitRefNode,
+    TypeNode,
     VariantNode,
     WhereNode,
     list_at,
@@ -39,6 +40,7 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::wire_views::{names_wire_view, wire_view_items};
 use @vesper/check-collect::{
     CoreTraitScope,
     bound_core_bytes,
@@ -105,7 +107,7 @@ const EXPR_STRUCT: u8 = 4;
 // name does not start upper-case, as a package module's renamed type does not:
 // the parser reads a constructor only from an upper-case name.
 // `lowered_injection` takes it off again.
-const CONSTRUCTOR_MARK: Str = "Vesper_Drawn__";
+pub const CONSTRUCTOR_MARK: Str = "Vesper_Drawn__";
 const UPPER_FIRST: u8 = 65;
 const UPPER_LAST: u8 = 90;
 
@@ -1829,11 +1831,14 @@ pub fn builtins_of(in source: Str) -> Builtins {
         text.push_str(in drawn.as_str());
     }
     if builtin {
+        // Before the derived conformances, which `lowered_injection` finds
+        // at the end.
+        text.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
         let tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
         text.push_str(in tail.as_str());
         text.push_str(in stream_prelude_items(in a).as_str());
     } else {
-        text.push_str(in implicit_items(in a).as_str());
+        text.push_str(in implicit_items(in source, in a).as_str());
     }
     Builtins::Injected(Injection { text, property, spans, user_len: source.len() })
 }
@@ -1846,7 +1851,7 @@ const BLANK_BLOCK: Str = "                                                      
 // without growing either result as the prelude is appended.
 const BLANK_PAGE_BYTES: u64 = 4096;
 
-fn injected_module(
+pub fn injected_module(
     in source: Str,
     in tail: Str,
     sink spans: ChunkSeq[u32],
@@ -1951,10 +1956,14 @@ pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
         String::new()
     };
     if builtin {
+        tail.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
         let rest = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
         tail.push_str(in rest.as_str());
     }
     tail.push_str(in stream_prelude_items(in a).as_str());
+    if !builtin {
+        tail.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
+    }
     if telemetry {
         tail.push_str(in telemetrable_prelude());
     }
@@ -1981,15 +1990,19 @@ pub fn request_free_items(in a: Ast, property: bool) -> ChunkSeq[u32] {
 
 // Whether the text names a prelude a module gets by naming it.
 fn may_name_implicit(in source: Str) -> bool {
-    may_name_telemetrable(in source) || may_name_stream_prelude(in source)
+    may_name_telemetrable(in source)
+        || may_name_stream_prelude(in source)
+        || names_wire_view(in source.as_bytes())
 }
 
 // The declarations `a` gets by naming them: the streaming prelude's
 // (`stream_effects::with_prelude`), then the `Telemetrable` trait of a module
 // that names it and declares none of the Beacon names
 // (`trace_effects::with_prelude`), which `telemetrable_injected` expects last.
-fn implicit_items(in a: Ast) -> String {
+// The wire projections' declarations come before the trait.
+fn implicit_items(in source: Str, in a: Ast) -> String {
     let mut items = stream_prelude_items(in a);
+    items.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
     if names_telemetrable(in a) && !declares_telemetrable_trait(in a) {
         items.push_str(in telemetrable_prelude());
     }
@@ -2005,7 +2018,7 @@ fn implicit_of(in source: Str) -> Builtins {
         return Builtins::NotInjected;
     }
     let a = lower_source(in source).ast;
-    let items = implicit_items(in a);
+    let items = implicit_items(in source, in a);
     if items.is_empty() {
         return Builtins::NotInjected;
     }
@@ -2028,7 +2041,7 @@ fn implicit_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     if !may_name_implicit(in source) {
         return ModuleBuiltins::NotInjected;
     }
-    let items = implicit_items(in a);
+    let items = implicit_items(in source, in a);
     if items.is_empty() {
         return ModuleBuiltins::NotInjected;
     }
@@ -2044,6 +2057,44 @@ fn starts_upper(in name: Str) -> bool {
     }
 }
 
+// The name after `CONSTRUCTOR_MARK` that `sym` spells, when it spells one.
+fn unmarked(in a: Ast, sym: u32) -> Option[String] {
+    let marked = name_text(in a, sym);
+    if !starts_with_text(in marked.as_bytes(), in CONSTRUCTOR_MARK) {
+        return Option::None;
+    }
+    let text = marked.as_str();
+    let mut name = String::new();
+    let from = CONSTRUCTOR_MARK.len();
+    let to = text.len();
+    name.push_str(in text[from..to]);
+    Option::Some(name)
+}
+
+// Takes `CONSTRUCTOR_MARK` off the type arguments of the lowered injection:
+// the parser reads a lower-case type argument as an effect row.
+fn unmark_types(inout a: Ast) {
+    for i in 0..a.types.len() {
+        let id = idx_from_raw[TypeNode](wrapping_u32(i));
+        if let Option::Some(t) = a.types.get(id) {
+            if t.kind != T_NAMED {
+                continue;
+            }
+            let Option::Some(name) = unmarked(in a, t.a) else {
+                continue;
+            };
+            let renamed = TypeNode {
+                kind: t.kind,
+                a: a.names.intern(in name.as_str()).id(),
+                b: t.b,
+                c: t.c,
+                d: t.d,
+            };
+            let _ = a.types.set(id, renamed);
+        }
+    }
+}
+
 // Takes `CONSTRUCTOR_MARK` off the struct literals of the lowered injection.
 fn unmark_constructors(inout a: Ast) {
     for i in 0..a.exprs.len() {
@@ -2052,15 +2103,9 @@ fn unmark_constructors(inout a: Ast) {
             if e.kind != EXPR_STRUCT {
                 continue;
             }
-            let marked = name_text(in a, e.a);
-            if !starts_with_text(in marked.as_bytes(), in CONSTRUCTOR_MARK) {
+            let Option::Some(name) = unmarked(in a, e.a) else {
                 continue;
-            }
-            let text = marked.as_str();
-            let mut name = String::new();
-            let from = CONSTRUCTOR_MARK.len();
-            let to = text.len();
-            name.push_str(in text[from..to]);
+            };
             let renamed = ExprNode {
                 kind: e.kind,
                 start: e.start,
@@ -2090,9 +2135,10 @@ pub fn lowered_injection(
     property: bool,
 ) -> (Ast, u64) {
     let mut a = lowered;
-    if property {
-        unmark_constructors(inout a);
-    }
+    // The property draws and the wire decoders mark a constructor or a type
+    // argument whose name does not start upper-case.
+    unmark_constructors(inout a);
+    unmark_types(inout a);
     let mut items = ChunkSeq::new[u32]();
     let mut builtin_from = NO_ITEM;
     for i in 0..a.m_items.len() {

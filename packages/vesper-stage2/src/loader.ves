@@ -3,6 +3,13 @@
 // `@vesper/check-names-packages::assembly_begin`.
 
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::wire_views::{
+    WIRE_VIEW_ERROR_DECL,
+    calls_wire_view,
+    declares_wire_view_error,
+    names_wire_view,
+    wire_view_decoders,
+};
 use @vesper/check-collect::{
     CoreTraitScope,
     bind_core_traits,
@@ -151,14 +158,27 @@ pub fn lint_derived_source(in source: Slice[u8], in compiled: Slice[u8]) -> bool
     }
     let mut extra = ChunkSeq::new[u8]();
     append_derived(in source, inout extra);
-    if extra.is_empty() {
+    let mut suffix = ChunkSeq::new[u8]();
+    if !extra.is_empty() {
+        let mut scope = core_trait_scope();
+        let _ = builtin_trait_use(in source, inout scope);
+        scope.suffix = core_trait_suffix(in source, 0);
+        suffix = bound_core_bytes(in extra.as_slice(), scope);
+    }
+    let added = compiled[(source.len() +% 1)..compiled.len()];
+    if !suffix.is_empty() && added.eq(in suffix.as_slice()) {
+        return true;
+    }
+    // The wire decoders follow the derived conformances, behind a break.
+    let decoders = module_wire_decoders(in source);
+    if decoders.is_empty() {
         return false;
     }
-    let mut scope = core_trait_scope();
-    let _ = builtin_trait_use(in source, inout scope);
-    scope.suffix = core_trait_suffix(in source, 0);
-    let bound = bound_core_bytes(in extra.as_slice(), scope);
-    compiled[(source.len() +% 1)..compiled.len()].eq(in bound.as_slice())
+    if !suffix.is_empty() {
+        suffix.push(ROOT_EXTRA_BREAK);
+    }
+    suffix.extend(in decoders.as_slice());
+    added.eq(in suffix.as_slice())
 }
 
 fn put_str(inout o: ChunkSeq[u8], in s: Slice[u8]) {
@@ -201,6 +221,7 @@ fn eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // The quick source checks and the token scanners must agree on these names.
 const INCLUDE_STR_NAME: Str = "include_str";
+const WIRE_KEYWORD: Str = "wire";
 // The extension of a Vesper source file, which `include_str` does not read.
 const SOURCE_EXTENSION: Str = ".ves";
 const ATOMIC_NAME: Str = "Atomic";
@@ -5432,6 +5453,9 @@ fn finish_graph(
     if with_builtins {
         add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src, suffix);
     }
+    // Before the preludes are gathered: a decoder widens and wraps.
+    let wire_views = add_wire_views(inout files, inout mods, inout base_off, inout sp_src);
+    share = share && !wire_views;
     // The checker's order (`World::collect`): the width
     // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
     // methods.
@@ -5649,6 +5673,85 @@ fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, u64) {
     (any_named, suffix)
 }
 
+// The decoders of the wire structs the module text `source` declares, for the
+// projections (`@vesper/ast::wire_views`) of any module of the program.
+fn module_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    if !contains_word(in source, in WIRE_KEYWORD) {
+        return r#out;
+    }
+    let Option::Some(text) = String::from_utf8(in source) else {
+        return r#out;
+    };
+    let ast = lower_source(in text.as_str()).ast;
+    // A source module constructs no struct under a lower-case name.
+    r#out.extend(in wire_view_decoders(in ast, in "").as_bytes());
+    r#out
+}
+
+// Appends to each module the decoders of its wire structs when the program
+// calls a projection, and their error to the preludes, then moves the file
+// bases past the longer texts. Whether the program asks for either and
+// declares no `WireLayoutError` of its own.
+fn add_wire_views(
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    inout base_off: u64,
+    inout sp_src: ChunkSeq[u8],
+) -> bool {
+    let mut named = false;
+    let mut called = false;
+    for mi in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(mi) {
+            if declares_wire_view_error(in m.text.as_slice()) {
+                return false;
+            }
+            named = named || names_wire_view(in m.text.as_slice());
+            called = called || calls_wire_view(in m.text.as_slice());
+        }
+    }
+    if !named {
+        return false;
+    }
+    sp_src.extend(in WIRE_VIEW_ERROR_DECL.as_bytes());
+    if !called {
+        return true;
+    }
+    let mut lens = ChunkSeq::new[u64]();
+    lens.resize(files.len(), 0);
+    for mi in 0..mods.len() {
+        match mods.try_get_mut(mi) {
+            Option::Some(m) => {
+                let decoders = module_wire_decoders(in m.text.as_slice());
+                if !decoders.is_empty() {
+                    m.text.push(ROOT_EXTRA_BREAK);
+                    m.text.extend(in decoders.as_slice());
+                }
+                let _ = lens.try_set(m.file, m.text.len());
+            },
+            Option::None => {},
+        }
+    }
+    move_file_bases(inout files, in lens.as_slice(), inout base_off);
+    true
+}
+
+// Gives each file the base past the texts of the files before it, their
+// lengths being `lens`.
+fn move_file_bases(inout files: ChunkSeq[FileEntry], in lens: Slice[u64], inout base_off: u64) {
+    let mut base: u64 = 0;
+    for fi in 0..files.len() {
+        match files.try_get_mut(fi) {
+            Option::Some(f) => {
+                f.base = base;
+            },
+            Option::None => {},
+        }
+        base = base +% (lens.try_get(fi).unwrap_or(0) +% 1);
+    }
+    base_off = base;
+}
+
 // Appends the derived conformances to each module, then moves the file
 // bases past the longer texts.
 fn add_derived_conformances(
@@ -5678,17 +5781,7 @@ fn add_derived_conformances(
             Option::None => {},
         }
     }
-    let mut base: u64 = 0;
-    for fi in 0..files.len() {
-        match files.try_get_mut(fi) {
-            Option::Some(f) => {
-                f.base = base;
-            },
-            Option::None => {},
-        }
-        base = base +% (lens.try_get(fi).unwrap_or(0) +% 1);
-    }
-    base_off = base;
+    move_file_bases(inout files, in lens.as_slice(), inout base_off);
 }
 
 copy struct BootstrapDeclarationRange {
