@@ -1813,7 +1813,8 @@ fn wire_write(
             for j in 0..bytes {
                 let at = (i +% WIRE_BYTES_HEAD_WORDS) +% j;
                 let native = at64(in wires.as_slice(), at);
-                let word = ins_load(inout b, ty_i64(), PLAIN, native_ptr, wrapping_i32(native));
+                let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+                let word = load_at(inout b, field, ty_i64(), offset_width(native));
                 let byte = ins_ireduce(inout b, ty_i8(), word);
                 ins_store(inout b, PLAIN, byte, buffer, wrapping_i32(offset +% j));
             }
@@ -1877,7 +1878,8 @@ fn wire_read(
                 let native = at64(in wires.as_slice(), at);
                 let byte = ins_load(inout b, ty_i8(), PLAIN, buffer, wrapping_i32(offset +% j));
                 let widened = ins_uextend(inout b, ty_i64(), byte);
-                ins_store(inout b, PLAIN, widened, native_ptr, wrapping_i32(native));
+                let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+                store_at(inout b, field, widened, offset_width(native));
             }
             i = (i +% WIRE_BYTES_HEAD_WORDS) +% bytes;
         } else {
@@ -2186,6 +2188,12 @@ fn load_elem(inout b.{raw}: Builder, addr: Value, stride: u64, lane: u64) -> Val
 // from its width, else a value of the lane.
 fn load_field(inout b.{raw}: Builder, ptr: Value, word: u64) -> Value {
     load_elem(inout b, ptr, mem_width(word), mem_code(word))
+}
+
+// The width an array element `stride` bytes apart is loaded and stored with:
+// its stride when packed below a word, else 0 for a whole value.
+fn packed_stride(stride: u64) -> u64 {
+    if stride < STRIDE_WORD { stride } else { 0 }
 }
 
 // `value` stored at `ptr` in `width` bytes, 0 for a whole value.
@@ -6686,7 +6694,7 @@ impl Body {
             }
             return fresh_copy(inout b, in m, address, stride);
         }
-        let element = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+        let element = load_at(inout b, address, lane_type(lane), packed_stride(stride));
         body_coerce(inout b, element, kind, self.optimize)
     }
 
@@ -6714,23 +6722,23 @@ impl Body {
         } else if write_op == AW_STORE {
             // `store` coerces to the element's kind.
             let stored = body_coerce(inout b, value, kind, self.optimize);
-            ins_store(inout b, PLAIN, stored, address, 0);
+            store_at(inout b, address, stored, packed_stride(stride));
         } else if write_op == AW_OP {
             let wop = w.next();
             let rhs = body_coerce(inout b, value, w.next(), self.optimize);
-            let old = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+            let old = load_at(inout b, address, lane_type(lane), packed_stride(stride));
             let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return raw;
             }
             let stored = body_coerce(inout b, raw, kind, self.optimize);
-            ins_store(inout b, PLAIN, stored, address, 0);
+            store_at(inout b, address, stored, packed_stride(stride));
         } else {
             // `+=`, `-=` or `*=` of a word: the element, `checked_arithmetic`'s
             // overflow test when the words name a raise, then `binary`.
             let ik = w.next();
             let overflow = w.next();
-            let old = ins_load(inout b, ty_i64(), PLAIN, address, 0);
+            let old = load_at(inout b, address, ty_i64(), packed_stride(stride));
             if overflow != NO_RAISE {
                 let size = w.next();
                 let tag = w.next();
@@ -6749,7 +6757,7 @@ impl Body {
             // `array_store` coerces the result, then `store` again.
             let result = body_coerce(inout b, next, kind, self.optimize);
             let stored = body_coerce(inout b, result, kind, self.optimize);
-            ins_store(inout b, PLAIN, stored, address, 0);
+            store_at(inout b, address, stored, packed_stride(stride));
         }
         ins_iconst(inout b, ty_i64(), 0)
     }
@@ -7358,6 +7366,7 @@ impl Body {
         if form == SEQ_ARRAY_SUB_SLICE {
             let arr_len = w.next();
             let elem_stride = w.next();
+            let array_stride = w.next();
             let written = w.next() != 0;
             self.ensure_runtime(inout m);
             let ptr_ty = module_pointer_type(in m);
@@ -7365,7 +7374,8 @@ impl Body {
             let hdr = ins_stack_addr(inout b, ptr_ty, hdr_slot, 0);
             let arr_len_val = ins_iconst(inout b, ty_i64(), wrapping_i64(arr_len));
             let zero = ins_iconst(inout b, ty_i64(), 0);
-            let narrow = elem_stride < STRIDE_WORD;
+            // An array stored with the slice's own stride is lent as it is.
+            let narrow = elem_stride != array_stride;
             let data_ptr = if narrow {
                 let raw_bytes = arr_len *% elem_stride;
                 let buf_bytes = wrapping_u32(
