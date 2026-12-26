@@ -1,0 +1,214 @@
+// The identity token GitHub Actions gives a workflow: a JSON Web Token signed
+// with RS256 (RFC 7518) under a key from GitHub's key set (RFC 7517). The
+// caller supplies the key set and the time; nothing here fetches anything.
+use @vesper/crypto::{RsaAlg, rsa_verify};
+use @vesper-std/sugar::{ensure, guard};
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SeedDoc, SeedLimits, seed_parse};
+use self::jws::{Token, member, no_bytes, node, number_claim, read_token, text_claim, unbase64url};
+use super::AuthError;
+
+// The `iss` of the tokens GitHub Actions issues.
+pub const GITHUB_ISSUER: Str = "https://token.actions.githubusercontent.com";
+// How far ahead of the caller's clock a token may start.
+pub const CLOCK_SKEW_SECONDS: u64 = 60;
+
+const RSA_SIGNATURE: Str = "RS256";
+const RSA_KEY_TYPE: Str = "RSA";
+// Bounds on a key set, whose keys each carry a certificate chain.
+const MAX_KEYS_BYTES: u64 = 65536;
+const MAX_KEYS_DEPTH: u64 = 8;
+const MAX_KEYS_NODES: u64 = 512;
+const MAX_KEYS_STRING: u64 = 8192;
+// The longest modulus or exponent taken: 8192 bits, and a leading zero.
+const MAX_INTEGER_BYTES: u64 = 1025;
+// DER (X.690): the tags of an RSAPublicKey and the forms of a length.
+const DER_INTEGER: u8 = 2;
+const DER_SEQUENCE: u8 = 48;
+const DER_ONE_BYTE_LENGTH: u8 = 129;
+const DER_TWO_BYTE_LENGTH: u8 = 130;
+const DER_SHORT_LIMIT: u64 = 128;
+const BYTE_VALUES: u64 = 256;
+// A DER integer whose first byte has this bit set reads as negative.
+const DER_SIGN_BIT: u8 = 128;
+
+// The workflow run a token was issued to.
+pub struct Workflow {
+    // The user or organization that owns the repository, and its number, which
+    // stays the same when the name changes hands.
+    pub owner: ChunkSeq[u8],
+    pub owner_id: ChunkSeq[u8],
+    // `owner/name`.
+    pub repository: ChunkSeq[u8],
+    pub repository_id: ChunkSeq[u8],
+    pub workflow_ref: ChunkSeq[u8],
+}
+
+fn push_length(inout r#out: ChunkSeq[u8], length: u64) {
+    if length < DER_SHORT_LIMIT {
+        r#out.push(wrapping_u8(length));
+    } else if length < BYTE_VALUES {
+        r#out.push(DER_ONE_BYTE_LENGTH);
+        r#out.push(wrapping_u8(length));
+    } else {
+        r#out.push(DER_TWO_BYTE_LENGTH);
+        r#out.push(wrapping_u8(length / BYTE_VALUES));
+        r#out.push(wrapping_u8(length % BYTE_VALUES));
+    }
+}
+
+// Appends the DER integer of the big-endian number `value`. False when it is
+// zero or too long.
+fn push_integer(inout r#out: ChunkSeq[u8], in value: Slice[u8]) -> bool {
+    if value.len() > MAX_INTEGER_BYTES {
+        return false;
+    }
+    let mut from: u64 = 0;
+    while from < value.len() && value.try_get(from) == Option::Some(0) {
+        from = from +% 1;
+    }
+    if from == value.len() {
+        return false;
+    }
+    let sign = value.try_get(from).unwrap_or(0) >= DER_SIGN_BIT;
+    let length = value.len() -% from;
+    r#out.push(DER_INTEGER);
+    push_length(inout r#out, if sign { length +% 1 } else { length });
+    if sign {
+        r#out.push(0);
+    }
+    r#out.extend(in value[from..value.len()]);
+    true
+}
+
+// Appends the PKCS #1 `RSAPublicKey` of the JSON Web Key at `key`.
+fn public_key_of(in doc: SeedDoc, key: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    let n = text_claim(in doc, key, in "n");
+    let e = text_claim(in doc, key, in "e");
+    let mut modulus = no_bytes();
+    let mut exponent = no_bytes();
+    if !unbase64url(in n.as_slice(), inout modulus)
+        || !unbase64url(in e.as_slice(), inout exponent)
+    {
+        return false;
+    }
+    let mut body = no_bytes();
+    if !push_integer(inout body, in modulus.as_slice())
+        || !push_integer(inout body, in exponent.as_slice())
+    {
+        return false;
+    }
+    r#out.push(DER_SEQUENCE);
+    push_length(inout r#out, body.len());
+    r#out.extend(in body.as_slice());
+    true
+}
+
+// The key set `keys` as a document whose root has a `keys` array.
+fn key_set(in keys: Slice[u8]) -> Option[SeedDoc] {
+    if keys.len() > MAX_KEYS_BYTES {
+        return Option::None;
+    }
+    let limits = SeedLimits {
+        max_depth: MAX_KEYS_DEPTH,
+        max_nodes: MAX_KEYS_NODES,
+        max_string: MAX_KEYS_STRING,
+    };
+    let doc = seed_parse(in keys, limits);
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return Option::None;
+    }
+    let list = member(in doc, 0, in "keys");
+    if list == SEED_NONE || node(in doc, list).kind != SKind::Array {
+        return Option::None;
+    }
+    Option::Some(doc)
+}
+
+// Appends the public key of the first RSA key in the key set `keys` that `id`
+// names, or of the first one at all when `id` is empty.
+fn find_key(in keys: Slice[u8], in id: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {
+    guard let Option::Some(doc) = key_set(in keys) else {
+        return false;
+    };
+    let mut key = node(in doc, member(in doc, 0, in "keys")).first;
+    while key != SEED_NONE {
+        let kind = text_claim(in doc, key, in "kty");
+        let named = text_claim(in doc, key, in "kid");
+        if node(in doc, key).kind == SKind::Object
+            && kind.as_slice().eq(in RSA_KEY_TYPE.as_bytes())
+            && (id.is_empty() || named.as_slice().eq(in id))
+        {
+            return public_key_of(in doc, key, inout r#out);
+        }
+        key = node(in doc, key).next;
+    }
+    false
+}
+
+// Whether the key set `keys` holds an RSA key this can use.
+pub fn github_keys_ok(in keys: Slice[u8]) -> bool {
+    let mut public = no_bytes();
+    let any = "".as_bytes();
+    find_key(in keys, in any, inout public)
+}
+
+// Whether `token` carries an RS256 signature under a key of `keys`.
+fn signed_under(in token: Token, in keys: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    let id = text_claim(in token.header, 0, in "kid");
+    let mut public = no_bytes();
+    !id.is_empty()
+        && find_key(in keys, in id.as_slice(), inout public)
+        && rsa_verify(
+            RsaAlg::Pkcs1Sha256,
+            in public.as_slice(),
+            in token.signed.as_slice(),
+            in token.signature.as_slice(),
+        )
+}
+
+fn claim(in token: Token, in name: Str) -> ChunkSeq[u8] eff [Fail[AuthError]] {
+    let value = text_claim(in token.claims, 0, in name);
+    let held = !value.is_empty();
+    ensure held else AuthError::TokenMalformed;
+    value
+}
+
+fn parsed(in text: Slice[u8]) -> Token eff [Fail[AuthError]] {
+    match read_token(in text) {
+        Option::Some(token) => token,
+        Option::None => Fail::raise(AuthError::TokenMalformed),
+    }
+}
+
+// The workflow run that the GitHub Actions token `text` was issued to, for the
+// service named `audience` at time `now`. `keys` is GitHub's key set.
+pub fn verify_github(
+    in text: Slice[u8],
+    in keys: Slice[u8],
+    in audience: Slice[u8],
+    now: u64,
+) -> Workflow eff [Ffi[Crypto], Fail[AuthError]] {
+    let token = parsed(in text);
+    let algorithm = text_claim(in token.header, 0, in "alg");
+    let rsa = algorithm.as_slice().eq(in RSA_SIGNATURE.as_bytes());
+    ensure rsa else AuthError::TokenMalformed;
+    let signed = signed_under(in token, in keys);
+    ensure signed else AuthError::TokenSignature;
+    let issuer = claim(in token, in "iss");
+    let issued = issuer.as_slice().eq(in GITHUB_ISSUER.as_bytes());
+    ensure issued else AuthError::TokenIssuer;
+    let meant = claim(in token, in "aud");
+    let ours = meant.as_slice().eq(in audience);
+    ensure ours else AuthError::TokenAudience;
+    let live = number_claim(in token.claims, in "exp") > now;
+    ensure live else AuthError::TokenExpired;
+    let started = number_claim(in token.claims, in "nbf") <= now +% CLOCK_SKEW_SECONDS;
+    ensure started else AuthError::TokenEarly;
+    Workflow {
+        owner: claim(in token, in "repository_owner"),
+        owner_id: claim(in token, in "repository_owner_id"),
+        repository: claim(in token, in "repository"),
+        repository_id: claim(in token, in "repository_id"),
+        workflow_ref: claim(in token, in "workflow_ref"),
+    }
+}

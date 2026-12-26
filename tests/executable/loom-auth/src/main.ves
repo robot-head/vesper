@@ -1,21 +1,38 @@
-// Tokens as `@vesper/loom-auth` mints and verifies them, and each way one has
-// to be refused.
+// Tokens as `@vesper/loom-auth` mints and verifies them, GitHub Actions tokens
+// as it verifies them, and each way one has to be refused.
 use @vesper-std/fs::{IoError, write_stderr};
+use @vesper/github-oidc-fixture::{
+    AUDIENCE as GITHUB_AUDIENCE,
+    ELSEWHERE_TOKEN,
+    EXPIRES,
+    ISSUED,
+    KEYS,
+    OTHER_KEYS,
+    OWNER,
+    OWNERLESS_TOKEN,
+    OWNER_ID,
+    RENAMED_KEYS,
+    REPOSITORY,
+    TOKEN,
+};
 use @vesper/loom-auth::{
     AuthError,
     CAPABILITY_SECONDS,
+    CLOCK_SKEW_SECONDS,
     Capability,
     IDENTITY_SECONDS,
     PROOF_SECONDS,
     Proof,
     Request,
     Withdrawal,
+    github_keys_ok,
     mint_capability,
     mint_identity,
     mint_proof,
     mint_withdrawal,
     public_key,
     verify_capability,
+    verify_github,
     verify_identity,
     verify_proof,
     verify_withdrawal,
@@ -54,6 +71,11 @@ const WRONG_AUDIENCE: u64 = 5;
 const WRONG_REQUEST: u64 = 6;
 const STALE: u64 = 7;
 const WRONG_KEY: u64 = 8;
+const EARLY: u64 = 9;
+// A header that claims no signature: `{"alg":"none"}`.
+const UNSIGNED_HEADER: Str = "eyJhbGciOiJub25lIn0";
+// A key set with no key in it.
+const NO_KEYS: Str = "{\"keys\":[]}";
 
 fn text(in value: Str) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
@@ -74,6 +96,7 @@ fn outcome(error: AuthError) -> u64 {
         AuthError::TokenExpired => EXPIRED,
         AuthError::TokenIssuer => WRONG_ISSUER,
         AuthError::TokenAudience => WRONG_AUDIENCE,
+        AuthError::TokenEarly => EARLY,
         AuthError::ProofRequest => WRONG_REQUEST,
         AuthError::ProofStale => STALE,
         AuthError::ProofKey => WRONG_KEY,
@@ -328,6 +351,111 @@ fn bound_tokens(inout all: bool) eff [Ffi[Crypto], Ffi[StdFs], Fail[IoError], Fa
     );
 }
 
+// What verifying the GitHub token `token` came to, and whether the run it
+// names is the fixture's.
+fn workflow(in token: Slice[u8], in keys: Str, in audience: Str, now: u64) -> u64
+    eff [Ffi[Crypto]] {
+    handle Fail[AuthError] in {
+        let run = verify_github(in token, in keys.as_bytes(), in audience.as_bytes(), now);
+        let named = run.owner.as_slice().eq(in OWNER.as_bytes())
+            && run.owner_id.as_slice().eq(in OWNER_ID.as_bytes())
+            && run.repository.as_slice().eq(in REPOSITORY.as_bytes());
+        if named { ACCEPTED } else { MALFORMED }
+    } with {
+        return v => v,
+        raise(e, _) => outcome(e),
+    }
+}
+
+// The header of `header` with the claims and signature of `token`.
+fn reheaded(in header: Str, in token: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = text(in header);
+    let mut from: u64 = 0;
+    while from < token.len() && token.try_get(from) != Option::Some(DOT) {
+        from = from +% 1;
+    }
+    r#out.extend(in token[from..token.len()]);
+    r#out
+}
+
+fn github(inout all: bool) eff [Ffi[Crypto], Ffi[StdFs], Fail[IoError]] {
+    let t = TOKEN.as_bytes();
+    let ours = GITHUB_AUDIENCE;
+    expect(workflow(in t, in KEYS, in ours, ISSUED), ACCEPTED, in "GitHub token", inout all);
+    expect(
+        workflow(in t, in KEYS, in ours, ISSUED -% CLOCK_SKEW_SECONDS),
+        ACCEPTED,
+        in "GitHub token within the clock's skew",
+        inout all,
+    );
+    expect(
+        workflow(in t, in KEYS, in ours, ISSUED -% CLOCK_SKEW_SECONDS -% 1),
+        EARLY,
+        in "GitHub token not yet valid",
+        inout all,
+    );
+    expect(
+        workflow(in t, in KEYS, in ours, EXPIRES),
+        EXPIRED,
+        in "expired GitHub token",
+        inout all,
+    );
+    expect(
+        workflow(in t, in KEYS, in NAME, ISSUED),
+        WRONG_AUDIENCE,
+        in "GitHub token for another service",
+        inout all,
+    );
+    expect(
+        workflow(in t, in OTHER_KEYS, in ours, ISSUED),
+        SIGNATURE,
+        in "GitHub token under another key",
+        inout all,
+    );
+    expect(
+        workflow(in t, in RENAMED_KEYS, in ours, ISSUED),
+        SIGNATURE,
+        in "GitHub token with an unknown key id",
+        inout all,
+    );
+    expect(
+        workflow(in t, in NO_KEYS, in ours, ISSUED),
+        SIGNATURE,
+        in "GitHub token with no keys",
+        inout all,
+    );
+    let changed = spliced(in OWNERLESS_TOKEN.as_bytes(), in t);
+    expect(
+        workflow(in changed.as_slice(), in KEYS, in ours, ISSUED),
+        SIGNATURE,
+        in "altered GitHub token",
+        inout all,
+    );
+    expect(
+        workflow(in OWNERLESS_TOKEN.as_bytes(), in KEYS, in ours, ISSUED),
+        MALFORMED,
+        in "GitHub token without an owner number",
+        inout all,
+    );
+    expect(
+        workflow(in ELSEWHERE_TOKEN.as_bytes(), in KEYS, in ours, ISSUED),
+        WRONG_ISSUER,
+        in "token of another issuer",
+        inout all,
+    );
+    let unsigned = reheaded(in UNSIGNED_HEADER, in t);
+    expect(
+        workflow(in unsigned.as_slice(), in KEYS, in ours, ISSUED),
+        MALFORMED,
+        in "token that names no signature",
+        inout all,
+    );
+    let usable = github_keys_ok(in KEYS.as_bytes());
+    let empty = github_keys_ok(in NO_KEYS.as_bytes());
+    let sorted = usable && !empty;
+    expect(if sorted { ACCEPTED } else { MALFORMED }, ACCEPTED, in "a usable key set", inout all);
+}
+
 pub fn main() -> u64 eff [Ffi[Crypto], Ffi[StdFs]] {
     let mut all = true;
     let ran = handle Fail[IoError] in {
@@ -335,6 +463,7 @@ pub fn main() -> u64 eff [Ffi[Crypto], Ffi[StdFs]] {
             identities(inout all);
             proofs(inout all);
             bound_tokens(inout all);
+            github(inout all);
             true
         } with {
             return v => v,
