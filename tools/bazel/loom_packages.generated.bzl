@@ -473,6 +473,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-fuzz",
     "packages/vesper-tool-fuzz-kit",
     "packages/vesper-tool-grammar",
+    "packages/vesper-tool-gvisor",
     "packages/vesper-tool-highlight",
     "packages/vesper-tool-json",
     "packages/vesper-tool-kit",

@@ -140,6 +140,18 @@ vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS
 
 It needs Linux with Landlock on x86-64 or AArch64. It does not bound memory or the number of processes, the program shares the host's kernel, and signals stay inside the confinement only on Linux 6.12 and later.
 
+### Under gVisor
+
+`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
+
+```sh
+vesper build packages/vesper-tool-gvisor -o vesper-gvisor
+export VESPER_RUNSC=/path/to/runsc VESPER_CONFINE="$PWD/vesper-gvisor"
+loom-local publish /tmp/registry path/to/package
+```
+
+It needs Linux and [`runsc`](https://gvisor.dev/docs/user_guide/install/), found through `VESPER_RUNSC` or in `/usr/local/bin` or `/usr/bin`. It runs `runsc` rootless with the `systrap` platform, so it needs no virtualisation; an unprivileged user needs user namespaces and `XDG_RUNTIME_DIR`. `loom-local` uses it for the compiler when `VESPER_CONFINE` names it.
+
 ## Offline resolution
 
 ```sh

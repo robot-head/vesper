@@ -1,0 +1,355 @@
+// `vesper-gvisor [--read PATH]... [--write PATH]... [--env NAME]...
+// [--cpu SECONDS] -- PROGRAM [ARG]...`: runs PROGRAM inside gVisor with no
+// network, the files under the `--read` paths to read and run, the files under
+// the `--write` paths to change as well, and of the environment only the
+// `--env` names that are set. A `--read` path that does not exist is passed
+// over, as are paths under `/proc`, `/sys` and `/dev`, which the sandbox has
+// its own of. PROGRAM is a path; it is not looked up on PATH.
+//
+// `runsc` is what `VESPER_RUNSC` names, or the one in `/usr/local/bin` or
+// `/usr/bin`. The status is PROGRAM's, or `EXIT_UNCONFINED` when it could not
+// be run in the sandbox: nothing runs outside it.
+use self::bundle::{Bundle, Mount, config, indirect, provided};
+use @vesper-std/env::{current_dir_bytes, var_bytes};
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    create_dir,
+    create_dir_all_path,
+    is_dir_path,
+    is_file_path,
+    process_id,
+    remove_dir_all,
+    write_path,
+};
+use @vesper-std/process::{ProcChild, ProcCommand, arg_bytes, command_path, release, spawn, wait};
+use @vesper/tool-kit::{
+    Arguments,
+    CONFINE_CPU,
+    CONFINE_END,
+    CONFINE_READ,
+    CONFINE_WRITE,
+    EXIT_UNCONFINED,
+    argument,
+    argument_count,
+    arguments,
+    parse_decimal,
+    push_decimal,
+    report_error,
+    same,
+};
+
+const OPTION_ENVIRONMENT: Str = "--env";
+const USAGE: Str = "usage: vesper-gvisor [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...";
+const NO_RUNSC: Str = "vesper-gvisor: cannot find runsc; set VESPER_RUNSC";
+const BAD_PATH: Str = "vesper-gvisor: cannot give access to ";
+const NO_DIRECTORY: Str = "vesper-gvisor: cannot make a directory for the sandbox";
+const NOT_STARTED: Str = "vesper-gvisor: cannot run in the sandbox: ";
+const RUNSC_VARIABLE: Str = "VESPER_RUNSC";
+const RUNSC_INSTALLED: Str = "/usr/local/bin/runsc";
+const RUNSC_PACKAGED: Str = "/usr/bin/runsc";
+const TEMPORARY: Str = "TMPDIR";
+const TEMPORARY_DEFAULT: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "/vesper-gvisor-";
+// How many names to try before giving up on a directory for the sandbox.
+const SCRATCH_ATTEMPTS: u64 = 1024;
+// `runsc`'s options: no root privileges needed, no network, the platform that
+// needs no virtualisation and no control groups. Its state stays in the
+// directory it picks itself, which it reuses between runs.
+const ROOTLESS_OPTION: Str = "--rootless";
+const NETWORK_OPTION: Str = "--network=none";
+const PLATFORM_OPTION: Str = "--platform=systrap";
+const CGROUPS_OPTION: Str = "--ignore-cgroups";
+const RUN_COMMAND: Str = "run";
+const BUNDLE_OPTION: Str = "--bundle=";
+// What `runsc run` leaves with when the container did not start.
+const RUNSC_NOT_STARTED: i64 = 128;
+// A process that a signal ended is told as this plus the signal.
+const SIGNALLED: u64 = 128;
+const SLASH: u8 = 47;
+const ASSIGN: u8 = 61;
+const DASH: u8 = 45;
+
+fn text(in value: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in value.as_bytes());
+    r#out
+}
+
+fn joined(in first: Slice[u8], in second: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in first);
+    r#out.extend(in second);
+    r#out
+}
+
+fn refuse(in why: Str, in subject: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut message = text(in why);
+    message.extend(in subject);
+    report_error(in message.as_slice());
+    EXIT_UNCONFINED
+}
+
+// Whether `path` names a file or directory.
+fn there(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    is_dir_path(in path) || is_file_path(in path)
+}
+
+// Binds `given`, a path that exists, from `directory` when it is relative.
+// False when it cannot be.
+fn binds(
+    inout mounts: ChunkSeq[Mount],
+    in given: Slice[u8],
+    in directory: Slice[u8],
+    writing: bool,
+) -> bool eff [Ffi[StdFs]] {
+    let mut path = ChunkSeq::new[u8]();
+    if given.try_get(0) != Option::Some(SLASH) {
+        path.extend(in directory);
+        path.push(SLASH);
+    }
+    path.extend(in given);
+    if provided(in path.as_slice()) {
+        return true;
+    }
+    if indirect(in path.as_slice()) {
+        return false;
+    }
+    let mut source = ChunkSeq::new[u8]();
+    let found = handle Fail[IoError] in {
+        source = canonicalize_path(in path.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if found {
+        mounts.push(Mount { path, source, writing });
+    }
+    found
+}
+
+// Fills `bundle` from the command line. False, with the reason told, when it
+// cannot be.
+fn parse(
+    in args: Arguments,
+    in directory: Slice[u8],
+    inout bundle.{arguments, cpu_seconds, environment, mounts}: Bundle,
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let none = "".as_bytes();
+    let mut at: u64 = 0;
+    let count = argument_count(in args);
+    while at +% 1 < count {
+        let option = argument(in args, at);
+        if same(in option.as_slice(), in CONFINE_END.as_bytes()) {
+            for i in at +% 1..count {
+                bundle.arguments.push(argument(in args, i));
+            }
+            return true;
+        }
+        let value = argument(in args, at +% 1);
+        let reading = same(in option.as_slice(), in CONFINE_READ.as_bytes());
+        if reading || same(in option.as_slice(), in CONFINE_WRITE.as_bytes()) {
+            // A path to read that is not there is passed over.
+            if reading && !there(in value.as_slice()) {
+                at = at +% 2;
+                continue;
+            }
+            if !binds(inout bundle.mounts, in value.as_slice(), in directory, !reading) {
+                let _ = refuse(in BAD_PATH, in value.as_slice());
+                return false;
+            }
+        } else if same(in option.as_slice(), in OPTION_ENVIRONMENT.as_bytes()) {
+            if let Option::Some(name) = String::from_utf8(in value.as_slice()) {
+                if let Option::Some(setting) = var_bytes(in name.as_str()) {
+                    let mut pair = joined(in value.as_slice(), in none);
+                    pair.push(ASSIGN);
+                    pair.extend(in setting.as_slice());
+                    bundle.environment.push(sink pair);
+                }
+            }
+        } else if same(in option.as_slice(), in CONFINE_CPU.as_bytes()) {
+            let mut seconds: u64 = 0;
+            if !parse_decimal(in value.as_slice(), inout seconds) || seconds == 0 {
+                let _ = refuse(in USAGE, in none);
+                return false;
+            }
+            bundle.cpu_seconds = seconds;
+        } else {
+            let _ = refuse(in USAGE, in none);
+            return false;
+        }
+        at = at +% 2;
+    }
+    let _ = refuse(in USAGE, in none);
+    false
+}
+
+// The `runsc` to use, empty when there is none.
+fn runsc() -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if let Option::Some(path) = var_bytes(RUNSC_VARIABLE) {
+        if !path.is_empty() {
+            return path;
+        }
+    }
+    let installed = text(in RUNSC_INSTALLED);
+    if is_file_path(in installed.as_slice()) {
+        return installed;
+    }
+    let packaged = text(in RUNSC_PACKAGED);
+    if is_file_path(in packaged.as_slice()) {
+        return packaged;
+    }
+    ChunkSeq::new[u8]()
+}
+
+// Whether the directory `path` was made now.
+fn makes(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in path) else {
+        return false;
+    };
+    handle Fail[IoError] in {
+        create_dir(in name.as_str());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// A new directory for one sandbox, empty when none can be made.
+fn scratch() -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut parent = text(in TEMPORARY_DEFAULT);
+    if let Option::Some(value) = var_bytes(TEMPORARY) {
+        if !value.is_empty() {
+            parent = value;
+        }
+    }
+    let process = widen_u64(process_id());
+    for attempt in 0..SCRATCH_ATTEMPTS {
+        let mut name = joined(in parent.as_slice(), in SCRATCH_PREFIX.as_bytes());
+        push_decimal(inout name, process);
+        name.push(DASH);
+        push_decimal(inout name, attempt);
+        if makes(in name.as_slice()) {
+            return name;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn discard(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in path) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in name.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Writes the bundle under `directory`: its `config.json`, and an empty root
+// with the program's working directory. False when it cannot.
+fn writes(in directory: Slice[u8], in bundle: Bundle) -> bool eff [Ffi[StdFs]] {
+    let mut root = joined(in directory, in "/rootfs".as_bytes());
+    root.extend(in bundle.directory.as_slice());
+    let file = joined(in directory, in "/config.json".as_bytes());
+    let contents = config(in bundle);
+    handle Fail[IoError] in {
+        create_dir_all_path(in root.as_slice());
+        write_path(in file.as_slice(), in contents.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn option(inout c.{args, nul}: ProcCommand, in name: Str, in value: Slice[u8]) {
+    let mut argument = text(in name);
+    argument.extend(in value);
+    arg_bytes(inout c, in argument.as_slice());
+}
+
+// Runs the bundle under `directory` with the `runsc` at `program`; the status
+// to leave with.
+fn runs(in program: Slice[u8], in directory: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut c = command_path(in program);
+    arg_bytes(inout c, in ROOTLESS_OPTION.as_bytes());
+    arg_bytes(inout c, in NETWORK_OPTION.as_bytes());
+    arg_bytes(inout c, in PLATFORM_OPTION.as_bytes());
+    arg_bytes(inout c, in CGROUPS_OPTION.as_bytes());
+    arg_bytes(inout c, in RUN_COMMAND.as_bytes());
+    option(inout c, in BUNDLE_OPTION, in directory);
+    // The directory's name is this run's alone, so it names the container.
+    let mut start: u64 = 0;
+    for i in 0..directory.len() {
+        if directory.try_get(i) == Option::Some(SLASH) {
+            start = i +% 1;
+        }
+    }
+    arg_bytes(inout c, in directory[start..directory.len()]);
+    match spawn(sink c) {
+        Result::Ok(started) => {
+            let mut child = started;
+            let ended = wait(inout child);
+            release(sink child);
+            match ended {
+                Result::Ok(status) => {
+                    if !status.exited {
+                        SIGNALLED +% widen_u64(status.signal)
+                    } else if status.code == RUNSC_NOT_STARTED {
+                        refuse(in NOT_STARTED, in program)
+                    } else {
+                        wrapping_u64(status.code)
+                    }
+                },
+                Result::Err(_) => refuse(in NOT_STARTED, in program),
+            }
+        },
+        Result::Err(_) => refuse(in NOT_STARTED, in program),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = arguments();
+    let none = "".as_bytes();
+    let mut current = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        current = current_dir_bytes();
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    if current.is_empty() {
+        current.push(SLASH);
+    }
+    let mut bundle = Bundle {
+        mounts: ChunkSeq::new[Mount](),
+        arguments: ChunkSeq::new[ChunkSeq[u8]](),
+        environment: ChunkSeq::new[ChunkSeq[u8]](),
+        directory: current,
+        cpu_seconds: 0,
+    };
+    let here = joined(in bundle.directory.as_slice(), in none);
+    if !parse(in args, in here.as_slice(), inout bundle) {
+        return EXIT_UNCONFINED;
+    }
+    let program = runsc();
+    if program.is_empty() {
+        return refuse(in NO_RUNSC, in none);
+    }
+    let directory = scratch();
+    if directory.is_empty() {
+        return refuse(in NO_DIRECTORY, in none);
+    }
+    let status = if writes(in directory.as_slice(), in bundle) {
+        runs(in program.as_slice(), in directory.as_slice())
+    } else {
+        refuse(in NO_DIRECTORY, in none)
+    };
+    discard(in directory.as_slice());
+    status
+}

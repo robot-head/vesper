@@ -1,0 +1,142 @@
+// The OCI bundle `runsc` runs: an empty root, the given paths bound into it,
+// and the program's arguments, environment and limits.
+use @vesper/tool-kit::{json_string, push_decimal, same};
+
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+const COMMA: u8 = 44;
+
+// A file or directory of the host, at the same path inside the sandbox.
+pub struct Mount {
+    pub path: ChunkSeq[u8],
+    pub source: ChunkSeq[u8],
+    pub writing: bool,
+}
+
+pub struct Bundle {
+    pub mounts: ChunkSeq[Mount],
+    pub arguments: ChunkSeq[ChunkSeq[u8]],
+    // `NAME=value` settings.
+    pub environment: ChunkSeq[ChunkSeq[u8]],
+    pub directory: ChunkSeq[u8],
+    // Processor seconds the program may take; 0 for no limit.
+    pub cpu_seconds: u64,
+}
+
+fn push(inout r#out: ChunkSeq[u8], in text: Str) {
+    r#out.extend(in text.as_bytes());
+}
+
+fn strings(inout r#out: ChunkSeq[u8], in values: Slice[ChunkSeq[u8]]) {
+    push(inout r#out, "[");
+    for i in 0..values.len() {
+        if i != 0 {
+            r#out.push(COMMA);
+        }
+        if let Option::Some(value) = values.try_get(i) {
+            json_string(inout r#out, in value.as_slice());
+        }
+    }
+    push(inout r#out, "]");
+}
+
+fn bound(inout r#out: ChunkSeq[u8], in mount: Mount) {
+    push(inout r#out, ",{\"type\":\"bind\",\"destination\":");
+    json_string(inout r#out, in mount.path.as_slice());
+    push(inout r#out, ",\"source\":");
+    json_string(inout r#out, in mount.source.as_slice());
+    if mount.writing {
+        push(inout r#out, ",\"options\":[\"bind\",\"rw\"]}");
+    } else {
+        push(inout r#out, ",\"options\":[\"bind\",\"ro\"]}");
+    }
+}
+
+fn limit(inout r#out: ChunkSeq[u8], in kind: Str, value: u64) {
+    push(inout r#out, "{\"type\":\"");
+    push(inout r#out, kind);
+    push(inout r#out, "\",\"soft\":");
+    push_decimal(inout r#out, value);
+    push(inout r#out, ",\"hard\":");
+    push_decimal(inout r#out, value);
+    push(inout r#out, "}");
+}
+
+// The bundle's `config.json`. Mounts are made shortest path first, so that one
+// under another stays visible; of two at one path the later, a writable one,
+// is what the program sees.
+pub fn config(in bundle: Bundle) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    push(inout r#out, "{\"ociVersion\":\"1.0.0\",\"root\":{\"path\":\"rootfs\",\"readonly\":true}");
+    push(inout r#out, ",\"linux\":{\"namespaces\":[{\"type\":\"pid\"},{\"type\":\"mount\"},");
+    push(inout r#out, "{\"type\":\"network\"},{\"type\":\"ipc\"},{\"type\":\"uts\"}]}");
+    push(
+        inout r#out,
+        ",\"mounts\":[{\"type\":\"proc\",\"destination\":\"/proc\",\"source\":\"proc\"}",
+    );
+    let mut longest: u64 = 0;
+    for i in 0..bundle.mounts.len() {
+        if let Option::Some(mount) = bundle.mounts.try_get(i) {
+            if mount.path.len() > longest {
+                longest = mount.path.len();
+            }
+        }
+    }
+    for length in 0..longest +% 1 {
+        for i in 0..bundle.mounts.len() {
+            if let Option::Some(mount) = bundle.mounts.try_get(i) {
+                if mount.path.len() == length {
+                    bound(inout r#out, in mount);
+                }
+            }
+        }
+    }
+    push(inout r#out, "],\"process\":{\"terminal\":false,\"noNewPrivileges\":true,");
+    push(inout r#out, "\"user\":{\"uid\":0,\"gid\":0},\"cwd\":");
+    json_string(inout r#out, in bundle.directory.as_slice());
+    push(inout r#out, ",\"args\":");
+    strings(inout r#out, in bundle.arguments.as_slice());
+    push(inout r#out, ",\"env\":");
+    strings(inout r#out, in bundle.environment.as_slice());
+    push(inout r#out, ",\"rlimits\":[");
+    limit(inout r#out, "RLIMIT_CORE", 0);
+    if bundle.cpu_seconds != 0 {
+        r#out.push(COMMA);
+        limit(inout r#out, "RLIMIT_CPU", bundle.cpu_seconds);
+    }
+    push(inout r#out, "]}}");
+    r#out
+}
+
+// Whether `path` is `directory` or under it.
+fn within(in path: Slice[u8], in directory: Str) -> bool {
+    let wanted = directory.as_bytes();
+    if path.len() < wanted.len() || !same(in path[0..wanted.len()], in wanted) {
+        return false;
+    }
+    path.len() == wanted.len() || path.try_get(wanted.len()) == Option::Some(SLASH)
+}
+
+// Whether the sandbox provides `path` itself, so the host's is not bound.
+pub fn provided(in path: Slice[u8]) -> bool {
+    within(in path, "/proc") || within(in path, "/sys") || within(in path, "/dev")
+}
+
+// Whether `path` has a `.` or `..` part, which a destination must not.
+pub fn indirect(in path: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..path.len() +% 1 {
+        if i == path.len() || path.try_get(i) == Option::Some(SLASH) {
+            let length = i -% start;
+            let dots = length > 0
+                && length < 3
+                && path.try_get(start) == Option::Some(DOT)
+                && path.try_get(i -% 1) == Option::Some(DOT);
+            if dots {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
