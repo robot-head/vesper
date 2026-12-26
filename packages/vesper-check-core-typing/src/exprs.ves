@@ -789,13 +789,15 @@ enum LoopForm: _ {
 
 // A loop frame (`ControlFrame::Loop`): which exits are permitted, the
 // expected type, the join of the break values (NONE32 for `Never`), how
-// many exits it has, and where its break values start in `loop_values`.
+// many exits it has, where its break values start in `loop_values`, and how
+// many `inout` argument loans were open when it was entered.
 pub copy struct LoopF {
     form: u64,
     expected: u32,
     result: u32,
     exits: u64,
     values_mark: u64,
+    loans: u64,
 }
 
 // The words of one `checked_spans` entry: start, end, signature.
@@ -1096,6 +1098,9 @@ pub struct Ck {
     // The start of each owned linear stream iterable without an exhaustion
     // witness (E0302): the loop does not consume it.
     pub stream_failed: ChunkSeq[u64],
+    // The start of each `break` or `continue` that crosses an `inout`
+    // argument loan (E0402): the ownership proof walks past it as a jump.
+    pub crossed_jumps: ChunkSeq[u64],
     fn_box_coercions: ChunkSeq[u64],
     // The names closure bodies may capture.
     closure_free: ChunkSeq[u32],
@@ -1358,6 +1363,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         fn_markers: copy_seq[u64](in ck.fn_markers),
         stream_iters: stream_iteration_rows_clone(in ck.stream_iters.as_slice()),
         stream_failed: copy_seq[u64](in ck.stream_failed),
+        crossed_jumps: copy_seq[u64](in ck.crossed_jumps),
         fn_box_coercions: copy_seq[u64](in ck.fn_box_coercions),
         closure_free: copy_seq[u32](in ck.closure_free),
         moves: moves_clone_in_heap(in ck.moves),
@@ -1656,6 +1662,7 @@ fn loop_f_rows_clone(in rows: Slice[LoopF]) -> ChunkSeq[LoopF] {
                     result: r.result,
                     exits: r.exits,
                     values_mark: r.values_mark,
+                    loans: r.loans,
                 }),
             Option::None => {},
         }
@@ -1843,6 +1850,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         fn_markers: ChunkSeq::new[u64](),
         stream_iters: ChunkSeq::new[StreamIteration](),
         stream_failed: ChunkSeq::new[u64](),
+        crossed_jumps: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
         moves: moves_new(),
@@ -7051,6 +7059,9 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let outer_fn_floor = ck.fn_floor;
     let outer_handlers = ck.handlers;
     let outer_no_return = ck.no_return;
+    // A `return` leaves only the closure, so no loan of an enclosing call.
+    let outer_loans = ck.inout_loans;
+    ck.inout_loans = 0;
     ck.no_return = 0;
     ck.fn_result = result;
     ck.returned = NONE32;
@@ -7111,6 +7122,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     ck.barriers.truncate(ck.barriers.len() -% 1);
     ck.handlers = outer_handlers;
     ck.no_return = outer_no_return;
+    ck.inout_loans = outer_loans;
     ck.handler_caps.truncate(caps_mark);
     let frame_index = ck.frames.len() -% 1;
     let frame = match ck.frames.try_get(frame_index) {
@@ -8366,10 +8378,18 @@ fn len_of(in text: Str) -> u64 {
 // against the declared result, and an inferred result joins every early
 // return. The expression itself is `Never`.
 // `Checker::jump_loans`: a `return`, `break` or `continue` out of an argument
-// list would leave an exclusive loan open.
+// list would leave an exclusive loan open. A `break` or `continue` crosses only
+// the loans opened inside the loop it leaves.
 fn jump_loans(inout ck: Ck, jump: u8, ex: Ex) {
-    if ck.inout_loans == 0 {
+    let mut at_target: u64 = 0;
+    if jump != JUMP_RETURN {
+        at_target = loop_frame(in ck, ck.loops.len() -% 1).loans;
+    }
+    if ck.inout_loans == at_target {
         return;
+    }
+    if jump != JUMP_RETURN {
+        ck.crossed_jumps.push(ex.start);
     }
     if jump == JUMP_RETURN {
         error(inout ck, "E0402 'return' crosses an active inout argument loan", ex.start, ex.end);
@@ -8470,6 +8490,7 @@ fn loop_body(
         result: NONE32,
         exits: 0,
         values_mark: ck.loop_values.len(),
+        loans: ck.inout_loans,
     });
     let lent = ck.lent_loop;
     if pat != NONE32 {
@@ -8485,7 +8506,8 @@ fn loop_body(
     ck.env.truncate(mark);
     let frame = match ck.loops.pop() {
         Option::Some(f) => f,
-        Option::None => LoopF { form, expected, result: NONE32, exits: 0, values_mark: 0 },
+        Option::None =>
+            LoopF { form, expected, result: NONE32, exits: 0, values_mark: 0, loans: 0 },
     };
     if ck.skip {
         return hole;
@@ -9357,6 +9379,7 @@ fn loop_frame(in ck: Ck, index: u64) -> LoopF {
             result: NONE32,
             exits: 0,
             values_mark: 0,
+            loans: 0,
         },
     }
 }
