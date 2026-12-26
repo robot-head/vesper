@@ -670,7 +670,7 @@ ghost code.
 
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, `TaggedDelimExpr`, or `name!(...)`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
-+ *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
++ *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: 4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
 + *Header mode.* The scrutinee of `match`, the condition of `if`, the range of `for`, and every `HeaderExpr` head of a sugar form parse in header mode: the expression ends before a `{` that follows a complete operand and before a `HeadWord`. A struct literal or clause sugar in those positions needs parentheses, as with Rust's restriction on struct literals in conditions. So `if ready { ... }`, `scratch tmp[256] { ... }`, and `decreases hi - lo { ... }` all end their header at the `{`, and `send (AppendReq { entry }) on sink ch;` parenthesizes its struct literal.
 + *Skeleton entry.* At an item or statement start, or where an expression starts, a `LowerIdent` (optionally after `ghost`) begins a skeleton when the next token is a spaced `{`, another identifier, a literal, `let`, `else`, or a pass-mode keyword; none of these can follow an identifier in core syntax. `ghost calc { ... }` is therefore a ghost `TailSugarStmt`, not a `GhostExpr`.
 + *Calls versus parenthesized heads.* `name(args)` is parsed as an argument list in either case. If the token after `)` is a spaced `{` or a skeleton-entry token, the form is a sugar head (`errdefer(e, IoErr) { ... }`); otherwise it stays a call. So `x;` and `f(x);` remain expression statements without backtracking.
@@ -2152,7 +2152,7 @@ The standard library sugars have two jobs. They move ad hoc syntax out of the co
     [`@vesper-std/core::holding::holding_lifo`], [`holding_lifo g = acquire_lifo_guard(1) { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Pairs `@ lifo` guard acquisition with reverse-order release on normal, early-return, and `Fail` paths.],
     [`@vesper-std/core::pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr`], [Expands two-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
     [`@vesper-std/core::pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
-    [`@vesper-std/bytes::bits::bits`], [`bits{ 4: 4, n: 12 }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word.],
+    [`@vesper-std/bytes::bits::bits`], [`bits{ version: 4 = 4, length: 12 = n }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word, or `None` when a value does not fit.],
     [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@0` ghost, `@lean_notation`)], [Chains intermediate arithmetic equalities and bounds at no runtime cost, mirrored to a Lean `calc` block.],
   ),
   kind: table,
@@ -2353,7 +2353,7 @@ Beyond control flow and memory helpers, `sugar` gives Vesper's specialized subsy
     [`@vesper-std/core::secret::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr`], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `ct_select` with no `brif`.],
     [`@vesper-std/core::fip::morph`], [`morph sink node { Black(n) => Red(n) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Rewrites an owned `Box` variant in place under `@fip` reuse checking.],
     [`@vesper-std/core::silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one `read_for_update`, ALU setters, and one `write`; rejects `W1C` registers statically.],
-    [`@vesper-std/core::focus::focus`], [`focus inout app.{ a, b } => { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opens named disjoint `FieldTree` sub-borrows together under `[T-CallProj]` without repeating paths.],
+    [`@vesper-std/core::focus::focus`], [`focus{ inout app.{ a, b }, in.{ c } => step(dt) }`], [`TaggedDelimExpr`], [Lends named disjoint fields of one local to a single named call under `[T-CallProj]` without repeating the path.],
     [`@vesper/flux::zset`], [`zset{ r.v => 1 | r in batch if { r.ok } }`], [`TaggedDelimExpr`], [Compiles weighted relational comprehensions to sequential Z-set insertions with optional filter guards.],
     [`@vesper-std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Sundance and Lean 4 extraction.],
     [`@vesper-std/core::pact::using`], [`using model ReverseOrd { map.insert(k, v) }`], [`ClauseSugarExpr`], [Confines a non-canonical Pact `model` override (#link(<ch-6-3>)[Section 7.3]) to one expression instead of a whole block.],
@@ -2547,15 +2547,15 @@ The sugars in this section target the places where Vesper code is noisiest: reso
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Slot*], [*What It Replaces*]),
     [`@vesper-std/core::holding::holding`, `@vesper-std/sync::holding_lock`], [`holding f = File::open(p)? { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Generalizes the `@ lifo` guard form of #link(<ch-6-std-sugar>)[Section 7.6] to any `Release` value or `RawMutex`, released on every exit path.],
-    [`@vesper-std/fmt::fmt`, `@vesper-std/sugar::log`], [`fmt{ new; "lsn="; lsn }`, `log{ count }`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` checks `@pii` redaction through `Telemetrable` under `eff [Trace]`.],
-    [`@vesper-std/bytes::lit::{hex, bytes, dur, ip, re}`], [`hex{ 0xde, 0xad }`, `bytes{ "4KiB" }`, `dur{ "5ms" }`, `ip{ 10, 0, 0, 1 }`, `re{ "[a-z]+" }`], [`TaggedDelimExpr`], [Byte-sequence vectors, IEC/SI size literals, durations, IPv4 octets, and bounded linear-time NFA matchers.],
+    [`@vesper-std/fmt::fmt`, `@vesper-std/sugar::log`], [`fmt{ new; write_str(in "lsn="), write_u64(lsn) }`, `log"synced"`, `log{ "synced"; attr trace_count(n) }`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` checks `@pii` redaction through `Telemetrable` under `eff [Trace]`.],
+    [`@vesper-std/bytes::lit::{hex, bytes, dur, ip, re}`], [`hex"dead beef"`, `bytes{ "4KiB" }`, `dur{ "5ms" }`, `ip"10.0.0.1"`, `re{ "[a-z]+" }`], [`TaggedDelimExpr`], [Byte-sequence vectors, IEC/SI size literals, durations, IPv4 addresses, and bounded linear-time NFA matchers. Each is an `Option` that is `None` for malformed text.],
     [`@vesper-std/sugar::{pipe, pipe_try}`], [`frame |> parse(in cfg) |?> validate()`], [`PipeExpr` (`@lean_notation`)], [Nested call chains across pure (`|>`) and fallible (`|?>`) stages.],
-    [`@vesper-std/core::pulse::race`], [`race{ timeout 5.ms() => fb, primary => work() }`], [`TaggedDelimExpr` (`emits eff [Clock]`)], [Inline `Clock` deadline racing with local `Cancel` handling and explicit timeout fallback.],
+    [`@vesper-std/core::pulse::race`], [`race{ primary { probe() }; fallback { slow() }; timeout 5.ms() => { stale() } }`], [`TaggedDelimExpr` (`emits eff [Clock]`)], [Runs `fallback` when `primary` yields `None`, both under one `Clock` deadline with local `Cancel` handling; the `timeout` arm supplies the result once the deadline expires.],
     [`@vesper-std/core::retry::retry`], [`retry{ 3 retries; attempt { ... } backoff(e) { ... } }`], [`TaggedDelimExpr`], [Counted `Result` retry loops. The backoff block runs between attempts and does any waiting, so its effects stay visible; `when(e) { ... }` before `backoff` limits which errors are retried.],
     [`@vesper-std/core::iter::{sum, max, any, all}`], [`sum{ { x * w } | (x, w) in src }`, `max{ { x }: u64 | x in src }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation. `max` returns an `Option`, so it names the element type.],
     [`@vesper-std/sugar::lanes`], [`lanes v in xs { ... }`], [`TailSugarStmt`], [`Vec4` strip-mining across 4-element slices without manual chunk index arithmetic.],
     [`@vesper-std/core::config::update`], [`update cfg { port = 80, tls = true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
-    [`@vesper-std/core::transition::transition`], [`transition inout conn from Handshake to Open { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Checked typestate transition assertion and state update on an `inout` place.],
+    [`@vesper-std/core::transition::transition`], [`transition sink conn from[Handshake] to[Open] { accept(sink conn) }`], [`TailSugarStmt` (`sink $name:ident`)], [Checked typestate change of an owned binding: the block consumes it at the source type, and the rest of the enclosing block sees it at the destination type.],
     [`@vesper-std/verify::assert_because`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Assertions paired with an explicit proof witness, mirrored to Lean `Notations.lean`.],
     [`@vesper-std/core::anvil::{test, prop}`], [`test wal_replay { ... }`, `prop roundtrip(x: Frame) { ... }`], [`ItemSugar`], [Test and property-check item declarations expanding to `pub fn` harnesses.],
   ),
@@ -2610,28 +2610,34 @@ pub sugar sum: tag {
 }
 
 // Usage:
-fn replay_segment(in path: Path, in cfg: WalCfg) -> u64 eff [Storage, Clock, Trace, Fail[IoErr]] {
+// The scope has its own function: an exit-aware sugar cannot relay `Trace`.
+fn read_segment(in path: Path, in cfg: WalCfg) -> ChunkSeq[Page] eff [Storage, Clock, Fail[IoErr]] {
     holding f = File::open(in path)? {
-        let hdr = f.read_header()? |?> validate(in cfg);
+        let hdr = f.read_header() |?> validate(in cfg);
         assert hdr.len <= cfg.max_segment because lemma_segment_bounded(in hdr);
-        let pages = retry{
+        retry{
             3 retries;
             attempt { f.read_pages(in hdr) }
-            backoff(e) { let _ = e; perform Clock.sleep(dur{ "10ms" }); }
-        }?;
-        log{ pages.len() };
-        sum{ { p.checksum } | p in pages }
+            backoff(e) { let _ = e; wait_ns(dur{ "10ms" }.unwrap_or(0)); }
+        }?
     }
 }
 
+fn replay_segment(in path: Path, in cfg: WalCfg) -> Option[u64] eff [Storage, Clock, Trace, Fail[IoErr]] {
+    let pages = read_segment(in path, in cfg);
+    log{ "pages replayed"; attr trace_count(pages.len()) };
+    max{ { p.lsn }: u64 | p in pages }
+}
+
 test replay_rejects_truncated_segments {
-    let bytes = hex{ 0x56, 0x53, 0x50, 0x31, 0x00, 0x00, 0x00, 0xff };
+    let bytes = hex"5653 5031 0000 00ff".unwrap_or(ChunkSeq::new[u8]());
     assert replay_bytes(in bytes).is_err() because lemma_truncation_detected(in bytes);
+    true
 }
 ```
 ]
 
-The usage above shows how the rules keep these forms apart: `log{...}`, `hex{...}`, `dur{...}`, `retry{...}`, and `sum{...}` are tags because they touch their opening braces; `holding f = ... {` is a clause form whose header ends at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
+The usage above shows how the rules keep these forms apart: `log{...}`, `hex"..."`, `dur{...}`, `retry{...}`, and `max{...}` are tags because they touch their opening brace or quote; `holding f = ... {` is a clause form whose header ends at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
 
 
 === 7.9 Trait Solver, Enforester, and Hygiene Engine (`@vesper/pact`, `packages/vesper-forge-engine`, and `packages/vesper-sugar`)
