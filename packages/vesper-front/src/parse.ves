@@ -1579,7 +1579,9 @@ fn derive_attr(inout p: P, seen: u8) -> u8 {
 // An enum declaration, after an optional mode: what `@derive(Arbitrary)` alone
 // may annotate besides a struct.
 fn at_enum_decl(in p: P) -> bool {
-    at(in p, k_enum()) || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_enum())
+    at(in p, k_enum())
+        || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_enum())
+        || at_open_enum(in p, 0)
 }
 
 fn is_mode_kind(k: u8) -> bool {
@@ -1607,6 +1609,7 @@ fn pub_item_follows(in p: P) -> bool {
         || at_ghost_decl(in p, 1)
         || at_ghost_fn(in p, 1)
         || at_decl_mode_spec(in p, 1)
+        || at_open_enum(in p, 1)
         || at_generator_item(in p, 1)
         || (at_word(in p, 1, w_const()) && nth(in p, 2) == k_upper())
         || (at_word(in p, 1, w_type()) && nth(in p, 2) == k_upper())
@@ -1729,6 +1732,7 @@ fn declaration(inout p: P) -> bool {
         && !at_ghost_measure(in p)
         && !at_ghost_fn(in p, 0)
         && !at_decl_mode_spec(in p, 0)
+        && !at_open_enum(in p, 0)
     {
         sugar_phrase(inout p, NodeKind::SugarItem);
         return false;
@@ -1934,6 +1938,9 @@ fn declaration(inout p: P) -> bool {
         bump_ghost(inout p);
         finish_node(inout p);
     }
+    if at_open_enum(in p, 0) {
+        bump(inout p);
+    }
     let mut tiled = false;
     if at_word(in p, 0, w_tiled()) && nth(in p, 1) == k_l_paren() {
         bump(inout p);
@@ -1967,7 +1974,7 @@ fn declaration(inout p: P) -> bool {
         bump(inout p);
         upper(inout p);
         let mark = p.binds.len();
-        let generic = generics(inout p);
+        let generic = generic_params(inout p, true);
         if cli && generic {
             err(inout p, in "@cli must precede a non-generic struct");
         }
@@ -1980,7 +1987,7 @@ fn declaration(inout p: P) -> bool {
         upper(inout p);
         let mark = p.binds.len();
         let bracket = at(in p, k_l_bracket());
-        generics(inout p);
+        generic_params(inout p, true);
         p.binds.truncate(mark);
         p.pending.clear();
         if eat(inout p, k_colon()) {
@@ -2162,7 +2169,8 @@ fn at_ghost_decl(in p: P, start: u64) -> bool {
     let after = nth(in p, offset +% 2);
     let decl = nth(in p, mode_prefix_end(in p, inc(offset)));
     (zero || at_lower(in p, offset, in "ghost"))
-        && (next == k_struct()
+        && (at_open_enum(in p, inc(offset))
+            || next == k_struct()
             || next == k_enum()
             || ((is_mode_kind(next) || at_word(in p, inc(offset), w_wire()))
                 && (after == k_struct() || after == k_enum()))
@@ -2186,6 +2194,11 @@ fn at_decl_mode_spec(in p: P, start: u64) -> bool {
     end > start
         && (!is_mode_kind(nth(in p, start)) || end > inc(start))
         && is_type_decl_kind(nth(in p, end))
+}
+
+// `open enum`: the word `open` ahead of an enum's optional mode.
+fn at_open_enum(in p: P, start: u64) -> bool {
+    at_lower(in p, start, in "open") && nth(in p, mode_prefix_end(in p, inc(start))) == k_enum()
 }
 
 fn at_quotient(in p: P, start: u64) -> bool {
@@ -2697,6 +2710,11 @@ fn header_note(inout p: P, start: u64, clean: bool, nongeneric: bool) {
 }
 
 // `Parser::params`. Pushes each parameter's name symbol on `binds`.
+// `cap name` in closure parameters: the name binds a capability.
+fn at_capability_binder(in p: P) -> bool {
+    at_lower(in p, 0, in "cap") && (nth(in p, 1) == k_lower() || contextual_name(nth(in p, 1)))
+}
+
 fn params(inout p: P, end: u8) {
     let header = end == k_r_paren();
     if header {
@@ -2706,6 +2724,9 @@ fn params(inout p: P, end: u8) {
     loop {
         if at(in p, end) || at(in p, k_eof()) {
             return;
+        }
+        if end == k_pipe() && at_capability_binder(in p) {
+            bump(inout p);
         }
         let start = cur_start(in p);
         let uses = p.aliases.len();
@@ -3435,7 +3456,7 @@ fn trait_decl(inout p: P) {
     bump(inout p);
     upper(inout p);
     let mark = p.binds.len();
-    generics(inout p);
+    generic_params(inout p, true);
     let mut b: u64 = 0;
     loop {
         if inc(b) >= p.pending.len() {
