@@ -4,6 +4,9 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_block_comment, k_comment, k_enum, k_whitespace};
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
 use self::{
     AdtNode,
     Ast,
@@ -31,13 +34,8 @@ const METHOD_SEPARATOR: Str = "::";
 const ERROR_NAME: Str = "WireLayoutError";
 pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n}\n";
 
-// The word that declares a type, and the prefix that lets a field be spelled
-// like a keyword.
-const ENUM_WORD: Str = "enum";
+// The prefix that lets a field be spelled like a keyword.
 const RAW_PREFIX: Str = "r#";
-const UNDERSCORE: u8 = 95;
-const LOWER_FIRST: u8 = 97;
-const LOWER_LAST: u8 = 122;
 
 // What separates the words of a call that asks for a projection.
 const DOT: u8 = 46;
@@ -165,27 +163,34 @@ fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
 }
 
 // Whether `source` declares the error itself: the program keeps its own type,
-// and has no projections. Whitespace and comments may separate `enum` from the
-// name.
+// and has no projections. Tokens are read, so a comment or a string that spells
+// the declaration is not one.
 pub fn declares_wire_view_error(in source: Slice[u8]) -> bool {
-    let after_enum = ENUM_WORD.as_bytes().len();
-    for at in 0..source.len() {
-        if at != 0 && is_word_byte(in source, at -% 1) {
+    if !contains(in source, in ERROR_NAME.as_bytes()) {
+        return false;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in source, inout diagnostics);
+    let mut after_enum = false;
+    for i in 0..token_count(in tokens) {
+        let kind = token_kind(in tokens, i);
+        if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
             continue;
         }
-        if !spelled_at(in source, at, in ENUM_WORD.as_bytes()) {
-            continue;
-        }
-        let name = skip_trivia(in source, at +% after_enum);
-        let end = name +% ERROR_NAME.as_bytes().len();
-        if name != at +% after_enum
-            && spelled_at(in source, name, in ERROR_NAME.as_bytes())
-            && !is_word_byte(in source, end)
+        if after_enum
+            && is_error_name(in source, token_start(in tokens, i), token_end(in tokens, i))
         {
             return true;
         }
+        after_enum = kind == k_enum();
     }
     false
+}
+
+// Whether the token `source[start..end]` is the error's name.
+fn is_error_name(in source: Slice[u8], start: u64, end: u64) -> bool {
+    end -% start == ERROR_NAME.as_bytes().len()
+        && spelled_at(in source, start, in ERROR_NAME.as_bytes())
 }
 
 // Whether `word` is spelled at `at`.
@@ -196,17 +201,6 @@ fn spelled_at(in source: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
         }
     }
     true
-}
-
-// Whether the byte at `at` is part of a name.
-fn is_word_byte(in source: Slice[u8], at: u64) -> bool {
-    let Option::Some(b) = source.try_get(at) else {
-        return false;
-    };
-    (b >= LOWER_FIRST && b <= LOWER_LAST)
-        || (b >= UPPER_FIRST && b <= UPPER_LAST)
-        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
-        || b == UNDERSCORE
 }
 
 // The error and the decoders the projections `source` asks for need, written
