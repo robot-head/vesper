@@ -722,6 +722,9 @@ pub copy struct Frame {
     obs_start: u64,
     start: u64,
     sig: u32,
+    // The row variable (its name + 1) whose effects the closure performs, which
+    // its inferred row carries as its tail; 0 for none.
+    tail: u32,
 }
 
 // A handler being checked (`Checker::observations`): where its observed
@@ -1685,6 +1688,7 @@ fn frame_rows_clone(in rows: Slice[Frame]) -> ChunkSeq[Frame] {
                     obs_start: r.obs_start,
                     start: r.start,
                     sig: r.sig,
+                    tail: r.tail,
                 }),
             Option::None => {},
         }
@@ -7031,6 +7035,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         obs_start: ck.observed.len(),
         start: ex.start,
         sig: ex.a,
+        tail: 0,
     });
     // A discarded capture still owns its descriptor. Record the dependency
     // before checking the body so a read-free closure cannot erase the brand.
@@ -7115,7 +7120,8 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let frame_index = ck.frames.len() -% 1;
     let frame = match ck.frames.try_get(frame_index) {
         Option::Some(f) => f,
-        Option::None => Frame { infer: false, cap_base: 0, obs_start: 0, start: 0, sig: 0 },
+        Option::None =>
+            Frame { infer: false, cap_base: 0, obs_start: 0, start: 0, sig: 0, tail: 0 },
     };
     ck.frames.truncate(frame_index);
     let mut row_insts: ChunkSeq[Inst] = ChunkSeq::new[Inst]();
@@ -7155,7 +7161,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
         effs.push(EffNode { label: inst.label, name: inst.name, a: arg_start, n: inst.arg_count });
     }
-    let row = ck.ctx.types.mk_row(in effs, in args, 0);
+    let row = ck.ctx.types.mk_row(in effs, in args, frame.tail);
     let checked_result = ck.ctx.types
         .mk_with(TyKind::Fn, closure_mode, 0, in params, in passes, closure_result, row, 0);
     return_vector[u32](inout ck.work.ids, sink params);
@@ -7499,19 +7505,77 @@ fn require_non_var_row_effects(inout ck: Ck, row_var_1based: u32, in vars: Vars)
     }
 }
 
-// `apply`'s requirement of the callee's row, its arguments substituted.
-// Inside a closure only a row its arguments close (no variable left in it) is
-// required: the closure's row does not carry an open one.
+// The innermost closure performs the effects of the row variable `tail` (its
+// name + 1), at the span `start..end`: its inferred row carries it. A variable
+// the checked function's row does not declare is E0406. A closure with a
+// written row, a second variable, or a handler inside the closure is not
+// handled.
+fn closure_tail(inout ck: Ck, tail: u32, start: u64, end: u64) {
+    if !sig_has_row_var(in ck, ck.fsig(ck.current), tail) {
+        cannot_infer_row(inout ck, tail, start, end);
+        return;
+    }
+    let at = ck.frames.len() -% 1;
+    let Option::Some(frame) = ck.frames.try_get(at) else {
+        ck.skip = true;
+        return;
+    };
+    if !frame.infer || handler_observing(in ck) || (frame.tail != 0 && frame.tail != tail) {
+        ck.skip = true;
+        return;
+    }
+    let marked = Frame {
+        infer: frame.infer,
+        cap_base: frame.cap_base,
+        obs_start: frame.obs_start,
+        start: frame.start,
+        sig: frame.sig,
+        tail,
+    };
+    let _set = ck.frames.try_set(at, marked);
+}
+
+// A call inside a closure of a callee whose row variable the arguments bind to
+// a row that still holds a variable of the checked function: the closure's row
+// takes its effects and that variable. A variable bound to nothing, or to a
+// row with another variable, is not handled.
+fn closure_callee_row(inout ck: Ck, row_var_1based: u32, in vars: Vars) {
+    if vars.get(row_var_1based -% 1) == NONE32
+        || !row_covered_by_enclosing(in ck, row_var_1based, in vars)
+    {
+        ck.skip = true;
+        return;
+    }
+    let bound = vars.get(row_var_1based -% 1);
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    require_non_var_row_effects(inout ck, row_var_1based, in vars);
+    if ck.skip {
+        return;
+    }
+    if row.tail != 0 {
+        closure_tail(inout ck, row.tail, ck.request_start, ck.request_end);
+    }
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        if ck.ctx.types.is_row_var_effect(eff.name) {
+            closure_tail(inout ck, eff.label, ck.request_start, ck.request_end);
+        }
+    }
+}
+
+// `apply`'s requirement of the callee's row, its arguments substituted. A
+// closure takes a variable left in that row into its own (`closure_callee_row`).
 fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
     let mut bound = NONE32;
     if sig.row_tail != 0 {
         bound = plain_bound_named_row(in ck, sig.row_tail, in vars);
         if bound == NONE32 {
             if !ck.frames.is_empty() {
-                ck.skip = true;
-                return;
-            }
-            if vars.get(sig.row_tail -% 1) == NONE32
+                closure_callee_row(inout ck, sig.row_tail, in vars);
+                if ck.skip {
+                    return;
+                }
+            } else if vars.get(sig.row_tail -% 1) == NONE32
                 && is_trait_bound_row_generic(in ck, sig, sig.row_tail)
             {
                 // Deferred to Pass 2 monomorphization.
@@ -7532,10 +7596,11 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
             let extra = plain_bound_named_row(in ck, inst.label, in vars);
             if extra == NONE32 {
                 if !ck.frames.is_empty() {
-                    ck.skip = true;
-                    return;
-                }
-                if vars.get(inst.label -% 1) == NONE32
+                    closure_callee_row(inout ck, inst.label, in vars);
+                    if ck.skip {
+                        return;
+                    }
+                } else if vars.get(inst.label -% 1) == NONE32
                     && is_trait_bound_row_generic(in ck, sig, inst.label)
                 {
                     // Deferred to Pass 2 monomorphization.
@@ -10059,10 +10124,11 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let followed = !ck.frames.is_empty() || handler_observing(in ck);
         if row.tail != 0 && followed {
             if !ck.frames.is_empty() {
-                ck.skip = true;
-                return hole;
-            }
-            if sig_has_row_var(in ck, ck.fsig(ck.current), row.tail) {
+                closure_tail(inout ck, row.tail, ex.start, ex.end);
+                if ck.skip {
+                    return hole;
+                }
+            } else if sig_has_row_var(in ck, ck.fsig(ck.current), row.tail) {
                 observe_tail(inout ck, row.tail);
             } else {
                 mark_unknown(inout ck);
@@ -10082,10 +10148,11 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             if ck.ctx.types.is_row_var_effect(eff.name) {
                 if followed {
                     if !ck.frames.is_empty() {
-                        ck.skip = true;
-                        return hole;
-                    }
-                    if sig_has_row_var(in ck, ck.fsig(ck.current), eff.label) {
+                        closure_tail(inout ck, eff.label, ex.start, ex.end);
+                        if ck.skip {
+                            return hole;
+                        }
+                    } else if sig_has_row_var(in ck, ck.fsig(ck.current), eff.label) {
                         observe_tail(inout ck, eff.label);
                     } else {
                         mark_unknown(inout ck);
