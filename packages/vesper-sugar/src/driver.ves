@@ -5815,13 +5815,18 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
         }
         let start = rg(in state, region, 0);
         let end = rg(in state, region, 1);
-        // A call the caller wrote maps back to its own bytes, after this
-        // call's head; a call of the template maps back to the call's start.
+        // A call the caller wrote maps back to its own bytes, which are
+        // part of this call's; a call of the template maps back to the whole
+        // call. An operand of an infix call starts where the call does.
+        let call_start = rg(in state, region, 7);
+        let call_end = rg(in state, region, 8);
         for other in 0..nregs(in state) {
+            let other_start = rg(in state, other, 7);
             if other != region
                 && start <= rg(in state, other, 0)
                 && rg(in state, other, 1) <= end
-                && rg(in state, other, 7) <= rg(in state, region, 7)
+                && (other_start < call_start
+                    || (other_start == call_start && rg(in state, other, 8) >= call_end))
             {
                 return Option::None;
             }
@@ -6069,6 +6074,37 @@ test {
             && imported.diag.labels.is_empty()
             && local.diag.failed
             && !local.diag.labels.is_empty()
+    }
+
+    // The left operand of an infix call starts where the whole call does,
+    // yet it is a call the caller wrote, not one of the rule's own.
+    fn test_an_imported_infix_chain_keeps_the_callers_left_operand() -> bool {
+        let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
+        let mut name = ChunkSeq::new[u8]();
+        cat(inout name, in "pipe");
+        let mut declaration = ChunkSeq::new[u8]();
+        cat(
+            inout declaration,
+            in "sugar pipe: infix(`|>`, pipeline, left) { rule ($l:expr |> $f:ident(_)) => { $f($l) } }",
+        );
+        definitions.push(sink PackageSugarDefinition {
+            module_index: 0,
+            name: name,
+            declaration: declaration,
+        });
+        let mut bindings = ChunkSeq::new[PackageSugarBinding]();
+        let mut alias = ChunkSeq::new[u8]();
+        cat(inout alias, in "pipe");
+        bindings.push(sink PackageSugarBinding { module_index: 0, alias: alias, definition: 0 });
+        let Option::Some(imports) = plan_bootstrap_sugars(0, 1, in definitions, in bindings) else {
+            return false;
+        };
+        let mut source = ChunkSeq::new[u8]();
+        cat(inout source, in "fn run() -> u64 { 1u64 |> inc(_) |> inc(_) |> inc(_) }");
+        match expand_module(in source, in imports) {
+            Result::Ok(expanded) => expanded.scope_regions.try_get(0).unwrap_or(0) == 3,
+            Result::Err(_) => false,
+        }
     }
 
     fn test_bootstrap_scope_budget_is_local_to_the_caller() -> bool {

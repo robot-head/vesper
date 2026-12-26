@@ -2478,7 +2478,8 @@ pub sugar ct_if: expr {
         {
             let __t = $then_b;
             let __f = $else_b;
-            @vesper-std/core::secret::ct_select($mask, __t, __f)
+            let __m = $mask;
+            __m.ct_select(__t, __f)
         }
     }
 }

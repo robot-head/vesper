@@ -16,7 +16,7 @@ use @vesper-std/fs::{
 use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
 use @vesper-test/blackbox::scratch::{close, open, path};
 use @vesper/json-doc::json::{ARRAY, STRING, failed, field, item, items, kind, parse, root, str_is};
-use self::commands::{BUNDLE, Command, POLICY, invoke};
+use self::commands::{BUNDLE, Command, POLICY, PROGRAM, invoke, toolchain};
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -34,6 +34,8 @@ const SRC: Str = "src";
 const MAIN: Str = "src/main.ves";
 const CATALOG: Str = "catalog";
 const TELEMETRY: Str = "telemetry";
+const NATIVE: Str = "native-sugar";
+const NATIVE_SECRET: Str = "native-secret";
 const CATALOG_PROBE: Str = "tests/wasm-probes/breadth/sugar-7-5/chapter7-catalog-complete.probe";
 const LOG_PROBE: Str = "tests/wasm-probes/breadth/sugar-7-5/chapter7-log-telemetry.probe";
 const RESULT: Str = "42\n";
@@ -252,6 +254,37 @@ fn confinement(in compiler: Str, in dir: Str) -> bool
         && forge_output(in compiler, in dir, Command::Help, true, in USAGE)
 }
 
+// A package of `probe` builds natively, and the program returns success.
+fn builds(in compiler: Str, in dir: Str, in name: Str, in probe: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let base = join(in dir, in name);
+    create_dir_all(in join(in base.as_str(), in SRC).as_str());
+    write(
+        in join(in base.as_str(), in MANIFEST).as_str(),
+        include_str("data/native.toml").as_bytes(),
+    );
+    write(in join(in base.as_str(), in MAIN).as_str(), in probe.as_bytes());
+    if !toolchain(in compiler, in dir, Command::Build, in name) {
+        return false;
+    }
+    let program = join(in dir, in PROGRAM);
+    toolchain(in program.as_str(), in dir, Command::Execute, in name)
+}
+
+// The catalog sugars that only a build refuses when they are wrong.
+fn native_builds(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let catalog = builds(in compiler, in dir, in NATIVE, include_str("data/native.probe"));
+    let wasm = toolchain(in compiler, in dir, Command::BuildWasm, in NATIVE);
+    let secret = builds(
+        in compiler,
+        in dir,
+        in NATIVE_SECRET,
+        include_str("data/native-secret.probe"),
+    );
+    catalog && wasm && secret
+}
+
 fn report(ok: bool, in label: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     if !ok {
         write_stderr(in label.as_bytes());
@@ -303,7 +336,7 @@ fn handler_sugar(in compiler: Str, in dir: Str) -> bool
 }
 
 fn check_all(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut passed = report(catalogs(in compiler, in dir, in repo), in CATALOG);
     passed = report(
         diagnostic(
@@ -360,6 +393,7 @@ fn check_all(in compiler: Str, in dir: Str, in repo: Str) -> bool
     passed = report(notations(in compiler, in dir), in NOTATIONS) && passed;
     passed = report(closure_scope(in compiler, in dir), in CLOSURE_SCOPE) && passed;
     passed = report(handler_sugar(in compiler, in dir), in HANDLER_SUGAR) && passed;
+    passed = report(native_builds(in compiler, in dir), in NATIVE) && passed;
     report(confinement(in compiler, in dir), in TRANSITIVE) && passed
 }
 

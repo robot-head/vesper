@@ -5418,7 +5418,7 @@ fn finish_graph(
     inout share: bool,
     inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let added_secrets = append_root_secret_operations(inout mods, inout base_off);
+    let added_secrets = append_secret_operations_to_owners(inout files, inout mods, inout base_off);
     share = share && !added_secrets;
     let sp_segs = prelude_segments(in mods);
     let mut sp_src = ChunkSeq::new[u8]();
@@ -5502,37 +5502,64 @@ fn prelude_segments(in mods: ChunkSeq[ModEntry]) -> ChunkSeq[ChunkSeq[u8]] {
     segments
 }
 
+// The sugar of `@vesper-std/core::secret` that expands to `ct_select`.
+const SELECT_SUGAR: Str = "ct_if";
+
 fn secret_operations_of(in text: Slice[u8]) -> ChunkSeq[u8] {
     let mut secret = ChunkSeq::new[u8]();
-    append_secret_operations(in text, inout secret);
+    let selects = contains_word(in text, in SELECT_SUGAR);
+    append_secret_operations(in text, selects, inout secret);
     secret
 }
 
 // Keep generated methods in the module that owns the secret wrappers. A
 // generated companion module cannot name a private wrapper.
-fn append_root_secret_operations(inout mods: ChunkSeq[ModEntry], inout base: u64) -> bool {
-    if mods.len() != 1 {
-        return false;
-    }
-    if let Option::Some(root) = mods.try_get_mut(0) {
-        let wanted = {
-            let text = root.text.as_slice();
-            contains_word(in text, "SecU64")
-                || contains_word(in text, "SecU8")
-                || contains_word(in text, "SecU32")
-                || contains_word(in text, "SecMask64")
-        };
-        if wanted {
-            let secret = secret_operations_of(in root.text.as_slice());
-            if !secret.is_empty() {
-                root.text.push(ROOT_EXTRA_BREAK);
-                root.text.extend(in secret.as_slice());
-                base = base +% (secret.len() +% 1);
-                return true;
+fn append_secret_operations_to_owners(
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    inout base_off: u64,
+) -> bool {
+    let mut added = false;
+    for i in 0..mods.len() {
+        let mut grown: u64 = 0;
+        let mut file: u64 = 0;
+        if let Option::Some(owner) = mods.try_get_mut(i) {
+            let wanted = {
+                let text = owner.text.as_slice();
+                contains_word(in text, "SecU64")
+                    || contains_word(in text, "SecU8")
+                    || contains_word(in text, "SecU32")
+                    || contains_word(in text, "SecMask64")
+            };
+            if wanted {
+                let secret = secret_operations_of(in owner.text.as_slice());
+                if !secret.is_empty() {
+                    owner.text.push(ROOT_EXTRA_BREAK);
+                    owner.text.extend(in secret.as_slice());
+                    grown = secret.len() +% 1;
+                    file = owner.file;
+                }
+            }
+        }
+        if grown != 0 {
+            added = true;
+            base_off = base_off +% grown;
+            // Each file owns a range of source offsets: move the later ones
+            // past the bytes this one gained.
+            let own = match files.try_get(file) {
+                Option::Some(entry) => entry.base,
+                Option::None => continue,
+            };
+            for f in 0..files.len() {
+                if let Option::Some(entry) = files.try_get_mut(f) {
+                    if entry.base > own {
+                        entry.base = entry.base +% grown;
+                    }
+                }
             }
         }
     }
-    false
+    added
 }
 
 // The token scanner recognizes the same identifier boundaries as
