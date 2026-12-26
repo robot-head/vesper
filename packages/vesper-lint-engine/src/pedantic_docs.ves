@@ -4,6 +4,7 @@ use @vesper/front::kinds::k_comment;
 use @vesper/front::lex::token_end;
 use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::pedantic::PedanticRestriction;
+use @vesper/lint::restriction::GroupRestriction;
 
 use self::idioms::{IdiomFinding, token_kind, tokens_start};
 use self::pedantic_util::{NO_FUNCTION, byte_at, find_text, report, starts_at};
@@ -24,6 +25,7 @@ const LEFT_PAREN: u8 = 40;
 const RIGHT_PAREN: u8 = 41;
 const DOC_MARK_LENGTH: u64 = 3;
 const FENCE: Str = "```";
+const VESPER: Str = "vesper";
 const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
 const UPPER_A: u8 = 65;
@@ -41,6 +43,88 @@ copy struct Block {
     length: u64,
     // Whether the first paragraph has ended.
     summarised: bool,
+}
+
+// What the Vesper code block being read holds. The doctest runner wraps a
+// block without items in a function, and runs only that.
+copy struct Snippet {
+    // Whether the open fence holds Vesper the runner runs.
+    runs: bool,
+    // The span of a top-level `fn main`, empty without one.
+    main_start: u64,
+    main_end: u64,
+    // Whether another top-level item stands beside it.
+    other: bool,
+}
+
+fn new_snippet() -> Snippet {
+    Snippet { runs: false, main_start: 0, main_end: 0, other: false }
+}
+
+const SNIPPET_ITEMS: u64 = 11;
+
+fn snippet_item(i: u64) -> Str {
+    match i {
+        0 => "fn ",
+        1 => "struct ",
+        2 => "enum ",
+        3 => "const ",
+        4 => "impl",
+        5 => "trait ",
+        6 => "effect ",
+        7 => "pub ",
+        8 => "copy ",
+        9 => "linear ",
+        _ => "affine ",
+    }
+}
+
+// Whether the fence's language is one the runner runs.
+fn runs_fence(in bytes: Slice[u8], from: u64, to: u64) -> bool {
+    let language = from +% FENCE.as_bytes().len();
+    language >= to
+        || (to -% language == VESPER.as_bytes().len() && starts_at(in bytes, language, in VESPER))
+}
+
+// One line of a fenced block, `[column, to)` past the comment mark and the
+// space that follows it.
+fn code_line(
+    in bytes: Slice[u8],
+    column: u64,
+    from: u64,
+    to: u64,
+    runs: bool,
+    inout snippet.{main_start, main_end, other}: Snippet,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !runs {
+        return;
+    }
+    if starts_at(in bytes, from, in "@test") {
+        let (rule, slot) = (CheckedRule::Restriction, GroupRestriction::TestAttrInDoctest);
+        report(inout r#out, rule, slot, NO_FUNCTION, from, to);
+    }
+    if from != column {
+        return;
+    }
+    if starts_at(in bytes, from, in "fn main(") {
+        snippet.main_start = from;
+        snippet.main_end = to;
+        return;
+    }
+    for i in 0..SNIPPET_ITEMS {
+        if starts_at(in bytes, from, in snippet_item(i)) {
+            snippet.other = true;
+        }
+    }
+}
+
+fn close_fence(snippet: Snippet, inout r#out: ChunkSeq[IdiomFinding]) {
+    if snippet.runs && snippet.main_end > snippet.main_start && !snippet.other {
+        let (rule, slot) = (CheckedRule::Restriction, GroupRestriction::NeedlessDoctestMain);
+        let (start, end) = (snippet.main_start, snippet.main_end);
+        report(inout r#out, rule, slot, NO_FUNCTION, start, end);
+    }
 }
 
 fn new_block(start: u64) -> Block {
@@ -189,6 +273,7 @@ fn line_checks(
     end: u64,
     continued: bool,
     inout block.{fenced, end, length, summarised}: Block,
+    inout snippet: Snippet,
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
     let mut from = start +% DOC_MARK_LENGTH;
@@ -202,11 +287,23 @@ fn line_checks(
         to = to -% 1;
     }
     if starts_at(in bytes, from, in FENCE) {
+        if block.fenced {
+            close_fence(snippet, inout r#out);
+            snippet = new_snippet();
+        } else {
+            snippet.runs = runs_fence(in bytes, from, to);
+        }
         block.fenced = !block.fenced;
         block.summarised = true;
         return;
     }
     if block.fenced {
+        let mut column = start +% DOC_MARK_LENGTH;
+        if byte_at(in bytes, column) == SPACE {
+            column = column +% 1;
+        }
+        let runs = snippet.runs;
+        code_line(in bytes, column, from, to, runs, inout snippet, inout r#out);
         return;
     }
     if from == to {
@@ -267,6 +364,7 @@ pub fn documentation_checks(
     let mut at = next_doc(in tokens, in bytes, 0);
     let mut block = new_block(0);
     let mut open = false;
+    let mut snippet = new_snippet();
     while at < count {
         let start = tokens_start(in tokens, at);
         let end = token_end(in tokens, at);
@@ -275,11 +373,12 @@ pub fn documentation_checks(
         }
         if !open {
             block = new_block(start);
+            snippet = new_snippet();
             open = true;
         }
         let next = next_doc(in tokens, in bytes, at +% 1);
         let continued = next < count && adjacent(in bytes, end, tokens_start(in tokens, next));
-        line_checks(in bytes, start, end, continued, inout block, inout r#out);
+        line_checks(in bytes, start, end, continued, inout block, inout snippet, inout r#out);
         if !continued {
             close_block(block, inout r#out);
             open = false;

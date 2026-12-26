@@ -54,7 +54,9 @@ use @vesper/lint-engine::{
     lint_document,
     lint_policy_refusal,
     lint_preflight_refusal,
+    lint_prepare_manifest,
     lint_prepare_mapped_policy,
+    lint_prepare_module,
     lint_prepare_target_policy,
     lint_refusal,
     lint_report_limit,
@@ -1750,6 +1752,31 @@ fn lint_batch(
             return lint_invalid(json, in error, true, in config_path);
         }
     }
+    if !policy_only {
+        let run = lint_prepare_manifest(
+            in manifest_file.bytes.as_slice(),
+            json,
+            in config_text,
+            in origin,
+        );
+        if !run.stdout.is_empty() {
+            denied = denied || run.denied;
+            append_batch_report(inout details, in manifest, in run.stdout.as_slice(), json, count);
+        }
+        if selected.is_empty()
+            && lint_module_paths(
+                in paths.as_slice(),
+                kind == PackagePaths::LintPathsCompiler,
+                windows,
+                json,
+                in config_text,
+                in origin,
+                inout details,
+            )
+        {
+            denied = true;
+        }
+    }
     lint_batch_output(
         json,
         inout details,
@@ -1760,6 +1787,56 @@ fn lint_batch(
         in root,
         in manifest,
     )
+}
+
+// What the packed paths say about where each module sits, appended to the
+// report. True when one of them is denied.
+fn lint_module_paths(
+    in paths: Slice[u8],
+    compiler_ranges: bool,
+    windows: bool,
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    inout details: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let count = paths.try_read_u64_le(0).unwrap_or(0);
+    let mut at = LINT_WORD_BYTES;
+    let mut denied = false;
+    for i in 0..count {
+        let size = paths.try_read_u64_le(at).unwrap_or(0);
+        let start = at +% LINT_WORD_BYTES;
+        at = start +% size;
+        let path = normalize_batch_path(in paths[start..at], windows);
+        if compiler_ranges {
+            at = at +% COMPILER_RANGE_BYTES;
+        }
+        match read_lint_file(in path.as_slice(), false) {
+            Result::Ok(file) => {
+                let run = lint_prepare_module(
+                    in path.as_slice(),
+                    in file.bytes.as_slice(),
+                    json,
+                    in config,
+                    in origin,
+                );
+                if !run.stdout.is_empty() {
+                    denied = denied || run.denied;
+                    // Past the manifest's place in the list.
+                    let place = count +% 1 +% i;
+                    append_batch_report(
+                        inout details,
+                        in path.as_slice(),
+                        in run.stdout.as_slice(),
+                        json,
+                        place,
+                    );
+                }
+            },
+            Result::Err(_) => {},
+        }
+    }
+    denied
 }
 
 const SLASH: u8 = 47;

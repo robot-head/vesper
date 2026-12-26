@@ -6787,10 +6787,66 @@ A check has the severity of its rule unless something names the check. At one sc
     [`L0633`], [`unused_result_ok`], [Opt-in. A statement calls `ok` and drops the value.],
     [`L0633`], [`unwrap_in_result`], [Opt-in. A function that returns `Result` calls `unwrap`.],
     [`L0633`], [`missing_docs_in_private_items`], [Opt-in. A function, type, trait, constant, field or variant without `pub` has no `///` comment.],
+    [`L0633`], [`disallowed_methods`], [Opt-in. A function or method that `disallowed-methods` lists is imported or called. Listing a path turns the check on.],
+    [`L0633`], [`disallowed_types`], [Opt-in. A type that `disallowed-types` lists is imported or written.],
+    [`L0633`], [`disallowed_fields`], [Opt-in. A field that `disallowed-fields` lists, written `Type::field`, is read.],
+    [`L0633`], [`disallowed_macros`], [Opt-in. A sugar that `disallowed-macros` lists is imported or used.],
+    [`L0633`], [`missing_enforced_import_renames`], [Opt-in. An import that `enforced-import-renames` lists takes another name.],
+    [`L0633`], [`wildcard_dependencies`], [Opt-in. A dependency's `version` is `*`.],
+    [`L0633`], [`cargo_common_metadata`], [Opt-in. `[package]` has no `license`.],
+    [`L0633`], [`negative_feature_names`], [Opt-in. A feature's name starts with `no-` or `not-`.],
+    [`L0633`], [`redundant_feature_names`], [Opt-in. A feature's name starts with `use-` or `with-`, or ends with `-support`.],
+    [`L0633`], [`large_enum_variant`], [Opt-in. The largest variant of an enum is over 200 bytes larger than the next.],
+    [`L0633`], [`large_unopt_stack_frames`], [Opt-in. The arrays a function binds take over 512,000 bytes.],
+    [`L0633`], [`result_large_err`], [Opt-in. The error type of a returned `Result` is over 128 bytes.],
+    [`L0633`], [`boxed_local`], [Opt-in. A local `Box::new` value is only opened again.],
+    [`L0633`], [`explicit_counter_loop`], [Opt-in. A counter is stepped once in each pass of a range loop.],
+    [`L0633`], [`missing_spin_loop`], [Opt-in. A `while` that loads an atomic has an empty body.],
+    [`L0633`], [`readonly_write_lock`], [Opt-in. A `with_write` closure only reads its argument.],
+    [`L0633`], [`replace_box`], [Opt-in. A new `Box` is assigned over an existing one.],
+    [`L0633`], [`sliced_string_as_bytes`], [Opt-in. A string slice is turned into bytes.],
+    [`L0633`], [`slow_vector_initialization`], [Opt-in. A new sequence is filled with zeros or `false` one `push` at a time.],
+    [`L0633`], [`module_inception`], [Opt-in. A module has the name of the module that holds it, as `src/a/a.ves`.],
+    [`L0633`], [`items_after_test_module`], [Opt-in. An item follows a `test` block.],
+    [`L0633`], [`vec_resize_to_zero`], [Opt-in. A sequence is resized to length zero.],
+    [`L0633`], [`reserve_after_initialization`], [Opt-in. A new sequence or string is reserved in the next statement.],
+    [`L0633`], [`get_last_with_len`], [Opt-in. `try_get` reads index `len() - 1`.],
+    [`L0633`], [`single_char_add_str`], [Opt-in. `push_str` takes a one-character literal.],
+    [`L0633`], [`clone_on_ref_ptr`], [Opt-in. A `Shared` handle is copied with `.clone()`.],
+    [`L0633`], [`unneeded_struct_pattern`], [Opt-in. A unit variant's pattern has `()` or `{}`.],
+    [`L0633`], [`from_str_radix_10`], [Opt-in. `parse_u64_radix` is called with radix 10.],
+    [`L0633`], [`string_lit_as_bytes`], [Opt-in. `as_bytes` is called on an ASCII string literal.],
+    [`L0633`], [`print_stdout`], [Opt-in. `write_stdout` is called.],
+    [`L0633`], [`print_stderr`], [Opt-in. `write_stderr` is called.],
+    [`L0633`], [`filetype_is_file`], [Opt-in. `is_file_path` is called.],
+    [`L0633`], [`suboptimal_flops`], [Opt-in. A float product is added to or subtracted from a third value.],
+    [`L0633`], [`repeat_once`], [Opt-in. `repeat_n` repeats a value once.],
+    [`L0633`], [`range_zip_with_len`], [Opt-in. A counter from zero is zipped with a stream.],
+    [`L0633`], [`manual_string_new`], [Opt-in. A `let mut` string starts as `""`.],
+    [`L0633`], [`manual_strip`], [Opt-in. A `starts_with` or `ends_with` test is followed by a slice that cuts the literal off.],
+    [`L0633`], [`needless_doctest_main`], [Opt-in. A doctest's only item is `fn main`.],
+    [`L0633`], [`test_attr_in_doctest`], [Opt-in. A doctest declares a `@test` function.],
+    [`L0633`], [`manual_ignore_case_cmp`], [Opt-in. Two lowercased copies are compared.],
+    [`L0633`], [`iter_out_of_bounds`], [Opt-in. `take` or `skip` asks for more than a `once` or `repeat_n` stream holds.],
+    [`L0633`], [`filter_map_identity`], [Opt-in. `filter_map_emitted` takes a closure that returns its argument.],
+    [`L0633`], [`unnecessary_filter_map`], [Opt-in. A `filter_map_emitted` closure always returns `Some`.],
   ),
   caption: [Named checks under the lint rules.],
   kind: table,
 ) <tab:lint-checks>
+
+The `disallowed_*` and `missing_enforced_import_renames` checks report what `[lints.settings]` in `Loom.toml` lists, under the names `cargo clippy` gives its settings. An entry is a path, written as a string or as `{ path = ".." }`, and an entry of `enforced-import-renames` also gives the name the import takes. A path matches when its written form ends in the listed parts. Listing anything turns that check on at `warn`, and `[lints.vesper]` can set its level.
+
+```toml
+[lints.settings]
+disallowed-methods = ["process::exit"]
+disallowed-types = [{ path = "Legacy" }]
+disallowed-fields = ["Config::unchecked"]
+disallowed-macros = ["trace"]
+enforced-import-renames = [{ path = "a::Vec", rename = "Seq" }]
+```
+
+The `cargo` checks report on `Loom.toml` itself, and `module_inception` reports on a module file, so both run when `vesper lint` takes a package.
 
 ==== Compile-Graph Sugar Discovery and Automatic Template Inversion <sec:vesper-lint-sugar-fold>
 
