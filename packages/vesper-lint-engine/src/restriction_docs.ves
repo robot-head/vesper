@@ -43,6 +43,15 @@ const OPEN_PAREN_BYTE: u8 = 40;
 const CLOSE_PAREN_BYTE: u8 = 41;
 // A test block's span is stored as its start, then its end.
 const SPAN_WIDTH: u64 = 2;
+const ATTRIBUTE_SIGN: Str = "@";
+const TEST_ATTRIBUTE: Str = "@test";
+const COMMENT_SIGN: Str = "//";
+const DOC_SIGN: Str = "///";
+// Four slashes open an ordinary comment.
+const PLAIN_SIGN: Str = "////";
+const PUBLIC_WORD: Str = "pub";
+const PUBLIC_PREFIX: Str = "pub ";
+const RAW_PREFIX: Str = "r#";
 
 // What stands above a declaration.
 copy struct Above {
@@ -56,7 +65,7 @@ fn unopened(in bytes: Slice[u8], at: u64, below: u64) -> u64 {
     let line = find_text(in bytes, at, bytes.len(), "\n");
     let mut opens: u64 = 0;
     let mut closes = below;
-    for i in at..find_text(in bytes, at, line, "//") {
+    for i in at..find_text(in bytes, at, line, COMMENT_SIGN) {
         if bytes.try_get(i) == Option::Some(OPEN_PAREN_BYTE) {
             opens = opens +% 1;
         } else if bytes.try_get(i) == Option::Some(CLOSE_PAREN_BYTE) {
@@ -67,17 +76,19 @@ fn unopened(in bytes: Slice[u8], at: u64, below: u64) -> u64 {
 }
 
 // The attributes and comments on the lines above `at`, and on its own line.
-fn above(in bytes: Slice[u8], at: u64) -> Above {
+fn above(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> Above {
     let mut found = Above { documented: false, test: false };
     let mut line = line_start(in bytes, at);
-    found.test = starts_at(in bytes, after_blanks(in bytes, line), in "@test");
+    found.test = starts_at(in bytes, after_blanks(in bytes, line), in TEST_ATTRIBUTE);
     let mut open: u64 = 0;
     while line > 0 {
         line = line_start(in bytes, line -% 1);
         let first = after_blanks(in bytes, line);
-        if starts_at(in bytes, first, in "//") {
+        if starts_at(in bytes, first, in COMMENT_SIGN) {
             found.documented = found.documented
-                || open == 0 && starts_at(in bytes, first, in "///");
+                || open == 0
+                    && starts_at(in bytes, first, in DOC_SIGN)
+                    && !starts_at(in bytes, first, in PLAIN_SIGN);
             continue;
         }
         open = unopened(in bytes, first, open);
@@ -85,11 +96,13 @@ fn above(in bytes: Slice[u8], at: u64) -> Above {
         if open > 0 {
             continue;
         }
-        if starts_at(in bytes, first, in "@test") {
-            found.test = true;
-        } else if !starts_at(in bytes, first, in "@") {
+        // A declaration that shares its attribute's line ends the walk.
+        if !starts_at(in bytes, first, in ATTRIBUTE_SIGN)
+            || keyword_start(in tokens, first) < find_text(in bytes, first, bytes.len(), "\n")
+        {
             break;
         }
+        found.test = found.test || starts_at(in bytes, first, in TEST_ATTRIBUTE);
     }
     found
 }
@@ -134,6 +147,7 @@ fn header(in bytes: Slice[u8], start: u64, end: u64, in open: Str) -> u64 {
 // Reports the declaration at `start..end` unless it is public, documented or
 // part of a test.
 fn require(
+    in tokens: Tokens,
     in bytes: Slice[u8],
     in blocks: ChunkSeq[u64],
     fi: u64,
@@ -142,10 +156,12 @@ fn require(
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
     let line = line_start(in bytes, start);
-    if find_text(in bytes, line, end, "pub ") != end || in_test(in blocks.as_slice(), start) {
+    if find_text(in bytes, line, end, PUBLIC_PREFIX) != end
+        || in_test(in blocks.as_slice(), start)
+    {
         return;
     }
-    let marks = above(in bytes, start);
+    let marks = above(in tokens, in bytes, start);
     if !marks.documented && !marks.test {
         let slot = GroupRestriction::MissingDocsInPrivateItems;
         report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
@@ -164,7 +180,12 @@ fn declares(
     let text = lint_name_bytes(in ast, name);
     let mut at = token_at(in tokens, start);
     while at < tokens.start.len() && tokens_start(in tokens, at) < end {
-        let (from, to) = (tokens_start(in tokens, at), token_end(in tokens, at));
+        let mut from = tokens_start(in tokens, at);
+        let to = token_end(in tokens, at);
+        // The name interned for `r#word` is `word`.
+        if starts_at(in bytes, from, in RAW_PREFIX) {
+            from = from +% RAW_PREFIX.as_bytes().len();
+        }
         if from < to && to <= end && item_is(in text.as_slice(), in bytes[from..to]) {
             return true;
         }
@@ -192,7 +213,15 @@ fn function(
     if name.eq(in "main".as_bytes()) || !declares(in ast, in tokens, in bytes, f.name, start, end) {
         return;
     }
-    require(in bytes, in blocks, owner(in ast, in sorted, start), start, stop, inout r#out);
+    require(
+        in tokens,
+        in bytes,
+        in blocks,
+        owner(in ast, in sorted, start),
+        start,
+        stop,
+        inout r#out,
+    );
 }
 
 fn functions(
@@ -223,11 +252,11 @@ fn contract(
     if decl.public || start >= end || end > bytes.len() {
         return;
     }
-    if find_text(in bytes, line_start(in bytes, start), start, "pub ") != start {
+    if find_text(in bytes, line_start(in bytes, start), start, PUBLIC_PREFIX) != start {
         return;
     }
     let stop = header(in bytes, start, end, "{");
-    require(in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+    require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
     functions(in ast, in sorted, in tokens, in bytes, in blocks, decl.methods, inout r#out);
 }
 
@@ -250,8 +279,8 @@ fn members(
             let stop = header(in bytes, start, tokens_start(in tokens, close), ",");
             // A member that shares its line has no comment of its own.
             if after_blanks(in bytes, line_start(in bytes, start)) == start {
-                require(in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
-            } else if !token_bytes_are(in tokens, in bytes, at, "pub") {
+                require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+            } else if !token_bytes_are(in tokens, in bytes, at, PUBLIC_WORD) {
                 let slot = GroupRestriction::MissingDocsInPrivateItems;
                 report(inout r#out, CheckedRule::Restriction, slot, NO_FUNCTION, start, stop);
             }
@@ -304,8 +333,8 @@ fn data(
     let (first, end) = (widen_u64(adt.start), widen_u64(adt.end));
     let start = keyword_start(in tokens, first);
     let stop = header(in bytes, start, end, "{");
-    let private = find_text(in bytes, line_start(in bytes, start), stop, "pub ") == stop;
-    require(in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+    let private = find_text(in bytes, line_start(in bytes, start), stop, PUBLIC_PREFIX) == stop;
+    require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
     // A public enum's variants are public too; a struct's fields say so.
     if (adt.is_enum && !private) || in_test(in blocks.as_slice(), start) {
         return;
@@ -347,7 +376,7 @@ fn constants(
             }
             if declares(in ast, in tokens, in bytes, c.name, start, end) {
                 let stop = header(in bytes, start, end, "=");
-                require(in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+                require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
             }
         }
     }
