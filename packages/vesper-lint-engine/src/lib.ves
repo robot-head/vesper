@@ -97,6 +97,7 @@ use @vesper/lint::policy::{
     lint_cosmetic,
     lint_count,
     lint_name,
+    lint_sentinel_rule,
     lint_severity,
     policy_error_kind,
     policy_error_message,
@@ -142,6 +143,7 @@ use self::flow_lints::{
     flow_rule,
     verified_findings,
 };
+use self::sentinel_rules::{ADHOC_SENTINEL, MAGIC_LITERAL, sentinel_message};
 use self::vesper_checks::{check_replacement, module_checks};
 pub use self::perf_lints::{OperatorIndex, operator_index, operator_storage, retain_operators};
 use self::perf_lints::{
@@ -1838,7 +1840,8 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
 // The new catalog rules currently recognize conservative subsets. A runner
 // existing is not proof that every case in the rule has been examined.
 // Enforcement of an explicitly configured deny must therefore fail closed.
-// A check is one detection, so it is complete by definition.
+// A check is one detection, so it is complete by definition, and L0607 and
+// L0634 read syntax alone, in every checked body.
 fn incomplete_rule(rule: u64) -> bool {
     if is_check(rule) {
         return false;
@@ -1849,6 +1852,7 @@ fn incomplete_rule(rule: u64) -> bool {
         && code != CODE_NUMBER_UNUSED_EFFECT
         && code != CODE_NUMBER_SHORTHAND
         && !surface_sugar_rule(rule)
+        && !lint_sentinel_rule(rule)
 }
 
 fn has_rule(in rules: Slice[u64], rule: u64) -> bool {
@@ -2796,7 +2800,11 @@ fn partial_report(
                 let rule = rule_for_number(item.code);
                 let level = effective_level(in scopes, in levels, rule, item.start, item.end);
                 if level <= LEVEL_ALLOW {
-                    pass.suppressed = pass.suppressed +% 1;
+                    // L0607 and L0634 look at every body, so what they find
+                    // while off is not counted.
+                    if !lint_sentinel_rule(rule) || lint_configured(in levels, rule) {
+                        pass.suppressed = pass.suppressed +% 1;
+                    }
                     continue;
                 }
                 let mut finding = no_found();
@@ -3823,6 +3831,8 @@ fn catalog_message(item: IdiomFinding) -> Str {
         perf_message(item)
     } else if item.code == COMPREHENSION {
         comprehension_message(item)
+    } else if item.code == ADHOC_SENTINEL || item.code == MAGIC_LITERAL {
+        sentinel_message(item)
     } else {
         idiom_message(item)
     }
@@ -8372,6 +8382,36 @@ test {
             && block_run.error.as_bytes().len() == 0
             && contains(in block_run.stdout.as_slice(), in "\"code\": \"L0602\"")
             && contains(in block_run.stdout.as_slice(), in "\"suppressed\": 1")
+    }
+
+    fn test_sentinel_and_magic_rules_are_off_until_named() -> bool {
+        let source = "const LIMIT: u64 = 4096;\nconst GONE: u64 = 18446744073709551615;\nfn find(x: u64) -> u64 { if x == 0 { GONE } else { x } }\nfn low(x: u64) -> i64 { if x == 0 { return -1; } 1 }\nfn only(x: u64) -> u64 { if x == 0 { return u64::MAX; } u64::MAX }\nfn big(x: u64) -> bool { x > 4096 }\nfn hex(x: u64) -> u64 { x & 0xFF }\nfn plain(x: u64, s: Slice[u8]) -> u64 { let _ = s.try_get(x >> 32); x +% 1 +% 10 +% 16 +% LIMIT }\n";
+        let quiet = lint_prepare(in source.as_bytes(), true, in "", false);
+        let named = lint_prepare(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nadhoc_sentinel_protocol = 'deny'\nunexplained_magic_literal = 'warn'",
+            false,
+        );
+        let text = named.stdout.as_slice();
+        // A denied rule with nothing to report passes.
+        let clean = lint_prepare(
+            in "fn keep(x: u64) -> u64 { x }\n".as_bytes(),
+            true,
+            in "[lints.vesper]\nadhoc_sentinel_protocol = 'deny'\nunexplained_magic_literal = 'deny'",
+            false,
+        );
+        !quiet.declined
+            && !clean.denied
+            && !contains(in quiet.stdout.as_slice(), in "L0607")
+            && !contains(in quiet.stdout.as_slice(), in "L0634")
+            && named.denied
+            && contains(in text, in "\"function\": \"find\"")
+            && contains(in text, in "\"function\": \"low\"")
+            && !contains(in text, in "\"function\": \"only\"")
+            && contains(in text, in "\"function\": \"big\"")
+            && contains(in text, in "\"function\": \"hex\"")
+            && !contains(in text, in "\"function\": \"plain\"")
     }
 
     fn test_total_math_rechecks_unused_effects() -> bool {
