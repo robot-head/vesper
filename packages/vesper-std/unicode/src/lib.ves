@@ -23,3 +23,139 @@ pub const UNICODE_VERSION: u64 = 180000;
 
 // The package version, for diagnostics.
 pub fn version() -> u64 { 1 }
+
+test {
+    use self::case::{to_lowercase_into, to_uppercase_into};
+    use self::data_norm::QC_NO;
+    use self::norm::{is_nfc, nfc_into, nfc_quick, nfd_into, nfd_quick};
+    use self::utf8::{byte_len, code_point, decode_at, encode_into};
+
+    const QC_YES: u64 = 2;
+    const SURROGATE_START: u64 = 0xd800;
+    const SURROGATE_END: u64 = 0xdfff;
+    const UNICODE_MAX: u64 = 0x10ffff;
+    const COMBINING_BASE: u64 = 0x0300;
+    const COMBINING_SPAN: u64 = 0x006f;
+    const LATIN_BASE: u64 = 0x0041;
+    const LATIN_SPAN: u64 = 0x0180;
+    const GREEK_BASE: u64 = 0x0390;
+    const GREEK_SPAN: u64 = 0x0040;
+    const HANGUL_SYL_BASE: u64 = 0xac00;
+    const HANGUL_SYL_SPAN: u64 = 11172;
+    const HANGUL_L_BASE: u64 = 0x1100;
+    const HANGUL_V_BASE: u64 = 0x1161;
+    const HANGUL_T_BASE: u64 = 0x11a8;
+    const HANGUL_L_COUNT: u64 = 19;
+    const HANGUL_V_COUNT: u64 = 21;
+    const HANGUL_T_COUNT: u64 = 27;
+
+    fn scalar_from_word(w: u16) -> u64 {
+        let v = widen_u64(w);
+        let bucket = v & 7;
+        let payload = v >> 3;
+        if bucket <= 1 {
+            COMBINING_BASE +% (payload % COMBINING_SPAN)
+        } else if bucket == 2 {
+            LATIN_BASE +% (payload % LATIN_SPAN)
+        } else if bucket == 3 {
+            GREEK_BASE +% (payload % GREEK_SPAN)
+        } else if bucket == 4 {
+            HANGUL_SYL_BASE +% (payload % HANGUL_SYL_SPAN)
+        } else if bucket == 5 {
+            let kind = payload % 3;
+            if kind == 0 {
+                HANGUL_L_BASE +% (payload % HANGUL_L_COUNT)
+            } else if kind == 1 {
+                HANGUL_V_BASE +% (payload % HANGUL_V_COUNT)
+            } else {
+                HANGUL_T_BASE +% (payload % HANGUL_T_COUNT)
+            }
+        } else {
+            let cp = v;
+            if cp >= SURROGATE_START && cp <= SURROGATE_END {
+                LATIN_BASE
+            } else if cp > UNICODE_MAX {
+                LATIN_BASE
+            } else {
+                cp
+            }
+        }
+    }
+
+    fn build_text(in words: ChunkSeq[u16]) -> ChunkSeq[u8] {
+        let mut buf = ChunkSeq::new[u8]();
+        for i in 0..words.len() {
+            encode_into(inout buf, scalar_from_word(words.try_get(i).unwrap_or(0)));
+        }
+        buf
+    }
+
+    @fuzz_prop
+    fn prop_utf8_encode_decode_roundtrips(raw: u32) -> bool {
+        let cp = widen_u64(raw) % (UNICODE_MAX +% 1);
+        if cp >= SURROGATE_START && cp <= SURROGATE_END {
+            return true;
+        }
+        let mut buf = ChunkSeq::new[u8]();
+        encode_into(inout buf, cp);
+        let dec = decode_at(in buf.as_slice(), 0);
+        code_point(dec) == cp && byte_len(dec) == buf.len()
+    }
+
+    @fuzz_prop
+    fn prop_norm_idempotent_and_quick_checks_sound(in words: ChunkSeq[u16]) -> bool {
+        let src = build_text(in words);
+        let mut c1 = ChunkSeq::new[u8]();
+        let mut c2 = ChunkSeq::new[u8]();
+        let mut d1 = ChunkSeq::new[u8]();
+        let mut d2 = ChunkSeq::new[u8]();
+        let mut dc = ChunkSeq::new[u8]();
+        let mut cd = ChunkSeq::new[u8]();
+        nfc_into(in src.as_slice(), inout c1);
+        nfc_into(in c1.as_slice(), inout c2);
+        nfd_into(in src.as_slice(), inout d1);
+        nfd_into(in d1.as_slice(), inout d2);
+        nfd_into(in c1.as_slice(), inout dc);
+        nfc_into(in d1.as_slice(), inout cd);
+        if !c1.as_slice().eq(in c2.as_slice())
+            || !d1.as_slice().eq(in d2.as_slice())
+            || !dc.as_slice().eq(in d1.as_slice())
+            || !cd.as_slice().eq(in c1.as_slice())
+        {
+            return false;
+        }
+        let already_nfc = src.as_slice().eq(in c1.as_slice());
+        let already_nfd = src.as_slice().eq(in d1.as_slice());
+        let q_nfc = nfc_quick(in src.as_slice());
+        let q_nfd = nfd_quick(in src.as_slice());
+        is_nfc(in src.as_slice()) == already_nfc
+            && !(q_nfc == QC_YES && !already_nfc)
+            && !(q_nfc == QC_NO && already_nfc)
+            && !(q_nfd == QC_YES && !already_nfd)
+            && !(q_nfd == QC_NO && already_nfd)
+    }
+
+    @fuzz_prop
+    fn prop_case_mapping_idempotent_on_valid_and_raw(
+        in words: ChunkSeq[u16],
+        in raw: ChunkSeq[u8],
+    ) -> bool {
+        let src = build_text(in words);
+        let mut l1 = ChunkSeq::new[u8]();
+        let mut l2 = ChunkSeq::new[u8]();
+        let mut u1 = ChunkSeq::new[u8]();
+        let mut u2 = ChunkSeq::new[u8]();
+        to_lowercase_into(in src.as_slice(), inout l1);
+        to_lowercase_into(in l1.as_slice(), inout l2);
+        to_uppercase_into(in src.as_slice(), inout u1);
+        to_uppercase_into(in u1.as_slice(), inout u2);
+        if !l1.as_slice().eq(in l2.as_slice()) || !u1.as_slice().eq(in u2.as_slice()) {
+            return false;
+        }
+        l1.clear();
+        l2.clear();
+        to_lowercase_into(in raw.as_slice(), inout l1);
+        to_lowercase_into(in l1.as_slice(), inout l2);
+        l1.as_slice().eq(in l2.as_slice())
+    }
+}

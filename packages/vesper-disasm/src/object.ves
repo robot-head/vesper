@@ -105,6 +105,23 @@ const COFF_SYMBOL_SECTION: u64 = 0xc;
 const COFF_SYMBOL_TYPE: u64 = 0xe;
 const COFF_SYMBOL_AUX: u64 = 0x11;
 const COFF_TYPE_FUNCTION: u64 = 0x20;
+const ELF_HEADER_BYTES: u64 = 0x40;
+const ELF_SH_MIN_BYTES: u64 = 0x40;
+const ELF_SYM_MIN_BYTES: u64 = 0x18;
+const MACHO_COMMAND_HEADER_BYTES: u64 = 8;
+const MACHO_SYMTAB_BYTES: u64 = 0x18;
+const U64_MAX: u64 = 0xffffffffffffffff;
+
+fn span_in_bounds(start: u64, len: u64, size: u64) -> bool {
+    start <= size && len <= (size -% start)
+}
+
+fn table_in_bounds(start: u64, count: u64, entry_size: u64, size: u64) -> bool {
+    if entry_size == 0 || start > size {
+        return false;
+    }
+    count <= ((size -% start) / entry_size)
+}
 
 // The `count` bytes at `at`, little-endian; 0 past the end.
 fn read(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
@@ -165,7 +182,8 @@ pub fn object_field(in rows: Slice[u64], row: u64, column: u64) -> u64 {
 fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
     let size = object.len();
-    if read(in object, ELF_CLASS, 1) != ELF_CLASS_64
+    if size < ELF_HEADER_BYTES
+        || read(in object, ELF_CLASS, 1) != ELF_CLASS_64
         || read(in object, ELF_DATA, 1) != ELF_DATA_LITTLE
     {
         return rows;
@@ -181,6 +199,9 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let sections = read(in object, ELF_SECTION_OFFSET, 8);
     let entry = read(in object, ELF_SECTION_SIZE, 2);
     let count = read(in object, ELF_SECTION_COUNT, 2);
+    if entry < ELF_SH_MIN_BYTES || !table_in_bounds(sections, count, entry, size) {
+        return rows;
+    }
     for s in 0..count {
         let header = sections +% (s *% entry);
         if read(in object, header +% ELF_SH_TYPE, 4) != ELF_SYMTAB {
@@ -189,12 +210,20 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         let table = read(in object, header +% ELF_SH_OFFSET, 8);
         let table_size = read(in object, header +% ELF_SH_SIZE, 8);
         let symbol_bytes = read(in object, header +% ELF_SH_ENTSIZE, 8);
-        let strings_header = sections +% (read(in object, header +% ELF_SH_LINK, 4) *% entry);
-        let strings = read(in object, strings_header +% ELF_SH_OFFSET, 8);
-        let strings_end = strings +% read(in object, strings_header +% ELF_SH_SIZE, 8);
-        if symbol_bytes == 0 {
+        if symbol_bytes < ELF_SYM_MIN_BYTES || !span_in_bounds(table, table_size, size) {
             continue;
         }
+        let link = read(in object, header +% ELF_SH_LINK, 4);
+        if link >= count {
+            continue;
+        }
+        let strings_header = sections +% (link *% entry);
+        let strings = read(in object, strings_header +% ELF_SH_OFFSET, 8);
+        let strings_size = read(in object, strings_header +% ELF_SH_SIZE, 8);
+        if !span_in_bounds(strings, strings_size, size) {
+            continue;
+        }
+        let strings_end = strings +% strings_size;
         let symbols = table_size / symbol_bytes;
         for k in 0..symbols {
             let symbol = table +% (k *% symbol_bytes);
@@ -207,17 +236,27 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
             }
             let home = sections +% (index *% entry);
             let home_start = read(in object, home +% ELF_SH_OFFSET, 8);
-            let home_end = home_start +% read(in object, home +% ELF_SH_SIZE, 8);
-            let value = read(in object, symbol +% ELF_ST_VALUE, 8);
-            let start = home_start +% value;
-            let mut end = start +% read(in object, symbol +% ELF_ST_SIZE, 8);
-            if end == start || end > home_end {
-                end = home_end;
-            }
-            let name = strings +% read(in object, symbol +% ELF_ST_NAME, 4);
-            if start > end || end > size || name >= strings_end {
+            let home_size = read(in object, home +% ELF_SH_SIZE, 8);
+            if !span_in_bounds(home_start, home_size, size) {
                 continue;
             }
+            let value = read(in object, symbol +% ELF_ST_VALUE, 8);
+            if value > home_size {
+                continue;
+            }
+            let start = home_start +% value;
+            let rem = home_size -% value;
+            let sym_size = read(in object, symbol +% ELF_ST_SIZE, 8);
+            let end = if sym_size == 0 || sym_size > rem {
+                home_start +% home_size
+            } else {
+                start +% sym_size
+            };
+            let name_off = read(in object, symbol +% ELF_ST_NAME, 4);
+            if start > end || end > size || name_off >= strings_size {
+                continue;
+            }
+            let name = strings +% name_off;
             push_row(inout rows, arch, name, name_end(in object, name, strings_end), start, end);
         }
     }
@@ -227,6 +266,9 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
 fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
     let size = object.len();
+    if size < MACHO_HEADER_BYTES {
+        return rows;
+    }
     let cpu = read(in object, MACHO_CPU, 4);
     let arch = if cpu == MACHO_CPU_X86_64 {
         ARCH_X86_64
@@ -243,27 +285,37 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let mut command = MACHO_HEADER_BYTES;
     let commands = read(in object, MACHO_COMMAND_COUNT, 4);
     for _c in 0..commands {
+        if !span_in_bounds(command, MACHO_COMMAND_HEADER_BYTES, size) {
+            break;
+        }
         let kind = read(in object, command, 4);
         let command_size = read(in object, command +% MACHO_COMMAND_SIZE, 4);
-        if kind == MACHO_SEGMENT_64 {
+        if command_size < MACHO_COMMAND_HEADER_BYTES
+            || !span_in_bounds(command, command_size, size)
+        {
+            break;
+        }
+        if kind == MACHO_SEGMENT_64 && command_size >= MACHO_SEGMENT_HEADER_BYTES {
             let count = read(in object, command +% MACHO_SEGMENT_SECTION_COUNT, 4);
-            for k in 0..count {
+            let max_sec = (command_size -% MACHO_SEGMENT_HEADER_BYTES) / MACHO_SECTION_BYTES;
+            let sec_n = if count < max_sec { count } else { max_sec };
+            for k in 0..sec_n {
                 if rows.len() >= MACHO_MAX_SECTIONS {
                     break;
                 }
                 rows.push((command +% MACHO_SEGMENT_HEADER_BYTES) +% (k *% MACHO_SECTION_BYTES));
             }
-        } else if kind == MACHO_SYMTAB {
+        } else if kind == MACHO_SYMTAB && command_size >= MACHO_SYMTAB_BYTES {
             symbol_table = read(in object, command +% MACHO_SYMBOL_OFFSET, 4);
             symbol_count = read(in object, command +% MACHO_SYMBOL_COUNT, 4);
             strings = read(in object, command +% MACHO_STRING_OFFSET, 4);
         }
-        if command_size == 0 {
-            break;
-        }
         command = command +% command_size;
     }
     let sections = rows.len();
+    if !table_in_bounds(symbol_table, symbol_count, MACHO_NLIST_BYTES, size) {
+        symbol_count = 0;
+    }
     for k in 0..symbol_count {
         let symbol = symbol_table +% (k *% MACHO_NLIST_BYTES);
         let kind = read(in object, symbol +% MACHO_N_TYPE, 1);
@@ -279,7 +331,11 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
             continue;
         }
         let address = read(in object, header +% MACHO_SECTION_ADDRESS, 8);
-        let section_end = address +% read(in object, header +% MACHO_SECTION_SIZE, 8);
+        let section_size = read(in object, header +% MACHO_SECTION_SIZE, 8);
+        if section_size > (U64_MAX -% address) {
+            continue;
+        }
+        let section_end = address +% section_size;
         let value = read(in object, symbol +% MACHO_N_VALUE, 8);
         // The code runs to the next symbol in the section.
         let mut next = section_end;
@@ -293,16 +349,22 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
                 next = other_value;
             }
         }
-        if value < address || value > next {
-            continue;
-        }
         let offset = read(in object, header +% MACHO_SECTION_OFFSET, 4);
-        let start = offset +% (value -% address);
-        let end = offset +% (next -% address);
-        let name = strings +% read(in object, symbol, 4);
-        if end > size || name >= size {
+        if value < address || value > next || offset > size {
             continue;
         }
+        let rel_start = value -% address;
+        let rel_end = next -% address;
+        if rel_end > (size -% offset) {
+            continue;
+        }
+        let start = offset +% rel_start;
+        let end = offset +% rel_end;
+        let name_off = read(in object, symbol, 4);
+        if !span_in_bounds(strings, name_off, size) || (strings +% name_off) >= size {
+            continue;
+        }
+        let name = strings +% name_off;
         push_row(inout rows, arch, name, name_end(in object, name, size), start, end);
     }
     let end = rows.len();
@@ -318,6 +380,9 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
 fn coff_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
     let size = object.len();
+    if size < COFF_HEADER_BYTES {
+        return rows;
+    }
     let arch = if read(in object, 0, 2) == COFF_MACHINE_AMD64 {
         ARCH_X86_64
     } else {
@@ -327,6 +392,11 @@ fn coff_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     let sections = COFF_HEADER_BYTES +% read(in object, COFF_OPTIONAL_SIZE, 2);
     let table = read(in object, COFF_SYMBOL_TABLE, 4);
     let count = read(in object, COFF_SYMBOL_COUNT, 4);
+    if !table_in_bounds(sections, section_count, COFF_SECTION_BYTES, size)
+        || !table_in_bounds(table, count, COFF_SYMBOL_BYTES, size)
+    {
+        return rows;
+    }
     let strings = table +% (count *% COFF_SYMBOL_BYTES);
     let mut k: u64 = 0;
     while k < count {
@@ -352,16 +422,29 @@ fn coff_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
                         next = other_value;
                     }
                 }
-                let start = raw +% value;
-                let end = raw +% next;
-                let (name, stop): (u64, u64) = if read(in object, symbol, COFF_LONG_NAME) == 0 {
-                    let at = strings +% read(in object, symbol +% COFF_LONG_NAME, 4);
-                    (at, name_end(in object, at, size))
-                } else {
-                    (symbol, name_end(in object, symbol, symbol +% COFF_SHORT_NAME_BYTES))
-                };
-                if value <= next && end <= size && stop <= size {
-                    push_row(inout rows, arch, name, stop, start, end);
+                if raw <= size && value <= next && next <= (size -% raw) {
+                    let start = raw +% value;
+                    let end = raw +% next;
+                    if read(in object, symbol, COFF_LONG_NAME) == 0 {
+                        let name_off = read(in object, symbol +% COFF_LONG_NAME, 4);
+                        if span_in_bounds(strings, name_off, size) {
+                            let name = strings +% name_off;
+                            let stop = name_end(in object, name, size);
+                            if name <= stop && stop <= size && start <= end && end <= size {
+                                push_row(inout rows, arch, name, stop, start, end);
+                            }
+                        }
+                    } else {
+                        let limit = if (size -% symbol) < COFF_SHORT_NAME_BYTES {
+                            size
+                        } else {
+                            symbol +% COFF_SHORT_NAME_BYTES
+                        };
+                        let stop = name_end(in object, symbol, limit);
+                        if symbol <= stop && stop <= size && start <= end && end <= size {
+                            push_row(inout rows, arch, symbol, stop, start, end);
+                        }
+                    }
                 }
             }
         }
@@ -381,6 +464,9 @@ test {
     // @case macho_x86_64(in "cffaedfe0700000103000000010000000300000000010000002000000000000019000000980000000000000000000000000000000000000000000000000000003b0000000000000020010000000000003b00000000000000070000000700000001000000000000005f5f74657874000000000000000000005f5f544558540000000000000000000000000000000000003b0000000000000020010000000000000000000000000000000400800000000000000000000000000200000018000000600100000200000080010000300000000b00000050000000000000000100000001000000010000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000554889e54889f8480fafc74889ec5dc3554889e54d33c04c89c04c3bc70f82050000004889ec5dc3498d48014d0fafc04903c04989c8e9dfffffff0000000000130000000e0100000000000000000000010000000f0100001000000000000000005f7665737065725f62656e63685f73756d005f7665737065725f66756e6374696f6e5f305f73717561726500000000", in "_vesper_function_0_square 0 16 85\n_vesper_bench_sum 0 43 85\n")
     // @case coff_amd64(in "64860300000000002c01000006000000000000002e7465787400000000000000000000003b0000008c000000000000000000000000000000200010602e78646174610000000000000000000010000000c8000000000000000000000000000000400030402e70646174610000000000000000000018000000d8000000f0000000000000000600000040003040554889e54889c8480fafc14889ec5dc3554889e54d33c04c89c04c3bc10f82050000004889ec5dc3498d50014d0fafc04903c04989d0e9dfffffff0001040205040301500104020504030150000000001000000000000000000000002b000000080000000000000002000000030004000000020000000300080000000400000003000c00000003000000030010000000030000000300140000000400000003002e66696c6500000000000000feff000067017665737065720000000000000000000000000000000015000000000000000100200003000000000004000000100000000100200002002e7864617461000000000000020000000301100000000000000037b7b89d0000000000002e0000007665737065725f62656e63685f73756d007665737065725f66756e6374696f6e5f305f73717561726500", in "vesper_function_0_square 0 16 85\nvesper_bench_sum 0 43 85\n")
     // @case not_an_object(in "00010203", in "")
+    // @case crafted_elf_huge(in "7f454c4602010100000000000000000001003e0001000000000000000000000000000000000000004000000000000000000000004000000000004000ffff0000", in "")
+    // @case crafted_macho_huge(in "cffaedfe070000010300000001000000ffffffff000000000000000000000000", in "")
+    // @case crafted_coff_huge(in "648601000000000014000000ffffffff00000000", in "")
     fn test_object_functions(in hex: Str, in expected: Str) -> bool {
         let object = bytes_from_hex(in hex);
         let rows = object_functions(in object.as_slice());
