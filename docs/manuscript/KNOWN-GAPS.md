@@ -401,10 +401,12 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   Linux and macOS, takes one request at a time and confines the compiler on
   Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
   and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
-  the client's key, and a proof of that key on every request. The identity
-  provider is a test one whose seed is public, so the server authenticates
-  nobody. It does not read a real provider's OIDC token or JWKS and does not do
-  WebAuthn, its accounts and grants are lines in a file, and it remembers the
+  the client's key, and a proof of that key on every request. Its identity
+  provider is a test one whose seed is public, so by default the server
+  authenticates nobody. Given GitHub's key set in a file it takes GitHub Actions
+  OIDC tokens instead; it does not fetch or refresh the key set, knows an account
+  by the repository's name and not its number, and takes no other provider and no
+  WebAuthn. Its accounts and grants are lines in a file, and it remembers the
   proofs it has taken only while it runs. A yank's reason is kept beside the
   journal and is not in the log or the index. The directory commands `publish`
   and `yank` ask for no token.
@@ -415,7 +417,8 @@ check, the SemVer gate over the package's interface, the SBOM and advisory
 gates over a solution snapshot, the Lean replay gate and the builder quorum gate
 over the archive's source tree. A signature that holds a constant expression is not written,
 so a package that exports one cannot pass the gate after its first release. There is
-no exchange with a real OIDC or WebAuthn provider, no `vesper login`, `yank`, `owner`
+no exchange with a WebAuthn provider or any OIDC provider but GitHub Actions, no
+`vesper login`, `yank`, `owner`
 or `add` command, no hosted registry service and no `[L-RegPublish]`
 implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
