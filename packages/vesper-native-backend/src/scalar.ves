@@ -387,6 +387,8 @@ pub const UNSIGNED_GREATER_EQUAL: u64 = 7;
 pub const UNSIGNED_GREATER: u64 = 8;
 pub const UNSIGNED_LESS_EQUAL: u64 = 9;
 const INVERT_CONDITION: u8 = 1;
+// The largest power of two that a 32-bit immediate holds as a positive number.
+const MAX_SCALE: u32 = 1073741824;
 
 pub const ARGUMENT_COUNT: u64 = 0;
 pub const RETURN_VALUE: u64 = 1;
@@ -1808,10 +1810,87 @@ fn is_conditional_branch(op: u64) -> bool {
     op == BRANCH_ZERO || op == BRANCH_LABEL || op == BRANCH_BLOCK
 }
 
+// Whether control can leave or join the straight line of records at `op`.
+fn splits_paths(op: u64) -> bool {
+    is_cfg_record(op) || is_conditional_branch(op) || op == EARLY_RETURN
+}
+
 fn flags_feed_branch(in reads: ChunkSeq[u64], value: u64, in branch: Record) -> bool {
     is_conditional_branch(branch.op)
         && branch.left == value
         && last_read(in reads.as_slice(), value) == (value +% 1)
+}
+
+// Records between a comparison and its branch that the comparison's flags
+// survive: the frame moves of a block's homes. `value` is the comparison.
+fn keeps_flags(in record: Record, value: u64) -> bool {
+    let op = record.op;
+    if is_stack_store(op) {
+        return record.left != value;
+    }
+    op == STACK_SLOT
+        || op == STACK_LOAD
+        || op == FLOAT_STACK_LOAD
+        || op == VECTOR_STACK_LOAD
+        || (op == CONSTANT && record.left != 0)
+}
+
+// The record index of the only reader of the comparison at `index`, a branch
+// that the flags reach; `count` when there is none.
+fn fused_branch(
+    in words: Slice[u64],
+    in reads: Slice[u64],
+    arguments: u64,
+    count: u64,
+    index: u64,
+) -> u64 {
+    let value = arguments +% index;
+    let last = last_read(in reads, value);
+    if last == NEVER_READ || last <= value || last >= arguments +% count {
+        return count;
+    }
+    let branch = last -% arguments;
+    let record = read_record(in words, branch);
+    if !is_conditional_branch(record.op) || record.left != value {
+        return count;
+    }
+    for between in (index +% 1)..branch {
+        if !keeps_flags(in read_record(in words, between), value) {
+            return count;
+        }
+    }
+    branch
+}
+
+// A conditional branch, the jump it skips and the label that it skips to.
+const BRANCH_OVER_JUMP_RECORDS: u64 = 3;
+
+struct OverJump {
+    target: u64,
+    resume: u64,
+}
+
+// The conditional branch at `index` skips an arm that only jumps to a block
+// and then continues at its target: the inverse condition can go to that
+// block at once. The arm's records, and an edge label with no other use, are
+// passed over.
+fn branch_over_jump(in words: Slice[u64], count: u64, index: u64) -> Option[OverJump] {
+    if (index +% BRANCH_OVER_JUMP_RECORDS) >= count {
+        return Option::None;
+    }
+    let branch = read_record(in words, index);
+    let jump = read_record(in words, index +% 1);
+    let label = read_record(in words, index +% 2);
+    if jump.op != JUMP_LABEL || jump.left == 0 || label.left != branch.right {
+        return Option::None;
+    }
+    if branch.op == BRANCH_LABEL && label.op == EDGE_LABEL {
+        Option::Some(OverJump { target: jump.left, resume: index +% BRANCH_OVER_JUMP_RECORDS })
+    } else if branch.op == BRANCH_BLOCK && label.op == BLOCK_LABEL {
+        Option::Some(OverJump { target: jump.left, resume: index +% 2 })
+    } else {
+        Option::None
+    }
 }
 
 fn prepare_win64_call(
@@ -2516,6 +2595,140 @@ fn find_last_reads(
     Option::Some(reads)
 }
 
+// Where a value computed straight into a promoted home goes: these results can
+// name any register, including the home that the next store writes.
+fn computes_anywhere(op: u64) -> bool {
+    (op >= ADD && op <= SAR)
+        || is_comparison(op)
+        || is_immediate_arithmetic(op)
+        || (op >= TRUNCATE && op <= SIGN_EXTEND)
+        || op == LOAD
+        || op == CONSTANT
+        || op == STACK_LOAD
+}
+
+fn gp_home_register(in frame: FrameLayout, in record: Record) -> u8 {
+    let reg = promoted_home(in frame, in record);
+    if reg != UNASSIGNED && !is_xmm(reg) {
+        reg
+    } else {
+        UNASSIGNED
+    }
+}
+
+// The registers of the promoted integer homes.
+fn gp_home_mask(in frame: FrameLayout) -> u32 {
+    let mut mask: u32 = 0;
+    for home in 0..frame.promoted {
+        if (frame.gp_homes & register_bit(wrapping_u8(home))) != 0 {
+            mask = mask | register_bit(home_register(home));
+        }
+    }
+    mask
+}
+
+// The home register each value lives in, UNASSIGNED for the others. A reload
+// takes its home's register when nothing stores to the home while the value
+// is read, and a value that a later store puts in a home is computed there
+// when the home's old contents are dead. Both leave nothing to move. A branch
+// or label between a value and its store keeps them apart, since another path
+// may still read what the home holds.
+fn pin_homes(
+    in words: Slice[u64],
+    in reads: Slice[u64],
+    arguments: u64,
+    count: u64,
+    paired: bool,
+    in frame: FrameLayout,
+) -> ChunkSeq[u8] {
+    let values = arguments +% count;
+    let mut pinned = ChunkSeq::with_capacity[u8](values);
+    pinned.resize(values, UNASSIGNED);
+    if frame.gp_homes == 0 {
+        return pinned;
+    }
+    // The record index of the next store to each record's home: found backwards.
+    let mut next_store = ChunkSeq::with_capacity[u64](REGISTER_CODES);
+    next_store.resize(REGISTER_CODES, count);
+    let mut following = ChunkSeq::with_capacity[u64](count);
+    following.resize(count, count);
+    for reverse_index in 0..count {
+        let index = (count -% 1) -% reverse_index;
+        let record = read_record(in words, index);
+        if !is_stack_operation(record.op) {
+            continue;
+        }
+        let reg = gp_home_register(in frame, in record);
+        if reg == UNASSIGNED {
+            continue;
+        }
+        let code = widen_u64(reg);
+        let _ = following.try_set(index, next_store.try_get(code).unwrap_or(count));
+        if is_stack_store(record.op) {
+            let _ = next_store.try_set(code, index);
+        }
+    }
+    // For each home register, the record of its latest load or store and the
+    // last read of the values that live in it.
+    let mut accessed = ChunkSeq::with_capacity[u64](REGISTER_CODES);
+    accessed.resize(REGISTER_CODES, 0);
+    let mut held = ChunkSeq::with_capacity[u64](REGISTER_CODES);
+    held.resize(REGISTER_CODES, 0);
+    // The record index of the latest branch or label.
+    let mut split: u64 = 0;
+    for index in 0..count {
+        let record = read_record(in words, index);
+        if splits_paths(record.op) {
+            split = index;
+        }
+        if !is_stack_operation(record.op) {
+            continue;
+        }
+        let reg = gp_home_register(in frame, in record);
+        if reg == UNASSIGNED {
+            continue;
+        }
+        let code = widen_u64(reg);
+        let value = arguments +% index;
+        let after = following.try_get(index).unwrap_or(0);
+        if record.op == STACK_LOAD {
+            let last = last_read(in reads, value);
+            if last != NEVER_READ && last < values && arguments +% after >= last {
+                let _ = pinned.try_set(value, reg);
+                if last > held.try_get(code).unwrap_or(0) {
+                    let _ = held.try_set(code, last);
+                }
+            }
+        } else if record.op == STACK_STORE_QWORD && record.left >= arguments {
+            let source = record.left;
+            let producer_index = source -% arguments;
+            let producer = read_record(in words, producer_index);
+            let last = last_read(in reads, source);
+            let live = held.try_get(code).unwrap_or(0);
+            // The producer may replace a value it reads as its left operand,
+            // or as either operand of a commutative operation.
+            let replaces = live < source
+                || (live == source
+                    && !(reads_right(in producer, paired)
+                        && !can_reuse_right(producer.op)
+                        && pinned.try_get(producer.right).unwrap_or(UNASSIGNED) == reg));
+            if pinned.try_get(source).unwrap_or(UNASSIGNED) == UNASSIGNED
+                && computes_anywhere(producer.op)
+                && accessed.try_get(code).unwrap_or(0) <= producer_index
+                && split <= producer_index
+                && replaces
+                && last < values
+                && arguments +% after >= last
+            {
+                let _ = pinned.try_set(source, reg);
+                let _ = held.try_set(code, last);
+            }
+        }
+        let _ = accessed.try_set(code, index);
+    }
+    pinned
+}
+
 fn assigned(in locations: Slice[Location], value: u64) -> Location {
     match locations.try_get(value) {
         Option::Some(location) => location,
@@ -2554,17 +2767,24 @@ fn compatible_register(reg: u8, floating: bool) -> u8 {
     }
 }
 
+// The register that `operand` frees at `current`. A home register in `homes`
+// outlives the values that live in it.
 fn dying_register(
     in reads: ChunkSeq[u64],
     in locations: ChunkSeq[Location],
     operand: u64,
     current: u64,
+    homes: u32,
 ) -> u8 {
     if last_read(in reads.as_slice(), operand) != current {
         return UNASSIGNED;
     }
     match assigned(in locations.as_slice(), operand) {
-        Location::Register(reg) => reg,
+        Location::Register(reg) => if (homes & register_bit(reg)) != 0 {
+            UNASSIGNED
+        } else {
+            reg
+        },
         _ => UNASSIGNED,
     }
 }
@@ -2652,6 +2872,7 @@ fn allocate(
     paired: bool,
     spills: bool,
     windows_abi: bool,
+    in pinned: Slice[u8],
     inout spill_ends: ChunkSeq[u64],
 ) -> Option[Allocation] {
     let mut locations = ChunkSeq::with_capacity[Location](arguments +% count);
@@ -2711,6 +2932,7 @@ fn allocate(
         reserved = reserved | register_bit(frame.vector_registers.try_get(k).unwrap_or(UNASSIGNED));
     }
     let mut used = reserved | callee_save_mask;
+    let homes = gp_home_mask(in frame);
     let callee_saved = callee_saved_registers() | if windows_abi {
         WIN64_NONVOLATILE_XMM_MASK
     } else {
@@ -2766,6 +2988,21 @@ fn allocate(
             locations.push(Location::NoHome);
             continue;
         }
+        let home = pinned.try_get(value).unwrap_or(UNASSIGNED);
+        if home != UNASSIGNED {
+            // The home is saved for the whole function, so it needs no other
+            // bookkeeping, and the operands that die here free their registers.
+            if reads_left(in record) {
+                let left = dying_register(in reads, in locations, record.left, value, homes);
+                used = without_register(used, left);
+            }
+            if reads_right(in record, paired) {
+                let right = dying_register(in reads, in locations, record.right, value, homes);
+                used = without_register(used, right);
+            }
+            locations.push(Location::Register(home));
+            continue;
+        }
         let call = is_call(record.op);
         let fixed = uses_fixed_registers(record.op);
         let atomic = is_atomic_rmw(record.op);
@@ -2774,7 +3011,7 @@ fn allocate(
             if indirect_call(record.extra) {
                 used = without_register(
                     used,
-                    dying_register(in reads, in locations, record.left, value),
+                    dying_register(in reads, in locations, record.left, value, homes),
                 );
             }
             let start = index -% record.right;
@@ -2782,22 +3019,22 @@ fn allocate(
                 let operand = call_argument(in words, start, i);
                 used = without_register(
                     used,
-                    dying_register(in reads, in locations, operand, value),
+                    dying_register(in reads, in locations, operand, value, homes),
                 );
             }
         }
         let left = if reads_left(in record) {
-            dying_register(in reads, in locations, record.left, value)
+            dying_register(in reads, in locations, record.left, value, homes)
         } else {
             UNASSIGNED
         };
         let right = if reads_right(in record, paired) {
-            dying_register(in reads, in locations, record.right, value)
+            dying_register(in reads, in locations, record.right, value, homes)
         } else {
             UNASSIGNED
         };
         let third = if reads_third(record.op) {
-            dying_register(in reads, in locations, record.extra, value)
+            dying_register(in reads, in locations, record.extra, value, homes)
         } else {
             UNASSIGNED
         };
@@ -2915,7 +3152,7 @@ fn allocate(
             let victim = latest_read_register(
                 in reads.as_slice(),
                 in holders.as_slice(),
-                survivors & ~reserved,
+                survivors & ~(reserved | homes),
                 floating,
                 end,
             );
@@ -3134,6 +3371,11 @@ fn operation(in record: Record, destination: u8, source: u8) -> Instruction {
     }
 }
 
+// Whether `bits` is a power of two above one whose immediate form is positive.
+fn is_scale(bits: u32) -> bool {
+    bits > 1 && bits <= MAX_SCALE && (bits & (bits -% 1)) == 0
+}
+
 fn emit_immediate_arithmetic(
     inout output: ChunkSeq[u8],
     in record: Record,
@@ -3142,7 +3384,13 @@ fn emit_immediate_arithmetic(
 ) {
     let bits = wrapping_u32(record.right);
     let width = record.extra;
-    if record.op == MUL_IMMEDIATE {
+    let wide = width == DWORD_BITS || width == QWORD_BITS;
+    if record.op == MUL_IMMEDIATE && wide && is_scale(bits) {
+        // A shift is faster than a multiply by the same power of two.
+        let places = wrapping_u8(count_ones_u64(widen_u64(bits -% 1)));
+        emit(inout output, in Instruction::Move(destination, source));
+        emit(inout output, in Instruction::Shift(SHL_EXTENSION, destination, places, width));
+    } else if record.op == MUL_IMMEDIATE {
         emit(inout output, in Instruction::MultiplyImmediate(destination, source, bits, width));
     } else {
         let extension = match record.op {
@@ -4481,6 +4729,11 @@ fn encode_block_pass(
             work.cfi.words.truncate(event_start);
         }
     }
+    let pinned = if labeled {
+        pin_homes(in words, in reads.as_slice(), arguments, count, paired, in frame)
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let allocation = match allocate(
         in words,
         in reads,
@@ -4490,6 +4743,7 @@ fn encode_block_pass(
         paired,
         false,
         windows_abi,
+        in pinned.as_slice(),
         inout work.spill_ends,
     ) {
         Option::Some(result) => result,
@@ -4506,6 +4760,7 @@ fn encode_block_pass(
                 paired,
                 true,
                 windows_abi,
+                in pinned.as_slice(),
                 inout work.spill_ends,
             ) {
                 Option::Some(result) => result,
@@ -4550,7 +4805,15 @@ fn encode_block_pass(
         }
     }
 
+    // The branch that reads the flags set ahead of it, and its condition.
+    let mut flags_branch = count;
+    let mut flags_condition: u8 = 0;
+    // Records before this one are part of a branch already emitted.
+    let mut resume: u64 = 0;
     for index in 0..count {
+        if index < resume {
+            continue;
+        }
         let value = arguments +% index;
         let record = read_record(in words, index);
         let result_live = last_read(in reads.as_slice(), value) != NEVER_READ;
@@ -4608,64 +4871,75 @@ fn encode_block_pass(
             table_fixups.push(TableFixup { target: record.extra, offset, base });
             continue;
         }
-        if (is_comparison(record.op) || record.op == OVERFLOW_FLAG) && (index +% 1) < count {
+        if record.op == OVERFLOW_FLAG && (index +% 1) < count {
             let next = read_record(in words, index +% 1);
             if flags_feed_branch(in reads, value, in next)
-                || (record.op == OVERFLOW_FLAG
-                    && consumes_carry(next.op)
+                || (consumes_carry(next.op)
                     && next.extra == value
                     && last_read(in reads.as_slice(), value) == (value +% 1))
             {
                 continue;
             }
         }
-        if is_conditional_branch(record.op) {
-            let comparison = if index != 0 {
-                let previous = read_record(in words, index -% 1);
-                if (is_comparison(previous.op) || previous.op == OVERFLOW_FLAG)
-                    && flags_feed_branch(in reads, value -% 1, in record)
-                {
-                    Option::Some(previous)
+        if is_comparison(record.op) {
+            let branch = fused_branch(in words, in reads.as_slice(), arguments, count, index);
+            if branch < count {
+                // Set the flags here, while the operands are in their
+                // registers; the branch only reads them.
+                let home = assigned(in allocation.locations.as_slice(), record.left);
+                let lhs = materialize(inout output, in home, LEFT_SCRATCH);
+                let width = comparison_width(record.op);
+                if is_immediate_comparison(record.op) {
+                    let bits = wrapping_u32(record.right);
+                    emit(inout output, in Instruction::FlagsCompareImmediate(lhs, bits, width));
                 } else {
-                    Option::None
+                    let home = assigned(in allocation.locations.as_slice(), record.right);
+                    let rhs = materialize(inout output, in home, RIGHT_SCRATCH);
+                    emit(inout output, in Instruction::FlagsCompare(lhs, rhs, width));
                 }
+                // The branch skips the true arm when the comparison is false.
+                flags_branch = branch;
+                flags_condition = condition_code(record.extra) ^ INVERT_CONDITION;
+                continue;
+            }
+        }
+        if is_conditional_branch(record.op) {
+            let previous = read_record(in words, if index != 0 { index -% 1 } else { 0 });
+            // The condition under which the branch is taken.
+            let cc = if index == flags_branch {
+                flags_condition
+            } else if index != 0
+                && previous.op == OVERFLOW_FLAG
+                && flags_feed_branch(in reads, value -% 1, in record)
+            {
+                let arithmetic = read_record(in words, index -% CHECKED_ARITHMETIC_RECORDS);
+                // Result moves and fixed-register restores preserve the flags.
+                overflow_condition(arithmetic.op) ^ INVERT_CONDITION
             } else {
+                let home = assigned(in allocation.locations.as_slice(), record.left);
+                let condition = materialize(inout output, in home, LEFT_SCRATCH);
+                emit(
+                    inout output,
+                    in Instruction::FlagsCompareImmediate(condition, 0, QWORD_BITS),
+                );
+                CC_E
+            };
+            // A branch around a jump is one branch on the inverse condition.
+            let inverted = if record.op == BRANCH_ZERO {
                 Option::None
+            } else {
+                branch_over_jump(in words, count, index)
             };
-            let instruction = match comparison {
-                Option::Some(compare) => {
-                    if compare.op == OVERFLOW_FLAG {
-                        let arithmetic = read_record(in words, index -% CHECKED_ARITHMETIC_RECORDS);
-                        // Result moves and fixed-register restores preserve the flags.
-                        Instruction::BranchWithFlags(
-                            overflow_condition(arithmetic.op) ^ INVERT_CONDITION
-                        )
-                    } else {
-                        // The branch skips the true arm when the comparison is false.
-                        let cc = condition_code(compare.extra) ^ INVERT_CONDITION;
-                        let width = comparison_width(compare.op);
-                        let home = assigned(in allocation.locations.as_slice(), compare.left);
-                        let lhs = materialize(inout output, in home, LEFT_SCRATCH);
-                        if is_immediate_comparison(compare.op) {
-                            Instruction::BranchCompareImmediate(
-                                lhs,
-                                wrapping_u32(compare.right),
-                                cc,
-                                width,
-                            )
-                        } else {
-                            let home = assigned(in allocation.locations.as_slice(), compare.right);
-                            let rhs = materialize(inout output, in home, RIGHT_SCRATCH);
-                            Instruction::BranchCompare(lhs, rhs, cc, width)
-                        }
-                    }
+            match inverted {
+                Option::Some(jump) => {
+                    emit(inout output, in Instruction::BranchWithFlags(cc ^ INVERT_CONDITION));
+                    fixups.push(Fixup { target: jump.target, end: output.len(), block: true });
+                    resume = jump.resume;
+                    continue;
                 },
-                Option::None => {
-                    let home = assigned(in allocation.locations.as_slice(), record.left);
-                    Instruction::BranchZero(materialize(inout output, in home, LEFT_SCRATCH))
-                },
+                Option::None => {},
             };
-            emit(inout output, in instruction);
+            emit(inout output, in Instruction::BranchWithFlags(cc));
             if record.op != BRANCH_ZERO {
                 if record.right == 0 {
                     return ChunkSeq::new[u8]();

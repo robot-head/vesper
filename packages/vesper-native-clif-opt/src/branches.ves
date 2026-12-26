@@ -44,6 +44,7 @@ use @vesper/clif::codes::{
 use super::{
     Konst,
     edges_of,
+    has_block_params,
     layout_blocks,
     layout_insts,
     low_bits,
@@ -1257,6 +1258,308 @@ pub fn thread_constant_param_jumps(inout f: Func) {
             break;
         }
         remove_unreachable(inout f);
+    }
+}
+
+// ----- localize_join_params ---------------------------------------------------
+
+// The uses of the block parameters, as linked lists by value: the newest use
+// first.
+struct ParamUses {
+    head: ChunkSeq[u32],
+    inst: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+}
+
+fn add_param_use(inout u: ParamUses, v: u32, i: u32) {
+    let at = n32(u.inst.len());
+    u.inst.push(i);
+    u.next.push(u32_at(in u.head, w(v)));
+    let ok = u.head.try_set(w(v), at);
+}
+
+fn param_uses_of(in f: Func) -> ParamUses {
+    let mut uses = ParamUses {
+        head: ChunkSeq::new[u32](),
+        inst: ChunkSeq::new[u32](),
+        next: ChunkSeq::new[u32](),
+    };
+    uses.head.resize(f.nvalues(), NONE);
+    let mut is_param = ChunkSeq::new[u8]();
+    is_param.resize(f.nvalues(), 0);
+    let blocks = layout_blocks(in f);
+    for q in 0..blocks.len() {
+        let block = u32_at(in blocks, q);
+        for k in 0..f.nparams(block) {
+            let ok = is_param.try_set(w(f.param(block, k)), 1);
+        }
+    }
+    let all = layout_insts(in f);
+    for q in 0..all.len() {
+        let i = u32_at(in all, q);
+        let vals = values_of(in f, i);
+        for k in 0..vals.len() {
+            let v = u32_at(in vals, k);
+            if is_param.try_get(w(v)).unwrap_or(0) != 0 {
+                add_param_use(inout uses, v, i);
+            }
+        }
+    }
+    uses
+}
+
+// The dominator tree's preorder numbers: `a` dominates `b` when `b`'s
+// number is in `a`'s range. 0 marks a block outside the tree.
+struct Ranges {
+    lo: ChunkSeq[u64],
+    hi: ChunkSeq[u64],
+}
+
+fn dom_ranges(in f: Func, in kids: Kids) -> Ranges {
+    let mut r = Ranges { lo: ChunkSeq::new[u64](), hi: ChunkSeq::new[u64]() };
+    r.lo.resize(f.nblocks(), 0);
+    r.hi.resize(f.nblocks(), 0);
+    let mut work = ChunkSeq::new[Walk]();
+    work.push(Walk { enter: true, block: f.first_block() });
+    let mut number: u64 = 0;
+    loop {
+        let item = match work.pop() {
+            Option::Some(x) => x,
+            Option::None => break,
+        };
+        if !item.enter {
+            let ok = r.hi.try_set(w(item.block), number);
+            continue;
+        }
+        number = number +% 1;
+        let ok = r.lo.try_set(w(item.block), number);
+        work.push(Walk { enter: false, block: item.block });
+        let mut child = u32_at(in kids.first, w(item.block));
+        loop {
+            if child == NONE {
+                break;
+            }
+            work.push(Walk { enter: true, block: child });
+            child = u32_at(in kids.next, w(child));
+        }
+    }
+    r
+}
+
+fn dominates(in r: Ranges, a: u32, b: u32) -> bool {
+    let lo = r.lo.try_get(w(a)).unwrap_or(0);
+    let at = r.lo.try_get(w(b)).unwrap_or(0);
+    lo != 0 && at >= lo && at <= r.hi.try_get(w(a)).unwrap_or(0)
+}
+
+// Whether `block` only tests its parameters and branches: pure instructions
+// whose results it keeps, then a `brif`.
+fn is_param_test(in f: Func, block: u32, in users: Users) -> bool {
+    let brif = f.last_inst(block);
+    if f.nparams(block) == 0 || brif == NONE || f.op(brif) != OP_BRIF {
+        return false;
+    }
+    if f.dest_block(brif, 0) == f.dest_block(brif, 1) {
+        return false;
+    }
+    let mut i = f.first_inst(block);
+    loop {
+        if i == brif || i == NONE {
+            break;
+        }
+        if !pure_test_op(f.op(i)) {
+            return false;
+        }
+        for r in 0..f.nresults(i) {
+            if used_outside(in users, f.result(i, r), block) {
+                return false;
+            }
+        }
+        i = f.next_inst(i);
+    }
+    true
+}
+
+// Whether a jump into `block` passes a constant.
+fn constant_arrives(in f: Func, in cfg: Cfg, block: u32) -> bool {
+    for x in pred_lo(in cfg, block)..pred_hi(in cfg, block) {
+        let pred = u32_at(in cfg.inst, x);
+        if f.op(pred) != OP_JUMP {
+            continue;
+        }
+        for k in 0..f.dest_nargs(pred, 0) {
+            let a = f.dest_arg(pred, 0, k);
+            if a != NONE && constant(in f, f.resolve(a), PARAM_CONST_DEPTH).some {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Replaces the value `from` with `to` in `i`'s arguments and destinations.
+fn rename_value(inout f: Func, i: u32, from: u32, to: u32) {
+    let mut found = false;
+    let mut args = ChunkSeq::new[u32]();
+    for k in 0..f.nargs(i) {
+        let a = f.arg(i, k);
+        if f.resolve(a) == from {
+            found = true;
+            args.push(to);
+        } else {
+            args.push(a);
+        }
+    }
+    if found {
+        f.set_args(i, in args);
+    }
+    for d in 0..f.ndests(i) {
+        let mut into = dest_args(in f, i, d);
+        let mut changed = false;
+        for k in 0..into.len() {
+            let a = u32_at(in into, k);
+            if a != NONE && f.resolve(a) == from {
+                let ok = into.try_set(k, to);
+                changed = true;
+            }
+        }
+        if changed {
+            f.set_dest(i, d, f.dest_block(i, d), in into);
+        }
+    }
+}
+
+// Passes each parameter of `block` that a successor's subtree uses to that
+// successor as its own parameter, so that only `block` reads it. False when
+// a use lies under neither successor.
+fn localize_block(
+    inout f: Func,
+    block: u32,
+    in cfg: Cfg,
+    in ranges: Ranges,
+    inout uses: ParamUses,
+) -> bool {
+    let brif = f.last_inst(block);
+    let params = params_of(in f, block);
+    // The successor each parameter use lies under, checked before any edit.
+    for p in 0..params.len() {
+        let v = u32_at(in params, p);
+        let mut at = u32_at(in uses.head, w(v));
+        loop {
+            if at == NONE {
+                break;
+            }
+            let user = inst_block(in f, u32_at(in uses.inst, w(at)));
+            at = u32_at(in uses.next, w(at));
+            if user == block {
+                continue;
+            }
+            let mut under = false;
+            for d in 0..BRIF_DESTS {
+                let next = f.dest_block(brif, d);
+                if pred_count(in cfg, next) == 1
+                    && next != block
+                    && dominates(in ranges, next, user)
+                {
+                    under = true;
+                }
+            }
+            if !under {
+                return false;
+            }
+        }
+    }
+    for d in 0..BRIF_DESTS {
+        let next = f.dest_block(brif, d);
+        for p in 0..params.len() {
+            let v = u32_at(in params, p);
+            let mut users = ChunkSeq::new[u32]();
+            let mut at = u32_at(in uses.head, w(v));
+            loop {
+                if at == NONE {
+                    break;
+                }
+                let i = u32_at(in uses.inst, w(at));
+                at = u32_at(in uses.next, w(at));
+                let user = inst_block(in f, i);
+                if user != block && dominates(in ranges, next, user) {
+                    users.push(i);
+                }
+            }
+            if users.is_empty() {
+                continue;
+            }
+            let taken = f.append_param(next, f.value_type(v));
+            uses.head.resize(f.nvalues(), NONE);
+            for k in 0..users.len() {
+                let i = u32_at(in users, k);
+                rename_value(inout f, i, v, taken);
+                add_param_use(inout uses, taken, i);
+            }
+            f.append_dest_arg(brif, d, v);
+        }
+    }
+    true
+}
+
+// `localize_join_params`: a block that only tests its parameters can be
+// skipped by a jump that passes constants, but not while code below it reads
+// those parameters. Each successor that only this block reaches takes them
+// as its own, and is treated the same way if it is another such test.
+pub fn localize_join_params(inout f: Func) {
+    if !has_block_params(in f) {
+        return;
+    }
+    let cfg = cfg_of(in f);
+    let dom = dom_of(in f, in cfg);
+    let users = users_of(in f);
+    let mut wanted = ChunkSeq::new[u8]();
+    wanted.resize(f.nblocks(), 0);
+    let mut any = false;
+    let blocks = layout_blocks(in f);
+    for q in 0..blocks.len() {
+        let block = u32_at(in blocks, q);
+        if constant_arrives(in f, in cfg, block) && is_param_test(in f, block, in users) {
+            let ok = wanted.try_set(w(block), 1);
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    let kids = dom_kids(in dom, f.nblocks());
+    let ranges = dom_ranges(in f, in kids);
+    let mut uses = param_uses_of(in f);
+    // Reverse postorder reaches a block before the successors it hands its
+    // parameters to.
+    let mut k = dom.post.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = k -% 1;
+        let block = u32_at(in dom.post, k);
+        if wanted.try_get(w(block)).unwrap_or(0) == 0 {
+            continue;
+        }
+        // A loop header keeps the shape of its loop.
+        let mut header = false;
+        for x in pred_lo(in cfg, block)..pred_hi(in cfg, block) {
+            let from = inst_block(in f, u32_at(in cfg.inst, x));
+            if from != NONE && dominates(in ranges, block, from) {
+                header = true;
+            }
+        }
+        if header || !localize_block(inout f, block, in cfg, in ranges, inout uses) {
+            continue;
+        }
+        let brif = f.last_inst(block);
+        for d in 0..BRIF_DESTS {
+            let next = f.dest_block(brif, d);
+            if is_param_test(in f, next, in users) {
+                let ok = wanted.try_set(w(next), 1);
+            }
+        }
     }
 }
 
