@@ -6716,7 +6716,7 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
 
 ==== Checks for Vesper's Own Forms <sec:vesper-lint-forms>
 
-Several rules also hold named checks for code that a form of the language writes more directly. A check marked `--fix` has a mechanical repair, which `vesper lint --fix` applies to a single source file; the rest are advice. Each of these checks is opt-in except `work_before_cancel_check` and `unredacted_sensitive_value`, which have the severity of their rules.
+Several rules also hold named checks for code that a form of the language writes more directly. A check marked `--fix` has a mechanical repair, which `vesper lint --fix` applies to a single source file; the rest are advice. Where a repair would change what a program does, such as by running a call with effects fewer times or by writing a field before a step that can fail, the finding is advice. Each of these checks is opt-in except `work_before_cancel_check` and `unredacted_sensitive_value`, which have the severity of their rules.
 
 #figure(
   table(
