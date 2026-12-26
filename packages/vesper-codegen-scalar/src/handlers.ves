@@ -121,10 +121,16 @@ const EFFECT_ROW_MASK: u64 = 2147483647;
 // What stands on the handler stack for a handler a closure does not see: no
 // effect, and no type has this name.
 const MASKED_ENTRY: u64 = 4294967295;
+// The words `bindings` keeps for each: the handler stack's depth when it was
+// made, the effect's name and the depth of the handler it names.
+const BINDING_WORDS: u64 = 3;
+const BINDING_TARGET: u64 = 2;
 
 // The words `closure_scopes` keeps for a literal: its instruction, the handler
-// stack's depth where it is made, and `scope_fn` and `scope_base` there.
-const CLOSURE_SCOPE_WORDS: u64 = 4;
+// stack's depth where it is made, `scope_fn` and `scope_base` there and the
+// length of `bindings` there.
+const CLOSURE_SCOPE_WORDS: u64 = 5;
+const CLOSURE_SCOPE_BINDINGS: u64 = 4;
 
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
@@ -1089,16 +1095,106 @@ impl Gen {
     }
 
     pub fn note_closure_scope(
-        inout self.{closure_scopes},
+        inout self.{bindings, closure_scopes},
         x: u64,
         depth: u64,
         scope: u64,
         base: u64,
     ) {
+        let bound = self.bindings.len();
         self.closure_scopes.push(x);
         self.closure_scopes.push(depth);
         self.closure_scopes.push(scope);
         self.closure_scopes.push(base);
+        self.closure_scopes.push(bound);
+    }
+
+    // The depth of the innermost handler of `effect` with the label `label`,
+    // NONE64 for none.
+    fn labelled_handler(in self, effect: u32, label: u64) -> u64 {
+        let mut k = self.hstack.len();
+        while k != 0 {
+            k = k -% 1;
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) == 0 {
+                continue;
+            }
+            let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if r.effect == effect && widen_u64(r.label) == label {
+                return k;
+            }
+        }
+        NONE64
+    }
+
+    // Binds each effect the row `effects` names with a label to the handler
+    // with that label while the row's function is expanded: an operation
+    // that names no label goes to it, from that function and the ones it
+    // calls, unless a handler installed since is nearer. A row that names an
+    // effect with two labels binds the first.
+    pub fn bind_labels(inout self, effects: u32) {
+        let row = self.ctx.types.row(effects);
+        let mut k = widen_u64(row.n);
+        // The last pushed is found first.
+        while k != 0 {
+            k = k -% 1;
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            if eff.label == 0 {
+                continue;
+            }
+            let target = self.labelled_handler(eff.name, widen_u64(eff.label));
+            if target != NONE64 {
+                let base = self.hstack.len();
+                self.bindings.push(base);
+                self.bindings.push(widen_u64(eff.name));
+                self.bindings.push(target);
+            }
+        }
+    }
+
+    // The depth a binding gives an unlabelled operation of `effect` whose
+    // nearest handler is at depth `nearest`, NONE64 for none.
+    fn bound_handler(in self, effect: u32, nearest: u64) -> u64 {
+        let mut at = self.bindings.len();
+        while at != 0 {
+            at = at -% BINDING_WORDS;
+            let base = u64_at(in self.bindings, at);
+            if base > self.hstack.len() || u64_at(in self.bindings, inc(at)) != widen_u64(effect) {
+                continue;
+            }
+            return if base > nearest {
+                u64_at(in self.bindings, add(at, BINDING_TARGET))
+            } else {
+                NONE64
+            };
+        }
+        NONE64
+    }
+
+    // Takes away the bindings made since the closure literal at `x` was
+    // planned, which its body does not see; `restore_bindings` puts them
+    // back.
+    pub fn hide_bindings(inout self.{bindings, closure_scopes}, x: u64) -> ChunkSeq[u64] {
+        let mut hidden = ChunkSeq::new[u64]();
+        let mut at = self.closure_scopes.len();
+        while at != 0 {
+            at = at -% CLOSURE_SCOPE_WORDS;
+            if u64_at(in self.closure_scopes, at) == x {
+                let bound = u64_at(in self.closure_scopes, add(at, CLOSURE_SCOPE_BINDINGS));
+                for k in bound..self.bindings.len() {
+                    hidden.push(u64_at(in self.bindings, k));
+                }
+                if bound < self.bindings.len() {
+                    self.bindings.truncate(bound);
+                }
+                break;
+            }
+        }
+        hidden
+    }
+
+    pub fn restore_bindings(inout self.{bindings}, in hidden: ChunkSeq[u64]) {
+        self.bindings.extend(in hidden.as_slice());
     }
 
     // Whether the handler stack entries `a` and `b` handle the same effect, or
@@ -2147,7 +2243,9 @@ impl Gen {
 
     // A helper that moves every argument straight into an operation and
     // returns its result can perform at the caller's handler. Require the
-    // entire graph to consist of the ordered reads, call and return.
+    // entire graph to consist of the ordered reads, call and return, and a
+    // row without a label: a labelled one chooses the handler, so it is
+    // expanded (`bind_labels`).
     fn forwarded_operation(in self, callee: u32) -> u32 {
         let fi = inline_callee_in(in self.fn_by_name, callee);
         if fi == NONE64 {
@@ -2156,6 +2254,12 @@ impl Gen {
         let f = self.program.function(fi);
         if f.bc != 1 || !graph_generic_free(in self.program, f) {
             return callee;
+        }
+        let effects = self.ctx.types.row(function_effects(in self.program, in self.ctx, f));
+        for k in 0..widen_u64(effects.n) {
+            if self.ctx.types.effect_at(add(widen_u64(effects.a), k)).label != 0 {
+                return callee;
+            }
         }
         let row = self.program.block(f.b0);
         let count = self.program.op(f.ha);
@@ -2227,7 +2331,21 @@ impl Gen {
             }
             for j in 0..r.op_n {
                 if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
-                    if label == 0 || widen_u64(r.label) == label {
+                    if label == 0 {
+                        let bound = self.bound_handler(r.effect, k);
+                        if bound != NONE64 {
+                            let entry = u64_at(in self.hstack, bound);
+                            let b = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+                            for m in 0..b.op_n {
+                                let op = self.handler_op(add(b.op_a, m));
+                                if self.callee_is_op(operation, b.effect, op.name) {
+                                    return (bound, m, operation != callee);
+                                }
+                            }
+                        }
+                        return (k, j, operation != callee);
+                    }
+                    if widen_u64(r.label) == label {
                         return (k, j, operation != callee);
                     }
                     if nearest == NONE64 {
