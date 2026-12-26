@@ -1,17 +1,24 @@
 // The Region part of src/check.rs declaration and signature validation.
 use @vesper/check-data::diag::{Diags, diags_new};
 use @vesper/check-data::names::{Names, function_region_name};
-use @vesper/check-data::types::{TyKind, TyMode, Types, vars_new};
+use @vesper/check-data::types::{TyKind, TyMode, Types, Vars, vars_new};
 use @vesper/check-data::util::{add, push_decimal, u32_at, u8_at, w};
-use @vesper/check-data::world::Known;
+use @vesper/check-data::world::{Generic, Known, REGION_GENERIC_BOUND, region_source_name};
 use @vesper/check-regions-seqs::regions::{is_handle_name, normalize, region_display, validate_type};
 use self::collect::{CollectedProgram, FnInfo};
+
+// `Vars::get` of a name that has no region.
+const NONE32: u32 = 4294967295;
+// The type arguments of a `TiledSeq[T, r]`, and the one that names its region.
+const TILED_REGION_ARITY: u32 = 2;
+const TILED_REGION_ARG: u64 = 1;
 
 // Whether validation can report a Region type error anywhere in this type.
 pub fn has_region(in types: Types, known: Known, ty: u32) -> bool {
     let node = types.node(ty);
     if node.kind == TyKind::Named
-        && (is_handle_name(known, node.name) || (node.name == known.tiled_seq && node.n == 2))
+        && (is_handle_name(known, node.name)
+            || (node.name == known.tiled_seq && node.n == TILED_REGION_ARITY))
     {
         return true;
     }
@@ -40,17 +47,72 @@ pub fn has_region(in types: Types, known: Known, ty: u32) -> bool {
     node.kind == TyKind::Fn && has_region(in types, known, node.r)
 }
 
-pub fn resolve_region_aliases(inout types: Types, known: Known, aliases: u32, ty: u32) -> u32 {
-    if !has_region(in types, known, ty) {
-        return ty;
+// Whether `ty` or one of its arguments names one of the region `labels`, as
+// the argument of `H[r]` does.
+fn names_region(in types: Types, ty: u32, in labels: Vars) -> bool {
+    let source = region_source_name(in types, ty);
+    if source != 0 && labels.get(source -% 1) != NONE32 {
+        return true;
     }
+    let node = types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple && node.kind != TyKind::Fn {
+        return false;
+    }
+    for i in 0..w(node.n) {
+        if names_region(in types, types.arg(ty, i), in labels) {
+            return true;
+        }
+    }
+    node.kind == TyKind::Fn && names_region(in types, node.r, in labels)
+}
+
+pub fn resolve_region_aliases(inout types: Types, known: Known, aliases: u32, ty: u32) -> u32 {
     let row = types.row(aliases);
     let mut labels = vars_new();
     for i in 0..w(row.n) {
         let alias = types.effect_at(w(row.a) +% i);
         labels.set(alias.label -% 1, alias.name);
     }
+    if !has_region(in types, known, ty) && !names_region(in types, ty, in labels) {
+        return ty;
+    }
     normalize(inout types, known, ty, in labels)
+}
+
+// The argument of a handle type that names its region.
+fn region_argument(in types: Types, known: Known, ty: u32) -> u64 {
+    if types.node(ty).name == known.tiled_seq {
+        TILED_REGION_ARG
+    } else {
+        0
+    }
+}
+
+// Whether `ty` is a handle whose region is a region parameter among the
+// `generics` of the struct or enum that writes it.
+fn labelled_by_parameter(
+    in types: Types,
+    known: Known,
+    ty: u32,
+    in generics: Slice[Generic],
+) -> bool {
+    let node = types.node(ty);
+    let tiled = node.name == known.tiled_seq && node.n == TILED_REGION_ARITY;
+    if node.kind != TyKind::Named || node.n == 0 || (!tiled && !is_handle_name(known, node.name)) {
+        return false;
+    }
+    let label = types.node(types.arg(ty, region_argument(in types, known, ty)));
+    if label.kind != TyKind::Named || label.n != 0 {
+        return false;
+    }
+    for i in 0..generics.len() {
+        if let Option::Some(generic) = generics.try_get(i) {
+            if generic.name == label.name && generic.bound == REGION_GENERIC_BOUND {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn valid_region_type(
@@ -58,12 +120,30 @@ fn valid_region_type(
     in names: Names,
     known: Known,
     ty: u32,
+    in generics: Slice[Generic],
     start: u64,
     stop: u64,
     inout diags: Diags,
 ) {
     let node = types.node(ty);
-    if validate_type(in types, in names, known, ty, start, stop, inout diags) {
+    if labelled_by_parameter(in types, known, ty, in generics) {
+        // The declaration's region parameter names the capability.
+        let label = region_argument(in types, known, ty);
+        for i in 0..w(node.n) {
+            if i != label {
+                valid_region_type(
+                    in types,
+                    in names,
+                    known,
+                    types.arg(ty, i),
+                    in generics,
+                    start,
+                    stop,
+                    inout diags,
+                );
+            }
+        }
+    } else if validate_type(in types, in names, known, ty, start, stop, inout diags) {
         // The region rules already validate the capability argument itself.
         if node.name == known.tiled_seq {
             valid_region_type(
@@ -71,6 +151,7 @@ fn valid_region_type(
                 in names,
                 known,
                 types.arg(ty, 0),
+                in generics,
                 start,
                 stop,
                 inout diags,
@@ -82,6 +163,7 @@ fn valid_region_type(
                     in names,
                     known,
                     types.arg(ty, i),
+                    in generics,
                     start,
                     stop,
                     inout diags,
@@ -95,13 +177,23 @@ fn valid_region_type(
                 in names,
                 known,
                 types.arg(ty, i),
+                in generics,
                 start,
                 stop,
                 inout diags,
             );
         }
         if node.kind == TyKind::Fn {
-            valid_region_type(in types, in names, known, node.r, start, stop, inout diags);
+            valid_region_type(
+                in types,
+                in names,
+                known,
+                node.r,
+                in generics,
+                start,
+                stop,
+                inout diags,
+            );
         }
     }
     if node.kind == TyKind::Fn || node.kind == TyKind::Row {
@@ -110,7 +202,16 @@ fn valid_region_type(
             let eff = types.effect_at(add(w(row.a), i));
             for j in 0..w(eff.n) {
                 let arg = u32_at(in types.items, add(w(eff.a), j));
-                valid_region_type(in types, in names, known, arg, start, stop, inout diags);
+                valid_region_type(
+                    in types,
+                    in names,
+                    known,
+                    arg,
+                    in generics,
+                    start,
+                    stop,
+                    inout diags,
+                );
             }
         }
     }
@@ -139,11 +240,14 @@ fn check_type(
         }
     }
     let normalized = normalize(inout program.types, known, ty, in labels);
+    // A signature has no struct or enum's region parameters.
+    let no_generics = ChunkSeq::new[Generic]();
     valid_region_type(
         in program.types,
         in program.names,
         known,
         normalized,
+        in no_generics.as_slice(),
         w(start),
         w(stop),
         inout diags,
@@ -157,6 +261,7 @@ fn check_adt_fields(in program: CollectedProgram, inout diags: Diags) {
             Option::None => continue,
         };
         let adt = program.world.adt(site.adt);
+        let written = program.world.generics.as_slice()[w(adt.ga)..add(w(adt.ga), w(adt.gn))];
         for j in 0..w(adt.vn) {
             let variant = program.world.variant(add(w(adt.va), j));
             for k in 0..w(variant.fc) {
@@ -166,6 +271,7 @@ fn check_adt_fields(in program: CollectedProgram, inout diags: Diags) {
                     in program.names,
                     program.world.k,
                     field.ty,
+                    in written,
                     w(site.start),
                     w(site.end),
                     inout diags,

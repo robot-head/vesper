@@ -43,6 +43,7 @@ use @vesper/check-data::util::{
     take_vector,
     work_vectors,
 };
+use @vesper/check-data::world::REGION_GENERIC_BOUND;
 use @vesper/front::{P, Tokens};
 use @vesper/front::diag::{diag_push_limit, diags_new, oversize_diag};
 use @vesper/front::kinds::{
@@ -1847,15 +1848,156 @@ fn pass(inout l: L) -> u8 {
 // ---------------------------------------------------------------- items
 
 fn generics(inout l: L) -> u32 {
-    generic_params(inout l, false)
+    generic_params(inout l, false, false)
 }
 
-// The generics of a struct, enum or trait. A region parameter `r: Region`
-// there is not a type parameter, and no field can hold a value of the region.
+// The generics of a trait. A region parameter `r: Region` there is not a
+// type parameter.
 fn type_generics(inout l: L) -> u32 {
-    let params = generic_params(inout l, true);
+    let params = generic_params(inout l, true, false);
     l.regions.clear();
     params
+}
+
+// The generics of a struct or enum, its region parameters among them until
+// `bind_adt_regions` has seen the fields.
+fn adt_generics(inout l: L) -> u32 {
+    l.regions.clear();
+    generic_params(inout l, true, true)
+}
+
+// Keep the region parameters of a struct or enum that a type in its fields
+// names: there the name is a type (`RegionBox[r, T]`), so that a use `H[r]`
+// instantiates it. The others are dropped, as a trait's are.
+fn bind_adt_regions(inout l: L, generics: u32, variants: u32) -> u32 {
+    if l.regions.is_empty() {
+        return generics;
+    }
+    let m = mark(in l);
+    for i in 0..list_len(in l.ast, generics) {
+        let g = list_at(in l.ast, generics, i);
+        let name = generic_name(in l, g);
+        let mut region = false;
+        for j in 0..l.regions.len() {
+            region = region || u32_at(in l.regions, j) == name;
+        }
+        if !region || name_region_fields(inout l, variants, name) {
+            push(inout l, g);
+        }
+    }
+    l.regions.clear();
+    list_from(inout l, m)
+}
+
+fn generic_name(in l: L, id: u32) -> u32 {
+    match l.ast.generics.get(idx_from_raw[GenericNode](id)) {
+        Option::Some(g) => g.name,
+        Option::None => none(),
+    }
+}
+
+// Whether a field of `variants` takes `region` as a type argument.
+fn name_region_fields(inout l: L, variants: u32, region: u32) -> bool {
+    let mut used = false;
+    for i in 0..list_len(in l.ast, variants) {
+        let mut fields: u32 = 0;
+        if let Option::Some(v) = l.ast.variants
+            .get(idx_from_raw[VariantNode](list_at(in l.ast, variants, i)))
+        {
+            fields = v.fields;
+        }
+        for j in 0..list_len(in l.ast, fields) {
+            if let Option::Some(f) = l.ast.fields
+                .get(idx_from_raw[FieldNode](list_at(in l.ast, fields, j)))
+            {
+                used = name_region_args(inout l, f.ty, region) || used;
+            }
+        }
+    }
+    used
+}
+
+// Write each type argument of `t` that spells `region`, which the parser
+// read as a row variable, as the type `region` (`library_args` does the same
+// for a library name), inside function types and effect arguments too.
+// Whether there was one.
+fn name_region_args(inout l: L, t: u32, region: u32) -> bool {
+    let node = type_at(in l.ast, t);
+    let mut used = false;
+    if node.kind == TYPE_NAMED {
+        for i in 0..list_len(in l.ast, node.b) {
+            let arg = list_at(in l.ast, node.b, i);
+            used = name_region_arg(inout l, arg, region) || used;
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in l.ast, node.a) {
+            used = name_region_args(inout l, list_at(in l.ast, node.a, i), region) || used;
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        for i in 0..list_len(in l.ast, node.a) / FUNCTION_PARAM_WORDS {
+            let at = i *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
+            used = name_region_args(inout l, list_at(in l.ast, node.a, at), region) || used;
+        }
+        used = name_region_args(inout l, node.b, region) || used;
+        used = name_region_effects(inout l, node.c, region) || used;
+    } else if node.kind == TYPE_ROW {
+        used = name_region_effects(inout l, node.a, region);
+    }
+    used
+}
+
+// `name_region_args` of one argument, which may spell `region` itself.
+fn name_region_arg(inout l: L, arg: u32, region: u32) -> bool {
+    if spells_row(in l, arg, region) {
+        name_row(inout l, arg, region);
+        true
+    } else {
+        name_region_args(inout l, arg, region)
+    }
+}
+
+// `name_region_arg` of each argument of the effects in the row `effects`.
+fn name_region_effects(inout l: L, effects: u32, region: u32) -> bool {
+    let mut instances: u32 = 0;
+    if let Option::Some(row) = l.ast.effects.get(idx_from_raw[EffectsNode](effects)) {
+        instances = row.instances;
+    }
+    let mut used = false;
+    for i in 0..list_len(in l.ast, instances) {
+        let mut args: u32 = 0;
+        if let Option::Some(effect) = l.ast.effect_nodes
+            .get(idx_from_raw[EffectNode](list_at(in l.ast, instances, i)))
+        {
+            args = effect.args;
+        }
+        for j in 0..list_len(in l.ast, args) {
+            used = name_region_arg(inout l, list_at(in l.ast, args, j), region) || used;
+        }
+    }
+    used
+}
+
+// Whether `t` is a row of only the tail `name`.
+fn spells_row(in l: L, t: u32, name: u32) -> bool {
+    let node = type_at(in l.ast, t);
+    if node.kind != TYPE_ROW {
+        return false;
+    }
+    match l.ast.effects.get(idx_from_raw[EffectsNode](node.a)) {
+        Option::Some(row) => list_len(in l.ast, row.instances) == 0 && row.tail == name,
+        Option::None => false,
+    }
+}
+
+// Make the row `t` of only a tail the type named `name`; its tail then names
+// no row variable.
+fn name_row(inout l.{ast.effects, ast.types}: L, t: u32, name: u32) {
+    let id = idx_from_raw[TypeNode](t);
+    if let Option::Some(row) = l.ast.types.get(id) {
+        l.ast.effects
+            .set(idx_from_raw[EffectsNode](row.a), EffectsNode { instances: 0, tail: none() });
+    }
+    l.ast.types.set(id, TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 });
 }
 
 // The `n`th upcoming token is the bound `Region` of a region parameter.
@@ -1867,7 +2009,7 @@ fn at_region_bound(in l: L, n: u64) -> bool {
 // `Parser::generic_params`: in a function header (`regions`), a region
 // parameter `r: Region` goes to `l.regions` for `region_parameters_into_row`
 // instead of the generic list.
-fn generic_params(inout l: L, regions: bool) -> u32 {
+fn generic_params(inout l: L, regions: bool, keep_regions: bool) -> u32 {
     let m = mark(in l);
     if !eat(inout l, k_l_bracket()) {
         return 0;
@@ -1987,8 +2129,10 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
         }
         if region {
             l.regions.push(name);
-        } else {
-            let g = l.ast.generics.alloc(GenericNode { name, bound, row });
+        }
+        if !region || keep_regions {
+            let kept = if region { REGION_GENERIC_BOUND } else { bound };
+            let g = l.ast.generics.alloc(GenericNode { name, bound: kept, row: row && !region });
             if default_effs != none() {
                 set_generic_default_effects(inout l.ast, g.raw(), default_effs);
             }
@@ -2640,13 +2784,14 @@ fn declaration(inout l: L) -> u32 {
         let name = upper(inout l);
         record_ghost_decl(inout l, name, ghost_span);
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
-        let gs = type_generics(inout l);
+        let gs = adt_generics(inout l);
         own_type_bounds(inout l, name);
         let fs = fields(inout l, cli, name, gs);
         let v = l.ast.variants.alloc(VariantNode { name, fields: fs, named: true });
         let m = mark(in l);
         push(inout l, v.raw());
         let vs = list_from(inout l, m);
+        let gs = bind_adt_regions(inout l, gs, vs);
         let end = l.last;
         let a = l.ast.adts.alloc(AdtNode {
             name,
@@ -2669,7 +2814,7 @@ fn declaration(inout l: L) -> u32 {
         let name = upper(inout l);
         record_ghost_decl(inout l, name, ghost_span);
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
-        let gs = type_generics(inout l);
+        let gs = adt_generics(inout l);
         own_type_bounds(inout l, name);
         if eat(inout l, k_colon()) {
             if at_closed_enum(in l) {
@@ -2732,6 +2877,7 @@ fn declaration(inout l: L) -> u32 {
             push(inout l, v);
         }
         let vs = list_from(inout l, m);
+        let gs = bind_adt_regions(inout l, gs, vs);
         let end = l.last;
         let a = l.ast.adts.alloc(AdtNode {
             name,
@@ -3309,7 +3455,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     }
     let name = lower(inout l);
     l.regions.clear();
-    let gs = generic_params(inout l, true);
+    let gs = generic_params(inout l, true, false);
     for i in 0..l.pending.len() {
         let b = u32_at(in l.pending, i);
         set_owner(inout l, b, name);
