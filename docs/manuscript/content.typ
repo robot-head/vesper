@@ -6789,6 +6789,7 @@ A check has the severity of its rule unless something names the check. At one sc
     [`L0633`], [`unneeded_field_pattern`], [Opt-in. A struct pattern writes `field: _`.],
     [`L0633`], [`unused_result_ok`], [Opt-in. A statement calls `ok` and drops the value.],
     [`L0633`], [`unwrap_in_result`], [Opt-in. A function that returns `Result` calls `unwrap`.],
+    [`L0633`], [`missing_docs_in_private_items`], [Opt-in. A function, type, trait, constant, field or variant without `pub` has no `///` comment.],
   ),
   caption: [Named checks under the lint rules.],
   kind: table,

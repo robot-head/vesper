@@ -1,0 +1,424 @@
+// Clippy's `missing_docs_in_private_items`: a declaration without `pub` and
+// without a `///` comment above it.
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    ConstantDecl,
+    FnNode,
+    ImplNode,
+    ItemNode,
+    TraitNode,
+    list_at,
+    list_len,
+    none,
+};
+use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_at, k_comma, k_l_brace, k_l_paren, k_r_brace, k_r_paren};
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::restriction::GroupRestriction;
+
+use @vesper-std/arena::idx_from_raw;
+
+use @vesper/front::lex::token_end;
+use self::check_syntax::{item_is, item_start};
+use self::idioms::{IdiomFinding, token_at, token_kind, tokens_start};
+use self::pedantic_items::declarations;
+use self::pedantic_util::{
+    NO_FUNCTION,
+    after_blanks,
+    find_text,
+    line_start,
+    next_significant,
+    report,
+    starts_at,
+    token_bytes_are,
+};
+use self::restriction_text::{matching, owner};
+
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+// A test block's span is stored as its start, then its end.
+const SPAN_WIDTH: u64 = 2;
+const ATTRIBUTE_SIGN: Str = "@";
+const TEST_ATTRIBUTE: Str = "@test";
+const COMMENT_SIGN: Str = "//";
+const DOC_SIGN: Str = "///";
+// Four slashes open an ordinary comment.
+const PLAIN_SIGN: Str = "////";
+const PUBLIC_WORD: Str = "pub";
+const PUBLIC_PREFIX: Str = "pub ";
+const RAW_PREFIX: Str = "r#";
+
+// What stands above a declaration.
+copy struct Above {
+    documented: bool,
+    test: bool,
+}
+
+// The `(` still to be opened above the line at `at`, which has `below` of
+// them open under it. A `(` inside a string or a comment is not one.
+fn unopened(in tokens: Tokens, in bytes: Slice[u8], at: u64, below: u64) -> u64 {
+    let line = find_text(in bytes, at, bytes.len(), "\n");
+    let mut opens: u64 = 0;
+    let mut closes = below;
+    let mut i = token_at(in tokens, at);
+    while i < tokens.start.len() && tokens_start(in tokens, i) < line {
+        if tokens_start(in tokens, i) >= at && token_kind(in tokens, i) == k_l_paren() {
+            opens = opens +% 1;
+        } else if tokens_start(in tokens, i) >= at && token_kind(in tokens, i) == k_r_paren() {
+            closes = closes +% 1;
+        }
+        i = i +% 1;
+    }
+    closes -| opens
+}
+
+// The attributes and comments on the lines above `at`, and on its own line.
+fn above(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> Above {
+    let mut found = Above { documented: false, test: false };
+    let mut line = line_start(in bytes, at);
+    found.test = starts_at(in bytes, after_blanks(in bytes, line), in TEST_ATTRIBUTE);
+    let mut open: u64 = 0;
+    while line > 0 {
+        line = line_start(in bytes, line -% 1);
+        let first = after_blanks(in bytes, line);
+        if starts_at(in bytes, first, in COMMENT_SIGN) {
+            found.documented = found.documented
+                || open == 0
+                    && starts_at(in bytes, first, in DOC_SIGN)
+                    && !starts_at(in bytes, first, in PLAIN_SIGN);
+            continue;
+        }
+        open = unopened(in tokens, in bytes, first, open);
+        // A line inside an attribute's arguments.
+        if open > 0 {
+            continue;
+        }
+        // A declaration that shares its attribute's line ends the walk.
+        if !starts_at(in bytes, first, in ATTRIBUTE_SIGN)
+            || keyword_start(in tokens, first) < find_text(in bytes, first, bytes.len(), "\n")
+        {
+            break;
+        }
+        found.test = found.test || starts_at(in bytes, first, in TEST_ATTRIBUTE);
+    }
+    found
+}
+
+// The token ranges' byte spans of the `test { .. }` blocks, start then end.
+fn test_blocks(in tokens: Tokens, in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut blocks = ChunkSeq::new[u64]();
+    let count = tokens.start.len();
+    let mut at = next_significant(in tokens, 0);
+    while at < count {
+        if token_bytes_are(in tokens, in bytes, at, "test") {
+            let open = next_significant(in tokens, at +% 1);
+            if open < count && token_kind(in tokens, open) == k_l_brace() {
+                let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+                blocks.push(tokens_start(in tokens, open));
+                blocks.push(tokens_start(in tokens, close));
+            }
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    blocks
+}
+
+fn in_test(in blocks: Slice[u64], at: u64) -> bool {
+    for i in 0..(blocks.len() / SPAN_WIDTH) {
+        let open = blocks.try_get(i *% SPAN_WIDTH).unwrap_or(0);
+        let close = blocks.try_get(i *% SPAN_WIDTH +% 1).unwrap_or(0);
+        if at > open && at < close {
+            return true;
+        }
+    }
+    false
+}
+
+// Where a declaration's header ends: at `open`, or with its line.
+fn header(in bytes: Slice[u8], start: u64, end: u64, in open: Str) -> u64 {
+    let brace = find_text(in bytes, start, end, open);
+    let line = find_text(in bytes, start, end, "\n");
+    if brace < line { brace } else { line }
+}
+
+// Reports the declaration at `start..end` unless it is public, documented or
+// part of a test.
+fn require(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in blocks: ChunkSeq[u64],
+    fi: u64,
+    start: u64,
+    end: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let line = line_start(in bytes, start);
+    if find_text(in bytes, line, end, PUBLIC_PREFIX) != end
+        || in_test(in blocks.as_slice(), start)
+    {
+        return;
+    }
+    let marks = above(in tokens, in bytes, start);
+    if !marks.documented && !marks.test {
+        let slot = GroupRestriction::MissingDocsInPrivateItems;
+        report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+    }
+}
+
+// Whether the text at `start..end` declares `name`, not an injected item.
+fn declares(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    name: u32,
+    start: u64,
+    end: u64,
+) -> bool {
+    let text = lint_name_bytes(in ast, name);
+    let mut at = token_at(in tokens, start);
+    while at < tokens.start.len() && tokens_start(in tokens, at) < end {
+        let mut from = tokens_start(in tokens, at);
+        let to = token_end(in tokens, at);
+        // The name interned for `r#word` is `word`.
+        if starts_at(in bytes, from, in RAW_PREFIX) {
+            from = from +% RAW_PREFIX.as_bytes().len();
+        }
+        if from < to && to <= end && item_is(in text.as_slice(), in bytes[from..to]) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn function(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in blocks: ChunkSeq[u64],
+    f: FnNode,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let (first, end) = (widen_u64(f.start), widen_u64(f.end));
+    if first >= end || end > bytes.len() {
+        return;
+    }
+    // A public function's span starts at its attributes.
+    let start = keyword_start(in tokens, first);
+    let stop = header(in bytes, start, end, "(");
+    let text = lint_name_bytes(in ast, f.name);
+    let name = text.as_slice()[item_start(in text.as_slice())..text.len()];
+    if name.eq(in "main".as_bytes()) || !declares(in ast, in tokens, in bytes, f.name, start, end) {
+        return;
+    }
+    require(
+        in tokens,
+        in bytes,
+        in blocks,
+        owner(in ast, in sorted, start),
+        start,
+        stop,
+        inout r#out,
+    );
+}
+
+fn functions(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in blocks: ChunkSeq[u64],
+    list: u32,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..list_len(in ast, list) {
+        let f = lint_fn_node(in ast, list_at(in ast, list, i));
+        function(in ast, in sorted, in tokens, in bytes, in blocks, f, inout r#out);
+    }
+}
+
+fn contract(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in blocks: ChunkSeq[u64],
+    decl: TraitNode,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let (start, end) = (widen_u64(decl.start), widen_u64(decl.end));
+    if decl.public || start >= end || end > bytes.len() {
+        return;
+    }
+    if find_text(in bytes, line_start(in bytes, start), start, PUBLIC_PREFIX) != start {
+        return;
+    }
+    let stop = header(in bytes, start, end, "{");
+    require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+    functions(in ast, in sorted, in tokens, in bytes, in blocks, decl.methods, inout r#out);
+}
+
+// The fields or variants between an `open` brace and its `close`.
+fn members(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in blocks: ChunkSeq[u64],
+    open: u64,
+    close: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut depth: u64 = 0;
+    let mut starting = true;
+    let mut at = next_significant(in tokens, open +% 1);
+    while at < close {
+        let kind = token_kind(in tokens, at);
+        if starting && depth == 0 {
+            let start = tokens_start(in tokens, at);
+            let stop = header(in bytes, start, tokens_start(in tokens, close), ",");
+            // A member that shares its line has no comment of its own.
+            if after_blanks(in bytes, line_start(in bytes, start)) == start {
+                require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+            } else if !token_bytes_are(in tokens, in bytes, at, PUBLIC_WORD) {
+                let slot = GroupRestriction::MissingDocsInPrivateItems;
+                report(inout r#out, CheckedRule::Restriction, slot, NO_FUNCTION, start, stop);
+            }
+        }
+        starting = depth == 0 && kind == k_comma();
+        if kind == k_l_brace()
+            || kind == k_l_paren()
+            || token_bytes_are(in tokens, in bytes, at, "[")
+        {
+            depth = depth +% 1;
+        } else if kind == k_r_brace()
+            || token_bytes_are(in tokens, in bytes, at, ")")
+            || token_bytes_are(in tokens, in bytes, at, "]")
+        {
+            depth = depth -| 1;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+}
+
+// Where the declaration at `start` begins once its attributes are passed.
+fn keyword_start(in tokens: Tokens, start: u64) -> u64 {
+    let mut at = token_at(in tokens, start);
+    // A declaration of another file has no tokens here.
+    if tokens_start(in tokens, at) != start {
+        return start;
+    }
+    while at < tokens.start.len() && token_kind(in tokens, at) == k_at() {
+        // `@name`, then its arguments if it has any.
+        at = next_significant(in tokens, next_significant(in tokens, at +% 1) +% 1);
+        if token_kind(in tokens, at) == k_l_paren() {
+            let close = matching(in tokens, at, k_l_paren(), k_r_paren());
+            at = next_significant(in tokens, close +% 1);
+        }
+    }
+    if at < tokens.start.len() {
+        tokens_start(in tokens, at)
+    } else {
+        start
+    }
+}
+
+fn data(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in blocks: ChunkSeq[u64],
+    adt: AdtNode,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let (first, end) = (widen_u64(adt.start), widen_u64(adt.end));
+    let start = keyword_start(in tokens, first);
+    let stop = header(in bytes, start, end, "{");
+    let private = find_text(in bytes, line_start(in bytes, start), stop, PUBLIC_PREFIX) == stop;
+    require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+    // A public enum's variants are public too; a struct's fields say so.
+    if (adt.is_enum && !private) || in_test(in blocks.as_slice(), start) {
+        return;
+    }
+    let brace = find_text(in bytes, start, end, "{");
+    let open = token_at(in tokens, brace);
+    if brace >= end || tokens_start(in tokens, open) != brace {
+        return;
+    }
+    let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+    members(in tokens, in bytes, in blocks, open, close, inout r#out);
+    if !adt.is_enum {
+        return;
+    }
+    // A variant with named fields holds members of its own.
+    let mut at = next_significant(in tokens, open +% 1);
+    while at < close {
+        if token_kind(in tokens, at) == k_l_brace() {
+            let inner = matching(in tokens, at, k_l_brace(), k_r_brace());
+            members(in tokens, in bytes, in blocks, at, inner, inout r#out);
+            at = inner;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+}
+
+fn constants(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in blocks: ChunkSeq[u64],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..ast.constants.len() {
+        if let Option::Some(c) = ast.constants.try_get(i) {
+            let (start, end) = (widen_u64(c.start), widen_u64(c.end));
+            if c.public || start >= end || end > bytes.len() {
+                continue;
+            }
+            if declares(in ast, in tokens, in bytes, c.name, start, end) {
+                let stop = header(in bytes, start, end, "=");
+                require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
+            }
+        }
+    }
+}
+
+fn item_at(in ast: Ast, i: u64) -> ItemNode {
+    ast.items.get_or(
+        idx_from_raw[ItemNode](ast.m_items.try_get(i).unwrap_or(none())),
+        ItemNode { kind: 0, node: none() },
+    )
+}
+
+/// The private declarations of this text that have no doc comment.
+pub fn missing_docs(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let blocks = test_blocks(in tokens, in bytes);
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind == ITEM_FUNCTION {
+            let f = lint_fn_node(in ast, item.node);
+            function(in ast, in sorted, in tokens, in bytes, in blocks, f, inout r#out);
+        } else if item.kind == ITEM_IMPL {
+            if let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+                let methods = block.methods;
+                functions(in ast, in sorted, in tokens, in bytes, in blocks, methods, inout r#out);
+            }
+        } else if item.kind == ITEM_TRAIT {
+            if let Option::Some(decl) = ast.traits.get(idx_from_raw[TraitNode](item.node)) {
+                contract(in ast, in sorted, in tokens, in bytes, in blocks, decl, inout r#out);
+            }
+        }
+    }
+    let adts = declarations(in ast, in bytes);
+    for adt in adts.as_slice() {
+        data(in tokens, in bytes, in blocks, adt, inout r#out);
+    }
+    constants(in ast, in tokens, in bytes, in blocks, inout r#out);
+}
