@@ -2,14 +2,27 @@
 // order, and the registry is rebuilt from it by publishing and yanking the
 // same things at the same times again, which signs the same bytes. `public/`
 // holds the files it serves.
-use self::keys::{local_seeds, local_settings};
+use self::keys::{local_seeds, local_settings, root_expires, root_seed};
 use @vesper-std/fs::{IoError, create_dir, create_dir_all_path, exists, read_path, write_path};
-use @vesper/loom-publish::{PublishError, TestRegistry, create, file, publish, served_paths, yank};
+use @vesper/loom-publish::{
+    DailyKey,
+    PublishError,
+    TestRegistry,
+    create,
+    daily_public,
+    file,
+    publish,
+    served_paths,
+    sign_root,
+    yank,
+};
 use @vesper/tool-kit::{atomic_write, push_decimal, same};
 
 const JOURNAL: Str = "/journal";
 const PUBLIC: Str = "/public/";
 const CREATED: Str = "/created";
+// The root metadata, signed once by `init`.
+const ROOT: Str = "/root.json";
 const ARCHIVE_SUFFIX: Str = ".vpkg";
 const INTERFACE_SUFFIX: Str = ".interface.json";
 const TIME_SUFFIX: Str = ".time";
@@ -230,8 +243,21 @@ pub fn load(
         say(inout message, in "no registry here; run `init` first");
         return false;
     }
+    let root_path = joined(in directory, in ROOT);
+    let mut root = ChunkSeq::new[u8]();
+    if !reads(in root_path.as_slice(), inout root) {
+        say(inout message, in "the registry has no signed root; run `init` in a new directory");
+        return false;
+    }
     handle Fail[PublishError] in {
-        held.push(create(local_seeds(), local_settings(), number_of(in time.as_slice())));
+        held.push(
+            create(
+                in root.as_slice(),
+                local_seeds(),
+                local_settings(),
+                number_of(in time.as_slice()),
+            ),
+        );
     } with {
         return v => v,
         raise(_, _) => (),
@@ -239,7 +265,7 @@ pub fn load(
     let mut registry = match held.pop() {
         Option::Some(registry) => registry,
         Option::None => {
-            say(inout message, in "cannot make the registry's keys");
+            say(inout message, in "the registry's root or daily keys cannot be used");
             return false;
         },
     };
@@ -277,6 +303,25 @@ pub fn load(
     true
 }
 
+// The offline step: signs a root naming the daily key and writes it to
+// `directory`. False when it cannot.
+fn signs_root(in directory: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Crypto]] {
+    let path = joined(in directory, in ROOT);
+    let mut root = ChunkSeq::new[u8]();
+    let signed = handle Fail[PublishError] in {
+        let seeds = local_seeds();
+        let online = daily_public(in seeds, DailyKey::DailyMetadata);
+        let secret = root_seed();
+        let expires = root_expires();
+        root = sign_root(in secret.as_slice(), in online.as_slice(), in expires.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    signed && writes(in path.as_slice(), in root.as_slice())
+}
+
 // Makes an empty registry in `directory`, created at `time`.
 pub fn initialize(in directory: Slice[u8], time: u64, inout message: ChunkSeq[u8]) -> bool
     eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
@@ -289,7 +334,10 @@ pub fn initialize(in directory: Slice[u8], time: u64, inout message: ChunkSeq[u8
         say(inout message, in "there is a registry here already");
         return false;
     }
-    if !made(in journal.as_slice()) || !writes(in created.as_slice(), in text.as_slice()) {
+    if !made(in journal.as_slice())
+        || !signs_root(in directory)
+        || !writes(in created.as_slice(), in text.as_slice())
+    {
         say(inout message, in "cannot write the directory");
         return false;
     }

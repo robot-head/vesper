@@ -30,19 +30,21 @@ use @vesper/loom-tlog::{
     TileId,
     TlogError,
     append,
+    checkpoint_text,
     cosign_checkpoint,
+    format_vkey,
     log_size,
     log_tile,
     new_log,
-    seed_vkey,
-    sign_checkpoint,
+    signed_note,
     tile_path,
 };
 use @vesper/loom-tuf::tuf_percent_encode_role;
 use @vesper/loom-vpkg::{Files, VpkgError, decode, source_id};
 use self::json::{copy_of, empty, key, number, put, quoted};
 use self::manifest::{Manifest, read_manifest};
-use self::sign::{public_hex, signature_hex};
+use self::sign::{daily_signature, hex, public_of};
+pub use self::sign::{DailyKey, daily_public};
 use self::tuf::{
     JSON_SUFFIX,
     ROLE_SNAPSHOT,
@@ -51,7 +53,9 @@ use self::tuf::{
     file_member,
     meta_file,
     role_file,
+    root_delegates,
     root_file,
+    root_omits,
     sha256_hex,
     targets_file,
 };
@@ -98,20 +102,24 @@ pub copy enum PublishError {
     // The record the registry would write is not one a client reads.
     RecordRefused,
     SigningKeyUnusable,
+    // The root does not give the daily key its roles, or gives it the root's.
+    RootRefused,
     LogAppendRefused,
     // There is no such release to yank.
     NotPublished,
     AlreadyYanked,
 }
 
-// The 32-byte Ed25519 seeds of the registry's keys.
+// The 32-byte Ed25519 seeds of the keys the registry holds while it runs. The
+// root key is not among them: `sign_root` uses it once, away from here.
 pub struct Seeds {
-    // Signs the root, targets, snapshot and timestamp roles.
-    pub top: ChunkSeq[u8],
+    // Signs the targets, snapshot and timestamp roles.
+    pub online: ChunkSeq[u8],
     // Signs the role of each package.
     pub role: ChunkSeq[u8],
     pub countersig: ChunkSeq[u8],
     pub log: ChunkSeq[u8],
+    // Stands in for the key of a witness outside the registry.
     pub witness: ChunkSeq[u8],
 }
 
@@ -256,16 +264,12 @@ pub fn root_digest(in registry: TestRegistry) -> ChunkSeq[u8] eff [Ffi[Crypto]] 
     sha256_hex(in root.as_slice())
 }
 
-// The verifier key of `seed` in the log's text form.
-fn verifier(in name: Slice[u8], witness: bool, in seed: Slice[u8]) -> ChunkSeq[u8]
+// The verifier key of `public` in the log's text form.
+fn verifier(in name: Slice[u8], kind: KeyKind, in public: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[PublishError]] {
     let mut text = ChunkSeq::new[u8]();
     let made = handle Fail[TlogError] in {
-        if witness {
-            text = seed_vkey(in name, KeyKind::Witness, in seed);
-        } else {
-            text = seed_vkey(in name, KeyKind::Log, in seed);
-        }
+        text = format_vkey(in name, kind, in public);
         true
     } with {
         return v => v,
@@ -278,9 +282,20 @@ fn verifier(in name: Slice[u8], witness: bool, in seed: Slice[u8]) -> ChunkSeq[u
 // The `registry-keys.json` target.
 fn keys_document(in seeds: Seeds, in settings: Settings) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[PublishError]] {
-    let countersig = public_hex(in seeds.countersig.as_slice());
-    let log_key = verifier(in settings.log_origin.as_slice(), false, in seeds.log.as_slice());
-    let witness = verifier(in settings.witness_name.as_slice(), true, in seeds.witness.as_slice());
+    let countersign_public = daily_public(in seeds, DailyKey::DailyCountersign);
+    let countersig = hex(in countersign_public.as_slice());
+    let log_public = daily_public(in seeds, DailyKey::DailyLog);
+    let log_key = verifier(
+        in settings.log_origin.as_slice(),
+        KeyKind::Log,
+        in log_public.as_slice(),
+    );
+    let witness_public = public_of(in seeds.witness.as_slice());
+    let witness = verifier(
+        in settings.witness_name.as_slice(),
+        KeyKind::Witness,
+        in witness_public.as_slice(),
+    );
     let mut r#out = ChunkSeq::new[u8]();
     put(inout r#out, "{");
     key(inout r#out, "countersig_key");
@@ -419,8 +434,7 @@ fn write_metadata(
 
     let targets_version = names.len() +% 1;
     let targets = targets_file(
-        in seeds.top.as_slice(),
-        in seeds.role.as_slice(),
+        in seeds,
         targets_version,
         in expires,
         in KEYS_TARGET.as_bytes(),
@@ -448,7 +462,7 @@ fn write_metadata(
 
             let version = releases_of(in releases, in name.as_slice());
             let role = role_file(
-                in seeds.role.as_slice(),
+                in seeds,
                 version,
                 in expires,
                 in target.as_slice(),
@@ -469,7 +483,7 @@ fn write_metadata(
 
     let snapshot_version = releases.len() +% 1;
     let snapshot = meta_file(
-        in seeds.top.as_slice(),
+        in seeds,
         in ROLE_SNAPSHOT,
         snapshot_version,
         in expires,
@@ -486,7 +500,7 @@ fn write_metadata(
     number(inout over, snapshot_version);
     put(inout over, "}");
     let timestamp = meta_file(
-        in seeds.top.as_slice(),
+        in seeds,
         in ROLE_TIMESTAMP,
         snapshot_version,
         in expires,
@@ -528,13 +542,23 @@ fn write_log(
     time: u64,
 ) eff [Ffi[Crypto], Fail[PublishError]] {
     let origin = settings.log_origin.as_slice();
+    let mut text = ChunkSeq::new[u8]();
+    let written = handle Fail[TlogError] in {
+        text = checkpoint_text(in log, log_size(in log), in origin);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    ensure written else PublishError::LogAppendRefused;
+    let public = daily_public(in seeds, DailyKey::DailyLog);
+    let signature = daily_signature(in seeds, DailyKey::DailyLog, in text.as_slice());
     let made = handle Fail[TlogError] in {
-        let mut note = sign_checkpoint(
-            in log,
-            log_size(in log),
+        let mut note = signed_note(
+            in text.as_slice(),
             in origin,
-            in origin,
-            in seeds.log.as_slice(),
+            in public.as_slice(),
+            in signature.as_slice(),
         );
         cosign_checkpoint(
             inout note,
@@ -554,16 +578,50 @@ fn write_log(
     ensure made else PublishError::LogAppendRefused;
 }
 
-// A registry with no packages, its checkpoint cosigned at `time`, in seconds
-// since 1970.
-pub fn create(sink seeds: Seeds, sink settings: Settings, time: u64) -> TestRegistry
+// The root metadata a registry serves, signed with the root seed `root`:
+// `online` is the 32-byte public key of the registry's `DailyMetadata` key.
+// The root key is used here and nowhere else.
+pub fn sign_root(in root: Slice[u8], in online: Slice[u8], in expires: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[PublishError]] {
+    root_file(in root, in online, in expires)
+}
+
+// Whether the root role of `root` leaves out the key of every seed in `seeds`,
+// all of which the running registry holds.
+fn keeps_root_apart(in root: Slice[u8], in seeds: Seeds) -> bool
+    eff [Ffi[Crypto], Fail[PublishError]] {
+    let metadata = daily_public(in seeds, DailyKey::DailyMetadata);
+    let package = daily_public(in seeds, DailyKey::DailyPackage);
+    let countersign = daily_public(in seeds, DailyKey::DailyCountersign);
+    let log = daily_public(in seeds, DailyKey::DailyLog);
+    let witness = public_of(in seeds.witness.as_slice());
+    root_omits(in root, in metadata.as_slice())
+        && root_omits(in root, in package.as_slice())
+        && root_omits(in root, in countersign.as_slice())
+        && root_omits(in root, in log.as_slice())
+        && root_omits(in root, in witness.as_slice())
+}
+
+// A registry with no packages under the signed root `root`, its checkpoint
+// cosigned at `time`, in seconds since 1970. Refuses a root that does not give
+// the daily metadata key its roles, or that makes a root key of one the
+// registry holds.
+pub fn create(
+    in root: Slice[u8],
+    sink seeds: Seeds,
+    sink settings: Settings,
+    time: u64,
+) -> TestRegistry eff [Ffi[Crypto], Fail[PublishError]] {
+    let online = daily_public(in seeds, DailyKey::DailyMetadata);
+    let delegates = root_delegates(in root, in online.as_slice());
+    ensure delegates else PublishError::RootRefused;
+    let apart = keeps_root_apart(in root, in seeds);
+    ensure apart else PublishError::RootRefused;
     let log = new_log();
     let releases = ChunkSeq::new[Held]();
     let yanked = ChunkSeq::new[u64]();
     let mut files = ChunkSeq::new[Served]();
-    let root = root_file(in seeds.top.as_slice(), in settings.expires.as_slice());
-    write_at(inout files, in ROOT_FILE, in root.as_slice());
+    write_at(inout files, in ROOT_FILE, in root);
     write_log(inout files, in log, in seeds, in settings, time);
     write_metadata(inout files, in seeds, in settings, in releases.as_slice());
     TestRegistry { seeds, settings, log, releases, yanked, files }
@@ -847,8 +905,13 @@ pub fn publish(
     let draft = read_back(in unsigned.as_slice());
     let message = countersig_message(in draft);
     let mut signature = copy_of(in COUNTERSIG_PREFIX.as_bytes());
-    let made = signature_hex(in registry.seeds.countersig.as_slice(), in message.as_slice());
-    signature.extend(in made.as_slice());
+    let made = daily_signature(
+        in registry.seeds,
+        DailyKey::DailyCountersign,
+        in message.as_slice(),
+    );
+    let made_hex = hex(in made.as_slice());
+    signature.extend(in made_hex.as_slice());
     let line = record_line(
         in manifest,
         in source.as_slice(),
