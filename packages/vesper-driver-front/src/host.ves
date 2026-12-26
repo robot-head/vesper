@@ -54,7 +54,7 @@ use @vesper/check-diagnostics::match_writes::{
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::profiles::drop_profile_bounds;
-use @vesper/check-diagnostics::source_contracts::contract_erased;
+use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
     RunLowering,
@@ -92,6 +92,7 @@ use @vesper/driver::{
     cmd_build,
     cmd_check,
     cmd_jit,
+    cmd_run,
     exclusive,
     native_output,
     parse,
@@ -1345,6 +1346,24 @@ fn lowering_early_try(
     }
 }
 
+// Optimizing is optional. A package run whose rewrite the optimizer cannot
+// type, or which does not check again, executes as written, as with
+// `--no-ast-opt`.
+fn lowering_as_written(
+    in s: HostSession,
+    sink text: String,
+    generators: bool,
+    project_runtime: bool,
+) -> Lowering {
+    match lowering_parse(in s, in text.as_str(), generators, project_runtime) {
+        Option::Some((original, _)) => match option_try_module(in text.as_str(), in original) {
+            Option::Some(rewritten) => Lowering::LowerModule(text, rewritten),
+            Option::None => Lowering::LowerModule(text, original),
+        },
+        Option::None => Lowering::LowerDeclined,
+    }
+}
+
 // `lowering_module`, answering a single-file module with generators when
 // `generators` (the Lean extraction's world holds their frames).
 fn lowering_module_of(
@@ -1418,11 +1437,17 @@ fn lowering_module_of(
                     _ => return lowering_early_try(in s, sink text, generators, project_runtime),
                 }
             },
+            Option::None if s.command == cmd_run() && s.packaged => {
+                return lowering_as_written(in s, sink text, generators, project_runtime);
+            },
             Option::None => return lowering_early_try(in s, sink text, generators, project_runtime),
         };
         if changed && s.packaged {
             match checked_package_fields(in text.as_str(), in optimized) {
                 Option::Some((count, _)) if count == 0 => {},
+                _ if s.command == cmd_run() => {
+                    return lowering_as_written(in s, sink text, generators, project_runtime);
+                },
                 _ => return Lowering::LowerDeclined,
             }
         }
@@ -3882,6 +3907,9 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     if let Option::Some(rewritten) = option_try_module(in source.as_str(), in copy) {
         copy = rewritten;
     }
+    // The Bridge types no source contract. Those the solver proves are erased,
+    // as `build` erases them; one it cannot prove stays, and the Bridge declines.
+    let _ = erase_contracts(inout copy);
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeRefused(_) => Option::None,
