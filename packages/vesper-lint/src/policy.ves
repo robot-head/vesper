@@ -1218,7 +1218,30 @@ fn number(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
     }
     t.pos = start;
     integer(in s, inout t);
-    scalar(inout t, N_INTEGER)
+    let id = scalar(inout t, N_INTEGER);
+    let mut n = node(in t, id);
+    n.first = decimal_of(in s, start, t.pos);
+    set_node(inout t, id, n);
+    id
+}
+
+// The value of the unsigned decimal at `from..to`, or `NO_INTEGER`.
+fn decimal_of(in s: Slice[u8], from: u64, to: u64) -> u32 {
+    let mut value: u64 = 0;
+    for i in from..to {
+        let c = at(in s, i);
+        if c == Ascii::Underscore || c == Ascii::Plus {
+            continue;
+        }
+        if !is_digit(c) {
+            return NO_INTEGER;
+        }
+        value = value *% DECIMAL_RADIX +% widen_u64(c -% Ascii::Zero);
+        if value >= widen_u64(NO_INTEGER) {
+            return NO_INTEGER;
+        }
+    }
+    wrapping_u32(value)
 }
 
 // Exactly `n` digits at the cursor (`unsigned_digits::<n, n>`), their
@@ -2041,7 +2064,8 @@ const LISTED_MARK: u64 = 4611686018427387904;
 const LISTED_LIMIT: u64 = 256;
 const RENAMED_AS: Str = " as ";
 
-/// The lists of `[lints.settings]`; `Aliases` pairs each rename with its path.
+/// The lists of `[lints.settings]`; `Aliases` pairs each rename with its path,
+/// and `IncludeLimit` holds `max-include-file-size`.
 pub enum Listed: _ {
     Methods = 0,
     Types = 1,
@@ -2049,10 +2073,18 @@ pub enum Listed: _ {
     Macros = 3,
     Renames = 4,
     Aliases = 5,
+    IncludeLimit = 6,
 }
 
 // The lists that are keys of the table.
 const LISTED_KEYS: u64 = 5;
+const INCLUDE_LIMIT_KEY: Str = "max-include-file-size";
+// Clippy's default for that key.
+const DEFAULT_INCLUDE_LIMIT: u64 = 1000000;
+// The largest integer a node keeps; a longer one, or one not written in
+// decimal, has no value.
+const NO_INTEGER: u32 = 4294967295;
+const DECIMAL_RADIX: u64 = 10;
 
 enum Group: _ {
     Correctness = 0,
@@ -2651,6 +2683,15 @@ fn extract_settings(
     while at != NONE {
         let e = ent(in t, at);
         at = e.next;
+        if entry_is(in t, e, in INCLUDE_LIMIT_KEY) {
+            let value = node(in t, e.child);
+            if value.kind != N_INTEGER || value.first == NO_INTEGER {
+                fail(P_SETTINGS);
+            }
+            listed.push(listed_mark(Listed::IncludeLimit));
+            listed.push(widen_u64(value.first));
+            continue;
+        }
         let mut list: u64 = 0;
         while list < LISTED_KEYS && !entry_is(in t, e, in settings_key(list)) {
             list = inc(list);
@@ -2690,6 +2731,19 @@ pub fn lint_listed(in levels: Slice[u64], list: u64, in text: Slice[u8]) -> bool
         at = at +% CHECK_PAIR_WORDS;
     }
     false
+}
+
+/// The size above which `large_include_file` reports an included file.
+pub fn lint_include_limit(in levels: Slice[u64]) -> u64 {
+    let mark = listed_mark(Listed::IncludeLimit);
+    let mut at = check_settings_offset();
+    while at < levels.len() {
+        if word(in levels, at) == mark {
+            return word(in levels, inc(at));
+        }
+        at = at +% CHECK_PAIR_WORDS;
+    }
+    DEFAULT_INCLUDE_LIMIT
 }
 
 /// Whether the manifest lists anything, so there is something to look for.

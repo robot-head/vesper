@@ -87,7 +87,7 @@ use @vesper/front::kinds::{
 };
 use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
 use @vesper/lint::{AnalysisLimits, LintFail, apply_edits};
-use @vesper/lint::checks::{check_message, check_name, is_check};
+use @vesper/lint::checks::{CheckedRule, check_id, check_message, check_name, is_check};
 use @vesper/lint::policy::{
     denied_checks,
     lint_available,
@@ -96,6 +96,7 @@ use @vesper/lint::policy::{
     lint_configured,
     lint_cosmetic,
     lint_count,
+    lint_include_limit,
     lint_name,
     lint_severity,
     policy_error_kind,
@@ -105,6 +106,7 @@ use @vesper/lint::policy::{
     read_hierarchical_policy,
     severity_name,
 };
+use @vesper/lint::restriction::GroupRestriction;
 use @vesper/sugar::driver::{
     HelperAlias,
     Imports,
@@ -145,7 +147,7 @@ use self::flow_lints::{
 };
 use self::item_checks::item_checks;
 use self::listed_checks::{listed_members, listed_text};
-use self::manifest_checks::{manifest_findings, module_findings};
+use self::manifest_checks::{include_findings, manifest_findings, module_findings};
 use self::pedantic_docs::documentation_checks;
 use self::pedantic_items::{declaration_checks, inherent_methods};
 use self::pedantic_util::NO_FUNCTION;
@@ -2892,16 +2894,44 @@ pub fn lint_prepare_manifest(
     prepare_found(in bytes, in found.as_slice(), json, in config, in origin)
 }
 
-/// The report on where a module's file sits, empty when it has nothing to say.
+/// The report on a module's file, empty when it has nothing to say: where it
+/// sits, and what its `include_str` calls read. `expanded` is the text the
+/// loader reads and `sites` says where each literal sits in it; both are empty
+/// when nothing was expanded.
 pub fn lint_prepare_module(
     in path: Slice[u8],
     in bytes: Slice[u8],
+    in expanded: Slice[u8],
+    in sites: Slice[u64],
     json: bool,
     in config: Str,
     in origin: PolicyOrigin,
 ) -> LintRun {
-    let found = module_findings(in path, in bytes);
+    let mut found = module_findings(in path, in bytes);
+    let levels = policy_words(in config);
+    let limit = lint_include_limit(in levels.as_slice());
+    for finding in include_findings(in expanded, in sites, limit) {
+        found.push(finding);
+    }
     prepare_found(in bytes, in found.as_slice(), json, in config, in origin)
+}
+
+// The policy's words, empty when the manifest is refused.
+fn policy_words(in config: Str) -> ChunkSeq[u64] {
+    handle Fail[LintFail] in {
+        read_hierarchical_policy(in config)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u64](),
+    }
+}
+
+/// Whether the policy turns on `large_include_file`, whose report reads each
+/// include.
+pub fn lint_wants_includes(in config: Str) -> bool {
+    let levels = policy_words(in config);
+    let code = check_id(CheckedRule::Restriction, GroupRestriction::LargeIncludeFile);
+    levels.len() >= lint_count() && lint_severity(in levels.as_slice(), code) > LEVEL_ALLOW
 }
 
 // The report on findings made without a parse of `bytes`.
@@ -2912,12 +2942,7 @@ fn prepare_found(
     in config: Str,
     in origin: PolicyOrigin,
 ) -> LintRun {
-    let levels = handle Fail[LintFail] in {
-        read_hierarchical_policy(in config)
-    } with {
-        return v => v,
-        raise(_e, _) => ChunkSeq::new[u64](),
-    };
+    let levels = policy_words(in config);
     let mut wanted = ChunkSeq::new[IdiomFinding]();
     if levels.len() >= lint_count() {
         for item in found {
@@ -2940,7 +2965,7 @@ fn prepare_found(
     let empty = lower_surface_source_limits("", max_source_bytes(), max_tokens(), false);
     let nothing = "".as_bytes();
     let proof_names = ChunkSeq::new[ProofName]();
-    let pass = partial_report(
+    let mut pass = partial_report(
         in bytes,
         in levels.as_slice(),
         in nothing,
@@ -2952,6 +2977,8 @@ fn prepare_found(
         in nothing,
         false,
     );
+    // The source rules are the other reports' to answer for.
+    pass.unavailable_denied.clear();
     let generated = ChunkSeq::new[GeneratedRange]();
     prepare_lint_pass(
         in bytes,

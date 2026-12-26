@@ -2,6 +2,7 @@
 // Each is opt-in under L0633.
 use @vesper-std/sugar::guard;
 use @vesper/ast::{
+    ArgNode,
     Ast,
     EX_BINARY,
     EX_BLOCK,
@@ -36,8 +37,10 @@ use @vesper/ast::generators::{
     EX_MATCH,
     EX_RANGE,
     PAT_BIND,
+    PAT_TUPLE,
+    PAT_WILD,
 };
-use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
 use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::restriction::GroupRestriction;
@@ -58,6 +61,7 @@ use self::pedantic_util::{
     report,
     type_of,
 };
+use self::restriction_text::owner;
 
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
@@ -72,7 +76,17 @@ const CONTINUATION_LOW: u8 = 128;
 const CONTINUATION_HIGH: u8 = 191;
 // The bytes of `\xNN` past its backslash.
 const HEX_ESCAPE_LENGTH: u64 = 3;
+// The bytes of an escape such as `\n`, its backslash included.
+const SIMPLE_ESCAPE_LENGTH: u64 = 2;
 const RADIX_TEN: u64 = 10;
+const PATH_COLON: u8 = 58;
+// The largest magnitude each integer kind holds above and below zero.
+const U8_MAX: u64 = 255;
+const I8_MAX: u64 = 127;
+const U16_MAX: u64 = 65535;
+const I16_MAX: u64 = 32767;
+const U32_MAX: u64 = 4294967295;
+const I32_MAX: u64 = 2147483647;
 // The words of one match arm: its pattern and its body.
 const ARM_WORDS: u64 = 2;
 const STMT_LET: u8 = 1;
@@ -159,7 +173,7 @@ fn literal(in bytes: Slice[u8], start: u64, end: u64) -> Option[Literal] {
             i = i +% if kind == LOWER_X {
                 HEX_ESCAPE_LENGTH +% 1
             } else {
-                2
+                SIMPLE_ESCAPE_LENGTH
             };
             characters = characters +% 1;
             continue;
@@ -678,6 +692,21 @@ fn reading_method(in ast: Ast, e: ExprNode) -> bool {
         || is_method_call(in ast, e, in "is_empty")
 }
 
+// Whether no argument hands `name` to a parameter that can write it.
+fn keeps(in ast: Ast, e: ExprNode, name: u32) -> bool {
+    for i in 0..list_len(in ast, e.c) {
+        let id = idx_from_raw[ArgNode](list_at(in ast, e.c, i));
+        if let Option::Some(given) = ast.args.get(id) {
+            if given.pass != TyPass::In
+                && same_symbol(in ast, root_name(in ast, given.expr), name)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Whether nothing in the tree can write through `name`.
 fn only_read(in ast: Ast, body: u32, name: u32) -> bool {
     let mut walk = expression_walk(in ast, false);
@@ -697,12 +726,16 @@ fn only_read(in ast: Ast, body: u32, name: u32) -> bool {
             if e.c != none() && same_symbol(in ast, root_name(in ast, e.a), name) {
                 return false;
             }
-        } else if e.kind == EX_CALL
-            && expr_at(in ast, e.a).kind == EX_FIELD
-            && !reading_method(in ast, e)
-            && same_symbol(in ast, root_name(in ast, method_receiver(in ast, e)), name)
-        {
-            return false;
+        } else if e.kind == EX_CALL {
+            if !keeps(in ast, e, name) {
+                return false;
+            }
+            if expr_at(in ast, e.a).kind == EX_FIELD
+                && !reading_method(in ast, e)
+                && same_symbol(in ast, root_name(in ast, method_receiver(in ast, e)), name)
+            {
+                return false;
+            }
         }
     }
     true
@@ -934,5 +967,170 @@ pub fn leftover_checks(
         && creates(in ast, node_at(in ast, e.c), in "Box::new")
     {
         found(inout r#out, GroupRestriction::ReplaceBox, fi, e);
+    }
+}
+
+// The value of a value enum's member.
+copy struct Member {
+    negative: bool,
+    magnitude: u64,
+}
+
+// Whether the name is written `Enum::Member`.
+fn qualified(in ast: Ast, symbol: u32) -> bool {
+    let text = lint_name_bytes(in ast, symbol);
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(PATH_COLON) {
+            return true;
+        }
+    }
+    false
+}
+
+// The member the name stands for, where its value is a literal of one word.
+fn member(in ast: Ast, symbol: u32) -> Option[Member] {
+    if symbol == none() || !qualified(in ast, symbol) {
+        return Option::None;
+    }
+    for i in 0..ast.constants.len() {
+        if let Option::Some(c) = ast.constants.try_get(i) {
+            if same_symbol(in ast, c.name, symbol) {
+                let value = expr_at(in ast, c.initializer);
+                if value.kind != EX_LITERAL {
+                    return Option::None;
+                }
+                let lit = lit_at(in ast, value.a);
+                if lit.kind != LIT_INT || lit.hi != 0 {
+                    return Option::None;
+                }
+                return Option::Some(Member { negative: lit.neg, magnitude: lit.bits });
+            }
+        }
+    }
+    Option::None
+}
+
+// Whether the wrapping cast `op` changes the value.
+fn truncates(in ast: Ast, op: u32, value: Member) -> bool {
+    let (positive, negative) = if named(in ast, op, in "wrapping_u8") {
+        (U8_MAX, 0)
+    } else if named(in ast, op, in "wrapping_i8") {
+        (I8_MAX, I8_MAX +% 1)
+    } else if named(in ast, op, in "wrapping_u16") {
+        (U16_MAX, 0)
+    } else if named(in ast, op, in "wrapping_i16") {
+        (I16_MAX, I16_MAX +% 1)
+    } else if named(in ast, op, in "wrapping_u32") {
+        (U32_MAX, 0)
+    } else if named(in ast, op, in "wrapping_i32") {
+        (I32_MAX, I32_MAX +% 1)
+    } else {
+        return false;
+    };
+    value.magnitude > if value.negative { negative } else { positive }
+}
+
+// `let mut s = seq_stream(xs);` read once, by `count` or `nth`.
+fn drained(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    block: ExprNode,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = list_len(in ast, block.a);
+    for i in 0..count {
+        guard let Option::Some(binding) = let_at(in ast, block, i) else {
+            continue;
+        };
+        let value = node_at(in ast, binding.value);
+        if !(calls(in ast, value, in "seq_stream") || calls(in ast, value, in "seq_source"))
+            || argument_count(in ast, value) != 1
+        {
+            continue;
+        }
+        let mut uses: u64 = 0;
+        let mut site = none();
+        let mut slot: u64 = GroupRestriction::IterCount;
+        for j in (i +% 1)..(count +% 1) {
+            let root = statement(in ast, block, j);
+            if root == none() {
+                continue;
+            }
+            let mut walk = expression_walk(in ast, false);
+            walk.start(root);
+            while let Option::Some(id) = walk.next(in ast) {
+                let e = expr_at(in ast, id);
+                if e.kind == EX_NAME && same_symbol(in ast, e.a, binding.name) {
+                    uses = uses +% 1;
+                } else if e.kind == EX_CALL && expr_at(in ast, e.a).kind != EX_FIELD {
+                    let arguments = argument_count(in ast, e);
+                    let counts = calls(in ast, e, in "count") && arguments == 1;
+                    let indexes = calls(in ast, e, in "nth") && arguments == 2;
+                    if (counts || indexes)
+                        && same_symbol(
+                            in ast,
+                            name_of(in ast, argument(in ast, e, 0)),
+                            binding.name,
+                        )
+                    {
+                        site = id;
+                        if indexes {
+                            slot = GroupRestriction::IterNth;
+                        }
+                    }
+                }
+            }
+        }
+        if uses == 1 && site != none() {
+            let e = expr_at(in ast, site);
+            found(inout r#out, slot, owner(in ast, in sorted, widen_u64(e.start)), e);
+        }
+    }
+}
+
+// `for (_, x) in enumerate(s)`.
+fn index_dropped(in ast: Ast, e: ExprNode) -> bool {
+    let source = node_at(in ast, e.b);
+    if !calls(in ast, source, in "enumerate") || argument_count(in ast, source) != 1 {
+        return false;
+    }
+    let pat = pat_at(in ast, e.a);
+    pat.kind == PAT_TUPLE
+        && list_len(in ast, pat.a) != 0
+        && pat_at(in ast, list_at(in ast, pat.a, 0)).kind == PAT_WILD
+}
+
+/// The checks that read only syntax, so they also report a file the typed
+/// analysis declines.
+pub fn leftover_syntax(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, i as% u32);
+        if e.start >= e.end || widen_u64(e.end) > bytes.len() {
+            continue;
+        }
+        if e.kind == EX_BLOCK {
+            drained(in ast, in sorted, e, inout r#out);
+        } else if e.kind == EX_FOR {
+            if index_dropped(in ast, e) {
+                let source = expr_at(in ast, e.b);
+                let fi = owner(in ast, in sorted, widen_u64(source.start));
+                found(inout r#out, GroupRestriction::UnusedEnumerateIndex, fi, source);
+            }
+        } else if e.kind == EX_UNARY {
+            let operand = node_at(in ast, e.b);
+            if operand.kind == EX_NAME {
+                if let Option::Some(value) = member(in ast, operand.a) {
+                    if truncates(in ast, e.a, value) {
+                        let fi = owner(in ast, in sorted, widen_u64(e.start));
+                        found(inout r#out, GroupRestriction::CastEnumTruncation, fi, e);
+                    }
+                }
+            }
+        }
     }
 }

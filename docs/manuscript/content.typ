@@ -6830,12 +6830,17 @@ A check has the severity of its rule unless something names the check. At one sc
     [`L0633`], [`iter_out_of_bounds`], [Opt-in. `take` or `skip` asks for more than a `once` or `repeat_n` stream holds.],
     [`L0633`], [`filter_map_identity`], [Opt-in. `filter_map_emitted` takes a closure that returns its argument.],
     [`L0633`], [`unnecessary_filter_map`], [Opt-in. A `filter_map_emitted` closure always returns `Some`.],
+    [`L0633`], [`iter_count`], [Opt-in. A stream over a whole sequence is built only to `count` it.],
+    [`L0633`], [`iter_nth`], [Opt-in. A stream over a whole sequence is built only for one `nth` item.],
+    [`L0633`], [`unused_enumerate_index`], [Opt-in. A `for` loop over `enumerate` ignores the index.],
+    [`L0633`], [`large_include_file`], [Opt-in. An `include_str` reads a file larger than `max-include-file-size`.],
+    [`L0633`], [`cast_enum_truncation`], [Opt-in. A wrapping cast of a value enum member changes its value.],
   ),
   caption: [Named checks under the lint rules.],
   kind: table,
 ) <tab:lint-checks>
 
-The `disallowed_*` and `missing_enforced_import_renames` checks report what `[lints.settings]` in `Loom.toml` lists, under the names `cargo clippy` gives its settings. An entry is a path, written as a string or as `{ path = ".." }`, and an entry of `enforced-import-renames` also gives the name the import takes. A path matches when its written form ends in the listed parts. Listing anything turns that check on at `warn`, and `[lints.vesper]` can set its level.
+The `disallowed_*` and `missing_enforced_import_renames` checks report what `[lints.settings]` in `Loom.toml` lists, under the names `cargo clippy` gives its settings. An entry is a path, written as a string or as `{ path = ".." }`, and an entry of `enforced-import-renames` also gives the name the import takes. A path matches when its written form ends in the listed parts. Listing anything turns that check on at `warn`, and `[lints.vesper]` can set its level. `max-include-file-size` is the size in bytes above which `large_include_file` reports an included file, written as a decimal integer. It is 1000000 when unset and turns nothing on.
 
 ```toml
 [lints.settings]
@@ -6844,9 +6849,10 @@ disallowed-types = [{ path = "Legacy" }]
 disallowed-fields = ["Config::unchecked"]
 disallowed-macros = ["trace"]
 enforced-import-renames = [{ path = "a::Vec", rename = "Seq" }]
+max-include-file-size = 100000
 ```
 
-The `cargo` checks report on `Loom.toml` itself, and `module_inception` reports on a module file, so both run when `vesper lint` takes a package.
+The `cargo` checks report on `Loom.toml` itself, and `module_inception` and `large_include_file` report on a module file, so they run when `vesper lint` takes a package.
 
 ==== Compile-Graph Sugar Discovery and Automatic Template Inversion <sec:vesper-lint-sugar-fold>
 

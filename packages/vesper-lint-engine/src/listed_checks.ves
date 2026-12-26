@@ -31,7 +31,7 @@ use self::pedantic_util::{
     token_bytes_are,
     type_of,
 };
-use self::restriction_text::owner;
+use self::restriction_text::{matching, owner};
 
 // Between the parts of a written path.
 const PATH: Str = "::";
@@ -221,6 +221,81 @@ fn use_item(
     at
 }
 
+// Whether `(` follows at token `next`, past any type arguments.
+fn calls_at(in tokens: Tokens, in bytes: Slice[u8], next: u64) -> bool {
+    let mut at = next;
+    if at < tokens.start.len() && token_bytes_are(in tokens, in bytes, at, "[") {
+        let mut depth: u64 = 0;
+        while at < tokens.start.len() {
+            if token_bytes_are(in tokens, in bytes, at, "[") {
+                depth = depth +% 1;
+            } else if token_bytes_are(in tokens, in bytes, at, "]") {
+                depth = depth -| 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            at = at +% 1;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    at < tokens.start.len() && token_kind(in tokens, at) == k_l_paren()
+}
+
+// The tokens that name a variant where an enum declares it, in order.
+fn variant_names(in tokens: Tokens, in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut names = ChunkSeq::new[u64]();
+    let count = tokens.start.len();
+    let mut at = next_significant(in tokens, 0);
+    while at < count {
+        if token_bytes_are(in tokens, in bytes, at, "enum") {
+            let mut open = at;
+            while open < count && token_kind(in tokens, open) != k_l_brace() {
+                open = open +% 1;
+            }
+            let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+            let mut depth: u64 = 0;
+            let mut starting = true;
+            let mut i = next_significant(in tokens, open +% 1);
+            while i < close {
+                let kind = token_kind(in tokens, i);
+                if starting && depth == 0 && word_token(in tokens, i) {
+                    names.push(i);
+                    starting = false;
+                }
+                if kind == k_l_brace()
+                    || kind == k_l_paren()
+                    || token_bytes_are(in tokens, in bytes, i, "[")
+                {
+                    depth = depth +% 1;
+                } else if kind == k_r_brace()
+                    || token_bytes_are(in tokens, in bytes, i, ")")
+                    || token_bytes_are(in tokens, in bytes, i, "]")
+                {
+                    depth = depth -| 1;
+                } else if kind == k_comma() && depth == 0 {
+                    starting = true;
+                }
+                // An attribute's name is not the variant's.
+                if token_bytes_are(in tokens, in bytes, i, "@") {
+                    i = next_significant(in tokens, i +% 1);
+                }
+                i = next_significant(in tokens, i +% 1);
+            }
+            at = close;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    names
+}
+
+// Whether the word at `at` follows `Type::`, so names a member of a type.
+fn member_name(in tokens: Tokens, at: u64) -> bool {
+    let colons = previous_significant(in tokens, at);
+    token_kind(in tokens, colons) == k_colon_colon()
+        && token_kind(in tokens, previous_significant(in tokens, colons)) == k_upper()
+}
+
 // A sugar rule's word opens a statement and is followed by what it binds.
 fn opens_sugar(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
     if token_kind(in tokens, at) != k_lower() || at == 0 {
@@ -255,8 +330,13 @@ pub fn listed_text(
         return;
     }
     let count = tokens.start.len();
+    let variants = variant_names(in tokens, in bytes);
+    let mut variant: u64 = 0;
     let mut at = next_significant(in tokens, 0);
     while at < count {
+        while variants.try_get(variant).unwrap_or(count) < at {
+            variant = variant +% 1;
+        }
         if token_bytes_are(in tokens, in bytes, at, "use") {
             at = use_item(
                 in levels,
@@ -273,13 +353,15 @@ pub fn listed_text(
                     || token_bytes_are(in tokens, in bytes, before, "struct")
                     || token_bytes_are(in tokens, in bytes, before, "enum"));
             let next = next_significant(in tokens, at +% 1);
-            let called = next < count && token_kind(in tokens, next) == k_l_paren();
+            let called = calls_at(in tokens, in bytes, next);
+            let names_type = variants.try_get(variant) != Option::Some(at)
+                && !member_name(in tokens, at);
             if !declared {
                 if called && listed_path(in levels, Listed::Methods, in tokens, in bytes, at) {
                     let fi = owner(in ast, in sorted, start);
                     found(inout r#out, GroupRestriction::DisallowedMethods, fi, start, end);
                 }
-                if listed_path(in levels, Listed::Types, in tokens, in bytes, at) {
+                if names_type && listed_path(in levels, Listed::Types, in tokens, in bytes, at) {
                     let fi = owner(in ast, in sorted, start);
                     found(inout r#out, GroupRestriction::DisallowedTypes, fi, start, end);
                 }
