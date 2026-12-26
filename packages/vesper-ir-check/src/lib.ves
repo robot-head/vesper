@@ -268,6 +268,15 @@ const OP_NONE: u8 = 0;
 const OP_READ: u8 = 1;
 // A `Read`'s operands: the root, then its pass.
 const READ_PASS_OFFSET: u64 = 1;
+// The words of a read's operands that hold its path count and first path.
+const READ_COUNT_OFFSET: u64 = 3;
+const READ_PATHS_OFFSET: u64 = 4;
+// The bit `find_slot` and `find_val` set on the insertion point they return
+// when nothing has the key.
+const LOOKUP_MISS: u64 = 9223372036854775808;
+// Where a two-arm `match` terminator holds its second target, after the arm
+// count and the first target.
+const SECOND_ARM_OFFSET: u64 = 2;
 // The top bit of a read's projection count adds a permission word before
 // each path. Older producers supply one permission for the entire read.
 pub const MIXED_PROJECTIONS: u64 = 9223372036854775808;
@@ -1290,7 +1299,7 @@ impl State {
                 hi = mid;
             }
         }
-        lo | 9223372036854775808
+        lo | LOOKUP_MISS
     }
 
     pub fn find_val(in self, id: u32) -> u64 {
@@ -1311,7 +1320,7 @@ impl State {
                 hi = mid;
             }
         }
-        lo | 9223372036854775808
+        lo | LOOKUP_MISS
     }
 
     // `slots.insert(n, slot)` with an empty moved set.
@@ -1927,6 +1936,7 @@ pub struct Flow {
     // MODE_UNKNOWN. Joins ask it for every slot again.
     modes: ChunkSeq[u8],
     live: Liveness,
+    restores: ChunkSeq[Restore],
 }
 
 pub fn flow_new() -> Flow {
@@ -1955,8 +1965,26 @@ pub fn flow_new() -> Flow {
         message: ChunkSeq::new[u8](),
         modes: ChunkSeq::new[u8](),
         live: liveness_new(),
+        restores: ChunkSeq::new[Restore](),
     }
 }
+
+// The arm `target` of the `match` that ends block `block` reads a handler's
+// result on the path its aborts reach: `place`, which the handled body
+// consumes, was not moved there.
+copy struct Restore {
+    block: u32,
+    target: u32,
+    place: u64,
+}
+
+// The arms of the `match` of such a result.
+const RESULT_ARMS: u64 = 2;
+// The kind of a pattern that binds a name, and the word of one that holds it.
+const BINDING_PATTERN: u64 = 1;
+const BINDING_NAME: u64 = 3;
+// Where no instruction is.
+const NO_INSTRUCTION: u64 = 18446744073709551615;
 
 // One cause of `caused`: kind 0 none, 1 value origin, 2 slot origin,
 // 3 a span; `label` picks the label text.
@@ -3543,6 +3571,77 @@ impl Flow {
         }
     }
 
+    // The handled places each `match` of a handler's result finds unmoved on
+    // one arm (`errdefer`): the handled body consumes the place and so does
+    // exactly one arm, the one its aborts reach. The source checker proves
+    // that every abort leaves a linear place unconsumed, so only linear
+    // places are restored (`leave_restored`).
+    fn restores_build(inout self.{restores}, in program: Program, func: FnRow) {
+        self.restores.clear();
+        let mut search = Search {
+            seen: ChunkSeq::new[bool](),
+            pending: ChunkSeq::new[u32](),
+            next: ChunkSeq::new[u32](),
+        };
+        for b in 0..w(func.block_count) {
+            let block = program.block(add(w(func.block_start), b));
+            let term_start = w(block.term_start);
+            if block.term != TERM_MATCH || program.op(term_start) != RESULT_ARMS {
+                continue;
+            }
+            let handle = matched_handle(in program, block);
+            if handle == NO_INSTRUCTION {
+                continue;
+            }
+            let moves = w(program.inst(handle).operand_start);
+            let first = n32(program.op(inc(term_start)));
+            let second = n32(program.op(add(term_start, SECOND_ARM_OFFSET)));
+            for j in 0..program.op(moves) {
+                let moved = program.op(add(inc(moves), j));
+                let in_first = consumed_from(in program, func, first, n32(b), moved, inout search);
+                if in_first
+                    != consumed_from(in program, func, second, n32(b), moved, inout search)
+                {
+                    self.restores.push(Restore {
+                        block: n32(b),
+                        target: if in_first { first } else { second },
+                        place: moved,
+                    });
+                }
+            }
+        }
+    }
+
+    // Unmoves the linear places that the arm `target` of `block` finds as the
+    // handled body was given them.
+    fn leave_restored(
+        inout self.{bounds, modes, restores},
+        inout edge: State,
+        in types: Types,
+        in names: Names,
+        in world: World,
+        in program: Program,
+        block: u32,
+        target: u32,
+    ) {
+        for i in 0..self.restores.len() {
+            let Option::Some(restore) = self.restores.try_get(i) else {
+                continue;
+            };
+            if restore.block != block || restore.target != target {
+                continue;
+            }
+            let rank = program.rank_of(place_root(restore.place));
+            let slot_index = edge.find_slot(rank);
+            if slot_index < LOOKUP_MISS
+                && self.mode(in types, in names, in world, edge.slot_at(slot_index).ty)
+                    == TyMode::Linear
+            {
+                edge.moved_retain_not_under(in program.paths, rank, place_path(restore.place));
+            }
+        }
+    }
+
     pub fn function(
         inout self,
         inout types: Types,
@@ -3618,6 +3717,7 @@ impl Flow {
             }
         }
         self.origins_build(in names, in program, func);
+        self.restores_build(in program, func);
         let entry = program.block(w(func.block_start));
         let terminal_entry = func.block_count == 1
             && entry.term != TERM_JUMP
@@ -3732,6 +3832,15 @@ impl Flow {
                     }
                 }
                 self.leave(in state, inout edge, in types, in names, in world, target);
+                self.leave_restored(
+                    inout edge,
+                    in types,
+                    in names,
+                    in world,
+                    in program,
+                    block_id,
+                    target,
+                );
                 let had = pool.has(w(target));
                 if had {
                     pool.load(w(target), inout next);
@@ -3750,6 +3859,114 @@ impl Flow {
                     }
                 }
             }
+        }
+    }
+}
+
+// The `handle` instruction of `block` whose result the `match` ending it reads,
+// directly or through the name it is bound to, or `NO_INSTRUCTION`.
+fn matched_handle(in program: Program, block: Blk) -> u64 {
+    let term_start = w(block.term_start);
+    let scrutinee = n32(program.op(add(inc(term_start), program.op(term_start))));
+    let mut handle = NO_INSTRUCTION;
+    let mut result: u32 = 0;
+    let mut name: u32 = NONE32;
+    for i in 0..w(block.inst_count) {
+        let at = add(w(block.inst_start), i);
+        let inst = program.inst(at);
+        let operand_start = w(inst.operand_start);
+        if inst.op == OP_HANDLE {
+            handle = at;
+            result = inst.dest;
+            name = NONE32;
+        } else if handle != NO_INSTRUCTION
+            && inst.op == OP_BIND
+            && n32(program.op(operand_start)) == result
+        {
+            let pattern = program.op(inc(operand_start));
+            if program.pat(pattern) == BINDING_PATTERN {
+                name = n32(program.pat(add(pattern, BINDING_NAME)));
+            }
+        } else if handle != NO_INSTRUCTION
+            && inst.op == OP_READ
+            && inst.dest == scrutinee
+            && n32(program.op(operand_start)) == name
+        {
+            return handle;
+        }
+    }
+    if handle != NO_INSTRUCTION && result == scrutinee {
+        handle
+    } else {
+        NO_INSTRUCTION
+    }
+}
+
+// Working storage for a walk over a function's blocks.
+struct Search {
+    seen: ChunkSeq[bool],
+    pending: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+}
+
+// Whether a block reached from `from`, without passing `stop` or a new binding
+// of its name, moves `place` out.
+fn consumed_from(
+    in program: Program,
+    func: FnRow,
+    from: u32,
+    stop: u32,
+    place: u64,
+    inout search: Search,
+) -> bool {
+    let root = place_root(place);
+    search.seen.clear();
+    for _block in 0..w(func.block_count) {
+        search.seen.push(false);
+    }
+    let _stopped = search.seen.try_set(w(stop), true);
+    search.pending.clear();
+    search.pending.push(from);
+    loop {
+        let Option::Some(id) = search.pending.pop() else {
+            return false;
+        };
+        if search.seen.try_get(w(id)).unwrap_or(true) {
+            continue;
+        }
+        let _marked = search.seen.try_set(w(id), true);
+        let block = program.block(add(w(func.block_start), w(id)));
+        let mut rebound = false;
+        for i in 0..w(block.inst_count) {
+            let inst = program.inst(add(w(block.inst_start), i));
+            let operand_start = w(inst.operand_start);
+            if inst.op == OP_BIND {
+                let pattern = program.op(inc(operand_start));
+                if program.pat(pattern) == BINDING_PATTERN
+                    && n32(program.pat(add(pattern, BINDING_NAME))) == root
+                {
+                    rebound = true;
+                    break;
+                }
+            } else if inst.op == OP_READ && n32(program.op(operand_start)) == root {
+                let pass = wrapping_u8(program.op(add(operand_start, READ_PASS_OFFSET)));
+                for j in 0..program.op(add(operand_start, READ_COUNT_OFFSET)) {
+                    let operand = program.op(add(add(operand_start, READ_PATHS_OFFSET), j));
+                    if read_mode(operand, pass) == TyPass::Sink {
+                        return true;
+                    }
+                }
+            } else if inst.op == OP_MOVES || inst.op == OP_HANDLE {
+                for j in 0..program.op(operand_start) {
+                    if program.op(add(inc(operand_start), j)) == place {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !rebound {
+            targets(in program, block, inout search.next);
+            search.pending.extend(in search.next.as_slice());
         }
     }
 }
