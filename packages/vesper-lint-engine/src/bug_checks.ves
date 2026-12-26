@@ -1,0 +1,1037 @@
+// The checks of code that compiles but does something other than what it
+// appears to do: a loop over the wrong positions, a branch that cannot give a
+// useful value, a layout that reads as other code.
+use @vesper/ast::{Ast, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME};
+use @vesper/ast::{
+    ARRAY_LITERAL,
+    AdtNode,
+    EX_TUPLE,
+    EX_UNARY,
+    ExprNode,
+    FieldNode,
+    FnNode,
+    LIT_STRING,
+    PAT_CONSTRUCTOR,
+    PAT_RANGE,
+    ParamNode,
+    RANGE_EXCLUSIVE,
+    TYPE_INFER,
+    VariantNode,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    stmt_at,
+    type_at,
+};
+use @vesper/ast::generators::{
+    EX_ASSIGN,
+    EX_FOR,
+    EX_INDEX,
+    EX_MATCH,
+    EX_RANGE,
+    EX_TRY,
+    PAT_BIND,
+    STMT_LET,
+};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{
+    k_else,
+    k_if,
+    k_int,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+};
+use @vesper/lint::checks::{CheckedRule, TautologyCheck, check_id};
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::check_syntax::{
+    call_argument,
+    constant_of,
+    item_start,
+    names_item,
+    same_pure_tree,
+    unsigned_place,
+};
+use self::idioms::{IdiomFinding, add_finding, expression_walk, token_at, token_kind, tokens_start};
+use self::punctuation_checks::after;
+
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const QUOTE: u8 = 34;
+const APOSTROPHE: u8 = 39;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const ASTERISK: u8 = 42;
+const MINUS: u8 = 45;
+const SLASH: u8 = 47;
+const DIGIT_0: u8 = 48;
+const DIGIT_7: u8 = 55;
+const DIGIT_9: u8 = 57;
+const BANG: u8 = 33;
+const AMPERSAND: u8 = 38;
+const BACKSLASH: u8 = 92;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_B: u8 = 98;
+const LOWER_Z: u8 = 122;
+const TILDE: u8 = 126;
+// A match holds a pattern and a body per arm, a constructor pattern a label and
+// a pattern per field.
+const PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+// How deep nested patterns and first evaluated operands are followed.
+const MAX_DEPTH: u64 = 16;
+const NONE_PATH: Str = "Option::None";
+const SELF_NAME: Str = "self";
+const EPSILON_NAME: Str = "EPSILON";
+const STREAM_PACKAGE: Str = "stream";
+const NOT_FOUND: u64 = 0;
+
+/// The checks of one expression or block.
+pub fn bug_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_CALL {
+        call_checks(in ast, e, fi, inout r#out);
+    } else if e.kind == EX_BINARY {
+        if float_distance(in ast, e) {
+            report(inout r#out, TautologyCheck::FloatEqualityWithoutAbs, fi, e);
+        }
+        if glued_unary(in ast, in bytes, e) {
+            report(inout r#out, TautologyCheck::SuspiciousUnaryOpFormatting, fi, e);
+        }
+    } else if e.kind == EX_ASSIGN {
+        if glued_unary(in ast, in bytes, e) {
+            report(inout r#out, TautologyCheck::SuspiciousUnaryOpFormatting, fi, e);
+        }
+    } else if e.kind == EX_IF {
+        if token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_if() {
+            if_checks(in ast, in world, e, fi, inout r#out);
+        }
+    } else if e.kind == EX_BLOCK {
+        joined_ifs(in ast, in tokens, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_FOR {
+        for_checks(in ast, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_MATCH {
+        match_checks(in ast, in tokens, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_LITERAL {
+        if octal_escape(in ast, in bytes, e) {
+            report(inout r#out, TautologyCheck::OctalEscapes, fi, e);
+        }
+    } else if e.kind == EX_TUPLE && e.b == ARRAY_LITERAL {
+        missing_commas(in ast, in bytes, e, fi, inout r#out);
+    }
+}
+
+/// The checks that read one whole function: its statements and its tokens.
+pub fn bug_function_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in adts: ChunkSeq[AdtNode],
+    f: FnNode,
+    owner: u32,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let body = expr_at(in ast, f.body);
+    redundant_locals(in ast, f, fi, inout r#out);
+    endless_drains(in ast, f, fi, inout r#out);
+    if recurses(in ast, f.body, f.name, owner != none(), 0) {
+        report(inout r#out, TautologyCheck::UnconditionalRecursion, fi, body);
+    }
+    if owner != none() && misnamed_getter(in ast, in adts, f, owner) {
+        report(inout r#out, TautologyCheck::MisnamedGetters, fi, body);
+    }
+    token_checks(in tokens, in bytes, widen_u64(body.start), widen_u64(body.end), fi, inout r#out);
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], check: u64, fi: u64, e: ExprNode) {
+    let code = check_id(CheckedRule::Tautology, check);
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}
+
+fn at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn blank(b: u8) -> bool {
+    b == SPACE || b == TAB || b == NEWLINE || b == CARRIAGE_RETURN
+}
+
+fn spelled(in ast: Ast, symbol: u32, in text: Str) -> bool {
+    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
+}
+
+// Whether the item name ends, or starts after its path, as `text`.
+fn contains_text(in name: Slice[u8], in text: Str) -> bool {
+    let wanted = text.as_bytes();
+    if wanted.len() > name.len() {
+        return false;
+    }
+    for i in 0..(name.len() -% wanted.len() +% 1) {
+        let mut same = true;
+        for j in 0..wanted.len() {
+            same = same && name.try_get(i +% j) == wanted.try_get(j);
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// The called function's or method's name, or `none()`.
+fn called(in ast: Ast, call: ExprNode) -> u32 {
+    let callee = expr_at(in ast, call.a);
+    if callee.kind == EX_NAME {
+        callee.a
+    } else if callee.kind == EX_FIELD {
+        callee.b
+    } else {
+        none()
+    }
+}
+
+// A method's receiver counts as its first operand.
+fn method(in ast: Ast, call: ExprNode) -> u64 {
+    if expr_at(in ast, call.a).kind == EX_FIELD {
+        1
+    } else {
+        0
+    }
+}
+
+fn arity(in ast: Ast, call: ExprNode) -> u64 {
+    list_len(in ast, call.c) +% method(in ast, call)
+}
+
+fn operand(in ast: Ast, call: ExprNode, i: u64) -> u32 {
+    let skipped = method(in ast, call);
+    if i < skipped {
+        expr_at(in ast, call.a).a
+    } else {
+        call_argument(in ast, call, i -% skipped)
+    }
+}
+
+// Whether `id` calls `name` on `count` operands.
+fn applies(in ast: Ast, id: u32, in name: Str, count: u64) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_CALL || arity(in ast, e) != count {
+        return false;
+    }
+    let symbol = called(in ast, e);
+    symbol != none() && names_item(in ast, symbol, in name)
+}
+
+// Whether the call is of `name` from the `stream` package.
+fn from_stream(in ast: Ast, call: ExprNode, in name: Str) -> bool {
+    let symbol = called(in ast, call);
+    if symbol == none() || !names_item(in ast, symbol, in name) {
+        return false;
+    }
+    let text = lint_name_bytes(in ast, symbol);
+    let path = item_start(in text.as_slice());
+    let package = STREAM_PACKAGE.as_bytes().len();
+    for i in 0..path {
+        if i +% package <= path && starts(in text.as_slice(), i, in STREAM_PACKAGE) {
+            return true;
+        }
+    }
+    false
+}
+
+// The value of a block without statements, or `id` itself.
+fn sole(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return id;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BLOCK && list_len(in ast, e.a) == 0 && e.b != none() {
+        e.b
+    } else {
+        id
+    }
+}
+
+// The expression a block evaluates first, or `id` itself.
+fn first_value(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return id;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_BLOCK {
+        return id;
+    }
+    if list_len(in ast, e.a) == 0 {
+        e.b
+    } else {
+        stmt_at(in ast, list_at(in ast, e.a, 0)).value
+    }
+}
+
+fn none_value(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_NAME {
+        return spelled(in ast, e.a, in NONE_PATH);
+    }
+    if e.kind != EX_CALL || list_len(in ast, e.c) != 0 {
+        return false;
+    }
+    let callee = expr_at(in ast, e.a);
+    callee.kind == EX_NAME && spelled(in ast, callee.a, in NONE_PATH)
+}
+
+fn call_checks(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let count = arity(in ast, e);
+    if count == 0 {
+        return;
+    }
+    let first = operand(in ast, e, 0);
+    if count == 1 {
+        let symbol = called(in ast, e);
+        if symbol != none()
+            && names_item(in ast, symbol, in "is_empty")
+            && constant(in ast, first)
+        {
+            report(inout r#out, TautologyCheck::ConstIsEmpty, fi, e);
+        }
+    } else if count == 2 {
+        let second = operand(in ast, e, 1);
+        let symbol = called(in ast, e);
+        if symbol != none()
+            && names_item(in ast, symbol, in "zip")
+            && (none_value(in ast, first) || none_value(in ast, second))
+        {
+            report(inout r#out, TautologyCheck::OptionZipNone, fi, e);
+        }
+        if from_stream(in ast, e, in "skip") && constant_of(in ast, second) == Option::Some(0) {
+            report(inout r#out, TautologyCheck::IterSkipZero, fi, e);
+        }
+    }
+}
+
+// A string or array literal, or the bytes of one.
+fn constant(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_LITERAL {
+        return lit_at(in ast, e.a).kind == LIT_STRING;
+    }
+    if e.kind == EX_CALL && applies(in ast, id, in "as_bytes", 1) {
+        return constant(in ast, operand(in ast, e, 0));
+    }
+    e.kind == EX_TUPLE && e.b == ARRAY_LITERAL
+}
+
+// Calls that drain a stream which never ends, written in the call or held in
+// a local.
+fn endless_drains(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut endless = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in ast, false);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let block = expr_at(in ast, id);
+        if block.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, block.a) {
+            let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+            if stmt.kind != STMT_LET || !counts_forever(in ast, stmt.value) {
+                continue;
+            }
+            let pattern = pat_at(in ast, stmt.pat);
+            if pattern.kind == PAT_BIND {
+                endless.push(pattern.a);
+            }
+        }
+    }
+    let mut calls = expression_walk(in ast, false);
+    calls.start(f.body);
+    while let Option::Some(id) = calls.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_CALL || arity(in ast, e) == 0 || !drains(in ast, e) {
+            continue;
+        }
+        let source = operand(in ast, e, 0);
+        if counts_forever(in ast, source) || held(in ast, in endless, source) {
+            report(inout r#out, TautologyCheck::InfiniteIter, fi, e);
+        }
+    }
+}
+
+// Whether the call reads a stream to its end.
+fn drains(in ast: Ast, call: ExprNode) -> bool {
+    from_stream(in ast, call, in "collect_seq")
+        || from_stream(in ast, call, in "count")
+        || from_stream(in ast, call, in "last")
+        || from_stream(in ast, call, in "fold")
+        || from_stream(in ast, call, in "for_each")
+        || from_stream(in ast, call, in "sum_i64")
+}
+
+fn counts_forever(in ast: Ast, id: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    e.kind == EX_CALL && from_stream(in ast, e, in "counter")
+}
+
+fn held(in ast: Ast, in names: ChunkSeq[u32], id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_NAME {
+        return false;
+    }
+    let wanted = lint_name_bytes(in ast, e.a);
+    for name in names.as_slice() {
+        if lint_name_bytes(in ast, name).as_slice().eq(in wanted.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// `a - b < EPSILON`, which also holds when `a` is far below `b`.
+fn float_distance(in ast: Ast, e: ExprNode) -> bool {
+    let less = spelled(in ast, e.a, in "<") || spelled(in ast, e.a, in "<=");
+    if !less {
+        return false;
+    }
+    let distance = expr_at(in ast, sole(in ast, e.b));
+    let bound = expr_at(in ast, e.c);
+    if distance.kind != EX_BINARY || !spelled(in ast, distance.a, in "-") || bound.kind != EX_NAME {
+        return false;
+    }
+    let name = lint_name_bytes(in ast, bound.a);
+    contains_text(in name.as_slice(), in EPSILON_NAME)
+}
+
+// `a -b`, `x =-1` and `a &&!b`: a unary operator written against the binary
+// operator before it.
+fn glued_unary(in ast: Ast, in bytes: Slice[u8], e: ExprNode) -> bool {
+    let value = expr_at(in ast, e.c);
+    let start = widen_u64(value.start);
+    let first = at(in bytes, start);
+    if first != MINUS && first != BANG && first != TILDE {
+        return false;
+    }
+    if start == 0 {
+        return false;
+    }
+    let left = widen_u64(expr_at(in ast, e.b).end);
+    let previous = at(in bytes, start -% 1);
+    if blank(previous) || previous == OPEN_PAREN || start <= left {
+        return false;
+    }
+    let mut operator = start;
+    while operator > left && !blank(at(in bytes, operator -% 1)) {
+        operator = operator -% 1;
+    }
+    operator > left && operator < start
+}
+
+// `[a, b -c]`: a comma missing before what reads as a signed element.
+fn missing_commas(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..list_len(in ast, e.a) {
+        let element = expr_at(in ast, list_at(in ast, e.a, i));
+        if element.kind != EX_BINARY {
+            continue;
+        }
+        let right = widen_u64(expr_at(in ast, element.c).start);
+        let mut op = widen_u64(expr_at(in ast, element.b).end);
+        while op < right && (blank(at(in bytes, op)) || at(in bytes, op) == CLOSE_PAREN) {
+            op = op +% 1;
+        }
+        let sign = at(in bytes, op);
+        if (sign == MINUS || sign == ASTERISK || sign == AMPERSAND)
+            && op > 0
+            && blank(at(in bytes, op -% 1))
+            && op +% 1 == right
+        {
+            report(inout r#out, TautologyCheck::PossibleMissingComma, fi, element);
+        }
+    }
+}
+
+// A string literal with `\0` followed by an octal digit, which is a NUL byte
+// and a digit rather than one byte written in octal.
+fn octal_escape(in ast: Ast, in bytes: Slice[u8], e: ExprNode) -> bool {
+    if lit_at(in ast, e.a).kind != LIT_STRING || at(in bytes, widen_u64(e.start)) != QUOTE {
+        return false;
+    }
+    let end = widen_u64(e.end);
+    let mut i = widen_u64(e.start) +% 1;
+    while i < end {
+        if at(in bytes, i) != BACKSLASH {
+            i = i +% 1;
+            continue;
+        }
+        let digit = at(in bytes, i +% 2);
+        if at(in bytes, i +% 1) == DIGIT_0 && digit >= DIGIT_0 && digit <= DIGIT_7 {
+            return true;
+        }
+        i = i +% 2;
+    }
+    false
+}
+
+fn if_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if saturated_to_zero(in ast, in world, e) {
+        report(inout r#out, TautologyCheck::InvertedSaturatingSub, fi, expr_at(in ast, e.b));
+    }
+    unwraps_nothing(in ast, e, fi, inout r#out);
+}
+
+// `if a > b { b.saturating_sub(a) }`, which is always 0 for unsigned values.
+fn saturated_to_zero(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
+    let condition = expr_at(in ast, e.a);
+    if condition.kind != EX_BINARY {
+        return false;
+    }
+    let above = spelled(in ast, condition.a, in ">") || spelled(in ast, condition.a, in ">=");
+    let below = spelled(in ast, condition.a, in "<") || spelled(in ast, condition.a, in "<=");
+    if !above && !below {
+        return false;
+    }
+    let larger = if above { condition.b } else { condition.c };
+    let smaller = if above { condition.c } else { condition.b };
+    let value = sole(in ast, e.b);
+    let plain = applies(in ast, value, in "saturating_sub", 2)
+        && (unsigned_place(in ast, in world, larger) || unsigned_place(in ast, in world, smaller));
+    let unsigned = plain
+        || applies(in ast, value, in "saturating_sub_u8", 2)
+        || applies(in ast, value, in "saturating_sub_u16", 2)
+        || applies(in ast, value, in "saturating_sub_u32", 2)
+        || applies(in ast, value, in "saturating_sub_u64", 2);
+    if !unsigned {
+        return false;
+    }
+    let call = expr_at(in ast, value);
+    same_pure_tree(in ast, operand(in ast, call, 0), smaller)
+        && same_pure_tree(in ast, operand(in ast, call, 1), larger)
+}
+
+// `unwrap(x)` first in the branch that runs only when `x` is `None`.
+fn unwraps_nothing(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut condition = expr_at(in ast, e.a);
+    let mut negated = false;
+    if condition.kind == EX_UNARY && spelled(in ast, condition.a, in "!") {
+        condition = expr_at(in ast, condition.b);
+        negated = true;
+    }
+    if condition.kind != EX_CALL || arity(in ast, condition) != 1 {
+        return;
+    }
+    let symbol = called(in ast, condition);
+    if symbol == none() {
+        return;
+    }
+    let is_none = names_item(in ast, symbol, in "is_none");
+    if !is_none && !names_item(in ast, symbol, in "is_some") {
+        return;
+    }
+    let branch = if is_none != negated { e.b } else { e.c };
+    let value = first_value(in ast, branch);
+    if !applies(in ast, value, in "unwrap", 1) {
+        return;
+    }
+    let call = expr_at(in ast, value);
+    if same_pure_tree(in ast, operand(in ast, call, 0), operand(in ast, condition, 0)) {
+        report(inout r#out, TautologyCheck::PanickingUnwrap, fi, call);
+    }
+}
+
+// `if a {} if b {}` on one line, which reads as `else if`.
+fn joined_ifs(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = list_len(in ast, e.a);
+    for i in 0..count {
+        let first = expr_at(in ast, stmt_at(in ast, list_at(in ast, e.a, i)).value);
+        if first.kind != EX_IF || first.c != none() {
+            continue;
+        }
+        let next_id = if i +% 1 < count {
+            stmt_at(in ast, list_at(in ast, e.a, i +% 1)).value
+        } else {
+            e.b
+        };
+        if next_id == none() {
+            continue;
+        }
+        let next = expr_at(in ast, next_id);
+        if next.kind == EX_IF
+            && written_if(in tokens, first)
+            && written_if(in tokens, next)
+            && one_line(in bytes, widen_u64(first.end), widen_u64(next.start))
+        {
+            report(inout r#out, TautologyCheck::PossibleMissingElse, fi, next);
+        }
+    }
+}
+
+fn written_if(in tokens: Tokens, e: ExprNode) -> bool {
+    token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_if()
+}
+
+// Whether only spaces on one line, or nothing, lie between the two offsets.
+fn one_line(in bytes: Slice[u8], from: u64, to: u64) -> bool {
+    if from > to {
+        return false;
+    }
+    for i in from..to {
+        if at(in bytes, i) != SPACE && at(in bytes, i) != TAB {
+            return false;
+        }
+    }
+    true
+}
+
+// `for i in 0..s.char_count()` with `i` used as a byte offset into `s`.
+fn for_checks(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let range = expr_at(in ast, e.b);
+    if range.kind != EX_RANGE {
+        return;
+    }
+    if range.c == RANGE_EXCLUSIVE
+        && almost_complete(in bytes, expr_at(in ast, range.a), expr_at(in ast, range.b))
+    {
+        report(inout r#out, TautologyCheck::AlmostCompleteRange, fi, range);
+    }
+    let end = sole(in ast, range.b);
+    if !applies(in ast, end, in "char_count", 1) {
+        return;
+    }
+    let pattern = pat_at(in ast, e.a);
+    if pattern.kind != PAT_BIND {
+        return;
+    }
+    let text = operand(in ast, expr_at(in ast, end), 0);
+    let mut walk = expression_walk(in ast, false);
+    walk.start(e.c);
+    while let Option::Some(id) = walk.next(in ast) {
+        let inner = expr_at(in ast, id);
+        if byte_offset_use(in ast, inner, text, pattern.a) {
+            report(inout r#out, TautologyCheck::CharIndicesAsByteIndices, fi, inner);
+        }
+    }
+}
+
+// Whether `e` reads `text` at the byte offset held by `name`.
+fn byte_offset_use(in ast: Ast, e: ExprNode, text: u32, name: u32) -> bool {
+    let mut base = none();
+    let mut offset = none();
+    if e.kind == EX_INDEX {
+        base = e.a;
+        offset = e.b;
+    } else if e.kind == EX_CALL && arity(in ast, e) == 2 {
+        let symbol = called(in ast, e);
+        if symbol != none()
+            && (names_item(in ast, symbol, in "char_at")
+                || names_item(in ast, symbol, in "next_char")
+                || names_item(in ast, symbol, in "is_char_boundary"))
+        {
+            base = operand(in ast, e, 0);
+            offset = operand(in ast, e, 1);
+        }
+    }
+    if offset == none() || !same_pure_tree(in ast, base, text) {
+        return false;
+    }
+    let index = expr_at(in ast, offset);
+    index.kind == EX_NAME
+        && lint_name_bytes(in ast, index.a)
+            .as_slice()
+            .eq(in lint_name_bytes(in ast, name).as_slice())
+}
+
+// The character of a `'c'` or `b'c'` literal written at `from`, or 0.
+fn quoted(in bytes: Slice[u8], from: u64) -> u8 {
+    let start = if at(in bytes, from) == LOWER_B {
+        from +% 1
+    } else {
+        from
+    };
+    if at(in bytes, start) != APOSTROPHE || at(in bytes, start +% 2) != APOSTROPHE {
+        return 0;
+    }
+    at(in bytes, start +% 1)
+}
+
+// An exclusive range that stops one short of a whole alphabet or digit set.
+fn almost_complete(in bytes: Slice[u8], first: ExprNode, last: ExprNode) -> bool {
+    complete_set(in bytes, widen_u64(first.start), widen_u64(last.start))
+}
+
+fn complete_set(in bytes: Slice[u8], first: u64, last: u64) -> bool {
+    let low = quoted(in bytes, first);
+    let high = quoted(in bytes, last);
+    (low == LOWER_A && high == LOWER_Z)
+        || (low == UPPER_A && high == UPPER_Z)
+        || (low == DIGIT_0 && high == DIGIT_9)
+}
+
+fn match_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let scrutinee = expr_at(in ast, e.a);
+    if scrutinee.kind == EX_BLOCK
+        && list_len(in ast, scrutinee.a) != 0
+        && token_kind(in tokens, token_at(in tokens, widen_u64(scrutinee.start))) == k_l_brace()
+    {
+        report(inout r#out, TautologyCheck::BlockScrutinee, fi, scrutinee);
+    }
+    for arm in 0..(list_len(in ast, e.b) / PAIR_WORDS) {
+        let pattern = list_at(in ast, e.b, arm *% PAIR_WORDS);
+        short_ranges(in ast, in bytes, pattern, fi, 0, inout r#out);
+    }
+}
+
+fn short_ranges(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    id: u32,
+    fi: u64,
+    depth: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if depth >= MAX_DEPTH || id == none() {
+        return;
+    }
+    let pattern = pat_at(in ast, id);
+    if pattern.kind == PAT_RANGE && pattern.c == RANGE_EXCLUSIVE {
+        let first = widen_u64(pat_at(in ast, pattern.a).start);
+        let last = widen_u64(pat_at(in ast, pattern.b).start);
+        if complete_set(in bytes, first, last) {
+            let code = check_id(CheckedRule::Tautology, TautologyCheck::AlmostCompleteRange);
+            let end = widen_u64(pattern.end);
+            add_finding(inout r#out, code, fi, widen_u64(pattern.start), end, 0);
+        }
+    } else if pattern.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in ast, pattern.b) / PAIR_WORDS) {
+            let inner = list_at(in ast, pattern.b, i *% PAIR_WORDS +% PAIR_VALUE);
+            short_ranges(in ast, in bytes, inner, fi, depth +% 1, inout r#out);
+        }
+    }
+}
+
+// `let x = x;` where no `let mut x` or `inout x` is there to freeze.
+fn redundant_locals(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let block = expr_at(in ast, id);
+        if block.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, block.a) {
+            let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+            if stmt.kind != STMT_LET || stmt.mutable || stmt.value == none() {
+                continue;
+            }
+            if stmt.ty != none() && type_at(in ast, stmt.ty).kind != TYPE_INFER {
+                continue;
+            }
+            let pattern = pat_at(in ast, stmt.pat);
+            let value = expr_at(in ast, stmt.value);
+            if pattern.kind != PAT_BIND || value.kind != EX_NAME || pattern.start >= pattern.end {
+                continue;
+            }
+            let name = lint_name_bytes(in ast, pattern.a);
+            if !name.as_slice().eq(in lint_name_bytes(in ast, value.a).as_slice()) {
+                continue;
+            }
+            if !changeable(in ast, f, in name.as_slice()) {
+                report(inout r#out, TautologyCheck::RedundantLocals, fi, value);
+            }
+        }
+    }
+}
+
+// Whether the function declares `name` as something it can write.
+fn changeable(in ast: Ast, f: FnNode, in name: Slice[u8]) -> bool {
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(p) = ast.params
+            .get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+        {
+            if p.pass != 0 && lint_name_bytes(in ast, p.name).as_slice().eq(in name) {
+                return true;
+            }
+        }
+    }
+    let mut walk = expression_walk(in ast, false);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let block = expr_at(in ast, id);
+        if block.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, block.a) {
+            let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+            if stmt.kind == STMT_LET && stmt.mutable {
+                let pattern = pat_at(in ast, stmt.pat);
+                if pattern.kind == PAT_BIND
+                    && lint_name_bytes(in ast, pattern.a).as_slice().eq(in name)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether evaluating `id` always calls the function `name` again before it can
+// take another path.
+fn recurses(in ast: Ast, id: u32, name: u32, method: bool, depth: u64) -> bool {
+    if id == none() || depth >= MAX_DEPTH {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    let deeper = depth +% 1;
+    if e.kind == EX_BLOCK {
+        recurses(in ast, first_value(in ast, id), name, method, deeper)
+    } else if e.kind == EX_CALL {
+        calls_itself(in ast, e, name, method)
+            || (list_len(in ast, e.c) != 0
+                && recurses(in ast, call_argument(in ast, e, 0), name, method, deeper))
+    } else if e.kind == EX_BINARY {
+        recurses(in ast, e.b, name, method, deeper)
+            || (!spelled(in ast, e.a, in "&&")
+                && !spelled(in ast, e.a, in "||")
+                && recurses(in ast, e.c, name, method, deeper))
+    } else if e.kind == EX_UNARY {
+        recurses(in ast, e.b, name, method, deeper)
+    } else if e.kind == EX_ASSIGN {
+        recurses(in ast, e.c, name, method, deeper)
+    } else if e.kind == EX_IF || e.kind == EX_MATCH || e.kind == EX_TRY || e.kind == EX_FIELD {
+        recurses(in ast, e.a, name, method, deeper)
+    } else {
+        false
+    }
+}
+
+// `name(..)` in a function, `self.name(..)` in a method.
+fn calls_itself(in ast: Ast, call: ExprNode, name: u32, method: bool) -> bool {
+    let callee = expr_at(in ast, call.a);
+    let wanted = lint_name_bytes(in ast, name);
+    if !method {
+        return callee.kind == EX_NAME
+            && lint_name_bytes(in ast, callee.a).as_slice().eq(in wanted.as_slice());
+    }
+    if callee.kind != EX_FIELD
+        || !lint_name_bytes(in ast, callee.b).as_slice().eq(in wanted.as_slice())
+    {
+        return false;
+    }
+    let receiver = expr_at(in ast, callee.a);
+    receiver.kind == EX_NAME && spelled(in ast, receiver.a, in SELF_NAME)
+}
+
+// A method named after one field that returns another.
+fn misnamed_getter(in ast: Ast, in adts: ChunkSeq[AdtNode], f: FnNode, owner: u32) -> bool {
+    if list_len(in ast, f.params) != 1 {
+        return false;
+    }
+    let value = expr_at(in ast, sole(in ast, f.body));
+    if value.kind != EX_FIELD {
+        return false;
+    }
+    let receiver = expr_at(in ast, value.a);
+    if receiver.kind != EX_NAME || !spelled(in ast, receiver.a, in SELF_NAME) {
+        return false;
+    }
+    let method = lint_name_bytes(in ast, f.name);
+    let read = lint_name_bytes(in ast, value.b);
+    if method.as_slice().eq(in read.as_slice()) {
+        return false;
+    }
+    has_field(in ast, in adts, owner, in method.as_slice())
+        && has_field(in ast, in adts, owner, in read.as_slice())
+}
+
+// Whether the struct `owner` declares a field called `name`.
+fn has_field(in ast: Ast, in adts: ChunkSeq[AdtNode], owner: u32, in name: Slice[u8]) -> bool {
+    let wanted = lint_name_bytes(in ast, owner);
+    for adt in adts.as_slice() {
+        if adt.is_enum || !lint_name_bytes(in ast, adt.name).as_slice().eq(in wanted.as_slice()) {
+            continue;
+        }
+        let Option::Some(only) = ast.variants
+            .get(idx_from_raw[VariantNode](list_at(in ast, adt.variants, 0))) else {
+            continue;
+        };
+        for i in 0..list_len(in ast, only.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in ast, only.fields, i));
+            if let Option::Some(field) = ast.fields.get(id) {
+                if lint_name_bytes(in ast, field.name).as_slice().eq(in name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The layout and array-repeat checks, over the tokens of one body.
+fn token_checks(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    from: u64,
+    to: u64,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut i = token_at(in tokens, from);
+    while i < tokens.start.len() && tokens_start(in tokens, i) < to {
+        let kind = token_kind(in tokens, i);
+        if kind == k_else() {
+            split_else(in tokens, in bytes, i, fi, inout r#out);
+        } else if kind == k_l_bracket() {
+            repeated_array(in tokens, in bytes, i, fi, inout r#out);
+        }
+        i = i +% 1;
+    }
+}
+
+// `else` with its block or `if` on a later line.
+fn split_else(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at_else: u64,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let next = after(in tokens, at_else);
+    let kind = token_kind(in tokens, next);
+    if kind != k_l_brace() && kind != k_if() {
+        return;
+    }
+    let from = tokens_start(in tokens, at_else);
+    let to = tokens_start(in tokens, next);
+    let mut broken = false;
+    for i in from..to {
+        if at(in bytes, i) == SLASH {
+            return;
+        }
+        broken = broken || at(in bytes, i) == NEWLINE;
+    }
+    if broken {
+        let code = check_id(CheckedRule::Tautology, TautologyCheck::SuspiciousElseFormatting);
+        add_finding(inout r#out, code, fi, from, to +% 1, 0);
+    }
+}
+
+fn opening(k: u8) -> bool {
+    k == k_l_paren() || k == k_l_bracket() || k == k_l_brace()
+}
+
+fn closing(k: u8) -> bool {
+    k == k_r_paren() || k == k_r_bracket() || k == k_r_brace()
+}
+
+// `[value; 0]` with a value that calls something, which is evaluated and
+// then dropped.
+fn repeated_array(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    open: u64,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut depth: u64 = 0;
+    let mut semi = NOT_FOUND;
+    let mut calls = false;
+    let mut i = open;
+    while i < tokens.start.len() {
+        let kind = token_kind(in tokens, i);
+        if opening(kind) {
+            if kind == k_l_paren() && semi == NOT_FOUND && i > open +% 1 {
+                calls = true;
+            }
+            depth = depth +% 1;
+        } else if closing(kind) {
+            depth = depth -% 1;
+            if depth == 0 {
+                break;
+            }
+        } else if kind == k_semi() && depth == 1 && semi == NOT_FOUND {
+            semi = i;
+        }
+        i = i +% 1;
+    }
+    if semi == NOT_FOUND || !calls {
+        return;
+    }
+    let length = after(in tokens, semi);
+    let zero = token_kind(in tokens, length) == k_int()
+        && at(in bytes, tokens_start(in tokens, length)) == DIGIT_0
+        && after(in tokens, length) == i;
+    let from = tokens_start(in tokens, open);
+    if !zero {
+        return;
+    }
+    let code = check_id(CheckedRule::Tautology, TautologyCheck::ZeroRepeatSideEffects);
+    add_finding(inout r#out, code, fi, from, tokens_start(in tokens, i) +% 1, 0);
+}
+
+fn starts(in bytes: Slice[u8], from: u64, in text: Str) -> bool {
+    let wanted = text.as_bytes();
+    for i in 0..wanted.len() {
+        if bytes.try_get(from +% i) != wanted.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
