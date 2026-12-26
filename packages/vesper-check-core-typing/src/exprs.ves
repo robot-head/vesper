@@ -179,12 +179,15 @@ use self::report::{
     bound_error,
     ctor_word,
     error,
+    error_if,
     escape_error,
     fail,
+    fail_if,
     help,
     literal_range,
     mismatch,
     reported,
+    untyped,
 };
 use self::tiled::{check_tiled_annotation, is_tiled_seq, tiled_method, tiled_path_call};
 use self::unhandled::{
@@ -864,6 +867,8 @@ pub struct Ck {
     method_candidates: ChunkSeq[u32],
     // Effect operations (`Eff::op`), by symbol, as indices into `fns`.
     op_by_name: ChunkSeq[u32],
+    // The names a pattern with an error left unbound or untyped.
+    lost_names: ChunkSeq[LostName],
     insts: ChunkSeq[Inst],
     inst_args: ChunkSeq[u32],
     // The function being checked (its `fns` index).
@@ -1265,6 +1270,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         method_ranges: method_range_rows_clone(in ck.method_ranges.as_slice()),
         method_candidates: copy_seq[u32](in ck.method_candidates),
         op_by_name: copy_seq[u32](in ck.op_by_name),
+        lost_names: copy_seq[LostName](in ck.lost_names),
         insts: inst_rows_clone(in ck.insts.as_slice()),
         inst_args: copy_seq[u32](in ck.inst_args),
         current: ck.current,
@@ -1750,6 +1756,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         method_ranges: ChunkSeq::new[MethodRange](),
         method_candidates: ChunkSeq::new[u32](),
         op_by_name: ChunkSeq::new[u32](),
+        lost_names: ChunkSeq::new[LostName](),
         insts: ChunkSeq::new[Inst](),
         inst_args: ChunkSeq::new[u32](),
         current: NONE32,
@@ -4391,8 +4398,42 @@ fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         ck.skip = true;
         return hole;
     }
-    fail(inout ck, "E0201 unknown name '$e'", w(e), 0, 0, ex.start, ex.end);
+    let follows = lost(in ck, ex.x);
+    fail_if(inout ck, follows, "E0201 unknown name '$e'", w(e), 0, 0, ex.start, ex.end);
     hole
+}
+
+// A name a pattern of the function `function` could not bind to a type.
+copy struct LostName {
+    function: u32,
+    name: u32,
+}
+
+// Records the names under `pat`, which matched nothing: a later error about
+// one follows from the pattern's error.
+fn lose_names(inout ck: Ck, pat: Pat) {
+    for i in 0..w(pat.kid_count) {
+        let kid_id = ck.pats.kid(add(w(pat.kid_start), i));
+        let kid = ck.pats.pat(kid_id);
+        if kid.kind == P_BIND {
+            let function = ck.current;
+            let name = ck.patx(kid_id).name;
+            ck.lost_names.push(LostName { function, name });
+        } else {
+            lose_names(inout ck, kid);
+        }
+    }
+}
+
+fn lost(in ck: Ck, name: u32) -> bool {
+    for i in 0..ck.lost_names.len() {
+        if let Option::Some(item) = ck.lost_names.try_get(i) {
+            if item.function == ck.current && item.name == name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Whether a name is `self::..`, `super::..` or `@..`: a path only the
@@ -5142,7 +5183,8 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
             error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
             return hole;
         }
-        fail(inout ck, "E0202 unknown field in '$x'", w(e), 0, 0, ex.start, ex.end);
+        let follows = untyped(in ck, root_ty) || lost(in ck, root);
+        fail_if(inout ck, follows, "E0202 unknown field in '$x'", w(e), 0, 0, ex.start, ex.end);
         return hole;
     }
     // A field of an element `xs[i].f` borrows the element in place (an element
@@ -5182,7 +5224,8 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
             error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
             return hole;
         }
-        error(inout ck, "E0202 unknown field", ex.start, ex.end);
+        let follows = untyped(in ck, base_ty);
+        error_if(inout ck, follows, "E0202 unknown field", ex.start, ex.end);
         return hole;
     };
     if !borrowed && element_chain(in ck, e) && mode(in ck, field_ty) != TyMode::Copy {
@@ -5440,10 +5483,13 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                 ck.view_base_start = value_ex.start;
                 ck.view_base_end = value_ex.end;
             }
+            let errors_at_value = ck.errors;
             if value_ex.kind == E_CLOSURE && ck.pats.pat(stmt.pat).kind == P_BIND {
                 ck.bound_closure = value_ex.start;
             }
             let actual = expr_expected(inout ck, stmt.value, ann);
+            // A value that reported an error has its reason for having no type.
+            let value_failed = ck.errors != errors_at_value;
             ck.view_base_start = NONE64;
             ck.view_base_end = NONE64;
             if ck.skip {
@@ -5476,8 +5522,10 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                 open_literal_bindings(inout ck, stmt.pat, actual);
             }
             if unresolved(in ck.ctx.types, let_ty) {
-                error(
+                let follows = value_failed || untyped(in ck, actual);
+                error_if(
                     inout ck,
+                    follows,
                     "E0208 cannot infer an ownership-relevant type; add a type annotation",
                     value_ex.start,
                     value_ex.end,
@@ -5492,8 +5540,10 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                 stmt.pat,
                 let_ty,
             ) {
-                error(
+                let follows = untyped(in ck, let_ty);
+                error_if(
                     inout ck,
+                    follows,
                     "E0210 let pattern must be irrefutable; use match",
                     pat_extra.start,
                     pat_extra.end,
@@ -5954,7 +6004,15 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
                 );
             }
         } else {
-            error(inout ck, "E0211 tuple pattern requires tuple type", extra.start, extra.end);
+            let follows = untyped(in ck, ty);
+            error_if(
+                inout ck,
+                follows,
+                "E0211 tuple pattern requires tuple type",
+                extra.start,
+                extra.end,
+            );
+            lose_names(inout ck, pat);
         }
         return;
     }
@@ -5981,6 +6039,7 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
             extra.start,
             extra.end,
         );
+        lose_names(inout ck, pat);
         return;
     };
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
@@ -6007,12 +6066,17 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
             vars.set(u32_at(in generics, i), item(in ck.ctx.types, add(w(ty_node.a), i)));
         }
     } else {
-        error(
+        let follows = untyped(in ck, ty);
+        error_if(
             inout ck,
+            follows,
             "E0211 constructor pattern requires an algebraic data type",
             extra.start,
             extra.end,
         );
+        if follows {
+            lose_names(inout ck, pat);
+        }
     }
     let mut seen: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..w(pat.kid_count) {
@@ -6579,6 +6643,22 @@ fn borrowed_scrutinee(in ck: Ck, e: u32, ty: u32) -> bool {
     mode(in ck, ty) != TyMode::Copy
 }
 
+// Whether one of the patterns `pats` names no constructor.
+fn has_unknown_constructor(in ck: Ck, in pats: ChunkSeq[u32]) -> bool {
+    for i in 0..pats.len() {
+        let pat = ck.pats.pat(u32_at(in pats, i));
+        if pat.kind != P_CTOR {
+            continue;
+        }
+        let extra = ck.patx(u32_at(in pats, i));
+        if let Option::Some(_) = ctor_of(in ck, extra.qualifier, pat.name) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 // Whether one of the patterns `pats` is a constructor of a type other than
 // the named type `ty`.
 fn matches_another_type(in ck: Ck, in pats: ChunkSeq[u32], ty: u32) -> bool {
@@ -6657,8 +6737,10 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             scrutinee_ty,
         )
     {
-        error(
+        let follows = untyped(in ck, scrutinee_ty) || has_unknown_constructor(in ck, in arm_pats);
+        error_if(
             inout ck,
+            follows,
             "E0212 non-exhaustive match; cover every variant and payload or add a wildcard",
             ex.start,
             ex.end,
@@ -9317,16 +9399,19 @@ fn for_body_text(inout ck: Ck, ex: Ex, element: u32, form: u64) -> u32 {
         ex.y,
         element,
     ) {
+        let follows = untyped(in ck, element);
         if form != LoopForm::SequenceLoop {
-            error(
+            error_if(
                 inout ck,
+                follows,
                 "E0210 'for' pattern must be irrefutable",
                 pat_extra.start,
                 pat_extra.end,
             );
         } else {
-            error(
+            error_if(
                 inout ck,
+                follows,
                 "E0210 let pattern must be irrefutable; use match",
                 pat_extra.start,
                 pat_extra.end,
@@ -10013,7 +10098,8 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if node.kind != TyKind::Fn {
         if t == hole {
             // An inference hole prints as `_` (a field of no known type).
-            error(inout ck, "E0206 _ is not callable", ex.start, ex.end);
+            let follows = untyped(in ck, t);
+            error_if(inout ck, follows, "E0206 _ is not callable", ex.start, ex.end);
         } else {
             fail(inout ck, "E0206 $t is not callable", w(t), 0, 0, ex.start, ex.end);
         }
@@ -10574,7 +10660,8 @@ fn untyped_call(inout ck: Ck, e: u32, ex: Ex) -> u32 {
 
 fn not_callable(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let hole = drop_call(inout ck, e, ex);
-    error(inout ck, "E0206 _ is not callable", ex.start, ex.end);
+    let follows = untyped(in ck, hole);
+    error_if(inout ck, follows, "E0206 _ is not callable", ex.start, ex.end);
     hole
 }
 

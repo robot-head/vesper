@@ -496,6 +496,8 @@ const STREAM_PAYLOAD_WORD: u64 = 1;
 // Row tags of core typing's text (`D code start end message`, `L start
 // end label`, `N help`, `S start end`).
 const ROW_DIAGNOSTIC: u8 = 68;
+// `Q code start end message`: a diagnostic that follows from an earlier one.
+const ROW_FOLLOW_ON: u8 = 81;
 const ROW_RELATED: u8 = 76;
 const ROW_HELP: u8 = 78;
 const ROW_SKIPPED: u8 = 83;
@@ -792,6 +794,8 @@ copy struct Diag {
     has_help: bool,
     help_a: u64,
     help_b: u64,
+    // Follows from an earlier row (`ROW_FOLLOW_ON`): left out of the report.
+    follow_on: bool,
 }
 
 // A related label: its span and its text (`text[a..b]`).
@@ -897,6 +901,7 @@ fn no_diag() -> Diag {
         has_help: false,
         help_a: 0,
         help_b: 0,
+        follow_on: false,
     }
 }
 
@@ -1013,6 +1018,7 @@ fn finished_diag(
         has_help: false,
         help_a: 0,
         help_b: 0,
+        follow_on: false,
     }
 }
 
@@ -1055,6 +1061,18 @@ fn deduplicated(in d: Diags) -> ChunkSeq[Diag] {
         }
     }
     kept
+}
+
+// The rows that do not follow from an earlier one.
+fn without_follow_ons(in rows: Slice[Diag]) -> ChunkSeq[Diag] {
+    let mut told: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+    for i in 0..rows.len() {
+        let row = diag_at(in rows, i);
+        if !row.follow_on {
+            told.push(row);
+        }
+    }
+    told
 }
 
 // Whether every finding is a use of a moved place or a move through a
@@ -1448,7 +1466,7 @@ fn typing_rows(
             });
         } else if tag == ROW_UNHANDLED {
             d.unhandled = true;
-        } else if tag == ROW_DIAGNOSTIC {
+        } else if tag == ROW_DIAGNOSTIC || tag == ROW_FOLLOW_ON {
             if open {
                 d.rows.push(pending);
                 open = false;
@@ -1473,6 +1491,7 @@ fn typing_rows(
                 start,
                 end,
             );
+            pending.follow_on = tag == ROW_FOLLOW_ON;
             open = true;
         } else if tag == ROW_RELATED && open {
             let (start, past_start) = number_at(in text, body);
@@ -8878,6 +8897,11 @@ fn finish_rows(
     }
     let kept = deduplicated(in d);
     d.rows = kept;
+    let told = without_follow_ons(in d.rows.as_slice());
+    // A report is never left empty by what it leaves out.
+    if !told.is_empty() {
+        d.rows = told;
+    }
     // `check::check`: `use` imports resolve only through the package
     // loader (after `finish_check`, so never dropped as duplicates).
     for i in 0..a.m_uses.len() {
