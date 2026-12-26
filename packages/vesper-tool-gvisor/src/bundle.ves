@@ -2,7 +2,9 @@
 // and the program's arguments, environment and limits.
 use @vesper/tool-kit::{json_string, push_decimal, same};
 
-const DOT: u8 = 46;
+// The parts of a path that name its directory and the one above.
+const CURRENT: Str = ".";
+const PARENT: Str = "..";
 const SLASH: u8 = 47;
 const COMMA: u8 = 44;
 
@@ -40,12 +42,12 @@ fn strings(inout r#out: ChunkSeq[u8], in values: Slice[ChunkSeq[u8]]) {
     push(inout r#out, "]");
 }
 
-fn bound(inout r#out: ChunkSeq[u8], in mount: Mount) {
+fn bound(inout r#out: ChunkSeq[u8], in mount: Mount, writing: bool) {
     push(inout r#out, ",{\"type\":\"bind\",\"destination\":");
     json_string(inout r#out, in mount.path.as_slice());
     push(inout r#out, ",\"source\":");
     json_string(inout r#out, in mount.source.as_slice());
-    if mount.writing {
+    if writing {
         push(inout r#out, ",\"options\":[\"bind\",\"rw\"]}");
     } else {
         push(inout r#out, ",\"options\":[\"bind\",\"ro\"]}");
@@ -62,9 +64,21 @@ fn limit(inout r#out: ChunkSeq[u8], in kind: Str, value: u64) {
     push(inout r#out, "}");
 }
 
+// Whether `mount` may be written: a grant to write covers everything under what
+// it names, whatever else names a part of that to read.
+fn writable(in mounts: Slice[Mount], in mount: Mount) -> bool {
+    for i in 0..mounts.len() {
+        if let Option::Some(grant) = mounts.try_get(i) {
+            if grant.writing && within(in mount.source.as_slice(), in grant.source.as_slice()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // The bundle's `config.json`. Mounts are made shortest path first, so that one
-// under another stays visible; of two at one path the later, a writable one,
-// is what the program sees.
+// under another stays visible.
 pub fn config(in bundle: Bundle) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     push(inout r#out, "{\"ociVersion\":\"1.0.0\",\"root\":{\"path\":\"rootfs\",\"readonly\":true}");
@@ -86,7 +100,8 @@ pub fn config(in bundle: Bundle) -> ChunkSeq[u8] {
         for i in 0..bundle.mounts.len() {
             if let Option::Some(mount) = bundle.mounts.try_get(i) {
                 if mount.path.len() == length {
-                    bound(inout r#out, in mount);
+                    let writing = writable(in bundle.mounts.as_slice(), in mount);
+                    bound(inout r#out, in mount, writing);
                 }
             }
         }
@@ -109,34 +124,48 @@ pub fn config(in bundle: Bundle) -> ChunkSeq[u8] {
 }
 
 // Whether `path` is `directory` or under it.
-fn within(in path: Slice[u8], in directory: Str) -> bool {
-    let wanted = directory.as_bytes();
-    if path.len() < wanted.len() || !same(in path[0..wanted.len()], in wanted) {
+fn within(in path: Slice[u8], in directory: Slice[u8]) -> bool {
+    let length = directory.len();
+    if length == 0 || path.len() < length || !same(in path[0..length], in directory) {
         return false;
     }
-    path.len() == wanted.len() || path.try_get(wanted.len()) == Option::Some(SLASH)
+    path.len() == length
+        || directory.try_get(length -% 1) == Option::Some(SLASH)
+        || path.try_get(length) == Option::Some(SLASH)
 }
 
 // Whether the sandbox provides `path` itself, so the host's is not bound.
 pub fn provided(in path: Slice[u8]) -> bool {
-    within(in path, "/proc") || within(in path, "/sys") || within(in path, "/dev")
+    within(in path, "/proc".as_bytes())
+        || within(in path, "/sys".as_bytes())
+        || within(in path, "/dev".as_bytes())
 }
 
-// Whether `path` has a `.` or `..` part, which a destination must not.
-pub fn indirect(in path: Slice[u8]) -> bool {
+// The absolute path `path` without its empty and `.` parts, and with each `..`
+// taking away the part before it, as a destination must be written.
+pub fn normalized(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
     let mut start: u64 = 0;
     for i in 0..path.len() +% 1 {
         if i == path.len() || path.try_get(i) == Option::Some(SLASH) {
-            let length = i -% start;
-            let dots = length > 0
-                && length < 3
-                && path.try_get(start) == Option::Some(DOT)
-                && path.try_get(i -% 1) == Option::Some(DOT);
-            if dots {
-                return true;
+            let part = path[start..i];
+            if same(in part, in PARENT.as_bytes()) {
+                let mut kept: u64 = 0;
+                for at in 0..r#out.len() {
+                    if r#out.try_get(at) == Option::Some(SLASH) {
+                        kept = at;
+                    }
+                }
+                r#out.truncate(kept);
+            } else if !part.is_empty() && !same(in part, in CURRENT.as_bytes()) {
+                r#out.push(SLASH);
+                r#out.extend(in part);
             }
             start = i +% 1;
         }
     }
-    false
+    if r#out.is_empty() {
+        r#out.push(SLASH);
+    }
+    r#out
 }

@@ -9,13 +9,13 @@
 // `runsc` is what `VESPER_RUNSC` names, or the one in `/usr/local/bin` or
 // `/usr/bin`. The status is PROGRAM's, or `EXIT_UNCONFINED` when it could not
 // be run in the sandbox: nothing runs outside it.
-use self::bundle::{Bundle, Mount, config, indirect, provided};
+use self::bundle::{Bundle, Mount, config, normalized, provided};
 use @vesper-std/env::{current_dir_bytes, var_bytes};
 use @vesper-std/fs::{
     IoError,
     canonicalize_path,
-    create_dir,
     create_dir_all_path,
+    create_dir_mode,
     is_dir_path,
     is_file_path,
     process_id,
@@ -51,6 +51,9 @@ const RUNSC_PACKAGED: Str = "/usr/bin/runsc";
 const TEMPORARY: Str = "TMPDIR";
 const TEMPORARY_DEFAULT: Str = "/tmp";
 const SCRATCH_PREFIX: Str = "/vesper-gvisor-";
+// The sandbox's `config.json` holds what the program is told, so its directory
+// is its owner's alone.
+const SCRATCH_MODE: u32 = 0o700;
 // How many names to try before giving up on a directory for the sandbox.
 const SCRATCH_ATTEMPTS: u64 = 1024;
 // `runsc`'s options: no root privileges needed, no network, the platform that
@@ -95,6 +98,17 @@ fn there(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     is_dir_path(in path) || is_file_path(in path)
 }
 
+// The file or directory `path` names, its symbolic links followed; empty when
+// there is none.
+fn resolved(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
 // Binds `given`, a path that exists, from `directory` when it is relative.
 // False when it cannot be.
 fn binds(
@@ -103,30 +117,24 @@ fn binds(
     in directory: Slice[u8],
     writing: bool,
 ) -> bool eff [Ffi[StdFs]] {
-    let mut path = ChunkSeq::new[u8]();
+    let mut full = ChunkSeq::new[u8]();
     if given.try_get(0) != Option::Some(SLASH) {
-        path.extend(in directory);
-        path.push(SLASH);
+        full.extend(in directory);
+        full.push(SLASH);
     }
-    path.extend(in given);
+    full.extend(in given);
+    let path = normalized(in full.as_slice());
     if provided(in path.as_slice()) {
         return true;
     }
-    if indirect(in path.as_slice()) {
+    let source = resolved(in full.as_slice());
+    // A `..` after a symbolic link leads elsewhere than the path without it.
+    let named = resolved(in path.as_slice());
+    if source.is_empty() || !same(in source.as_slice(), in named.as_slice()) {
         return false;
     }
-    let mut source = ChunkSeq::new[u8]();
-    let found = handle Fail[IoError] in {
-        source = canonicalize_path(in path.as_slice());
-        true
-    } with {
-        return v => v,
-        raise(_, _) => false,
-    };
-    if found {
-        mounts.push(Mount { path, source, writing });
-    }
-    found
+    mounts.push(Mount { path, source, writing });
+    true
 }
 
 // Fills `bundle` from the command line. False, with the reason told, when it
@@ -209,7 +217,7 @@ fn makes(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
         return false;
     };
     handle Fail[IoError] in {
-        create_dir(in name.as_str());
+        create_dir_mode(in name.as_str(), SCRATCH_MODE);
         true
     } with {
         return v => v,
