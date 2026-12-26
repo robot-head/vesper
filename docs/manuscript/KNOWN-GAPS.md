@@ -464,6 +464,11 @@ The manuscript's warnings do not implement these controls.
 
 ## Parts IV–VII: tools and libraries
 
+- The language server binds a generated preview to its schema input only when
+  the input sits under the `.ves` file's directory, at the path the adjacent
+  `.ves.map` sidecar records. It does not map that mount path through the
+  `Loom.toml` input mappings, so a preview whose input lies elsewhere has no
+  definition target (Section 11.10).
 - Lint autofix verification is proposed. `projection_narrowing_preserves_disjointness`
   does not establish that a production autofix meets its subset premise.
 - RDMA revocation and partition behavior, GPU backend fallbacks,

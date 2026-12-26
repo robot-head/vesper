@@ -15,9 +15,9 @@ use @vesper/lsp-features::default_index_limits;
 use @vesper/lsp-features::json::{put, put_range, put_string};
 use @vesper/lsp-features::nav::MAX_URI_BYTES;
 use @vesper/lsp-proof-run::source_documents::{Documents, text_by_uri};
+use @vesper/lsp::uri::{FILE_URI_PREFIX, percent_decoded, put_segment};
 use @vesper/span::{Position, Range};
 
-const FILE_URI_PREFIX: Str = "file://";
 const VES_EXT: Str = ".ves";
 const MAP_EXT: Str = ".map";
 const VSJM_MAGIC: Str = "VSJM\x01";
@@ -32,6 +32,8 @@ const VARINT_LAST_MAX: u8 = 1;
 const MAX_MAP_BYTES: u64 = 1048576;
 const MAX_SCHEMA_INPUT_BYTES: u64 = 1048576;
 const ASCII_SLASH: u8 = 47;
+const SAME_SEGMENT: Str = ".";
+const PARENT_SEGMENT: Str = "..";
 
 copy enum MapHeaderKind {
     JsonMapHeader,
@@ -341,32 +343,76 @@ fn module_from_ves_path(in ves_path: Slice[u8]) -> Option[String] {
     String::from_utf8(in ves_path[0..stem_end])
 }
 
-fn resolve_input_path(in ves_path: Slice[u8], in input_path: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs]] {
-    let mut direct = ChunkSeq::new[u8]();
-    direct.extend(in input_path);
-    if is_file_path(in direct.as_slice()) {
-        return direct;
-    }
-    let mut joined = ChunkSeq::new[u8]();
-    if let Option::Some(slash) = last_slash(in ves_path) {
-        joined.extend(in ves_path[0..slash]);
-    }
-    joined.push(ASCII_SLASH);
-    let rel_start = if !input_path.is_empty()
-        && input_path.try_get(0) == Option::Some(ASCII_SLASH)
-    {
-        1
-    } else {
-        0
+// The input a sidecar names, as a file path and a `file://` URI. A sidecar
+// records a mount path, which is a guest path and never grants access to the
+// host file of that name: it is looked up under the sidecar's directory only,
+// and a path that climbs out of it is refused.
+fn input_beside(
+    in uri: Slice[u8],
+    in ves_path: Slice[u8],
+    in mount_path: Slice[u8],
+    inout fs_path: ChunkSeq[u8],
+    inout input_uri: ChunkSeq[u8],
+) -> bool {
+    guard let Option::Some(uri_dir) = last_slash(in uri) else {
+        return false;
     };
-    joined.extend(in input_path[rel_start..input_path.len()]);
-    joined
+    guard let Option::Some(path_dir) = last_slash(in ves_path) else {
+        return false;
+    };
+    input_uri.extend(in uri[0..uri_dir]);
+    fs_path.extend(in ves_path[0..path_dir]);
+    let mut start: u64 = 0;
+    let mut named = false;
+    for i in 0..(mount_path.len() +% 1) {
+        if i < mount_path.len() && mount_path.try_get(i) != Option::Some(ASCII_SLASH) {
+            continue;
+        }
+        let segment = mount_path[start..i];
+        start = i +% 1;
+        if segment.is_empty() || segment.eq(in SAME_SEGMENT.as_bytes()) {
+            continue;
+        }
+        if segment.eq(in PARENT_SEGMENT.as_bytes()) {
+            return false;
+        }
+        fs_path.push(ASCII_SLASH);
+        fs_path.extend(in segment);
+        put_segment(inout input_uri, in segment);
+        named = true;
+    }
+    named
+}
+
+// Forget the view a `.ves` URI had, so that opening the file again reads its
+// sidecar and input afresh. Views and mounts share an index.
+fn retire_view(inout schema: SchemaViews, in uri: Slice[u8]) {
+    for i in 0..schema.views.len() {
+        let mut found = false;
+        if let Option::Some(view) = schema.views.try_get_mut(i) {
+            if view.uri.as_bytes().eq(in uri) {
+                view.uri = String::new();
+                view.module = String::new();
+                view.input_path = String::new();
+                view.input_uri = String::new();
+                view.input_text = String::new();
+                found = true;
+            }
+        }
+        if found {
+            if let Option::Some(mount) = schema.mounts.try_get_mut(i) {
+                mount.module = String::new();
+                mount.source = String::new();
+                mount.source_map = Option::None;
+            }
+        }
+    }
 }
 
 // Discover and register an adjacent `<file>.ves.map` sidecar when a `.ves`
-// file URI is opened in a live native session. Returns `false` without
-// mutating `schema` if no valid sidecar and input snapshot exist on disk.
+// file URI is opened in a live native session, replacing the view an earlier
+// open of that URI registered. Returns `false` and registers nothing if no
+// valid sidecar and input snapshot exist on disk.
 pub fn register_adjacent_schema_view(
     inout schema: SchemaViews,
     in uri: Slice[u8],
@@ -375,12 +421,15 @@ pub fn register_adjacent_schema_view(
     if uri.len() > MAX_URI_BYTES
         || !starts_with_bytes(in uri, in FILE_URI_PREFIX.as_bytes())
         || !ends_with_bytes(in uri, in VES_EXT.as_bytes())
-        || is_preview(in schema, in uri)
     {
         return false;
     }
+    retire_view(inout schema, in uri);
     let prefix_len = FILE_URI_PREFIX.len();
-    let ves_path = uri[prefix_len..uri.len()];
+    guard let Option::Some(decoded_path) = percent_decoded(in uri[prefix_len..uri.len()]) else {
+        return false;
+    };
+    let ves_path = decoded_path.as_slice();
     if ves_path.len() <= VES_EXT.len() {
         return false;
     }
@@ -403,8 +452,17 @@ pub fn register_adjacent_schema_view(
     input_path_bytes.extend(in map_bytes[header.path_start..header.path_end]);
     let mut selection_bytes = ChunkSeq::new[u8]();
     selection_bytes.extend(in map_bytes[header.pointer_start..header.pointer_end]);
-    let fs_path = resolve_input_path(in ves_path, in input_path_bytes.as_slice());
-    if !is_file_path(in fs_path.as_slice()) {
+    let mut fs_path = ChunkSeq::new[u8]();
+    let mut input_uri_bytes = ChunkSeq::new[u8]();
+    if !input_beside(
+        in uri,
+        in ves_path,
+        in input_path_bytes.as_slice(),
+        inout fs_path,
+        inout input_uri_bytes,
+    )
+        || !is_file_path(in fs_path.as_slice())
+    {
         return false;
     }
     guard let Option::Some(input_raw) = read_bounded_file(
@@ -431,9 +489,6 @@ pub fn register_adjacent_schema_view(
     guard let Option::Some(view_uri) = String::from_utf8(in uri) else {
         return false;
     };
-    let mut input_uri_bytes = ChunkSeq::new[u8]();
-    input_uri_bytes.extend(in FILE_URI_PREFIX.as_bytes());
-    input_uri_bytes.extend(in fs_path.as_slice());
     if input_uri_bytes.len() > MAX_URI_BYTES {
         return false;
     }
@@ -676,6 +731,34 @@ test {
             inout result,
         )
             && result.as_slice().eq(in "null".as_bytes())
+    }
+
+    fn test_input_stays_beside_the_sidecar() -> bool {
+        let uri = "file:///w%20s/gen/mod.ves".as_bytes();
+        let path = "/w s/gen/mod.ves".as_bytes();
+        let mut fs_path = ChunkSeq::new[u8]();
+        let mut input_uri = ChunkSeq::new[u8]();
+        if !input_beside(
+            in uri,
+            in path,
+            in "/in/a b.proto".as_bytes(),
+            inout fs_path,
+            inout input_uri,
+        )
+            || !fs_path.as_slice().eq(in "/w s/gen/in/a b.proto".as_bytes())
+            || !input_uri.as_slice().eq(in "file:///w%20s/gen/in/a%20b.proto".as_bytes())
+        {
+            return false;
+        }
+        let mut outside = ChunkSeq::new[u8]();
+        let mut outside_uri = ChunkSeq::new[u8]();
+        !input_beside(
+            in uri,
+            in path,
+            in "/in/../../secret".as_bytes(),
+            inout outside,
+            inout outside_uri,
+        )
     }
 
     fn test_parse_map_header_variants_and_rejections() -> bool {

@@ -1521,6 +1521,8 @@ fn grade_name(in a: Ast, sym: u32) -> bool {
 
 const MAX_CONST_EXPR_DEPTH: u64 = 32;
 const SHIFT_BITS_U64: u64 = 64;
+const UNKNOWN_WIDTH: u64 = 0;
+const WIDTH_U16: u64 = 16;
 const CONST_OP_ADD: Str = "+";
 const CONST_OP_SUB: Str = "-";
 const CONST_OP_MUL: Str = "*";
@@ -1536,7 +1538,59 @@ const CONST_OP_WRAP_ADD: Str = "+%";
 const CONST_OP_WRAP_SUB: Str = "-%";
 const CONST_OP_WRAP_MUL: Str = "*%";
 
-fn eval_const_u64(in a: Ast, id: u32, depth: u64) -> Option[u64] {
+// The bits of an unsigned integer type, or `UNKNOWN_WIDTH` for any other.
+fn const_width(in a: Ast, t: u32) -> u64 {
+    if t == none() {
+        return UNKNOWN_WIDTH;
+    }
+    let n = type_at(in a, t);
+    if n.kind != T_NAMED || list_len(in a, n.b) != 0 {
+        return UNKNOWN_WIDTH;
+    }
+    if name_is(in a, n.a, "u8") {
+        U8_BITS
+    } else if name_is(in a, n.a, "u16") {
+        WIDTH_U16
+    } else if name_is(in a, n.a, "u32") {
+        U32_BITS
+    } else if name_is(in a, n.a, "u64") {
+        U64_BITS
+    } else {
+        UNKNOWN_WIDTH
+    }
+}
+
+// Every bit a value of `width` bits can set.
+fn width_mask(width: u64) -> u64 {
+    if width == UNKNOWN_WIDTH || width >= SHIFT_BITS_U64 {
+        return ~0u64;
+    }
+    wrapping_shl_u64(1, wrapping_u32(width)) -% 1
+}
+
+// A checked operator's result, if the type holds it.
+fn in_width(value: Option[u64], width: u64) -> Option[u64] {
+    let v = value?;
+    if v > width_mask(width) {
+        Option::None
+    } else {
+        Option::Some(v)
+    }
+}
+
+// A wrapping operator's result, cut to the type; its value depends on the
+// width, so an unknown width declines.
+fn wrapped(value: u64, width: u64) -> Option[u64] {
+    if width == UNKNOWN_WIDTH {
+        Option::None
+    } else {
+        Option::Some(value & width_mask(width))
+    }
+}
+
+// The value of a constant expression of an unsigned integer type `width` bits
+// wide. A named constant folds at its own declared width.
+fn eval_const_u64(in a: Ast, id: u32, width: u64, depth: u64) -> Option[u64] {
     if id == none() || depth >= MAX_CONST_EXPR_DEPTH {
         return Option::None;
     }
@@ -1562,7 +1616,7 @@ fn eval_const_u64(in a: Ast, id: u32, depth: u64) -> Option[u64] {
                     return Option::None;
                 }
                 if c.initializer != none() {
-                    return eval_const_u64(in a, c.initializer, depth +% 1);
+                    return eval_const_u64(in a, c.initializer, const_width(in a, c.ty), depth +% 1);
                 }
                 return Option::None;
             }
@@ -1571,32 +1625,32 @@ fn eval_const_u64(in a: Ast, id: u32, depth: u64) -> Option[u64] {
     }
     if x.kind == EX_BLOCK {
         if list_len(in a, x.a) == 0 && x.b != none() {
-            return eval_const_u64(in a, x.b, depth +% 1);
+            return eval_const_u64(in a, x.b, width, depth +% 1);
         }
         return Option::None;
     }
     if x.kind == EX_UNARY {
         if name_is(in a, x.a, in CONST_OP_ADD) {
-            return eval_const_u64(in a, x.b, depth +% 1);
+            return eval_const_u64(in a, x.b, width, depth +% 1);
         }
         if name_is(in a, x.a, in CONST_OP_BIT_NOT) {
-            if let Option::Some(val) = eval_const_u64(in a, x.b, depth +% 1) {
-                return Option::Some(~val);
+            if let Option::Some(val) = eval_const_u64(in a, x.b, width, depth +% 1) {
+                return wrapped(~val, width);
             }
         }
         return Option::None;
     }
     if x.kind == EX_BINARY {
-        let lhs = eval_const_u64(in a, x.b, depth +% 1)?;
-        let rhs = eval_const_u64(in a, x.c, depth +% 1)?;
+        let lhs = eval_const_u64(in a, x.b, width, depth +% 1)?;
+        let rhs = eval_const_u64(in a, x.c, width, depth +% 1)?;
         if name_is(in a, x.a, in CONST_OP_ADD) {
-            return checked_add_u64(lhs, rhs);
+            return in_width(checked_add_u64(lhs, rhs), width);
         }
         if name_is(in a, x.a, in CONST_OP_SUB) {
-            return checked_sub_u64(lhs, rhs);
+            return in_width(checked_sub_u64(lhs, rhs), width);
         }
         if name_is(in a, x.a, in CONST_OP_MUL) {
-            return checked_mul_u64(lhs, rhs);
+            return in_width(checked_mul_u64(lhs, rhs), width);
         }
         if name_is(in a, x.a, in CONST_OP_DIV) {
             if rhs == 0 {
@@ -1611,10 +1665,10 @@ fn eval_const_u64(in a: Ast, id: u32, depth: u64) -> Option[u64] {
             return Option::Some(lhs % rhs);
         }
         if name_is(in a, x.a, in CONST_OP_SHL) {
-            if rhs >= SHIFT_BITS_U64 {
+            if rhs >= width {
                 return Option::None;
             }
-            return Option::Some(wrapping_shl_u64(lhs, wrapping_u32(rhs)));
+            return wrapped(wrapping_shl_u64(lhs, wrapping_u32(rhs)), width);
         }
         if name_is(in a, x.a, in CONST_OP_SHR) {
             if rhs >= SHIFT_BITS_U64 {
@@ -1632,13 +1686,13 @@ fn eval_const_u64(in a: Ast, id: u32, depth: u64) -> Option[u64] {
             return Option::Some(lhs ^ rhs);
         }
         if name_is(in a, x.a, in CONST_OP_WRAP_ADD) {
-            return Option::Some(lhs +% rhs);
+            return wrapped(lhs +% rhs, width);
         }
         if name_is(in a, x.a, in CONST_OP_WRAP_SUB) {
-            return Option::Some(lhs -% rhs);
+            return wrapped(lhs -% rhs, width);
         }
         if name_is(in a, x.a, in CONST_OP_WRAP_MUL) {
-            return Option::Some(lhs *% rhs);
+            return wrapped(lhs *% rhs, width);
         }
     }
     Option::None
@@ -1650,7 +1704,7 @@ fn eval_const_u64(in a: Ast, id: u32, depth: u64) -> Option[u64] {
 fn w_grade(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
     let n = type_at(in a, t);
     if n.kind == TYPE_PART_I_EXPR {
-        if let Option::Some(val) = eval_const_u64(in a, n.a, 0) {
+        if let Option::Some(val) = eval_const_u64(in a, n.a, UNKNOWN_WIDTH, 0) {
             let mut digits: u64 = 1;
             let mut remaining = val;
             while remaining >= DECIMAL {
@@ -5214,7 +5268,7 @@ test {
         for i in 0..a.constants.len() {
             if let Option::Some(c) = a.constants.try_get(i) {
                 if name_is(in a, c.name, in target) {
-                    return eval_const_u64(in a, c.initializer, 0);
+                    return eval_const_u64(in a, c.initializer, const_width(in a, c.ty), 0);
                 }
             }
         }
@@ -5239,5 +5293,14 @@ test {
             && const_value_of(in "const X: u64 = 10 / 0;", in "X").is_none()
             && const_value_of(in "const X: u64 = 1 - 2;", in "X").is_none()
             && const_value_of(in "const A: u64 = B; const B: u64 = A;", in "A").is_none()
+            && eq_u64(
+                const_value_of(in "const N: u32 = 3; const X: u32 = ~N;", in "X"),
+                4294967292,
+            )
+            && eq_u64(const_value_of(in "const X: u8 = 200 +% 100;", in "X"), 44)
+            && eq_u64(const_value_of(in "const X: u8 = 1 -% 2;", in "X"), 255)
+            && const_value_of(in "const X: u8 = 200 + 100;", in "X").is_none()
+            && const_value_of(in "const X: u32 = 1 << 32;", in "X").is_none()
+            && const_value_of(in "const X: i32 = ~0;", in "X").is_none()
     }
 }
