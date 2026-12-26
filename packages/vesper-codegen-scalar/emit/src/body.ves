@@ -205,6 +205,7 @@ use @vesper/cranelift-native::api::{
     module_jit,
     module_kind,
     module_pointer_type,
+    module_signature_params,
     module_signature_returns,
     seal_all_blocks,
     seal_block,
@@ -330,6 +331,12 @@ const VIEW_STEPS_MASK: u64 = 65535;
 const VTABLE_PREFIX: Str = "__vesper_vtable_";
 // The symbol prefix of the slot of a by-value scalar `self` (`value_slot`).
 const VALUE_SLOT_PREFIX: Str = "__vesper_dyn_value_";
+// The symbol prefix of the slot of a method with a struct or enum result
+// (`stored_slot`).
+const STORED_SLOT_PREFIX: Str = "__vesper_dyn_stored_";
+// The parameters every such slot starts with: the result's storage and the
+// value's address.
+const STORED_SLOT_PARAMS: u32 = 2;
 // The symbol prefix of a vtable's drop helper (`dyn_drop_helper`).
 const DROP_HELPER_PREFIX: Str = "__vesper_dyn_drop_";
 const HASH_BITS: u64 = 64;
@@ -3299,11 +3306,15 @@ impl Body {
                         continue;
                     }
                     let mut func = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
-                    if (word & SLOT_BY_VALUE) != 0 {
+                    if (word & (WORDS_CALL | SRET_CALL)) != 0 {
+                        let in_registers = (word & WORDS_CALL) != 0;
+                        let by_value = (word & SLOT_BY_VALUE) != 0;
+                        func = self.stored_slot(inout m, func, in_registers, by_value, store);
+                    } else if (word & SLOT_BY_VALUE) != 0 {
                         func = self.value_slot(inout m, func, store);
-                        if func.id == invalid() {
-                            return Value { id: invalid() };
-                        }
+                    }
+                    if func.id == invalid() {
+                        return Value { id: invalid() };
                     }
                     let offset = VTABLE_SLOT_OFFSET +% (WORD_BYTES_64 *% k);
                     data_func_addr(inout d, in m, wrapping_u32(offset), func);
@@ -3376,6 +3387,104 @@ impl Body {
         id
     }
 
+    // The slot of method `target`, which returns a struct or enum: every
+    // such slot takes the result's storage, then the value's address, then
+    // the other arguments. A method that returns the value `in_registers`
+    // (`WORDS_CALL`) has its words stored there; one that writes through a
+    // result pointer (`SRET_CALL`) is handed the storage. A scalar `self` taken by value is loaded as
+    // `store` wrote it. The invalid id when the module cannot build it.
+    fn stored_slot(
+        inout self.{free_bytes, free_ids},
+        inout m: Module,
+        target: FuncId,
+        in_registers: bool,
+        by_value: bool,
+        store: u64,
+    ) -> FuncId {
+        let mut sym = checkout(inout self.free_bytes);
+        sym.extend(in STORED_SLOT_PREFIX.as_bytes());
+        hex16(inout sym, widen_u64(target.id));
+        hex16(inout sym, store);
+        match m.get_function(in sym.as_slice()) {
+            Some(id) => {
+                recycle(inout self.free_bytes, sink sym);
+                return id;
+            },
+            None => {},
+        }
+        let target_sig = module_function_signature(in m, target);
+        // A method that writes through a result pointer may also return a
+        // status word, which the slot drops.
+        let words = if in_registers {
+            module_signature_returns(in m, target_sig)
+        } else {
+            0
+        };
+        let params = module_signature_params(in m, target_sig);
+        // `self` follows the result pointer of a method that takes one.
+        let receiver: u64 = if in_registers { 0 } else { 1 };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, module_pointer_type(in m));
+        sig_param(inout m, sig, module_pointer_type(in m));
+        for k in (receiver +% 1)..params.len() {
+            if let Option::Some(ty) = params.try_get(k) {
+                sig_param(inout m, sig, ty);
+            }
+        }
+        let linkage = if module_kind(in m) == module_jit() {
+            linkage_preemptible()
+        } else {
+            linkage_local()
+        };
+        let id = declare_function(inout m, in sym.as_slice(), linkage, sig);
+        recycle(inout self.free_bytes, sink sym);
+        let mut h = match builder_new(in m, sig) {
+            Some(h) => h,
+            None => return FuncId { id: invalid() },
+        };
+        let entry = create_block(inout h);
+        let count = append_block_params_for_function_params(inout h, entry);
+        switch_to_block(inout h, entry);
+        if count < STORED_SLOT_PARAMS {
+            return FuncId { id: invalid() };
+        }
+        let storage = block_param(inout h, entry, 0);
+        let data = block_param(inout h, entry, 1);
+        let mut args = checkout(inout self.free_ids);
+        if !in_registers {
+            args.push(storage.id);
+        }
+        args.push(
+            if by_value {
+                load_stored(inout h, data, store).id
+            } else {
+                data.id
+            }
+        );
+        for k in STORED_SLOT_PARAMS..count {
+            args.push(block_param(inout h, entry, k).id);
+        }
+        let callee = m.import_function(inout h, target);
+        let _ = ins_call(inout h, callee, in args.as_slice());
+        args.clear();
+        for k in 0..words {
+            args.push(inst_result(inout h, k).id);
+        }
+        for k in 0..args.len() {
+            let value = Value { id: at32(in args.as_slice(), k) };
+            let offset = k *% widen_u64(WORD_BYTES);
+            ins_store(inout h, PLAIN, value, storage, wrapping_i32(offset));
+        }
+        args.clear();
+        ins_return(inout h, in args.as_slice());
+        recycle(inout self.free_ids, sink args);
+        seal_all_blocks(inout h);
+        if !define_function(inout m, id, sink h) {
+            return FuncId { id: invalid() };
+        }
+        id
+    }
+
     // A call through a boxed receiver's vtable (#3987, `dyn_dispatch_boxed`
     // and the indirect call of `call_function_into`): the arguments read
     // back, the table at the block's start, the value after the block's
@@ -3389,6 +3498,7 @@ impl Body {
         in temps: ChunkSeq[u32],
         n: u64,
         word: u64,
+        home: Value,
     ) -> Value {
         let mut args = checkout(inout self.free_ids);
         for k in 0..n {
@@ -3399,7 +3509,10 @@ impl Body {
             let tv = Var { id: at32(in temps.as_slice(), k) };
             args.push(body_operand(inout b, tv, read, self.optimize).id);
         }
-        if w.next() != 0 {
+        // The size of a struct or enum result, which the slot writes to
+        // storage passed first (`stored_slot`), or 0.
+        let size = w.next();
+        if (size != 0) != ((word & SRET_CALL) != 0) {
             return Value { id: invalid() };
         }
         let lane = w.next();
@@ -3436,19 +3549,51 @@ impl Body {
         } else {
             let _ = args.try_set(0, data.id);
         }
+        let mut stored = Value { id: invalid() };
+        if size != 0 {
+            if fails {
+                return Value { id: invalid() };
+            }
+            // The slot may store the value's registers, so whole words.
+            stored = if !is_invalid(home) {
+                home
+            } else {
+                let room = register_words(size) *% widen_u64(WORD_BYTES);
+                self.call_storage(inout b, in m, room, word)
+            };
+            let mut with_out = checkout(inout self.free_ids);
+            with_out.push(stored.id);
+            with_out.extend(in args.as_slice());
+            swap(inout args, inout with_out);
+            recycle(inout self.free_ids, sink with_out);
+            sig_param(inout m, sig, module_pointer_type(in m));
+        }
         sig_param(inout m, sig, module_pointer_type(in m));
-        for k in 1..args.len() {
+        // The first argument after the value's address, and after the result's
+        // storage that precedes it in a `stored_slot`.
+        let first: u64 = if size != 0 {
+            widen_u64(STORED_SLOT_PARAMS)
+        } else {
+            1
+        };
+        for k in first..args.len() {
             let v = Value { id: at32(in args.as_slice(), k) };
             sig_param(inout m, sig, value_type(inout b, v));
         }
-        sig_return(inout m, sig, lane_type(lane));
+        if size == 0 {
+            sig_return(inout m, sig, lane_type(lane));
+        }
         if status_call {
             sig_return(inout m, sig, ty_i64());
         }
         let sig_ref = import_signature(inout b, in m, sig);
         let _ = ins_call_indirect(inout b, sig_ref, target, in args.as_slice());
         recycle(inout self.free_ids, sink args);
-        let result = inst_result(inout b, 0);
+        let result = if size != 0 {
+            stored
+        } else {
+            inst_result(inout b, 0)
+        };
         let tag = if !fails {
             Value { id: invalid() }
         } else if status_call {
@@ -9685,7 +9830,7 @@ impl Body {
             }
             let callee = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
             let dynamic = (word & DYN_CALL) != 0;
-            if dynamic && (words_call || (word & SRET_CALL) != 0 || n == 0) {
+            if dynamic && (words_call || n == 0) {
                 return false;
             }
             let mut temps = checkout(inout self.free_ids);
@@ -9698,7 +9843,7 @@ impl Body {
             }
             self.early_temps.clear();
             // `call_function_into`'s storage, resolved before its arguments.
-            let home = if dynamic {
+            let home = if dynamic && (word & SRET_CALL) == 0 {
                 Value { id: invalid() }
             } else {
                 self.home_pointer(inout b, in m, dest)
@@ -9712,7 +9857,7 @@ impl Body {
                 }
             }
             let emitted = if dynamic {
-                self.dyn_call(inout b, inout m, inout w, in temps, n, word)
+                self.dyn_call(inout b, inout m, inout w, in temps, n, word, home)
             } else if words_call {
                 // A callee that returns its small aggregate result in
                 // registers, kept in memory here: the call, then its words
