@@ -1,0 +1,769 @@
+// The checks of idioms: arithmetic, loops and signatures that have a usual
+// written form.
+use @vesper/ast::{Ast, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME};
+use @vesper/ast::{
+    ARRAY_LITERAL,
+    EX_TUPLE,
+    EX_UNARY,
+    ExprNode,
+    FnNode,
+    PAT_CONSTRUCTOR,
+    ParamNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    stmt_at,
+};
+use @vesper/ast::generators::{
+    EX_ASSIGN,
+    EX_CLOSURE,
+    EX_FOR,
+    EX_LOOP,
+    EX_MATCH,
+    EX_RETURN,
+    EX_TRY,
+    PAT_BIND,
+    PAT_WILD,
+    STMT_LET,
+};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_if, k_match};
+use @vesper/lint::checks::{CheckedRule, CombinatorCheck, FlowCheck, check_id};
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::check_syntax::{
+    call_argument,
+    constant_of,
+    item_start,
+    names_item,
+    same_pure_tree,
+    unsigned_place,
+};
+use self::idioms::{
+    IdiomFinding,
+    add_finding,
+    bool_expr_value,
+    expression_walk,
+    token_at,
+    token_kind,
+};
+
+const APOSTROPHE: u8 = 39;
+const DOT: u8 = 46;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const COLON: u8 = 58;
+const UPPER_X: u8 = 88;
+const OPEN_PAREN: u8 = 40;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const LOWER_I: u8 = 105;
+const LOWER_U: u8 = 117;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const UNDERSCORE: u8 = 95;
+const LOWER_B: u8 = 98;
+const LOWER_X: u8 = 120;
+const PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+// A `match` with one naming arm and one `_` arm.
+const TWO_ARMS: u64 = 4;
+// Significant decimal digits past which a float holds nothing more.
+const F64_DIGITS: u64 = 17;
+const F32_DIGITS: u64 = 9;
+const ERR_PATH: Str = "Result::Err";
+const MAIN_NAME: Str = "main";
+
+/// The checks of one expression or block.
+pub fn style_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_TUPLE && e.b == ARRAY_LITERAL {
+        if byte_characters(in ast, in bytes, e) {
+            report(inout r#out, flow(FlowCheck::ByteCharSlices), fi, e);
+        }
+    } else if e.kind == EX_LITERAL {
+        number_checks(in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_IF {
+        if token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_if() {
+            if_checks(in ast, in world, in bytes, e, fi, inout r#out);
+        }
+    } else if e.kind == EX_MATCH {
+        if token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_match()
+            && collapses(in ast, e)
+        {
+            report(inout r#out, flow(FlowCheck::CollapsibleMatch), fi, e);
+        }
+    } else if e.kind == EX_BINARY {
+        if rotation(in ast, in world, e) {
+            report(inout r#out, flow(FlowCheck::ManualRotate), fi, e);
+        }
+    } else if e.kind == EX_CALL {
+        call_checks(in ast, in world, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_LOOP {
+        if starts(in bytes, widen_u64(e.start), in "while") && drains_by_pop(in ast, e) {
+            report(inout r#out, flow(FlowCheck::ManualWhileLetSome), fi, e);
+        }
+    } else if e.kind == EX_FOR {
+        if pushes_one_item(in ast, e) {
+            report(inout r#out, flow(FlowCheck::SameItemPush), fi, e);
+        }
+    } else if e.kind == EX_BLOCK {
+        unit_bindings(in ast, e, fi, inout r#out);
+    } else if e.kind == EX_RETURN {
+        if raises(in ast, e.a) {
+            report(inout r#out, flow(FlowCheck::NeedlessReturnWithQuestionMark), fi, e);
+        }
+    }
+}
+
+/// The checks that read one whole function: its name, parameters and bounds.
+pub fn style_function_checks(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    f: FnNode,
+    method: bool,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let body = expr_at(in ast, f.body);
+    if !method && spelled(in ast, f.name, in MAIN_NAME) && calls_main(in ast, f.body) {
+        report(inout r#out, flow(FlowCheck::MainRecursion), fi, body);
+    }
+    if method && wrong_receiver(in ast, in bytes, f) {
+        report(inout r#out, flow(FlowCheck::WrongSelfConvention), fi, body);
+    }
+    if bounds_twice(in bytes, widen_u64(f.start), widen_u64(body.start)) {
+        report(inout r#out, flow(FlowCheck::MultipleBoundLocations), fi, body);
+    }
+}
+
+fn flow(slot: u64) -> u64 {
+    check_id(CheckedRule::RedundantFlow, slot)
+}
+
+fn combinator(slot: u64) -> u64 {
+    check_id(CheckedRule::ManualCombinator, slot)
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], code: u64, fi: u64, e: ExprNode) {
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}
+
+fn at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+fn starts(in bytes: Slice[u8], from: u64, in text: Str) -> bool {
+    let wanted = text.as_bytes();
+    for i in 0..wanted.len() {
+        if bytes.try_get(from +% i) != wanted.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn digit(b: u8) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+fn spelled(in ast: Ast, symbol: u32, in text: Str) -> bool {
+    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
+}
+
+fn same_name(in ast: Ast, a: u32, b: u32) -> bool {
+    lint_name_bytes(in ast, a).as_slice().eq(in lint_name_bytes(in ast, b).as_slice())
+}
+
+fn called(in ast: Ast, call: ExprNode) -> u32 {
+    let callee = expr_at(in ast, call.a);
+    if callee.kind == EX_NAME {
+        callee.a
+    } else if callee.kind == EX_FIELD {
+        callee.b
+    } else {
+        none()
+    }
+}
+
+fn method(in ast: Ast, call: ExprNode) -> u64 {
+    if expr_at(in ast, call.a).kind == EX_FIELD {
+        1
+    } else {
+        0
+    }
+}
+
+fn arity(in ast: Ast, call: ExprNode) -> u64 {
+    list_len(in ast, call.c) +% method(in ast, call)
+}
+
+fn operand(in ast: Ast, call: ExprNode, i: u64) -> u32 {
+    let skipped = method(in ast, call);
+    if i < skipped {
+        expr_at(in ast, call.a).a
+    } else {
+        call_argument(in ast, call, i -% skipped)
+    }
+}
+
+fn applies(in ast: Ast, id: u32, in name: Str, count: u64) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_CALL || arity(in ast, e) != count {
+        return false;
+    }
+    let symbol = called(in ast, e);
+    symbol != none() && names_item(in ast, symbol, in name)
+}
+
+fn applied_to(in ast: Ast, id: u32, i: u64) -> u32 {
+    operand(in ast, expr_at(in ast, id), i)
+}
+
+fn sole(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return id;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BLOCK && list_len(in ast, e.a) == 0 && e.b != none() {
+        e.b
+    } else {
+        id
+    }
+}
+
+fn unit_value(in ast: Ast, id: u32) -> bool {
+    if id == none() {
+        return true;
+    }
+    let e = expr_at(in ast, id);
+    e.kind == EX_TUPLE && list_len(in ast, e.a) == 0
+}
+
+// The only expression of a block of one statement or value, or `id` itself.
+fn single(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return id;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BLOCK && list_len(in ast, e.a) == 1 && unit_value(in ast, e.b) {
+        stmt_at(in ast, list_at(in ast, e.a, 0)).value
+    } else {
+        sole(in ast, id)
+    }
+}
+
+// An array literal of byte literals only, which a byte string writes.
+fn byte_characters(in ast: Ast, in bytes: Slice[u8], e: ExprNode) -> bool {
+    if list_len(in ast, e.a) < PAIR_WORDS {
+        return false;
+    }
+    for i in 0..list_len(in ast, e.a) {
+        let start = widen_u64(expr_at(in ast, list_at(in ast, e.a, i)).start);
+        if at(in bytes, start) != LOWER_B || at(in bytes, start +% 1) != APOSTROPHE {
+            return false;
+        }
+    }
+    true
+}
+
+fn number_checks(in bytes: Slice[u8], e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    if !digit(at(in bytes, start)) {
+        return;
+    }
+    let second = at(in bytes, start +% 1);
+    if at(in bytes, start) == DIGIT_0 && (second == LOWER_X || second == UPPER_X) {
+        if odd_groups(in bytes, start +% 2, end) {
+            report(inout r#out, flow(FlowCheck::UnusualByteGroupings), fi, e);
+        }
+    } else if too_precise(in bytes, start, end) {
+        report(inout r#out, flow(FlowCheck::ExcessivePrecision), fi, e);
+    }
+}
+
+// Hex digit groups after the first that are not whole bytes, words or
+// doublewords.
+fn odd_groups(in bytes: Slice[u8], from: u64, end: u64) -> bool {
+    let mut length: u64 = 0;
+    let mut grouped = false;
+    for i in from..end {
+        let b = at(in bytes, i);
+        if b == LOWER_I || b == LOWER_U {
+            break;
+        }
+        if b == UNDERSCORE {
+            if grouped && !whole_group(length) {
+                return true;
+            }
+            grouped = true;
+            length = 0;
+        } else {
+            length = length +% 1;
+        }
+    }
+    grouped && length != 0 && !whole_group(length)
+}
+
+fn whole_group(length: u64) -> bool {
+    length == 2 || length == 4 || length == 8
+}
+
+// A decimal float written with more significant digits than its type keeps.
+fn too_precise(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let mut digits: u64 = 0;
+    let mut point = false;
+    let mut i = start;
+    while i < end {
+        let b = at(in bytes, i);
+        if digit(b) {
+            if digits != 0 || b != DIGIT_0 {
+                digits = digits +% 1;
+            }
+        } else if b == DOT {
+            point = true;
+        } else if b != UNDERSCORE {
+            break;
+        }
+        i = i +% 1;
+    }
+    if !point {
+        return false;
+    }
+    let single = starts(in bytes, i, in "f32");
+    digits > if single { F32_DIGITS } else { F64_DIGITS }
+}
+
+fn if_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let condition = expr_at(in ast, e.a);
+    if condition.kind != EX_BINARY {
+        return;
+    }
+    if e.c == none() {
+        let step = expr_at(in ast, single(in ast, e.b));
+        if step.kind != EX_ASSIGN {
+            return;
+        }
+        let value = expr_at(in ast, step.c);
+        if value.kind != EX_BINARY
+            || constant_of(in ast, value.c) != Option::Some(1)
+            || !same_pure_tree(in ast, value.b, step.b)
+            || !same_pure_tree(in ast, condition.b, step.b)
+            || !unsigned_place(in ast, in world, step.b)
+        {
+            return;
+        }
+        let differs = spelled(in ast, condition.a, in "!=");
+        if spelled(in ast, value.a, in "+")
+            && (differs || spelled(in ast, condition.a, in "<"))
+            && limit(in ast, in bytes, condition.c)
+        {
+            report(inout r#out, flow(FlowCheck::ImplicitSaturatingAdd), fi, e);
+        } else if spelled(in ast, value.a, in "-")
+            && (differs || spelled(in ast, condition.a, in ">"))
+            && constant_of(in ast, condition.c) == Option::Some(0)
+        {
+            report(inout r#out, flow(FlowCheck::ImplicitSaturatingSub), fi, e);
+        }
+        return;
+    }
+    // `if a > b { a - b } else { 0 }`
+    let above = spelled(in ast, condition.a, in ">") || spelled(in ast, condition.a, in ">=");
+    let difference = expr_at(in ast, sole(in ast, e.b));
+    if above
+        && difference.kind == EX_BINARY
+        && spelled(in ast, difference.a, in "-")
+        && constant_of(in ast, sole(in ast, e.c)) == Option::Some(0)
+        && same_pure_tree(in ast, difference.b, condition.b)
+        && same_pure_tree(in ast, difference.c, condition.c)
+        && unsigned_place(in ast, in world, condition.b)
+    {
+        report(inout r#out, flow(FlowCheck::ImplicitSaturatingSub), fi, e);
+    }
+}
+
+// `u64::MAX` and the other unsigned kinds' greatest values, as written.
+fn limit(in ast: Ast, in bytes: Slice[u8], id: u32) -> bool {
+    let start = widen_u64(expr_at(in ast, id).start);
+    starts(in bytes, start, in "u8::MAX")
+        || starts(in bytes, start, in "u16::MAX")
+        || starts(in bytes, start, in "u32::MAX")
+        || starts(in bytes, start, in "u64::MAX")
+}
+
+// `match v { Some(x) => match x { .., _ => d }, _ => d }`
+fn collapses(in ast: Ast, e: ExprNode) -> bool {
+    if list_len(in ast, e.b) != TWO_ARMS {
+        return false;
+    }
+    let pattern = pat_at(in ast, list_at(in ast, e.b, 0));
+    let rest = pat_at(in ast, list_at(in ast, e.b, PAIR_WORDS));
+    if pattern.kind != PAT_CONSTRUCTOR
+        || rest.kind != PAT_WILD
+        || list_len(in ast, pattern.b) != PAIR_WORDS
+    {
+        return false;
+    }
+    let bound = pat_at(in ast, list_at(in ast, pattern.b, PAIR_VALUE));
+    let inner = expr_at(in ast, sole(in ast, list_at(in ast, e.b, PAIR_VALUE)));
+    if bound.kind != PAT_BIND || inner.kind != EX_MATCH || list_len(in ast, inner.b) != TWO_ARMS {
+        return false;
+    }
+    let scrutinee = expr_at(in ast, inner.a);
+    if scrutinee.kind != EX_NAME
+        || !same_name(in ast, scrutinee.a, bound.a)
+        || pat_at(in ast, list_at(in ast, inner.b, PAIR_WORDS)).kind != PAT_WILD
+        || pat_at(in ast, list_at(in ast, inner.b, 0)).kind != PAT_CONSTRUCTOR
+    {
+        return false;
+    }
+    let outer_rest = list_at(in ast, e.b, PAIR_WORDS +% PAIR_VALUE);
+    let inner_rest = list_at(in ast, inner.b, PAIR_WORDS +% PAIR_VALUE);
+    same_fallback(in ast, outer_rest, inner_rest)
+        && reads_of(in ast, list_at(in ast, inner.b, PAIR_VALUE), bound.a) == 0
+}
+
+fn same_fallback(in ast: Ast, first: u32, second: u32) -> bool {
+    let a = sole(in ast, first);
+    let b = sole(in ast, second);
+    (empty(in ast, a) && empty(in ast, b)) || same_pure_tree(in ast, a, b)
+}
+
+// `()` or `{}`
+fn empty(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BLOCK {
+        list_len(in ast, e.a) == 0 && unit_value(in ast, e.b)
+    } else {
+        unit_value(in ast, id)
+    }
+}
+
+fn reads_of(in ast: Ast, root: u32, name: u32) -> u64 {
+    let mut count: u64 = 0;
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && same_name(in ast, e.a, name) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// `(x << n) | (x >> (64 - n))`, for any of the integer widths.
+fn rotation(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
+    if !spelled(in ast, e.a, in "|") {
+        return false;
+    }
+    let first = expr_at(in ast, e.b);
+    let second = expr_at(in ast, e.c);
+    if first.kind != EX_BINARY || second.kind != EX_BINARY {
+        return false;
+    }
+    let opposite = (spelled(in ast, first.a, in "<<") && spelled(in ast, second.a, in ">>"))
+        || (spelled(in ast, first.a, in ">>") && spelled(in ast, second.a, in "<<"));
+    opposite
+        && same_pure_tree(in ast, first.b, second.b)
+        && unsigned_place(in ast, in world, first.b)
+        && (complement(in ast, first.c, second.c) || complement(in ast, second.c, first.c))
+}
+
+// Whether `rest` is a width minus `amount`.
+fn complement(in ast: Ast, amount: u32, rest: u32) -> bool {
+    if let Option::Some(a) = constant_of(in ast, amount) {
+        if let Option::Some(b) = constant_of(in ast, rest) {
+            return integer_width(a +% b);
+        }
+    }
+    let e = expr_at(in ast, sole(in ast, rest));
+    if e.kind != EX_BINARY || !spelled(in ast, e.a, in "-") {
+        return false;
+    }
+    let whole = match constant_of(in ast, e.b) {
+        Option::Some(width) => integer_width(width),
+        Option::None => false,
+    };
+    whole && same_pure_tree(in ast, e.c, amount)
+}
+
+fn integer_width(bits: i64) -> bool {
+    bits == 8 || bits == 16 || bits == 32 || bits == 64
+}
+
+fn call_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let symbol = called(in ast, e);
+    let count = arity(in ast, e);
+    if symbol == none() || count == 0 {
+        return;
+    }
+    let first = operand(in ast, e, 0);
+    if count == 2 && names_item(in ast, symbol, in "unwrap_or") {
+        if saturates(in ast, in world, in bytes, first, operand(in ast, e, 1)) {
+            report(inout r#out, flow(FlowCheck::ManualSaturatingArithmetic), fi, e);
+        }
+    } else if count == 3 && names_item(in ast, symbol, in "map_or") {
+        if equals_in_closure(in ast, operand(in ast, e, 1), operand(in ast, e, 2)) {
+            report(inout r#out, combinator(CombinatorCheck::UnnecessaryMapOr), fi, e);
+        }
+    }
+}
+
+// `checked_add_u64(a, b).unwrap_or(u64::MAX)` and its kin.
+fn saturates(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    checked: u32,
+    fallback: u32,
+) -> bool {
+    let upward = applies(in ast, checked, in "checked_add_u8", 2)
+        || applies(in ast, checked, in "checked_add_u16", 2)
+        || applies(in ast, checked, in "checked_add_u32", 2)
+        || applies(in ast, checked, in "checked_add_u64", 2)
+        || applies(in ast, checked, in "checked_mul_u8", 2)
+        || applies(in ast, checked, in "checked_mul_u16", 2)
+        || applies(in ast, checked, in "checked_mul_u32", 2)
+        || applies(in ast, checked, in "checked_mul_u64", 2);
+    if upward {
+        return limit(in ast, in bytes, fallback);
+    }
+    let downward = applies(in ast, checked, in "checked_sub_u8", 2)
+        || applies(in ast, checked, in "checked_sub_u16", 2)
+        || applies(in ast, checked, in "checked_sub_u32", 2)
+        || applies(in ast, checked, in "checked_sub_u64", 2);
+    downward && constant_of(in ast, fallback) == Option::Some(0)
+}
+
+// `map_or(o, false, |v| v == k)`, which `o == Some(k)` says.
+fn equals_in_closure(in ast: Ast, fallback: u32, closure: u32) -> bool {
+    if bool_expr_value(in ast, fallback) != Option::Some(false) {
+        return false;
+    }
+    let e = expr_at(in ast, closure);
+    if e.kind != EX_CLOSURE || list_len(in ast, e.a) != 1 {
+        return false;
+    }
+    let id = idx_from_raw[ParamNode](list_at(in ast, e.a, 0));
+    let Option::Some(p) = ast.params.get(id) else {
+        return false;
+    };
+    let body = expr_at(in ast, sole(in ast, e.e));
+    if body.kind != EX_BINARY || !spelled(in ast, body.a, in "==") {
+        return false;
+    }
+    let left = expr_at(in ast, body.b);
+    left.kind == EX_NAME
+        && same_name(in ast, left.a, p.name)
+        && reads_of(in ast, body.c, p.name) == 0
+}
+
+// `while !v.is_empty() { let x = v.pop()..`
+fn drains_by_pop(in ast: Ast, e: ExprNode) -> bool {
+    let test = expr_at(in ast, sole(in ast, e.a));
+    if test.kind != EX_IF {
+        return false;
+    }
+    let condition = expr_at(in ast, test.a);
+    if condition.kind != EX_UNARY || !spelled(in ast, condition.a, in "!") {
+        return false;
+    }
+    if !applies(in ast, condition.b, in "is_empty", 1) {
+        return false;
+    }
+    let drained = applied_to(in ast, condition.b, 0);
+    let body = expr_at(in ast, test.b);
+    if body.kind != EX_BLOCK || list_len(in ast, body.a) == 0 {
+        return false;
+    }
+    let mut walk = expression_walk(in ast, false);
+    walk.start(stmt_at(in ast, list_at(in ast, body.a, 0)).value);
+    while let Option::Some(id) = walk.next(in ast) {
+        if applies(in ast, id, in "pop", 1)
+            && same_pure_tree(in ast, applied_to(in ast, id, 0), drained)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// `for _ in r { v.push(0); }`
+fn pushes_one_item(in ast: Ast, e: ExprNode) -> bool {
+    let call = single(in ast, e.c);
+    if !applies(in ast, call, in "push", 2) {
+        return false;
+    }
+    let item = expr_at(in ast, applied_to(in ast, call, 1));
+    item.kind == EX_LITERAL
+}
+
+// `let x = ();`, which names nothing.
+fn unit_bindings(in ast: Ast, block: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    for i in 0..list_len(in ast, block.a) {
+        let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+        if stmt.kind != STMT_LET || stmt.value == none() {
+            continue;
+        }
+        let pattern = pat_at(in ast, stmt.pat);
+        let value = expr_at(in ast, stmt.value);
+        if pattern.kind == PAT_BIND
+            && pattern.start < pattern.end
+            && value.start < value.end
+            && value.kind == EX_TUPLE
+            && list_len(in ast, value.a) == 0
+        {
+            report(inout r#out, flow(FlowCheck::LetUnitValue), fi, value);
+        }
+    }
+}
+
+// `return Result::Err(x)?`, where `?` already leaves the function.
+fn raises(in ast: Ast, id: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_TRY {
+        return false;
+    }
+    let value = expr_at(in ast, e.a);
+    if value.kind != EX_CALL {
+        return false;
+    }
+    let callee = expr_at(in ast, value.a);
+    callee.kind == EX_NAME && spelled(in ast, callee.a, in ERR_PATH)
+}
+
+fn calls_main(in ast: Ast, body: u32) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_CALL {
+            let callee = expr_at(in ast, e.a);
+            if callee.kind == EX_NAME && spelled(in ast, callee.a, in MAIN_NAME) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A method named `into_` that borrows, or `as_`, `to_` or `is_` that consumes.
+fn wrong_receiver(in ast: Ast, in bytes: Slice[u8], f: FnNode) -> bool {
+    if list_len(in ast, f.params) == 0 {
+        return false;
+    }
+    let id = idx_from_raw[ParamNode](list_at(in ast, f.params, 0));
+    let Option::Some(receiver) = ast.params.get(id) else {
+        return false;
+    };
+    if !spelled(in ast, receiver.name, in "self") {
+        return false;
+    }
+    let start = widen_u64(receiver.start);
+    let borrows = starts(in bytes, start, in "in ") || starts(in bytes, start, in "inout ");
+    let consumes = starts(in bytes, start, in "sink ");
+    let name = lint_name_bytes(in ast, f.name);
+    let text = name.as_slice();
+    let from = item_start(in text);
+    if starts(in text, from, in "into_") {
+        borrows
+    } else {
+        consumes
+            && (starts(in text, from, in "as_")
+                || starts(in text, from, in "to_")
+                || starts(in text, from, in "is_"))
+    }
+}
+
+// `fn f[T: A](..) where T: B`: one parameter bounded in two places.
+fn bounds_twice(in bytes: Slice[u8], from: u64, to: u64) -> bool {
+    let mut open = from;
+    while open < to && at(in bytes, open) != OPEN_BRACKET && at(in bytes, open) != OPEN_PAREN {
+        open = open +% 1;
+    }
+    if at(in bytes, open) != OPEN_BRACKET {
+        return false;
+    }
+    let mut clause = open;
+    while clause < to
+        && !starts(in bytes, clause, in " where ")
+        && !starts(in bytes, clause, in "\nwhere ")
+    {
+        clause = clause +% 1;
+    }
+    if clause == to {
+        return false;
+    }
+    // The first bounded parameter of the list, then each `name:` of the clause.
+    let mut i = open +% 1;
+    while i < clause && at(in bytes, i) != CLOSE_BRACKET {
+        if at(in bytes, i) == COLON && named_again(in bytes, open, i, clause, to) {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+fn name_byte(b: u8) -> bool {
+    digit(b) || b == UNDERSCORE || (b >= UPPER_A && b <= UPPER_Z) || (b >= LOWER_A && b <= LOWER_Z)
+}
+
+// Whether the name ending before `colon` also opens a bound after `clause`.
+fn named_again(in bytes: Slice[u8], open: u64, colon: u64, clause: u64, to: u64) -> bool {
+    let mut start = colon;
+    while start > open +% 1 && name_byte(at(in bytes, start -% 1)) {
+        start = start -% 1;
+    }
+    let length = colon -% start;
+    if length == 0 {
+        return false;
+    }
+    let mut i = clause +% 1;
+    while i +% length < to {
+        let mut same = !name_byte(at(in bytes, i -% 1)) && at(in bytes, i +% length) == COLON;
+        for j in 0..length {
+            same = same && at(in bytes, i +% j) == at(in bytes, start +% j);
+        }
+        if same && at(in bytes, i +% length +% 1) != COLON {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
