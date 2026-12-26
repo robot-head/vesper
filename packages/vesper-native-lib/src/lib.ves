@@ -34,10 +34,9 @@ use @vesper/cranelift-native::api::{
     block_param,
     builder_can_outline,
     builder_finalize,
-    builder_finish,
+    builder_finished_copy,
     builder_free,
     builder_has_one_param_block,
-    builder_inst_count,
     builder_needs_tail_segment,
     builder_new,
     builder_reserve_hint,
@@ -82,7 +81,7 @@ use @vesper/cranelift-native::api::{
     words_simd,
 };
 use @vesper/cranelift-native::module::Encoder;
-use @vesper/lanes::{map as lanes_map, map_owned_with as lanes_map_owned_with};
+use @vesper/lanes::{map as lanes_map, map_with as lanes_map_with};
 use @vesper/library-ir::{
     Status as IrStatus,
     Walk,
@@ -1345,8 +1344,9 @@ impl BuildStats {
     }
 }
 
-// Metadata shared across lanes optimizing a batch of owned builders.
-struct OptimizeMeta {
+// The lowered definitions of a batch, for the lanes that optimize them.
+struct OptimizeJobs {
+    builders: ChunkSeq[Builder],
     arch: u32,
     // Whether each definition's cold paths are outlined.
     outlined: ChunkSeq[bool],
@@ -1362,41 +1362,24 @@ struct Optimized {
     cold: Option[ChunkSeq[u64]],
 }
 
-fn optimize_owned_job(
-    in meta: OptimizeMeta,
-    sink b: Builder,
-    inout reusable: ClifFunc,
-    i: u64,
-) -> Optimized {
+// `reusable` holds one lane's pass tables from each definition to the next.
+fn optimize_job(in jobs: OptimizeJobs, inout reusable: ClifFunc, i: u64) -> Optimized {
+    let copy = match jobs.builders.try_get(i) {
+        Option::Some(b) => builder_finished_copy(in b),
+        Option::None => Option::None,
+    };
     let mut outlined = false;
-    if let Option::Some(v) = meta.outlined.try_get(i) {
+    if let Option::Some(v) = jobs.outlined.try_get(i) {
         outlined = v;
     }
-    match builder_finish(sink b) {
-        Option::Some(own) => optimized_with(sink own, meta.arch, outlined, inout reusable),
+    match copy {
+        Option::Some(own) => optimized_with(sink own, jobs.arch, outlined, inout reusable),
         Option::None => refused_passes(OPTIMIZE_PASS_FAILED, 0),
     }
 }
 
-fn optimize_jobs_owned(
-    in meta: OptimizeMeta,
-    sink builders: ChunkSeq[Builder],
-    in weights: Slice[u64],
-    inout t0: ClifFunc,
-    inout t1: ClifFunc,
-    inout t2: ClifFunc,
-    inout t3: ClifFunc,
-) -> ChunkSeq[Optimized] {
-    lanes_map_owned_with[OptimizeMeta, Builder, ClifFunc, Optimized](
-        in meta,
-        sink builders,
-        in weights,
-        inout t0,
-        inout t1,
-        inout t2,
-        inout t3,
-        optimize_owned_job,
-    )
+fn optimize_jobs(in jobs: OptimizeJobs, count: u64) -> ChunkSeq[Optimized] {
+    lanes_map_with[OptimizeJobs, ClifFunc, Optimized](in jobs, count, empty_tables, optimize_job)
 }
 
 fn refused_passes(code: u64, loops: u64) -> Optimized {
@@ -1445,35 +1428,21 @@ fn flush_batch(
         reporting,
         vectorized_loops
     }: BuildStats,
-    inout opt_t0: ClifFunc,
-    inout opt_t1: ClifFunc,
-    inout opt_t2: ClifFunc,
-    inout opt_t3: ClifFunc,
 ) -> u64 eff [Ffi[CodegenProgress]] {
     batch_big = 0;
     let count = batch.len();
     let mut builders = ChunkSeq::with_capacity[Builder](count);
     swap(inout builders, inout batch);
     let mut outlined = ChunkSeq::with_capacity[bool](count);
-    let mut weights = ChunkSeq::with_capacity[u64](count);
     for k in 0..count {
         outlined.push(at64(in d.const_time, at64(in batch_at, k)) != SET);
-        let mut w: u64 = 1;
-        if let Option::Some(b) = builders.try_get(k) {
-            w = builder_inst_count(in b) +% 1;
-        }
-        weights.push(w);
     }
-    let meta = OptimizeMeta { arch, outlined };
-    let mut results = optimize_jobs_owned(
-        in meta,
-        sink builders,
-        in weights.as_slice(),
-        inout opt_t0,
-        inout opt_t1,
-        inout opt_t2,
-        inout opt_t3,
-    );
+    let jobs = OptimizeJobs { builders, arch, outlined };
+    let mut results = optimize_jobs(in jobs, count);
+    let OptimizeJobs { builders: emitted, arch: _arch, outlined: _outlined } = jobs;
+    let mut emitted = emitted;
+    free_pending(inout emitted);
+    drained(sink emitted);
     let mut order = ChunkSeq::with_capacity[Optimized](count);
     loop {
         match results.pop() {
@@ -3728,10 +3697,6 @@ pub fn define_into(
     // One position per definition at most. Keep its backing store below the group checkpoint.
     batch_at.reserve(NATIVE_GROUP);
     let mut batch_big: u64 = 0;
-    let mut opt_t0 = empty_tables();
-    let mut opt_t1 = empty_tables();
-    let mut opt_t2 = empty_tables();
-    let mut opt_t3 = empty_tables();
     let arch = isa_triple_arch(in m);
     let mut log = clif_log_new(keep);
     let checking = executable && r.pos < req.len();
@@ -3819,10 +3784,6 @@ pub fn define_into(
                 inout err,
                 inout origin,
                 inout stats,
-                inout opt_t0,
-                inout opt_t1,
-                inout opt_t2,
-                inout opt_t3,
             );
         }
         if failures != 0 {
@@ -3869,10 +3830,6 @@ pub fn define_into(
             log = clif_log_new(false);
             batch = ChunkSeq::new[Builder]();
             batch_at.clear();
-            opt_t0 = empty_tables();
-            opt_t1 = empty_tables();
-            opt_t2 = empty_tables();
-            opt_t3 = empty_tables();
         }
     }
     drained(sink batch);
