@@ -23,6 +23,10 @@ use @vesper/codegen-seq::{
     SEQ_TRUNCATE_DROP,
     SEQ_TRY_SET_DROP,
     SHAPE_TEXT,
+    mem_code,
+    mem_width,
+    offset_bytes,
+    offset_width,
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::bytes::{
@@ -1790,7 +1794,8 @@ fn wire_write(
             let scalar = at64(in wires.as_slice(), i +% 2);
             let swap = at64(in wires.as_slice(), i +% 3);
             let native = at64(in wires.as_slice(), i +% 4);
-            let word = ins_load(inout b, ty_i64(), PLAIN, native_ptr, wrapping_i32(native));
+            let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+            let word = load_at(inout b, field, ty_i64(), offset_width(native));
             let narrowed = if foreign_bits(scalar) == WORD_BITS {
                 word
             } else {
@@ -1862,7 +1867,8 @@ fn wire_read(
             } else {
                 ins_uextend(inout b, ty_i64(), swapped)
             };
-            ins_store(inout b, PLAIN, widened, native_ptr, wrapping_i32(native));
+            let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+            store_at(inout b, field, widened, offset_width(native));
             i = i +% WIRE_INTEGER_WORDS;
         } else if kind == WIRE_BYTES {
             let bytes = at64(in wires.as_slice(), i +% 2);
@@ -2173,6 +2179,30 @@ fn load_elem(inout b.{raw}: Builder, addr: Value, stride: u64, lane: u64) -> Val
         ins_uload32(inout b, PLAIN, addr, 0)
     } else {
         ins_load(inout b, lane_type(lane), PLAIN, addr, 0)
+    }
+}
+
+// The value of lane word `word` at `ptr`: a packed narrow field zero-extended
+// from its width, else a value of the lane.
+fn load_field(inout b.{raw}: Builder, ptr: Value, word: u64) -> Value {
+    load_elem(inout b, ptr, mem_width(word), mem_code(word))
+}
+
+// `value` stored at `ptr` in `width` bytes, 0 for a whole value.
+fn store_at(inout b.{raw}: Builder, ptr: Value, value: Value, width: u64) {
+    if width == 0 {
+        ins_store(inout b, PLAIN, value, ptr, 0);
+    } else {
+        seq_store_narrow(inout b, ptr, value, wrapping_i64(width));
+    }
+}
+
+// The `ty` value at `ptr`, or its `width` packed bytes zero-extended.
+fn load_at(inout b.{raw}: Builder, ptr: Value, ty: Ty, width: u64) -> Value {
+    if width == 0 {
+        ins_load(inout b, ty, PLAIN, ptr, 0)
+    } else {
+        load_elem(inout b, ptr, width, LANE_I64)
     }
 }
 
@@ -2778,6 +2808,9 @@ pub struct Body {
     fn_addresses: ChunkSeq[u32],
     kinds: ChunkSeq[u64],
     addresses: ChunkSeq[u32],
+    // The packed width of the value at each home address variable, by
+    // variable; 0, and past the end, for a word.
+    home_widths: ChunkSeq[u64],
     // The narrow element views bound so far: `NARROW_WORDS` words each, the
     // local, its address variable and the element's stride (`narrow_homes`).
     narrow: ChunkSeq[u64],
@@ -3718,7 +3751,7 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        ins_load(inout b, ty, PLAIN, pointer, 0)
+        load_at(inout b, pointer, ty, self.home_width(address))
     }
 
     // `seq_drop_exit(0)`: a failure or `return` leaving the function frees
@@ -3949,10 +3982,10 @@ impl Body {
         let place = (word & LANE_PLACE) != 0;
         let lane = word & ~LANE_PLACE;
         let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
-        if lane == LANE_PRODUCT || place {
+        if mem_code(lane) == LANE_PRODUCT || place {
             ptr
         } else {
-            ins_load(inout b, lane_type(lane), PLAIN, ptr, 0)
+            load_field(inout b, ptr, lane)
         }
     }
 
@@ -3979,12 +4012,13 @@ impl Body {
             // home is the field itself, so a write reaches the scrutinee.
             let local = w.next();
             let lane = w.next();
-            let element = ins_load(inout b, lane_type(lane), PLAIN, v, 0);
+            let element = load_field(inout b, v, lane);
             def_var(inout b, var_at(in self.locals, local), element);
             let pointer_ty = value_type(inout b, v);
             let address = declare_var(inout b, pointer_ty);
             def_var(inout b, address, v);
             let _ok = self.addresses.try_set(local, address.id);
+            self.note_home(address.id, mem_width(at64(in self.kinds.as_slice(), local)));
             return true;
         }
         if node == PNODE_BOX || node == PNODE_BORROWED_BOX {
@@ -4218,7 +4252,14 @@ impl Body {
         for _ in 0..w.next() {
             let leaf = self.leaf(w.next());
             let off = wrapping_i32(w.next());
-            let word = ins_load(inout b, lane_type(w.next()), mem_trusted(), from, off);
+            let lane = w.next();
+            let width = mem_width(lane);
+            let word = if width == 0 {
+                ins_load(inout b, lane_type(lane), mem_trusted(), from, off)
+            } else {
+                let at = ins_iadd_imm(inout b, from, widen_i64(off));
+                load_elem(inout b, at, width, LANE_I64)
+            };
             def_var(inout b, leaf, word);
         }
     }
@@ -4256,7 +4297,7 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        let loaded = ins_load(inout b, ty, PLAIN, pointer, 0);
+        let loaded = load_at(inout b, pointer, ty, self.home_width(address));
         // A tag read back from its home is still the closure it was (the
         // walk's `load` copies the info of the pointer).
         let known = self.tag_record(raw.id);
@@ -4277,14 +4318,31 @@ impl Body {
         let (home, stride) = self.narrow_home(l);
         if home != invalid() {
             let pointer = use_var(inout b, Var { id: home });
-            let kind = at64(in self.kinds.as_slice(), l);
+            let kind = mem_code(at64(in self.kinds.as_slice(), l));
             self.store_elem(inout b, pointer, v, stride, kind);
         }
         let address = at32(in self.addresses.as_slice(), l);
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
-            ins_store(inout b, PLAIN, v, pointer, 0);
+            store_at(inout b, pointer, v, self.home_width(address));
         }
+    }
+
+    // The home address variable `address` holds `width` packed bytes.
+    fn note_home(inout self.{home_widths}, address: u32, width: u64) {
+        if width == 0 || address == invalid() {
+            return;
+        }
+        let at = widen_u64(address);
+        while self.home_widths.len() <= at {
+            self.home_widths.push(0);
+        }
+        let _ok = self.home_widths.try_set(at, width);
+    }
+
+    // The packed width of the home address variable `address` holds.
+    fn home_width(in self.{home_widths}, address: u32) -> u64 {
+        self.home_widths.try_get(widen_u64(address)).unwrap_or(0)
     }
 
     // `Codegen::store` of `v` into local `l`'s slot after an assignment:
@@ -4293,8 +4351,9 @@ impl Body {
         let address = at32(in self.addresses, l);
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
-            let value = body_coerce(inout b, v, at64(in self.kinds.as_slice(), l), self.optimize);
-            ins_store(inout b, PLAIN, value, pointer, 0);
+            let kind = mem_code(at64(in self.kinds.as_slice(), l));
+            let value = body_coerce(inout b, v, kind, self.optimize);
+            store_at(inout b, pointer, value, self.home_width(address));
         }
     }
 
@@ -4302,7 +4361,7 @@ impl Body {
     // path: its value stored to a fresh zeroed slot (`Codegen::alloc`,
     // `store`) whose address `set_pointer` keeps in a variable.
     fn spill(
-        inout self.{addresses, kinds, locals, optimize},
+        inout self.{addresses, home_widths, kinds, locals, optimize},
         inout b.{raw}: Builder,
         address_type: Ty,
         l: u64,
@@ -4313,12 +4372,14 @@ impl Body {
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, address_type, slot, 0);
         zero_bytes(inout b, ptr, 0, widen_u64(bytes));
-        let stored = body_coerce(inout b, value, at64(in self.kinds.as_slice(), l), self.optimize);
+        let kind = at64(in self.kinds.as_slice(), l);
+        let stored = body_coerce(inout b, value, mem_code(kind), self.optimize);
         ins_store(inout b, PLAIN, stored, ptr, 0);
         let pointer_ty = value_type(inout b, ptr);
         let address = declare_var(inout b, pointer_ty);
         def_var(inout b, address, ptr);
         let ok = self.addresses.try_set(l, address.id);
+        self.note_home(address.id, mem_width(kind));
     }
 
     // `Codegen::alloc_uninit`: a word-aligned slot of at least a word,
@@ -4630,9 +4691,9 @@ impl Body {
                     return Value { id: invalid() };
                 }
                 let base = self.use_local(inout b, l);
-                let at = ins_iadd_imm(inout b, base, wrapping_i64(off));
+                let at = ins_iadd_imm(inout b, base, wrapping_i64(offset_bytes(off)));
                 if source == FOREIGN_SOURCE_FIELD {
-                    let raw = ins_load(inout b, ty_i64(), PLAIN, at, 0);
+                    let raw = load_at(inout b, at, ty_i64(), offset_width(off));
                     body_coerce(inout b, raw, read, self.optimize)
                 } else {
                     // A field's copy is zeroed on either path (`Codegen::alloc`).
@@ -4959,13 +5020,9 @@ impl Body {
                         let native = w.arg(offsets +% i);
                         let at = i *% element_bytes;
                         if kind == SLICE_SCALAR {
-                            let word = ins_load(
-                                inout b,
-                                ty_i64(),
-                                PLAIN,
-                                payload,
-                                wrapping_i32(native),
-                            );
+                            let at = wrapping_i64(offset_bytes(native));
+                            let field = ins_iadd_imm(inout b, payload, at);
+                            let word = load_at(inout b, field, ty_i64(), offset_width(native));
                             let narrowed = if foreign_bits(element_scalar) == WORD_BITS {
                                 word
                             } else {
@@ -5348,7 +5405,9 @@ impl Body {
                         } else {
                             ins_uextend(inout b, ty_i64(), word)
                         };
-                        ins_store(inout b, PLAIN, widened, ptr, wrapping_i32(native));
+                        let at = wrapping_i64(offset_bytes(native));
+                        let field = ins_iadd_imm(inout b, ptr, at);
+                        store_at(inout b, field, widened, offset_width(native));
                     } else {
                         let inner = ins_iadd_imm(inout b, ptr, wrapping_i64(native));
                         let _ = wire_read(inout b, in work.wires, detail, buffer, from, inner);
@@ -5380,7 +5439,7 @@ impl Body {
             let address = at32(in self.addresses.as_slice(), l);
             if address != invalid() {
                 let destination = use_var(inout b, Var { id: address });
-                ins_store(inout b, PLAIN, restored, destination, 0);
+                store_at(inout b, destination, restored, self.home_width(address));
             }
         }
         let mut value = if option_pointer {
@@ -5447,7 +5506,7 @@ impl Body {
             let at = ins_iadd_imm(
                 inout b,
                 ptr,
-                wrapping_i64(at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET)),
+                wrapping_i64(offset_bytes(at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET))),
             );
             let kind = at64(in work.pair.as_slice(), PAIR_VALUE_KIND);
             if kind >= PAIR_AGGREGATE {
@@ -5456,12 +5515,13 @@ impl Body {
                 copy_bytes(inout b, value, at, bytes);
             } else {
                 let v = coerce(inout b, value, kind, self.optimize);
-                ins_store(inout b, PLAIN, v, at, 0);
+                let word = at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET);
+                store_at(inout b, at, v, offset_width(word));
             }
             let at = ins_iadd_imm(
                 inout b,
                 ptr,
-                wrapping_i64(at64(in work.pair.as_slice(), PAIR_CODE_OFFSET)),
+                wrapping_i64(offset_bytes(at64(in work.pair.as_slice(), PAIR_CODE_OFFSET))),
             );
             let c = coerce(
                 inout b,
@@ -5469,7 +5529,8 @@ impl Body {
                 at64(in work.pair.as_slice(), PAIR_CODE_KIND),
                 self.optimize,
             );
-            ins_store(inout b, PLAIN, c, at, 0);
+            let word = at64(in work.pair.as_slice(), PAIR_CODE_OFFSET);
+            store_at(inout b, at, c, offset_width(word));
             value = ptr;
         }
         if refusable {
@@ -6881,8 +6942,8 @@ impl Body {
             let kind = w.next();
             let a = self.scalar_place(inout b, inout w);
             let other = self.scalar_place(inout b, inout w);
-            let old = self.load_scalar(inout b, a, ty);
-            let new = self.load_scalar(inout b, other, ty);
+            let old = self.load_scalar(inout b, a, ty, mem_width(kind));
+            let new = self.load_scalar(inout b, other, ty, mem_width(kind));
             self.store_scalar(inout b, a, new, kind);
             self.store_scalar(inout b, other, old, kind);
             return ins_iconst(inout b, ty_i64(), 0);
@@ -6891,7 +6952,7 @@ impl Body {
             let ty = lane_type(w.next());
             let kind = w.next();
             let place = self.scalar_place(inout b, inout w);
-            let old = self.load_scalar(inout b, place, ty);
+            let old = self.load_scalar(inout b, place, ty, mem_width(kind));
             self.store_scalar(inout b, place, y, kind);
             return old;
         }
@@ -8123,10 +8184,16 @@ impl Body {
         }
     }
 
-    fn load_scalar(inout self, inout b.{raw}: Builder, place: ScalarPlace, ty: Ty) -> Value {
+    fn load_scalar(
+        inout self,
+        inout b.{raw}: Builder,
+        place: ScalarPlace,
+        ty: Ty,
+        width: u64,
+    ) -> Value {
         match place {
             ScalarPlace::ScalarLocal(l) => self.use_local(inout b, l),
-            ScalarPlace::ScalarField(address) => ins_load(inout b, ty, PLAIN, address, 0),
+            ScalarPlace::ScalarField(address) => load_at(inout b, address, ty, width),
         }
     }
 
@@ -8137,13 +8204,13 @@ impl Body {
         value: Value,
         kind: u64,
     ) {
-        let value = body_coerce(inout b, value, kind, self.optimize);
+        let value = body_coerce(inout b, value, mem_code(kind), self.optimize);
         match place {
             ScalarPlace::ScalarLocal(l) => {
                 self.def_local(inout b, l, value);
                 self.store_local(inout b, l, value);
             },
-            ScalarPlace::ScalarField(address) => ins_store(inout b, PLAIN, value, address, 0),
+            ScalarPlace::ScalarField(address) => store_at(inout b, address, value, mem_width(kind)),
         }
     }
 
@@ -9516,13 +9583,13 @@ impl Body {
             let t = temp(inout b, x);
             let rhs = body_operand(inout b, t, temp_kind, self.optimize);
             let field = self.place(inout b, inout w, local);
-            let old = ins_load(inout b, lane_type(lane), PLAIN, field, 0);
+            let old = load_field(inout b, field, lane);
             let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return false;
             }
-            let updated = body_coerce(inout b, raw, store, self.optimize);
-            ins_store(inout b, PLAIN, updated, field, 0);
+            let updated = body_coerce(inout b, raw, mem_code(store), self.optimize);
+            store_at(inout b, field, updated, mem_width(store));
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_WRITE_FIELD {
@@ -9617,8 +9684,8 @@ impl Body {
                 if store >= STORE_AGGREGATE {
                     copy_bytes(inout b, value, field, store -% STORE_AGGREGATE);
                 } else {
-                    let stored = body_coerce(inout b, value, store, self.optimize);
-                    ins_store(inout b, PLAIN, stored, field, 0);
+                    let stored = body_coerce(inout b, value, mem_code(store), self.optimize);
+                    store_at(inout b, field, stored, mem_width(store));
                 }
             }
             recycle(inout self.free_words, sink drop_tree);
@@ -10310,7 +10377,7 @@ impl Body {
                 let address = at32(in self.addresses.as_slice(), l);
                 if address != invalid() {
                     let destination = use_var(inout b, Var { id: address });
-                    ins_store(inout b, PLAIN, value, destination, 0);
+                    store_at(inout b, destination, value, self.home_width(address));
                 }
             }
             if !kept_results.is_empty() {
@@ -11051,8 +11118,8 @@ impl Body {
                     let fsize = store -% STORE_AGGREGATE;
                     copy_bytes(inout b, value, field, fsize);
                 } else {
-                    let stored = body_coerce(inout b, value, store, self.optimize);
-                    ins_store(inout b, PLAIN, stored, field, 0);
+                    let stored = body_coerce(inout b, value, mem_code(store), self.optimize);
+                    store_at(inout b, field, stored, mem_width(store));
                 }
             }
             if kind == INST_PINNED_DATA {
@@ -11433,7 +11500,7 @@ impl Body {
             let base_var = temp(inout b, x);
             let base = use_var(inout b, base_var);
             let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
-            let loaded = ins_load(inout b, lane_type(flane), PLAIN, ptr, 0);
+            let loaded = load_field(inout b, ptr, flane);
             body_coerce(inout b, loaded, post, self.optimize)
         } else if kind == INST_PLACE {
             let k = w.next();
@@ -11460,10 +11527,10 @@ impl Body {
                 // is `Codegen::expr` of the field, which coerces the load
                 // to the field's type (a narrow one, #2829) before the
                 // instruction's own coercion.
-                let value = if flane == LANE_PRODUCT {
+                let value = if mem_code(flane) == LANE_PRODUCT {
                     ptr
                 } else {
-                    let loaded = ins_load(inout b, lane_type(flane), PLAIN, ptr, 0);
+                    let loaded = load_field(inout b, ptr, flane);
                     body_coerce(inout b, loaded, post, self.optimize)
                 };
                 if kind == INST_READ_FIELD_MOVED {
@@ -11498,8 +11565,9 @@ impl Body {
             for _ in 0..w.next() {
                 let v = use_var(inout b, self.leaf(w.next()));
                 let at = ins_iadd_imm(inout b, ptr, wrapping_i64(w.next()));
-                let stored = body_coerce(inout b, v, w.next(), self.optimize);
-                ins_store(inout b, PLAIN, stored, at, 0);
+                let store = w.next();
+                let stored = body_coerce(inout b, v, mem_code(store), self.optimize);
+                store_at(inout b, at, stored, mem_width(store));
             }
             ptr
         } else if kind == INST_SPLIT_COPY {
@@ -12195,7 +12263,7 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        ins_load(inout b, ty, PLAIN, pointer, 0)
+        load_at(inout b, pointer, ty, self.home_width(address))
     }
 
     // `copy_bindings`: each slot's value in a fresh variable, with fresh
@@ -14106,8 +14174,9 @@ impl Body {
             let slot = at64(in slots.as_slice(), k);
             let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
             let kind = value_type(inout b, held);
-            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
-            let value = ins_load(inout b, kind, PLAIN, address, 0);
+            let home = at32(in self.saddr.as_slice(), slot);
+            let address = use_var(inout b, Var { id: home });
+            let value = load_at(inout b, address, kind, self.home_width(home));
             ins_store(inout b, PLAIN, value, frame, wrapping_i32(at));
             at = at +% RESUME_CELL_BYTES;
         }
@@ -14140,8 +14209,9 @@ impl Body {
             let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
             let kind = value_type(inout b, held);
             let value = ins_load(inout b, kind, PLAIN, frame, wrapping_i32(at));
-            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
-            ins_store(inout b, PLAIN, value, address, 0);
+            let home = at32(in self.saddr.as_slice(), slot);
+            let address = use_var(inout b, Var { id: home });
+            store_at(inout b, address, value, self.home_width(home));
             at = at +% RESUME_CELL_BYTES;
         }
         let under = ins_load(inout b, ty_i64(), PLAIN, frame, 0);
@@ -14562,6 +14632,7 @@ fn new_body(
         fn_addresses: ChunkSeq::new[u32](),
         kinds: ChunkSeq::new[u64](),
         addresses: ChunkSeq::new[u32](),
+        home_widths: ChunkSeq::new[u64](),
         narrow: ChunkSeq::new[u64](),
         registers: ChunkSeq::new[u32](),
         params: ChunkSeq::new[u32](),
@@ -15038,6 +15109,7 @@ pub fn emit_session_body_words_why(
             s.locals.push(zeroed(inout b, entry));
         }
         s.addresses.push(address);
+        s.note_home(address, mem_width(at64(in s.kinds.as_slice(), k)));
         // A parameter with an address has no slot or register of its own.
         if spilled && address == invalid() {
             s.spill(inout b, module_pointer_type(in m), k);
@@ -15335,7 +15407,9 @@ fn emit_equal_fields(
     let mut result = ins_iconst(inout b, ty_i8(), 1);
     for _ in 0..n {
         let offset = wrapping_i64(w.next());
-        let shape = w.next();
+        let word = w.next();
+        let shape = mem_code(word);
+        let width = mem_width(word);
         let ap = ins_iadd_imm(inout b, a, offset);
         let bp = ins_iadd_imm(inout b, bv, offset);
         let (x, y) = if shape == SHAPE_PRODUCT || shape == SHAPE_ENUM || shape == SHAPE_TEXT {
@@ -15350,8 +15424,8 @@ fn emit_equal_fields(
             } else {
                 ty_i64()
             };
-            let x = ins_load(inout b, ty, PLAIN, ap, 0);
-            (x, ins_load(inout b, ty, PLAIN, bp, 0))
+            let x = load_at(inout b, ap, ty, width);
+            (x, load_at(inout b, bp, ty, width))
         };
         let eq = emit_equal(inout args, inout b, inout w, shape, x, y);
         result = ins_band(inout b, result, eq);

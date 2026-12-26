@@ -62,6 +62,9 @@ const NICHE_PACKING: u64 = 1;
 // A word, which is a niche payload's size and the size an enum's tag takes
 // in a layout.
 const WORD_SIZE: u32 = 8;
+// Whether a named struct packs its `bool` and narrow unsigned fields at their
+// natural sizes (manuscript 16.6, narrow layout tier 2).
+const PACK_FIELDS: bool = true;
 // The words of a struct field of `fn` type: the address of the function's
 // code, then up to three captured words. A `fn` value anywhere else is one
 // word.
@@ -411,6 +414,32 @@ fn carrier_option_witness(in t: Types, in wd: World, ty: u32) -> Option[u64] {
     wd.carrier_none(an.name)
 }
 
+// The size and alignment of a field of type `ty` in a packed struct: its
+// natural one for a `bool` or narrow unsigned integer, else 0, which keeps
+// the layout of its type. Code that loads or overwrites a value of `ty`
+// through memory uses this width, since the value may be such a field.
+pub fn packed_field_size(in t: Types, in wd: World, ty: u32) -> u32 {
+    let k = wd.k;
+    let n = t.node(ty);
+    if !PACK_FIELDS || n.kind != TyKind::Named || n.n != 0 {
+        return 0;
+    }
+    if n.name == k.bool_ || n.name == k.u8_ {
+        1
+    } else if n.name == k.u16_ {
+        2
+    } else if n.name == k.u32_ {
+        4
+    } else {
+        0
+    }
+}
+
+// `offset` rounded up to the alignment `align`, a power of two.
+fn align_up(offset: u32, align: u32) -> u32 {
+    (offset +% (align -% 1)) & ~(align -% 1)
+}
+
 fn build(
     inout ls: Layouts,
     inout t: Types,
@@ -572,8 +601,15 @@ fn build(
             let f = wd.field(add(w(v.fa), fi));
             let mut ft = substitute(inout t, f.ty, in vars);
             let held = !a.is_enum && t.node(ft).kind == TyKind::Fn;
+            let narrow = if !a.is_enum && !held {
+                packed_field_size(in t, in wd, ft)
+            } else {
+                0
+            };
             let l = if held {
                 fn_field(inout ls, inout t, inout names, in wd, ft, depth)
+            } else if narrow != 0 {
+                ls.scalar_sized(ft, narrow)
             } else {
                 build(inout ls, inout t, inout names, in wd, ft, inc(depth))
             };
@@ -584,6 +620,10 @@ fn build(
             if held {
                 ft = word_tuple(inout t, k, FN_FIELD_WORDS);
             }
+            if PACK_FIELDS && !a.is_enum {
+                let align = if narrow != 0 { narrow } else { WORD_SIZE };
+                offset = wrapping_i32(align_up(wrapping_u32(offset), align));
+            }
             all.push(LField { name: f.name, ty: ft, offset, layout: l });
             let next = next_offset(offset, ls.node(l).size);
             if !fits_i32(next) {
@@ -591,7 +631,7 @@ fn build(
             }
             offset = wrapping_i32(next);
         }
-        size = max_u32(size, wrapping_u32(offset));
+        size = max_u32(size, align_up(wrapping_u32(offset), WORD_SIZE));
         let unwritten = if v.fc == 0 { witness.unwrap_or(0) } else { 0 };
         let sentinel = wd.sentinel(add(w(a.va), vi)).unwrap_or(unwritten);
         vs.push(LVariant { name: v.name, fa, fc: v.fc, sentinel });
