@@ -157,6 +157,9 @@ pub const GENERATOR_YIELD: Str = "$generator_yield";
 pub const GENERATOR_DELEGATE: Str = "$generator_yield_from";
 pub const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_borrowed";
 const GENERATOR_DELEGATE_BINDING: Str = "$generator_delegate";
+// The integer kind an unsuffixed literal has when nothing says otherwise.
+const GENERATOR_PLAIN_KIND: Str = "i64";
+
 // The binding that marks a deferred generator shell: the first statement of
 // its body, bound to `(written mode, first expression, end expression)`.
 pub const GENERATOR_SHELL: Str = "$generator_shell";
@@ -873,6 +876,10 @@ fn lower_generator(
         defer_generator(inout l, id, constructor, body_range, PUSH_AST_MODE);
         return false;
     }
+    if deferrable && generator_literal_kind_open(inout l, constructor, body_range) {
+        defer_generator(inout l, id, constructor, body_range, written_mode);
+        return false;
+    }
     let mut closures = take_vector[u64](inout l.scratch.words);
     collect_generator_closures(in l, body_range.first, body_range.end, inout closures);
     collect_generator_closures(in l, body_range.extra_first, body_range.extra_end, inout closures);
@@ -1413,6 +1420,186 @@ fn reject_generator_context(
         {
             discard_generator_body(inout l, id, constructor);
             return true;
+        }
+    }
+    false
+}
+
+// A `let` without a type whose value is an unsuffixed integer literal, and the
+// variable of a `for` over a range of them, take the kind of their uses
+// (manuscript §2), which only the probe pass knows. The lowering's `i64` is
+// right when every such name is only computed with literals, others like it
+// and `i64` parameters, and yielded as an `i64`; any other use may need
+// another kind, so the generator waits for the probe pass.
+fn generator_literal_kind_open(
+    inout l: L,
+    constructor: FnNode,
+    body_range: GeneratorBody,
+) -> bool {
+    let mut binders = take_vector[u32](inout l.scratch.ids);
+    generator_literal_binders(in l, body_range.first, body_range.end, inout binders);
+    generator_literal_binders(in l, body_range.extra_first, body_range.extra_end, inout binders);
+    let open = generator_uses_need_kinds(
+        in l,
+        constructor,
+        body_range.first,
+        body_range.end,
+        in binders,
+    )
+        || generator_uses_need_kinds(
+            in l,
+            constructor,
+            body_range.extra_first,
+            body_range.extra_end,
+            in binders,
+        );
+    return_vector[u32](inout l.scratch.ids, sink binders);
+    open
+}
+
+// Whether `first..end` read a name of `binders` anywhere an `i64` may be the
+// wrong kind.
+fn generator_uses_need_kinds(
+    in l: L,
+    constructor: FnNode,
+    first: u64,
+    end: u64,
+    in binders: ChunkSeq[u32],
+) -> bool {
+    generator_plain_uses(in l, constructor, first, end, in binders)
+        < generator_name_uses(in l, first, end, in binders)
+}
+
+// The patterns by which the expressions `first..end` bind names to unsuffixed
+// integer literals.
+fn generator_literal_binders(in l: L, first: u64, end: u64, inout binders: ChunkSeq[u32]) {
+    for i in first..end {
+        let node = ex(in l, n32(i));
+        if node.kind == EX_BLOCK {
+            for j in 0..list_len(in l.ast, node.a) {
+                let stmt = generator_statement(in l, list_at(in l.ast, node.a, j));
+                if stmt.kind == STMT_LET
+                    && type_at(in l.ast, stmt.ty).kind == INFERRED_TYPE
+                    && generator_open_literal(in l, stmt.value)
+                {
+                    collect_pattern_bindings(in l.ast, stmt.pat, inout binders);
+                }
+            }
+        } else if node.kind == EX_FOR {
+            let range = ex(in l, node.b);
+            if range.kind == EX_RANGE
+                && generator_open_literal(in l, range.a)
+                && generator_open_literal(in l, range.b)
+            {
+                collect_pattern_bindings(in l.ast, node.a, inout binders);
+            }
+        }
+    }
+}
+
+// An unsuffixed integer literal, or a tuple holding one.
+fn generator_open_literal(in l: L, id: u32) -> bool {
+    let value = ex(in l, id);
+    if value.kind == EX_TUPLE {
+        for i in 0..list_len(in l.ast, value.a) {
+            if generator_open_literal(in l, list_at(in l.ast, value.a, i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    value.kind == EX_LITERAL && lit_at(in l.ast, value.a).kind == LIT_INT
+}
+
+// Whether `id` reads a name one of `binders` binds.
+fn generator_reads_one(in l: L, id: u32, in binders: ChunkSeq[u32]) -> bool {
+    let value = ex(in l, id);
+    if value.kind != EX_NAME {
+        return false;
+    }
+    for i in 0..binders.len() {
+        if pat_at(in l.ast, u32_at(in binders, i)).a == value.a {
+            return true;
+        }
+    }
+    false
+}
+
+fn generator_name_uses(in l: L, first: u64, end: u64, in binders: ChunkSeq[u32]) -> u64 {
+    let mut uses: u64 = 0;
+    for i in first..end {
+        if generator_reads_one(in l, n32(i), in binders) {
+            uses = uses +% 1;
+        }
+    }
+    uses
+}
+
+// The uses of the names of `binders` that leave an `i64` right: an operand
+// beside another value that is `i64` or takes its kind from its uses too, and
+// an `i64` yield.
+fn generator_plain_uses(
+    in l: L,
+    constructor: FnNode,
+    first: u64,
+    end: u64,
+    in binders: ChunkSeq[u32],
+) -> u64 {
+    let mut plain: u64 = 0;
+    let item = type_at(in l.ast, constructor.result);
+    let item_plain = item.kind == INFERRED_TYPE
+        || (item.kind == TYPE_NAMED && generator_name_is(in l, item.a, GENERATOR_PLAIN_KIND));
+    for i in first..end {
+        let node = ex(in l, n32(i));
+        if (node.kind == EX_BINARY || node.kind == EX_ASSIGN)
+            && generator_plain_operand(in l, constructor, node.b, in binders)
+            && generator_plain_operand(in l, constructor, node.c, in binders)
+        {
+            if generator_reads_one(in l, node.b, in binders) {
+                plain = plain +% 1;
+            }
+            if generator_reads_one(in l, node.c, in binders) {
+                plain = plain +% 1;
+            }
+        } else if node.kind == EX_UNARY
+            && item_plain
+            && generator_name_is(in l, node.a, GENERATOR_YIELD)
+            && generator_reads_one(in l, node.b, in binders)
+        {
+            plain = plain +% 1;
+        }
+    }
+    plain
+}
+
+fn generator_plain_operand(
+    in l: L,
+    constructor: FnNode,
+    id: u32,
+    in binders: ChunkSeq[u32],
+) -> bool {
+    let value = ex(in l, id);
+    if value.kind == EX_LITERAL {
+        return lit_at(in l.ast, value.a).kind == LIT_INT;
+    }
+    if value.kind == EX_BINARY {
+        return generator_plain_operand(in l, constructor, value.b, in binders)
+            && generator_plain_operand(in l, constructor, value.c, in binders);
+    }
+    if value.kind != EX_NAME {
+        return false;
+    }
+    if generator_reads_one(in l, id, in binders) {
+        return true;
+    }
+    for i in 0..list_len(in l.ast, constructor.params) {
+        let param = l.ast.params
+            .get(idx_from_raw[ParamNode](list_at(in l.ast, constructor.params, i)));
+        if let Option::Some(param) = param {
+            if param.name == value.a {
+                let ty = type_at(in l.ast, param.ty);
+                return ty.kind == TYPE_NAMED && generator_name_is(in l, ty.a, GENERATOR_PLAIN_KIND);
+            }
         }
     }
     false
