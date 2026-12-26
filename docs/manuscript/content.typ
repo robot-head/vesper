@@ -2153,7 +2153,7 @@ The standard library sugars have two jobs. They move ad hoc syntax out of the co
     [`@vesper-std/core::pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr`], [Expands two-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
     [`@vesper-std/core::pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
     [`@vesper-std/bytes::bits::bits`], [`bits{ 4: 4, n: 12 }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word.],
-    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@0` ghost, `@lean_notation`)], [Chains intermediate arithmetic equalities and bounds at no runtime cost, mirrored to a Lean `calc` block.],
+    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@lean_notation`)], [Chains an intermediate arithmetic equality and bound that the checker must prove, mirrored to a Lean `calc` block.],
   ),
   kind: table,
 )
@@ -2306,14 +2306,15 @@ Tagged literals and `@lean_notation` sugars connect low-level bit manipulation t
 
 #_compact-listing[
 ```vesper
-// 1. `@0` equational proof chain (`@vesper-std/verify`): feeds intermediate lemmas to
-//    Sundance and unexpands 1-to-1 into a Lean 4 `calc` block in `Notations.lean`:
+// 1. Checked equational proof chain (`@vesper-std/verify`): the two
+//    `ghost_require` calls state the links, and the chain unexpands 1-to-1
+//    into a Lean 4 `calc` block in `Notations.lean`:
 @lean_notation
 pub sugar ghost_calc: stmt {
     rule (ghost calc { $lhs:expr == $mid:expr; <= $bound:expr } $..rest:stmts) => {
         {
-            let ghost _ = @vesper-std/verify::ghost_eq($lhs, $mid);
-            let ghost _ = @vesper-std/verify::ghost_le($mid, $bound);
+            ghost_require($lhs == $mid);
+            ghost_require($lhs <= $bound);
             $..rest
         }
     }
@@ -2502,28 +2503,39 @@ modify_reg inout spi1.ctrl1 { .baud_div = 4, .master = 1, .spe = 1 };
 
 ==== Checked Loop Invariants and Stream Comprehensions: `while ... invariant ... decreases` (`@vesper-std/verify`) and `zset{...}` (`@vesper/flux`)
 
-Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Sundance verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
+Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Sundance verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). `vesper verify` proves the `invariant` and `decreases` clauses at the loop as written, whether or not the function states an `ensures` clause, and they erase before the program is compiled. A function without parameters or without a result may hold such a loop.
+
+`ghost_require` and `ghost_decreases` state the obligations of the `while_verified`, `ghost_calc` and `assert_because` sugars as `where` clauses, which the checker proves at each use or rejects. They are empty functions that take their arguments at run time, so a condition with an effect performs it, and `ghost_calc` performs its left term twice.
 
 #_compact-listing[
 ```vesper
 // Checked loop invariant and strict well-founded variant (`@vesper-std/verify`):
+pub fn ghost_require(holds: bool)
+    where holds == true
+{}
+
+pub fn ghost_decreases(before: usize, after: usize)
+    where after < before
+{}
+
 @lean_notation
 pub sugar while_verified: expr {
     rule (while $cond:expr invariant $inv:expr decreases $v:expr $body:block) => {
         {
-            let ghost _ = @vesper-std/verify::ghost_require($inv);
+            ghost_require($inv);
             loop {
                 if !($cond) { break; }
-                let ghost __v0 = $v;
+                let __v0: usize = $v;
                 $body;
-                let ghost _ = @vesper-std/verify::ghost_require($inv);
-                let ghost _ = @vesper-std/verify::ghost_decreases(__v0, $v);
+                ghost_require($inv);
+                ghost_decreases(__v0, $v);
             }
         }
     }
 }
 
-// Usage: no runtime overhead once ghosts erase; termination is checked in Sundance and Lean:
+// Usage: the clauses are proved and erased, so the compiled loop is the plain
+// `while`; termination is checked in Sundance and Lean:
 while lo < hi
     invariant lo <= hi && hi <= table.len()
     decreases hi - lo
