@@ -30,15 +30,12 @@ use @vesper/ast::{
 };
 use @vesper/ffi-lowering::{
     H_DIRECT,
-    Inst,
     PASS_IN,
     S,
     SC_U64,
     S_CHUNK_SEQ,
     S_DATA,
     S_INVALID,
-    S_OPEN,
-    S_OPTION,
     S_PINNED,
     S_RAW,
     S_SLICE,
@@ -50,8 +47,6 @@ use @vesper/ffi-lowering::{
     find_ge,
     find_gh,
     find_gs,
-    put_op_name,
-    slice_count,
     sort_funs,
     sorted_enum_names,
     sorted_handle_names,
@@ -60,7 +55,6 @@ use @vesper/ffi-lowering::{
 };
 
 const NONE: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 
 // `Item` kinds of `@vesper/ast`.
 const ITEM_ADT: u8 = 1;
@@ -295,50 +289,19 @@ fn fn_row(
         .raw
 }
 
-// One operation of a library's effect: closed (`fixed`) with
-// `lens[len_start..][..len_count]`, or open (pass 1).
-fn op_fn(
-    inout dst: Ast,
-    inout state: S,
-    sym: u32,
-    shape: Sh,
-    fixed: bool,
-    in lens: ChunkSeq[u64],
-    len_start: u64,
-    len_count: u64,
-) -> u32 {
-    let mark = state.r#out.len();
-    if fixed {
-        put_op_name(inout state, sym, in lens, len_start, len_count);
-    } else {
-        state.put_name(sym);
-    }
-    let name_sym = state.intern_tail(mark);
-    let name = ast_sym(inout dst, in state, name_sym);
+// One operation of a library's effect; a slice parameter is a `Slice`.
+fn op_fn(inout dst: Ast, inout state: S, sym: u32, shape: Sh) -> u32 {
+    let name = ast_sym(inout dst, in state, sym);
     let params_mark = dst.list_mark();
-    let mut slice_index: u64 = 0;
     for j in 0..shape.param_count {
         let shape_param = state.sp(add(shape.param_start, j));
         let param_name = ast_sym(inout dst, in state, shape_param.name);
-        let mut ty: u32 = 0;
-        if !shape_param.slice {
-            ty = ast_type(inout dst, in state, shape_param.ty);
-        } else if !fixed {
-            let open_ty = state.ty_name(S_OPEN);
-            ty = ast_type(inout dst, in state, open_ty);
+        let param_ty = if shape_param.slice {
+            state.ty_app1(S_SLICE, shape_param.ty)
         } else {
-            let len = lens.try_get(add(len_start, slice_index)).unwrap_or(0);
-            slice_index = add(slice_index, 1);
-            let mut param_ty = if len == NONE64 {
-                state.ty_app1(S_SLICE, shape_param.ty)
-            } else {
-                state.ty_repeat(shape_param.ty, len)
-            };
-            if shape_param.nullable {
-                param_ty = state.ty_app1(S_OPTION, param_ty);
-            }
-            ty = ast_type(inout dst, in state, param_ty);
-        }
+            shape_param.ty
+        };
+        let ty = ast_type(inout dst, in state, param_ty);
         let param_word = param_row(inout dst, param_name, shape_param.pass, ty);
         dst.list_word(param_word);
     }
@@ -501,29 +464,9 @@ fn alloc_list(inout dst.{lists, pool}: Ast, in items: ChunkSeq[u32]) -> u32 {
     dst.append_list(in items.as_slice())
 }
 
-// The `$open` type of a first-pass slice parameter. Rust's first pass never
-// declares it (the call is a type error there too); a checker that skips a
-// function over an undeclared parameter type needs it to type the arguments.
-pub fn append_open_type(
-    inout dst.{adts, items, list_spare, lists, m_items, names, pool, variants}: Ast,
-    in state: S,
-) {
-    let name = ast_sym(inout dst, in state, S_OPEN);
-    let fields = ChunkSeq::new[u32]();
-    let variants = struct_variant(inout dst, name, in fields);
-    push_adt(inout dst, name, MODE_COPY, 0, variants, false);
-}
-
-// `Generated::append` onto `dst`: pass 1 when `pass2` is false (every
-// operation open); pass 2 declares one operation per vector of `insts`
-// (sorted and unique, as a `BTreeSet`), its lengths in `lens`.
-pub fn append_generated(
-    inout dst: Ast,
-    inout state: S,
-    pass2: bool,
-    in insts: ChunkSeq[Inst],
-    in lens: ChunkSeq[u64],
-) {
+// `Generated::append` onto `dst`: the libraries' declarations, with one
+// operation for each function row `used` marks.
+pub fn append_generated(inout dst: Ast, inout state: S, in used: ChunkSeq[bool]) {
     let structs = sorted_struct_rows(in state);
     for i in 0..structs.len() {
         let adt = state.gs(find_gs(in state, structs.try_get(i).unwrap_or(0)));
@@ -653,31 +596,9 @@ pub fn append_generated(
             if !sh.ok {
                 continue;
             }
-            if !pass2 {
-                let op_word = op_fn(inout dst, inout state, func.sym, sh, false, in lens, 0, 0);
+            if used.try_get(fi).unwrap_or(false) {
+                let op_word = op_fn(inout dst, inout state, func.sym, sh);
                 dst.list_word(op_word);
-                continue;
-            }
-            for k in 0..insts.len() {
-                match insts.try_get(k) {
-                    Option::Some(inst) => {
-                        if inst.lib == lib_row.name && inst.sym == func.sym {
-                            let open = inst.n != slice_count(in state, sh);
-                            let op_word = op_fn(
-                                inout dst,
-                                inout state,
-                                func.sym,
-                                sh,
-                                !open,
-                                in lens,
-                                inst.a,
-                                inst.n,
-                            );
-                            dst.list_word(op_word);
-                        }
-                    },
-                    Option::None => {},
-                }
             }
         }
         // Linear: a foreign call returns exactly once.
