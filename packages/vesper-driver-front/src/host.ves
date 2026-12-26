@@ -32,6 +32,7 @@ use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-diagnostics::{
     CheckedFields,
     InjectedModule,
+    REASON_CONTRACTS,
     REASON_PUSH_GENERATOR,
     contract_free_module,
     empty_effect_row,
@@ -156,7 +157,6 @@ use self::front::{
     expanded_source,
     expansion_map,
     expansion_regions,
-    needs_stream_checker,
     report_of_colored,
     report_of_mapped,
 };
@@ -695,6 +695,13 @@ fn check_frontend(inout s: HostSession) -> i64 {
             declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice())
         },
     }
+}
+
+// Whether another checker may answer a package the check declined with
+// `reason`. A contracts decline stands: the retry erases contracts one module
+// at a time, so it never sees an imported `where` obligation.
+fn retry_after(in reason: Slice[u8], retry: bool) -> bool {
+    retry && !reason_is(in reason, in REASON_CONTRACTS)
 }
 
 fn reason_is(in reason: Slice[u8], in name: Str) -> bool {
@@ -1242,18 +1249,6 @@ pub fn needs_stream_front(in module: Ast) -> bool {
     }
     match module.names.lookup(in STREAM_TRAIT_NAME) {
         Option::Some(name) => find_local_trait_node(in module, name.id()) != none(),
-        Option::None => false,
-    }
-}
-
-// Only the full Stage 2 package checker resolves implicit stream traits
-// alongside a generated frame and an erased receiver.
-pub fn dh_package_needs_stream_checker(in s: HostSession) -> bool {
-    if !s.packaged || s.vsys || s.include_tests {
-        return false;
-    }
-    match s.merged.try_get(0) {
-        Option::Some(module) => needs_stream_checker(in module),
         Option::None => false,
     }
 }
@@ -3171,7 +3166,7 @@ fn check_joined_package(
             PASS_DONE
         },
         CheckedFields::Declined(reason) => {
-            s.retry_package_check = retry;
+            s.retry_package_check = retry_after(in reason.as_slice(), retry);
             s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
@@ -3302,24 +3297,22 @@ pub fn dh_typer_interface(in s: HostSession) -> bool {
     s.typer_check && !s.include_tests
 }
 
+// Whether the Stage 2 front answers about a package the checker declined: for
+// the JIT, which reloads and checks the package before evaluating it, and for
+// one whose only open rules are its push-style generators' (`dh_typer_check`).
 pub fn dh_retry_package_check(in s: HostSession) -> bool {
     s.retry_package_check
     // The retry loads the package by its `path` dependencies.
     && !s.as_published
         && s.packaged
-        && (s.command == cmd_check() || s.command == cmd_jit())
+        && (s.command == cmd_jit() || s.typer_check)
         && !s.include_tests
         && !s.exclusive
 }
 
-// The same for the check before `vesper build`, whose CLI runs the full front
-// itself.
-pub fn dh_build_needs_package_check(in s: HostSession) -> bool {
-    s.retry_package_check
-        && s.packaged
-        && s.command == cmd_build()
-        && !s.include_tests
-        && !s.exclusive
+// The same for the check before `vesper build`, whose CLI runs the typer itself.
+pub fn dh_build_needs_typer(in s: HostSession) -> bool {
+    s.typer_check && s.packaged && s.command == cmd_build() && !s.include_tests && !s.exclusive
 }
 
 // A standalone file above the seed's aggregate budget still passes the
@@ -4036,7 +4029,7 @@ fn check_libraries(
             }
         },
         CheckedFields::Declined(reason) => {
-            s.retry_package_check = retry;
+            s.retry_package_check = retry_after(in reason.as_slice(), retry);
             s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },

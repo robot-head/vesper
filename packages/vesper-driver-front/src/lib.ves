@@ -50,13 +50,12 @@ use self::host::{
     HostSession,
     dh_adopt_inline_imports,
     dh_adopt_standalone_imports,
-    dh_build_needs_package_check,
+    dh_build_needs_typer,
     dh_check_libraries,
     dh_close,
     dh_front_begin,
     dh_has_vsys,
     dh_package_interface,
-    dh_package_needs_stream_checker,
     dh_packaged,
     dh_retry_package_check,
     dh_set_vsys,
@@ -709,6 +708,8 @@ pub struct FrontStats {
     pub tokens: Option[u64],
     pub expanded_parse: bool,
     pub checked: bool,
+    // Whether the package compiler builds this checked Wasm source.
+    pub package_compiler: bool,
 }
 
 pub fn front_stats(enabled: bool) -> FrontStats {
@@ -717,6 +718,7 @@ pub fn front_stats(enabled: bool) -> FrontStats {
         tokens: Option::None,
         expanded_parse: false,
         checked: false,
+        package_compiler: false,
         proofs: ChunkSeq::new[u8](),
     }
 }
@@ -762,7 +764,7 @@ fn drive_front_with_jit(
     in o: Options,
     diagnostic_dawn: Option[bool],
     stage2_wasm: bool,
-    inout stats.{checked, expanded_parse, proofs, tokens, enabled}: FrontStats,
+    inout stats.{checked, expanded_parse, proofs, tokens, enabled, package_compiler}: FrontStats,
     package_jit: bool,
 ) -> FrontEnd eff [Ffi[StdFs]] {
     let c = o.command;
@@ -898,19 +900,6 @@ fn drive_front_with_jit(
         }
         return FrontEnd::FrontDone(0);
     }
-    // Stage 2 checks erased streams and nested sequence borrows in the
-    // package compiler before emitting the component.
-    let standalone = held && !lib && !package && c == cmd_build();
-    let wasm_source = stage2_wasm && standalone;
-    // A verified stream build runs check_library_front before tagged
-    // lowering. The single-file checker mistakes a borrowed poll for an
-    // escaping dyn parameter. Never defer unrelated verified programs.
-    let verified = standalone && is(in o, slot_codegen(), in CODEGEN_VERIFIED);
-    if (wasm_source || verified)
-        && source_needs_package_checker(in source.as_slice(), wasm_source)
-    {
-        return FrontEnd::FrontChecked(source, held);
-    }
     let r = check(inout s);
     let interface = c == cmd_emit() && is(in o, slot_format(), in "interface");
     if r == fail_code() && !lib && !interface && dh_typer_check(in s) {
@@ -927,19 +916,6 @@ fn drive_front_with_jit(
         }
         return FrontEnd::FrontPackageCheck(r);
     }
-    // A checker decline leaves the full Stage 2 compiler to resolve a Wasm
-    // source or a verified package with erased streams. It must check the
-    // entire input. Diagnostics (positive counts) and panics still exit.
-    if r == fail_code()
-        && (wasm_source
-            || (package
-                && !lib
-                && c == cmd_build()
-                && is(in o, slot_codegen(), in CODEGEN_VERIFIED)
-                && dh_package_needs_stream_checker(in s)))
-    {
-        return FrontEnd::FrontChecked(source, held);
-    }
     if is_failure(r) {
         return FrontEnd::FrontDone(pass_failed(in s, r));
     }
@@ -949,6 +925,14 @@ fn drive_front_with_jit(
         return FrontEnd::FrontDone(count_error(r, in "semantic error(s)"));
     }
     stats.checked = true;
+    // The standalone Wasm encoder handles neither erased streams nor nested
+    // sequence borrows; the package compiler builds a module that has them.
+    stats.package_compiler = stage2_wasm
+        && held
+        && !lib
+        && !package
+        && c == cmd_build()
+        && source_needs_package_checker(in source.as_slice(), true);
     if lib {
         return FrontEnd::FrontLib(package);
     }
@@ -985,28 +969,33 @@ const BUILD_ENTRY: Str = "main";
 // The targets whose package builds do not run through this check: a bare-metal
 // image and eBPF are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
-// Why a package with `.vsys` libraries is built without a verdict (#9249).
-const UNCHECKED_LIBRARIES: Str = "vesper: warning: the check declined this package with system libraries; building it unchecked";
-
 // What the check before a package's build found.
 pub enum BuildCheck {
-    // The build goes on: the package is clean, is not for this check, or is
-    // one the check declines.
+    // The build goes on: the package is clean, or is not for this check.
     BuildProceeds,
-    // The check reported errors: the exit code.
+    // The check reported errors or declined the package: the exit code.
     BuildFails(i64),
-    // The check of a package with `.vsys` libraries needs the Stage 2 front,
-    // which the CLI runs: why this check declined it.
-    BuildNeedsStage2(ChunkSeq[u8]),
+    // The only rules the check left open are the push-style generators', which
+    // the Stage 2 typer the CLI runs answers: the decline, and whether the
+    // package has `.vsys` libraries.
+    BuildNeedsTyper(ChunkSeq[u8], bool),
+}
+
+// What the check before a build found for a decline with the code `r`.
+fn declined_build(in s: HostSession, r: i64, libraries: bool) -> BuildCheck eff [Ffi[StdFs]] {
+    if dh_build_needs_typer(in s) {
+        BuildCheck::BuildNeedsTyper(text(in s), libraries)
+    } else {
+        BuildCheck::BuildFails(pass_failed(in s, r))
+    }
 }
 
 // The whole-program check that runs before a package's executable or
 // component is built, over the sources the build's target selects:
 // `BuildFails` when the check reported errors (the same diagnostics `vesper
 // check` prints), `BuildProceeds` when the package is clean or is not for this
-// check (a library, another target, a load error or a program Stage 2's checker
-// declines: the build answers those itself). A package with `.vsys` imports
-// that the check declines is built with a warning. A program that `check`
+// check (a library, another target or a load error: the build answers those
+// itself). A package the check declines fails the build. A program that `check`
 // rejects, such as an unhandled `Fail` in `main`, is reported here rather than
 // refused by the backend.
 //
@@ -1090,21 +1079,16 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
         if r > 0 {
             found = BuildCheck::BuildFails(count_error(r, in "semantic error(s)"));
         } else if r != 0 {
-            let why = text(in s);
-            if dh_build_needs_package_check(in s) {
-                found = BuildCheck::BuildNeedsStage2(why);
-            } else {
-                // A declined package still builds; the warning says so.
-                warn_unchecked_build(in why.as_slice());
-            }
+            found = declined_build(in s, r, true);
         }
         dh_close(in s);
         return found;
     }
     let r = check(inout s);
     if is_failure(r) {
+        let found = declined_build(in s, r, false);
         dh_close(in s);
-        return BuildCheck::BuildProceeds;
+        return found;
     }
     let mut found = BuildCheck::BuildProceeds;
     if r > 0 {
@@ -1113,19 +1097,6 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
     }
     dh_close(in s);
     found
-}
-
-// The warning for a package with libraries that no check answers, then the
-// decline, which says why when asked (`VESPER_DECLINE_WHY`).
-pub fn warn_unchecked_build(in why: Slice[u8]) eff [Ffi[StdFs]] {
-    let line = fmt{
-        new;
-        write_str(in UNCHECKED_LIBRARIES),
-        write_str(in "\nvesper: "),
-        write_bytes(in why),
-        write_str(in "\n")
-    };
-    print(stderr_stream(), in line.as_slice());
 }
 
 // `vesper emit --emit interface` of the checked input. An explicit

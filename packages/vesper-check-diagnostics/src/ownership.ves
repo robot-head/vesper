@@ -1936,18 +1936,65 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind
                     // that does not borrow it is moved.
                     place = owned_field_of(in ck, index);
                 }
-                let mut path = take_vector[u32](inout ck.work.ids);
-                if place == NONE32 || place_of(in ck, place, inout path) != name {
-                    return false;
+                if place == NONE32 && moved_whole(inout ck, index) {
+                    found.push(
+                        borrowed_move_finding(occurrence, name, binding.start, binding.end),
+                    );
+                } else {
+                    let mut path = take_vector[u32](inout ck.work.ids);
+                    if place == NONE32 || place_of(in ck, place, inout path) != name {
+                        return false;
+                    }
+                    let full = place_name(inout ck, name, in path);
+                    found.push(
+                        borrowed_move_finding(ck.ex(place), full, binding.start, binding.end),
+                    );
+                    return_vector[u32](inout ck.work.ids, sink path);
                 }
-                let full = place_name(inout ck, name, in path);
-                found.push(borrowed_move_finding(ck.ex(place), full, binding.start, binding.end));
-                return_vector[u32](inout ck.work.ids, sink path);
             }
             moved = true;
         }
     }
     true
+}
+
+// Whether the loop over `e` lends the elements of a sequence a call returns.
+fn lent_temporary(in ck: Ck, e: u32, pat: u32) -> bool {
+    let iter = ck.ex(e);
+    if iter.kind != E_CALL || !shared_view_base(in ck, e).is_none() {
+        return false;
+    }
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 || ck.pats.pat(pat).kind != PAT_BIND {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.name == ck.ctx.world.k.chunk_seq
+        && node.n == 1
+        && mode_at(in ck, ck.ctx.types.arg(ty, 0), iter.start) == TyMode::Affine
+}
+
+// Whether the name `e` gives its whole value away: it is assigned, stored in a
+// struct or tuple, or matched by a pattern that takes it.
+fn moved_whole(inout ck: Ck, e: u32) -> bool {
+    for j in widen_u64(e) +% 1..ck.holders_end(e) {
+        let p = ck.ex(wrapping_u32(j));
+        if p.kind == E_ASSIGN && p.y == 0 && p.z == e {
+            return true;
+        }
+        if p.kind == E_STRUCT || p.kind == E_TUPLE {
+            for k in 0..widen_u64(p.n) {
+                if ck.kid(widen_u64(p.a) +% k) == e {
+                    return true;
+                }
+            }
+        }
+        if p.kind == E_MATCH && p.x == e {
+            return !match_binds_borrowed(inout ck, p);
+        }
+    }
+    false
 }
 
 // The longest field place read from the name `e` (`row.key.name` from
@@ -7836,6 +7883,13 @@ pub fn maybe_ownership_error(
             {
                 mark(inout borrowed, ex.x);
                 mark(inout borrowed, ex.z);
+            }
+        } else if ex.kind == E_FOR && lent_temporary(in ck, ex.x, ex.y) {
+            // The elements of a returned sequence are lent the same way.
+            let body = ck.ex(ex.z);
+            if !lent_uses_ok(inout ck, ex, body, inout found) {
+                declined_expr = wrapping_u32(i);
+                return OWNERSHIP_LENT;
             }
         } else if ex.kind == E_FOR && lent_iter(in ck, ex.x, ex.y) {
             // The loop lends each element as an `in` view of the place.
