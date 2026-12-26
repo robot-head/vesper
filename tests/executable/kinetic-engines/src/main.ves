@@ -12,6 +12,7 @@ use @vesper/kinetic::{
     RigidWorld,
     RollbackError,
     RollbackTicket,
+    rollback_ticket_abandon,
     SnapshotRing,
     SoftFailure,
     SoftWorld,
@@ -292,7 +293,25 @@ fn try_capture(in w: World, inout ring: SnapshotRing) -> Result[RollbackTicket, 
 }
 
 fn take_ticket(inout held: Option[RollbackTicket]) -> Option[RollbackTicket] {
-    replace(inout held, Option::None)
+    let mut taken: Option[RollbackTicket] = Option::None;
+    swap(inout held, inout taken);
+    taken
+}
+
+// Makes `ticket` the one a rewind uses. An older one is abandoned, so its ring
+// slot stays taken.
+fn hold(inout held: Option[RollbackTicket], sink ticket: RollbackTicket) {
+    let mut other = Option::Some(ticket);
+    swap(inout held, inout other);
+    release(sink other);
+}
+
+// Abandons `held`: its ring slot stays taken.
+fn release(sink held: Option[RollbackTicket]) {
+    match held {
+        Option::Some(ticket) => rollback_ticket_abandon(sink ticket),
+        Option::None => (),
+    }
 }
 
 fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
@@ -328,6 +347,7 @@ fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call)
                     let mut ring = r;
                     let mut held: Option[RollbackTicket] = Option::None;
                     play_world(inout got, inout world, inout ring, inout held, in ops.as_slice());
+                    release(sink held);
                 },
             }
         },
@@ -381,7 +401,7 @@ fn play_world(
                 },
                 Result::Ok(t) => {
                     push_u64_le(inout got, rollback_ticket_saved_tick(in t));
-                    held = Option::Some(t);
+                    hold(inout held, sink t);
                 },
             }
         } else {
@@ -396,7 +416,7 @@ fn play_world(
                         },
                         RewindOutcome::Refused(t2, _) => {
                             got.push(OUT_REFUSED);
-                            held = Option::Some(t2);
+                            hold(inout held, sink t2);
                         },
                     }
                 },

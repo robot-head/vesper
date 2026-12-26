@@ -2432,10 +2432,7 @@ pub fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
         return true;
     }
     // `as_str` and `as_bytes` view a `String` or `Str` without writing it.
-    if ex.n == 0
-        && is_text(in ck, ty)
-        && (is_method(in ck, method, "as_str") || is_method(in ck, method, "as_bytes"))
-    {
+    if ex.n == 0 && is_text(in ck, ty) && is_text_view(in ck, method) {
         return true;
     }
     // `strings::StrOp::ByteAt` and `TryByteAt` read a `String` or `Str` and
@@ -2656,8 +2653,9 @@ fn place_path(in base: ChunkSeq[u32], in proj: Projections, p: u64, k: u64) -> C
     full
 }
 
-// The place a whole sequence view argument (`self.cv.as_slice()`,
-// `self.out.as_slice_mut()`) lends, or the expression itself.
+// The place a whole view argument (`self.cv.as_slice()`,
+// `self.out.as_slice_mut()`, `self.name.as_str()`) lends, or the expression
+// itself.
 fn view_place(in ck: Ck, e: u32) -> u32 {
     if widen_u64(e) >= ck.exs.len() {
         return e;
@@ -2674,10 +2672,18 @@ fn view_place(in ck: Ck, e: u32) -> u32 {
     if ty == NONE32 {
         return e;
     }
+    if ex.n == 0 && is_text(in ck, ty) && is_text_view(in ck, callee.y) {
+        return callee.x;
+    }
     match sequence_view_pass(in ck, ex, callee, ty) {
         Option::Some(_) => callee.x,
         Option::None => e,
     }
+}
+
+// Whether `method` of a `String` or `Str` returns a view of it.
+fn is_text_view(in ck: Ck, method: u32) -> bool {
+    is_method(in ck, method, "as_str") || is_method(in ck, method, "as_bytes")
 }
 
 // Whether the `for` starting at `start` iterates a view bound to a hidden
@@ -3314,12 +3320,20 @@ fn copy_place(in ck: Ck, e: u32) -> bool {
 // Whether the write `wr` (an `inout` method call on a field place) conflicts
 // with the borrow of the match scrutinee place `scrutinee`. A place of a copy
 // type is read out, not borrowed (`borrowed_scrutinee`); a write of another
-// field path of the same binding does not touch the borrowed one.
-fn match_borrows_write(inout ck: Ck, scrutinee: u32, wr: Write, writable: bool) -> bool {
+// field path of the same binding does not touch the borrowed one, and a
+// parameter with projections reaches only its declared paths.
+fn match_borrows_write(
+    inout ck: Ck,
+    in proj: Projections,
+    scrutinee: u32,
+    wr: Write,
+    writable: bool,
+) -> bool {
     let mut held = take_vector[u32](inout ck.work.ids);
     let mut written = take_vector[u32](inout ck.work.ids);
     let checked = match_borrows_write_with_buffers(
         in ck,
+        in proj,
         scrutinee,
         wr,
         writable,
@@ -3334,7 +3348,7 @@ fn match_borrows_write(inout ck: Ck, scrutinee: u32, wr: Write, writable: bool) 
 // The `match` on a `Shared` handle (§14.4) whose arms make the access `wr`
 // of the handle it lends them, or NONE32. The scrutinee's own access
 // precedes the borrow.
-fn shared_lender(inout ck: Ck, wr: Write) -> u32 {
+fn shared_lender(inout ck: Ck, in proj: Projections, wr: Write) -> u32 {
     if !ck.ctx.world.shared_active || wr.root == NONE32 {
         return NONE32;
     }
@@ -3353,7 +3367,7 @@ fn shared_lender(inout ck: Ck, wr: Write) -> u32 {
             continue;
         }
         if is_shared_type(in ck, ex_type(in ck, m.x))
-            && match_borrows_write(inout ck, m.x, wr, false)
+            && match_borrows_write(inout ck, in proj, m.x, wr, false)
         {
             return here;
         }
@@ -3396,6 +3410,7 @@ fn lends_shared_scrutinee(in ck: Ck, e: u32) -> bool {
 
 fn match_borrows_write_with_buffers(
     in ck: Ck,
+    in proj: Projections,
     scrutinee: u32,
     wr: Write,
     writable: bool,
@@ -3411,6 +3426,20 @@ fn match_borrows_write_with_buffers(
         return false;
     }
     field_chain(in ck, scrutinee, inout held);
+    // The whole binding lent to a parameter with projections: the loan is of
+    // the declared paths, and a shared one leaves a shared borrow alone.
+    if wr.projection != NONE64 {
+        for k in 0..path_count(in proj, wr.projection) {
+            if !writable && path_pass(in proj, wr.projection, k) == P_IN {
+                continue;
+            }
+            let declared = declared_path(in proj, wr.projection, k);
+            if held.is_empty() || paths_overlap(in held, in declared) {
+                return true;
+            }
+        }
+        return false;
+    }
     // The field place written whole, as an `inout` argument or an
     // assignment target.
     let mut place = NONE32;
@@ -6348,7 +6377,15 @@ fn reach_bound(in ck: Ck, e: u32, end: u64) -> u64 {
         if x.start > moved.start || x.end < moved.end || wrapping_u32(i) == e {
             continue;
         }
-        if x.kind == E_CLOSURE || x.kind == E_HANDLE {
+        if x.kind == E_CLOSURE {
+            return end;
+        }
+        // A handler clause and the code after a `handle` see only what is
+        // bound outside it, so a binding of the `handle` itself is left as in
+        // any block.
+        if x.kind == E_HANDLE
+            && !bound_inside(in ck, place_root(in ck, e), root_site(in ck, e), x.start, x.end)
+        {
             return end;
         }
         // A `raise` around the move ends the function as a `return` does.
@@ -7756,7 +7793,7 @@ pub fn maybe_ownership_error(
                     assumed: false,
                     projection: NONE64,
                 };
-                let lender = shared_lender(inout ck, assigned);
+                let lender = shared_lender(inout ck, in proj, assigned);
                 if lender != NONE32 {
                     found.push(shared_lend_finding(in ck, lender, assigned));
                 }
@@ -7999,7 +8036,7 @@ pub fn maybe_ownership_error(
                 assumed: false,
                 projection: NONE64,
             };
-            let lender = shared_lender(inout ck, taken);
+            let lender = shared_lender(inout ck, in proj, taken);
             if lender != NONE32 {
                 found.push(shared_lend_finding(in ck, lender, taken));
                 continue;
@@ -8226,7 +8263,7 @@ pub fn maybe_ownership_error(
         {
             return OWNERSHIP_SHARED;
         }
-        let lender = shared_lender(inout ck, wr);
+        let lender = shared_lender(inout ck, in proj, wr);
         if lender != NONE32 {
             found.push(shared_lend_finding(in ck, lender, wr));
             continue;
@@ -8255,7 +8292,7 @@ pub fn maybe_ownership_error(
                 }
                 scrutinee = ck.ex(s.x).x;
             }
-            if match_borrows_write(inout ck, scrutinee, wr, m.y == MATCH_WRITABLE_FLAG) {
+            if match_borrows_write(inout ck, in proj, scrutinee, wr, m.y == MATCH_WRITABLE_FLAG) {
                 declined_expr = here;
                 return OWNERSHIP_MATCH;
             }
