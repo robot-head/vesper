@@ -20,7 +20,7 @@ use @vesper/ast::{
     list_len,
     none,
 };
-use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::world::{bounds_new, read_mode};
 use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
 use @vesper/front::Tokens;
@@ -460,7 +460,7 @@ pub fn writes_through_calls(in ast: Ast, root: u32) -> bool {
         }
         if e.kind == EX_CALL {
             for i in 0..list_len(in ast, e.c) {
-                if argument(in ast, e, i).pass != 0 {
+                if argument(in ast, e, i).pass != TyPass::In {
                     return true;
                 }
             }
@@ -546,4 +546,140 @@ pub fn is_binary(in ast: Ast, e: ExprNode, in op: Str) -> bool {
 
 pub fn is_unary(in ast: Ast, e: ExprNode, in op: Str) -> bool {
     e.kind == EX_UNARY && spells(in ast, e.a, in op)
+}
+
+// Whether the module declares a function of this name, which then is not the
+// built-in one.
+pub fn declares(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i < tokens.start.len() {
+        if token_is(in tokens, in bytes, i, in "fn") {
+            let j = significant(in tokens, i +% 1);
+            if j < tokens.start.len() {
+                let lo = tokens_start(in tokens, j);
+                let hi = token_end(in tokens, j);
+                if lo <= hi && hi <= bytes.len() && bytes[lo..hi].eq(in name) {
+                    return true;
+                }
+            }
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+// The width a scalar type name such as `u32` gives, or 0.
+
+// Whether the call `e` only computes a value: a built-in conversion, wrapping
+// or saturating operation, or the length of a sequence or string.
+fn pure_call(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+) -> bool {
+    for i in 0..list_len(in ast, e.c) {
+        if argument(in ast, e, i).pass != TyPass::In {
+            return false;
+        }
+    }
+    let selected = method(in ast, e);
+    if selected != none() {
+        let receiver = type_of(in world, expr_at(in ast, expr_at(in ast, e.a).a));
+        let head = type_head(in world, receiver);
+        let k = world.l.ctx.world.k;
+        return if spells(in ast, selected, in "len") {
+            head != 0
+                && (head == k.chunk_seq || head == k.slice || head == k.string || head == k.str_)
+        } else {
+            int_bits(in world, receiver) != 0 && is_arithmetic_name(in ast, selected)
+        };
+    }
+    let name = called(in ast, e);
+    name != none()
+        && is_arithmetic_name(in ast, name)
+        && !declares(in tokens, in bytes, in lint_name_bytes(in ast, name).as_slice())
+}
+
+fn is_arithmetic_name(in ast: Ast, name: u32) -> bool {
+    starts_with(in ast, name, in "widen_")
+        || starts_with(in ast, name, in "wrapping_")
+        || starts_with(in ast, name, in "saturating_")
+}
+
+// Whether evaluating `root` changes nothing, so a repair may evaluate it fewer
+// times than the source does.
+pub fn effect_free(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    root: u32,
+) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_CALL {
+            if !pure_call(in ast, in world, in tokens, in bytes, e) {
+                return false;
+            }
+        } else if e.kind == EX_ASSIGN
+            || e.kind == EX_HANDLE
+            || e.kind == EX_CLOSURE
+            || e.kind == EX_BLOCK
+            || e.kind == EX_LOOP
+            || e.kind == EX_FOR
+            || e.kind == EX_TRY
+            || e.kind == EX_RETURN
+            || e.kind == EX_BREAK
+            || e.kind == EX_CONTINUE
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether evaluating `root` changes nothing and cannot fail, so a repair may
+// write another place before it.
+pub fn cannot_fail(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    root: u32,
+) -> bool {
+    if !effect_free(in ast, in world, in tokens, in bytes, root) {
+        return false;
+    }
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_INDEX {
+            return false;
+        }
+        if e.kind == EX_BINARY {
+            let mut total = false;
+            for op in [
+                "+%", "-%", "*%", "+|", "-|", "*|", "==", "!=", "<", "<=", ">", ">=", "&&",
+                "||", "&", "|", "^",
+            ] {
+                total = total || spells(in ast, e.a, in op);
+            }
+            if !total {
+                return false;
+            }
+        }
+        if e.kind == EX_UNARY
+            && !spells(in ast, e.a, in "!")
+            && !spells(in ast, e.a, in "~")
+            && !is_arithmetic_name(in ast, e.a)
+        {
+            return false;
+        }
+    }
+    true
 }
