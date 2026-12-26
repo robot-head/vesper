@@ -223,6 +223,12 @@ const X_HANDLE: u8 = 22;
 pub const BLOCK_EXPRESSION: u64 = 0;
 pub const BLOCK_LET: u64 = 1;
 
+// The prefix of a handled body's and a clause's function name.
+const HANDLER_GRAPHS: Str = "$handler_";
+// The word of a `Jump`'s operands that holds its argument: block, count,
+// value.
+const JUMP_ARGUMENT: u64 = 2;
+
 // Nested function kinds (`nested_name`).
 pub const NK_CLOSURE: u8 = 0;
 pub const NK_BODY: u8 = 1;
@@ -5890,12 +5896,61 @@ fn nest_clause(
     }
 }
 
+// Whether the handler's `return` clause is `name => name`.
+fn returns_body_value(in l: L, handler_row: Hd) -> bool {
+    let clause = l.ast.clause(handler_row.return_clause);
+    if handler_row.has_state || clause.pattern_count != 1 {
+        return false;
+    }
+    let pat = l.ast.pt(l.ast.x(clause.pattern_start));
+    let mut body = l.ast.ex(clause.body);
+    while body.kind == X_BLOCK && body.n == 0 && body.b != NONE64 {
+        body = l.ast.ex(body.b);
+    }
+    pat.kind == Pat::Bind && body.kind == X_NAME && body.a == pat.a
+}
+
+// `ty` with its open type arguments filled from `full`, when both name one
+// generic type; else `ty`. Only a hole changes, so a value that never
+// completes keeps its type.
+fn fill_arguments(inout l.{ctx.types}: L, ty: u32, full: u32) -> u32 {
+    if ty == NONE32 || full == NONE32 {
+        return ty;
+    }
+    let node = l.ctx.types.node(ty);
+    let other = l.ctx.types.node(full);
+    if node.kind != TyKind::Named
+        || other.kind != TyKind::Named
+        || node.name != other.name
+        || node.n != other.n
+    {
+        return ty;
+    }
+    let mut args = take_vector[u32](inout l.ctx.types.work.ids);
+    let mut filled = false;
+    for i in 0..node.n {
+        let mut arg = l.ctx.types.arg(ty, widen_u64(i));
+        if arg == l.ctx.types.infer {
+            arg = l.ctx.types.arg(full, widen_u64(i));
+            filled = filled || arg != l.ctx.types.infer;
+        }
+        args.push(arg);
+    }
+    let filled_ty = if filled {
+        l.ctx.types.named(node.name, in args)
+    } else {
+        ty
+    };
+    return_vector[u32](inout l.ctx.types.work.ids, sink args);
+    filled_ty
+}
+
 // `prepare_nested` of a handler: its body and every clause.
 fn prepare_handler(inout l: L, ex: Ex) {
     let handler_row = l.ast.handler(ex.a);
     let body_ex = l.ast.ex(handler_row.body);
     let body_lit = hd_body_ty(handler_row);
-    let body_type = if body_lit == NONE32 {
+    let recorded_body = if body_lit == NONE32 {
         span_type(in l, body_ex.s0, body_ex.s1)
     } else {
         body_lit
@@ -5905,6 +5960,24 @@ fn prepare_handler(inout l: L, ex: Ex) {
         span_type(in l, ex.s0, ex.s1)
     } else {
         out_lit
+    };
+    // The body is typed with no expected type, so a constructor there can
+    // leave a type argument open (`Result::Ok(x)`, whose error type only the
+    // clauses name). A `return` clause that passes the value on makes the
+    // body's type the handler's, which fills it. A body that always raises has
+    // type `Never`, which no graph returns: its `return` clause never runs, so
+    // its graph declares the handler's type where the clause passes the value
+    // on, else the unit.
+    let body_type = if is_never(in l, recorded_body) {
+        if returns_body_value(in l, handler_row) {
+            output
+        } else {
+            l.ctx.types.unit
+        }
+    } else if returns_body_value(in l, handler_row) {
+        fill_arguments(inout l, recorded_body, output)
+    } else {
+        recorded_body
     };
     let outgoing = handler_row.outgoing;
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -9005,6 +9078,9 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         open_tail_loop(inout l, func.name, l.ast.ex(func.body));
     }
     let value = expr(inout l, func.body);
+    if l.ctx.names.has_prefix(func.name, in HANDLER_GRAPHS.as_bytes()) {
+        fill_value(inout l, value, func.result);
+    }
     let ops_start = l.operands.len();
     put(inout l, w(value), Tag::Value);
     set_term(inout l, l.cur_block, Term::Return, ops_start);
@@ -9014,6 +9090,43 @@ pub fn lower_fn(inout l: L, func_index: u64) {
     }
     flush(inout l, func);
     l.lowered = inc(l.lowered);
+}
+
+// Fills the open type arguments of `value`, one that gives a handled body or
+// clause of result `ty` its value, and of the values that reach it through
+// the joins of branches and arms. Native code lays each of them out.
+fn fill_value(inout l: L, value: u32, ty: u32) {
+    let current = val_ty(in l, value);
+    let filled = fill_arguments(inout l, current, ty);
+    if filled == current {
+        return;
+    }
+    set_val(inout l, value, filled);
+    for i in 0..l.insts.len() {
+        if let Option::Some(inst) = l.insts.try_get(i) {
+            if inst.dest == value {
+                let updated = In { ty: filled, ..inst };
+                let _ = l.insts.try_set(i, updated);
+                return;
+            }
+        }
+    }
+    // A join block's parameter: each jump to the block gives it its value.
+    for block in 0..l.blocks.len() {
+        if bk(in l, block).param == value {
+            for from in 0..l.blocks.len() {
+                let row = bk(in l, from);
+                if row.term == Term::Jump
+                    && sop(in l, row.term_start) == block
+                    && sop(in l, inc(row.term_start)) == 1
+                {
+                    let arg = n32(sop(in l, add(row.term_start, JUMP_ARGUMENT)));
+                    fill_value(inout l, arg, ty);
+                }
+            }
+            return;
+        }
+    }
 }
 
 // The functions that force a lazy enum run in constant stack: their self
