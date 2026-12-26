@@ -21,13 +21,14 @@ use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::policy::{Listed, lint_listed, lint_lists};
 use @vesper/lint::restriction::GroupRestriction;
 
-use self::check_syntax::item_start;
+use self::check_syntax::{ESCAPED_UNDERSCORE_MARK, UNDERSCORE_BYTE, item_start};
 use self::idioms::{IdiomFinding, token_kind, tokens_start};
 use self::pedantic_util::{
     NO_FUNCTION,
     next_significant,
     previous_significant,
     report,
+    starts_at,
     token_bytes_are,
     type_of,
 };
@@ -35,6 +36,8 @@ use self::restriction_text::{matching, owner};
 
 // Between the parts of a written path.
 const PATH: Str = "::";
+// Assembly's `__` and `_1` are each two bytes.
+const ASSEMBLY_PAIR_WIDTH: u64 = 2;
 const RENAMED: Str = " as ";
 // Stands in a prefix where a group opens; no path holds it.
 const GROUP_OPEN: Str = "{";
@@ -89,15 +92,36 @@ fn listed_path(
     false
 }
 
+// Whether a segment of `path` starts at `at`.
+fn segment_start(in path: Slice[u8], at: u64) -> bool {
+    let width = PATH.as_bytes().len();
+    at == 0 || at >= width && starts_at(in path, at -% width, in PATH)
+}
+
+// Every ending of a `Type::member` path that still names the type.
+fn listed_member(in levels: Slice[u64], list: u64, in path: Slice[u8]) -> bool {
+    let mut typed = false;
+    let mut at = path.len();
+    while at > 0 {
+        at = at -% 1;
+        if !segment_start(in path, at) {
+            continue;
+        }
+        if typed && lint_listed(in levels, list, in path[at..path.len()]) {
+            return true;
+        }
+        // The first ending found is the member alone.
+        typed = true;
+    }
+    false
+}
+
 // Every ending of an imported path, against `list`.
 fn listed_import(in levels: Slice[u64], list: u64, in path: Slice[u8]) -> bool {
     let mut at = path.len();
     while at > 0 {
         at = at -% 1;
-        let separated = at >= PATH.as_bytes().len()
-            && path.try_get(at -% 1) == PATH.as_bytes().try_get(0)
-            && path.try_get(at -% 2) == PATH.as_bytes().try_get(1);
-        if (at == 0 || separated) && lint_listed(in levels, list, in path[at..path.len()]) {
+        if segment_start(in path, at) && lint_listed(in levels, list, in path[at..path.len()]) {
             return true;
         }
     }
@@ -110,10 +134,7 @@ fn misnamed(in levels: Slice[u64], in path: Slice[u8], in alias: Slice[u8]) -> b
     let mut at = path.len();
     while at > 0 {
         at = at -% 1;
-        let separated = at >= PATH.as_bytes().len()
-            && path.try_get(at -% 1) == PATH.as_bytes().try_get(0)
-            && path.try_get(at -% 2) == PATH.as_bytes().try_get(1);
-        if at != 0 && !separated {
+        if !segment_start(in path, at) {
             continue;
         }
         let tail = path[at..path.len()];
@@ -377,6 +398,27 @@ pub fn listed_text(
     }
 }
 
+// The path a checked name carries, written as source writes it: assembly
+// joins its parts with `__` and writes each `_` as `_1`.
+fn written_path(in name: Slice[u8], inout path: ChunkSeq[u8]) {
+    let carried = item_start(in name) != 0;
+    let mut i: u64 = 0;
+    while i < name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        let next = name.try_get(i +% 1).unwrap_or(0);
+        if carried && byte == UNDERSCORE_BYTE && next == UNDERSCORE_BYTE {
+            path.extend(in PATH.as_bytes());
+            i = i +% ASSEMBLY_PAIR_WIDTH;
+        } else if carried && byte == UNDERSCORE_BYTE && next == ESCAPED_UNDERSCORE_MARK {
+            path.push(byte);
+            i = i +% ASSEMBLY_PAIR_WIDTH;
+        } else {
+            path.push(byte);
+            i = i +% 1;
+        }
+    }
+}
+
 // `Type::member`, when the checked type of `receiver` has a name.
 fn member_of(in ast: Ast, in world: LintWorld, receiver: u32, member: u32) -> ChunkSeq[u8] {
     let mut path = ChunkSeq::new[u8]();
@@ -390,7 +432,7 @@ fn member_of(in ast: Ast, in world: LintWorld, receiver: u32, member: u32) -> Ch
     }
     let mut full = ChunkSeq::new[u8]();
     world.l.ctx.names.write(node.name, inout full);
-    path.extend(in full[item_start(in full.as_slice())..full.len()]);
+    written_path(in full.as_slice(), inout path);
     path.extend(in PATH.as_bytes());
     let name = lint_name_bytes(in ast, member);
     path.extend(in name[item_start(in name.as_slice())..name.len()]);
@@ -428,13 +470,13 @@ pub fn listed_members(
                 continue;
             }
             let path = member_of(in ast, in world, callee.a, callee.b);
-            if lint_listed(in levels, Listed::Methods, in path.as_slice()) {
+            if listed_member(in levels, Listed::Methods, in path.as_slice()) {
                 let fi = owner(in ast, in sorted, start);
                 found(inout r#out, GroupRestriction::DisallowedMethods, fi, start, end);
             }
         } else if e.kind == EX_FIELD && callees.try_get(i) == Option::Some(0) {
             let path = member_of(in ast, in world, e.a, e.b);
-            if lint_listed(in levels, Listed::Fields, in path.as_slice()) {
+            if listed_member(in levels, Listed::Fields, in path.as_slice()) {
                 let fi = owner(in ast, in sorted, start);
                 found(inout r#out, GroupRestriction::DisallowedFields, fi, start, end);
             }
