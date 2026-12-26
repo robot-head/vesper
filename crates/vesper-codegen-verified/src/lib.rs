@@ -2,16 +2,13 @@
 //!
 //! This crate validates `bootstrap/stage3_ddc.lock` (§42.2), compares the
 //! Path A Stage 2 / Stage 3 artifacts and the Path B (Lean reference) artifact,
-//! and enforces the clean-room builder quorum through the configured-key
-//! Ed25519 verifier in [`trust`], the auditor's own copy of the
-//! `vesper-loom-trust` rules (it links no Vesper library and no part of the
-//! compiler it audits). Every divergence is a typed [`BootstrapVerifyError`].
+//! enforces the clean-room builder quorum through the configured-key Ed25519
+//! verifier in [`trust`] (its own copy of the `vesper-loom-trust` rules,
+//! linking no Vesper library or compiler crate), and replays `VRWC\x01`
+//! equational rewrite-certificate chains through [`rewrite_cert`]. Every
+//! divergence is a typed [`BootstrapVerifyError`].
 //!
 //! What this crate does not do:
-//! - It does not check equational rewrite certificates. That checker belongs to
-//!   the optimizer work (`src/optimize*`, `lean/RewriteWitness*`) in the root
-//!   package, which a library crate may not depend on. Supplying certificates
-//!   returns [`BootstrapVerifyError::RewriteCheckerNotWired`].
 //! - It does not verify TEE quotes. A caller that verified a quote with
 //!   `vesper-aegis` passes the quote's report data; this crate checks only that
 //!   it binds the fixed-point digest.
@@ -23,6 +20,7 @@
 mod audit;
 mod digest;
 mod lock;
+pub mod rewrite_cert;
 pub mod seed;
 pub mod stage1;
 pub mod stage1_record;
@@ -88,8 +86,10 @@ pub enum BootstrapVerifyError {
     MissingTeeAttestation,
     /// The TEE report data does not bind the fixed-point digest.
     TeeReportDataMismatch,
-    /// Rewrite certificates were supplied but no checker is wired into this crate.
+    /// Rewrite certificates were supplied without a wired checker.
     RewriteCheckerNotWired,
+    /// A `VRWC\x01` rewrite-certificate chain failed verification at `step`.
+    InvalidRewriteCertificate { step: usize, reason: String },
 }
 
 impl std::fmt::Display for BootstrapVerifyError {
@@ -138,6 +138,9 @@ impl std::fmt::Display for BootstrapVerifyError {
             MissingTeeAttestation => f.write_str("lock requires a TEE attestation"),
             TeeReportDataMismatch => f.write_str("TEE report data does not bind Stage 3"),
             RewriteCheckerNotWired => f.write_str("rewrite-certificate checker is not wired"),
+            InvalidRewriteCertificate { step, reason } => {
+                write!(f, "rewrite certificate step {step}: {reason}")
+            }
         }
     }
 }

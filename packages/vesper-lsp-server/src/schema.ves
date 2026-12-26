@@ -1,11 +1,50 @@
 // The host binds virtual documents to the exact Loom plan and input
 // snapshots used to build them. Guest paths are never host URIs.
-use @vesper-codegen/outputs::{SchemaMount, definition_position, maps_input, preview_at};
+use @vesper-codegen/outputs::{
+    SchemaMount,
+    SchemaProvenance,
+    definition_position,
+    json_map,
+    maps_input,
+    preview_at,
+    protobuf_map,
+};
+use @vesper-std/fs::{IoError, is_file_path, read_path_limit};
+use @vesper-std/sugar::guard;
 use @vesper/lsp-features::default_index_limits;
 use @vesper/lsp-features::json::{put, put_range, put_string};
 use @vesper/lsp-features::nav::MAX_URI_BYTES;
 use @vesper/lsp-proof-run::source_documents::{Documents, text_by_uri};
 use @vesper/span::{Position, Range};
+
+const FILE_URI_PREFIX: Str = "file://";
+const VES_EXT: Str = ".ves";
+const MAP_EXT: Str = ".map";
+const VSJM_MAGIC: Str = "VSJM\x01";
+const VSMP_V1_MAGIC: Str = "VSMP\x01";
+const VSMP_V2_MAGIC: Str = "VSMP\x02";
+const MAP_MAGIC_BYTES: u64 = 5;
+const VARINT_PAYLOAD_MASK: u8 = 127;
+const VARINT_CONT_BIT: u8 = 128;
+const VARINT_SHIFT_BITS: u32 = 7;
+const VARINT_LAST_INDEX: u64 = 9;
+const VARINT_LAST_MAX: u8 = 1;
+const MAX_MAP_BYTES: u64 = 1048576;
+const MAX_SCHEMA_INPUT_BYTES: u64 = 1048576;
+const ASCII_SLASH: u8 = 47;
+
+copy enum MapHeaderKind {
+    JsonMapHeader,
+    ProtobufMapHeader,
+}
+
+copy struct MapHeader {
+    kind: MapHeaderKind,
+    path_start: u64,
+    path_end: u64,
+    pointer_start: u64,
+    pointer_end: u64,
+}
 
 pub struct SchemaView {
     pub uri: String,
@@ -109,19 +148,17 @@ fn location(
     if view.input_uri.is_empty() || view.input_uri.len() > MAX_URI_BYTES {
         return false;
     }
-    let preview = match String::from_utf8(in text) {
-        Option::Some(value) => value,
-        Option::None => return false,
+    guard let Option::Some(preview) = String::from_utf8(in text) else {
+        return false;
     };
-    let origin = match preview_at(
+    guard let Option::Some(origin) = preview_at(
         in mounts,
         in view.module.as_str(),
         in preview.as_str(),
         cursor,
         in limits,
-    ) {
-        Option::Some(value) => value,
-        Option::None => return false,
+    ) else {
+        return false;
     };
     // An unsaved edit in an open input invalidates the old map too.
     let mut current = ChunkSeq::new[u8]();
@@ -130,7 +167,7 @@ fn location(
     {
         return false;
     }
-    let Option::Some(pos) = definition_position(
+    guard let Option::Some(pos) = definition_position(
         in origin,
         in view.input_path.as_str(),
         in view.input_text.as_str(),
@@ -174,6 +211,265 @@ pub fn schema_definition(
     false
 }
 
+fn starts_with_bytes(in bytes: Slice[u8], in prefix: Slice[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[0..prefix.len()].eq(in prefix)
+}
+
+fn ends_with_bytes(in bytes: Slice[u8], in suffix: Slice[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[(bytes.len() -% suffix.len())..bytes.len()].eq(in suffix)
+}
+
+fn read_varint_u64(in bytes: Slice[u8], inout pos: u64) -> Option[u64] {
+    let mut value: u64 = 0;
+    let mut index: u64 = 0;
+    loop {
+        if index > VARINT_LAST_INDEX {
+            return Option::None;
+        }
+        guard let Option::Some(byte) = bytes.try_get(pos) else {
+            return Option::None;
+        };
+        let payload = byte & VARINT_PAYLOAD_MASK;
+        if index == VARINT_LAST_INDEX && payload > VARINT_LAST_MAX {
+            return Option::None;
+        }
+        value = value
+            | wrapping_shl_u64(widen_u64(payload), wrapping_u32(index) *% VARINT_SHIFT_BITS);
+        pos = pos +% 1;
+        if (byte & VARINT_CONT_BIT) == 0 {
+            if index > 0 && payload == 0 {
+                return Option::None;
+            }
+            return Option::Some(value);
+        }
+        index = index +% 1;
+    }
+}
+
+fn parse_map_header(in bytes: Slice[u8]) -> Option[MapHeader] {
+    if bytes.len() < MAP_MAGIC_BYTES || bytes.len() > MAX_MAP_BYTES {
+        return Option::None;
+    }
+    let magic = bytes[0..MAP_MAGIC_BYTES];
+    let kind = if magic.eq(in VSJM_MAGIC.as_bytes()) {
+        MapHeaderKind::JsonMapHeader
+    } else if magic.eq(in VSMP_V1_MAGIC.as_bytes()) || magic.eq(in VSMP_V2_MAGIC.as_bytes()) {
+        MapHeaderKind::ProtobufMapHeader
+    } else {
+        return Option::None;
+    };
+    let mut pos = MAP_MAGIC_BYTES;
+    guard let Option::Some(path_len) = read_varint_u64(in bytes, inout pos) else {
+        return Option::None;
+    };
+    if path_len == 0 || pos > bytes.len() || path_len > (bytes.len() -% pos) {
+        return Option::None;
+    }
+    let path_start = pos;
+    let path_end = pos +% path_len;
+    pos = path_end;
+    if kind == MapHeaderKind::ProtobufMapHeader {
+        return Option::Some(MapHeader {
+            kind,
+            path_start,
+            path_end,
+            pointer_start: 0,
+            pointer_end: 0,
+        });
+    }
+    guard let Option::Some(count) = read_varint_u64(in bytes, inout pos) else {
+        return Option::None;
+    };
+    if count == 0 {
+        return Option::None;
+    }
+    guard let Option::Some(_) = read_varint_u64(in bytes, inout pos) else {
+        return Option::None;
+    };
+    guard let Option::Some(_) = read_varint_u64(in bytes, inout pos) else {
+        return Option::None;
+    };
+    guard let Option::Some(_) = read_varint_u64(in bytes, inout pos) else {
+        return Option::None;
+    };
+    guard let Option::Some(_) = read_varint_u64(in bytes, inout pos) else {
+        return Option::None;
+    };
+    guard let Option::Some(pointer_len) = read_varint_u64(in bytes, inout pos) else {
+        return Option::None;
+    };
+    if pos > bytes.len() || pointer_len > (bytes.len() -% pos) {
+        return Option::None;
+    }
+    let pointer_start = pos;
+    let pointer_end = pos +% pointer_len;
+    Option::Some(MapHeader { kind, path_start, path_end, pointer_start, pointer_end })
+}
+
+fn read_bounded_file(in path: Slice[u8], limit: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let read_cap = limit +% 1;
+    let data = handle Fail[IoError] in {
+        Option::Some(read_path_limit(in path, read_cap))
+    } with {
+        return value => value,
+        raise(_error, _) => Option::None,
+    };
+    guard let Option::Some(bytes) = data else {
+        return Option::None;
+    };
+    if bytes.len() > limit {
+        return Option::None;
+    }
+    Option::Some(bytes)
+}
+
+fn last_slash(in path: Slice[u8]) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    for i in 0..path.len() {
+        if path.try_get(i) == Option::Some(ASCII_SLASH) {
+            found = Option::Some(i);
+        }
+    }
+    found
+}
+
+fn module_from_ves_path(in ves_path: Slice[u8]) -> Option[String] {
+    let stem_end = ves_path.len() -% VES_EXT.len();
+    if stem_end == 0 {
+        return Option::None;
+    }
+    String::from_utf8(in ves_path[0..stem_end])
+}
+
+fn resolve_input_path(in ves_path: Slice[u8], in input_path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let mut direct = ChunkSeq::new[u8]();
+    direct.extend(in input_path);
+    if is_file_path(in direct.as_slice()) {
+        return direct;
+    }
+    let mut joined = ChunkSeq::new[u8]();
+    if let Option::Some(slash) = last_slash(in ves_path) {
+        joined.extend(in ves_path[0..slash]);
+    }
+    joined.push(ASCII_SLASH);
+    let rel_start = if !input_path.is_empty()
+        && input_path.try_get(0) == Option::Some(ASCII_SLASH)
+    {
+        1
+    } else {
+        0
+    };
+    joined.extend(in input_path[rel_start..input_path.len()]);
+    joined
+}
+
+// Discover and register an adjacent `<file>.ves.map` sidecar when a `.ves`
+// file URI is opened in a live native session. Returns `false` without
+// mutating `schema` if no valid sidecar and input snapshot exist on disk.
+pub fn register_adjacent_schema_view(
+    inout schema: SchemaViews,
+    in uri: Slice[u8],
+    in text: Slice[u8],
+) -> bool eff [Ffi[StdFs]] {
+    if uri.len() > MAX_URI_BYTES
+        || !starts_with_bytes(in uri, in FILE_URI_PREFIX.as_bytes())
+        || !ends_with_bytes(in uri, in VES_EXT.as_bytes())
+        || is_preview(in schema, in uri)
+    {
+        return false;
+    }
+    let prefix_len = FILE_URI_PREFIX.len();
+    let ves_path = uri[prefix_len..uri.len()];
+    if ves_path.len() <= VES_EXT.len() {
+        return false;
+    }
+    let mut map_path = ChunkSeq::new[u8]();
+    map_path.extend(in ves_path);
+    map_path.extend(in MAP_EXT.as_bytes());
+    if !is_file_path(in map_path.as_slice()) {
+        return false;
+    }
+    guard let Option::Some(map_bytes) = read_bounded_file(
+        in map_path.as_slice(),
+        MAX_MAP_BYTES,
+    ) else {
+        return false;
+    };
+    guard let Option::Some(header) = parse_map_header(in map_bytes.as_slice()) else {
+        return false;
+    };
+    let mut input_path_bytes = ChunkSeq::new[u8]();
+    input_path_bytes.extend(in map_bytes[header.path_start..header.path_end]);
+    let mut selection_bytes = ChunkSeq::new[u8]();
+    selection_bytes.extend(in map_bytes[header.pointer_start..header.pointer_end]);
+    let fs_path = resolve_input_path(in ves_path, in input_path_bytes.as_slice());
+    if !is_file_path(in fs_path.as_slice()) {
+        return false;
+    }
+    guard let Option::Some(input_raw) = read_bounded_file(
+        in fs_path.as_slice(),
+        MAX_SCHEMA_INPUT_BYTES,
+    ) else {
+        return false;
+    };
+    guard let Option::Some(input_text) = String::from_utf8(in input_raw.as_slice()) else {
+        return false;
+    };
+    guard let Option::Some(source) = String::from_utf8(in text) else {
+        return false;
+    };
+    guard let Option::Some(input_path) = String::from_utf8(in input_path_bytes.as_slice()) else {
+        return false;
+    };
+    guard let Option::Some(module) = module_from_ves_path(in ves_path) else {
+        return false;
+    };
+    guard let Option::Some(mount_module) = String::from_utf8(in module.as_bytes()) else {
+        return false;
+    };
+    guard let Option::Some(view_uri) = String::from_utf8(in uri) else {
+        return false;
+    };
+    let mut input_uri_bytes = ChunkSeq::new[u8]();
+    input_uri_bytes.extend(in FILE_URI_PREFIX.as_bytes());
+    input_uri_bytes.extend(in fs_path.as_slice());
+    if input_uri_bytes.len() > MAX_URI_BYTES {
+        return false;
+    }
+    guard let Option::Some(input_uri) = String::from_utf8(in input_uri_bytes.as_slice()) else {
+        return false;
+    };
+    let source_map = match header.kind {
+        MapHeaderKind::JsonMapHeader => {
+            guard let Option::Some(map) = json_map(
+                sink map_bytes,
+                text.len(),
+                in input_path_bytes.as_slice(),
+                in selection_bytes.as_slice(),
+            ) else {
+                return false;
+            };
+            SchemaProvenance::JsonMap(map)
+        },
+        MapHeaderKind::ProtobufMapHeader => {
+            guard let Option::Some(map) = protobuf_map(
+                sink map_bytes,
+                text.len(),
+                in input_path_bytes.as_slice(),
+            ) else {
+                return false;
+            };
+            SchemaProvenance::ProtobufMap(map)
+        },
+    };
+    register_view(
+        inout schema,
+        sink SchemaMount { module: mount_module, source, source_map: Option::Some(source_map) },
+        sink SchemaView { uri: view_uri, module, input_path, input_uri, input_text },
+    )
+}
+
 test {
     fn owned(in text: Str) -> String {
         let mut result = String::new();
@@ -188,14 +484,13 @@ test {
         let encoded = "VSJM\x01\x07/in/doc\x01\x00\x08\x02\x03\x14#/operations/receive";
         let mut bytes = ChunkSeq::new[u8]();
         bytes.extend(in encoded.as_bytes());
-        let map = match @vesper-codegen/outputs::json_map(
+        guard let Option::Some(map) = @vesper-codegen/outputs::json_map(
             sink bytes,
             preview.len(),
             in "/in/doc".as_bytes(),
             in "types,consumer".as_bytes(),
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         let registered = register_view(
             inout schema,
@@ -266,13 +561,12 @@ test {
         let encoded = "VSMP\x01\x0b/in/a.proto\x02\x00\x01\x01\x01\x00\x01A\x02\x01\x02\x03\x03\x03A.x";
         let mut bytes = ChunkSeq::new[u8]();
         bytes.extend(in encoded.as_bytes());
-        let map = match @vesper-codegen/outputs::protobuf_map(
+        guard let Option::Some(map) = @vesper-codegen/outputs::protobuf_map(
             sink bytes,
             3,
             in "/in/a.proto".as_bytes(),
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         register_view(
             inout schema,
@@ -382,5 +676,44 @@ test {
             inout result,
         )
             && result.as_slice().eq(in "null".as_bytes())
+    }
+
+    fn test_parse_map_header_variants_and_rejections() -> bool {
+        let json_encoded = "VSJM\x01\x07/in/doc\x01\x00\x08\x02\x03\x14#/operations/receive";
+        guard let Option::Some(jh) = parse_map_header(in json_encoded.as_bytes()) else {
+            return false;
+        };
+        if jh.kind != MapHeaderKind::JsonMapHeader
+            || !json_encoded.as_bytes()[jh.path_start..jh.path_end].eq(in "/in/doc".as_bytes())
+            || !json_encoded
+                .as_bytes()[jh.pointer_start..jh.pointer_end]
+                .eq(
+                    in "#/operations/receive".as_bytes(),
+                )
+        {
+            return false;
+        }
+        let proto_v1 = "VSMP\x01\x0b/in/a.proto\x01\x00\x01\x01\x01\x00\x01A";
+        guard let Option::Some(p1) = parse_map_header(in proto_v1.as_bytes()) else {
+            return false;
+        };
+        if p1.kind != MapHeaderKind::ProtobufMapHeader
+            || !proto_v1.as_bytes()[p1.path_start..p1.path_end].eq(in "/in/a.proto".as_bytes())
+        {
+            return false;
+        }
+        let proto_v2 = "VSMP\x02\x0b/in/a.proto\x01\x00\x01\x01\x01\x00\x01A";
+        guard let Option::Some(p2) = parse_map_header(in proto_v2.as_bytes()) else {
+            return false;
+        };
+        if p2.kind != MapHeaderKind::ProtobufMapHeader
+            || !proto_v2.as_bytes()[p2.path_start..p2.path_end].eq(in "/in/a.proto".as_bytes())
+        {
+            return false;
+        }
+        parse_map_header(in "XXXX\x01\x01a".as_bytes()) == Option::None
+            && parse_map_header(in "VSJM".as_bytes()) == Option::None
+            && parse_map_header(in "VSJM\x01\x07/in/doc\x01\x00\x08\x02".as_bytes()) == Option::None
+            && parse_map_header(in "VSMP\x01\x0b/in/a".as_bytes()) == Option::None
     }
 }

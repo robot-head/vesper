@@ -327,16 +327,20 @@ fn tee_attestation_must_bind_the_fixed_point() {
 }
 
 #[test]
-fn rewrite_certificates_report_the_unwired_checker() {
+fn rewrite_certificates_are_verified_by_the_gate() {
     let lock = honest_lock(2, false);
     let b = builders(2);
     let bundle = b.sign(&lock, STAGE, &[0, 1]);
     let mut e = evidence(&b, &bundle, STAGE, STAGE, STAGE);
     e.rewrite = RewriteEvidence::Certificates(vec![1, 2, 3]);
-    assert_eq!(
+    assert!(matches!(
         audit_ddc_bootstrap_quorum(&lock, &e),
-        Err(BootstrapVerifyError::RewriteCheckerNotWired)
-    );
+        Err(BootstrapVerifyError::InvalidRewriteCertificate { step: 0, .. })
+    ));
+    let mut valid = cert_new(1);
+    push_abortive_hopper(&mut valid, 0);
+    e.rewrite = RewriteEvidence::Certificates(valid);
+    assert!(audit_ddc_bootstrap_quorum(&lock, &e).is_ok());
 }
 
 #[test]
@@ -476,11 +480,16 @@ fn source_merkle_is_order_independent_and_rejects_duplicates() {
 }
 
 #[test]
-fn rewrite_hook_is_not_wired() {
-    assert_eq!(
-        verify_rewrite_certificate_chain(&[]),
-        Err(BootstrapVerifyError::RewriteCheckerNotWired)
-    );
+fn rewrite_hook_rejects_empty_and_malformed_chains() {
+    assert_refused(&[], 0, "header");
+    assert_refused(&cert_new(0), 0, "1..=4096");
+    let mut trailing = cert_new(1);
+    push_abortive_hopper(&mut trailing, 0);
+    trailing.push(0);
+    assert_refused(&trailing, 1, "trailing");
+    let mut short = cert_new(2);
+    push_abortive_hopper(&mut short, 0);
+    assert_refused(&short, 1, "step tag");
 }
 
 #[test]
@@ -504,4 +513,422 @@ fn a_lock_edited_after_parsing_is_revalidated() {
             ..
         })
     ));
+}
+
+const WIDTH_U8: u8 = 0;
+const WIDTH_U32: u8 = 1;
+const WIDTH_U64: u8 = 2;
+const WIDTH_I64: u8 = 3;
+
+const OP_ADD: u8 = 0;
+const OP_SUB: u8 = 1;
+const OP_MUL: u8 = 2;
+
+const RULE_ADD_ZERO: u8 = 1;
+const RULE_MUL_ZERO_TOTAL: u8 = 6;
+const RULE_W_ADD_ASSOC: u8 = 14;
+const RULE_W_ADD_CANCEL_TOTAL: u8 = 16;
+const RULE_CHECKED_CONST_FOLD: u8 = 19;
+const RULE_WRAPPING_CONST_FOLD: u8 = 20;
+
+const SORT_INLINE_FIELD: u8 = 0;
+const SORT_BOXED_CELL: u8 = 1;
+
+const STEP_INT: u8 = 1;
+const STEP_FIP_HOLE: u8 = 2;
+const STEP_HANDLER: u8 = 3;
+
+const TERM_CONST: u8 = 1;
+const TERM_VAR: u8 = 2;
+const TERM_CHECKED: u8 = 3;
+const TERM_WRAPPING: u8 = 4;
+
+const FIP_OPEN_BLOCK: u8 = 1;
+const FIP_FILL_CTOR: u8 = 2;
+const FIP_FILL_LEAF: u8 = 3;
+const FIP_CLOSE_BLOCK: u8 = 4;
+const FIP_GIVE_UP: u8 = 5;
+const FIP_FAIL_BLOCK: u8 = 6;
+
+const HANDLER_TAIL_LINEAR_FUSE: u8 = 1;
+const HANDLER_ABORTIVE_HOPPER: u8 = 2;
+
+fn cert_new(steps: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"VRWC");
+    out.push(1);
+    out.extend_from_slice(&steps.to_le_bytes());
+    out
+}
+
+fn push_int_step(out: &mut Vec<u8>, width: u8, rule: u8) {
+    out.push(STEP_INT);
+    out.push(width);
+    out.push(rule);
+}
+
+fn push_const(out: &mut Vec<u8>, value: i128) {
+    let bits = value as u128;
+    out.push(TERM_CONST);
+    out.extend_from_slice(&(bits as u64).to_le_bytes());
+    out.extend_from_slice(&((bits >> 64) as u64).to_le_bytes());
+}
+
+fn push_var(out: &mut Vec<u8>, id: u32) {
+    out.push(TERM_VAR);
+    out.extend_from_slice(&id.to_le_bytes());
+}
+
+fn push_checked(out: &mut Vec<u8>, op: u8) {
+    out.push(TERM_CHECKED);
+    out.push(op);
+}
+
+fn push_wrapping(out: &mut Vec<u8>, op: u8) {
+    out.push(TERM_WRAPPING);
+    out.push(op);
+}
+
+fn push_fip_step(out: &mut Vec<u8>, ops: u16) {
+    out.push(STEP_FIP_HOLE);
+    out.extend_from_slice(&ops.to_le_bytes());
+}
+
+fn push_open_block(out: &mut Vec<u8>, hole: u32, sort: u8) {
+    out.push(FIP_OPEN_BLOCK);
+    out.extend_from_slice(&hole.to_le_bytes());
+    out.push(sort);
+}
+
+fn push_fill_ctor(
+    out: &mut Vec<u8>,
+    parent: u32,
+    expected: u8,
+    first_child: u32,
+    children: u16,
+    child_sort: u8,
+) {
+    out.push(FIP_FILL_CTOR);
+    out.extend_from_slice(&parent.to_le_bytes());
+    out.push(expected);
+    out.extend_from_slice(&first_child.to_le_bytes());
+    out.extend_from_slice(&children.to_le_bytes());
+    out.push(child_sort);
+}
+
+fn push_fill_leaf(out: &mut Vec<u8>, hole: u32, expected: u8, value_age: u32) {
+    out.push(FIP_FILL_LEAF);
+    out.extend_from_slice(&hole.to_le_bytes());
+    out.push(expected);
+    out.extend_from_slice(&value_age.to_le_bytes());
+}
+
+fn push_close_block(out: &mut Vec<u8>) {
+    out.push(FIP_CLOSE_BLOCK);
+}
+
+fn push_give_up(out: &mut Vec<u8>, hole: u32) {
+    out.push(FIP_GIVE_UP);
+    out.extend_from_slice(&hole.to_le_bytes());
+}
+
+fn push_fail_block(out: &mut Vec<u8>) {
+    out.push(FIP_FAIL_BLOCK);
+}
+
+fn push_tail_fuse(out: &mut Vec<u8>, linear: bool, state_words: u16) {
+    out.push(STEP_HANDLER);
+    out.push(HANDLER_TAIL_LINEAR_FUSE);
+    out.push(u8::from(linear));
+    out.extend_from_slice(&state_words.to_le_bytes());
+}
+
+fn push_abortive_hopper(out: &mut Vec<u8>, live: u32) {
+    out.push(STEP_HANDLER);
+    out.push(HANDLER_ABORTIVE_HOPPER);
+    out.extend_from_slice(&live.to_le_bytes());
+}
+
+fn push_times_zero(out: &mut Vec<u8>, width: u8, wrapping: bool) {
+    push_int_step(out, width, RULE_MUL_ZERO_TOTAL);
+    push_checked(out, OP_MUL);
+    if wrapping {
+        push_wrapping(out, OP_ADD);
+    } else {
+        push_checked(out, OP_ADD);
+    }
+    push_var(out, 0);
+    push_const(out, 1);
+    push_const(out, 0);
+    push_const(out, 0);
+}
+
+fn fold_cert(width: u8, wrapping: bool, op: u8, a: i128, b: i128, result: i128) -> Vec<u8> {
+    let mut cert = cert_new(1);
+    if wrapping {
+        push_int_step(&mut cert, width, RULE_WRAPPING_CONST_FOLD);
+        push_wrapping(&mut cert, op);
+    } else {
+        push_int_step(&mut cert, width, RULE_CHECKED_CONST_FOLD);
+        push_checked(&mut cert, op);
+    }
+    push_const(&mut cert, a);
+    push_const(&mut cert, b);
+    push_const(&mut cert, result);
+    cert
+}
+
+fn assert_refused(cert: &[u8], expected_step: usize, needle: &str) {
+    match verify_rewrite_certificate_chain(cert) {
+        Err(BootstrapVerifyError::InvalidRewriteCertificate { step, reason }) => {
+            assert_eq!(step, expected_step, "unexpected step for reason: {reason}");
+            assert!(
+                reason.contains(needle),
+                "expected reason containing {needle:?}, got {reason:?}"
+            );
+        }
+        other => panic!("expected InvalidRewriteCertificate, got {other:?}"),
+    }
+}
+
+#[test]
+fn rewrite_accepts_a_chain_over_all_three_domains() {
+    let mut cert = cert_new(4);
+    push_times_zero(&mut cert, WIDTH_I64, true);
+    push_fip_step(&mut cert, 5);
+    push_open_block(&mut cert, 0, SORT_BOXED_CELL);
+    push_fill_ctor(&mut cert, 0, SORT_BOXED_CELL, 1, 2, SORT_INLINE_FIELD);
+    push_fill_leaf(&mut cert, 1, SORT_INLINE_FIELD, 1);
+    push_fill_leaf(&mut cert, 2, SORT_INLINE_FIELD, 0);
+    push_close_block(&mut cert);
+    push_tail_fuse(&mut cert, true, 2);
+    push_abortive_hopper(&mut cert, 0);
+    assert!(verify_rewrite_certificate_chain(&cert).is_ok());
+}
+
+#[test]
+fn rewrite_refuses_overflow_erasure_and_validates_width_folds() {
+    let mut non_total = cert_new(1);
+    push_times_zero(&mut non_total, WIDTH_U8, false);
+    assert_refused(
+        &non_total,
+        0,
+        "non-total subexpression in checked mul-by-zero",
+    );
+
+    assert!(
+        verify_rewrite_certificate_chain(&fold_cert(WIDTH_U8, true, OP_ADD, 200, 100, 44)).is_ok()
+    );
+    assert!(
+        verify_rewrite_certificate_chain(&fold_cert(WIDTH_U8, false, OP_ADD, 200, 55, 255)).is_ok()
+    );
+    assert_refused(
+        &fold_cert(WIDTH_U8, false, OP_ADD, 200, 100, 300),
+        0,
+        "outside width bounds",
+    );
+    assert_refused(
+        &fold_cert(WIDTH_U8, false, OP_ADD, 200, 100, 44),
+        0,
+        "does not match catalog theorem",
+    );
+    assert!(
+        verify_rewrite_certificate_chain(&fold_cert(WIDTH_U32, true, OP_SUB, 0, 1, 4_294_967_295))
+            .is_ok()
+    );
+    assert!(
+        verify_rewrite_certificate_chain(&fold_cert(
+            WIDTH_U64,
+            true,
+            OP_MUL,
+            18_446_744_073_709_551_615,
+            18_446_744_073_709_551_615,
+            1
+        ))
+        .is_ok()
+    );
+    assert_refused(
+        &fold_cert(
+            WIDTH_U64,
+            false,
+            OP_MUL,
+            18_446_744_073_709_551_615,
+            18_446_744_073_709_551_615,
+            1,
+        ),
+        0,
+        "does not match catalog theorem",
+    );
+    assert!(
+        verify_rewrite_certificate_chain(&fold_cert(
+            WIDTH_I64,
+            true,
+            OP_ADD,
+            9_223_372_036_854_775_807,
+            1,
+            -9_223_372_036_854_775_808
+        ))
+        .is_ok()
+    );
+    assert!(
+        verify_rewrite_certificate_chain(&fold_cert(WIDTH_I64, false, OP_MUL, -3, 7, -21)).is_ok()
+    );
+}
+
+#[test]
+fn rewrite_structural_and_totality_rules_match_vesper_checker() {
+    let mut good = cert_new(1);
+    push_int_step(&mut good, WIDTH_U32, RULE_W_ADD_ASSOC);
+    push_wrapping(&mut good, OP_ADD);
+    push_wrapping(&mut good, OP_ADD);
+    push_var(&mut good, 0);
+    push_var(&mut good, 1);
+    push_var(&mut good, 2);
+    push_wrapping(&mut good, OP_ADD);
+    push_var(&mut good, 0);
+    push_wrapping(&mut good, OP_ADD);
+    push_var(&mut good, 1);
+    push_var(&mut good, 2);
+    assert!(verify_rewrite_certificate_chain(&good).is_ok());
+
+    let mut bad = cert_new(1);
+    push_int_step(&mut bad, WIDTH_U32, RULE_W_ADD_ASSOC);
+    push_wrapping(&mut bad, OP_ADD);
+    push_wrapping(&mut bad, OP_ADD);
+    push_var(&mut bad, 0);
+    push_var(&mut bad, 1);
+    push_var(&mut bad, 2);
+    push_wrapping(&mut bad, OP_ADD);
+    push_var(&mut bad, 0);
+    push_wrapping(&mut bad, OP_ADD);
+    push_var(&mut bad, 2);
+    push_var(&mut bad, 1);
+    assert_refused(&bad, 0, "does not match catalog theorem");
+
+    let mut cancel = cert_new(1);
+    push_int_step(&mut cancel, WIDTH_U64, RULE_W_ADD_CANCEL_TOTAL);
+    push_wrapping(&mut cancel, OP_SUB);
+    push_wrapping(&mut cancel, OP_ADD);
+    push_var(&mut cancel, 0);
+    push_checked(&mut cancel, OP_ADD);
+    push_var(&mut cancel, 1);
+    push_const(&mut cancel, 1);
+    push_checked(&mut cancel, OP_ADD);
+    push_var(&mut cancel, 1);
+    push_const(&mut cancel, 1);
+    push_var(&mut cancel, 0);
+    assert_refused(&cancel, 0, "non-total cancelled operand");
+}
+
+#[test]
+fn rewrite_fip_and_handler_rules_match_vesper_checker() {
+    let mut escape = cert_new(1);
+    push_fip_step(&mut escape, 3);
+    push_open_block(&mut escape, 0, SORT_INLINE_FIELD);
+    push_fill_leaf(&mut escape, 0, SORT_INLINE_FIELD, 2);
+    push_close_block(&mut escape);
+    assert_refused(&escape, 0, "inner destination age escapes");
+
+    let mut open = cert_new(1);
+    push_fip_step(&mut open, 2);
+    push_open_block(&mut open, 0, SORT_INLINE_FIELD);
+    push_close_block(&mut open);
+    assert_refused(&open, 0, "hole of its age open");
+
+    let mut twice = cert_new(1);
+    push_fip_step(&mut twice, 4);
+    push_open_block(&mut twice, 0, SORT_INLINE_FIELD);
+    push_fill_leaf(&mut twice, 0, SORT_INLINE_FIELD, 0);
+    push_fill_leaf(&mut twice, 0, SORT_INLINE_FIELD, 0);
+    push_close_block(&mut twice);
+    assert_refused(&twice, 0, "double fill of write-once leaf hole");
+
+    let mut failed = cert_new(1);
+    push_fip_step(&mut failed, 3);
+    push_open_block(&mut failed, 0, SORT_INLINE_FIELD);
+    push_give_up(&mut failed, 0);
+    push_fail_block(&mut failed);
+    assert!(verify_rewrite_certificate_chain(&failed).is_ok());
+
+    let mut returned = cert_new(1);
+    push_fip_step(&mut returned, 3);
+    push_open_block(&mut returned, 0, SORT_INLINE_FIELD);
+    push_give_up(&mut returned, 0);
+    push_close_block(&mut returned);
+    assert_refused(&returned, 0, "gave up a hole cannot return");
+
+    let mut written = cert_new(1);
+    push_fip_step(&mut written, 4);
+    push_open_block(&mut written, 0, SORT_INLINE_FIELD);
+    push_give_up(&mut written, 0);
+    push_fill_leaf(&mut written, 0, SORT_INLINE_FIELD, 0);
+    push_fail_block(&mut written);
+    assert_refused(&written, 0, "filling a hole that was given up");
+
+    let mut child_block = cert_new(1);
+    push_fip_step(&mut child_block, 7);
+    push_open_block(&mut child_block, 0, SORT_INLINE_FIELD);
+    push_fill_ctor(
+        &mut child_block,
+        0,
+        SORT_INLINE_FIELD,
+        1,
+        1,
+        SORT_INLINE_FIELD,
+    );
+    push_open_block(&mut child_block, 2, SORT_INLINE_FIELD);
+    push_fill_leaf(&mut child_block, 2, SORT_INLINE_FIELD, 2);
+    push_close_block(&mut child_block);
+    push_fill_leaf(&mut child_block, 1, SORT_INLINE_FIELD, 1);
+    push_close_block(&mut child_block);
+    assert!(verify_rewrite_certificate_chain(&child_block).is_ok());
+
+    let mut stray = cert_new(1);
+    push_fip_step(&mut stray, 1);
+    push_close_block(&mut stray);
+    assert_refused(&stray, 0, "no destination hole block is open");
+
+    let mut left = cert_new(1);
+    push_fip_step(&mut left, 2);
+    push_open_block(&mut left, 0, SORT_INLINE_FIELD);
+    push_fill_leaf(&mut left, 0, SORT_INLINE_FIELD, 0);
+    assert_refused(&left, 0, "ends inside a block");
+
+    let mut hop = cert_new(1);
+    push_abortive_hopper(&mut hop, 1);
+    assert_refused(&hop, 0, "abandons live linear frame resource");
+
+    let mut fuse = cert_new(1);
+    push_tail_fuse(&mut fuse, false, 0);
+    assert_refused(&fuse, 0, "requires a linear continuation");
+}
+
+fn nested_cert(depth: usize) -> Vec<u8> {
+    let mut cert = cert_new(1);
+    push_int_step(&mut cert, WIDTH_U64, RULE_ADD_ZERO);
+    push_checked(&mut cert, OP_ADD);
+    for _ in 1..depth {
+        push_checked(&mut cert, OP_ADD);
+    }
+    push_var(&mut cert, 0);
+    for _ in 1..depth {
+        push_const(&mut cert, 0);
+    }
+    push_const(&mut cert, 0);
+    push_var(&mut cert, 0);
+    cert
+}
+
+#[test]
+fn rewrite_bounds_term_depth() {
+    assert_refused(
+        &nested_cert(vesper_codegen_verified::rewrite_cert::MAX_TERM_DEPTH),
+        0,
+        "does not match catalog theorem",
+    );
+    assert_refused(
+        &nested_cert(vesper_codegen_verified::rewrite_cert::MAX_TERM_DEPTH + 1),
+        0,
+        "overly deep lhs integer term",
+    );
 }
