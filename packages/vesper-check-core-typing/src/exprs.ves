@@ -11964,6 +11964,59 @@ fn leave_regions(inout ck.{region_from, region_to}: Ck) {
     ck.region_to.truncate(0);
 }
 
+// Whether `ty` holds a region argument of the capability `label` (symbol + 1).
+fn holds_region(in ck: Ck, ty: u32, label: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Row {
+        let row = ck.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            if ck.ctx.types.effect_at(add(w(row.a), i)).label == label {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind == TyKind::Fn && holds_region(in ck, node.r, label) {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            if holds_region(in ck, item(in ck.ctx.types, add(w(node.a), i)), label) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The region label (symbol + 1) of a parameter's type that a call gives no
+// region, or 0: the call writes no argument for it and no region in scope has
+// its name. Region arguments are not inferred from the arguments.
+fn missing_region(inout ck: Ck, sig: FnSig, ex: Ex) -> u32 {
+    if !ck.frames.is_empty() {
+        return 0;
+    }
+    let mut missing: u32 = 0;
+    enter_regions(inout ck, sig, ex, false);
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if missing == 0
+            && labeled_region(in ck, inst)
+            && region_capability(inout ck, inst.label -% 1) == 0
+        {
+            // A parameter's type names the region by the instance's capability.
+            let cap = function_capability(inout ck, sig.name, i);
+            for k in 0..w(sig.param_count) {
+                if holds_region(in ck, ck.param(add(w(sig.param_start), k)).ty, cap) {
+                    missing = inst.label;
+                }
+            }
+        }
+    }
+    leave_regions(inout ck);
+    missing
+}
+
 // The effect-operation arm of `Checker::call`: `Eff::op(args)` is applied
 // with the effect's generics, taken from the written type arguments or
 // else from the innermost instance of the effect in the function's row
@@ -12341,6 +12394,20 @@ fn apply_args_loaned(
     if w(sig.param_count) < zip_len {
         zip_len = w(sig.param_count);
     }
+    // A call that gives a region none is reported once, here; its region
+    // types have no name to compare or print.
+    let ungiven = missing_region(inout ck, sig, ex);
+    if ungiven != 0 {
+        fail(
+            inout ck,
+            "E0799 '$n' takes a region '$n', and no region here has that name; write the region to use, as in '$n[c: Region](..)' for a capability 'c'",
+            w(sig.name),
+            w(ungiven -% 1),
+            w(sig.name),
+            ex.start,
+            ex.end,
+        );
+    }
     let mut actuals: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..zip_len {
         let arg = actual_at(in call_args.as_slice(), i);
@@ -12477,6 +12544,8 @@ fn apply_args_loaned(
                 }
             }
         }
+        // An ungiven region's type has no name to compare or print.
+        let unbound = ungiven != 0 && has_row_type(in ck, param.ty);
         let checked_arg = if projected && place != NONE32 {
             let peeked = peek_type(inout ck, arg.expr);
             // A method's receiver keeps its type: lowering resolves the
@@ -12488,6 +12557,7 @@ fn apply_args_loaned(
         } else if projected {
             expr_expected(inout ck, arg.expr, target)
         } else if converts
+            || unbound
             || (param.pass == P_INOUT && !lent && !lent_value)
             || is_str(in ck, target)
             || (param.pass == P_IN && is_slice(in ck, target))
@@ -12564,6 +12634,7 @@ fn apply_args_loaned(
         // the callee only calls it or lends it on (§4.2).
         if param.pass == P_INOUT
             && !lent_inout
+            && !unbound
             && !compatible(in ck.ctx.types, known, actual, want)
         {
             error(
@@ -12573,7 +12644,7 @@ fn apply_args_loaned(
                 arg_ex.end,
             );
         }
-        if !refused {
+        if !refused && !unbound {
             expect_type(inout ck, want, actual, arg_ex.start, arg_ex.end);
         }
         // One E0401 for each effect of the argument the parameter's row lacks.
@@ -12594,6 +12665,9 @@ fn apply_args_loaned(
         let arg = actual_at(in call_args.as_slice(), i);
         let param = ck.param(add(w(sig.param_start), i));
         let arg_ex = ck.ex(arg.expr);
+        if ungiven != 0 && has_row_type(in ck, param.ty) {
+            continue;
+        }
         let substituted = substitute(inout ck.ctx.types, param.ty, in vars);
         // Region arguments of parameter types name the callee's
         // capabilities; they are instantiated like its row.
@@ -12629,8 +12703,11 @@ fn apply_args_loaned(
         check_bound(inout ck, generic, in vars, ex.start, ex.end);
     }
     // A call reported above may leave a generic unbound; the result then has
-    // `Infer` there, not the callee's own generic name.
-    let checked_result = if ck.errors != errors_before {
+    // `Infer` there, not the callee's own generic name. A result in an
+    // ungiven region has no type to report against.
+    let checked_result = if ungiven != 0 && has_row_type(in ck, sig.result) {
+        hole
+    } else if ck.errors != errors_before {
         let filled = with_infer(in ck, in vars, in generics);
         substitute(inout ck.ctx.types, sig.result, in filled)
     } else {
