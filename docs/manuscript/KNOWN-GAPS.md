@@ -175,10 +175,12 @@ apart from the shipped checker.
 
 The refinement solver covers less than the logic of Section 4.5
 ([#9907](https://github.com/robot-head/vesper/issues/9907)). A `u128` or
-`i128` term adds, subtracts, compares and applies bitwise operators, and has
-no circuit for multiplication, division or remainder, so the checker declines
-a refinement that needs one, or that writes a literal past `u64::MAX`. Its
-proof budget leaves some true bounds undecided, among them some products of
+`i128` term adds, subtracts, compares and applies bitwise operators, and a
+`u128` term also multiplies, divides and takes remainders by a constant. The
+checker declines a refinement that multiplies two `u128` variables, divides
+by a variable of any width, or multiplies, divides or takes a remainder of an
+`i128`. It does not prove a signed checked product such as `x * 2`, for an
+`i64` `x` in `0..=10`, free of overflow. Its proof budget leaves some true bounds undecided, among them some products of
 two variables, and an undecided obligation is rejected. `vesper semver`
 compares constant integer ranges itself, calls no solver and builds no witness
 from a solver model.
@@ -305,13 +307,18 @@ borrow rules apply to it under their own codes. `@vesper/ir-check` validates
 ownership in the program as lowered (`E0410`). A native build re-checks linear
 balance after the optimizer's rewrites (`E0414`, `@vesper/place-ir::balance`):
 it refuses a program in which more functions fail to balance after the
-rewrites than before. The re-check follows only values a function owns, so it
-does not follow `in` and `inout` parameters, or the parameters of closure and
-handler bodies. `vesper run`, `jit` and `emit` only forward scalar reads and
-are not re-checked.
-`@vesper/rewrite-cert` replays `VRWC\x01` certificate chains; no stage emits
-one, and the bootstrap auditor refuses certificates
-(`RewriteCheckerNotWired`). The sequential extractor model is not
+rewrites than before. The re-check follows the values a function owns and its
+`in` and `inout` parameters, which are live at every return of a balanced
+function. It does not follow what a closure or handler body receives as
+`sink`, which may be a borrowed capture. `vesper run`, `jit` and `emit` only
+forward scalar reads and are not re-checked.
+The AST optimizer replays the integer rule steps of a rewrite as a `VRWC\x01`
+certificate chain with `@vesper/rewrite-cert` before it installs the rewrite.
+It leaves out a step that does not fit the format's term depth or size limits,
+and a guarded step that discards a term that can fail. No build keeps or writes
+a chain, no stage emits one for destination holes or handler refinements, and
+the bootstrap auditor refuses certificates (`RewriteCheckerNotWired`). The
+sequential extractor model is not
 proved to match the emitted Lean text in general. The input proof starts from
 a parsed JSON tree; parsing the text, including duplicate keys, is outside
 it. Dominance of definitions over uses and constructor field typing are not
