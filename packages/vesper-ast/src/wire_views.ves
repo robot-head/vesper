@@ -34,6 +34,8 @@ use self::wire_consts::{WIRE_CONST_CARRIER, WIRE_CONST_VALUE, wire_const_type};
 pub const WIRE_VIEW_METHOD: Str = "view_wire";
 pub const WIRE_VIEW_CHECKED_METHOD: Str = "view_wire_checked";
 const SIZE_METHOD: Str = "view_wire_size";
+// The method that finds the first `const` field whose bytes differ.
+const MISMATCH_METHOD: Str = "view_wire_mismatch";
 const METHOD_SEPARATOR: Str = "::";
 
 // The error a projection returns, and its declaration.
@@ -223,19 +225,21 @@ pub fn wire_view_decoders(in a: Ast, in mark: Str) -> String {
         let Option::Some(adt) = a.adts.at(k) else {
             continue;
         };
-        if adt.wire
-            && !adt.is_enum
-            && list_len(in a, adt.generics) == 0
-            && !has_own_view(in a, adt)
-        {
-            push_decoder(inout text, in a, adt, in mark);
+        if adt.wire && !adt.is_enum && list_len(in a, adt.generics) == 0 {
+            // A struct with its own projection keeps it, and is given only
+            // the check of its `const` fields that a struct around it calls.
+            if !has_method(in a, adt, WIRE_VIEW_METHOD) {
+                push_decoder(inout text, in a, adt, in mark, false);
+            } else if !has_method(in a, adt, MISMATCH_METHOD) {
+                push_decoder(inout text, in a, adt, in mark, true);
+            }
         }
     }
     text
 }
 
-// Whether an `impl` of `adt` already writes a projection.
-fn has_own_view(in a: Ast, adt: AdtNode) -> bool {
+// Whether an `impl` of `adt` already writes `method`.
+fn has_method(in a: Ast, adt: AdtNode, in method: Str) -> bool {
     for k in 0..a.impls.len() {
         let Option::Some(block) = a.impls.at(k) else {
             continue;
@@ -246,8 +250,8 @@ fn has_own_view(in a: Ast, adt: AdtNode) -> bool {
         }
         for i in 0..list_len(in a, block.methods) {
             let at = idx_from_raw[FnNode](list_at(in a, block.methods, i));
-            if let Option::Some(method) = a.fns.get(at) {
-                if names_method(in a, method.name, WIRE_VIEW_METHOD) {
+            if let Option::Some(written) = a.fns.get(at) {
+                if names_method(in a, written.name, in method) {
                     return true;
                 }
             }
@@ -312,7 +316,7 @@ struct Decoder {
 // decoder: the layout check reports that declaration. The decoder reads at an
 // offset and every access of it is total, so a projection checks the length
 // once and raises no failure.
-fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
+fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str, only_check: bool) {
     let mut at = Offset { fixed: 0, nested: String::new() };
     let mut body = Decoder { fields: String::new(), consts: String::new(), checks: String::new() };
     for v in 0..list_len(in a, adt.variants) {
@@ -337,6 +341,14 @@ fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
     }
     let mut name = String::new();
     push_name(inout name, in a, adt.name);
+    if only_check {
+        text.push_str(in "impl ");
+        text.push_str(in name.as_str());
+        text.push_str(in " {");
+        push_mismatch(inout text, in body);
+        text.push_str(in "}\n");
+        return;
+    }
     let constructed = marked(in name.as_str(), in mark);
     push_methods(inout text, in name.as_str(), in constructed.as_str(), in at, in body);
 }
@@ -380,14 +392,19 @@ fn push_methods(
         text.push_str(in "        ");
         text.push_str(in READ_VALUE);
     }
-    text.push_str(
-        in "\n    }\n    pub fn view_wire_mismatch(in bytes: Slice[u8], at: u64) -> Option[u64] {\n",
-    );
-    text.push_str(in body.checks.as_str());
-    text.push_str(in "        Option::None\n    }\n");
+    text.push_str(in "\n    }");
+    push_mismatch(inout text, in body);
     push_projection(inout text, in name, in constructed, false);
     push_projection(inout text, in name, in constructed, true);
     text.push_str(in "}\n");
+}
+
+fn push_mismatch(inout text: String, in body: Decoder) {
+    text.push_str(in "\n    pub fn ");
+    text.push_str(in MISMATCH_METHOD);
+    text.push_str(in "(in bytes: Slice[u8], at: u64) -> Option[u64] {\n");
+    text.push_str(in body.checks.as_str());
+    text.push_str(in "        Option::None\n    }\n");
 }
 
 // `view_wire`, or `view_wire_checked` when `checked`.
