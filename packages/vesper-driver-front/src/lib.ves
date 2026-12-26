@@ -55,6 +55,7 @@ use self::host::{
     dh_close,
     dh_front_begin,
     dh_has_vsys,
+    dh_overlays,
     dh_package_interface,
     dh_package_needs_stream_checker,
     dh_packaged,
@@ -81,6 +82,7 @@ use self::assemble::{assembled_words, assembled_words_from};
 // The package graph read of the package load.
 use self::load::{
     GraphRead,
+    SourceOverlay,
     APPEND_BUFFER_CELL_REFUSAL,
     ATOMIC_BOX_CELL_REFUSAL,
     SHARED_HANDOFF_REFUSAL,
@@ -88,6 +90,7 @@ use self::load::{
     names_atomic_box_cell,
     names_shared_handoff,
     read_graph,
+    read_graph_overlays,
     read_script_graph,
     standalone_vsys_target,
 };
@@ -437,15 +440,50 @@ pub fn load_package(
     include_tests: bool,
     inout failure: ChunkSeq[u8],
 ) -> i64 eff [Ffi[StdFs]] {
-    let graph = read_graph(
-        inout s,
-        in input,
-        has_target,
-        in target,
-        os() == os_windows(),
-        include_tests,
-    );
+    let buffers = dh_overlays(in s);
+    let graph = if buffers.is_empty() {
+        read_graph(inout s, in input, has_target, in target, os() == os_windows(), include_tests)
+    } else {
+        read_graph_overlays(
+            inout s,
+            in input,
+            has_target,
+            in target,
+            os() == os_windows(),
+            include_tests,
+            source_overlays(in buffers.as_slice()),
+        )
+    };
     load_package_graph(inout s, sink graph, json, inout failure)
+}
+
+// The bytes of one length and of the length word before it.
+const OVERLAY_LENGTH_BYTES: u64 = 8;
+
+// The part of the overlay records at `at`, moving `at` past it.
+fn overlay_part(in records: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let len = records.try_read_u64_le(at).unwrap_or(0);
+    let from = at +% OVERLAY_LENGTH_BYTES;
+    let mut part = ChunkSeq::new[u8]();
+    if from <= records.len() && len <= (records.len() -% from) {
+        part.extend(in records[from..(from +% len)]);
+        at = from +% len;
+    } else {
+        at = records.len();
+    }
+    part
+}
+
+// The loader's overlays from the records `dh_set_overlays` takes.
+fn source_overlays(in records: Slice[u8]) -> ChunkSeq[SourceOverlay] {
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    let mut at: u64 = 0;
+    while at < records.len() {
+        let path = overlay_part(in records, inout at);
+        let text = overlay_part(in records, inout at);
+        overlays.push(SourceOverlay { path, text });
+    }
+    overlays
 }
 
 // The script launcher supplies an ordinary host run of its scratch
