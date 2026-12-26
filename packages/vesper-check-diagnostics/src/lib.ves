@@ -7701,9 +7701,17 @@ const AST_EX_INDEX: u8 = 8;
 // Whether `a` has a field or index taken of an element index `xs[i].f`
 // (`xs[i][j]`): what `element_paths::desugar` looks at.
 fn has_element_chain(in a: Ast) -> bool {
+    has_element_chain_within(in a, 0, NONE32)
+}
+
+// `has_element_chain` for the expressions inside `start..end`.
+fn has_element_chain_within(in a: Ast, start: u32, end: u32) -> bool {
     for i in 0..a.exprs.len() {
         match a.exprs.at(i) {
             Option::Some(node) => {
+                if node.start < start || node.end > end {
+                    continue;
+                }
                 if (node.kind == AST_EX_FIELD || node.kind == AST_EX_INDEX)
                     && expr_at(in a, node.a).kind == AST_EX_INDEX
                 {
@@ -7971,10 +7979,23 @@ struct FirstAnswers {
     vectors: Option[Ast],
     tries: ChunkSeq[u64],
     updates: bool,
+    // Whether the run has no skipped function and no diagnostic: without
+    // that `struct_update_scout`, which types the module the same way, has no
+    // rewrite to give.
+    clean: bool,
+    // The start of the function the run skipped, or NONE64.
+    skipped: u64,
 }
 
 fn no_answers(known: bool) -> FirstAnswers {
-    FirstAnswers { known, vectors: Option::None, tries: ChunkSeq::new[u64](), updates: false }
+    FirstAnswers {
+        known,
+        vectors: Option::None,
+        tries: ChunkSeq::new[u64](),
+        updates: false,
+        clean: true,
+        skipped: NONE64,
+    }
 }
 
 // The first typing run of `a`, for all the steps of `checked_typed` that ask
@@ -7992,7 +8013,7 @@ fn first_run(
     scratch.capped.extend(in capped);
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
         FirstRun::Built(ck, input_types) => {
-            let answers = run_answers(in a, in ck);
+            let answers = run_answers(in source, in a, in ck);
             (answers, Option::Some((ck, input_types)))
         },
         FirstRun::Finished(_) => (no_answers(true), Option::None),
@@ -8001,7 +8022,7 @@ fn first_run(
 
 // The scouts type the module without the capability ceiling of `first_run`
 // (`capped`), so the run answers them only when the ceiling refused nothing.
-fn run_answers(in a: Ast, in ck: Ck) -> FirstAnswers {
+fn run_answers(in source: Str, in a: Ast, in ck: Ck) -> FirstAnswers {
     if ck.ceiling_refused {
         return no_answers(false);
     }
@@ -8011,11 +8032,16 @@ fn run_answers(in a: Ast, in ck: Ck) -> FirstAnswers {
     } else {
         vector_method_module(in a, in sites)
     };
+    let mut rows = diags_new();
+    let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
+    let updates = !ck.struct_updates.is_empty();
     FirstAnswers {
         known: true,
         vectors,
         tries: try_words(in a, in ck),
-        updates: !ck.struct_updates.is_empty(),
+        updates,
+        clean: skipped == NONE64 && rows.rows.is_empty(),
+        skipped,
     }
 }
 
@@ -8057,7 +8083,7 @@ fn rewritten_module(
     sink answers: FirstAnswers,
     inout d: Diags,
 ) -> Option[(Ast, u64)] {
-    let FirstAnswers { known, vectors, tries, updates } = answers;
+    let FirstAnswers { known, vectors, tries, updates, clean, skipped } = answers;
     // Method calls of profile vectors and masks are path calls. A scout run
     // types their receivers; a receiver that is itself such a call settles on
     // the next round.
@@ -8105,7 +8131,7 @@ fn rewritten_module(
     // (`original` names its declarations, which the rewrite does not touch),
     // as the `?` rewrite does. The rewrite changes the run's state, so it
     // types the module itself.
-    if has_struct_update(in a) && (!known || updates) {
+    if has_struct_update(in a) && (!known || (updates && clean)) {
         let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
         if let Option::Some(rewritten) = found {
             d.synthetic_from = after;
@@ -8117,7 +8143,7 @@ fn rewritten_module(
     // types the assignments and receivers on those paths (a read of one is
     // typed in every run); a module with one it rewrites is checked again
     // until none is left, the rewritten module's rows being the answer.
-    if has_element_chain(in a) {
+    if has_element_chain(in a) && !skips_again(in a, skipped) {
         let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
         if let Option::Some(rewritten) = found {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
@@ -8125,6 +8151,24 @@ fn rewritten_module(
         }
     }
     Option::None
+}
+
+// Whether the element scout would skip the function at `skipped`, which the
+// first run skipped: one with no element path is typed the same way by both
+// runs, and a skipped function leaves the scout no rewrite.
+fn skips_again(in a: Ast, skipped: u64) -> bool {
+    let mut found = false;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if widen_u64(f.start) == skipped {
+                if has_element_chain_within(in a, f.start, f.end) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
 }
 
 // `recorded`, the first span past the module an outer rewrite recorded, or
