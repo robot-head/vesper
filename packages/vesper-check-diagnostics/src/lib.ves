@@ -340,6 +340,7 @@ use self::linear::{
     FINDING_ABORT_HANDLE,
     FINDING_BORROWED_MOVE,
     FINDING_BRANCH,
+    FINDING_CLAUSE_MOVE,
     FINDING_FROZEN,
     FINDING_KEPT,
     FINDING_KEPT_HANDLE,
@@ -581,6 +582,11 @@ const LOOP_MOVE_END: Str = "' is moved in a previous iteration of the loop";
 const LOOP_MOVE_BINDING: Str = "binding introduced here, outside the loop";
 const LOOP_MOVE_CAUSE: Str = "moved here on a path that repeats";
 const LOOP_MOVE_HELP: Str = "Move the value only on a path that leaves the loop with 'break' or 'return', or clone a copy value.";
+const CLAUSE_MOVE_RESUMES: Str = "' is moved by a handler clause that can run again";
+const CLAUSE_MOVE_SHARED: Str = "' is moved by a handler clause and used by a clause that resumes";
+const CLAUSE_MOVE_BINDING: Str = "binding introduced here, outside the handler";
+const CLAUSE_MOVE_USE: Str = "used here after a resume can return";
+const CLAUSE_MOVE_HELP: Str = "A clause that names its continuation can run once for each operation. Borrow the value there, and move it only in a clause that never resumes.";
 const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
 const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
 const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
@@ -3554,6 +3560,38 @@ fn report_lent(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind)
     d.rows.push(row);
 }
 
+// A handler clause's move of a binding from outside its `handle` (E0312).
+fn report_clause_move(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in LOOP_MOVE_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    if unwind.use_end == 0 {
+        message.extend(in CLAUSE_MOVE_RESUMES.as_bytes());
+    } else {
+        message.extend(in CLAUSE_MOVE_SHARED.as_bytes());
+    }
+    let mut row = new_diag(
+        inout d,
+        in LOOP_MOVE_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    let (a, b) = add_text(inout d, in CLAUSE_MOVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+    row.rel_n = 1;
+    if unwind.use_end != 0 {
+        let (use_a, use_b) = add_text(inout d, in CLAUSE_MOVE_USE.as_bytes());
+        d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: use_a, b: use_b });
+        row.rel_n = 2;
+    }
+    let (help_a, help_b) = add_text(inout d, in CLAUSE_MOVE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // A loop move (E0312) or a shadowed linear binding (E0302).
 fn report_flow(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut message = ChunkSeq::new[u8]();
@@ -4295,6 +4333,10 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
             unwind.end,
         );
         d.rows.push(row);
+        return;
+    }
+    if unwind.kind == FINDING_CLAUSE_MOVE {
+        report_clause_move(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
@@ -10263,6 +10305,43 @@ test {
             )
             && !clean_through_ownership(
                 in "effect Op { fn op(x: u64) -> u64; } fn f(in a: Slice[u64]) -> u64 { handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => k(a.len(), s) } }"
+            )
+    }
+
+    fn test_a_resuming_clause_does_not_move_a_capture() -> bool {
+        has_single_error(
+            in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::ask() } with { return x => x, ask(k) => k(eat(sink v)) } }",
+            in "E0312",
+        )
+            && has_single_error(
+                in "effect Ask { fn ask() -> u64; } fn f() -> u64 { let b = Box::new(1u64); handle Ask in { Ask::ask() } with { return x => x, ask(k) => k(match b { Box(x) => x }) } }",
+                in "E0312",
+            )
+            && has_single_error(
+                in "effect Ask { fn ask() -> u64; } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let w = v; k(w.len()) } } }",
+                in "E0312",
+            )
+    }
+
+    fn test_a_clause_does_not_move_what_a_resuming_clause_uses() -> bool {
+        has_single_error(
+            in "effect Ask { fn ask() -> u64; fn stop() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::stop() } with { return x => x, ask(k) => { let r = k(1u64); r +% v.len() }, stop(k) => eat(sink v) } }",
+            in "E0312",
+        )
+    }
+
+    fn test_a_clause_that_runs_once_may_move_a_capture() -> bool {
+        clean_through_ownership(
+            in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::ask() } with { return x => x, ask(k) => eat(sink v) } }"
+        )
+            && clean_through_ownership(
+                in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() } with { return x => x +% eat(sink v), ask(k) => k(1u64) } }"
+            )
+            && clean_through_ownership(
+                in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f() -> u64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let w: ChunkSeq[u64] = ChunkSeq::new(); k(eat(sink w)) } } }"
+            )
+            && clean_through_ownership(
+                in "effect Ask { fn ask() -> u64; } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::ask() } with { return x => x, ask(k) => k(v.len()) } }"
             )
     }
 
