@@ -83,6 +83,8 @@ const CHECK_OVERLAYS: Str = "--overlay-stdin";
 
 const SLASH: u8 = 47;
 const BACKSLASH: u8 = 92;
+// Follows the letter of a Windows drive.
+const DRIVE_COLON: u8 = 58;
 const DOT: u8 = 46;
 const HYPHEN: u8 = 45;
 const NEWLINE: u8 = 10;
@@ -288,6 +290,7 @@ fn schedule(
 
 // Publishes an empty list for every file `root` reported that `keep` does not
 // name, and forgets them.
+@allow(demote_alloc_to_region)
 fn retire(
     inout checks.{reported}: PackageChecks,
     in root_dir: Slice[u8],
@@ -374,6 +377,8 @@ fn member_root(in members: Slice[u8], in uri: Slice[u8], inout found: ChunkSeq[u
 
 // After a close: the closed document's package is checked again while it has
 // other documents open, and its diagnostics are withdrawn once it has none.
+// The other open packages are checked again too, as they read that buffer.
+@allow(demote_alloc_to_region)
 pub fn route_close(
     inout checks.{closed_uri, due, queue, reported, running, running_root, unparsed}: PackageChecks,
     in docs: Documents,
@@ -396,9 +401,15 @@ pub fn route_close(
         schedule(inout checks, in closed_root.as_slice(), in members.as_slice());
         return;
     }
-    cancel(inout checks);
-    mirror_forget(inout checks.queue, in closed_root.as_slice());
     retire(inout checks, in closed_root.as_slice(), in none.as_slice(), inout outbox);
+    let mut at: u64 = 0;
+    let mut member = ChunkSeq::new[u8]();
+    let mut other = ChunkSeq::new[u8]();
+    if book_next(in members.as_slice(), inout at, inout member, inout other) {
+        schedule(inout checks, in other.as_slice(), in members.as_slice());
+    } else {
+        cancel(inout checks);
+    }
 }
 
 // How long the loop may wait for the client: without limit when no check
@@ -611,9 +622,19 @@ fn unanswered(
 }
 
 // The path of the file a report names, from the package's directory.
+// Whether `name` starts at a root: a separator, or a Windows drive.
+fn rooted(in name: Slice[u8]) -> bool {
+    let first = name.try_get(0);
+    let third = name.try_get(2);
+    first == Option::Some(SLASH)
+        || first == Option::Some(BACKSLASH)
+        || (name.try_get(1) == Option::Some(DRIVE_COLON)
+            && (third == Option::Some(SLASH) || third == Option::Some(BACKSLASH)))
+}
+
 fn reported_path(in root_dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     let mut joined = ChunkSeq::new[u8]();
-    if name.try_get(0) != Option::Some(SLASH) && name.try_get(0) != Option::Some(BACKSLASH) {
+    if !rooted(in name) {
         joined.extend(in root_dir);
         joined.push(SLASH);
     }
@@ -736,6 +757,9 @@ fn put_range(
     put(inout r#out, in "}");
 }
 
+// The decoded value lives only for this call, and its size has no bound to
+// give a `Region`.
+@allow(demote_alloc_to_region)
 fn put_member(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) {
     let mut value = ChunkSeq::new[u8]();
     if node != NONE {
@@ -829,6 +853,7 @@ fn put_diagnostics(
 }
 
 // Publishes what the finished check of `root_dir` reported.
+@allow(demote_alloc_to_region)
 fn finish(
     inout checks.{reported, declined}: PackageChecks,
     in docs: Documents,
