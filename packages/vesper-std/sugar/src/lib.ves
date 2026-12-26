@@ -397,17 +397,20 @@ pub sugar log: tag emits eff [Trace] {
     }
 }
 
-// Start a real Trace span for a Result-returning body. Finish it once
-// before returning the unchanged typed outcome. Only the successful arm
-// asks the caller's Telemetrable model for an attribute; failure reports
-// an explicitly public code and message, not the private error payload.
-pub sugar trace_span: tag emits eff [Trace] {
+// Start a real Trace span and finish it once.
+//
+// `trace_span "name" { .. }` finishes the span on every way out of the
+// block: fallthrough, `return`, a loop exit and `Fail`.
+//
+// The `schema` form wraps a Result-returning body and returns the typed
+// outcome unchanged. Only the successful arm asks the caller's
+// Telemetrable model for an attribute; failure reports an explicitly public
+// code and message, not the private error payload. Its body cannot `return`
+// or raise past the span. Each clause starts on the line of the preceding
+// `}`, as `else` does: `} telemetry {`.
+pub sugar trace_span: expr emits eff [Trace] {
     rule (
-        trace_span{
-            $name:expr schema $schema:expr;
-            attempt $body:block telemetry $attribute:block;
-            public_error $public_error:block
-        }
+        trace_span $name:expr schema $schema:expr attempt $body:block telemetry $attribute:block public_error $public_error:block
     ) => {
         {
             let span = Trace::start_span($schema, $name);
@@ -425,6 +428,14 @@ pub sugar trace_span: tag emits eff [Trace] {
                     Result::Err(error)
                 },
             }
+        }
+    }
+    rule (trace_span $name:expr $body:scope) => {
+        {
+            let span = Trace::start_span(0, $name);
+            let exit = $body;
+            Trace::emit_attr(sink span, TelemetryAttr::NoAttr);
+            exit.resume()
         }
     }
 }
@@ -540,27 +551,22 @@ test {
         let secret: u64 = 9;
         let success: u64 = 42;
         let result: Observation = handle Trace in {
-            trace_span{
-                "work" schema 0;
-                attempt {
-                    if failed {
-                        Result::Err(
-                            Credential {
-                                value: secret
-                            }
-                        )
-                    } else {
-                        Result::Ok(success)
-                    }
+            trace_span "work" schema 0 attempt {
+                if failed {
+                    Result::Err(
+                        Credential {
+                            value: secret
+                        }
+                    )
+                } else {
+                    Result::Ok(success)
                 }
-                telemetry {
-                    Credential {
-                        value: secret
-                    }
-                };
-                public_error {
-                    (1, "closed")
+            } telemetry {
+                Credential {
+                    value: secret
                 }
+            } public_error {
+                (1, "closed")
             }
         } with {
             return value => Observation { outcome: value, started: 0, finished: 0, attribute: 0 },
@@ -611,6 +617,84 @@ test {
             Result::Ok(val) => !failed && val == 42 && result.attribute == 1,
             Result::Err(priv) => failed && priv.value == 9 && result.attribute == 2,
         }
+    }
+
+    fn early_span(n: u64) -> u64 eff [Trace] {
+        let doubled = trace_span "early" {
+            if n == 0 {
+                return 7;
+            }
+            wrapping_mul(n, 2)
+        };
+        wrapping_add(doubled, 1)
+    }
+
+    fn failing_span(n: u64) -> u64 eff [Trace, Fail[u64]] {
+        trace_span "failing" {
+            if n == 0 {
+                Fail::raise(9u64)
+            } else {
+                n
+            }
+        }
+    }
+
+    copy struct Spans {
+        value: u64,
+        started: u64,
+        finished: u64,
+    }
+
+    fn run_spans(n: u64) -> u64 eff [Trace] {
+        let caught = handle Fail[u64] in {
+            failing_span(n)
+        } with {
+            return value => value,
+            raise(error, _) => error,
+        };
+        wrapping_add(wrapping_mul(early_span(n), 100), caught)
+    }
+
+    // @case returns_and_raises(0, 709)
+    // @case falls_through(3, 703)
+    fn test_trace_span_finishes_on_every_exit(n: u64, expected: u64) -> bool {
+        let spans: Spans = handle Trace in {
+            run_spans(n)
+        } with {
+            return value => Spans { value: value, started: 0, finished: 0 },
+            current_ctx(resume) => resume(ctx()),
+            start_span(schema, _, resume) => {
+                let mut r = resume(ActiveSpan {
+                    ctx: ctx(),
+                    parent_span_id: 0,
+                    start_mono_ns: 1,
+                    schema_id: schema,
+                });
+                r.started = wrapping_add(r.started, 1);
+                r
+            },
+            start_child(parent, schema, _, resume) => resume(ActiveSpan {
+                ctx: ctx(),
+                parent_span_id: parent.span_id,
+                start_mono_ns: 1,
+                schema_id: schema,
+            }),
+            emit_ok(span, _, resume) => {
+                let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+                resume(())
+            },
+            emit_attr(span, _, resume) => {
+                let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+                let mut r = resume(());
+                r.finished = wrapping_add(r.finished, 1);
+                r
+            },
+            emit_err(span, _, _, resume) => {
+                let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+                resume(())
+            },
+        };
+        spans.value == expected && spans.started == 2 && spans.finished == 2
     }
 
     fn parse_positive(x: u64) -> Result[u64, u64] {
