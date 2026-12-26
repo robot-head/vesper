@@ -1,8 +1,11 @@
-// A test that calls a statically linked library runs as a program of its
-// own: the evaluator does not link package objects, `vesper build` does. The
-// package is copied to a scratch directory, the test block holding the test
-// is opened into its module, a `main` that runs the one test is added, and
-// the copy is built and run under a time limit.
+// A test the evaluator in this process cannot run runs as a program of its
+// own. The package is copied to a scratch directory (a source file is written
+// as the one module of a package there), the test block holding the test is
+// opened into its module, and a `main` that runs the one test is added. A
+// test that calls a statically linked library is built by `vesper build`,
+// which links it. A test of a module with `dyn` objects runs under `vesper
+// run`, whose Stage 2 lowering has the objects' vtables, with its failures
+// handled; one that performs another effect is built. Both run under a time limit.
 
 use @vesper-std/env::{current_exe_bytes, var};
 use @vesper-std/fs::{
@@ -36,7 +39,9 @@ use @vesper-std/process::{
     stdout_stream,
     success,
 };
-use self::evaluate::Outcome;
+use @vesper/cli-commands::SINGLE_PACKAGE_MANIFEST;
+use @vesper/driver-front::host::{NOT_YET, RUN_DECLINED_PREFIX};
+use self::evaluate::{Outcome, RETURNED_FALSE_MESSAGE};
 
 const SCRATCH_VARIABLE: Str = "TMPDIR";
 const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
@@ -45,6 +50,7 @@ const SCRATCH_PREFIX: Str = "/vesper-test-";
 const PRIVATE_MODE: u32 = 448; // 0700
 const PACKAGE_DIRECTORY: Str = "/package";
 const PROGRAM: Str = "/program";
+const SOURCE_DIRECTORY: Str = "src";
 const MANIFEST: Str = "Loom.toml";
 const ROOT_LIBRARY: Str = "src/lib.ves";
 const ROOT_MAIN: Str = "src/main.ves";
@@ -53,15 +59,26 @@ const SOURCE_SUFFIX: Str = ".ves";
 const SKIPPED_TARGET: Str = "target";
 const SKIPPED_BAZEL_PREFIX: Str = "bazel-";
 const BUILD: Str = "build";
+const RUN: Str = "run";
+const FUEL_OPTION: Str = "--fuel";
+// What a line of the compiler's own report starts with, and a warning.
+const REPORT_PREFIX: Str = "vesper: ";
+const WARNING_PREFIX: Str = "vesper: warning: ";
+// What the harness's `main` answers, as `vesper run` prints it.
+const PASSED_ANSWER: Str = "0";
+const FAILED_ANSWER: Str = "1";
 const OUTPUT_OPTION: Str = "-o";
 const PATH_KEY: Str = "path = \"";
 const PARENT: Str = "..";
 const TEST_OPENING: Str = "test {";
 const BLOCK_CLOSING: Str = "}";
-const MAIN_FUNCTION: Str = "fn main(";
-const RENAMED_MAIN: Str = "fn vesper_program_main(";
+const MAIN_CALL: Str = "main(";
+const RENAMED_CALL: Str = "vesper_program_main(";
 const ENTRY: Str = "vesper_test_entry";
 const EFFECT_KEYWORD: Str = "eff ";
+const EFFECT_LIST_OPENING: Str = "eff [";
+const FAIL_EFFECT: Str = "Fail[";
+const HANDLER_CLOSING: Str = "    } with {\n        return v => v,\n        raise(_e, _k) => 1,\n    }\n";
 const RETURN_ARROW: Str = "->";
 const BOOL_RESULT: Str = "bool";
 const RESULT_PREFIX: Str = "Result[";
@@ -87,6 +104,15 @@ const CLOSE_BRACKET: u8 = 93;
 const OPEN_BRACE: u8 = 123;
 const DECIMAL: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
+const DIGIT_ZERO_BYTE: u8 = 48;
+const DIGIT_NINE_BYTE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const UNDERSCORE: u8 = 95;
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
 
 const NO_SCRATCH: Str = "the native run cannot write its scratch directory";
 const NO_COPY: Str = "the native run cannot copy the package";
@@ -98,6 +124,10 @@ const RETURNED_FALSE: Str = "the test returned false or `Err`";
 const TIMED_OUT: Str = "the test did not finish within 60 seconds";
 const CRASHED: Str = "the test program did not exit cleanly";
 const PASSED: Str = "ok";
+// The values the evaluator reports of a unit and a `bool` test.
+const UNIT_VALUE: Str = "()";
+const TRUE_VALUE: Str = "true";
+const FALSE_VALUE: Str = "false";
 const UNCHECKED_NOTE: Str = "built unchecked: the check declines this package";
 
 fn text_of(in s: Str) -> ChunkSeq[u8] {
@@ -169,6 +199,12 @@ fn push_decimal(inout r#out: ChunkSeq[u8], n: u64) {
         push_decimal(inout r#out, n / DECIMAL);
     }
     r#out.push(wrapping_u8((n % DECIMAL) +% DIGIT_ZERO));
+}
+
+fn decimal_text(n: u64) -> ChunkSeq[u8] {
+    let mut digits = ChunkSeq::new[u8]();
+    push_decimal(inout digits, n);
+    digits
 }
 
 // A new private directory under `TMPDIR`, `TEMP` or `/tmp`.
@@ -359,6 +395,48 @@ fn signature_after(in text: Slice[u8], at: u64) -> Option[Signature] {
     Option::Some(Signature { returned, effects })
 }
 
+// Writes to `opened` a `handle` opening for each effect the signature
+// `effects` (`eff [...]`) names, and answers how many; None when one is not a
+// `Fail`.
+fn fail_handlers(in effects: Slice[u8], inout opened: ChunkSeq[u8]) -> Option[u64] {
+    let opening = EFFECT_LIST_OPENING.as_bytes().len();
+    if !starts_with(in effects, in EFFECT_LIST_OPENING) {
+        return Option::None;
+    }
+    let listed = effects[opening..(effects.len() -% 1)];
+    let mut count: u64 = 0;
+    let mut depth: u64 = 0;
+    let mut from: u64 = 0;
+    for i in 0..(listed.len() +% 1) {
+        let c = if i == listed.len() {
+            COMMA
+        } else {
+            byte(in listed, i)
+        };
+        if c == OPEN_BRACKET {
+            depth = depth +% 1;
+        } else if c == CLOSE_BRACKET {
+            depth = depth -% 1;
+        } else if c == COMMA && depth == 0 {
+            let item = listed[from..i];
+            let (start, end) = trimmed_bounds(in item);
+            from = i +% 1;
+            if start == end {
+                continue;
+            }
+            let effect = item[start..end];
+            if !starts_with(in effect, in FAIL_EFFECT) {
+                return Option::None;
+            }
+            opened.extend(in "    handle ".as_bytes());
+            opened.extend(in effect);
+            opened.extend(in " in {\n".as_bytes());
+            count = count +% 1;
+        }
+    }
+    Option::Some(count)
+}
+
 // `body` of an entry that exits 0 when the test `name` passes.
 fn entry_body(inout r#out: ChunkSeq[u8], in name: Slice[u8], in returned: Slice[u8]) -> bool {
     if returned.is_empty() {
@@ -405,10 +483,22 @@ fn module_path(in display: Slice[u8]) -> ChunkSeq[u8] {
     path
 }
 
-// `text` with every top-level `fn main(` renamed, so the added one is the
-// only one.
+// Whether `b` can stand before a name that is not the whole path to what it
+// names: part of a longer name, or a `.` or `::` qualifier.
+fn continues_name(b: u8) -> bool {
+    (b >= LOWER_A && b <= LOWER_Z)
+        || (b >= UPPER_A && b <= UPPER_Z)
+        || (b >= DIGIT_ZERO_BYTE && b <= DIGIT_NINE_BYTE)
+        || b == UNDERSCORE
+        || b == DOT
+        || b == COLON
+}
+
+// `text` with every top-level `main` and each call of it renamed, so the
+// added one is the only one and a test that calls `main` still calls the
+// program's.
 fn without_main(in text: Slice[u8]) -> ChunkSeq[u8] {
-    let want = MAIN_FUNCTION.as_bytes();
+    let want = MAIN_CALL.as_bytes();
     let mut r#out = ChunkSeq::new[u8]();
     let mut kept: u64 = 0;
     let mut at: u64 = 0;
@@ -416,10 +506,13 @@ fn without_main(in text: Slice[u8]) -> ChunkSeq[u8] {
         match find(in text, at, in want) {
             Option::None => break,
             Option::Some(found) => {
+                at = found +% want.len();
+                if found > 0 && continues_name(byte(in text, found -% 1)) {
+                    continue;
+                }
                 r#out.extend(in text[kept..found]);
-                r#out.extend(in RENAMED_MAIN.as_bytes());
-                kept = found +% want.len();
-                at = kept;
+                r#out.extend(in RENAMED_CALL.as_bytes());
+                kept = at;
             },
         };
     }
@@ -436,27 +529,67 @@ fn declaration_of(in name: Slice[u8]) -> ChunkSeq[u8] {
     declared
 }
 
+// What the test of a harness returns (`entry_body`).
+enum EntryReturn {
+    EntryUnit,
+    EntryBool,
+    EntryResult,
+}
+
+// What `write_harness` did.
+enum Harness {
+    // The program is written; whether its `main` performs effects, and what
+    // the test returns.
+    HarnessWritten(bool, EntryReturn),
+    // Why the test cannot run as a program.
+    HarnessRefused(Str),
+}
+
 // Write the program that runs test `name` of the source `display` into the
-// copy at `copy`: why not, when it cannot.
-fn write_harness(in copy: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Option[Str]
-    eff [Ffi[StdFs], Fail[IoError]] {
+// copy at `copy`. With `handled`, a test that only raises failures fails on
+// one instead of leaving its effect to `main`.
+fn write_harness(
+    in copy: Slice[u8],
+    in display: Slice[u8],
+    in name: Slice[u8],
+    handled: bool,
+) -> Harness eff [Ffi[StdFs], Fail[IoError]] {
     let module_file = join(in copy, in display);
     let source = read_path(in module_file.as_slice());
     let declared = declaration_of(in name);
     let Option::Some(at) = find(in source.as_slice(), 0, in declared.as_slice()) else {
-        return Option::Some(NO_TEST);
+        return Harness::HarnessRefused(NO_TEST);
     };
     let Option::Some(signature) = signature_after(in source.as_slice(), at +% declared.len()) else {
-        return Option::Some(UNSUPPORTED_SIGNATURE);
+        return Harness::HarnessRefused(UNSUPPORTED_SIGNATURE);
     };
     let opened = block_opened(in source.as_slice(), at);
     let is_library = same_bytes(in display, in ROOT_LIBRARY.as_bytes());
     let is_binary = same_bytes(in display, in ROOT_MAIN.as_bytes());
     let in_root = is_library || is_binary;
     let mut module = without_main(in opened.as_slice());
-    function_header(inout module, in ENTRY, in signature.effects.as_slice());
+    let mut opening = ChunkSeq::new[u8]();
+    let found = if handled {
+        fail_handlers(in signature.effects.as_slice(), inout opening)
+    } else {
+        Option::None
+    };
+    let mut handles: u64 = 0;
+    let mut effects = ChunkSeq::new[u8]();
+    match found {
+        Option::Some(count) => handles = count,
+        Option::None => {
+            opening.clear();
+            effects.extend(in signature.effects.as_slice());
+        },
+    };
+    function_header(inout module, in ENTRY, in effects.as_slice());
+    module.extend(in opening.as_slice());
     if !entry_body(inout module, in name, in signature.returned.as_slice()) {
-        return Option::Some(UNSUPPORTED_SIGNATURE);
+        return Harness::HarnessRefused(UNSUPPORTED_SIGNATURE);
+    }
+    for _ in 0..handles {
+        module.extend(in HANDLER_CLOSING.as_bytes());
     }
     module.extend(in "}\n".as_bytes());
     write_path(in module_file.as_slice(), in module.as_slice());
@@ -481,12 +614,20 @@ fn write_harness(in copy: Slice[u8], in display: Slice[u8], in name: Slice[u8]) 
         root.extend(in "};\n".as_bytes());
     }
     root.extend(in "\npub fn main() -> u64 ".as_bytes());
-    root.extend(in signature.effects.as_slice());
+    root.extend(in effects.as_slice());
     root.extend(in " {\n    ".as_bytes());
     root.extend(in ENTRY.as_bytes());
     root.extend(in "()\n}\n".as_bytes());
     write_path(in root_file.as_slice(), in root.as_slice());
-    Option::None
+    let returned = signature.returned.as_slice();
+    let kind = if returned.is_empty() {
+        EntryReturn::EntryUnit
+    } else if same_bytes(in returned, in BOOL_RESULT.as_bytes()) {
+        EntryReturn::EntryBool
+    } else {
+        EntryReturn::EntryResult
+    };
+    Harness::HarnessWritten(!effects.is_empty(), kind)
 }
 
 // How a child ended: its exit code when it exited by itself within `limit`
@@ -559,6 +700,7 @@ fn build_and_run(
     in root: Slice[u8],
     in display: Slice[u8],
     in name: Slice[u8],
+    run_fuel: Option[u64],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let from = canonicalize_path(in root);
     let copy = joined(in scratch, in PACKAGE_DIRECTORY);
@@ -567,14 +709,147 @@ fn build_and_run(
     let text = read_path(in manifest.as_slice());
     let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
     write_path(in manifest.as_slice(), in rooted.as_slice());
-    if let Option::Some(why) = write_harness(in copy.as_slice(), in display, in name) {
-        return not_run(in why);
+    harness_and_run(in scratch, in copy.as_slice(), in display, in name, run_fuel)
+}
+
+// Adds to the package at `copy` the `main` that runs test `name` of its
+// source `display`, then runs it: by `vesper run` with `run_fuel`, when it
+// has some and `main` performs no effect, else as a built program.
+fn harness_and_run(
+    in scratch: Slice[u8],
+    in copy: Slice[u8],
+    in display: Slice[u8],
+    in name: Slice[u8],
+    run_fuel: Option[u64],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let handled = run_fuel.is_some();
+    let (effectful, returned) = match write_harness(in copy, in display, in name, handled) {
+        Harness::HarnessRefused(why) => return not_run(in why),
+        Harness::HarnessWritten(effectful, returned) => (effectful, returned),
+    };
+    if let Option::Some(fuel) = run_fuel {
+        if !effectful {
+            let answer = run_program(in copy, fuel);
+            if let Option::Some(outcome) = answer {
+                return as_evaluated(sink outcome, sink returned);
+            }
+        }
     }
+    let outcome = build_program(in scratch, in copy);
+    // `handled` is a test of a module with `dyn` objects (`run_objects_test`).
+    if handled {
+        as_evaluated(sink outcome, sink returned)
+    } else {
+        outcome
+    }
+}
+
+// `outcome` of a test of a module with `dyn` objects, with the value the
+// evaluator reports: how the program ended fixes the value of a unit or `bool`
+// test.
+fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
+    match outcome {
+        Outcome::TestEnded(passed, value, message) => {
+            let said = message.as_slice();
+            let false_answer = !passed && starts_with(in said, in RETURNED_FALSE);
+            match returned {
+                EntryReturn::EntryUnit if passed =>
+                    Outcome::TestEnded(passed, Option::Some(text_of(in UNIT_VALUE)), message),
+                EntryReturn::EntryBool if passed =>
+                    Outcome::TestEnded(passed, Option::Some(text_of(in TRUE_VALUE)), message),
+                EntryReturn::EntryBool if false_answer => {
+                    // The evaluator's words, keeping the note that follows.
+                    let mut reworded = text_of(in RETURNED_FALSE_MESSAGE);
+                    let from = RETURNED_FALSE.as_bytes().len();
+                    reworded.extend(in said[from..said.len()]);
+                    Outcome::TestEnded(passed, Option::Some(text_of(in FALSE_VALUE)), reworded)
+                },
+                _ => Outcome::TestEnded(passed, value, message),
+            }
+        },
+        Outcome::TestDeclined(said) => Outcome::TestDeclined(said),
+        Outcome::TestNotRun(reason) => Outcome::TestNotRun(reason),
+    }
+}
+
+// The first line of `said` that the compiler reports, without its prefix,
+// else its first line.
+fn report_line(in said: Slice[u8]) -> ChunkSeq[u8] {
+    let prefix = REPORT_PREFIX.as_bytes().len();
+    let mut at: u64 = 0;
+    while at < said.len() {
+        let (line, next) = line_at(in said, at);
+        if starts_with(in line, in REPORT_PREFIX) && !starts_with(in line, in WARNING_PREFIX) {
+            let mut reason = ChunkSeq::new[u8]();
+            reason.extend(in line[prefix..line.len()]);
+            return reason;
+        }
+        at = next;
+    }
+    let (line, _) = line_at(in said, 0);
+    let mut reason = ChunkSeq::new[u8]();
+    reason.extend(in line);
+    reason
+}
+
+// The last line of `said` that is not empty.
+fn last_line(in said: Slice[u8]) -> Slice[u8] {
+    let (from, to) = trimmed_bounds(in said);
+    let mut start = to;
+    while start > from && byte(in said, start -% 1) != NEWLINE {
+        start = start -% 1;
+    }
+    said[start..to]
+}
+
+// `vesper run` of the package at `copy`; None when it declines the program.
+fn run_program(in copy: Slice[u8], fuel: u64) -> Option[Outcome]
+    eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let compiler = current_exe_bytes();
+    let digits = decimal_text(fuel);
+    let mut run = command_path(in compiler.as_slice());
+    arg(inout run, in RUN);
+    arg_bytes(inout run, in copy);
+    arg(inout run, in FUEL_OPTION);
+    arg_bytes(inout run, in digits.as_slice());
+    let ran = run_limited(sink run, RUN_LIMIT_MS);
+    if !ran.started {
+        return Option::Some(ended(false, in NO_START, true));
+    }
+    if !ran.finished {
+        return Option::Some(ended(false, in TIMED_OUT, true));
+    }
+    if !ran.exited {
+        return Option::Some(ended(false, in CRASHED, true));
+    }
+    let said = ran.said.as_slice();
+    if ran.code != 0 {
+        if find(in said, 0, in NOT_YET.as_bytes()).is_some()
+            || find(in said, 0, in RUN_DECLINED_PREFIX.as_bytes()).is_some()
+        {
+            return Option::None;
+        }
+        let reason = report_line(in said);
+        return Option::Some(Outcome::TestEnded(false, Option::None, reason));
+    }
+    let answer = last_line(in said);
+    if same_bytes(in answer, in PASSED_ANSWER.as_bytes()) {
+        Option::Some(ended(true, in PASSED, true))
+    } else if same_bytes(in answer, in FAILED_ANSWER.as_bytes()) {
+        Option::Some(ended(false, in RETURNED_FALSE, true))
+    } else {
+        Option::Some(ended(false, in CRASHED, true))
+    }
+}
+
+// Builds the package at `copy` into `scratch` and runs the program.
+fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
+    eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let compiler = current_exe_bytes();
     let program = joined(in scratch, in PROGRAM);
     let mut build = command_path(in compiler.as_slice());
     arg(inout build, in BUILD);
-    arg_bytes(inout build, in copy.as_slice());
+    arg_bytes(inout build, in copy);
     arg(inout build, in OUTPUT_OPTION);
     arg_bytes(inout build, in program.as_slice());
     let built = run_limited(sink build, BUILD_LIMIT_MS);
@@ -605,11 +880,61 @@ fn build_and_run(
 // `root`, as a natively built program.
 pub fn run_native(in root: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Outcome
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    test_of_package(in root, in display, in name, Option::None)
+}
+
+// Run test `name` of the source `display` of the package at `root`, whose
+// module writes `dyn` objects, with `fuel`.
+pub fn run_objects_test(
+    in root: Slice[u8],
+    in display: Slice[u8],
+    in name: Slice[u8],
+    fuel: u64,
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    test_of_package(in root, in display, in name, Option::Some(fuel))
+}
+
+fn test_of_package(
+    in root: Slice[u8],
+    in display: Slice[u8],
+    in name: Slice[u8],
+    run_fuel: Option[u64],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let Option::Some(scratch) = scratch_new() else {
         return not_run(in NO_SCRATCH);
     };
     let outcome = handle Fail[IoError] in {
-        build_and_run(in scratch.as_slice(), in root, in display, in name)
+        build_and_run(in scratch.as_slice(), in root, in display, in name, run_fuel)
+    } with {
+        return v => v,
+        raise(_e, _k) => not_run(in NO_COPY),
+    };
+    scratch_remove(in scratch.as_slice());
+    outcome
+}
+
+// Run test `name` of the source file `source`, which writes `dyn` objects,
+// with `fuel`, as the one module of a package.
+pub fn run_objects_source(in source: Slice[u8], in name: Slice[u8], fuel: u64) -> Outcome
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let Option::Some(scratch) = scratch_new() else {
+        return not_run(in NO_SCRATCH);
+    };
+    let outcome = handle Fail[IoError] in {
+        let package = joined(in scratch.as_slice(), in PACKAGE_DIRECTORY);
+        let sources = joined(in package.as_slice(), in SOURCE_DIRECTORY);
+        create_dir_all_path(in sources.as_slice());
+        let manifest = joined(in package.as_slice(), in MANIFEST);
+        write_path(in manifest.as_slice(), in SINGLE_PACKAGE_MANIFEST.as_bytes());
+        let module = joined(in package.as_slice(), in ROOT_MAIN);
+        write_path(in module.as_slice(), in source);
+        harness_and_run(
+            in scratch.as_slice(),
+            in package.as_slice(),
+            in ROOT_MAIN.as_bytes(),
+            in name,
+            Option::Some(fuel),
+        )
     } with {
         return v => v,
         raise(_e, _k) => not_run(in NO_COPY),

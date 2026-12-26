@@ -57,6 +57,7 @@ use @vesper/driver-front::host::{
     dh_text,
     dh_vsys_ast,
     dh_vsys_libraries,
+    dh_writes_objects,
     host_session_new,
 };
 use @vesper/driver-front::load::{GraphRead, SourceOverlay, package_display, read_graph_overlays};
@@ -64,7 +65,7 @@ use @vesper/forge-engine::policy::checked_regions;
 use @vesper/place-ir-lower::lower::L;
 use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
 use @vesper/test-runner::fingerprint::source_digest;
-use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases};
+use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases, function_of};
 use @vesper/test-runner::util::{location, push_decimal};
 use self::arbitrary::{
     DRAWN_WRAPPER,
@@ -84,10 +85,12 @@ use self::evaluate::{
     Verdict,
     check_fields,
     check_module,
+    check_object_module,
     lowered_package_pass,
     lowered_pass_two,
     lowered_program,
     lowered_program_of,
+    mentions_dyn,
     parse_tests,
     parse_without,
     run_negative,
@@ -95,7 +98,7 @@ use self::evaluate::{
     run_test_host,
 };
 use self::mutate::run_mutate_file;
-use self::native::run_native;
+use self::native::{run_native, run_objects_source, run_objects_test};
 use self::options::{Options, parse_options};
 use self::property::{PropertyResult, run_property};
 use self::report::{
@@ -142,6 +145,7 @@ use self::tests::{
     KIND_NEGATIVE,
     KIND_PROPERTY,
     KIND_SIMPULSE,
+    KIND_UNIT,
     ROW_ENTRY_END,
     ROW_ENTRY_START,
     ROW_EXTRA,
@@ -175,6 +179,8 @@ pub struct Run {
 }
 
 const DOT_BYTE: u8 = 46;
+const NEWLINE_BYTE: u8 = 10;
+const SPACE_BYTE: u8 = 32;
 const COLON: u8 = 58;
 const COLON_SPACE: Str = ": ";
 const SEMANTIC: Str = "semantic";
@@ -432,6 +438,13 @@ fn lowered_fallback(in text: Str, in negatives: Slice[u64], drawing: bool) -> Op
     }
 }
 
+fn is_unchecked(in verdict: Verdict) -> bool {
+    match verdict {
+        Verdict::VerdictUnchecked => true,
+        _ => false,
+    }
+}
+
 fn world_verdict(in text: Str, in ast: Ast, in drop: Slice[u64]) -> Verdict {
     if drop.is_empty() {
         return check_module(in text, in ast);
@@ -586,6 +599,171 @@ fn or_built(
         return run_native(in root, in display, in name);
     }
     outcome
+}
+
+// `text` with each function item of `drop` blanked, its attribute lines too,
+// so what is left keeps its lines.
+fn without_items(in text: Slice[u8], in a: Ast, in drop: Slice[u64]) -> ChunkSeq[u8] {
+    let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in text);
+    for index in drop {
+        guard let Option::Some(item) = function_of(in a, index) else {
+            continue;
+        };
+        let mut from = line_start(in text, widen_u64(item.start));
+        while from > 0 {
+            let above = line_start(in text, from -% 1);
+            if !is_attribute_line(in text[above..from]) {
+                break;
+            }
+            from = above;
+        }
+        for i in from..widen_u64(item.end) {
+            if text.try_get(i).unwrap_or(NEWLINE_BYTE) != NEWLINE_BYTE {
+                let _ = kept.try_set(i, SPACE_BYTE);
+            }
+        }
+    }
+    kept
+}
+
+// Where the line that holds byte `at` of `text` starts.
+fn line_start(in text: Slice[u8], at: u64) -> u64 {
+    let mut from = at;
+    while from > 0 && text.try_get(from -% 1).unwrap_or(NEWLINE_BYTE) != NEWLINE_BYTE {
+        from = from -% 1;
+    }
+    from
+}
+
+// Whether `line` starts, after its indentation, an attribute or a comment.
+fn is_attribute_line(in line: Slice[u8]) -> bool {
+    for i in 0..line.len() {
+        let b = line.try_get(i).unwrap_or(NEWLINE_BYTE);
+        if b == SPACE_BYTE {
+            continue;
+        }
+        return b == AT_BYTE || b == SLASH_BYTE;
+    }
+    false
+}
+
+// The report case of the unit test `name` that ran as a built program.
+fn built_case(sink name: ChunkSeq[u8], line: u64, column: u64, sink outcome: Outcome) -> Case {
+    let mut passed = false;
+    let mut not_run = false;
+    let mut has_result = false;
+    let mut result = ChunkSeq::new[u8]();
+    let message = match outcome {
+        Outcome::TestEnded(ok, value, said) => {
+            passed = ok;
+            if let Option::Some(shown) = value {
+                has_result = true;
+                result = shown;
+            }
+            said
+        },
+        Outcome::TestDeclined(said) => {
+            not_run = true;
+            said
+        },
+        Outcome::TestNotRun(reason) => {
+            not_run = true;
+            reason
+        },
+    };
+    Case {
+        name,
+        line,
+        column,
+        passed,
+        not_run,
+        message,
+        has_result,
+        result,
+        negative: false,
+        budget_gate: false,
+        property: false,
+        sim_pulse: false,
+        has_pin: false,
+        pin: ChunkSeq::new[u8](),
+        cached: false,
+        has_capsule: false,
+        capsule: ChunkSeq::new[u8](),
+        native: false,
+    }
+}
+
+// The tests of a module with `dyn` objects the evaluator in this process does
+// not run: each unit test runs as a program of its own (native.ves), from the
+// package at `package_root` or, when that is empty, from `text`. Each
+// `expect_error` test is checked as any module's is; the other kinds of test
+// need the evaluator.
+fn object_step(
+    in display: Slice[u8],
+    in original: Slice[u8],
+    in map: ChunkSeq[u64],
+    in text: Str,
+    in ast: Ast,
+    in names: Slice[u8],
+    in rows: Slice[u64],
+    in specs: Slice[u8],
+    in selected: Slice[u64],
+    in negatives: Slice[u64],
+    in regions: ChunkSeq[ForgeRegion],
+    in package_root: Slice[u8],
+    fuel: u64,
+    total: u64,
+) -> FileStep eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let module = without_items(in text.as_bytes(), in ast, in negatives);
+    let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
+    for k in 0..selected.len() {
+        let at = selected.try_get(k).unwrap_or(0) *% ROW_WORDS;
+        let row_kind = rows.try_get(at +% ROW_KIND).unwrap_or(0);
+        if row_kind == KIND_NEGATIVE {
+            match negative_case(
+                in text,
+                in names,
+                in rows,
+                at,
+                in specs,
+                in negatives,
+                in regions,
+                in original,
+                in map,
+                in cache_off(),
+            ) {
+                Option::Some(c) => cases.push(sink c),
+                Option::None => return step_declined("an `expect_error` case"),
+            };
+            continue;
+        }
+        if row_kind != KIND_UNIT {
+            return step_declined(
+                "a property, budget or SimPulse test of a module with `dyn` objects"
+            );
+        }
+        let name_start = rows.try_get(at +% ROW_NAME).unwrap_or(0);
+        let entry_start = rows.try_get(at +% ROW_ENTRY_START).unwrap_or(0);
+        let entry_end = rows.try_get(at +% ROW_ENTRY_END).unwrap_or(0);
+        let span_start = rows.try_get(at +% ROW_SPAN_START).unwrap_or(0);
+        let (line, column) = case_location(in original, in map, span_start);
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        name.extend(in names[name_start..entry_start]);
+        let entry = names[entry_start..entry_end];
+        let outcome = if package_root.is_empty() {
+            run_objects_source(in module.as_slice(), in entry, fuel)
+        } else {
+            run_objects_test(in package_root, in display, in entry, fuel)
+        };
+        cases.push(built_case(sink name, line, column, sink outcome));
+    }
+    let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    shown.extend(in display);
+    FileStep::StepReported(
+        FileReport { display: shown, has_error: false, error: ChunkSeq::new[u8](), cases },
+        total,
+    )
 }
 
 // The tests of one source: a standalone file, or a module of a loaded
@@ -790,6 +968,13 @@ fn file_step(
     if packaged && !negatives.is_empty() {
         return step_declined("negative tests in a package");
     }
+    // Whether the program writes a `dyn` object type: its tests are built as
+    // programs where the evaluator does not run them (`object_step`).
+    let objects = if packaged {
+        dh_writes_objects(in session)
+    } else {
+        mentions_dyn(in ast)
+    };
     let mut units: u64 = 0;
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
@@ -840,13 +1025,42 @@ fn file_step(
                     joined = pass_text;
                     l
                 },
-                Option::None => return step_declined("the package does not lower"),
+                Option::None => {
+                    if objects {
+                        return object_step(
+                            in display,
+                            in original,
+                            in map,
+                            in text,
+                            in ast,
+                            in name_bytes,
+                            in rows.as_slice(),
+                            in specs.as_slice(),
+                            in selected.as_slice(),
+                            in negatives.as_slice(),
+                            in regions,
+                            in package_root,
+                            o.fuel,
+                            total,
+                        );
+                    }
+                    return step_declined("the package does not lower");
+                },
             },
         }
     } else {
         // `world.diagnostics`: the module without its `expect_error`
         // functions must check clean.
-        match world_verdict(in text, in ast, in negatives.as_slice()) {
+        let mut verdict = world_verdict(in text, in ast, in negatives.as_slice());
+        // The run lowering cannot run a module with `dyn` objects the
+        // checker answers only over its typed module: its tests are built.
+        let mut built = false;
+        if objects && is_unchecked(in verdict) {
+            let module = parse_without(in text, in negatives.as_slice(), ITEM_NONE);
+            verdict = check_object_module(in text, in module);
+            built = true;
+        }
+        match verdict {
             Verdict::VerdictClean => {},
             Verdict::VerdictDiagnosed(count, code, message, start) => {
                 let mut shown = case_prefix(
@@ -873,6 +1087,24 @@ fn file_step(
             Verdict::VerdictUnchecked =>
                 return step_declined("the checker does not answer the module"),
         };
+        if built {
+            return object_step(
+                in display,
+                in original,
+                in map,
+                in text,
+                in ast,
+                in name_bytes,
+                in rows.as_slice(),
+                in specs.as_slice(),
+                in selected.as_slice(),
+                in negatives.as_slice(),
+                in regions,
+                in package_root,
+                o.fuel,
+                total,
+            );
+        }
         if units == 0 {
             // Only `expect_error` tests: nothing to run.
             let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
@@ -908,7 +1140,27 @@ fn file_step(
                     joined = pass_text;
                     l
                 },
-                Option::None => return step_declined("the module does not lower"),
+                Option::None => {
+                    if objects {
+                        return object_step(
+                            in display,
+                            in original,
+                            in map,
+                            in text,
+                            in ast,
+                            in name_bytes,
+                            in rows.as_slice(),
+                            in specs.as_slice(),
+                            in selected.as_slice(),
+                            in negatives.as_slice(),
+                            in regions,
+                            in package_root,
+                            o.fuel,
+                            total,
+                        );
+                    }
+                    return step_declined("the module does not lower");
+                },
             },
         }
     };
@@ -1164,6 +1416,24 @@ fn file_step(
         );
         match outcome {
             Outcome::TestDeclined(said) => {
+                if objects {
+                    return object_step(
+                        in display,
+                        in original,
+                        in map,
+                        in text,
+                        in ast,
+                        in name_bytes,
+                        in rows.as_slice(),
+                        in specs.as_slice(),
+                        in selected.as_slice(),
+                        in negatives.as_slice(),
+                        in regions,
+                        in package_root,
+                        o.fuel,
+                        total,
+                    );
+                }
                 let mut why = text_of(in "the evaluator does not run the test ");
                 why.extend(in name_bytes[name_start..entry_start]);
                 if !said.is_empty() {
@@ -1405,6 +1675,36 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // How a test function that must not check says so.
 const EXPECT_ERROR: Str = "expect_error";
 
+// The checker's answer of the loaded package. A package with `dyn` objects
+// that the check of its run lowering does not answer is checked over its
+// typed module, as its tests then run as programs of their own. When that does
+// not answer either, each test's own run checks the package.
+fn package_check(in session: HostSession) -> ModuleChecks {
+    guard let Option::Some(text) = dh_session_text(in session) else {
+        return ModuleChecks::ModuleUnanswered;
+    };
+    let lowered = if dh_has_vsys(in session) {
+        dh_vsys_ast(in session)
+    } else {
+        dh_session_ast(in session, in text.as_str())
+    };
+    guard let Option::Some(module) = lowered else {
+        return ModuleChecks::ModuleUnanswered;
+    };
+    let checks = check_fields(in text.as_str(), in module, false);
+    if is_unanswered(in checks) && dh_writes_objects(in session) {
+        return check_fields(in text.as_str(), in module, true);
+    }
+    checks
+}
+
+fn is_unanswered(in checks: ModuleChecks) -> bool {
+    match checks {
+        ModuleChecks::ModuleUnanswered => true,
+        _ => false,
+    }
+}
+
 // The report of the first error of the package's code, its test blocks
 // included, or none when it checks. The load assembles the modules and finds
 // only the errors of the package itself. A package whose tests expect errors,
@@ -1415,12 +1715,7 @@ fn package_errors(in session: HostSession, in root: Slice[u8]) -> Option[FileRep
     if contains(in text.as_bytes(), in EXPECT_ERROR.as_bytes()) {
         return Option::None;
     }
-    let module = if dh_has_vsys(in session) {
-        dh_vsys_ast(in session)?
-    } else {
-        dh_session_ast(in session, in text.as_str())?
-    };
-    let fields = match check_fields(in text.as_str(), in module, false) {
+    let fields = match package_check(in session) {
         ModuleChecks::ModuleAnswered(count, fields) => {
             if count == 0 {
                 return Option::None;
