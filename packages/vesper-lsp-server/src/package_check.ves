@@ -131,9 +131,9 @@ pub struct PackageChecks {
     // values. Their documents get one-file answers without waiting.
     declined: ChunkSeq[u8],
     // What each open document shows from a check: the text the check read,
-    // then each diagnostic's range and the JSON before it (`shown_rows`).
+    // then each diagnostic and its related locations (`shown_rows`).
     shown: ChunkSeq[u8],
-    // The open buffers the running check was given.
+    // Each open document as the running check started (`open_buffers`).
     running_input: ChunkSeq[u8],
 }
 
@@ -292,17 +292,30 @@ fn cancel(inout checks.{running, running_root, queue}: PackageChecks) eff [Ffi[S
     checks.running_root.clear();
 }
 
+// The URI and text of each open document.
+fn open_buffers(in docs: Documents) -> ChunkSeq[u8] {
+    let mut book = ChunkSeq::new[u8]();
+    for i in 0..doc_count(in docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout uri, inout text);
+        mirror_set(inout book, in uri.as_slice(), in text.as_slice());
+    }
+    book
+}
+
 // Queues `first` and the other packages with open documents, `first` ahead.
-// A check of `first` that is already reading these buffers keeps running.
+// A check of `first` keeps running while no open document has changed since it
+// started, as after a save.
 fn schedule(
     inout checks.{due, queue, running, running_input, running_root}: PackageChecks,
     in docs: Documents,
     in first: Slice[u8],
     in members: Slice[u8],
-) eff [Ffi[StdFs], Ffi[StdProcess]] {
+) eff [Ffi[StdProcess]] {
     let current = !checks.running.is_empty()
         && checks.running_root.as_slice().eq(in first)
-        && overlays(in docs).as_slice().eq(in checks.running_input.as_slice());
+        && open_buffers(in docs).as_slice().eq(in checks.running_input.as_slice());
     if !current {
         cancel(inout checks);
     }
@@ -538,6 +551,7 @@ fn withdraw_edited(
     {
         below = below +% 1;
     }
+    let edit = Edit { above, below, old_lines, new_lines };
     let mut kept = ChunkSeq::new[u8]();
     put_word_le(inout kept, text.len());
     kept.extend(in text.as_slice());
@@ -546,31 +560,48 @@ fn withdraw_edited(
     let mut count: u64 = 0;
     let mut from = rows;
     while from < record.len() {
-        let mut start_line = shown_word(in bytes, from);
-        let start_column = shown_word(in bytes, from +% SHOWN_WORD_BYTES);
-        from = from +% (2 *% SHOWN_WORD_BYTES);
-        let mut end_line = shown_word(in bytes, from);
-        let end_column = shown_word(in bytes, from +% SHOWN_WORD_BYTES);
-        from = from +% (2 *% SHOWN_WORD_BYTES);
-        let head_len = shown_word(in bytes, from);
-        from = from +% SHOWN_WORD_BYTES;
-        let head_at = from;
-        from = from +% head_len;
-        if end_line >= above {
-            if start_line < (old_lines -% below) {
+        let mut head_at: u64 = 0;
+        let mut head_end: u64 = 0;
+        let primary = read_part(in bytes, inout from, inout head_at, inout head_end);
+        let labels = take_word(in bytes, inout from);
+        let mut related = ChunkSeq::new[u8]();
+        let mut related_rows = ChunkSeq::new[u8]();
+        let mut related_count: u64 = 0;
+        for _ in 0..labels {
+            let mut message_at: u64 = 0;
+            let mut message_end: u64 = 0;
+            let label = read_part(in bytes, inout from, inout message_at, inout message_end);
+            let Option::Some(range) = moved(label, edit) else {
                 continue;
+            };
+            if related_count != 0 {
+                put(inout related, in ",");
             }
-            start_line = start_line -% old_lines +% new_lines;
-            end_line = end_line -% old_lines +% new_lines;
+            let message = bytes[message_at..message_end];
+            put_related_start(inout related, range, in uri);
+            related.extend(in message);
+            put(inout related, in "}");
+            put_part(inout related_rows, range, in message);
+            related_count = related_count +% 1;
         }
-        let head = bytes[head_at..from];
+        let Option::Some(range) = moved(primary, edit) else {
+            continue;
+        };
+        let head = bytes[head_at..head_end];
         if count != 0 {
             put(inout params, in ",");
         }
         params.extend(in head);
-        put_range(inout params, start_line, start_column, end_line, end_column);
+        put_range(inout params, range);
+        if related_count != 0 {
+            put(inout params, in ",\"relatedInformation\":[");
+            params.extend(in related.as_slice());
+            put(inout params, in "]");
+        }
         put(inout params, in DIAGNOSTIC_TAIL);
-        put_row(inout kept, start_line, start_column, end_line, end_column, in head);
+        put_part(inout kept, range, in head);
+        put_word_le(inout kept, related_count);
+        kept.extend(in related_rows.as_slice());
         count = count +% 1;
     }
     put(inout params, in "]");
@@ -579,20 +610,63 @@ fn withdraw_edited(
     mirror_set(inout shown, in uri, in kept.as_slice());
 }
 
-fn put_row(
-    inout record: ChunkSeq[u8],
-    start_line: u64,
-    start_column: u64,
-    end_line: u64,
-    end_column: u64,
-    in head: Slice[u8],
-) {
-    put_word_le(inout record, start_line);
-    put_word_le(inout record, start_column);
-    put_word_le(inout record, end_line);
-    put_word_le(inout record, end_column);
-    put_word_le(inout record, head.len());
-    record.extend(in head);
+// An edit as whole lines: `above` unchanged ones before the replaced lines and
+// `below` after them.
+copy struct Edit {
+    above: u64,
+    below: u64,
+    old_lines: u64,
+    new_lines: u64,
+}
+
+// Where `range` of the old text is in the new one, or `None` when it touches a
+// replaced line.
+fn moved(range: LineRange, edit: Edit) -> Option[LineRange] {
+    if range.end_line < edit.above {
+        return Option::Some(range);
+    }
+    if range.start_line < (edit.old_lines -% edit.below) {
+        return Option::None;
+    }
+    Option::Some(
+        LineRange {
+            start_line: range.start_line -% edit.old_lines +% edit.new_lines,
+            start_column: range.start_column,
+            end_line: range.end_line -% edit.old_lines +% edit.new_lines,
+            end_column: range.end_column,
+        },
+    )
+}
+
+// Appends a range and the bytes that go with it to a `shown` record.
+fn put_part(inout record: ChunkSeq[u8], range: LineRange, in bytes: Slice[u8]) {
+    put_word_le(inout record, range.start_line);
+    put_word_le(inout record, range.start_column);
+    put_word_le(inout record, range.end_line);
+    put_word_le(inout record, range.end_column);
+    put_word_le(inout record, bytes.len());
+    record.extend(in bytes);
+}
+
+// The word at `from`, moving past it.
+fn take_word(in record: Slice[u8], inout from: u64) -> u64 {
+    let word = shown_word(in record, from);
+    from = from +% SHOWN_WORD_BYTES;
+    word
+}
+
+// Reads the part at `from` and moves past it: its range, and where its bytes
+// are.
+fn read_part(in record: Slice[u8], inout from: u64, inout at: u64, inout end: u64) -> LineRange {
+    let start_line = take_word(in record, inout from);
+    let start_column = take_word(in record, inout from);
+    let end_line = take_word(in record, inout from);
+    let end_column = take_word(in record, inout from);
+    let length = take_word(in record, inout from);
+    at = from;
+    end = at +% length;
+    from = end;
+    LineRange { start_line, start_column, end_line, end_column }
 }
 
 fn member_root(in members: Slice[u8], in uri: Slice[u8], inout found: ChunkSeq[u8]) -> bool {
@@ -614,7 +688,7 @@ fn recheck_open(
     inout checks.{due, queue, running, running_input, running_root}: PackageChecks,
     in docs: Documents,
     in members: Slice[u8],
-) eff [Ffi[StdFs], Ffi[StdProcess]] {
+) eff [Ffi[StdProcess]] {
     let mut at: u64 = 0;
     let mut member = ChunkSeq::new[u8]();
     let mut first = ChunkSeq::new[u8]();
@@ -828,7 +902,7 @@ fn start(inout checks: PackageChecks, in docs: Documents, in root_dir: Slice[u8]
         }
     }
     checks.running.push(sink child);
-    checks.running_input = buffers;
+    checks.running_input = open_buffers(in docs);
     checks.running_root = copy_of(in root_dir);
     true
 }
@@ -1014,31 +1088,41 @@ fn put_position(inout r#out: ChunkSeq[u8], line: u64, column: u64) {
     put(inout r#out, in "}");
 }
 
-fn put_range(
-    inout r#out: ChunkSeq[u8],
+// An LSP range.
+copy struct LineRange {
     start_line: u64,
     start_column: u64,
     end_line: u64,
     end_column: u64,
-) {
+}
+
+fn put_range(inout r#out: ChunkSeq[u8], range: LineRange) {
     put(inout r#out, in "{\"end\":");
-    put_position(inout r#out, end_line, end_column);
+    put_position(inout r#out, range.end_line, range.end_column);
     put(inout r#out, in ",\"start\":");
-    put_position(inout r#out, start_line, start_column);
+    put_position(inout r#out, range.start_line, range.start_column);
     put(inout r#out, in "}");
 }
 
 // The LSP range of the report's `span` object.
-fn put_span(
-    inout r#out: ChunkSeq[u8],
-    in doc: Doc,
-    span: u64,
-    in text: Slice[u8],
-    in starts: Slice[u64],
-) {
+fn span_range(in doc: Doc, span: u64, in text: Slice[u8], in starts: Slice[u64]) -> LineRange {
     let start = span_position(in doc, span, in "start", in text, in starts);
     let end = span_position(in doc, span, in "end", in text, in starts);
-    put_range(inout r#out, start.line, start.column, end.line, end.column);
+    LineRange {
+        start_line: start.line,
+        start_column: start.column,
+        end_line: end.line,
+        end_column: end.column,
+    }
+}
+
+// A related location of the document `uri`, up to its message.
+fn put_related_start(inout r#out: ChunkSeq[u8], range: LineRange, in uri: Slice[u8]) {
+    put(inout r#out, in "{\"location\":{\"range\":");
+    put_range(inout r#out, range);
+    put(inout r#out, in ",\"uri\":");
+    put_string(inout r#out, in uri);
+    put(inout r#out, in "},\"message\":");
 }
 
 // The decoded value lives only for this call, and its size has no bound to
@@ -1078,7 +1162,10 @@ fn put_diagnostic(
     flags: u64,
 ) {
     put_head(inout r#out, in doc, diagnostic, flags);
-    put_span(inout r#out, in doc, field(in doc, diagnostic, in "span"), in text, in starts);
+    put_range(
+        inout r#out,
+        span_range(in doc, field(in doc, diagnostic, in "span"), in text, in starts),
+    );
     let related = field(in doc, diagnostic, in "related");
     if items(in doc, related) != 0 && (flags & PUBLICATION_RELATED) != 0 {
         put(inout r#out, in ",\"relatedInformation\":[");
@@ -1087,11 +1174,8 @@ fn put_diagnostic(
             if i != 0 {
                 put(inout r#out, in ",");
             }
-            put(inout r#out, in "{\"location\":{\"range\":");
-            put_span(inout r#out, in doc, field(in doc, label, in "span"), in text, in starts);
-            put(inout r#out, in ",\"uri\":");
-            put_string(inout r#out, in uri);
-            put(inout r#out, in "},\"message\":");
+            let range = span_range(in doc, field(in doc, label, in "span"), in text, in starts);
+            put_related_start(inout r#out, range, in uri);
             put_member(inout r#out, in doc, field(in doc, label, in "message"));
             put(inout r#out, in "}");
         }
@@ -1164,18 +1248,31 @@ fn shown_rows(
         if named.as_slice().eq(in path) && count < MAX_FILE_DIAGNOSTICS {
             let diagnostic = item(in doc, list, i);
             let span = field(in doc, diagnostic, in "span");
-            let start = span_position(in doc, span, in "start", in text, in starts.as_slice());
-            let end = span_position(in doc, span, in "end", in text, in starts.as_slice());
             let mut head = ChunkSeq::new[u8]();
             put_head(inout head, in doc, diagnostic, flags);
-            put_row(
+            put_part(
                 inout record,
-                start.line,
-                start.column,
-                end.line,
-                end.column,
+                span_range(in doc, span, in text, in starts.as_slice()),
                 in head.as_slice(),
             );
+            let related = field(in doc, diagnostic, in "related");
+            let labels = if (flags & PUBLICATION_RELATED) != 0 {
+                items(in doc, related)
+            } else {
+                0
+            };
+            put_word_le(inout record, labels);
+            for j in 0..labels {
+                let label = item(in doc, related, j);
+                let mut message = ChunkSeq::new[u8]();
+                put_member(inout message, in doc, field(in doc, label, in "message"));
+                let label_span = field(in doc, label, in "span");
+                put_part(
+                    inout record,
+                    span_range(in doc, label_span, in text, in starts.as_slice()),
+                    in message.as_slice(),
+                );
+            }
             count = count +% 1;
         }
         i = i +% 1;
