@@ -41,7 +41,7 @@ use @vesper-std/process::{
 };
 use @vesper/cli-commands::SINGLE_PACKAGE_MANIFEST;
 use @vesper/driver-front::host::{NOT_YET, RUN_DECLINED_PREFIX};
-use self::evaluate::Outcome;
+use self::evaluate::{Outcome, RETURNED_FALSE_MESSAGE};
 
 const SCRATCH_VARIABLE: Str = "TMPDIR";
 const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
@@ -124,6 +124,10 @@ const RETURNED_FALSE: Str = "the test returned false or `Err`";
 const TIMED_OUT: Str = "the test did not finish within 60 seconds";
 const CRASHED: Str = "the test program did not exit cleanly";
 const PASSED: Str = "ok";
+// The values the evaluator reports of a unit and a `bool` test.
+const UNIT_VALUE: Str = "()";
+const TRUE_VALUE: Str = "true";
+const FALSE_VALUE: Str = "false";
 const UNCHECKED_NOTE: Str = "built unchecked: the check declines this package";
 
 fn text_of(in s: Str) -> ChunkSeq[u8] {
@@ -525,10 +529,18 @@ fn declaration_of(in name: Slice[u8]) -> ChunkSeq[u8] {
     declared
 }
 
+// What the test of a harness returns (`entry_body`).
+enum EntryReturn {
+    EntryUnit,
+    EntryBool,
+    EntryResult,
+}
+
 // What `write_harness` did.
 enum Harness {
-    // The program is written; whether its `main` performs effects.
-    HarnessWritten(bool),
+    // The program is written; whether its `main` performs effects, and what
+    // the test returns.
+    HarnessWritten(bool, EntryReturn),
     // Why the test cannot run as a program.
     HarnessRefused(Str),
 }
@@ -607,7 +619,15 @@ fn write_harness(
     root.extend(in ENTRY.as_bytes());
     root.extend(in "()\n}\n".as_bytes());
     write_path(in root_file.as_slice(), in root.as_slice());
-    Harness::HarnessWritten(!effects.is_empty())
+    let returned = signature.returned.as_slice();
+    let kind = if returned.is_empty() {
+        EntryReturn::EntryUnit
+    } else if same_bytes(in returned, in BOOL_RESULT.as_bytes()) {
+        EntryReturn::EntryBool
+    } else {
+        EntryReturn::EntryResult
+    };
+    Harness::HarnessWritten(!effects.is_empty(), kind)
 }
 
 // How a child ended: its exit code when it exited by itself within `limit`
@@ -703,19 +723,53 @@ fn harness_and_run(
     run_fuel: Option[u64],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let handled = run_fuel.is_some();
-    let effectful = match write_harness(in copy, in display, in name, handled) {
+    let (effectful, returned) = match write_harness(in copy, in display, in name, handled) {
         Harness::HarnessRefused(why) => return not_run(in why),
-        Harness::HarnessWritten(effectful) => effectful,
+        Harness::HarnessWritten(effectful, returned) => (effectful, returned),
     };
     if let Option::Some(fuel) = run_fuel {
         if !effectful {
             let answer = run_program(in copy, fuel);
             if let Option::Some(outcome) = answer {
-                return outcome;
+                return as_evaluated(sink outcome, sink returned);
             }
         }
     }
-    build_program(in scratch, in copy)
+    let outcome = build_program(in scratch, in copy);
+    // `handled` is a test of a module with `dyn` objects (`run_objects_test`).
+    if handled {
+        as_evaluated(sink outcome, sink returned)
+    } else {
+        outcome
+    }
+}
+
+// `outcome` of a test of a module with `dyn` objects, with the value the
+// evaluator reports: how the program ended fixes the value of a unit or `bool`
+// test.
+fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
+    match outcome {
+        Outcome::TestEnded(passed, value, message) => {
+            let said = message.as_slice();
+            let false_answer = !passed && starts_with(in said, in RETURNED_FALSE);
+            match returned {
+                EntryReturn::EntryUnit if passed =>
+                    Outcome::TestEnded(passed, Option::Some(text_of(in UNIT_VALUE)), message),
+                EntryReturn::EntryBool if passed =>
+                    Outcome::TestEnded(passed, Option::Some(text_of(in TRUE_VALUE)), message),
+                EntryReturn::EntryBool if false_answer => {
+                    // The evaluator's words, keeping the note that follows.
+                    let mut reworded = text_of(in RETURNED_FALSE_MESSAGE);
+                    let from = RETURNED_FALSE.as_bytes().len();
+                    reworded.extend(in said[from..said.len()]);
+                    Outcome::TestEnded(passed, Option::Some(text_of(in FALSE_VALUE)), reworded)
+                },
+                _ => Outcome::TestEnded(passed, value, message),
+            }
+        },
+        Outcome::TestDeclined(said) => Outcome::TestDeclined(said),
+        Outcome::TestNotRun(reason) => Outcome::TestNotRun(reason),
+    }
 }
 
 // The first line of `said` that the compiler reports, without its prefix,
