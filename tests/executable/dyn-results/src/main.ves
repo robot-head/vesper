@@ -1,0 +1,204 @@
+//! Trait methods with struct, enum or tuple results called through a `dyn`
+//! value. The exit status is the number of the first case that fails, or 0.
+
+const WIDE_CASE: i32 = 1;
+const OPTION_CASE: i32 = 2;
+const OWNING_CASE: i32 = 3;
+const CONSUMED_CASE: i32 = 4;
+const STATEFUL_CASE: i32 = 5;
+const SCALAR_SELF_CASE: i32 = 6;
+const ENUM_CASE: i32 = 7;
+
+// Too many words to return in registers.
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+}
+
+struct Named {
+    id: u64,
+    values: ChunkSeq[u64],
+}
+
+enum Shape {
+    Empty,
+    Small(u64),
+    Large(u64, u64, u64, u64, u64),
+}
+
+trait Source {
+    fn wide(in self, by: u64) -> Wide;
+    fn maybe(in self) -> Option[u64];
+    fn named(in self) -> Named;
+    fn take(sink self) -> (u64, u64);
+    fn step(inout self) -> Option[u64];
+    fn shape(in self) -> Shape;
+}
+
+struct Up {
+    v: u64,
+}
+
+impl Source for Up {
+    fn wide(in self, by: u64) -> Wide {
+        Wide { a: self.v, b: by, c: self.v +% by, d: 1, e: 2 }
+    }
+
+    fn maybe(in self) -> Option[u64] {
+        Option::Some(self.v)
+    }
+
+    fn named(in self) -> Named {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(self.v);
+        values.push(9);
+        Named { id: self.v, values }
+    }
+
+    fn take(sink self) -> (u64, u64) {
+        (self.v, 3)
+    }
+
+    fn step(inout self) -> Option[u64] {
+        self.v = self.v +% 1;
+        Option::Some(self.v)
+    }
+
+    fn shape(in self) -> Shape {
+        Shape::Large(self.v, 1, 2, 3, 4)
+    }
+}
+
+struct Down {
+    v: u64,
+    w: u64,
+}
+
+impl Source for Down {
+    fn wide(in self, by: u64) -> Wide {
+        Wide { a: self.w, b: by, c: 0, d: 0, e: self.v }
+    }
+
+    fn maybe(in self) -> Option[u64] {
+        Option::None
+    }
+
+    fn named(in self) -> Named {
+        Named { id: self.w, values: ChunkSeq::new[u64]() }
+    }
+
+    fn take(sink self) -> (u64, u64) {
+        (self.w, self.v)
+    }
+
+    fn step(inout self) -> Option[u64] {
+        if self.v == 0 {
+            return Option::None;
+        }
+        self.v = self.v -% 1;
+        Option::Some(self.v)
+    }
+
+    fn shape(in self) -> Shape {
+        Shape::Small(self.w)
+    }
+}
+
+// A scalar value, which `self` takes by value.
+impl Source for u64 {
+    fn wide(in self, by: u64) -> Wide {
+        Wide { a: self, b: by, c: self, d: by, e: self }
+    }
+
+    fn maybe(in self) -> Option[u64] {
+        Option::Some(self +% 1)
+    }
+
+    fn named(in self) -> Named {
+        Named { id: self, values: ChunkSeq::new[u64]() }
+    }
+
+    fn take(sink self) -> (u64, u64) {
+        (self, self)
+    }
+
+    fn step(inout self) -> Option[u64] {
+        Option::None
+    }
+
+    fn shape(in self) -> Shape {
+        Shape::Empty
+    }
+}
+
+fn wide_sum(in source: Box[dyn Source]) -> u64 {
+    let wide = source.wide(4);
+    wide.a +% wide.b *% 10 +% wide.c *% 100 +% wide.d *% 1000 +% wide.e *% 10000
+}
+
+fn maybe_or_hundred(in source: Box[dyn Source]) -> u64 {
+    source.maybe().unwrap_or(100)
+}
+
+fn named_sum(in source: Box[dyn Source]) -> u64 {
+    let named = source.named();
+    named.id *% 10 +% named.values.len()
+}
+
+fn steps(inout source: Box[dyn Source]) -> u64 {
+    let mut total: u64 = 0;
+    for _ in 0..3 {
+        match source.step() {
+            Option::Some(x) => {
+                total = total *% 10 +% x;
+            },
+            Option::None => break,
+        }
+    }
+    total
+}
+
+fn shape_sum(in source: Box[dyn Source]) -> u64 {
+    let shape = source.shape();
+    match shape {
+        Shape::Empty => 7,
+        Shape::Small(x) => x *% 10,
+        Shape::Large(a, b, c, d, e) => a *% 10000 +% b *% 1000 +% c *% 100 +% d *% 10 +% e,
+    }
+}
+
+fn main() -> i32 {
+    let mut up: Box[dyn Source] = Box::new(Up { v: 2 });
+    let mut down: Box[dyn Source] = Box::new(Down { v: 2, w: 5 });
+    let eight: u64 = 8;
+    let mut scalar: Box[dyn Source] = Box::new(eight);
+    if wide_sum(up) != 21642 || wide_sum(down) != 20045 {
+        return WIDE_CASE;
+    }
+    if maybe_or_hundred(up) != 2 || maybe_or_hundred(down) != 100 {
+        return OPTION_CASE;
+    }
+    if named_sum(up) != 22 || named_sum(down) != 50 {
+        return OWNING_CASE;
+    }
+    let first: Box[dyn Source] = Box::new(Up { v: 1 });
+    let second: Box[dyn Source] = Box::new(Down { v: 6, w: 7 });
+    let (x, y) = first.take();
+    let (p, q) = second.take();
+    if x *% 1000 +% y *% 100 +% p *% 10 +% q != 1376 {
+        return CONSUMED_CASE;
+    }
+    if steps(inout up) != 345 || steps(inout down) != 10 {
+        return STATEFUL_CASE;
+    }
+    if wide_sum(scalar) != 84848 || maybe_or_hundred(scalar) != 9 || steps(inout scalar) != 0 {
+        return SCALAR_SELF_CASE;
+    }
+    if shape_sum(up) != 51234 || shape_sum(down) != 50 || shape_sum(scalar) != 7 {
+        return ENUM_CASE;
+    }
+    0
+}

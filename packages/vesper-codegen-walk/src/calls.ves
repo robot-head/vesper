@@ -1912,10 +1912,19 @@ fn dyn_call_word(
     {
         return NO_CALLEE;
     }
-    if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
+    let mut flags: u64 = 0;
+    if stored_result(inout ls, inout t, inout names, in wd, f.result) {
+        if fails {
+            return NO_CALLEE;
+        }
+        flags = SRET_CALL;
+        let result = default_type(inout t, f.result);
+        if !plain_aggregate(inout ls, inout t, inout names, in wd, result) {
+            flags |= ZEROED_CALL;
+        }
+    } else if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
         return NO_CALLEE;
     }
-    let mut flags: u64 = 0;
     for j in 0..nargs {
         let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
         let pass = p.op(at);
@@ -1930,7 +1939,7 @@ fn dyn_call_word(
                 return NO_CALLEE;
             }
             if pass == PASS_SINK {
-                flags = DYN_SINK;
+                flags |= DYN_SINK;
             }
         } else if pass != PASS_IN
             || !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
@@ -2938,11 +2947,38 @@ fn vtable_slot(
     let receiver = f.param(0);
     let by_value = !(aggregate_type(inout ls, inout t, inout names, in wd, receiver.ty)
         || widen_u64(receiver.pass) == PASS_INOUT);
-    if by_value {
+    // A method with effects or `Fail` is never called for a struct or enum
+    // result (`dyn_call_word`), so its slot stays the method itself.
+    let row = t.row(d.fn_info(f.func_index).row);
+    let stored = row.n == 0
+        && row.tail == 0
+        && stored_result(inout ls, inout t, inout names, in wd, f.result);
+    let word = if by_value {
         task.id(i) | SLOT_BY_VALUE
     } else {
         task.id(i)
+    };
+    if !stored {
+        word
+    } else if task.abi(i).result_words != 0 {
+        word | WORDS_CALL
+    } else {
+        word | SRET_CALL
     }
+}
+
+// A struct or enum result, which a call through a vtable has written to
+// storage its caller passes.
+fn stored_result(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32,
+) -> bool {
+    let result = default_type(inout t, ty);
+    !contains_function(inout t, in wd, result)
+        && aggregate_type(inout ls, inout t, inout names, in wd, result)
 }
 
 // The type of value `id` in the values table of graph `f`'s header
