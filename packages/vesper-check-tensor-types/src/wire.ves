@@ -5,11 +5,18 @@
 // implicit-padding, recursion, duplicate and width rows. A field type its message
 // would print through `Type::to_string` (a tuple, a function) is declined.
 
-use @vesper/ast::{Ast, TYPE_TUPLE, list_at, list_len, type_at};
+use @vesper/ast::{Ast, TYPE_INT_LITERAL, TYPE_TUPLE, TypeNode, list_at, list_len, lit_at, type_at};
+use @vesper/ast::wire_consts::{
+    WIRE_CONST,
+    WIRE_CONST_CARRIER,
+    WIRE_CONST_VALUE,
+    written_wire_const,
+};
 use @vesper/check-data::util::{add, inc, return_vector, take_vector, u32_at, u64_at, u8_at};
 use self::state::{St, put, is_digits, cmp_names};
 use self::codes::{
     C_WIRE,
+    C_WIRE_CONST,
     DECIMAL,
     DIGIT_ZERO,
     ITEM_ADT,
@@ -105,6 +112,16 @@ const PRODUCT_ARGS: u64 = 2;
 const PRODUCT_SEP: Str = " * ";
 
 const BOOL_TYPE: Str = "bool";
+
+// The first letter of a signed integer type.
+const SIGNED_HEAD: u8 = 105;
+const MAX_U64: u64 = 18446744073709551615;
+const LIT_INTEGER: u8 = 1;
+const MSG_CONST_KIND: Str = "a const field is an integer, ByteArray[N] or ZeroPad[N]";
+const MSG_CONST_INTEGER: Str = "a const integer field takes an integer in the range of '";
+const MSG_CONST_BYTES: Str = "a const ByteArray field takes *b\"...\" of its length";
+const MSG_CONST_PADDING: Str = "a const ZeroPad field takes ZeroPad::ZERO";
+const MSG_WRITES_CONST: Str = "' is const: a struct literal leaves it out";
 
 // A wire field after `field_type`.
 copy struct WireField {
@@ -339,6 +356,9 @@ fn field_layout(
     }
     let name = nm(in state, node.a);
     let args = list_len(in ast, node.b);
+    if args != 0 && state.names.spells(name, in WIRE_CONST.as_bytes()) {
+        return const_layout(in state, in ctx, in ast, ty, inout message);
+    }
     if args == 0 {
         if is_wire_integer(in state, name) {
             // Explicit-endian integers are byte aligned.
@@ -387,6 +407,103 @@ fn field_layout(
         return field_ok(kind, size, 1);
     }
     not_wire_field(in state, in ast, ty, inout message)
+}
+
+// The layout of `WireConst[W, V]`, which is that of `W`, once `V` is a value of
+// `W`.
+fn const_layout(
+    in state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    ty: u32,
+    inout message: ChunkSeq[u8],
+) -> WireField {
+    let node = type_at(in ast, ty);
+    let carrier = list_at(in ast, node.b, WIRE_CONST_CARRIER);
+    let field = field_layout(in state, in ctx, in ast, carrier, inout message);
+    if field.status != FIELD_OK {
+        return field;
+    }
+    let has_value = list_len(in ast, node.b) > WIRE_CONST_VALUE;
+    let value = if has_value {
+        type_at(in ast, list_at(in ast, node.b, WIRE_CONST_VALUE))
+    } else {
+        TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 }
+    };
+    if field.kind == FIELD_INTEGER {
+        if value.kind == TYPE_INT_LITERAL
+            && integer_fits(in state, in ast, carrier, value.a, field.bits)
+        {
+            return field;
+        }
+        put(inout message, in MSG_CONST_INTEGER);
+        let _ = put_display(in state, in ast, carrier, inout message);
+        message.push(APOSTROPHE);
+    } else if field.kind == FIELD_BYTES {
+        if value.kind == TYPE_TUPLE && list_len(in ast, value.a) == field.size {
+            return field;
+        }
+        put(inout message, in MSG_CONST_BYTES);
+    } else if field.kind == FIELD_PADDING {
+        if !has_value {
+            return field;
+        }
+        put(inout message, in MSG_CONST_PADDING);
+    } else {
+        put(inout message, in MSG_CONST_KIND);
+    }
+    field_error()
+}
+
+// Whether the literal `literal` is in the range of the integer type `carrier`
+// of `bits` bits.
+fn integer_fits(in state: St, in ast: Ast, carrier: u32, literal: u32, bits: u64) -> bool {
+    let value = lit_at(in ast, literal);
+    if value.kind != LIT_INTEGER || value.hi != 0 {
+        return false;
+    }
+    let mut spelled = ChunkSeq::new[u8]();
+    state.names.write(nm(in state, type_at(in ast, carrier).a), inout spelled);
+    let largest = if bits >= BITS_64 {
+        MAX_U64
+    } else {
+        (1u64 << bits) -% 1
+    };
+    if spelled.try_get(0).unwrap_or(0) != SIGNED_HEAD {
+        return !value.neg && value.bits <= largest;
+    }
+    let half = largest / 2;
+    if value.neg {
+        value.bits <= half +% 1
+    } else {
+        value.bits <= half
+    }
+}
+
+// A struct literal that writes a `const` field of its wire struct.
+fn diagnose_const_writes(inout state: St, in ast: Ast) -> bool {
+    let mut diagnosed = false;
+    for k in 0..ast.exprs.len() {
+        let Option::Some(literal) = ast.exprs.at(k) else {
+            continue;
+        };
+        let Option::Some(field) = written_wire_const(in ast, literal) else {
+            continue;
+        };
+        let mut message = ChunkSeq::new[u8]();
+        put(inout message, in "field '");
+        state.names.write(nm(in state, field), inout message);
+        put(inout message, in MSG_WRITES_CONST);
+        push_diag(
+            inout state,
+            C_WIRE_CONST,
+            widen_u64(literal.start),
+            widen_u64(literal.end),
+            in message,
+        );
+        diagnosed = true;
+    }
+    diagnosed
 }
 
 // The declarations the layout check reads, in declaration order, with the
@@ -670,7 +787,7 @@ fn wire_diag(
 // caller declines).
 pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
     let mut l = layouts_new();
-    let mut diagnosed = false;
+    let mut diagnosed = diagnose_const_writes(inout state, in ast);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
         if item.kind != ITEM_ADT {

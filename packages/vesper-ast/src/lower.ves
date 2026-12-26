@@ -402,7 +402,8 @@ use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::refined_values::packed_alias;
 use self::region_calls::specialize_regions;
 use self::text::{decode_string, float_literal};
-use self::wire_views::WIRE_VIEW_METHOD;
+use self::wire_consts::WIRE_CONST;
+use self::wire_views::{WIRE_VIEW_CHECKED_METHOD, WIRE_VIEW_METHOD};
 
 // Symbols the lowering writes itself.
 pub copy struct Syms {
@@ -1514,6 +1515,9 @@ fn u32_value(in l: L, i: u64) -> (bool, u64) {
     (true, v)
 }
 
+// The bytes of the `b"` that opens a byte string.
+const BYTE_STRING_PREFIX: u64 = 2;
+
 // `Parser::literal`: a Lit index, or NONE.
 fn literal(inout l: L) -> u32 {
     let k = kind(in l);
@@ -1572,7 +1576,7 @@ fn literal(inout l: L) -> u32 {
         lit(inout l, 3, false, 0)
     } else if k == k_byte_string() {
         let i = bump(inout l);
-        let mut at = tstart(in l, i) +% 2;
+        let mut at = tstart(in l, i) +% BYTE_STRING_PREFIX;
         let end = tend(in l, i) -% 1;
         l.buf.clear();
         loop {
@@ -1997,7 +2001,7 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
     list_from(inout l, m)
 }
 
-fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
+fn fields(inout l: L, cli: bool, owner: u32, generics: u32, wire: bool) -> u32 {
     let m = mark(in l);
     expect(inout l, k_l_brace());
     loop {
@@ -2014,9 +2018,17 @@ fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
                 || ((at_word(in l, 1, w_hot()) || at_word(in l, 1, w_cold()))
                     && ((nth(in l, 2) == k_lower() && nth(in l, 3) == k_colon())
                         || is_mode_kind(nth(in l, 2))))
-                || is_mode_kind(nth(in l, 1)))
+                || is_mode_kind(nth(in l, 1))
+                || (wire && const_field_ahead(in l, 1)))
         {
             bump(inout l);
+        }
+        if wire && const_field_ahead(in l, 0) {
+            const_field(inout l);
+            if !eat(inout l, k_comma()) {
+                break;
+            }
+            continue;
         }
         let ghost = ghost_type_modifier(inout l);
         let mut temperature: u8 = 0;
@@ -2062,6 +2074,79 @@ fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
     }
     expect(inout l, k_r_brace());
     list_from(inout l, m)
+}
+
+fn const_field_ahead(in l: L, offset: u64) -> bool {
+    at_word(in l, offset, w_const()) && nth(in l, inc(offset)) == k_lower()
+}
+
+// `const name: W = K` of a `wire struct` (`wire_consts.ves`).
+fn const_field(inout l: L) {
+    bump(inout l);
+    let name = lower(inout l);
+    expect(inout l, k_colon());
+    let carrier = ty(inout l);
+    expect(inout l, k_eq());
+    let value = const_field_value(inout l);
+    let m = mark(in l);
+    push(inout l, carrier);
+    if value != none() {
+        push(inout l, value);
+    }
+    let args = list_from(inout l, m);
+    let marker = l.ast.names.intern(in WIRE_CONST).id();
+    let t = mkt(inout l, TYPE_NAMED, marker, args, 0, 0);
+    let f = l.ast.fields.alloc(FieldNode { name, ty: t, modality: MODALITY_NONE, temperature: 0 });
+    push(inout l, f.raw());
+}
+
+// The type that holds the value of a const field: an integer literal, a tuple
+// of the bytes of `*b"..."`, or none for `ZeroPad::ZERO`.
+fn const_field_value(inout l: L) -> u32 {
+    if eat(inout l, k_star()) {
+        if !at(in l, k_byte_string()) {
+            return none();
+        }
+        let i = bump(inout l);
+        let mut at = tstart(in l, i) +% BYTE_STRING_PREFIX;
+        let end = tend(in l, i) -% 1;
+        let m = mark(in l);
+        loop {
+            if at >= end {
+                break;
+            }
+            match byte_string_byte(in l.p.src.as_slice(), at, end) {
+                Option::Some((byte, next)) => {
+                    let literal = lit(inout l, LIT_INT, false, widen_u64(byte));
+                    let element = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
+                    push(inout l, element);
+                    at = next;
+                },
+                Option::None => break,
+            }
+        }
+        let elements = list_from(inout l, m);
+        return mkt(inout l, TYPE_TUPLE, elements, 0, 0, 0);
+    }
+    let negative = eat(inout l, k_minus());
+    if !at(in l, k_int()) {
+        // `ZeroPad::ZERO`.
+        if at(in l, k_upper()) {
+            bump(inout l);
+            expect(inout l, k_colon_colon());
+            upper(inout l);
+        }
+        return none();
+    }
+    let i = bump(inout l);
+    let (fits, magnitude) = int_value(in l, i);
+    // A value past `u64` keeps a high word, so the range check refuses it.
+    let literal = if fits {
+        lit(inout l, LIT_INT, negative, magnitude)
+    } else {
+        lit_wide(inout l, LIT_INT, negative, 0, 1)
+    };
+    mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0)
 }
 
 fn ghost_field_ahead(in l: L, offset: u64) -> bool {
@@ -2620,7 +2705,7 @@ fn declaration(inout l: L) -> u32 {
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
         let gs = generics(inout l);
         own_type_bounds(inout l, name);
-        let fs = fields(inout l, cli, name, gs);
+        let fs = fields(inout l, cli, name, gs, wire);
         let v = l.ast.variants.alloc(VariantNode { name, fields: fs, named: true });
         let m = mark(in l);
         push(inout l, v.raw());
@@ -2675,7 +2760,7 @@ fn declaration(inout l: L) -> u32 {
             let vname = upper(inout l);
             let named = at(in l, k_l_brace());
             let fs = if named {
-                fields(inout l, false, none(), 0)
+                fields(inout l, false, none(), 0, false)
             } else if eat(inout l, k_l_paren()) {
                 let fm = mark(in l);
                 let mut n: u64 = 0;
@@ -8201,7 +8286,8 @@ fn mk_call_or_scoped_region(
     mk(inout l, EX_CALL, start, end, callee, types, call_args)
 }
 
-// `bytes.view_wire[H]()` is `H::view_wire(in bytes)` (`wire_views.ves`):
+// `bytes.view_wire[H]()` is `H::view_wire(in bytes)`, and `view_wire_checked`
+// is read the same way (`wire_views.ves`):
 // writes the path over the callee and gives the receiver, the argument.
 fn wire_view_receiver(
     inout l: L,
@@ -8213,7 +8299,8 @@ fn wire_view_receiver(
     if target.kind != EX_FIELD
         || list_len(in l.ast, types) != 1
         || list_len(in l.ast, call_args) != 0
-        || !l.ast.names.symbol_eq(symbol_from_id(target.b), in WIRE_VIEW_METHOD)
+        || !(l.ast.names.symbol_eq(symbol_from_id(target.b), in WIRE_VIEW_METHOD)
+            || l.ast.names.symbol_eq(symbol_from_id(target.b), in WIRE_VIEW_CHECKED_METHOD))
     {
         return Option::None;
     }
