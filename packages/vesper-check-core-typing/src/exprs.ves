@@ -264,6 +264,8 @@ const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_allo
 const CEILING_ALLOCATION: Str = "E0700 heap growth in a package whose `capability_ceiling` omits `Alloc`; add \"Alloc\" to `capability_ceiling` in Loom.toml";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const ATOMIC_BOX_PRIVATE: Str = "E0822 an `AtomicBox` cell is private; use `take`, `swap`, `is_some` or `into_inner`";
+const SLICE_TYPE_ARGUMENT: Str = "E1520 Slice[T] is a second-class borrow and cannot be a type argument, which would store the view";
+const STR_TYPE_ARGUMENT: Str = "E1530 Str is a second-class borrow and cannot be a type argument, which would store the view";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 pub const ISA_EFFECT: Str = "Isa";
 // The label's field in `$latent:<origin>:<label>:<Eff>` (after two colons).
@@ -11728,6 +11730,7 @@ fn apply_specialized(
     if ck.skip {
         return hole;
     }
+    refuse_view_generics(inout ck, sig, ex, in generics, in vars);
     set_request(inout ck, ex);
     // Record call edges so allocation propagation runs once after inference
     // converges instead of re-checking every function per hop. A callee whose
@@ -11800,6 +11803,140 @@ fn apply_specialized(
     return_vector[u32](inout ck.work.ids, sink to);
     return_vector[u32](inout ck.work.ids, sink args);
     checked_result
+}
+
+// A call of `sig` whose type parameter is bound to a view. The signature the
+// binding makes must still keep views second class: the parameter may type a
+// whole `in` parameter, and nothing that stores or returns it.
+fn refuse_view_generics(
+    inout ck: Ck,
+    sig: FnSig,
+    ex: Ex,
+    in generics: ChunkSeq[u32],
+    in vars: Vars,
+) {
+    for i in 0..generics.len() {
+        let name = u32_at(in generics, i);
+        let bound = vars.get(name);
+        if bound == NONE32 || ck.gen(add(w(sig.generic_start), i)).row {
+            continue;
+        }
+        let view = held_view(in ck, bound);
+        if view != NONE32 && keeps_parameter(in ck, sig, name, type_argument_view(in ck, bound)) {
+            view_argument_error(inout ck, view, ex.start, ex.end);
+            return;
+        }
+    }
+}
+
+// Whether `sig` stores, returns or raises its type parameter `name`. `nested`
+// is the view its binding holds as a type argument, which no parameter allows.
+fn keeps_parameter(in ck: Ck, sig: FnSig, name: u32, nested: u32) -> bool {
+    for i in 0..w(sig.param_count) {
+        let param = ck.param(add(w(sig.param_start), i));
+        let node = ck.ctx.types.node(param.ty);
+        let whole = node.kind == TyKind::Named && node.name == name && node.n == 0;
+        if whole && param.pass == P_IN && nested == NONE32 {
+            continue;
+        }
+        if holds_parameter(in ck, param.ty, name) {
+            return true;
+        }
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        for j in 0..w(inst.arg_count) {
+            if holds_parameter(in ck, u32_at(in ck.inst_args, add(w(inst.arg_start), j)), name) {
+                return true;
+            }
+        }
+    }
+    holds_parameter(in ck, sig.result, name)
+}
+
+// Whether a value of `ty` holds a value of the type parameter `name`. A
+// function type holds what its result does, not what it takes.
+fn holds_parameter(in ck: Ck, ty: u32, name: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.name == name && node.n == 0 {
+        return true;
+    }
+    if node.kind == TyKind::Fn {
+        return holds_parameter(in ck, node.r, name);
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if holds_parameter(in ck, item(in ck.ctx.types, add(w(node.a), i)), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The `Slice` or `Str` view that `ty` is, or holds as a type argument, or
+// NONE32.
+fn held_view(in ck: Ck, ty: u32) -> u32 {
+    if is_slice(in ck, ty) || is_str(in ck, ty) {
+        return ty;
+    }
+    type_argument_view(in ck, ty)
+}
+
+// The view that a type argument or a component of `ty` holds, or NONE32. A
+// value of such a type stores the view. A function type's parameters are not
+// stored values, so it holds none.
+fn type_argument_view(in ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            let view = held_view(in ck, item(in ck.ctx.types, add(w(node.a), i)));
+            if view != NONE32 {
+                return view;
+            }
+        }
+    }
+    NONE32
+}
+
+fn view_argument_error(inout ck: Ck, view: u32, start: u64, end: u64) {
+    if is_slice(in ck, view) {
+        error(inout ck, SLICE_TYPE_ARGUMENT, start, end);
+    } else {
+        error(inout ck, STR_TYPE_ARGUMENT, start, end);
+    }
+}
+
+// A view is never stored: no value of the body may hold one as a type
+// argument (`ChunkSeq[Slice[u64]]`, `Some(s.as_str())`). Each is reported at
+// the innermost expression that has such a type. A name that reads a local
+// is skipped, as the local's value is reported. An array of string literals
+// (`for s in ["a", "b"]`) holds static bytes, which nothing frees.
+fn refuse_stored_views(inout ck: Ck, first: u32, body: u32) {
+    // The span last reported. Children come before their parent, so a parent
+    // of a reported expression finds it here.
+    let mut last_start = NONE64;
+    let mut last_end = NONE64;
+    for e in w(first)..inc(w(body)) {
+        let ty = u32_at(in ck.ex_types, e);
+        if ty == NONE32 || ex_site(in ck, n32(e)) != NONE64 {
+            continue;
+        }
+        let view = type_argument_view(in ck, ty);
+        if view == NONE32 {
+            continue;
+        }
+        let ex = ck.ex(n32(e));
+        if ex.kind == E_TUPLE && ex.n > 0 && static_text_items(in ck, ex) {
+            continue;
+        }
+        if ex.start <= last_start && last_end <= ex.end {
+            continue;
+        }
+        last_start = ex.start;
+        last_end = ex.end;
+        view_argument_error(inout ck, view, ex.start, ex.end);
+    }
 }
 
 // Whether `ty` holds a capability row type (a region argument).
@@ -11982,10 +12119,19 @@ fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
     }
     let nested = !ck.frames.is_empty() || handler_observing(in ck);
     let start = n32(ck.inst_args.len());
+    // A handler owns what its clauses are given, so an effect's type argument
+    // stores a view too (`Fail[Str]`).
+    let mut stored = NONE32;
     for i in 0..w(sig.generic_count) {
         let generic = ck.gen(add(w(sig.generic_start), i));
         let bound = vars.get(generic.name);
+        if stored == NONE32 && bound != NONE32 {
+            stored = held_view(in ck, bound);
+        }
         ck.inst_args.push(if bound == NONE32 { hole } else { bound });
+    }
+    if stored != NONE32 {
+        view_argument_error(inout ck, stored, ex.start, ex.end);
     }
     let request = Inst {
         name: sig.effect,
@@ -13049,6 +13195,10 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         put_u64(inout ck.r#out, end);
         ck.r#out.push(10);
         return;
+    }
+    // A body with an error is refused already, and its types may be guesses.
+    if ck.errors == 0 {
+        refuse_stored_views(inout ck, first, body);
     }
     ck.checked_functions.push(CheckedFunction { start, end, signature: sig_index, body });
     ck.checked_spans.push(start);
