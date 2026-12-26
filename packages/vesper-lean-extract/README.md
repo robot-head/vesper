@@ -63,9 +63,8 @@ for `vesper emit --emit lean` (`extract_text_bytes_from_lowering`) and
    A function with effects that returns early writes the rest of the function
    in each branch that goes on. The source form does this for a function that
    has a guard (`if c { return v; }` among its body's statements), and for one
-   that returns from inside an `if` or a `match` and has a `handle` or an
-   `inout` parameter. A `return` anywhere else, such as in an argument, goes
-   to the CFG path.
+   that returns from inside an `if` or a `match` and has a `handle`. A
+   `return` anywhere else, such as in an argument, goes to the CFG path.
 4. **Module.** Definitions are ordered by their strongly connected
    components. Recursive functions get `$fuel` companions, structural folds
    or checked `termination_by` definitions, and a totality report.
@@ -119,6 +118,27 @@ AST section (`src/ast.ves`) and the contract section (per contract the
 function, its `requires_` predicate or none and its `ensures_` predicate,
 then per function its generics).
 
+## Range patterns and array elements
+
+Lean has no range pattern, so a match with one (`1..=5`, `0..10`) takes a
+tuple: one test per arm that holds a range, then the value. A test matches the
+arm's pattern with a fresh name at each range and checks the bounds, and the
+arm requires its own test.
+
+A fixed array is a tuple in the model, so a write of one element, by assignment
+or through an element lent `inout`, rebuilds the tuple. An index that is not a
+literal is held in a local and compared with each position. The terms grow
+with the square of the length, so a write to an array longer than 48 elements
+is refused.
+
+A function without blocks takes the structured extractor for its element
+writes. A function with a loop, or a `return` before its tail expression, has
+its blocks written: they read an element by a chain over the positions and
+rebuild the tuple for a write, both up to 48 elements. An element index the
+checker cannot prove in range is refused there. So is a compound operator that
+can abort: `a[i] = a[i] + v` extracts where `a[i] += v` does not, as for a
+local.
+
 ## Refusals
 
 A function whose types Lean cannot represent (128-bit fields, rows,
@@ -133,4 +153,4 @@ one, or a `Slice` parameter. Any other slice argument is refused. A fixed
 array is a tuple in the model, so a slice of one is an `Array` holding its
 elements and a write-back rebuilds the tuple.
 A write through `try_set` on a slice is modeled in a function without effects
-and refused in one with them.
+and refused in one with them. A fallible write of an array element is refused.
