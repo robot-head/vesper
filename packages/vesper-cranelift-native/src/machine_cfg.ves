@@ -279,26 +279,59 @@ impl Csr {
     }
 }
 
+const KEYSET_INIT_SLOTS: u64 = 64;
+const KEYSET_LOAD_FACTOR: u64 = 2;
+
 // An open-addressed set of (group, value) keys; a stored word is key + 1.
 struct KeySet {
     slots: ChunkSeq[u64],
     mask: u64,
+    len: u64,
 }
 
 fn new_keyset(capacity: u64) -> KeySet {
+    let want = capacity *% KEYSET_LOAD_FACTOR;
     let mut size: u64 = 2;
     loop {
-        if size > (capacity *% 2) {
+        if size > want || size >= KEYSET_INIT_SLOTS {
             break;
         }
         size = size *% 2;
     }
-    KeySet { slots: filled_u64(size, 0), mask: size -% 1 }
+    KeySet { slots: filled_u64(size, 0), mask: size -% 1, len: 0 }
 }
 
 impl KeySet {
+    fn grow(inout self.{slots, mask}) {
+        let new_size = self.slots.len() *% 2;
+        let new_mask = new_size -% 1;
+        let mut next = filled_u64(new_size, 0);
+        let old = self.slots.as_slice();
+        for i in 0..old.len() {
+            let stored = old.try_get(i).unwrap_or(0);
+            if stored == 0 {
+                continue;
+            }
+            let key = stored -% 1;
+            let h = key *% HASH_MULTIPLIER;
+            let mut at = (h ^ wrapping_shr_u64(h, HASH_FOLD_SHIFT)) & new_mask;
+            loop {
+                if next.try_get(at).unwrap_or(0) == 0 {
+                    let ok = next.try_set(at, stored);
+                    break;
+                }
+                at = (at +% 1) & new_mask;
+            }
+        }
+        self.slots = next;
+        self.mask = new_mask;
+    }
+
     // Adds `key`; true when it was new.
-    fn insert(inout self.{slots, mask}, key: u64) -> bool {
+    fn insert(inout self.{len, mask, slots}, key: u64) -> bool {
+        if ((self.len +% 1) *% KEYSET_LOAD_FACTOR) > self.slots.len() {
+            self.grow();
+        }
         let stored = key +% 1;
         let h = key *% HASH_MULTIPLIER;
         let mut at = (h ^ wrapping_shr_u64(h, HASH_FOLD_SHIFT)) & self.mask;
@@ -309,6 +342,7 @@ impl KeySet {
             }
             if x == 0 {
                 let ok = self.slots.try_set(at, stored);
+                self.len = self.len +% 1;
                 return true;
             }
             at = (at +% 1) & self.mask;
@@ -875,6 +909,55 @@ fn cfg_incoming(
     entry: u32,
     inout c.{groups, home_values, in_group, in_value, order}: Cfg,
 ) -> bool {
+    let mut multi = false;
+    for k in 0..c.order.len() {
+        let block = u32_at(in c.order, k);
+        let group = u32_at(in c.groups, w(block));
+        if group == NONE {
+            return false;
+        }
+        if group != entry {
+            multi = true;
+        }
+    }
+    if !multi {
+        let has_record = status_in_record(in f, NONE);
+        let rec = if has_record { record_param(in f) } else { NONE };
+        for k in 0..c.order.len() {
+            let block = u32_at(in c.order, k);
+            let mut i = f.first_inst(block);
+            loop {
+                if i == NONE {
+                    break;
+                }
+                let row = f.inst(i);
+                if row.cat == Cat::Return && has_record {
+                    let def = owner(in f, f.resolve(rec));
+                    if def == NONE || u32_at(in c.groups, w(def)) == NONE {
+                        return false;
+                    }
+                }
+                for a in 0..w(row.an) {
+                    let def = owner(in f, f.resolve(f.arg(i, n32(a))));
+                    if def == NONE || u32_at(in c.groups, w(def)) == NONE {
+                        return false;
+                    }
+                }
+                for d in 0..w(f.ndests(i)) {
+                    let dest = f.dest(f.dest_id(i, n32(d)));
+                    for a in 0..w(dest.an) {
+                        let raw = u32_at(in f.args, w(dest.a0) +% a);
+                        let def = owner(in f, f.resolve(raw));
+                        if def == NONE || u32_at(in c.groups, w(def)) == NONE {
+                            return false;
+                        }
+                    }
+                }
+                i = f.next_inst(i);
+            }
+        }
+        return true;
+    }
     let mut needs = filled_u8(f.nvalues());
     let mut seen = new_keyset(f.args.len() +% 1);
     for k in 0..c.order.len() {

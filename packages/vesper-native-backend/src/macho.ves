@@ -98,6 +98,10 @@ const FILE_ALIGNMENT: u64 = 8;
 const MAX_SECTION_ALIGNMENT: u64 = 0x8000;
 const MAX_SECTION_COUNT: u64 = 0xff;
 const MAX_FILE_OFFSET: u64 = 0xffffffff;
+const SYM_TYPE_OFF: u64 = 4;
+const SYM_SECT_OFF: u64 = 5;
+const SYM_VALUE_OFF: u64 = 8;
+const RELOC_INFO_OFF: u64 = 4;
 const MAX_RELOC_OFFSET: u64 = 0x7fffffff;
 const MAX_RELOC_TARGET: u64 = 0xffffff;
 const VM_PROT_ALL: u32 = 7;
@@ -155,8 +159,14 @@ fn name_after(in bytes: Slice[u8], left: u64, left_len: u64, right: u64, right_l
         right_len
     };
     for index in 0..common {
-        let a = bytes.try_get(left +% index).unwrap_or(0);
-        let b = bytes.try_get(right +% index).unwrap_or(0);
+        let a = match bytes.try_get(left +% index) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let b = match bytes.try_get(right +% index) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
         if a != b {
             return a > b;
         }
@@ -536,6 +546,7 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     }
 
     let mut table = object_symbols(symbol_count, NLIST_BYTES);
+    table.records.resize(symbol_count *% NLIST_BYTES, 0);
     table.strings.push(0);
 
     table.indices.resize(symbol_count, 0);
@@ -627,12 +638,12 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
                 }
             }
             let _ = table.indices.try_set(index, symbol_index);
+            let sdst = symbol_index *% NLIST_BYTES;
             symbol_index = symbol_index +% 1;
-            push32(inout table.records, wrapping_u32(table.strings.len()));
-            table.records.push(flags);
-            table.records.push(ordinal);
-            push16(inout table.records, 0);
-            push64(inout table.records, address);
+            let _ = table.records.try_write_u32_le(sdst, wrapping_u32(table.strings.len()));
+            let _ = table.records.try_set(sdst +% SYM_TYPE_OFF, flags);
+            let _ = table.records.try_set(sdst +% SYM_SECT_OFF, ordinal);
+            let _ = table.records.try_write_u64_le(sdst +% SYM_VALUE_OFF, address);
             let slice = bytes[name..(name +% name_len)];
             table.strings.extend(in slice);
             table.strings.push(0);
@@ -646,19 +657,17 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     }
 
     let mut relocations = ChunkSeq::new[u8]();
+    relocations.resize(reloc_count *% RELOC_BYTES, 0);
     let mut ranges = ChunkSeq::with_capacity[Relocations](section_count);
     let mut next_reloc: u64 = 0;
     for index in 0..section_count {
-        let start = relocations.len();
+        let start = next_reloc *% RELOC_BYTES;
         let first = next_reloc;
-        let section = sections.try_get(index)
-            .unwrap_or(Section {
-                address: 0,
-                file_offset: 0,
-                size: 0,
-                alignment: 1,
-                kind: REGULAR,
-            });
+        let section = match sections.try_get(index) {
+            Option::Some(v) => v,
+            Option::None =>
+                Section { address: 0, file_offset: 0, size: 0, alignment: 1, kind: REGULAR },
+        };
         for ordinal in first..reloc_count {
             let at = relocs_at +% (ordinal *% RELOC_WORDS);
             if field(in words, at, RELOC_SECTION) != index {
@@ -674,7 +683,10 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
                 if target >= symbol_count {
                     return empty;
                 }
-                table.indices.try_get(target).unwrap_or(0)
+                match table.indices.try_get(target) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                }
             } else {
                 if target >= section_count {
                     return empty;
@@ -689,9 +701,10 @@ pub fn write_macho(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             {
                 return empty;
             }
-            push32(inout relocations, wrapping_u32(offset));
-            push32(
-                inout relocations,
+            let rdst = next_reloc *% RELOC_BYTES;
+            let _ = relocations.try_write_u32_le(rdst, wrapping_u32(offset));
+            let _ = relocations.try_write_u32_le(
+                rdst +% RELOC_INFO_OFF,
                 wrapping_u32(symbol | wrapping_shl_u64(flags, R_FLAGS_SHIFT)),
             );
             next_reloc = next_reloc +% 1;

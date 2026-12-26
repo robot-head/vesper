@@ -1270,110 +1270,154 @@ fn lex_tokens(
     max_diag: u64,
 ) -> Tokens {
     let n = b.len();
-    let carriage_return: u8 = 13;
-    let newline: u8 = 10;
     let shebang_start = shebang_offset(in b);
     let mut t = if classify {
         tokens_new(n)
     } else {
         tokens_unclassified(n)
     };
+    let k_lower_v = k_lower();
+    let k_upper_v = k_upper();
+    let k_ws_v = k_whitespace();
+    let k_err_v = k_error();
+    let non_source = profile != PROFILE_SOURCE;
     let mut at: u64 = 0;
+    if shebang_start != 0 && t.kind.len() < max_tok {
+        t.kind.push(k_bom());
+        t.start.push(0);
+        if classify {
+            t.sym.push(0);
+        }
+        at = shebang_start;
+    }
+    if at == shebang_start
+        && at < n
+        && t.kind.len() < max_tok
+        && (word_at(in b, at, SCAN_WORD_BYTES) & SHEBANG_MARKER_MASK) == SHEBANG_MARKER
+    {
+        let mut end = add(at, 2);
+        loop {
+            if end >= n {
+                break;
+            }
+            let c = byte(in b, end);
+            if c == ASCII_CARRIAGE_RETURN || c == ASCII_NEWLINE {
+                break;
+            }
+            end = inc(end);
+        }
+        t.kind.push(k_shebang());
+        t.start.push(narrow(at));
+        if classify {
+            t.sym.push(0);
+        }
+        at = end;
+    }
     loop {
         if at >= n {
             break;
         }
         // The next token. The common kinds (identifiers, punctuation and
         // whitespace) are read here, the rest by `next_token_rest`.
-        let w = word_at(in b, at, SCAN_WORD_BYTES);
-        let info = byte_info(w);
-        let route = scan_route(at, w, info, shebang_start);
-        let (scanned, end) = if route == ScanRoute::Bom {
-            (k_bom(), shebang_start)
-        } else if route == ScanRoute::Shebang {
-            let mut end = add(at, 2);
-            loop {
-                if end >= n {
-                    break;
-                }
-                let c = byte(in b, end);
-                if c == carriage_return || c == newline {
-                    break;
-                }
-                end = inc(end);
+        let w = if add(at, SCAN_WORD_BYTES) <= n {
+            let mut word: u64 = 0;
+            if let Option::Some(v) = b.try_read_u64_le(at) {
+                word = v;
             }
-            (k_shebang(), end)
-        } else if route == ScanRoute::Character {
-            quoted_literal(in b, at, k_character())
-        } else if route == ScanRoute::Lower {
+            word
+        } else {
+            word_at(in b, at, SCAN_WORD_BYTES)
+        };
+        let info = byte_info(w);
+        let class = wrapping_u8(info);
+        let (scanned, end) = if class == LOWER_BYTE_CLASS {
             let first = byte_of(w, 0);
-            let next = byte_of(w, 1);
-            let tail = byte_of(w, 2);
-            if first == ASCII_BYTE_PREFIX && next == ASCII_APOSTROPHE {
-                quoted_literal(in b, at, k_byte())
-            } else if first == ASCII_BYTE_PREFIX && next == ASCII_DOUBLE_QUOTE {
-                quoted_literal(in b, at, k_byte_string())
-            } else if first == 97 && next == 115 && tail == 124 {
-                (k_cast_saturating(), add(at, 3))
-            } else if first == 97 && next == 115 && (tail == 37 || tail == 63) {
-                (
-                    if tail == 37 {
-                        k_cast_wrap()
-                    } else {
-                        k_cast_check()
-                    },
-                    add(at, 3),
-                )
-            } else if first == ASCII_RAW_PREFIX
-                && next == ASCII_HASH
-                && wrapping_u8(BYTE_INFO[tail]) == LOWER_BYTE_CLASS
-            {
-                let start = add(at, RAW_NAME_PREFIX_BYTES);
-                let chars = word_at(in b, start, SCAN_WORD_BYTES);
-                (
-                    k_lower(),
-                    run_from(in b, start, non_ident(chars), digit_class(), ident_class_hi()),
-                )
-            } else if first == ASCII_RAW_PREFIX
-                && (next == ASCII_DOUBLE_QUOTE || next == ASCII_HASH)
-            {
-                let mut quote = inc(at);
-                loop {
-                    if quote >= n || byte(in b, quote) != ASCII_HASH {
-                        break;
+            if first != ASCII_BYTE_PREFIX && first != ASCII_A && first != ASCII_RAW_PREFIX {
+                lower(in b, at, w)
+            } else {
+                let next = byte_of(w, 1);
+                let tail = byte_of(w, 2);
+                if first == ASCII_BYTE_PREFIX && next == ASCII_APOSTROPHE {
+                    quoted_literal(in b, at, k_byte())
+                } else if first == ASCII_BYTE_PREFIX && next == ASCII_DOUBLE_QUOTE {
+                    quoted_literal(in b, at, k_byte_string())
+                } else if first == ASCII_A && next == 115 && tail == 124 {
+                    (k_cast_saturating(), add(at, 3))
+                } else if first == ASCII_A && next == 115 && (tail == 37 || tail == 63) {
+                    (
+                        if tail == 37 {
+                            k_cast_wrap()
+                        } else {
+                            k_cast_check()
+                        },
+                        add(at, 3),
+                    )
+                } else if first == ASCII_RAW_PREFIX
+                    && next == ASCII_HASH
+                    && wrapping_u8(BYTE_INFO[tail]) == LOWER_BYTE_CLASS
+                {
+                    let start = add(at, RAW_NAME_PREFIX_BYTES);
+                    let chars = word_at(in b, start, SCAN_WORD_BYTES);
+                    (
+                        k_lower_v,
+                        run_from(in b, start, non_ident(chars), digit_class(), ident_class_hi()),
+                    )
+                } else if first == ASCII_RAW_PREFIX
+                    && (next == ASCII_DOUBLE_QUOTE || next == ASCII_HASH)
+                {
+                    let mut quote = inc(at);
+                    loop {
+                        if quote >= n || byte(in b, quote) != ASCII_HASH {
+                            break;
+                        }
+                        quote = inc(quote);
                     }
-                    quote = inc(quote);
-                }
-                if quote < n && byte(in b, quote) == ASCII_DOUBLE_QUOTE {
-                    raw_string(in b, at, quote)
-                } else if (quote -% at) > RAW_NAME_PREFIX_BYTES {
-                    // `r` and two or more `#` with no quote: the Rust lexer
-                    // cannot back off past the second `#`, so the whole
-                    // prefix is one invalid token.
-                    (k_error(), quote)
+                    if quote < n && byte(in b, quote) == ASCII_DOUBLE_QUOTE {
+                        raw_string(in b, at, quote)
+                    } else if (quote -% at) > RAW_NAME_PREFIX_BYTES {
+                        // `r` and two or more `#` with no quote: the Rust lexer
+                        // cannot back off past the second `#`, so the whole
+                        // prefix is one invalid token.
+                        (k_err_v, quote)
+                    } else {
+                        // Not a raw string: `r` alone is an identifier, as in the Rust lexer.
+                        lower(in b, at, w)
+                    }
                 } else {
-                    // Not a raw string: `r` alone is an identifier, as in the Rust lexer.
                     lower(in b, at, w)
                 }
-            } else {
-                lower(in b, at, w)
             }
-        } else if route == ScanRoute::Coalesce {
-            (k_coalesce(), add(at, 2))
-        } else if route == ScanRoute::RequireSome {
-            (k_require_some(), add(at, 2))
-        } else if route == ScanRoute::Punctuation {
-            punctuation(at, w, info)
-        } else if route == ScanRoute::Whitespace {
-            (k_whitespace(), run_from(in b, at, non_space(w), space_class(), 0))
+        } else if class == PUNCTUATION_CLASS {
+            if byte_of(w, 1) == ASCII_QUESTION {
+                let first = byte_of(w, 0);
+                if first == ASCII_QUESTION {
+                    (k_coalesce(), add(at, 2))
+                } else if first == ASCII_BANG {
+                    (k_require_some(), add(at, 2))
+                } else {
+                    punctuation(at, w, info)
+                }
+            } else {
+                punctuation(at, w, info)
+            }
+        } else if class == WHITESPACE_CLASS {
+            (k_ws_v, run_from(in b, at, non_space(w), space_class(), 0))
+        } else if class == UPPER_BYTE_CLASS {
+            (k_upper_v, run_from(in b, at, non_ident(w), digit_class(), ident_class_hi()))
+        } else if byte_of(w, 0) == ASCII_APOSTROPHE {
+            quoted_literal(in b, at, k_character())
         } else {
             next_token_rest(in b, at, w, info)
         };
-        let kind = profile_kind(scanned, profile, w);
+        let kind = if non_source && scanned == k_err_v {
+            profile_kind(scanned, profile, w)
+        } else {
+            scanned
+        };
         if t.kind.len() >= max_tok {
             let last = t.kind.len() -% 1;
             // The tail's end is the Eof's start, `n`.
-            t.kind.try_set(last, k_error());
+            t.kind.try_set(last, k_err_v);
             if classify {
                 t.sym.try_set(last, 0);
             }
@@ -1383,11 +1427,12 @@ fn lex_tokens(
             t.limit_kind = 1;
             break;
         }
-        if kind == k_error() {
+        if kind == k_err_v {
             if d.code.len() >= max_diag {
                 diag_push_limit(inout d, 3, at, at, in "".as_bytes(), max_diag);
                 limit_message(inout d.text, 2, max_diag, n);
-                push_token(inout t, k_error(), at);
+                t.kind.push(k_err_v);
+                t.start.push(narrow(at));
                 if classify {
                     t.sym.push(0);
                 }
@@ -1397,29 +1442,40 @@ fn lex_tokens(
             }
             diag_push(inout d, 1, at, end, in "invalid token or unterminated comment".as_bytes());
         }
-        if push_scanned(inout t, kind, at, classify) {
-            let raw = kind == k_lower()
-                && byte_of(w, 0) == ASCII_RAW_PREFIX
-                && byte_of(w, 1) == ASCII_HASH
-                && end > add(at, RAW_NAME_PREFIX_BYTES);
-            let start = if raw {
-                add(at, RAW_NAME_PREFIX_BYTES)
+        t.kind.push(kind);
+        t.start.push(narrow(at));
+        if classify {
+            if named_kind(kind) {
+                let raw = kind == k_lower_v
+                    && byte_of(w, 0) == ASCII_RAW_PREFIX
+                    && byte_of(w, 1) == ASCII_HASH
+                    && end > add(at, RAW_NAME_PREFIX_BYTES);
+                let start = if raw {
+                    add(at, RAW_NAME_PREFIX_BYTES)
+                } else {
+                    at
+                };
+                let len = end -% start;
+                let chars = if raw {
+                    word_at(in b, start, len)
+                } else {
+                    prefix_word(w, len)
+                };
+                let tag = intern(inout t, in b, start, end, kind, chars);
+                let word = if raw {
+                    0
+                } else {
+                    shl((tag >> TOKEN_WORD_SHIFT) & TOKEN_WORD_MASK, SYM_WORD_SHIFT)
+                };
+                t.sym.push(wrapping_u32((tag & TOKEN_SYM_MASK) | word));
             } else {
-                at
-            };
-            let len = end -% start;
-            let chars = if raw {
-                word_at(in b, start, len)
-            } else {
-                prefix_word(w, len)
-            };
-            let tag = intern(inout t, in b, start, end, kind, chars);
-            let word = if raw { 0 } else { shl((tag >> 32) & 255, 24) };
-            t.sym.push(wrapping_u32((tag & 16777215) | word));
+                t.sym.push(0);
+            }
         }
         at = end;
     }
-    push_token(inout t, k_eof(), n);
+    t.kind.push(k_eof());
+    t.start.push(narrow(n));
     if classify {
         t.sym.push(0);
     }
@@ -1430,3 +1486,15 @@ fn lex_tokens(
 pub fn trivia_kind(k: u8) -> bool {
     k <= k_block_comment() || k == k_bom() || k == k_shebang()
 }
+
+const ASCII_A: u8 = 97;
+const WHITESPACE_CLASS: u8 = 1;
+const UPPER_BYTE_CLASS: u8 = 4;
+const SHEBANG_MARKER: u64 = 0x2123;
+const SHEBANG_MARKER_MASK: u64 = 0xffff;
+const ASCII_CARRIAGE_RETURN: u8 = 13;
+const ASCII_NEWLINE: u8 = 10;
+const TOKEN_SYM_MASK: u64 = 16777215;
+const TOKEN_WORD_SHIFT: u32 = 32;
+const TOKEN_WORD_MASK: u64 = 255;
+const SYM_WORD_SHIFT: u32 = 24;

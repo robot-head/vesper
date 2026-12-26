@@ -14,15 +14,43 @@ use @vesper/check-data::types::{TyKind, Types, debug_type, default_type};
 use @vesper/place-ir::Program;
 use @vesper/place-ir::codes::{Lit, Op, Pat, RANGE_BODY_WORDS, Term, drop_kind};
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, Scalable, hoisted_slice_code, slice_op};
-use self::fun::{add, inc, n32, u32_at, u64_at, w};
+use self::fun::{
+    Arg,
+    Blk,
+    Fun,
+    Ins,
+    Prm,
+    T_BRANCH,
+    T_JUMP,
+    T_MATCH,
+    T_RETURN,
+    add,
+    binary_class,
+    callee_class,
+    fun_empty,
+    fun_with_capacity,
+    inc,
+    n32,
+    name_class,
+    set_u8,
+    u32_at,
+    u64_at,
+    w,
+};
 use self::words::{Ascii, SeqWord, Word};
 
 const MAX_DEPTH: u64 = 512;
-// A function's local name table starts with this many hash slots (a power of
-// two): it grows if the function has more names, and the 4,096 of `names_new`
-// were zeroed, and left behind in Stage 2's heap, for every function encoded.
+const NONE32: u32 = 4294967295;
 const LOCAL_NAME_SLOTS: u64 = 256;
 const WORD_BYTES: u64 = 8;
+const WORD_ALIGN_MASK: u64 = 7;
+const WORD_SHIFT: u32 = 3;
+const EQ_BYTE: u8 = 61;
+const INIT_TOUCHED_SYMS: u64 = 64;
+const PARAM_HEAD_WORDS: u64 = 3;
+const PARAM_FIXED_WORDS: u64 = 6;
+const RESULT_EFFECT_WORDS: u64 = 2;
+const PAIR_WORDS: u64 = 2;
 
 // The pool kinds this package adds (rewrite.ves): `SeqOp::Hoisted(access)`
 // and `SeqOp::BoundsGuard`.
@@ -39,10 +67,12 @@ const TY_NEVER: u64 = 32;
 // A cache entry that holds the flags (bit 63) and the type's name + 1.
 const KNOWN: u64 = 9223372036854775808;
 
-// Per type id: the flags (bit 63 set once known) and the local name of
-// its `Debug` text.
+// Per type id: the flags (bit 63 set once known), cached pool classes
+// (class + 1, 0 = unknown), and reusable symbol -> local id + 1 map.
 pub struct TypeCache {
     flags: ChunkSeq[u64],
+    pool_classes: ChunkSeq[u64],
+    sym_map: ChunkSeq[u32],
     pub symbols: TypeSymbols,
 }
 
@@ -63,6 +93,8 @@ fn sym(in names: Names, in s: Str) -> u32 {
 pub fn type_cache(in names: Names, in t: Types) -> TypeCache {
     TypeCache {
         flags: ChunkSeq::new[u64](),
+        pool_classes: ChunkSeq::new[u64](),
+        sym_map: ChunkSeq::new[u32](),
         symbols: TypeSymbols {
             s_usize: sym(in names, "usize"),
             s_seq: sym(in names, "ChunkSeq"),
@@ -83,12 +115,19 @@ fn named_is(in t: Types, ty: u32, name: u32, arity: u32) -> bool {
 impl TypeCache {
     // Keep primitive cache updates in storage allocated before the
     // first function's scratch mark. A re-encoding may still add types.
-    pub fn prepare(inout self.{flags}, count: u64) {
-        self.flags.resize(count, 0);
+    pub fn prepare(
+        inout self.{flags, pool_classes, sym_map},
+        types_n: u64,
+        names_n: u64,
+        pool_n: u64,
+    ) {
+        self.flags.resize(types_n, 0);
+        self.sym_map.resize(names_n, 0);
+        self.pool_classes.resize(pool_n, 0);
     }
 
     pub fn entries(in self) -> u64 {
-        self.flags.len()
+        add(add(self.flags.len(), self.pool_classes.len()), self.sym_map.len())
     }
 
     pub fn respine(inout self.{symbols}) {
@@ -97,12 +136,34 @@ impl TypeCache {
         }
     }
 
+    pub fn seq_class_cached(
+        inout self.{pool_classes},
+        in p: Program,
+        in names: Names,
+        pool: u64,
+    ) -> u64 {
+        if pool < self.pool_classes.len() {
+            let cached = u64_at(in self.pool_classes, pool);
+            if cached != 0 {
+                return cached -% 1;
+            }
+        }
+        let cls = seq_class(in p, in names, pool);
+        if pool >= self.pool_classes.len() {
+            self.pool_classes.resize(inc(pool), 0);
+        }
+        let _ = self.pool_classes.try_set(pool, inc(cls));
+        cls
+    }
+
     // `type_flags`: of the default type for the integer, sequence, slice and
     // text queries, of the type itself for `Never`.
     fn flags_of(inout self.{flags}, symbols: TypeSymbols, inout t: Types, ty: u32) -> u64 {
-        let cached = u64_at(in self.flags, w(ty));
-        if (cached & KNOWN) != 0 {
-            return cached ^ KNOWN;
+        if w(ty) < self.flags.len() {
+            let cached = u64_at(in self.flags, w(ty));
+            if (cached & KNOWN) != 0 {
+                return cached ^ KNOWN;
+            }
         }
         let d = default_type(inout t, ty);
         let mut x: u64 = 0;
@@ -354,7 +415,10 @@ fn name_has(in names: Names, s: u32, in t: Str) -> bool {
     for i in 0..inc(n -% b.len()) {
         let mut all = true;
         for j in 0..b.len() {
-            let c = b.try_get(j).unwrap_or(0);
+            let mut c: u8 = 0;
+            if let Option::Some(v) = b.try_get(j) {
+                c = v;
+            }
             if names.byte(s, add(i, j)) != c {
                 all = false;
                 break;
@@ -548,7 +612,10 @@ impl Enc {
 }
 
 fn u8_at(in s: Slice[u8], i: u64) -> u8 {
-    s.try_get(i).unwrap_or(0)
+    if let Option::Some(v) = s.try_get(i) {
+        return v;
+    }
+    0
 }
 
 // Skips a fip drop from `x`; pushes (block, root, path) for a place drop.
@@ -737,7 +804,7 @@ pub fn encode_fun(
     let mut size = WORD_BYTES +% (WORD_BYTES *% e.r#out.len());
     for s in 0..nn {
         let len = e.loc.end(n32(s)) -% e.loc.start(n32(s));
-        size = add(size, add(WORD_BYTES, (add(len, 7) / 8) *% 8));
+        size = add(size, add(WORD_BYTES, (add(len, WORD_ALIGN_MASK) >> WORD_SHIFT) << WORD_SHIFT));
     }
     r#out.reserve(size);
     push_word(inout r#out, nn);
@@ -748,11 +815,9 @@ pub fn encode_fun(
         for i in a..b {
             r#out.push(e.loc.byte(n32(s), i -% a));
         }
-        loop {
-            if (r#out.len() & 7) == 0 {
-                break;
-            }
-            r#out.push(0);
+        let rem = r#out.len() & WORD_ALIGN_MASK;
+        if rem != 0 {
+            r#out.resize(add(r#out.len(), WORD_BYTES -% rem), 0);
         }
     }
     for i in 0..e.r#out.len() {
@@ -762,7 +827,752 @@ pub fn encode_fun(
 }
 
 fn push_word(inout r#out: ChunkSeq[u8], x: u64) {
-    for k in 0..8 {
-        r#out.push(wrapping_u8(wrapping_shr_u64(x, n32(k *% 8))));
+    let at = r#out.len();
+    r#out.resize(add(at, WORD_BYTES), 0);
+    let _ = r#out.try_write_u64_le(at, x);
+}
+
+fn direct_sym(
+    inout f.{text, nstart, nlen, nclass}: Fun,
+    inout tc.{sym_map}: TypeCache,
+    inout touched_syms: ChunkSeq[u32],
+    in names: Names,
+    s: u32,
+) -> u32 {
+    let sw = w(s);
+    if sw < tc.sym_map.len() {
+        let existing = u32_at(in tc.sym_map, sw);
+        if existing != 0 {
+            return existing -% 1;
+        }
+    } else {
+        let target = if names.len() > inc(sw) {
+            names.len()
+        } else {
+            inc(sw)
+        };
+        tc.sym_map.resize(target, 0);
     }
+    let id = n32(f.nlen.len());
+    let start = f.text.len();
+    names.write(s, inout f.text);
+    let len = f.text.len() -% start;
+    f.nstart.push(start);
+    f.nlen.push(len);
+    f.nclass.push(name_class(in f.text, start, len));
+    let _ = tc.sym_map.try_set(sw, id +% 1);
+    touched_syms.push(s);
+    id
+}
+
+fn direct_bytes(
+    inout f.{text, nstart, nlen, nclass}: Fun,
+    inout tc.{sym_map}: TypeCache,
+    inout touched_syms: ChunkSeq[u32],
+    in names: Names,
+    in part: Slice[u8],
+) -> u32 {
+    let known = names.lookup(in part);
+    if known != NONE32 {
+        return direct_sym(inout f, inout tc, inout touched_syms, in names, known);
+    }
+    let plen = part.len();
+    for id in 0..f.nlen.len() {
+        if u64_at(in f.nlen, id) != plen {
+            continue;
+        }
+        let start = u64_at(in f.nstart, id);
+        let mut same = true;
+        for j in 0..plen {
+            let fb = match f.text.try_get(add(start, j)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if fb != u8_at(in part, j) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return n32(id);
+        }
+    }
+    let id = n32(f.nlen.len());
+    let start = f.text.len();
+    f.text.extend(in part);
+    f.nstart.push(start);
+    f.nlen.push(plen);
+    f.nclass.push(name_class(in f.text, start, plen));
+    id
+}
+
+fn direct_path(
+    inout f.{nclass, nlen, nstart, pdepth, plast, pmask, pparent, pslots, text}: Fun,
+    inout tc.{sym_map}: TypeCache,
+    inout touched_syms: ChunkSeq[u32],
+    in p: Program,
+    in names: Names,
+    parent: u32,
+    path_id: u64,
+) -> u32 {
+    let row = p.path(path_id);
+    let mut cur = parent;
+    for k in 0..row.n {
+        let local = direct_sym(
+            inout f,
+            inout tc,
+            inout touched_syms,
+            in names,
+            p.path_name(path_id, k),
+        );
+        cur = f.child(cur, local);
+    }
+    cur
+}
+
+fn op_s(in ops: Slice[u64], at: u64) -> u64 {
+    match ops.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn pattern_names_s(in ops: Slice[u64], at: u64, inout r#out: ChunkSeq[u32], depth: u64) -> u64 {
+    let kind = op_s(in ops, at);
+    let mut x = add(at, 3);
+    if depth > MAX_DEPTH {
+        return x;
+    }
+    if kind == Pat::Bind {
+        let n = n32(op_s(in ops, x));
+        let mut seen = false;
+        for i in 0..r#out.len() {
+            if u32_at(in r#out, i) == n {
+                seen = true;
+            }
+        }
+        if !seen {
+            r#out.push(n);
+        }
+        x = inc(x);
+    } else if kind == Pat::Literal {
+        x = add(x, 3);
+    } else if kind == Pat::Range {
+        x = add(x, RANGE_BODY_WORDS);
+    } else if kind == Pat::Tuple {
+        let n = op_s(in ops, x);
+        x = inc(x);
+        for i in 0..n {
+            x = pattern_names_s(in ops, x, inout r#out, inc(depth));
+        }
+    } else if kind == Pat::Constructor {
+        let n = op_s(in ops, add(x, 2));
+        x = add(x, 3);
+        for i in 0..n {
+            x = pattern_names_s(in ops, inc(x), inout r#out, inc(depth));
+        }
+    }
+    x
+}
+
+fn direct_args(
+    inout f.{args, nclass, nlen, nstart, pdepth, plast, pmask, pool, pparent, pslots, text}: Fun,
+    inout tc.{sym_map}: TypeCache,
+    inout touched_syms: ChunkSeq[u32],
+    in p: Program,
+    in ops_s: Slice[u64],
+    in names: Names,
+    at: u64,
+) -> u32 {
+    let n = op_s(in ops_s, at);
+    let mut x = inc(at);
+    for i in 0..n {
+        let pass = wrapping_u8(op_s(in ops_s, x));
+        let value = n32(op_s(in ops_s, inc(x)));
+        let root1 = op_s(in ops_s, add(x, 2));
+        let place = if root1 == 0 {
+            0
+        } else {
+            let root = direct_sym(inout f, inout tc, inout touched_syms, in names, n32(root1 -% 1));
+            let root_place = f.child(0, root);
+            direct_path(
+                inout f,
+                inout tc,
+                inout touched_syms,
+                in p,
+                in names,
+                root_place,
+                op_s(in ops_s, add(x, 3)),
+            )
+        };
+        f.args.push(Arg { pass, value, place });
+        f.pool.push(value);
+        x = add(x, 4);
+    }
+    n32(n)
+}
+
+fn direct_skip_drop(
+    inout f.{
+        drop_b,
+        drop_p,
+        nclass,
+        nlen,
+        nstart,
+        pdepth,
+        plast,
+        pmask,
+        pparent,
+        pslots,
+        text
+    }: Fun,
+    inout tc.{sym_map}: TypeCache,
+    inout touched_syms: ChunkSeq[u32],
+    in p: Program,
+    in ops_s: Slice[u64],
+    in names: Names,
+    x: u64,
+    b: u64,
+) -> u64 {
+    let kind = drop_kind(op_s(in ops_s, x));
+    if kind == 1 {
+        f.drop_b.push(n32(b));
+        let root = direct_sym(
+            inout f,
+            inout tc,
+            inout touched_syms,
+            in names,
+            n32(op_s(in ops_s, inc(x))),
+        );
+        let root_place = f.child(0, root);
+        let place = direct_path(
+            inout f,
+            inout tc,
+            inout touched_syms,
+            in p,
+            in names,
+            root_place,
+            op_s(in ops_s, add(x, 2)),
+        );
+        f.drop_p.push(place);
+        return add(x, 4);
+    }
+    if kind == 2 {
+        return add(x, 4);
+    }
+    add(x, 3)
+}
+
+fn direct_inst_drops(
+    inout f.{
+        drop_b,
+        drop_p,
+        nclass,
+        nlen,
+        nstart,
+        pdepth,
+        plast,
+        pmask,
+        pparent,
+        pslots,
+        text
+    }: Fun,
+    inout tc.{sym_map}: TypeCache,
+    inout touched_syms: ChunkSeq[u32],
+    in p: Program,
+    in ops_s: Slice[u64],
+    in names: Names,
+    at: u64,
+) -> u64 {
+    let n = op_s(in ops_s, at);
+    let mut x = inc(at);
+    for i in 0..n {
+        let b = op_s(in ops_s, x);
+        let k = op_s(in ops_s, inc(x));
+        x = add(x, 2);
+        for j in 0..k {
+            x = direct_skip_drop(
+                inout f,
+                inout tc,
+                inout touched_syms,
+                in p,
+                in ops_s,
+                in names,
+                inc(x),
+                b,
+            );
+        }
+    }
+    x
+}
+
+// Builds `Fun` directly from `Program` tables into `f`, reusing its allocations.
+pub fn build_fun_direct_into(
+    inout f: Fun,
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    inout tc.{flags, pool_classes, sym_map}: TypeCache,
+    symbols: TypeSymbols,
+    fi: u64,
+) {
+    let ops_s = p.ops.as_slice();
+    let fr = p.function(fi);
+    let mut total_insts: u64 = 0;
+    for bi in 0..fr.bc {
+        total_insts = add(total_insts, p.block(add(fr.b0, bi)).ic);
+    }
+    let mut vx = fr.ha;
+    let np = op_s(in ops_s, vx);
+    vx = inc(vx);
+    for _ in 0..np {
+        let k = op_s(in ops_s, add(vx, 2));
+        vx = add(add(vx, PARAM_FIXED_WORDS), k);
+    }
+    vx = add(vx, RESULT_EFFECT_WORDS);
+    let nb_bounds_pre = op_s(in ops_s, vx);
+    vx = add(inc(vx), nb_bounds_pre *% PAIR_WORDS);
+    let nc_pre = op_s(in ops_s, vx);
+    vx = add(inc(vx), nc_pre);
+    let nv = op_s(in ops_s, vx);
+    let vstart = inc(vx);
+    let mut vflags_len: u64 = 0;
+    for i in 0..nv {
+        let v = op_s(in ops_s, add(vstart, i *% PAIR_WORDS));
+        if inc(v) > vflags_len {
+            vflags_len = inc(v);
+        }
+    }
+    let ns = op_s(in ops_s, fr.ta);
+    f.reset_for(fr.bc, total_insts, np, ns, vflags_len);
+    let mut pattern: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut part: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut wtext: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut touched_syms: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](INIT_TOUCHED_SYMS);
+    // Header: parameters.
+    let mut x = inc(fr.ha);
+    for i in 0..np {
+        let name_sym = n32(op_s(in ops_s, x));
+        let pass = wrapping_u8(op_s(in ops_s, inc(x)));
+        let k = op_s(in ops_s, add(x, 2));
+        x = add(add(x, PARAM_HEAD_WORDS), k);
+        let ty = n32(op_s(in ops_s, x));
+        x = add(x, PARAM_HEAD_WORDS);
+        let name = direct_sym(inout f, inout tc, inout touched_syms, in names, name_sym);
+        let flags = tc.flags_of(symbols, inout t, ty);
+        f.params.push(Prm { name, pass, flags, tyname: 0 });
+    }
+    // values
+    x = vstart;
+    for i in 0..nv {
+        let v = op_s(in ops_s, x);
+        let flags = tc.flags_of(symbols, inout t, n32(op_s(in ops_s, inc(x))));
+        let _ = f.vflags.try_set(v, flags);
+        x = add(x, PAIR_WORDS);
+    }
+    // Trailer: call slots, join slots, box drops.
+    let mut y = inc(fr.ta);
+    let slots_start = y;
+    y = add(slots_start, ns *% CALL_SLOT_WORDS);
+    let nj = op_s(in ops_s, y);
+    let joins_start = inc(y);
+    y = joins_start;
+    for i in 0..nj {
+        let k = op_s(in ops_s, inc(y));
+        y = add(y, 2);
+        for j in 0..k {
+            let m = op_s(in ops_s, add(y, 2));
+            y = add(add(y, 3), m *% 3);
+        }
+    }
+    for i in 0..ns {
+        f.cslots.push(n32(op_s(in ops_s, add(slots_start, i *% CALL_SLOT_WORDS))));
+    }
+    y = direct_inst_drops(inout f, inout tc, inout touched_syms, in p, in ops_s, in names, y);
+    y = direct_inst_drops(inout f, inout tc, inout touched_syms, in p, in ops_s, in names, y);
+    let nt = op_s(in ops_s, y);
+    y = inc(y);
+    for i in 0..nt {
+        let b = op_s(in ops_s, y);
+        let k = op_s(in ops_s, inc(y));
+        y = add(y, 2);
+        for j in 0..k {
+            y = direct_skip_drop(
+                inout f,
+                inout tc,
+                inout touched_syms,
+                in p,
+                in ops_s,
+                in names,
+                y,
+                b,
+            );
+        }
+    }
+    let mut jy = joins_start;
+    for i in 0..nj {
+        let jb = op_s(in ops_s, jy);
+        if jb < fr.bc {
+            set_u8(inout f.joins, jb, 1);
+        }
+        let k = op_s(in ops_s, inc(jy));
+        jy = add(jy, 2);
+        for j in 0..k {
+            let m = op_s(in ops_s, add(jy, 2));
+            jy = add(add(jy, 3), m *% 3);
+        }
+    }
+    // Blocks.
+    for bi in 0..fr.bc {
+        let bk = p.block(add(fr.b0, bi));
+        let ni = op_s(in ops_s, inc(bk.ha));
+        let params_at = add(add(bk.ha, 3), ni *% 2);
+        let p0 = n32(f.pool.len());
+        let pn_u = op_s(in ops_s, params_at);
+        for j in 0..pn_u {
+            f.pool.push(n32(op_s(in ops_s, add(inc(params_at), j))));
+        }
+        let i0 = n32(f.insts.len());
+        for k in 0..bk.ic {
+            let row = p.inst(add(bk.i0, k));
+            let flags = tc.flags_of(symbols, inout t, row.ty);
+            let uses_start = f.pool.len();
+            let mut ins = Ins {
+                dest: row.dest,
+                flags,
+                tyname: 0,
+                op: Word::Other,
+                sub: 0,
+                a: 0,
+                b: 0,
+                place: 0,
+                g0: n32(f.args.len()),
+                gn: 0,
+                u0: 0,
+                un: 0,
+                bind: 0,
+                n0: 0,
+                nn: 0,
+                neg: false,
+                lo: 0,
+                hi: 0,
+            };
+            let op = row.op;
+            let a = row.a;
+            if op == Op::Const {
+                if op_s(in ops_s, a) == Lit::Int {
+                    let lo = op_s(in ops_s, inc(a));
+                    let hi = op_s(in ops_s, add(a, 2));
+                    ins.op = Word::Int;
+                    if (hi >> 63) != 0 {
+                        let nlo = (lo ^ 18446744073709551615) +% 1;
+                        let carry: u64 = if nlo == 0 { 1 } else { 0 };
+                        ins.neg = true;
+                        ins.lo = nlo;
+                        ins.hi = (hi ^ 18446744073709551615) +% carry;
+                    } else {
+                        ins.neg = false;
+                        ins.lo = lo;
+                        ins.hi = hi;
+                    }
+                } else {
+                    ins.op = Word::Other;
+                }
+            } else if op == Op::Unit {
+                ins.op = Word::Unit;
+            } else if op == Op::Loop {
+                ins.op = Word::Loop;
+            } else if op == Op::Read {
+                ins.op = Word::Read;
+                let root = direct_sym(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in names,
+                    n32(op_s(in ops_s, a)),
+                );
+                let root_place = f.child(0, root);
+                ins.sub = op_s(in ops_s, add(a, 2));
+                ins.place = direct_path(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in p,
+                    in names,
+                    root_place,
+                    op_s(in ops_s, inc(a)),
+                );
+            } else if op == Op::Bind {
+                ins.op = Word::Bind;
+                ins.a = n32(op_s(in ops_s, a));
+                f.pool.push(ins.a);
+                let pat = inc(a);
+                if op_s(in ops_s, pat) == Pat::Bind {
+                    let l = direct_sym(
+                        inout f,
+                        inout tc,
+                        inout touched_syms,
+                        in names,
+                        n32(op_s(in ops_s, add(pat, 3))),
+                    );
+                    ins.bind = n32(inc(w(l)));
+                }
+                pattern.clear();
+                let _ = pattern_names_s(in ops_s, pat, inout pattern, 0);
+                ins.n0 = n32(f.pool.len());
+                ins.nn = n32(pattern.len());
+                for j in 0..pattern.len() {
+                    let l = direct_sym(
+                        inout f,
+                        inout tc,
+                        inout touched_syms,
+                        in names,
+                        u32_at(in pattern, j),
+                    );
+                    f.pool.push(l);
+                }
+            } else if op == Op::Write {
+                ins.op = Word::Write;
+                ins.a = n32(op_s(in ops_s, add(a, 2)));
+                f.pool.push(ins.a);
+                let op_sym = n32(op_s(in ops_s, inc(a)));
+                ins.sub = if names.size(op_sym) == 1 && names.byte(op_sym, 0) == EQ_BYTE {
+                    0
+                } else {
+                    1
+                };
+                let place_sym = n32(op_s(in ops_s, a));
+                let psize = names.size(place_sym);
+                let mut has_dot = false;
+                for j in 0..psize {
+                    if names.byte(place_sym, j) == Ascii::Dot {
+                        has_dot = true;
+                        break;
+                    }
+                }
+                if !has_dot {
+                    let root = direct_sym(
+                        inout f,
+                        inout tc,
+                        inout touched_syms,
+                        in names,
+                        place_sym,
+                    );
+                    ins.place = f.child(0, root);
+                } else {
+                    wtext.clear();
+                    names.write(place_sym, inout wtext);
+                    part.clear();
+                    let mut cur: u32 = 0;
+                    for j in 0..wtext.len() {
+                        let c = match wtext.try_get(j) {
+                            Option::Some(v) => v,
+                            Option::None => 0,
+                        };
+                        if c == Ascii::Dot {
+                            let l = direct_bytes(
+                                inout f,
+                                inout tc,
+                                inout touched_syms,
+                                in names,
+                                in part.as_slice(),
+                            );
+                            cur = f.child(cur, l);
+                            part.clear();
+                        } else {
+                            part.push(c);
+                        }
+                    }
+                    let l = direct_bytes(
+                        inout f,
+                        inout tc,
+                        inout touched_syms,
+                        in names,
+                        in part.as_slice(),
+                    );
+                    ins.place = f.child(cur, l);
+                }
+            } else if op == Op::Unary {
+                ins.op = Word::One;
+                ins.a = n32(op_s(in ops_s, inc(a)));
+                f.pool.push(ins.a);
+            } else if op == Op::Project || op == Op::Try || op == Op::Exit {
+                ins.op = Word::One;
+                ins.a = n32(op_s(in ops_s, a));
+                f.pool.push(ins.a);
+            } else if op == Op::Binary {
+                ins.op = Word::Binary;
+                let s = direct_sym(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in names,
+                    n32(op_s(in ops_s, a)),
+                );
+                ins.sub = binary_class(in f, s);
+                ins.a = n32(op_s(in ops_s, inc(a)));
+                ins.b = n32(op_s(in ops_s, add(a, 2)));
+                f.pool.push(ins.a);
+                f.pool.push(ins.b);
+            } else if op == Op::Index {
+                ins.op = Word::List;
+                f.pool.push(n32(op_s(in ops_s, a)));
+                f.pool.push(n32(op_s(in ops_s, inc(a))));
+            } else if op == Op::Tuple {
+                ins.op = Word::List;
+                let n = op_s(in ops_s, a);
+                for j in 0..n {
+                    f.pool.push(n32(op_s(in ops_s, add(inc(a), j))));
+                }
+            } else if op == Op::Vector {
+                ins.op = Word::List;
+                let n = op_s(in ops_s, inc(a));
+                for j in 0..n {
+                    f.pool.push(n32(op_s(in ops_s, add(add(a, 2), j))));
+                }
+            } else if op == Op::Data {
+                ins.op = Word::List;
+                let n = op_s(in ops_s, inc(a));
+                for j in 0..n {
+                    f.pool.push(n32(op_s(in ops_s, add(add(a, 3), j *% 2))));
+                }
+            } else if op == Op::Call {
+                ins.op = Word::Call;
+                let s = direct_sym(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in names,
+                    n32(op_s(in ops_s, a)),
+                );
+                ins.sub = callee_class(in f, s);
+                ins.place = s;
+                ins.gn = direct_args(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in p,
+                    in ops_s,
+                    in names,
+                    inc(a),
+                );
+            } else if op == Op::Seq {
+                ins.op = Word::Seq;
+                ins.sub = tc.seq_class_cached(in p, in names, op_s(in ops_s, a));
+                ins.gn = direct_args(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in p,
+                    in ops_s,
+                    in names,
+                    inc(a),
+                );
+            } else if op == Op::Tiled {
+                ins.op = Word::Tiled;
+                ins.gn = direct_args(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in p,
+                    in ops_s,
+                    in names,
+                    inc(a),
+                );
+            } else if op == Op::Fip {
+                ins.op = Word::Fip;
+                ins.gn = direct_args(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in p,
+                    in ops_s,
+                    in names,
+                    inc(a),
+                );
+            } else if op == Op::Indirect {
+                ins.op = Word::Indirect;
+                f.pool.push(n32(op_s(in ops_s, a)));
+                ins.gn = direct_args(
+                    inout f,
+                    inout tc,
+                    inout touched_syms,
+                    in p,
+                    in ops_s,
+                    in names,
+                    inc(a),
+                );
+            } else if op == Op::Closure {
+                ins.op = Word::Closure;
+            } else if op == Op::Handle {
+                ins.op = Word::Handle;
+                if op_s(in ops_s, a) != 0 {
+                    f.pool.push(n32(op_s(in ops_s, inc(a))));
+                }
+            } else {
+                ins.op = Word::Unit;
+            }
+            ins.u0 = n32(uses_start);
+            ins.un = n32((f.pool.len() -% uses_start) -% w(ins.nn));
+            f.insts.push(ins);
+        }
+        let term = bk.term;
+        let mut blk = Blk {
+            p0,
+            pn: n32(pn_u),
+            i0,
+            ic: n32(bk.ic),
+            term,
+            tv: 0,
+            yes: 0,
+            no: 0,
+            t0: 0,
+            tn: 0,
+        };
+        if term == T_RETURN {
+            blk.tv = n32(op_s(in ops_s, bk.ta));
+        } else if term == T_JUMP {
+            blk.yes = n32(op_s(in ops_s, bk.ta));
+            blk.t0 = n32(f.pool.len());
+            let tn_u = op_s(in ops_s, inc(bk.ta));
+            for j in 0..tn_u {
+                f.pool.push(n32(op_s(in ops_s, add(add(bk.ta, 2), j))));
+            }
+            blk.tn = n32(tn_u);
+        } else if term == T_BRANCH {
+            blk.tv = n32(op_s(in ops_s, bk.ta));
+            blk.yes = n32(op_s(in ops_s, inc(bk.ta)));
+            blk.no = n32(op_s(in ops_s, add(bk.ta, 2)));
+        } else if term == T_MATCH {
+            blk.tv = n32(op_s(in ops_s, bk.ta));
+            let n = op_s(in ops_s, inc(bk.ta));
+            blk.t0 = n32(f.pool.len());
+            let mut z = add(bk.ta, 2);
+            pattern.clear();
+            for j in 0..n {
+                z = pattern_names_s(in ops_s, z, inout pattern, 0);
+                f.pool.push(n32(op_s(in ops_s, z)));
+                z = inc(z);
+            }
+            blk.tn = n32(n);
+        }
+        f.blocks.push(blk);
+    }
+    for i in 0..touched_syms.len() {
+        let _ = tc.sym_map.try_set(w(u32_at(in touched_syms, i)), 0);
+    }
+}
+
+// Builds `Fun` directly from `Program` tables without byte serialization or debug_type.
+pub fn build_fun_direct(
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    inout tc.{flags, pool_classes, sym_map}: TypeCache,
+    symbols: TypeSymbols,
+    fi: u64,
+) -> Fun {
+    let mut f = fun_empty();
+    build_fun_direct_into(inout f, in p, inout t, in names, inout tc, symbols, fi);
+    f
 }

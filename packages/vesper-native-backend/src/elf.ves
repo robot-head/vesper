@@ -118,6 +118,7 @@ const RV_CALL_BYTES: u64 = RV_INSTRUCTION_BYTES * 2;
 const RV_RD_SHIFT: u32 = 7;
 const RV_RS1_SHIFT: u32 = 15;
 const RV_REGISTER_MASK: u32 = 31;
+const SYM_OTHER_OFF: u64 = 5;
 const RV_FUNCT3_MASK: u32 = 0x7000;
 const ABS64_FIELD_BYTES: u64 = 8;
 const PC32_FIELD_BYTES: u64 = 4;
@@ -374,7 +375,10 @@ struct Symbols {
 }
 
 fn word(in words: Slice[u64], at: u64) -> u64 {
-    words.try_get(at).unwrap_or(0)
+    match words.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
 }
 
 fn fits(start: u64, size: u64, end: u64) -> bool {
@@ -401,10 +405,20 @@ fn make_symbols(
     symbol_start: u64,
     unwind: bool,
 ) -> Option[Symbols] {
+    let extra_syms = if unwind {
+        if sections.len() > SECTION_COUNT {
+            sections.len() -% SECTION_COUNT
+        } else {
+            1
+        }
+    } else {
+        0
+    };
     let mut table = ChunkSeq::new[u8]();
+    table.resize((1 +% count +% extra_syms) *% SymEnt::Bytes, 0);
+    let mut dst = SymEnt::Bytes;
     let mut names = ChunkSeq::new[u8]();
     let mut indices = ChunkSeq::with_capacity[u64](count);
-    let _ = grow(inout table, SymEnt::Bytes);
     names.push(0);
     indices.resize(count, 0);
     let mut elf_index: u64 = 1;
@@ -458,10 +472,8 @@ fn make_symbols(
                 return Option::None;
             }
             let name = bytes[name_at..(name_at +% name_size)];
-            for byte in 0..name.len() {
-                if name.try_get(byte).unwrap_or(0) == 0 {
-                    return Option::None;
-                }
+            if name.find_byte(0).is_some() {
+                return Option::None;
             }
             let string_offset = append_name(inout names, in name);
             let binding = if local {
@@ -481,12 +493,13 @@ fn make_symbols(
                 Stt::Func
             };
             let visibility = if kind == HIDDEN { Stv::Hidden } else { 0 };
-            push32(inout table, wrapping_u32(string_offset));
-            table.push((binding << Stb::Shift) | symbol_type);
-            table.push(visibility);
-            push16(inout table, wrapping_u16(section));
-            push64(inout table, value);
-            push64(inout table, size);
+            let _ = table.try_write_u32_le(dst, wrapping_u32(string_offset));
+            let _ = table.try_set(dst +% SymEnt::Info, (binding << Stb::Shift) | symbol_type);
+            let _ = table.try_set(dst +% SYM_OTHER_OFF, visibility);
+            let _ = table.try_write_u16_le(dst +% SymEnt::Shndx, wrapping_u16(section));
+            let _ = table.try_write_u64_le(dst +% SymEnt::Value, value);
+            let _ = table.try_write_u64_le(dst +% SymEnt::Size, size);
+            dst = dst +% SymEnt::Bytes;
             if !file {
                 let _ = indices.try_set(index, elf_index);
             }
@@ -505,12 +518,9 @@ fn make_symbols(
                     guard let Option::Some(text) = sections.try_get(section) else {
                         return Option::None;
                     };
-                    push32(inout table, 0);
-                    table.push(Stt::Section);
-                    table.push(0);
-                    push16(inout table, wrapping_u16(text.index));
-                    push64(inout table, 0);
-                    push64(inout table, 0);
+                    let _ = table.try_set(dst +% SymEnt::Info, Stt::Section);
+                    let _ = table.try_write_u16_le(dst +% SymEnt::Shndx, wrapping_u16(text.index));
+                    dst = dst +% SymEnt::Bytes;
                     elf_index = elf_index +% 1;
                 }
             }
@@ -520,11 +530,18 @@ fn make_symbols(
     Option::Some(Symbols { table, names, indices, first_global, text_symbol })
 }
 
+fn read32(in file: ChunkSeq[u8], at: u64) -> u32 {
+    match file.try_read_u32_le(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
 // An R_RISCV_CALL(_PLT) describes one AUIPC/JALR instruction pair. The
 // freestanding linker patches both immediates and keeps the registers.
 fn rv_call_pair(in file: ChunkSeq[u8], at: u64) -> bool {
-    let auipc = file.try_read_u32_le(at).unwrap_or(0);
-    let jalr = file.try_read_u32_le(at +% RV_INSTRUCTION_BYTES).unwrap_or(0);
+    let auipc = read32(in file, at);
+    let jalr = read32(in file, at +% RV_INSTRUCTION_BYTES);
     let base = (auipc >> RV_RD_SHIFT) & RV_REGISTER_MASK;
     (auipc & RvOpcode::Mask) == RvOpcode::Auipc
         && (jalr & (RvOpcode::Mask | RV_FUNCT3_MASK)) == RvOpcode::Jalr
@@ -535,8 +552,8 @@ fn rv_call_pair(in file: ChunkSeq[u8], at: u64) -> bool {
 // %got_pcrel_hi(symbol) belongs to AUIPC and %pcrel_lo(anchor)
 // to the load from the GOT. Both instructions use the same base.
 fn rv_got_pair(in file: ChunkSeq[u8], at: u64) -> bool {
-    let hi = file.try_read_u32_le(at).unwrap_or(0);
-    let lo = file.try_read_u32_le(at +% RV_INSTRUCTION_BYTES).unwrap_or(0);
+    let hi = read32(in file, at);
+    let lo = read32(in file, at +% RV_INSTRUCTION_BYTES);
     let base = (hi >> RV_RD_SHIFT) & RV_REGISTER_MASK;
     (hi & RvOpcode::Mask) == RvOpcode::Auipc
         && (lo & (RvOpcode::Mask | RV_FUNCT3_MASK)) == RV_LD
@@ -565,6 +582,16 @@ fn append_relocations(
     } else {
         words.len() / RELOC_WORDS
     };
+    let bulk = relocations != 0 && layout.index != 0 && source != BSS;
+    let mut dst = r#out.len();
+    if bulk {
+        r#out.resize(dst +% (relocations *% RelEnt::RelaBytes), 0);
+    }
+    let sym_indices = symbols.indices.as_slice();
+    let is_riscv = machine == Em::Riscv;
+    let is_aarch64 = machine == Em::Aarch64;
+    let layout_size = layout.size;
+    let layout_offset = layout.offset;
     for index in 0..relocations {
         let at = if picked {
             word(in picks, index)
@@ -578,12 +605,12 @@ fn append_relocations(
         if from != source {
             continue;
         }
-        if layout.index == 0 || source == BSS {
+        if !bulk {
             return false;
         }
         let kind = word(in words, at +% RELOC_KIND);
         let offset = word(in words, at +% RELOC_OFFSET);
-        let (relocation, field_size) = if machine == Em::Riscv {
+        let (relocation, field_size) = if is_riscv {
             if kind == R_RISCV_64 {
                 (kind, ABS64_FIELD_BYTES)
             } else if kind == R_RISCV_32 {
@@ -609,8 +636,8 @@ fn append_relocations(
                 if r#out.try_read_u32_le(Ehdr::Flags) != Option::Some(EF_RISCV_FLOAT_ABI_DOUBLE)
                     || (source != TEXT && source < SECTION_COUNT)
                     || first % RV_INSTRUCTION_BYTES != 0
-                    || !fits(first, RV_CALL_BYTES, layout.size)
-                    || !rv_got_pair(in r#out, layout.offset +% first)
+                    || !fits(first, RV_CALL_BYTES, layout_size)
+                    || !rv_got_pair(in r#out, layout_offset +% first)
                     || !fits(peer, RELOC_WORDS, words.len())
                     || word(in words, peer +% RELOC_SOURCE) != source
                     || word(in words, peer +% RELOC_KIND) != other
@@ -623,14 +650,14 @@ fn append_relocations(
                 if (kind != RelType::RiscvCall && kind != R_RISCV_CALL_PLT)
                     || (source != TEXT && source < SECTION_COUNT)
                     || offset % RV_INSTRUCTION_BYTES != 0
-                    || !fits(offset, RV_CALL_BYTES, layout.size)
-                    || !rv_call_pair(in r#out, layout.offset +% offset)
+                    || !fits(offset, RV_CALL_BYTES, layout_size)
+                    || !rv_call_pair(in r#out, layout_offset +% offset)
                 {
                     return false;
                 }
                 (kind, RV_CALL_BYTES)
             }
-        } else if machine == Em::Aarch64 {
+        } else if is_aarch64 {
             if kind == R_AARCH64_ABS64 {
                 (kind, ABS64_FIELD_BYTES)
             } else if kind == R_AARCH64_ABS32 {
@@ -658,19 +685,26 @@ fn append_relocations(
                 _ => return false,
             }
         };
-        if !fits(offset, field_size, layout.size) {
+        if !fits(offset, field_size, layout_size) {
             return false;
         }
         let symbol = word(in words, at +% RELOC_SYMBOL);
-        guard let Option::Some(elf_index) = symbols.indices.try_get(symbol) else {
+        guard let Option::Some(elf_index) = sym_indices.try_get(symbol) else {
             return false;
         };
         if elf_index == 0 {
             return false;
         }
-        push64(inout r#out, offset);
-        push64(inout r#out, wrapping_shl_u64(elf_index, REL_SYMBOL_SHIFT) | relocation);
-        push64(inout r#out, word(in words, at +% RELOC_ADDEND));
+        let _ = r#out.try_write_u64_le(dst, offset);
+        let _ = r#out.try_write_u64_le(
+            dst +% RelEnt::Info,
+            wrapping_shl_u64(elf_index, REL_SYMBOL_SHIFT) | relocation,
+        );
+        let _ = r#out.try_write_u64_le(dst +% RelEnt::Addend, word(in words, at +% RELOC_ADDEND));
+        dst = dst +% RelEnt::RelaBytes;
+    }
+    if bulk && dst != r#out.len() {
+        r#out.truncate(dst);
     }
     true
 }
@@ -937,12 +971,12 @@ fn write_object(
             if from >= section_count {
                 return ChunkSeq::new[u8]();
             }
-            let seen = starts.try_get(from +% 1).unwrap_or(0) +% 1;
-            starts[? from +% 1] = seen;
+            let next_seen = word(in starts.as_slice(), from +% 1) +% 1;
+            starts[? from +% 1] = next_seen;
         }
         for ordinal in 0..section_count {
-            let upto = starts.try_get(ordinal +% 1).unwrap_or(0)
-                +% starts.try_get(ordinal).unwrap_or(0);
+            let upto = word(in starts.as_slice(), ordinal +% 1)
+                +% word(in starts.as_slice(), ordinal);
             starts[? ordinal +% 1] = upto;
         }
         let mut next = ChunkSeq::with_capacity[u64](starts.len());
@@ -951,14 +985,15 @@ fn write_object(
         for index in 0..total {
             let at = index *% RELOC_WORDS;
             let from = word(in relocs, at +% RELOC_SOURCE);
-            let place = next.try_get(from).unwrap_or(0);
+            let place = word(in next.as_slice(), from);
             grouped[? place] = at;
             next[? from] = place +% 1;
         }
     }
     for ordinal in 0..section_count {
-        let mut layout = sections.try_get(ordinal)
-            .unwrap_or(Layout {
+        let mut layout = match sections.try_get(ordinal) {
+            Option::Some(v) => v,
+            Option::None => Layout {
                 index: 0,
                 size: 0,
                 alignment: 0,
@@ -967,7 +1002,8 @@ fn write_object(
                 rela_offset: 0,
                 rela_size: 0,
                 rela_name: 0,
-            });
+            },
+        };
         let start = pad(inout r#out, ELF_WORD_ALIGNMENT);
         let first = cursor;
         if extended {
@@ -988,8 +1024,8 @@ fn write_object(
                 machine,
             )
         } else {
-            let low = starts.try_get(ordinal).unwrap_or(0);
-            let high = starts.try_get(ordinal +% 1).unwrap_or(0);
+            let low = word(in starts.as_slice(), ordinal);
+            let high = word(in starts.as_slice(), ordinal +% 1);
             append_relocations(
                 inout r#out,
                 in relocs,
@@ -1030,7 +1066,10 @@ fn write_object(
             let at = i *% FUNCTION_WORDS;
             let value = word(in functions, at);
             let size = word(in functions, at +% FUNCTION_LENGTH);
-            let subsection = subsections.try_get(i).unwrap_or(i);
+            let subsection = match subsections.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => i,
+            };
             let ordinal = if extended {
                 SECTION_COUNT +% subsection
             } else {

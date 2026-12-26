@@ -98,8 +98,21 @@ use super::{
     FOP_TRUNC,
     FOP_WIDEN_F32,
     FOP_WIDEN_F64,
+    FnScan,
     Gen,
     Ops,
+    SCAN_BOUND,
+    SCAN_BOUND_MULTI,
+    SCAN_EMPTY_KEY,
+    SCAN_HASH_MULT,
+    SCAN_HASH_SHIFT,
+    SCAN_LEND_IN,
+    SCAN_LEND_INOUT,
+    SCAN_MAX_VALS,
+    SCAN_READS_INOUT,
+    SCAN_TABLE_FACTOR,
+    SCAN_TABLE_MIN,
+    SCAN_USED,
     SHARED_CLONE,
     SHARED_COUNT,
     SHARED_FROM_RAW,
@@ -123,6 +136,7 @@ use super::box_drops::{
     releases_whole,
 };
 use super::fields::NODE_STR;
+use super::foreign::ForeignFacts;
 use super::handlers::{
     BIND_NAME,
     BIND_PATTERN,
@@ -133,13 +147,11 @@ use super::handlers::{
     HANDLER_BASE,
     HANDLER_HOME,
     block_params_at,
-    bound_once,
     closure_graph_of,
-    indirect_targets,
-    inner_env,
-    site_captures,
+    indirect_targets_scan,
+    inner_env_scan,
+    site_captures_scan,
     site_target,
-    static_function_in,
 };
 use super::refusals::{
     DROP_BIND,
@@ -3422,14 +3434,7 @@ impl Gen {
             let function_in = (pass == PASS_IN || pass == PASS_SINK)
                 && param_pass == pass
                 && self.ctx.types.node(param_def).kind == TyKind::Fn
-                && static_function_in(
-                    in self.program,
-                    in self.inline_by_name,
-                    in self.fn_by_name,
-                    self.fi,
-                    in self.fn_env,
-                    self.program.op(inc(at)),
-                )
+                && self.body_static_function(self.fi, in self.fn_env, self.program.op(inc(at)))
                     != 0;
             if function_in {
                 has_function = true;
@@ -3471,10 +3476,11 @@ impl Gen {
         }
         // The callee's graph sees the functions its call binds to its
         // parameters (`inner_env`), and its function values are tags.
-        let mut inner = inner_env(
+        let mut inner = inner_env_scan(
             in self.program,
             in self.inline_by_name,
             in self.fn_by_name,
+            in self.fn_scan,
             self.fi,
             in self.fn_env,
             self.site_inst,
@@ -3700,11 +3706,12 @@ impl Gen {
         // The closure's graph binds the functions its captures were bound to
         // (`native::graph_calls`'s capture environment).
         let base = self.handle_base;
-        let mut inner = site_captures(
+        let mut inner = site_captures_scan(
             in self.program,
             in self.ctx.names,
             in self.inline_by_name,
             in self.fn_by_name,
+            in self.fn_scan,
             self.fi,
             in self.fn_env,
             self.site_inst,
@@ -3738,7 +3745,7 @@ impl Gen {
             return false;
         }
         let name = self.program.op(i.a);
-        word_in(in self.taken_names, name) && bound_once(in self.program, f, name) == NONE64
+        word_in(in self.taken_names, name) && self.body_bound_once(f, name) == NONE64
     }
 
     // The function parameters of the `value_taking` function `h` heads.
@@ -3790,7 +3797,7 @@ impl Gen {
         if self.body_record_name(f, self.program.op(i.a)) {
             return true;
         }
-        let once = bound_once(in self.program, f, self.program.op(i.a));
+        let once = self.body_bound_once(f, self.program.op(i.a));
         once != NONE64 && once != v && self.record_field_value(in h, once)
     }
 
@@ -3799,7 +3806,7 @@ impl Gen {
     fn body_record_name(in self, f: FnRow, name: u64) -> bool {
         for k in 0..self.record_names.len() {
             if u64_at(in self.record_names, k) == name {
-                return bound_once(in self.program, f, name) == NONE64;
+                return self.body_bound_once(f, name) == NONE64;
             }
         }
         false
@@ -3865,14 +3872,7 @@ impl Gen {
 
     // Whether value `value` is a closure whose captures a struct cannot hold.
     fn unheld_closure(inout self, value: u64) -> bool {
-        let target = static_function_in(
-            in self.program,
-            in self.inline_by_name,
-            in self.fn_by_name,
-            self.fi,
-            in self.fn_env,
-            value,
-        );
+        let target = self.body_static_function(self.fi, in self.fn_env, value);
         if target < CLOSURE_TARGET {
             return false;
         }
@@ -3960,14 +3960,7 @@ impl Gen {
             if !self.function_typed(in h, value) || self.record_field_value(in h, value) {
                 continue;
             }
-            let target = static_function_in(
-                in self.program,
-                in self.inline_by_name,
-                in self.fn_by_name,
-                self.fi,
-                in self.fn_env,
-                value,
-            );
+            let target = self.body_static_function(self.fi, in self.fn_env, value);
             self.handle_base = base;
             let ok = self.body_stored_record(in h, value, inout builtin_calls, inout records);
             self.handle_base = first;
@@ -4177,14 +4170,7 @@ impl Gen {
         }
         records.push(k);
         records.push(v);
-        let target = static_function_in(
-            in self.program,
-            in self.inline_by_name,
-            in self.fn_by_name,
-            self.fi,
-            in self.fn_env,
-            value,
-        );
+        let target = self.body_static_function(self.fi, in self.fn_env, value);
         let outer_base = self.handle_base;
         self.handle_base = base;
         let ok = self.body_record(in h, value, false, inout builtin_calls, inout records);
@@ -4210,14 +4196,7 @@ impl Gen {
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> bool {
-        let target = static_function_in(
-            in self.program,
-            in self.inline_by_name,
-            in self.fn_by_name,
-            self.fi,
-            in self.fn_env,
-            v,
-        );
+        let target = self.body_static_function(self.fi, in self.fn_env, v);
         if target == 0 || self.nested_depth >= INLINE_CALL_DEPTH {
             return false;
         }
@@ -4443,10 +4422,11 @@ impl Gen {
     // Whether the instruction being planned is an indirect call of a closure
     // chosen at run time.
     fn chooses_closure(in self) -> bool {
-        !indirect_targets(
+        !indirect_targets_scan(
             in self.program,
             in self.inline_by_name,
             in self.fn_by_name,
+            in self.fn_scan,
             self.fi,
             in self.fn_env,
             self.site_inst,
@@ -4466,10 +4446,11 @@ impl Gen {
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
-        let targets = indirect_targets(
+        let targets = indirect_targets_scan(
             in self.program,
             in self.inline_by_name,
             in self.fn_by_name,
+            in self.fn_scan,
             self.fi,
             in self.fn_env,
             self.site_inst,
@@ -4533,16 +4514,8 @@ impl Gen {
         let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
         // A local bound once to a function reads as the local (its home's
         // word), not as the function's name (#6716).
-        bound_once(in self.program, self.program.function(self.fi), self.program.op(i.a)) == NONE64
-            && static_function_in(
-                in self.program,
-                in self.inline_by_name,
-                in self.fn_by_name,
-                self.fi,
-                in none,
-                widen_u64(i.dest),
-            )
-                != 0
+        self.body_bound_once(self.program.function(self.fi), self.program.op(i.a)) == NONE64
+            && self.body_static_function(self.fi, in none, widen_u64(i.dest)) != 0
     }
 
     // Foreign callback arguments can reach Place IR without a concrete type.
@@ -4823,6 +4796,9 @@ impl Gen {
         };
         let mut i = f.ha;
         let np = self.program.op(i);
+        h.params.reserve(np);
+        h.ppass.reserve(np);
+        h.pty.reserve(np);
         i = inc(i);
         for k in 0..np {
             h.params.push(self.program.op(i));
@@ -4854,6 +4830,7 @@ impl Gen {
         let nb = self.program.op(i);
         i = add(inc(i), nb *% 2);
         let nc = self.program.op(i);
+        h.capture_names.reserve(nc);
         for q in 0..nc {
             h.capture_names.push(self.program.op(add(inc(i), q)));
         }
@@ -4864,19 +4841,36 @@ impl Gen {
         if nb != 0 && !self.body_instantiated(inc(f.ha)) {
             h.plain = false;
         }
-        let nv = self.program.op(i);
+        let nv = u64_at(in self.program.ops, i);
         i = inc(i);
+        h.vid.reserve(nv);
+        h.vty.reserve(nv);
+        if nv != 0 {
+            let mut max_vid: u64 = 0;
+            let mut scan = i;
+            for _ in 0..nv {
+                let v = u64_at(in self.program.ops, scan);
+                if v > max_vid {
+                    max_vid = v;
+                }
+                scan = add(scan, 2);
+            }
+            h.index.resize(inc(max_vid), 0);
+        }
         for k in 0..nv {
-            set(inout h.index, self.program.op(i), inc(k));
-            h.vid.push(self.program.op(i));
-            h.vty.push(self.program.op(inc(i)));
+            let v = u64_at(in self.program.ops, i);
+            let _ = h.index.try_set(v, inc(k));
+            h.vid.push(v);
+            h.vty.push(u64_at(in self.program.ops, inc(i)));
             i = add(i, 2);
         }
-        let nl = self.program.op(i);
+        let nl = u64_at(in self.program.ops, i);
         i = inc(i);
+        h.lname.reserve(nl);
+        h.lty.reserve(nl);
         for k in 0..nl {
-            h.lname.push(self.program.op(i));
-            h.lty.push(self.program.op(inc(i)));
+            h.lname.push(u64_at(in self.program.ops, i));
+            h.lty.push(u64_at(in self.program.ops, inc(i)));
             i = add(i, 2);
         }
         h
@@ -10673,6 +10667,19 @@ impl Gen {
     // A value nothing uses is lent to no one: the inliner substitutes the
     // callee's `inout` parameter with the place and leaves its read dead.
     fn body_call_lends(in self, v: u64, pass: u64) -> bool {
+        if self.fn_scan.fi == self.fi && (pass == PASS_IN || pass == PASS_INOUT) {
+            let fl = if v < self.fn_scan.val_flags.len() {
+                u8_at(in self.fn_scan.val_flags, v)
+            } else {
+                0
+            };
+            let want = if pass == PASS_IN {
+                SCAN_LEND_IN
+            } else {
+                SCAN_LEND_INOUT
+            };
+            return (fl & want) != 0 || (fl & SCAN_USED) == 0;
+        }
         let f = self.program.function(self.fi);
         let mut used = false;
         for bi in 0..f.bc {
@@ -10781,6 +10788,13 @@ impl Gen {
 
     // Whether no instruction or terminator of the function uses value `v`.
     fn body_value_dead(in self, v: u64) -> bool {
+        if self.fn_scan.fi == self.fi {
+            let fl = match self.fn_scan.val_flags.try_get(v) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            return (fl & SCAN_USED) == 0;
+        }
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -10810,6 +10824,15 @@ impl Gen {
         }
         let f = self.program.function(self.fi);
         let v = widen_u64(i.dest);
+        if self.fn_scan.fi == self.fi {
+            let fl = match self.fn_scan.val_flags.try_get(v) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            if (fl & SCAN_USED) == 0 {
+                return false;
+            }
+        }
         let mut joined = false;
         for bi in 0..f.bc {
             let b = add(f.b0, bi);
@@ -13934,6 +13957,10 @@ impl Gen {
     // Whether a `Bind` of the current function destructures value `value`:
     // the scrutinee an `inout` read lends to a `match inout` (§4.3).
     fn body_bound(in self, value: u64) -> bool {
+        if self.fn_scan.fi == self.fi {
+            return value < self.fn_scan.val_flags.len()
+                && (u8_at(in self.fn_scan.val_flags, value) & SCAN_BOUND) != 0;
+        }
         let f = self.program.function(self.fi);
         for b in 0..f.bc {
             let block = self.program.block(add(f.b0, b));
@@ -13950,6 +13977,10 @@ impl Gen {
     // Whether value `value` of function `f` is an `inout` read (§4.3): what
     // the arms of a `match inout e` bind.
     fn body_reads_inout(in self, f: FnRow, value: u64) -> bool {
+        if self.fn_scan.fi == self.fi && self.fn_scan.b0 == f.b0 {
+            return value < self.fn_scan.val_flags.len()
+                && (u8_at(in self.fn_scan.val_flags, value) & SCAN_READS_INOUT) != 0;
+        }
         for b in 0..f.bc {
             let block = self.program.block(add(f.b0, b));
             for i in 0..block.ic {
@@ -15257,8 +15288,38 @@ impl Gen {
         true
     }
 
+    pub fn body_bound_once(in self, f: FnRow, name: u64) -> u64 {
+        if self.fn_scan.fi == self.fi && self.fn_scan.b0 == f.b0 && name != SCAN_EMPTY_KEY {
+            let mask = self.fn_scan.bound_mask;
+            let mut slot = wrapping_shr_u64(name *% SCAN_HASH_MULT, SCAN_HASH_SHIFT) & mask;
+            loop {
+                let k = u64_at(in self.fn_scan.bound_keys, slot);
+                if k == SCAN_EMPTY_KEY {
+                    return NONE64;
+                }
+                if k == name {
+                    let v = u64_at(in self.fn_scan.bound_vals, slot);
+                    return if v == SCAN_BOUND_MULTI {
+                        NONE64
+                    } else {
+                        v -% 1
+                    };
+                }
+                slot = inc(slot) & mask;
+            }
+        }
+        super::handlers::bound_once(in self.program, f, name)
+    }
+
     // The index in `f` of the instruction defining IR value `v`, or `NONE64`.
-    fn body_def_index(in self, f: FnRow, v: u64) -> u64 {
+    pub fn body_def_index(in self, f: FnRow, v: u64) -> u64 {
+        if self.fn_scan.fi == self.fi && self.fn_scan.b0 == f.b0 {
+            if v >= self.fn_scan.val_def.len() {
+                return NONE64;
+            }
+            let d = u64_at(in self.fn_scan.val_def, v);
+            return if d == 0 { NONE64 } else { d -% 1 };
+        }
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
@@ -15395,6 +15456,7 @@ impl Gen {
             self.why = why_of(stage, detail);
             return;
         }
+        prepare_fn_scan(inout self.fn_scan, in self.program, in self.foreign, fi);
         let taking = value_taking(
             in self.program,
             in self.ctx.names,
@@ -16105,6 +16167,206 @@ pub fn inline_site_in(in program: Program, in rows: ChunkSeq[u64], x: u64) -> u6
         return NONE64;
     }
     inline_callee_in(in rows, n32(program.op(i.a)))
+}
+
+fn fn_scan_or_flag(inout flags: ChunkSeq[u8], v: u64, bit: u8) {
+    if v < flags.len() {
+        let cur = u8_at(in flags, v);
+        let _ = flags.try_set(v, cur | bit);
+    }
+}
+
+pub fn prepare_fn_scan(
+    inout fn_scan: FnScan,
+    in program: Program,
+    in foreign: ForeignFacts,
+    fi: u64,
+) {
+    let handle_state_value: u64 = 1;
+    let f = program.function(fi);
+    let mut max_val: u64 = 0;
+    let mut bind_writes: u64 = 0;
+    let mut overflow = false;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for k in row.ta..add(row.ta, row.tn) {
+            if program.tag(k) == Tag::Value {
+                let v = program.op(k);
+                if v != widen_u64(NONE32) && v != SCAN_EMPTY_KEY {
+                    if v >= SCAN_MAX_VALS {
+                        overflow = true;
+                    } else if v > max_val {
+                        max_val = v;
+                    }
+                }
+            }
+        }
+        for ii in 0..row.ic {
+            let x = program.inst(add(row.i0, ii));
+            if x.dest != NONE32 {
+                let dv = widen_u64(x.dest);
+                if dv >= SCAN_MAX_VALS {
+                    overflow = true;
+                } else if dv > max_val {
+                    max_val = dv;
+                }
+            }
+            if x.op == Op::Bind {
+                let bv = program.op(x.a);
+                if bv != widen_u64(NONE32) && bv != SCAN_EMPTY_KEY {
+                    if bv >= SCAN_MAX_VALS {
+                        overflow = true;
+                    } else if bv > max_val {
+                        max_val = bv;
+                    }
+                }
+                if program.op(add(x.a, BIND_PATTERN)) == Pat::Bind {
+                    bind_writes = inc(bind_writes);
+                }
+            } else if x.op == Op::Write {
+                bind_writes = inc(bind_writes);
+            } else if x.op == Op::Call || x.op == Op::Indirect {
+                for k in 0..program.op(inc(x.a)) {
+                    let arg_at = add(add(x.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    let av = program.op(inc(arg_at));
+                    if av != widen_u64(NONE32) && av != SCAN_EMPTY_KEY {
+                        if av >= SCAN_MAX_VALS {
+                            overflow = true;
+                        } else if av > max_val {
+                            max_val = av;
+                        }
+                    }
+                }
+            }
+            let stateless_handle = x.op == Op::Handle && program.op(x.a) == 0;
+            for k in x.a..add(x.a, x.n) {
+                if stateless_handle && k == add(x.a, handle_state_value) {
+                    continue;
+                }
+                if program.tag(k) == Tag::Value {
+                    let v = program.op(k);
+                    if v != widen_u64(NONE32) && v != SCAN_EMPTY_KEY {
+                        if v >= SCAN_MAX_VALS {
+                            overflow = true;
+                        } else if v > max_val {
+                            max_val = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if overflow {
+        fn_scan.fi = SCAN_EMPTY_KEY;
+        return;
+    }
+    let vlen = inc(max_val);
+    fn_scan.val_flags.clear();
+    fn_scan.val_flags.resize(vlen, 0);
+    fn_scan.val_def.clear();
+    fn_scan.val_def.resize(vlen, 0);
+    let want_slots = bind_writes *% SCAN_TABLE_FACTOR;
+    let mut tsize = SCAN_TABLE_MIN;
+    while tsize < want_slots {
+        tsize = tsize *% 2;
+    }
+    let mask = tsize -% 1;
+    fn_scan.bound_keys.clear();
+    fn_scan.bound_keys.resize(tsize, SCAN_EMPTY_KEY);
+    fn_scan.bound_vals.clear();
+    fn_scan.bound_vals.resize(tsize, SCAN_BOUND_MULTI);
+    fn_scan.bound_mask = mask;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for k in row.ta..add(row.ta, row.tn) {
+            if program.tag(k) == Tag::Value {
+                fn_scan_or_flag(inout fn_scan.val_flags, program.op(k), SCAN_USED);
+            }
+        }
+        for ii in 0..row.ic {
+            let at = add(row.i0, ii);
+            let x = program.inst(at);
+            let dv = widen_u64(x.dest);
+            if x.dest != NONE32 && dv < vlen && u64_at(in fn_scan.val_def, dv) == 0 {
+                let _ = fn_scan.val_def.try_set(dv, inc(at));
+            }
+            let stateless_handle = x.op == Op::Handle && program.op(x.a) == 0;
+            for k in x.a..add(x.a, x.n) {
+                if stateless_handle && k == add(x.a, handle_state_value) {
+                    continue;
+                }
+                if program.tag(k) == Tag::Value {
+                    fn_scan_or_flag(inout fn_scan.val_flags, program.op(k), SCAN_USED);
+                }
+            }
+            if x.op == Op::Read && program.op(add(x.a, READ_PASS)) == PASS_INOUT {
+                if x.dest != NONE32 {
+                    fn_scan_or_flag(inout fn_scan.val_flags, dv, SCAN_READS_INOUT);
+                }
+            } else if x.op == Op::Bind {
+                let bv = program.op(x.a);
+                fn_scan_or_flag(inout fn_scan.val_flags, bv, SCAN_BOUND);
+                if program.op(add(x.a, BIND_PATTERN)) == Pat::Bind {
+                    fn_scan_bound_insert(
+                        inout fn_scan.bound_keys,
+                        inout fn_scan.bound_vals,
+                        mask,
+                        program.op(add(x.a, BIND_NAME)),
+                        inc(bv),
+                    );
+                }
+            } else if x.op == Op::Write {
+                fn_scan_bound_insert(
+                    inout fn_scan.bound_keys,
+                    inout fn_scan.bound_vals,
+                    mask,
+                    program.op(x.a),
+                    SCAN_BOUND_MULTI,
+                );
+            } else if x.op == Op::Indirect
+                || (x.op == Op::Call && foreign.row(n32(program.op(x.a))).is_none())
+            {
+                for k in 0..program.op(inc(x.a)) {
+                    let arg_at = add(add(x.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    let ap = program.op(arg_at);
+                    let av = program.op(inc(arg_at));
+                    if ap == PASS_IN {
+                        fn_scan_or_flag(inout fn_scan.val_flags, av, SCAN_LEND_IN);
+                    } else if ap == PASS_INOUT {
+                        fn_scan_or_flag(inout fn_scan.val_flags, av, SCAN_LEND_INOUT);
+                    }
+                }
+            }
+        }
+    }
+    fn_scan.fi = fi;
+    fn_scan.b0 = f.b0;
+}
+
+pub fn fn_scan_bound_insert(
+    inout keys: ChunkSeq[u64],
+    inout vals: ChunkSeq[u64],
+    mask: u64,
+    name: u64,
+    encoded: u64,
+) {
+    if name == SCAN_EMPTY_KEY {
+        return;
+    }
+    let mut slot = wrapping_shr_u64(name *% SCAN_HASH_MULT, SCAN_HASH_SHIFT) & mask;
+    loop {
+        let cur = u64_at(in keys, slot);
+        if cur == SCAN_EMPTY_KEY {
+            let _ = keys.try_set(slot, name);
+            let _ = vals.try_set(slot, encoded);
+            return;
+        }
+        if cur == name {
+            let _ = vals.try_set(slot, SCAN_BOUND_MULTI);
+            return;
+        }
+        slot = inc(slot) & mask;
+    }
 }
 
 test {

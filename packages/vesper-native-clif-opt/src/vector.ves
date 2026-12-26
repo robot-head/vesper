@@ -21,9 +21,10 @@ use @vesper/clif::codes::{
     TY_I64,
     TY_I64X2,
     TY_I8X16,
+    V_ALIAS,
 };
 use super::{layout_blocks, layout_insts};
-use super::branches::{block_insts, count_values_of, values_of};
+use super::branches::{block_insts_into, count_values_of, g64_at, resolve_in, values_into};
 
 // `registers` fuses at most this many rounds of copies.
 const MAX_FUSE_ROUNDS: u64 = 4;
@@ -88,66 +89,196 @@ fn escape(inout a.{escaped}: Addrs, slot: u32) {
 }
 
 fn slot_addresses(in f: Func) -> Addrs {
-    let mut a = Addrs {
-        slot: ChunkSeq::new[u32](),
-        off: ChunkSeq::new[u64](),
-        n: 0,
-        escaped: ChunkSeq::new[u8](),
-    };
-    a.slot.resize(f.nvalues(), NONE);
-    a.off.resize(f.nvalues(), 0);
-    a.escaped.resize(f.nslots(), 0);
+    let nv = f.nvalues();
+    let ns = f.nslots();
+    let mut slot_seq = ChunkSeq::with_capacity[u32](nv);
+    slot_seq.resize(nv, NONE);
+    let mut off_seq = ChunkSeq::with_capacity[u64](nv);
+    off_seq.resize(nv, 0);
+    let mut escaped_seq = ChunkSeq::with_capacity[u8](ns);
+    escaped_seq.resize(ns, 0);
+    let mut a = Addrs { slot: slot_seq, off: off_seq, n: 0, escaped: escaped_seq };
     let all = layout_insts(in f);
-    loop {
-        let before = a.n;
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
-            let op = f.op(inst);
-            if op == OP_STACK_ADDR {
-                let row = f.inst(w(inst));
-                addr_put(inout a, f.result(inst, 0), n32(row.imm), row.off);
-            } else if op == OP_IADD_IMM {
-                let arg = f.resolve(f.arg(inst, 0));
-                let slot = addr_slot(in a, arg);
-                if slot != NONE {
-                    let off = a.off.try_get(w(arg)).unwrap_or(0) +% f.inst(w(inst)).imm;
-                    addr_put(inout a, f.result(inst, 0), slot, off);
+    let all_s = all.as_slice();
+    let insts_s = f.insts.as_slice();
+    let args_s = f.args.as_slice();
+    let vals_s = f.vals.as_slice();
+    let dests_s = f.dests.as_slice();
+    let results_s = f.results.as_slice();
+    let mut iadd_insts = ChunkSeq::new[u32]();
+    for q in 0..all_s.len() {
+        let mut inst = NONE;
+        if let Option::Some(x) = all_s.try_get(q) {
+            inst = x;
+        }
+        let row = match insts_s.try_get(w(inst)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let op = row.op;
+        if op == OP_STACK_ADDR {
+            if row.rn != 0 {
+                if let Option::Some(res) = results_s.try_get(w(row.r0)) {
+                    addr_put(inout a, res, n32(row.imm), row.off);
                 }
             }
-        }
-        if a.n == before {
-            break;
+        } else if (row.eff & F_STACK_SLOT) != 0 {
+            escape(inout a, n32(row.imm));
+        } else if op == OP_IADD_IMM && row.an != 0 && row.rn != 0 {
+            let mut arg = NONE;
+            if let Option::Some(x) = args_s.try_get(w(row.a0)) {
+                arg = x;
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    arg = resolve_in(in vals_s, arg);
+                }
+            }
+            let slot = addr_slot(in a, arg);
+            if slot != NONE {
+                if let Option::Some(res) = results_s.try_get(w(row.r0)) {
+                    let mut base_off: u64 = 0;
+                    if let Option::Some(x) = a.off.try_get(w(arg)) {
+                        base_off = x;
+                    }
+                    addr_put(inout a, res, slot, base_off +% row.imm);
+                }
+            } else {
+                iadd_insts.push(inst);
+            }
         }
     }
-    for q in 0..all.len() {
-        let inst = u32_at(in all, q);
-        let op = f.op(inst);
-        let row = f.inst(w(inst));
-        if op == OP_STACK_ADDR {
+    if !iadd_insts.is_empty() && a.n != 0 {
+        loop {
+            let before = a.n;
+            let mut kept: u64 = 0;
+            for q in 0..iadd_insts.len() {
+                let mut inst = NONE;
+                if let Option::Some(x) = iadd_insts.try_get(q) {
+                    inst = x;
+                }
+                let row = match insts_s.try_get(w(inst)) {
+                    Option::Some(r) => r,
+                    Option::None => continue,
+                };
+                let mut arg = NONE;
+                if let Option::Some(x) = args_s.try_get(w(row.a0)) {
+                    arg = x;
+                }
+                if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                    if vd.kind == V_ALIAS && vd.a != NONE {
+                        arg = resolve_in(in vals_s, arg);
+                    }
+                }
+                let slot = addr_slot(in a, arg);
+                if slot != NONE {
+                    if let Option::Some(res) = results_s.try_get(w(row.r0)) {
+                        let mut base_off: u64 = 0;
+                        if let Option::Some(x) = a.off.try_get(w(arg)) {
+                            base_off = x;
+                        }
+                        addr_put(inout a, res, slot, base_off +% row.imm);
+                    }
+                } else {
+                    let _ = iadd_insts.try_set(kept, inst);
+                    kept = kept +% 1;
+                }
+            }
+            iadd_insts.truncate(kept);
+            if a.n == before || kept == 0 {
+                break;
+            }
+        }
+    }
+    if a.n == 0 {
+        return a;
+    }
+    for q in 0..all_s.len() {
+        let mut inst = NONE;
+        if let Option::Some(x) = all_s.try_get(q) {
+            inst = x;
+        }
+        let row = match insts_s.try_get(w(inst)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let op = row.op;
+        if op == OP_STACK_ADDR || op == OP_LOAD || (row.eff & F_STACK_SLOT) != 0 {
             continue;
         }
-        if op == OP_IADD_IMM && addr_slot(in a, f.resolve(f.arg(inst, 0))) != NONE {
-            continue;
-        }
-        if (row.eff & F_STACK_SLOT) != 0 {
-            escape(inout a, n32(row.imm));
-            continue;
-        }
-        if op == OP_LOAD {
-            continue;
+        if op == OP_IADD_IMM && row.an != 0 {
+            let mut arg = NONE;
+            if let Option::Some(x) = args_s.try_get(w(row.a0)) {
+                arg = x;
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    arg = resolve_in(in vals_s, arg);
+                }
+            }
+            if addr_slot(in a, arg) != NONE {
+                continue;
+            }
         }
         if op == OP_STORE {
-            let s = addr_slot(in a, f.resolve(f.arg(inst, STORE_VALUE_ARG)));
-            if s != NONE {
-                escape(inout a, s);
+            if row.an > STORE_VALUE_ARG {
+                let mut val = NONE;
+                if let Option::Some(x) = args_s.try_get(w(row.a0) +% STORE_VALUE_ARG) {
+                    val = x;
+                }
+                if let Option::Some(vd) = vals_s.try_get(w(val)) {
+                    if vd.kind == V_ALIAS && vd.a != NONE {
+                        val = resolve_in(in vals_s, val);
+                    }
+                }
+                let s = addr_slot(in a, val);
+                if s != NONE {
+                    escape(inout a, s);
+                }
             }
             continue;
         }
-        let vals = values_of(in f, inst);
-        for k in 0..vals.len() {
-            let s = addr_slot(in a, u32_at(in vals, k));
+        let a0 = w(row.a0);
+        for k in 0..w(row.an) {
+            let mut arg = NONE;
+            if let Option::Some(x) = args_s.try_get(a0 +% k) {
+                arg = x;
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    arg = resolve_in(in vals_s, arg);
+                }
+            }
+            let s = addr_slot(in a, arg);
             if s != NONE {
                 escape(inout a, s);
+            }
+        }
+        if row.dn != 0 {
+            let d0 = w(row.d0);
+            for d in 0..w(row.dn) {
+                let dst = match dests_s.try_get(d0 +% d) {
+                    Option::Some(x) => x,
+                    Option::None => continue,
+                };
+                let da0 = w(dst.a0);
+                for ai in 0..w(dst.an) {
+                    let mut arg = NONE;
+                    if let Option::Some(x) = args_s.try_get(da0 +% ai) {
+                        arg = x;
+                    }
+                    if arg != NONE {
+                        if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                            if vd.kind == V_ALIAS && vd.a != NONE {
+                                arg = resolve_in(in vals_s, arg);
+                            }
+                        }
+                        let s = addr_slot(in a, arg);
+                        if s != NONE {
+                            escape(inout a, s);
+                        }
+                    }
+                }
             }
         }
     }
@@ -190,7 +321,7 @@ fn access(in f: Func, inst: u32) -> Access {
 }
 
 fn aligned(in a: Addrs, base: u32, off: u64) -> bool {
-    let at = a.off.try_get(w(base)).unwrap_or(0) +% off;
+    let at = g64_at(in a.off.as_slice(), w(base), 0) +% off;
     (at & CHUNK_ALIGN_MASK) == 0
 }
 
@@ -243,17 +374,24 @@ fn is_word_load(x: Access) -> bool {
     x.ok && x.ty == TY_I64 && x.value == NONE
 }
 
+fn has_chunk_val(in f: Func) -> bool {
+    let vals = f.vals.as_slice();
+    for k in 0..vals.len() {
+        if let Option::Some(v) = vals.try_get(k) {
+            if is_chunk(v.ty) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // `fuse_words`: word pairs that move or zero 16 bytes of a vector slot
 // become one i8x16 access. Answers whether anything changed. The other side
 // of a copy can be any memory, an escaped slot included: a vector slot never
 // escapes, so no other address reaches it. A pair left as two words would make
 // the 16-byte load of the vector slot wait for both stores to retire.
-fn fuse_words(inout f: Func) -> bool {
-    let a = slot_addresses(in f);
-    let vectors = vector_slots(in f, in a);
-    if !any_set(in vectors) {
-        return false;
-    }
+fn fuse_words_with(inout f: Func, in a: Addrs, in vectors: ChunkSeq[u8]) -> bool {
     let mut uses = ChunkSeq::new[u32]();
     uses.resize(f.nvalues(), 0);
     let all = layout_insts(in f);
@@ -263,8 +401,9 @@ fn fuse_words(inout f: Func) -> bool {
     let none_dests = ChunkSeq::new[u32]();
     let mut changed = false;
     let blocks = layout_blocks(in f);
+    let mut body = ChunkSeq::new[u32]();
     for bq in 0..blocks.len() {
-        let body = block_insts(in f, u32_at(in blocks, bq));
+        block_insts_into(in f, u32_at(in blocks, bq), inout body);
         let n = body.len();
         let mut i: u64 = 0;
         loop {
@@ -368,16 +507,12 @@ fn fuse_words(inout f: Func) -> bool {
 
 // `retype_vector_accesses`: every 128-bit access of a vector slot at
 // i8x16, a register bitcast away from its lane type.
-fn retype_vector_accesses(inout f: Func) {
-    let a = slot_addresses(in f);
-    let vectors = vector_slots(in f, in a);
-    if !any_set(in vectors) {
-        return;
-    }
+fn retype_vector_accesses_with(inout f: Func, in a: Addrs, in vectors: ChunkSeq[u8]) {
     let none_dests = ChunkSeq::new[u32]();
     let blocks = layout_blocks(in f);
+    let mut body = ChunkSeq::new[u32]();
     for bq in 0..blocks.len() {
-        let body = block_insts(in f, u32_at(in blocks, bq));
+        block_insts_into(in f, u32_at(in blocks, bq), inout body);
         for k in 0..body.len() {
             let inst = u32_at(in body, k);
             let x = access(in f, inst);
@@ -425,10 +560,23 @@ fn retype_vector_accesses(inout f: Func) {
 
 // `vector_registers`.
 pub fn vector_registers(inout f: Func) {
+    if f.nslots() == 0 || !has_chunk_val(in f) {
+        return;
+    }
     for _ in 0..MAX_FUSE_ROUNDS {
-        if !fuse_words(inout f) {
-            break;
+        let a = slot_addresses(in f);
+        let vectors = vector_slots(in f, in a);
+        if !any_set(in vectors) {
+            return;
+        }
+        if !fuse_words_with(inout f, in a, in vectors) {
+            retype_vector_accesses_with(inout f, in a, in vectors);
+            return;
         }
     }
-    retype_vector_accesses(inout f);
+    let a = slot_addresses(in f);
+    let vectors = vector_slots(in f, in a);
+    if any_set(in vectors) {
+        retype_vector_accesses_with(inout f, in a, in vectors);
+    }
 }

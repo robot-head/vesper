@@ -5,7 +5,7 @@
 
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyPass, Types};
+use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::util::{
     WorkVectors,
     return_vector,
@@ -16,7 +16,14 @@ use @vesper/check-data::util::{
 };
 use @vesper/place-ir::{InstRow, Program, put_program, read_program};
 use @vesper/place-ir::codes::{Op, Tag};
-use self::encode::{POOL_GUARD, TypeCache, TypeSymbols, encode_fun, type_cache};
+use self::encode::{
+    POOL_GUARD,
+    TypeCache,
+    TypeSymbols,
+    build_fun_direct,
+    build_fun_direct_into,
+    type_cache,
+};
 use self::fun::{
     ACCESS_BITS,
     ACCESS_BLOCK_SHIFT,
@@ -24,27 +31,28 @@ use self::fun::{
     ACCESS_MASK,
     Fun,
     add,
+    fun_empty,
     inc,
     insert,
     n32,
-    read_fun,
     u32_at,
     u64_at,
     u8_at,
     w,
 };
-use self::hoists::{HOIST_NONE, entry_view_rows};
+use self::graph::{graph, no_cut};
+use self::hoists::{HOIST_NONE, entry_view_rows, entry_view_rows_with};
 use self::plans::{
     BoundRow,
     CountedPlan,
     Lin,
     LoopPlan,
     compared_list,
-    counted_plan,
-    dominated_list,
+    counted_plan_with_graph,
+    dominated_list_with_graph,
     fail_lin,
-    next_loop,
-    order_list,
+    next_loop_with_graph,
+    order_list_with_graph,
 };
 use self::rewrite::{
     Convert,
@@ -74,12 +82,11 @@ fn fun_of(
     in p: Program,
     inout t: Types,
     in names: Names,
-    inout cx.{tc.flags}: Ctx2,
+    inout cx.{tc.flags, tc.pool_classes, tc.sym_map}: Ctx2,
     symbols: TypeSymbols,
     fi: u64,
 ) -> Fun {
-    let bytes = encode_fun(in p, inout t, in names, inout cx.tc, symbols, fi);
-    read_fun(in bytes.as_slice())
+    build_fun_direct(in p, inout t, in names, inout cx.tc, symbols, fi)
 }
 
 // The program symbol of `Fun` name `s`.
@@ -570,13 +577,28 @@ fn hoist_one(
     fi: u64,
     inout edited: ChunkSeq[u64],
 ) -> u64 {
-    if !has_access(in p, in names, fi) {
+    let mut f = fun_empty();
+    let mut work = work_vectors();
+    hoist_one_with(inout p, inout t, inout names, inout cx, fi, inout edited, inout f, inout work)
+}
+
+fn hoist_one_with(
+    inout p: Program,
+    inout t: Types,
+    inout names: Names,
+    inout cx: Ctx2,
+    fi: u64,
+    inout edited: ChunkSeq[u64],
+    inout f: Fun,
+    inout work.{bytes, ids, words}: WorkVectors,
+) -> u64 {
+    if !has_access(in p, in names, inout cx.tc, fi) {
         return 0;
     }
-    // The function is encoded afresh only after a rewrite changed it.
+    // The function is built afresh (and graph recomputed) only after a rewrite changed it.
     let symbols = cx.tc.symbols;
-    let mut f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
-    let mut work = work_vectors();
+    build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
+    let mut g = graph(in f, in no_cut());
     let compared = compared_list(in f);
     if compared.len() > 0 {
         let mut at = take_vector[u64](inout work.words);
@@ -588,10 +610,11 @@ fn hoist_one(
             );
         }
         make_unchecked(inout p, in names, fi, in at, inout edited);
-        f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
+        build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
+        g = graph(in f, in no_cut());
         return_vector[u64](inout work.words, sink at);
     }
-    let ord = order_list(inout work, in f);
+    let ord = order_list_with_graph(inout work, in f, in g);
     let mut versioned: u64 = 0;
     for j in 0..ord.hs.len() {
         f.header = u32_at(in ord.hs, j);
@@ -601,11 +624,12 @@ fn hoist_one(
         for q in 0..u64_at(in ord.en, j) {
             f.enclosing.push(u32_at(in ord.encl, add(e0, q)));
         }
-        let plan = counted_plan(inout work, in f);
+        let plan = counted_plan_with_graph(inout work, in f, in g);
         if plan.ok {
             clone_loop(inout work, inout p, in names, in cx, fi, in f, in plan);
             versioned = inc(versioned);
-            f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
+            build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
+            g = graph(in f, in no_cut());
         }
     }
     f.header = 0;
@@ -614,7 +638,7 @@ fn hoist_one(
     // Compared loops, one at a time.
     let mut tried = take_vector[u32](inout work.ids);
     loop {
-        let lp = next_loop(inout work, in f, inout tried);
+        let lp = next_loop_with_graph(inout work, in f, in g, inout tried);
         if !lp.ok {
             break;
         }
@@ -624,9 +648,10 @@ fn hoist_one(
             let new = insert(inout tried, n32(b));
         }
         versioned = inc(versioned);
-        f = fun_of(in p, inout t, in names, inout cx, symbols, fi);
+        build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
+        g = graph(in f, in no_cut());
     }
-    let dominated = dominated_list(inout work, in f);
+    let dominated = dominated_list_with_graph(inout work, in f, in g);
     if dominated.len() > 0 {
         make_unchecked(inout p, in names, fi, in dominated, inout edited);
     }
@@ -759,12 +784,12 @@ pub fn hoist_until(
     };
     let mut versioned: u64 = 0;
     let n = p.fn_count();
-    if stage2_heap_mark() != 0 {
-        cx.tc.prepare(c.types.size());
-    }
+    cx.tc.prepare(c.types.size(), c.names.len(), p.pool.len());
     // Below every mark, so that a visit's list and rows outlive the reset.
     let mut room = TableEnds { fns: 0, blocks: 0, insts: 0, words: 0, others: 0 };
     let mut edited: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](EDITED_ROOM);
+    let mut reusable_fun = fun_empty();
+    let mut reusable_work = work_vectors();
     for fi in from..n {
         if stage2_heap_mark() != 0 && room_low(in p, room) {
             room = reserve_tables(inout p);
@@ -776,7 +801,20 @@ pub fn hoist_until(
         let names = c.names.len();
         let cached = cx.tc.entries();
         edited.clear();
-        let count = hoist_one(inout p, inout c.types, inout c.names, inout cx, fi, inout edited);
+        let count = if mark == 0 {
+            hoist_one_with(
+                inout p,
+                inout c.types,
+                inout c.names,
+                inout cx,
+                fi,
+                inout edited,
+                inout reusable_fun,
+                inout reusable_work,
+            )
+        } else {
+            hoist_one(inout p, inout c.types, inout c.names, inout cx, fi, inout edited)
+        };
         versioned = add(versioned, count);
         // What a visit writes to the program are new rows, its function's
         // row and the instructions in `edited`. While the tables hold the
@@ -812,13 +850,99 @@ pub fn hoist_until(
 }
 
 // The slice parameters graph `fi` of `p` reads once at entry
-// (`entry_view_rows`), after a first word: 1 when every hoist of the graph
-// is one, else 0 and then why not (`HOIST_*`).
-pub fn entry_views(in p: Program, inout t: Types, in names: Names, fi: u64) -> ChunkSeq[u64] {
-    let mut tc = type_cache(in names, in t);
-    let bytes = encode_fun(in p, inout t, in names, inout tc, tc.symbols, fi);
-    let f = read_fun(in bytes.as_slice());
+// (`entry_view_rows`), reusing the caller's `TypeCache`.
+pub fn entry_views_cached_into(
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    inout tc.{flags, pool_classes, sym_map}: TypeCache,
+    symbols: TypeSymbols,
+    fi: u64,
+    inout f: Fun,
+    inout work.{bytes, ids, words}: WorkVectors,
+    inout r#out: ChunkSeq[u64],
+) {
+    r#out.clear();
+    let fr = p.function(fi);
+    let mut has_view_read = false;
+    let mut has_seq = false;
+    for b in fr.b0..add(fr.b0, fr.bc) {
+        let blk = p.block(b);
+        for k in blk.i0..add(blk.i0, blk.ic) {
+            let inst = p.inst(k);
+            if inst.op == Op::Seq {
+                has_seq = true;
+            } else if !has_view_read && inst.op == Op::Read {
+                let tn = t.node(inst.ty);
+                if tn.kind == TyKind::Named
+                    && tn.n == 1
+                    && (tn.name == symbols.s_seq || tn.name == symbols.s_slice)
+                {
+                    has_view_read = true;
+                }
+            }
+            if has_view_read && has_seq {
+                break;
+            }
+        }
+        if has_view_read && has_seq {
+            break;
+        }
+    }
+    if !has_view_read || !has_seq {
+        r#out.push(1);
+        return;
+    }
+    build_fun_direct_into(inout f, in p, inout t, in names, inout tc, symbols, fi);
+    r#out.push(1);
+    let why = entry_view_rows_with(inout work, in f, inout r#out);
+    if why != HOIST_NONE {
+        r#out.clear();
+        r#out.push(0);
+        r#out.push(why);
+    }
+}
+
+pub fn entry_views_cached(
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    inout tc.{flags, pool_classes, sym_map}: TypeCache,
+    symbols: TypeSymbols,
+    fi: u64,
+) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
+    let fr = p.function(fi);
+    let mut has_view_read = false;
+    let mut has_seq = false;
+    for b in fr.b0..add(fr.b0, fr.bc) {
+        let blk = p.block(b);
+        for k in blk.i0..add(blk.i0, blk.ic) {
+            let inst = p.inst(k);
+            if inst.op == Op::Seq {
+                has_seq = true;
+            } else if !has_view_read && inst.op == Op::Read {
+                let tn = t.node(inst.ty);
+                if tn.kind == TyKind::Named
+                    && tn.n == 1
+                    && (tn.name == symbols.s_seq || tn.name == symbols.s_slice)
+                {
+                    has_view_read = true;
+                }
+            }
+            if has_view_read && has_seq {
+                break;
+            }
+        }
+        if has_view_read && has_seq {
+            break;
+        }
+    }
+    if !has_view_read || !has_seq {
+        r#out.push(1);
+        return r#out;
+    }
+    let f = build_fun_direct(in p, inout t, in names, inout tc, symbols, fi);
     r#out.push(1);
     let why = entry_view_rows(in f, inout r#out);
     if why != HOIST_NONE {
@@ -827,4 +951,13 @@ pub fn entry_views(in p: Program, inout t: Types, in names: Names, fi: u64) -> C
         r#out.push(why);
     }
     r#out
+}
+
+// The slice parameters graph `fi` of `p` reads once at entry
+// (`entry_view_rows`), after a first word: 1 when every hoist of the graph
+// is one, else 0 and then why not (`HOIST_*`).
+pub fn entry_views(in p: Program, inout t: Types, in names: Names, fi: u64) -> ChunkSeq[u64] {
+    let mut tc = type_cache(in names, in t);
+    let symbols = tc.symbols;
+    entry_views_cached(in p, inout t, in names, inout tc, symbols, fi)
 }

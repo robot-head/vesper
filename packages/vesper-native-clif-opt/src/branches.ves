@@ -7,8 +7,8 @@
 // instruction order, as Cranelift's `pred_iter` gives them, and the
 // dominator tree's postorder follows `DominatorTree::compute`.
 
-use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_row};
-use @vesper/clif::{Func, inc, n32, u32_at, u64_at, w};
+use @vesper-std/sugar::guard;
+use @vesper/clif::{Blk, Dst, Func, Ins, Val, inc, n32, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     CC_EQ,
     CC_NE,
@@ -40,6 +40,7 @@ use @vesper/clif::codes::{
     TY_I32,
     TY_I8,
     TY_OTHER,
+    V_ALIAS,
 };
 use super::{
     Konst,
@@ -48,6 +49,7 @@ use super::{
     layout_insts,
     low_bits,
     none,
+    params_into,
     params_of,
     remove_unreachable,
     some,
@@ -84,41 +86,175 @@ const BRIF_DESTS: u64 = 2;
 // The arguments of a `select`: condition, then, else.
 const SELECT_THEN_ARG: u64 = 1;
 const SELECT_ELSE_ARG: u64 = 2;
+const SHELL_HALVE: u64 = 2;
 
 // ----- shared helpers ------------------------------------------------------
+
+pub fn g8_at(in s: Slice[u8], i: u64, default: u8) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}
+
+pub fn g32_at(in s: Slice[u32], i: u64, default: u32) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}
+
+pub fn g64_at(in s: Slice[u64], i: u64, default: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}
+
+fn resolve_from(in vals: Slice[Val], first_a: u32) -> u32 {
+    let mut v = first_a;
+    for _ in 0..vals.len() {
+        let x = match vals.try_get(widen_u64(v)) {
+            Option::Some(row) => row,
+            Option::None => return v,
+        };
+        if x.kind != V_ALIAS || x.a == NONE {
+            return v;
+        }
+        v = x.a;
+    }
+    v
+}
+
+pub fn resolve_in(in vals: Slice[Val], v0: u32) -> u32 {
+    let idx = widen_u64(v0);
+    if idx >= vals.len() {
+        return v0;
+    }
+    let first = match vals.try_get(idx) {
+        Option::Some(x) => x,
+        Option::None => return v0,
+    };
+    if first.kind != V_ALIAS || first.a == NONE {
+        return v0;
+    }
+    resolve_from(in vals, first.a)
+}
+
+// Writes `values_of` of `i` into `r#out` after clearing it.
+pub fn values_into(in f: Func, i: u32, inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
+    guard let Option::Some(row) = f.insts.try_get(widen_u64(i)) else {
+        return;
+    };
+    if row.an == 0 && row.dn == 0 {
+        return;
+    }
+    let args_s = f.args.as_slice();
+    let vals_s = f.vals.as_slice();
+    let a0 = widen_u64(row.a0);
+    for k in 0..widen_u64(row.an) {
+        let mut arg = NONE;
+        if let Option::Some(a) = args_s.try_get(a0 +% k) {
+            arg = a;
+        }
+        let mut rv = arg;
+        if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+            if vd.kind == V_ALIAS && vd.a != NONE {
+                rv = resolve_from(in vals_s, vd.a);
+            }
+        }
+        r#out.push(rv);
+    }
+    if row.dn != 0 {
+        let dests_s = f.dests.as_slice();
+        let d0 = widen_u64(row.d0);
+        for d in 0..widen_u64(row.dn) {
+            let dst = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            let da0 = widen_u64(dst.a0);
+            for a in 0..widen_u64(dst.an) {
+                let mut arg = NONE;
+                if let Option::Some(x) = args_s.try_get(da0 +% a) {
+                    arg = x;
+                }
+                if arg != NONE {
+                    let mut rv = arg;
+                    if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+                        if vd.kind == V_ALIAS && vd.a != NONE {
+                            rv = resolve_from(in vals_s, vd.a);
+                        }
+                    }
+                    r#out.push(rv);
+                }
+            }
+        }
+    }
+}
 
 // `values_of`: the arguments of `i`, then every value argument of each of
 // its destinations, all resolved.
 pub fn values_of(in f: Func, i: u32) -> ChunkSeq[u32] {
     let mut r#out = ChunkSeq::new[u32]();
-    for k in 0..f.nargs(i) {
-        r#out.push(f.resolve(f.arg(i, k)));
-    }
-    for d in 0..f.ndests(i) {
-        for a in 0..f.dest_nargs(i, d) {
-            let v = f.dest_arg(i, d, a);
-            if v != NONE {
-                r#out.push(f.resolve(v));
-            }
-        }
-    }
+    values_into(in f, i, inout r#out);
     r#out
 }
 
-// Counts the `values_of` of `i` into `uses` without building the list: a
-// function with millions of instructions made a list (and its garbage, which
-// the heap never frees) for each of them on every pass.
+// Counts the `values_of` of `i` into `uses` without building the list.
 pub fn count_values_of(in f: Func, i: u32, inout uses: ChunkSeq[u32]) {
-    for k in 0..f.nargs(i) {
-        let v = w(f.resolve(f.arg(i, k)));
-        let ok = uses.try_set(v, uses.try_get(v).unwrap_or(0) +% 1);
+    guard let Option::Some(row) = f.insts.try_get(widen_u64(i)) else {
+        return;
+    };
+    if row.an == 0 && row.dn == 0 {
+        return;
     }
-    for d in 0..f.ndests(i) {
-        for a in 0..f.dest_nargs(i, d) {
-            let arg = f.dest_arg(i, d, a);
-            if arg != NONE {
-                let v = w(f.resolve(arg));
-                let ok = uses.try_set(v, uses.try_get(v).unwrap_or(0) +% 1);
+    let args_s = f.args.as_slice();
+    let vals_s = f.vals.as_slice();
+    let a0 = widen_u64(row.a0);
+    for k in 0..widen_u64(row.an) {
+        let mut arg = NONE;
+        if let Option::Some(a) = args_s.try_get(a0 +% k) {
+            arg = a;
+        }
+        let mut rv = arg;
+        if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+            if vd.kind == V_ALIAS && vd.a != NONE {
+                rv = resolve_from(in vals_s, vd.a);
+            }
+        }
+        let v = widen_u64(rv);
+        if let Option::Some(prev) = uses.try_get(v) {
+            let _ = uses.try_set(v, prev +% 1);
+        }
+    }
+    if row.dn != 0 {
+        let dests_s = f.dests.as_slice();
+        let d0 = widen_u64(row.d0);
+        for d in 0..widen_u64(row.dn) {
+            let dst = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            let da0 = widen_u64(dst.a0);
+            for a in 0..widen_u64(dst.an) {
+                let mut arg = NONE;
+                if let Option::Some(x) = args_s.try_get(da0 +% a) {
+                    arg = x;
+                }
+                if arg != NONE {
+                    let mut rv = arg;
+                    if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+                        if vd.kind == V_ALIAS && vd.a != NONE {
+                            rv = resolve_from(in vals_s, vd.a);
+                        }
+                    }
+                    let v = widen_u64(rv);
+                    if let Option::Some(prev) = uses.try_get(v) {
+                        let _ = uses.try_set(v, prev +% 1);
+                    }
+                }
             }
         }
     }
@@ -126,34 +262,150 @@ pub fn count_values_of(in f: Func, i: u32, inout uses: ChunkSeq[u32]) {
 
 // `count_values_of` into a table of u64 counts.
 pub fn count_values_of_u64(in f: Func, i: u32, inout uses: ChunkSeq[u64]) {
-    for k in 0..f.nargs(i) {
-        let v = w(f.resolve(f.arg(i, k)));
-        let ok = uses.try_set(v, uses.try_get(v).unwrap_or(0) +% 1);
+    guard let Option::Some(row) = f.insts.try_get(widen_u64(i)) else {
+        return;
+    };
+    if row.an == 0 && row.dn == 0 {
+        return;
     }
-    for d in 0..f.ndests(i) {
-        for a in 0..f.dest_nargs(i, d) {
-            let arg = f.dest_arg(i, d, a);
-            if arg != NONE {
-                let v = w(f.resolve(arg));
-                let ok = uses.try_set(v, uses.try_get(v).unwrap_or(0) +% 1);
+    let args_s = f.args.as_slice();
+    let vals_s = f.vals.as_slice();
+    let a0 = widen_u64(row.a0);
+    for k in 0..widen_u64(row.an) {
+        let mut arg = NONE;
+        if let Option::Some(a) = args_s.try_get(a0 +% k) {
+            arg = a;
+        }
+        let mut rv = arg;
+        if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+            if vd.kind == V_ALIAS && vd.a != NONE {
+                rv = resolve_from(in vals_s, vd.a);
             }
         }
+        let v = widen_u64(rv);
+        if let Option::Some(prev) = uses.try_get(v) {
+            let _ = uses.try_set(v, prev +% 1);
+        }
+    }
+    if row.dn != 0 {
+        let dests_s = f.dests.as_slice();
+        let d0 = widen_u64(row.d0);
+        for d in 0..widen_u64(row.dn) {
+            let dst = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            let da0 = widen_u64(dst.a0);
+            for a in 0..widen_u64(dst.an) {
+                let mut arg = NONE;
+                if let Option::Some(x) = args_s.try_get(da0 +% a) {
+                    arg = x;
+                }
+                if arg != NONE {
+                    let mut rv = arg;
+                    if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+                        if vd.kind == V_ALIAS && vd.a != NONE {
+                            rv = resolve_from(in vals_s, vd.a);
+                        }
+                    }
+                    let v = widen_u64(rv);
+                    if let Option::Some(prev) = uses.try_get(v) {
+                        let _ = uses.try_set(v, prev +% 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// How often each value is used by an instruction in the layout, reusing `uses`.
+pub fn use_counts_into(in f: Func, inout uses: ChunkSeq[u32]) {
+    let nv = f.nvalues();
+    uses.clear();
+    uses.resize(nv, 0);
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let args_s = f.args.as_slice();
+    let dests_s = f.dests.as_slice();
+    let vals_s = f.vals.as_slice();
+    let mut b = f.lfirst;
+    loop {
+        if b == NONE {
+            break;
+        }
+        let blk = match blks_s.try_get(widen_u64(b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        let mut i = blk.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            let row = match insts_s.try_get(widen_u64(i)) {
+                Option::Some(r) => r,
+                Option::None => break,
+            };
+            let a0 = widen_u64(row.a0);
+            for k in 0..widen_u64(row.an) {
+                let mut arg = NONE;
+                if let Option::Some(a) = args_s.try_get(a0 +% k) {
+                    arg = a;
+                }
+                let mut rv = arg;
+                if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+                    if vd.kind == V_ALIAS && vd.a != NONE {
+                        rv = resolve_from(in vals_s, vd.a);
+                    }
+                }
+                let v = widen_u64(rv);
+                if let Option::Some(prev) = uses.try_get(v) {
+                    let _ = uses.try_set(v, prev +% 1);
+                }
+            }
+            if row.dn != 0 {
+                let d0 = widen_u64(row.d0);
+                for d in 0..widen_u64(row.dn) {
+                    let dst = match dests_s.try_get(d0 +% d) {
+                        Option::Some(x) => x,
+                        Option::None => continue,
+                    };
+                    let da0 = widen_u64(dst.a0);
+                    for a in 0..widen_u64(dst.an) {
+                        let mut arg = NONE;
+                        if let Option::Some(x) = args_s.try_get(da0 +% a) {
+                            arg = x;
+                        }
+                        if arg != NONE {
+                            let mut rv = arg;
+                            if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+                                if vd.kind == V_ALIAS && vd.a != NONE {
+                                    rv = resolve_from(in vals_s, vd.a);
+                                }
+                            }
+                            let v = widen_u64(rv);
+                            if let Option::Some(prev) = uses.try_get(v) {
+                                let _ = uses.try_set(v, prev +% 1);
+                            }
+                        }
+                    }
+                }
+            }
+            i = row.next;
+        }
+        b = blk.next;
     }
 }
 
 // How often each value is used by an instruction in the layout.
 pub fn use_counts(in f: Func) -> ChunkSeq[u32] {
     let mut uses = ChunkSeq::new[u32]();
-    uses.resize(f.nvalues(), 0);
-    let all = layout_insts(in f);
-    for k in 0..all.len() {
-        count_values_of(in f, u32_at(in all, k), inout uses);
-    }
+    use_counts_into(in f, inout uses);
     uses
 }
 
 pub fn use_count(in uses: ChunkSeq[u32], v: u32) -> u32 {
-    uses.try_get(w(v)).unwrap_or(0)
+    g32_at(in uses.as_slice(), w(v), 0)
 }
 
 pub fn contains(in s: ChunkSeq[u32], x: u32) -> bool {
@@ -177,105 +429,216 @@ fn dest_args(in f: Func, i: u32, k: u64) -> ChunkSeq[u32] {
 
 // The block of an instruction in the layout, or NONE.
 fn inst_block(in f: Func, i: u32) -> u32 {
-    f.inst(w(i)).block
+    match f.insts.try_get(w(i)) {
+        Option::Some(r) => r.block,
+        Option::None => NONE,
+    }
 }
+
+const CFG_EDGES_PER_TERM: u64 = 2;
 
 // `ControlFlowGraph`: the predecessors of block `b` are the branches
 // `inst[at[b]..at[b + 1]]`, each once, in instruction number order.
 pub struct Cfg {
     at: ChunkSeq[u64],
     inst: ChunkSeq[u32],
+    pred_blk: ChunkSeq[u32],
 }
 
-// Whether destination `d` of `i` is the first of `i`'s destinations at
-// its block (an instruction is one predecessor of a block however many of
-// its destinations go there).
-fn first_dest_at(in f: Func, i: u32, d: u64) -> bool {
-    let b = f.dest_block(i, d);
+fn first_dest_in(in dests_s: Slice[Dst], d0: u64, d: u64, b: u32) -> bool {
     for e in 0..d {
-        if f.dest_block(i, e) == b {
+        let prev = match dests_s.try_get(d0 +% e) {
+            Option::Some(x) => x.block,
+            Option::None => NONE,
+        };
+        if prev == b {
             return false;
         }
     }
     true
 }
 
-// Marks (TERMINATOR) each instruction that is the last of the placed block
-// it belongs to, indexed by instruction number, found from the blocks. The
-// per-instruction test this replaces copied three table rows for every
-// instruction, and `cfg_of` runs once per optimizer step.
-const TERMINATOR: u8 = 1;
+fn sort_u32(inout s: ChunkSeq[u32]) {
+    let n = s.len();
+    let mut gap = n / SHELL_HALVE;
+    while gap > 0 {
+        for i in gap..n {
+            let v = u32_at(in s, i);
+            let mut j = i;
+            while j >= gap {
+                let prev = u32_at(in s, j -% gap);
+                if prev <= v {
+                    break;
+                }
+                let ok = s.try_set(j, prev);
+                j = j -% gap;
+            }
+            let ok2 = s.try_set(j, v);
+        }
+        gap = gap / SHELL_HALVE;
+    }
+}
 
-fn layout_terminators(in f: Func) -> ChunkSeq[u8] {
+// Distinct predecessor branch count per block, without sorting or CSR arrays.
+pub fn pred_counts_of(in f: Func) -> ChunkSeq[u32] {
+    let nb = f.nblocks();
     let ni = f.ninsts();
-    let mut marks = ChunkSeq::new[u8]();
-    marks.resize(ni, 0);
-    for b0 in 0..f.nblocks() {
-        let b = n32(b0);
-        if !f.blk(b0).placed {
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    let mut counts = ChunkSeq::with_capacity[u32](nb);
+    counts.resize(nb, 0);
+    for b0 in 0..nb {
+        let blk = match blks_s.try_get(b0) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if !blk.placed || blk.last == NONE || widen_u64(blk.last) >= ni {
             continue;
         }
-        let t = f.last_inst(b);
-        if t != NONE && w(t) < ni && inst_block(in f, t) == b {
-            let ok = marks.try_set(w(t), TERMINATOR);
+        let row = match insts_s.try_get(widen_u64(blk.last)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if row.block == n32(b0) && row.dn != 0 {
+            let d0 = widen_u64(row.d0);
+            for d in 0..widen_u64(row.dn) {
+                let b = match dests_s.try_get(d0 +% d) {
+                    Option::Some(x) => x.block,
+                    Option::None => continue,
+                };
+                if d == 0 || first_dest_in(in dests_s, d0, d, b) {
+                    if let Option::Some(prev) = counts.try_get(widen_u64(b)) {
+                        let _ = counts.try_set(widen_u64(b), prev +% 1);
+                    }
+                }
+            }
         }
     }
-    marks
+    counts
 }
 
 pub fn cfg_of(in f: Func) -> Cfg {
     let nb = f.nblocks();
     let ni = f.ninsts();
-    let terminators = layout_terminators(in f);
-    let mut at = ChunkSeq::new[u64]();
-    at.resize(inc(nb), 0);
-    let mut i0: u64 = 0;
-    for mark in terminators.as_slice() {
-        let i = n32(i0);
-        i0 = inc(i0);
-        if mark != TERMINATOR {
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    let mut terms = ChunkSeq::with_capacity[u32](nb);
+    let mut sorted = true;
+    let mut prev_t: u32 = 0;
+    let mut have_t = false;
+    for b0 in 0..nb {
+        let blk = match blks_s.try_get(b0) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if !blk.placed || blk.last == NONE || widen_u64(blk.last) >= ni {
             continue;
         }
-        for d in 0..f.ndests(i) {
-            if first_dest_at(in f, i, d) {
-                let slot = inc(w(f.dest_block(i, d)));
-                let ok = at.try_set(slot, inc(at.try_get(slot).unwrap_or(0)));
+        let row = match insts_s.try_get(widen_u64(blk.last)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if row.block == n32(b0) && row.dn != 0 {
+            if have_t && blk.last < prev_t {
+                sorted = false;
+            }
+            prev_t = blk.last;
+            have_t = true;
+            terms.push(blk.last);
+        }
+    }
+    if !sorted {
+        sort_u32(inout terms);
+    }
+    let terms_s = terms.as_slice();
+    let est_edges = terms_s.len() *% CFG_EDGES_PER_TERM;
+    let mut edge_dst = ChunkSeq::with_capacity[u32](est_edges);
+    let mut edge_inst = ChunkSeq::with_capacity[u32](est_edges);
+    let mut edge_blk = ChunkSeq::with_capacity[u32](est_edges);
+    let mut at = ChunkSeq::with_capacity[u64](nb +% 1);
+    at.resize(nb +% 1, 0);
+    for t_idx in 0..terms_s.len() {
+        let i = match terms_s.try_get(t_idx) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let row = match insts_s.try_get(widen_u64(i)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let d0 = widen_u64(row.d0);
+        for d in 0..widen_u64(row.dn) {
+            let b = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x.block,
+                Option::None => continue,
+            };
+            if d == 0 || first_dest_in(in dests_s, d0, d, b) {
+                edge_dst.push(b);
+                edge_inst.push(i);
+                edge_blk.push(row.block);
+                let slot = widen_u64(b) +% 1;
+                if let Option::Some(prev) = at.try_get(slot) {
+                    let _ = at.try_set(slot, prev +% 1);
+                }
             }
         }
     }
     for b in 0..nb {
-        let sum = at.try_get(b).unwrap_or(0) +% at.try_get(inc(b)).unwrap_or(0);
-        let ok = at.try_set(inc(b), sum);
+        let mut cur: u64 = 0;
+        if let Option::Some(x) = at.try_get(b) {
+            cur = x;
+        }
+        let mut next: u64 = 0;
+        if let Option::Some(x) = at.try_get(b +% 1) {
+            next = x;
+        }
+        let _ = at.try_set(b +% 1, cur +% next);
     }
-    let mut fill = ChunkSeq::new[u64]();
+    let mut total: u64 = 0;
+    if let Option::Some(x) = at.try_get(nb) {
+        total = x;
+    }
+    let mut fill = ChunkSeq::with_capacity[u64](nb +% 1);
     fill.extend(in at.as_slice());
-    let mut insts = ChunkSeq::new[u32]();
-    insts.resize(at.try_get(nb).unwrap_or(0), NONE);
-    let mut j0: u64 = 0;
-    for mark in terminators.as_slice() {
-        let i = n32(j0);
-        j0 = inc(j0);
-        if mark != TERMINATOR {
-            continue;
+    let mut insts = ChunkSeq::with_capacity[u32](total);
+    insts.resize(total, NONE);
+    let mut pred_blk = ChunkSeq::with_capacity[u32](total);
+    pred_blk.resize(total, NONE);
+    let ed_s = edge_dst.as_slice();
+    let ei_s = edge_inst.as_slice();
+    let eb_s = edge_blk.as_slice();
+    for k in 0..ed_s.len() {
+        let mut dst = NONE;
+        if let Option::Some(x) = ed_s.try_get(k) {
+            dst = x;
         }
-        for d in 0..f.ndests(i) {
-            if first_dest_at(in f, i, d) {
-                let b = w(f.dest_block(i, d));
-                let slot = fill.try_get(b).unwrap_or(0);
-                let ok = insts.try_set(slot, i);
-                let ok2 = fill.try_set(b, inc(slot));
+        if let Option::Some(slot) = fill.try_get(widen_u64(dst)) {
+            if let Option::Some(inst) = ei_s.try_get(k) {
+                let _ = insts.try_set(slot, inst);
             }
+            if let Option::Some(blk) = eb_s.try_get(k) {
+                let _ = pred_blk.try_set(slot, blk);
+            }
+            let _ = fill.try_set(widen_u64(dst), slot +% 1);
         }
     }
-    Cfg { at, inst: insts }
+    Cfg { at, inst: insts, pred_blk }
 }
 
 pub fn pred_lo(in c: Cfg, b: u32) -> u64 {
-    c.at.try_get(w(b)).unwrap_or(0)
+    match c.at.try_get(w(b)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
 }
 
 pub fn pred_hi(in c: Cfg, b: u32) -> u64 {
-    c.at.try_get(inc(w(b))).unwrap_or(0)
+    match c.at.try_get(inc(w(b))) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
 }
 
 pub fn pred_count(in c: Cfg, b: u32) -> u64 {
@@ -439,9 +802,12 @@ pub fn sink_compares(inout f: Func) {
     let nb = f.nblocks();
     let mut table_target = ChunkSeq::new[u8]();
     table_target.resize(nb, 0);
-    let all = layout_insts(in f);
-    for q in 0..all.len() {
-        let i = u32_at(in all, q);
+    let blocks = layout_blocks(in f);
+    for q in 0..blocks.len() {
+        let i = f.last_inst(u32_at(in blocks, q));
+        if i == NONE {
+            continue;
+        }
         let op = f.op(i);
         if op == OP_JUMP || op == OP_BRIF {
             continue;
@@ -450,10 +816,13 @@ pub fn sink_compares(inout f: Func) {
             let ok = table_target.try_set(w(f.dest_block(i, d)), 1);
         }
     }
-    let blocks = layout_blocks(in f);
     for q in 0..blocks.len() {
         let block = u32_at(in blocks, q);
-        if table_target.try_get(w(block)).unwrap_or(0) != 0 {
+        let is_table_target = match table_target.try_get(w(block)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if is_table_target != 0 {
             continue;
         }
         let cmp = f.first_inst(block);
@@ -485,8 +854,14 @@ pub fn sink_compares(inout f: Func) {
         {
             continue;
         }
-        let lo = e.at.try_get(w(block)).unwrap_or(0);
-        let hi = e.at.try_get(inc(w(block))).unwrap_or(0);
+        let lo = match e.at.try_get(w(block)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let hi = match e.at.try_get(inc(w(block))) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
         if lo == hi {
             continue;
         }
@@ -494,7 +869,10 @@ pub fn sink_compares(inout f: Func) {
         let mut values = ChunkSeq::new[u32]();
         for x in lo..hi {
             let inst = u32_at(in e.inst, x);
-            let k = e.dest.try_get(x).unwrap_or(0);
+            let k = match e.dest.try_get(x) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
             let v = if pi < f.dest_nargs(inst, k) {
                 f.dest_arg(inst, k, pi)
             } else {
@@ -513,7 +891,10 @@ pub fn sink_compares(inout f: Func) {
         let none_dests = ChunkSeq::new[u32]();
         for x in lo..hi {
             let inst = u32_at(in e.inst, x);
-            let k = e.dest.try_get(x).unwrap_or(0);
+            let k = match e.dest.try_get(x) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
             let mut a = ChunkSeq::new[u32]();
             a.push(u32_at(in values, x -% lo));
             let c = f.ins_before(
@@ -573,8 +954,14 @@ fn remap_args(
 // its parameters (used nowhere else) goes straight to the successor when
 // the condition is a constant there, and a jump there becomes the `brif`.
 pub fn thread_branches(inout f: Func) {
+    let mut uses = ChunkSeq::new[u32]();
+    thread_branches_with(inout f, inout uses);
+}
+
+pub fn thread_branches_with(inout f: Func, inout uses: ChunkSeq[u32]) {
+    let mut vals = ChunkSeq::new[u32]();
     for _ in 0..MAX_THREAD_ROUNDS {
-        let uses = use_counts(in f);
+        use_counts_into(in f, inout uses);
         let mut cand = ChunkSeq::new[u32]();
         cand.resize(f.nblocks(), NONE);
         let mut any = false;
@@ -589,7 +976,7 @@ pub fn thread_branches(inout f: Func) {
             if !contains(in params, f.resolve(f.arg(inst, 0))) {
                 continue;
             }
-            let vals = values_of(in f, inst);
+            values_into(in f, inst, inout vals);
             let mut local: u64 = 0;
             for k in 0..vals.len() {
                 if contains(in params, u32_at(in vals, k)) {
@@ -619,9 +1006,11 @@ pub fn thread_branches(inout f: Func) {
             return;
         }
         let mut changed = false;
-        let all = layout_insts(in f);
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
+        for q in 0..blocks.len() {
+            let inst = f.last_inst(u32_at(in blocks, q));
+            if inst == NONE {
+                continue;
+            }
             let op = f.op(inst);
             if op != OP_JUMP && op != OP_BRIF {
                 continue;
@@ -841,6 +1230,7 @@ pub fn thread_decided_branches(inout f: Func) {
     let mut outside = ChunkSeq::new[u8]();
     outside.resize(f.nvalues(), 0);
     let blocks = layout_blocks(in f);
+    let mut vals = ChunkSeq::new[u32]();
     for q in 0..blocks.len() {
         let block = u32_at(in blocks, q);
         let mut i = f.first_inst(block);
@@ -848,7 +1238,7 @@ pub fn thread_decided_branches(inout f: Func) {
             if i == NONE {
                 break;
             }
-            let vals = values_of(in f, i);
+            values_into(in f, i, inout vals);
             for k in 0..vals.len() {
                 let v = u32_at(in vals, k);
                 let d = f.def_inst(v);
@@ -878,7 +1268,7 @@ pub fn thread_decided_branches(inout f: Func) {
                 pure = false;
             }
             for r in 0..f.nresults(i) {
-                if outside.try_get(w(f.result(i, r))).unwrap_or(0) != 0 {
+                if g8_at(in outside.as_slice(), w(f.result(i, r)), 0) != 0 {
                     pure = false;
                 }
             }
@@ -1113,6 +1503,7 @@ fn users_of(in f: Func) -> Users {
     u.first.resize(f.nvalues(), NONE);
     u.many.resize(f.nvalues(), 0);
     let blocks = layout_blocks(in f);
+    let mut vals = ChunkSeq::new[u32]();
     for q in 0..blocks.len() {
         let b = u32_at(in blocks, q);
         let mut i = f.first_inst(b);
@@ -1120,10 +1511,13 @@ fn users_of(in f: Func) -> Users {
             if i == NONE {
                 break;
             }
-            let vals = values_of(in f, i);
+            values_into(in f, i, inout vals);
             for k in 0..vals.len() {
                 let v = w(u32_at(in vals, k));
-                let at = u.first.try_get(v).unwrap_or(NONE);
+                let at = match u.first.try_get(v) {
+                    Option::Some(x) => x,
+                    Option::None => NONE,
+                };
                 if at == NONE {
                     let ok = u.first.try_set(v, b);
                 } else if at != b {
@@ -1138,24 +1532,51 @@ fn users_of(in f: Func) -> Users {
 
 // Whether a block other than `b` uses `v`.
 fn used_outside(in u: Users, v: u32, b: u32) -> bool {
-    let at = u.first.try_get(w(v)).unwrap_or(NONE);
-    at != NONE && (at != b || u.many.try_get(w(v)).unwrap_or(0) != 0)
+    let at = g32_at(in u.first.as_slice(), w(v), NONE);
+    at != NONE && (at != b || g8_at(in u.many.as_slice(), w(v), 0) != 0)
 }
 
 // `thread_constant_param_jumps`: a jump into a block whose `brif` folds to
 // a constant under the jump's arguments (and whose parameters and values
-// are used nowhere else) goes to the chosen successor instead.
-pub fn thread_constant_param_jumps(inout f: Func) {
-    for _ in 0..MAX_PARAM_JUMP_ROUNDS {
-        let users = users_of(in f);
-        let mut sites = ChunkSeq::new[u32]();
-        let blocks = layout_blocks(in f);
-        for q in 0..blocks.len() {
-            let last = f.last_inst(u32_at(in blocks, q));
-            if last != NONE && f.op(last) == OP_JUMP {
-                sites.push(last);
+fn has_param_jump(in f: Func) -> bool {
+    let mut b = f.first_block();
+    while b != NONE {
+        let last = f.last_inst(b);
+        if last != NONE && f.op(last) == OP_JUMP && f.dest_nargs(last, 0) != 0 {
+            let target = f.dest_block(last, 0);
+            if target != b {
+                let term = f.last_inst(target);
+                if term != NONE && f.op(term) == OP_BRIF {
+                    return true;
+                }
             }
         }
+        b = f.next_block(b);
+    }
+    false
+}
+
+// are used nowhere else) goes to the chosen successor instead.
+pub fn thread_constant_param_jumps(inout f: Func) {
+    if !has_param_jump(in f) {
+        return;
+    }
+    let mut params = ChunkSeq::new[u32]();
+    let mut sites = ChunkSeq::new[u32]();
+    for _ in 0..MAX_PARAM_JUMP_ROUNDS {
+        sites.clear();
+        let mut b = f.first_block();
+        while b != NONE {
+            let last = f.last_inst(b);
+            if last != NONE && f.op(last) == OP_JUMP && f.dest_nargs(last, 0) != 0 {
+                sites.push(last);
+            }
+            b = f.next_block(b);
+        }
+        if sites.is_empty() {
+            return;
+        }
+        let users = users_of(in f);
         let mut changed = false;
         for q in 0..sites.len() {
             let jump = u32_at(in sites, q);
@@ -1165,12 +1586,19 @@ pub fn thread_constant_param_jumps(inout f: Func) {
                 continue;
             }
             let n = f.dest_nargs(jump, 0);
-            let params = params_of(in f, target);
+            if n == 0 || n != f.nparams(target) {
+                continue;
+            }
+            let term = f.last_inst(target);
+            if term == NONE || f.op(term) != OP_BRIF {
+                continue;
+            }
+            params_into(in f, target, inout params);
             if n != params.len() {
                 continue;
             }
             let mut env = env_new();
-            let mut pv = ChunkSeq::new[u32]();
+            let mut pv = ChunkSeq::with_capacity[u32](n);
             let mut plain = true;
             for j in 0..n {
                 let a0 = f.dest_arg(jump, 0, j);
@@ -1285,12 +1713,15 @@ struct PostorderWalk {
 
 pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
     let nb = f.nblocks();
-    let mut d = Dom { post: ChunkSeq::new[u32](), idom: ChunkSeq::new[u32]() };
+    let mut d = Dom { post: ChunkSeq::with_capacity[u32](nb), idom: ChunkSeq::new[u32]() };
     d.idom.resize(nb, NONE);
     let entry = f.first_block();
     if entry == NONE {
         return d;
     }
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
     let mut dfs = PostorderWalk {
         seen: ChunkSeq::new[u8](),
         work: ChunkSeq::with_capacity[Walk](nb),
@@ -1307,22 +1738,28 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
             d.post.push(item.block);
             continue;
         }
-        if dfs.seen.try_get(w(item.block)).unwrap_or(1) != 0 {
+        if g8_at(in dfs.seen.as_slice(), w(item.block), 1) != 0 {
             continue;
         }
         let ok = dfs.seen.try_set(w(item.block), 1);
         dfs.work.push(Walk { enter: false, block: item.block });
-        let last = f.last_inst(item.block);
+        let last = match blks_s.try_get(w(item.block)) {
+            Option::Some(blk) => blk.last,
+            Option::None => NONE,
+        };
         if last != NONE {
-            let mut k = f.ndests(last);
-            loop {
-                if k == 0 {
-                    break;
-                }
-                k = k -% 1;
-                let s = f.dest_block(last, k);
-                if dfs.seen.try_get(w(s)).unwrap_or(1) == 0 {
-                    dfs.work.push(Walk { enter: true, block: s });
+            if let Option::Some(row) = insts_s.try_get(w(last)) {
+                let d0 = w(row.d0);
+                let mut k = w(row.dn);
+                while k != 0 {
+                    k = k -% 1;
+                    let s = match dests_s.try_get(d0 +% k) {
+                        Option::Some(dst) => dst.block,
+                        Option::None => NONE,
+                    };
+                    if g8_at(in dfs.seen.as_slice(), w(s), 1) == 0 {
+                        dfs.work.push(Walk { enter: true, block: s });
+                    }
                 }
             }
         }
@@ -1330,40 +1767,46 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
     // Immediate dominators by the iterative intersection over reverse
     // postorder (dominators are unique, so any exact method agrees with
     // Cranelift's Semi-NCA).
-    let mut po = empty_slots(nb);
-    for k in 0..d.post.len() {
-        set_slot(inout po, w(u32_at(in d.post, k)), k);
+    let post_s = d.post.as_slice();
+    let mut po = ChunkSeq::with_capacity[u32](nb);
+    po.resize(nb, NONE);
+    for k in 0..post_s.len() {
+        if let Option::Some(b) = post_s.try_get(k) {
+            let _ = po.try_set(w(b), n32(k));
+        }
     }
+    let po_s = po.as_slice();
+    let cfg_at_s = cfg.at.as_slice();
+    let pred_blk_s = cfg.pred_blk.as_slice();
     let ok = d.idom.try_set(w(entry), entry);
     let mut changed = true;
-    loop {
-        if !changed {
-            break;
-        }
+    while changed {
         changed = false;
-        let mut k = d.post.len();
-        loop {
-            if k == 0 {
-                break;
-            }
+        let mut k = post_s.len();
+        while k != 0 {
             k = k -% 1;
-            let b = u32_at(in d.post, k);
+            let b = match post_s.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
             if b == entry {
                 continue;
             }
+            let lo = g64_at(in cfg_at_s, w(b), 0);
+            let hi = g64_at(in cfg_at_s, inc(w(b)), 0);
             let mut new_idom = NONE;
-            for x in pred_lo(in cfg, b)..pred_hi(in cfg, b) {
-                let p = inst_block(in f, u32_at(in cfg.inst, x));
-                if p == NONE || u32_at(in d.idom, w(p)) == NONE {
+            for x in lo..hi {
+                let p = g32_at(in pred_blk_s, x, NONE);
+                if p == NONE || g32_at(in d.idom.as_slice(), w(p), NONE) == NONE {
                     continue;
                 }
                 if new_idom == NONE {
                     new_idom = p;
                 } else {
-                    new_idom = intersect(in d.idom, in po, p, new_idom);
+                    new_idom = intersect(in d.idom.as_slice(), in po_s, p, new_idom);
                 }
             }
-            if new_idom != NONE && u32_at(in d.idom, w(b)) != new_idom {
+            if new_idom != NONE && g32_at(in d.idom.as_slice(), w(b), NONE) != new_idom {
                 let ok2 = d.idom.try_set(w(b), new_idom);
                 changed = true;
             }
@@ -1407,20 +1850,20 @@ pub fn dom_kids(in dom: Dom, nb: u64) -> Kids {
     kids
 }
 
-fn intersect(in idom: ChunkSeq[u32], in po: RowSlots, a0: u32, b0: u32) -> u32 {
+fn intersect(in idom: Slice[u32], in po: Slice[u32], a0: u32, b0: u32) -> u32 {
     let mut a = a0;
     let mut b = b0;
     loop {
         if a == b {
             return a;
         }
-        // A block outside the postorder ranks last.
-        let pa = slot_row(in po, w(a)).unwrap_or(u64::MAX);
-        let pb = slot_row(in po, w(b)).unwrap_or(u64::MAX);
+        // A block outside the postorder ranks last (NONE == u32::MAX).
+        let pa = g32_at(in po, w(a), NONE);
+        let pb = g32_at(in po, w(b), NONE);
         if pa < pb {
-            a = u32_at(in idom, w(a));
+            a = g32_at(in idom, w(a), NONE);
         } else {
-            b = u32_at(in idom, w(b));
+            b = g32_at(in idom, w(b), NONE);
         }
     }
 }
@@ -1444,22 +1887,22 @@ struct Known {
 }
 
 fn set_flag(inout k.{flag, log}: Known, v: u32, b: bool) {
-    let old = k.flag.try_get(w(v)).unwrap_or(FLAG_UNKNOWN);
+    let old = g8_at(in k.flag.as_slice(), w(v), FLAG_UNKNOWN);
     k.log.push(Undo { v, is_const: false, old_flag: old, old_has: 0, old_val: 0 });
     let ok = k.flag.try_set(w(v), if b { FLAG_TRUE } else { FLAG_FALSE });
 }
 
 fn set_const(inout k.{has, log, val}: Known, v: u32, c: u64) {
-    let old_has = k.has.try_get(w(v)).unwrap_or(0);
-    let old_val = k.val.try_get(w(v)).unwrap_or(0);
+    let old_has = g8_at(in k.has.as_slice(), w(v), 0);
+    let old_val = g64_at(in k.val.as_slice(), w(v), 0);
     k.log.push(Undo { v, is_const: true, old_flag: 0, old_has, old_val });
     let ok = k.has.try_set(w(v), 1);
     let ok2 = k.val.try_set(w(v), c);
 }
 
 fn known_const(in k: Known, v: u32) -> Konst {
-    if k.has.try_get(w(v)).unwrap_or(0) != 0 {
-        some(k.val.try_get(w(v)).unwrap_or(0))
+    if g8_at(in k.has.as_slice(), w(v), 0) != 0 {
+        some(g64_at(in k.val.as_slice(), w(v), 0))
     } else {
         none()
     }
@@ -1540,6 +1983,7 @@ pub fn propagate_branch_conditions(inout f: Func) {
     known.has.resize(nv, 0);
     known.val.resize(nv, 0);
     let mut facts = ChunkSeq::new[EdgeFact]();
+    let mut body = ChunkSeq::new[u32]();
 
     known.work.push(Visit { visit: true, block: entry, lo: 0, hi: 0, mark: 0 });
     loop {
@@ -1573,13 +2017,13 @@ pub fn propagate_branch_conditions(inout f: Func) {
             }
             set_const(inout known, fact.v, fact.c);
         }
-        let body = block_insts(in f, block);
+        block_insts_into(in f, block, inout body);
         for q in 0..body.len() {
             let inst = u32_at(in body, q);
             let op = f.op(inst);
             if op == OP_SELECT {
                 let c = f.resolve(f.arg(inst, 0));
-                let fl = known.flag.try_get(w(c)).unwrap_or(FLAG_UNKNOWN);
+                let fl = g8_at(in known.flag.as_slice(), w(c), FLAG_UNKNOWN);
                 if fl != FLAG_UNKNOWN {
                     let chosen = f.arg(
                         inst,
@@ -1632,7 +2076,7 @@ pub fn propagate_branch_conditions(inout f: Func) {
         let last = f.last_inst(block);
         if last != NONE && f.op(last) == OP_BRIF {
             let cond = f.resolve(f.arg(last, 0));
-            let fl = known.flag.try_get(w(cond)).unwrap_or(FLAG_UNKNOWN);
+            let fl = g8_at(in known.flag.as_slice(), w(cond), FLAG_UNKNOWN);
             if fl != FLAG_UNKNOWN {
                 jump_instead(inout f, last, if fl == FLAG_TRUE { 0 } else { 1 });
             } else {
@@ -1731,16 +2175,29 @@ pub fn propagate_branch_conditions(inout f: Func) {
     }
 }
 
-// The instructions of `b` in layout order.
-pub fn block_insts(in f: Func, b: u32) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::new[u32]();
-    let mut i = f.first_inst(b);
+// Writes the instructions of `b` in layout order into `r#out` after clearing it.
+pub fn block_insts_into(in f: Func, b: u32, inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
+    guard let Option::Some(blk) = f.blks.try_get(w(b)) else {
+        return;
+    };
+    let insts_s = f.insts.as_slice();
+    let mut i = blk.first;
     loop {
         if i == NONE {
             break;
         }
         r#out.push(i);
-        i = f.next_inst(i);
+        i = match insts_s.try_get(w(i)) {
+            Option::Some(r) => r.next,
+            Option::None => NONE,
+        };
     }
+}
+
+// The instructions of `b` in layout order.
+pub fn block_insts(in f: Func, b: u32) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::new[u32]();
+    block_insts_into(in f, b, inout r#out);
     r#out
 }

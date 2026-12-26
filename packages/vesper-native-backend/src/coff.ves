@@ -101,6 +101,12 @@ const DATA_TYPE: u64 = 0;
 const STORAGE_EXTERNAL: u64 = 2;
 const STORAGE_STATIC: u64 = 3;
 const RUNTIME_FUNCTION_FIELDS: u64 = 3;
+const SYM_SECTION_OFF: u64 = 12;
+const SYM_TYPE_OFF: u64 = 14;
+const SYM_CLASS_OFF: u64 = 16;
+const SYM_AUX_OFF: u64 = 17;
+const RELOC_SYM_OFF: u64 = 4;
+const RELOC_TYPE_OFF: u64 = 8;
 
 pub struct CoffUnwind {
     info: ChunkSeq[u8],
@@ -425,30 +431,43 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             return empty;
         }
         let name = bytes[name_offset..(name_offset +% name_len)];
-        if name_len <= INLINE_NAME_BYTES {
-            append_inline(inout table.records, in name);
-        } else {
+        let aux = bytes[aux_offset..(aux_offset +% aux_bytes)];
+        let mut name_str_off: u64 = 0;
+        if name_len > INLINE_NAME_BYTES {
             if !fits(table.strings.len(), name_len +% 1, MAX_OFFSET) {
                 return empty;
             }
-            let offset = append_string(inout table.strings, in name);
-            push32(inout table.records, 0);
-            push32(inout table.records, wrapping_u32(offset));
+            name_str_off = append_string(inout table.strings, in name);
         }
-        push32(inout table.records, wrapping_u32(value));
-        push16(inout table.records, wrapping_u16(section));
-        push16(inout table.records, wrapping_u16(ty));
-        table.records.push(wrapping_u8(storage));
-        table.records.push(wrapping_u8(aux_count));
-        let aux = bytes[aux_offset..(aux_offset +% aux_bytes)];
-        table.records.extend(in aux);
+        let dst = grow(inout table.records, raw_bytes);
+        if name_len <= INLINE_NAME_BYTES {
+            let _ = table.records.try_copy_from(dst, in name);
+        } else {
+            let _ = table.records.try_write_u32_le(dst +% U32_BYTES, wrapping_u32(name_str_off));
+        }
+        let _ = table.records.try_write_u32_le(dst +% INLINE_NAME_BYTES, wrapping_u32(value));
+        let _ = table.records.try_write_u16_le(dst +% SYM_SECTION_OFF, wrapping_u16(section));
+        let _ = table.records.try_write_u16_le(dst +% SYM_TYPE_OFF, wrapping_u16(ty));
+        let _ = table.records.try_set(dst +% SYM_CLASS_OFF, wrapping_u8(storage));
+        let _ = table.records.try_set(dst +% SYM_AUX_OFF, wrapping_u8(aux_count));
+        if aux_bytes != 0 {
+            let _ = table.records.try_copy_from(dst +% SYMBOL_BYTES, in aux);
+        }
         table.indices.push(record_index);
         record_index = record_index +% count_with_aux;
     }
 
     let payload_start = FILE_HEADER_BYTES +% (section_count *% SECTION_HEADER_BYTES);
-    let mut headers = ChunkSeq::new[u8]();
-    let mut payload = ChunkSeq::new[u8]();
+    let mut headers = ChunkSeq::with_capacity[u8](section_count *% SECTION_HEADER_BYTES);
+    let mut est_payload = reloc_count *% RELOC_BYTES;
+    for index in 0..section_count {
+        let record = REQUEST_HEADER +% (index *% SECTION_WORDS);
+        let flags = field(in words, record, SECTION_FLAGS);
+        if (flags & SCN_UNINITIALIZED) == 0 {
+            est_payload = est_payload +% field(in words, record, SECTION_SIZE);
+        }
+    }
+    let mut payload = ChunkSeq::with_capacity[u8](est_payload);
     let mut next_reloc: u64 = 0;
     for index in 0..section_count {
         let record = REQUEST_HEADER +% (index *% SECTION_WORDS);
@@ -497,11 +516,25 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
         // saturates, the section is flagged, and a first record whose
         // address field carries the true count (itself included) precedes them.
         let overflow = section_relocs > MAX_U16;
-        if overflow {
+        let mut rdst: u64 = 0;
+        if section_relocs != 0 {
+            if zero_fill
+                || !fits(
+                    payload_start +% reloc_aligned,
+                    (section_relocs +% (if overflow { 1 } else { 0 })) *% RELOC_BYTES,
+                    MAX_OFFSET,
+                )
+            {
+                return empty;
+            }
             pad_to(inout payload, reloc_aligned);
-            push32(inout payload, wrapping_u32(section_relocs +% 1));
-            push32(inout payload, 0);
-            push16(inout payload, 0);
+            let total_reloc_bytes = (section_relocs +% (if overflow { 1 } else { 0 }))
+                *% RELOC_BYTES;
+            rdst = grow(inout payload, total_reloc_bytes);
+            if overflow {
+                let _ = payload.try_write_u32_le(rdst, wrapping_u32(section_relocs +% 1));
+                rdst = rdst +% RELOC_BYTES;
+            }
         }
         for ordinal in first..reloc_count {
             let record = relocs_at +% (ordinal *% RELOC_WORDS);
@@ -512,23 +545,17 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
             let target = field(in words, record, RELOC_TARGET);
             let ty = field(in words, record, RELOC_TYPE);
             let width = relocation_width(ty);
-            if zero_fill
-                || width == 0
-                || !fits(offset, width, size)
-                || !fits(payload_start +% payload.len(), RELOC_BYTES + FILE_ALIGNMENT, MAX_OFFSET)
-            {
+            if zero_fill || width == 0 || !fits(offset, width, size) {
                 return empty;
             }
             let symbol = match table.indices.try_get(target) {
                 Option::Some(symbol) => symbol,
                 Option::None => return empty,
             };
-            if ordinal == first && !overflow {
-                pad_to(inout payload, reloc_aligned);
-            }
-            push32(inout payload, wrapping_u32(offset));
-            push32(inout payload, wrapping_u32(symbol));
-            push16(inout payload, wrapping_u16(ty));
+            let _ = payload.try_write_u32_le(rdst, wrapping_u32(offset));
+            let _ = payload.try_write_u32_le(rdst +% RELOC_SYM_OFF, wrapping_u32(symbol));
+            let _ = payload.try_write_u16_le(rdst +% RELOC_TYPE_OFF, wrapping_u16(ty));
+            rdst = rdst +% RELOC_BYTES;
             next_reloc = next_reloc +% 1;
         }
         let count = next_reloc -% first;
@@ -566,7 +593,8 @@ pub fn write_coff(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let string_bytes = wrapping_u32(table.strings.len());
     put32(inout table.strings, 0, string_bytes);
 
-    let mut r#out = ChunkSeq::new[u8]();
+    let total_out = strings_start +% table.strings.len();
+    let mut r#out = ChunkSeq::with_capacity[u8](total_out);
     push16(inout r#out, AMD64);
     push16(inout r#out, wrapping_u16(section_count));
     push32(inout r#out, 0);

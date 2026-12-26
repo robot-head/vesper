@@ -44,6 +44,8 @@ pub fn pf_rx() -> u32 { Pf::R | Pf::X }
 
 pub fn pf_rw() -> u32 { Pf::R | Pf::W }
 
+const FIXED_SECTION_HEADERS: u64 = 4;
+
 // Output section names (link.rs `OUT_NAMES` and `.stack`).
 pub fn section_name(out_index: u64) -> Str {
     if out_index == Out::Text {
@@ -175,87 +177,136 @@ pub fn write_executable(
 ) {
     let phnum = LOAD_SEGMENT_COUNT;
     let base = r#out.len();
-    r#out.resize(add(base, payload_end), 0);
+    let symtab_off = align_up(payload_end, ELF_TABLE_ALIGN);
+    let symtab_len = add(syms.len(), 1) *% SymEnt::Bytes;
+    let strtab_off = add(symtab_off, symtab_len);
+    let mut strtab_len: u64 = 1;
+    for symbol in syms {
+        strtab_len = add(strtab_len, add(symbol.name_len, 1));
+    }
+    let mut shstrtab_len: u64 = 1;
+    for i in 0..secs.len() {
+        let sec_name = section_name(s_at(in secs.as_slice(), i).name);
+        shstrtab_len = add(shstrtab_len, add(sec_name.as_bytes().len(), 1));
+    }
+    let symtab_name_bytes: u64 = ".symtab".as_bytes().len() +% 1;
+    let strtab_name_bytes: u64 = ".strtab".as_bytes().len() +% 1;
+    let shstrtab_name_bytes: u64 = ".shstrtab".as_bytes().len() +% 1;
+    shstrtab_len = add(
+        shstrtab_len,
+        add(symtab_name_bytes, add(strtab_name_bytes, shstrtab_name_bytes)),
+    );
+    let shstrtab_off = add(strtab_off, strtab_len);
+    let pre_shdr = align_up(add(shstrtab_off, shstrtab_len), ELF_TABLE_ALIGN);
+    let total_elf = add(pre_shdr, add(secs.len(), FIXED_SECTION_HEADERS) *% Shdr::Bytes);
+    r#out.resize(add(base, total_elf), 0);
+    let secs_slice = secs.as_slice();
+    let file_offsets_s = file_offsets.as_slice();
+    let pieces_s = pieces.as_slice();
+    let piece_data_s = piece_data.as_slice();
     // Stream each piece from the input or relocation buffer to its file offset.
     // The zero-filled space between pieces provides the section alignment.
-    for piece in pieces {
+    for pi in 0..pieces_s.len() {
+        let piece = match pieces_s.try_get(pi) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
         if piece.data_len == 0 {
             continue;
         }
         let section = widen_u64(piece.out_index);
-        let start = file_offsets.try_get(section).unwrap_or(0);
-        let address = s_at(in secs.as_slice(), section).address;
+        let start = match file_offsets_s.try_get(section) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let address = s_at(in secs_slice, section).address;
         let dest = add(base, add(start, sub(piece.address, address)));
         let end = add(piece.data_at, piece.data_len);
         if piece.relocated {
-            let ok = r#out.try_copy_from(dest, in piece_data[piece.data_at..end]);
+            let _ = r#out.try_copy_from(dest, in piece_data_s[piece.data_at..end]);
         } else {
-            let ok = r#out.try_copy_from(dest, in req[piece.data_at..end]);
+            let _ = r#out.try_copy_from(dest, in req[piece.data_at..end]);
         }
     }
-    // String tables and symbols.
-    let symtab_off = align_up(payload_end, ELF_TABLE_ALIGN);
-    let symtab_len = add(syms.len(), 1) *% SymEnt::Bytes;
-    let strtab_off = add(symtab_off, symtab_len);
-    r#out.resize(add(base, strtab_off), 0);
-    r#out.push(0);
-    // The first symbol is null. Fill each following slot as its name is appended.
+    // String tables and symbols (buffer is already zero-filled, so trailing NULs are in place).
+    let strtab_base = add(base, strtab_off);
+    let mut str_pos = add(strtab_base, 1);
+    // The first symbol is null. Fill each following slot as its name is written.
     let mut slot = add(base, add(symtab_off, SymEnt::Bytes));
     let mut locals: u64 = 0;
+    let syms_s = syms.as_slice();
+    let nsyms = syms_s.len();
     for pass in 0..2 {
-        for symbol in syms {
-            if symbol.global == (pass == 1) {
-                if !symbol.global {
+        let want_global = pass == 1;
+        for si in 0..nsyms {
+            let symbol = match syms_s.try_get(si) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            if symbol.global == want_global {
+                if !want_global {
                     locals = add(locals, 1);
                 }
-                let name = wrapping_u32(sub(r#out.len(), add(base, strtab_off)));
-                append_symbol_name(in req, symbol, inout r#out);
-                r#out.push(0);
-                let ok = r#out.try_write_u32_le(slot, name);
-                let bind: u8 = if symbol.global {
-                    Stb::Global
+                let name = wrapping_u32(sub(str_pos, strtab_base));
+                if symbol.obj_index == Absent::Row {
+                    let sym_bytes = linker_symbol_name(symbol.name_at).as_bytes();
+                    let _ = r#out.try_copy_from(str_pos, in sym_bytes);
+                    str_pos = add(str_pos, add(sym_bytes.len(), 1));
                 } else {
-                    Stb::Local
-                };
+                    let sym_end = add(symbol.name_at, symbol.name_len);
+                    let _ = r#out.try_copy_from(str_pos, in req[symbol.name_at..sym_end]);
+                    str_pos = add(str_pos, add(symbol.name_len, 1));
+                }
+                let _ = r#out.try_write_u32_le(slot, name);
+                let bind: u8 = if want_global { Stb::Global } else { Stb::Local };
                 let section = symbol_section(in secs, symbol);
                 let kind: u8 = if section == Out::Text {
                     Stt::Func
                 } else {
                     Stt::Notype
                 };
-                let ok_info = r#out.try_set(add(slot, SymEnt::Info), (bind << Stb::Shift) | kind);
+                let _ = r#out.try_set(add(slot, SymEnt::Info), (bind << Stb::Shift) | kind);
                 let shndx: u16 = if section == Absent::Row {
                     Shn::Abs
                 } else {
                     wrapping_u16(add(section, 1))
                 };
-                let ok_section = r#out.try_write_u16_le(add(slot, SymEnt::Shndx), shndx);
-                let ok_value = r#out.try_write_u64_le(add(slot, SymEnt::Value), symbol.address);
-                let ok_size = r#out.try_write_u64_le(add(slot, SymEnt::Size), symbol.size);
+                let _ = r#out.try_write_u16_le(add(slot, SymEnt::Shndx), shndx);
+                let _ = r#out.try_write_u64_le(add(slot, SymEnt::Value), symbol.address);
+                let _ = r#out.try_write_u64_le(add(slot, SymEnt::Size), symbol.size);
                 slot = add(slot, SymEnt::Bytes);
             }
         }
     }
     let first_global = add(1, locals);
-    let shstrtab_off = sub(r#out.len(), base);
-    let names_at = r#out.len();
-    r#out.push(0);
+    let names_at = add(base, shstrtab_off);
+    let mut shstr_pos = add(names_at, 1);
     for i in 0..secs.len() {
-        let name = section_name(s_at(in secs.as_slice(), i).name);
-        let _ = append_name(inout r#out, names_at, in name.as_bytes());
+        let name = section_name(s_at(in secs_slice, i).name).as_bytes();
+        let _ = r#out.try_copy_from(shstr_pos, in name);
+        shstr_pos = add(shstr_pos, add(name.len(), 1));
     }
-    let symtab_name = append_name(inout r#out, names_at, in ".symtab".as_bytes());
-    let strtab_name = append_name(inout r#out, names_at, in ".strtab".as_bytes());
-    let shstrtab_name = append_name(inout r#out, names_at, in ".shstrtab".as_bytes());
-    let names_len = sub(r#out.len(), names_at);
-    let shoff = align_up(sub(r#out.len(), base), ELF_TABLE_ALIGN);
-    r#out.resize(add(base, shoff), 0);
-    let shnum = add(secs.len(), 4);
-    let null_header = grow(inout r#out, Shdr::Bytes);
+    let symtab_name = sub(shstr_pos, names_at);
+    let symtab_bytes = ".symtab".as_bytes();
+    let _ = r#out.try_copy_from(shstr_pos, in symtab_bytes);
+    shstr_pos = add(shstr_pos, add(symtab_bytes.len(), 1));
+    let strtab_name = sub(shstr_pos, names_at);
+    let strtab_bytes = ".strtab".as_bytes();
+    let _ = r#out.try_copy_from(shstr_pos, in strtab_bytes);
+    shstr_pos = add(shstr_pos, add(strtab_bytes.len(), 1));
+    let shstrtab_name = sub(shstr_pos, names_at);
+    let shstrtab_bytes = ".shstrtab".as_bytes();
+    let _ = r#out.try_copy_from(shstr_pos, in shstrtab_bytes);
+    shstr_pos = add(shstr_pos, add(shstrtab_bytes.len(), 1));
+    let names_len = sub(shstr_pos, names_at);
+    let shoff = pre_shdr;
+    let shnum = add(secs.len(), FIXED_SECTION_HEADERS);
+    // Skip the null section header (already zeroed).
+    let mut sh_pos = add(base, add(shoff, Shdr::Bytes));
     // The initial null byte precedes the section names, in section order.
     let mut next_name: u64 = 1;
     for i in 0..secs.len() {
-        let out_sec = s_at(in secs.as_slice(), i);
+        let out_sec = s_at(in secs_slice, i);
         let mut flags = Shf::Alloc;
         if out_sec.writable {
             flags = flags | Shf::Write;
@@ -271,9 +322,13 @@ pub fn write_executable(
         let name = next_name;
         let label = section_name(out_sec.name).as_bytes();
         next_name = add(next_name, add(label.len(), 1));
-        let off = file_offsets.try_get(i).unwrap_or(0);
-        header_at(
+        let off = match file_offsets.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        write_shdr_at(
             inout r#out,
+            sh_pos,
             name,
             kind,
             flags,
@@ -282,14 +337,16 @@ pub fn write_executable(
             out_sec.mem_bytes,
             0,
             0,
-            8,
+            ELF_TABLE_ALIGN,
             0,
         );
+        sh_pos = add(sh_pos, Shdr::Bytes);
     }
     let strtab_index = add(secs.len(), 2);
-    header_at(
+    write_shdr_at(
         inout r#out,
-        widen_u64(symtab_name),
+        sh_pos,
+        symtab_name,
         Sht::Symtab,
         0,
         0,
@@ -300,9 +357,11 @@ pub fn write_executable(
         ELF_TABLE_ALIGN,
         SymEnt::Bytes,
     );
-    header_at(
+    sh_pos = add(sh_pos, Shdr::Bytes);
+    write_shdr_at(
         inout r#out,
-        widen_u64(strtab_name),
+        sh_pos,
+        strtab_name,
         Sht::Strtab,
         0,
         0,
@@ -313,9 +372,11 @@ pub fn write_executable(
         1,
         0,
     );
-    header_at(
+    sh_pos = add(sh_pos, Shdr::Bytes);
+    write_shdr_at(
         inout r#out,
-        widen_u64(shstrtab_name),
+        sh_pos,
+        shstrtab_name,
         Sht::Strtab,
         0,
         0,
@@ -326,55 +387,71 @@ pub fn write_executable(
         1,
         0,
     );
-    // ELF header.
-    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    header.push(Ident::Mag0);
-    header.push(Ident::Mag1);
-    header.push(Ident::Mag2);
-    header.push(Ident::Mag3);
-    header.push(Ident::Class64);
-    header.push(Ident::Data2Lsb);
-    header.push(Ident::Current);
-    header.push(0);
-    let pad = grow(inout header, 8);
-    push16(inout header, Et::Exec);
-    push16(inout header, machine);
-    push32(inout header, Ident::Current);
-    push64(inout header, entry);
-    push64(inout header, Ehdr::Bytes);
-    push64(inout header, shoff);
-    push32(inout header, e_flags);
-    push16(inout header, Ehdr::Bytes);
-    push16(inout header, Phdr::Bytes);
-    push16(inout header, wrapping_u16(phnum));
-    push16(inout header, Shdr::Bytes);
-    push16(inout header, wrapping_u16(shnum));
-    push16(inout header, wrapping_u16(sub(shnum, 1)));
-    let ok = r#out.try_copy_from(base, in header.as_slice());
+    // ELF header written directly into `r#out` (zero-filled padding already present).
+    let _ = r#out.try_set(base, Ident::Mag0);
+    let _ = r#out.try_set(add(base, 1), Ident::Mag1);
+    let _ = r#out.try_set(add(base, 2), Ident::Mag2);
+    let _ = r#out.try_set(add(base, 3), Ident::Mag3);
+    let _ = r#out.try_set(add(base, Ehdr::Class), Ident::Class64);
+    let _ = r#out.try_set(add(base, Ehdr::Data), Ident::Data2Lsb);
+    let _ = r#out.try_set(add(base, Ehdr::Version), Ident::Current);
+    let _ = r#out.try_write_u16_le(add(base, Ehdr::Kind), Et::Exec);
+    let _ = r#out.try_write_u16_le(add(base, Ehdr::Machine), machine);
+    let _ = r#out.try_write_u32_le(add(base, EHDR_VERSION_OFF), Ident::Current);
+    let _ = r#out.try_write_u64_le(add(base, Ehdr::Entry), entry);
+    let _ = r#out.try_write_u64_le(add(base, Ehdr::Phoff), Ehdr::Bytes);
+    let _ = r#out.try_write_u64_le(add(base, Ehdr::Shoff), shoff);
+    let _ = r#out.try_write_u32_le(add(base, Ehdr::Flags), e_flags);
+    let _ = r#out.try_write_u16_le(add(base, EHDR_SIZE_OFF), Ehdr::Bytes);
+    let _ = r#out.try_write_u16_le(add(base, Ehdr::Phentsize), Phdr::Bytes);
+    let _ = r#out.try_write_u16_le(add(base, Ehdr::Phnum), wrapping_u16(phnum));
+    let _ = r#out.try_write_u16_le(add(base, Ehdr::Shentsize), Shdr::Bytes);
+    let _ = r#out.try_write_u16_le(add(base, Ehdr::Shnum), wrapping_u16(shnum));
+    let _ = r#out.try_write_u16_le(add(base, Ehdr::Shstrndx), wrapping_u16(sub(shnum, 1)));
     for k in 0..phnum {
         let seg = load_segment(k, secs.len());
         let placement = match placements.try_get(k) {
             Option::Some(v) => v,
             Option::None => Placement { vaddr: 0, offset: 0, file_bytes: 0, mem_bytes: 0 },
         };
-        let mut phdr: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        push32(inout phdr, Pt::Load);
-        push32(inout phdr, seg.flags);
-        push64(inout phdr, placement.offset);
-        push64(inout phdr, placement.vaddr);
-        push64(inout phdr, placement.vaddr);
-        push64(inout phdr, placement.file_bytes);
-        push64(inout phdr, placement.mem_bytes);
-        push64(inout phdr, Page::Bytes);
         let at = add(base, add(Ehdr::Bytes, k *% Phdr::Bytes));
-        let ok2 = r#out.try_copy_from(at, in phdr.as_slice());
+        let _ = r#out.try_write_u32_le(at, Pt::Load);
+        let _ = r#out.try_write_u32_le(add(at, Phdr::Flags), seg.flags);
+        let _ = r#out.try_write_u64_le(add(at, Phdr::Offset), placement.offset);
+        let _ = r#out.try_write_u64_le(add(at, Phdr::Vaddr), placement.vaddr);
+        let _ = r#out.try_write_u64_le(add(at, PHDR_PADDR_OFF), placement.vaddr);
+        let _ = r#out.try_write_u64_le(add(at, Phdr::Filesz), placement.file_bytes);
+        let _ = r#out.try_write_u64_le(add(at, Phdr::Memsz), placement.mem_bytes);
+        let _ = r#out.try_write_u64_le(add(at, PHDR_ALIGN_OFF), Page::Bytes);
     }
 }
 
-// A section header with an address (`elf::write_executable`'s
-// `section_header`).
-fn header_at(
+const EHDR_VERSION_OFF: u64 = 20;
+const EHDR_SIZE_OFF: u64 = 52;
+const PHDR_PADDR_OFF: u64 = 24;
+const PHDR_ALIGN_OFF: u64 = 48;
+const SHDR_ADDR_OFF: u64 = 16;
+
+fn linker_symbol_name(index: u64) -> Str {
+    if index == 0 {
+        "__bss_end"
+    } else if index == 1 {
+        "__bss_start"
+    } else if index == 2 {
+        "__image_end"
+    } else if index == 3 {
+        "__image_start"
+    } else if index == 4 {
+        "__stack_bottom"
+    } else {
+        "__stack_top"
+    }
+}
+
+// Writes a section header directly into a pre-sized buffer at `at`.
+fn write_shdr_at(
     inout r#out: ChunkSeq[u8],
+    at: u64,
     name: u64,
     kind: u64,
     flags: u64,
@@ -386,16 +463,16 @@ fn header_at(
     align: u64,
     entsize: u64,
 ) {
-    push32(inout r#out, wrapping_u32(name));
-    push32(inout r#out, wrapping_u32(kind));
-    push64(inout r#out, flags);
-    push64(inout r#out, addr);
-    push64(inout r#out, offset);
-    push64(inout r#out, size);
-    push32(inout r#out, wrapping_u32(link));
-    push32(inout r#out, wrapping_u32(info));
-    push64(inout r#out, align);
-    push64(inout r#out, entsize);
+    let _ = r#out.try_write_u32_le(at, wrapping_u32(name));
+    let _ = r#out.try_write_u32_le(add(at, Shdr::Kind), wrapping_u32(kind));
+    let _ = r#out.try_write_u64_le(add(at, Shdr::Flags), flags);
+    let _ = r#out.try_write_u64_le(add(at, SHDR_ADDR_OFF), addr);
+    let _ = r#out.try_write_u64_le(add(at, Shdr::Offset), offset);
+    let _ = r#out.try_write_u64_le(add(at, Shdr::Size), size);
+    let _ = r#out.try_write_u32_le(add(at, Shdr::Link), wrapping_u32(link));
+    let _ = r#out.try_write_u32_le(add(at, Shdr::Info), wrapping_u32(info));
+    let _ = r#out.try_write_u64_le(add(at, Shdr::Addralign), align);
+    let _ = r#out.try_write_u64_le(add(at, Shdr::Entsize), entsize);
 }
 
 // ----- read_executable -----------------------------------------------------------

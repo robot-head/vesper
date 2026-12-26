@@ -26,7 +26,7 @@
 // which tests/common/ir_words.rs `decode_program` reads back.
 
 use @vesper/bounds-hoist::pass::{hoist_program, hoist_until};
-use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, ctx_new, put_world, read_ctx};
 use @vesper/check-data::util::{
     return_vector,
     stage2_heap_limit,
@@ -36,13 +36,15 @@ use @vesper/check-data::util::{
     take_vector,
     u64_at,
 };
-use @vesper/codegen-calls::data::{Calls, put_calls, read_calls};
+use @vesper/codegen-calls::data::{Calls, empty_calls, put_calls, read_calls};
 use @vesper/ir-inline::inline_for_program_words;
 use @vesper/ir-opt-policy::screen::screen_program;
 use @vesper/ir-opt::forward::forward_program_kept;
 use @vesper/ir-opt::view::type_classes;
 use @vesper/place-ir::{
     Program,
+    compact_program,
+    program_new,
     put_names,
     put_program,
     put_program_section,
@@ -591,6 +593,106 @@ fn library_walk_segment_holed(
     checked_answer(in c, in p, in calls, before, rest)
 }
 
+pub struct WalkedProgram {
+    status: u64,
+    ctx: Ctx,
+    program: Program,
+    calls: Calls,
+    message: ChunkSeq[u8],
+    rest: u64,
+}
+
+fn walked_err(status: u64, sink message: ChunkSeq[u8], rest: u64) -> WalkedProgram {
+    WalkedProgram {
+        status,
+        ctx: ctx_new(),
+        program: program_new(),
+        calls: empty_calls(),
+        message,
+        rest,
+    }
+}
+
+pub fn library_walk_selected_observed_parsed(
+    in input: Slice[u8],
+    optimize: bool,
+    segment: u64,
+    in selected: Slice[u8],
+    observe: bool,
+    inout copies: ChunkSeq[u8],
+) -> WalkedProgram {
+    if observe && (segment != Walk::All || copies.try_get(0).is_some()) {
+        return walked_err(Status::InlineMismatch, ChunkSeq::new[u8](), 0);
+    }
+    let mut r = Reader { pos: 0 };
+    let mut c = read_ctx(inout r, in input);
+    let mut p = read_program(inout r, in input, in c);
+    let calls = read_calls(inout r, in input, in c);
+    let rest = r.pos;
+    if !selected.is_empty() {
+        if p.fn_count() != selected.len() {
+            return walked_err(Status::InlineMismatch, ChunkSeq::new[u8](), rest);
+        }
+        let mut kept: u64 = 0;
+        for i in 0..selected.len() {
+            if selected.try_get(i).unwrap_or(0) != 0 {
+                let f = p.function(i);
+                let _ = p.fns.try_set(kept, f);
+                kept = kept +% 1;
+            }
+        }
+        p.fns.truncate(kept);
+    }
+    let before = balance(in c, in p);
+    if program_holds_box(in p, inout c.names, inout c.types, in c.world) {
+        let status = run(inout c, inout p, in calls, Stage::Hoist, optimize, observe, inout copies);
+        if status != Status::Ok {
+            return walked_err(status, ChunkSeq::new[u8](), rest);
+        }
+    } else {
+        if segment == Walk::All || segment == Walk::Optimize {
+            let status = run_optimize(inout c, inout p, in calls, Stage::Hoist, optimize);
+            if status != Status::Ok {
+                return walked_err(status, ChunkSeq::new[u8](), rest);
+            }
+            if optimize {
+                let _ = thread_tokens_until(inout p, in c.names, 0, 0);
+            }
+        }
+        if segment == Walk::All || segment == Walk::Inline {
+            let status = run_inline(
+                inout c,
+                inout p,
+                in calls,
+                Stage::Hoist,
+                optimize,
+                observe,
+                inout copies,
+            );
+            if status != Status::Ok {
+                return walked_err(status, ChunkSeq::new[u8](), rest);
+            }
+        }
+        if optimize && segment == Walk::All {
+            let _ = thread_tokens_until(inout p, in c.names, 0, 0);
+            let _ = hoist_until(inout p, inout c, 0, 0);
+        }
+    }
+    let message = unbalanced_message(in c, in p, before);
+    if !message.is_empty() {
+        return walked_err(Status::Unbalanced, sink message, rest);
+    }
+    let compacted = compact_program(in p);
+    WalkedProgram {
+        status: Status::Ok,
+        ctx: c,
+        program: compacted,
+        calls,
+        message: ChunkSeq::new[u8](),
+        rest,
+    }
+}
+
 fn keep_copies(inout copies: ChunkSeq[u8], start: u64, end: u64) -> u64 {
     if copies.len() +% HOLE_SLACK_BYTES > end -% start {
         return NO_HEAP_MARK;
@@ -1044,7 +1146,7 @@ const NO_HEAP_MARK: u64 = 0;
 // The calls input of `c`, `p` and `calls`: check-data's names, types and
 // world, the place-ir program section and the calls section, as bytes.
 fn calls_input_bytes(in c: Ctx, in p: Program, in calls: Calls) -> ChunkSeq[u8] {
-    calls_input_bytes_sized(in c, in p, in calls, 0)
+    calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p))
 }
 
 // `calls_input_bytes` with room for `words` words reserved first, so a

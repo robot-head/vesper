@@ -142,24 +142,32 @@ use @vesper/cranelift-native::api::{
     ins_fsub,
     ins_func_addr,
     ins_iadd,
+    ins_iadd_fast,
     ins_iadd_imm,
+    ins_iadd_imm_fast,
     ins_icmp,
+    ins_icmp_fast,
     ins_icmp_imm,
+    ins_icmp_imm_fast,
     ins_iconcat,
     ins_iconst,
+    ins_iconst_fast,
     ins_imul,
     ins_imul_imm,
     ins_ineg,
     ins_ireduce,
+    ins_ireduce_fast,
     ins_ishl,
     ins_isplit,
     ins_istore16,
     ins_istore32,
     ins_istore8,
     ins_isub,
+    ins_isub_fast,
     ins_jump,
     ins_jump0,
     ins_load,
+    ins_load_fast,
     ins_overflow,
     ins_popcnt,
     ins_return,
@@ -168,17 +176,20 @@ use @vesper/cranelift-native::api::{
     ins_sdiv,
     ins_select,
     ins_sextend,
+    ins_sextend_fast,
     ins_srem,
     ins_sshr,
     ins_stack_addr,
     ins_stack_load,
     ins_stack_store,
     ins_store,
+    ins_store_fast,
     ins_symbol_value,
     ins_trap,
     ins_trapz,
     ins_udiv,
     ins_uextend,
+    ins_uextend_fast,
     ins_uload16,
     ins_uload32,
     ins_uload8,
@@ -249,6 +260,7 @@ use super::{
     DECLINED,
     HANDLED,
     coerce,
+    coerce_fast,
     emit_overflow_test,
     kind_max_imm,
     kind_min_imm,
@@ -2219,7 +2231,29 @@ fn body_operand(inout b.{raw}: Builder, var: Var, kind: u64, optimize: bool) -> 
     if kind > READ_VECTOR_COPY {
         return vector_copy(inout b, v, kind -% READ_VECTOR_COPY);
     }
-    body_coerce(inout b, v, kind, optimize)
+    body_coerce_fast(inout b, v, kind, optimize)
+}
+
+fn body_coerce_fast(inout b.{raw}: Builder, v: Value, kind: u64, optimize: bool) -> Value {
+    if kind == 0 {
+        return v;
+    }
+    let lane = value_type(inout b, v).code;
+    if is_wide_kind(kind) {
+        if lane == TyCode::I64 {
+            return if kind == KIND_WIDE_I128 {
+                ins_sextend_fast(inout b, ty_i128(), v)
+            } else {
+                ins_uextend_fast(inout b, ty_i128(), v)
+            };
+        }
+        return v;
+    }
+    if lane == TyCode::I128 {
+        let low = ins_ireduce_fast(inout b, ty_i64(), v);
+        return coerce_fast(inout b, low, kind, optimize);
+    }
+    coerce_fast(inout b, v, kind, optimize)
 }
 
 // The address of a fresh copy of the `bytes` bytes of vectors at `from`, a
@@ -2308,6 +2342,26 @@ fn load_stored(inout b.{raw}: Builder, data: Value, store: u64) -> Value {
     } else {
         ins_uextend(inout b, ty_i64(), low)
     }
+}
+
+fn zero_of_fast(inout b.{raw}: Builder, lane: u64) -> Value {
+    if lane == LANE_F32 {
+        ins_f32const(inout b, 0)
+    } else if lane == LANE_F64 {
+        ins_f64const(inout b, 0)
+    } else if lane == LANE_I128 {
+        let z = ins_iconst_fast(inout b, ty_i64(), 0);
+        ins_iconcat(inout b, z, z)
+    } else {
+        ins_iconst_fast(inout b, ty_i64(), 0)
+    }
+}
+
+fn zeroed_fast(inout b.{raw}: Builder, lane: u64) -> u32 {
+    let var = declare_var(inout b, lane_type(lane));
+    let zero = zero_of_fast(inout b, lane);
+    def_var(inout b, var, zero);
+    var.id
 }
 
 fn has_call(in list: ChunkSeq[u64], idx: u64) -> bool {
@@ -3183,7 +3237,7 @@ impl Body {
             let bytes = store -% STORE_AGGREGATE;
             copy_bytes(inout b, value, ptr, bytes);
         } else {
-            let stored = body_coerce(inout b, value, store, self.optimize);
+            let stored = body_coerce_fast(inout b, value, store, self.optimize);
             ins_store(inout b, PLAIN, stored, ptr, 0);
         }
     }
@@ -3948,11 +4002,11 @@ impl Body {
         let word = w.next();
         let place = (word & LANE_PLACE) != 0;
         let lane = word & ~LANE_PLACE;
-        let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
+        let ptr = ins_iadd_imm_fast(inout b, base, wrapping_i64(off));
         if lane == LANE_PRODUCT || place {
             ptr
         } else {
-            ins_load(inout b, lane_type(lane), PLAIN, ptr, 0)
+            ins_load_fast(inout b, lane_type(lane), PLAIN, ptr, 0)
         }
     }
 
@@ -4256,7 +4310,7 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        let loaded = ins_load(inout b, ty, PLAIN, pointer, 0);
+        let loaded = ins_load_fast(inout b, ty, PLAIN, pointer, 0);
         // A tag read back from its home is still the closure it was (the
         // walk's `load` copies the info of the pointer).
         let known = self.tag_record(raw.id);
@@ -4293,7 +4347,12 @@ impl Body {
         let address = at32(in self.addresses, l);
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
-            let value = body_coerce(inout b, v, at64(in self.kinds.as_slice(), l), self.optimize);
+            let value = body_coerce_fast(
+                inout b,
+                v,
+                at64(in self.kinds.as_slice(), l),
+                self.optimize,
+            );
             ins_store(inout b, PLAIN, value, pointer, 0);
         }
     }
@@ -4313,7 +4372,12 @@ impl Body {
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, address_type, slot, 0);
         zero_bytes(inout b, ptr, 0, widen_u64(bytes));
-        let stored = body_coerce(inout b, value, at64(in self.kinds.as_slice(), l), self.optimize);
+        let stored = body_coerce_fast(
+            inout b,
+            value,
+            at64(in self.kinds.as_slice(), l),
+            self.optimize,
+        );
         ins_store(inout b, PLAIN, stored, ptr, 0);
         let pointer_ty = value_type(inout b, ptr);
         let address = declare_var(inout b, pointer_ty);
@@ -4633,7 +4697,7 @@ impl Body {
                 let at = ins_iadd_imm(inout b, base, wrapping_i64(off));
                 if source == FOREIGN_SOURCE_FIELD {
                     let raw = ins_load(inout b, ty_i64(), PLAIN, at, 0);
-                    body_coerce(inout b, raw, read, self.optimize)
+                    body_coerce_fast(inout b, raw, read, self.optimize)
                 } else {
                     // A field's copy is zeroed on either path (`Codegen::alloc`).
                     let copy = self.zeroed(inout b, in m, widen_u64(WORD_BYTES));
@@ -4645,7 +4709,7 @@ impl Body {
                 let leaf = self.leaf(w.next());
                 let read = w.next();
                 let raw = use_var(inout b, leaf);
-                body_coerce(inout b, raw, read, self.optimize)
+                body_coerce_fast(inout b, raw, read, self.optimize)
             } else if source == FOREIGN_SOURCE_FUNCTION {
                 // `foreign_trampoline` evaluates the function value (its
                 // temporary is already made) and passes the address of the
@@ -4668,7 +4732,7 @@ impl Body {
                 // `expr` coerces the read to the local's kind; the value is
                 // unused, but its operations number later values.
                 let read = self.use_local(inout b, l);
-                let _coerced = body_coerce(inout b, read, read_kind, self.optimize);
+                let _coerced = body_coerce_fast(inout b, read, read_kind, self.optimize);
                 let address = at32(in self.addresses.as_slice(), l);
                 let ptr = if address != invalid() {
                     use_var(inout b, Var { id: address })
@@ -4698,7 +4762,7 @@ impl Body {
                     return Value { id: invalid() };
                 }
                 let raw = self.use_local(inout b, l);
-                body_coerce(inout b, raw, read, self.optimize)
+                body_coerce_fast(inout b, raw, read, self.optimize)
             };
             let marked_form = w.next();
             let form = marked_form & FOREIGN_PARAM_FORM_MASK;
@@ -5455,7 +5519,7 @@ impl Body {
                 let bytes = kind -% PAIR_AGGREGATE;
                 copy_bytes(inout b, value, at, bytes);
             } else {
-                let v = coerce(inout b, value, kind, self.optimize);
+                let v = coerce_fast(inout b, value, kind, self.optimize);
                 ins_store(inout b, PLAIN, v, at, 0);
             }
             let at = ins_iadd_imm(
@@ -5463,7 +5527,7 @@ impl Body {
                 ptr,
                 wrapping_i64(at64(in work.pair.as_slice(), PAIR_CODE_OFFSET)),
             );
-            let c = coerce(
+            let c = coerce_fast(
                 inout b,
                 code,
                 at64(in work.pair.as_slice(), PAIR_CODE_KIND),
@@ -5494,7 +5558,12 @@ impl Body {
             if copied == 0 {
                 ins_store(inout b, PLAIN, value, at, 0);
             } else if copied >= FOREIGN_OK_NARROW {
-                let narrowed = coerce(inout b, value, copied -% FOREIGN_OK_NARROW, self.optimize);
+                let narrowed = coerce_fast(
+                    inout b,
+                    value,
+                    copied -% FOREIGN_OK_NARROW,
+                    self.optimize,
+                );
                 ins_store(inout b, PLAIN, narrowed, at, 0);
             } else {
                 // `copy_bytes` of the aggregate payload.
@@ -5946,7 +6015,7 @@ impl Body {
                 self.session.ctx,
                 self.session.failure_offset,
             );
-            let value = coerce(inout b, error, kind, self.optimize);
+            let value = coerce_fast(inout b, error, kind, self.optimize);
             ins_store(inout b, PLAIN, value, dest, 0);
             self.abort_drops(inout b, inout m);
             self.drop_all(inout b, inout m);
@@ -5954,7 +6023,7 @@ impl Body {
         }
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
-        let value = coerce(inout b, error, kind, self.optimize);
+        let value = coerce_fast(inout b, error, kind, self.optimize);
         ins_store(inout b, PLAIN, value, payload, 0);
         self.abort_drops(inout b, inout m);
         self.drop_all(inout b, inout m);
@@ -6410,14 +6479,14 @@ impl Body {
         // `narrow_k` returns its operand as it is, so this is its only
         // canonicalization).
         if from != 0 && !is_wide_kind(to) {
-            return coerce(inout b, result, narrow_result_kind(to), self.optimize);
+            return coerce_fast(inout b, result, narrow_result_kind(to), self.optimize);
         }
         // The clamped word of `float_to_integer` is canonicalized twice more
         // before the call result is (the walk's conversion and its call
         // site each coerce it).
         if from == 0 && !is_wide_kind(to) {
-            let first = coerce(inout b, result, narrow_result_kind(to), self.optimize);
-            return coerce(inout b, first, narrow_result_kind(to), self.optimize);
+            let first = coerce_fast(inout b, result, narrow_result_kind(to), self.optimize);
+            return coerce_fast(inout b, first, narrow_result_kind(to), self.optimize);
         }
         result
     }
@@ -6626,7 +6695,7 @@ impl Body {
             return fresh_copy(inout b, in m, address, stride);
         }
         let element = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
-        body_coerce(inout b, element, kind, self.optimize)
+        body_coerce_fast(inout b, element, kind, self.optimize)
     }
 
     // `Codegen::array_store` of a value at an index of an array local or an
@@ -6652,7 +6721,7 @@ impl Body {
             copy_bytes(inout b, value, address, stride);
         } else if write_op == AW_STORE {
             // `store` coerces to the element's kind.
-            let stored = body_coerce(inout b, value, kind, self.optimize);
+            let stored = body_coerce_fast(inout b, value, kind, self.optimize);
             ins_store(inout b, PLAIN, stored, address, 0);
         } else if write_op == AW_OP {
             let wop = w.next();
@@ -6686,8 +6755,8 @@ impl Body {
                 ins_imul(inout b, old, value)
             };
             // `array_store` coerces the result, then `store` again.
-            let result = body_coerce(inout b, next, kind, self.optimize);
-            let stored = body_coerce(inout b, result, kind, self.optimize);
+            let result = body_coerce_fast(inout b, next, kind, self.optimize);
+            let stored = body_coerce_fast(inout b, result, kind, self.optimize);
             ins_store(inout b, PLAIN, stored, address, 0);
         }
         ins_iconst(inout b, ty_i64(), 0)
@@ -7886,7 +7955,7 @@ impl Body {
                 let index = w.next();
                 let word_kind = w.next();
                 let raw = Value { id: at32(in o.joined.as_slice(), k) };
-                let v = body_coerce(inout b, raw, word_kind, self.optimize);
+                let v = body_coerce_fast(inout b, raw, word_kind, self.optimize);
                 let ok = self.values.try_set(index, v.id);
                 def_var(inout b, var_at(in self.registers, index), v);
             }
@@ -7913,7 +7982,7 @@ impl Body {
             // A struct or enum payload: its words copied in (`store`).
             copy_bytes(inout b, value, slot, o.end -% o.payload);
         } else {
-            let stored = body_coerce(inout b, value, o.store, self.optimize);
+            let stored = body_coerce_fast(inout b, value, o.store, self.optimize);
             ins_store(inout b, PLAIN, stored, slot, 0);
         }
         let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -7948,7 +8017,7 @@ impl Body {
             }
             return;
         }
-        let value = body_coerce(inout b, v, kind, self.optimize);
+        let value = body_coerce_fast(inout b, v, kind, self.optimize);
         if stride < WORD_BYTES_64 {
             seq_store_narrow(inout b, addr, value, wrapping_i64(stride));
         } else {
@@ -8045,7 +8114,7 @@ impl Body {
         let steps = w.skip_path();
         self.ensure_runtime(inout m);
         let len = self.seq_word(inout b, x, HEADER_LEN);
-        let next = ins_iadd_imm(inout b, len, 1);
+        let next = ins_iadd_imm_fast(inout b, len, 1);
         let t = Tail {
             form: TAIL_PUSH,
             len,
@@ -8057,7 +8126,7 @@ impl Body {
             source: (x, x, x),
         };
         self.reserve_then(inout b, inout m, x, next, local, in w, steps, t);
-        ins_iconst(inout b, ty_i64(), 0)
+        ins_iconst_fast(inout b, ty_i64(), 0)
     }
 
     // `seq_place_primitive` of `swap(inout a, inout b)` on two one-word places
@@ -8137,7 +8206,7 @@ impl Body {
         value: Value,
         kind: u64,
     ) {
-        let value = body_coerce(inout b, value, kind, self.optimize);
+        let value = body_coerce_fast(inout b, value, kind, self.optimize);
         match place {
             ScalarPlace::ScalarLocal(l) => {
                 self.def_local(inout b, l, value);
@@ -8217,13 +8286,13 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let kind = at64(in self.kinds.as_slice(), l);
-        let value = body_coerce(inout b, value, kind, self.optimize);
+        let value = body_coerce_fast(inout b, value, kind, self.optimize);
         let lane = narrow_lane(inout b, value);
         let current = load_elem(inout b, pointer, stride, lane);
         let scratch = self.uninit_storage(inout b, in m, widen_u64(WORD_BYTES));
         ins_store(inout b, PLAIN, current, scratch, 0);
         let old = ins_load(inout b, lane_type(lane), PLAIN, scratch, 0);
-        let narrowed = body_coerce(inout b, value, kind, self.optimize);
+        let narrowed = body_coerce_fast(inout b, value, kind, self.optimize);
         ins_store(inout b, PLAIN, narrowed, scratch, 0);
         let stored = ins_load(inout b, lane_type(lane), PLAIN, scratch, 0);
         def_var(inout b, var_at(in self.locals, l), stored);
@@ -8646,7 +8715,7 @@ impl Body {
         t: Tail,
     ) {
         let cap = self.seq_word(inout b, x, HEADER_CAP);
-        let fits = ins_icmp(inout b, cc_ule(), needed, cap);
+        let fits = ins_icmp_fast(inout b, cc_ule(), needed, cap);
         let fast = create_block(inout b);
         let grow = create_block(inout b);
         let done = create_block(inout b);
@@ -8656,7 +8725,7 @@ impl Body {
         ins_jump0(inout b, done);
         switch_to_block(inout b, grow);
         set_cold_block(inout b, grow);
-        let sv = ins_iconst(inout b, ty_i64(), wrapping_i64(t.stride));
+        let sv = ins_iconst_fast(inout b, ty_i64(), wrapping_i64(t.stride));
         let grown = self.grow_sequence(inout b, inout m, x, sv, needed);
         if w.arg(steps) == 0 {
             self.write_back(inout b, local, grown);
@@ -8674,7 +8743,7 @@ impl Body {
             self.push_tail(inout b, h, t.len, t.to, t.value, t.stride, t.kind);
         } else if t.form == TAIL_RESIZE {
             // `SEQ_RESIZE_GROW_TAIL`
-            let added = ins_isub(inout b, t.to, t.len);
+            let added = ins_isub_fast(inout b, t.to, t.len);
             seq_fill_elems(
                 inout b,
                 in m,
@@ -8687,13 +8756,13 @@ impl Body {
                 NO_VALUE_WORD,
                 false,
             );
-            ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
+            ins_store_fast(inout b, PLAIN, t.to, h, HEADER_LEN);
         } else if t.form == TAIL_RESERVE {
             // The room is all `reserve` makes.
         } else {
             // `SEQ_EXTEND_TAIL`
             let (sh, sstart, slen) = t.source;
-            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let zero = ins_iconst_fast(inout b, ty_i64(), 0);
             let dst = self.seq_elem_addr(inout b, h, zero, t.len, t.stride);
             let src = self.seq_elem_addr(inout b, sh, sstart, zero, t.stride);
             if t.form == TAIL_EXTEND_REVERSED {
@@ -8702,7 +8771,7 @@ impl Body {
                 let bytes = ins_imul_imm(inout b, slen, wrapping_i64(t.stride));
                 seq_move(inout b, in m, dst, src, bytes);
             }
-            let some = ins_icmp_imm(inout b, cc_ne(), slen, 0);
+            let some = ins_icmp_imm_fast(inout b, cc_ne(), slen, 0);
             seq_set_len_if(inout b, h, some, t.to);
         }
     }
@@ -8719,10 +8788,10 @@ impl Body {
         stride: u64,
         kind: u64,
     ) {
-        let zero = ins_iconst(inout b, ty_i64(), 0);
+        let zero = ins_iconst_fast(inout b, ty_i64(), 0);
         let addr = self.seq_elem_addr(inout b, h, zero, len, stride);
         self.store_elem(inout b, addr, v, stride, kind);
-        ins_store(inout b, PLAIN, next, h, HEADER_LEN);
+        ins_store_fast(inout b, PLAIN, next, h, HEADER_LEN);
     }
 
     // `seq_write_back` of grown handle `v` to local `l`: the walk's
@@ -8731,7 +8800,7 @@ impl Body {
     fn write_back(inout self, inout b.{raw}: Builder, l: u64, v: Value) {
         self.def_local(inout b, l, v);
         self.store_local(inout b, l, v);
-        let z = ins_iconst(inout b, ty_i64(), 0);
+        let z = ins_iconst_fast(inout b, ty_i64(), 0);
     }
 
     // `seq_write_back` to a field place (`Codegen::expr`'s `Assign` of
@@ -8750,10 +8819,10 @@ impl Body {
         let read = use_var(inout b, var);
         let mut field = self.use_local(inout b, l);
         for k in 0..w.arg(steps) {
-            field = ins_iadd_imm(inout b, field, wrapping_i64(w.arg((steps +% 1) +% k)));
+            field = ins_iadd_imm_fast(inout b, field, wrapping_i64(w.arg((steps +% 1) +% k)));
         }
-        ins_store(inout b, PLAIN, read, field, 0);
-        let z = ins_iconst(inout b, ty_i64(), 0);
+        ins_store_fast(inout b, PLAIN, read, field, 0);
+        let z = ins_iconst_fast(inout b, ty_i64(), 0);
     }
 
     // Free the removed values with the same per-element helper as a sequence drop.
@@ -8932,7 +9001,7 @@ impl Body {
             let index = w.next();
             let word_kind = w.next();
             let raw = if k == 0 { tag_param } else { value_param };
-            let v = body_coerce(inout b, raw, word_kind, self.optimize);
+            let v = body_coerce_fast(inout b, raw, word_kind, self.optimize);
             let ok = self.values.try_set(index, v.id);
             def_var(inout b, var_at(in self.registers, index), v);
         }
@@ -8995,7 +9064,7 @@ impl Body {
         if self.field_home(dest) != NONE64 && !self.is_placed(dest) {
             return false;
         }
-        let v = body_coerce(inout b, v, post, self.optimize);
+        let v = body_coerce_fast(inout b, v, post, self.optimize);
         let ok = self.values.try_set(dest, v.id);
         if !replayed {
             def_var(inout b, var_at(in self.registers, dest), v);
@@ -11751,7 +11820,7 @@ impl Body {
         let lanes = w.at;
         for k in 0..nv {
             let lane = w.next();
-            self.registers.push(zeroed(inout b, lane));
+            self.registers.push(zeroed_fast(inout b, lane));
             self.params.push(invalid());
             self.values.push(invalid());
         }
@@ -13424,7 +13493,7 @@ impl Body {
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
         switch_to_block(inout b, exit);
-        body_coerce(inout b, r#out, kind, self.optimize)
+        body_coerce_fast(inout b, r#out, kind, self.optimize)
     }
 
     // `perform_values` of a raise of `error` that the handler at `depth`
@@ -13507,7 +13576,7 @@ impl Body {
         if is_invalid(r#out) {
             return r#out;
         }
-        let output = body_coerce(
+        let output = body_coerce_fast(
             inout b,
             r#out,
             at64(in self.hkind.as_slice(), depth),
@@ -14685,6 +14754,27 @@ pub fn emit_body_words_why(
     emit_session_body_words_why(sink args, inout b, inout m, inout why, session_emit_none())
 }
 
+pub fn emit_body_words_reuse_why(
+    inout args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+) -> u64 {
+    let count = args.len();
+    let mut w = Words { args: ChunkSeq::new[u64](), at: 0 };
+    swap(inout w.args, inout args);
+    let answer = emit_session_body_words_on(
+        inout w,
+        count,
+        inout b,
+        inout m,
+        inout why,
+        session_emit_none(),
+    );
+    swap(inout w.args, inout args);
+    answer
+}
+
 pub fn emit_session_body_words_why(
     sink args: ChunkSeq[u64],
     inout b: Builder,
@@ -14694,6 +14784,17 @@ pub fn emit_session_body_words_why(
 ) -> u64 {
     let count = args.len();
     let mut w = Words { args, at: 0 };
+    emit_session_body_words_on(inout w, count, inout b, inout m, inout why, session)
+}
+
+fn emit_session_body_words_on(
+    inout w: Words,
+    count: u64,
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+    session: SessionEmit,
+) -> u64 {
     let np = w.arg(ARG_PARAMS);
     w.at = (ARG_PARAMS +% 1) +% np;
     if count < (w.at +% 3) {
@@ -14701,7 +14802,7 @@ pub fn emit_session_body_words_why(
     }
     let ncw = w.next();
     let nc = (ncw & CALLEE_ID_MASK) +% ((ncw >> NESTED_CALLS_SHIFT) & NESTED_CALLS_MASK);
-    let mut callees: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut callees: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nc);
     for k in 0..nc {
         callees.push(w.next());
     }
@@ -14711,7 +14812,7 @@ pub fn emit_session_body_words_why(
     if count < (w.at +% nvtable) {
         return BODY_ERROR;
     }
-    let mut vtable_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut vtable_words: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nvtable);
     for k in 0..nvtable {
         vtable_words.push(w.next());
     }
@@ -14730,7 +14831,7 @@ pub fn emit_session_body_words_why(
         sret_word >> RESULT_WORDS_SHIFT
     };
     let nh = w.next();
-    let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut homes: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nh);
     for k in 0..nh {
         homes.push(w.next());
     }
@@ -14807,7 +14908,7 @@ pub fn emit_session_body_words_why(
     if (nruntime != 0 && nruntime != RUNTIME_ARGS) || count < (w.at +% nruntime) {
         return BODY_ERROR;
     }
-    let mut runtime_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut runtime_words: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nruntime);
     for k in 0..nruntime {
         runtime_words.push(w.next());
     }
