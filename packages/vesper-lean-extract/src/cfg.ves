@@ -712,6 +712,51 @@ fn fails_with(in names: Names, in types: Types, failure: u32, in expected: Str) 
     error.kind == TyKind::Named && error.n == 0 && names.spells(error.name, in expected.as_bytes())
 }
 
+// Whether the compound assignment `inst`, `+=`, `-=` or `*=` on a name or an
+// element, can fail only by overflow, in a function that raises
+// `ArithOverflow`. An element index that may be out of range makes it partial.
+pub fn checked_write_overflow(
+    in program: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    in func: Fun,
+    inst: InstRow,
+) -> bool {
+    if inst.op != Op::Write
+        || world.is_partial(inst.s0, inst.s1)
+        || !world.may_overflow(inst.s0, inst.s1)
+    {
+        return false;
+    }
+    let op = n32(program.op(inc(inst.a)));
+    if !(names.spells(op, in "+=".as_bytes())
+        || names.spells(op, in "-=".as_bytes())
+        || names.spells(op, in "*=".as_bytes())
+        || names.spells(op, in "[]+=".as_bytes())
+        || names.spells(op, in "[]-=".as_bytes())
+        || names.spells(op, in "[]*=".as_bytes()))
+    {
+        return false;
+    }
+    let row = types.row(types.node(func.effects).r2);
+    for i in 0..w(row.n) {
+        let effect = types.effect_at(add(w(row.a), i));
+        if effect.n == 1
+            && names.spells(effect.name, in FAIL_NAME.as_bytes())
+            && fails_with(
+                in names,
+                in types,
+                u32_at(in types.items, w(effect.a)),
+                in ARITH_OVERFLOW_TYPE,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // The operand of a checked division or remainder whose only possible
 // failure is a zero divisor in a matching Fail instance.
 pub fn checked_zero_divisor(
@@ -1056,6 +1101,12 @@ pub fn takes(
             // span without evaluating the expression themselves.
             let source_failure = inst.op != Op::Bind
                 && (world.is_partial(inst.s0, inst.s1) || world.may_overflow(inst.s0, inst.s1));
+            // A compound assignment that can overflow tests its range first.
+            if monadic
+                && checked_write_overflow(in program, in names, in types, in world, in func, inst)
+            {
+                continue;
+            }
             if inst.fallible != 0 || source_failure {
                 return false;
             }
