@@ -7587,11 +7587,40 @@ fn lent_view_finding(in ck: Ck, view: u32, place: u32, wr: Write) -> FailUnwind 
     }
 }
 
+// Whether the name `mention` is an argument lent to a parameter whose
+// projection keeps clear of the field place `place`.
+fn passed_elsewhere(in ck: Ck, in proj: Projections, place: u32, mention: u32) -> bool {
+    let name = ck.ex(mention);
+    let mut link = ck.first_around(name.start);
+    loop {
+        let here = ck.next_around(inout link, name.start, name.end);
+        if here == NONE32 {
+            break;
+        }
+        let call = ck.ex(here);
+        if call.kind != E_CALL {
+            continue;
+        }
+        for i in 0..widen_u64(call.n) {
+            if arg_at(in ck, widen_u64(call.a) +% i).expr == mention {
+                let pi = argument_projection(in ck, in proj, here, i);
+                return pi != NONE64 && lends_elsewhere(in ck, in proj, pi, place);
+            }
+        }
+    }
+    false
+}
+
 // A read, inside the arms of a `match` on an exclusive element view
 // (`try_get_mut`, `s[?i] = value`), of the sequence the view lends or of a
 // place that holds it: the loan lasts until the `match` ends (E0301). A write
 // there is found with the other writes.
-fn lent_read_findings(inout ck: Ck, in writes: Slice[Write], inout found: ChunkSeq[FailUnwind]) {
+fn lent_read_findings(
+    inout ck: Ck,
+    in proj: Projections,
+    in writes: Slice[Write],
+    inout found: ChunkSeq[FailUnwind],
+) {
     let mut lent = take_vector[u32](inout ck.work.ids);
     let mut path = take_vector[u32](inout ck.work.ids);
     for i in 0..ck.exs.len() {
@@ -7644,7 +7673,7 @@ fn lent_read_findings(inout ck: Ck, in writes: Slice[Write], inout found: ChunkS
             }
             path.clear();
             let _ = field_chain(in ck, place, inout path);
-            if !paths_overlap(in lent, in path) {
+            if !paths_overlap(in lent, in path) || passed_elsewhere(in ck, in proj, callee.x, e) {
                 continue;
             }
             let at = ck.ex(place);
@@ -7682,11 +7711,120 @@ fn element_base(in ck: Ck, e: u32) -> u32 {
     base
 }
 
+// Appends the field and element steps of the place `e`, from `e` inwards, and
+// answers the expression they start from.
+fn place_steps(in ck: Ck, e: u32, inout steps: ChunkSeq[u32]) -> u32 {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        let ex = ck.ex(at);
+        if ex.kind != E_FIELD && (ex.kind != E_INDEX || ex.y != 0) {
+            break;
+        }
+        steps.push(at);
+        at = ex.x;
+    }
+    at
+}
+
+// Whether the places `a` and `b` of one local never share storage while `call`
+// runs: at some step from the local they name different fields, or elements
+// whose indices differ for every value. A place that ends first holds the
+// other.
+fn places_apart(inout ck: Ck, call: Ex, a: u32, b: u32) -> bool {
+    let mut first = take_vector[u32](inout ck.work.ids);
+    let mut second = take_vector[u32](inout ck.work.ids);
+    let apart = places_apart_with_buffers(in ck, call, a, b, inout first, inout second);
+    return_vector[u32](inout ck.work.ids, sink first);
+    return_vector[u32](inout ck.work.ids, sink second);
+    apart
+}
+
+fn places_apart_with_buffers(
+    in ck: Ck,
+    call: Ex,
+    a: u32,
+    b: u32,
+    inout first: ChunkSeq[u32],
+    inout second: ChunkSeq[u32],
+) -> bool {
+    let first_root = ck.ex(place_steps(in ck, a, inout first));
+    let second_root = ck.ex(place_steps(in ck, b, inout second));
+    if first_root.kind != E_NAME || second_root.kind != E_NAME || first_root.x != second_root.x {
+        return false;
+    }
+    let shared = if first.len() < second.len() {
+        first.len()
+    } else {
+        second.len()
+    };
+    for i in 0..shared {
+        let x = ck.ex(u32_at(in first, first.len() -% 1 -% i));
+        let y = ck.ex(u32_at(in second, second.len() -% 1 -% i));
+        if x.kind != y.kind {
+            return false;
+        }
+        if x.kind == E_FIELD {
+            if x.y != y.y {
+                return true;
+            }
+        } else {
+            // Distinct literals stay distinct whatever the call's other
+            // arguments do; other indices need a proof the calls inside keep.
+            let low = ck.ex(x.z);
+            let high = ck.ex(y.z);
+            if low.kind == E_INT && high.kind == E_INT && !same_bound(in ck, low, high)
+                || distinct_indices(in ck, call, x.z, y.z)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The place the write `wr` changes, or NONE32 when it is a bare name.
+fn written_place(in ck: Ck, wr: Write) -> u32 {
+    if wr.receiver_call != NONE32 {
+        return ck.ex(ck.ex(wr.receiver_call).x).x;
+    }
+    for i in 0..ck.exs.len() {
+        let e = wrapping_u32(i);
+        let kind = ck.ex_kind(e);
+        if kind != E_INDEX && kind != E_FIELD {
+            continue;
+        }
+        let ex = ck.ex(e);
+        if ex.start == wr.start && ex.end == wr.end {
+            return e;
+        }
+    }
+    NONE32
+}
+
+// Whether the write `wr`, made while `call` holds the element `lent` of the
+// sequence `base`, leaves it alone: it changes a place apart from it, or lends
+// a record to a parameter whose projection keeps clear of the sequence.
+fn writes_apart(
+    inout ck: Ck,
+    in proj: Projections,
+    call: Ex,
+    lent: u32,
+    base: u32,
+    wr: Write,
+) -> bool {
+    if wr.projection != NONE64 && lends_elsewhere(in ck, in proj, wr.projection, base) {
+        return true;
+    }
+    let target = written_place(in ck, wr);
+    target != NONE32 && places_apart(inout ck, call, lent, target)
+}
+
 // A call that lends a function an element `in` while a later argument writes
-// or moves its sequence: the element is lent until the call returns (E0301).
-// A copy element is read out first.
+// or moves that element or what holds it: the element is lent until the call
+// returns (E0301). A copy element is read out first.
 fn element_argument_findings(
     inout ck: Ck,
+    in proj: Projections,
     in writes: Slice[Write],
     inout found: ChunkSeq[FailUnwind],
 ) {
@@ -7729,6 +7867,7 @@ fn element_argument_findings(
                         || wr.start < arg.start
                         || wr.end > arg.end
                         || !match_borrows_write(inout ck, base, wr, true)
+                        || writes_apart(inout ck, in proj, call, lent, base, wr)
                     {
                         continue;
                     }
@@ -8495,8 +8634,8 @@ pub fn maybe_ownership_error(
             }
         }
     }
-    lent_read_findings(inout ck, in writes.as_slice(), inout found);
-    element_argument_findings(inout ck, in writes.as_slice(), inout found);
+    lent_read_findings(inout ck, in proj, in writes.as_slice(), inout found);
+    element_argument_findings(inout ck, in proj, in writes.as_slice(), inout found);
     taken.extend(in writes.as_slice());
     if !guard_findings(in ck, in taken, inout found) {
         return OWNERSHIP_MATCH;
