@@ -57,7 +57,7 @@ use @vesper/lsp-proof-run::source_documents::{Documents, doc_at, doc_count, doc_
 use @vesper/lsp-publish::checked_params;
 use @vesper/lsp::commands::{PUBLICATION_HELP_DATA, PUBLICATION_RELATED};
 use @vesper/lsp::uri::{local_uri_path, push_local_uri};
-use @vesper/vsys::module_parse::reads_as_sys_module;
+use @vesper/vsys::module_parse::{SYS_EXTENSION, reads_as_sys_module};
 use self::mirrors::{book_has, book_next, mirror_forget, mirror_set};
 
 // How long a document must be quiet before its package is checked.
@@ -223,6 +223,15 @@ fn package_root(in uri: Slice[u8], in text: Slice[u8]) -> Option[ChunkSeq[u8]] e
     Option::None
 }
 
+// Whether the document `uri` names a file. The package loader reads the
+// files on disk, so a buffer without one is not part of a package check.
+fn on_disk(in uri: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(path) = local_uri_path(in uri) else {
+        return false;
+    };
+    is_file_path(in path.as_slice())
+}
+
 // The open documents a package holds: a record of each one's URI and root.
 fn open_members(in docs: Documents) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let mut members = ChunkSeq::new[u8]();
@@ -231,7 +240,9 @@ fn open_members(in docs: Documents) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
         let mut text = ChunkSeq::new[u8]();
         doc_at(in docs, i, inout uri, inout text);
         if let Option::Some(found) = package_root(in uri.as_slice(), in text.as_slice()) {
-            mirror_set(inout members, in uri.as_slice(), in found.as_slice());
+            if on_disk(in uri.as_slice()) {
+                mirror_set(inout members, in uri.as_slice(), in found.as_slice());
+            }
         }
     }
     members
@@ -342,6 +353,13 @@ pub fn route_change(
     let members = open_members(in docs);
     let mut found = ChunkSeq::new[u8]();
     if !member_root(in members.as_slice(), in uri.as_slice(), inout found) {
+        // A foreign library is read by the checks of the packages that
+        // declare it.
+        if ends_in(in uri.as_slice(), in SYS_EXTENSION) {
+            recheck_open(inout checks, in members.as_slice());
+        }
+        // A document outside a package keeps no report of one.
+        mirror_forget(inout checks.reported, in uri.as_slice());
         return false;
     }
     if parse_failed {
@@ -375,6 +393,22 @@ fn member_root(in members: Slice[u8], in uri: Slice[u8], inout found: ChunkSeq[u
     false
 }
 
+// Checks every open package again, for a buffer any of them may read.
+@allow(demote_alloc_to_region)
+fn recheck_open(
+    inout checks.{due, queue, running, running_root}: PackageChecks,
+    in members: Slice[u8],
+) eff [Ffi[StdProcess]] {
+    let mut at: u64 = 0;
+    let mut member = ChunkSeq::new[u8]();
+    let mut first = ChunkSeq::new[u8]();
+    if book_next(in members, inout at, inout member, inout first) {
+        schedule(inout checks, in first.as_slice(), in members);
+    } else {
+        cancel(inout checks);
+    }
+}
+
 // After a close: the closed document's package is checked again while it has
 // other documents open, and its diagnostics are withdrawn once it has none.
 // The other open packages are checked again too, as they read that buffer.
@@ -393,23 +427,19 @@ pub fn route_close(
     mirror_forget(inout checks.reported, in uri.as_slice());
     mirror_forget(inout checks.unparsed, in uri.as_slice());
     let none = ChunkSeq::new[u8]();
+    let members = open_members(in docs);
     let Option::Some(closed_root) = package_root(in uri.as_slice(), in none.as_slice()) else {
+        if ends_in(in uri.as_slice(), in SYS_EXTENSION) {
+            recheck_open(inout checks, in members.as_slice());
+        }
         return;
     };
-    let members = open_members(in docs);
     if any_value(in members.as_slice(), in closed_root.as_slice()) {
         schedule(inout checks, in closed_root.as_slice(), in members.as_slice());
         return;
     }
     retire(inout checks, in closed_root.as_slice(), in none.as_slice(), inout outbox);
-    let mut at: u64 = 0;
-    let mut member = ChunkSeq::new[u8]();
-    let mut other = ChunkSeq::new[u8]();
-    if book_next(in members.as_slice(), inout at, inout member, inout other) {
-        schedule(inout checks, in other.as_slice(), in members.as_slice());
-    } else {
-        cancel(inout checks);
-    }
+    recheck_open(inout checks, in members.as_slice());
 }
 
 // How long the loop may wait for the client: without limit when no check
@@ -687,12 +717,14 @@ fn all_dots(in part: Slice[u8]) -> bool {
     true
 }
 
-// The offsets at which the lines of `text` start.
+// The offsets at which the lines of `text` start, after a LF, a CRLF or a
+// lone CR.
 fn line_starts(in text: Slice[u8]) -> ChunkSeq[u64] {
     let mut starts = ChunkSeq::new[u64]();
     starts.push(0);
     for i in 0..text.len() {
-        if text.try_get(i) == Option::Some(NEWLINE) {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == NEWLINE || (c == CARRIAGE_RETURN && text.try_get(i +% 1) != Option::Some(NEWLINE)) {
             starts.push(i +% 1);
         }
     }
