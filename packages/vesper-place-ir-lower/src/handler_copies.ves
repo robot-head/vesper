@@ -18,6 +18,10 @@
 //     handle Fail[T] in { handle E in { body } with { .. } }
 //     with { return x => x, raise(x, _) => x }
 //
+// The program's own failures pass that handler when their type is not `T`: each
+// raise it encloses is given its error's type, which finds its handler. A
+// `Fail[T]` among them would be caught there, so it keeps the handler as it is.
+//
 // The rewrite runs on the checked AST before lowering. It leaves a handler as
 // it is when no function it reaches calls itself, and when a clause or a
 // function has a shape the rewrite does not take.
@@ -804,17 +808,31 @@ fn raised_type(inout l.{ctx.types, ctx.world}: L, at: Ex, h: Hd) -> u32 {
     ty
 }
 
-// Whether a `Fail` could leave the handled body of `h` or a reached function,
-// which the synthesized handler would catch.
-fn fails(in l: L, h: Hd, in reached: Slice[Reached], fail: u32) -> bool {
+// Whether the row `row_id` has a `Fail` that a handler of `Fail[ty]` would
+// catch, labelled or not: a raise finds its handler by type.
+fn raises(in l: L, row_id: u32, fail: u32, ty: u32) -> bool {
+    let row = l.ctx.types.row(row_id);
+    for i in 0..w(row.n) {
+        let eff = l.ctx.types.effect_at(add(w(row.a), i));
+        if eff.name == fail && (eff.n != 1 || l.ctx.types.effect_arg(eff, 0) == ty) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the synthesized handler of `Fail[ty]` could catch a failure of the
+// program's own, one leaving the handled body of `h` or a reached function, or
+// `h` has a `?` whose failure type is not read.
+fn catches_other(in l: L, h: Hd, in reached: Slice[Reached], fail: u32, ty: u32) -> bool {
     let outgoing = l.ctx.types.node(h.outgoing);
-    if outgoing.kind != TyKind::Row || performs(in l, outgoing.r2, fail) {
+    if outgoing.kind != TyKind::Row || raises(in l, outgoing.r2, fail, ty) {
         return true;
     }
     for i in 0..reached.len() {
         match reached.try_get(i) {
             Option::Some(row) => {
-                if performs(in l, l.ast.function(row.function).effects, fail) {
+                if raises(in l, l.ast.function(row.function).effects, fail, ty) {
                     return true;
                 }
             },
@@ -828,6 +846,53 @@ fn fails(in l: L, h: Hd, in reached: Slice[Reached], fail: u32) -> bool {
         }
     }
     false
+}
+
+// Gives each `Fail::raise` under `root` its error's type, so that it passes
+// the synthesized handler of another type to reach its own.
+fn type_raises(inout l: L, root: u64) {
+    let raise = interned(inout l, FAIL_RAISE);
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if node.kind != X_CALL || node.n != 1 || node.m != 0 {
+            continue;
+        }
+        let callee = l.ast.ex(node.a);
+        if callee.kind != X_NAME || n32(callee.a) != raise {
+            continue;
+        }
+        let error = l.ast.ex(l.ast.x(inc(node.b)));
+        let found = l.ctx.world.expr_type(error.s0, error.s1);
+        if found == NONE32 || found == l.ctx.types.infer {
+            continue;
+        }
+        let types_start = l.ast.xs.len();
+        l.ast.xs.push(w(default_type(inout l.ctx.types, found)));
+        let mut typed = node;
+        typed.c = types_start;
+        typed.m = 1;
+        let _ = l.ast.exs.try_set(id, typed);
+    }
+}
+
+// `type_raises` over everything the synthesized handler of `h` encloses: its
+// body, its return clause and the copies.
+fn type_raises_under(inout l: L, h: Hd, in reached: Slice[Reached]) {
+    type_raises(inout l, h.body);
+    type_raises(inout l, l.ast.clause(h.return_clause).body);
+    for i in 0..reached.len() {
+        match reached.try_get(i) {
+            Option::Some(row) => {
+                let at = l.ast.fn_index(row.name);
+                if at != NONE64 {
+                    type_raises(inout l, l.ast.function(at).body);
+                }
+            },
+            Option::None => {},
+        }
+    }
 }
 
 // The clause `name(caught) => caught` of a synthesized handler, with a `_`
@@ -992,7 +1057,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             Leaves::ResumesLast => {},
             Leaves::NeverResumes => {
                 aborts = raised_type(inout l, at, h);
-                if aborts == NONE32 || fails(in l, h, in reached.as_slice(), fail) {
+                if aborts == NONE32 || catches_other(in l, h, in reached.as_slice(), fail, aborts) {
                     return;
                 }
                 raised = aborts;
@@ -1023,6 +1088,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     }
     retarget(inout l, h.body, in locals, in handled, in reached, in captures.as_slice(), false);
     if raised != NONE32 {
+        type_raises_under(inout l, h, in reached.as_slice());
         catch_raised(inout l, id, fail, raised);
     }
     snapshot(inout l.ast, id, in captures.as_slice());
