@@ -1,0 +1,151 @@
+// Which GitHub account owns each package scope. `@acme` belongs to the GitHub
+// user or organization `acme`. The registry records that account's numeric id
+// the first time the scope is used, so that whoever takes the name later does
+// not get the scope. The `scopes` file holds a line `@scope id` for each.
+use self::disk::joined;
+use @vesper-std/fs::{IoError, is_file_path, read_path};
+use @vesper/loom-trust::key_bytes;
+use @vesper/tool-kit::{atomic_write, same};
+
+const SCOPES: Str = "/scopes";
+// The scope of the platform's own packages, `std/`, which no account may take
+// or imitate.
+const PLATFORM_SCOPE: Str = "std";
+const AT: u8 = 64;
+const SLASH: u8 = 47;
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_OFFSET: u8 = 32;
+
+// Why an account may not act in a package's scope.
+pub copy enum ScopeRefusal {
+    ScopeMissing,
+    ScopeOfAnother,
+    ScopeOwnerChanged,
+    ScopeImitates,
+    ScopeUnrecorded,
+}
+
+// The words of `refusal`.
+pub fn why_scope(refusal: ScopeRefusal) -> Str {
+    match refusal {
+        ScopeRefusal::ScopeMissing => "only the platform publishes a name without a scope",
+        ScopeRefusal::ScopeOfAnother => "the scope belongs to another GitHub account",
+        ScopeRefusal::ScopeOwnerChanged => "another GitHub account of this name holds the scope",
+        ScopeRefusal::ScopeImitates => "the scope looks like one that is taken or reserved",
+        ScopeRefusal::ScopeUnrecorded => "the registry cannot keep the owner of the scope",
+    }
+}
+
+// Where `byte` first is in `text`, or its length.
+fn find(in text: Slice[u8], byte: u8) -> u64 {
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(byte) {
+            return i;
+        }
+    }
+    text.len()
+}
+
+// Whether the scope `@name` is the GitHub account `owner`, whose names differ
+// in no more than case.
+fn names(in name: Slice[u8], in owner: Slice[u8]) -> bool {
+    if name.len() != owner.len() {
+        return false;
+    }
+    for i in 0..owner.len() {
+        let c = owner.try_get(i).unwrap_or(0);
+        let lower = if c >= UPPER_A && c <= UPPER_Z {
+            c +% CASE_OFFSET
+        } else {
+            c
+        };
+        if name.try_get(i) != Option::Some(lower) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the scope names `a` and `b` differ only by characters easily taken
+// for one another.
+fn alike(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let x = key_bytes(in a);
+    let y = key_bytes(in b);
+    same(in x.as_slice(), in y.as_slice())
+}
+
+// Lets the GitHub account `owner`, numbered `id`, act on the package `name`:
+// its scope must be the account's, and held by no other account of that name.
+// The first use of a scope records the id. `Option::Some` is the refusal.
+pub fn claim_scope(
+    in directory: Slice[u8],
+    in name: Slice[u8],
+    in owner: Slice[u8],
+    in id: Slice[u8],
+) -> Option[ScopeRefusal] eff [Ffi[StdFs]] {
+    let slash = find(in name, SLASH);
+    if name.try_get(0) != Option::Some(AT) || slash == name.len() {
+        return Option::Some(ScopeRefusal::ScopeMissing);
+    }
+    let scope = name[0..slash];
+    let bare = name[1..slash];
+    if !names(in bare, in owner) {
+        return Option::Some(ScopeRefusal::ScopeOfAnother);
+    }
+    // An id with a space or a line feed would not read back as one.
+    if find(in id, SPACE) != id.len() || find(in id, LINE_FEED) != id.len() {
+        return Option::Some(ScopeRefusal::ScopeUnrecorded);
+    }
+    let path = joined(in directory, in SCOPES);
+    let mut lines = ChunkSeq::new[u8]();
+    let mut read = true;
+    // A file that is there and cannot be read must not be written over.
+    if is_file_path(in path.as_slice()) {
+        read = handle Fail[IoError] in {
+            lines = read_path(in path.as_slice());
+            true
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+    }
+    if !read {
+        return Option::Some(ScopeRefusal::ScopeUnrecorded);
+    }
+    let mut imitates = alike(in bare, in PLATFORM_SCOPE.as_bytes());
+    let mut start: u64 = 0;
+    for i in 0..lines.len() {
+        if lines.try_get(i) == Option::Some(LINE_FEED) {
+            let line = lines[start..i];
+            let gap = find(in line, SPACE);
+            if gap > 0 && gap < line.len() {
+                let held = line[0..gap];
+                if same(in held, in scope) {
+                    if same(in line[gap +% 1..line.len()], in id) {
+                        return Option::None;
+                    }
+                    return Option::Some(ScopeRefusal::ScopeOwnerChanged);
+                }
+                if alike(in held[1..held.len()], in bare) {
+                    imitates = true;
+                }
+            }
+            start = i +% 1;
+        }
+    }
+    if imitates {
+        return Option::Some(ScopeRefusal::ScopeImitates);
+    }
+    lines.extend(in scope);
+    lines.push(SPACE);
+    lines.extend(in id);
+    lines.push(LINE_FEED);
+    let mut message = ChunkSeq::new[u8]();
+    if !atomic_write(in path.as_slice(), in lines.as_slice(), inout message) {
+        return Option::Some(ScopeRefusal::ScopeUnrecorded);
+    }
+    Option::None
+}

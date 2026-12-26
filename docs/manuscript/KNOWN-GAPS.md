@@ -404,9 +404,10 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   the client's key, and a proof of that key on every request. Its identity
   provider is a test one whose seed is public, so by default the server
   authenticates nobody. Given GitHub's key set in a file it takes GitHub Actions
-  OIDC tokens instead; it does not fetch or refresh the key set, knows an account
-  by the repository's name and not its number, and takes no other provider and no
-  WebAuthn. Its accounts and grants are lines in a file, and it remembers the
+  OIDC tokens instead, and then keeps each scope to the GitHub owner of the same
+  name, by the owner's numeric id. It does not fetch or refresh the key set,
+  takes no other provider and no WebAuthn, has no way to move or release a scope,
+  and compares a new scope only with the scopes it has recorded and with `std`. Its accounts and grants are lines in a file, and it remembers the
   proofs it has taken only while it runs. A yank's reason is kept beside the
   journal and is not in the log or the index. The directory commands `publish`
   and `yank` ask for no token.

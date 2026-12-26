@@ -31,7 +31,14 @@ use @vesper-std/process::{
     success,
     unix_seconds,
 };
-use @vesper/github-oidc-fixture::{KEYS, REPOSITORY as GITHUB_REPOSITORY, TOKEN};
+use @vesper/github-oidc-fixture::{
+    KEYS,
+    LOOKALIKE_TOKEN,
+    NEIGHBOUR_TOKEN,
+    REPOSITORY as GITHUB_REPOSITORY,
+    TAKEOVER_TOKEN,
+    TOKEN,
+};
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -101,6 +108,16 @@ const KEYS_FILE: Str = "/github-keys.json";
 const GITHUB_VERSION: Str = "1.3.0";
 const GITHUB_PUBLISHED: Str = "published @acme/str 1.3.0";
 const UNAUTHORIZED: Str = "401";
+// The other fixture repositories, the package the lookalike owner is granted
+// and the file the registry keeps each scope's owner in.
+const NEIGHBOUR_REPOSITORY: Str = "other/tools";
+const LOOKALIKE_REPOSITORY: Str = "acm3/tools";
+const LOOKALIKE_PACKAGE: Str = "@acm3/str";
+const SCOPES: Str = "/scopes";
+const SCOPE_HELD: Str = "@acme 4242\n";
+const ID_CHANGED: Str = "another GitHub account of this name";
+const NOT_YOURS: Str = "belongs to another GitHub account";
+const LOOKS_LIKE: Str = "looks like one";
 // How many times to ask a server that has not started listening.
 const START_ATTEMPTS: u64 = 200;
 const DUPLICATE: Str = "already published";
@@ -563,10 +580,59 @@ fn served_cases(
     );
 }
 
+// Grants `account` the package `name`.
+fn grants(
+    in tool: Slice[u8],
+    in registry: Slice[u8],
+    in account: Str,
+    in name: Str,
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = command_path(in tool);
+    arg_bytes(inout c, in GRANT.as_bytes());
+    arg_bytes(inout c, in registry);
+    arg_bytes(inout c, in account.as_bytes());
+    arg_bytes(inout c, in name.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "a grant", in said.as_slice(), inout all);
+}
+
+// A yank of `name` with `token`, which the server must refuse with `why`.
+fn refuses_yank(
+    in tool: Slice[u8],
+    in url: Slice[u8],
+    in token: Str,
+    in name: Str,
+    in why: Str,
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = client(in tool, in token.as_bytes(), in YANK, in url);
+    arg_bytes(inout c, in name.as_bytes());
+    arg_bytes(inout c, in GITHUB_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status)
+            && holds(in said.as_slice(), in FORBIDDEN)
+            && holds(in said.as_slice(), in why),
+        in why,
+        in said.as_slice(),
+        inout all,
+    );
+}
+
 // Uploads to a server that takes GitHub's tokens: the repository's workflow
-// publishes, and the test provider's token is refused.
-fn github_cases(in tool: Slice[u8], in url: Slice[u8], in package: Slice[u8], inout all: bool)
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+// publishes, and the test provider's token is refused. A grant alone does not
+// let another account into the scope.
+fn github_cases(
+    in tool: Slice[u8],
+    in registry: Slice[u8],
+    in url: Slice[u8],
+    in package: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut said = ChunkSeq::new[u8]();
     let mut publisher = ChunkSeq::new[u8]();
     signs_in(in tool, in PUBLISHER, inout publisher);
@@ -596,6 +662,34 @@ fn github_cases(in tool: Slice[u8], in url: Slice[u8], in package: Slice[u8], in
         in said.as_slice(),
         inout all,
     );
+    let file = under(in registry, in SCOPES);
+    let held = read_path(in file.as_slice());
+    expect(
+        holds(in held.as_slice(), in SCOPE_HELD),
+        in "GitHub: the scope's owner is kept",
+        in held.as_slice(),
+        inout all,
+    );
+
+    grants(in tool, in registry, in NEIGHBOUR_REPOSITORY, in PACKAGE_NAME, inout all);
+    grants(in tool, in registry, in LOOKALIKE_REPOSITORY, in LOOKALIKE_PACKAGE, inout all);
+    refuses_yank(in tool, in url, in TAKEOVER_TOKEN, in PACKAGE_NAME, in ID_CHANGED, inout all);
+    refuses_yank(in tool, in url, in NEIGHBOUR_TOKEN, in PACKAGE_NAME, in NOT_YOURS, inout all);
+    refuses_yank(
+        in tool,
+        in url,
+        in LOOKALIKE_TOKEN,
+        in LOOKALIKE_PACKAGE,
+        in LOOKS_LIKE,
+        inout all,
+    );
+
+    let mut c = client(in tool, in TOKEN.as_bytes(), in YANK, in url);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in GITHUB_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "GitHub: the owner's yank", in said.as_slice(), inout all);
 }
 
 // Grants an account the package, serves the registry and runs the cases
@@ -660,7 +754,13 @@ fn serving(
             // A failure must not leave the server running.
             let ran = handle Fail[IoError] in {
                 if github {
-                    github_cases(in tool, in url.as_slice(), in package.as_slice(), inout all);
+                    github_cases(
+                        in tool,
+                        in registry,
+                        in url.as_slice(),
+                        in package.as_slice(),
+                        inout all,
+                    );
                 } else {
                     served_cases(
                         in tool,

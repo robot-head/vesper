@@ -43,6 +43,7 @@ use self::http::{
 };
 use self::keys::{AUDIENCE, IDENTITY_ISSUER, TOKEN_ISSUER, identity_seed, token_seed};
 use self::release::{Outcome, Tools, now, release, retract};
+use self::scopes::{claim_scope, why_scope};
 
 const EXCHANGE_PATH: Str = "/v1/auth/oidc/exchange";
 const BEGIN_PATH: Str = "/v1/publish/begin";
@@ -302,7 +303,8 @@ fn scoped_name(in scope: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // Puts in `subject` the account the identity token `token` names: with
-// GitHub's key set, the repository its workflow runs in, as `owner/name`;
+// GitHub's key set, the repository its workflow runs in, as `owner/name`, with
+// that repository's owner and the owner's numeric id in `owner` and `owner_id`;
 // without one, the test provider's subject. `Option::Some` is why it is
 // refused.
 fn identified(
@@ -310,6 +312,8 @@ fn identified(
     in token: Slice[u8],
     time: u64,
     inout subject: ChunkSeq[u8],
+    inout owner: ChunkSeq[u8],
+    inout owner_id: ChunkSeq[u8],
 ) -> Option[AuthError] eff [Ffi[Crypto]] {
     handle Fail[AuthError] in {
         if github_keys.is_empty() {
@@ -324,6 +328,8 @@ fn identified(
         } else {
             let run = verify_github(in token, in github_keys, in AUDIENCE.as_bytes(), time);
             subject = copy_of(in run.repository.as_slice());
+            owner = copy_of(in run.owner.as_slice());
+            owner_id = copy_of(in run.owner_id.as_slice());
         }
         let none: Option[AuthError] = Option::None;
         none
@@ -353,11 +359,15 @@ fn exchanges(
     }
     let identity = body_text(in request, in ID_TOKEN);
     let mut subject = ChunkSeq::new[u8]();
+    let mut owner = ChunkSeq::new[u8]();
+    let mut owner_id = ChunkSeq::new[u8]();
     let rejected = identified(
         in service.github_keys.as_slice(),
         in identity.as_slice(),
         time,
         inout subject,
+        inout owner,
+        inout owner_id,
     );
     if let Option::Some(e) = rejected {
         return refused(STATUS_UNAUTHORIZED, in why_auth(e));
@@ -369,6 +379,17 @@ fn exchanges(
     }
     if !granted(in directory, in subject.as_slice(), in name.as_slice()) {
         return refused(STATUS_FORBIDDEN, in "the account may not act on this package");
+    }
+    if !service.github_keys.is_empty() {
+        let refusal = claim_scope(
+            in directory,
+            in name.as_slice(),
+            in owner.as_slice(),
+            in owner_id.as_slice(),
+        );
+        if let Option::Some(r) = refusal {
+            return refused(STATUS_FORBIDDEN, in why_scope(r));
+        }
     }
     let capability = Capability {
         subject,
