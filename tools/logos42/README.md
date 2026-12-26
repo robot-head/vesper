@@ -7,9 +7,9 @@ snapshot. The backend is the Lean-theory semantic engine of
 [upstream revision](https://github.com/Brahmastra-Labs/logicaffeine/commit/8ce95bd31f92a75670cc6e003c48a664b795e433)
 `8ce95bd31f92a75670cc6e003c48a664b795e433`.
 
-Lean 4.35.0 is required. The exporter is pinned separately to lean4export
+Lean 4.37.1 is required. The exporter is pinned separately to lean4export
 `df81913eee5519d5a88ae5b0fd701b5298cc29ab`. The small primitive port regenerates
-the reference terms for Lean 4.35's structure-based `Decidable` and uses its
+the reference terms for Lean 4.37.1's structure-based `Decidable` and uses its
 decision projection. Primitive validation stays enabled. Builds use normal
 bounds-checked indexing; the Arena's `unchecked-access` feature is disabled.
 

@@ -17,7 +17,7 @@ use std::{
 
 pub type Digest = [u8; 32];
 pub const PROFILE: &str = "vesper.logos42/2";
-pub const LEAN_COMMIT: &str = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc";
+pub const LEAN_COMMIT: &str = "6be762c4573d467cf3159beda61a8e74cc269a36";
 pub const UPSTREAM: &str = "8ce95bd31f92a75670cc6e003c48a664b795e433";
 pub const EXPORTER: &str = "df81913eee5519d5a88ae5b0fd701b5298cc29ab";
 pub const PINS: &str = include_str!("../../../../../tools/logos42/pins.json");
@@ -26,7 +26,7 @@ pub const RESOURCE_SOURCE_MANIFEST: &str =
     include_str!("../../../../../tools/logos42/resource-source-manifest.json");
 pub const KNOWN_FIXES: &str = include_str!("../../../../../tools/logos42/known-fixes.json");
 pub const PATCHES: [&[u8]; 1] = [include_bytes!(
-    "../../../../../tools/logos42/patches/lean435-primitives.patch"
+    "../../../../../tools/logos42/patches/lean437-primitives.patch"
 )];
 pub const ADAPTER_SOURCES: [(&str, &[u8]); 10] = [
     (
@@ -188,7 +188,7 @@ impl Default for Limits {
             stderr_bytes: 64 * 1024,
             declarations: 262144,
             name_bytes: 16 * 1024 * 1024,
-            // Lean 4.35 controls import over 210,000 declarations.
+            // Lean 4.37.1 controls import over 210,000 declarations.
             inventory_bytes: 128 * 1024 * 1024,
             artifact_bytes: 2 * 1024 * 1024 * 1024,
             artifact_files: 16384,

@@ -2778,7 +2778,7 @@ The extractor (`packages/vesper-lean-extract`) translates a checked subset into 
 
 A zero-`sorryAx` count does not prove validity: user axioms, opaque or unsafe definitions, compiler substitutions, and trusted native evaluation can bypass it. Sound admission requires fresh kernel replay, a transitive axiom allowlist, inspection of executable substitutions, expected theorem signatures, and justified satisfiable assumptions.
 
-The CLI implements fresh kernel replay and explicit axiom policies. It rejects `sorryAx`, older compiler-trust axiom names, and Lean 4.35-generated axioms carrying a `_native` namespace component even when explicitly allowlisted.
+The CLI implements fresh kernel replay and explicit axiom policies. It rejects `sorryAx`, older compiler-trust axiom names, and Lean 4.37.1-generated axioms carrying a `_native` namespace component even when explicitly allowlisted.
 
 For explicit extraction contract bindings, the auditor checks the replayed theorem type against the generated contract constant and rejects extra hypotheses. It also requires a closed witness of the generated existential input precondition and restricts axioms to `propext`, `Classical.choice`, and `Quot.sound`, ruling out contracts proved from contradictory preconditions or custom axioms. Termination, executable substitution checks, extraction correctness, and correspondence to native code remain open obligations.
 
@@ -2929,7 +2929,7 @@ vesper verify program.ves --extract --proofs proofs.lean \
   --theorem Example.correct --lean /path/to/lean --json
 ```
 
-Both commands require the pinned Lean 4.35.0 toolchain and real input files. Pass `--allow-axiom` only for assumptions a theorem is meant to depend on. Neither a zero exit status nor a textual zero-`sorryAx` count admits a proof: the checker validates the structured audit output and requested theorem inventory, rejects failed or panicking checker runs, and enforces the transitive axiom policy. The toolchain and artifact parser remain trusted, and because Lean source elaboration can execute proof scripts, disabled initializers during artifact replay do not turn source compilation into an OS sandbox.
+Both commands require the pinned Lean 4.37.1 toolchain and real input files. Pass `--allow-axiom` only for assumptions a theorem is meant to depend on. Neither a zero exit status nor a textual zero-`sorryAx` count admits a proof: the checker validates the structured audit output and requested theorem inventory, rejects failed or panicking checker runs, and enforces the transitive axiom policy. The toolchain and artifact parser remain trusted, and because Lean source elaboration can execute proof scripts, disabled initializers during artifact replay do not turn source compilation into an OS sandbox.
 
 == 10. Verified Bootstrap, Rewrite Witnesses, and Diverse Double-Compiling
 <ch-9>
@@ -13918,7 +13918,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
 
 ```lean
 -- lean/MetatheoryAppendix.lean
--- Appendix A model from the refreshed §41 design, repaired for Lean 4.35.
+-- Appendix A model from the refreshed §41 design, repaired for Lean 4.37.1.
 -- This is the source's small one-binding calculus, not the production compiler.
 -- tLet forces an empty residual frame. Closed programs terminate with preserved
 -- result types and exhaust each freshly minted identity exactly once.

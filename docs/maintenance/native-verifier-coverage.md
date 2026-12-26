@@ -1,6 +1,6 @@
 # Production proof coverage
 
-Run `aspect ci measure-verifier-coverage` with Lean 4.35.0 and the pinned
+Run `aspect ci measure-verifier-coverage` with Lean 4.37.1 and the pinned
 Wasmtime. The task builds the Stage 2 inventory, the packaged CLI and the
 source receipt exporter. To use local builds, pass
 `-- STAGE2_COMPILER PACKAGED_CLI`. The JSON records a Git blob ID for each

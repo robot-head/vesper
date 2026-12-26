@@ -9313,7 +9313,7 @@ variable {κ σ : Type}
 def lastValues (order : KeyOrder κ) (key : σ → κ) : List σ → List σ
   | [] => []
   | x :: xs =>
-    let _ := order.eq
+    letI := order.eq
     if key x ∈ xs.map key then lastValues order key xs else x :: lastValues order key xs
 
 def inOrder (order : KeyOrder κ) (key : σ → κ) (xs : List σ) :=

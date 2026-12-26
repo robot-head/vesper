@@ -9,6 +9,10 @@ namespace Vesper.ComaTranslation.Activation
 
 open Kernel.Obligation
 
+-- The order-derived `LawfulBEq Nat` instance rests on `Classical.choice`;
+-- the axiom guards below require the constructive one.
+attribute [local instance high] instLawfulBEq
+
 -- Only enumerate the free inputs. A large, sparse name need not
 -- force enumeration of all the indices below it.
 def inputs : Code → List Nat

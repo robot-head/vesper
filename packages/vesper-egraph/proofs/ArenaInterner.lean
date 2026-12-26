@@ -50,7 +50,7 @@ theorem interner_spelling (names : Interner) (symbol : UInt32) (word : String)
   · rw [dist, bytes]
     change String.fromUTF8? word.toUTF8 = some word
     simp [String.fromUTF8?]
-    exact ⟨word.isValidUTF8, rfl⟩
+    exact word.isValidUTF8
 
 /-- The hash lookup may propose arbitrary IDs. Successful selection
 certifies the decoded text at all three operator sites of this clause. -/

@@ -28,11 +28,15 @@ The helper sets an exact runtime search path, with the toolchain first. It loads
 target artifacts without plugins or environment-extension initialization and
 constructs an independent kernel environment containing only toolchain imports.
 It excludes compiler recursion companions whose safe owners and mutual groups
-match their metadata in the same imported module. It replays the remaining
+match their metadata in the same imported module, and the unsafe
+`T.ctorIdx._impl` companions of safe constructor indexes. It replays the remaining
 artifact declarations through the kernel and rejects references to the excluded
-companions. Other unsafe and partial declarations, toolchain declaration
-shadowing, missing or non-theorem requests, and incomplete or changed replay
-results cause the audit to fail. Requested theorems must belong to the artifact.
+companions. Lean declares a matcher's congruence equations on demand, so an
+artifact may carry a copy of one that states the same theorem as the
+toolchain's; replay uses the toolchain's declaration. Other unsafe and partial
+declarations, toolchain declaration shadowing, missing or non-theorem requests,
+and incomplete or changed replay results cause the audit to fail. Requested
+theorems must belong to the artifact.
 
 One successful line begins with `VESPER_PROOF_AUDIT_V1:` and contains JSON with
 `kernel_replayed`, theorem names/types and actual transitive axiom lists, the

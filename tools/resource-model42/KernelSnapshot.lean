@@ -172,6 +172,29 @@ def matchedPartial (all : Std.HashMap Name ConstantInfo) (owners : Std.HashMap N
         memberAux.hints == .opaque do fail "partial mutual auxiliary metadata mismatch"
   pure parent
 
+/-- The name Lean gives the unsafe implementation of a constructor index. -/
+def hasCtorIndexShape : Name → Bool
+  | .str (.str _ "ctorIdx") "_impl" => true
+  | _ => false
+
+/-- Lean implements each `T.ctorIdx` with an unsafe tag read. Like
+`matchedPartial`, this is an exclusion shape check and nothing more. -/
+def matchedCtorIndex (all : Std.HashMap Name ConstantInfo) (owners : Std.HashMap Name Name)
+    (info : ConstantInfo) : IO Name := do
+  let refusal := s!"explicit unsafe declaration: {info.name}"
+  let .defnInfo implementation := info | fail refusal
+  let .str parent "_impl" := implementation.name | fail refusal
+  let .str inductiveName "ctorIdx" := parent | fail refusal
+  let some (.inductInfo _) := all[inductiveName]? | fail refusal
+  let some (.defnInfo owner) := all[parent]? | fail refusal
+  let some ownerModule := owners[parent]? | fail refusal
+  unless owners[implementation.name]? == some ownerModule &&
+      owners[inductiveName]? == some ownerModule do fail refusal
+  unless implementation.safety == .unsafe && owner.safety == .safe &&
+      implementation.all == [implementation.name] && implementation.type == owner.type &&
+      implementation.levelParams == owner.levelParams && implementation.hints == .opaque do fail refusal
+  pure parent
+
 /-- Full expression references include projection structure names, which the
 stock foldConsts helper intentionally does not collect. -/
 def scanExpr (expression : Expr) (initial : NameSet) (work : Nat) : IO (NameSet × Nat) := do
@@ -516,7 +539,8 @@ def snapshot (request : Request) : IO Json := do
         if rawOccurrences.size ≥ maxPackageConstants * 2 then fail "original occurrence count limit"
         checkConstantName info.name
         if base.contains info.name then fail s!"package shadows trusted declaration: {info.name}"
-        if info.isUnsafe then fail s!"explicit unsafe declaration: {info.name}"
+        if info.isUnsafe && !hasCtorIndexShape info.name then
+          fail s!"explicit unsafe declaration: {info.name}"
         rawOccurrences := rawOccurrences.push ⟨info,name,index⟩
         if let some previous := raw[info.name]? then
           unless sameTheoremHeader previous info && !previous.isUnsafe && !info.isUnsafe &&
@@ -564,8 +588,13 @@ def snapshot (request : Request) : IO Json := do
   let mut retained : Std.HashMap Name ConstantInfo := {}
   let mut omitted : Array Json := #[]
   for (name,info) in canonical.toList.toArray.qsort (fun a b => Name.lt a.1 b.1) do
-    if info.isUnsafe then fail s!"explicit unsafe declaration: {name}"
-    if info.isPartial then
+    if info.isUnsafe then
+      let parent ← matchedCtorIndex canonical owners info
+      let some owner := owners[name]? | fail "missing original module association"
+      omitted := omitted.push <| Json.mkObj [
+        ("name",toJson name.toString),("parent",toJson parent.toString),
+        ("module",toJson owner.toString),("reason",toJson "matched_ctor_idx_impl")]
+    else if info.isPartial then
       let parent ← matchedPartial canonical owners info
       let some owner := owners[name]? | fail "missing original module association"
       omitted := omitted.push <| Json.mkObj [
@@ -642,7 +671,8 @@ def snapshot (request : Request) : IO Json := do
   let output := request.outputModule.toString.splitOn "." |>.foldl (fun path part => path / part) request.outputRoot
   let output := output.withExtension "olean"
   if let some parent := output.parent then IO.FS.createDirAll parent
-  saveModuleData output request.outputModule data
+  -- `saveModuleDataParts` also builds the name index that an import reads.
+  saveModuleDataParts request.outputModule #[(output, data)]
   searchPathRef.set [library,request.outputRoot]
   let reimported ← load #[request.outputModule]
   let mut projectedCount := 0

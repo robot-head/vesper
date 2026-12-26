@@ -218,6 +218,7 @@ theorem member_call_exact (base : MemberLoop) (tuple : TupleLoop) (p : P) (head 
     have called := generic n (by omega)
     dsimp only at decision called
     unfold memberDecision memberHead
+    dsimp only
     rw [decision, called]
     cases head == x_name && p.pos != 0 && tk p (p.pos-1) == k_upper <;>
       cases memberResult p.t (idx p 0) p.ntok <;> cases genericResult p <;> rfl
