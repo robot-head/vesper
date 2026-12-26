@@ -1849,6 +1849,14 @@ fn generics(inout l: L) -> u32 {
     generic_params(inout l, false)
 }
 
+// The generics of a struct, enum or trait. A region parameter `r: Region`
+// there is not a type parameter, and no field can hold a value of the region.
+fn type_generics(inout l: L) -> u32 {
+    let params = generic_params(inout l, true);
+    l.regions.clear();
+    params
+}
+
 // The `n`th upcoming token is the bound `Region` of a region parameter.
 fn at_region_bound(in l: L, n: u64) -> bool {
     let i = idx(in l, n);
@@ -2224,6 +2232,7 @@ fn pub_item_follows(in l: L) -> bool {
         || at_ghost_fn(in l, 1)
         || at_ghost_decl(in l, 1)
         || at_decl_mode_spec(in l, 1)
+        || at_open_enum(in l, 1)
         || at_generator_item(in l, 1)
         || (at_word(in l, 1, w_const()) && nth(in l, 2) == k_upper())
         || (at_word(in l, 1, w_type()) && nth(in l, 2) == k_upper())
@@ -2274,6 +2283,13 @@ fn at_decl_mode_spec(in l: L, start: u64) -> bool {
         && is_type_decl_kind(nth(in l, end))
 }
 
+// `open enum`: the word `open` ahead of an enum's optional mode.
+fn at_open_enum(in l: L, start: u64) -> bool {
+    nth(in l, start) == k_lower()
+        && at_text(in l, start, in "open")
+        && nth(in l, mode_prefix_end(in l, inc(start))) == k_enum()
+}
+
 fn at_quotient(in l: L, start: u64) -> bool {
     let end = mode_prefix_end(in l, start);
     at_text(in l, end, in "quotient") && nth(in l, inc(end)) == k_upper()
@@ -2301,7 +2317,8 @@ fn at_ghost_decl(in l: L, start: u64) -> bool {
     let after = nth(in l, offset +% 2);
     let decl = nth(in l, mode_prefix_end(in l, inc(offset)));
     (zero || at_text(in l, offset, in "ghost"))
-        && (next == k_struct()
+        && (at_open_enum(in l, inc(offset))
+            || next == k_struct()
             || next == k_enum()
             || ((is_mode_kind(next) || at_word(in l, inc(offset), w_wire()))
                 && (after == k_struct() || after == k_enum()))
@@ -2570,6 +2587,11 @@ fn declaration(inout l: L) -> u32 {
     } else {
         Option::None
     };
+    // Openness is a contract between releases; a program reads an open enum as
+    // any other enum.
+    if at_open_enum(in l, 0) {
+        bump(inout l);
+    }
     let mut tiled = false;
     let mut tile: u32 = 0;
     if at_word(in l, 0, w_tiled()) && nth(in l, 1) == k_l_paren() {
@@ -2616,7 +2638,7 @@ fn declaration(inout l: L) -> u32 {
         let name = upper(inout l);
         record_ghost_decl(inout l, name, ghost_span);
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
-        let gs = generics(inout l);
+        let gs = type_generics(inout l);
         own_type_bounds(inout l, name);
         let fs = fields(inout l, cli, name, gs);
         let v = l.ast.variants.alloc(VariantNode { name, fields: fs, named: true });
@@ -2645,7 +2667,7 @@ fn declaration(inout l: L) -> u32 {
         let name = upper(inout l);
         record_ghost_decl(inout l, name, ghost_span);
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
-        let gs = generics(inout l);
+        let gs = type_generics(inout l);
         own_type_bounds(inout l, name);
         if eat(inout l, k_colon()) {
             if at_closed_enum(in l) {
@@ -5524,11 +5546,21 @@ fn pass_mode(written: u8) -> u8 {
     }
 }
 
+// `cap name` in closure parameters: the name binds a capability.
+fn at_capability_binder(in l: L) -> bool {
+    nth(in l, 0) == k_lower()
+        && at_text(in l, 0, in "cap")
+        && (nth(in l, 1) == k_lower() || contextual_name(nth(in l, 1)))
+}
+
 fn params(inout l: L, end: u8) -> u32 {
     let m = mark(in l);
     loop {
         if at(in l, end) || at(in l, k_eof()) {
             break;
+        }
+        if end == k_pipe() && at_capability_binder(in l) {
+            bump(inout l);
         }
         let start = cur_start(in l);
         let ghost = ghost_type_modifier(inout l);
@@ -6696,7 +6728,7 @@ fn push_model_use(
 fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
     bump(inout l);
     let name = upper(inout l);
-    let gs = generics(inout l);
+    let gs = type_generics(inout l);
     let mode_marker = match l.ast.names.lookup(in MODE_SPEC_TYPE_NAME) {
         Option::Some(symbol) => symbol.id(),
         Option::None => none(),

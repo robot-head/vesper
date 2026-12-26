@@ -4465,32 +4465,82 @@ fn literal_fits(in ck: Ck, e: u32, target: u32) -> bool {
     }
 }
 
-// The unsuffixed integer literals of an array literal take the kind of its
-// first element that has one.
+// The unsuffixed integer literals of an array literal take the kind that the
+// same position, in the element or in a tuple inside it, has in the first
+// element that fixes one.
 fn share_element_kind(inout ck: Ck, ex: Ex, inout elem_types: ChunkSeq[u32]) {
-    let mut kind = NONE32;
+    let mut shape = NONE32;
     for i in 0..elem_types.len() {
         let ty = u32_at(in elem_types, i);
-        let node = ck.ctx.types.node(ty);
-        if node.kind == TyKind::Named && ck.ctx.world.k.is_integer(node.name) {
-            kind = ty;
-            break;
-        }
-    }
-    if kind == NONE32 {
-        return;
+        shape = if shape == NONE32 {
+            ty
+        } else {
+            fixed_kinds(inout ck, shape, ty)
+        };
     }
     for i in 0..elem_types.len() {
         let ty = u32_at(in elem_types, i);
-        if ck.ctx.types.kind(ty) != TyKind::Lit {
-            continue;
-        }
-        let element = ck.kid(add(w(ex.a), i));
-        let at = ck.ex(element);
-        expect_type(inout ck, kind, ty, at.start, at.end);
-        constrain_literals(inout ck, element, kind);
-        let set = elem_types.try_set(i, kind);
+        let shared = take_kinds(inout ck, ck.kid(add(w(ex.a), i)), ty, shape);
+        let set = elem_types.try_set(i, shared);
     }
+}
+
+// `ty` with each unsuffixed literal position that `other` gives an integer
+// kind.
+fn fixed_kinds(inout ck: Ck, ty: u32, other: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let from = ck.ctx.types.node(other);
+    if node.kind == TyKind::Lit
+        && from.kind == TyKind::Named
+        && ck.ctx.world.k.is_integer(from.name)
+    {
+        return other;
+    }
+    if node.kind != TyKind::Tuple || from.kind != TyKind::Tuple || node.n != from.n {
+        return ty;
+    }
+    let mut parts: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    for i in 0..w(node.n) {
+        let part = item(in ck.ctx.types, add(w(node.a), i));
+        let other_part = item(in ck.ctx.types, add(w(from.a), i));
+        parts.push(fixed_kinds(inout ck, part, other_part));
+    }
+    let joined = ck.ctx.types.tuple(in parts);
+    return_vector[u32](inout ck.work.ids, sink parts);
+    joined
+}
+
+// Gives the literals of the expression `element`, typed `ty`, the integer
+// kinds `shape` has at their positions, and answers the type that results.
+fn take_kinds(inout ck: Ck, element: u32, ty: u32, shape: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let goal = ck.ctx.types.node(shape);
+    let at = ck.ex(element);
+    if node.kind == TyKind::Lit
+        && goal.kind == TyKind::Named
+        && ck.ctx.world.k.is_integer(goal.name)
+    {
+        expect_type(inout ck, shape, ty, at.start, at.end);
+        constrain_literals(inout ck, element, shape);
+        return shape;
+    }
+    if at.kind != E_TUPLE
+        || node.kind != TyKind::Tuple
+        || goal.kind != TyKind::Tuple
+        || node.n != goal.n
+        || node.n != at.n
+    {
+        return ty;
+    }
+    let mut parts: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    for i in 0..w(node.n) {
+        let part = item(in ck.ctx.types, add(w(node.a), i));
+        let goal_part = item(in ck.ctx.types, add(w(goal.a), i));
+        parts.push(take_kinds(inout ck, ck.kid(add(w(at.a), i)), part, goal_part));
+    }
+    let taken = ck.ctx.types.tuple(in parts);
+    return_vector[u32](inout ck.work.ids, sink parts);
+    taken
 }
 
 fn generic_names(in ck: Ck, adt: Adt) -> ChunkSeq[u32] {
