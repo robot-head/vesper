@@ -94,6 +94,8 @@ theorem slot_alignment_valid (size a : UInt64) (nz : a ≠ 0)
         simp [slot_alignment, Id.run, pure, h1, h2]
       rw [eq]
       refine ⟨by decide, by decide, by decide, ?_⟩
+      have zero : (0 : UInt64).toNat = 0 := rfl
+      have one : (1 : UInt64).toNat = 1 := rfl
       have cap := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp small)
       simp [stackAlign] at cap
       have ne : a.toNat ≠ (0 : UInt64).toNat := fun h => nz (UInt64.toNat_inj.mp h)
