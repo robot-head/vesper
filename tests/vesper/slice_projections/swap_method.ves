@@ -1,0 +1,199 @@
+// `s.swap(i, j)` on sequences and slices of each element layout: scalars of
+// every width, copy structs, elements that own memory, and a `swap` whose
+// effect a `handle` in the same function takes.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+copy struct Triple {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+copy struct Wide {
+    lo: u64,
+    mid: u32,
+    hi: u64,
+}
+
+struct Owner {
+    items: ChunkSeq[u64],
+    id: u64,
+}
+
+fn mix(acc: u64, v: u64) -> u64 {
+    acc *% 31 +% v
+}
+
+fn owner(id: u64) -> Owner {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(id *% 100);
+    Owner { items, id }
+}
+
+fn exchange(inout s: Slice[u32], i: u64, j: u64) eff [Fail[RuntimeError]] {
+    s.swap(i, j);
+}
+
+fn scalars() -> u64 eff [Fail[RuntimeError]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut halves: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let mut quarters: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut floats: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    let mut flags: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    let mut pairs: ChunkSeq[u128] = ChunkSeq::new[u128]();
+    for i in 0..3 {
+        let first = i == 0;
+        bytes.push(if first { 1 } else { 10 });
+        halves.push(if first { 2 } else { 20 });
+        quarters.push(if first { 3 } else { 30 });
+        words.push(if first { 4 } else { 40 });
+        floats.push(if first { 2.5 } else { 1.5 });
+        flags.push(first);
+        pairs.push(if first { 5 } else { 50 });
+    }
+    bytes.swap(0, 2);
+    halves.swap(2, 0);
+    quarters.swap(0, 1);
+    words.swap(0, 2);
+    floats.swap(0, 2);
+    flags.swap(0, 1);
+    pairs.swap(0, 2);
+    exchange(inout quarters.as_slice_mut(), 1, 2);
+    let mut acc: u64 = 0;
+    for i in 0..bytes.len() {
+        acc = mix(acc, widen_u64(bytes[i]));
+        acc = mix(acc, widen_u64(halves[i]));
+        acc = mix(acc, widen_u64(quarters[i]));
+        acc = mix(acc, words[i]);
+        acc = mix(acc, if floats[i] > 2.0 { 1 } else { 0 });
+        acc = mix(acc, if flags[i] { 1 } else { 0 });
+        acc = mix(
+            acc,
+            if pairs.try_get(i).unwrap_or(0) == 5 {
+                1
+            } else {
+                0
+            },
+        );
+    }
+    acc
+}
+
+fn structs() -> u64 eff [Fail[RuntimeError]] {
+    let mut triples = ChunkSeq::new[Triple]();
+    triples.push(Triple { a: 1, b: 2, c: 3 });
+    triples.push(Triple { a: 4, b: 5, c: 6 });
+    triples.push(Triple { a: 7, b: 8, c: 9 });
+    let mut wides = ChunkSeq::new[Wide]();
+    wides.push(Wide { lo: 1, mid: 2, hi: 3 });
+    wides.push(Wide { lo: 4, mid: 5, hi: 6 });
+    triples.swap(0, 2);
+    wides.swap(0, 1);
+    let mut acc: u64 = 0;
+    for i in 0..triples.len() {
+        let t = triples[i];
+        acc = mix(mix(mix(acc, widen_u64(t.a)), widen_u64(t.b)), widen_u64(t.c));
+    }
+    for i in 0..wides.len() {
+        let w = wides[i];
+        acc = mix(mix(mix(acc, w.lo), widen_u64(w.mid)), w.hi);
+    }
+    acc
+}
+
+fn owned() -> u64 eff [Fail[RuntimeError]] {
+    let mut owners = ChunkSeq::new[Owner]();
+    owners.push(owner(1));
+    owners.push(owner(2));
+    owners.push(owner(3));
+    owners.swap(0, 2);
+    owners.swap(1, 1);
+    let mut nested = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut first = ChunkSeq::new[u64]();
+    first.push(7);
+    let mut second = ChunkSeq::new[u64]();
+    second.push(8);
+    second.push(9);
+    nested.push(sink first);
+    nested.push(sink second);
+    nested.swap(0, 1);
+    let mut boxes = ChunkSeq::new[Box[u64]]();
+    boxes.push(Box::new(11));
+    boxes.push(Box::new(12));
+    boxes.swap(1, 0);
+    let mut acc: u64 = 0;
+    for i in 0..owners.len() {
+        match owners.try_get(i) {
+            Option::Some(o) => {
+                acc = mix(mix(acc, o.id), o.items[0]);
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..nested.len() {
+        match nested.try_get(i) {
+            Option::Some(inner) => {
+                acc = mix(mix(acc, inner.len()), inner[0]);
+            },
+            Option::None => {},
+        }
+    }
+    for i in 0..boxes.len() {
+        match boxes.pop() {
+            Option::Some(b) => {
+                let Box(v) = b;
+                acc = mix(acc, v);
+            },
+            Option::None => {},
+        }
+    }
+    acc
+}
+
+// The elements after `s.swap(i, j)` on `[1, 2, 3]`, plus 1000 where it raised,
+// with the `handle` around the call itself.
+fn handled(i: u64, j: u64) -> u64 {
+    let mut xs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    xs.push(1);
+    xs.push(2);
+    xs.push(3);
+    let raised: u64 = handle Fail[RuntimeError] in {
+        xs.swap(i, j);
+        0
+    } with {
+        return x => x,
+        raise(e, k) => 1000,
+    };
+    let mut digits: u64 = raised;
+    let mut place: u64 = 100;
+    for k in 0..xs.len() {
+        digits = digits +% place *% xs.try_get(k).unwrap_or(0);
+        place = place / 10;
+    }
+    digits
+}
+
+fn main() -> u64 {
+    handle Fail[RuntimeError] in {
+        mix(mix(scalars(), structs()), owned())
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+test {
+    @test
+    fn the_handle_around_the_call_takes_the_raise() -> bool {
+        handled(0, 2) == 321
+            && handled(1, 1) == 123
+            && handled(0, 3) == 1123
+            && handled(3, 3) == 1123
+    }
+
+    @test
+    fn every_element_layout_exchanges() -> bool {
+        main() == 16294440979080050590
+    }
+}

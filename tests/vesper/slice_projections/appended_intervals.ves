@@ -1,0 +1,117 @@
+// `extend_from_within` where the sequence grows while it is read, is a field,
+// or holds copy structs, and its total form.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+copy struct Pair {
+    left: u32,
+    right: u64,
+}
+
+struct Log {
+    items: ChunkSeq[u64],
+    rounds: u64,
+}
+
+fn mix(acc: u64, v: u64) -> u64 {
+    acc *% 31 +% v
+}
+
+fn field() -> u64 eff [Fail[RuntimeError]] {
+    let mut log = Log { items: ChunkSeq::new[u64](), rounds: 0 };
+    log.items.push(1);
+    log.items.push(2);
+    log.items.push(3);
+    for _ in 0..6 {
+        log.items.extend_from_within(0, log.items.len());
+        log.rounds = log.rounds +% 1;
+    }
+    let mut acc = log.rounds;
+    for x in log.items {
+        acc = mix(acc, x);
+    }
+    acc
+}
+
+fn bytes() -> u64 eff [Fail[RuntimeError]] {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    s.extend_from_within(0, 0);
+    s.push(1);
+    s.push(2);
+    s.push(3);
+    for _ in 0..5 {
+        s.extend_from_within(1, s.len());
+    }
+    let mut acc = s.len();
+    for x in s {
+        acc = mix(acc, widen_u64(x));
+    }
+    acc
+}
+
+fn structs() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[Pair]();
+    s.push(Pair { left: 1, right: 2 });
+    s.push(Pair { left: 3, right: 4 });
+    s.extend_from_within(0, 2);
+    let replaced = s.try_set(0, Pair { left: 9, right: 9 });
+    let mut acc = mix(s.len(), if replaced { 1 } else { 0 });
+    for i in 0..s.len() {
+        let p = s[i];
+        acc = mix(mix(acc, widen_u64(p.left)), p.right);
+    }
+    acc
+}
+
+// The length after `try_extend_from_within(lo, hi)` on three elements, plus
+// 100 where it answered `true`.
+fn total(lo: u64, hi: u64) -> u64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(1);
+    s.push(2);
+    s.push(3);
+    let done = s.try_extend_from_within(lo, hi);
+    s.len() +% if done { 100 } else { 0 }
+}
+
+// The length after `extend_from_within(lo, hi)` on three elements, plus 1000
+// where it raised.
+fn partial(lo: u64, hi: u64) -> u64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(1);
+    s.push(2);
+    s.push(3);
+    let raised: u64 = handle Fail[RuntimeError] in {
+        s.extend_from_within(lo, hi);
+        0
+    } with {
+        return x => x,
+        raise(e, k) => 1000,
+    };
+    raised +% s.len()
+}
+
+fn main() -> u64 {
+    handle Fail[RuntimeError] in {
+        mix(mix(field(), bytes()), structs())
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+test {
+    @test
+    fn the_total_form_answers_and_appends() -> bool {
+        total(0, 3) == 106 && total(1, 1) == 103 && total(2, 1) == 3 && total(0, 4) == 3
+    }
+
+    @test
+    fn a_bad_interval_raises_and_appends_nothing() -> bool {
+        partial(1, 3) == 5 && partial(2, 1) == 1003 && partial(0, 4) == 1003
+    }
+
+    @test
+    fn a_growing_sequence_repeats_itself() -> bool {
+        main() == 2113128328761838406
+    }
+}

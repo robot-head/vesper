@@ -699,6 +699,13 @@ const TAIL_RESIZE: u64 = 1;
 const TAIL_EXTEND: u64 = 2;
 const TAIL_RESERVE: u64 = 3;
 const TAIL_EXTEND_REVERSED: u64 = 4;
+// `extend_from_within`: `to - len` elements of the grown buffer, from element
+// `value` on.
+const TAIL_EXTEND_WITHIN: u64 = 5;
+// `extend_from_within` of a `ChunkSeq` and `swap` of two of its elements
+// (`SEQ_EXTEND_WITHIN` and `SEQ_SWAP_ELEMENTS` of the planner).
+const SEQ_EXTEND_WITHIN: u64 = 94;
+const SEQ_SWAP_ELEMENTS: u64 = 95;
 // A `ChunkSeq`'s `reserve` (`seq_reserve_then` with no tail).
 const SEQ_RESERVE: u64 = 63;
 // A `String`'s `reserve` (#2653), and the byte stride its growth takes.
@@ -1916,6 +1923,35 @@ copy struct Tail {
     kind: u64,
     desc: ElemDesc,
     source: (Value, Value, Value),
+}
+
+// The widths of `swap_bytes`' pieces below a word: 32 and 16 bits.
+const HALF_WORD_PIECE: u64 = 4;
+const QUARTER_WORD_PIECE: u64 = 2;
+
+// Exchanges the `size` bytes at `a` with those at `b_addr`, both halves of
+// each piece read before either is written, so equal addresses change
+// nothing. Pieces are words, then the bytes past the last word.
+fn swap_bytes(inout b.{raw}: Builder, a: Value, b_addr: Value, size: u64) {
+    let mut done: u64 = 0;
+    while done < size {
+        let left = size -% done;
+        let (width, ty) = if left >= WORD_BYTES_64 {
+            (WORD_BYTES_64, ty_i64())
+        } else if left >= HALF_WORD_PIECE {
+            (HALF_WORD_PIECE, ty_i32())
+        } else if left >= QUARTER_WORD_PIECE {
+            (QUARTER_WORD_PIECE, ty_i16())
+        } else {
+            (1, ty_i8())
+        };
+        let off = wrapping_i32(done);
+        let first = ins_load(inout b, ty, PLAIN, a, off);
+        let second = ins_load(inout b, ty, PLAIN, b_addr, off);
+        ins_store(inout b, PLAIN, second, a, off);
+        ins_store(inout b, PLAIN, first, b_addr, off);
+        done = done +% width;
+    }
 }
 
 struct Words {
@@ -6850,6 +6886,13 @@ impl Body {
             self.ensure_runtime(inout m);
             return self.seq_reserve(inout b, inout m, inout w, x, y);
         }
+        if form == SEQ_EXTEND_WITHIN {
+            self.ensure_runtime(inout m);
+            return self.seq_extend_within(inout b, inout m, inout w, x, y, z);
+        }
+        if form == SEQ_SWAP_ELEMENTS {
+            return self.seq_swap_elements(inout b, inout m, inout w, x, y, z);
+        }
         if form == SEQ_WITH_CAPACITY {
             let stride = w.next();
             self.ensure_runtime(inout m);
@@ -8631,6 +8674,91 @@ impl Body {
         ins_iconst(inout b, ty_i64(), 0)
     }
 
+    // `extend_from_within(lo, hi)`: the length grows by `hi - lo`, then those
+    // elements are copied from the buffer as it is after growing. Answers
+    // whether `lo <= hi <= len` in the total form.
+    fn seq_extend_within(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        lo: Value,
+        hi: Value,
+    ) -> Value {
+        let stride = w.next();
+        let total = w.next() != 0;
+        let local = w.next();
+        let steps = w.skip_path();
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
+        let inside = ins_icmp(inout b, cc_ule(), hi, len);
+        let valid = ins_band(inout b, ordered, inside);
+        let count = ins_isub(inout b, hi, lo);
+        let needed = ins_iadd(inout b, len, count);
+        let t = Tail {
+            form: TAIL_EXTEND_WITHIN,
+            len,
+            to: needed,
+            value: lo,
+            stride,
+            kind: 0,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: (x, lo, count),
+        };
+        if !total {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+            self.reserve_then(inout b, inout m, x, needed, local, in w, steps, t);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        self.reserve_then(inout b, inout m, x, needed, local, in w, steps, t);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `s.swap(i, j)`: both indices checked, then the two elements' bytes
+    // exchanged. `i == j` leaves the element as it is.
+    fn seq_swap_elements(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        i: Value,
+        j: Value,
+    ) -> Value {
+        let chunk = w.next() != 0;
+        let stride = w.next();
+        let (h, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let first = ins_icmp(inout b, cc_ult(), i, len);
+        let second = ins_icmp(inout b, cc_ult(), j, len);
+        let valid = ins_band(inout b, first, second);
+        let index = w.next();
+        let size = w.next();
+        let tag = w.next();
+        if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+            return Value { id: invalid() };
+        }
+        let at_i = self.seq_elem_addr(inout b, h, start, i, stride);
+        let at_j = self.seq_elem_addr(inout b, h, start, j, stride);
+        swap_bytes(inout b, at_i, at_j, stride);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
     // `seq_reserve_then`: the tail through handle `x` when `needed` fits
     // its capacity, else (cold) through the handle `vesper_seq_grow`
     // returns, written back to the receiver's `local` first.
@@ -8690,6 +8818,16 @@ impl Body {
             ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
         } else if t.form == TAIL_RESERVE {
             // The room is all `reserve` makes.
+        } else if t.form == TAIL_EXTEND_WITHIN {
+            // The source ends at or before `len`, so the two do not overlap.
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let dst = self.seq_elem_addr(inout b, h, zero, t.len, t.stride);
+            let src = self.seq_elem_addr(inout b, h, zero, t.value, t.stride);
+            let count = ins_isub(inout b, t.to, t.len);
+            let bytes = ins_imul_imm(inout b, count, wrapping_i64(t.stride));
+            seq_move(inout b, in m, dst, src, bytes);
+            let some = ins_icmp_imm(inout b, cc_ne(), count, 0);
+            seq_set_len_if(inout b, h, some, t.to);
         } else {
             // `SEQ_EXTEND_TAIL`
             let (sh, sstart, slen) = t.source;

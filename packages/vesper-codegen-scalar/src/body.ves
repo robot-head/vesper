@@ -683,6 +683,20 @@ const COPY_WITHIN_LABEL: Str = "CopyWithin { total: false }";
 const TRY_COPY_WITHIN_LABEL: Str = "CopyWithin { total: true }";
 // `copy_within`'s operands: the receiver, `lo`, `hi` and the destination.
 const COPY_WITHIN_OPERANDS: u64 = 4;
+// `extend_from_within` and `try_extend_from_within` of a `ChunkSeq`: the
+// form, the element stride, whether total, the receiver's local and field
+// offsets, then a raise of `IndexOutOfBounds` when not total.
+const SEQ_EXTEND_WITHIN: u64 = 94;
+const EXTEND_WITHIN_LABEL: Str = "ExtendFromWithin { total: false }";
+const TRY_EXTEND_WITHIN_LABEL: Str = "ExtendFromWithin { total: true }";
+// `extend_from_within`'s operands: the receiver, `lo` and `hi`.
+const EXTEND_WITHIN_OPERANDS: u64 = 3;
+// `s.swap(i, j)` of a slice or sequence: the form, whether the receiver is a
+// `ChunkSeq`, the element stride, then a raise of `IndexOutOfBounds`.
+const SEQ_SWAP_ELEMENTS: u64 = 95;
+const SWAP_ELEMENTS_LABEL: Str = "SwapElements";
+// `swap`'s operands: the receiver and the two indices.
+const SWAP_ELEMENTS_OPERANDS: u64 = 3;
 // `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
 // (`byte_scan_op`, #2653): the form, whether the receiver and the source
 // are `ChunkSeq`s, whether folding case, whether `cmp`.
@@ -9907,6 +9921,58 @@ impl Gen {
                 inout extra,
             );
         }
+        if (slice || chunk)
+            && n == SWAP_ELEMENTS_OPERANDS
+            && self.ctx.names.spells(label, in SWAP_ELEMENTS_LABEL.as_bytes())
+        {
+            // The two elements trade their stored bytes, so each keeps one
+            // owner whatever it holds.
+            let stride = self.body_stored_stride(receiver);
+            if stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_SWAP_ELEMENTS);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(stride);
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra,
+            );
+        }
+        let extend_total = self.ctx.names.spells(label, in TRY_EXTEND_WITHIN_LABEL.as_bytes());
+        if chunk
+            && n == EXTEND_WITHIN_OPERANDS
+            && (extend_total || self.ctx.names.spells(label, in EXTEND_WITHIN_LABEL.as_bytes()))
+        {
+            // Copied elements: one that owns memory stays with the walk.
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            if self.body_owns_memory(elem) {
+                return false;
+            }
+            let stride = self.body_stored_stride(receiver);
+            let l = self.body_receiver_local(in h, i);
+            if stride == 0 || l == NONE64 {
+                return false;
+            }
+            extra.push(SEQ_EXTEND_WITHIN);
+            extra.push(stride);
+            extra.push(if extend_total { 1 } else { 0 });
+            extra.push(l);
+            if !self.body_receiver_steps(in h, i, l, inout extra) {
+                return false;
+            }
+            if extend_total {
+                return true;
+            }
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra,
+            );
+        }
         if text && n == 2 && self.ctx.names.spells(label, in PUSH_STR_LABEL.as_bytes()) {
             extra.push(SEQ_STR_PUSH_STR);
             return true;
@@ -10923,6 +10989,23 @@ impl Gen {
             return (STRIDE_WORD, LANE_I64);
         }
         (stride, lane)
+    }
+
+    // The bytes one element of the sequence or slice `receiver` takes in its
+    // buffer, whatever it holds, or 0 where that is not known.
+    fn body_stored_stride(inout self, receiver: u32) -> u64 {
+        let (word_stride, _) = self.body_loaded_elem(receiver, true);
+        if word_stride != 0 {
+            return word_stride;
+        }
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        if self.is_box(elem) && !self.body_box_dyn(elem) {
+            return STRIDE_WORD;
+        }
+        if self.body_lane(elem) != LANE_PRODUCT {
+            return 0;
+        }
+        self.body_stored_size(elem)
     }
 
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
@@ -13591,6 +13674,8 @@ impl Gen {
                     || self.ctx.names.spells(pool.label, in SUB_SLICE_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in PUSH_STR_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in EXTEND_LOWER_LABEL.as_bytes())
+                    || self.ctx.names.spells(pool.label, in EXTEND_WITHIN_LABEL.as_bytes())
+                    || self.ctx.names.spells(pool.label, in TRY_EXTEND_WITHIN_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
                 } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes()) {
