@@ -354,72 +354,101 @@ that consumes `PlaceIr` or Lean definitions extracted by Stage 0 still trusts
 the Stage 0 front end. Executable refinement for the actual compiler, and
 coverage of all release artifacts, are open.
 
-**Packages (Chapter 11).** The Loom closure and ceiling proofs cover the
-emitted worklist and table decisions. Not verified: system lookup
-construction, spelling order, system name syntax, external semver ordering,
-input offsets, candidate and feature-table ordering, full root traversal,
-scheduling and target resolution across packages, active graph construction,
-diagnostic text and order, and native execution. The full launcher path for
-cross-platform scripts is not verified. `CapabilityEffects` models a per-function
-effect graph that has no matching code: the checker tests declared effect rows at
-each call, `vesper publish` compares reported effects with `capability_ceiling`,
-and the unused-capability lint takes one union over the whole package.
+**Package resolution (Chapter 11).** `LoomCorrespondence` covers feature
+visits, scheduling, retained edges, capability closure, diagnostics and the
+snapshot decision on decoded tables with stated invariants. The proofs assume
+the input spans, lookup tables, ordering and storage bounds they use.
+They leave open the construction of those inputs from arbitrary manifests,
+the full root traversal, system lookup and name validation, conformance to
+external SemVer, completeness of version search, the wording and order of
+the full report, and native execution. `CapabilityEffects` models a per-function
+effect graph. The checker tests declared effect rows at each call, and the
+unused-capability lint takes a union over the package.
+
+The resolver can activate an optional dependency, include it in a solution
+and validate a locked feature request. Package checking and native builds
+reject an import of that dependency with `E0111` even when it is selected.
+Also, `@vesper/loom-registry` requests a declared `default` feature when
+admitting one edge. A catalog solve does not request that feature by name
+automatically.
+
+**Scripts and schema generation (Chapter 11).** `ScriptSafety` covers a
+canonical Windows argument codec and successful cleanup in a child-process
+model. It does not establish correspondence with each platform's launcher
+or with programs that parse their own command lines. The standard-library
+script path cannot combine native execution with a script lock. The script
+launcher does not maintain a persistent executable cache.
+
+The schema planner accepts the manifest tables in Section 11.10. The
+ordinary package reader rejects `[build-dependencies]` with `E0115` in both
+`vesper check` and the preliminary check in `vesper build`, before reaching
+the schema driver. The driver expects a host-supplied
+`VESPER_LOOM_BUILD_CONTEXT` and a runner that accepts
+`run --cache DIR --request FILE --out DIR`. The command
+`vesper-loom-step` runs a component directly or serves the sandbox protocol.
+The mixed-protocol acceptance test checks its output in a temporary package
+independently of the scheduler. `SchemaCodegenSafety` takes effect rows as
+input and models tag allocation and retirement within one message lineage.
+It leaves open the extraction of effects, guest isolation, compiler lowering
+and wire compatibility of generated codecs. A generated function can grow
+a `ChunkSeq` without declaring `Alloc`. With both bounds empty,
+`lower_schema_outputs` accepts this function. Ordinary package checking
+rejects the same source in a handwritten module with `E0700`.
+
+For the delivery handler in Section 11.10, `vesper check` diagnoses a
+parameter consumed on only one branch (`E0309`). It accepts two successive
+`(sink lease).ack()` calls on the same branch if the first result is
+discarded. A native build that reaches the handler rejects this example
+at the check of linear balance after optimization (`E0414`).
 
 **Package registry (Chapter 11).** `vesper-fetch`
 (`packages/vesper-tool-fetch`) reads a manifest's `[registries]`, verifies the
 releases its registry dependencies can reach and writes them to a catalog, from
-which `vesper resolve --catalog` selects and records a `releases` row per
-package in `Loom.lock`. These parts of Chapter 11 are missing:
+which `vesper resolve --catalog` selects a release for each registry
+dependency. The following limitations apply.
 
-- On Windows the registry state directory of `vesper fetch` is protected only by
-  its access control list: `@vesper/loom-tuf` checks no owner and no permissions
-  there.
-- Nothing removes what `vesper fetch` keeps in the content store, which every
-  workspace shares and which does not record who uses a blob; `vesper cas`
-  maintains a store.
+- On Windows the registry state directory relies on its access control list.
+  `@vesper/loom-tuf` checks neither the owner nor the permissions there.
+- The shared content store does not track which workspaces use each blob.
+  `vesper fetch` can remove intact, unreferenced copies from a workspace. It
+  does not collect unreferenced objects in the shared store.
 - `vesper fetch` accepts at most 32,768 delegated roles, which bounds the
   packages of one registry. It fetches only the roles of the packages it
   resolves, and reads the whole `targets.json` and snapshot, which list every
   package.
 - Requests are HTTP/1.1, one at a time.
-- A `releases` row records no builder receipt or `.olean` certificate digest,
-  and no tool verifies either.
-- A registry is written only by `@vesper/loom-publish`, a library that holds it
-  in memory and signs with seeds its caller supplies, for tests.
-  `@vesper/loom-replay` publishes into it from the upload alone: the compiler
-  exports the interface `--as-published`, against the newest published release
-  that meets each dependency, without backtracking. The caller may have the
-  compiler run under `vesper-confine`, which on Linux keeps it off the network
-  and, apart from what the run needs, off the file system. That is not the
-  gVisor or microVM isolation of the design: the compiler shares the host's
-  kernel, can read the system's directories and has no memory limit. A release
-  whose interface the compiler cannot export is refused. It yanks a release
-  by logging a new revision of its record, which carries no withdrawal reason and
-  asks for no token; the library's caller is trusted. Nothing tombstones a release.
-- `@vesper/loom-local` keeps such a registry in a directory and serves it over
-  plain HTTP on the loopback address, with fixed public test seeds. It runs on
-  Linux and macOS, takes one request at a time and confines the compiler on
-  Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
-  and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
-  the client's key, and a proof of that key on every request. The identity
-  provider is a test one whose seed is public, so the server authenticates
-  nobody. It does not read a real provider's OIDC token or JWKS and does not do
-  WebAuthn, its accounts and grants are lines in a file, and it remembers the
-  proofs it has taken only while it runs. A yank's reason is kept beside the
-  journal and is not in the log or the index. The directory commands `publish`
-  and `yank` ask for no token.
+- A `releases` row records no builder receipt or `.olean` certificate
+  digest. Fetch and locked resolution do not establish either result.
+- `@vesper/loom-publish` maintains an in-memory test registry and signs
+  with seeds supplied by its caller. `@vesper/loom-replay` exports the
+  interface with `--as-published`, selecting the newest eligible published
+  dependency without backtracking. A failed export prevents publication.
+  On Linux `vesper-confine` can restrict the compiler's file and network
+  access. It shares the host kernel, can read system directories and imposes
+  no memory limit. A yank adds a record revision. The library trusts the
+  caller, records no reason in the log and cannot tombstone a release.
+- `@vesper/loom-local` serves one request at a time over loopback HTTP.
+  On Linux it runs the compiler under `vesper-confine` by default. On
+  macOS publication requires `--unconfined`. The directory commands
+  `publish` and `yank` trust the local caller.
+- The test server checks a key-bound capability token and proof of possession
+  on each upload and yank. Its test identity provider and registry have
+  fixed public seeds. Anyone can sign in as any account. It stores accounts
+  and grants in a file, trusts no external identity provider and remembers
+  proofs only until the process exits. A yank's reason stays beside the
+  journal, outside the signed log and index.
 
-Only `loom-local` uploads a package, and only to itself. For a package directory
-`vesper publish` runs the
-check, the SemVer gate over the package's interface, the SBOM and advisory
-gates over a solution snapshot, the Lean replay gate and the builder quorum gate
-over the archive's source tree. A signature that holds a constant expression is not written,
-so a package that exports one cannot pass the gate after its first release. There is
-no exchange with a real OIDC or WebAuthn provider, no `vesper login`, `yank`, `owner`
-or `add` command, no hosted registry service and no `[L-RegPublish]`
-implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
-`@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
-proofs.
+Only `loom-local` uploads a package, and only to its test server. For a
+package directory `vesper publish` runs the package check and creates a
+local receipt. Interface comparison requires a baseline. The solution,
+advisory, Lean replay and builder quorum checks depend on the inputs
+supplied. The interface writer cannot represent a signature containing
+a constant expression, limiting comparisons after the first release.
+
+There is no production OIDC or WebAuthn exchange, no `vesper login`, `yank`,
+`owner` or `add` command, and no hosted service implementing `[L-RegPublish]`.
+`@vesper/loom-tuf`, `@vesper/loom-quorum`, `@vesper/loom-admission` and
+`@vesper/tool-publish` have no Lean refinement proofs.
 
 **Compatibility (Chapter 12).** Source compatibility is separate from layout
 and binary compatibility. Complete ABI contracts, model-brand transport and
