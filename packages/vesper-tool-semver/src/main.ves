@@ -27,6 +27,19 @@ use @vesper/semver-core::{
     version_error,
     word_at,
 };
+use @vesper/semver::abi::{Layout, export_compatible};
+use @vesper/serde::{
+    Doc,
+    Error,
+    Kind,
+    Limits,
+    doc_field,
+    doc_new,
+    doc_parse,
+    doc_u64,
+    string_decode,
+};
+use @vesper/serde::index::tok;
 use @vesper/tool-kit::{
     Arguments,
     EXIT_FAILED,
@@ -35,6 +48,7 @@ use @vesper/tool-kit::{
     argument,
     argument_count,
     arguments,
+    json_string,
     print,
     report_error,
     same,
@@ -45,6 +59,7 @@ const USAGE: Str = "Usage: vesper semver <old.vhir> <new.vhir> [--json] [--old-v
 const HELP_LONG: Str = "--help";
 const HELP_SHORT: Str = "-h";
 const JSON_FLAG: Str = "--json";
+const ABI_FLAG: Str = "--abi";
 const OLD_VERSION_FLAG: Str = "--old-version";
 const NEW_VERSION_FLAG: Str = "--new-version";
 // The files a run compares.
@@ -52,17 +67,64 @@ const PATH_COUNT: u64 = 2;
 const OPTION_START: u8 = 45;
 const QUOTE: u8 = 39;
 
+const JSON_ROOT: u64 = 0;
+const MIN_STRING_TOKEN_BYTES: u64 = 2;
+const MAX_ABI_BYTES: u64 = 1048576;
+const MAX_ABI_DEPTH: u64 = 32;
+const MAX_ABI_TOKENS: u64 = 65536;
+const MAX_ABI_STRING_BYTES: u64 = 4096;
+const MAX_ABI_WORK: u64 = 16777216;
+const MAX_ABI_INDEX_BYTES: u64 = 33554432;
+const MAX_ABI_EXPORTS: u64 = 4096;
+const MAX_ABI_OFFSETS: u64 = 4096;
+const KEY_EXPORTS: Str = "exports";
+const KEY_NAME: Str = "name";
+const KEY_SIGNATURE: Str = "signature";
+const KEY_FIELDS: Str = "fields";
+const KEY_MODEL: Str = "model";
+const KEY_SIZE: Str = "size";
+const KEY_ALIGNMENT: Str = "alignment";
+const KEY_BOUND: Str = "bound";
+const KEY_EXACT: Str = "exact";
+const KEY_OFFSETS: Str = "offsets";
+const LIT_TRUE: Str = "true";
+const LIT_FALSE: Str = "false";
+const ABI_ERROR_CODE: Str = "E0720";
+const COMMA: u8 = 44;
+
 // What the arguments say.
 struct Parsed {
     help: bool,
     rejected: bool,
     message: ChunkSeq[u8],
     json: bool,
+    abi: bool,
     paths: ChunkSeq[u64],
     have_old: bool,
     old_at: u64,
     have_new: bool,
     new_at: u64,
+}
+
+struct AbiExport {
+    name: String,
+    signature: String,
+    fields: String,
+    model: String,
+    layout: Layout,
+    offsets: ChunkSeq[u64],
+}
+
+copy enum AbiReason {
+    BadBaseline,
+    BadCandidate,
+    MissingExport,
+    IncompatibleExport,
+}
+
+struct AbiDiagnostic {
+    name: String,
+    reason: AbiReason,
 }
 
 fn copy_of(in text: Str) -> ChunkSeq[u8] {
@@ -87,6 +149,8 @@ fn parse_arguments(in args: Arguments, inout p: Parsed) {
         i = i +% 1;
         if same(in text, in JSON_FLAG.as_bytes()) {
             p.json = true;
+        } else if same(in text, in ABI_FLAG.as_bytes()) {
+            p.abi = true;
         } else if same(in text, in OLD_VERSION_FLAG.as_bytes()) {
             if p.have_old {
                 reject(inout p, in "--old-version may only be specified once");
@@ -134,6 +198,10 @@ fn parse_arguments(in args: Arguments, inout p: Parsed) {
     }
     if p.have_old != p.have_new {
         reject(inout p, in "--old-version and --new-version must be specified together");
+        return;
+    }
+    if p.abi && p.have_old {
+        reject(inout p, in "--abi cannot be combined with --old-version or --new-version");
     }
 }
 
@@ -170,6 +238,336 @@ fn load(in path: Slice[u8], inout e: Enc, inout message: ChunkSeq[u8]) -> bool e
         return false;
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// ABI compatibility (`--abi`).
+
+fn abi_limits() -> Limits {
+    Limits {
+        max_input_bytes: MAX_ABI_BYTES,
+        max_depth: MAX_ABI_DEPTH,
+        max_tokens: MAX_ABI_TOKENS,
+        max_string_bytes: MAX_ABI_STRING_BYTES,
+        max_total_string_bytes: MAX_ABI_BYTES,
+        max_work: MAX_ABI_WORK,
+        max_index_bytes: MAX_ABI_INDEX_BYTES,
+    }
+}
+
+fn abi_field(in doc: Doc, in input: Slice[u8], obj: u64, in key: Str) -> Option[u64] {
+    handle Fail[Error] in {
+        doc_field(in doc, in input, obj, in key.as_bytes(), MAX_ABI_WORK)
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn abi_string(in doc: Doc, in input: Slice[u8], obj: u64, in key: Str) -> Option[String] {
+    let idx = abi_field(in doc, in input, obj, in key)?;
+    let t = tok(in doc.tokens, idx);
+    if t.kind != Kind::String
+        || t.end < t.start +% MIN_STRING_TOKEN_BYTES
+        || t.decoded_len > MAX_ABI_STRING_BYTES
+    {
+        return Option::None;
+    }
+    let raw = input[(t.start +% 1)..(t.end -% 1)];
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(raw.len(), 0);
+    let len = string_decode(in raw, inout buf[0..buf.len()]);
+    buf.truncate(len);
+    if buf.len() > MAX_ABI_STRING_BYTES {
+        return Option::None;
+    }
+    String::from_utf8(in buf.as_slice())
+}
+
+fn abi_u64(in doc: Doc, in input: Slice[u8], idx: u64) -> Option[u64] {
+    handle Fail[Error] in {
+        Option::Some(doc_u64(in doc, in input, idx))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn abi_u64_field(in doc: Doc, in input: Slice[u8], obj: u64, in key: Str) -> Option[u64] {
+    let idx = abi_field(in doc, in input, obj, in key)?;
+    abi_u64(in doc, in input, idx)
+}
+
+fn abi_bool_field(in doc: Doc, in input: Slice[u8], obj: u64, in key: Str) -> Option[bool] {
+    let idx = abi_field(in doc, in input, obj, in key)?;
+    let t = tok(in doc.tokens, idx);
+    if t.kind != Kind::Bool {
+        return Option::None;
+    }
+    let slice = input[t.start..t.end];
+    if slice.eq(in LIT_TRUE.as_bytes()) {
+        Option::Some(true)
+    } else if slice.eq(in LIT_FALSE.as_bytes()) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+fn abi_offsets_field(in doc: Doc, in input: Slice[u8], obj: u64) -> Option[ChunkSeq[u64]] {
+    let idx = abi_field(in doc, in input, obj, in KEY_OFFSETS)?;
+    let arr = tok(in doc.tokens, idx);
+    if arr.kind != Kind::Array {
+        return Option::None;
+    }
+    let mut offsets = ChunkSeq::new[u64]();
+    let mut cur = idx +% 1;
+    while cur < arr.next {
+        if offsets.len() >= MAX_ABI_OFFSETS {
+            return Option::None;
+        }
+        let val = abi_u64(in doc, in input, cur)?;
+        offsets.push(val);
+        cur = tok(in doc.tokens, cur).next;
+    }
+    Option::Some(offsets)
+}
+
+fn has_export_name(in exports: Slice[AbiExport], in name: Slice[u8]) -> bool {
+    for item in exports {
+        if item.name.as_bytes().eq(in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_abi_exports(in input: Slice[u8]) -> Option[ChunkSeq[AbiExport]] {
+    let mut doc = doc_new();
+    let ok = handle Fail[Error] in {
+        doc_parse(inout doc, in input, abi_limits());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !ok {
+        return Option::None;
+    }
+    if tok(in doc.tokens, JSON_ROOT).kind != Kind::Object {
+        return Option::None;
+    }
+    let list_idx = abi_field(in doc, in input, JSON_ROOT, in KEY_EXPORTS)?;
+    let list = tok(in doc.tokens, list_idx);
+    if list.kind != Kind::Array {
+        return Option::None;
+    }
+    let mut exports = ChunkSeq::new[AbiExport]();
+    let mut cur = list_idx +% 1;
+    while cur < list.next {
+        if exports.len() >= MAX_ABI_EXPORTS {
+            return Option::None;
+        }
+        let entry = tok(in doc.tokens, cur);
+        if entry.kind != Kind::Object {
+            return Option::None;
+        }
+        let name = abi_string(in doc, in input, cur, in KEY_NAME)?;
+        if name.is_empty() || has_export_name(in exports.as_slice(), in name.as_bytes()) {
+            return Option::None;
+        }
+        let signature = abi_string(in doc, in input, cur, in KEY_SIGNATURE)?;
+        let fields = abi_string(in doc, in input, cur, in KEY_FIELDS)?;
+        let model = abi_string(in doc, in input, cur, in KEY_MODEL)?;
+        let size = abi_u64_field(in doc, in input, cur, in KEY_SIZE)?;
+        let alignment = abi_u64_field(in doc, in input, cur, in KEY_ALIGNMENT)?;
+        let bound = abi_u64_field(in doc, in input, cur, in KEY_BOUND)?;
+        let exact = abi_bool_field(in doc, in input, cur, in KEY_EXACT)?;
+        let offsets = abi_offsets_field(in doc, in input, cur)?;
+        let layout = Layout { size, alignment, bound, exact };
+        exports.push(sink AbiExport { name, signature, fields, model, layout, offsets });
+        cur = entry.next;
+    }
+    Option::Some(exports)
+}
+
+fn clone_string(in src: Str) -> String {
+    let mut r#out = String::new();
+    r#out.push_str(in src);
+    r#out
+}
+
+fn put_abi_reason(inout r#out: ChunkSeq[u8], reason: AbiReason, as_json: bool) {
+    match reason {
+        AbiReason::BadBaseline => if as_json {
+            json_string(inout r#out, in "invalid ABI export manifest".as_bytes());
+        } else {
+            r#out.extend(in "invalid ABI export manifest".as_bytes());
+        },
+        AbiReason::BadCandidate => if as_json {
+            json_string(inout r#out, in "invalid ABI export manifest".as_bytes());
+        } else {
+            r#out.extend(in "invalid ABI export manifest".as_bytes());
+        },
+        AbiReason::MissingExport => if as_json {
+            json_string(inout r#out, in "baseline export missing from candidate".as_bytes());
+        } else {
+            r#out.extend(in "baseline export missing from candidate".as_bytes());
+        },
+        AbiReason::IncompatibleExport => if as_json {
+            json_string(
+                inout r#out,
+                in "export ABI layout, identity, or bound is incompatible".as_bytes(),
+            );
+        } else {
+            r#out.extend(in "export ABI layout, identity, or bound is incompatible".as_bytes());
+        },
+    }
+}
+
+fn compare_abi_exports(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    inout diags: ChunkSeq[AbiDiagnostic],
+) -> bool {
+    let old_exports = match parse_abi_exports(in baseline) {
+        Option::Some(list) => list,
+        Option::None => {
+            diags.push(sink AbiDiagnostic {
+                name: clone_string(in "<baseline>"),
+                reason: AbiReason::BadBaseline,
+            });
+            return false;
+        },
+    };
+    let new_exports = match parse_abi_exports(in candidate) {
+        Option::Some(list) => list,
+        Option::None => {
+            diags.push(sink AbiDiagnostic {
+                name: clone_string(in "<candidate>"),
+                reason: AbiReason::BadCandidate,
+            });
+            return false;
+        },
+    };
+    for old in old_exports.as_slice() {
+        let mut matched = false;
+        for new in new_exports.as_slice() {
+            if old.name.as_bytes().eq(in new.name.as_bytes()) {
+                matched = true;
+                if !export_compatible(
+                    in old.signature.as_str(),
+                    in new.signature.as_str(),
+                    in old.fields.as_str(),
+                    in new.fields.as_str(),
+                    in old.model.as_str(),
+                    in new.model.as_str(),
+                    old.layout,
+                    new.layout,
+                    in old.offsets.as_slice(),
+                    in new.offsets.as_slice(),
+                ) {
+                    diags.push(sink AbiDiagnostic {
+                        name: clone_string(in old.name.as_str()),
+                        reason: AbiReason::IncompatibleExport,
+                    });
+                }
+                break;
+            }
+        }
+        if !matched {
+            diags.push(sink AbiDiagnostic {
+                name: clone_string(in old.name.as_str()),
+                reason: AbiReason::MissingExport,
+            });
+        }
+    }
+    diags.is_empty()
+}
+
+fn format_abi_report(
+    inout r#out: ChunkSeq[u8],
+    json: bool,
+    ok: bool,
+    in diags: Slice[AbiDiagnostic],
+) {
+    if json {
+        r#out.extend(in "{\"compatible\":".as_bytes());
+        if ok {
+            r#out.extend(in LIT_TRUE.as_bytes());
+        } else {
+            r#out.extend(in LIT_FALSE.as_bytes());
+        }
+        r#out.extend(in ",\"diagnostics\":[".as_bytes());
+        let mut first = true;
+        for d in diags {
+            if !first {
+                r#out.push(COMMA);
+            }
+            first = false;
+            r#out.extend(in "{\"code\":\"".as_bytes());
+            r#out.extend(in ABI_ERROR_CODE.as_bytes());
+            r#out.extend(in "\",\"export\":".as_bytes());
+            json_string(inout r#out, in d.name.as_bytes());
+            r#out.extend(in ",\"message\":".as_bytes());
+            put_abi_reason(inout r#out, d.reason, true);
+            r#out.extend(in "}".as_bytes());
+        }
+        r#out.extend(in "]}".as_bytes());
+        line_feed(inout r#out);
+        return;
+    }
+    if ok {
+        r#out.extend(in "abi: compatible".as_bytes());
+        line_feed(inout r#out);
+        return;
+    }
+    for d in diags {
+        r#out.extend(in ABI_ERROR_CODE.as_bytes());
+        r#out.extend(in ": ".as_bytes());
+        r#out.extend(in d.name.as_bytes());
+        r#out.extend(in ": ".as_bytes());
+        put_abi_reason(inout r#out, d.reason, false);
+        line_feed(inout r#out);
+    }
+}
+
+fn run_abi(in old_path: Slice[u8], in new_path: Slice[u8], json: bool) -> u64 eff [Ffi[StdFs]] {
+    let mut old_data = ChunkSeq::new[u8]();
+    let mut message = ChunkSeq::new[u8]();
+    match read_bytes(in old_path, inout old_data) {
+        Option::Some(failure) => {
+            message.extend(in old_path);
+            message.extend(in ": ".as_bytes());
+            let detail = error_text(failure);
+            message.extend(in detail.as_slice());
+            return fail(in message.as_slice());
+        },
+        Option::None => (),
+    }
+    let mut new_data = ChunkSeq::new[u8]();
+    match read_bytes(in new_path, inout new_data) {
+        Option::Some(failure) => {
+            message.extend(in new_path);
+            message.extend(in ": ".as_bytes());
+            let detail = error_text(failure);
+            message.extend(in detail.as_slice());
+            return fail(in message.as_slice());
+        },
+        Option::None => (),
+    }
+    let mut diags = ChunkSeq::new[AbiDiagnostic]();
+    let ok = compare_abi_exports(in old_data.as_slice(), in new_data.as_slice(), inout diags);
+    let mut o = ChunkSeq::new[u8]();
+    format_abi_report(inout o, json, ok, in diags.as_slice());
+    if !printed(in o.as_slice()) {
+        return EXIT_PANIC;
+    }
+    if ok {
+        EXIT_OK
+    } else {
+        fail(in "candidate ABI is breaking or invalid".as_bytes())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +662,7 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
         rejected: false,
         message: ChunkSeq::new[u8](),
         json: false,
+        abi: false,
         paths: ChunkSeq::new[u64](),
         have_old: false,
         old_at: 0,
@@ -280,14 +679,17 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
         }
         return EXIT_PANIC;
     }
+    let old_path = argument(in args, word_at(in p.paths, 0));
+    let new_path = argument(in args, word_at(in p.paths, 1));
+    if p.abi {
+        return run_abi(in old_path.as_slice(), in new_path.as_slice(), p.json);
+    }
     let mut e = new_enc();
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let old_path = argument(in args, word_at(in p.paths, 0));
     if !load(in old_path.as_slice(), inout e, inout message) {
         return fail(in message.as_slice());
     }
     let first = e.result;
-    let new_path = argument(in args, word_at(in p.paths, 1));
     if !load(in new_path.as_slice(), inout e, inout message) {
         return fail(in message.as_slice());
     }
@@ -306,4 +708,46 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let args = arguments();
     run(in args)
+}
+
+test {
+    const BASE_MANIFEST: Str = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":16,\"alignment\":8,\"bound\":10,\"exact\":false,\"offsets\":[0,8]}]}"; // json-literal-allow: ABI semver test fixture
+
+    fn test_abi_compatible_and_smaller_bound() -> bool {
+        let next = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":16,\"alignment\":8,\"bound\":9,\"exact\":false,\"offsets\":[0,8]}]}"; // json-literal-allow: ABI semver test fixture
+        let mut diags = ChunkSeq::new[AbiDiagnostic]();
+        let ok = compare_abi_exports(in BASE_MANIFEST.as_bytes(), in next.as_bytes(), inout diags);
+        let mut json = ChunkSeq::new[u8]();
+        format_abi_report(inout json, true, ok, in diags.as_slice());
+        ok
+            && diags.is_empty()
+            && json.as_slice().eq(in "{\"compatible\":true,\"diagnostics\":[]}\n".as_bytes())
+    }
+
+    fn test_abi_rejects_layout_offset_bound_model_and_missing() -> bool {
+        let bad_size = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":32,\"alignment\":8,\"bound\":10,\"exact\":false,\"offsets\":[0,8]}]}"; // json-literal-allow: ABI semver test fixture
+        let bad_align = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":16,\"alignment\":4,\"bound\":10,\"exact\":false,\"offsets\":[0,8]}]}"; // json-literal-allow: ABI semver test fixture
+        let bad_offset = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":16,\"alignment\":8,\"bound\":10,\"exact\":false,\"offsets\":[0,4]}]}"; // json-literal-allow: ABI semver test fixture
+        let bad_bound = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":16,\"alignment\":8,\"bound\":11,\"exact\":false,\"offsets\":[0,8]}]}"; // json-literal-allow: ABI semver test fixture
+        let bad_model = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V2\",\"size\":16,\"alignment\":8,\"bound\":10,\"exact\":false,\"offsets\":[0,8]}]}"; // json-literal-allow: ABI semver test fixture
+        let missing = "{\"exports\":[]}"; // json-literal-allow: ABI semver test fixture
+        let dup = "{\"exports\":[{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":16,\"alignment\":8,\"bound\":10,\"exact\":false,\"offsets\":[0,8]},{\"name\":\"f\",\"signature\":\"x64/C/f\",\"fields\":\"a,b\",\"model\":\"V1\",\"size\":16,\"alignment\":8,\"bound\":10,\"exact\":false,\"offsets\":[0,8]}]}"; // json-literal-allow: ABI semver test fixture
+        let bad_json = "{not json";
+        let mut d1 = ChunkSeq::new[AbiDiagnostic]();
+        let mut d2 = ChunkSeq::new[AbiDiagnostic]();
+        let mut d3 = ChunkSeq::new[AbiDiagnostic]();
+        let mut d4 = ChunkSeq::new[AbiDiagnostic]();
+        let mut d5 = ChunkSeq::new[AbiDiagnostic]();
+        let mut d6 = ChunkSeq::new[AbiDiagnostic]();
+        let mut d7 = ChunkSeq::new[AbiDiagnostic]();
+        let mut d8 = ChunkSeq::new[AbiDiagnostic]();
+        !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in bad_size.as_bytes(), inout d1)
+            && !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in bad_align.as_bytes(), inout d2)
+            && !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in bad_offset.as_bytes(), inout d3)
+            && !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in bad_bound.as_bytes(), inout d4)
+            && !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in bad_model.as_bytes(), inout d5)
+            && !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in missing.as_bytes(), inout d6)
+            && !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in dup.as_bytes(), inout d7)
+            && !compare_abi_exports(in BASE_MANIFEST.as_bytes(), in bad_json.as_bytes(), inout d8)
+    }
 }

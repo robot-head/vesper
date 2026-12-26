@@ -31,10 +31,12 @@ use @vesper/ast::{
     ConstantDecl,
     EQUALITY_EFFECT_GRADE_NAME,
     EXACT_EFFECT_GRADE_NAME,
+    EX_BINARY,
     EX_BLOCK,
     EX_FIELD,
     EX_LITERAL,
     EX_NAME,
+    EX_UNARY,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
@@ -1517,28 +1519,149 @@ fn grade_name(in a: Ast, sym: u32) -> bool {
         || name_is(in a, sym, in EXACT_EFFECT_GRADE_NAME)
 }
 
-// The value of a grade (`Stack @ <= 4096`) as a named type spelled by its
-// decimal digits, so the interface export can publish a constant ceiling;
-// a value that is not a plain literal stays unresolved.
+const MAX_CONST_EXPR_DEPTH: u64 = 32;
+const SHIFT_BITS_U64: u64 = 64;
+const CONST_OP_ADD: Str = "+";
+const CONST_OP_SUB: Str = "-";
+const CONST_OP_MUL: Str = "*";
+const CONST_OP_DIV: Str = "/";
+const CONST_OP_REM: Str = "%";
+const CONST_OP_SHL: Str = "<<";
+const CONST_OP_SHR: Str = ">>";
+const CONST_OP_BIT_AND: Str = "&";
+const CONST_OP_BIT_OR: Str = "|";
+const CONST_OP_BIT_XOR: Str = "^";
+const CONST_OP_BIT_NOT: Str = "~";
+const CONST_OP_WRAP_ADD: Str = "+%";
+const CONST_OP_WRAP_SUB: Str = "-%";
+const CONST_OP_WRAP_MUL: Str = "*%";
+
+fn eval_const_u64(in a: Ast, id: u32, depth: u64) -> Option[u64] {
+    if id == none() || depth >= MAX_CONST_EXPR_DEPTH {
+        return Option::None;
+    }
+    let x = expr_at(in a, id);
+    if x.kind == EX_LITERAL {
+        let l = lit_at(in a, x.a);
+        if l.kind == LIT_INT && !l.neg && l.hi == 0 {
+            return Option::Some(l.bits);
+        }
+        return Option::None;
+    }
+    if x.kind == EX_NAME {
+        for i in 0..a.constants.len() {
+            if let Option::Some(c) = a.constants.try_get(i) {
+                if c.name != x.a {
+                    continue;
+                }
+                if c.literal != none() {
+                    let l = lit_at(in a, c.literal);
+                    if l.kind == LIT_INT && !l.neg && l.hi == 0 {
+                        return Option::Some(l.bits);
+                    }
+                    return Option::None;
+                }
+                if c.initializer != none() {
+                    return eval_const_u64(in a, c.initializer, depth +% 1);
+                }
+                return Option::None;
+            }
+        }
+        return Option::None;
+    }
+    if x.kind == EX_BLOCK {
+        if list_len(in a, x.a) == 0 && x.b != none() {
+            return eval_const_u64(in a, x.b, depth +% 1);
+        }
+        return Option::None;
+    }
+    if x.kind == EX_UNARY {
+        if name_is(in a, x.a, in CONST_OP_ADD) {
+            return eval_const_u64(in a, x.b, depth +% 1);
+        }
+        if name_is(in a, x.a, in CONST_OP_BIT_NOT) {
+            if let Option::Some(val) = eval_const_u64(in a, x.b, depth +% 1) {
+                return Option::Some(~val);
+            }
+        }
+        return Option::None;
+    }
+    if x.kind == EX_BINARY {
+        let lhs = eval_const_u64(in a, x.b, depth +% 1)?;
+        let rhs = eval_const_u64(in a, x.c, depth +% 1)?;
+        if name_is(in a, x.a, in CONST_OP_ADD) {
+            return checked_add_u64(lhs, rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_SUB) {
+            return checked_sub_u64(lhs, rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_MUL) {
+            return checked_mul_u64(lhs, rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_DIV) {
+            if rhs == 0 {
+                return Option::None;
+            }
+            return Option::Some(lhs / rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_REM) {
+            if rhs == 0 {
+                return Option::None;
+            }
+            return Option::Some(lhs % rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_SHL) {
+            if rhs >= SHIFT_BITS_U64 {
+                return Option::None;
+            }
+            return Option::Some(wrapping_shl_u64(lhs, wrapping_u32(rhs)));
+        }
+        if name_is(in a, x.a, in CONST_OP_SHR) {
+            if rhs >= SHIFT_BITS_U64 {
+                return Option::None;
+            }
+            return Option::Some(wrapping_shr_u64(lhs, wrapping_u32(rhs)));
+        }
+        if name_is(in a, x.a, in CONST_OP_BIT_AND) {
+            return Option::Some(lhs & rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_BIT_OR) {
+            return Option::Some(lhs | rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_BIT_XOR) {
+            return Option::Some(lhs ^ rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_WRAP_ADD) {
+            return Option::Some(lhs +% rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_WRAP_SUB) {
+            return Option::Some(lhs -% rhs);
+        }
+        if name_is(in a, x.a, in CONST_OP_WRAP_MUL) {
+            return Option::Some(lhs *% rhs);
+        }
+    }
+    Option::None
+}
+
+// The value of a grade (`Stack @ <= 4096`, `Fuel @ <= PAGE * 4`) as a named
+// type spelled by its decimal digits, so the interface export can publish a
+// constant ceiling; a value that does not fold to a `u64` stays unresolved.
 fn w_grade(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
     let n = type_at(in a, t);
     if n.kind == TYPE_PART_I_EXPR {
-        let x = expr_at(in a, n.a);
-        if x.kind == EX_LITERAL {
-            let l = lit_at(in a, x.a);
-            if l.kind == LIT_INT && !l.neg && l.hi == 0 {
-                let mut digits: u64 = 1;
-                let mut remaining = l.bits;
-                while remaining >= DECIMAL {
-                    remaining = remaining / DECIMAL;
-                    digits = digits +% 1;
-                }
-                w_n(inout o, W_NAMED);
-                w_n(inout o, digits);
-                put_u64(inout o, l.bits);
-                w_n(inout o, 0);
-                return;
+        if let Option::Some(val) = eval_const_u64(in a, n.a, 0) {
+            let mut digits: u64 = 1;
+            let mut remaining = val;
+            while remaining >= DECIMAL {
+                remaining = remaining / DECIMAL;
+                digits = digits +% 1;
             }
+            w_n(inout o, W_NAMED);
+            w_n(inout o, digits);
+            put_u64(inout o, val);
+            w_n(inout o, 0);
+            return;
         }
     }
     w_n(inout o, W_INFER);
@@ -5082,5 +5205,39 @@ pub fn facts_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
         Option::Some(o)
     } else {
         Option::None
+    }
+}
+
+test {
+    fn const_value_of(in source: Str, in target: Str) -> Option[u64] {
+        let a = lower_source(in source).ast;
+        for i in 0..a.constants.len() {
+            if let Option::Some(c) = a.constants.try_get(i) {
+                if name_is(in a, c.name, in target) {
+                    return eval_const_u64(in a, c.initializer, 0);
+                }
+            }
+        }
+        Option::None
+    }
+
+    fn eq_u64(got: Option[u64], want: u64) -> bool {
+        match got {
+            Option::Some(v) => v == want,
+            Option::None => false,
+        }
+    }
+
+    fn test_eval_const_grade_expressions() -> bool {
+        eq_u64(const_value_of(in "const X: u64 = 42;", in "X"), 42)
+            && eq_u64(const_value_of(in "const X: u64 = 1 + 1;", in "X"), 2)
+            && eq_u64(
+                const_value_of(in "const PAGE: u64 = 1024; const X: u64 = PAGE * 4;", in "X"),
+                4096,
+            )
+            && eq_u64(const_value_of(in "const X: u64 = (2 + 3) << 4;", in "X"), 80)
+            && const_value_of(in "const X: u64 = 10 / 0;", in "X").is_none()
+            && const_value_of(in "const X: u64 = 1 - 2;", in "X").is_none()
+            && const_value_of(in "const A: u64 = B; const B: u64 = A;", in "A").is_none()
     }
 }

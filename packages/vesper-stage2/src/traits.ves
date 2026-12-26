@@ -4330,7 +4330,13 @@ fn adt_pkg_of(in tr: TraitInfo, in mod_pkgs: ChunkSeq[u32], sym: u32) -> u32 {
     NONE32
 }
 
-fn covers_local_type(
+copy enum OrphanCover {
+    ForeignOnly,
+    LocalFound,
+    UncoveredParam,
+}
+
+fn orphan_cover_type(
     in tr: TraitInfo,
     in types: Types,
     in mod_pkgs: ChunkSeq[u32],
@@ -4338,46 +4344,64 @@ fn covers_local_type(
     ty: u32,
     g0: u32,
     gn: u32,
-) -> bool {
+) -> OrphanCover {
     if ty == NONE32 {
-        return false;
+        return OrphanCover::ForeignOnly;
     }
     let node = types.node(ty);
     if node.kind == TyKind::Named {
         if node.n == 0 && is_conf_gen(in tr, g0, gn, node.name) {
-            return false;
+            return OrphanCover::UncoveredParam;
         }
         let owner_pkg = adt_pkg_of(in tr, in mod_pkgs, node.name);
         if owner_pkg == impl_pkg {
-            return true;
+            return OrphanCover::LocalFound;
         }
         for i in 0..w(node.n) {
             let arg = types.arg(ty, i);
-            let anode = types.node(arg);
-            if anode.kind == TyKind::Named
-                && anode.n == 0
-                && is_conf_gen(in tr, g0, gn, anode.name)
-            {
-                return false;
-            }
-            if covers_local_type(in tr, in types, in mod_pkgs, impl_pkg, arg, g0, gn) {
-                return true;
+            match orphan_cover_type(in tr, in types, in mod_pkgs, impl_pkg, arg, g0, gn) {
+                OrphanCover::LocalFound => return OrphanCover::LocalFound,
+                OrphanCover::UncoveredParam => return OrphanCover::UncoveredParam,
+                OrphanCover::ForeignOnly => {},
             }
         }
-        return false;
+        return OrphanCover::ForeignOnly;
     }
     if node.kind == TyKind::Tuple {
         for i in 0..w(node.n) {
             let arg = types.arg(ty, i);
-            let anode = types.node(arg);
-            if anode.kind == TyKind::Named
-                && anode.n == 0
-                && is_conf_gen(in tr, g0, gn, anode.name)
-            {
-                return false;
+            match orphan_cover_type(in tr, in types, in mod_pkgs, impl_pkg, arg, g0, gn) {
+                OrphanCover::LocalFound => return OrphanCover::LocalFound,
+                OrphanCover::UncoveredParam => return OrphanCover::UncoveredParam,
+                OrphanCover::ForeignOnly => {},
             }
-            if covers_local_type(in tr, in types, in mod_pkgs, impl_pkg, arg, g0, gn) {
-                return true;
+        }
+    }
+    OrphanCover::ForeignOnly
+}
+
+fn impl_covers_local_type(
+    in tr: TraitInfo,
+    in types: Types,
+    in mod_pkgs: ChunkSeq[u32],
+    impl_pkg: u32,
+    ci: ConfRow,
+) -> bool {
+    match orphan_cover_type(in tr, in types, in mod_pkgs, impl_pkg, ci.self_ty, ci.g0, ci.gn) {
+        OrphanCover::LocalFound => return true,
+        OrphanCover::UncoveredParam => return false,
+        OrphanCover::ForeignOnly => {},
+    }
+    if ci.trait_type != NONE32 {
+        let tnode = types.node(ci.trait_type);
+        if tnode.kind == TyKind::Named {
+            for k in 0..w(tnode.n) {
+                let arg = types.arg(ci.trait_type, k);
+                match orphan_cover_type(in tr, in types, in mod_pkgs, impl_pkg, arg, ci.g0, ci.gn) {
+                    OrphanCover::LocalFound => return true,
+                    OrphanCover::UncoveredParam => return false,
+                    OrphanCover::ForeignOnly => {},
+                }
             }
         }
     }
@@ -4508,15 +4532,7 @@ pub fn check_coherence_stage2(
                     NONE32
                 };
                 if trait_pkg != impl_pkg
-                    && !covers_local_type(
-                        in tr,
-                        in types,
-                        in mod_pkgs,
-                        impl_pkg,
-                        ci.self_ty,
-                        ci.g0,
-                        ci.gn,
-                    )
+                    && !impl_covers_local_type(in tr, in types, in mod_pkgs, impl_pkg, ci)
                 {
                     err.extend(in "E0605: PACT0101 orphan canonical implementation of ".as_bytes());
                     names.write(ci.trait_name, inout err);
@@ -4773,5 +4789,113 @@ test {
             return false;
         };
         first.target == 0 && earlier.target == 2
+    }
+
+    fn has_pact0101(in err: ChunkSeq[u8]) -> bool {
+        let needle = "PACT0101".as_bytes();
+        let src = err.as_slice();
+        if src.len() < needle.len() {
+            return false;
+        }
+        for i in 0..(src.len() -% needle.len() +% 1) {
+            if src[i..(i +% needle.len())].eq(in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn orphan_case(self_kind: u32, arg_kind: u32) -> (bool, ChunkSeq[u8]) {
+        let mut names = names_new();
+        let mut types = types_new(inout names);
+        let mut tr = trait_info_new(true);
+        let foreign_trait = names.intern(in "ForeignTrait".as_bytes());
+        let foreign_ty_name = names.intern(in "ForeignTy".as_bytes());
+        let foreign_ty2_name = names.intern(in "ForeignTy2".as_bytes());
+        let local_ty_name = names.intern(in "LocalTy".as_bytes());
+        let param_t = names.intern(in "T".as_bytes());
+        let foreign_mod: u32 = 0;
+        let local_mod: u32 = 1;
+        let foreign_pkg: u32 = 1;
+        let local_pkg: u32 = 2;
+        let generated_pkg: u32 = 99;
+        let mut mod_pkgs = ChunkSeq::new[u32]();
+        mod_pkgs.push(foreign_pkg);
+        mod_pkgs.push(local_pkg);
+        tr.traits.push(TraitRow {
+            name: foreign_trait,
+            mod_idx: foreign_mod,
+            m0: 0,
+            mn: 0,
+            g0: 0,
+            gn: 1,
+        });
+        tr.adt_origins.push(AdtOriginRow { name: foreign_ty_name, mod_idx: foreign_mod });
+        tr.adt_origins.push(AdtOriginRow { name: foreign_ty2_name, mod_idx: foreign_mod });
+        tr.adt_origins.push(AdtOriginRow { name: local_ty_name, mod_idx: local_mod });
+        let foreign_ty = types.named0(foreign_ty_name);
+        let foreign_ty2 = types.named0(foreign_ty2_name);
+        let local_ty = types.named0(local_ty_name);
+        let t_ty = types.named0(param_t);
+        let mut gn: u32 = 0;
+        let self_ty = if self_kind == 0 {
+            foreign_ty
+        } else {
+            tr.conf_gens.push(param_t);
+            gn = 1;
+            t_ty
+        };
+        let trait_arg = if arg_kind == 0 {
+            local_ty
+        } else if arg_kind == 1 {
+            tr.conf_gens.push(param_t);
+            gn = 1;
+            types.tuple2(t_ty, local_ty)
+        } else {
+            types.tuple2(foreign_ty2, local_ty)
+        };
+        let trait_type = types.named1(foreign_trait, trait_arg);
+        tr.confs.push(ConfRow {
+            trait_name: foreign_trait,
+            trait_type,
+            mod_idx: local_mod,
+            model: NONE32,
+            self_ty,
+            g0: 0,
+            gn,
+            f0: 0,
+            fnn: 0,
+        });
+        index_trait_rows(inout tr);
+        let mut err = ChunkSeq::new[u8]();
+        let ok = check_coherence_stage2(
+            in tr,
+            in names,
+            in types,
+            in mod_pkgs,
+            generated_pkg,
+            inout err,
+        );
+        (ok, err)
+    }
+
+    fn test_orphan_accepts_foreign_self_with_local_trait_arg() -> bool {
+        let (ok, err) = orphan_case(0, 0);
+        ok && err.is_empty()
+    }
+
+    fn test_orphan_rejects_uncovered_self_with_local_trait_arg() -> bool {
+        let (ok, err) = orphan_case(1, 0);
+        !ok && has_pact0101(in err)
+    }
+
+    fn test_orphan_rejects_foreign_self_with_uncovered_tuple_trait_arg() -> bool {
+        let (ok, err) = orphan_case(0, 1);
+        !ok && has_pact0101(in err)
+    }
+
+    fn test_orphan_accepts_foreign_self_with_foreign_and_local_tuple_trait_arg() -> bool {
+        let (ok, err) = orphan_case(0, 2);
+        ok && err.is_empty()
     }
 }
