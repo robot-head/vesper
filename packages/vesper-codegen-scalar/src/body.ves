@@ -1379,6 +1379,16 @@ pub const PNODE_BORROWED_BOX: u64 = 8;
 pub const PNODE_DROP: u64 = 9;
 // How many block parameters `body_owned_temporary` follows a value through.
 const MAX_FORWARD_DEPTH: u64 = 32;
+// What one block gives a parameter of another (`body_block_entry`).
+enum BlockEntry {
+    // It does not enter that block.
+    AbsentEntry,
+    // It jumps there with a value that nothing else reads.
+    PassesOne(u64),
+    // It enters another way, or passes a value that has another reader.
+    SharedEntry,
+}
+
 // An enum packed into its payload's niche (`L_NICHE`, #8153): whether the
 // variant has its payload (1 for `Some`, 0 for `None`), then the field count
 // and the fields as `PNODE_FIELDS` has them. The condition reads the one
@@ -12521,8 +12531,6 @@ impl Gen {
             return false;
         }
         let mut made = false;
-        let mut block: u64 = NONE64;
-        let mut index: u64 = 0;
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for j in 0..row.ic {
@@ -12535,44 +12543,97 @@ impl Gen {
                     made = true;
                 }
             }
-            let params = self.body_params_at(row.ha);
-            for k in 0..self.program.op(params) {
-                if self.program.op(add(inc(params), k)) == value {
-                    block = bi;
-                    index = k;
-                }
-            }
         }
-        if block == NONE64 {
-            return made;
-        }
+        let (block, index) = match self.body_param_position(f, value) {
+            Option::Some(param) => param,
+            Option::None => return made,
+        };
         // The entry block's parameters are the function's.
         if made || block == 0 {
             return false;
         }
         let mut jumps: u64 = 0;
         for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
-            let mut enters = false;
-            for k in 0..row.tn {
-                let at = add(row.ta, k);
-                if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
-                    enters = true;
+            match self.body_block_entry(f, bi, block, index) {
+                BlockEntry::AbsentEntry => {},
+                BlockEntry::SharedEntry => return false,
+                BlockEntry::PassesOne(source) => {
+                    if !self.body_owned_temporary(f, source, inc(depth)) {
+                        return false;
+                    }
+                    jumps = inc(jumps);
+                },
+            }
+        }
+        jumps != 0
+    }
+
+    // The block and position of `value` where it is a block parameter.
+    fn body_param_position(in self, f: FnRow, value: u64) -> Option[(u64, u64)] {
+        let mut found: Option[(u64, u64)] = Option::None;
+        for bi in 0..f.bc {
+            let params = self.body_params_at(self.program.block(add(f.b0, bi)).ha);
+            for k in 0..self.program.op(params) {
+                if self.program.op(add(inc(params), k)) == value {
+                    found = Option::Some((bi, k));
                 }
             }
-            if !enters {
-                continue;
+        }
+        found
+    }
+
+    // What block `from` gives parameter `index` of block `block`.
+    fn body_block_entry(in self, f: FnRow, from: u64, block: u64, index: u64) -> BlockEntry {
+        let row = self.program.block(add(f.b0, from));
+        let mut enters = false;
+        for k in 0..row.tn {
+            let at = add(row.ta, k);
+            if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
+                enters = true;
             }
-            if row.term != Term::Jump {
-                return false;
+        }
+        if !enters {
+            return BlockEntry::AbsentEntry;
+        }
+        if row.term != Term::Jump {
+            return BlockEntry::SharedEntry;
+        }
+        let source = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
+        if self.body_operand_uses(f, source) != 1 {
+            return BlockEntry::SharedEntry;
+        }
+        BlockEntry::PassesOne(source)
+    }
+
+    // Whether only this use of `value` owns it: a temporary, a moved local,
+    // or a block parameter every jump passes one of these, as an `if` over
+    // locals and an inlined callee that returns its argument do.
+    fn body_sole_owner(inout self, in h: Header, f: FnRow, value: u64, depth: u64) -> bool {
+        if depth > MAX_FORWARD_DEPTH {
+            return false;
+        }
+        if self.body_owned_temporary(f, value, depth) || self.body_local_move(in h, f, value) {
+            return true;
+        }
+        let (block, index) = match self.body_param_position(f, value) {
+            Option::Some(param) => param,
+            Option::None => return false,
+        };
+        if block == 0 {
+            return false;
+        }
+        let mut jumps: u64 = 0;
+        for bi in 0..f.bc {
+            match self.body_block_entry(f, bi, block, index) {
+                BlockEntry::AbsentEntry => {},
+                BlockEntry::SharedEntry => return false,
+                BlockEntry::PassesOne(source) => {
+                    if !self.body_sole_owner(in h, f, source, inc(depth)) {
+                        return false;
+                    }
+                    jumps = inc(jumps);
+                },
             }
-            let passed = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
-            if self.body_operand_uses(f, passed) != 1
-                || !self.body_owned_temporary(f, passed, inc(depth))
-            {
-                return false;
-            }
-            jumps = inc(jumps);
         }
         jumps != 0
     }
@@ -12729,13 +12790,13 @@ impl Gen {
 
     // Whether the match or destructuring `let` over `value`, of type `t`,
     // takes it for good, so that what its patterns discard has no other
-    // owner: a temporary or a moved local, matched once, that only the arms'
-    // binds use.
+    // owner (`body_sole_owner`), matched once, that only the arms' binds
+    // use.
     fn body_takes(inout self, in h: Header, f: FnRow, value: u64, t: u32) -> bool {
         if !self.body_owns_memory(t) {
             return false;
         }
-        if !self.body_owned_temporary(f, value, 0) && !self.body_local_move(in h, f, value) {
+        if !self.body_sole_owner(in h, f, value, 0) {
             return false;
         }
         if !self.body_scrutinee(f, value) {
