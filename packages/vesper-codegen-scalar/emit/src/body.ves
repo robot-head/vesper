@@ -11,6 +11,7 @@ use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
+use @vesper/codegen-numeric::tiled::define_tiled_runtime;
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
@@ -243,6 +244,7 @@ use @vesper/ffi-emit::{
     pack_u32_wire,
     restore_u32_wire,
 };
+use @vesper/place-ir::tiled::tiled_runtime_name;
 use self::memory::{MemoryAccess, emit_memory_access, memory_access};
 use super::{
     BODY_ERROR,
@@ -1098,6 +1100,7 @@ const INST_SHARED: u64 = 158;
 const INST_REGION_BOX: u64 = 170;
 const INST_REGION_LOAD: u64 = 171;
 const INST_REGION_STORE: u64 = 172;
+const INST_TILED: u64 = 177;
 const SHARED_NEW: u64 = 1;
 const SHARED_CLONE: u64 = 2;
 const SHARED_COUNT: u64 = 3;
@@ -2192,6 +2195,34 @@ struct OptionEdges {
 }
 
 // Full `Codegen::coerce` including `I64 <-> I128` widening/narrowing.
+// `v` as the word the tiled runtime takes: the bits of a float, or an
+// integer extended to eight bytes.
+fn tiled_word(inout b.{raw}: Builder, v: Value) -> Value {
+    let code = value_type(inout b, v).code;
+    if code == TyCode::I64 {
+        v
+    } else if code == TyCode::F64 {
+        ins_bitcast(inout b, ty_i64(), v)
+    } else if code == TyCode::F32 {
+        let bits = ins_bitcast(inout b, ty_i32(), v);
+        ins_uextend(inout b, ty_i64(), bits)
+    } else {
+        ins_uextend(inout b, ty_i64(), v)
+    }
+}
+
+// The word the tiled runtime returned, as a value of lane `lane`.
+fn tiled_result(inout b.{raw}: Builder, word: Value, lane: u64) -> Value {
+    if lane == LANE_F64 {
+        ins_bitcast(inout b, ty_f64(), word)
+    } else if lane == LANE_F32 {
+        let bits = ins_ireduce(inout b, ty_i32(), word);
+        ins_bitcast(inout b, ty_f32(), bits)
+    } else {
+        word
+    }
+}
+
 fn body_coerce(inout b.{raw}: Builder, v: Value, kind: u64, optimize: bool) -> Value {
     if kind == 0 {
         return v;
@@ -3169,6 +3200,34 @@ impl Body {
         self.call_args.push(ptr.id);
         let _ = ins_call(inout b, reference, in self.call_args.as_slice());
         true
+    }
+
+    // A call of the `TiledSeq` runtime function `function` (a `TILED_RT_*`)
+    // on the operands `ops`, each passed as a word. The invalid value when the
+    // module cannot hold the runtime.
+    fn tiled_call(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        function: u32,
+        in ops: ChunkSeq[u64],
+    ) -> Value {
+        let kind = module_kind(in m);
+        if kind == module_jit() || kind == module_freestanding() || !define_tiled_runtime(inout m) {
+            return Value { id: invalid() };
+        }
+        let reference = match m.get_function(in tiled_runtime_name(function).as_bytes()) {
+            Some(id) => m.import_function(inout b, id),
+            None => return Value { id: invalid() },
+        };
+        self.call_args.clear();
+        for k in 0..ops.len() {
+            let value = self.value(at64(in ops.as_slice(), k));
+            let word = tiled_word(inout b, value);
+            self.call_args.push(word.id);
+        }
+        let _ = ins_call(inout b, reference, in self.call_args.as_slice());
+        inst_result(inout b, 0)
     }
 
     // `Codegen::fip_box_alloc` (#3987): a call of `vesper_box_alloc` for a
@@ -11177,6 +11236,14 @@ impl Body {
                 let zero = zero_of(inout b, arg);
                 body_coerce(inout b, zero, post, self.optimize)
             }
+        } else if kind == INST_TILED {
+            let function = wrapping_u32(w.next());
+            let lane = w.next();
+            let result = self.tiled_call(inout b, inout m, function, in ops);
+            if is_invalid(result) {
+                return false;
+            }
+            tiled_result(inout b, result, lane)
         } else if kind == INST_REGION_BOX {
             let _lane = w.next();
             let value_kind = w.next();
