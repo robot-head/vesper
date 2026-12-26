@@ -509,6 +509,9 @@ pub struct L {
     pending: ChunkSeq[u32],
     // Region parameters `r: Region` of the function header being lowered.
     regions: ChunkSeq[u32],
+    // The capability labels in scope: those the enclosing function's and
+    // closures' rows name, and those of the handlers around.
+    labels: ChunkSeq[u32],
     aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
@@ -3131,7 +3134,10 @@ fn reap_decl(inout l: L, owner: u32, generics: u32) {
         }
     }
     let effs = effects(inout l);
+    let outer_labels = l.labels.len();
+    bind_row_labels(inout l, effs);
     let body = block(inout l);
+    l.labels.truncate(outer_labels);
     vals_restore(inout l, before);
     l.buf.clear();
     l.buf.push_str(in REAP_PREFIX);
@@ -3373,6 +3379,8 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         }
         l.inline_generics = list_from(inout l, entries);
     }
+    let outer_labels = l.labels.len();
+    bind_row_labels(inout l, effs);
     let body = if op {
         expect(inout l, k_semi());
         none()
@@ -3380,6 +3388,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         block(inout l)
     };
     l.inline_generics = previous;
+    l.labels.truncate(outer_labels);
     vals_restore(inout l, old_values);
     let end = l.last;
     let f = l.ast.fns.alloc(FnNode {
@@ -7738,11 +7747,14 @@ fn closure(inout l: L) -> u32 {
         }
     }
     // A closure with a return type has a block body.
+    let outer_labels = l.labels.len();
+    bind_row_labels(inout l, effs);
     let body = if has_return_type {
         block(inout l)
     } else {
         expr(inout l)
     };
+    l.labels.truncate(outer_labels);
     vals_restore(inout l, outer);
     let end = l.last;
     let flags = widen_u32(md) +% (if infer_effects { 256 } else { 0 });
@@ -7771,6 +7783,52 @@ copy struct HandlerHead {
     name: u32,
     state_pat: u32,
     state_expr: u32,
+}
+
+// Put the labels `effs` names in scope.
+pub fn bind_row_labels(inout l.{ast, labels}: L, effs: u32) {
+    let row = l.ast.effects
+        .get_or(idx_from_raw[EffectsNode](effs), EffectsNode { instances: 0, tail: none() });
+    for i in 0..list_len(in l.ast, row.instances) {
+        let e = l.ast.effect_nodes.get_or(
+            idx_from_raw[EffectNode](list_at(in l.ast, row.instances, i)),
+            EffectNode { label: none(), name: none(), args: 0 },
+        );
+        if e.label != none() {
+            l.labels.push(e.label);
+        }
+    }
+}
+
+// Whether `x::op(` or `x::op[` follows, `x` a capability label in scope.
+fn at_labelled_operation(inout l: L) -> bool {
+    if l.labels.is_empty()
+        || !(at(in l, k_lower()) || at_contextual_name(in l))
+        || nth(in l, 1) != k_colon_colon()
+        || nth(in l, 2) == k_upper()
+        || !(nth(in l, 3) == k_l_paren() || nth(in l, 3) == k_l_bracket())
+    {
+        return false;
+    }
+    let label = tok_name(inout l, token_name(in l.p.t, in l.symmap, idx(in l, 0)));
+    for i in 0..l.labels.len() {
+        if u32_at(in l.labels, i) == label {
+            return true;
+        }
+    }
+    false
+}
+
+// `x::op`, the operation `x.op` of the capability label `x`.
+fn labelled_operation(inout l: L, start: u64) -> u32 {
+    let i = bump(inout l);
+    let label = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
+    let label_end = l.last;
+    let receiver = mk(inout l, 2, start, label_end, label, none(), none());
+    bump(inout l);
+    let operation = lower(inout l);
+    let end = l.last;
+    mk(inout l, EX_FIELD, start, end, receiver, operation, none())
 }
 
 fn handler_head(inout l: L) -> HandlerHead {
@@ -7891,7 +7949,16 @@ fn handle_expr(inout l: L) -> u32 {
         stateful = head.state_pat != none();
     }
     expect(inout l, k_in());
+    let outer_labels = l.labels.len();
+    for i in 0..heads.len() {
+        if let Option::Some(head) = heads.try_get(i) {
+            if head.label != none() {
+                l.labels.push(head.label);
+            }
+        }
+    }
     let mut body = block(inout l);
+    l.labels.truncate(outer_labels);
     expect(inout l, k_with());
     expect(inout l, k_l_brace());
     let ret = if eat(inout l, k_return()) {
@@ -8877,6 +8944,9 @@ fn primary(inout l: L) -> u32 {
     if l.p.surface && node_ahead(in l, 223) && !at_word(in l, 0, w_underscore()) {
         return tagged_literal(inout l, start);
     }
+    if at_labelled_operation(inout l) {
+        return labelled_operation(inout l, start);
+    }
     if at_path_root(in l)
         || (at(in l, k_lower())
             && is_float_kind_word(tword(in l, idx(in l, 0)))
@@ -9758,6 +9828,7 @@ fn lower_permanent(
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
+        labels: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10292,6 +10363,7 @@ fn lower_core_bytes_limited(
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
+        labels: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10417,6 +10489,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
+        labels: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10487,6 +10560,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
+        labels: ChunkSeq::new[u32](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),

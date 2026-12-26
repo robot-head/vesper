@@ -1696,29 +1696,8 @@ impl Gen {
         true
     }
 
-    // The native dispatch table keys operations by effect. A label is
-    // immaterial only if there is no dispatch in the handled computation.
-    // Specializing a checked allocation leaves just the returned address.
-    fn constant_handler_body(in self, fi: u64) -> bool {
-        let f = self.program.function(fi);
-        if f.bc != 1 {
-            return false;
-        }
-        let block = self.program.block(f.b0);
-        if block.term != Term::Return || block.ic == 0 {
-            return false;
-        }
-        for k in 0..block.ic {
-            let op = self.program.inst(add(block.i0, k)).op;
-            if op != Op::Const && op != Op::Unary {
-                return false;
-            }
-        }
-        true
-    }
-
     // Whether a handler of an effect other than `Fail` is one the plan
-    // takes: at most one type argument, no region or dispatch by label;
+    // takes: at most one type argument, no region;
     // a `return` pattern that binds a name or nothing, or for a state the
     // pair `(value, state)`; each clause's patterns names or wildcards.
     fn effect_handler_shape(in self, r: HandlerRow) -> bool {
@@ -1728,7 +1707,6 @@ impl Gen {
             || (r.nargs == 1 && r.arg == 0)
             || r.region
             || r.body == NO_GRAPH
-            || (r.label != 0 && !self.constant_handler_body(r.body))
             || r.ret_graph == NO_GRAPH
             || r.op_n == 0
         {
@@ -2218,15 +2196,21 @@ impl Gen {
     // The handler of an effect other than `Fail` that takes a call of
     // `callee` (`perform_values`: the innermost handler of the call's
     // effect, which must hold a clause for the operation; for a call with
-    // the type argument named `arg`, of that instance): its depth on the
-    // handler stack, the operation's index in its clauses and whether the
-    // call forwards through a helper. Both indices are NONE64 without a handler.
-    pub fn effect_site(in self, callee: u32, arg: u32) -> (u64, u64, bool) {
+    // the type argument named `arg`, of that instance). A call with a
+    // capability `label` takes the innermost such handler with the label, and
+    // the innermost of all where none has it, as a function's labelled row
+    // does under a handler of another name. Gives its depth on the handler
+    // stack, the operation's index in its clauses and whether the call
+    // forwards through a helper. Both indices are NONE64 without a handler.
+    pub fn effect_site(in self, callee: u32, arg: u32, label: u64) -> (u64, u64, bool) {
         let mut k = self.hstack.len();
         if k == 0 {
             return (NONE64, NONE64, false);
         }
         let operation = self.forwarded_operation(callee);
+        // The innermost handler of the call's effect, where none has the label.
+        let mut nearest = NONE64;
+        let mut nearest_op = NONE64;
         loop {
             if k == 0 {
                 break;
@@ -2242,11 +2226,17 @@ impl Gen {
             }
             for j in 0..r.op_n {
                 if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
-                    return (k, j, operation != callee);
+                    if label == 0 || r.label == label {
+                        return (k, j, operation != callee);
+                    }
+                    if nearest == NONE64 {
+                        nearest = k;
+                        nearest_op = j;
+                    }
                 }
             }
         }
-        (NONE64, NONE64, false)
+        (nearest, nearest_op, nearest != NONE64 && operation != callee)
     }
 
     // The name of the one type argument the call `i` is written with: 0 for
@@ -2297,8 +2287,17 @@ impl Gen {
 
     // The depth `effect_site` finds, NONE64 for none.
     pub fn effect_depth(in self, callee: u32) -> u64 {
-        let (depth, index, forwarded) = self.effect_site(callee, 0);
+        let (depth, index, forwarded) = self.effect_site(callee, 0, 0);
         depth
+    }
+
+    // The label the call `i` names its operation by, as `HandlerRow::label`;
+    // 0 for none.
+    pub fn call_capability(in self, i: InstRow) -> u64 {
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
+        let ntypes = self.program.op(after);
+        self.program.op(add(inc(after), ntypes))
     }
 
     // The words of a perform of the operation at `depth` and `index`
@@ -2319,13 +2318,12 @@ impl Gen {
         let nargs = self.program.op(inc(i.a));
         let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
         let ntypes = self.program.op(after);
-        let cap = self.program.op(add(inc(after), ntypes));
         let entry = u64_at(in self.hstack, depth);
         let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
         // A type argument names an instance of a generic effect
         // (`effect_site` matched it); a generic operation has no plan.
-        if cap != 0
-            || (ntypes != 0 && (ntypes != 1 || r.nargs != 1))
+        // `effect_site` has taken the capability's label into account.
+        if (ntypes != 0 && (ntypes != 1 || r.nargs != 1))
             || (ntypes == 0 && self.instances_differ(r))
         {
             return false;
