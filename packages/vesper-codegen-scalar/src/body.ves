@@ -203,6 +203,9 @@ pub const LANE_PRODUCT: u64 = 5;
 // never reads; its words are values of their own.
 pub const LANE_WORDS: u64 = 6;
 
+// The receiver of a lowered generator's step (@vesper/ast's
+// `GENERATOR_RECEIVER`).
+const GENERATOR_RECEIVER: Str = "$generator_self";
 // The workers prelude's scheduler (src/atomics.rs `PARALLEL_FOR`).
 const PARALLEL_FOR: Str = "parallel_for";
 const PARALLEL_FOR_LEN: u64 = 12;
@@ -3501,7 +3504,10 @@ impl Gen {
         let outer_base = self.scope_base;
         self.scope_fn = fi;
         self.scope_base = self.hstack.len();
+        let bound = self.bindings.len();
+        self.bind_labels(effects);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.bindings.truncate(bound);
         self.scope_fn = outer_scope;
         self.scope_base = outer_base;
         swap(inout taken, inout self.taken_names);
@@ -3713,7 +3719,9 @@ impl Gen {
         let outer_scope = self.scope_fn;
         let outer_base = self.scope_base;
         let shadowing = self.mask_shadowing(x);
+        let hidden = self.hide_bindings(x);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.restore_bindings(in hidden);
         self.unmask(in shadowing);
         self.scope_fn = outer_scope;
         self.scope_base = outer_base;
@@ -4308,6 +4316,8 @@ impl Gen {
         swap(inout outer_taken, inout self.taken_names);
         let mut handlers = ChunkSeq::new[u64]();
         swap(inout handlers, inout self.hstack);
+        let mut bindings = ChunkSeq::new[u64]();
+        swap(inout bindings, inout self.bindings);
         let outer_base = self.scope_base;
         self.scope_base = 0;
         let planned = self.body_nested(
@@ -4318,6 +4328,7 @@ impl Gen {
             inout records,
         );
         self.scope_base = outer_base;
+        swap(inout bindings, inout self.bindings);
         swap(inout handlers, inout self.hstack);
         swap(inout outer_taken, inout self.taken_names);
         swap(inout outer, inout self.record_names);
@@ -15852,9 +15863,45 @@ pub fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
     ctx.types.node(effects).r2
 }
 
-fn inline_effect_row(in program: Program, in ctx: Ctx, ops: Ops, syms: Syms, f: FnRow) -> bool {
+// Whether some function of `program` is a generator's step.
+fn has_generators(in program: Program, in names: Names) -> bool {
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        if program.op(f.ha) != 0
+            && names.spells(n32(program.op(inc(f.ha))), in GENERATOR_RECEIVER.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the row `effects` names a capability label.
+fn labelled_row(in types: Types, effects: u32) -> bool {
+    let row = types.row(effects);
+    for k in 0..widen_u64(row.n) {
+        if types.effect_at(add(widen_u64(row.a), k)).label != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// A generator's operations go to the handlers its row arguments named where
+// it was made, not the ones around the step that runs them, so a program with
+// generators expands no labelled row: a generator's instance can name one.
+fn inline_effect_row(
+    in program: Program,
+    in ctx: Ctx,
+    ops: Ops,
+    syms: Syms,
+    f: FnRow,
+    generators: bool,
+) -> bool {
     let effects = function_effects(in program, in ctx, f);
-    if handler_inline_row(in ctx.types, in ctx.names, syms, effects) {
+    if handler_inline_row(in ctx.types, in ctx.names, syms, effects)
+        && !(generators && labelled_row(in ctx.types, effects))
+    {
         return true;
     }
     let row = ctx.types.row(effects);
@@ -16043,9 +16090,10 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let syms = syms_new(inout ctx.names, in ctx.world);
+    let generators = has_generators(in program, in ctx.names);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
-        if inline_effect_row(in program, in ctx, ops, syms, f)
+        if inline_effect_row(in program, in ctx, ops, syms, f, generators)
             || inline_function_param(in program, inout ctx, ops, f)
         {
             grow_set(inout rows, widen_u64(f.name), inc(fi));
