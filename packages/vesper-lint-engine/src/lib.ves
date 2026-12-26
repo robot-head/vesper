@@ -87,7 +87,7 @@ use @vesper/front::kinds::{
 };
 use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
 use @vesper/lint::{AnalysisLimits, LintFail, apply_edits};
-use @vesper/lint::checks::{check_message, check_name, is_check};
+use @vesper/lint::checks::{CheckedRule, check_id, check_message, check_name, is_check};
 use @vesper/lint::policy::{
     denied_checks,
     lint_available,
@@ -96,6 +96,7 @@ use @vesper/lint::policy::{
     lint_configured,
     lint_cosmetic,
     lint_count,
+    lint_include_limit,
     lint_name,
     lint_severity,
     policy_error_kind,
@@ -105,6 +106,7 @@ use @vesper/lint::policy::{
     read_hierarchical_policy,
     severity_name,
 };
+use @vesper/lint::restriction::GroupRestriction;
 use @vesper/sugar::driver::{
     HelperAlias,
     Imports,
@@ -144,6 +146,8 @@ use self::flow_lints::{
     verified_findings,
 };
 use self::item_checks::item_checks;
+use self::listed_checks::{listed_members, listed_text};
+use self::manifest_checks::{include_findings, manifest_findings, module_findings};
 use self::pedantic_docs::documentation_checks;
 use self::pedantic_items::{declaration_checks, inherent_methods};
 use self::pedantic_util::NO_FUNCTION;
@@ -2732,6 +2736,14 @@ fn surface_report(
         in inherent_methods(in lowered.ast),
         inout items,
     );
+    listed_text(
+        in lowered.ast,
+        in unsorted.as_slice(),
+        in lowered.p.t,
+        in bytes,
+        in levels,
+        inout items,
+    );
     let compiler_report = !operators.is_empty();
     let excluded = conformance_bodies(in lowered.ast);
     partial_report(
@@ -2774,21 +2786,24 @@ fn partial_report(
         return empty_pass(false, sink scopes.error);
     }
     let mut pass = empty_pass(false, String::new());
-    pass.partial = true;
+    // A pass with no reason to give analyzed everything it covers.
+    pass.partial = !reason.as_bytes().is_empty();
     pass.compiler_report = compiler_report;
     pass.scoped_policy = scoped_policy_json(in scopes, in bytes);
     pass.excluded_bodies = excluded;
-    put(inout pass.skip_strings, in reason);
-    if detail.try_get(0) != Option::None {
-        put(inout pass.skip_strings, in " / ");
-        pass.skip_strings.extend(in detail);
+    if pass.partial {
+        put(inout pass.skip_strings, in reason);
+        if detail.try_get(0) != Option::None {
+            put(inout pass.skip_strings, in " / ");
+            pass.skip_strings.extend(in detail);
+        }
+        pass.skips.push(SkipEntry {
+            function_at: 0,
+            function_len: 0,
+            reason_at: 0,
+            reason_len: pass.skip_strings.len(),
+        });
     }
-    pass.skips.push(SkipEntry {
-        function_at: 0,
-        function_len: 0,
-        reason_at: 0,
-        reason_len: pass.skip_strings.len(),
-    });
     for rule in 0..lint_count() {
         if lint_configured(in levels, rule) && lint_severity(in levels, rule) == LEVEL_DENY {
             pass.unavailable_denied.push(rule);
@@ -2869,6 +2884,121 @@ fn partial_report(
     pass
 }
 
+/// The report on a package's `Loom.toml`, empty when it has nothing to say.
+pub fn lint_prepare_manifest(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+) -> LintRun {
+    let found = manifest_findings(in bytes);
+    prepare_found(in bytes, in found.as_slice(), json, in config, in origin)
+}
+
+/// The report on a module's file, empty when it has nothing to say: where it
+/// sits, and what its `include_str` calls read. `expanded` is the text the
+/// loader reads and `sites` says where each literal sits in it; both are empty
+/// when nothing was expanded.
+pub fn lint_prepare_module(
+    in path: Slice[u8],
+    in bytes: Slice[u8],
+    in expanded: Slice[u8],
+    in sites: Slice[u64],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+) -> LintRun {
+    let mut found = module_findings(in path, in bytes);
+    let levels = policy_words(in config);
+    let limit = lint_include_limit(in levels.as_slice());
+    for finding in include_findings(in expanded, in sites, limit) {
+        found.push(finding);
+    }
+    prepare_found(in bytes, in found.as_slice(), json, in config, in origin)
+}
+
+// The policy's words, empty when the manifest is refused.
+fn policy_words(in config: Str) -> ChunkSeq[u64] {
+    handle Fail[LintFail] in {
+        read_hierarchical_policy(in config)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u64](),
+    }
+}
+
+/// Whether the policy turns on `large_include_file`, whose report reads each
+/// include.
+pub fn lint_wants_includes(in config: Str) -> bool {
+    let levels = policy_words(in config);
+    let code = check_id(CheckedRule::Restriction, GroupRestriction::LargeIncludeFile);
+    levels.len() >= lint_count() && lint_severity(in levels.as_slice(), code) > LEVEL_ALLOW
+}
+
+// The report on findings made without a parse of `bytes`.
+fn prepare_found(
+    in bytes: Slice[u8],
+    in found: Slice[IdiomFinding],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+) -> LintRun {
+    let levels = policy_words(in config);
+    let mut wanted = ChunkSeq::new[IdiomFinding]();
+    if levels.len() >= lint_count() {
+        for item in found {
+            if lint_severity(in levels.as_slice(), item.code) > LEVEL_ALLOW {
+                wanted.push(item);
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return LintRun {
+            partial: false,
+            declined: false,
+            stdout: ChunkSeq::new[u8](),
+            layout: declined_run().layout,
+            denied: false,
+            candidate: ChunkSeq::new[u8](),
+            error: String::new(),
+        };
+    }
+    let empty = lower_surface_source_limits("", max_source_bytes(), max_tokens(), false);
+    let nothing = "".as_bytes();
+    let proof_names = ChunkSeq::new[ProofName]();
+    let mut pass = partial_report(
+        in bytes,
+        in levels.as_slice(),
+        in nothing,
+        in empty.ast,
+        in wanted.as_slice(),
+        in proof_names.as_slice(),
+        sink ChunkSeq::new[GeneratedRange](),
+        in "",
+        in nothing,
+        false,
+    );
+    // The source rules are the other reports' to answer for.
+    pass.unavailable_denied.clear();
+    let generated = ChunkSeq::new[GeneratedRange]();
+    prepare_lint_pass(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        false,
+        false,
+        in generated.as_slice(),
+        in levels,
+        sink pass,
+        false,
+        false,
+        false,
+        false,
+        in nothing,
+    )
+}
+
 const CHECK_NAME_OPEN: Str = " (";
 const CHECK_NAME_CLOSE: Str = ")";
 const PACKAGE_CATALOG_TEXT_MISMATCH: Str = "package_catalog: source text mismatch";
@@ -2946,7 +3076,7 @@ fn package_catalog(
         };
         let _ = tokens.start.try_set(i, offset +% wrapping_u32(base));
     }
-    let items = catalog_findings(
+    let mut items = catalog_findings(
         in ast,
         in world,
         in tokens,
@@ -2956,6 +3086,9 @@ fn package_catalog(
         in sorted,
         in index,
     );
+    let order = sorted.as_slice();
+    listed_text(in ast, in order, in tokens, in joined.as_bytes(), in levels, inout items);
+    listed_members(in ast, in world, in order, in levels, inout items);
     let mut local = ChunkSeq::new[IdiomFinding]();
     for item in items {
         if item.start < base || item.end > end || item.start >= item.end {
@@ -5240,6 +5373,9 @@ fn analyze_checked_pass(
     idioms.extend(in comprehensions.as_slice());
     let checks = check_findings(in module, in world, in tokens, in checked_bytes, in sorted);
     idioms.extend(in checks.as_slice());
+    let order = sorted.as_slice();
+    listed_text(in module, in order, in tokens, in checked_bytes, in levels, inout idioms);
+    listed_members(in module, in world, in order, in levels, inout idioms);
     let own = module_checks(in module, in world, in tokens, in checked_bytes, in sorted);
     idioms.extend(in own.found.as_slice());
     for i in 0..idioms.len() {
