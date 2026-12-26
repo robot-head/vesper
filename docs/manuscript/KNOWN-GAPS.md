@@ -438,9 +438,16 @@ implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
-**Compatibility (Chapter 12).** Source compatibility is separate from layout
-and binary compatibility. Complete ABI contracts, model-brand transport and
-full SemVer proof transport are open.
+**Compatibility (Chapter 12).** The source comparison covers the contracts
+recorded in the interface. A standalone file can omit the package’s
+`heap_free` mark. A stack ceiling can disappear before comparison. The
+checker cannot recover omitted refinements, all four mode components or
+distinct input and output types for an updated place.
+A caller witness describes a failure without checking a caller program.
+The separate ABI check compares a matched pair of exports given faithful
+identities, layouts and costs. Deriving a complete contract from a binary,
+transporting model brands and proving that every old client remains valid
+across a compatible upgrade are open.
 
 ## Part III: runtime (Chapters 13–17)
 

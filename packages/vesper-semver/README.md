@@ -1,40 +1,47 @@
 # @vesper/semver: source interfaces and release-version policy
 
-This package classifies changes to a package's source interface and checks proposed release versions against them. `vesper semver` is `@vesper/tool-semver` over `@vesper/semver-core`.
+`vesper semver` uses this package to compare two source interfaces and
+check a release number. `@vesper/tool-semver` handles the command line.
+`@vesper/semver-core` reads the two interfaces into a shared word stream and text pool. `compare(in w, in t)` classifies the supported source contracts as `patch`, `minor`, `major` or `unknown` and records issues and required reborrow adapters in `Q`. The comparison is independent of the version numbers. See [package workflows](../../docs/package-workflows.md) for the commands and [Chapter 12](https://vesper-lang.org/docs/chapter-12.html) for the rules.
 
-`compare(old, new)` conservatively classifies the supported source-interface fragment as patch, minor, major or unknown. Its compatibility result is independent of package version numbers. See [package workflows](../../docs/package-workflows.md) for the interface fragment and its limits.
+An interface can supply an inclusive constant range such as
+`{"kind":"i64_range","min":0,"max":10}` or its `u64_range` counterpart.
+The checker compares endpoints within the same integer type. Inputs are
+contravariant, results covariant and `inout` types invariant. Reversed bounds
+give `unknown`. For incompatible direct input or result ranges the witness
+can name a distinguishing integer. The source exporter does not translate
+general predicates into ranges. The comparison uses no SMT solver.
 
-Resolved interface DTOs can also represent an inclusive constant `i64` range as
-`{"kind":"i64_range","min":0,"max":10}`. Range inclusion supports
-contravariant input and covariant result comparisons; `inout` and other
-invariant positions are invariant. Reversed bounds produce an unknown
-comparison. Source interface export does not emit these refinements, and
-this fragment does not decide general predicates or synthesize SMT witnesses.
-Incompatible direct input or result ranges include a concrete distinguishing
-`i64` value in the human-readable witness; it is not a checked caller program.
-The analogous `{"kind":"u64_range","min":0,"max":10}` represents an
-inclusive `u64` interval; its full domain is 0 through `u64::MAX`. Incompatible
-direct unsigned parameter or result intervals include a distinguishing value
-in the human-readable witness, not a checked caller program.
+An effect capability can have a constant `ceiling`. Lowering an upper bound
+is compatible and raising it is breaking. A bound on only one side of a
+retained upper-bound capability gives `unknown`. With
+`"grade_relation":"exact"`, the cost must stay equal. Removing the capability
+or replacing the exact grade with an upper bound is breaking. An exact grade
+without a value gives `unknown`. The checker does not prove inequalities
+between symbolic costs.
 
-Resolved interface DTOs may attach a constant `ceiling` to an effect capability.
-By default this is an upper bound: lowering it is compatible and raising it is
-breaking. Comparing a bound to an absent bound is unknown. Setting
-`"grade_relation":"exact"` makes the value invariant: lowering, raising,
-removing the capability, or replacing equality with an upper bound is breaking.
-An exact grade with no value is malformed and yields unknown. Source export
-does not produce grades; symbolic grades and SMT comparisons are unsupported.
+Check which promises the two exports record. A literal grade can reach the
+interface as `ceiling` and `grade_relation`. If the exported rows both omit
+the meter, changing its limit can give `patch`. A standalone file export
+also omits the package’s `heap_free` mark. For a release, compare two
+directory exports made under the same package identity.
 
-`check_release(old, new, old_version, new_version)` computes that comparison itself and checks the proposed version change. It returns a versioned `ReleaseReport`, or a typed `ReleaseVersionError` identifying an invalid old/new version.
+`release(in old, in new, classification)` checks the two version strings
+against the comparison’s class. The result `R` identifies an invalid old or
+new version on a parse error. Otherwise it records the numeric bump and
+policy issues. The CLI combines these with the comparison in one report.
 
-Release policy 1:
+## Release policy 1
 
-- Candidate SemVer precedence must strictly increase. Build metadata is preserved in reports but ignored for precedence; changing only metadata is not a release bump.
+- The candidate must increase in SemVer precedence. Reports preserve build metadata, but changing only metadata leaves precedence unchanged.
 - Patch, minor and major classifications require at least that numeric component increase. Larger bumps are allowed.
-- The same conservative numeric rules apply before 1.0.0. There is no automatic exception allowing a breaking `0.4.0` to `0.5.0` transition; that requires a numeric major bump under this policy.
-- A prerelease on either side is explicitly unsupported and cannot pass this policy.
-- Unknown/unsupported interface contracts never pass, including with a major version bump.
+- The same rules apply before 1.0.0. A breaking change from `0.4.0` to `0.5.0` fails because the major component stays at zero.
+- A prerelease on either side fails the policy.
+- An unknown comparison cannot pass, even with a major bump.
 
-A known breaking interface may pass an intentional major release. Its nested comparison still records incompatibility, counterexample descriptions and required reborrow adapters. Acceptance does not synthesize adapters or claim existing source callers remain compatible. It is only a version-policy decision, not package authentication, a proof certificate or permission to publish.
+An intentional major release can pass the policy with a breaking change.
+The nested comparison still lists affected callers and any required
+reborrow adapters. The command does not generate wrappers, check binary
+compatibility or publish the package.
 
 [`tests/goldens/semver`](../../tests/goldens/semver) replays recorded calls into this package with their expected results (`aspect acceptance test-goldens`).

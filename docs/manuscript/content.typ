@@ -2677,7 +2677,7 @@ Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-ch
     [#link(<ch-8>)[Chapter 9]], [Prophecy-Free Lean 4 Proof Extractor], [`PlaceIr` to `EffM` state lenses, `Types`/`Funs`/`Specs`/`Proofs.lean`, `.olean` zero-`sorryAx` gate (`packages/vesper-lean-extract`)],
     [#link(<ch-9>)[Chapter 10]], [Verified Bootstrap and Diverse Double-Compiling], [`packages/vesper-stage2`, `bootstrap/stage2-seed/stage2.wasm` under Wasmtime, `@vesper/cranelift-native`, `@vesper/verified-codegen`, diverse Rust DDC auditor (`vesper-codegen-verified`) and `crates/vesper-oracles`],
     [#link(<ch-10>)[Chapter 11]], [Hermetic Package Management, Scripting, and Schema Codegen (Vesper Loom)], [`Loom.toml`, `Loom.lock`, `[[codegen]]` Protobuf/OpenAPI/AsyncAPI WASI steps, `//!` script headers, `capability_ceiling`, `@vesper/loom-*`, Wasmtime `.vsys`, `vesper-crypto-sys`, `@vesper-std/{fs,env,process}`],
-    [#link(<ch-11>)[Chapter 12]], [Mathematical SemVer and Interface Subtyping], [`mif:blake3`, `[SV-Fn]`, `[SV-Refine-Pre/Post]`, `[SV-Grade]`, broken-caller witness synthesis (`packages/vesper-semver`)],
+    [#link(<ch-11>)[Chapter 12]], [Mathematical SemVer and Interface Subtyping], [`[SV-Fn]`, `[SV-Grade]`, `[SV-Export]`, caller witnesses and release policy (`@vesper/semver`)],
   ),
   kind: table,
 )
@@ -4209,114 +4209,391 @@ theorem revisions_preserve_reservations {hist next : DescriptorHistory}
 <ch-11>
 #chapter-deck[Source Compatibility Across Ownership, Effects, Refinements, and Resource Bounds]
 
-`vesper semver` (`packages/vesper-tool-semver`, using `packages/vesper-semver`) conservatively compares supported, resolved source interfaces. Its diagnostics do not prove contextual substitutability for the whole language. A source-compatible change can still alter sizes, alignments, field offsets, calling conventions, or caller resource bounds; precompiled consumers and layout-sensitive graded callers need a separate checked layout contract not certified by the current source-interface schema.
+A client opens a transaction, gets a `Receipt` and hands it to a function that consumes it. In #link("https://github.com/robot-head/vesper/tree/main/examples/interfaces")[`examples/interfaces`], `v1.ves` makes the receipt linear. The client must use it exactly once. In `v2.ves` the receipt is copyable. The same client still works. In `v3-breaking.ves` the constructor body still returns `Receipt { id }`, but its signature adds `Fail[u32]`. A client that grants no such effect cannot make the call.
 
-The separate `@vesper/semver` function `abi::export_compatible` compares a matched pair of exports given canonical target signatures, ordered fields, model identities, layouts and resource grades. It rejects a changed identity, a raised upper bound or a changed exact grade. `vesper semver <old.json> <new.json> --abi` applies it to each baseline export of two JSON export descriptions, and reports each missing or incompatible one.For representable slice lengths, `ExportCorrespondence.comparison` relates the emitted decision to the compatibility relation, including checks for missing names, zero alignment and offsets past the payload. An offset at the end can denote a zero-width field. Checking field widths requires separate layout evidence. In `ReleaseContract.client_transport`, a client predicate over identity and observed cost survives a compatible upgrade if it holds for all costs allowed by the old contract. This assumes faithful descriptions and a new implementation that respects its bound. The release command does not yet derive these descriptions from binaries or check every export.
+Write $I_n prec.curly.eq_(upright("pub")) I_o$ when the candidate interface $I_n$ can replace the baseline $I_o$ under the source rules below. The subscripts $o$ and $n$ denote the old and new contracts. Read the judgment from the caller's side. Any arguments and permissions that suffice for the old call must suffice for the new one. Every guarantee the old caller relies on must still hold.
 
-For two supplied library builds, `aspect ci compare-export-builds` rebuilds the objects, checks external symbols and compiles both generated Rust bindings for the selected target. A separate Rust consumer checks each public C mirror's size, alignment, field offsets and field widths against the interface. In particular, a signed or unsigned 128-bit integer occupies two eight-byte words in the mirror. Converted values have no C mirror to measure. These checks do not prove that the machine instructions implement the advertised argument and result conventions.
+Semantic versioning (SemVer) communicates the impact of a change through a release number. `vesper semver` answers two questions separately. Does the change preserve the contracts recorded in the exported interfaces? If the maintainer supplies release numbers, does the increase cover the change? A major release can pass the version check even when an old caller fails to compile.
 
 === 12.1 Modal, Effect-Row, and Field-Tree Subtyping Orders
 <ch-11-1>
 
-Signature compatibility reduces to decidable partial orders across every dimension of $lambda_(upright("Vesper"))$:
+*Which uses remain legal?* In the order of #link(<ch-3-1>)[Section 3.1], $upright("copy") subset.eq.sq upright("affine") subset.eq.sq upright("linear")$. A smaller mode permits more uses. For a result, require $bold(m)_n subset.eq.sq bold(m)_o$. The receipt example works because using a value once remains legal at every point in this order. Reverse the change and a caller that copies the receipt loses that right.
 
-+ *Modal Vector Strengthening ($bold(m)_(upright("new")) subset.eq.sq bold(m)_(upright("old"))$):* Moving a produced value or closed ADT kind downward along $subset.eq.sq$ (such as `linear -> affine -> copy`, `pinned -> portable`, or `lifo -> unordered`) expands permitted caller operations while preserving existing consumers via `[T-SubMode]`. Moving upward (`affine -> linear` or `unordered -> lifo`) breaks caller `discard(Gamma)` drops, `[T-Let]` frames, or release ordering.
-+ *Graded Lexical Effect-Row Subtyping ($epsilon_(upright("new")) <: epsilon_(upright("old"))$):* An upgraded effect row adds no ungranted capabilities, preserves continuation resumption guarantees, and does not raise upper-bound resource budgets. Exact grades must remain equal and cannot be dropped:
+A generic bound goes the other way. A function accepting `T: mod copy` admits only copyable arguments for `T`. Relaxing the bound to `T: mod linear` retains every old instantiation. For a mode bound $b$, require $b_o subset.eq.sq b_n$. The calculus orders usage, portability, contention and release order componentwise. The structured interface records only the usage component. For example, the rule also forbids turning a portable result into a pinned one or imposing a last-in, first-out release order. A comparison of usage modes alone cannot detect either change.
+
+*Which places must the caller lend?* Consider `apply_index(inout state, inout state.pending)`. This call sets the current index to the pending value and clears the pending field. With `state.{index}` as the first parameter's selection, the two writes are disjoint. Widen the selection to `state.{index, pending}` and this call fails #link(<ch-4-3>)[`[T-CallProj]`]. Narrowing works because any leaf shared with a second argument after narrowing would already have been shared before it.
+
+For a projection $pi$, let $L(pi)$ be the set of leaves under its selected paths. Write $pi_n subset.eq pi_o$ for $L(pi_n) subset.eq L(pi_o)$. The checker looks for an old prefix of every new path. For example, `state.index` covers `state.index.count` if `index` is itself a record. Selecting the whole record covers every path. `semver_narrowing_preserves_disjoint` in #link(<app-a-2>)[Appendix A.2] proves the disjointness implication given this inclusion.
+
+*Which effects may the call perform?* Match a capability by its identity, effect declaration and type arguments. Let $C$ be the set of these keys, $R$ the set of row variables, $q(c)$ the resumption guarantee of a capability and $g(c)$ its resource grade. The row guarantee $upright("res")(epsilon)$ is the minimum over the capabilities and row-variable bounds, with `linear` for the empty row. Order these guarantees by $upright("affine") subset.eq.sq upright("linear")$. An affine operation may abandon its continuation. A linear one must resume it once.
 
 #_infer(
   "[SV-EffRow]",
-  $upright("caps")(epsilon_(upright("new"))) subset.eq upright("caps")(epsilon_(upright("old"))) quad upright("row_vars")(epsilon_(upright("new"))) subset.eq upright("row_vars")(epsilon_(upright("old"))) \ upright("res")(epsilon_(upright("old"))) subset.eq.sq upright("res")(epsilon_(upright("new"))) \ upright("exactCaps")(epsilon_(upright("old"))) = upright("exactCaps")(epsilon_(upright("new"))) quad forall E in upright("caps")(epsilon_(upright("new"))), med upright("gradeCompatible")(g_(upright("new"))(E), g_(upright("old"))(E))$,
-  $epsilon_(upright("new")) <: epsilon_(upright("old"))$,
+  $C_n subset.eq C_o quad R_n subset.eq R_o quad upright("res")(epsilon_o) subset.eq.sq upright("res")(epsilon_n) \
+   forall c in C_n, quad q_o (c) subset.eq.sq q_n (c) and g_n (c) prec.curly.eq_g g_o (c) \
+   upright("exactCaps")(epsilon_n) = upright("exactCaps")(epsilon_o) quad (H_o arrow.r.double H_n)$,
+  $epsilon_n <: epsilon_o$,
 )
 
-Here `gradeCompatible` requires a non-increasing bound for an upper-bound contract and equality for an exact contract; removing an exact graded capability is rejected. Expression effect subsumption uses the same ordering:
+#block(breakable: false)[
+Here $H$ is the promise that the function does not grow the heap. The grade test appears in #link(<ch-11-2>)[Section 12.2]. The set $upright("exactCaps")(epsilon)$ contains the keys with exact grades. Requiring the same set prevents a function from dropping an exact charge by removing the capability. The two tests for resumption matter independently. Even if another affine operation already lowers the row minimum, a retained capability must keep its own guarantee.
+]
+
+#block(breakable: false)[
+An expression that needs fewer effects and keeps the old guarantees can run in a context that grants the old row.
 
 #_infer(
   "[T-SubEff]",
-  $Delta ; Sigma ; Phi ; Gamma tack.r e : tau @ (rho, bold(m)) divides epsilon_(upright("new")) quad epsilon_(upright("new")) <: epsilon_(upright("old"))$,
-  $Delta ; Sigma ; Phi ; Gamma tack.r e : tau @ (rho, bold(m)) divides epsilon_(upright("old"))$,
+  $Delta ; Sigma ; Phi ; Gamma tack.r e : tau @ (rho, bold(m)) divides epsilon_n quad epsilon_n <: epsilon_o$,
+  $Delta ; Sigma ; Phi ; Gamma tack.r e : tau @ (rho, bold(m)) divides epsilon_o$,
 )
+]
 
-Removing an abortable `Fail` effect raises $upright("res")(epsilon)$ from `affine` to `linear`, keeping every caller's `[T-Let]` check ($u(bold(m)_z) subset.eq.sq upright("affine") subset.eq.sq upright("linear")$) valid; adding `Fail` drops $upright("res")(epsilon)$ to `affine`, breaking callers holding live `linear` obligations across the call.
-+ *Disjoint Field-Tree Narrowing ($pi_(upright("new")) subset.eq pi_(upright("old"))$):* Narrowing a borrowed field tree (`inout self.{index, metrics} -> inout self.index`) shrinks `leaves(pi)`, keeping every caller's `[T-CallProj]` disjointness proof ($upright("leaves")(pi_(upright("new"))) inter upright("leaves")(pi_(upright("other"))) = emptyset$) intact.
-+ *Passing-Mode Linear Conservation:* Changing `sink` to `in` or `inout` on any potentially `linear` parameter is *Major-breaking* because callers relied on `sink` to discharge their linear obligation; changing `in` to `inout`, `out`, or `sink` is also *Major-breaking*.
+Adding `Fail[u32]` to the receipt constructor violates $C_n subset.eq C_o$. It also lowers the row minimum from `linear` to `affine`. Suppose the client commits its linear transaction after obtaining the receipt. Failure can skip the commit, so the live transaction fails the frame check in #link(<ch-5-2>)[Section 5.2]. Removing the last abortable effect restores the stronger guarantee.
+
+Omitting `eff` can allow #link(<ch-12>)[heap growth] even when the row names no capabilities. The package exporter sets `heap_free` on a structured function with `eff []`, with `@fip`, with `@realtime` or `Realtime` without `Alloc`, or under a package ceiling that excludes `Alloc`. Dropping that promise breaks a caller with `eff []`. The standalone file export omits this flag, so it can miss that break.
 
 === 12.2 Declaration, Refinement, and Resource-Grade Compatibility Rules
 <ch-11-2>
 
+*Functions.* Match the binders and parameters of two declarations by position. Both lists must keep their respective lengths and binder kinds. Let $B_j$ be the set of type and row instantiations admitted by declaration $f_j$. A function may relax a type bound or lower the minimum resumption guarantee it requires of a row argument. In either case the resulting effect row still has to pass `[SV-EffRow]`.
+
+For parameter $i$, group its passing mode and projection into a pair $s_i = (mu_i, pi_i)$. Keep the mode and borrow at most the old set of fields. An `out` destination has to initialize every promised field on normal return, so it must keep the entire selection.
+
 #_infer(
-  "[SV-Fn]",
-  $forall k, med bold(m)_(upright("bound,old"), k) subset.eq.sq bold(m)_(upright("bound,new"), k) quad bold(m)_(upright("fn,new")) subset.eq.sq bold(m)_(upright("fn,old")) quad forall i, med mu_(i, upright("new")) = mu_(i, upright("old")) \ forall i, med (mu_i in {upright("in"), upright("inout"), upright("sink")} arrow.r.double pi_(i, upright("new")) subset.eq pi_(i, upright("old"))) and (mu_i = upright("out") arrow.r.double pi_(i, upright("new")) = pi_(i, upright("old"))) \ forall i, med (mu_i in {upright("in"), upright("sink")} arrow.r.double Delta_(upright("old")) ; Phi_(upright("old")) tack.r tau_(i, upright("old")) <: tau_(i, upright("new"))) and (mu_i = upright("out") arrow.r.double tau_(i, upright("new")) <: tau_(i, upright("old"))) \ and (mu_i = upright("inout") arrow.r.double tau_(i, upright("in,old")) <: tau_(i, upright("in,new")) and tau_(i, upright("out,new")) <: tau_(i, upright("out,old"))) \ Delta_(upright("old")) ; Phi_(upright("new")) tack.r tau_(upright("ret,new")) <: tau_(upright("ret,old")) quad bold(m)_(upright("ret,new")) subset.eq.sq bold(m)_(upright("ret,old")) quad epsilon_(upright("new")) <: epsilon_(upright("old"))$,
-  $(upright("fn") @ bold(m)_(upright("fn,new")) [Delta_(upright("new"))] (overline(mu) med overline(x) . overline(pi)_(upright("new")) : overline(tau)_(upright("new"))) arrow.r tau_(upright("ret,new")) @ bold(m)_(upright("ret,new")) upright(" eff ")[epsilon_(upright("new"))]) prec.curly.eq_(upright("pub")) (upright("fn") @ bold(m)_(upright("fn,old")) [Delta_(upright("old"))] (overline(mu) med overline(x) . overline(pi)_(upright("old")) : overline(tau)_(upright("old"))) arrow.r tau_(upright("ret,old")) @ bold(m)_(upright("ret,old")) upright(" eff ")[epsilon_(upright("old"))])$,
+  "[SV-Pass]",
+  $mu_n = mu_o quad pi_n subset.eq pi_o quad (mu_o = upright("out") arrow.r.double pi_n = pi_o)$,
+  $(mu_n, pi_n) prec.curly.eq_p (mu_o, pi_o)$,
 )
 
-The closed-field rule below governs source signatures only. Public opaque types need an explicit exported mode contract that private representation changes must satisfy. Binary compatibility additionally requires unchanged size, alignment, exposed field offsets, and calling convention, and layout-sensitive resource bounds must be rechecked even when modal kind stays the same. Model brands remain part of dynamic-interface and wire identities; this rule does not justify erasing them.
+Write $A_i$ for the type read on entry and $Z_i$ for the type promised on normal return. Use $r$ for the result type and $m_f, m_r$ for the function and result modes. Check the rule for every old instantiation and each parameter $i$ with common passing mode $mu_i$. For `escrow` this covers only the input to the call.
+
+#_infer(
+  "[SV-Fn]",
+  $B_o subset.eq B_n quad m_(f,n) subset.eq.sq m_(f,o) quad s_(i,n) prec.curly.eq_p s_(i,o) \
+   mu_i in {upright("in"), upright("inout"), upright("sink"), upright("escrow")} arrow.r.double A_(i,o) <: A_(i,n) \
+   mu_i in {upright("inout"), upright("out")} arrow.r.double Z_(i,n) <: Z_(i,o) \
+   r_n <: r_o quad m_(r,n) subset.eq.sq m_(r,o) quad epsilon_n <: epsilon_o$,
+  $f_n prec.curly.eq_(upright("pub")) f_o$,
+)
+
+An argument flows from caller to callee, so its type is _contravariant_. The result flows back, so its type is _covariant_. An `inout` place crosses the boundary twice. If its contract names just one stored type, that type has to work in both directions. An #link(<ch-4-4>)[`out` destination] has no input value.
+
+The structured format has one type per parameter. It checks `inout` types for equality and other inputs contravariantly. Its passing tags are `in`, `inout`, `sink` and `escrow`. It requires the whole argument for `sink`. It cannot express a separate `out` tag or distinct pre- and post-update types. The `escrow` tag alone cannot establish the reaper and cancellation obligations of #link(<ch-fission-7>)[Section 6.7].
+
+A change of passing mode is breaking. The checker reports `SV-Pass` for a changed mode and `SV-Fn` for a wider projection. Replacing `sink` with `in` leaves a linear argument with a caller that relied on transferring it. Replacing `inout` with `in` invalidates the old explicit `inout` syntax. For the latter change, if the projection stays the same or narrows, the report lists the function path and zero-based parameter index in `required_adapters`. The maintainer can keep the old entry point and reborrow the place as `in` inside it. The tool does not generate this wrapper.
+
+#block(breakable: false)[
+*Nested types.* In a structured type comparison, the primitive `never` (source `Never`) is a subtype of every type. Tuples of the same length compare component by component. A named type must keep its defining path and identical type arguments. Compare function types recursively with `[SV-Fn]`. Suppose a library can pass five distinct values to a callback. Adding a sixth can break an old callback that has no case for it. Reversing the order once for the callback and once for its argument makes that argument covariant in the library signature.
+]
+
+*Refinements.* Suppose a page reader accepts a row count $x$ from 1 through 100 and returns a count $y$ between 0 and $x$. A caller asks for five rows and reserves five slots. A new minimum of ten rejects its request. Allowing a sixth row breaks the caller even if the request still succeeds.
+
+Let $P$ be the input predicate and $Q$ the promise about a successful result or updated place. In the second rule $x$ denotes the original input, so it can also describe a snapshot taken before an update. Evaluate the result implication under the old caller's assumptions.
+
+#_infer(
+  "[SV-Refine-Pre]",
+  $forall x, quad P_o (x) arrow.r.double P_n (x)$,
+  ${x divides P_o (x)} <: {x divides P_n (x)}$,
+)
+
+#_infer(
+  "[SV-Refine-Post]",
+  $forall x, y, quad (P_o (x) and Q_n (x,y)) arrow.r.double Q_o (x,y)$,
+  $P_o (x) tack.r {y divides Q_n (x,y)} <: {y divides Q_o (x,y)}$,
+)
+
+Accepting zero as well preserves every old input. Capping the result at $min(x, 80)$ preserves the old bound. A cap of 80 alone permits six rows for a request of five. The premise $P_o (x)$ matters. Suppose a new reader treats a request for zero as a request for a default page of 20 rows. That would violate $y <= x$ at zero. The old contract rules out that input, so the exception preserves the promise on every old call.
+
+*Why both implications are necessary and sufficient.* Fix an input $x$ and let $R(y)$ express what the caller needs from a successful result. The call is valid for a contract $(P,Q)$ precisely when $P(x)$ holds and every $y$ satisfying $Q(x,y)$ satisfies $R(y)$. For the five-slot buffer, $R(y)$ is $y <= 5$.
+
+Assume both rules. The old input passes the new precondition. Every new result then satisfies the old promise, so the caller can use it. Conversely, assume every valid old call stays valid. For each old input, choose the caller whose entire requirement is $R(y) = Q_o (x,y)$. This call is valid by definition. Preserving it gives both the new precondition and the old promise for every allowed new result.
+
+`semver_dependent_refinement_iff` in #link(<app-a-3>)[Appendix A.3] proves this equivalence for arbitrary input and output types. It concerns successful returns and makes no termination claim. The unary lemma `semver_refinement_variance_sound` assumes a permitted result exists for every new input and transfers that existence to the old contract.
+
+*What the checker can decide.* The checker compares inclusive `i64_range` or `u64_range` intervals within the same integer type. For $[a,b]$ to be a subtype of $[c,d]$, the endpoints must satisfy $c <= a <= b <= d$. The bare integer type stands for its full range. For a direct input narrowed from $[1, 100]$ to $[10, 100]$ the `SV-Fn` issue can name $1$, the old lower endpoint. For a direct result widened from $[0, 5]$ to $[0, 6]$ it can name $6$. A reversed interval gives `unknown`.
+
+The exporter does not translate arbitrary `where` or `ensures` clauses to these intervals. The comparator does not invoke Sundance. In particular, it cannot check the dependent relation $y <= x$ in the page example.
+
+*Resource grades.* For a retained capability with the same unit of measure, compare upper bounds by order and exact observations by equality. Write $U(a)$ for a ceiling, $E(a)$ for an exact cost and $bot$ for an absent grade.
+
+#_infer(
+  "[SV-Grade]",
+  $(g_n = U(a) and g_o = U(b) and a <= b) \
+   or (g_n = g_o = E(a)) or (g_n = g_o = bot)$,
+  $g_n prec.curly.eq_g g_o$,
+)
+
+A caller that reserved 384 bytes can still cover a `Stack @<= 256` promise. An exact charge of 100 must stay exactly 100. Changing it to 99, switching to an upper bound, or removing that capability breaks the contract. A missing value on an exact grade makes the interface invalid for comparison. For a retained upper bound, a ceiling on only one side gives `unknown`. The checker does not prove inequalities between symbolic costs.
+
+#block(breakable: false)[
+*Which grades reach the interface?* Export this function under a package name.
+
+```vesper
+pub fn answer() -> u64 eff [Fail[u32], Stack @<= 384] {
+    42
+}
+```
+
+The `Stack` entry has `ceiling` 384 and `grade_relation` `upper_bound`. Raising the ceiling to 512 gives `major`. Repeat the comparison with only `Stack` in each row. For this function, both `eff [Stack @<= 384]` and `eff [Stack @<= 512]` export an empty row. The comparison returns `patch` because it cannot see the change.
+]
+
+#link(<ch-5-3>)[Section 5.3] explains how costs compose within a body. Suppose the actual cost satisfies the new contract. Then it satisfies the old one by transitivity of $<=$ for ceilings or by equality for exact grades. See `ResourceGrades.compatible_contract_preserves_callers` in #link(<app-a-1>)[Appendix A.1].
+
+*Data and effect declarations.* Apply the same binder test as for functions. Compare each public type under the old generic bounds $Delta_o$. The client of an opaque type relies on its exported kind $k$, even though the client cannot name its fields.
 
 #_infer(
   "[SV-Adt-Closed]",
-  $upright("vis")(T) = upright("closed_fields") quad Delta_(upright("old")) tack.r bold(k)_(T, upright("new")) subset.eq.sq bold(k)_(T, upright("old"))$,
-  $(bold(m)_(upright("new")) upright(" struct ") T[overline(alpha)] med { upright("private ") dots }) prec.curly.eq_(upright("pub")) (bold(m)_(upright("old")) upright(" struct ") T[overline(alpha)] med { upright("private ") dots })$,
+  $upright("closedFields")(T_o) and upright("closedFields")(T_n) quad Delta_o tack.r k(T_n) subset.eq.sq k(T_o)$,
+  $T_n prec.curly.eq_(upright("pub")) T_o$,
 )
+
+A private representation must satisfy this exported bound. The source exporter lists the fields of a structured record as public. Keep field visibility, names and types unchanged. Even adding a field can break an old struct literal that initializes every field it knows about.
+
+For an enum, let $V$ contain the variant names paired with their payload types. Keep the openness flag and the old variants, including their payloads. A closed enum requires $V_n = V_o$, since an old exhaustive match has no branch for a new case.
 
 #_infer(
   "[SV-Enum-Open]",
-  $upright("open enum ") E[overline(alpha)] quad upright("variants")(E_(upright("old"))) subset.eq upright("variants")(E_(upright("new"))) \ forall V(overline(tau)_v) in upright("variants")(E_(upright("new"))) without upright("variants")(E_(upright("old"))), quad Delta_(upright("old")) tack.r bold(k)_(overline(tau)_v) subset.eq.sq bold(k)_(E_(upright("old")))$,
-  $E_(upright("new")) prec.curly.eq_(upright("pub")) E_(upright("old"))$,
+  $upright("open")(T_o) and upright("open")(T_n) quad V_o subset.eq V_n quad k(T_n) subset.eq.sq k(T_o) \
+   forall v in V_n without V_o, quad Delta_o tack.r k(upright("payload")(v)) subset.eq.sq k(T_o)$,
+  $T_n prec.curly.eq_(upright("pub")) T_o$,
 )
+
+The open rule relies on downstream matches handling an unfamiliar variant. An old wildcard arm may discard a value of an affine enum. Adding a variant with a linear payload would strand that obligation. The comparator selects the open rule only for an exported `"open": true`. The source exporter writes `"open": false` for structured enums. They receive the closed check even if the wire schema allows new values.
+
+Some clients perform an effect's operations and others supply their handlers. Write $S$ for the sealed flag and $O$ for the map of operations to their complete signatures. Both must stay fixed. A sealed declaration can strengthen its resumption guarantee because the defining package controls the handlers.
 
 #_infer(
   "[SV-Effect-Decl]",
-  $upright("ops")(E_(upright("new"))) = upright("ops")(E_(upright("old"))) quad (upright("sealed")(E) arrow.r.double q_(upright("old")) subset.eq.sq q_(upright("new"))) quad (upright("open")(E) arrow.r.double q_(upright("new")) = q_(upright("old")))$,
-  $(q_(upright("new")) upright(" effect ") E) prec.curly.eq_(upright("pub")) (q_(upright("old")) upright(" effect ") E)$,
+  $S_n = S_o quad O_n = O_o \
+   (S_o arrow.r.double q_o subset.eq.sq q_n) quad (not S_o arrow.r.double q_n = q_o)$,
+  $E_n prec.curly.eq_(upright("pub")) E_o$,
 )
+
+The source exporter writes `"sealed": false` for structured effects. An open effect must keep its resumption guarantee. Changing it from `affine` to `linear` rules out an outside handler that drops its continuation. The reverse change invalidates a caller that keeps a linear value live across the operation.
+
+*Declarations compared by signature.* A `signature` entry stores a normalized written declaration. It identifies items by qualified path and generic parameters by position. It ignores the order of methods, associated types, effects and bounds. It retains the types of the parameters and result, the generator's item type and linearity, and the requirements on implementers where applicable.
 
 #_infer(
   "[SV-Signature]",
-  $D in {upright("trait"), upright("conformance"), upright("generator"), upright("bounded declaration")} quad upright("sig")(D_(upright("new"))) = upright("sig")(D_(upright("old")))$,
-  $D_(upright("new")) prec.curly.eq_(upright("pub")) D_(upright("old"))$,
+  $upright("form")(D_o) = upright("form")(D_n) = upright("signature") quad upright("sig")(D_n) = upright("sig")(D_o)$,
+  $D_n prec.curly.eq_(upright("pub")) D_o$,
 )
 
-A public trait, a conformance, a generator function and a declaration with a trait bound are compared by $upright("sig")$, the written signature. So is a function, type or effect that the rest of the interface cannot describe, such as a function that takes a function with an effect row or an enum with named payloads. It names generic parameters by position, items by their full path, and ignores the order of methods, associated types, effects and bounds. A conformance signature holds those of its methods, a generator signature holds its parameters, item type, effect row and whether it is linear, and a type signature holds its mode, generic parameters, bounds and fields or variants. Any difference is *Major-breaking*, including an added trait method, because every implementer must write it. Adding a trait, conformance or generator is *Minor-compatible*, and removing one is *Major-breaking*. A conformance for every type is the exception: adding one for a trait that the previous release already had, or for a dependency's trait, is *Major-breaking*, because a caller's own conformance clashes with it. A conformance of a private trait is not part of the interface.
+This comparison covers public traits, conformances, generator functions and declarations with trait bounds. It also covers forms such as an effectful function argument or an enum with named payloads when the exporter can write their signatures. Adding a required trait method changes the signature because every implementer must supply the method. No structural relaxation applies inside this form.
 
-A function that omits `eff` may grow the heap (#link(<ch-12>)[Chapter 13]), so the interface marks each function that does not: one that writes `eff []`, is `@fip`, or is `@realtime` or lists `Realtime` without `Alloc`, and every function of a package whose `capability_ceiling` omits `Alloc`. Dropping the mark is *Major-breaking* under `[SV-EffRow]`, because a caller that may not grow the heap can no longer call the function. Adding it is *Minor-compatible*.
+Adding a trait, conformance or generator usually leaves old callers alone. A blanket conformance for every type can clash with one a caller already supplies for an existing trait, including a dependency's trait. The checker allows a new blanket conformance when the same release introduces the trait. A conformance to a private trait stays outside the public interface. See #link(<ch-6-3>)[Section 7.3] for coherence and model identities.
 
-A signature that holds a constant expression, or a projection whose fields have different passing modes, cannot be written. The interface lists that declaration as unsupported, and no version bump certifies a release that has one.
-
-Refinement predicates and pomonoid resource budgets check via Sundance bit-vector implications:
-
-- *`[SV-Refine-Pre]` (Contravariant Preconditions):* Weakening a `where` clause or input refinement ($upright("Valid")_(upright("SMT"))(phi.alt_(upright("old")) arrow.r.double.long phi.alt_(upright("new")))$) is *Minor-compatible*. Strengthening an input refinement is *Major-breaking*, and Sundance's satisfying assignment for $phi.alt_(upright("old")) and not phi.alt_(upright("new"))$ fills in the concrete counterexample literal in `vesper semver`'s broken-caller witness.
-- *`[SV-Refine-Post]` (Covariant Postconditions and `~>` Outputs):* Strengthening a return refinement, `ensures` clause, or `inout`/`out` post-update type ($upright("Valid")_(upright("SMT"))(psi_(upright("new")) arrow.r.double.long psi_(upright("old")))$) is *Minor-compatible*.
-- *`[SV-Grade]` (Upper-Bound Resource Budgets):* Lowering a published resource ceiling ($g_(upright("new")) prec.curly.eq g_(upright("old"))$, e.g., `Stack @ <= 384` to `Stack @ <= 256`) is *Minor-compatible*; raising a budget is *Major-breaking*. Exact costs require equality, so changing `== 100` to `== 99`, `<= 100`, or ungraded is rejected.
-- *Open Enum and Effect Guardrails (`[SV-Enum-Open]`, `[SV-Effect-Decl]`):* Adding a `linear` payload variant to an `affine` `open enum` fails because downstream wildcard arms (`_ => ...`) rely on `discard`, and tightening an `open` effect from `affine` to `linear` fails because third-party `handle` clauses that drop continuation `k` would violate `[T-Handle]`. The downstream wildcard arm is required: a `match` in another package on an `open enum` needs one as though the enum had one more variant, and reports `E0212` without it. The declaring package may name every variant.
-
-=== 12.3 Complete SemVer Classification Matrix and Witness Synthesis
+=== 12.3 Interface Classification, Caller Witnesses, and Release Policy
 <ch-11-3>
 
-#figure(
-  table(
-    columns: (33%, 19%, 48%),
-    align: (left, left, left),
-    table.header([*Interface Evolution ($I_(upright("old")) arrow.r I_(upright("new"))$)*], [*SemVer Class*], [*Governing Rule and Soundness Invariant*]),
-    [Refactor body or private item with unchanged `.vhir` and layout], [*Patch* (`mif` equal)], [Triggers `.vhir` *Early Cutoff* (and `.o` reuse for scalar leaf ABIs).],
-    [Relax generic modal bound (`T: mod copy` $arrow.r$ `T: mod linear`)], [*Minor*], [Contravariant $bold(m)_(upright("bound,old")) subset.eq.sq bold(m)_(upright("bound,new"))$ in `[SV-Fn]`.],
-    [Strengthen return or closed-struct mode (`linear` $arrow.r$ `affine` $arrow.r$ `copy`)], [*Minor*], [Covariant `[T-SubMode]` preserves exact-once callers while allowing drops/copies.],
-    [Strengthen ADT mode (`affine` $arrow.r$ `linear` or `unordered` $arrow.r$ `lifo`)], [*Major*], [Invalidates caller `discard(Gamma)`, `[T-Let]` frames, or release order.],
-    [Remove `Fail[E]` or other capability from `eff [...]`], [*Minor*], [`caps` shrinks and $upright("res")(epsilon)$ rises (`affine <= linear`).],
-    [Add `Fail[E]` or `Storage` to `eff [...]`], [*Major*], [Exceeds caller `capability_ceiling` and breaks live `linear` `[T-Let]` frames.],
-    [Narrow `inout` projection (`self.{index, metrics}` $arrow.r$ `self.index`)], [*Minor*], [$pi_(upright("new")) subset.eq pi_(upright("old"))$ preserves all caller `[T-CallProj]` disjointness proofs.],
-    [Widen `inout` projection (`self.index` $arrow.r$ `self.{index, config}`)], [*Major*], [Collides with concurrent `in self.config` borrows at call sites.],
-    [Change `sink x: T` to `in x: T` on potentially `linear` `T`], [*Major*], [Leaves linear argument unconsumed at call site, violating *Theorem 2*.],
-    [Weaken parameter refinement or tighten `ensures` / `Stack` grade], [*Minor*], [Discharged by `[SV-Refine-Pre]`, `[SV-Refine-Post]`, and `[SV-Grade]` in Sundance.],
-    [Strengthen parameter refinement or raise `Region` / `Stack` grade], [*Major*], [Sundance `SAT` model synthesizes concrete broken-caller counterexample.],
-    [Add a public trait, conformance or generator], [*Minor*], [No existing caller or implementer names it.],
-    [Add a conformance for every type to an existing trait], [*Major*], [A caller's own conformance clashes with it.],
-    [Change a declaration compared by its written signature], [*Major*], [`[SV-Signature]` requires equal signatures.],
-    [Let a function that did not grow the heap grow it], [*Major*], [`[SV-EffRow]` breaks callers that declare `eff []`.],
-  ),
-  kind: table,
+#block(breakable: false)[
+*Compare the exports.* `vesper emit --emit interface` writes JSON, conventionally to a `.vhir` file. Use the same package identity and the same kind of input on both sides. A file export includes builtins such as `std/core::effect::Fail`. A directory export lists the package's public declarations and root re-exports. Comparing a file with the directory can report the removal of builtins.
+]
+
+A path such as `@example/receipts::fn::receipt` identifies a declaration across releases. Moving it without keeping the old path removes an export. Referenced dependency types keep their defining identities.
+
+`@vesper/semver-core` decodes the files. `@vesper/semver` checks schema version 1 and semantics version 2, validates both interfaces and matches each old export by path. Let $N(I)$ be the set of external type identities that interface $I$ references. For each identity $t$ common to both interfaces, its arity $a(t)$ must stay fixed and its mode $m(t)$ must allow all old uses.
+
+#_infer(
+  "[SV-Nominal]",
+  $forall t in N(I_o) inter N(I_n), quad a_n (t) = a_o (t) and m_n (t) subset.eq.sq m_o (t)$,
+  $X(I_n,I_o)$,
 )
 
-Whenever `vesper semver` or `vesper publish` finds $I_(upright("new")) prec.curly.eq.not_(upright("pub")) I_(upright("old"))$ without a major version bump, the solver emits a minimal 5--10 line synthetic Vesper caller module showing the exact `[T-Let]`, `[T-CallProj]`, `[T-Handle]`, or refinement obligation broken by the change.
+For a supported interface $I$, let $D(I)$ be its set of export paths. Write $I(p)$ for the declaration at path $p$ and $K$ for the absence of a new blanket conformance on an existing trait. Each old path must keep its declaration kind and satisfy the applicable rule of #link(<ch-11-2>)[Section 12.2].
+
+#_infer(
+  "[SV-Export]",
+  $D(I_o) subset.eq D(I_n) quad X(I_n,I_o) quad K(I_n,I_o) \
+   forall p in D(I_o), quad I_n (p) prec.curly.eq_(upright("pub")) I_o (p)$,
+  $I_n prec.curly.eq_(upright("pub")) I_o$,
+)
+
+The checker records individual issues before choosing one classification for the entire pair. Read this table from top to bottom and use the first matching row.
+
+#block(breakable: false)[
+  #figure(
+    table(
+      columns: (42%, 15%, 43%),
+      align: (left, left, left),
+      table.header([*Condition*], [*Class*], [*Example or consequence*]),
+      [A contract or comparison is unsupported.], [`unknown`], [An unbound row or reversed range blocks release even alongside a known break.],
+      [A rule fails or a parameter needs an adapter.], [`major`], [An old path disappears, a borrow widens, an effect is added or an exact charge changes.],
+      [The decoded interfaces are equal.], [`patch`], [Editing a private calculation leaves every recorded contract unchanged.],
+      [All checks pass on different interfaces.], [`minor`], [An export is added, a projection narrows or the result gains permitted uses.],
+    ),
+    kind: table,
+  )
+]
+
+When the exporter cannot write a signature, for example because of a constant expression or mixed passing modes in a projection, it can mark the declaration `unsupported`. Comparing that file with itself gives `unknown`. A file that cannot be read or decoded is an input error and produces no classification.
+
+The following pairs isolate one change at a time in a supported interface. The middle column gives a `minor` change from the baseline. The right column gives a `major` change from that same baseline.
+
+#block(breakable: false)[
+  #figure(
+    table(
+      columns: (34%, 32%, 34%),
+      align: (left, left, left),
+      table.header([*Baseline*], [*Compatible change*], [*Breaking change*]),
+      [A result is `affine`.], [Make it `copy`.], [Make it `linear`.],
+      [A type parameter admits `affine` or `copy`.], [Admit `linear` too.], [Require `copy`.],
+      [An `inout` borrow selects `a` and `b`.], [Select just `a`.], [Select `a`, `b` and `c`.],
+      [An input admits 1 through 100.], [Also accept 0.], [Raise the minimum to 10.],
+      [A result lies between 0 and 5.], [Lower the maximum to 4.], [Raise the maximum to 6.],
+      [A row permits `Fail[u32]`.], [Remove that effect.], [Also require `Storage`.],
+      [A stack ceiling is 384 bytes.], [Lower it to 256 bytes.], [Raise it to 512 bytes.],
+      [A public trait has one method.], [Add a separate trait.], [Require a second method.],
+    ),
+    kind: table,
+  )
+]
+
+#block(breakable: false)[
+*Follow a release.* From `examples/interfaces`, export the three receipt declarations under a single name. The filenames identify revisions of the example. The release numbers are separate inputs.
+
+```text
+vesper emit v1.ves --emit interface --package @example/receipts -o a.vhir
+vesper emit v2.ves --emit interface --package @example/receipts -o b.vhir
+vesper emit v3-breaking.ves --emit interface --package @example/receipts -o c.vhir
+vesper semver a.vhir b.vhir --json
+vesper semver b.vhir c.vhir --json
+```
+]
+
+The first comparison returns `minor`. The second returns `major` and a nonzero exit status. With `--json` the report still goes to standard output. Each issue names its `path`, `rule`, `kind` and `message`. For the new `Fail` requirement the `caller_witness` of one `SV-EffRow` issue reads “A caller grants exactly the old capability ceiling.”
+
+A breaking issue describes a caller at risk. Even when the witness names a concrete endpoint, the tool does not generate or type-check a program. An `unsupported` issue describes a limit of the comparison.
+
+#block(breakable: false)[
+*Test the witness.* Append these functions to a copy of each receipt file. Like the first two constructors, the caller omits `eff`. This allows ambient allocation. It gives no permission to fail.
+
+```vesper
+fn redeem(sink item: Receipt) -> u64 {
+    let Receipt { id } = item;
+    id
+}
+
+fn main() -> u64 {
+    let item = receipt(42);
+    redeem(sink item)
+}
+```
+]
+
+The first two programs return `42`. In both, `redeem` consumes the receipt exactly once. In the third, `vesper check` reports `E0401` at `receipt(42)` for the unhandled effect. The body still returns a receipt.
+
+The second `SV-EffRow` issue reports a weaker resumption guarantee. Even a helper that declares `eff [Alloc, Fail[u32]]` gets `E0402` if it keeps a linear transaction live across the call. The helper has permission to fail, but failure could abandon the transaction.
+
+*Check the version.* Supply `--old-version` and `--new-version` together to apply release policy 1. Without these flags only `patch` and `minor` succeed. The candidate must increase in SemVer precedence. In `major.minor.patch` order, the first component that differs determines the bump. From 1.1.0 the smallest increases are 1.1.1 for `patch`, 1.2.0 for `minor` and 2.0.0 for `major`. Larger increases also qualify. Build metadata alone cannot raise precedence. A prerelease on either side fails this policy. The same rule applies before 1.0, so `0.4.0` to `0.5.0` cannot cover a breaking change. For `unknown`, the report gives `required_bump` as `unknown` and rejects any increase.
+
+```text
+vesper semver b.vhir c.vhir --old-version 1.1.0 --new-version 1.2.0 --json
+vesper semver b.vhir c.vhir --old-version 1.1.0 --new-version 2.0.0 --json
+```
+
+#block(breakable: false)[
+  #figure(
+    table(
+      columns: (30%, 22%, 18%, 30%),
+      align: (left, left, left, left),
+      table.header([`comparison.classification`], [`required_bump`], [`actual_bump`], [*Release decision*]),
+      [`major`], [`major`], [`minor`], [`accepted: false` #linebreak() `insufficient_bump`],
+      [`major`], [`major`], [`major`], [`accepted: true`],
+    ),
+    kind: table,
+  )
+]
+
+The top-level `issues` explain a rejected version. The nested `comparison.issues` identify the same affected caller in both reports. A maintainer who needs a compatible minor release can keep the original constructor and expose the fallible operation under a fresh name.
+
+*Check a package.* For a directory, `vesper publish` checks and packs the sources locally without uploading them. The first release uses `--initial` and skips comparison. Save its interface before editing the package. For example, from the parent of a package directory named `receipts` at version 1.1.0, run these commands.
+
+```text
+vesper publish receipts --initial --json
+vesper emit receipts --emit interface -o old.vhir
+```
+
+For the next release, replace `--initial` with `--baseline old.vhir --old-version 1.1.0`. The new version comes from `Loom.toml`. A rejection includes `details.release_report` and `details.caller_witnesses`. A successful receipt records the decision in `semver_gate` and a `mif:blake3:` digest in `interface_mif`. A different digest tells us the interface bytes changed. The comparison tells us which callers are affected. #link(<ch-10-7>)[Section 11.7] gives the conditions for reusing an object.
+
+#block(breakable: false)[
+*Wire compatibility.* A field can keep its Vesper name and type while changing its meaning on the wire. Use `b.vhir` on both sides to isolate the change. Save this schema as `id2.proto`. Make a copy called `id5.proto` and change the field number from 2 to 5.
+
+```proto
+syntax = "proto3";
+package receipts;
+message Receipt { uint64 id = 2; }
+```
+
+```text
+vesper semver b.vhir b.vhir --schema-baseline id2.proto --schema-candidate id5.proto
+```
+]
+
+The interface alone gives `patch`. With these flags the CLI checks the schemas first. A peer looking for field 2 will miss an `id` sent as field 5. The schema check stops the command even with a major bump. Supply a pair of the same format, either OpenAPI 3.1 JSON in the scalar profile, Protobuf source or Protobuf descriptor sets. #link(<ch-10-10>)[Section 11.10] describes the wire obligations.
+
+#block(breakable: false)[
+*Binary compatibility.* Consider a second receipt type in a file that exports a function to C.
+
+```vesper
+copy struct Receipt {
+    id: u64,
+    total: u64,
+}
+
+pub fn receipt_id(in item: Receipt) -> u64 {
+    item.id
+}
+```
+
+Swap the two fields. The `.vhir` map still pairs the same names with the same types, so the comparison gives `patch`. On `x86_64-unknown-linux-gnu` the record still occupies 16 bytes. The native interface counts offsets in eight-byte words. A compiled C client passes `id` 42 in word 0 and `total` 99 in word 1. Link that same client against the new object. The new `receipt_id` reads word 1 and returns 99.
+
+To check one matched pair against an application binary interface (ABI), `@vesper/semver` provides `abi::export_compatible`. The producer supplies canonical, nonempty identities for the target signature, ordered fields and model brand. The signature includes the symbol and calling convention. Even an unbranded type needs an explicit identity. The identities, size, nonzero alignment, offset sequence and grade relation must agree. A ceiling can fall, and an exact cost must stay fixed. Offsets cannot exceed the payload size. An offset at the end can describe a zero-width field, so proving that each field fits requires its width as well.
+]
+
+#block(breakable: false)[
+When the offset counts fit in `u64` and the extracted computation has enough fuel, `ExportCorrespondence.comparison` proves that its decision agrees with these checks. `checked_client` uses `ReleaseContract.client_transport` to carry a predicate on identity and cost to the new export. The client must establish it for every cost the old contract permits, and the new implementation must respect its own contract. #link(<app-a-1>)[Appendix A.1] lists the proofs. The release command does not derive these facts from binaries.
+]
+
+*Check the builds.* Given two source roots and their objects, `aspect ci compare-export-builds` rebuilds each object and checks its bytes, external symbols and generated Rust bindings for the selected target. A Rust consumer checks the size, alignment, offsets and field widths of each public C mirror. A 128-bit integer occupies two eight-byte words in a mirror. Converted values have no mirror to measure.
+
+For the reordered fields the task reports `removed or changed type Receipt`. Keeping the field order and adding a function to read `total` passes the check. The same client still gets 42.
+
+The task generates Lean tables from both sets of declarations and layouts. The proofs check that each old lookup returns the same declaration. At an aligned base where the object fits, each checked field lies inside the payload and does not overlap any later field in its variant. These checks leave open whether the machine instructions implement the declared calling convention.
+
+#block(breakable: false)[
+*Finish the transaction.* Suppose the client chooses to migrate to the major release. Return to `v3-breaking.ves` and keep `redeem`. The client has a linear `Transaction` and two functions, `commit` and `rollback`, that each consume one transaction without further effects. Move the handler into a helper that takes only an identifier.
+
+```vesper
+fn checked_receipt(id: u64) -> Result[Receipt, u32] {
+    handle Fail[u32] in {
+        receipt(id)
+    } with {
+        return item => Result::Ok[Receipt, u32](item),
+        raise(error, _) => Result::Err[Receipt, u32](error),
+    }
+}
+
+fn finish(sink txn: Transaction, id: u64) -> Result[u64, u32] {
+    match checked_receipt(id) {
+        Ok(item) => {
+            commit(sink txn);
+            Result::Ok[u64, u32](redeem(sink item))
+        }
+        Err(error) => {
+            rollback(sink txn);
+            Result::Err[u64, u32](error)
+        }
+    }
+}
+```
+]
+
+The handler converts a failure into a value. The call to `checked_receipt` returns control to `finish` on both paths. The `Ok` arm commits the transaction and consumes the receipt. The `Err` arm rolls back the transaction before returning the error. Each path consumes the transaction exactly once.
+
+If `receipt` rejects identifier zero with error code 7, `finish` rolls back and returns `Err(7)`. Changing the body of `receipt` in `v3-breaking.ves` to do this gives `patch`. Adding `Fail[u32]` to the signature is `major` because callers must plan for failure even before the constructor fails for the first time.
 = Part III. Core Runtime, Memory, SIMD, and Interoperability Substrates
 <part-3>
 #chapter-deck[Memory Management, Vector Operations, Fiber I/O, Foreign Calls, and WebAssembly Plugins]
@@ -12241,9 +12518,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [#_modal("out_split_slice_disjoint_and_exhaustive") #_unified("Exchange.checked_exchange", "FrameSlice.checked_slice_exchanges", "FrameSlice.exchanges_balance_handles")],
     [#link(<ch-4-4>)[4.4]],
     [Split intervals partition the original slice. With fresh, uniquely owned inputs, each left-side exchange has a checked one-tick execution. The writes preserve the right side and account for transferred handles.],
-    [#_modal("semver_refinement_variance_sound", "graded_region_loop_elides_limit_checks") #_unified("unified_resumption_at_most_once")],
-    [#link(<ch-5-3>)[5.3], #link(<ch-11-2>)[12.2]],
-    [Predicate variance composes, and a total loop budget bounds each prefix. With fresh resource identifiers the charge for a given resumption is at most one use.],
+    [#_modal("semver_refinement_variance_sound", "semver_dependent_refinement_iff")],
+    [#link(<ch-11-2>)[12.2]],
+    [Unary variance transfers existence of an allowed result. For input-dependent promises, the two variance implications hold exactly when every old valid call preserves its result requirement on success.],
+    [#_modal("graded_region_loop_elides_limit_checks") #_unified("unified_resumption_at_most_once")],
+    [#link(<ch-5-3>)[5.3]],
+    [A total loop budget bounds each prefix. With fresh resource identifiers the charge for a given resumption is at most one use.],
     [#_modal("uncompacted_zset_eq_compacted") #_unified("observation_ignores_annotations", "clocked_observation_iff", "publicObservation_force", "Reachable.nonempty_not_clock_closed")],
     [#link(<ch-5-4>)[5.4], #link(<ch-36>)[39]],
     [Two concrete two-entry Z-Set witness tiles agree under the total-weight quotient. At each budget, configurations with the same runtime and guards agree on observations. Forcing under universal clock closure requires the observation at zero ticks, hence an empty runtime trace.],
@@ -12260,7 +12540,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [#link(<ch-3-3>)[3.3], #link(<ch-7-4>)[8.4]],
     [Decidable LIFO stack checking matches ordered guard typing, stays prefix-closed, conserves each guard ID across closed traces, and rejects out-of-order releases and duplicate active guards.],
     [#_grade("stack_bound_sound", "exact_time_sound", "exact_time_noninterference", "sequential_frames_reuse_space", "nested_frames_add_space", "compatible_contract_preserves_callers", "countdown_stack_bound_sound")],
-    [#link(<ch-5-3>)[5.3], #link(<ch-7-4>)[8.4]],
+    [#link(<ch-5-3>)[5.3], #link(<ch-7-4>)[8.4], #link(<ch-11-2>)[12.2]],
     [Checked `max`-plus stack and exact constant-time grade contracts bound runtime peak frames and secret-independent cycle counts, reuse sequential frames while adding nested frames, and compose across compatible caller contracts.],
     [#_exhaust("container_exhaustion_model", "latent_effect_exhaustion_model", "compiled_program_theorem2_bridge")],
     [#link(<ch-5-5>)[5.5], #link(<ch-7-5>)[8.5]],
@@ -15145,6 +15425,27 @@ theorem semver_refinement_variance_sound
   intro x h_po
   obtain ⟨y, h_qn⟩ := h_impl_new x (h_pre_contra x h_po)
   exact ⟨y, h_post_cov y h_qn⟩
+
+-- A caller supplies x and relies on a property of every successful result.
+def RefinedCall {Input Output : Type}
+    (P : Input → Prop) (Q : Input → Output → Prop)
+    (x : Input) (needs : Output → Prop) : Prop :=
+  P x ∧ ∀ y, Q x y → needs y
+
+theorem semver_dependent_refinement_iff {Input Output : Type}
+    (P_old P_new : Input → Prop) (Q_old Q_new : Input → Output → Prop) :
+    ((∀ x, P_old x → P_new x) ∧
+     (∀ x y, P_old x → Q_new x y → Q_old x y)) ↔
+    (∀ x needs, RefinedCall P_old Q_old x needs →
+                RefinedCall P_new Q_new x needs) := by
+  constructor
+  · rintro ⟨pre, post⟩ x needs ⟨accepted, safe⟩
+    exact ⟨pre x accepted, fun y h => safe y (post x y accepted h)⟩
+  · intro preserve
+    -- Take the caller that relies on the whole old promise at this input.
+    have keep (x : Input) (hx : P_old x) : RefinedCall P_new Q_new x (Q_old x) :=
+      preserve x (Q_old x) ⟨hx, fun _ h => h⟩
+    exact ⟨fun x hx => (keep x hx).1, fun x y hx => (keep x hx).2 y⟩
 
 -- ==================== 6. GRADED ARENA BUMP-CHECK ELISION ===================
 theorem graded_region_loop_elides_limit_checks

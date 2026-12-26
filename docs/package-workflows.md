@@ -10,11 +10,13 @@ vesper emit examples/interfaces/v2.ves --emit interface --package @example/recei
 vesper semver /tmp/receipts-v1.vhir /tmp/receipts-v2.vhir --json
 ```
 
-The example strengthens `Receipt` from linear to copy and classifies as a compatible minor change. Export `v3-breaking.ves` with the same package namespace and compare against v2 to see an added `Fail[u32]` requirement classified as major. Breaking and unknown results exit nonzero; `--json` still writes the structured report to stdout. Caller witnesses are descriptions, not compiler-checked source snippets.
+The move from `linear` to `copy` lets a caller do more with a `Receipt`. The comparison returns `minor`. Export `v3-breaking.ves` under the same package name and compare it with v2 to see why the extra `Fail[u32]` requirement gives `major`. Without version flags, `major` and `unknown` exit nonzero. With `--json`, the command still writes the report to standard output. Each `caller_witness` describes a caller or an obligation in words. [Chapter 12](https://vesper-lang.org/docs/chapter-12.html) works through the reports.
 
-Export runs after parsing/checking and before optimization. Its deterministic JSON includes declared public contracts, not source spans, bodies or parameter/local names. Ordinary source declarations are public; `pub` is accepted explicitly for functions, methods, ordinary structs, enums, effects, and their fields. Private visibility and access enforcement are not implemented. Builtins retain reserved `std/core` identities. `--package` supplies an identity namespace, not authenticated namespace ownership.
+Export runs after checking and before optimization. A single file uses the namespace given by `--package` and includes builtins such as `std/core::effect::Fail`. A directory uses its manifest and exports the package’s public declarations and root re-exports. Compare like inputs. For a package release, export the whole directory both times. Mixing the two forms can report removed builtins or miss a package guarantee such as `heap_free`. A supplied name does not authenticate its owner.
 
-The `.vhir` suffix here denotes an experimental schema/semantics-versioned source-contract DTO, not a binary ABI, MIF hash, artifact-cache key, proof certificate, or finalized interchange format. Named/latent capability scopes, effectful arrows, captured generic arrows and named enum payloads remain explicit Unsupported contracts; even identical unsupported exports cannot certify compatibility.
+The experimental `.vhir` JSON describes source contracts. A declaration can have a structured form or a normalized written signature, including for an effectful function argument or an enum with named payloads. An `unsupported` entry makes even a comparison with the same file `unknown`. Binary layout and calling conventions require separate evidence.
+
+To check a wire format too, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Supply two OpenAPI 3.1 JSON schemas in the scalar profile, two Protobuf source files or two Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
 
 ### Release-version policy
 
