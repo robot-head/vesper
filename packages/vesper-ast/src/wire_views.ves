@@ -188,10 +188,23 @@ fn names_method(in a: Ast, sym: u32, in method: Str) -> bool {
     if text == method {
         return true;
     }
-    let tail = method.len() +% METHOD_SEPARATOR.len();
-    text.len() > tail
-        && text[(text.len() -% tail)..(text.len() -% method.len())] == METHOD_SEPARATOR
-        && text[(text.len() -% method.len())..text.len()] == method
+    let mut tail = String::new();
+    tail.push_str(in METHOD_SEPARATOR);
+    tail.push_str(in method);
+    ends_with(in text.as_bytes(), in tail.as_bytes())
+}
+
+fn ends_with(in text: Slice[u8], in tail: Slice[u8]) -> bool {
+    if tail.len() > text.len() {
+        return false;
+    }
+    let start = text.len() -% tail.len();
+    for i in 0..tail.len() {
+        if text.try_get(start +% i) != tail.try_get(i) {
+            return false;
+        }
+    }
+    true
 }
 
 // Where a field starts: the bytes of the fields before it, then the size of
@@ -470,15 +483,21 @@ fn push_field(inout text: String, in a: Ast, ty: u32, inout at: Offset) -> bool 
     let mut name = String::new();
     push_name(inout name, in a, node.a);
     let spelled = name.as_str();
-    let explicit = match wire_integer_carrier(in a, node.a) {
-        Option::Some(_) => true,
-        Option::None => false,
+    // The integer a value of the field is when the type names its byte order.
+    let carrier = wire_integer_carrier(in a, node.a);
+    let explicit = !carrier.is_empty();
+    let width = if explicit {
+        integer_width(in carrier)
+    } else {
+        integer_width(in spelled)
     };
-    let width = integer_width(in spelled, explicit);
     if width != 0 {
-        let big = explicit
-            && spelled[(spelled.len() -% BIG_ENDIAN_END.len())..spelled.len()] == BIG_ENDIAN_END;
-        push_integer(inout text, in spelled, width, big, explicit, in at);
+        if explicit {
+            let big = ends_with(in spelled.as_bytes(), in BIG_ENDIAN_END.as_bytes());
+            push_integer(inout text, in carrier, width, big, in at);
+        } else {
+            push_integer(inout text, in spelled, width, false, in at);
+        }
         at.fixed = at.fixed +% width;
         return true;
     }
@@ -508,40 +527,28 @@ fn is_nested(in a: Ast, sym: u32) -> bool {
     !symbol_eq(in a, sym, in "bool")
 }
 
-// The bytes of the integer type `spelled`, or 0 when it is not one.
-fn integer_width(in spelled: Str, explicit: bool) -> u64 {
-    let kind = if explicit {
-        spelled[0..(spelled.len() -% BIG_ENDIAN_END.len())]
+// The bytes of the integer type `value`, or 0 when it is not one.
+fn integer_width(in value: Str) -> u64 {
+    if value == "u8" || value == "i8" {
+        ONE_BYTE
+    } else if value == "u16" || value == "i16" {
+        TWO_BYTES
+    } else if value == "u32" || value == "i32" {
+        FOUR_BYTES
+    } else if value == "u64" || value == "i64" {
+        EIGHT_BYTES
     } else {
-        spelled
-    };
-    match kind {
-        "u8" | "i8" => ONE_BYTE,
-        "u16" | "i16" => TWO_BYTES,
-        "u32" | "i32" => FOUR_BYTES,
-        "u64" | "i64" => EIGHT_BYTES,
-        _ => 0,
+        0
     }
 }
 
-fn push_integer(
-    inout text: String,
-    in spelled: Str,
-    width: u64,
-    big: bool,
-    explicit: bool,
-    in at: Offset,
-) {
-    if spelled == "u8" {
+// The value of the integer type `value`, read from its `width` bytes.
+fn push_integer(inout text: String, in value: Str, width: u64, big: bool, in at: Offset) {
+    if value == "u8" {
         push_byte(inout text, in at, 0);
         return;
     }
-    let signed = spelled.as_bytes().try_get(0) == Option::Some(SIGNED_HEAD);
-    let value = if explicit {
-        spelled[0..(spelled.len() -% BIG_ENDIAN_END.len())]
-    } else {
-        spelled
-    };
+    let signed = value.as_bytes().try_get(0) == Option::Some(SIGNED_HEAD);
     let narrowed = signed || width != EIGHT_BYTES;
     if narrowed {
         text.push_str(in "wrapping_");
