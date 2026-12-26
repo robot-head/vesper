@@ -321,6 +321,8 @@ const SQ_TRY_RESERVE_EXACT: u64 = 46;
 // `copy_within` / `try_copy_within` (`SeqOp::CopyWithin`).
 const SQ_COPY_WITHIN: u64 = 47;
 const SQ_TRY_COPY_WITHIN: u64 = 48;
+// The entries of one binding in `bind_row_labels`' work list.
+const BINDING_WIDTH: u64 = 3;
 // What the labels the compiler makes up start with (`$cap`, `$fncap:`).
 const COMPILER_LABEL_PREFIX: Str = "$";
 const RESERVE_EXACT_LABEL: Str = "ReserveExact";
@@ -830,13 +832,26 @@ copy struct Pending {
     ty: u32,
 }
 
+fn bool_at(in flags: Slice[bool], i: u64) -> bool {
+    match flags.try_get(i) {
+        Option::Some(flag) => flag,
+        Option::None => false,
+    }
+}
+
 // `row_label_bindings`: labels[i], sources[i], targets[t0[i]..t0[i]+tn[i]].
+// An entry that is optional[i] binds only when a handler of its label is
+// installed (sources[i] holds one). Without one, the targets that name a label
+// (by_label) take the handler `fallbacks[i]` holds, and the rest keep theirs.
 struct LabelBindings {
     labels: ChunkSeq[u32],
     sources: ChunkSeq[u32],
+    optional: ChunkSeq[bool],
+    fallbacks: ChunkSeq[u32],
     t0: ChunkSeq[u64],
     tn: ChunkSeq[u64],
     targets: ChunkSeq[u32],
+    by_label: ChunkSeq[bool],
 }
 
 pub copy struct PackedSlice {
@@ -1973,19 +1988,44 @@ impl L {
             code.op(OP_END);
         }
         code.op(OP_END);
+        // label_values: what each label key takes; installed: the label's own
+        // handler, zero when none is.
         let label_values = saved +% wrapping_u32(nkeys);
+        let installed = label_values +% wrapping_u32(n_labels);
         for n in 0..n_labels {
             let source = u32_at(in bindings.sources, n);
             if source == NONE32 {
                 Fail::raise(werr(K_INVALID, 0, 112));
             }
+            let found = installed +% wrapping_u32(n);
             code.global_get(source);
+            code.tee(found);
+            let fallback = u32_at(in bindings.fallbacks, n);
+            if fallback != NONE32 {
+                code.global_get(fallback);
+                code.get(found);
+                code.op(OP_I64_EQZ);
+                code.op(OP_I32_EQZ);
+                code.op(OP_SELECT);
+            }
             code.set(label_values +% wrapping_u32(n));
         }
         for n in 0..n_labels {
+            let optional = bool_at(in bindings.optional.as_slice(), n);
             for k in 0..u64_at(in bindings.tn, n) {
+                let at = add(u64_at(in bindings.t0, n), k);
+                let guarded = optional && !bool_at(in bindings.by_label.as_slice(), at);
+                if guarded {
+                    code.get(installed +% wrapping_u32(n));
+                    code.op(OP_I64_EQZ);
+                    code.op(OP_I32_EQZ);
+                    code.open(OP_IF);
+                }
                 code.get(label_values +% wrapping_u32(n));
-                code.global_set(u32_at(in bindings.targets, add(u64_at(in bindings.t0, n), k)));
+                code.global_set(u32_at(in bindings.targets, at));
+                if guarded {
+                    code.op(OP_END);
+                }
             }
         }
         tramp_operands(inout code, ncaps, arity, caps);
@@ -2001,7 +2041,7 @@ impl L {
         }
         code.get(env_tmp);
         code.op(OP_END);
-        let locals = add(add(3, nkeys), n_labels);
+        let locals = add(add(3, nkeys), add(n_labels, n_labels));
         self.builder.define(func, in body_n(locals, in code));
         let slot = self.builder.table_slot(func);
         set32(inout self.trampolines, function, inc32(slot));
@@ -7088,9 +7128,12 @@ impl L {
         let mut r#out = LabelBindings {
             labels: ChunkSeq::new[u32](),
             sources: ChunkSeq::new[u32](),
+            optional: ChunkSeq::new[bool](),
+            fallbacks: ChunkSeq::new[u32](),
             t0: ChunkSeq::new[u64](),
             tn: ChunkSeq::new[u64](),
             targets: ChunkSeq::new[u32](),
+            by_label: ChunkSeq::new[bool](),
         };
         let base = self.base_of(callee);
         let sig_ref = self.ctx.fn_sig(base);
@@ -7146,21 +7189,39 @@ impl L {
                     eff_global
                 }
             );
+            // A region is made by the handler its label names; any other
+            // labelled effect is served without one.
+            let optional = labelled
+                && !(self.ctx.facts.builtin_region && eff_row.name == self.ctx.known.region);
+            r#out.optional.push(optional);
+            r#out.fallbacks.push(
+                if !optional {
+                    NONE32
+                } else if inst_global != NONE32 {
+                    inst_global
+                } else {
+                    eff_global
+                }
+            );
             r#out.t0.push(r#out.targets.len());
             if eff_global != NONE32 {
                 r#out.targets.push(eff_global);
+                r#out.by_label.push(false);
             }
             if label_global != NONE32 {
                 r#out.targets.push(label_global);
+                r#out.by_label.push(true);
             }
             if inst_global != NONE32 {
                 r#out.targets.push(inst_global);
+                r#out.by_label.push(false);
             }
             if identity != NONE32 {
                 let key = prefixed_key(inout self.ctx, true, identity);
                 let region_global = self.env_global(key);
                 if region_global != NONE32 {
                     r#out.targets.push(region_global);
+                    r#out.by_label.push(true);
                 }
             }
             let alias = self.plan.slots.alias(in self.ctx, sig, i);
@@ -7169,6 +7230,7 @@ impl L {
                 let global = self.env_global(key);
                 if global != NONE32 {
                     r#out.targets.push(global);
+                    r#out.by_label.push(true);
                 }
             }
             r#out.tn.push(r#out.targets.len() -% u64_at(in r#out.t0, r#out.t0.len() -% 1));
@@ -7182,11 +7244,13 @@ impl L {
     // the handler of the first labelled one, as in `vesper run`.
     fn bind_row_labels(inout self, callee: u32) -> ChunkSeq[u32] eff [Fail[WErr]] {
         let bindings = self.row_label_bindings(callee, true);
+        // sets: (global, value local, guard local or NONE32), BINDING_WIDTH each
         let mut sets = checkout(inout self.cur_fn.work.ids);
         let mut unlabelled = checkout(inout self.cur_fn.work.ids);
         for i in 0..bindings.labels.len() {
             let label = u32_at(in bindings.labels, i);
-            if label != NONE32 && !self.plan.has_label(self.cur_fn.inst, label) {
+            let optional = bool_at(in bindings.optional.as_slice(), i);
+            if label != NONE32 && !optional && !self.plan.has_label(self.cur_fn.inst, label) {
                 Fail::raise(werr(K_UNSUPPORTED, U_LABELLED_EFFECT_ROW, 230));
             }
             let source = u32_at(in bindings.sources, i);
@@ -7194,16 +7258,36 @@ impl L {
                 Fail::raise(werr_syms(K_INVALID, 0, 231, callee, label));
             }
             let val_local = self.local();
+            let found = if optional { self.local() } else { NONE32 };
             self.cur_fn.code.global_get(source);
+            if optional {
+                self.cur_fn.code.tee(found);
+                let fallback = u32_at(in bindings.fallbacks, i);
+                if fallback != NONE32 {
+                    self.cur_fn.code.global_get(fallback);
+                    self.cur_fn.code.get(found);
+                    self.cur_fn.code.op(OP_I64_EQZ);
+                    self.cur_fn.code.op(OP_I32_EQZ);
+                    self.cur_fn.code.op(OP_SELECT);
+                }
+            }
             self.cur_fn.code.set(val_local);
             for k in 0..u64_at(in bindings.tn, i) {
-                let target = u32_at(in bindings.targets, add(u64_at(in bindings.t0, i), k));
+                let at = add(u64_at(in bindings.t0, i), k);
+                let target = u32_at(in bindings.targets, at);
+                let guard = if optional && !bool_at(in bindings.by_label.as_slice(), at) {
+                    found
+                } else {
+                    NONE32
+                };
                 if label != NONE32 {
                     sets.push(target);
                     sets.push(val_local);
+                    sets.push(guard);
                 } else {
                     unlabelled.push(target);
                     unlabelled.push(val_local);
+                    unlabelled.push(guard);
                 }
             }
         }
@@ -7213,12 +7297,8 @@ impl L {
         recycle(inout self.cur_fn.work.ids, sink unlabelled);
         let mut saved = ChunkSeq::new[u32]();
         let mut k: u64 = 0;
-        loop {
-            if inc(k) >= sets.len() {
-                break;
-            }
+        while k < sets.len() {
             let global = u32_at(in sets, k);
-            let val_local = u32_at(in sets, inc(k));
             let mut have = false;
             let mut j: u64 = 0;
             loop {
@@ -7236,10 +7316,25 @@ impl L {
                 self.cur_fn.code.set(old);
                 saved.push(global);
                 saved.push(old);
-                self.cur_fn.code.get(val_local);
-                self.cur_fn.code.global_set(global);
             }
-            k = add(k, 2);
+            k = add(k, BINDING_WIDTH);
+        }
+        // Applied from last to first, so the first binding of a key wins.
+        let mut at = sets.len();
+        while at >= BINDING_WIDTH {
+            at = at -% BINDING_WIDTH;
+            let guard = u32_at(in sets, add(at, 2));
+            if guard != NONE32 {
+                self.cur_fn.code.get(guard);
+                self.cur_fn.code.op(OP_I64_EQZ);
+                self.cur_fn.code.op(OP_I32_EQZ);
+                self.cur_fn.code.open(OP_IF);
+            }
+            self.cur_fn.code.get(u32_at(in sets, inc(at)));
+            self.cur_fn.code.global_set(u32_at(in sets, at));
+            if guard != NONE32 {
+                self.cur_fn.code.op(OP_END);
+            }
         }
         recycle(inout self.cur_fn.work.ids, sink sets);
         saved
