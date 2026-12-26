@@ -32,9 +32,19 @@ const ERROR_NAME: Str = "WireLayoutError";
 const ERROR_DECL_HEAD: Str = "enum WireLayoutError";
 pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n}\n";
 
-// What a source that asks for a projection spells.
-const METHOD_CALL: Str = ".view_wire[";
-const PATH_CALL: Str = "::view_wire(";
+// What separates the words of a call that asks for a projection.
+const DOT: u8 = 46;
+const COLON: u8 = 58;
+const SLASH: u8 = 47;
+const STAR: u8 = 42;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+const OPEN_BRACKET: u8 = 91;
+const OPEN_PAREN: u8 = 40;
+const PATH_SEPARATOR_LENGTH: u64 = 2;
+const COMMENT_MARK_LENGTH: u64 = 2;
 
 const BIG_ENDIAN_END: Str = "be";
 const SIGNED_HEAD: u8 = 105;
@@ -49,9 +59,73 @@ const DIGIT_NINE: u8 = 57;
 const UPPER_FIRST: u8 = 65;
 const UPPER_LAST: u8 = 90;
 
-// Whether `source` calls a projection.
+// Whether `source` calls a projection: `.view_wire[` or `::view_wire(`, with
+// any whitespace and comments between the words.
 pub fn calls_wire_view(in source: Slice[u8]) -> bool {
-    contains(in source, in METHOD_CALL.as_bytes()) || contains(in source, in PATH_CALL.as_bytes())
+    for at in 0..source.len() {
+        let Option::Some(b) = source.try_get(at) else {
+            break;
+        };
+        if b == DOT {
+            if calls_at(in source, at +% 1, in WIRE_VIEW_METHOD.as_bytes(), OPEN_BRACKET) {
+                return true;
+            }
+        } else if b == COLON && source.try_get(at +% 1) == Option::Some(COLON) {
+            let after = at +% PATH_SEPARATOR_LENGTH;
+            if calls_at(in source, after, in WIRE_VIEW_METHOD.as_bytes(), OPEN_PAREN) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `method` and then `open` follow `at`.
+fn calls_at(in source: Slice[u8], at: u64, in method: Slice[u8], open: u8) -> bool {
+    let start = skip_trivia(in source, at);
+    for i in 0..method.len() {
+        if source.try_get(start +% i) != method.try_get(i) {
+            return false;
+        }
+    }
+    let next = skip_trivia(in source, start +% method.len());
+    source.try_get(next) == Option::Some(open)
+}
+
+// The first byte from `from` on that is not whitespace or in a comment. Block
+// comments nest.
+fn skip_trivia(in source: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    let mut line = false;
+    let mut depth: u64 = 0;
+    loop {
+        let Option::Some(b) = source.try_get(at) else {
+            return at;
+        };
+        let next = source.try_get(at +% 1);
+        let opens_block = b == SLASH && next == Option::Some(STAR);
+        if line {
+            line = b != NEWLINE;
+            at = at +% 1;
+        } else if opens_block {
+            depth = depth +% 1;
+            at = at +% COMMENT_MARK_LENGTH;
+        } else if depth != 0 {
+            if b == STAR && next == Option::Some(SLASH) {
+                depth = depth -% 1;
+                at = at +% COMMENT_MARK_LENGTH;
+            } else {
+                at = at +% 1;
+            }
+        } else if b == SLASH && next == Option::Some(SLASH) {
+            line = true;
+            at = at +% COMMENT_MARK_LENGTH;
+        } else if b == SPACE || b == TAB || b == NEWLINE || b == RETURN {
+            at = at +% 1;
+        } else {
+            return at;
+        }
+    }
 }
 
 // Whether `source` needs the declaration of the projections' error: it calls
@@ -314,7 +388,7 @@ fn push_field(inout text: String, in a: Ast, ty: u32, inout at: Offset) -> bool 
         return false;
     }
     text.push_str(in spelled);
-    text.push_str(in "::view_wire_read(in bytes, ");
+    text.push_str(in "::view_wire_read(in bytes, at +% ");
     push_offset(inout text, in at, 0);
     text.push_str(in ")");
     at.nested.push_str(in " +% ");
@@ -344,7 +418,7 @@ fn integer_width(in value: Str) -> u64 {
         TWO_BYTES
     } else if value == "u32" || value == "i32" {
         FOUR_BYTES
-    } else if value == "u64" || value == "i64" {
+    } else if value == "u64" || value == "i64" || value == "usize" || value == "isize" {
         EIGHT_BYTES
     } else {
         0
@@ -358,7 +432,7 @@ fn push_integer(inout text: String, in value: Str, width: u64, big: bool, in at:
         return;
     }
     let signed = value.as_bytes().try_get(0) == Option::Some(SIGNED_HEAD);
-    let narrowed = signed || width != EIGHT_BYTES;
+    let narrowed = signed || width != EIGHT_BYTES || value == "usize";
     if narrowed {
         text.push_str(in "wrapping_");
         text.push_str(in value);
