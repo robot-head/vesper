@@ -684,6 +684,8 @@ const TAIL_EXTEND_WITHIN: u64 = 5;
 // (`SEQ_EXTEND_WITHIN` and `SEQ_SWAP_ELEMENTS` of the planner).
 const SEQ_EXTEND_WITHIN: u64 = 94;
 const SEQ_SWAP_ELEMENTS: u64 = 95;
+// `make_ascii_lowercase` of a byte slice or sequence.
+const SEQ_MAKE_LOWER: u64 = 96;
 // A `ChunkSeq`'s `reserve` (`seq_reserve_then` with no tail).
 const SEQ_RESERVE: u64 = 63;
 // A `String`'s `reserve` (#2653), and the byte stride its growth takes.
@@ -6498,6 +6500,9 @@ impl Body {
         if form == SEQ_SWAP_ELEMENTS {
             return self.seq_swap_elements(inout b, inout m, inout w, x, y, z);
         }
+        if form == SEQ_MAKE_LOWER {
+            return self.seq_make_lower(inout b, inout m, inout w, x, y, z);
+        }
         if form == SEQ_WITH_CAPACITY {
             let stride = w.next();
             self.ensure_runtime(inout m);
@@ -8362,6 +8367,54 @@ impl Body {
         let at_j = self.seq_elem_addr(inout b, h, start, j, stride);
         swap_bytes(inout b, at_i, at_j, stride);
         ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `make_ascii_lowercase(lo, hi)` and its total form: the bytes `[lo, hi)`
+    // copied lowercased over themselves, behind `lo <= hi <= len`. The total
+    // form answers that test.
+    fn seq_make_lower(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        lo: Value,
+        hi: Value,
+    ) -> Value {
+        let chunk = w.next() != 0;
+        let total = w.next() != 0;
+        let (h, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
+        let inside = ins_icmp(inout b, cc_ule(), hi, len);
+        let valid = ins_band(inout b, ordered, inside);
+        let done = create_block(inout b);
+        if total {
+            let yes = create_block(inout b);
+            ins_brif0(inout b, valid, yes, done);
+            switch_to_block(inout b, yes);
+        } else {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+        }
+        let bytes = self.seq_elem_addr(inout b, h, start, lo, STRIDE_BYTE);
+        let count = ins_isub(inout b, hi, lo);
+        let simd = byte_scans_vectorized(in m, self.optimize);
+        lowercase_copy(inout b, bytes, bytes, count, simd);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
+        if total {
+            ins_uextend(inout b, ty_i64(), valid)
+        } else {
+            ins_iconst(inout b, ty_i64(), 0)
+        }
     }
 
     // `seq_reserve_then`: the tail through handle `x` when `needed` fits
