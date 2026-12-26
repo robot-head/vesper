@@ -68,6 +68,7 @@ use self::generators::{
     INFERRED_TYPE,
     LINEAR_AST_MODE,
     NAMED_PATTERN_FIELD_WORDS,
+    NEVER_TYPE,
     OPTION_ABSENT,
     PAT_BIND,
     PAT_TUPLE,
@@ -1552,6 +1553,36 @@ fn plan_branch_initializer(
         );
     }
     let at = w(value.start);
+    if value.kind == EX_BLOCK && branch_arm_jumps(in l, statement.value) {
+        // The block leaves by a jump, so nothing is bound to its value: the
+        // tail a `let ... else` writes after its other path is never reached.
+        let after = if value.b != none() && branch_arm_jumps(in l, value.b) {
+            plan_generator_branches(
+                inout l,
+                value.b,
+                next,
+                context,
+                targets,
+                in controls,
+                inout steps,
+            )?
+        } else {
+            next
+        };
+        let mut pending = take_vector[u32](inout l.scratch.ids);
+        let planned = plan_branch_statements(
+            inout l,
+            value.a,
+            after,
+            context,
+            targets,
+            in controls,
+            inout pending,
+            inout steps,
+        );
+        return_vector[u32](inout l.scratch.ids, sink pending);
+        return planned;
+    }
     if value.kind == EX_BLOCK {
         let mut tail = statement;
         tail.value = if value.b == none() {
@@ -2286,6 +2317,9 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
     if value.kind == EX_NAME {
         return branch_visible_type(inout l, value, context);
     }
+    if value.kind == EX_MATCH {
+        return branch_match_result_type(inout l, value, context);
+    }
     if value.kind == EX_CALL {
         let callee = ex(in l, value.a);
         if callee.kind == EX_FIELD {
@@ -2414,6 +2448,129 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
         }
     }
     capture_literal_type(inout l, id, value)
+}
+
+// The type of a `match`: the one its first arm that completes has. An arm that
+// jumps out, as the other path of a `let ... else` does, has none.
+fn branch_match_result_type(inout l: L, node: ExprNode, context: BranchContext) -> u32 {
+    for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+        let at = i *% GENERATOR_MATCH_ARM_WORDS;
+        let value = list_at(in l.ast, node.b, inc(at));
+        if branch_arm_jumps(in l, value) {
+            continue;
+        }
+        let pattern = list_at(in l.ast, node.b, at);
+        return branch_arm_result_type(inout l, node.a, pattern, value, context);
+    }
+    none()
+}
+
+// The type of one arm's value, which may name what the arm's pattern binds.
+fn branch_arm_result_type(
+    inout l: L,
+    subject: u32,
+    pattern: u32,
+    id: u32,
+    context: BranchContext,
+) -> u32 {
+    let value = ex(in l, id);
+    if value.kind == EX_NAME && branch_pattern_names(in l, pattern, value.a) {
+        let scrutinee = branch_initializer_type(inout l, subject, context);
+        return branch_arm_binding_type(in l, pattern, scrutinee, value.a);
+    }
+    if value.kind == EX_TUPLE {
+        let mut types = take_vector[u32](inout l.scratch.ids);
+        for i in 0..list_len(in l.ast, value.a) {
+            let item = list_at(in l.ast, value.a, i);
+            types.push(branch_arm_result_type(inout l, subject, pattern, item, context));
+        }
+        let mut known = true;
+        for i in 0..types.len() {
+            known = known && u32_at(in types, i) != none();
+        }
+        let start = mark(in l);
+        for i in 0..types.len() {
+            push(inout l, u32_at(in types, i));
+        }
+        return_vector[u32](inout l.scratch.ids, sink types);
+        let list = list_from(inout l, start);
+        return if known {
+            mkt(inout l, TYPE_TUPLE, list, 0, 0, 0)
+        } else {
+            none()
+        };
+    }
+    branch_initializer_type(inout l, id, context)
+}
+
+fn branch_pattern_names(in l: L, pattern: u32, name: u32) -> bool {
+    let pat = pat_at(in l.ast, pattern);
+    if pat.kind == PAT_BIND {
+        return pat.a == name;
+    }
+    if pat.kind == PAT_CONSTRUCTOR && list_len(in l.ast, pat.b) == 2 {
+        return branch_pattern_names(in l, list_at(in l.ast, pat.b, 1), name);
+    }
+    if pat.kind == PAT_TUPLE {
+        for i in 0..list_len(in l.ast, pat.a) {
+            if branch_pattern_names(in l, list_at(in l.ast, pat.a, i), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The type `pattern` gives `name` when it matches a value of type `ty`.
+fn branch_arm_binding_type(in l: L, pattern: u32, ty: u32, name: u32) -> u32 {
+    let pat = pat_at(in l.ast, pattern);
+    if pat.kind == PAT_BIND {
+        return if pat.a == name { ty } else { none() };
+    }
+    if ty == none() {
+        return none();
+    }
+    let node = type_at(in l.ast, ty);
+    if pat.kind == PAT_CONSTRUCTOR && list_len(in l.ast, pat.b) == 2 && node.kind == TYPE_NAMED {
+        let payload = generator_payload_type(in l, node, pat.a);
+        return branch_arm_binding_type(in l, list_at(in l.ast, pat.b, 1), payload, name);
+    }
+    if pat.kind == PAT_TUPLE && node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in l.ast, pat.a) {
+            let child = list_at(in l.ast, pat.a, i);
+            let child_ty = list_at(in l.ast, node.a, i);
+            let found = branch_arm_binding_type(in l, child, child_ty, name);
+            if found != none() {
+                return found;
+            }
+        }
+    }
+    none()
+}
+
+// Whether an arm's value leaves the arm by `break`, `continue` or `return`.
+fn branch_arm_jumps(in l: L, id: u32) -> bool {
+    let value = ex(in l, id);
+    if value.kind == EX_BREAK || value.kind == EX_CONTINUE || value.kind == EX_RETURN {
+        return true;
+    }
+    if value.kind != EX_BLOCK {
+        return false;
+    }
+    if value.b != none() && branch_arm_jumps(in l, value.b) {
+        return true;
+    }
+    let count = list_len(in l.ast, value.a);
+    if count == 0 {
+        return false;
+    }
+    let last = generator_statement(in l, list_at(in l.ast, value.a, count -% 1));
+    if last.kind == STMT_LET {
+        // The other path of a `let ... else` is bound at type `Never`.
+        let ty = type_at(in l.ast, last.ty);
+        return ty.kind == TYPE_NAMED && l.ast.names.symbol_eq(symbol_from_id(ty.a), in NEVER_TYPE);
+    }
+    value.b == none() && last.kind == STMT_EXPR && branch_arm_jumps(in l, last.value)
 }
 
 fn branch_try_result(in l: L, operand: u32) -> u32 {
@@ -3596,8 +3753,13 @@ fn resolve_branch_shadow_scopes(
             }
             for slot in 0..list_len(in l.ast, node.a) {
                 let source = list_at(in l.ast, node.a, slot);
+                // A tuple pattern declares the names inside it.
                 if source == local.statement_id
-                    || generator_statement(in l, source).pat == local.pat
+                    || branch_pattern_contains(
+                        in l,
+                        generator_statement(in l, source).pat,
+                        local.pat,
+                    )
                 {
                     end = node.end;
                     break;
