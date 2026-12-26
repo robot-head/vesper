@@ -1,6 +1,8 @@
-// The projection `bytes.view_wire[H]()` of a `wire struct H`. Lowering reads the
-// call as `H::view_wire(in bytes)`, and each compiler stage appends the decoder
-// of every wire struct, and the error it returns, to a program that asks.
+// The projections `bytes.view_wire[H]()` and `bytes.view_wire_checked[H]()` of
+// a `wire struct H`. Lowering reads each as a call of `H`, as in
+// `H::view_wire(in bytes)`, and each compiler stage appends the decoder of every
+// wire struct, and the error it returns, to a program that asks. Both read the
+// bytes into a value; the checked one first compares every `const` field.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
@@ -10,31 +12,43 @@ use self::{
     FieldNode,
     FnNode,
     ImplNode,
+    TYPE_INT_LITERAL,
     TYPE_NAMED,
+    TYPE_TUPLE,
+    TypeNode,
     VariantNode,
     WIRE_BYTE_ARRAY,
     WIRE_ZERO_PAD,
     list_at,
     list_len,
+    lit_at,
+    none,
     symbol_eq,
     type_at,
     wire_integer_carrier,
 };
 use self::lower::push_decimal;
+use self::wire_consts::{WIRE_CONST_CARRIER, WIRE_CONST_VALUE, wire_const_type};
 
-// The method a projection calls, and the one that gives the bytes it reads.
+// The methods a projection calls, and the one that gives the bytes it reads.
 pub const WIRE_VIEW_METHOD: Str = "view_wire";
+pub const WIRE_VIEW_CHECKED_METHOD: Str = "view_wire_checked";
 const SIZE_METHOD: Str = "view_wire_size";
 const METHOD_SEPARATOR: Str = "::";
 
 // The error a projection returns, and its declaration.
 const ERROR_NAME: Str = "WireLayoutError";
 const ERROR_DECL_HEAD: Str = "enum WireLayoutError";
-pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n}\n";
+pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n    ConstMismatch { offset: u64 },\n}\n";
 
 // What a source that asks for a projection spells.
 const METHOD_CALL: Str = ".view_wire[";
 const PATH_CALL: Str = "::view_wire(";
+const CHECKED_METHOD_CALL: Str = ".view_wire_checked[";
+const CHECKED_PATH_CALL: Str = "::view_wire_checked(";
+
+// The variable a decoder reads the `const` fields into.
+const READ_VALUE: Str = "read_view";
 
 const BIG_ENDIAN_END: Str = "be";
 const SIGNED_HEAD: u8 = 105;
@@ -51,7 +65,10 @@ const UPPER_LAST: u8 = 90;
 
 // Whether `source` calls a projection.
 pub fn calls_wire_view(in source: Slice[u8]) -> bool {
-    contains(in source, in METHOD_CALL.as_bytes()) || contains(in source, in PATH_CALL.as_bytes())
+    contains(in source, in METHOD_CALL.as_bytes())
+        || contains(in source, in PATH_CALL.as_bytes())
+        || contains(in source, in CHECKED_METHOD_CALL.as_bytes())
+        || contains(in source, in CHECKED_PATH_CALL.as_bytes())
 }
 
 // Whether `source` needs the declaration of the projections' error: it calls
@@ -190,13 +207,23 @@ fn push_offset(inout text: String, in at: Offset, more: u64) {
     text.push_str(in at.nested.as_str());
 }
 
+// What the fields of a struct make of its methods.
+struct Decoder {
+    // The fields of the value's literal, which leaves out the `const` ones.
+    fields: String,
+    // The `const` integers, assigned to the value as the bytes hold them.
+    consts: String,
+    // The comparisons of every `const` field and nested struct.
+    checks: String,
+}
+
 // Appends `impl` of the struct's methods, or nothing when a field has no
 // decoder: the layout check reports that declaration. The decoder reads at an
 // offset and every access of it is total, so a projection checks the length
 // once and raises no failure.
 fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
     let mut at = Offset { fixed: 0, nested: String::new() };
-    let mut fields = String::new();
+    let mut body = Decoder { fields: String::new(), consts: String::new(), checks: String::new() };
     for v in 0..list_len(in a, adt.variants) {
         let row = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
         let Option::Some(variant) = a.variants.get(row) else {
@@ -207,43 +234,207 @@ fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
             let Option::Some(field) = a.fields.get(id) else {
                 return;
             };
-            push_name(inout fields, in a, field.name);
-            fields.push_str(in ": ");
-            if !push_field(inout fields, in a, field.ty, inout at) {
+            let decoded = match wire_const_type(in a, field.ty) {
+                Option::Some(constant) =>
+                    push_const_field(inout body, in a, field, constant, inout at),
+                Option::None => push_value_field(inout body, in a, field, inout at),
+            };
+            if !decoded {
                 return;
             }
-            fields.push_str(in ", ");
         }
     }
     let mut name = String::new();
     push_name(inout name, in a, adt.name);
+    let constructed = marked(in name.as_str(), in mark);
+    push_methods(inout text, in name.as_str(), in constructed.as_str(), in at, in body);
+}
+
+fn marked(in name: Str, in mark: Str) -> String {
+    let mut text = String::new();
+    if !starts_upper(in name) {
+        text.push_str(in mark);
+    }
+    text.push_str(in name);
+    text
+}
+
+fn push_methods(
+    inout text: String,
+    in name: Str,
+    in constructed: Str,
+    in at: Offset,
+    in body: Decoder,
+) {
     text.push_str(in "impl ");
-    text.push_str(in name.as_str());
+    text.push_str(in name);
     text.push_str(in " {\n    pub fn view_wire_size() -> u64 {\n        ");
     push_offset(inout text, in at, 0);
     text.push_str(in "\n    }\n    pub fn view_wire_read(in bytes: Slice[u8], at: u64) -> ");
-    text.push_str(in name.as_str());
+    text.push_str(in name);
     text.push_str(in " {\n        ");
-    if !starts_upper(in name.as_str()) {
-        text.push_str(in mark);
+    let assigns = !body.consts.as_str().is_empty();
+    if assigns {
+        text.push_str(in "let mut ");
+        text.push_str(in READ_VALUE);
+        text.push_str(in " = ");
     }
-    text.push_str(in name.as_str());
+    text.push_str(in constructed);
     text.push_str(in " { ");
-    text.push_str(in fields.as_str());
-    text.push_str(in "}\n    }\n    pub fn view_wire(in bytes: Slice[u8]) -> Result[");
-    if !starts_upper(in name.as_str()) {
-        text.push_str(in mark);
+    text.push_str(in body.fields.as_str());
+    text.push_str(in "}");
+    if assigns {
+        text.push_str(in ";\n");
+        text.push_str(in body.consts.as_str());
+        text.push_str(in "        ");
+        text.push_str(in READ_VALUE);
     }
-    text.push_str(in name.as_str());
+    text.push_str(
+        in "\n    }\n    pub fn view_wire_mismatch(in bytes: Slice[u8], at: u64) -> Option[u64] {\n",
+    );
+    text.push_str(in body.checks.as_str());
+    text.push_str(in "        Option::None\n    }\n");
+    push_projection(inout text, in name, in constructed, false);
+    push_projection(inout text, in name, in constructed, true);
+    text.push_str(in "}\n");
+}
+
+// `view_wire`, or `view_wire_checked` when `checked`.
+fn push_projection(inout text: String, in name: Str, in constructed: Str, checked: bool) {
+    text.push_str(in "    pub fn ");
+    text.push_str(
+        in if checked {
+            WIRE_VIEW_CHECKED_METHOD
+        } else {
+            WIRE_VIEW_METHOD
+        }
+    );
+    text.push_str(in "(in bytes: Slice[u8]) -> Result[");
+    text.push_str(in constructed);
     text.push_str(in ", WireLayoutError] {\n        let needed = ");
-    text.push_str(in name.as_str());
+    text.push_str(in name);
     text.push_str(in "::view_wire_size();\n        if bytes.len() < needed {\n");
     text.push_str(
         in "            return Result::Err(WireLayoutError::ShortBuffer { needed: needed, actual: bytes.len() });\n",
     );
-    text.push_str(in "        }\n        Result::Ok(");
-    text.push_str(in name.as_str());
-    text.push_str(in "::view_wire_read(in bytes, 0))\n    }\n}\n");
+    text.push_str(in "        }\n");
+    if checked {
+        text.push_str(in "        match ");
+        text.push_str(in name);
+        text.push_str(in "::view_wire_mismatch(in bytes, 0) {\n");
+        text.push_str(
+            in "            Option::Some(offset) => return Result::Err(WireLayoutError::ConstMismatch { offset: offset }),\n",
+        );
+        text.push_str(in "            Option::None => {},\n        }\n");
+    }
+    text.push_str(in "        Result::Ok(");
+    text.push_str(in name);
+    text.push_str(in "::view_wire_read(in bytes, 0))\n    }\n");
+}
+
+// A field the literal writes, and the comparisons of a nested struct.
+fn push_value_field(inout body: Decoder, in a: Ast, field: FieldNode, inout at: Offset) -> bool {
+    push_name(inout body.fields, in a, field.name);
+    body.fields.push_str(in ": ");
+    let start = offset_text(in at);
+    let nested = at.nested.len();
+    if !push_field(inout body.fields, in a, field.ty, inout at) {
+        return false;
+    }
+    body.fields.push_str(in ", ");
+    if at.nested.len() != nested {
+        let node = type_at(in a, field.ty);
+        body.checks.push_str(in "        match ");
+        push_name(inout body.checks, in a, node.a);
+        body.checks.push_str(in "::view_wire_mismatch(in bytes, at +% ");
+        body.checks.push_str(in start.as_str());
+        body.checks.push_str(
+            in ") {\n            Option::Some(offset) => return Option::Some(offset),\n            Option::None => {},\n        }\n",
+        );
+    }
+    true
+}
+
+// A `const` field: an integer is read after the literal, which gives it the
+// declared value, and the bytes of the others have no value to read.
+fn push_const_field(
+    inout body: Decoder,
+    in a: Ast,
+    field: FieldNode,
+    constant: TypeNode,
+    inout at: Offset,
+) -> bool {
+    let carrier = list_at(in a, constant.b, WIRE_CONST_CARRIER);
+    let start = offset_text(in at);
+    let first = Offset { fixed: at.fixed, nested: copy_text(in at.nested) };
+    let mut read = String::new();
+    if !push_field(inout read, in a, carrier, inout at) {
+        return false;
+    }
+    let value = if list_len(in a, constant.b) > WIRE_CONST_VALUE {
+        type_at(in a, list_at(in a, constant.b, WIRE_CONST_VALUE))
+    } else {
+        TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 }
+    };
+    if value.kind == TYPE_INT_LITERAL {
+        body.consts.push_str(in "        ");
+        body.consts.push_str(in READ_VALUE);
+        body.consts.push_str(in ".");
+        push_name(inout body.consts, in a, field.name);
+        body.consts.push_str(in " = ");
+        body.consts.push_str(in read.as_str());
+        body.consts.push_str(in ";\n");
+        push_check(inout body.checks, in read.as_str(), in a, value.a, in start.as_str());
+        return true;
+    }
+    // The bytes of a `ByteArray`, or the zeros of a `ZeroPad`.
+    let carrier_node = type_at(in a, carrier);
+    let Option::Some(length) = byte_length(in a, carrier_node.b) else {
+        return false;
+    };
+    for i in 0..length {
+        let mut byte = String::new();
+        push_byte(inout byte, in first, i);
+        let expected = if value.kind == TYPE_TUPLE {
+            type_at(in a, list_at(in a, value.a, i)).a
+        } else {
+            none()
+        };
+        push_check(inout body.checks, in byte.as_str(), in a, expected, in start.as_str());
+    }
+    true
+}
+
+fn offset_text(in at: Offset) -> String {
+    let mut text = String::new();
+    push_offset(inout text, in at, 0);
+    text
+}
+
+fn copy_text(in text: String) -> String {
+    let mut copy = String::new();
+    copy.push_str(in text.as_str());
+    copy
+}
+
+// Answers the field at `start` when `read` is not the literal `literal`, or
+// zero when there is none.
+fn push_check(inout text: String, in read: Str, in a: Ast, literal: u32, in start: Str) {
+    text.push_str(in "        if (");
+    text.push_str(in read);
+    text.push_str(in ") != ");
+    if literal == none() {
+        text.push_str(in "0");
+    } else {
+        let value = lit_at(in a, literal);
+        if value.neg {
+            text.push_str(in "-");
+        }
+        push_decimal(inout text, value.bits);
+    }
+    text.push_str(in " {\n            return Option::Some(at +% ");
+    text.push_str(in start);
+    text.push_str(in ");\n        }\n");
 }
 
 fn starts_upper(in name: Str) -> bool {

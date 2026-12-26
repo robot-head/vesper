@@ -1,0 +1,335 @@
+// `const name: W = K` in a `wire struct H` declares a field that always holds
+// `K`. Its type is `WireConst[W, V]`: `V` is an integer literal, a tuple of one
+// literal for each byte of a `*b"..."` string, or absent for `ZeroPad::ZERO`.
+// A struct literal of `H` leaves the field out and is given `K` here, before a
+// compiler stage erases the wire types.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+use @vesper/check-data::names::STRUCT_BASE;
+use self::{
+    AdtNode,
+    Ast,
+    EX_LITERAL,
+    EX_STRUCT,
+    EX_TUPLE,
+    ExprNode,
+    FieldNode,
+    Lit,
+    TYPE_INT_LITERAL,
+    TYPE_NAMED,
+    TypeNode,
+    VariantNode,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    symbol_eq,
+    type_at,
+};
+
+// The type a const field is declared with.
+pub const WIRE_CONST: Str = "WireConst";
+// The arguments of `WireConst[W, V]`; `ZeroPad::ZERO` has the first only.
+pub const WIRE_CONST_CARRIER: u64 = 0;
+pub const WIRE_CONST_VALUE: u64 = 1;
+// A field and its value in the list of a struct literal.
+const PAIR_WORDS: u64 = 2;
+
+// The `WireConst[W, V]` that the type `t` is, if it is one.
+pub fn wire_const_type(in a: Ast, t: u32) -> Option[TypeNode] {
+    let node = type_at(in a, t);
+    if node.kind == TYPE_NAMED
+        && list_len(in a, node.b) != 0
+        && symbol_eq(in a, node.a, in WIRE_CONST)
+    {
+        Option::Some(node)
+    } else {
+        Option::None
+    }
+}
+
+// The field list of the wire struct `name`, if `a` declares it.
+fn wire_fields(in a: Ast, name: u32) -> Option[u32] {
+    for k in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(k) else {
+            continue;
+        };
+        if !adt.wire || adt.is_enum || adt.name != name || list_len(in a, adt.variants) == 0 {
+            continue;
+        }
+        let at = idx_from_raw[VariantNode](list_at(in a, adt.variants, 0));
+        let Option::Some(variant) = a.variants.get(at) else {
+            continue;
+        };
+        return Option::Some(variant.fields);
+    }
+    Option::None
+}
+
+fn has_const_field(in a: Ast, fields: u32) -> bool {
+    for f in 0..list_len(in a, fields) {
+        let at = idx_from_raw[FieldNode](list_at(in a, fields, f));
+        let Option::Some(field) = a.fields.get(at) else {
+            continue;
+        };
+        if wire_const_type(in a, field.ty).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a wire struct of `a` declares a const field.
+pub fn has_wire_consts(in a: Ast) -> bool {
+    for k in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(k) else {
+            continue;
+        };
+        if !adt.wire {
+            continue;
+        }
+        if let Option::Some(fields) = wire_fields(in a, adt.name) {
+            if has_const_field(in a, fields) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A const field of a wire struct: the bounds of the struct's and the field's
+// names in `WireConsts.names`, and the value a literal is given.
+copy struct ConstRow {
+    owner_start: u64,
+    field_start: u64,
+    field_end: u64,
+    literal: Lit,
+    unit: bool,
+}
+
+// The const fields a program declares, by the text of their names: the modules
+// of a program each have their own symbols, and a literal in one is given the
+// fields of a struct of another.
+pub struct WireConsts {
+    names: ChunkSeq[u8],
+    rows: ChunkSeq[ConstRow],
+}
+
+pub fn wire_consts_new() -> WireConsts {
+    WireConsts { names: ChunkSeq::new[u8](), rows: ChunkSeq::new[ConstRow]() }
+}
+
+impl WireConsts {
+    pub fn is_empty(self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+// Adds the const fields of the wire structs of `a` to `table`.
+pub fn collect_wire_consts(in a: Ast, inout table: WireConsts) {
+    for k in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(k) else {
+            continue;
+        };
+        if !adt.wire {
+            continue;
+        }
+        let Option::Some(fields) = wire_fields(in a, adt.name) else {
+            continue;
+        };
+        for f in 0..list_len(in a, fields) {
+            let at = idx_from_raw[FieldNode](list_at(in a, fields, f));
+            let Option::Some(field) = a.fields.get(at) else {
+                continue;
+            };
+            let Option::Some(ty) = wire_const_type(in a, field.ty) else {
+                continue;
+            };
+            let owner_start = table.names.len();
+            push_symbol(inout table.names, in a, adt.name);
+            let field_start = table.names.len();
+            push_symbol(inout table.names, in a, field.name);
+            let field_end = table.names.len();
+            let (literal, unit) = const_value(in a, ty);
+            table.rows.push(ConstRow { owner_start, field_start, field_end, literal, unit });
+        }
+    }
+}
+
+fn push_symbol(inout names: ChunkSeq[u8], in a: Ast, sym: u32) {
+    let mut text = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(sym), inout text);
+    names.extend(in text.as_bytes());
+}
+
+// The literal of the integer a const field of type `ty` holds, or that its
+// value is `()`, as that of bytes is.
+fn const_value(in a: Ast, ty: TypeNode) -> (Lit, bool) {
+    if list_len(in a, ty.b) > WIRE_CONST_VALUE {
+        let value = type_at(in a, list_at(in a, ty.b, WIRE_CONST_VALUE));
+        if value.kind == TYPE_INT_LITERAL {
+            return (lit_at(in a, value.a), false);
+        }
+    }
+    (Lit { kind: 0, neg: false, bits: 0, hi: 0 }, true)
+}
+
+// Whether `sym` spells `table.names[start..end]`.
+fn spells_range(in a: Ast, sym: u32, in table: WireConsts, start: u64, end: u64) -> bool {
+    let mut text = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(sym), inout text);
+    let bytes = text.as_bytes();
+    if bytes.len() != end -% start {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) != table.names.try_get(start +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Gives each struct literal the const fields of its wire struct that it leaves
+// out. A literal that writes one keeps what it wrote, which `written_wire_const`
+// finds.
+pub fn stamp_wire_consts(inout a: Ast) {
+    let mut table = wire_consts_new();
+    collect_wire_consts(in a, inout table);
+    stamp_wire_consts_from(inout a, in table);
+}
+
+// The same for the const fields of `table`.
+pub fn stamp_wire_consts_from(inout a: Ast, in table: WireConsts) {
+    if table.is_empty() {
+        return;
+    }
+    for k in 0..a.exprs.len() {
+        let id = idx_from_raw[ExprNode](wrapping_u32(k));
+        let Option::Some(node) = a.exprs.get(id) else {
+            continue;
+        };
+        if node.kind != EX_STRUCT {
+            continue;
+        }
+        let added = missing_fields(inout a, node, in table);
+        if added.is_empty() {
+            continue;
+        }
+        let mut stamped = node;
+        stamped.b = with_fields(inout a, node, in added);
+        let _ = a.exprs.set(id, stamped);
+    }
+}
+
+// The expression the literal `literal` writes for the field `name`.
+fn written_value(in a: Ast, literal: ExprNode, name: u32) -> Option[u32] {
+    let words = list_len(in a, literal.b);
+    let mut at: u64 = 0;
+    while at +% 1 < words decreases words -% at {
+        if list_at(in a, literal.b, at) == name {
+            return Option::Some(list_at(in a, literal.b, at +% 1));
+        }
+        at = at +% PAIR_WORDS;
+    }
+    Option::None
+}
+
+// The field and value words of the const fields `literal` leaves out.
+fn missing_fields(inout a: Ast, literal: ExprNode, in table: WireConsts) -> ChunkSeq[u32] {
+    let mut added = ChunkSeq::new[u32]();
+    for k in 0..table.rows.len() {
+        let Option::Some(row) = table.rows.try_get(k) else {
+            continue;
+        };
+        if !spells_range(in a, literal.a, in table, row.owner_start, row.field_start) {
+            continue;
+        }
+        let mut name = ChunkSeq::new[u8]();
+        for i in row.field_start..row.field_end {
+            name.push(table.names.try_get(i).unwrap_or(0));
+        }
+        let Option::Some(text) = String::from_utf8(in name.as_slice()) else {
+            continue;
+        };
+        let field = a.names.intern(in text.as_str()).id();
+        if written_value(in a, literal, field).is_none() {
+            added.push(field);
+            added.push(value_expr(inout a, row, literal.end));
+        }
+    }
+    added
+}
+
+// The expression of a const field's value, its span empty, which no written
+// expression's is.
+fn value_expr(inout a: Ast, row: ConstRow, end: u32) -> u32 {
+    let mut node = ExprNode {
+        kind: EX_TUPLE,
+        start: end,
+        end,
+        a: 0,
+        b: none(),
+        c: none(),
+        d: none(),
+        e: none(),
+    };
+    if !row.unit {
+        node.kind = EX_LITERAL;
+        node.a = a.lits.alloc(row.literal).raw();
+    }
+    a.exprs.alloc(node).raw()
+}
+
+// The words of `literal` with `added`, before its `..base` if it has one.
+fn with_fields(inout a: Ast, literal: ExprNode, in added: ChunkSeq[u32]) -> u32 {
+    let words = list_len(in a, literal.b);
+    let mut base_at = words;
+    let mut at: u64 = 0;
+    while at +% 1 < words decreases words -% at {
+        if symbol_eq(in a, list_at(in a, literal.b, at), in STRUCT_BASE) {
+            base_at = at;
+        }
+        at = at +% PAIR_WORDS;
+    }
+    let mark = a.list_mark();
+    for i in 0..base_at {
+        a.list_word(list_at(in a, literal.b, i));
+    }
+    for i in 0..added.len() {
+        a.list_word(added.try_get(i).unwrap_or(0));
+    }
+    for i in base_at..words {
+        a.list_word(list_at(in a, literal.b, i));
+    }
+    a.finish_list(mark)
+}
+
+// The name of a const field that the struct literal `literal` writes itself.
+pub fn written_wire_const(in a: Ast, literal: ExprNode) -> Option[u32] {
+    if literal.kind != EX_STRUCT {
+        return Option::None;
+    }
+    let Option::Some(fields) = wire_fields(in a, literal.a) else {
+        return Option::None;
+    };
+    for f in 0..list_len(in a, fields) {
+        let at = idx_from_raw[FieldNode](list_at(in a, fields, f));
+        let Option::Some(field) = a.fields.get(at) else {
+            continue;
+        };
+        if wire_const_type(in a, field.ty).is_none() {
+            continue;
+        }
+        if let Option::Some(value) = written_value(in a, literal, field.name) {
+            let Option::Some(node) = a.exprs.get(idx_from_raw[ExprNode](value)) else {
+                continue;
+            };
+            if node.start != node.end {
+                return Option::Some(field.name);
+            }
+        }
+    }
+    Option::None
+}

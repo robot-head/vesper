@@ -13,7 +13,6 @@ use @vesper/ast::{
     ast_clone_in_heap,
     ast_new,
     fn_node_at,
-    lower_wire_fields,
 };
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
@@ -248,7 +247,7 @@ use self::field_modes::{check_field_usage, check_package_fields, has_package_mod
 use self::ghost::{
     check_package_ghosts,
     has_package_ghosts,
-    next_front_module,
+    lower_module_wires,
     next_optimizer_module,
 };
 use self::region_flow::{builtin_region, check_region_rewinds};
@@ -1344,6 +1343,7 @@ pub struct LibraryFront {
     modules: ChunkSeq[AssembledModule],
     ghost_error: Option[ChunkSeq[u8]],
     had_ghosts: bool,
+    had_wire_consts: bool,
     declarations: Option[CollectedProgram],
     foreign: Foreign,
     scratch: u64,
@@ -1536,15 +1536,8 @@ fn assemble_front(
         0
     };
     let mut a = begin_front_assembly(in encoded, in tensor_source);
-    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
-    loop {
-        match next_front_module(inout a, in encoded) {
-            Option::Some(m) => {
-                mods.push(sink m);
-            },
-            Option::None => break,
-        }
-    }
+    let mut mods = assemble_all_bytes(inout a, in encoded);
+    let had_wire_consts = lower_module_wires(inout mods);
     let had_ghosts = has_package_ghosts(in mods);
     let mut detail = ChunkSeq::new[u8]();
     let ghost_error = if had_ghosts
@@ -1560,6 +1553,7 @@ fn assemble_front(
         modules: mods,
         ghost_error,
         had_ghosts,
+        had_wire_consts,
         declarations: Option::None,
         foreign,
         scratch,
@@ -1745,6 +1739,7 @@ fn optimize_library_front_with(
         modules: first_modules,
         ghost_error,
         had_ghosts,
+        had_wire_consts,
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
@@ -1757,6 +1752,7 @@ fn optimize_library_front_with(
         modules: first_modules,
         ghost_error,
         had_ghosts,
+        had_wire_consts,
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
@@ -1779,15 +1775,13 @@ fn optimize_library_front_with(
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     let mut projected = ChunkSeq::new[AssembledModule]();
-    if had_ghosts {
-        loop {
-            match next_front_module(inout a, in encoded.as_slice()) {
-                Option::Some(m) => projected.push(sink m),
-                Option::None => break,
-            }
-        }
+    if had_ghosts || had_wire_consts {
+        projected = assemble_all_bytes(inout a, in encoded.as_slice());
+        let _ = lower_module_wires(inout projected);
         let mut why = ChunkSeq::new[u8]();
-        if !check_package_ghosts(in a, in encoded.as_slice(), inout projected, inout why) {
+        if had_ghosts
+            && !check_package_ghosts(in a, in encoded.as_slice(), inout projected, inout why)
+        {
             return (Option::None, why);
         }
     }
@@ -1852,6 +1846,7 @@ fn optimize_library_front_with(
         modules: mods,
         ghost_error: Option::None,
         had_ghosts,
+        had_wire_consts,
         declarations,
         foreign,
         scratch,
@@ -2176,6 +2171,7 @@ fn lower_assembled_with_modules(
         modules: mods,
         ghost_error,
         had_ghosts: _had_ghosts,
+        had_wire_consts: _had_wire_consts,
         declarations: declarations,
         foreign: foreign,
         scratch: m_front,
@@ -3476,11 +3472,7 @@ fn stage2_lower_entry_impl(
     let mut a = program_assembly(in encoded.as_slice());
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
     let mut mods = assemble_all_bytes(inout a, in encoded.as_slice());
-    for i in 0..mods.len() {
-        if let Option::Some(m) = mods.try_get_mut(i) {
-            lower_wire_fields(inout m.ast);
-        }
-    }
+    let _ = lower_module_wires(inout mods);
     let mut prelude: Option[u32] = Option::None;
     if native {
         for i in 0..mods.len() {
