@@ -53,7 +53,15 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{World, narrow_element_bytes};
-use @vesper/check-layout::{FN_FIELD_WORDS, L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
+use @vesper/check-layout::{
+    FN_FIELD_WORDS,
+    L_ENUM,
+    L_NICHE,
+    L_PRODUCT,
+    L_SENTINEL,
+    layout_of,
+    packed_field_size,
+};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/codegen-seq::{
@@ -66,6 +74,8 @@ use @vesper/codegen-seq::{
     SEQ_TRUNCATE_DROP,
     SEQ_TRY_SET_DROP,
     SHAPE_TEXT,
+    offset_with_width,
+    with_width,
 };
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, RANGE_BODY_WORDS, Tag, Term};
@@ -2219,7 +2229,14 @@ impl Gen {
             let half = fnode.kind == TyKind::Named
                 && fnode.n == 0
                 && fnode.name == self.ctx.world.k.f32_;
-            if !half {
+            // A packed field is stored in part of its word, which is
+            // zeroed first.
+            let width = if size < WORD_BYTES {
+                self.body_width(lf.ty)
+            } else {
+                0
+            };
+            if !half && width == 0 {
                 let mut off = start;
                 loop {
                     if off >= add(start, size) {
@@ -2234,7 +2251,7 @@ impl Gen {
             let read = self.body_kind(vd);
             let store = self.body_kind(ft);
             fields.push(read);
-            fields.push(store);
+            fields.push(with_width(store, width));
         }
         let size = widen_u64(node.size);
         // An enum's zeroing ends at its variant's last field (the words
@@ -3036,6 +3053,24 @@ impl Gen {
             }
         }
         self.body_kind(t)
+    }
+
+    // The packed width in bytes of a value of type `t` that may be a struct
+    // field, 0 for a word.
+    fn body_width(inout self.{ctx.types, ctx.world}, t: u32) -> u64 {
+        if t == NONE32 {
+            return 0;
+        }
+        let d = default_type(inout self.ctx.types, t);
+        widen_u64(packed_field_size(in self.ctx.types, in self.ctx.world, d))
+    }
+
+    // The offset word of a struct field at `offset` with layout `layout`:
+    // the offset, with the packed width of a field smaller than a word.
+    fn body_field_word(inout self, offset: u64, layout: u32, ty: u32) -> u64 {
+        let packed = widen_u64(self.layouts.node(layout).size) < WORD_BYTES;
+        let width = if packed { self.body_width(ty) } else { 0 };
+        offset_with_width(offset, width)
     }
 
     fn body_expr_kind(inout self, s0: u64, s1: u64) -> u64 {
@@ -6413,7 +6448,7 @@ impl Gen {
                     }
                     o.push(PNODE_PLACE);
                     o.push(k);
-                    o.push(lane);
+                    o.push(with_width(lane, self.body_width(t)));
                 } else if split != NONE64 {
                     o.push(PNODE_SPLIT);
                     self.split_live(
@@ -6599,14 +6634,15 @@ impl Gen {
             }
             o.push(wrapping_u64(widen_i64(lf.offset)));
             let field_lane = self.body_lane(lf.ty);
+            let width = self.body_width(lf.ty);
             if place
                 && self.program.op(q) == Pat::Bind
                 && (field_lane == LANE_I64 || field_lane == LANE_F32 || field_lane == LANE_F64)
             {
                 // The binding takes the scalar field's address.
-                o.push(field_lane | LANE_PLACE);
+                o.push(with_width(field_lane | LANE_PLACE, width));
             } else {
-                o.push(field_lane);
+                o.push(with_width(field_lane, width));
             }
             q = self.body_pattern(in h, q, lf.ty, binding, owning_tuple, discards, place, inout o);
             if q == NONE64 {
@@ -6770,8 +6806,9 @@ impl Gen {
                 extra.push(k);
                 extra.push(wop);
                 extra.push(temp);
-                extra.push(self.body_kind(field_ty));
-                extra.push(lane);
+                let width = self.body_width(field_ty);
+                extra.push(with_width(self.body_kind(field_ty), width));
+                extra.push(with_width(lane, width));
                 extra.push(stated);
                 extra.push(offs.len());
                 extra.extend(in offs.as_slice());
@@ -6847,7 +6884,7 @@ impl Gen {
             if field_kind == NONE64 {
                 return false;
             }
-            field_kind
+            with_width(field_kind, self.body_width(field_ty))
         };
         let temp = self.body_kind(val_ty);
         if temp == NONE64 {
@@ -8415,7 +8452,7 @@ impl Gen {
                         INST_READ_FIELD
                     };
                     extra.push(k);
-                    extra.push(res_lane);
+                    extra.push(with_width(res_lane, self.body_width(i.ty)));
                 }
                 if !self.body_path_offsets(local_ty, path_id, inout extra) {
                     return false;
@@ -8711,7 +8748,7 @@ impl Gen {
             } else {
                 kind = INST_PROJECT;
                 extra.push(off);
-                extra.push(res_lane);
+                extra.push(with_width(res_lane, self.body_width(i.ty)));
             }
         } else if i.op == Op::Vector {
             // `Isa::supported[P]` is the module's answer, an `iconst`; every
@@ -13496,7 +13533,7 @@ impl Gen {
         }
         extra.push(form);
         extra.push(lane);
-        extra.push(kind);
+        extra.push(with_width(kind, self.body_width(ty)));
         for k in 0..places {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
@@ -13759,7 +13796,7 @@ impl Gen {
                 if shape == NONE64 {
                     return false;
                 }
-                extra.push(shape);
+                extra.push(with_width(shape, self.body_width(field.ty)));
             }
         }
         true
@@ -15503,6 +15540,8 @@ impl Gen {
                 0
             };
             let drop = self.body_drop_bit(name);
+            // Its stores through a home address use its packed width.
+            let kind = with_width(self.body_kind(t), self.body_width(t));
             if drop != 0 && self.body_string_type(t) {
                 // A string drop slot: storage for its 24-byte header and a
                 // drop tree of the one string (`NODE_STR`).
@@ -15510,12 +15549,10 @@ impl Gen {
                 // the parameter's pointer, which the kind names as an owned
                 // aggregate parameter's slot does.
                 if self.body_is_param(in h, name) {
-                    graph_words.push(
-                        self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT)
-                    );
+                    graph_words.push(kind | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT));
                     graph_words.push(OWNED_SLOT_SIZE);
                 } else {
-                    graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                    graph_words.push(kind | home | drop | FIELDS_SLOT);
                     graph_words.push(STRING_HEADER_BYTES);
                 }
                 graph_words.push(STRING_SLOT_TREE_WORDS);
@@ -15524,20 +15561,16 @@ impl Gen {
                 // A sequence slot whose elements need a drop: no storage of
                 // its own (`OWNED_SLOT_SIZE`), its handle freed by the tree.
                 let seq_ty = default_type(inout self.ctx.types, t);
-                graph_words.push(
-                    self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT)
-                );
+                graph_words.push(kind | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT));
                 graph_words.push(OWNED_SLOT_SIZE);
                 self.emit_seq_slot_tree(seq_ty, inout graph_words);
             } else if drop != 0 && !seq {
                 // A struct drop slot (#2909): its storage's size and its
                 // drop tree.
-                graph_words.push(
-                    self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT)
-                );
+                graph_words.push(kind | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT));
                 self.emit_fields_tree(t, self.body_is_param(in h, name), inout graph_words);
             } else {
-                graph_words.push(self.body_kind(t) | home | drop | (name << LOCAL_NAME_SHIFT));
+                graph_words.push(kind | home | drop | (name << LOCAL_NAME_SHIFT));
             }
             // A split local's words (`split_declare`), each a variable of
             // its lane.
