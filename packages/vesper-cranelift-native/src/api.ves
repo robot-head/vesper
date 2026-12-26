@@ -11,7 +11,8 @@ use @vesper/check-data::util::{
     stage2_heap_reset,
     take_vector,
 };
-use @vesper/clif::Func as ClifFunc;
+pub use @vesper/clif::Func as ClifFunc;
+use @vesper/clif::codes::E_END;
 use self::bare::BareTarget;
 use self::builder::{
     BATCH_BINARY,
@@ -31,6 +32,7 @@ use self::builder::{
     Builder as NativeBuilder,
 };
 use self::clif_apply::EDIT_APPLIED;
+use self::clif_codes::clif_type;
 use self::clif_fork::{
     FORK_MARK_NAMESPACE,
     ForkNames,
@@ -41,12 +43,16 @@ use self::clif_fork::{
 };
 use self::clif_print::function_text;
 use self::clif_words::{
+    NO_POINTER_TYPE,
     WORDS_SHAPES,
     WORDS_SIMD,
     clif_freshness_words,
     clif_function_words,
     clif_function_words_len,
     clif_tables,
+    clif_tables_into,
+    empty_clif_tables,
+    fill_clif_shapes,
 };
 use self::codes::{
     Bin,
@@ -1758,6 +1764,119 @@ pub fn function_tables(in b: Builder, flags: u32, ptr_ty: u32) -> ClifFunc {
     clif_tables(in b.raw.f, flags, ptr_ty)
 }
 
+pub fn empty_tables() -> ClifFunc {
+    empty_clif_tables()
+}
+
+pub fn function_tables_into(in b: Builder, flags: u32, ptr_ty: u32, inout t: ClifFunc) {
+    clif_tables_into(in b.raw.f, flags, ptr_ty, inout t);
+}
+
+pub fn fill_tables_shapes(in b: Builder, inout t.{shapes}: ClifFunc) {
+    fill_clif_shapes(in b.raw.f, inout t);
+}
+
+pub fn builder_reserve_hint(
+    inout b.{
+        raw.f.args,
+        raw.f.blocks,
+        raw.f.dests,
+        raw.f.insts,
+        raw.f.params,
+        raw.f.results,
+        raw.f.vals,
+        raw.ssa.defs,
+        raw.ssa.keys,
+        raw.ssa.pred_pool,
+        raw.ssa.preds,
+        raw.ssa.sealed,
+        raw.ssa.single,
+        raw.ssa.stamp,
+        raw.ssa.undef,
+        raw.ssa.undef_pool,
+        raw.ssa.used,
+        raw.status,
+    }: Builder,
+    blocks: u64,
+    insts: u64,
+    vals: u64,
+) {
+    b.raw.reserve_hint(blocks, insts, vals);
+}
+
+const MIN_TAIL_MERGE_BLOCKS: u64 = 2;
+const MIN_OUTLINE_BLOCKS: u64 = 3;
+const VECTORIZE_HEADER_PARAMS: u32 = 1;
+
+pub fn builder_needs_tail_segment(in b: Builder) -> bool {
+    if !b.raw.f.slots.is_empty() {
+        return true;
+    }
+    let blks_s = b.raw.f.blocks.as_slice();
+    let mut count: u64 = 0;
+    let mut cur = b.raw.f.first_block();
+    while cur != NONE {
+        count = count +% 1;
+        if count >= MIN_TAIL_MERGE_BLOCKS {
+            return true;
+        }
+        cur = match blks_s.try_get(w(cur)) {
+            Option::Some(row) => row.next,
+            Option::None => NONE,
+        };
+    }
+    false
+}
+
+pub fn builder_has_one_param_block(in b: Builder) -> bool {
+    let blks_s = b.raw.f.blocks.as_slice();
+    let mut cur = b.raw.f.first_block();
+    while cur != NONE {
+        if let Option::Some(row) = blks_s.try_get(w(cur)) {
+            if row.pn == VECTORIZE_HEADER_PARAMS {
+                return true;
+            }
+            cur = row.next;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+pub fn builder_can_outline(in b: Builder) -> bool {
+    let blks_s = b.raw.f.blocks.as_slice();
+    let mut count: u64 = 0;
+    let mut cur = b.raw.f.first_block();
+    while cur != NONE {
+        count = count +% 1;
+        if count >= MIN_OUTLINE_BLOCKS {
+            return true;
+        }
+        cur = match blks_s.try_get(w(cur)) {
+            Option::Some(row) => row.next,
+            Option::None => NONE,
+        };
+    }
+    false
+}
+
+pub fn no_tables() -> Option[ClifFunc] {
+    Option::None
+}
+
+pub fn reset_tables(inout t.{r#out, ptr_ty, simd}: ClifFunc, simd: bool, ptr_ty: u32) {
+    t.r#out.clear();
+    t.simd = simd;
+    t.ptr_ty = if ptr_ty == NO_POINTER_TYPE {
+        0
+    } else {
+        clif_type(ptr_ty)
+    };
+}
+
+pub fn edit_end() -> u64 { E_END }
+
 // Whether the builder is finalized and error free: `function_tables` is
 // only meaningful then.
 pub fn function_ready(inout b: Builder) -> bool {
@@ -1994,10 +2113,7 @@ pub fn take_cold_helper(inout b.{helpers}: Builder) -> Option[Builder] {
 
 // A finalized function with no helpers, in a builder of its own.
 fn builder_of(sink f: Func) -> Builder {
-    let mut raw = self::builder::new_builder(f.sig, in f.abi.as_slice());
-    raw.f = f;
-    raw.finalized = true;
-    Builder { raw, helpers: ChunkSeq::new[Func]() }
+    Builder { raw: self::builder::new_finalized_builder(sink f), helpers: ChunkSeq::new[Func]() }
 }
 
 // The function of `b`, sealed and finalized if it is not yet, in a builder of
@@ -2010,10 +2126,10 @@ pub fn builder_finished_copy(in b: Builder) -> Option[Builder] {
     if b.raw.is_finalized() {
         return Option::Some(builder_of(b.raw.f.copied()));
     }
-    let mut own = Builder { raw: b.raw.copied(), helpers: ChunkSeq::new[Func]() };
+    let mut own = Builder { raw: b.raw.copied_for_seal(), helpers: ChunkSeq::new[Func]() };
     seal_all_blocks(inout own);
     if builder_finalize(inout own) {
-        Option::Some(own)
+        Option::Some(builder_of(own.raw.into_func()))
     } else {
         Option::None
     }

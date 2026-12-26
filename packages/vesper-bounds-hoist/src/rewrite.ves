@@ -16,13 +16,22 @@
 
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyPass, Types};
-use @vesper/check-data::util::{WorkVectors, return_vector, take_vector};
+use @vesper/check-data::util::{WorkVectors, return_vector, stage2_heap_mark, take_vector};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program};
 use @vesper/place-ir::codes::{Op, Tag, Term, drop_kind};
 use @vesper/place-ir::vector::HOISTED_SLICE_IO;
-use self::encode::{POOL_GUARD, POOL_HOISTED, seq_class};
-use self::fun::{Fun, add, counted_access, has, inc, is_vector, n32, u32_at, u64_at, w};
+use self::encode::{POOL_GUARD, POOL_HOISTED, TypeCache, seq_class};
+use self::fun::{Fun, add, counted_access, has, inc, is_vector, n32, u32_at, u64_at, u8_at, w};
 use self::words::SeqWord;
+
+const NO_MAP: u64 = 18446744073709551615;
+const NO_HEAP_MARK: u64 = 0;
+const BLOCK_KEY_SHIFT: u32 = 32;
+const HEAD_INCOMING_START: u64 = 2;
+const HEAD_PAIR_STRIDE: u64 = 2;
+const HEAD_PARAMS_OFFSET: u64 = 2;
+const BRANCH_TERM_WORDS: u64 = 3;
+const HEADER_VALUE_PAIR_WORDS: u64 = 2;
 
 pub fn inst_row(in p: Program, i: u64) -> InstRow {
     p.inst(i)
@@ -74,12 +83,20 @@ pub fn prog_inst(in p: Program, fi: u64, in f: Fun, x: u64) -> u64 {
 // All four plans require at least one convertible sequence operation.
 // Inspect the same instruction and pool rows as make_unchecked before
 // building the (much larger) local graph, dominators and name table.
-pub fn has_access(in p: Program, in names: Names, fi: u64) -> bool {
+pub fn has_access(
+    in p: Program,
+    in names: Names,
+    inout tc.{pool_classes}: TypeCache,
+    fi: u64,
+) -> bool {
     let fr = p.function(fi);
     for b in fr.b0..add(fr.b0, fr.bc) {
         let block = p.block(b);
         for k in block.i0..add(block.i0, block.ic) {
-            if access_of(in p, in names, p.inst(k)).is_some() {
+            let i = p.inst(k);
+            if i.op == Op::Seq
+                && counted_access(tc.seq_class_cached(in p, in names, p.op(i.a))).is_some()
+            {
                 return true;
             }
         }
@@ -215,32 +232,41 @@ impl Fresh {
     }
 }
 
-// The type of every value the function has so far (its value table, then
-// the fresh values), keyed by value; `typed` reads one, `infer` if absent.
-// `copy_loop` types each value it copies with it.
-fn value_types(in p: Program, fr: FnRow, in fresh: Fresh) -> Map {
-    let mut m = map_new();
+// Flat dense table: value id -> type + 1 (0 = absent).
+fn value_types(in p: Program, fr: FnRow, in fresh: Fresh) -> ChunkSeq[u32] {
+    let mut table: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](fresh.next_value);
+    table.resize(fresh.next_value, 0);
     let (va, vn) = values_at(in p, fr);
     for i in 0..vn {
         let at = add(va, i *% 2);
-        if m.find(p.op(at)).is_none() {
-            m.insert(p.op(at), p.op(inc(at)));
+        let v = p.op(at);
+        if v >= table.len() {
+            table.resize(inc(v), 0);
+        }
+        if u32_at(in table, v) == 0 {
+            let _ = table.try_set(v, n32(inc(p.op(inc(at)))));
         }
     }
     for i in 0..fresh.vals.len() {
         let v = u64_at(in fresh.vals, i);
-        if m.find(v).is_none() {
-            m.insert(v, w(u32_at(in fresh.tys, i)));
+        if v >= table.len() {
+            table.resize(inc(v), 0);
+        }
+        if u32_at(in table, v) == 0 {
+            let _ = table.try_set(v, u32_at(in fresh.tys, i) +% 1);
         }
     }
-    m
+    table
 }
 
-fn typed(in m: Map, v: u64, infer: u32) -> u32 {
-    match m.find(v) {
-        Option::Some(at) => n32(u64_at(in m.vals, at)),
-        Option::None => infer,
+fn typed(in table: ChunkSeq[u32], v: u64, infer: u32) -> u32 {
+    if v < table.len() {
+        let e = u32_at(in table, v);
+        if e != 0 {
+            return e -% 1;
+        }
     }
+    infer
 }
 
 // ----- new instructions -----------------------------------------------------------
@@ -442,41 +468,56 @@ fn put_head(inout p.{ops, tags}: Program, in hd: Head) -> (u64, u64) {
     (a, p.ops.len() -% a)
 }
 
+fn dmap_set(inout m: ChunkSeq[u64], k: u64, v: u64) {
+    if k >= m.len() {
+        m.resize(inc(k), NO_MAP);
+    }
+    let _ = m.try_set(k, v);
+}
+
+fn dmap_get(in m: ChunkSeq[u64], k: u64) -> u64 {
+    if k < m.len() {
+        let v = u64_at(in m, k);
+        if v != NO_MAP {
+            return v;
+        }
+    }
+    k
+}
+
+// Copies words [a, a+n) verbatim without mapping.
+fn copy_words_plain(inout p: Program, a: u64, n: u64) -> u64 {
+    let start = p.ops.len();
+    for i in 0..n {
+        p.put(p.op(add(a, i)), p.tag(add(a, i)));
+    }
+    start
+}
+
 // Copies words [a, a+n) mapping values through `vm` and blocks through
 // `bm` (`bm` keys are original blocks); returns the copy's start.
-fn copy_words(inout p: Program, a: u64, n: u64, in vm: Map, in bm: Map, handle_none: bool) -> u64 {
+fn copy_words_dense(
+    inout p: Program,
+    a: u64,
+    n: u64,
+    in vm: ChunkSeq[u64],
+    in bm: ChunkSeq[u64],
+    handle_none: bool,
+) -> u64 {
     let start = p.ops.len();
     for i in 0..n {
         let x = p.op(add(a, i));
         let t = p.tag(add(a, i));
         let y = if t == Tag::Value && !(handle_none && i == 1) {
-            vm.get(x)
+            dmap_get(in vm, x)
         } else if t == Tag::Block {
-            bm.get(x)
+            dmap_get(in bm, x)
         } else {
             x
         };
         p.put(y, t);
     }
     start
-}
-
-// The successors of a block's terminator, in `successors` order.
-fn successors(in p: Program, bk: BlockRow) -> ChunkSeq[u64] {
-    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if bk.term == Term::Jump {
-        s.push(p.op(bk.ta));
-    } else if bk.term == Term::Branch {
-        s.push(p.op(inc(bk.ta)));
-        s.push(p.op(add(bk.ta, 2)));
-    } else if bk.term == Term::Match {
-        for i in 0..bk.tn {
-            if p.tag(add(bk.ta, i)) == Tag::Block {
-                s.push(p.op(add(bk.ta, i)));
-            }
-        }
-    }
-    s
 }
 
 // A block's drop entries in one of the trailer's maps.
@@ -493,8 +534,8 @@ fn put_trailer(
     inout work.{words}: WorkVectors,
     inout p: Program,
     fr: FnRow,
-    in bm: Map,
-    in vm: Map,
+    in bm: ChunkSeq[u64],
+    in vm: ChunkSeq[u64],
     in copies: ChunkSeq[u64],
 ) -> (u64, u64) {
     let start = p.ops.len();
@@ -512,7 +553,8 @@ fn put_trailer(
             y = add(add(y, 3), m *% 3);
         }
     }
-    let first = copy_words(inout p, x, y -% x, in map_new(), in map_new(), false);
+    let first = copy_words_plain(inout p, x, y -% x);
+    let empty_bm: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // the two instruction drop maps, then the terminator map
     for which in 0..3 {
         let n = p.op(y);
@@ -539,30 +581,34 @@ fn put_trailer(
         }
         // the copies of the loop blocks that have entries
         let mut extra: u64 = 0;
-        for i in 0..copies.len() {
-            let b = u64_at(in copies, i);
-            for e in 0..eb.len() {
-                if u64_at(in eb, e) == b {
-                    extra = inc(extra);
+        if !eb.is_empty() {
+            for i in 0..copies.len() {
+                let b = u64_at(in copies, i);
+                for e in 0..eb.len() {
+                    if u64_at(in eb, e) == b {
+                        extra = inc(extra);
+                    }
                 }
             }
         }
         p.put(add(n, extra), Tag::Raw);
-        let body = copy_words(inout p, inc(y), z -% inc(y), in map_new(), in map_new(), false);
-        for i in 0..copies.len() {
-            let b = u64_at(in copies, i);
-            for e in 0..eb.len() {
-                if u64_at(in eb, e) == b {
-                    let s0 = u64_at(in es, e);
-                    p.put(bm.get(b), Tag::Block);
-                    let rest = copy_words(
-                        inout p,
-                        inc(s0),
-                        u64_at(in ee, e) -% inc(s0),
-                        in vm,
-                        in map_new(),
-                        false,
-                    );
+        let body = copy_words_plain(inout p, inc(y), z -% inc(y));
+        if !eb.is_empty() {
+            for i in 0..copies.len() {
+                let b = u64_at(in copies, i);
+                for e in 0..eb.len() {
+                    if u64_at(in eb, e) == b {
+                        let s0 = u64_at(in es, e);
+                        p.put(dmap_get(in bm, b), Tag::Block);
+                        let rest = copy_words_dense(
+                            inout p,
+                            inc(s0),
+                            u64_at(in ee, e) -% inc(s0),
+                            in vm,
+                            in empty_bm,
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -578,22 +624,15 @@ fn put_trailer(
 fn put_fn_header(inout p: Program, fr: FnRow, in fresh: Fresh) -> (u64, u64) {
     let (va, vn) = values_at(in p, fr);
     let start = p.ops.len();
-    let pre = copy_words(inout p, fr.ha, (va -% 1) -% fr.ha, in map_new(), in map_new(), false);
+    let pre = copy_words_plain(inout p, fr.ha, (va -% 1) -% fr.ha);
     p.put(add(vn, fresh.vals.len()), Tag::Raw);
-    let old = copy_words(inout p, va, vn *% 2, in map_new(), in map_new(), false);
+    let old = copy_words_plain(inout p, va, vn *% 2);
     for i in 0..fresh.vals.len() {
         p.put(u64_at(in fresh.vals, i), Tag::Value);
         p.put(w(u32_at(in fresh.tys, i)), Tag::Type);
     }
     let end = add(va, vn *% 2);
-    let rest = copy_words(
-        inout p,
-        end,
-        add(fr.ha, fr.hn) -% end,
-        in map_new(),
-        in map_new(),
-        false,
-    );
+    let rest = copy_words_plain(inout p, end, add(fr.ha, fr.hn) -% end);
     (start, p.ops.len() -% start)
 }
 
@@ -632,66 +671,99 @@ pub fn copy_loop(
 ) {
     let fr = p.function(fi);
     let base = fr.bc;
-    let mut bm = map_new();
+    let mut bm: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](base);
+    bm.resize(base, NO_MAP);
     for k in 0..blocks.len() {
-        bm.insert(w(u32_at(in blocks, k)), add(base, k));
+        dmap_set(inout bm, w(u32_at(in blocks, k)), add(base, k));
     }
-    let mut vm = map_new();
-    let mut tm = map_new();
+    let mut vm: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](fresh.next_value);
+    vm.resize(fresh.next_value, NO_MAP);
+    let mut tm: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](fresh.next_token);
+    tm.resize(fresh.next_token, NO_MAP);
+    let empty_bm: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let types = value_types(in p, fr, in fresh);
+    let mut copied_insts: u64 = 0;
+    let mut copied_ops: u64 = 0;
     for k in 0..blocks.len() {
         let b = w(u32_at(in blocks, k));
         let bk = p.block(add(fr.b0, b));
-        let hd = read_head(in p, bk);
-        for j in 0..hd.params.len() {
-            let v = u64_at(in hd.params, j);
+        copied_insts = add(copied_insts, bk.ic);
+        copied_ops = add(copied_ops, add(bk.hn, bk.tn));
+        let h_at = bk.ha;
+        let entry_tok = p.op(h_at);
+        let ni = p.op(inc(h_at));
+        let po = add(add(h_at, HEAD_INCOMING_START), ni *% HEAD_PAIR_STRIDE);
+        let np = p.op(inc(po));
+        for j in 0..np {
+            let v = p.op(add(add(po, HEAD_PARAMS_OFFSET), j));
             let ty = typed(in types, v, infer);
             let n = fresh.value(ty);
-            vm.insert(v, n);
+            dmap_set(inout vm, v, n);
         }
         // Every value the copy defines gets a fresh id, as its parameters
         // do (`copy_loop`, #2022).
         for q in 0..bk.ic {
-            let v = w(p.inst(add(bk.i0, q)).dest);
+            let i = p.inst(add(bk.i0, q));
+            copied_ops = add(copied_ops, i.n);
+            let v = w(i.dest);
             let ty = typed(in types, v, infer);
             let n = fresh.value(ty);
-            vm.insert(v, n);
+            dmap_set(inout vm, v, n);
         }
         let t0 = fresh.token();
-        tm.insert(hd.entry, t0);
+        dmap_set(inout tm, entry_tok, t0);
         for q in 0..bk.ic {
             let i = p.inst(add(bk.i0, q));
             if i.has_token != 0 && i.tin != i.tout {
                 let t = fresh.token();
-                tm.insert(i.tout, t);
+                dmap_set(inout tm, i.tout, t);
             }
         }
     }
+    let append_blocks = stage2_heap_mark() == NO_HEAP_MARK && add(fr.b0, base) == p.blocks.len();
+    let pre_ic = p.block(add(fr.b0, pre)).ic;
+    p.insts.reserve(add(copied_insts, add(pre_ic, guards.rows.len())));
+    let ops_reserve = add(
+        add(copied_ops, add(fr.hn, fr.tn)),
+        add(fresh.vals.len() *% HEADER_VALUE_PAIR_WORDS, BRANCH_TERM_WORDS),
+    );
+    p.ops.reserve(ops_reserve);
+    p.tags.reserve(ops_reserve);
+    p.blocks.reserve(
+        if append_blocks {
+            blocks.len()
+        } else {
+            add(base, blocks.len())
+        }
+    );
     // The copies: (header, instructions, terminator) rows, and the exits.
     let nb0 = p.blocks.len();
-    let mut copy_rows: ChunkSeq[BlockRow] = ChunkSeq::new[BlockRow]();
+    let mut copy_rows: ChunkSeq[BlockRow] = ChunkSeq::with_capacity[BlockRow](blocks.len());
     let mut exit_s = take_vector[u64](inout work.words);
     let mut exit_from = take_vector[u64](inout work.words);
     let mut exit_tok = take_vector[u64](inout work.words);
+    let mut is_exit: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](base);
+    is_exit.resize(base, 0);
     for k in 0..blocks.len() {
         let b = w(u32_at(in blocks, k));
         let bk = p.block(add(fr.b0, b));
         let hd = read_head(in p, bk);
         let mut nh = Head {
-            entry: tm.get(hd.entry),
-            inb: ChunkSeq::new[u64](),
-            intok: ChunkSeq::new[u64](),
-            r#out: tm.get(hd.r#out),
-            params: ChunkSeq::new[u64](),
+            entry: dmap_get(in tm, hd.entry),
+            inb: ChunkSeq::with_capacity[u64](inc(hd.inb.len())),
+            intok: ChunkSeq::with_capacity[u64](inc(hd.intok.len())),
+            r#out: dmap_get(in tm, hd.r#out),
+            params: ChunkSeq::with_capacity[u64](hd.params.len()),
         };
         for j in 0..hd.params.len() {
-            nh.params.push(vm.get(u64_at(in hd.params, j)));
+            nh.params.push(dmap_get(in vm, u64_at(in hd.params, j)));
         }
         for j in 0..hd.inb.len() {
             let s = u64_at(in hd.inb, j);
-            if has(in blocks, n32(s)) {
-                nh.inb.push(bm.get(s));
-                nh.intok.push(tm.get(u64_at(in hd.intok, j)));
+            let mapped = dmap_get(in bm, s);
+            if mapped != NO_MAP {
+                nh.inb.push(mapped);
+                nh.intok.push(dmap_get(in tm, u64_at(in hd.intok, j)));
             }
         }
         if b == h {
@@ -702,16 +774,15 @@ pub fn copy_loop(
         let i0 = p.insts.len();
         for q in 0..bk.ic {
             let mut i = p.inst(add(bk.i0, q));
-            let key = if conv.by_value {
-                w(i.dest)
-            } else {
-                wrapping_shl_u64(b, 32) | q
-            };
-            let access = conv.keys.find(key);
             let handle_none = i.op == Op::Handle && p.op(i.a) == 0;
-            let a = copy_words(inout p, i.a, i.n, in vm, in map_new(), handle_none);
+            let a = copy_words_dense(inout p, i.a, i.n, in vm, in empty_bm, handle_none);
             if i.op == Op::Seq {
-                if let Option::Some(at) = access {
+                let key = if conv.by_value {
+                    w(i.dest)
+                } else {
+                    wrapping_shl_u64(b, BLOCK_KEY_SHIFT) | q
+                };
+                if let Option::Some(at) = conv.keys.find(key) {
                     let label = hoisted_label(u64_at(in conv.keys.vals, at));
                     let e = pool_entry(inout p, POOL_HOISTED, label);
                     set_word(inout p, a, e);
@@ -719,32 +790,65 @@ pub fn copy_loop(
                 }
             }
             i.a = a;
-            i.dest = n32(vm.get(w(i.dest)));
+            i.dest = n32(dmap_get(in vm, w(i.dest)));
             if i.has_token != 0 {
-                i.tin = tm.get(i.tin);
-                i.tout = tm.get(i.tout);
+                i.tin = dmap_get(in tm, i.tin);
+                i.tout = dmap_get(in tm, i.tout);
             }
             p.insts.push(i);
         }
-        let ta = copy_words(inout p, bk.ta, bk.tn, in vm, in bm, false);
+        let ta = copy_words_dense(inout p, bk.ta, bk.tn, in vm, in bm, false);
         let row = BlockRow { ha, hn, i0, ic: bk.ic, term: bk.term, ta, tn: bk.tn };
         copy_rows.push(row);
-        let succ = successors(in p, row);
-        for j in 0..succ.len() {
-            let s = u64_at(in succ, j);
+        let copy_blk = add(base, k);
+        if bk.term == Term::Jump {
+            let s = p.op(ta);
             if s < base {
                 exit_s.push(s);
-                exit_from.push(add(base, k));
+                exit_from.push(copy_blk);
                 exit_tok.push(nh.r#out);
+                let _ = is_exit.try_set(s, 1);
+            }
+        } else if bk.term == Term::Branch {
+            let s0 = p.op(inc(ta));
+            if s0 < base {
+                exit_s.push(s0);
+                exit_from.push(copy_blk);
+                exit_tok.push(nh.r#out);
+                let _ = is_exit.try_set(s0, 1);
+            }
+            let s1 = p.op(add(ta, 2));
+            if s1 < base {
+                exit_s.push(s1);
+                exit_from.push(copy_blk);
+                exit_tok.push(nh.r#out);
+                let _ = is_exit.try_set(s1, 1);
+            }
+        } else if bk.term == Term::Match {
+            for j in 0..bk.tn {
+                if p.tag(add(ta, j)) == Tag::Block {
+                    let s = p.op(add(ta, j));
+                    if s < base {
+                        exit_s.push(s);
+                        exit_from.push(copy_blk);
+                        exit_tok.push(nh.r#out);
+                        let _ = is_exit.try_set(s, 1);
+                    }
+                }
             }
         }
     }
     // The function's blocks: the originals (some changed), then the copies.
-    let b0 = p.blocks.len();
-    for bi in 0..base {
-        let bk = p.block(add(fr.b0, bi));
-        p.blocks.push(bk);
-    }
+    let b0 = if append_blocks {
+        fr.b0
+    } else {
+        let start = p.blocks.len();
+        for bi in 0..base {
+            let bk = p.block(add(fr.b0, bi));
+            p.blocks.push(bk);
+        }
+        start
+    };
     for k in 0..copy_rows.len() {
         let row = match copy_rows.try_get(k) {
             Option::Some(x) => x,
@@ -753,16 +857,21 @@ pub fn copy_loop(
         p.blocks.push(row);
     }
     // Exits gain the copy's edges; the header's edge from `pre` carries the
-    // guard's token.
+    // guard's token. Skip read_head for untouched blocks.
     for bi in 0..base {
+        if u8_at(in is_exit, bi) == 0 && bi != h && bi != pre {
+            continue;
+        }
         let mut touched = false;
         let bk = p.block(add(b0, bi));
         let mut hd = read_head(in p, bk);
-        for j in 0..exit_s.len() {
-            if u64_at(in exit_s, j) == bi {
-                hd.inb.push(u64_at(in exit_from, j));
-                hd.intok.push(u64_at(in exit_tok, j));
-                touched = true;
+        if u8_at(in is_exit, bi) != 0 {
+            for j in 0..exit_s.len() {
+                if u64_at(in exit_s, j) == bi {
+                    hd.inb.push(u64_at(in exit_from, j));
+                    hd.intok.push(u64_at(in exit_tok, j));
+                    touched = true;
+                }
             }
         }
         if bi == h {
@@ -804,7 +913,7 @@ pub fn copy_loop(
     prow.term = Term::Branch;
     prow.ta = p.ops.len();
     p.put(guard, Tag::Value);
-    p.put(bm.get(h), Tag::Block);
+    p.put(dmap_get(in bm, h), Tag::Block);
     p.put(h, Tag::Block);
     prow.tn = 3;
     set_block(inout p, add(b0, pre), prow);

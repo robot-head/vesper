@@ -9,23 +9,69 @@
 // tables themselves, for the builder differential.
 
 use @vesper/clif::{Blk, Dst, Func as ClifFunc, Ins, Slot, Val};
-use @vesper/clif::codes::{H_SIMD, S_EXPLICIT, V_ALIAS, V_PARAM, V_RESULT, V_UNION};
+use @vesper/clif::codes::{
+    F_BRANCH,
+    F_CALL,
+    F_LOAD as CLIF_F_LOAD,
+    F_RETURN,
+    F_STACK_SLOT,
+    F_STORE,
+    F_TERMINATOR,
+    F_TRAP,
+    F_TRAP_CODE,
+    H_SIMD,
+    OP_BRIF,
+    OP_CALL,
+    OP_IADD,
+    OP_IADD_IMM,
+    OP_ICMP,
+    OP_ICMP_IMM,
+    OP_ICONST,
+    OP_ISUB,
+    OP_JUMP,
+    OP_LOAD,
+    OP_RETURN,
+    OP_STACK_ADDR,
+    OP_STACK_LOAD,
+    OP_STACK_STORE,
+    OP_STORE,
+    OP_TRAP,
+    S_EXPLICIT,
+    V_ALIAS,
+    V_PARAM,
+    V_RESULT,
+    V_UNION,
+};
 use self::builder::{UN_FVDEMOTE, UN_FVPROMOTE_LOW};
 use self::clif_codes::{
+    BIN_IADD,
+    BIN_ISUB,
+    BIN_SREM,
+    BIN_UDIV,
+    CC_WORD_BASE,
     CV_BITCAST_LE,
+    CV_FCVT_TO_SINT,
+    CV_FCVT_TO_UINT,
+    IMM_IADD,
     LD_LOAD,
     LD_SLOAD32,
     LD_ULOAD32,
+    ST_STORE,
     UN_SCALAR_TO_VECTOR,
+    binary_code,
+    binary_imm_code,
     clif_type,
     cond_word,
+    convert_code,
     effects,
+    load_code,
     mem_word,
     opcode_code,
+    store_code,
     trap_raw,
 };
 use self::func::{Cat, Func, InstData, NONE, ValKind, n32, u32_at, w};
-use self::types::{lane, lane_bits};
+use self::types::{TY_I128, lane, lane_bits};
 
 // The words' version (clif_words.rs `VERSION`).
 pub const WORDS_VERSION: u64 = 3;
@@ -51,6 +97,17 @@ const F_PARK: u64 = 2;
 const F_LOAD: u64 = 4;
 const BLOCK_ARG_VALUE: u64 = 0;
 const BLOCK_ARG_OTHER: u64 = 1;
+const TABLE_HEADROOM_SHARE: u64 = 4;
+const TABLE_HEADROOM_MIN: u64 = 16;
+
+fn with_headroom(n: u64) -> u64 {
+    let extra = n / TABLE_HEADROOM_SHARE;
+    n +% if extra < TABLE_HEADROOM_MIN {
+        TABLE_HEADROOM_MIN
+    } else {
+        extra
+    }
+}
 
 fn put(inout r#out: ChunkSeq[u8], x: u64) {
     let at = r#out.len();
@@ -71,7 +128,7 @@ struct Fields {
     mem: u64,
 }
 
-fn fields(row: InstData) -> Fields {
+fn fields(in row: InstData) -> Fields {
     let cat = row.cat;
     let mut r = Fields { cond: 0, imm: 0, offset: 0, mem: 0 };
     if cat == Cat::Icmp {
@@ -206,7 +263,10 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
     }
     put(inout r#out, f.slots.len());
     for k in 0..f.slots.len() {
-        let s = f.slots.try_get(k).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 });
+        let s = match f.slots.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => self::func::SlotData { size: 0, align_shift: 0 },
+        };
         put(inout r#out, S_EXPLICIT);
         put(inout r#out, w(s.size));
         put(inout r#out, w(s.align_shift));
@@ -214,7 +274,11 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
     for v in 0..f.nvalues() {
         let x = f.val(n32(v));
         let ty = wrapping_shl_u64(clif_type(x.ty), TYPE_SHIFT);
-        let r = f.resolve(n32(v));
+        let r = if x.kind == ValKind::Alias && x.a != NONE {
+            f.resolve(n32(v))
+        } else {
+            n32(v)
+        };
         if r != n32(v) {
             put(inout r#out, V_ALIAS | ty);
             put(inout r#out, w(r));
@@ -273,11 +337,11 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
             put(inout r#out, w(i));
             i = f.next_inst(i);
         }
-        b = f.next_block(b);
+        b = row.next;
     }
     for i in 0..f.ninsts() {
         let row = f.inst(n32(i));
-        let x = fields(row);
+        let x = fields(in row);
         put(inout r#out, opcode_code(row.cat, row.op));
         put(inout r#out, effects(row.cat, row.op));
         put(inout r#out, x.cond);
@@ -286,10 +350,19 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
         put(inout r#out, x.mem);
         push_list(inout r#out, in f.args, row.a0, row.an);
         push_list(inout r#out, in f.results, row.r0, row.rn);
-        let nd = f.ndests(n32(i));
+        let nd = if row.cat == Cat::BrTable {
+            f.ndests(n32(i))
+        } else {
+            row.dn
+        };
         put(inout r#out, w(nd));
         for k in 0..w(nd) {
-            let d = f.dest(f.dest_id(n32(i), n32(k)));
+            let did = if row.cat == Cat::BrTable {
+                f.dest_id(n32(i), n32(k))
+            } else {
+                row.d0 +% n32(k)
+            };
+            let d = f.dest(did);
             put(inout r#out, w(d.block));
             push_list(inout r#out, in f.args, d.a0, d.an);
         }
@@ -300,52 +373,85 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
     r#out
 }
 
-// The function as `@vesper/clif` tables: what `read_func` makes of
-// `clif_function_words(f, flags, ptr_ty)`, built without the words. Rows
-// and pools fill in the order `read_func` fills them.
-pub fn clif_tables(in f: Func, flags: u32, ptr_ty: u32) -> ClifFunc {
+pub fn empty_clif_tables() -> ClifFunc {
+    ClifFunc {
+        simd: false,
+        no_outline: false,
+        ptr_ty: 0,
+        returns: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[Slot](),
+        vals: ChunkSeq::new[Val](),
+        blks: ChunkSeq::new[Blk](),
+        insts: ChunkSeq::new[Ins](),
+        params: ChunkSeq::new[u32](),
+        args: ChunkSeq::new[u32](),
+        results: ChunkSeq::new[u32](),
+        dests: ChunkSeq::new[Dst](),
+        lfirst: NONE,
+        llast: NONE,
+        r#out: ChunkSeq::new[u64](),
+        shapes: ChunkSeq::new[u64](),
+    }
+}
+
+// The function as `@vesper/clif` tables, written into reusable buffers in `t`.
+pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) {
     let nv = f.nvalues();
     let ni = f.ninsts();
     let nb = f.nblocks();
-    let mut returns = ChunkSeq::with_capacity[u64](w(f.sig.rn));
+    let add_headroom = (flags & WORDS_SHAPES) == 0 && ptr_ty == NO_POINTER_TYPE;
+    t.returns.clear();
+    t.returns.reserve(w(f.sig.rn));
     for k in 0..w(f.sig.rn) {
-        returns.push(clif_type(f.return_abi(n32(k)).ty));
+        t.returns.push(clif_type(f.return_abi(n32(k)).ty));
     }
-    let mut slots = ChunkSeq::with_capacity[Slot](f.slots.len());
-    for k in 0..f.slots.len() {
-        let s = f.slots.try_get(k).unwrap_or(self::func::SlotData { size: 0, align_shift: 0 });
-        slots.push(Slot { kind: S_EXPLICIT, size: w(s.size), align_shift: w(s.align_shift) });
+    let fslots = f.slots.as_slice();
+    t.slots.clear();
+    t.slots.reserve(fslots.len());
+    for k in 0..fslots.len() {
+        let s = match fslots.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => self::func::SlotData { size: 0, align_shift: 0 },
+        };
+        t.slots.push(Slot { kind: S_EXPLICIT, size: w(s.size), align_shift: w(s.align_shift) });
     }
-    let mut vals = ChunkSeq::with_capacity[Val](nv);
+    let fvals = f.vals.as_slice();
+    t.vals.clear();
+    t.vals.reserve(if add_headroom { with_headroom(nv) } else { nv });
     for v in 0..nv {
-        let x = f.val(n32(v));
-        let ty = wrapping_shl_u64(clif_type(x.ty), TYPE_SHIFT);
-        let r = f.resolve(n32(v));
-        let mut word = V_UNION | ty;
-        let mut a: u64 = 0;
-        let mut b: u64 = 0;
-        if r != n32(v) {
-            word = V_ALIAS | ty;
-            a = w(r);
-        } else if x.kind == ValKind::Result {
-            word = ty;
-            a = w(x.a);
-            b = w(x.b);
-        } else if x.kind == ValKind::Param {
-            word = V_PARAM | ty;
-            a = w(x.a);
-            b = w(x.b);
+        if let Option::Some(x) = fvals.try_get(v) {
+            let ty = if x.ty <= TY_I128 {
+                widen_u64(x.ty)
+            } else {
+                clif_type(x.ty)
+            };
+            let mut kind: u64 = V_UNION;
+            let mut a: u32 = 0;
+            let mut b: u32 = 0;
+            if x.kind == ValKind::Result {
+                kind = V_RESULT;
+                a = x.a;
+                b = x.b;
+            } else if x.kind == ValKind::Param {
+                kind = V_PARAM;
+                a = x.a;
+                b = x.b;
+            } else if x.kind == ValKind::Alias && x.a != NONE {
+                let r = f.resolve(n32(v));
+                if r != n32(v) {
+                    kind = V_ALIAS;
+                    a = r;
+                }
+            }
+            t.vals.push(Val { kind, a, b, ty });
         }
-        vals.push(Val {
-            kind: word & BYTE_MASK,
-            a: n32(a),
-            b: n32(b),
-            ty: wrapping_shr_u64(word, TYPE_SHIFT),
-        });
     }
-    let mut blks = ChunkSeq::with_capacity[Blk](nb);
-    for k in 0..nb {
-        blks.push(Blk {
+    let fblks = f.blocks.as_slice();
+    let fparams = f.params.as_slice();
+    t.blks.clear();
+    t.blks.resize(
+        nb,
+        Blk {
             p0: 0,
             pn: 0,
             first: NONE,
@@ -354,74 +460,236 @@ pub fn clif_tables(in f: Func, flags: u32, ptr_ty: u32) -> ClifFunc {
             next: NONE,
             placed: false,
             cold: false,
-        });
-    }
-    let mut params = ChunkSeq::with_capacity[u32](f.params.len());
+        },
+    );
+    t.params.clear();
+    t.params.reserve(
+        if add_headroom {
+            with_headroom(fparams.len())
+        } else {
+            fparams.len()
+        },
+    );
+    t.params.extend(in fparams);
     let mut lfirst = NONE;
     let mut llast = NONE;
+    let mut placed_blocks: u64 = 0;
     let mut b = f.first_block();
     loop {
         if b == NONE {
             break;
         }
-        let row = f.blk(b);
-        let p0 = n32(params.len());
-        for k in 0..w(row.pn) {
-            params.push(f.param(b, n32(k)));
-        }
+        placed_blocks = placed_blocks +% 1;
+        let row = match fblks.try_get(w(b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
         if lfirst == NONE {
             lfirst = b;
         }
-        blks[? w(b)] = Blk {
-            p0,
+        t.blks[? w(b)] = Blk {
+            p0: row.p0,
             pn: row.pn,
             first: row.first,
-            last: f.last_inst(b),
+            last: row.last,
             prev: llast,
-            next: f.next_block(b),
+            next: row.next,
             placed: true,
             cold: row.cold,
         };
         llast = b;
-        b = f.next_block(b);
+        b = row.next;
     }
-    let mut insts = ChunkSeq::with_capacity[Ins](ni);
-    let mut args = ChunkSeq::with_capacity[u32](f.args.len());
-    let mut results = ChunkSeq::with_capacity[u32](f.results.len());
-    let mut dests = ChunkSeq::with_capacity[Dst](f.dests.len());
-    for i in 0..ni {
-        let row = f.inst(n32(i));
-        let x = fields(row);
-        let block = f.inst_block(n32(i));
-        let placed = block != NONE;
-        let a0 = n32(args.len());
-        for k in 0..w(row.an) {
-            args.push(u32_at(in f.args, w(row.a0) +% k));
-        }
-        let r0 = n32(results.len());
-        for k in 0..w(row.rn) {
-            results.push(u32_at(in f.results, w(row.r0) +% k));
-        }
-        let d0 = n32(dests.len());
-        let nd = f.ndests(n32(i));
-        for k in 0..w(nd) {
-            let d = f.dest(f.dest_id(n32(i), n32(k)));
-            let da0 = n32(args.len());
-            for j in 0..w(d.an) {
-                args.push(u32_at(in f.args, w(d.a0) +% j));
+    let finsts = f.insts.as_slice();
+    let fargs = f.args.as_slice();
+    let fresults = f.results.as_slice();
+    let fdests = f.dests.as_slice();
+    let plain_dests = f.tables.is_empty();
+    t.insts.clear();
+    t.insts.reserve(if add_headroom { with_headroom(ni) } else { ni });
+    t.args.clear();
+    t.args.reserve(
+        if add_headroom {
+            with_headroom(fargs.len())
+        } else {
+            fargs.len()
+        },
+    );
+    t.args.extend(in fargs);
+    t.results.clear();
+    t.results.reserve(
+        if add_headroom {
+            with_headroom(fresults.len())
+        } else {
+            fresults.len()
+        },
+    );
+    t.results.extend(in fresults);
+    t.dests.clear();
+    t.dests.reserve(
+        if add_headroom {
+            with_headroom(fdests.len())
+        } else {
+            fdests.len()
+        },
+    );
+    if plain_dests {
+        for k in 0..fdests.len() {
+            if let Option::Some(d) = fdests.try_get(k) {
+                t.dests.push(Dst { block: d.block, a0: d.a0, an: d.an });
             }
-            dests.push(Dst { block: d.block, a0: da0, an: d.an });
         }
-        insts.push(Ins {
-            op: opcode_code(row.cat, row.op),
-            eff: effects(row.cat, row.op),
-            cond: x.cond,
-            imm: x.imm,
-            off: x.offset,
-            mem: x.mem,
-            a0,
+    }
+    for i in 0..ni {
+        let row = match finsts.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        let cat = row.cat;
+        let mut op: u64 = 0;
+        let mut eff: u64 = 0;
+        let mut cond: u64 = 0;
+        let mut imm: u64 = 0;
+        let mut offset: u64 = 0;
+        let mut mem: u64 = 0;
+        if cat == Cat::Iconst {
+            op = OP_ICONST;
+            imm = row.imm;
+        } else if cat == Cat::Binary {
+            if row.op == BIN_IADD {
+                op = OP_IADD;
+            } else if row.op == BIN_ISUB {
+                op = OP_ISUB;
+            } else {
+                op = binary_code(row.op);
+                if row.op >= BIN_UDIV && row.op <= BIN_SREM {
+                    eff = F_TRAP;
+                }
+            }
+        } else if cat == Cat::Load {
+            op = if row.op == LD_LOAD {
+                OP_LOAD
+            } else {
+                load_code(row.op)
+            };
+            eff = CLIF_F_LOAD;
+            if row.flags != 0 {
+                mem = mem_word(row.flags);
+            }
+            offset = row.offset;
+        } else if cat == Cat::Store {
+            op = if row.op == ST_STORE {
+                OP_STORE
+            } else {
+                store_code(row.op)
+            };
+            eff = F_STORE;
+            if row.flags != 0 {
+                mem = mem_word(row.flags);
+            }
+            offset = row.offset;
+        } else if cat == Cat::Icmp {
+            op = OP_ICMP;
+            cond = widen_u64(row.flags) +% CC_WORD_BASE;
+        } else if cat == Cat::IcmpImm {
+            op = OP_ICMP_IMM;
+            cond = widen_u64(row.flags) +% CC_WORD_BASE;
+            imm = row.imm;
+        } else if cat == Cat::BinaryImm {
+            op = if row.op == IMM_IADD {
+                OP_IADD_IMM
+            } else {
+                binary_imm_code(row.op)
+            };
+            imm = row.imm;
+        } else if cat == Cat::Jump {
+            op = OP_JUMP;
+            eff = F_TERMINATOR | F_BRANCH;
+        } else if cat == Cat::Brif {
+            op = OP_BRIF;
+            eff = F_TERMINATOR | F_BRANCH;
+        } else if cat == Cat::Call {
+            op = OP_CALL;
+            eff = F_CALL;
+        } else if cat == Cat::StackLoad {
+            op = OP_STACK_LOAD;
+            eff = CLIF_F_LOAD | F_STACK_SLOT;
+            imm = widen_u64(row.ent);
+            offset = row.offset;
+        } else if cat == Cat::StackStore {
+            op = OP_STACK_STORE;
+            eff = F_STORE | F_STACK_SLOT;
+            imm = widen_u64(row.ent);
+            offset = row.offset;
+        } else if cat == Cat::StackAddr {
+            op = OP_STACK_ADDR;
+            eff = F_STACK_SLOT;
+            imm = widen_u64(row.ent);
+            offset = row.offset;
+        } else if cat == Cat::Convert {
+            op = convert_code(row.op);
+            if row.op == CV_FCVT_TO_UINT || row.op == CV_FCVT_TO_SINT {
+                eff = F_TRAP;
+            } else if row.op == CV_BITCAST_LE {
+                mem = MEM_BITCAST_LE;
+            }
+        } else if cat == Cat::Return {
+            op = OP_RETURN;
+            eff = F_TERMINATOR | F_RETURN;
+        } else if cat == Cat::Trap {
+            op = OP_TRAP;
+            eff = F_TERMINATOR | F_TRAP | F_TRAP_CODE;
+            imm = trap_raw(wrapping_u32(row.imm));
+        } else {
+            op = opcode_code(cat, row.op);
+            eff = effects(cat, row.op);
+            if cat == Cat::F32const
+                || cat == Cat::F64const
+                || cat == Cat::Extractlane
+                || cat == Cat::Insertlane
+            {
+                imm = row.imm;
+            } else if (cat == Cat::AtomicLoad || cat == Cat::AtomicStore) && row.flags != 0 {
+                mem = mem_word(row.flags);
+            }
+        }
+        let block = row.block;
+        let placed = block != NONE;
+        let mut d0 = row.d0;
+        let mut nd = row.dn;
+        if !plain_dests {
+            if row.dn == 0 && cat != Cat::BrTable {
+                d0 = 0;
+                nd = 0;
+            } else {
+                d0 = n32(t.dests.len());
+                if cat == Cat::BrTable {
+                    nd = f.ndests(n32(i));
+                }
+                for k in 0..w(nd) {
+                    let did = if cat == Cat::BrTable {
+                        f.dest_id(n32(i), n32(k))
+                    } else {
+                        row.d0 +% n32(k)
+                    };
+                    if let Option::Some(d) = fdests.try_get(w(did)) {
+                        t.dests.push(Dst { block: d.block, a0: d.a0, an: d.an });
+                    } else {
+                        t.dests.push(Dst { block: NONE, a0: 0, an: 0 });
+                    }
+                }
+            }
+        }
+        t.insts.push(Ins {
+            op,
+            eff,
+            cond,
+            imm,
+            off: offset,
+            mem,
+            a0: row.a0,
             an: row.an,
-            r0,
+            r0: row.r0,
             rn: row.rn,
             d0,
             dn: nd,
@@ -430,33 +698,43 @@ pub fn clif_tables(in f: Func, flags: u32, ptr_ty: u32) -> ClifFunc {
             next: if placed { row.next } else { NONE },
         });
     }
-    let shapes = if (flags & WORDS_SHAPES) != 0 {
-        shape_ids(in f)
-    } else {
-        ChunkSeq::new[u64]()
-    };
-    ClifFunc {
-        simd: (flags & WORDS_SIMD) != 0,
-        no_outline: false,
-        ptr_ty: if ptr_ty == NO_POINTER_TYPE {
-            0
-        } else {
-            clif_type(ptr_ty)
-        },
-        returns,
-        slots,
-        vals,
-        blks,
-        insts,
-        params,
-        args,
-        results,
-        dests,
-        lfirst,
-        llast,
-        r#out: ChunkSeq::new[u64](),
-        shapes,
+    t.shapes.clear();
+    if (flags & WORDS_SHAPES) != 0 && placed_blocks >= 2 {
+        t.shapes = shape_ids(in f);
     }
+    t.simd = (flags & WORDS_SIMD) != 0;
+    t.no_outline = false;
+    t.ptr_ty = if ptr_ty == NO_POINTER_TYPE {
+        0
+    } else {
+        clif_type(ptr_ty)
+    };
+    t.lfirst = lfirst;
+    t.llast = llast;
+    t.r#out.clear();
+}
+
+pub fn fill_clif_shapes(in f: Func, inout t.{shapes}: ClifFunc) {
+    let mut count: u64 = 0;
+    let mut b = f.first_block();
+    while b != NONE && count < 2 {
+        count = count +% 1;
+        b = f.next_block(b);
+    }
+    if count >= 2 {
+        t.shapes = shape_ids(in f);
+    } else {
+        t.shapes.clear();
+    }
+}
+
+// The function as `@vesper/clif` tables: what `read_func` makes of
+// `clif_function_words(f, flags, ptr_ty)`, built without the words. Rows
+// and pools fill in the order `read_func` fills them.
+pub fn clif_tables(in f: Func, flags: u32, ptr_ty: u32) -> ClifFunc {
+    let mut t = empty_clif_tables();
+    clif_tables_into(in f, flags, ptr_ty, inout t);
+    t
 }
 
 // ----- shapes --------------------------------------------------------------
@@ -528,10 +806,7 @@ fn typevar_mode(cat: u32, op: u32) -> u64 {
     }
 }
 
-// The type `display_inst` writes after the opcode of instruction `i`, or
-// `NO_TEXT_TYPE`.
-fn type_text(in f: Func, i: u32) -> u64 {
-    let row = f.inst(i);
+fn type_text_row(in f: Func, i: u32, in row: InstData) -> u64 {
     let mode = typevar_mode(row.cat, row.op);
     if mode == TV_NEVER {
         return NO_TEXT_TYPE;
@@ -618,6 +893,9 @@ fn has_flags(cat: u32) -> bool {
 
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
+const SHAPE_TABLE_MIN: u64 = 16;
+const SHAPE_TABLE_LOAD: u64 = 2;
+const SHAPE_KEY_POOL_WORDS: u64 = 4;
 
 fn mix(h: u64, x: u64) -> u64 {
     (h ^ x) *% FNV_PRIME
@@ -668,53 +946,77 @@ fn note_constant(in f: Func, v: u32, inout key: ChunkSeq[u64]) {
     }
 }
 
-// The text of an instruction with its values and blocks written as `%`,
-// as words: what `shapes` numbers by. The fixed fields come first, then
-// the annotations of the constants its values are (in value order, which
-// the text does not tie to a position).
-fn shape_key(in f: Func, i: u32) -> ChunkSeq[u64] {
-    let row = f.inst(i);
-    let mut key = ChunkSeq::new[u64]();
+// Fills `key` with the text of an instruction with its values and blocks
+// written as `%`, as words: what `shapes` numbers by. The fixed fields come
+// first, then the annotations of the constants its values are (in value order,
+// which the text does not tie to a position).
+fn fill_shape_key(in f: Func, i: u32, in row: InstData, inout key: ChunkSeq[u64]) {
+    key.clear();
     key.push(w(row.cat));
     key.push(w(row.op));
-    key.push(type_text(in f, i));
+    key.push(type_text_row(in f, i, in row));
     key.push(if has_imm(row.cat) { row.imm } else { 0 });
     key.push(if has_offset(row.cat) { row.offset } else { 0 });
     key.push(if has_flags(row.cat) { w(row.flags) } else { 0 });
     key.push(if names_entity(row.cat) { w(row.ent) } else { 0 });
     key.push(w(row.an));
     key.push(w(row.rn));
-    let nd = f.ndests(i);
+    let nd = if row.cat == Cat::BrTable {
+        f.ndests(i)
+    } else {
+        row.dn
+    };
     key.push(w(nd));
     for k in 0..w(nd) {
-        key.push(w(f.dest(f.dest_id(i, n32(k))).an));
+        let did = if row.cat == Cat::BrTable {
+            f.dest_id(i, n32(k))
+        } else {
+            row.d0 +% n32(k)
+        };
+        key.push(w(f.dest(did).an));
     }
     for k in 0..w(row.an) {
-        note_constant(in f, f.arg(i, n32(k)), inout key);
+        note_constant(in f, u32_at(in f.args, w(row.a0) +% k), inout key);
     }
     for k in 0..w(nd) {
-        let d = f.dest(f.dest_id(i, n32(k)));
+        let did = if row.cat == Cat::BrTable {
+            f.dest_id(i, n32(k))
+        } else {
+            row.d0 +% n32(k)
+        };
+        let d = f.dest(did);
         for j in 0..w(d.an) {
             note_constant(in f, u32_at(in f.args, w(d.a0) +% j), inout key);
         }
     }
-    key
 }
 
 fn key_hash(in key: Slice[u64]) -> u64 {
     let mut h = FNV_OFFSET;
     for k in 0..key.len() {
-        h = mix(h, key.try_get(k).unwrap_or(0));
+        let v = match key.try_get(k) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        h = mix(h, v);
     }
     h
 }
 
-fn same_key(in a: Slice[u64], in b: Slice[u64]) -> bool {
-    if a.len() != b.len() {
+fn same_pool_key(in pool: Slice[u64], off: u64, len: u64, in key: Slice[u64]) -> bool {
+    if len != key.len() {
         return false;
     }
-    for k in 0..a.len() {
-        if a.try_get(k).unwrap_or(0) != b.try_get(k).unwrap_or(0) {
+    for k in 0..len {
+        let av = match pool.try_get(off +% k) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let bv = match key.try_get(k) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        if av != bv {
             return false;
         }
     }
@@ -723,9 +1025,10 @@ fn same_key(in a: Slice[u64], in b: Slice[u64]) -> bool {
 
 // The slots of the open-addressed table of shapes.
 fn table_size(n: u64) -> u64 {
-    let mut size: u64 = 16;
+    let mut size: u64 = SHAPE_TABLE_MIN;
+    let target = n *% SHAPE_TABLE_LOAD;
     loop {
-        if size >= (n *% 2) {
+        if size >= target {
             break;
         }
         size = wrapping_shl_u64(size, 1);
@@ -735,7 +1038,8 @@ fn table_size(n: u64) -> u64 {
 
 copy struct ShapeSlot {
     id: u64,
-    representative: u32,
+    key_off: u32,
+    key_len: u32,
     hash: u64,
 }
 
@@ -746,48 +1050,75 @@ fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
     let ids = shape_ids(in f);
     put(inout r#out, f.ninsts());
     for i in 0..ids.len() {
-        put(inout r#out, ids.try_get(i).unwrap_or(NO_SHAPE));
+        let id = match ids.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => NO_SHAPE,
+        };
+        put(inout r#out, id);
     }
 }
 
 // The shape number of each instruction (`push_shapes`' words, without the
 // count).
 fn shape_ids(in f: Func) -> ChunkSeq[u64] {
-    let n = f.ninsts();
+    let finsts = f.insts.as_slice();
+    let n = finsts.len();
+    let mut live_insts: u64 = 0;
+    for i in 0..n {
+        let row = match finsts.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if row.block != NONE {
+            live_insts = live_insts +% 1;
+        }
+    }
     let mut ids = ChunkSeq::with_capacity[u64](n);
-    let size = table_size(n);
+    let size = table_size(live_insts);
     let mask = size -% 1;
-    let empty = ShapeSlot { id: NO_SHAPE, representative: NONE, hash: 0 };
+    let empty = ShapeSlot { id: NO_SHAPE, key_off: 0, key_len: 0, hash: 0 };
     let mut slots = ChunkSeq::new[ShapeSlot]();
     slots.resize(size, empty);
-    let mut distinct = 0;
+    let mut key = ChunkSeq::new[u64]();
+    let mut key_pool = ChunkSeq::with_capacity[u64](live_insts *% SHAPE_KEY_POOL_WORDS);
+    let mut distinct: u64 = 0;
     for i in 0..n {
-        if f.inst_block(n32(i)) == NONE {
+        let row = match finsts.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if row.block == NONE {
             ids.push(NO_SHAPE);
             continue;
         }
-        let key = shape_key(in f, n32(i));
-        let h = key_hash(in key.as_slice());
+        fill_shape_key(in f, n32(i), in row, inout key);
+        let kslice = key.as_slice();
+        let h = key_hash(in kslice);
         let mut at = h & mask;
         let mut found = NO_SHAPE;
         loop {
-            let s = slots.try_get(at).unwrap_or(empty);
+            let s = match slots.try_get(at) {
+                Option::Some(x) => x,
+                Option::None => empty,
+            };
             if s.id == NO_SHAPE {
                 break;
             }
-            if s.hash == h {
-                let representative = shape_key(in f, s.representative);
-                if same_key(in representative.as_slice(), in key.as_slice()) {
-                    found = s.id;
-                    break;
-                }
+            if s.hash == h
+                && same_pool_key(in key_pool.as_slice(), w(s.key_off), w(s.key_len), in kslice)
+            {
+                found = s.id;
+                break;
             }
             at = (at +% 1) & mask;
         }
         if found == NO_SHAPE {
             found = distinct;
             distinct = distinct +% 1;
-            slots[? at] = ShapeSlot { id: found, representative: n32(i), hash: h };
+            let key_off = n32(key_pool.len());
+            let key_len = n32(kslice.len());
+            key_pool.extend(in kslice);
+            slots[? at] = ShapeSlot { id: found, key_off, key_len, hash: h };
         }
         ids.push(found);
     }
@@ -913,7 +1244,11 @@ pub fn clif_freshness_words(in f: Func, ctx: u32, park: u32) -> ChunkSeq[u8] {
             put(inout r#out, w(nd));
             for k in 0..w(nd) {
                 let d = f.dest(f.dest_id(inst, n32(k)));
-                put(inout r#out, pos.try_get(w(d.block)).unwrap_or(0));
+                let dst_pos = match pos.try_get(w(d.block)) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                put(inout r#out, dst_pos);
                 put(inout r#out, w(d.an));
                 for j in 0..w(d.an) {
                     let v = u32_at(in f.args, w(d.a0) +% j);
