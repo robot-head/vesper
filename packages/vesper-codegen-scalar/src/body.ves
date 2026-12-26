@@ -69,6 +69,7 @@ use @vesper/codegen-seq::{
 };
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, RANGE_BODY_WORDS, Tag, Term};
+use @vesper/place-ir::tiled::{TILED_RT_NAMES, tiled_runtime_name};
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 use super::{
     APPEND_BUFFER_FORGET,
@@ -886,6 +887,17 @@ const SHIFT_WRAPPING: u64 = 2;
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
 // Whether a layout kind is an enum's, tagged or packed.
+// Whether the type `t` is a `TiledSeq`, whose value is the handle `tiled_seq`
+// names.
+fn is_tiled_handle(inout types: Types, tiled_seq: u32, t: u32) -> bool {
+    if t == NONE32 {
+        return false;
+    }
+    let d = default_type(inout types, t);
+    let n = types.node(d);
+    n.kind == TyKind::Named && n.name == tiled_seq
+}
+
 fn enum_kind(kind: u8) -> bool {
     kind == L_ENUM || kind == L_NICHE || kind == L_SENTINEL
 }
@@ -986,6 +998,9 @@ pub const INST_SHARED: u64 = 158;
 pub const INST_REGION_BOX: u64 = 170;
 pub const INST_REGION_LOAD: u64 = 171;
 pub const INST_REGION_STORE: u64 = 172;
+// A call of the `TiledSeq` runtime: `extra` holds the `TILED_RT_*` and the
+// result's lane.
+pub const INST_TILED: u64 = 177;
 const REGION_BOX_CALL: Str = "Region::box";
 const REGION_GET_CALL: Str = "Region::get";
 const REGION_SET_CALL: Str = "Region::set";
@@ -1986,6 +2001,10 @@ impl Gen {
         if self.is_box(d) {
             return LANE_I64;
         }
+        // A `TiledSeq` is the address of its record, one word.
+        if n.kind == TyKind::Named && n.name == k.tiled_seq {
+            return LANE_I64;
+        }
         // A `RegionBox` is the address of its slot (`INST_REGION_BOX`).
         if n.kind == TyKind::Named && n.name == k.region_box {
             return LANE_I64;
@@ -2379,6 +2398,37 @@ impl Gen {
             return NONE64;
         }
         value_kind
+    }
+
+    // A call of the `TiledSeq` runtime function the instruction's label names
+    // (the other tiled operations have no plan).
+    fn body_tiled(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let row = self.program.pool_row(self.program.op(i.a));
+        let mut function = TILED_RT_NAMES;
+        for k in 0..TILED_RT_NAMES {
+            if self.ctx.names.spells(row.label, in tiled_runtime_name(k).as_bytes()) {
+                function = k;
+            }
+        }
+        if function == TILED_RT_NAMES {
+            return false;
+        }
+        let nargs = self.program.op(inc(i.a));
+        for m in 0..nargs {
+            let at = add(add(i.a, CALL_ARGS), m *% CALL_ARG_WORDS);
+            if !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+        }
+        extra.push(widen_u64(function));
+        extra.push(self.body_lane(i.ty));
+        true
     }
 
     // The `INST_REGION_*` of a call through a `Region` capability, else 0.
@@ -2989,6 +3039,9 @@ impl Gen {
             return self.fn_lane;
         }
         if n.kind == TyKind::Named && n.name == self.ctx.world.k.region_box {
+            return true;
+        }
+        if n.kind == TyKind::Named && n.name == self.ctx.world.k.tiled_seq {
             return true;
         }
         if n.kind != TyKind::Named || n.n != 0 {
@@ -8271,9 +8324,13 @@ impl Gen {
                 && (pass == PASS_IN || pass == PASS_INOUT)
                 && self.body_lane(i.ty) == LANE_PRODUCT
                 && self.body_call_lends(widen_u64(i.dest), pass);
+            // A `TiledSeq` lent with projected columns is still its handle.
+            let projected_tiled = nproj != 0
+                && (pass == PASS_IN || pass == PASS_INOUT)
+                && is_tiled_handle(inout self.ctx.types, self.ctx.world.k.tiled_seq, i.ty);
             let k = self.body_local(in h, root);
             let split = k != NONE64 && self.split_of(k) != NONE64;
-            if k == NONE64 || (nproj != 0 && !projected_call) {
+            if k == NONE64 || (nproj != 0 && !projected_call && !projected_tiled) {
                 return false;
             }
             if split {
@@ -8734,6 +8791,11 @@ impl Gen {
                 if self.denorm || !self.body_vector(in h, i, row.label, inout ops, inout extra) {
                     return false;
                 }
+            }
+        } else if i.op == Op::Tiled {
+            kind = INST_TILED;
+            if !self.body_tiled(in h, i, inout ops, inout extra) {
+                return false;
             }
         } else if i.op == Op::Seq {
             kind = INST_SEQ;
