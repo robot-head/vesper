@@ -118,10 +118,13 @@ use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper-std/arena::Arena;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
+    AdtNode,
     Ast,
     DYN_TYPE_NAME,
+    OPEN_ENUM_WORDS,
     StmtNode,
     TYPE_NAMED,
     ast_clone_in_heap,
@@ -139,6 +142,7 @@ use @vesper/ast::contracts::{
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::ast_merge;
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
+use @vesper/check-data::util::copy_seq;
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/optimize::optimize_checked;
@@ -2208,6 +2212,10 @@ const GRAPH_FILE_ROW: u64 = 5;
 // A `.vsys` library of the `Graph` argument: its package, display and text.
 const GRAPH_VSYS_TEXTS: u64 = 3;
 const GRAPH_NAME_RANGE: u64 = 2;
+// The words of one `GraphText::PackageRanges` file, and the package of a file
+// no module names.
+const PACKAGE_RANGE_WORDS: u64 = 3;
+const NO_PACKAGE: u64 = 18446744073709551615;
 const GRAPH_PATH_SEPARATOR: u8 = 47;
 const GRAPH_BASE: u64 = 2;
 const GRAPH_TEXT_START: u64 = 3;
@@ -2707,6 +2715,9 @@ copy enum GraphText {
     CappedRanges,
     // One byte when the root package is one of them, else nothing.
     RootCapped,
+    // Per file of `JoinedSource`: its package index and its range, as three
+    // words.
+    PackageRanges,
 }
 
 // Stage 2 compiler input has no driver envelope. Keep module indices for
@@ -2744,6 +2755,58 @@ fn compiler_override(
         && byte_at(in path, end) == GRAPH_PATH_SEPARATOR
         && path[0..directory.len()].eq(in directory)
         && path[start..end].eq(in package_name)
+}
+
+// Narrows each `open enum` of `open` (`Ast::open_enums`, over `adts`) to the
+// files of its declaring package, outside which a match needs a wildcard arm.
+fn seal_open_enums(inout open: ChunkSeq[u32], in adts: Arena[AdtNode], in graph: Slice[u8]) {
+    if open.is_empty() {
+        return;
+    }
+    let bytes = graph_text(in graph, GraphText::PackageRanges);
+    let words = bytes.len() / WORD_BYTES;
+    let mut sealed = ChunkSeq::new[u32]();
+    let mut k: u64 = 0;
+    while k +% OPEN_ENUM_WORDS <= open.len() {
+        let id = open.try_get(k).unwrap_or(0);
+        let mut start: u64 = 0;
+        if let Option::Some(adt) = adts.at(widen_u64(id)) {
+            start = widen_u64(adt.start);
+        }
+        let mut home = NO_PACKAGE;
+        let mut file: u64 = 0;
+        while file +% PACKAGE_RANGE_WORDS <= words {
+            if start >= word_at(in bytes.as_slice(), file +% 1)
+                && start < word_at(in bytes.as_slice(), file +% 2)
+            {
+                home = word_at(in bytes.as_slice(), file);
+                break;
+            }
+            file = file +% PACKAGE_RANGE_WORDS;
+        }
+        if home == NO_PACKAGE {
+            for word in 0..OPEN_ENUM_WORDS {
+                sealed.push(open.try_get(k +% word).unwrap_or(0));
+            }
+        }
+        file = 0;
+        while home != NO_PACKAGE && file +% PACKAGE_RANGE_WORDS <= words {
+            if word_at(in bytes.as_slice(), file) == home {
+                sealed.push(id);
+                sealed.push(wrapping_u32(word_at(in bytes.as_slice(), file +% 1)));
+                sealed.push(wrapping_u32(word_at(in bytes.as_slice(), file +% 2)));
+            }
+            file = file +% PACKAGE_RANGE_WORDS;
+        }
+        k = k +% OPEN_ENUM_WORDS;
+    }
+    open = sealed;
+}
+
+// Word `index` of the little-endian words `bytes`.
+fn word_at(in bytes: Slice[u8], index: u64) -> u64 {
+    let mut at = index *% WORD_BYTES;
+    read_word(in bytes, inout at)
 }
 
 // The `capped` ranges `checked_all_for_graph` takes.
@@ -2823,6 +2886,10 @@ fn graph_text_for(
     let mut root_files = ChunkSeq::new[u64]();
     let mut roots: u64 = 0;
     let inspect_root = kind == GraphText::RootDeclarations || kind == GraphText::RootExpansion;
+    let mut file_package = ChunkSeq::new[u64]();
+    if kind == GraphText::PackageRanges {
+        file_package.resize(files, NO_PACKAGE);
+    }
     let lists_roots = kind == GraphText::RootModules
         || kind == GraphText::RootCapped
         || inspect_root;
@@ -2839,6 +2906,9 @@ fn graph_text_for(
             let _ = read_range(in input, inout at);
         }
         let module_file = read_word(in input, inout at);
+        if kind == GraphText::PackageRanges && module_file < files {
+            let _ = file_package.try_set(module_file, package);
+        }
         if lists_roots && package == 0 && module_file < files {
             let _ = root_files.try_set(roots, module_file);
             roots = roots +% 1;
@@ -3037,6 +3107,21 @@ fn graph_text_for(
                 put_u64(inout result, offset);
                 put_u64(inout result, next);
             }
+            offset = next +% 1;
+        }
+        return result;
+    }
+    if kind == GraphText::PackageRanges {
+        // `JoinedSource` holds each file's text and a line feed.
+        let mut offset: u64 = 0;
+        for f in 0..files {
+            let row = f *% GRAPH_FILE_ROW;
+            let start = table.try_get(row +% GRAPH_TEXT_START).unwrap_or(0);
+            let end = table.try_get(row +% GRAPH_TEXT_END).unwrap_or(0);
+            let next = offset +% (end -% start);
+            put_u64(inout result, file_package.try_get(f).unwrap_or(NO_PACKAGE));
+            put_u64(inout result, offset);
+            put_u64(inout result, next);
             offset = next +% 1;
         }
         return result;
@@ -4362,6 +4447,7 @@ impl HostSession {
         // stream's layout with a place's pass numbered from 0 (`In`).
         let (regions, sugar) = assembled_sugar(inout r, in bytes);
         let mut merged = ast_merge(in asts);
+        seal_open_enums(inout merged.open_enums, in merged.adts, in graph);
         let public = r.word(in bytes);
         for _ in 0..public {
             let (start, end) = read_range(in bytes, inout r.pos);
