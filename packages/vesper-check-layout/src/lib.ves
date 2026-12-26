@@ -440,15 +440,16 @@ fn align_up(offset: u32, align: u32) -> u32 {
     (offset +% (align -% 1)) & ~(align -% 1)
 }
 
-// Places a struct's fields by descending alignment, ties in declaration order,
-// so that no padding lies between them (manuscript 16.6). The fields keep
-// their declaration order in the list; only their offsets move. A field of a
-// word or more is aligned to a word, and a narrow one to its size.
-fn place_by_alignment(in ls: Layouts, inout fs: ChunkSeq[LField]) {
-    let mut offset: u32 = 0;
+// Places the fields of `fs` from index `from` on, a struct's or one
+// variant's, at `base` by descending alignment, ties in declaration order, so
+// that no padding lies between them (manuscript 16.6). The fields keep their
+// declaration order in the list; only their offsets move. A field of a word
+// or more is aligned to a word, and a narrow one to its size.
+fn place_by_alignment(in ls: Layouts, inout fs: ChunkSeq[LField], from: u64, base: u32) {
+    let mut offset = base;
     let mut align = WORD_SIZE;
     while align != 0 {
-        for i in 0..fs.len() {
+        for i in from..fs.len() {
             match fs.try_get(i) {
                 Option::Some(f) => {
                     let size = ls.node(f.layout).size;
@@ -550,7 +551,7 @@ fn build(
             }
             offset = wrapping_i32(next);
         }
-        place_by_alignment(in ls, inout fs);
+        place_by_alignment(in ls, inout fs, 0, 0);
         return ls.product(ty, max_u32(align_up(wrapping_u32(offset), WORD_SIZE), WORD_SIZE), in fs);
     }
     // Vectors and masks (§14.3) are their packed lane bytes.
@@ -638,11 +639,22 @@ fn build(
             0
         };
         let fa = n32(all.len());
+        let base = wrapping_u32(offset);
+        // A variant with several narrow fields packs them as a struct does; a
+        // single one stays in its word, as an `Option`'s payload is.
+        let mut narrow_fields: u64 = 0;
+        for fi in 0..w(v.fc) {
+            let ft = substitute(inout t, wd.field(add(w(v.fa), fi)).ty, in vars);
+            if packed_field_size(in t, in wd, ft) != 0 {
+                narrow_fields = inc(narrow_fields);
+            }
+        }
+        let packs = !a.is_enum || (!niche && !packed && narrow_fields > 1);
         for fi in 0..w(v.fc) {
             let f = wd.field(add(w(v.fa), fi));
             let mut ft = substitute(inout t, f.ty, in vars);
             let held = !a.is_enum && t.node(ft).kind == TyKind::Fn;
-            let narrow = if !a.is_enum && !held {
+            let narrow = if packs && !held {
                 packed_field_size(in t, in wd, ft)
             } else {
                 0
@@ -668,8 +680,8 @@ fn build(
             }
             offset = wrapping_i32(next);
         }
-        if !a.is_enum {
-            place_by_alignment(in ls, inout all);
+        if packs {
+            place_by_alignment(in ls, inout all, w(fa), base);
         }
         size = max_u32(size, align_up(wrapping_u32(offset), WORD_SIZE));
         let unwritten = if v.fc == 0 { witness.unwrap_or(0) } else { 0 };
