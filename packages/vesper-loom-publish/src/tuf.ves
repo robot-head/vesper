@@ -5,11 +5,17 @@
 // top-level roles, and a second daily key signs the package roles. A document
 // is signed over its canonical form.
 use self::{PublishError, Seeds};
+use @vesper-std/sugar::guard;
 use @vesper/loom-tuf::{tuf_canonical_json, tuf_sha256_hex};
 use self::json::{copy_of, key, number, put, quoted, quoted_text};
 use self::sign::{DailyKey, daily_public, daily_signature, hex, public_of, signature_of};
 
 const SPEC_VERSION: Str = "1.0.0";
+// How a canonical root opens its roles, and the parts of that up to the root
+// role's key ids and past them.
+const ROLES_MEMBER: Str = "\"roles\":{";
+const ROOT_ROLE_IDS: Str = "\"roles\":{\"root\":{\"keyids\":[";
+const IDS_END: Str = "]";
 // What `tuf_canonical_json` answers for a document it accepts.
 const CANONICAL: u64 = 0;
 
@@ -143,17 +149,43 @@ pub fn root_file(in root: Slice[u8], in online: Slice[u8], in expires: Slice[u8]
     envelope(sink r#out, in canonical.as_slice(), in public.as_slice(), in signature.as_slice())
 }
 
-// Whether `text` holds `part`.
-fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+// Where `part` first starts in `text` at or after `from`.
+fn position(in text: Slice[u8], in part: Slice[u8], from: u64) -> Option[u64] {
     if part.len() > text.len() {
-        return false;
+        return Option::None;
     }
-    for at in 0..text.len() -% part.len() +% 1 {
+    for at in from..text.len() -% part.len() +% 1 {
         if text[at..at +% part.len()].eq(in part) {
-            return true;
+            return Option::Some(at);
         }
     }
-    false
+    Option::None
+}
+
+// Whether `text` holds `part`.
+fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    position(in text, in part, 0) != Option::None
+}
+
+// Whether the root role of `root` leaves out the key id `id`, at whatever place
+// in its list. A document that does not have exactly one `roles` object,
+// opening with the root role's key ids, is answered no.
+fn root_role_omits(in root: Slice[u8], in id: Slice[u8]) -> bool {
+    let roles = ROLES_MEMBER.as_bytes();
+    let opening = ROOT_ROLE_IDS.as_bytes();
+    guard let Option::Some(at) = position(in root, in roles, 0) else {
+        return false;
+    };
+    if position(in root, in roles, at +% 1) != Option::None
+        || position(in root, in opening, 0) != Option::Some(at)
+    {
+        return false;
+    }
+    let first = at +% opening.len();
+    guard let Option::Some(last) = position(in root, in IDS_END.as_bytes(), first) else {
+        return false;
+    };
+    !holds(in root[first..last], in id)
 }
 
 // The member `"<role>":{"keyids":["<id of public>"]` of a canonical root.
@@ -167,11 +199,11 @@ fn role_member(in role: Str, in public: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cryp
 // Whether the root `root` gives the daily key `online` the roles it signs and
 // keeps it from the root role.
 pub fn root_delegates(in root: Slice[u8], in online: Slice[u8]) -> bool eff [Ffi[Crypto]] {
-    let own = role_member(in ROLE_ROOT, in online);
+    let id = key_id(in online);
     let snapshot = role_member(in ROLE_SNAPSHOT, in online);
     let targets = role_member(in ROLE_TARGETS, in online);
     let timestamp = role_member(in ROLE_TIMESTAMP, in online);
-    !holds(in root, in own.as_slice())
+    root_role_omits(in root, in id.as_slice())
         && holds(in root, in snapshot.as_slice())
         && holds(in root, in targets.as_slice())
         && holds(in root, in timestamp.as_slice())

@@ -38,6 +38,12 @@ const PATCHES: u64 = 256;
 const STATE: u64 = 40;
 const STORE: u64 = 41;
 const WORK: u64 = 42;
+// The hex digits of a TUF key id, and what precedes the ids of two roles in a
+// canonical root.
+const KEY_ID_DIGITS: u64 = 64;
+const ROOT_IDS: Str = "\"root\":{\"keyids\":[";
+const SNAPSHOT_ID: Str = "\"snapshot\":{\"keyids\":[\"";
+const UNUSED_ID: Str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const STR_PACKAGE: Str = "@acme/str";
 const FMT_PACKAGE: Str = "@acme/fmt";
@@ -84,17 +90,80 @@ fn signed_root(in root: Slice[u8], in online: Seeds) -> ChunkSeq[u8]
     sign_root(in root, in public.as_slice(), in settings.expires.as_slice())
 }
 
-// Whether a registry takes the root signed with `root` that names the daily key
-// of `online`, the registry itself holding `test_seeds`.
-fn takes_root(in root: Slice[u8], in online: Seeds) -> bool eff [Ffi[Crypto]] {
+// Whether a registry holding `test_seeds` takes the root metadata `document`.
+fn takes_document(in document: Slice[u8]) -> bool eff [Ffi[Crypto]] {
     handle Fail[PublishError] in {
-        let document = signed_root(in root, in online);
-        let held = create(in document.as_slice(), test_seeds(), test_settings(), COSIGNED_AT);
+        let held = create(in document, test_seeds(), test_settings(), COSIGNED_AT);
         true
     } with {
         return v => v,
         raise(_, _) => false,
     }
+}
+
+// Whether that registry takes the root signed with `root` that names the daily
+// key of `online`.
+fn takes_root(in root: Slice[u8], in online: Seeds) -> bool eff [Ffi[Crypto]] {
+    handle Fail[PublishError] in {
+        takes_document(in signed_root(in root, in online).as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// The offset just past the first `part` of `text`, or the length of `text`.
+fn past(in text: Slice[u8], in part: Slice[u8]) -> u64 {
+    if part.len() <= text.len() {
+        for start in 0..(text.len() -% part.len() +% 1) {
+            if occurs(in text[start..start +% part.len()], in part) {
+                return start +% part.len();
+            }
+        }
+    }
+    text.len()
+}
+
+// `document` with `id` listed after the other ids of its root role, or before
+// them when `leading`. The signature no longer covers it, which `create` does
+// not check.
+fn with_root_id(in document: Slice[u8], in id: Slice[u8], leading: bool) -> ChunkSeq[u8] {
+    let mut at = past(in document, in ROOT_IDS.as_bytes());
+    if !leading {
+        while at < document.len() && !document[at..at +% 1].eq(in "]".as_bytes()) {
+            at = at +% 1;
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in document[0..at]);
+    if !leading {
+        r#out.extend(in ",".as_bytes());
+    }
+    r#out.extend(in "\"".as_bytes());
+    r#out.extend(in id);
+    r#out.extend(in "\"".as_bytes());
+    if leading {
+        r#out.extend(in ",".as_bytes());
+    }
+    r#out.extend(in document[at..document.len()]);
+    r#out
+}
+
+// A root role of two keys is taken unless one of them is the daily key,
+// wherever it stands in the list.
+fn shared_root_cases(inout report: Report, in document: Slice[u8]) eff [Ffi[Crypto]] {
+    let from = past(in document, in SNAPSHOT_ID.as_bytes());
+    let mut daily = ChunkSeq::new[u8]();
+    daily.extend(in document[from..from +% KEY_ID_DIGITS]);
+    let second = with_root_id(in document, in UNUSED_ID.as_bytes(), false);
+    let spare = takes_document(in second.as_slice());
+    check(inout report, spare, in "a root with a second root key", in "refused".as_bytes());
+    let behind = with_root_id(in document, in daily.as_slice(), false);
+    let after = takes_document(in behind.as_slice());
+    check(inout report, !after, in "the daily key as a second root key", in "taken".as_bytes());
+    let ahead = with_root_id(in document, in daily.as_slice(), true);
+    let before = takes_document(in ahead.as_slice());
+    check(inout report, !before, in "the daily key as a first root key", in "taken".as_bytes());
 }
 
 // The root key signs apart from the registry, which takes only a root that
@@ -111,6 +180,12 @@ fn root_cases(inout report: Report) eff [Ffi[StdFs], Ffi[Crypto]] {
     let online = seed(ONLINE_SEED);
     let same_key = takes_root(in online.as_slice(), in own);
     check(inout report, !same_key, in "the daily key as the root key", in "taken".as_bytes());
+    handle Fail[PublishError] in {
+        shared_root_cases(inout report, in signed_root(in secret.as_slice(), in own).as_slice());
+    } with {
+        return _ => {},
+        raise(_, _) => check(inout report, false, in "a root to share", in "not signed".as_bytes()),
+    };
 }
 
 // The `.vpkg` of the package `name` at `version`; empty when it cannot be
