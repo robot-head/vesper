@@ -4164,8 +4164,15 @@ fn shared_write(
 ) -> bool {
     let ex = ck.ex(place);
     let mut root = place;
-    while ck.ex_kind(root) == E_FIELD {
-        root = ck.ex(root).x;
+    loop {
+        let kind = ck.ex_kind(root);
+        if kind == E_FIELD || kind == E_INDEX {
+            root = ck.ex(root).x;
+        } else if let Option::Some(viewed) = whole_view_base(in ck, root) {
+            root = viewed;
+        } else {
+            break;
+        }
     }
     let target = ck.ex(root);
     if target.kind != E_NAME || target.y != 0 {
@@ -4182,8 +4189,13 @@ fn shared_write(
             break;
         }
         // A scrutinee acquires its loan before the pattern lends it.
-        // The step of a `for p in inout s` loop holds the place for itself.
-        if ck.ex_kind(k) == E_MATCH && ck.ex_x(k) != place && !element_loop(in ck, ck.ex(k)) {
+        // The step of a `for p in inout s` loop holds the place for itself,
+        // as does a `match` on an element view of it (`s[?i] = value`).
+        if ck.ex_kind(k) == E_MATCH
+            && ck.ex_x(k) != place
+            && !views_element_of(in ck, ck.ex_x(k), place)
+            && !element_loop(in ck, ck.ex(k))
+        {
             return false;
         }
     }
@@ -4217,6 +4229,28 @@ fn shared_write(
         use_end: target.end,
     });
     true
+}
+
+// The receiver of the whole view `e` (`xs.as_slice()`), if it is one.
+fn whole_view_base(in ck: Ck, e: u32) -> Option[u32] {
+    let call = ck.ex(e);
+    if call.kind != E_CALL || call.n != 0 || ck.ex_kind(call.x) != E_FIELD {
+        return Option::None;
+    }
+    let callee = ck.ex(call.x);
+    if !is_method(in ck, callee.y, AS_SLICE_METHOD) && !is_method(in ck, callee.y, AS_SLICE_MUT) {
+        return Option::None;
+    }
+    Option::Some(callee.x)
+}
+
+// Whether `scrutinee` is a method call that views an element of `place`.
+fn views_element_of(in ck: Ck, scrutinee: u32, place: u32) -> bool {
+    let call = ck.ex(scrutinee);
+    if call.kind != E_CALL || ck.ex_kind(call.x) != E_FIELD || ck.ex(call.x).x != place {
+        return false;
+    }
+    element_view_call(in ck, call)
 }
 
 // Whether a `for` around `start..end` iterates a place of `root`. Rust
@@ -7521,6 +7555,199 @@ fn affine_findings(
     true
 }
 
+// Whether one of `writes` of the binding `name` covers `mention`: it has its
+// own finding.
+fn written_at(in writes: Slice[Write], name: u32, mention: Ex) -> bool {
+    for i in 0..writes.len() {
+        let Option::Some(wr) = writes.try_get(i) else {
+            continue;
+        };
+        if !wr.assumed && wr.root == name && wr.start <= mention.start && wr.end >= mention.end {
+            return true;
+        }
+    }
+    false
+}
+
+// The E0301 row of the write `wr` of `place`, an element of which the
+// scrutinee `view` lends.
+fn lent_view_finding(in ck: Ck, view: u32, place: u32, wr: Write) -> FailUnwind {
+    let whole = ck.ex(view);
+    FailUnwind {
+        kind: FINDING_MATCH_BORROW,
+        effect: place,
+        start: wr.start,
+        end: wr.end,
+        name: place,
+        binding_start: whole.start,
+        binding_end: whole.end,
+        use_start: whole.start,
+        use_end: whole.end,
+    }
+}
+
+// A read, inside the arms of a `match` on an exclusive element view
+// (`try_get_mut`, `s[?i] = value`), of the sequence the view lends or of a
+// place that holds it: the loan lasts until the `match` ends (E0301). A write
+// there is found with the other writes.
+fn lent_read_findings(inout ck: Ck, in writes: Slice[Write], inout found: ChunkSeq[FailUnwind]) {
+    let mut lent = take_vector[u32](inout ck.work.ids);
+    let mut path = take_vector[u32](inout ck.work.ids);
+    for i in 0..ck.exs.len() {
+        let m = ck.ex(wrapping_u32(i));
+        if m.kind != E_MATCH || element_loop(in ck, m) {
+            continue;
+        }
+        let call = ck.ex(m.x);
+        if call.kind != E_CALL || ck.ex_kind(call.x) != E_FIELD {
+            continue;
+        }
+        let callee = ck.ex(call.x);
+        if !is_method(in ck, callee.y, "try_get_mut")
+            && !is_method(in ck, callee.y, CHECKED_INDEX_MUT)
+            || !element_view_call(in ck, call)
+        {
+            continue;
+        }
+        lent.clear();
+        let root = field_chain(in ck, callee.x, inout lent);
+        if root == NONE32 {
+            continue;
+        }
+        let name = ck.ex(root).x;
+        let site = ex_site(in ck, root);
+        if site == NONE64 {
+            continue;
+        }
+        // Operands precede the expression that holds them.
+        for j in 0..i {
+            let e = wrapping_u32(j);
+            let mention = ck.ex(e);
+            if mention.kind != E_NAME
+                || mention.x != name
+                || mention.start < m.start
+                || mention.end > m.end
+                || mention.start >= call.start && mention.end <= call.end
+                || ex_site(in ck, e) != site
+                || written_at(in writes, name, mention)
+            {
+                continue;
+            }
+            // The field path that reads it, without a method's name.
+            let mut place = e;
+            while let Option::Some(parent) = id_at(in ck.field_parents, widen_u64(place)) {
+                if call_of_callee(in ck, parent).is_some() {
+                    break;
+                }
+                place = parent;
+            }
+            path.clear();
+            let _ = field_chain(in ck, place, inout path);
+            if !paths_overlap(in lent, in path) {
+                continue;
+            }
+            let at = ck.ex(place);
+            found.push(FailUnwind {
+                kind: FINDING_MATCH_BORROW,
+                effect: callee.x,
+                start: at.start,
+                end: at.end,
+                name: place,
+                binding_start: call.start,
+                binding_end: call.end,
+                use_start: call.start,
+                use_end: call.end,
+            });
+        }
+    }
+    return_vector[u32](inout ck.work.ids, sink lent);
+    return_vector[u32](inout ck.work.ids, sink path);
+}
+
+// The sequence an element of which the place `e` lies in (`xs[i]`,
+// `xs[i].f`), or NONE32.
+fn element_base(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    let mut base = NONE32;
+    for guard in 0..ck.exs.len() {
+        let ex = ck.ex(at);
+        if ex.kind == E_INDEX && ex.y == 0 {
+            base = ex.x;
+        } else if ex.kind != E_FIELD {
+            break;
+        }
+        at = ex.x;
+    }
+    base
+}
+
+// A call that lends a function an element `in` while a later argument writes
+// or moves its sequence: the element is lent until the call returns (E0301).
+// A copy element is read out first.
+fn element_argument_findings(
+    inout ck: Ck,
+    in writes: Slice[Write],
+    inout found: ChunkSeq[FailUnwind],
+) {
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(wrapping_u32(i));
+        if call.kind != E_CALL || ck.ex_kind(call.x) != E_NAME {
+            continue;
+        }
+        let f = fn_index(in ck, ck.ex(call.x).x);
+        if f == NONE32 {
+            continue;
+        }
+        for k in 0..widen_u64(call.n) {
+            let lent = arg_at(in ck, widen_u64(call.a) +% k).expr;
+            let base = element_base(in ck, lent);
+            if base == NONE32 || param_pass(in ck, f, k) != P_IN {
+                continue;
+            }
+            let element = ex_type(in ck, lent);
+            let place = ck.ex(lent);
+            if element == NONE32 || mode_at(in ck, element, place.start) == TyMode::Copy {
+                continue;
+            }
+            let root = place_root(in ck, base);
+            let site = root_site(in ck, base);
+            if root == NONE32 || site == NONE64 {
+                continue;
+            }
+            let (binding_start, binding_end) = binder_span(in ck, root, site);
+            if binding_start == NONE64 {
+                continue;
+            }
+            for later in (k +% 1)..widen_u64(call.n) {
+                let arg = ck.ex(arg_at(in ck, widen_u64(call.a) +% later).expr);
+                for w in 0..writes.len() {
+                    let Option::Some(wr) = writes.try_get(w) else {
+                        continue;
+                    };
+                    if wr.root != root
+                        || wr.start < arg.start
+                        || wr.end > arg.end
+                        || !match_borrows_write(inout ck, base, wr, true)
+                    {
+                        continue;
+                    }
+                    found.push(FailUnwind {
+                        kind: FINDING_NESTED_LOAN,
+                        effect: NONE32,
+                        start: wr.start,
+                        end: wr.end,
+                        name: root,
+                        binding_start,
+                        binding_end,
+                        use_start: place.start,
+                        use_end: place.end,
+                    });
+                }
+            }
+        }
+    }
+}
+
 // Whether the call `call` of a method on a place is an element view of a
 // sequence (`seq/check.rs` `element_view_scrutinee`).
 fn element_view_call(in ck: Ck, call: Ex) -> bool {
@@ -8246,6 +8473,7 @@ pub fn maybe_ownership_error(
                 continue;
             }
             let mut scrutinee = m.x;
+            let mut element = false;
             let s = ck.ex(scrutinee);
             if s.kind == E_CALL && ck.ex(s.x).kind == E_FIELD {
                 // A call is no place: only an element view (`xs.try_get(i)`)
@@ -8254,13 +8482,20 @@ pub fn maybe_ownership_error(
                     continue;
                 }
                 scrutinee = ck.ex(s.x).x;
+                element = true;
             }
             if match_borrows_write(inout ck, scrutinee, wr, m.y == MATCH_WRITABLE_FLAG) {
+                if element && !wr.assumed {
+                    found.push(lent_view_finding(in ck, m.x, scrutinee, wr));
+                    break;
+                }
                 declined_expr = here;
                 return OWNERSHIP_MATCH;
             }
         }
     }
+    lent_read_findings(inout ck, in writes.as_slice(), inout found);
+    element_argument_findings(inout ck, in writes.as_slice(), inout found);
     taken.extend(in writes.as_slice());
     if !guard_findings(in ck, in taken, inout found) {
         return OWNERSHIP_MATCH;

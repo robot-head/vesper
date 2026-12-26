@@ -1018,6 +1018,11 @@ fn is_checked_index_mut(in ck: Ck, method: u32) -> bool {
     is_method(in ck, method, CHECKED_INDEX_MUT)
 }
 
+const ELEMENT_VIEW_ARMS: Str = "E1522 the arms of an element view match are 'Some(name)', 'Some(_)', 'None' or '_'";
+const UNVIEWED_GET_MUT: Str = "E1522 'try_get_mut' lends an element only as the scrutinee of a match on a place";
+const COPIED_ELEMENT: Str = "E1522 '$n' copies elements, and '$t' is not copy";
+const DROPPED_ELEMENT: Str = "E1523 '$n' would drop an element of the linear type '$t'";
+
 // `seq::resolve` for a `ChunkSeq` (`seq`) or `Slice` receiver, then
 // `SeqOp::with_arity`.
 fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
@@ -1106,7 +1111,10 @@ pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> 
         // A mutable element view or view of the whole place takes an `inout`
         // pass the reference checker records beside the operation's (`element_view`): not
         // modelled here.
-        if is_method(in ck, method, TRY_GET_MUT) || is_method(in ck, method, AS_SLICE_MUT) {
+        if is_method(in ck, method, TRY_GET_MUT)
+            || is_checked_index_mut(in ck, method)
+            || is_method(in ck, method, AS_SLICE_MUT)
+        {
             return NO_RECEIVER_PASS;
         }
         if seq_mutates(op) || (op.code == SEQ_SET && !seq) {
@@ -1528,7 +1536,7 @@ pub fn element_view_scrutinee(inout ck: Ck, ex: Ex) -> u8 {
     }
     for i in 0..w(ex.n) {
         if !simple_view_arm(in ck, ck.arm(add(w(ex.a), i)).pat) {
-            ck.skip = true;
+            error(inout ck, ELEMENT_VIEW_ARMS, value.start, value.end);
         }
     }
     pass
@@ -1765,9 +1773,13 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         }
         return typed_as(hole);
     }
-    if op.code == OP_NONE || (get_mut && !viewed) {
+    if op.code == OP_NONE {
         ck.skip = true;
         return typed_as(hole);
+    }
+    if get_mut && !viewed {
+        error(inout ck, UNVIEWED_GET_MUT, ex.start, ex.end);
+        return refused_call(inout ck, ex);
     }
     if ex.m != 0 {
         type_arguments_error(inout ck, callee.y, ex.start, ex.end);
@@ -1845,11 +1857,18 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         }
     }
     let updates = seq_mutates(op) || (c == SEQ_SET && !seq);
-    if misuse
-        || (view != NONE32 && updates)
-        || (call_base && (updates || element_view != NO_ELEMENT_VIEW))
-    {
-        // Non-copy bulk operations, linear drops and writes through views.
+    if misuse {
+        // A bulk operation copies elements; an overwrite or removal drops them.
+        let key = if copies && elem_mode != TyMode::Copy {
+            COPIED_ELEMENT
+        } else {
+            DROPPED_ELEMENT
+        };
+        fail(inout ck, key, w(callee.y), w(elem_ty), 0, ex.start, ex.end);
+        return refused_call(inout ck, ex);
+    }
+    if (view != NONE32 && updates) || (call_base && (updates || element_view != NO_ELEMENT_VIEW)) {
+        // Writes through views.
         ck.skip = true;
         return typed_as(hole);
     }
@@ -2240,6 +2259,14 @@ fn tuple_index(inout ck: Ck, ex: Ex) -> u32 {
     let checked_result = ty;
     return_vector[u32](inout ck.work.ids, sink elems);
     checked_result
+}
+
+// Types the arguments of a sequence call that was refused.
+fn refused_call(inout ck: Ck, ex: Ex) -> Typed {
+    for i in 0..w(ex.n) {
+        let _ = expr(inout ck, actual_arg(in ck, ex, i).expr);
+    }
+    typed_as(ck.ctx.types.infer)
 }
 
 fn noncopy_read(inout ck: Ck, elem_ty: u32, ex: Ex) {
