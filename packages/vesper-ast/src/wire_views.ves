@@ -40,8 +40,15 @@ const METHOD_SEPARATOR: Str = "::";
 
 // The error a projection returns, and its declaration.
 const ERROR_NAME: Str = "WireLayoutError";
-const ERROR_DECL_HEAD: Str = "enum WireLayoutError";
 pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n    ConstMismatch { offset: u64 },\n}\n";
+
+// The word that declares a type, and the prefix that lets a field be spelled
+// like a keyword.
+const ENUM_WORD: Str = "enum";
+const RAW_PREFIX: Str = "r#";
+const UNDERSCORE: u8 = 95;
+const LOWER_FIRST: u8 = 97;
+const LOWER_LAST: u8 = 122;
 
 // What separates the words of a call that asks for a projection.
 const DOT: u8 = 46;
@@ -106,10 +113,8 @@ pub fn calls_wire_view(in source: Slice[u8]) -> bool {
 // Whether `method` and then `open` follow `at`.
 fn calls_at(in source: Slice[u8], at: u64, in method: Slice[u8], open: u8) -> bool {
     let start = skip_trivia(in source, at);
-    for i in 0..method.len() {
-        if source.try_get(start +% i) != method.try_get(i) {
-            return false;
-        }
+    if !spelled_at(in source, start, in method) {
+        return false;
     }
     let next = skip_trivia(in source, start +% method.len());
     source.try_get(next) == Option::Some(open)
@@ -183,9 +188,48 @@ fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
 }
 
 // Whether `source` declares the error itself: the program keeps its own type,
-// and has no projections.
+// and has no projections. Whitespace and comments may separate `enum` from the
+// name.
 pub fn declares_wire_view_error(in source: Slice[u8]) -> bool {
-    contains(in source, in ERROR_DECL_HEAD.as_bytes())
+    let after_enum = ENUM_WORD.as_bytes().len();
+    for at in 0..source.len() {
+        if at != 0 && is_word_byte(in source, at -% 1) {
+            continue;
+        }
+        if !spelled_at(in source, at, in ENUM_WORD.as_bytes()) {
+            continue;
+        }
+        let name = skip_trivia(in source, at +% after_enum);
+        let end = name +% ERROR_NAME.as_bytes().len();
+        if name != at +% after_enum
+            && spelled_at(in source, name, in ERROR_NAME.as_bytes())
+            && !is_word_byte(in source, end)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `word` is spelled at `at`.
+fn spelled_at(in source: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
+    for i in 0..word.len() {
+        if source.try_get(at +% i) != word.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the byte at `at` is part of a name.
+fn is_word_byte(in source: Slice[u8], at: u64) -> bool {
+    let Option::Some(b) = source.try_get(at) else {
+        return false;
+    };
+    (b >= LOWER_FIRST && b <= LOWER_LAST)
+        || (b >= UPPER_FIRST && b <= UPPER_LAST)
+        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+        || b == UNDERSCORE
 }
 
 // The error and the decoders the projections `source` asks for need, written
@@ -447,6 +491,8 @@ fn push_value_field(
     field: FieldNode,
     inout at: Offset,
 ) -> bool {
+    // Every field is spelled raw, as one may be named like a keyword.
+    body.fields.push_str(in RAW_PREFIX);
     push_name(inout body.fields, in a, field.name);
     body.fields.push_str(in ": ");
     let start = offset_text(in at);
@@ -493,6 +539,7 @@ fn push_const_field(
         body.consts.push_str(in "        ");
         body.consts.push_str(in READ_VALUE);
         body.consts.push_str(in ".");
+        body.consts.push_str(in RAW_PREFIX);
         push_name(inout body.consts, in a, field.name);
         body.consts.push_str(in " = ");
         body.consts.push_str(in read.as_str());
