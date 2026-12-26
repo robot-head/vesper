@@ -12,6 +12,7 @@ use self::world::{
     EffectRow,
     Field,
     Generic,
+    OPEN_WORDS,
     SentinelRow,
     SpanRow,
     Variant,
@@ -38,6 +39,8 @@ const WIDE_LITERAL_KIND: u64 = 6;
 const WORLD_BOX_ACTIVE: u64 = 1;
 const WORLD_SENTINELS: u64 = 2;
 const WORLD_PAIR_CARRIERS: u64 = 4;
+// Public for @vesper/check-world, which writes the same section.
+pub const WORLD_OPEN_ENUMS: u64 = 8;
 
 pub struct Reader {
     pos: u64,
@@ -336,6 +339,14 @@ fn read_world(
     read_spans(inout pos, in bytes, inout world.expr_types, in tmap, true);
     read_spans(inout pos, in bytes, inout world.partial_ops, in tmap, false);
     read_spans(inout pos, in bytes, inout world.overflow_ops, in tmap, false);
+    if (flags & WORLD_OPEN_ENUMS) != 0 {
+        let triples = next_word(inout pos, in bytes);
+        for _ in 0..triples {
+            world.open_enums.push(sym(in nmap, next_word(inout pos, in bytes)));
+            world.open_enums.push(n32(next_word(inout pos, in bytes)));
+            world.open_enums.push(n32(next_word(inout pos, in bytes)));
+        }
+    }
     world.index_constructors();
 }
 
@@ -559,7 +570,12 @@ pub fn extend_ctx(inout reader: Reader, in bytes: Slice[u8], inout ctx: Ctx) {
 // type-id order (@vesper/place-ir's `put_names` and `put_types`), so a
 // symbol or type id is written as it is.
 pub fn put_world(in world: World, inout o: ChunkSeq[u64]) {
-    put_world_declarations(in world, inout o);
+    let open_flag: u64 = if world.open_enums.is_empty() {
+        0
+    } else {
+        WORLD_OPEN_ENUMS
+    };
+    put_declarations(in world, open_flag, inout o);
     o.push(world.expr_types.len());
     for i in 0..world.expr_types.len() {
         let row = world.expr_type_span(i);
@@ -569,10 +585,22 @@ pub fn put_world(in world: World, inout o: ChunkSeq[u64]) {
     }
     put_spans(in world.partial_ops.as_slice(), false, inout o);
     put_spans(in world.overflow_ops.as_slice(), false, inout o);
+    // Present only when the flags say so, as `read_world` reads it.
+    if !world.open_enums.is_empty() {
+        o.push(world.open_enums.len() / OPEN_WORDS);
+        for i in 0..world.open_enums.len() {
+            o.push(widen_u64(world.open_enums.try_get(i).unwrap_or(0)));
+        }
+    }
 }
 
-// The shared portion of the world wire, before its three span tables.
+// The shared portion of the world wire, before its three span tables. An input
+// that ends here carries no open enums, which only pattern coverage reads.
 pub fn put_world_declarations(in world: World, inout o: ChunkSeq[u64]) {
+    put_declarations(in world, 0, inout o);
+}
+
+fn put_declarations(in world: World, open_flag: u64, inout o: ChunkSeq[u64]) {
     // Each variant carries its sentinel only when some enum is packed, so
     // other worlds are written as before.
     let sentinels = !world.sentinels.is_empty();
@@ -585,7 +613,7 @@ pub fn put_world_declarations(in world: World, inout o: ChunkSeq[u64]) {
     // Likewise a carrier's words, only when some carrier is two words.
     let pairs = !world.pair_carriers.is_empty();
     let pair_flag: u64 = if pairs { WORLD_PAIR_CARRIERS } else { 0 };
-    o.push(box_flag | sentinel_flag | pair_flag);
+    o.push(box_flag | sentinel_flag | pair_flag | open_flag);
     o.push(world.adts.len());
     for i in 0..world.adts.len() {
         let adt = match world.adts.try_get(i) {

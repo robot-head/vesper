@@ -7,7 +7,7 @@
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types, Vars, substitute};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, u32_at, w};
-use @vesper/check-data::world::{Adt, Field, Variant, World};
+use @vesper/check-data::world::{Adt, Field, NO_SITE, Variant, World};
 use self::relations::item;
 
 const NONE32: u32 = 4294967295;
@@ -50,6 +50,9 @@ pub struct Pats {
     bool_sym: u32,
     // index_syms[i]: the symbol of `i.to_string()`, a tuple field's name.
     index_syms: ChunkSeq[u32],
+    // The source offset of the pattern being checked, which decides whether
+    // an `open enum` is another package's (`World::sealed_at`).
+    pub site: u32,
 }
 
 fn pat_rows_clone(in rows: Slice[Pat]) -> ChunkSeq[Pat] {
@@ -81,6 +84,7 @@ pub fn pats_clone_in_heap(in p: Pats) -> Pats {
         tuple_sym: p.tuple_sym,
         bool_sym: p.bool_sym,
         index_syms: copy_seq[u32](in p.index_syms),
+        site: p.site,
     }
 }
 
@@ -96,6 +100,7 @@ pub fn pats_new(inout names: Names) -> Pats {
         tuple_sym: names.intern(in "tuple".as_bytes()),
         bool_sym: names.intern(in "bool".as_bytes()),
         index_syms: ChunkSeq::new[u32](),
+        site: NO_SITE,
     };
     let no_kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let wild = pats.add(P_WILD, 0, in no_kids, in no_kids);
@@ -182,11 +187,14 @@ fn contains(in seq: ChunkSeq[u32], value: u32) -> bool {
     false
 }
 
-// `check::is_uninhabited`; `seen` holds the ADT names being expanded.
+// `check::is_uninhabited`; `seen` holds the ADT names being expanded. At
+// `site`, another package's open enum may gain a variant with a value, so it
+// is not uninhabited.
 pub fn is_uninhabited(
     inout types: Types,
     in world: World,
     ty: u32,
+    site: u32,
     inout seen: ChunkSeq[u32],
 ) -> bool {
     let node = types.node(ty);
@@ -196,7 +204,7 @@ pub fn is_uninhabited(
     if node.kind == TyKind::Tuple {
         for i in 0..w(node.n) {
             let elem_ty = item(in types, add(w(node.a), i));
-            if is_uninhabited(inout types, in world, elem_ty, inout seen) {
+            if is_uninhabited(inout types, in world, elem_ty, site, inout seen) {
                 return true;
             }
         }
@@ -206,7 +214,7 @@ pub fn is_uninhabited(
         return false;
     }
     let adt_index = world.lookup(node.name);
-    if adt_index == NONE32 {
+    if adt_index == NONE32 || world.sealed_at(node.name, site) {
         return false;
     }
     let adt = world.adt(adt_index);
@@ -225,7 +233,7 @@ pub fn is_uninhabited(
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let field_ty = substitute(inout types, field.ty, in vars);
-            if is_uninhabited(inout types, in world, field_ty, inout seen) {
+            if is_uninhabited(inout types, in world, field_ty, site, inout seen) {
                 any = true;
                 break;
             }
@@ -320,6 +328,7 @@ pub fn matrix_covered(
                 inout types,
                 in world,
                 u32_at(in matrix.types, i),
+                pats.site,
                 inout pats.ancestors,
             ) {
                 return true;
@@ -362,9 +371,12 @@ pub fn matrix_covered(
         ctors.close(pats.false_sym);
     } else if first_node.kind == TyKind::Named {
         let adt_index = world.lookup(first_node.name);
-        // A carrier type has values but no constructor to list: only a
-        // wildcard covers it.
-        if adt_index == NONE32 || world.adt(adt_index).is_carrier() {
+        // A carrier type has values but no constructor to list, and another
+        // package's open enum may gain variants: only a wildcard covers them.
+        if adt_index == NONE32
+            || world.adt(adt_index).is_carrier()
+            || world.sealed_at(first_node.name, pats.site)
+        {
             known = false;
         } else {
             let adt = world.adt(adt_index);
@@ -412,7 +424,7 @@ pub fn matrix_covered(
         }
         // A column without a value leaves nothing to cover.
         pats.ancestors.clear();
-        return is_uninhabited(inout types, in world, first_ty, inout pats.ancestors);
+        return is_uninhabited(inout types, in world, first_ty, pats.site, inout pats.ancestors);
     }
     for ctor_index in 0..ctors.tags.len() {
         let tag = u32_at(in ctors.tags, ctor_index);
