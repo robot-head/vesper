@@ -14,6 +14,7 @@ use @vesper/check-data::types::TyKind;
 use self::enc::{Code, OP_I32_AND, OP_I32_EQZ, OP_SELECT};
 use self::err::{E_F32_OPERATOR, E_F64_OPERATOR, WErr, werr_syms};
 use self::lower::{L, ik_bits, ik_min, ik_signed};
+use self::plan::Cx;
 
 // Consts do not cross modules: src/err.ves, src/lower.ves, src/plan.ves.
 const K_UNSUPPORTED: u8 = 0;
@@ -86,6 +87,29 @@ const OP_F64_REINTERPRET_I64: u8 = 191;
 const OP_I64_XOR: u8 = 133;
 // The binary32 sign bit, in the low half of the word.
 const F32_SIGN_BIT: u64 = 2147483648;
+const OP_I64_GT_U: u8 = 86;
+const OP_I64_AND: u8 = 131;
+// The capability whose functions get one NaN bit pattern on every engine.
+const DET_FLOAT: Str = "DetFloat";
+// The canonical quiet NaN, the infinity and the bits below the sign of each
+// float kind.
+const F32_CANONICAL_NAN: u64 = 2143289344;
+const F32_INFINITY: u64 = 2139095040;
+const F32_MAGNITUDE: u64 = 2147483647;
+const F64_CANONICAL_NAN: u64 = 9221120237041090560;
+const F64_INFINITY: u64 = 9218868437227405312;
+const F64_MAGNITUDE: u64 = 9223372036854775807;
+
+// Whether some effect row of the module names `DetFloat`. Its float results
+// are then canonical throughout, as native code and `vesper run` make them.
+pub fn det_float(in ctx: Cx) -> bool {
+    for i in 0..ctx.types.effs_len() {
+        if ctx.names.spells(ctx.types.effect_at(i).name, in DET_FLOAT.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
 
 fn signed_word(scalar: u8) -> bool {
     scalar == SC_I64 || scalar == SC_I32 || scalar == SC_I16 || scalar == SC_I8
@@ -108,6 +132,43 @@ pub fn f32_eq_code(inout code.{bytes, count}: Code, lhs: u32, rhs: u32) {
 }
 
 impl L {
+    // Wasm leaves the bits of a NaN result to the engine. Make a NaN in the
+    // float word `word` the canonical one, as a `DetFloat` module requires.
+    pub fn canonical_result(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count},
+        word: u32,
+        scalar: u8,
+    ) {
+        let f32 = scalar == SC_F32;
+        self.cur_fn.code.u64_const(
+            if f32 {
+                F32_CANONICAL_NAN
+            } else {
+                F64_CANONICAL_NAN
+            }
+        );
+        self.cur_fn.code.get(word);
+        self.cur_fn.code.get(word);
+        self.cur_fn.code.u64_const(if f32 { F32_MAGNITUDE } else { F64_MAGNITUDE });
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.u64_const(if f32 { F32_INFINITY } else { F64_INFINITY });
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.op(OP_SELECT);
+        self.cur_fn.code.set(word);
+    }
+
+    // `canonical_result` of the float word on the stack, as a `DetFloat` module
+    // requires.
+    fn canonical_top(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count},
+        scalar: u8,
+    ) {
+        let word = self.local();
+        self.cur_fn.code.set(word);
+        self.canonical_result(word, scalar);
+        self.cur_fn.code.get(word);
+    }
+
     // Whether `ty` is `f32`.
     pub fn is_f32_ty(inout self.{ctx.types, ctx.syms.f32_}, ty: u32) -> bool {
         let d = self.ctx.default_ty(ty);
@@ -290,6 +351,9 @@ impl L {
         if (from == SC_F32 || from == SC_F64) && self.scalar_of(ty) == from {
             if self.is_op(op_sym, "round") {
                 self.float_round(operand, from);
+                if self.det_float {
+                    self.canonical_top(from);
+                }
                 return true;
             }
             let wasm_op = self.float_unary_op(op_sym, from);
@@ -297,6 +361,10 @@ impl L {
                 self.push_float(operand, from);
                 self.cur_fn.code.op(wasm_op);
                 self.float_word(from);
+                // `abs` only clears the sign: a NaN keeps its payload.
+                if !self.is_op(op_sym, "abs") && self.det_float {
+                    self.canonical_top(from);
+                }
                 return true;
             }
         }
@@ -310,7 +378,12 @@ impl L {
         if self.scalar_of(ty) != to {
             return false;
         }
-        self.push_to_float(operand, from, to)
+        let pushed = self.push_to_float(operand, from, to);
+        // A conversion between the float kinds is arithmetic.
+        if pushed && self.det_float && (from == SC_F32 || from == SC_F64) && from != to {
+            self.canonical_top(to);
+        }
+        pushed
     }
 
     // Push the signed or unsigned saturated machine word before clamping
@@ -455,6 +528,9 @@ impl L {
             self.f32_word();
         }
         self.cur_fn.code.set(result);
+        if !cmp && self.det_float {
+            self.canonical_result(result, SC_F32);
+        }
         result
     }
 
@@ -523,6 +599,9 @@ impl L {
             self.cur_fn.code.op(OP_I64_REINTERPRET_F64);
         }
         self.cur_fn.code.set(result);
+        if !cmp && self.det_float {
+            self.canonical_result(result, SC_F64);
+        }
         result
     }
 }

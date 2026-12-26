@@ -46,7 +46,7 @@ use self::err::{
     werr_scalar,
     werr_syms,
 };
-use self::floats::f32_eq_code;
+use self::floats::{det_float, f32_eq_code};
 use self::fmod::fmod_code;
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::host::{
@@ -953,6 +953,10 @@ pub struct L {
     // type display -> `$release` function + 1
     release_fns: ChunkSeq[u32],
     cur_fn: Em,
+    // Some effect row names `DetFloat`: float results are canonical.
+    det_float: bool,
+    // The module constants kept in globals once evaluated (const_memo.ves).
+    const_memos: ChunkSeq[u32],
 }
 
 pub fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
@@ -1329,6 +1333,8 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     if ctx.facts.threads != 0 {
         threads_import(inout builder);
     }
+    let memos = builder.const_memos(in ctx, in plan);
+    let canonical = det_float(in ctx);
     let alloc = builder.declare(in i64s(1), in i64s(1));
     if ctx.facts.threads != 0 {
         threads_declare(inout builder);
@@ -1407,6 +1413,8 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         module_counts: false,
         release_fns: ChunkSeq::new[u32](),
         cur_fn,
+        det_float: canonical,
+        const_memos: memos,
     }
 }
 
@@ -1470,6 +1478,8 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         module_counts: src.module_counts,
         release_fns: copy_seq[u32](in src.release_fns),
         cur_fn: em_new(plan_inst0(), info0(), false),
+        det_float: src.det_float,
+        const_memos: copy_seq[u32](in src.const_memos),
     }
 }
 
@@ -2984,6 +2994,27 @@ impl L {
         }
         let fi = self.ctx.field_index(shape, 0, u32_at(in segs, last));
         fi != NONE64 && self.ctx.declares_fn_field(shape, 0, fi)
+    }
+
+    // A function value written to a variable takes the handlers the
+    // variable's type labels (`let mut f = || ..; f = named_fn;` keeps the
+    // handler the first closure was made under).
+    fn specialized_write(
+        inout self,
+        root: u32,
+        in segs: ChunkSeq[u32],
+        value: u32,
+        value_ty: u32,
+    ) -> u32 eff [Fail[WErr]] {
+        if self.env_globals.is_empty() {
+            return value;
+        }
+        let ty = self.ctx.default_ty(value_ty);
+        if self.ctx.types.kind(ty) != TyKind::Fn {
+            return value;
+        }
+        let (_, place_ty) = self.read_place(root, in segs);
+        self.bind_evidence(value, place_ty, false)
     }
 
     // A call through a struct field takes the handlers around the call, so a
@@ -5102,7 +5133,15 @@ impl L {
                     };
                     let none = ChunkSeq::new[u32]();
                     let nothing = ChunkSeq::new[bool]();
-                    let block = self.callable(slot, root, in nothing, false, in none);
+                    let unlabelled = ChunkSeq::new[u32]();
+                    let block = self.callable(
+                        slot,
+                        root,
+                        in nothing,
+                        in unlabelled,
+                        false,
+                        in none,
+                    );
                     self.set_value(dest_val, block);
                     return;
                 }
@@ -5163,7 +5202,7 @@ impl L {
                 if self.writes_fn_field(root, in segs) {
                     self.without_evidence(rhs)
                 } else {
-                    rhs
+                    self.specialized_write(root, in segs, rhs, rhs_ty)
                 }
             } else {
                 let base = self.strip_eq(op_sym, 0);
@@ -5597,7 +5636,8 @@ impl L {
                 values.push(self.read_name(alias));
             }
             let visible = self.lexical_evidence();
-            let block = self.callable(slot, function, in visible, true, in values);
+            let labelled = self.labelled_evidence(ty);
+            let block = self.callable(slot, function, in visible, in labelled, true, in values);
             recycle(inout self.cur_fn.work.ids, sink values);
             self.set_value(dest_val, block);
         } else if op == Op::Vector {
@@ -5893,6 +5933,8 @@ impl L {
         slot: u32,
         function: u32,
         in visible: ChunkSeq[bool],
+        // per evidence key, the label global that replaces it, or NONE32
+        in labelled: ChunkSeq[u32],
         has_caps: bool,
         in values: ChunkSeq[u32],
     ) -> u32 {
@@ -5920,6 +5962,19 @@ impl L {
                     self.cur_fn.code.i64_const(0);
                 }
                 self.cur_fn.code.set(scratch);
+                if let Option::Some(label) = labelled.try_get(n) {
+                    if label != NONE32 {
+                        // A label with no handler installed leaves the
+                        // lexical entry.
+                        self.cur_fn.code.global_get(label);
+                        self.cur_fn.code.op(OP_I64_EQZ);
+                        self.cur_fn.code.op(OP_I32_EQZ);
+                        self.cur_fn.code.open(OP_IF);
+                        self.cur_fn.code.global_get(label);
+                        self.cur_fn.code.set(scratch);
+                        self.cur_fn.code.op(OP_END);
+                    }
+                }
                 self.store(evidence, 8 *% n, scratch);
             }
             evidence
@@ -5946,8 +6001,61 @@ impl L {
         block
     }
 
+    // For a closure of function type `ty`: per evidence key, the global of the
+    // label its row binds that key's effect to (`eff [l: E]` performs `E` to
+    // `l`'s handler, not to the innermost one), or NONE32. Of two labels for
+    // one effect the first takes the unqualified operations.
+    fn labelled_evidence(inout self, ty: u32) -> ChunkSeq[u32] {
+        let mut sources = ChunkSeq::new[u32]();
+        let fn_ty = self.ctx.default_ty(ty);
+        let node = self.ctx.types.node(fn_ty);
+        if node.kind != TyKind::Fn {
+            return sources;
+        }
+        let row = self.ctx.types.row(node.r2);
+        let nkeys = self.env_globals.len();
+        for i in 0..w(row.n) {
+            let eff_row = self.ctx.types.effect_at(add(w(row.a), i));
+            if eff_row.label == 0 {
+                continue;
+            }
+            let label = eff_row.label -% 1;
+            if self.has_prefix(label, "$latent:") {
+                continue;
+            }
+            let label_key = prefixed_key(inout self.ctx, true, label);
+            let global = self.env_global(label_key);
+            if global == NONE32 {
+                continue;
+            }
+            let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
+            let mut args = checkout(inout self.cur_fn.work.ids);
+            for k in 0..w(eff_row.n) {
+                let arg = u32_at(in self.ctx.types.items, add(w(eff_row.a), k));
+                args.push(self.subst(arg));
+            }
+            let exact = instance_key(inout self.ctx, eff_row.name, in args);
+            recycle(inout self.cur_fn.work.ids, sink args);
+            for n in 0..nkeys {
+                if sources.len() <= n {
+                    sources.push(NONE32);
+                }
+                let key = u32_at(in self.env_keys, n);
+                if (key == eff_key || (exact != NONE32 && key == exact))
+                    && u32_at(in sources, n) == NONE32
+                {
+                    let ok = sources.try_set(n, global);
+                }
+            }
+        }
+        sources
+    }
+
     // `bind_evidence` with no evidence keys installed: the callable as is.
-    fn bind_evidence(inout self, callee_val: u32, ty: u32) -> u32 {
+    // `ambient` also takes the handlers in scope for the row's unlabelled
+    // effects, as a value passed to a call does; a value written to a
+    // variable takes only those its type labels.
+    fn bind_evidence(inout self, callee_val: u32, ty: u32, ambient: bool) -> u32 {
         let fn_ty = self.ctx.default_ty(ty);
         let node = self.ctx.types.node(fn_ty);
         if node.kind != TyKind::Fn {
@@ -5959,16 +6067,19 @@ impl L {
         let mut first = checkout(inout self.cur_fn.work.ids);
         let mut fallback = checkout(inout self.cur_fn.work.ids);
         let mut has = checkout(inout self.cur_fn.work.flags);
+        // claimed[n]: an earlier labelled instance binds the key.
+        let mut claimed = checkout(inout self.cur_fn.work.flags);
         for n in 0..nkeys {
             first.push(NONE32);
             fallback.push(NONE32);
             has.push(false);
+            claimed.push(false);
         }
         let row = self.ctx.types.row(node.r2);
         // The value takes only the handlers in scope where it is passed on:
         // one that is only on the call stack is left to the call.
         let visible = self.lexical_evidence();
-        if row.tail != 0 {
+        if ambient && row.tail != 0 {
             for n in 0..nkeys {
                 if let Option::Some(false) = visible.try_get(n) {
                     continue;
@@ -6004,6 +6115,9 @@ impl L {
             };
             let exact = instance_key(inout self.ctx, eff_row.name, in args);
             recycle(inout self.cur_fn.work.ids, sink args);
+            if !ambient && label == NONE32 {
+                continue;
+            }
             let (src_exact, src_fallback) = if label != NONE32 {
                 let label_key = prefixed_key(inout self.ctx, true, label);
                 (self.env_global(label_key), NONE32)
@@ -6024,6 +6138,9 @@ impl L {
                 if let Option::Some(false) = visible.try_get(n) {
                     continue;
                 }
+                if let Option::Some(true) = claimed.try_get(n) {
+                    continue;
+                }
                 let key = u32_at(in self.env_keys, n);
                 if key == eff_key
                     || (exact != NONE32 && key == exact)
@@ -6032,6 +6149,7 @@ impl L {
                     let ok1 = first.try_set(n, src_exact);
                     let ok2 = fallback.try_set(n, src_fallback);
                     let ok3 = has.try_set(n, true);
+                    let ok4 = claimed.try_set(n, label != NONE32);
                 }
             }
         }
@@ -6047,6 +6165,7 @@ impl L {
             }
         }
         if !any {
+            recycle(inout self.cur_fn.work.flags, sink claimed);
             recycle(inout self.cur_fn.work.flags, sink has);
             recycle(inout self.cur_fn.work.ids, sink fallback);
             recycle(inout self.cur_fn.work.ids, sink first);
@@ -6099,6 +6218,7 @@ impl L {
             }
             self.store(evidence, 8 *% n, scratch);
         }
+        recycle(inout self.cur_fn.work.flags, sink claimed);
         recycle(inout self.cur_fn.work.flags, sink has);
         recycle(inout self.cur_fn.work.ids, sink fallback);
         recycle(inout self.cur_fn.work.ids, sink first);
@@ -6269,7 +6389,7 @@ impl L {
                     } else {
                         arg_val
                     };
-                    r#out.push(self.bind_evidence(val, param_ty));
+                    r#out.push(self.bind_evidence(val, param_ty, true));
                 } else {
                     r#out.push(arg_val);
                 }
@@ -6468,7 +6588,12 @@ impl L {
             if key == NONE32 {
                 Fail::raise(werr_syms(K_INVALID, 0, 220, self.cur_fn.inst.base, callee));
             }
-            self.direct_call(dest_val, key, inc(operands));
+            let memo = self.const_memo(key);
+            if memo < self.const_memos.len() {
+                self.memo_call(memo, instr.ty, dest_val, inc(operands));
+            } else {
+                self.direct_call(dest_val, key, inc(operands));
+            }
             return;
         }
         if self.host.i_clock != NONE32
@@ -6910,7 +7035,7 @@ impl L {
         (NONE32, NONE32)
     }
 
-    fn direct_call(inout self, dest_val: u64, callee: u32, args_at: u64) eff [Fail[WErr]] {
+    pub fn direct_call(inout self, dest_val: u64, callee: u32, args_at: u64) eff [Fail[WErr]] {
         let (passes, tys) = self.params_of(callee);
         let mut cells = ChunkSeq::new[Cell]();
         let vals = self.call_args(args_at, in passes, in tys, inout cells);
@@ -7054,10 +7179,12 @@ impl L {
 
     // `bind_row_labels`: rebinds the keys of the callee's labelled row
     // instances to the caller's handlers for the call; returns the saved
-    // (global, local) pairs to restore after it.
+    // (global, local) pairs to restore after it. A key two rows bind takes
+    // the handler of the first labelled one, as in `vesper run`.
     fn bind_row_labels(inout self, callee: u32) -> ChunkSeq[u32] eff [Fail[WErr]] {
         let bindings = self.row_label_bindings(callee, true);
         let mut sets = checkout(inout self.cur_fn.work.ids);
+        let mut unlabelled = checkout(inout self.cur_fn.work.ids);
         for i in 0..bindings.labels.len() {
             let label = u32_at(in bindings.labels, i);
             if label != NONE32 && !self.plan.has_label(self.cur_fn.inst, label) {
@@ -7071,10 +7198,20 @@ impl L {
             self.cur_fn.code.global_get(source);
             self.cur_fn.code.set(val_local);
             for k in 0..u64_at(in bindings.tn, i) {
-                sets.push(u32_at(in bindings.targets, add(u64_at(in bindings.t0, i), k)));
-                sets.push(val_local);
+                let target = u32_at(in bindings.targets, add(u64_at(in bindings.t0, i), k));
+                if label != NONE32 {
+                    sets.push(target);
+                    sets.push(val_local);
+                } else {
+                    unlabelled.push(target);
+                    unlabelled.push(val_local);
+                }
             }
         }
+        for i in 0..unlabelled.len() {
+            sets.push(u32_at(in unlabelled, i));
+        }
+        recycle(inout self.cur_fn.work.ids, sink unlabelled);
         let mut saved = ChunkSeq::new[u32]();
         let mut k: u64 = 0;
         loop {
@@ -7100,9 +7237,9 @@ impl L {
                 self.cur_fn.code.set(old);
                 saved.push(global);
                 saved.push(old);
+                self.cur_fn.code.get(val_local);
+                self.cur_fn.code.global_set(global);
             }
-            self.cur_fn.code.get(val_local);
-            self.cur_fn.code.global_set(global);
             k = add(k, 2);
         }
         recycle(inout self.cur_fn.work.ids, sink sets);
