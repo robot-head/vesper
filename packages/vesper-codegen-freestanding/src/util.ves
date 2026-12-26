@@ -19,6 +19,9 @@ pub fn align_up(value: u64, align: u64) -> u64 {
     if align <= 1 {
         return value;
     }
+    if (align & (align -% 1)) == 0 {
+        return (value +% (align -% 1)) & (0 -% align);
+    }
     let quotient = if value % align != 0 {
         (value / align) +% 1
     } else {
@@ -28,7 +31,10 @@ pub fn align_up(value: u64, align: u64) -> u64 {
 }
 
 pub fn rd8(in bytes: Slice[u8], at: u64) -> u8 {
-    bytes.try_get(at).unwrap_or(0)
+    match bytes.try_get(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
 }
 
 pub fn rd16(in bytes: Slice[u8], at: u64) -> Option[u16] {
@@ -74,7 +80,10 @@ pub fn put64(inout r#out: ChunkSeq[u8], at: u64, value: u64) {
 }
 
 pub fn get32(in r#out: ChunkSeq[u8], at: u64) -> u32 {
-    r#out.try_read_u32_le(at).unwrap_or(0)
+    match r#out.try_read_u32_le(at) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
 }
 
 pub fn push_bytes(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
@@ -201,15 +210,57 @@ pub fn text_eq(in bytes: Slice[u8], at: u64, n: u64, in text: Str) -> bool {
     n == text_bytes.len() && bytes_eq(in bytes, at, in text_bytes, 0, n)
 }
 
+const HASH_SEED: u64 = 0xcbf29ce484222325;
+const HASH_PRIME: u64 = 0x100000001b3;
+const HASH_WORD_BYTES: u64 = 8;
+const HASH_HALF_WORD_BYTES: u64 = 4;
+const HASH_MIX_K: u64 = 0x9e3779b97f4a7c15;
+const HASH_MIX_SHIFT: u32 = 33;
+
 // FNV-1a over `bytes`: symbol-name hashes for the linker's lookups.
 pub fn fnv(in bytes: Slice[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut hash: u64 = HASH_SEED;
     for i in 0..bytes.len() {
         let byte = match bytes.try_get(i) {
             Option::Some(v) => widen_u64(v),
             Option::None => 0,
         };
-        hash = (hash ^ byte) *% 0x100000001b3;
+        hash = (hash ^ byte) *% HASH_PRIME;
+    }
+    hash
+}
+
+// Word-at-a-time SplitMix-style hash for internal linker lookup tables.
+pub fn hash_bytes(in bytes: Slice[u8]) -> u64 {
+    let len = bytes.len();
+    let mut hash: u64 = HASH_SEED ^ len;
+    let mut i: u64 = 0;
+    while (i +% HASH_WORD_BYTES) <= len {
+        let word = match bytes.try_read_u64_le(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        hash = (hash ^ word) *% HASH_MIX_K;
+        hash = hash ^ (hash >> HASH_MIX_SHIFT);
+        i = i +% HASH_WORD_BYTES;
+    }
+    if (i +% HASH_HALF_WORD_BYTES) <= len {
+        let word = match bytes.try_read_u32_le(i) {
+            Option::Some(v) => widen_u64(v),
+            Option::None => 0,
+        };
+        hash = (hash ^ word) *% HASH_MIX_K;
+        hash = hash ^ (hash >> HASH_MIX_SHIFT);
+        i = i +% HASH_HALF_WORD_BYTES;
+    }
+    while i < len {
+        let byte = match bytes.try_get(i) {
+            Option::Some(v) => widen_u64(v),
+            Option::None => 0,
+        };
+        hash = (hash ^ byte) *% HASH_MIX_K;
+        hash = hash ^ (hash >> HASH_MIX_SHIFT);
+        i = i +% 1;
     }
     hash
 }

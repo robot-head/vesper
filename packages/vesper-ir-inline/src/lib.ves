@@ -415,6 +415,8 @@ pub struct Prog {
     // callee symbol -> linked list of instances (NONE32-terminated)
     instance_head: ChunkSeq[u32],
     instance_next: ChunkSeq[u32],
+    // function index -> cached value_bound + 1 (0: uncomputed)
+    val_bounds: ChunkSeq[u64],
 }
 
 fn no_fun() -> Fun {
@@ -1084,6 +1086,7 @@ pub fn read_input(in bytes: Slice[u8]) -> Prog {
         input_index: ChunkSeq::new[u32](),
         instance_head: ChunkSeq::new[u32](),
         instance_next: ChunkSeq::new[u32](),
+        val_bounds: ChunkSeq::new[u64](),
     };
     prog.input_index.resize(prog.names.len(), NONE32);
     for i in 0..symbols.len() {
@@ -2642,6 +2645,20 @@ fn value_bound(in prog: Prog, func: Fun) -> u64 {
     if any { inc(top) } else { 0 }
 }
 
+fn cached_value_bound(inout prog: Prog, fun_index: u32) -> u64 {
+    let fi = w(fun_index);
+    if prog.val_bounds.len() <= fi {
+        prog.val_bounds.resize(prog.funs.len(), 0);
+    }
+    let stored = u64_at(in prog.val_bounds, fi);
+    if stored != 0 {
+        return stored -% 1;
+    }
+    let bound = value_bound(in prog, prog.fun(fun_index));
+    let _ok = prog.val_bounds.try_set(fi, inc(bound));
+    bound
+}
+
 // The seeds of a fold: the caller's constants passed by value to stable
 // locals, by parameter name (`seeds`, filtered by `stable_locals`).
 fn fold_seeds(
@@ -2654,27 +2671,47 @@ fn fold_seeds(
     let caller = prog.fun(caller_index);
     let func = prog.fun(target.fun_index);
     let mut kept = assoc_new();
-    // defs of the wanted values, last definition wins
+    if stable.is_empty() {
+        return kept;
+    }
+    // Filter by stable locals before allocating defs or scanning caller.
+    let mut wanted_count: u64 = 0;
+    let mut min_v: u64 = MAX64;
+    let mut max_v: u64 = 0;
     let mut defs = map_new(16);
     for k in 0..w(func.param_count) {
-        if !bindings.is_place(k) {
-            defs.set(w(u32_at(in bindings.arg_values, k)), NONE32);
+        if !bindings.is_place(k) && contains32(in stable, prog.param(func, k).name) {
+            let av = w(u32_at(in bindings.arg_values, k));
+            defs.set(av, NONE32);
+            if av < min_v {
+                min_v = av;
+            }
+            if av > max_v {
+                max_v = av;
+            }
+            wanted_count = inc(wanted_count);
         }
+    }
+    if wanted_count == 0 {
+        return kept;
     }
     for block in 0..w(caller.block_count) {
         let block_row = prog.block(caller, block);
         for k in 0..w(block_row.inst_count) {
             let id = prog.id(add(w(block_row.inst_start), k));
             let dest = w(prog.inst(id).dest);
-            if defs_has(in defs, dest) {
+            if dest >= min_v && dest <= max_v && defs_has(in defs, dest) {
                 defs.set(dest, id);
             }
         }
     }
     let caller_target = Tgt { fun_index: caller_index, instance: NONE32 };
-    let mut seeds = assoc_new();
     for k in 0..w(func.param_count) {
         if bindings.is_place(k) {
+            continue;
+        }
+        let pname = prog.param(func, k).name;
+        if !contains32(in stable, pname) {
             continue;
         }
         let id = defs.get(w(u32_at(in bindings.arg_values, k)));
@@ -2683,13 +2720,7 @@ fn fold_seeds(
         }
         let known = constant(inout prog, caller_target, prog.inst(id));
         if known.kind != 0 {
-            seeds.set(prog.param(func, k).name, known);
-        }
-    }
-    for j in 0..seeds.keys.len() {
-        let name = u32_at(in seeds.keys, j);
-        if contains32(in stable, name) {
-            kept.set(name, kn_at(in seeds.values.as_slice(), j));
+            kept.set(pname, known);
         }
     }
     kept
@@ -3002,7 +3033,7 @@ fn fold(
     if kept.keys.is_empty() {
         return folded_none(block_count);
     }
-    let value_count = value_bound(in prog, func);
+    let value_count = cached_value_bound(inout prog, target.fun_index);
     let mut params: ChunkSeq[Kn] = ChunkSeq::new[Kn]();
     params.resize(value_count, unknown());
     let mut prev = fold_round(inout scratch, inout prog, target, in kept, in params);
@@ -3176,50 +3207,56 @@ fn pure_head(
     in pure_block: ChunkSeq[u8],
 ) -> ChunkSeq[u8] {
     let n = w(func.block_count);
-    // Each folded edge, as parallel `pred_from -> pred_to` lists.
+    let mut head = zeros8(n);
+    if n == 0 || u8_at(in folded.live, 0) == 0 || u8_at(in pure_block, 0) == 0 {
+        return head;
+    }
+    // Build CSR outgoing edges and in-degrees in one pass over live blocks.
+    let mut succ_start: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](inc(n));
+    succ_start.resize(inc(n), 0);
     scratch.pred_from.clear();
     scratch.pred_to.clear();
     scratch.succ.clear();
+    let mut in_deg: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    in_deg.resize(n, 0);
     for block in 0..n {
+        set_u32(inout succ_start, block, n32(scratch.pred_to.len()));
         if u8_at(in folded.live, block) == 0 {
             continue;
         }
         folded_successors(in prog, func, in folded, block, inout scratch.succ);
         for k in 0..scratch.succ.len() {
-            scratch.pred_from.push(n32(block));
-            scratch.pred_to.push(u32_at(in scratch.succ, k));
+            let target = u32_at(in scratch.succ, k);
+            scratch.pred_to.push(target);
+            if w(target) < n {
+                set_u32(inout in_deg, w(target), inc32(u32_at(in in_deg, w(target))));
+            }
         }
     }
-    let mut head = zeros8(n);
-    if u8_at(in pure_block, 0) != 0 && u8_at(in folded.live, 0) != 0 {
-        set_u8(inout head, 0, 1);
-    }
-    let mut changed = true;
+    set_u32(inout succ_start, n, n32(scratch.pred_to.len()));
+    // Kahn worklist: block 0 starts in head; a block enters once all live predecessors are in head.
+    scratch.pred_from.push(0);
+    set_u8(inout head, 0, 1);
+    let mut cursor: u64 = 0;
     loop {
-        if !changed {
+        if cursor >= scratch.pred_from.len() {
             break;
         }
-        changed = false;
-        for block in 1..n {
-            if u8_at(in head, block) != 0
-                || u8_at(in folded.live, block) == 0
-                || u8_at(in pure_block, block) == 0
-            {
+        let b = w(u32_at(in scratch.pred_from, cursor));
+        cursor = inc(cursor);
+        let lo = w(u32_at(in succ_start, b));
+        let hi = w(u32_at(in succ_start, inc(b)));
+        for edge in lo..hi {
+            let target = u32_at(in scratch.pred_to, edge);
+            let ti = w(target);
+            if ti == 0 || ti >= n || u8_at(in head, ti) != 0 {
                 continue;
             }
-            let mut any = false;
-            let mut all = true;
-            for edge in 0..scratch.pred_to.len() {
-                if w(u32_at(in scratch.pred_to, edge)) == block {
-                    any = true;
-                    if u8_at(in head, w(u32_at(in scratch.pred_from, edge))) == 0 {
-                        all = false;
-                    }
-                }
-            }
-            if any && all {
-                set_u8(inout head, block, 1);
-                changed = true;
+            let rem = u32_at(in in_deg, ti) -% 1;
+            set_u32(inout in_deg, ti, rem);
+            if rem == 0 && u8_at(in folded.live, ti) != 0 && u8_at(in pure_block, ti) != 0 {
+                set_u8(inout head, ti, 1);
+                scratch.pred_from.push(target);
             }
         }
     }
@@ -3637,8 +3674,8 @@ fn splice(
     in split_plan: Split,
 ) -> u64 {
     let callee = prog.fun(callee_target.fun_index);
-    let next_value = value_bound(in prog, prog.fun(caller_index));
-    let callee_values = value_bound(in prog, callee);
+    let next_value = cached_value_bound(inout prog, caller_index);
+    let callee_values = cached_value_bound(inout prog, callee_target.fun_index);
     let continuation = w(prog.fun(caller_index).block_count);
     let first = inc(continuation);
     let mut renaming = Rename {
@@ -3897,6 +3934,11 @@ fn splice(
         let id = new_block(inout prog, in empty, in scratch.inst_ids, T_JUMP, term_at);
         push_block(inout prog, caller_index, id);
     }
+    let new_bound = if split_plan.found { inc(fresh) } else { fresh };
+    if prog.val_bounds.len() <= w(caller_index) {
+        prog.val_bounds.resize(prog.funs.len(), 0);
+    }
+    let _ok = prog.val_bounds.try_set(w(caller_index), inc(new_bound));
     first
 }
 
@@ -4778,6 +4820,7 @@ impl Prog {
             input_index: dup[u32](in self.input_index),
             instance_head: ChunkSeq::new[u32](),
             instance_next: ChunkSeq::new[u32](),
+            val_bounds: ChunkSeq::new[u64](),
         };
         index_instances(inout kept_prog);
         kept_prog
@@ -5366,7 +5409,23 @@ fn put_term_words(in prog: Prog, inout r#out: ChunkSeq[u64], block_row: Blk) {
     }
 }
 
+const OUT_WORDS_PER_INST: u64 = 14;
+const OUT_WORDS_PER_BLOCK: u64 = 6;
+const OUT_WORDS_PER_NAME: u64 = 4;
+const OUT_BASE_WORDS: u64 = 256;
+
 fn put_program_words(in prog: Prog, inout r#out: ChunkSeq[u64]) {
+    let est = add(
+        prog.insts.len() *% OUT_WORDS_PER_INST,
+        add(
+            prog.ops.len(),
+            add(
+                prog.block_rows.len() *% OUT_WORDS_PER_BLOCK,
+                add(prog.names.len() *% OUT_WORDS_PER_NAME, OUT_BASE_WORDS),
+            ),
+        ),
+    );
+    r#out.reserve(est);
     // The name table first: every symbol's bytes, packed.
     let name_count = prog.names.len();
     r#out.push(name_count);

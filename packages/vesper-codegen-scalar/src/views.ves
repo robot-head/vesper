@@ -2,15 +2,41 @@
 // graph reads once at entry, and the sequence fields of its `in` struct
 // parameters, as the request words `NativeCodegen::entry_views` makes.
 
+use @vesper/bounds-hoist::encode::{TypeCache, TypeSymbols, type_cache};
+use @vesper/bounds-hoist::fun::{Fun, fun_empty};
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, VIEW_STEPS_MASK, VIEW_STEPS_SHIFT};
-use @vesper/bounds-hoist::pass::entry_views;
+use @vesper/bounds-hoist::pass::{entry_views, entry_views_cached, entry_views_cached_into};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{Types, default_type};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use @vesper/check-layout::{L_PRODUCT, layout_of, layouts_new};
+use @vesper/check-data::util::{WorkVectors, stage2_heap_mark, stage2_heap_reset, work_vectors};
+use @vesper/check-layout::{L_PRODUCT, Layouts, layout_of, layouts_new};
 use @vesper/place-ir::Program;
 use @vesper/place-ir::codes::Op;
+
+pub struct ViewCache {
+    tc: TypeCache,
+    f: Fun,
+    work: WorkVectors,
+    rows: ChunkSeq[u64],
+    ls: Layouts,
+}
+
+pub fn view_cache_new(in c: Ctx) -> ViewCache {
+    ViewCache {
+        tc: type_cache(in c.names, in c.types),
+        f: fun_empty(),
+        work: work_vectors(),
+        rows: ChunkSeq::new[u64](),
+        ls: layouts_new(),
+    }
+}
+
+impl ViewCache {
+    pub fn prepare(inout self.{tc.flags, tc.pool_classes, tc.sym_map}, in c: Ctx, in p: Program) {
+        self.tc.prepare(c.types.size(), c.names.len(), p.pool.len());
+    }
+}
 
 // The set flag in `entry_views`' first answer word.
 const SET: u64 = 1;
@@ -83,6 +109,9 @@ fn has_sequence(in p: Program, fi: u64) -> bool {
 // unless it added a type: the table's records then sit above the mark.
 fn entry_views_kept(in p: Program, inout t: Types, in names: Names, fi: u64) -> ChunkSeq[u64] {
     let from = stage2_heap_mark();
+    if from == NO_HEAP_MARK {
+        return entry_views(in p, inout t, in names, fi);
+    }
     let before = t.growth_mark();
     let rows = entry_views(in p, inout t, in names, fi);
     if t.growth_mark() != before {
@@ -91,7 +120,7 @@ fn entry_views_kept(in p: Program, inout t: Types, in names: Names, fi: u64) -> 
     let top = stage2_heap_mark();
     let high = copy_words(in rows);
     let need = stage2_heap_mark() -% top;
-    if from == NO_HEAP_MARK || top < from || need > (top -% from) {
+    if top < from || need > (top -% from) {
         return high;
     }
     stage2_heap_reset(from);
@@ -107,25 +136,25 @@ fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
 // `stage2_heap_mark` where Stage 2's heap is not in use.
 const NO_HEAP_MARK: u64 = 0;
 
-// `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
-// as the request words that `NativeCodegen::entry_views` makes: the view
-// count, then per view its parameter word (the index, with the field count
-// above `VIEW_STEPS_SHIFT`), read count, the reads' value indexes and its
-// fields' byte offsets; a receiver a loop's preheader reads (#3132) is
-// its flags with its root's name symbol, then the same
-// words and its preheader block. `HOIST_NONE`, or why a header hoist is not such a
-// view (a bounds-hoist `HOIST_*` reason or `VIEW_UNMAPPED`).
-pub fn graph_views(
+fn graph_views_from_rows(
     inout c.{names, types, world}: Ctx,
     in p: Program,
     fi: u64,
+    in rows: ChunkSeq[u64],
     inout r#out: ChunkSeq[u64],
 ) -> u64 {
-    if !has_sequence(in p, fi) {
-        r#out.push(0);
-        return HOIST_NONE;
-    }
-    let rows = entry_views_kept(in p, inout c.types, in c.names, fi);
+    let mut ls = layouts_new();
+    graph_views_from_rows_with(inout c, inout ls, in p, fi, in rows, inout r#out)
+}
+
+fn graph_views_from_rows_with(
+    inout c.{names, types, world}: Ctx,
+    inout ls: Layouts,
+    in p: Program,
+    fi: u64,
+    in rows: ChunkSeq[u64],
+    inout r#out: ChunkSeq[u64],
+) -> u64 {
     if at64(in rows.as_slice(), 0) != SET {
         return at64(in rows.as_slice(), VIEWS_WHY_AT);
     }
@@ -176,7 +205,7 @@ pub fn graph_views(
                 return VIEW_UNMAPPED;
             }
             let sym = c.names.lookup(in name.as_slice());
-            let (off, next) = field_of(inout c, ty, sym);
+            let (off, next) = field_of_with(inout c, inout ls, ty, sym);
             if off == NONE64 {
                 return VIEW_UNMAPPED;
             }
@@ -194,9 +223,86 @@ pub fn graph_views(
     HOIST_NONE
 }
 
+pub fn view_cache_symbols(in cache: ViewCache) -> TypeSymbols {
+    cache.tc.symbols
+}
+
+pub fn graph_views_cached(
+    inout c.{names, types, world}: Ctx,
+    in p: Program,
+    inout cache.{
+        f,
+        ls,
+        rows,
+        tc.flags,
+        tc.pool_classes,
+        tc.sym_map,
+        work.bytes,
+        work.ids,
+        work.words,
+    }: ViewCache,
+    symbols: TypeSymbols,
+    fi: u64,
+    inout r#out: ChunkSeq[u64],
+) -> u64 {
+    if !has_sequence(in p, fi) {
+        r#out.push(0);
+        return HOIST_NONE;
+    }
+    if stage2_heap_mark() == NO_HEAP_MARK {
+        entry_views_cached_into(
+            in p,
+            inout c.types,
+            in c.names,
+            inout cache.tc,
+            symbols,
+            fi,
+            inout cache.f,
+            inout cache.work,
+            inout cache.rows,
+        );
+        return graph_views_from_rows_with(
+            inout c,
+            inout cache.ls,
+            in p,
+            fi,
+            in cache.rows,
+            inout r#out,
+        );
+    }
+    let rows = entry_views_kept(in p, inout c.types, in c.names, fi);
+    graph_views_from_rows(inout c, in p, fi, in rows, inout r#out)
+}
+
+// `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
+// as the request words that `NativeCodegen::entry_views` makes: the view
+// count, then per view its parameter word (the index, with the field count
+// above `VIEW_STEPS_SHIFT`), read count, the reads' value indexes and its
+// fields' byte offsets; a receiver a loop's preheader reads (#3132) is
+// its flags with its root's name symbol, then the same
+// words and its preheader block. `HOIST_NONE`, or why a header hoist is not such a
+// view (a bounds-hoist `HOIST_*` reason or `VIEW_UNMAPPED`).
+pub fn graph_views(
+    inout c.{names, types, world}: Ctx,
+    in p: Program,
+    fi: u64,
+    inout r#out: ChunkSeq[u64],
+) -> u64 {
+    if !has_sequence(in p, fi) {
+        r#out.push(0);
+        return HOIST_NONE;
+    }
+    let rows = entry_views_kept(in p, inout c.types, in c.names, fi);
+    graph_views_from_rows(inout c, in p, fi, in rows, inout r#out)
+}
+
 // The byte offset and type of field `sym` of struct type `ty`, or NONE64.
-fn field_of(inout c.{names, types, world}: Ctx, ty: u32, sym: u32) -> (u64, u32) {
-    let mut ls = layouts_new();
+fn field_of_with(
+    inout c.{names, types, world}: Ctx,
+    inout ls: Layouts,
+    ty: u32,
+    sym: u32,
+) -> (u64, u32) {
     let d = default_type(inout c.types, ty);
     let l = layout_of(inout ls, inout c.types, inout c.names, in c.world, d);
     if l == NONE32 || ls.node(l).kind != L_PRODUCT {

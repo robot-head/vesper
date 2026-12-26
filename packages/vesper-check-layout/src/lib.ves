@@ -16,7 +16,7 @@
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Ctx, Reader, ctx_new, extend_ctx, read_ctx};
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, Types, default_type, display, substitute};
+use @vesper/check-data::types::{TyKind, Types, default_type, display, substitute, vars_new};
 use @vesper/check-data::util::{
     add,
     fold,
@@ -25,6 +25,7 @@ use @vesper/check-data::util::{
     push_decimal,
     push_signed,
     return_vector,
+    stage2_heap_mark,
     take_vector,
     u32_at,
     u64_at,
@@ -62,6 +63,17 @@ const NICHE_PACKING: u64 = 1;
 // A word, which is a niche payload's size and the size an enum's tag takes
 // in a layout.
 const WORD_SIZE: u32 = 8;
+const WORD_SIZE_U64: u64 = 8;
+const WIDE_SCALAR_SIZE: u32 = 16;
+const MAX_LAYOUT_DEPTH: u64 = 128;
+const CACHE_MAX_DEPTH: u64 = 64;
+const DYN_WORDS: u64 = 2;
+const SLICE_WORDS: u64 = 3;
+const VECTOR_TYPE_ARGS: u32 = 2;
+const STRING_SIZE: u32 = 24;
+const STRING_CAP_OFFSET: i32 = 8;
+const STRING_DATA_OFFSET: i32 = 16;
+const DOLLAR_BYTE: u8 = 36;
 // The words of a struct field of `fn` type: the address of the function's
 // code, then up to three captured words. A `fn` value anywhere else is one
 // word.
@@ -100,6 +112,12 @@ pub struct Layouts {
     seen: ChunkSeq[u32],
     // Tuple field names "0", "1", ... interned on first use.
     digits: ChunkSeq[u32],
+    // Cached layout id + 1 by type id when `stage2_heap_mark() == 0`.
+    cache: ChunkSeq[u32],
+    // Reusable scratch stacks for `build` and name formatting.
+    tmp_fields: ChunkSeq[LField],
+    tmp_variants: ChunkSeq[LVariant],
+    tmp_bytes: ChunkSeq[u8],
     // The most rows the tables held before a truncation since the last
     // `reserve_rows` (`peak`).
     high: u64,
@@ -113,6 +131,10 @@ pub fn layouts_new() -> Layouts {
         err: ChunkSeq::new[u8](),
         seen: ChunkSeq::new[u32](),
         digits: ChunkSeq::new[u32](),
+        cache: ChunkSeq::new[u32](),
+        tmp_fields: ChunkSeq::new[LField](),
+        tmp_variants: ChunkSeq::new[LVariant](),
+        tmp_bytes: ChunkSeq::new[u8](),
         high: 0,
     }
 }
@@ -154,7 +176,37 @@ impl Layouts {
         seen.extend(in self.seen.as_slice());
         let mut digits = ChunkSeq::new[u32]();
         digits.extend(in self.digits.as_slice());
-        Layouts { nodes, fields, variants, err, seen, digits, high: self.high }
+        let mut cache = ChunkSeq::new[u32]();
+        cache.extend(in self.cache.as_slice());
+        let mut tmp_fields = ChunkSeq::with_capacity[LField](self.tmp_fields.len());
+        for i in 0..self.tmp_fields.len() {
+            if let Option::Some(field) = self.tmp_fields.try_get(i) {
+                let LField { name, ty, offset, layout } = field;
+                tmp_fields.push(LField { name, ty, offset, layout });
+            }
+        }
+        let mut tmp_variants = ChunkSeq::with_capacity[LVariant](self.tmp_variants.len());
+        for i in 0..self.tmp_variants.len() {
+            if let Option::Some(variant) = self.tmp_variants.try_get(i) {
+                let LVariant { name, fa, fc, sentinel } = variant;
+                tmp_variants.push(LVariant { name, fa, fc, sentinel });
+            }
+        }
+        let mut tmp_bytes = ChunkSeq::new[u8]();
+        tmp_bytes.extend(in self.tmp_bytes.as_slice());
+        Layouts {
+            nodes,
+            fields,
+            variants,
+            err,
+            seen,
+            digits,
+            cache,
+            tmp_fields,
+            tmp_variants,
+            tmp_bytes,
+            high: self.high,
+        }
     }
 
     // The bytes of its storage that hold the tag of the enum laid out as
@@ -212,6 +264,9 @@ impl Layouts {
         self.err.reserve(rows);
         self.seen.reserve(rows);
         self.digits.reserve(rows);
+        self.tmp_fields.reserve(rows);
+        self.tmp_variants.reserve(rows);
+        self.tmp_bytes.reserve(rows);
         self.high = self.rows();
     }
 
@@ -237,6 +292,9 @@ impl Layouts {
     }
 
     pub fn reset(inout self, m: LMark) {
+        if stage2_heap_mark() == 0 {
+            return;
+        }
         self.note_peak();
         self.nodes.truncate(m.nodes);
         self.fields.truncate(m.fields);
@@ -263,7 +321,7 @@ impl Layouts {
     }
 
     fn scalar(inout self.{nodes}, ty: u32) -> u32 {
-        self.scalar_sized(ty, 8)
+        self.scalar_sized(ty, WORD_SIZE)
     }
 
     fn scalar_sized(inout self.{nodes}, ty: u32, size: u32) -> u32 {
@@ -272,16 +330,19 @@ impl Layouts {
         id
     }
 
-    fn product(inout self.{fields, nodes}, ty: u32, size: u32, in fs: ChunkSeq[LField]) -> u32 {
+    fn product_from_tmp(inout self, ty: u32, size: u32, f_mark: u64) -> u32 {
         let a = n32(self.fields.len());
-        for i in 0..fs.len() {
-            match fs.try_get(i) {
+        let count = self.tmp_fields.len() -% f_mark;
+        for i in f_mark..self.tmp_fields.len() {
+            match self.tmp_fields.try_get(i) {
                 Option::Some(f) => self.fields.push(f),
-                Option::None => {}
+                Option::None => {},
             }
         }
+        self.note_peak();
+        self.tmp_fields.truncate(f_mark);
         let id = n32(self.nodes.len());
-        self.nodes.push(LNode { ty, size, kind: L_PRODUCT, a, n: n32(fs.len()) });
+        self.nodes.push(LNode { ty, size, kind: L_PRODUCT, a, n: n32(count) });
         id
     }
 
@@ -296,18 +357,39 @@ impl Layouts {
         NONE32
     }
 
-    fn digit_name(inout self.{digits}, inout names: Names, i: u64) -> u32 {
+    fn digit_name(inout self, inout names: Names, i: u64) -> u32 {
         loop {
             if self.digits.len() > i {
                 break;
             }
-            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            push_decimal(inout text, self.digits.len());
-            let s = names.intern(in text.as_slice());
+            self.tmp_bytes.clear();
+            push_decimal(inout self.tmp_bytes, self.digits.len());
+            let s = names.intern(in self.tmp_bytes.as_slice());
+            self.note_peak();
+            self.tmp_bytes.clear();
             self.digits.push(s);
         }
         u32_at(in self.digits, i)
     }
+}
+
+fn cache_get(in cache: ChunkSeq[u32], ty: u32) -> u32 {
+    if ty == NONE32 || w(ty) >= cache.len() {
+        return NONE32;
+    }
+    let stored = u32_at(in cache, w(ty));
+    if stored == 0 { NONE32 } else { stored -% 1 }
+}
+
+fn cache_put(inout cache: ChunkSeq[u32], ty: u32, id: u32) {
+    if ty == NONE32 || id == NONE32 {
+        return;
+    }
+    let idx = w(ty);
+    if idx >= cache.len() {
+        cache.resize(inc(idx), 0);
+    }
+    let ok = cache.try_set(idx, id +% 1);
 }
 
 // Field offsets are i32 words: a size added to an offset must fit.
@@ -333,9 +415,61 @@ pub fn layout_of(
     ty: u32,
 ) -> u32 {
     let d = default_type(inout t, ty);
+    let caching = stage2_heap_mark() == 0;
+    if caching {
+        let hit = cache_get(in ls.cache, d);
+        if hit != NONE32 {
+            return hit;
+        }
+    }
     ls.note_peak();
     ls.seen.clear();
-    build(inout ls, inout t, inout names, in wd, d, 0)
+    let f_mark = ls.tmp_fields.len();
+    let v_mark = ls.tmp_variants.len();
+    let id = build(inout ls, inout t, inout names, in wd, d, 0);
+    ls.note_peak();
+    ls.tmp_fields.truncate(f_mark);
+    ls.tmp_variants.truncate(v_mark);
+    if caching && id != NONE32 {
+        cache_put(inout ls.cache, d, id);
+    }
+    id
+}
+
+fn word_product(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    k: Known,
+    ty: u32,
+    count: u64,
+    depth: u64,
+) -> u32 {
+    if inc(depth) > MAX_LAYOUT_DEPTH {
+        return ls.fail(
+            in t,
+            in names,
+            "value layout exceeds 128 levels; use an owning indirection for recursive data",
+            NONE32,
+            "",
+        );
+    }
+    let word_ty = t.named0(k.u64_);
+    let a = n32(ls.fields.len());
+    for i in 0..count {
+        let wl = ls.scalar(word_ty);
+        let fname = ls.digit_name(inout names, i);
+        ls.fields.push(LField {
+            name: fname,
+            ty: word_ty,
+            offset: wrapping_i32(i *% WORD_SIZE_U64),
+            layout: wl,
+        });
+    }
+    let id = n32(ls.nodes.len());
+    let bytes = max_u32(wrapping_u32(count *% WORD_SIZE_U64), WORD_SIZE);
+    ls.nodes.push(LNode { ty, size: bytes, kind: L_PRODUCT, a, n: n32(count) });
+    id
 }
 
 // The layout of a struct field of `fn` type `ty`: `FN_FIELD_WORDS` words,
@@ -350,12 +484,7 @@ fn fn_field(
     ty: u32,
     depth: u64,
 ) -> u32 {
-    let words = word_tuple(inout t, wd.k, FN_FIELD_WORDS);
-    let l = build(inout ls, inout t, inout names, in wd, words, inc(depth));
-    if l == NONE32 {
-        return NONE32;
-    }
-    retag(inout ls, l, ty)
+    word_product(inout ls, inout t, inout names, wd.k, ty, FN_FIELD_WORDS, depth)
 }
 
 fn word_tuple(inout t: Types, k: Known, n: u64) -> u32 {
@@ -365,12 +494,6 @@ fn word_tuple(inout t: Types, k: Known, n: u64) -> u32 {
     let tuple = t.tuple(in args);
     return_vector[u32](inout t.work.ids, sink args);
     tuple
-}
-
-fn retag(inout ls: Layouts, l: u32, ty: u32) -> u32 {
-    let n = ls.node(l);
-    let ok = ls.nodes.try_set(w(l), LNode { ty, size: n.size, kind: n.kind, a: n.a, n: n.n });
-    l
 }
 
 // Whether the enum `ty` is `Option[NonZeroU64]` with a one-word payload: the
@@ -419,8 +542,30 @@ fn build(
     ty: u32,
     depth: u64,
 ) -> u32 {
+    let caching = stage2_heap_mark() == 0 && depth < CACHE_MAX_DEPTH;
+    if caching {
+        let hit = cache_get(in ls.cache, ty);
+        if hit != NONE32 {
+            return hit;
+        }
+    }
+    let id = build_uncached(inout ls, inout t, inout names, in wd, ty, depth);
+    if caching && id != NONE32 {
+        cache_put(inout ls.cache, ty, id);
+    }
+    id
+}
+
+fn build_uncached(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32,
+    depth: u64,
+) -> u32 {
     let k = wd.k;
-    if depth > 128 {
+    if depth > MAX_LAYOUT_DEPTH {
         return ls.fail(
             in t,
             in names,
@@ -433,7 +578,7 @@ fn build(
     let name = if n.kind == TyKind::Named { n.name } else { 0 };
     // `i128` and `u128` are two words, low word first.
     if n.kind == TyKind::Named && n.n == 0 && k.is_wide(name) {
-        return ls.scalar_sized(ty, 16);
+        return ls.scalar_sized(ty, WIDE_SCALAR_SIZE);
     }
     let scalar = n.kind == TyKind::Lit
         || n.kind == TyKind::Fn
@@ -448,67 +593,75 @@ fn build(
     }
     // A trait object is the pair `{data, vtable}` (§7.1).
     if name == k.dyn_ && n.n == 1 {
-        let pair = word_tuple(inout t, k, 2);
-        let l = build(inout ls, inout t, inout names, in wd, pair, inc(depth));
-        if l == NONE32 {
-            return NONE32;
-        }
-        return retag(inout ls, l, ty);
+        return word_product(inout ls, inout t, inout names, k, ty, DYN_WORDS, depth);
     }
     // A slice is the view `{handle, start, len}` (§13).
     if name == k.slice && n.n == 1 {
-        let view = word_tuple(inout t, k, 3);
-        let l = build(inout ls, inout t, inout names, in wd, view, inc(depth));
-        if l == NONE32 {
-            return NONE32;
-        }
-        return retag(inout ls, l, ty);
+        return word_product(inout ls, inout t, inout names, k, ty, SLICE_WORDS, depth);
     }
     if n.kind == TyKind::Tuple {
         let mut offset: i32 = 0;
-        let mut fs: ChunkSeq[LField] = ChunkSeq::with_capacity[LField](w(n.n));
+        let f_mark = ls.tmp_fields.len();
         for i in 0..w(n.n) {
             let ft = u32_at(in t.items, add(w(n.a), i));
             let l = build(inout ls, inout t, inout names, in wd, ft, inc(depth));
             if l == NONE32 {
+                ls.note_peak();
+                ls.tmp_fields.truncate(f_mark);
                 return NONE32;
             }
             let fname = ls.digit_name(inout names, i);
-            fs.push(LField { name: fname, ty: ft, offset, layout: l });
+            ls.tmp_fields.push(LField { name: fname, ty: ft, offset, layout: l });
             let next = next_offset(offset, ls.node(l).size);
             if !fits_i32(next) {
+                ls.note_peak();
+                ls.tmp_fields.truncate(f_mark);
                 return ls.fail(in t, in names, "value layout is too large", NONE32, "");
             }
             offset = wrapping_i32(next);
         }
-        return ls.product(ty, max_u32(wrapping_u32(offset), 8), in fs);
-    }
-    // Vectors and masks (§14.3) are their packed lane bytes.
-    let words = vector_words(in t, in names, k, ty);
-    if words != 0 {
-        let word_ty = t.named0(k.u64_);
-        let mut fs: ChunkSeq[LField] = ChunkSeq::new[LField]();
-        for i in 0..w(words) {
-            let wl = ls.scalar(word_ty);
-            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            text.push(36);
-            push_decimal(inout text, i);
-            let fname = names.intern(in text.as_slice());
-            fs.push(LField { name: fname, ty: word_ty, offset: wrapping_i32(i *% 8), layout: wl });
-        }
-        return ls.product(ty, words *% 8, in fs);
+        return ls.product_from_tmp(ty, max_u32(wrapping_u32(offset), WORD_SIZE), f_mark);
     }
     // A string or string view is `{len, cap, data}` (§13 strings).
     if n.kind == TyKind::Named && n.n == 0 && (name == k.string || name == k.str_) {
         let word_ty = t.named0(k.u64_);
-        let mut fs: ChunkSeq[LField] = ChunkSeq::new[LField]();
         let l0 = ls.scalar(word_ty);
-        fs.push(LField { name: k.len, ty: word_ty, offset: 0, layout: l0 });
         let l1 = ls.scalar(word_ty);
-        fs.push(LField { name: k.cap, ty: word_ty, offset: 8, layout: l1 });
         let l2 = ls.scalar(word_ty);
-        fs.push(LField { name: k.data, ty: word_ty, offset: 16, layout: l2 });
-        return ls.product(ty, 24, in fs);
+        let a = n32(ls.fields.len());
+        ls.fields.push(LField { name: k.len, ty: word_ty, offset: 0, layout: l0 });
+        ls.fields.push(LField { name: k.cap, ty: word_ty, offset: STRING_CAP_OFFSET, layout: l1 });
+        ls.fields
+            .push(LField { name: k.data, ty: word_ty, offset: STRING_DATA_OFFSET, layout: l2 });
+        let id = n32(ls.nodes.len());
+        ls.nodes.push(LNode { ty, size: STRING_SIZE, kind: L_PRODUCT, a, n: n32(SLICE_WORDS) });
+        return id;
+    }
+    // Vectors and masks (§14.3) are their packed lane bytes.
+    if n.kind == TyKind::Named && n.n == VECTOR_TYPE_ARGS {
+        let words = vector_words(in t, in names, k, ty);
+        if words != 0 {
+            let word_ty = t.named0(k.u64_);
+            let a = n32(ls.fields.len());
+            for i in 0..w(words) {
+                let wl = ls.scalar(word_ty);
+                ls.tmp_bytes.clear();
+                ls.tmp_bytes.push(DOLLAR_BYTE);
+                push_decimal(inout ls.tmp_bytes, i);
+                let fname = names.intern(in ls.tmp_bytes.as_slice());
+                ls.note_peak();
+                ls.tmp_bytes.clear();
+                ls.fields.push(LField {
+                    name: fname,
+                    ty: word_ty,
+                    offset: wrapping_i32(i *% WORD_SIZE_U64),
+                    layout: wl,
+                });
+            }
+            let id = n32(ls.nodes.len());
+            ls.nodes.push(LNode { ty, size: words *% WORD_SIZE, kind: L_PRODUCT, a, n: words });
+            return id;
+        }
     }
     if n.kind != TyKind::Named {
         return ls.fail(in t, in names, "native layout is not yet defined for ", ty, "");
@@ -520,18 +673,17 @@ fn build(
     let a = wd.adt(ai);
     // A carrier type (`Adt::is_carrier`) is the words of its carrier.
     if a.is_carrier() {
-        let word = word_tuple(inout t, k, wd.carrier_words(a));
-        let l = build(inout ls, inout t, inout names, in wd, word, inc(depth));
-        if l == NONE32 {
-            return NONE32;
-        }
-        return retag(inout ls, l, ty);
+        return word_product(inout ls, inout t, inout names, k, ty, wd.carrier_words(a), depth);
     }
     // `Option` of a `@sentinel_packed` alias or of a carrier type stores
     // `None` as its witness.
-    let witness = match packed_option_witness(in t, in names, k, ty) {
-        Option::Some(value) => Option::Some(value),
-        Option::None => carrier_option_witness(in t, in wd, ty),
+    let witness = if name == k.option && (n.n == 1 || n.n == 2) {
+        match packed_option_witness(in t, in names, k, ty) {
+            Option::Some(value) => Option::Some(value),
+            Option::None => carrier_option_witness(in t, in wd, ty),
+        }
+    } else {
+        Option::None
     };
     if a.gn != n.n && witness.is_none() {
         return ls.fail(in t, in names, "unresolved type arguments in layout of ", ty, "");
@@ -556,10 +708,14 @@ fn build(
         }
     }
     ls.seen.push(ty);
-    let vars = wd.vars_of(in t, a, ty);
+    let vars = if a.gn == 0 {
+        vars_new()
+    } else {
+        wd.vars_of(in t, a, ty)
+    };
     let mut size: u32 = WORD_SIZE;
-    let mut vs: ChunkSeq[LVariant] = ChunkSeq::with_capacity[LVariant](w(a.vn));
-    let mut all: ChunkSeq[LField] = ChunkSeq::new[LField]();
+    let f_mark = ls.tmp_fields.len();
+    let v_mark = ls.tmp_variants.len();
     for vi in 0..w(a.vn) {
         let v = wd.variant(add(w(a.va), vi));
         let mut offset: i32 = if a.is_enum && !niche && !packed {
@@ -567,10 +723,14 @@ fn build(
         } else {
             0
         };
-        let fa = n32(all.len());
+        let fa = n32(ls.tmp_fields.len() -% f_mark);
         for fi in 0..w(v.fc) {
             let f = wd.field(add(w(v.fa), fi));
-            let mut ft = substitute(inout t, f.ty, in vars);
+            let mut ft = if a.gn == 0 {
+                f.ty
+            } else {
+                substitute(inout t, f.ty, in vars)
+            };
             let held = !a.is_enum && t.node(ft).kind == TyKind::Fn;
             let l = if held {
                 fn_field(inout ls, inout t, inout names, in wd, ft, depth)
@@ -578,15 +738,21 @@ fn build(
                 build(inout ls, inout t, inout names, in wd, ft, inc(depth))
             };
             if l == NONE32 {
+                ls.note_peak();
+                ls.tmp_fields.truncate(f_mark);
+                ls.tmp_variants.truncate(v_mark);
                 return NONE32;
             }
             // A `fn` field is read and written as its words.
             if held {
                 ft = word_tuple(inout t, k, FN_FIELD_WORDS);
             }
-            all.push(LField { name: f.name, ty: ft, offset, layout: l });
+            ls.tmp_fields.push(LField { name: f.name, ty: ft, offset, layout: l });
             let next = next_offset(offset, ls.node(l).size);
             if !fits_i32(next) {
+                ls.note_peak();
+                ls.tmp_fields.truncate(f_mark);
+                ls.tmp_variants.truncate(v_mark);
                 return ls.fail(in t, in names, "value layout is too large", NONE32, "");
             }
             offset = wrapping_i32(next);
@@ -594,32 +760,33 @@ fn build(
         size = max_u32(size, wrapping_u32(offset));
         let unwritten = if v.fc == 0 { witness.unwrap_or(0) } else { 0 };
         let sentinel = wd.sentinel(add(w(a.va), vi)).unwrap_or(unwritten);
-        vs.push(LVariant { name: v.name, fa, fc: v.fc, sentinel });
+        ls.tmp_variants.push(LVariant { name: v.name, fa, fc: v.fc, sentinel });
     }
     let last = ls.seen.len() -% 1;
     ls.note_peak();
     ls.seen.truncate(last);
     let base = n32(ls.fields.len());
-    for i in 0..all.len() {
-        match all.try_get(i) {
+    for i in f_mark..ls.tmp_fields.len() {
+        match ls.tmp_fields.try_get(i) {
             Option::Some(f) => ls.fields.push(f),
-            Option::None => {}
+            Option::None => {},
         }
     }
-    if a.is_enum {
+    let id = if a.is_enum {
         let va = n32(ls.variants.len());
-        for i in 0..vs.len() {
-            match vs.try_get(i) {
+        let vn = ls.tmp_variants.len() -% v_mark;
+        for i in v_mark..ls.tmp_variants.len() {
+            match ls.tmp_variants.try_get(i) {
                 Option::Some(v) => ls.variants.push(LVariant {
                     name: v.name,
                     fa: v.fa +% base,
                     fc: v.fc,
                     sentinel: v.sentinel,
                 }),
-                Option::None => {}
+                Option::None => {},
             }
         }
-        let id = n32(ls.nodes.len());
+        let nid = n32(ls.nodes.len());
         let kind = if niche {
             L_NICHE
         } else if packed {
@@ -627,17 +794,21 @@ fn build(
         } else {
             L_ENUM
         };
-        ls.nodes.push(LNode { ty, size, kind, a: va, n: n32(vs.len()) });
-        id
+        ls.nodes.push(LNode { ty, size, kind, a: va, n: n32(vn) });
+        nid
     } else {
-        let first = match vs.try_get(0) {
+        let first = match ls.tmp_variants.try_get(v_mark) {
             Option::Some(v) => v,
             Option::None => LVariant { name: 0, fa: 0, fc: 0, sentinel: 0 },
         };
-        let id = n32(ls.nodes.len());
+        let nid = n32(ls.nodes.len());
         ls.nodes.push(LNode { ty, size, kind: L_PRODUCT, a: first.fa +% base, n: first.fc });
-        id
-    }
+        nid
+    };
+    ls.note_peak();
+    ls.tmp_fields.truncate(f_mark);
+    ls.tmp_variants.truncate(v_mark);
+    id
 }
 
 // ----- the word stream of one layout -----------------------------------------

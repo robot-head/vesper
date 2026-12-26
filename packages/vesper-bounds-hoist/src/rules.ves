@@ -177,10 +177,8 @@ pub fn single_binding(in f: Fun, name: u32) -> bool {
 const BOUND_ONCE: u8 = 1;
 const SPOILED: u8 = 2;
 
-// `single_bindings`: the names `single_binding` holds for, sorted (none
-// when the function has a closure or handler).
-pub fn single_bindings(in f: Fun) -> ChunkSeq[u32] {
-    let mut state = ChunkSeq::new[u8]();
+pub fn single_binding_table(in f: Fun) -> ChunkSeq[u8] {
+    let mut state = ChunkSeq::with_capacity[u8](f.nlen.len());
     state.resize(f.nlen.len(), 0);
     for x in 0..f.insts.len() {
         let i = f.inst(x);
@@ -209,9 +207,20 @@ pub fn single_bindings(in f: Fun) -> ChunkSeq[u32] {
                 }
             }
         } else if i.op == OP_CLOSURE || i.op == OP_HANDLE {
-            return ChunkSeq::new[u32]();
+            return ChunkSeq::new[u8]();
         }
     }
+    state
+}
+
+pub fn is_single_binding(in table: ChunkSeq[u8], name: u32) -> bool {
+    u8_at(in table, w(name)) == BOUND_ONCE
+}
+
+// `single_bindings`: the names `single_binding` holds for, sorted (none
+// when the function has a closure or handler).
+pub fn single_bindings(in f: Fun) -> ChunkSeq[u32] {
+    let state = single_binding_table(in f);
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for k in 0.. state.len() {
         if u8_at(in state, k) == BOUND_ONCE {
@@ -242,39 +251,90 @@ pub fn opaque(in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
 
 // Whether a block outside `blocks` uses a value defined in them (an
 // instruction's result or a block parameter).
-pub fn escapes(inout work.{ids}: WorkVectors, in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
-    let mut defined = take_vector[u32](inout work.ids);
+pub fn escapes(inout work.{bytes}: WorkVectors, in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
+    let nb = f.nblocks();
+    let mut in_loop = take_vector[u8](inout work.bytes);
+    in_loop.resize(nb, 0);
+    let mut max_id: u64 = 0;
+    let mut has_def = false;
+    for bi in 0..blocks.len() {
+        let b = w(u32_at(in blocks, bi));
+        if b < nb {
+            set_u8(inout in_loop, b, 1);
+        }
+        let k = f.block(b);
+        for j in 0..w(k.ic) {
+            let v = w(f.inst(add(w(k.i0), j)).dest);
+            if !has_def || v > max_id {
+                max_id = v;
+                has_def = true;
+            }
+        }
+        for j in 0..w(k.pn) {
+            let v = w(f.at(add(w(k.p0), j)));
+            if !has_def || v > max_id {
+                max_id = v;
+                has_def = true;
+            }
+        }
+    }
+    if !has_def {
+        return_vector[u8](inout work.bytes, sink in_loop);
+        return false;
+    }
+    let mut defined = take_vector[u8](inout work.bytes);
+    defined.resize(inc(max_id), 0);
     for bi in 0..blocks.len() {
         let k = f.block(w(u32_at(in blocks, bi)));
         for j in 0..w(k.ic) {
-            let new = insert(inout defined, f.inst(add(w(k.i0), j)).dest);
+            set_u8(inout defined, w(f.inst(add(w(k.i0), j)).dest), 1);
         }
         for j in 0..w(k.pn) {
-            let new = insert(inout defined, f.at(add(w(k.p0), j)));
+            set_u8(inout defined, w(f.at(add(w(k.p0), j))), 1);
         }
     }
-    for b in 0..f.nblocks() {
-        if has(in blocks, n32(b)) {
+    let def_len = defined.len();
+    for b in 0..nb {
+        if u8_at(in in_loop, b) != 0 {
             continue;
         }
         let k = f.block(b);
         for j in 0..w(k.ic) {
             let i = f.inst(add(w(k.i0), j));
             for u in 0..w(i.un) {
-                if has(in defined, f.at(add(w(i.u0), u))) {
-                    return_vector[u32](inout work.ids, sink defined);
+                let v = w(f.at(add(w(i.u0), u)));
+                if v < def_len && u8_at(in defined, v) != 0 {
+                    return_vector[u8](inout work.bytes, sink defined);
+                    return_vector[u8](inout work.bytes, sink in_loop);
                     return true;
                 }
             }
         }
-        if term_uses(in f, k, in defined) {
-            return_vector[u32](inout work.ids, sink defined);
+        if term_uses_bitmap(in f, k, in defined, def_len) {
+            return_vector[u8](inout work.bytes, sink defined);
+            return_vector[u8](inout work.bytes, sink in_loop);
             return true;
         }
     }
-    let answer = false;
-    return_vector[u32](inout work.ids, sink defined);
-    answer
+    return_vector[u8](inout work.bytes, sink defined);
+    return_vector[u8](inout work.bytes, sink in_loop);
+    false
+}
+
+fn term_uses_bitmap(in f: Fun, k: Blk, in defined: ChunkSeq[u8], def_len: u64) -> bool {
+    if k.term == 0 || k.term == 2 || k.term == 3 {
+        let v = w(k.tv);
+        return v < def_len && u8_at(in defined, v) != 0;
+    }
+    if k.term == 1 {
+        for j in 0..w(k.tn) {
+            let v = w(f.at(add(w(k.t0), j)));
+            if v < def_len && u8_at(in defined, v) != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Whether the terminator of `k` uses a value of the sorted `vs`.

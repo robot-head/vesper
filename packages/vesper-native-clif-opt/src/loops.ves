@@ -58,7 +58,7 @@ use @vesper/clif::codes::{
     TY_OTHER,
 };
 use super::{layout_blocks, layout_insts};
-use super::branches::{Cfg, Dom, block_insts, cfg_of, dom_of, pred_hi, pred_lo, values_of};
+use super::branches::{Cfg, Dom, block_insts_into, cfg_of, dom_of, pred_hi, pred_lo, values_into};
 use super::cleanup::common;
 
 // "No rank": a block not reachable from the entry.
@@ -186,6 +186,37 @@ fn sort_keys(in k1: ChunkSeq[u64], in k2: ChunkSeq[u64]) -> ChunkSeq[u64] {
 // common dominator, and the others become aliases of it.
 pub fn share_invariant_loads(inout f: Func) {
     if f.first_block() == NONE {
+        return;
+    }
+    let mut shareable_count: u64 = 0;
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let mut scan_b = f.first_block();
+    loop {
+        if scan_b == NONE || shareable_count >= 2 {
+            break;
+        }
+        let blk = match blks_s.try_get(w(scan_b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        let mut scan_i = blk.first;
+        loop {
+            if scan_i == NONE || shareable_count >= 2 {
+                break;
+            }
+            let row = match insts_s.try_get(w(scan_i)) {
+                Option::Some(r) => r,
+                Option::None => break,
+            };
+            if row.op == OP_LOAD && (row.mem & SHAREABLE) == SHAREABLE {
+                shareable_count = inc(shareable_count);
+            }
+            scan_i = row.next;
+        }
+        scan_b = blk.next;
+    }
+    if shareable_count < 2 {
         return;
     }
     let cfg = cfg_of(in f);
@@ -747,10 +778,14 @@ pub fn hoist_loop_invariants(inout f: Func) {
     let order = loop_order(in f, in loops);
     let h = Hoist { dom, rank, loops };
     let blocks = layout_blocks(in f);
+    let mut outside = ChunkSeq::new[u32]();
+    let mut loop_blocks = ChunkSeq::new[u32]();
+    let mut vals = ChunkSeq::new[u32]();
+    let mut body = ChunkSeq::new[u32]();
     for o in 0..order.len() {
         let lp = u32_at(in order, o);
         let header = u32_at(in h.loops.header, w(lp));
-        let mut outside = ChunkSeq::new[u32]();
+        outside.clear();
         for p in pred_lo(in cfg, header)..pred_hi(in cfg, header) {
             let pb = pred_block(in f, in cfg, p);
             if !in_loop(in h.loops, pb, lp) && !has(in outside, pb) {
@@ -773,7 +808,7 @@ pub fn hoist_loop_invariants(inout f: Func) {
             continue;
         }
         let jump_preheader = top == OP_JUMP;
-        let mut loop_blocks = ChunkSeq::new[u32]();
+        loop_blocks.clear();
         for q in 0..blocks.len() {
             let b = u32_at(in blocks, q);
             if in_loop(in h.loops, b, lp) {
@@ -783,22 +818,23 @@ pub fn hoist_loop_invariants(inout f: Func) {
         for _ in 0..MAX_HOIST_ROUNDS {
             let mut changed = false;
             for q in 0..loop_blocks.len() {
-                let body = block_insts(in f, u32_at(in loop_blocks, q));
+                block_insts_into(in f, u32_at(in loop_blocks, q), inout body);
                 for k in 0..body.len() {
                     let inst = u32_at(in body, k);
-                    if f.nresults(inst) == 0 {
+                    let row = f.inst(w(inst));
+                    if row.rn == 0 {
                         continue;
                     }
-                    let op = f.op(inst);
+                    let op = row.op;
                     let hoistable = if is_hoist_load(op) {
-                        jump_preheader && (f.inst(w(inst)).mem & SHAREABLE) == SHAREABLE
+                        jump_preheader && (row.mem & SHAREABLE) == SHAREABLE
                     } else {
                         is_hoist_pure(op)
                     };
                     if !hoistable {
                         continue;
                     }
-                    let vals = values_of(in f, inst);
+                    values_into(in f, inst, inout vals);
                     let mut all_outside = true;
                     for v in 0..vals.len() {
                         if !invariant(in f, in h, lp, preheader, u32_at(in vals, v)) {

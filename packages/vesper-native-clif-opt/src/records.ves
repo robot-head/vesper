@@ -25,7 +25,7 @@ use @vesper/clif::codes::{
 };
 use self::branches::contains;
 use super::layout_insts;
-use super::branches::values_of;
+use super::branches::values_into;
 
 // The failure record's first word is the status; the payload follows.
 const ERROR_PAYLOAD_OFFSET: u64 = 8;
@@ -83,9 +83,10 @@ fn uses_of(in f: Func, in all: ChunkSeq[u32]) -> Uses {
     };
     u.head.resize(f.nvalues(), NO_USE);
     u.tail.resize(f.nvalues(), NO_USE);
+    let mut vals = ChunkSeq::new[u32]();
     for q in 0..all.len() {
         let inst = u32_at(in all, q);
-        let vals = values_of(in f, inst);
+        values_into(in f, inst, inout vals);
         for k in 0..vals.len() {
             let v = w(u32_at(in vals, k));
             let e = u.use_inst.len();
@@ -136,9 +137,43 @@ struct RecordScan {
     loaded_offset: ChunkSeq[u64],
 }
 
+fn has_error_record_candidate(in f: Func) -> bool {
+    let ns = f.nslots();
+    if ns == 0 {
+        return false;
+    }
+    let mut any_slot = false;
+    for s in 0..ns {
+        let slot = f.slot(s);
+        if slot.kind == S_EXPLICIT && slot.size >= ERROR_PAYLOAD_OFFSET {
+            any_slot = true;
+            break;
+        }
+    }
+    if !any_slot {
+        return false;
+    }
+    let mut b = f.first_block();
+    while b != NONE {
+        let mut inst = f.first_inst(b);
+        while inst != NONE {
+            let row = f.inst(w(inst));
+            if row.op == OP_STACK_ADDR && row.off == 0 {
+                let slot = f.slot(row.imm);
+                if slot.kind == S_EXPLICIT && slot.size >= ERROR_PAYLOAD_OFFSET {
+                    return true;
+                }
+            }
+            inst = f.next_inst(inst);
+        }
+        b = f.next_block(b);
+    }
+    false
+}
+
 pub fn forward_error_records(inout f: Func) {
     let entry = f.first_block();
-    if entry == NONE {
+    if entry == NONE || !has_error_record_candidate(in f) {
         return;
     }
     let all = layout_insts(in f);
@@ -199,7 +234,8 @@ pub fn forward_error_records(inout f: Func) {
             continue;
         }
         // The call passes the record once.
-        let call_vals = values_of(in f, call);
+        let mut call_vals = ChunkSeq::new[u32]();
+        values_into(in f, call, inout call_vals);
         let mut passed: u64 = 0;
         for k in 0..call_vals.len() {
             if u32_at(in call_vals, k) == record {
@@ -307,10 +343,14 @@ pub fn forward_error_records(inout f: Func) {
         for k in 0..scan.copied.len() {
             let off = g64(in scan.copied.as_slice(), k);
             let at = (off -% ERROR_PAYLOAD_OFFSET) / RECORD_WORD_BYTES;
+            let was_seen = match seen.try_get(at) {
+                Option::Some(v) => v,
+                Option::None => 1,
+            };
             if off < ERROR_PAYLOAD_OFFSET
                 || (off -% ERROR_PAYLOAD_OFFSET) % RECORD_WORD_BYTES != 0
                 || at >= words
-                || seen.try_get(at).unwrap_or(1) != 0
+                || was_seen != 0
             {
                 whole = false;
                 break;

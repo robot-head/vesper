@@ -407,6 +407,7 @@ fn read_effect_decls_at(
     inout calls.{effect_decls, effect_ops, effect_params}: Calls,
 ) {
     let eff_count = next_word(inout pos, in bytes);
+    calls.effect_decls.reserve(eff_count);
     for ei in 0..eff_count {
         let name = sym(in ctx, next_word(inout pos, in bytes));
         let linear = next_word(inout pos, in bytes) != 0;
@@ -441,6 +442,8 @@ fn read_effect_decls_at(
 // Decodes the calls section; `reader` is left after it.
 fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
     let mut calls = empty_calls();
+    let nmap_s = ctx.nmap.as_slice();
+    let tmap_s = ctx.tmap.as_slice();
     let world_flags = next_word(inout pos, in bytes);
     calls.trace_active = (world_flags & WORLD_TRACE_ACTIVE) != 0;
     calls.const_denorm = (world_flags & WORLD_CONST_DENORM) != 0;
@@ -453,26 +456,55 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
         read_effect_decls_at(inout pos, in bytes, in ctx, inout calls);
     }
     let fn_count = next_word(inout pos, in bytes);
+    calls.fns.reserve(fn_count);
+    if fn_count > 0 && calls.fn_by_name.len() < ctx.names.len() {
+        calls.fn_by_name.resize(ctx.names.len(), 0);
+    }
     for i in 0..fn_count {
-        let name = sym(in ctx, next_word(inout pos, in bytes));
+        let name_word = next_word(inout pos, in bytes);
+        let mut name: u32 = 0;
+        if let Option::Some(v) = nmap_s.try_get(name_word) {
+            name = v;
+        }
         let fip = next_word(inout pos, in bytes) != 0;
         let s0 = next_word(inout pos, in bytes);
         let s1 = next_word(inout pos, in bytes);
         let generic_count = next_word(inout pos, in bytes);
         let generic_start = n32(calls.generics.len());
         for j in 0..generic_count {
-            calls.generics.push(sym(in ctx, next_word(inout pos, in bytes)));
+            let gw = next_word(inout pos, in bytes);
+            let mut gs: u32 = 0;
+            if let Option::Some(v) = nmap_s.try_get(gw) {
+                gs = v;
+            }
+            calls.generics.push(gs);
         }
         let param_count = next_word(inout pos, in bytes);
         let param_start = n32(calls.params.len());
         for j in 0..param_count {
-            let param_name = sym(in ctx, next_word(inout pos, in bytes));
+            let pw = next_word(inout pos, in bytes);
+            let mut param_name: u32 = 0;
+            if let Option::Some(v) = nmap_s.try_get(pw) {
+                param_name = v;
+            }
             let pass = wrapping_u8(next_word(inout pos, in bytes));
-            let param_ty = ty(in ctx, next_word(inout pos, in bytes));
+            let tw = next_word(inout pos, in bytes);
+            let mut param_ty: u32 = 0;
+            if let Option::Some(v) = tmap_s.try_get(tw) {
+                param_ty = v;
+            }
             calls.params.push(ParamInfo { name: param_name, pass, ty: param_ty });
         }
-        let result = ty(in ctx, next_word(inout pos, in bytes));
-        let row_ty = ty(in ctx, next_word(inout pos, in bytes));
+        let rw = next_word(inout pos, in bytes);
+        let mut result: u32 = 0;
+        if let Option::Some(v) = tmap_s.try_get(rw) {
+            result = v;
+        }
+        let row_tw = next_word(inout pos, in bytes);
+        let mut row_ty: u32 = 0;
+        if let Option::Some(v) = tmap_s.try_get(row_tw) {
+            row_ty = v;
+        }
         let row = ctx.types.node(row_ty).r2;
         let body = next_word(inout pos, in bytes);
         let root = if body == 0 { NONE32 } else { n32(body -% 1) };
@@ -492,21 +524,24 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
         });
     }
     let expr_count = next_word(inout pos, in bytes);
+    calls.exprs.reserve(expr_count);
     for i in 0..expr_count {
         let kind = wrapping_u8(next_word(inout pos, in bytes));
         let s0 = next_word(inout pos, in bytes);
         let s1 = next_word(inout pos, in bytes);
         let sym_word = next_word(inout pos, in bytes);
-        let expr_sym = if sym_word == 0 {
-            0
-        } else {
-            sym(in ctx, sym_word -% 1)
-        };
+        let mut expr_sym: u32 = 0;
+        if sym_word != 0 {
+            if let Option::Some(v) = nmap_s.try_get(sym_word -% 1) {
+                expr_sym = v;
+            }
+        }
         let children = n32(next_word(inout pos, in bytes));
         let size = n32(next_word(inout pos, in bytes));
         calls.exprs.push(ExprNode { kind, s0, s1, sym: expr_sym, children, size });
     }
     let call_count = next_word(inout pos, in bytes);
+    calls.calls.reserve(call_count);
     for i in 0..call_count {
         let s0 = next_word(inout pos, in bytes);
         let s1 = next_word(inout pos, in bytes);
@@ -515,6 +550,7 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
         calls.calls.push(VarsRow { s0, s1, name: 0, pair_start, pair_count: n32(pair_count) });
     }
     let dyn_count = next_word(inout pos, in bytes);
+    calls.dyn_params.reserve(dyn_count);
     for i in 0..dyn_count {
         let func_sym = sym(in ctx, next_word(inout pos, in bytes));
         let pair_count = next_word(inout pos, in bytes);
@@ -530,6 +566,7 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
     }
     read_stubs_into(inout pos, in bytes, in ctx, inout calls.stubs);
     let vtable_count = next_word(inout pos, in bytes);
+    calls.vtables.reserve(vtable_count);
     for i in 0..vtable_count {
         let object = ty(in ctx, next_word(inout pos, in bytes));
         let self_ty = ty(in ctx, next_word(inout pos, in bytes));
@@ -552,6 +589,7 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
     }
     read_names_into(inout pos, in bytes, in ctx, inout calls.caller_slot_fns);
     let task_count = next_word(inout pos, in bytes);
+    calls.tasks.reserve(task_count);
     for i in 0..task_count {
         let entry = sym(in ctx, next_word(inout pos, in bytes));
         let flags = next_word(inout pos, in bytes);

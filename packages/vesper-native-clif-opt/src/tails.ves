@@ -7,11 +7,17 @@
 // way: a result of the block by its place among the block's results, any
 // other value by its number.
 
-use @vesper/check-data::row_slots::{RowSlots, clear_slot, empty_slots, set_slot, slot_row};
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    clear_slot,
+    empty_slots,
+    resize_slots,
+    set_slot,
+    slot_row,
+};
 use @vesper/clif::{Func, inc, u32_at, u64_at, w};
 use @vesper/clif::codes::{NONE, NONE64};
-use super::{layout_blocks, layout_insts};
-use super::branches::values_of;
+use super::branches::{g32_at, resolve_in, values_into};
 
 // The first word of every key.
 const KEY_START: u64 = 0;
@@ -22,6 +28,10 @@ const LOCAL_BIT: u64 = 9223372036854775808;
 // FNV-1a over the key words.
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
+const WORDS_PER_BLOCK_EST: u64 = 12;
+const INIT_KEY_WORDS: u64 = 32;
+const INIT_MINE_VALS: u64 = 16;
+const INIT_INST_VALS: u64 = 8;
 
 fn g8(in s: Slice[u8], i: u64) -> u8 {
     match s.try_get(i) {
@@ -39,69 +49,10 @@ fn layout_def_block(in f: Func, v: u32) -> u32 {
     b
 }
 
-// The groups so far: each first block, its key's hash, and its key words
-// `words[at..at + len]`.
-struct Groups {
-    block: ChunkSeq[u32],
-    hash: ChunkSeq[u64],
-    at: ChunkSeq[u64],
-    len: ChunkSeq[u64],
-    words: ChunkSeq[u64],
-    // An open-addressing table of group number + 1 (0 is empty) by hash,
-    // with `mask` + 1 slots, twice the blocks there are at least. Keys are
-    // unique among the groups, so a lookup finds the one group there is.
-    slots: ChunkSeq[u32],
-    mask: u64,
-}
-
 // The smallest table size.
 const MIN_SLOTS: u64 = 16;
 // Slots per block.
 const SLOTS_PER_BLOCK: u64 = 2;
-
-fn groups_new(blocks: u64) -> Groups {
-    let mut size = MIN_SLOTS;
-    loop {
-        if size >= (blocks *% SLOTS_PER_BLOCK) {
-            break;
-        }
-        size = size *% 2;
-    }
-    let mut g = Groups {
-        block: ChunkSeq::new[u32](),
-        hash: ChunkSeq::new[u64](),
-        at: ChunkSeq::new[u64](),
-        len: ChunkSeq::new[u64](),
-        words: ChunkSeq::new[u64](),
-        slots: ChunkSeq::new[u32](),
-        mask: size -% 1,
-    };
-    g.slots.resize(size, 0);
-    g
-}
-
-// Adds the group of `block` with key `key` of hash `h`.
-fn add_group(
-    inout g.{at, block, hash, len, slots, words, mask}: Groups,
-    block: u32,
-    in key: ChunkSeq[u64],
-    h: u64,
-) {
-    let q = g.block.len();
-    g.block.push(block);
-    g.hash.push(h);
-    g.at.push(g.words.len());
-    g.len.push(key.len());
-    g.words.extend(in key.as_slice());
-    let mut probe = h & g.mask;
-    loop {
-        if u32_at(in g.slots, probe) == 0 {
-            break;
-        }
-        probe = inc(probe) & g.mask;
-    }
-    let ok = g.slots.try_set(probe, wrapping_u32(inc(q)));
-}
 
 fn hash_of(in key: ChunkSeq[u64]) -> u64 {
     let mut h = FNV_OFFSET;
@@ -111,69 +62,67 @@ fn hash_of(in key: ChunkSeq[u64]) -> u64 {
     h
 }
 
-// The first block of the group whose key is `key`, or NONE.
-fn find(in g: Groups, in key: ChunkSeq[u64], h: u64) -> u32 {
-    let mut probe = h & g.mask;
-    loop {
-        let slot = u32_at(in g.slots, probe);
-        if slot == 0 {
-            return NONE;
-        }
-        let q = w(slot -% 1);
-        probe = inc(probe) & g.mask;
-        if u64_at(in g.hash, q) != h || u64_at(in g.len, q) != key.len() {
-            continue;
-        }
-        let at = u64_at(in g.at, q);
-        let mut same = true;
-        for k in 0..key.len() {
-            if u64_at(in g.words, at +% k) != u64_at(in key, k) {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            return u32_at(in g.block, q);
-        }
-    }
-}
-
-// A block's key, or an empty one for a block that branches to itself or
-// has an instruction with no shape.
-fn key_of(in f: Func, inout local: RowSlots, b: u32) -> ChunkSeq[u64] {
-    let mut key = ChunkSeq::new[u64]();
+// Fills `key` with a block's key; returns false for a block that branches to
+// itself or has an instruction with no shape.
+fn key_of_into(
+    in f: Func,
+    inout local: RowSlots,
+    b: u32,
+    inout key: ChunkSeq[u64],
+    inout mine: ChunkSeq[u32],
+    inout vals: ChunkSeq[u32],
+) -> bool {
+    key.clear();
     // A leading word, so that an empty block has a key too.
     key.push(KEY_START);
-    let mut mine = ChunkSeq::new[u32]();
+    mine.clear();
     let mut nres: u64 = 0;
     let mut ok = true;
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    let shapes_s = f.shapes.as_slice();
     let mut i = f.first_inst(b);
     loop {
         if i == NONE {
             break;
         }
-        let shape = f.shape(i);
+        let shape = match shapes_s.try_get(w(i)) {
+            Option::Some(v) => v,
+            Option::None => NONE64,
+        };
         if shape == NONE64 {
             ok = false;
             break;
         }
-        for k in 0..f.nresults(i) {
-            let r = f.result(i, k);
+        let row = match insts_s.try_get(w(i)) {
+            Option::Some(r) => r,
+            Option::None => {
+                ok = false;
+                break;
+            },
+        };
+        let r0 = w(row.r0);
+        for k in 0..w(row.rn) {
+            let r = u32_at(in f.results, r0 +% k);
             set_slot(inout local, w(r), nres);
             mine.push(r);
             nres = inc(nres);
         }
         key.push(shape);
-        let nd = f.ndests(i);
+        let nd = w(row.dn);
         key.push(nd);
+        let d0 = w(row.d0);
         for d in 0..nd {
-            let to = f.dest_block(i, d);
+            let to = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x.block,
+                Option::None => NONE,
+            };
             if to == b {
                 ok = false;
             }
             key.push(w(to));
         }
-        let vals = values_of(in f, i);
+        values_into(in f, i, inout vals);
         key.push(vals.len());
         for k in 0..vals.len() {
             let v = u32_at(in vals, k);
@@ -182,84 +131,262 @@ fn key_of(in f: Func, inout local: RowSlots, b: u32) -> ChunkSeq[u64] {
                 Option::None => w(v),
             });
         }
-        i = f.next_inst(i);
+        i = row.next;
     }
     for k in 0..mine.len() {
         clear_slot(inout local, w(u32_at(in mine, k)));
     }
-    if !ok {
-        return ChunkSeq::new[u64]();
+    ok
+}
+
+pub struct TailWork {
+    local: RowSlots,
+    vals: ChunkSeq[u32],
+    key: ChunkSeq[u64],
+    mine: ChunkSeq[u32],
+    escapes: ChunkSeq[u8],
+    replace: ChunkSeq[u32],
+    gone: ChunkSeq[u32],
+    blocks: ChunkSeq[u32],
+    g_block: ChunkSeq[u32],
+    g_hash: ChunkSeq[u64],
+    g_at: ChunkSeq[u64],
+    g_len: ChunkSeq[u64],
+    g_words: ChunkSeq[u64],
+    g_slots: ChunkSeq[u32],
+    g_mask: u64,
+}
+
+pub fn tail_work_new() -> TailWork {
+    TailWork {
+        local: empty_slots(0),
+        vals: ChunkSeq::new[u32](),
+        key: ChunkSeq::new[u64](),
+        mine: ChunkSeq::new[u32](),
+        escapes: ChunkSeq::new[u8](),
+        replace: ChunkSeq::new[u32](),
+        gone: ChunkSeq::new[u32](),
+        blocks: ChunkSeq::new[u32](),
+        g_block: ChunkSeq::new[u32](),
+        g_hash: ChunkSeq::new[u64](),
+        g_at: ChunkSeq::new[u64](),
+        g_len: ChunkSeq::new[u64](),
+        g_words: ChunkSeq::new[u64](),
+        g_slots: ChunkSeq::new[u32](),
+        g_mask: 0,
     }
-    key
+}
+
+fn groups_reset(
+    inout tw.{g_at, g_block, g_hash, g_len, g_mask, g_slots, g_words}: TailWork,
+    blocks: u64,
+) {
+    let mut size = MIN_SLOTS;
+    loop {
+        if size >= (blocks *% SLOTS_PER_BLOCK) {
+            break;
+        }
+        size = size *% 2;
+    }
+    tw.g_slots.clear();
+    tw.g_slots.resize(size, 0);
+    tw.g_mask = size -% 1;
+    tw.g_block.clear();
+    tw.g_block.reserve(blocks);
+    tw.g_hash.clear();
+    tw.g_hash.reserve(blocks);
+    tw.g_at.clear();
+    tw.g_at.reserve(blocks);
+    tw.g_len.clear();
+    tw.g_len.reserve(blocks);
+    tw.g_words.clear();
+    tw.g_words.reserve(blocks *% WORDS_PER_BLOCK_EST);
+}
+
+fn find_group(in tw: TailWork, h: u64) -> u32 {
+    let mut probe = h & tw.g_mask;
+    loop {
+        let slot = u32_at(in tw.g_slots, probe);
+        if slot == 0 {
+            return NONE;
+        }
+        let q = w(slot -% 1);
+        probe = inc(probe) & tw.g_mask;
+        if u64_at(in tw.g_hash, q) != h || u64_at(in tw.g_len, q) != tw.key.len() {
+            continue;
+        }
+        let at = u64_at(in tw.g_at, q);
+        let mut same = true;
+        for k in 0..tw.key.len() {
+            if u64_at(in tw.g_words, at +% k) != u64_at(in tw.key, k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return u32_at(in tw.g_block, q);
+        }
+    }
+}
+
+fn add_group(
+    inout tw.{g_at, g_block, g_hash, g_len, g_mask, g_slots, g_words}: TailWork,
+    in key: Slice[u64],
+    block: u32,
+    h: u64,
+) {
+    let q = tw.g_block.len();
+    tw.g_block.push(block);
+    tw.g_hash.push(h);
+    tw.g_at.push(tw.g_words.len());
+    tw.g_len.push(key.len());
+    tw.g_words.extend(in key);
+    let mut probe = h & tw.g_mask;
+    loop {
+        if u32_at(in tw.g_slots, probe) == 0 {
+            break;
+        }
+        probe = inc(probe) & tw.g_mask;
+    }
+    let ok = tw.g_slots.try_set(probe, wrapping_u32(inc(q)));
 }
 
 // `merge_tails`: blocks with the same instructions on the same inputs,
 // ending in the same branch or return, become the first of them.
 pub fn merge_tails(inout f: Func) {
+    let mut tw = tail_work_new();
+    merge_tails_with(inout f, inout tw);
+}
+
+pub fn merge_tails_with(inout f: Func, inout tw: TailWork) {
     let nb = f.nblocks();
-    let mut local = empty_slots(f.nvalues());
+    if f.shapes.is_empty() || nb < 2 {
+        return;
+    }
+    resize_slots(inout tw.local, f.nvalues());
+    tw.vals.clear();
+    tw.vals.reserve(INIT_INST_VALS);
+    tw.key.clear();
+    tw.key.reserve(INIT_KEY_WORDS);
+    tw.mine.clear();
+    tw.mine.reserve(INIT_MINE_VALS);
+    tw.escapes.reserve(nb);
+    tw.replace.reserve(nb);
+    tw.gone.reserve(nb);
+    tw.blocks.reserve(nb);
     for _ in 0..MAX_TAIL_ROUNDS {
-        let blocks = layout_blocks(in f);
+        tw.blocks.clear();
+        let mut lb = f.first_block();
+        while lb != NONE {
+            tw.blocks.push(lb);
+            lb = f.next_block(lb);
+        }
         // Blocks that define a value used in another block.
-        let mut escapes = ChunkSeq::new[u8]();
-        escapes.resize(nb, 0);
-        for q in 0..blocks.len() {
-            let block = u32_at(in blocks, q);
-            let mut i = f.first_inst(block);
+        tw.escapes.clear();
+        tw.escapes.resize(nb, 0);
+        let insts_s = f.insts.as_slice();
+        let args_s = f.args.as_slice();
+        let dests_s = f.dests.as_slice();
+        let vals_s = f.vals.as_slice();
+        let blks_s = f.blks.as_slice();
+        for q in 0..tw.blocks.len() {
+            let block = u32_at(in tw.blocks, q);
+            let mut i = match blks_s.try_get(w(block)) {
+                Option::Some(r) => r.first,
+                Option::None => NONE,
+            };
             loop {
                 if i == NONE {
                     break;
                 }
-                let vals = values_of(in f, i);
-                for k in 0..vals.len() {
-                    let d = layout_def_block(in f, u32_at(in vals, k));
+                let row = match insts_s.try_get(w(i)) {
+                    Option::Some(r) => r,
+                    Option::None => break,
+                };
+                let a0 = w(row.a0);
+                for k in 0..w(row.an) {
+                    let v = resolve_in(in vals_s, g32_at(in args_s, a0 +% k, NONE));
+                    let d = layout_def_block(in f, v);
                     if d != NONE && d != block {
-                        let set = escapes.try_set(w(d), 1);
+                        let set = tw.escapes.try_set(w(d), 1);
                     }
                 }
-                i = f.next_inst(i);
+                let d0 = w(row.d0);
+                for dd in 0..w(row.dn) {
+                    let dst = match dests_s.try_get(d0 +% dd) {
+                        Option::Some(x) => x,
+                        Option::None => continue,
+                    };
+                    let da0 = w(dst.a0);
+                    for a in 0..w(dst.an) {
+                        let arg = g32_at(in args_s, da0 +% a, NONE);
+                        if arg != NONE {
+                            let v = resolve_in(in vals_s, arg);
+                            let d = layout_def_block(in f, v);
+                            if d != NONE && d != block {
+                                let set = tw.escapes.try_set(w(d), 1);
+                            }
+                        }
+                    }
+                }
+                i = row.next;
             }
         }
         let entry = f.first_block();
-        let mut g = groups_new(blocks.len());
-        let mut replace = ChunkSeq::new[u32]();
-        replace.resize(nb, NONE);
-        let mut gone = ChunkSeq::new[u32]();
-        for q in 0..blocks.len() {
-            let block = u32_at(in blocks, q);
-            if block == entry || g8(in escapes.as_slice(), w(block)) != 0 || f.nparams(block) != 0 {
+        groups_reset(inout tw, tw.blocks.len());
+        tw.replace.clear();
+        tw.replace.resize(nb, NONE);
+        tw.gone.clear();
+        for q in 0..tw.blocks.len() {
+            let block = u32_at(in tw.blocks, q);
+            if block == entry
+                || g8(in tw.escapes.as_slice(), w(block)) != 0
+                || f.nparams(block) != 0
+            {
                 continue;
             }
-            let key = key_of(in f, inout local, block);
-            if key.is_empty() {
+            if !key_of_into(
+                in f,
+                inout tw.local,
+                block,
+                inout tw.key,
+                inout tw.mine,
+                inout tw.vals,
+            )
+                || tw.key.is_empty()
+            {
                 continue;
             }
-            let h = hash_of(in key);
-            let first = find(in g, in key, h);
+            let h = hash_of(in tw.key);
+            let first = find_group(in tw, h);
             if first != NONE {
-                let set = replace.try_set(w(block), first);
-                gone.push(block);
+                let set = tw.replace.try_set(w(block), first);
+                tw.gone.push(block);
             } else {
-                add_group(inout g, block, in key, h);
+                add_group(inout tw, in tw.key.as_slice(), block, h);
             }
         }
-        if gone.is_empty() {
+        if tw.gone.is_empty() {
             return;
         }
-        let all = layout_insts(in f);
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
-            let nd = f.ndests(inst);
-            for d in 0..nd {
-                let from = f.dest_block(inst, d);
-                let to = u32_at(in replace, w(from));
-                if to != NONE {
-                    f.retarget(inst, from, to);
+        for q in 0..tw.blocks.len() {
+            let block = u32_at(in tw.blocks, q);
+            let mut inst = f.first_inst(block);
+            while inst != NONE {
+                let next_inst = f.next_inst(inst);
+                let nd = f.ndests(inst);
+                for d in 0..nd {
+                    let from = f.dest_block(inst, d);
+                    let to = u32_at(in tw.replace, w(from));
+                    if to != NONE {
+                        f.retarget(inst, from, to);
+                    }
                 }
+                inst = next_inst;
             }
         }
-        for k in 0..gone.len() {
-            let b = u32_at(in gone, k);
+        for k in 0..tw.gone.len() {
+            let b = u32_at(in tw.gone, k);
             loop {
                 let i = f.first_inst(b);
                 if i == NONE {

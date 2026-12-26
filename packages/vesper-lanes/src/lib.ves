@@ -125,6 +125,68 @@ pub fn map[A: mod affine, T: mod affine](
     all.made
 }
 
+/// Takes the next job nobody has taken using one reusable per-lane state.
+fn run_with[A: mod affine, S: mod affine, T: mod affine](
+    in data: A,
+    in next: Atomic[u64],
+    count: u64,
+    init: fn @copy() -> S,
+    body: fn @copy(in A, inout S, u64) -> T,
+) -> Lane[T] {
+    let mut state: S = init();
+    let mut jobs = ChunkSeq::new[u64]();
+    let mut made = ChunkSeq::new[T]();
+    loop {
+        let job = next.fetch_add(1, MemoryOrder::Relaxed);
+        if job >= count {
+            break;
+        }
+        jobs.push(job);
+        made.push(sink body(in data, inout state, job));
+    }
+    Lane { jobs, made }
+}
+
+/// Two stateful lanes at once, merged into the reverse of job order.
+fn pair_with[A: mod affine, S: mod affine, T: mod affine](
+    in data: A,
+    in next: Atomic[u64],
+    count: u64,
+    init: fn @copy() -> S,
+    body: fn @copy(in A, inout S, u64) -> T,
+) -> Lane[T] {
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || run_with[A, S, T](in data, in next, count, init, body),
+        || run_with[A, S, T](in data, in next, count, init, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    merge[T](inout first, inout second, true)
+}
+
+/// `body(in data, inout state, job)` for each job of `0..count`, in job order,
+/// reusing one `init()` state per worker lane.
+pub fn map_with[A: mod affine, S: mod affine, T: mod affine](
+    in data: A,
+    count: u64,
+    init: fn @copy() -> S,
+    body: fn @copy(in A, inout S, u64) -> T,
+) -> ChunkSeq[T] {
+    let next: Atomic[u64] = Atomic::new(0u64);
+    if count < 2 {
+        let alone: Lane[T] = run_with[A, S, T](in data, in next, count, init, body);
+        return alone.made;
+    }
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || pair_with[A, S, T](in data, in next, count, init, body),
+        || pair_with[A, S, T](in data, in next, count, init, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    let all: Lane[T] = merge[T](inout first, inout second, false);
+    all.made
+}
+
 test {
     // A list whose length and values name the job, so that a result in the
     // wrong place shows.
@@ -169,4 +231,436 @@ test {
     fn test_results_keep_job_order() -> bool {
         in_order(0) && in_order(1) && in_order(2) && in_order(LANES) && in_order(100)
     }
+
+    fn zero_state() -> u64 { 0 }
+
+    fn repeated_with_state(in base: u64, inout seen: u64, job: u64) -> ChunkSeq[u64] {
+        seen = seen +% 1;
+        repeated(in base, job)
+    }
+
+    fn in_order_with(count: u64) -> bool {
+        let base: u64 = 1000;
+        let made = map_with[u64, u64, ChunkSeq[u64]](
+            in base,
+            count,
+            zero_state,
+            repeated_with_state,
+        );
+        if made.len() != count {
+            return false;
+        }
+        for job in 0..count {
+            let whole = match made.try_get(job) {
+                Option::Some(row) => same(in row, in repeated(in base, job)),
+                Option::None => false,
+            };
+            if !whole {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_map_with_results_keep_job_order() -> bool {
+        in_order_with(0)
+            && in_order_with(1)
+            && in_order_with(2)
+            && in_order_with(LANES)
+            && in_order_with(100)
+    }
+
+    fn owned_with_state(
+        in base: u64,
+        sink item: ChunkSeq[u64],
+        inout seen: u64,
+        job: u64,
+    ) -> ChunkSeq[u64] {
+        seen = seen +% 1;
+        let mut acc = item;
+        acc.push(base +% job);
+        acc
+    }
+
+    fn in_order_owned_with(count: u64) -> bool {
+        let base: u64 = 1000;
+        let mut items = ChunkSeq::with_capacity[ChunkSeq[u64]](count);
+        let mut weights = ChunkSeq::with_capacity[u64](count);
+        for job in 0..count {
+            let mut row = ChunkSeq::new[u64]();
+            for _ in 0..(job % 7) {
+                row.push(base +% job);
+            }
+            items.push(sink row);
+            weights.push(((job *% 17) % 13) +% 1);
+        }
+        let mut s0: u64 = 0;
+        let mut s1: u64 = 0;
+        let mut s2: u64 = 0;
+        let mut s3: u64 = 0;
+        let made = map_owned_with[u64, ChunkSeq[u64], u64, ChunkSeq[u64]](
+            in base,
+            sink items,
+            in weights.as_slice(),
+            inout s0,
+            inout s1,
+            inout s2,
+            inout s3,
+            owned_with_state,
+        );
+        if made.len() != count || (s0 +% s1 +% s2 +% s3) != count {
+            return false;
+        }
+        for job in 0..count {
+            let mut expected = repeated(in base, job);
+            expected.push(base +% job);
+            let whole = match made.try_get(job) {
+                Option::Some(row) => same(in row, in expected),
+                Option::None => false,
+            };
+            if !whole {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_map_owned_with_results_keep_job_order() -> bool {
+        in_order_owned_with(0)
+            && in_order_owned_with(1)
+            && in_order_owned_with(2)
+            && in_order_owned_with(LANES)
+            && in_order_owned_with(100)
+    }
+}
+
+const LANE_0: u8 = 0;
+const LANE_1: u8 = 1;
+const LANE_2: u8 = 2;
+const LANE_3: u8 = 3;
+const DEFAULT_WEIGHT: u64 = 1;
+
+struct OwnedBucket[X] {
+    jobs: ChunkSeq[u64],
+    items: ChunkSeq[X],
+}
+
+fn empty_bucket[X]() -> OwnedBucket[X] {
+    OwnedBucket { jobs: ChunkSeq::new[u64](), items: ChunkSeq::new[X]() }
+}
+
+fn weight_at(in weights: Slice[u64], idx: u64) -> u64 {
+    if let Option::Some(w) = weights.try_get(idx) {
+        w
+    } else {
+        DEFAULT_WEIGHT
+    }
+}
+
+/// Runs owned items from `bucket` in pop order using a reusable lane state.
+fn run_owned_with[A: mod affine, X: mod affine, S: mod affine, T: mod affine](
+    in data: A,
+    inout bucket: OwnedBucket[X],
+    inout state: S,
+    body: fn @copy(in A, sink X, inout S, u64) -> T,
+) -> Lane[T] {
+    let n = bucket.items.len();
+    let mut jobs = ChunkSeq::with_capacity[u64](n);
+    let mut made = ChunkSeq::with_capacity[T](n);
+    loop {
+        match bucket.items.pop() {
+            Option::Some(item) => {
+                let mut job: u64 = 0;
+                if let Option::Some(j) = bucket.jobs.pop() {
+                    job = j;
+                }
+                jobs.push(job);
+                made.push(sink body(in data, sink item, inout state, job));
+            },
+            Option::None => break,
+        }
+    }
+    Lane { jobs, made }
+}
+
+/// Two owned stateful lanes at once, merged into reverse job order.
+fn pair_owned_with[A: mod affine, X: mod affine, S: mod affine, T: mod affine](
+    in data: A,
+    inout ba: OwnedBucket[X],
+    inout bb: OwnedBucket[X],
+    inout sa: S,
+    inout sb: S,
+    body: fn @copy(in A, sink X, inout S, u64) -> T,
+) -> Lane[T] {
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || run_owned_with[A, X, S, T](in data, inout ba, inout sa, body),
+        || run_owned_with[A, X, S, T](in data, inout bb, inout sb, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    merge[T](inout first, inout second, true)
+}
+
+/// `body(in data, sink item, inout state, job)` for each owned item of `items`,
+/// balanced across `LANES` threads by descending `weights`, reusing four
+/// caller-owned lane states, and returned in job order.
+pub fn map_owned_with[A: mod affine, X: mod affine, S: mod affine, T: mod affine](
+    in data: A,
+    sink items: ChunkSeq[X],
+    in weights: Slice[u64],
+    inout s0: S,
+    inout s1: S,
+    inout s2: S,
+    inout s3: S,
+    body: fn @copy(in A, sink X, inout S, u64) -> T,
+) -> ChunkSeq[T] {
+    let mut owned = items;
+    let count = owned.len();
+    if count < 2 {
+        let mut b0 = empty_bucket[X]();
+        if count == 1 {
+            if let Option::Some(item) = owned.pop() {
+                b0.jobs.push(0);
+                b0.items.push(sink item);
+            }
+        }
+        let alone: Lane[T] = run_owned_with[A, X, S, T](in data, inout b0, inout s0, body);
+        return alone.made;
+    }
+    let mut order = ChunkSeq::with_capacity[u64](count);
+    for i in 0..count {
+        order.push(i);
+    }
+    for i in 1..count {
+        let mut key: u64 = 0;
+        if let Option::Some(v) = order.try_get(i) {
+            key = v;
+        }
+        let key_w = weight_at(in weights, key);
+        let mut j = i;
+        while j > 0 {
+            let mut prev: u64 = 0;
+            if let Option::Some(v) = order.try_get(j -% 1) {
+                prev = v;
+            }
+            if weight_at(in weights, prev) >= key_w {
+                break;
+            }
+            let _ = order.try_set(j, prev);
+            j = j -% 1;
+        }
+        let _ = order.try_set(j, key);
+    }
+    let mut lane_of = ChunkSeq::with_capacity[u8](count);
+    lane_of.resize(count, LANE_0);
+    let mut load0: u64 = 0;
+    let mut load1: u64 = 0;
+    let mut load2: u64 = 0;
+    let mut load3: u64 = 0;
+    for i in 0..count {
+        let mut idx: u64 = 0;
+        if let Option::Some(v) = order.try_get(i) {
+            idx = v;
+        }
+        let w = weight_at(in weights, idx);
+        let mut lane = LANE_0;
+        let mut best = load0;
+        if load1 < best {
+            lane = LANE_1;
+            best = load1;
+        }
+        if load2 < best {
+            lane = LANE_2;
+            best = load2;
+        }
+        if load3 < best {
+            lane = LANE_3;
+        }
+        let _ = lane_of.try_set(idx, lane);
+        if lane == LANE_0 {
+            load0 = load0 +% w;
+        } else if lane == LANE_1 {
+            load1 = load1 +% w;
+        } else if lane == LANE_2 {
+            load2 = load2 +% w;
+        } else {
+            load3 = load3 +% w;
+        }
+    }
+    let mut b0 = empty_bucket[X]();
+    let mut b1 = empty_bucket[X]();
+    let mut b2 = empty_bucket[X]();
+    let mut b3 = empty_bucket[X]();
+    let mut k = count;
+    while k > 0 {
+        k = k -% 1;
+        if let Option::Some(item) = owned.pop() {
+            let mut lane = LANE_0;
+            if let Option::Some(l) = lane_of.try_get(k) {
+                lane = l;
+            }
+            if lane == LANE_0 {
+                b0.jobs.push(k);
+                b0.items.push(sink item);
+            } else if lane == LANE_1 {
+                b1.jobs.push(k);
+                b1.items.push(sink item);
+            } else if lane == LANE_2 {
+                b2.jobs.push(k);
+                b2.items.push(sink item);
+            } else {
+                b3.jobs.push(k);
+                b3.items.push(sink item);
+            }
+        }
+    }
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || pair_owned_with[A, X, S, T](in data, inout b0, inout b1, inout s0, inout s1, body),
+        || pair_owned_with[A, X, S, T](in data, inout b2, inout b3, inout s2, inout s3, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    let all: Lane[T] = merge[T](inout first, inout second, false);
+    all.made
+}
+
+/// Runs jobs from `order` in pop order without shared atomic contention.
+fn run_bucket[A: mod affine, T: mod affine](
+    in data: A,
+    inout bucket: ChunkSeq[u64],
+    body: fn @copy(in A, u64) -> T,
+) -> Lane[T] {
+    let n = bucket.len();
+    let mut jobs = ChunkSeq::with_capacity[u64](n);
+    let mut made = ChunkSeq::with_capacity[T](n);
+    loop {
+        match bucket.pop() {
+            Option::Some(job) => {
+                jobs.push(job);
+                made.push(sink body(in data, job));
+            },
+            Option::None => break,
+        }
+    }
+    Lane { jobs, made }
+}
+
+/// Two static job buckets at once, merged into reverse job order.
+fn pair_buckets[A: mod affine, T: mod affine](
+    in data: A,
+    inout ba: ChunkSeq[u64],
+    inout bb: ChunkSeq[u64],
+    body: fn @copy(in A, u64) -> T,
+) -> Lane[T] {
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || run_bucket[A, T](in data, inout ba, body),
+        || run_bucket[A, T](in data, inout bb, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    merge[T](inout first, inout second, true)
+}
+
+/// `body(in data, job)` for each job of `0..count`, balanced across `LANES`
+/// threads by descending `weights`, and returned in job order.
+pub fn map_weighted[A: mod affine, T: mod affine](
+    in data: A,
+    count: u64,
+    in weights: Slice[u64],
+    body: fn @copy(in A, u64) -> T,
+) -> ChunkSeq[T] {
+    if count < 2 {
+        let next: Atomic[u64] = Atomic::new(0u64);
+        let alone: Lane[T] = run[A, T](in data, in next, count, body);
+        return alone.made;
+    }
+    let mut order = ChunkSeq::with_capacity[u64](count);
+    for i in 0..count {
+        order.push(i);
+    }
+    for i in 1..count {
+        let mut key: u64 = 0;
+        if let Option::Some(v) = order.try_get(i) {
+            key = v;
+        }
+        let key_w = weight_at(in weights, key);
+        let mut j = i;
+        while j > 0 {
+            let mut prev: u64 = 0;
+            if let Option::Some(v) = order.try_get(j -% 1) {
+                prev = v;
+            }
+            if weight_at(in weights, prev) >= key_w {
+                break;
+            }
+            let _ = order.try_set(j, prev);
+            j = j -% 1;
+        }
+        let _ = order.try_set(j, key);
+    }
+    let mut lane_of = ChunkSeq::with_capacity[u8](count);
+    lane_of.resize(count, LANE_0);
+    let mut load0: u64 = 0;
+    let mut load1: u64 = 0;
+    let mut load2: u64 = 0;
+    let mut load3: u64 = 0;
+    for i in 0..count {
+        let mut idx: u64 = 0;
+        if let Option::Some(v) = order.try_get(i) {
+            idx = v;
+        }
+        let w = weight_at(in weights, idx);
+        let mut lane = LANE_0;
+        let mut best = load0;
+        if load1 < best {
+            lane = LANE_1;
+            best = load1;
+        }
+        if load2 < best {
+            lane = LANE_2;
+            best = load2;
+        }
+        if load3 < best {
+            lane = LANE_3;
+        }
+        let _ = lane_of.try_set(idx, lane);
+        if lane == LANE_0 {
+            load0 = load0 +% w;
+        } else if lane == LANE_1 {
+            load1 = load1 +% w;
+        } else if lane == LANE_2 {
+            load2 = load2 +% w;
+        } else {
+            load3 = load3 +% w;
+        }
+    }
+    let mut b0 = ChunkSeq::new[u64]();
+    let mut b1 = ChunkSeq::new[u64]();
+    let mut b2 = ChunkSeq::new[u64]();
+    let mut b3 = ChunkSeq::new[u64]();
+    let mut k = count;
+    while k > 0 {
+        k = k -% 1;
+        let mut lane = LANE_0;
+        if let Option::Some(l) = lane_of.try_get(k) {
+            lane = l;
+        }
+        if lane == LANE_0 {
+            b0.push(k);
+        } else if lane == LANE_1 {
+            b1.push(k);
+        } else if lane == LANE_2 {
+            b2.push(k);
+        } else {
+            b3.push(k);
+        }
+    }
+    let (left, right): (Lane[T], Lane[T]) = Pulse::scope[Lane[T], Lane[T]](
+        || pair_buckets[A, T](in data, inout b0, inout b1, body),
+        || pair_buckets[A, T](in data, inout b2, inout b3, body),
+    );
+    let mut first: Lane[T] = left;
+    let mut second: Lane[T] = right;
+    let all: Lane[T] = merge[T](inout first, inout second, false);
+    all.made
 }
