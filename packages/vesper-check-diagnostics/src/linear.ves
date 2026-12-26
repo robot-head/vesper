@@ -314,7 +314,37 @@ copy struct Kept {
     index: u64,
     start: u64,
     end: u64,
+    // How many of the body's aborts found it unconsumed.
+    hits: u64,
 }
+
+// A `match` that reads what a `handle` of `Fail` gave, where the handled
+// body's completion makes the constructor `done` and the `raise` clause makes
+// `aborted`: each arm then starts from the bindings of its own path.
+copy struct Outcome {
+    // The `handle`'s span (`NONE64` for no outcome) and the `match`'s.
+    handle_start: u64,
+    handle_end: u64,
+    match_start: u64,
+    match_end: u64,
+    done: u32,
+    aborted: u32,
+}
+
+fn no_outcome() -> Outcome {
+    Outcome {
+        handle_start: NONE64,
+        handle_end: NONE64,
+        match_start: NONE64,
+        match_end: NONE64,
+        done: NONE32,
+        aborted: NONE32,
+    }
+}
+
+// The `return` clause and `raise`, the clauses a handler of `Fail` has.
+const FAIL_CLAUSES: u32 = 2;
+const RAISE_OPERATION: Str = "raise";
 
 copy struct StateGuard {
     depth: u64,
@@ -335,7 +365,13 @@ struct Proof {
     frame_start: ChunkSeq[u64],
     frame_floor: ChunkSeq[u64],
     frame_id: ChunkSeq[u64],
+    // The abort checkpoints each of those bodies has had.
+    frame_aborts: ChunkSeq[u64],
     next_frame: u64,
+    // The outcome a `match` is about to read, and the bindings its abort arm
+    // finds unconsumed though the handled body consumed them.
+    outcome: Outcome,
+    revived: ChunkSeq[u64],
     // The bindings a handler of a body keeps across an abort (its `kept`).
     kept: ChunkSeq[Kept],
     ok: bool,
@@ -1381,6 +1417,7 @@ fn exhaust_rows(in ck: Ck, inout st: Proof, from: u64, start: u64, end: u64, mar
 
 // An abortable checkpoint (E0402): no owned linear binding may be live.
 fn checkpoint(inout st: Proof) {
+    count_unresolved_abort(inout st.frame_aborts);
     if !st.guards.is_empty() {
         st.ok = false;
         return;
@@ -1464,6 +1501,64 @@ fn catching_frame(in ck: Ck, in st: Proof, start: u64, end: u64, effect: u32) ->
     outermost
 }
 
+fn count_frame_abort(inout aborts: ChunkSeq[u64], frame: u64) {
+    let _counted = aborts.try_set(frame, u64_at(in aborts, frame) +% 1);
+}
+
+// An abort checkpoint that may reach any open handler.
+fn count_unresolved_abort(inout aborts: ChunkSeq[u64]) {
+    for i in 0..aborts.len() {
+        count_frame_abort(inout aborts, i);
+    }
+}
+
+// Where the handled body starts that record `record` of `catches` names for an
+// abort of `effect` at `start..end`; NONE64 when the record is of another.
+fn record_handler(in ck: Ck, record: u64, start: u64, end: u64, effect: u32) -> u64 {
+    let this = record *% CATCH_WIDTH;
+    if u64_at(in ck.catches, this) != start || u64_at(in ck.catches, this +% 1) != end {
+        return NONE64;
+    }
+    let name = wrapping_u32(u64_at(in ck.catches, this +% 2));
+    let same = if effect == NONE32 {
+        name_is(in ck, name, FAIL_EFFECT)
+    } else {
+        name == effect
+    };
+    if same {
+        u64_at(in ck.catches, this +% 3)
+    } else {
+        NONE64
+    }
+}
+
+// Counts an abort of `effect` (NONE32: `Fail`) at `start..end` once for each
+// open handled body that `catches` says it may leave: a request can have more
+// than one record.
+fn count_abort(
+    in ck: Ck,
+    in frame_start: Slice[u64],
+    inout aborts: ChunkSeq[u64],
+    start: u64,
+    end: u64,
+    effect: u32,
+) {
+    let records = ck.catches.len() / CATCH_WIDTH;
+    let mut seen = false;
+    for frame in 0..frame_start.len() {
+        let handler = frame_start.try_get(frame).unwrap_or(NONE64);
+        let mut reached = false;
+        for record in 0..records {
+            let named = record_handler(in ck, record, start, end, effect);
+            seen = seen || named != NONE64;
+            reached = reached || named == handler;
+        }
+        if reached || !seen {
+            count_frame_abort(inout aborts, frame);
+        }
+    }
+}
+
 // The open handler frame whose handled body starts at `handler`. A handler
 // whose body is not open here (this is a clause of it or of an enclosing one)
 // has none of the bindings in view in its outer environment: NO_FRAME.
@@ -1494,6 +1589,7 @@ fn innermost_floor(in st: Proof) -> u64 {
 // them. When the catching handler is not known, a binding bound before the
 // innermost handled body is not followed.
 fn abort_report(in ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32) {
+    count_abort(in ck, in st.frame_start.as_slice(), inout st.frame_aborts, start, end, effect);
     let frame = catching_frame(in ck, in st, start, end, effect);
     // State guards precede live bindings, outermost first. A handler keeps
     // its own state and that of the handlers enclosing it when it catches.
@@ -1587,17 +1683,53 @@ fn keep(inout st: Proof, frame: u64, index: u64, start: u64, end: u64) {
     for k in 0..st.kept.len() {
         let kept = kept_at(in st, k);
         if kept.frame == id && kept.index == index {
+            let _counted = st.kept.try_set(k, Kept { hits: kept.hits +% 1, ..kept });
             return;
         }
     }
-    st.kept.push(Kept { frame: id, index, start, end });
+    st.kept.push(Kept { frame: id, index, start, end, hits: 1 });
 }
 
 fn kept_at(in st: Proof, k: u64) -> Kept {
     match st.kept.try_get(k) {
         Option::Some(x) => x,
-        Option::None => Kept { frame: NONE64, index: NONE64, start: 0, end: 0 },
+        Option::None => Kept { frame: NONE64, index: NONE64, start: 0, end: 0, hits: 0 },
     }
+}
+
+// Whether every binding the frame `id` kept and its body consumed is a linear
+// one that all `aborts` of the body found unconsumed: the abort path of the
+// outcome then finds exactly these unconsumed (`revived`).
+fn revive_kept(inout st: Proof, id: u64, aborts: u64) -> bool {
+    let mut revived = ChunkSeq::new[u64]();
+    for k in 0..st.kept.len() {
+        let kept = kept_at(in st, k);
+        if kept.frame != id {
+            continue;
+        }
+        let b = bound_at(in st, kept.index);
+        if !b.consumed {
+            continue;
+        }
+        if kept.hits != aborts || b.lin != LIN_YES {
+            return false;
+        }
+        revived.push(kept.index);
+    }
+    st.revived = revived;
+    true
+}
+
+// Drops the kept bindings of the frame `id`.
+fn forget_kept(inout st: Proof, id: u64) {
+    let mut rest = ChunkSeq::new[Kept]();
+    for k in 0..st.kept.len() {
+        let kept = kept_at(in st, k);
+        if kept.frame != id {
+            rest.push(kept);
+        }
+    }
+    st.kept = rest;
 }
 
 // The handled body of the frame `id` ended: each binding it kept that the
@@ -1647,14 +1779,7 @@ fn kept_report(in ck: Ck, inout st: Proof, id: u64) {
         });
         previous = b.name;
     }
-    let mut rest = ChunkSeq::new[Kept]();
-    for k in 0..st.kept.len() {
-        let kept = kept_at(in st, k);
-        if kept.frame != id {
-            rest.push(kept);
-        }
-    }
-    st.kept = rest;
+    forget_kept(inout st, id);
 }
 
 // An outward Result `?` raises Fail after evaluating and moving its operand.
@@ -3029,6 +3154,15 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                 }
                 if concrete_live {
                     abort_report(in ck, inout st, ex.start, ex.end, open_var);
+                } else {
+                    count_abort(
+                        in ck,
+                        in st.frame_start.as_slice(),
+                        inout st.frame_aborts,
+                        ex.start,
+                        ex.end,
+                        open_var,
+                    );
                 }
             } else {
                 checkpoint(inout st);
@@ -3256,6 +3390,172 @@ fn mark_copies(in ck: Ck, inout st: Proof, first: u64) {
     }
 }
 
+// `e` inside blocks that have no statements.
+fn unwrapped(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    loop {
+        let x = ck.ex(at);
+        if x.kind != E_BLOCK || x.n != 0 || x.x == NONE32 {
+            return at;
+        }
+        at = x.x;
+    }
+}
+
+// The value a block gives, through its tails; `e` itself when it is no block.
+fn tail_value(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    loop {
+        let x = ck.ex(at);
+        if x.kind != E_BLOCK || x.x == NONE32 {
+            return at;
+        }
+        at = x.x;
+    }
+}
+
+// The short name of the constructor `e` calls, or NONE32.
+fn built_constructor(in ck: Ck, e: u32) -> u32 {
+    let call = ck.ex(e);
+    if call.kind != E_CALL {
+        return NONE32;
+    }
+    let callee = ck.ex(call.x);
+    if callee.kind != E_NAME || ctor_of(in ck, callee.y, callee.z).is_none() {
+        return NONE32;
+    }
+    callee.z
+}
+
+// Whether `e` calls a constructor on names alone, so that it cannot leave.
+fn plain_construction(in ck: Ck, e: u32) -> bool {
+    if built_constructor(in ck, e) == NONE32 {
+        return false;
+    }
+    let call = ck.ex(e);
+    for i in 0..widen_u64(call.n) {
+        let arg = match ck.args.try_get(widen_u64(call.a) +% i) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        if ck.ex_kind(arg.expr) != E_NAME {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether clause `cl` is `name => name`.
+fn passes_value(in ck: Ck, cl_pat_start: u32, cl_pat_count: u32, body: u32) -> bool {
+    if cl_pat_count != 1 {
+        return false;
+    }
+    let pat = u32_at(in ck.clause_pats, widen_u64(cl_pat_start));
+    if ck.pats.pat(pat).kind != PAT_BIND {
+        return false;
+    }
+    let value = ck.ex(body);
+    value.kind == E_NAME && value.y == 0 && match ck.pat_extras.try_get(widen_u64(pat)) {
+        Option::Some(x) => x.name == value.x,
+        Option::None => false,
+    }
+}
+
+// The outcome a `match` `reader` of the value of `handle` reads: a handler of
+// `Fail` without state whose completion and `raise` make two constructors,
+// matched by one arm each.
+fn outcome_of(in ck: Ck, handle: Ex, reader: Ex) -> Outcome {
+    if handle.z != NONE32 || handle.n != FAIL_CLAUSES || !name_is(in ck, handle.y, FAIL_EFFECT) {
+        return no_outcome();
+    }
+    let (completes, raises) = match (
+        ck.clauses.try_get(widen_u64(handle.a)),
+        ck.clauses.try_get(widen_u64(handle.a) +% 1),
+    ) {
+        (Option::Some(a), Option::Some(b)) => (a, b),
+        _ => return no_outcome(),
+    };
+    if !name_is(in ck, raises.name, RAISE_OPERATION) {
+        return no_outcome();
+    }
+    let clause_value = unwrapped(in ck, raises.body);
+    if !plain_construction(in ck, clause_value) {
+        return no_outcome();
+    }
+    let aborted = built_constructor(in ck, clause_value);
+    let returned = unwrapped(in ck, completes.body);
+    let done = if passes_value(in ck, completes.pat_start, completes.pat_count, returned) {
+        built_constructor(in ck, tail_value(in ck, handle.x))
+    } else if plain_construction(in ck, returned) {
+        built_constructor(in ck, returned)
+    } else {
+        NONE32
+    };
+    if done == NONE32 || done == aborted || reader.n != FAIL_CLAUSES {
+        return no_outcome();
+    }
+    for i in 0..widen_u64(reader.n) {
+        let arm = match ck.arms.try_get(widen_u64(reader.a) +% i) {
+            Option::Some(a) => a,
+            Option::None => return no_outcome(),
+        };
+        let pat = ck.pats.pat(arm.pat);
+        if pat.kind != PAT_CTOR
+            || (pat.name != done && pat.name != aborted)
+            || match_guard(in ck, arm.body) != NONE32
+        {
+            return no_outcome();
+        }
+    }
+    Outcome {
+        handle_start: handle.start,
+        handle_end: handle.end,
+        match_start: reader.start,
+        match_end: reader.end,
+        done,
+        aborted,
+    }
+}
+
+// The outcome of `let name = handle ..;`, statement `i` of the block `ex`,
+// when what follows it is `match name`.
+fn let_outcome(in ck: Ck, ex: Ex, i: u64) -> Outcome {
+    let bound = match ck.stmts.try_get(widen_u64(ex.a) +% i) {
+        Option::Some(s) => s,
+        Option::None => return no_outcome(),
+    };
+    if !bound.is_let
+        || ck.ex_kind(bound.value) != E_HANDLE
+        || ck.pats.pat(bound.pat).kind != PAT_BIND
+    {
+        return no_outcome();
+    }
+    let name = match ck.pat_extras.try_get(widen_u64(bound.pat)) {
+        Option::Some(x) => x.name,
+        Option::None => return no_outcome(),
+    };
+    let following = if i +% 1 < widen_u64(ex.n) {
+        match ck.stmts.try_get(widen_u64(ex.a) +% i +% 1) {
+            Option::Some(s) => s.value,
+            Option::None => NONE32,
+        }
+    } else {
+        ex.x
+    };
+    if following == NONE32 {
+        return no_outcome();
+    }
+    let reader = ck.ex(following);
+    if reader.kind != E_MATCH {
+        return no_outcome();
+    }
+    let scrutinee = ck.ex(reader.x);
+    if scrutinee.kind != E_NAME || scrutinee.y != 0 || scrutinee.x != name {
+        return no_outcome();
+    }
+    outcome_of(in ck, ck.ex(bound.value), reader)
+}
+
 fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
     let saved = st.binds.len();
     let mut dead = false;
@@ -3268,7 +3568,17 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
             },
         };
         if s.is_let {
+            let outcome = let_outcome(in ck, ex, i);
+            if outcome.handle_start != NONE64 {
+                st.outcome = outcome;
+                st.revived = ChunkSeq::new[u64]();
+            }
             walk(inout ck, inout st, s.value, true);
+            // A handle nested in the value has its own outcome: this one's is
+            // for the `match` that follows.
+            if outcome.handle_start != NONE64 {
+                st.outcome = outcome;
+            }
             let mut ty = ex_type(in ck, s.value);
             if ty == NONE32 {
                 ty = s.ty;
@@ -3538,6 +3848,13 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     let saved_branch_floor = st.branch_floor;
     let mut joined: ChunkSeq[Bound] = ChunkSeq::new[Bound]();
     let mut have = false;
+    let outcome = st.outcome;
+    let read = outcome.match_start == ex.start && outcome.match_end == ex.end;
+    let mut revived = ChunkSeq::new[u64]();
+    if read {
+        revived.extend(in st.revived.as_slice());
+        st.outcome = no_outcome();
+    }
     for i in 0..widen_u64(ex.n) {
         let arm = match ck.arms.try_get(widen_u64(ex.a) +% i) {
             Option::Some(a) => a,
@@ -3547,6 +3864,16 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
             },
         };
         st.binds = copy_binds(in original.as_slice());
+        if read && ck.pats.pat(arm.pat).name == outcome.aborted {
+            for k in 0..revived.len() {
+                let index = u64_at(in revived, k);
+                let mut b = bound_at(in st, index);
+                b.consumed = false;
+                b.moved_start = 0;
+                b.moved_end = 0;
+                set_bound(inout st, index, b);
+            }
+        }
         st.branch_floor = floor;
         let next = st.binds.len();
         bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed && !view);
@@ -4317,6 +4644,8 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.frame_start.push(ex.start);
     st.frame_floor.push(st.binds.len());
     st.frame_id.push(id);
+    st.frame_aborts.push(0);
+    let read = st.outcome.handle_start == ex.start && st.outcome.handle_end == ex.end;
     walk(inout ck, inout st, ex.x, true);
     if guarded {
         let _guard = st.guards.pop();
@@ -4326,7 +4655,16 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.frame_start.truncate(depth);
     st.frame_floor.truncate(depth);
     st.frame_id.truncate(depth);
-    kept_report(in ck, inout st, id);
+    let aborts = u64_at(in st.frame_aborts, depth);
+    st.frame_aborts.truncate(depth);
+    if read {
+        st.revived = ChunkSeq::new[u64]();
+    }
+    if read && revive_kept(inout st, id, aborts) {
+        forget_kept(inout st, id);
+    } else {
+        kept_report(in ck, inout st, id);
+    }
     // A clause may run, and the handle may finish, with the body cut short.
     let body = ck.ex(ex.x);
     forget_fills(in ck, inout st, body.start, body.end);
@@ -4997,7 +5335,10 @@ fn proof_run(
         frame_start: ChunkSeq::new[u64](),
         frame_floor: ChunkSeq::new[u64](),
         frame_id: ChunkSeq::new[u64](),
+        frame_aborts: ChunkSeq::new[u64](),
         next_frame: 0,
+        outcome: no_outcome(),
+        revived: ChunkSeq::new[u64](),
         kept: ChunkSeq::new[Kept](),
         ok: true,
         guards: ChunkSeq::new[StateGuard](),

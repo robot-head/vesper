@@ -182,6 +182,8 @@ const X_HANDLE: u8 = 22;
 // Words per block statement (is let, pattern, expression) and per call
 // argument or match arm (pass or pattern, expression).
 const STATEMENT_WORDS: u64 = 3;
+// The arms of a `match` on whether a handled body finished.
+const OUTCOME_ARMS: u64 = 2;
 const PAIR_WORDS: u64 = 2;
 // `::` in a path, and the bytes it takes.
 const COLON: u8 = 58;
@@ -331,6 +333,28 @@ copy struct CatchFrame {
     floor: u64,
 }
 
+// A `let` of a `handle` whose value only says which way its body left, read at
+// once by the `match` after it: `errdefer` expands to this.
+copy struct Outcome {
+    handle: u64,
+    reader: u64,
+    // The constructor the `raise` clause builds.
+    aborted: u64,
+}
+
+fn no_outcome() -> Outcome {
+    Outcome { handle: NONE64, reader: NONE64, aborted: NONE64 }
+}
+
+// Ownership an abort leaves a binding in, to restore in the arm of `reader`
+// that only an abort reaches.
+copy struct Revival {
+    reader: u64,
+    aborted: u64,
+    index: u64,
+    state: u64,
+}
+
 copy struct StreamSite {
     id: u64,
     item: u32,
@@ -395,6 +419,8 @@ struct Lc {
     reached_clauses: ChunkSeq[bool],
     // Saved ownership of outer bindings at locally caught Result exits.
     failure_states: ChunkSeq[u64],
+    outcome: Outcome,
+    revivals: ChunkSeq[Revival],
     parts: ChunkSeq[Part],
     sequence_probe: bool,
     sequence_loops: ChunkSeq[SequenceLoop],
@@ -2620,7 +2646,10 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                     report_stream_control(inout lc, code, value_expr);
                 }
                 let filled = sequence_fill(in c, in lc, in a, value);
+                let previous = lc.outcome;
+                lc.outcome = outcome_of(in c, in a, e, i);
                 walk(inout c, inout lc, in a, value, true);
+                lc.outcome = previous;
                 bind_pattern(inout c, inout lc, in a, pat, owned);
                 let bound = a.pt(pat);
                 if bound.kind == Pat::Bind {
@@ -2774,6 +2803,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             } else {
                 body
             };
+            let restored = revive(inout lc, in c, in a, id, pat);
             bind_pattern(inout c, inout lc, in a, pat, owned);
             if lent_value {
                 lend_bindings(in c, inout lc, n);
@@ -2784,6 +2814,11 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 }
             }
             walk(inout c, inout lc, in a, body, moving);
+            // An arm that raises again never reaches the end of the `match`,
+            // though its call may be typed as the other arm's value.
+            if restored && raises(in c, in a, tail_value(in a, body)) {
+                lc.dead = true;
+            }
             pop_to(inout lc, n);
             if !lc.dead {
                 let arm = snapshot(in lc, n);
@@ -2795,6 +2830,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 all_dead = false;
             }
         }
+        forget_revivals(inout lc, id);
         restore(inout lc, in joined.as_slice());
         lc.loans.truncate(loan_mark);
         lc.loan_steps.truncate(step_mark);
@@ -2923,6 +2959,12 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         forget(inout c, inout lc, in a, e.c);
     } else if k == X_HANDLE {
         let handler = a.handler(e.a);
+        let outcome = if lc.outcome.handle == id {
+            lc.outcome
+        } else {
+            no_outcome()
+        };
+        lc.outcome = no_outcome();
         if let Option::Some(call) = checked_generator_poll_handler(
             inout c,
             inout lc,
@@ -2954,7 +2996,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 walk(inout c, inout lc, in a, handler.state_expr, true);
             }
             if !lc.dead {
-                walk_handled_body(inout c, inout lc, in a, handler, e, moving);
+                walk_handled_body(inout c, inout lc, in a, handler, e, moving, outcome);
             }
         }
     } else if k != X_LITERAL {
@@ -3523,7 +3565,15 @@ fn walk_clause(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, clause: Cl, m
 // The state after a handled expression is the join of the body's completion
 // through the return clause and of every abort a reached clause ends, each
 // clause starting from the state at the operations that reach it.
-fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: Ex, moving: bool) {
+fn walk_handled_body(
+    inout c: Ctx,
+    inout lc: Lc,
+    in a: Ast,
+    handler: Hd,
+    expr: Ex,
+    moving: bool,
+    outcome: Outcome,
+) {
     let first = lc.reached_clauses.len();
     let start = lc.failure_states.len();
     let outer = lc.env.len();
@@ -3609,6 +3659,10 @@ fn walk_handled_body(inout c: Ctx, inout lc: Lc, in a: Ast, handler: Hd, expr: E
                 }
             }
         } else if finished {
+            let mut exit = exit;
+            if outcome.reader != NONE64 {
+                set_aside_abort_states(inout lc, in joined.as_slice(), inout exit, outcome);
+            }
             join_paths(inout lc, inout joined, in exit.as_slice(), disagree);
         } else {
             joined = exit;
@@ -3884,6 +3938,222 @@ pub fn callee_params(in c: Ctx, in a: Ast, name: u32) -> u64 {
 pub fn is_constructor(in c: Ctx, name: u32) -> bool {
     let (qual, short) = split_path(in c.names, name);
     short != NONE32 && constructor(in c.world, qual, short) != NONE64
+}
+
+// Expression `id` without the empty blocks around it.
+fn unwrapped(in a: Ast, id: u64) -> u64 {
+    let mut at = id;
+    let mut expr = a.ex(at);
+    while expr.kind == X_BLOCK && expr.n == 0 && expr.b != NONE64 {
+        at = expr.b;
+        expr = a.ex(at);
+    }
+    at
+}
+
+// The value block `id` ends in.
+fn tail_value(in a: Ast, id: u64) -> u64 {
+    let mut at = id;
+    let mut expr = a.ex(at);
+    while expr.kind == X_BLOCK && expr.b != NONE64 {
+        at = expr.b;
+        expr = a.ex(at);
+    }
+    at
+}
+
+// The constructor `name` spells, or NONE64.
+fn named_constructor(in c: Ctx, name: u32) -> u64 {
+    let (qual, short) = split_path(in c.names, name);
+    if short == NONE32 {
+        return NONE64;
+    }
+    constructor(in c.world, qual, short)
+}
+
+// The constructor expression `id` calls, or NONE64.
+fn built_constructor(in c: Ctx, in a: Ast, id: u64) -> u64 {
+    let e = handled_expression(in a, id);
+    if e.kind != X_CALL {
+        return NONE64;
+    }
+    let callee = a.ex(e.a);
+    if callee.kind != X_NAME {
+        return NONE64;
+    }
+    named_constructor(in c, n32(callee.a))
+}
+
+// `built_constructor` when every argument is a name, so that evaluating it
+// moves nothing but what it names.
+fn plain_construction(in c: Ctx, in a: Ast, id: u64) -> u64 {
+    let e = handled_expression(in a, id);
+    for i in 0..e.n {
+        let value = a.x(add(e.b, add(i *% CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET)));
+        if a.ex(value).kind != X_NAME {
+            return NONE64;
+        }
+    }
+    built_constructor(in c, in a, id)
+}
+
+// The constructor the `raise` clause of `handler` builds, when its value says
+// whether the body finished: the return and `raise` clauses build different
+// constructors, `done` and the result. NONE64 otherwise.
+fn abort_constructor(in c: Ctx, in a: Ast, handler: Hd) -> (u64, u64) {
+    let none: (u64, u64) = (NONE64, NONE64);
+    if handler.has_state
+        || handler.op_count != 1
+        || !c.names.spells(handler.eff_name, in FAIL_NAME.as_bytes())
+    {
+        return none;
+    }
+    let raises = a.clause(inc(handler.return_clause));
+    if !c.names.spells(raises.name, in POLL_FAILURE_OPERATION.as_bytes()) {
+        return none;
+    }
+    let completes = a.clause(handler.return_clause);
+    let value = handled_expression(in a, completes.body);
+    let returned = a.pt(a.x(completes.pattern_start));
+    let identity = completes.pattern_count > 0
+        && returned.kind == Pat::Bind
+        && value.kind == X_NAME
+        && value.a == returned.a;
+    let done = if identity {
+        built_constructor(in c, in a, tail_value(in a, handler.body))
+    } else {
+        plain_construction(in c, in a, completes.body)
+    };
+    let aborted = plain_construction(in c, in a, raises.body);
+    if done == NONE64 || aborted == NONE64 || done == aborted {
+        return none;
+    }
+    (done, aborted)
+}
+
+// The constructor of an unguarded arm of `m`, or NONE64.
+fn arm_constructor(in c: Ctx, in a: Ast, m: Ex, arm: u64) -> u64 {
+    let pattern = a.pt(a.match_pattern(m, arm));
+    if pattern.kind != Pat::Constructor || a.guarded_arm(a.match_body(m, arm)) {
+        return NONE64;
+    }
+    named_constructor(in c, n32(pattern.a))
+}
+
+// The outcome statement `at` of `block` binds, if the expression after it is a
+// `match` on that name with one arm for each way the handled body can leave.
+fn outcome_of(in c: Ctx, in a: Ast, block: Ex, at: u64) -> Outcome {
+    let row = add(block.a, at *% STATEMENT_WORDS);
+    let pattern = a.pt(a.x(inc(row)));
+    let handle = a.x(add(row, PAIR_WORDS));
+    let value = a.ex(handle);
+    if value.kind != X_HANDLE || pattern.kind != Pat::Bind {
+        return no_outcome();
+    }
+    let next = add(row, STATEMENT_WORDS);
+    let after = if inc(at) == block.n {
+        block.b
+    } else if a.x(next) == 0 {
+        a.x(add(next, PAIR_WORDS))
+    } else {
+        NONE64
+    };
+    if after == NONE64 {
+        return no_outcome();
+    }
+    let reader = unwrapped(in a, after);
+    let m = a.ex(reader);
+    if m.kind != X_MATCH || m.n != OUTCOME_ARMS {
+        return no_outcome();
+    }
+    let scrutinee = a.ex(m.a);
+    if scrutinee.kind != X_NAME || scrutinee.a != pattern.a {
+        return no_outcome();
+    }
+    let (done, aborted) = abort_constructor(in c, in a, a.handler(value.a));
+    let first = arm_constructor(in c, in a, m, 0);
+    let second = arm_constructor(in c, in a, m, 1);
+    if done == NONE64
+        || !((first == done && second == aborted) || (first == aborted && second == done))
+    {
+        return no_outcome();
+    }
+    Outcome { handle, reader, aborted }
+}
+
+// Where an abort leaves a binding owned that the body consumes, keeps the
+// abort's state for the arm of `outcome.reader` that only an abort reaches, and
+// lets the two ways out of the handle agree on the body's.
+fn set_aside_abort_states(
+    inout lc: Lc,
+    in completed: Slice[u64],
+    inout exit: ChunkSeq[u64],
+    outcome: Outcome,
+) {
+    for j in 0..exit.len() {
+        let done = completed.try_get(j).unwrap_or(Own::Unknown);
+        let left = exit.try_get(j).unwrap_or(Own::Unknown);
+        if done == left
+            || !binding(in lc, j).required
+            || packed_state(done) == Own::Unknown
+            || packed_state(left) == Own::Unknown
+            || owed(in lc, packed_state(done))
+            || !owed(in lc, packed_state(left))
+        {
+            continue;
+        }
+        lc.revivals.push(
+            Revival { reader: outcome.reader, aborted: outcome.aborted, index: j, state: left },
+        );
+        let _ = exit.try_set(j, done);
+    }
+}
+
+// Restores, in arm `pattern` of `reader`, what an abort left owned; whether
+// there was anything to restore.
+fn revive(inout lc: Lc, in c: Ctx, in a: Ast, reader: u64, pattern: u64) -> bool {
+    let mut restored = false;
+    for revival in lc.revivals {
+        let matched = a.pt(pattern);
+        if revival.reader != reader
+            || matched.kind != Pat::Constructor
+            || named_constructor(in c, n32(matched.a)) != revival.aborted
+        {
+            continue;
+        }
+        let mut b = binding(in lc, revival.index);
+        b.state = packed_state(revival.state);
+        b.fill = packed_fill(revival.state);
+        let _ = lc.env.try_set(revival.index, b);
+        restored = true;
+    }
+    restored
+}
+
+// Whether expression `id` calls `Fail::raise`.
+fn raises(in c: Ctx, in a: Ast, id: u64) -> bool {
+    let e = a.ex(id);
+    if e.kind != X_CALL {
+        return false;
+    }
+    let callee = a.ex(e.a);
+    if callee.kind != X_NAME {
+        return false;
+    }
+    let (effect, operation) = split_path(in c.names, n32(callee.a));
+    effect != NONE32
+        && c.names.spells(effect, in FAIL_NAME.as_bytes())
+        && c.names.spells(operation, in POLL_FAILURE_OPERATION.as_bytes())
+}
+
+fn forget_revivals(inout lc.{revivals}: Lc, reader: u64) {
+    while !lc.revivals.is_empty() {
+        let last = lc.revivals.len() -% 1;
+        match lc.revivals.try_get(last) {
+            Option::Some(revival) if revival.reader == reader => lc.revivals.truncate(last),
+            _ => return,
+        }
+    }
 }
 
 // The states of the bindings outside the handled body of `frame` at an abort
@@ -5907,6 +6177,8 @@ fn ownership_context(
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),
         failure_states: ChunkSeq::new[u64](),
+        outcome: no_outcome(),
+        revivals: ChunkSeq::new[Revival](),
         parts: ChunkSeq::new[Part](),
         sequence_probe: false,
         sequence_loops: ChunkSeq::new[SequenceLoop](),
