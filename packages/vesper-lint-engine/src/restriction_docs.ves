@@ -14,7 +14,23 @@ use @vesper/ast::{
 };
 use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
 use @vesper/front::Tokens;
-use @vesper/front::kinds::{k_at, k_comma, k_l_brace, k_l_paren, k_r_brace, k_r_paren};
+use @vesper/front::kinds::{
+    k_affine,
+    k_at,
+    k_block_comment,
+    k_comma,
+    k_comment,
+    k_copy,
+    k_enum,
+    k_fn,
+    k_l_brace,
+    k_l_paren,
+    k_linear,
+    k_r_brace,
+    k_r_paren,
+    k_struct,
+    k_whitespace,
+};
 use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::restriction::GroupRestriction;
 
@@ -41,70 +57,111 @@ const ITEM_IMPL: u8 = 4;
 const ITEM_TRAIT: u8 = 5;
 // A test block's span is stored as its start, then its end.
 const SPAN_WIDTH: u64 = 2;
-const ATTRIBUTE_SIGN: Str = "@";
-const TEST_ATTRIBUTE: Str = "@test";
-const COMMENT_SIGN: Str = "//";
+// The attribute that marks a test, without its `@`.
+const TEST_WORD: Str = "test";
 const DOC_SIGN: Str = "///";
 // Four slashes open an ordinary comment.
 const PLAIN_SIGN: Str = "////";
 const PUBLIC_WORD: Str = "pub";
-const PUBLIC_PREFIX: Str = "pub ";
 const RAW_PREFIX: Str = "r#";
+// The words that may stand between a declaration's attributes and its name.
+const GHOST_WORD: Str = "ghost";
+const MEASURE_WORD: Str = "measure";
+const GENERATOR_WORD: Str = "gen";
+const CONSTANT_WORD: Str = "const";
+const TRAIT_WORD: Str = "trait";
 
-// What stands above a declaration.
+// What stands before a declaration.
 copy struct Above {
     documented: bool,
     test: bool,
+    public: bool,
 }
 
-// The `(` still to be opened above the line at `at`, which has `below` of
-// them open under it. A `(` inside a string or a comment is not one.
-fn unopened(in tokens: Tokens, in bytes: Slice[u8], at: u64, below: u64) -> u64 {
-    let line = find_text(in bytes, at, bytes.len(), "\n");
-    let mut opens: u64 = 0;
-    let mut closes = below;
-    let mut i = token_at(in tokens, at);
-    while i < tokens.start.len() && tokens_start(in tokens, i) < line {
-        if tokens_start(in tokens, i) >= at && token_kind(in tokens, i) == k_l_paren() {
-            opens = opens +% 1;
-        } else if tokens_start(in tokens, i) >= at && token_kind(in tokens, i) == k_r_paren() {
-            closes = closes +% 1;
-        }
-        i = i +% 1;
-    }
-    closes -| opens
+// Whether token `at` is the first thing on its line.
+fn starts_line(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    let from = tokens_start(in tokens, at);
+    after_blanks(in bytes, line_start(in bytes, from)) == from
 }
 
-// The attributes and comments on the lines above `at`, and on its own line.
+// Whether the whitespace at token `at` leaves a line empty.
+fn blank_line(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    let (from, to) = (tokens_start(in tokens, at), token_end(in tokens, at));
+    let first = find_text(in bytes, from, to, "\n");
+    first < to && find_text(in bytes, first +% 1, to, "\n") < to
+}
+
+fn modifier(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    let kind = token_kind(in tokens, at);
+    kind == k_fn()
+        || kind == k_struct()
+        || kind == k_enum()
+        || kind == k_copy()
+        || kind == k_affine()
+        || kind == k_linear()
+        || token_bytes_are(in tokens, in bytes, at, PUBLIC_WORD)
+        || token_bytes_are(in tokens, in bytes, at, GHOST_WORD)
+        || token_bytes_are(in tokens, in bytes, at, MEASURE_WORD)
+        || token_bytes_are(in tokens, in bytes, at, GENERATOR_WORD)
+        || token_bytes_are(in tokens, in bytes, at, CONSTANT_WORD)
+        || token_bytes_are(in tokens, in bytes, at, TRAIT_WORD)
+}
+
+// The attributes, modifiers and comments before the declaration at `at`. An
+// ordinary comment or an empty line parts it from the doc comment above.
 fn above(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> Above {
-    let mut found = Above { documented: false, test: false };
-    let mut line = line_start(in bytes, at);
-    found.test = starts_at(in bytes, after_blanks(in bytes, line), in TEST_ATTRIBUTE);
-    let mut open: u64 = 0;
-    while line > 0 {
-        line = line_start(in bytes, line -% 1);
-        let first = after_blanks(in bytes, line);
-        if starts_at(in bytes, first, in COMMENT_SIGN) {
-            found.documented = found.documented
-                || open == 0
-                    && starts_at(in bytes, first, in DOC_SIGN)
-                    && !starts_at(in bytes, first, in PLAIN_SIGN);
-            continue;
-        }
-        open = unopened(in tokens, in bytes, first, open);
-        // A line inside an attribute's arguments.
-        if open > 0 {
-            continue;
-        }
-        // A declaration that shares its attribute's line ends the walk.
-        if !starts_at(in bytes, first, in ATTRIBUTE_SIGN)
-            || keyword_start(in tokens, first) < find_text(in bytes, first, bytes.len(), "\n")
-        {
+    let mut found = Above { documented: false, test: false, public: false };
+    let mut i = token_at(in tokens, at);
+    // The `)` of attribute arguments still to be closed.
+    let mut depth: u64 = 0;
+    let mut parted = false;
+    while i > 0 {
+        i = i -% 1;
+        let kind = token_kind(in tokens, i);
+        if depth > 0 {
+            if kind == k_r_paren() {
+                depth = depth +% 1;
+            } else if kind == k_l_paren() {
+                depth = depth -% 1;
+            }
+        } else if kind == k_whitespace() {
+            parted = parted || blank_line(in tokens, in bytes, i);
+        } else if kind == k_comment() || kind == k_block_comment() {
+            // A comment after other code on its line belongs to that code.
+            if starts_line(in tokens, in bytes, i) {
+                let from = tokens_start(in tokens, i);
+                if starts_at(in bytes, from, in DOC_SIGN)
+                    && !starts_at(in bytes, from, in PLAIN_SIGN)
+                {
+                    found.documented = found.documented || !parted;
+                } else {
+                    parted = true;
+                }
+            }
+        } else if kind == k_r_paren() {
+            depth = 1;
+        } else if i > 0 && token_kind(in tokens, i -% 1) == k_at() {
+            found.test = found.test || token_bytes_are(in tokens, in bytes, i, TEST_WORD);
+            i = i -% 1;
+        } else if modifier(in tokens, in bytes, i) {
+            found.public = found.public || token_bytes_are(in tokens, in bytes, i, PUBLIC_WORD);
+        } else {
             break;
         }
-        found.test = found.test || starts_at(in bytes, first, in TEST_ATTRIBUTE);
     }
     found
+}
+
+// Whether `pub` is written at `from..to`.
+fn writes_public(in tokens: Tokens, in bytes: Slice[u8], from: u64, to: u64) -> bool {
+    let mut at = token_at(in tokens, from);
+    while at < tokens.start.len() && tokens_start(in tokens, at) < to {
+        if token_bytes_are(in tokens, in bytes, at, PUBLIC_WORD) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
 }
 
 // The token ranges' byte spans of the `test { .. }` blocks, start then end.
@@ -155,14 +212,12 @@ fn require(
     end: u64,
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
-    let line = line_start(in bytes, start);
-    if find_text(in bytes, line, end, PUBLIC_PREFIX) != end
-        || in_test(in blocks.as_slice(), start)
-    {
+    if in_test(in blocks.as_slice(), start) {
         return;
     }
     let marks = above(in tokens, in bytes, start);
-    if !marks.documented && !marks.test {
+    let public = marks.public || writes_public(in tokens, in bytes, start, end);
+    if !public && !marks.documented && !marks.test {
         let slot = GroupRestriction::MissingDocsInPrivateItems;
         report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
     }
@@ -254,9 +309,6 @@ fn contract(
     if decl.public || start >= end || end > bytes.len() {
         return;
     }
-    if find_text(in bytes, line_start(in bytes, start), start, PUBLIC_PREFIX) != start {
-        return;
-    }
     let stop = header(in bytes, start, end, "{");
     require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
     functions(in ast, in sorted, in tokens, in bytes, in blocks, decl.methods, inout r#out);
@@ -335,10 +387,11 @@ fn data(
     let (first, end) = (widen_u64(adt.start), widen_u64(adt.end));
     let start = keyword_start(in tokens, first);
     let stop = header(in bytes, start, end, "{");
-    let private = find_text(in bytes, line_start(in bytes, start), stop, PUBLIC_PREFIX) == stop;
+    let public = above(in tokens, in bytes, start).public
+        || writes_public(in tokens, in bytes, start, stop);
     require(in tokens, in bytes, in blocks, NO_FUNCTION, start, stop, inout r#out);
     // A public enum's variants are public too; a struct's fields say so.
-    if (adt.is_enum && !private) || in_test(in blocks.as_slice(), start) {
+    if (adt.is_enum && public) || in_test(in blocks.as_slice(), start) {
         return;
     }
     let brace = find_text(in bytes, start, end, "{");
