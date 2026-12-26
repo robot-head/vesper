@@ -961,6 +961,8 @@ copy struct Found {
     rep_at: u64,
     rep_len: u64,
     has_edit: bool,
+    // A named check reported it, so its repair stays inside one function body.
+    local_check: bool,
 }
 
 const EDIT_NONE: u64 = 0;
@@ -990,6 +992,7 @@ fn no_found() -> Found {
         rep_at: 0,
         rep_len: 0,
         has_edit: false,
+        local_check: false,
     }
 }
 
@@ -2285,6 +2288,90 @@ pub fn lint_indexed_module_with_sugars(
         false,
         in "".as_bytes(),
     ))
+}
+
+pub struct ModuleRewrites {
+    pub run: LintRun,
+    // Whether a repair may change the lowered program.
+    pub changes_program: bool,
+}
+
+// The repairs `--fix` makes to one module of a graph too large to project:
+// named-check and operator rewrites, each inside one function body. Another
+// repair may need edits in other modules, so it is only reported.
+pub fn lint_indexed_module_rewrites(
+    in bytes: Slice[u8],
+    in identity: Slice[u8],
+    in compiled: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in operators: Slice[OperatorIndex],
+    module: u64,
+    in compiler: Slice[CompilerLint],
+    semver_safe: bool,
+) -> Option[ModuleRewrites] {
+    let levels = handle Fail[LintFail] in {
+        read_hierarchical_policy(in config)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u64](),
+    };
+    if levels.len() < lint_count() {
+        return Option::None;
+    }
+    let sites = ChunkSeq::new[u64]();
+    let mut pass = compiler_module_pass(
+        in bytes,
+        in sites.as_slice(),
+        in identity,
+        in compiled,
+        in levels.as_slice(),
+        in compiler,
+        in operators,
+        module,
+        semver_safe,
+    )?;
+    if pass.declined || pass.partial {
+        return Option::None;
+    }
+    let changes_program = keep_body_repairs(inout pass);
+    let generated = ChunkSeq::new[GeneratedRange]();
+    let run = prepare_lint_pass(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        true,
+        semver_safe,
+        in generated.as_slice(),
+        in levels,
+        sink pass,
+        true,
+        false,
+        false,
+        false,
+        in "".as_bytes(),
+    );
+    Option::Some(ModuleRewrites { run, changes_program })
+}
+
+// Drops the edits `lint_indexed_module_rewrites` does not make, keeping their
+// findings. Answers whether a named check's edit is left.
+fn keep_body_repairs(inout pass: PassResult) -> bool {
+    let operators = CODE_CATALOG_BASE +% rule_for_number(PREFER_OPERATORS);
+    let mut named = false;
+    for i in 0..pass.items.len() {
+        if let Option::Some(item) = pass.items.try_get_mut(i) {
+            if item.local_check {
+                named = named || item.has_edit;
+            } else if item.code != operators {
+                item.has_edit = false;
+                item.edit_kind = EDIT_NONE;
+            }
+        }
+    }
+    named
 }
 
 // The loader records offsets relative to the expanded module. Reserve
@@ -4975,6 +5062,7 @@ fn analyze_checked_pass(
                     rep_at: replacement_at,
                     rep_len: replacement_len,
                     has_edit: edit_kind != EDIT_NONE,
+                    local_check: false,
                 });
             },
         }
@@ -5159,6 +5247,7 @@ fn analyze_checked_pass(
             rep_at,
             rep_len: s.field_len,
             has_edit: true,
+            local_check: false,
         });
     }
 
@@ -5419,6 +5508,7 @@ fn analyze_checked_pass(
                     rep_at,
                     rep_len,
                     has_edit,
+                    local_check: is_check(item.code),
                 });
             },
         }
@@ -5529,6 +5619,7 @@ fn analyze_checked_pass(
                     rep_at,
                     rep_len,
                     has_edit: unambiguous,
+                    local_check: false,
                 });
             },
         }
