@@ -38,10 +38,14 @@ use @vesper/ast::{
     AdtNode,
     Ast,
     EffectDeclNode,
+    FFI_EFFECT_NAME,
     FnNode,
     ITEM_CONSTANT,
     ItemNode,
+    TYPE_NAMED,
+    TYPE_ROW,
     TraitNode,
+    TypeNode,
     UseNameNode,
     UseNode,
     VariantNode,
@@ -70,7 +74,7 @@ use @vesper/check-data::util::{
     take_vector,
 };
 use self::constants::collect_constants;
-use self::rename::conf_at;
+use self::rename::{conf_at, effect_at, effects_at};
 use self::resolve::{generator_trait_prelude, is_generated};
 use self::state::{
     SourceSegment,
@@ -92,6 +96,8 @@ use self::state::{
     no_help,
     none,
     pair,
+    sym_len,
+    sym_slice,
     w,
 };
 
@@ -574,6 +580,78 @@ pub fn item_name(in ast: Ast, item: ItemNode) -> (u32, u8) {
     }
 }
 
+// The first path segment of a `[vsys]` module, and the extension of its file.
+const LIBRARY_SEGMENT: Str = "sys";
+const LIBRARY_EXTENSION: Str = ".vsys";
+const LIBRARY_PATH_LEN: u64 = 2;
+
+// Whether `module` is the wrappers a loader generated from a `.vsys` file.
+pub fn is_library_mount(inout loader: St, module: u32) -> bool {
+    if at32(in loader.mod_seg_len, w(module)) != n32(LIBRARY_PATH_LEN) {
+        return false;
+    }
+    let head = at32(in loader.segments, w(at32(in loader.mod_seg_first, w(module))));
+    if !loader.interner.symbol_eq(symbol_from_id(head), in LIBRARY_SEGMENT) {
+        return false;
+    }
+    let file = at32(in loader.mod_file, w(module));
+    let display = at32(in loader.file_display, w(file));
+    let len = sym_len(in loader, display);
+    if len < LIBRARY_EXTENSION.len() {
+        return false;
+    }
+    let extension = sym_slice(inout loader, display, len -% LIBRARY_EXTENSION.len(), len);
+    loader.interner.symbol_eq(symbol_from_id(extension), in LIBRARY_EXTENSION)
+}
+
+// The name the type argument of `Ffi[name]` writes: a row of that one variable
+// for a lower-case name, else a named type.
+fn row_argument(in ast: Ast, type_id: u32) -> u32 {
+    match ast.types.get(idx_from_raw[TypeNode](type_id)) {
+        Option::Some(node) => {
+            if node.kind == TYPE_NAMED {
+                node.a
+            } else if node.kind == TYPE_ROW {
+                effects_at(in ast, node.a).tail
+            } else {
+                ast_none()
+            }
+        },
+        Option::None => ast_none(),
+    }
+}
+
+// The library the wrappers of `module` call: the argument of the `Ffi` their
+// rows name.
+fn collect_library(
+    inout loader.{ast_to_global, foreign_libraries, interner}: St,
+    in ast: Ast,
+    module: u32,
+) {
+    for i in 0..ast.fns.len() {
+        let effects_id = fn_at(in ast, n32(i)).effects;
+        if effects_id == ast_none() {
+            continue;
+        }
+        let row = effects_at(in ast, effects_id);
+        for j in 0..list_len(in ast, row.instances) {
+            let effect = effect_at(in ast, list_at(in ast, row.instances, j));
+            if effect.name == ast_none() || list_len(in ast, effect.args) != 1 {
+                continue;
+            }
+            let name = tr(inout loader, in ast, effect.name);
+            if !loader.interner.symbol_eq(symbol_from_id(name), in FFI_EFFECT_NAME) {
+                continue;
+            }
+            let library = row_argument(in ast, list_at(in ast, effect.args, 0));
+            if library != ast_none() {
+                let library = tr(inout loader, in ast, library);
+                loader.foreign_libraries.insert(library, module);
+            }
+        }
+    }
+}
+
 // `Resolver::new` for `module`: its item kinds and `pub` names, its
 // imports and its enums.
 pub fn collect(inout loader: St, in ast: Ast, module: u32) {
@@ -645,6 +723,9 @@ pub fn collect(inout loader: St, in ast: Ast, module: u32) {
         }
     }
     loader.mod_items_len.push(n32(loader.item_list.len() -% first));
+    if is_library_mount(inout loader, module) {
+        collect_library(inout loader, in ast, module);
+    }
     for i in 0..ast.m_public.len() {
         let global_name = tr(inout loader, in ast, at32(in ast.m_public, i));
         if !is_const_function(in loader, global_name) {

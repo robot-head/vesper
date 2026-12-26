@@ -69,6 +69,7 @@ use @vesper/ast::{
 use @vesper/ast::contracts::QUOTIENT_ATTRIBUTES;
 use @vesper/ast::lower::{fold_constant_body, fold_constant_value, type_leaves};
 use @vesper/check-data::names::{ARRAY_LENGTH_MARKER, CORE_TRAIT_PREFIX, GENERATOR_STREAM_PACKAGE};
+use self::constants::PATH_SEPARATOR_LEN;
 use self::state::{
     St,
     CONST_FLAG_CONTAINS_PREFIX,
@@ -101,11 +102,12 @@ use self::state::{
     sym_starts,
     w,
 };
-use self::load::{adt_at, back, effect_decl_at, fn_at, tr};
+use self::load::{adt_at, back, effect_decl_at, fn_at, is_library_mount, tr};
 use self::resolve::{
     UNDERSCORE,
     generator_trait,
     generator_trait_prelude,
+    is_builtin_name,
     is_core_name,
     name_of,
     qualified,
@@ -553,8 +555,65 @@ fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32
     intern_str(inout loader, in r#out)
 }
 
+// The wrapper a direct `Library::function` path names, so that the direct form
+// takes what the imported one takes and the raw operation stays the wrapper's
+// own. `none()` when `name` is not such a path.
+fn library_wrapper(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
+    let len = sym_len(in loader, name);
+    let cut = sym_path_split(in loader, name);
+    if cut >= len || loader.foreign_libraries.is_empty() || is_qualified(in loader, name) {
+        return none();
+    }
+    let head = sym_slice(inout loader, name, 0, cut);
+    let Option::Some(module) = loader.foreign_libraries.get(head) else {
+        return none();
+    };
+    // A name the module binds comes before a library's, and the wrappers call
+    // the operation itself.
+    if loader.module_aliases.contains_key(pair(loader.cur_module, head))
+        || loader.names.contains_key(head)
+        || has(in loader.types, head)
+        || is_library_mount(inout loader, loader.cur_module)
+    {
+        return none();
+    }
+    let item = sym_slice(inout loader, name, cut +% PATH_SEPARATOR_LEN, len);
+    let key = pair(module, item);
+    // A longer path names something of a type, and a constant is no call.
+    if sym_path_split(in loader, item) < sym_len(in loader, item)
+        || loader.constant_items.contains_key(key)
+    {
+        return none();
+    }
+    if !loader.public.contains_key(key) {
+        // A library may share a built-in's name, whose functions stay its own.
+        if is_builtin_name(in loader, head) || is_core_name(in loader, head) {
+            return none();
+        }
+        err(inout loader, unknown_import(), start, end);
+        let mut msg = String::new();
+        msg.push_str(in "library ");
+        push_sym(in loader, head, inout msg);
+        msg.push_str(in " has no function '");
+        push_sym(in loader, item, inout msg);
+        msg.push_str(in "'");
+        loader.err_msg.push_str(in msg);
+        emit(inout loader, file(in loader));
+        return name;
+    }
+    // A public type, such as a function pointer type, keeps its path.
+    if loader.item_kind.get(key) != Option::Some(kind_value()) {
+        return none();
+    }
+    name_of(inout loader, key)
+}
+
 fn value_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     if sym_path_split(in loader, name) < sym_len(in loader, name) {
+        let wrapper = library_wrapper(inout loader, name, start, end);
+        if wrapper != none() {
+            return wrapper;
+        }
         return scoped_path(inout loader, name, start, end, kind_associated());
     }
     if has(in loader.values, name) && definition(in loader, start, end) == none() {
@@ -817,14 +876,14 @@ fn ty(inout loader: St, inout ast: Ast, ty_id: u32, start: u32, end: u32) {
     }
 }
 
-fn effects_at(in ast: Ast, effects_id: u32) -> EffectsNode {
+pub fn effects_at(in ast: Ast, effects_id: u32) -> EffectsNode {
     ast.effects.get_or(
         idx_from_raw[EffectsNode](effects_id),
         EffectsNode { instances: 0, tail: ast_none() },
     )
 }
 
-fn effect_at(in ast: Ast, effect_id: u32) -> EffectNode {
+pub fn effect_at(in ast: Ast, effect_id: u32) -> EffectNode {
     ast.effect_nodes.get_or(
         idx_from_raw[EffectNode](effect_id),
         EffectNode { label: ast_none(), name: ast_none(), args: 0 },
