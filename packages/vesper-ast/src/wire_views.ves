@@ -1,0 +1,405 @@
+// The projection `bytes.view_wire[H]()` of a `wire struct H`. Lowering reads the
+// call as `H::view_wire(in bytes)`, and each compiler stage appends the decoder
+// of every wire struct, and the error it returns, to a program that asks.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+use self::{
+    AdtNode,
+    Ast,
+    FieldNode,
+    FnNode,
+    ImplNode,
+    TYPE_NAMED,
+    VariantNode,
+    WIRE_BYTE_ARRAY,
+    WIRE_ZERO_PAD,
+    list_at,
+    list_len,
+    symbol_eq,
+    type_at,
+    wire_integer_carrier,
+};
+use self::lower::push_decimal;
+
+// The method a projection calls, and the one that gives the bytes it reads.
+pub const WIRE_VIEW_METHOD: Str = "view_wire";
+const SIZE_METHOD: Str = "view_wire_size";
+const METHOD_SEPARATOR: Str = "::";
+
+// The error a projection returns, and its declaration.
+const ERROR_NAME: Str = "WireLayoutError";
+const ERROR_DECL_HEAD: Str = "enum WireLayoutError";
+pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n}\n";
+
+// What a source that asks for a projection spells.
+const METHOD_CALL: Str = ".view_wire[";
+const PATH_CALL: Str = "::view_wire(";
+
+const BIG_ENDIAN_END: Str = "be";
+const SIGNED_HEAD: u8 = 105;
+const BITS_PER_BYTE: u64 = 8;
+const ONE_BYTE: u64 = 1;
+const TWO_BYTES: u64 = 2;
+const FOUR_BYTES: u64 = 4;
+const EIGHT_BYTES: u64 = 8;
+const DECIMAL: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UPPER_FIRST: u8 = 65;
+const UPPER_LAST: u8 = 90;
+
+// Whether `source` calls a projection.
+pub fn calls_wire_view(in source: Slice[u8]) -> bool {
+    contains(in source, in METHOD_CALL.as_bytes()) || contains(in source, in PATH_CALL.as_bytes())
+}
+
+// Whether `source` needs the declaration of the projections' error: it calls
+// one or names the error.
+pub fn names_wire_view(in source: Slice[u8]) -> bool {
+    calls_wire_view(in source) || contains(in source, in ERROR_NAME.as_bytes())
+}
+
+fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let Option::Some(first) = needle.try_get(0) else {
+        return true;
+    };
+    for at in 0..(hay.len() -% needle.len() +% 1) {
+        if hay.try_get(at) != Option::Some(first) {
+            continue;
+        }
+        let mut matched = true;
+        for i in 1..needle.len() {
+            if hay.try_get(at +% i) != needle.try_get(i) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `source` declares the error itself: the program keeps its own type,
+// and has no projections.
+pub fn declares_wire_view_error(in source: Slice[u8]) -> bool {
+    contains(in source, in ERROR_DECL_HEAD.as_bytes())
+}
+
+// The error and the decoders the projections `source` asks for need, written
+// from the wire structs of `a` (`mark` as in `wire_view_decoders`). Empty when
+// `source` asks for none, or `a` already declares them or a type of the
+// error's name.
+pub fn wire_view_items(in source: Slice[u8], in a: Ast, in mark: Str) -> String {
+    let mut items = String::new();
+    if !names_wire_view(in source) || declares_type(in a, ERROR_NAME) {
+        return items;
+    }
+    items.push_str(in WIRE_VIEW_ERROR_DECL);
+    if calls_wire_view(in source) {
+        items.push_str(in wire_view_decoders(in a, in mark).as_str());
+    }
+    items
+}
+
+fn declares_type(in a: Ast, in name: Str) -> bool {
+    for k in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(k) {
+            if symbol_eq(in a, adt.name, in name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The decoders of the wire structs of `a`. A struct name that does not start
+// upper-case, as a package module's renamed type does not, is written after
+// `mark` where it is constructed or is a type argument, where the parser reads
+// a constructor and a type only from an upper-case name.
+pub fn wire_view_decoders(in a: Ast, in mark: Str) -> String {
+    let mut text = String::new();
+    for k in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(k) else {
+            continue;
+        };
+        if adt.wire
+            && !adt.is_enum
+            && list_len(in a, adt.generics) == 0
+            && !has_own_view(in a, adt)
+        {
+            push_decoder(inout text, in a, adt, in mark);
+        }
+    }
+    text
+}
+
+// Whether an `impl` of `adt` already writes a projection.
+fn has_own_view(in a: Ast, adt: AdtNode) -> bool {
+    for k in 0..a.impls.len() {
+        let Option::Some(block) = a.impls.at(k) else {
+            continue;
+        };
+        let ty = type_at(in a, block.ty);
+        if ty.kind != TYPE_NAMED || ty.a != adt.name {
+            continue;
+        }
+        for i in 0..list_len(in a, block.methods) {
+            let at = idx_from_raw[FnNode](list_at(in a, block.methods, i));
+            if let Option::Some(method) = a.fns.get(at) {
+                if names_method(in a, method.name, WIRE_VIEW_METHOD) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether `sym` spells `method`, alone or after its owner.
+fn names_method(in a: Ast, sym: u32, in method: Str) -> bool {
+    let mut name = String::new();
+    if !a.names.resolve_into(symbol_from_id(sym), inout name) {
+        return false;
+    }
+    let text = name.as_str();
+    if text == method {
+        return true;
+    }
+    let tail = method.len() +% METHOD_SEPARATOR.len();
+    text.len() > tail
+        && text[(text.len() -% tail)..(text.len() -% method.len())] == METHOD_SEPARATOR
+        && text[(text.len() -% method.len())..text.len()] == method
+}
+
+// Where a field starts: the bytes of the fields before it, then the size of
+// each nested struct among them. The sums are wrapping, which raises no
+// failure: a layout is far below the range of `u64`.
+struct Offset {
+    fixed: u64,
+    nested: String,
+}
+
+fn push_offset(inout text: String, in at: Offset, more: u64) {
+    push_decimal(inout text, at.fixed +% more);
+    text.push_str(in at.nested.as_str());
+}
+
+// Appends `impl` of the struct's methods, or nothing when a field has no
+// decoder: the layout check reports that declaration. The decoder reads at an
+// offset and every access of it is total, so a projection checks the length
+// once and raises no failure.
+fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
+    let mut at = Offset { fixed: 0, nested: String::new() };
+    let mut fields = String::new();
+    for v in 0..list_len(in a, adt.variants) {
+        let row = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
+        let Option::Some(variant) = a.variants.get(row) else {
+            return;
+        };
+        for f in 0..list_len(in a, variant.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in a, variant.fields, f));
+            let Option::Some(field) = a.fields.get(id) else {
+                return;
+            };
+            push_name(inout fields, in a, field.name);
+            fields.push_str(in ": ");
+            if !push_field(inout fields, in a, field.ty, inout at) {
+                return;
+            }
+            fields.push_str(in ", ");
+        }
+    }
+    let mut name = String::new();
+    push_name(inout name, in a, adt.name);
+    text.push_str(in "impl ");
+    text.push_str(in name.as_str());
+    text.push_str(in " {\n    pub fn view_wire_size() -> u64 {\n        ");
+    push_offset(inout text, in at, 0);
+    text.push_str(in "\n    }\n    pub fn view_wire_read(in bytes: Slice[u8], at: u64) -> ");
+    text.push_str(in name.as_str());
+    text.push_str(in " {\n        ");
+    if !starts_upper(in name.as_str()) {
+        text.push_str(in mark);
+    }
+    text.push_str(in name.as_str());
+    text.push_str(in " { ");
+    text.push_str(in fields.as_str());
+    text.push_str(in "}\n    }\n    pub fn view_wire(in bytes: Slice[u8]) -> Result[");
+    if !starts_upper(in name.as_str()) {
+        text.push_str(in mark);
+    }
+    text.push_str(in name.as_str());
+    text.push_str(in ", WireLayoutError] {\n        let needed = ");
+    text.push_str(in name.as_str());
+    text.push_str(in "::view_wire_size();\n        if bytes.len() < needed {\n");
+    text.push_str(
+        in "            return Result::Err(WireLayoutError::ShortBuffer { needed: needed, actual: bytes.len() });\n",
+    );
+    text.push_str(in "        }\n        Result::Ok(");
+    text.push_str(in name.as_str());
+    text.push_str(in "::view_wire_read(in bytes, 0))\n    }\n}\n");
+}
+
+fn starts_upper(in name: Str) -> bool {
+    match name.as_bytes().try_get(0) {
+        Option::Some(b) => b >= UPPER_FIRST && b <= UPPER_LAST,
+        Option::None => false,
+    }
+}
+
+fn push_name(inout text: String, in a: Ast, sym: u32) {
+    let _ = a.names.resolve_into(symbol_from_id(sym), inout text);
+}
+
+// Appends the value of a field of type `ty` that starts `at` bytes into the
+// struct, and moves
+// `at` past it. False for a type with no decoder.
+fn push_field(inout text: String, in a: Ast, ty: u32, inout at: Offset) -> bool {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED {
+        return false;
+    }
+    if symbol_eq(in a, node.a, in WIRE_BYTE_ARRAY) || symbol_eq(in a, node.a, in WIRE_ZERO_PAD) {
+        let Option::Some(length) = byte_length(in a, node.b) else {
+            return false;
+        };
+        text.push_str(in "()");
+        at.fixed = at.fixed +% length;
+        return true;
+    }
+    if list_len(in a, node.b) != 0 {
+        return false;
+    }
+    let mut name = String::new();
+    push_name(inout name, in a, node.a);
+    let spelled = name.as_str();
+    let explicit = match wire_integer_carrier(in a, node.a) {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let width = integer_width(in spelled, explicit);
+    if width != 0 {
+        let big = explicit
+            && spelled[(spelled.len() -% BIG_ENDIAN_END.len())..spelled.len()] == BIG_ENDIAN_END;
+        push_integer(inout text, in spelled, width, big, explicit, in at);
+        at.fixed = at.fixed +% width;
+        return true;
+    }
+    if !is_nested(in a, node.a) {
+        return false;
+    }
+    text.push_str(in spelled);
+    text.push_str(in "::view_wire_read(in bytes, ");
+    push_offset(inout text, in at, 0);
+    text.push_str(in ")");
+    at.nested.push_str(in " +% ");
+    at.nested.push_str(in spelled);
+    at.nested.push_str(in "::view_wire_size()");
+    true
+}
+
+// Whether a field type `sym` can be a nested wire struct: one `a` declares as
+// such, or a name `a` does not declare, which an import brings.
+fn is_nested(in a: Ast, sym: u32) -> bool {
+    for k in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(k) {
+            if adt.name == sym {
+                return adt.wire;
+            }
+        }
+    }
+    !symbol_eq(in a, sym, in "bool")
+}
+
+// The bytes of the integer type `spelled`, or 0 when it is not one.
+fn integer_width(in spelled: Str, explicit: bool) -> u64 {
+    let kind = if explicit {
+        spelled[0..(spelled.len() -% BIG_ENDIAN_END.len())]
+    } else {
+        spelled
+    };
+    match kind {
+        "u8" | "i8" => ONE_BYTE,
+        "u16" | "i16" => TWO_BYTES,
+        "u32" | "i32" => FOUR_BYTES,
+        "u64" | "i64" => EIGHT_BYTES,
+        _ => 0,
+    }
+}
+
+fn push_integer(
+    inout text: String,
+    in spelled: Str,
+    width: u64,
+    big: bool,
+    explicit: bool,
+    in at: Offset,
+) {
+    if spelled == "u8" {
+        push_byte(inout text, in at, 0);
+        return;
+    }
+    let signed = spelled.as_bytes().try_get(0) == Option::Some(SIGNED_HEAD);
+    let value = if explicit {
+        spelled[0..(spelled.len() -% BIG_ENDIAN_END.len())]
+    } else {
+        spelled
+    };
+    let narrowed = signed || width != EIGHT_BYTES;
+    if narrowed {
+        text.push_str(in "wrapping_");
+        text.push_str(in value);
+        text.push_str(in "(");
+    }
+    for i in 0..width {
+        if i != 0 {
+            text.push_str(in " | ");
+        }
+        let shift = if big { width -% 1 -% i } else { i };
+        text.push_str(in "(widen_u64(");
+        push_byte(inout text, in at, i);
+        text.push_str(in ") << ");
+        push_decimal(inout text, shift *% BITS_PER_BYTE);
+        text.push_str(in ")");
+    }
+    if narrowed {
+        text.push_str(in ")");
+    }
+}
+
+fn push_byte(inout text: String, in at: Offset, more: u64) {
+    text.push_str(in "bytes.try_get(at +% ");
+    push_offset(inout text, in at, more);
+    text.push_str(in ").unwrap_or(0)");
+}
+
+// The `N` of `ByteArray[N]` and `ZeroPad[N]`.
+fn byte_length(in a: Ast, args: u32) -> Option[u64] {
+    if list_len(in a, args) != 1 {
+        return Option::None;
+    }
+    let arg = type_at(in a, list_at(in a, args, 0));
+    if arg.kind != TYPE_NAMED || list_len(in a, arg.b) != 0 {
+        return Option::None;
+    }
+    let mut digits = String::new();
+    push_name(inout digits, in a, arg.a);
+    let mut value: u64 = 0;
+    let bytes = digits.as_bytes();
+    for i in 0..bytes.len() {
+        let Option::Some(b) = bytes.try_get(i) else {
+            return Option::None;
+        };
+        if b < DIGIT_ZERO || b > DIGIT_NINE {
+            return Option::None;
+        }
+        value = value *% DECIMAL +% widen_u64(b -% DIGIT_ZERO);
+    }
+    Option::Some(value)
+}
