@@ -99,12 +99,29 @@ use @vesper/lsp::commands::{
 use @vesper/serde::{Doc, Kind};
 use @vesper/span::Position;
 use @vesper/vsys::module_parse::reads_as_sys_module;
-use self::mirrors::{mirror_forget, mirror_pack, mirror_ready, mirror_set};
+use self::mirrors::{book_next, mirror_forget, mirror_pack, mirror_ready, mirror_set};
+use self::package_check::{
+    PackageChecks,
+    advance,
+    package_checks,
+    route_change,
+    route_close,
+    stop,
+    wait_millis,
+};
 use self::schema::{SchemaViews, blocks_edits, has_views, is_preview, no_views, schema_definition};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
 const STREAM_AT: u64 = LimitWord::Count * Le::WordBytes;
+
+// `initializationOptions.packageCheck: false` keeps the server to one-file
+// checks.
+const PACKAGE_CHECK_OPTION: Str = "packageCheck";
+// The first byte of the JSON literal `false`.
+const FALSE_LITERAL: u8 = 102;
+// The ends of the params of a document that did not parse.
+const PARSE_PARAMS_END: Str = "\"status\":\"parse_error\"}}";
 
 // The most records the proof ledger keeps: a `vesper.proofAudit` command
 // past them is declined.
@@ -220,11 +237,22 @@ copy struct Client {
     // Whether the Vesper session answers the engine seam, not the engine
     // behind the `lsp_engine_*` hooks.
     native: bool,
+    // Whether the packages that hold open documents are checked
+    // (package_check.ves), which starts processes: `vesper lsp` only.
+    checks_packages: bool,
 }
 
 // The client `serve` has: none, since it reads a stream it was given.
 fn no_client(native: bool) -> Client {
-    Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false, native }
+    Client {
+        input: 0,
+        output: 0,
+        chunk: 0,
+        ticks: false,
+        ticked: false,
+        native,
+        checks_packages: false,
+    }
 }
 
 // The loop's output and its error text, if it failed.
@@ -257,6 +285,8 @@ struct Server {
     // Standalone diagnostics stay authoritative unless the live provider
     // proves the exact open integration suite clean in its package.
     pending_publish: ChunkSeq[u8],
+    // The checks of the packages that hold open documents (package_check.ves).
+    packages: PackageChecks,
     // The proof ledger's records, which `vesper.proofAudit` commands added
     // (the session's `record`s back to back), and how many there are.
     proof_ledger: ChunkSeq[u8],
@@ -711,7 +741,8 @@ fn engine(
         snapshots,
         formatting_docs,
         mirrors,
-        client.native
+        client.native,
+        packages.enabled
     }: Server,
     in doc: Doc,
     in body: Slice[u8],
@@ -743,7 +774,8 @@ fn session_answer(
         publication,
         snapshots,
         formatting_docs,
-        mirrors
+        mirrors,
+        packages.enabled
     }: Server,
     in doc: Doc,
     in body: Slice[u8],
@@ -755,6 +787,13 @@ fn session_answer(
         && env.id_int >= 0
         && method_is(in s.method.as_slice(), in "initialize")
     {
+        let options = get(in doc, in body, env.params, in "initializationOptions");
+        let wanted = get(in doc, in body, options, in PACKAGE_CHECK_OPTION);
+        if kind_is(in doc, wanted, Kind::Bool)
+            && body.try_get(token(in doc, wanted).start) == Option::Some(FALSE_LITERAL)
+        {
+            s.packages.enabled = false;
+        }
         s.payload.clear();
         if initialize_result(
             in doc,
@@ -1055,7 +1094,11 @@ fn native_document(
         client.chunk,
         method,
         mirrors_lost,
-        publication
+        publication,
+        packages.enabled,
+        packages.closed_uri,
+        packages.noted_uri,
+        packages.noted_params
     }: Server,
     in doc: Doc,
     in body: Slice[u8],
@@ -1092,6 +1135,9 @@ fn native_document(
         s.payload.extend(in CLOSED_PARAMS_HEAD.as_bytes());
         put_json_string(inout s.payload, in uri_bytes.as_slice());
         s.payload.push(OBJECT_END);
+        if s.packages.enabled {
+            s.packages.closed_uri = uri_bytes;
+        }
         return publish(inout s, limits, in s.payload.as_slice());
     }
     // The text the recovery mirror followed until this change.
@@ -1176,8 +1222,16 @@ fn native_document(
             && doc_count(in s.snapshots) == 1
         {
             s.pending_publish = params;
+            if s.packages.enabled {
+                s.packages.noted_uri = uri_bytes;
+            }
             return Next::NextGo;
         }
+    }
+    if s.packages.enabled {
+        s.packages.noted_uri = uri_bytes;
+        s.packages.noted_params = params;
+        return Next::NextGo;
     }
     publish(inout s, limits, in params.as_slice())
 }
@@ -1207,7 +1261,11 @@ fn frame(
         formatting_docs,
         mirrors,
         revisions,
-        r#state
+        r#state,
+        packages.closed_uri,
+        packages.enabled,
+        packages.noted_params,
+        packages.noted_uri
     }: Server,
     inout doc: Doc,
     in body: Slice[u8],
@@ -1555,6 +1613,7 @@ fn serve_stream(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
+        packages: package_checks(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -1603,7 +1662,15 @@ copy enum Fill {
 
 // Wait for more client bytes, at most until the engine's next timer.
 fn fill(
-    inout s.{client.native, client.ticked, error, client.chunk, client.input, client.ticks}: Server,
+    inout s.{
+        client.native,
+        client.ticked,
+        error,
+        client.chunk,
+        client.input,
+        client.ticks,
+        packages
+    }: Server,
     inout pending: ChunkSeq[u8],
 ) -> Fill eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
     if s.client.ticks && !s.client.ticked {
@@ -1614,7 +1681,7 @@ fn fill(
     let deadline = if s.client.ticks {
         0
     } else if s.client.native {
-        NO_DEADLINE
+        wait_millis(in s.packages)
     } else {
         lsp_engine_deadline()
     };
@@ -1702,6 +1769,7 @@ fn serve_live_with_views(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
+        packages: package_checks(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -1710,12 +1778,29 @@ fn serve_live_with_views(
         method: ChunkSeq::new(),
         client,
     };
+    s.packages.enabled = client.checks_packages;
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
     let mut start: u64 = 0;
     let mut ended = false;
     let mut doc = new_doc();
     let mut ok = true;
     loop {
+        if s.packages.enabled {
+            s.packages.flags = s.publication;
+            let mut outbox = ChunkSeq::new[u8]();
+            advance(inout s.packages, in s.snapshots, inout outbox);
+            match send_outbox(inout s, limits, in outbox.as_slice()) {
+                Next::NextGo => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            if !flush(inout s) {
+                ok = false;
+                break;
+            }
+        }
         let mut cursor = Cursor { pos: 0 };
         let read = read_step(in pending[start..pending.len()], inout cursor, limits);
         let partial = match read.step {
@@ -1765,6 +1850,13 @@ fn serve_live_with_views(
         let mut next = frame(in schema, inout s, inout doc, in pending[from..end], limits);
         if !s.benchmark.source.is_empty() {
             next = finish_benchmark(inout s, limits);
+        }
+        if !s.packages.noted_uri.is_empty() || !s.packages.closed_uri.is_empty() {
+            let routed = route_packages(inout s, limits);
+            match routed {
+                Next::NextGo => {}
+                _ => next = routed,
+            }
         }
         if !s.pending_publish.is_empty() {
             let mut original = ChunkSeq::new[u8]();
@@ -1818,9 +1910,72 @@ fn serve_live_with_views(
             start = 0;
         }
     }
+    stop(inout s.packages);
     let _flushed = flush(inout s);
     error.extend(in s.error[0..s.error.len()]);
     ok
+}
+
+// The notification the frame noted, for the package checks. A document a
+// package holds is published by them; any other keeps the one-file answer.
+fn route_packages(
+    inout s.{
+        error,
+        r#out,
+        pending_publish,
+        snapshots,
+        packages.closed_uri,
+        packages.declined,
+        packages.due,
+        packages.noted_params,
+        packages.noted_uri,
+        packages.queue,
+        packages.reported,
+        packages.running,
+        packages.running_root,
+        packages.unparsed
+    }: Server,
+    limits: Plimits,
+) -> Next eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut outbox = ChunkSeq::new[u8]();
+    route_close(inout s.packages, in s.snapshots, inout outbox);
+    let waits = !s.pending_publish.is_empty();
+    if waits {
+        s.packages.noted_params.clear();
+        s.packages.noted_params.extend(in s.pending_publish.as_slice());
+    }
+    let parse_failed = ends_with(in s.packages.noted_params.as_slice(), in PARSE_PARAMS_END);
+    let passed = ends_with(in s.packages.noted_params.as_slice(), in CHECKED_PARAMS_END);
+    let held = route_change(inout s.packages, in s.snapshots, parse_failed, passed, inout outbox);
+    if held {
+        s.pending_publish.clear();
+    } else if !waits && !s.packages.noted_params.is_empty() {
+        let mut uri = ChunkSeq::new[u8]();
+        uri.extend(in s.packages.noted_uri.as_slice());
+        let mut params = ChunkSeq::new[u8]();
+        params.extend(in s.packages.noted_params.as_slice());
+        mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+    }
+    s.packages.noted_uri.clear();
+    s.packages.noted_params.clear();
+    send_outbox(inout s, limits, in outbox.as_slice())
+}
+
+// The notifications of an outbox. One past the client's size limit is dropped.
+fn send_outbox(inout s.{error, r#out}: Server, limits: Plimits, in outbox: Slice[u8]) -> Next {
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut params = ChunkSeq::new[u8]();
+    while book_next(in outbox, inout at, inout uri, inout params) {
+        if params.len() > (limits.max_reply_bytes / 2) {
+            continue;
+        }
+        match publish(inout s, limits, in params.as_slice()) {
+            Next::NextGo => {}
+            other => return other,
+        }
+    }
+    Next::NextGo
 }
 
 fn finish_benchmark(
@@ -1930,6 +2085,7 @@ pub fn serve_stdio(inout error: ChunkSeq[u8]) -> bool
         ticks: false,
         ticked: false,
         native: false,
+        checks_packages: false,
     };
     serve_live(client, default_limits(), inout error)
 }
@@ -1951,6 +2107,7 @@ pub fn serve_stdio_with_views(in schema: SchemaViews, inout error: ChunkSeq[u8])
         ticks: false,
         ticked: false,
         native: true,
+        checks_packages: true,
     };
     serve_live_with_views(in schema, client, default_limits(), inout error)
 }
@@ -1973,6 +2130,7 @@ pub fn lsp_server_live(in input: Str) -> ChunkSeq[u64]
         ticks: client_word(in bytes, ClientWord::ClientTicks) != 0,
         ticked: false,
         native: client_word(in bytes, ClientWord::ClientNative) != 0,
+        checks_packages: false,
     };
     let mut error: ChunkSeq[u8] = ChunkSeq::new();
     let ok = serve_live(client, limits, inout error);
