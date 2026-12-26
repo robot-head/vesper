@@ -1,3 +1,4 @@
+use @vesper-std/env::var;
 use @vesper-test/blackbox::{
     Captured,
     CommandSpec,
@@ -7,6 +8,7 @@ use @vesper-test/blackbox::{
     discard,
     prepare,
     run,
+    set_env,
 };
 
 const TIMEOUT_MS: u64 = 60000;
@@ -14,6 +16,13 @@ const CAPTURE_BYTES: u64 = 1048576;
 const CHECK: Str = "check";
 const JSON: Str = "--json";
 const RUN: Str = "run";
+const SEARCH_PATH: Str = "PATH";
+const BUILD: Str = "build";
+const TARGET: Str = "--target";
+const WASM_TARGET: Str = "wasm32-wasip2";
+// Where a build writes, in the scratch workspace. The suffix lets Windows run it.
+pub const PROGRAM: Str = "program.exe";
+const COMPONENT: Str = "program.wasm";
 const EMIT: Str = "emit";
 const EMIT_FLAG: Str = "--emit";
 const OUTPUT: Str = "-o";
@@ -36,6 +45,10 @@ pub copy enum Command {
     Granted,
     Denied,
     Help,
+    Build,
+    BuildWasm,
+    // Runs a built program, named as the compiler, with no arguments.
+    Execute,
 }
 
 fn arg(inout spec.{process}: CommandSpec, in text: Str) -> bool {
@@ -71,6 +84,19 @@ fn arguments(inout spec.{process}: CommandSpec, command: Command, in file: Str) 
         Command::Granted =>
             forge(inout spec, in file) && arg(inout spec, in GRANTS) && arg(inout spec, in POLICY),
         Command::Denied => forge(inout spec, in file),
+        Command::Build =>
+            arg(inout spec, in BUILD)
+                && arg(inout spec, in file)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in PROGRAM),
+        Command::BuildWasm =>
+            arg(inout spec, in BUILD)
+                && arg(inout spec, in file)
+                && arg(inout spec, in TARGET)
+                && arg(inout spec, in WASM_TARGET)
+                && arg(inout spec, in OUTPUT)
+                && arg(inout spec, in COMPONENT),
+        Command::Execute => true,
         Command::Help =>
             arg(inout spec, in FORGE) && arg(inout spec, in WASM) && arg(inout spec, in HELP),
     }
@@ -92,6 +118,34 @@ pub fn invoke(
         discard(sink spec);
         return Option::None;
     }
+    complete(sink spec, success)
+}
+
+// Whether a command that needs the host's linker, on the search path the
+// scrubbed environment leaves out, succeeds.
+pub fn toolchain(in compiler: Str, in dir: Str, command: Command, in file: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let forwarded = match var(in SEARCH_PATH) {
+        Option::Some(path) =>
+            set_env(inout spec, in SEARCH_PATH, in path.as_str()) == Result::Ok(()),
+        Option::None => true,
+    };
+    if !forwarded || !arguments(inout spec, command, in file) {
+        discard(sink spec);
+        return false;
+    }
+    match complete(sink spec, true) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn complete(sink spec: CommandSpec, success: bool) -> Option[Captured] eff [Ffi[StdProcess]] {
     let output = match run(sink spec) {
         Result::Ok(output) => output,
         Result::Err(_) => return Option::None,
