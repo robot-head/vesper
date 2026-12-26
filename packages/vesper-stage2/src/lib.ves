@@ -97,6 +97,7 @@ use @vesper/check-names-packages::{
     assembly_begin_given_bytes,
     assembly_file_is,
     assembly_mark_merged,
+    assembly_merged_module,
     assembly_metadata,
     assembly_module_count,
     assembly_module_packages,
@@ -238,8 +239,8 @@ use self::sugar_policy::{
     empty_inputs,
     explicit_access_valid,
     has_failure,
+    policies_hold,
     policy_inputs,
-    policy_modules,
     resolve_rows,
 };
 use self::typecheck::{UNPACK_ROW, typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
@@ -271,6 +272,7 @@ const AST_OPTIMIZER_TYPES: Str = "E0000 the AST optimizer cannot read a type the
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
 const INVALID_GENERATED_MODULE: Str = "invalid generated module or conflicting mount";
 const INVALID_CODEGEN_BOUNDS: Str = "invalid generated module authority bounds";
+const MERGED_CODEGEN_BOUNDS: Str = "generated module authority bounds cannot apply to function objects that cross modules";
 const CODEGEN_EFFECT_MESSAGE: Str = "generated module uses effects outside its authority bounds";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
 const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
@@ -1174,6 +1176,11 @@ fn install_codegen_policies(
         err.extend(in INVALID_CODEGEN_BOUNDS.as_bytes());
         return false;
     }
+    // Bounds hold for a generated module, which merging does away with.
+    if !generated.is_empty() && assembly_merged_module(in assembly).is_some() {
+        err.extend(in MERGED_CODEGEN_BOUNDS.as_bytes());
+        return false;
+    }
     for i in 0..generated.len() {
         let module_index = add(first_generated, i);
         match generated.try_get(i) {
@@ -1545,9 +1552,9 @@ fn reserve_heap_slab(size: u64) -> u64 {
 
 // A module past the root that writes function objects has them lowered with
 // the rest of the package: each function type is one closed set of the
-// closures written for it, so the modules become one. A module with sugar
-// regions keeps its place, since their policies are per module: the merged
-// module then takes the first free place and leaves the others empty.
+// closures written for it, so the modules become one. It takes the first
+// place and leaves the others empty, so a module keeps its number in the
+// sugar policies. The generated prelude stays a module of its own.
 // `span_end` is past every position the modules write.
 fn merge_function_objects(
     inout mods: ChunkSeq[AssembledModule],
@@ -1557,18 +1564,19 @@ fn merge_function_objects(
     if !any_writes_fn_objects(in mods.as_slice()) {
         return;
     }
-    let Option::Some(kept) = policy_modules(in a, in mods) else {
+    // The access rules of sugar regions are checked on the modules as
+    // written. A fault leaves them unmerged, for the lowering to report.
+    if !policies_hold(in a, in mods) {
         return;
-    };
-    // The merged modules, and the first place one of them holds.
+    }
     let count = mods.len();
     let mut asts = ChunkSeq::with_capacity[Ast](count);
     let mut first = count;
     for i in 0..count {
-        if holds(in kept.as_slice(), i) {
-            continue;
-        }
         if let Option::Some(m) = mods.try_get_mut(i) {
+            if assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
+                continue;
+            }
             if first == count {
                 first = i;
             }
@@ -1585,44 +1593,27 @@ fn merge_function_objects(
         let Instanced { module, copies } = lowered;
         // Copies of generic functions would write past the modules' text.
         if copies.is_empty() {
-            let file = match mods.try_get(first) {
-                Option::Some(m) => m.file,
-                Option::None => 0,
-            };
             // Its positions are the whole package's, so its base is 0.
-            if kept.is_empty() {
-                let mut one = ChunkSeq::new[AssembledModule]();
-                one.push(AssembledModule { ast: module, file, base: 0 });
-                mods = one;
-            } else if let Option::Some(m) = mods.try_get_mut(first) {
+            if let Option::Some(m) = mods.try_get_mut(first) {
                 m.ast = module;
                 m.base = 0;
+                assembly_mark_merged(inout a, first);
+                return;
             }
-            assembly_mark_merged(inout a);
-            return;
         }
     }
     let mut next = 0;
     for i in 0..mods.len() {
-        if holds(in kept.as_slice(), i) {
-            continue;
-        }
         if let Option::Some(m) = mods.try_get_mut(i) {
+            if assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
+                continue;
+            }
             if let Option::Some(module) = asts.try_get_mut(next) {
                 m.ast = replace(inout module, sink ast_new());
             }
             next = next +% 1;
         }
     }
-}
-
-fn holds(in modules: Slice[u64], module: u64) -> bool {
-    for i in 0..modules.len() {
-        if modules.try_get(i) == Option::Some(module) {
-            return true;
-        }
-    }
-    false
 }
 
 fn any_writes_fn_objects(in mods: Slice[AssembledModule]) -> bool {
