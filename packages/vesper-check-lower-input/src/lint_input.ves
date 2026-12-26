@@ -45,10 +45,12 @@ use @vesper/check-data::world::{
     SVE_PROFILE,
     SpanRow,
     bounds_new,
+    find_span,
     profile_bits,
     profile_vector,
     read_mode,
     scalable_profile,
+    sort_span_rows,
 };
 use @vesper/place-ir::{FnRow, Op, Pat, Program};
 use @vesper/place-ir-lower::ast::{X_CALL as IR_CALL, X_FIELD as IR_FIELD};
@@ -957,6 +959,8 @@ struct Facts {
     declared: u32,
     scopes: ChunkSeq[HandlerScope],
     guards: ChunkSeq[IsaGuard],
+    // The calls that lend a sequence element exclusively (`mut_element_views`).
+    mut_views: ChunkSeq[SpanRow],
     acts: Out,
     opaque: ChunkSeq[u8],
     path_at: ChunkSeq[u64],
@@ -1045,6 +1049,40 @@ const RUNTIME_NAME: Str = "RuntimeError";
 const RESULT_NAME: Str = "Result";
 const RESULT_ARITY: u64 = 2;
 const RESULT_ERROR_ARG: u64 = 1;
+
+const ELEMENT_VIEW_METHOD: Str = "try_get_mut";
+const ELEMENT_VIEW_LABEL: Str = "TryGet";
+// A `TryGet` instruction's operands: the pool row and the argument count,
+// then the receiver's pass, value, root (plus one, 0 for none) and path.
+const VIEW_RECEIVER_PASS: u64 = 2;
+const VIEW_RECEIVER_ROOT: u64 = 4;
+const VIEW_RECEIVER_PATH: u64 = 5;
+
+// The spans of the `try_get_mut` calls, in span order. The shared place IR
+// reads the receiver of such a view as `in`, so the calls are what tell it
+// apart from a `try_get`.
+fn mut_element_views(in l: L, modules: u64) -> ChunkSeq[SpanRow] {
+    let mut views = ChunkSeq::new[SpanRow]();
+    for e in l.ast.exs.as_slice() {
+        if e.kind != IR_CALL || e.a >= l.ast.exs.len() {
+            continue;
+        }
+        let callee = l.ast.ex(e.a);
+        if callee.kind == IR_FIELD
+            && l.ctx.names.spells(n32(callee.b), in ELEMENT_VIEW_METHOD.as_bytes())
+        {
+            views.push(
+                SpanRow {
+                    start: lint_offset(e.s0, modules),
+                    end: lint_offset(e.s1, modules),
+                    ty: 0,
+                },
+            );
+        }
+    }
+    sort_span_rows(inout views);
+    views
+}
 
 // The capability label after the call's arguments and types, then the
 // effect name. The caller appends the declaration's type arguments.
@@ -1659,6 +1697,40 @@ fn checked_method(in l: L, modules: u64, start: u64, end: u64) -> u8 {
     MethodEffect::Unresolved
 }
 
+// An element view lent exclusively changes its receiver, however the views'
+// uses are spelled: record the loan as a write of the receiver's place. The
+// lowering marks the views it builds itself (`xs[i].f = v`) `inout`.
+fn put_element_loan(
+    inout f.{actions, acts.blob, acts.words, opaque, path_at, path_count, paths}: Facts,
+    in l: L,
+    in mut_views: ChunkSeq[SpanRow],
+    modules: u64,
+    operands: u64,
+    at: u64,
+    start: u64,
+    end: u64,
+) {
+    if operands <= VIEW_RECEIVER_PATH {
+        return;
+    }
+    let label = l.program.pool_row(l.program.op(at)).label;
+    if !l.ctx.names.spells(label, in ELEMENT_VIEW_LABEL.as_bytes()) {
+        return;
+    }
+    let root = l.program.op(at +% VIEW_RECEIVER_ROOT);
+    if root == 0 {
+        return;
+    }
+    if l.program.op(at +% VIEW_RECEIVER_PASS) != PASS_INOUT
+        && find_span(in mut_views, lint_offset(start, modules), lint_offset(end, modules))
+            == mut_views.len()
+    {
+        return;
+    }
+    let path = path_names(in l.program, l.program.op(at +% VIEW_RECEIVER_PATH));
+    put_access(inout f, in l.ctx.names, n32(root -% 1), in path.as_slice(), PASS_INOUT, false);
+}
+
 fn put_actions(
     inout f: Facts,
     in l: L,
@@ -1706,6 +1778,18 @@ fn put_actions(
             if inst.op == Op::Vector || inst.op == Op::Seq {
                 if !vector_action(inout f, in l, in a, effects, at, inst.op == Op::Seq) {
                     return false;
+                }
+                if depth == 0 && inst.op == Op::Seq {
+                    put_element_loan(
+                        inout f,
+                        in l,
+                        in f.mut_views,
+                        f.modules,
+                        inst.n,
+                        at,
+                        inst.s0,
+                        inst.s1,
+                    );
                 }
             } else if inst.op == Op::Call {
                 let callee = n32(l.program.op(at));
@@ -2743,6 +2827,7 @@ fn encode_indexed(
         declared: NONE32,
         scopes: ChunkSeq::new[HandlerScope](),
         guards: isa_guards(in a),
+        mut_views: mut_element_views(in w.l, w.modules),
         acts: Out { words: ChunkSeq::new[u64](), blob: ChunkSeq::new[u8](), too_deep: false },
         opaque: ChunkSeq::new[u8](),
         path_at: ChunkSeq::new[u64](),
