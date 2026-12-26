@@ -9,6 +9,8 @@ use self::lower::L;
 // Consts do not cross modules: src/err.ves, src/lower.ves.
 const K_UNSUPPORTED: u8 = 0;
 const U_GENERIC_OPERATION: u8 = 5;
+// The site of the refusal of a byte operation on elements that are not bytes.
+const SITE_NOT_BYTES: u64 = 247;
 const OP_BLOCK: u8 = 2;
 const OP_LOOP: u8 = 3;
 const OP_IF: u8 = 4;
@@ -17,6 +19,7 @@ const OP_END: u8 = 11;
 const OP_SELECT: u8 = 27;
 const OP_I64_EQZ: u8 = 80;
 const OP_I64_EQ: u8 = 81;
+const OP_I64_NE: u8 = 82;
 const OP_I64_LT_U: u8 = 84;
 const OP_I64_LE_U: u8 = 88;
 const OP_I64_GE_U: u8 = 90;
@@ -26,11 +29,19 @@ const OP_I64_ADD: u8 = 124;
 const OP_I64_SUB: u8 = 125;
 const OP_I64_MUL: u8 = 126;
 const OP_I64_AND: u8 = 131;
+const OP_I64_OR: u8 = 132;
+const OP_I64_XOR: u8 = 133;
 const OP_I64_SHL: u8 = 134;
 const OP_I64_SHR_U: u8 = 136;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 const NONE32: u32 = 4294967295;
+const BYTE_BITS: i64 = 8;
+// ASCII case: the letters `A`-`Z` are 26 bytes from 65, and setting bit 5
+// lowercases one.
+const ASCII_UPPER_A: i64 = 65;
+const ASCII_LETTERS: i64 = 26;
+const ASCII_CASE_SHIFT: i64 = 5;
 // `seq_code` of the three scans (src/lower.ves)
 pub fn sq_find_byte() -> u64 { 36 }
 
@@ -49,9 +60,7 @@ impl L {
         dest_val: u64,
         block_index: u64,
     ) eff [Fail[WErr]] {
-        if self.stride(seq_ty) != 1 {
-            Fail::raise(werr(K_UNSUPPORTED, U_GENERIC_OPERATION, 247));
-        }
+        self.require_bytes(seq_ty);
         let arg1 = self.seq_val(op_pos, 1);
         let arg2 = if code == sq_find_byte() {
             NONE32
@@ -345,5 +354,204 @@ impl L {
         if !total {
             self.unit_into(dest_val);
         }
+    }
+
+    // The byte operations take a `ChunkSeq[u8]` or `Slice[u8]`.
+    pub fn require_bytes(inout self, seq_ty: u32) eff [Fail[WErr]] {
+        if self.stride(seq_ty) != 1 {
+            Fail::raise(werr(K_UNSUPPORTED, U_GENERIC_OPERATION, SITE_NOT_BYTES));
+        }
+    }
+
+    // `sum_be16`: the sum of the big-endian 16-bit words, where an odd last
+    // byte counts as a word's high byte.
+    pub fn sum_be16_seq(inout self, base: u32, n: u32, dest_val: u64) eff [Fail[WErr]] {
+        let i = self.const_local(0);
+        let sum = self.const_local(0);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.get(n);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.br_if(1);
+        let byte_val = self.elem_load(base, i, 1);
+        self.cur_fn.code.get(sum);
+        self.cur_fn.code.get(byte_val);
+        // An even index is a word's high byte.
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.op(OP_I64_XOR);
+        self.cur_fn.code.i64_const(BYTE_BITS);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.op(OP_I64_SHL);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(sum);
+        self.step_byte(i);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        let dest = self.dest(dest_val);
+        self.cur_fn.code.get(sum);
+        self.cur_fn.code.set(dest);
+    }
+
+    // `eq_ignore_ascii_case`: equal lengths, and equal bytes once lowercased.
+    pub fn eq_ignore_case_seq(
+        inout self,
+        base: u32,
+        n: u32,
+        other: u32,
+        other_len: u32,
+        dest_val: u64,
+    ) eff [Fail[WErr]] {
+        let equal = self.const_local(0);
+        let i = self.const_local(0);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.get(n);
+        self.cur_fn.code.get(other_len);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.br_if(0);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.get(n);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.set(equal);
+        self.cur_fn.code.br(2);
+        self.cur_fn.code.op(OP_END);
+        let mine = self.elem_load(base, i, 1);
+        let theirs = self.elem_load(other, i, 1);
+        self.lowered(mine);
+        self.lowered(theirs);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.br_if(1);
+        self.step_byte(i);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        let dest = self.dest(dest_val);
+        self.cur_fn.code.get(equal);
+        self.cur_fn.code.set(dest);
+    }
+
+    // `extend_ascii_lowercase`: `extend` of bytes, each copied lowercased.
+    pub fn extend_lower_seq(
+        inout self,
+        args_at: u64,
+        recv: u32,
+        n: u32,
+        src: u32,
+        src_len: u32,
+        dest_val: u64,
+    ) eff [Fail[WErr]] {
+        let need = self.add_locals(n, src_len);
+        let grown = self.room(args_at, recv, need, 1);
+        let data = self.local();
+        self.cur_fn.code.get(grown);
+        self.cur_fn.code.i64_const(BYTE_BITS);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(data);
+        let i = self.const_local(0);
+        let to = self.local();
+        self.cur_fn.code.get(n);
+        self.cur_fn.code.set(to);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.get(src_len);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.br_if(1);
+        self.store_lowered(src, i, data, to);
+        self.step_byte(i);
+        self.step_byte(to);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        self.bump_len(grown, src_len);
+        self.unit_into(dest_val);
+    }
+
+    // `make_ascii_lowercase` / `try_make_ascii_lowercase`: `[lo, hi)`
+    // lowercased in place behind `lo <= hi <= n`.
+    pub fn make_lower_seq(
+        inout self,
+        base: u32,
+        n: u32,
+        lo: u32,
+        hi: u32,
+        total: bool,
+        dest_val: u64,
+    ) eff [Fail[WErr]] {
+        self.cur_fn.code.get(lo);
+        self.cur_fn.code.get(hi);
+        self.cur_fn.code.op(OP_I64_LE_U);
+        self.cur_fn.code.get(hi);
+        self.cur_fn.code.get(n);
+        self.cur_fn.code.op(OP_I64_LE_U);
+        self.cur_fn.code.op(OP_I32_AND);
+        if total {
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            self.cur_fn.code.tee(dest);
+            self.cur_fn.code.op(OP_I32_WRAP_I64);
+        }
+        self.cur_fn.code.open(OP_IF);
+        let i = self.local();
+        self.cur_fn.code.get(lo);
+        self.cur_fn.code.set(i);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.get(hi);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.br_if(1);
+        self.store_lowered(base, i, base, i);
+        self.step_byte(i);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        if !total {
+            self.cur_fn.code.op(OP_ELSE);
+            let oob = self.ctx.syms.index_oob;
+            self.raise_runtime_error(oob);
+        }
+        self.cur_fn.code.op(OP_END);
+        if !total {
+            self.unit_into(dest_val);
+        }
+    }
+
+    // The byte local `byte_val` on the stack, `A`-`Z` mapped to `a`-`z`.
+    fn lowered(inout self.{cur_fn.code.bytes, cur_fn.code.count}, byte_val: u32) {
+        self.cur_fn.code.get(byte_val);
+        self.cur_fn.code.get(byte_val);
+        self.cur_fn.code.i64_const(ASCII_UPPER_A);
+        self.cur_fn.code.op(OP_I64_SUB);
+        self.cur_fn.code.i64_const(ASCII_LETTERS);
+        self.cur_fn.code.op(OP_I64_LT_U);
+        self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+        self.cur_fn.code.i64_const(ASCII_CASE_SHIFT);
+        self.cur_fn.code.op(OP_I64_SHL);
+        self.cur_fn.code.op(OP_I64_OR);
+    }
+
+    // The byte `src[i]`, lowercased, into `dst[j]`.
+    fn store_lowered(inout self, src: u32, i: u32, dst: u32, j: u32) {
+        let byte_val = self.elem_load(src, i, 1);
+        let low = self.local();
+        self.lowered(byte_val);
+        self.cur_fn.code.set(low);
+        self.elem_store(dst, j, 1, low);
+    }
+
+    // Add one to the index local `i`.
+    fn step_byte(inout self.{cur_fn.code.bytes, cur_fn.code.count}, i: u32) {
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(i);
     }
 }

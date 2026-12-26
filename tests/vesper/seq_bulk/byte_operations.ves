@@ -1,0 +1,161 @@
+// The byte-sequence operations of section 4.2 on a `ChunkSeq[u8]` and a
+// `Slice[u8]`: `sum_be16`, `cmp`, `eq_ignore_ascii_case`,
+// `extend_ascii_lowercase` and `make_ascii_lowercase` with its total form.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+fn mix(acc: u64, v: u64) -> u64 {
+    acc *% 31 +% v
+}
+
+fn hash(in s: Slice[u8]) -> u64 {
+    let mut acc = s.len();
+    for i in 0..s.len() {
+        acc = match s.try_get(i) {
+            Option::Some(b) => mix(acc, widen_u64(b)),
+            Option::None => acc,
+        };
+    }
+    acc
+}
+
+// The bytes on each side of `A`-`Z`, both letter cases, and bytes past ASCII
+// that differ from a letter only in bit 5 or bit 7.
+fn sample() -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    s.extend("@AMZ[`amz{09".as_bytes());
+    s.push(193);
+    s.push(225);
+    s.push(128);
+    s.push(255);
+    s.push(0);
+    s
+}
+
+// `sum_be16` of every prefix, so odd and even lengths and the empty one.
+fn sums() -> u64 {
+    let s = sample();
+    let mut prefix = ChunkSeq::new[u8]();
+    let mut acc = mix(s.sum_be16(), prefix.sum_be16());
+    for i in 0..s.len() {
+        prefix.push(s.try_get(i).unwrap_or(0));
+        acc = mix(mix(acc, prefix.sum_be16()), prefix.as_slice().sum_be16());
+    }
+    acc
+}
+
+fn order(in s: ChunkSeq[u8], in t: Slice[u8]) -> u64 {
+    let c = s.cmp(t);
+    if c < 0i32 {
+        1
+    } else if c > 0i32 {
+        3
+    } else {
+        2
+    }
+}
+
+fn comparisons() -> u64 {
+    let mut s = ChunkSeq::new[u8]();
+    s.extend("Mixed".as_bytes());
+    let mut acc = order(in s, "Mixed".as_bytes());
+    acc = mix(acc, order(in s, "Mix".as_bytes()));
+    acc = mix(acc, order(in s, "Mixer".as_bytes()));
+    acc = mix(acc, order(in s, "Mixeda".as_bytes()));
+    acc = mix(acc, order(in s, "".as_bytes()));
+    mix(acc, order(in s, s.as_slice()))
+}
+
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn equalities() -> u64 {
+    let mut s = ChunkSeq::new[u8]();
+    s.extend("aB1[z".as_bytes());
+    let empty = ChunkSeq::new[u8]();
+    let mut acc = flag(s.eq_ignore_ascii_case("Ab1[Z".as_bytes()));
+    acc = mix(acc, flag(s.eq_ignore_ascii_case("ab1{z".as_bytes())));
+    acc = mix(acc, flag(s.eq_ignore_ascii_case("ab1[".as_bytes())));
+    acc = mix(acc, flag(s.as_slice().eq_ignore_ascii_case("AB1[Z".as_bytes())));
+    acc = mix(acc, flag(empty.eq_ignore_ascii_case("".as_bytes())));
+    mix(acc, flag(empty.eq_ignore_ascii_case("a".as_bytes())))
+}
+
+// Appends past the spare capacity, from a view and from an empty source.
+fn appends() -> u64 {
+    let s = sample();
+    let mut joined = ChunkSeq::new[u8]();
+    joined.push(65);
+    for _ in 0..4 {
+        joined.extend_ascii_lowercase(s.as_slice());
+    }
+    joined.extend_ascii_lowercase("".as_bytes());
+    hash(joined.as_slice())
+}
+
+fn in_place() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = sample();
+    s.make_ascii_lowercase(2, 4);
+    let first = hash(s.as_slice());
+    s.make_ascii_lowercase(5, 5);
+    s.make_ascii_lowercase(0, s.len());
+    let second = hash(s.as_slice());
+    let mut t = sample();
+    let done = t.try_make_ascii_lowercase(0, 3);
+    let long = t.try_make_ascii_lowercase(0, 99);
+    let back = t.try_make_ascii_lowercase(3, 2);
+    mix(mix(mix(mix(first, second), flag(done)), flag(long) +% 2 *% flag(back)), hash(t.as_slice()))
+}
+
+// The same in place through a lent view of a fixed array.
+fn lower_view(inout s: Slice[u8], lo: u64, hi: u64) eff [Fail[RuntimeError]] {
+    s.make_ascii_lowercase(lo, hi);
+}
+
+fn in_array() -> u64 eff [Fail[RuntimeError]] {
+    let mut a: [u8; 5] = [65, 66, 67, 68, 69];
+    lower_view(inout a[0..a.len()], 1, 4);
+    let mut acc: u64 = 0;
+    for i in 0..a.len() {
+        acc = mix(acc, widen_u64(a[i]));
+    }
+    acc
+}
+
+// 1000 plus the bytes where the interval is refused: nothing is written.
+fn refused(lo: u64, hi: u64) -> u64 {
+    let mut s = ChunkSeq::new[u8]();
+    s.extend("ABC".as_bytes());
+    let raised: u64 = handle Fail[RuntimeError] in {
+        s.make_ascii_lowercase(lo, hi);
+        0
+    } with {
+        return x => x,
+        raise(e, k) => 1000,
+    };
+    mix(raised, hash(s.as_slice()))
+}
+
+fn main() -> u64 {
+    handle Fail[RuntimeError] in {
+        mix(
+            mix(mix(mix(mix(sums(), comparisons()), equalities()), appends()), in_place()),
+            in_array(),
+        )
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+test {
+    @test
+    fn a_bad_interval_raises_and_writes_nothing() -> bool {
+        refused(2, 1) == refused(0, 4) && refused(2, 1) != refused(0, 0)
+    }
+
+    @test
+    fn every_operation_reads_and_writes_the_right_bytes() -> bool {
+        main() == 15136720415321649876
+    }
+}
