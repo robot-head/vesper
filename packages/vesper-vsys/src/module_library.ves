@@ -63,7 +63,8 @@
 //   the callback `sink`, and neither of the two parameters.
 // - A `fnptr` value, a C function pointer C handed out. A result is an `Option`
 //   or `AssumeValid` of it, and the module exports its name with a `call`
-//   method. A `dynload` table is a `copy struct` of one such pointer per member,
+//   method and with `from_raw`, which makes one from an address, `None` for 0.
+//   A `dynload` table is a `copy struct` of one such pointer per member,
 //   `Option` for an `@optional` one, which `load_with` fills from a loader of
 //   addresses (see `module_tables`). A call through a pointer takes no `CStr`,
 //   `CWStr`, slice or callback.
@@ -1952,8 +1953,10 @@ pub fn put_address_name(
     fun: SysFun,
     in module: Slice[u8],
 ) {
-    put_name(inout text_out, in ir, group_at(in ir, fun.group).name);
-    put(inout text_out, "__");
+    if grouped(fun) {
+        put_name(inout text_out, in ir, group_at(in ir, fun.group).name);
+        put(inout text_out, "__");
+    }
     put_name(inout text_out, in ir, fun.name);
     put(inout text_out, ADDRESS_SUFFIX);
     put(inout text_out, "__");
@@ -3503,8 +3506,8 @@ fn add_library_function(
     end_function(inout library, in result, errno);
 }
 
-// The import that makes an address a pointer to the `dynload` member `fun`
-// (`put_address_import`).
+// The import that makes an address a pointer to `fun`, a `dynload` member or
+// a `fnptr` type (`put_pointer_maker`, `put_from_raw_pointer`).
 fn add_address_import(inout library: Library, in ir: SysModuleIr, fun: SysFun, in module: Slice[u8])
     eff [Fail[VsysError]] {
     let mut name = ChunkSeq::new[u8]();
@@ -3629,6 +3632,9 @@ pub fn library_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -
                 return refuse_name(SysRefusal::YrWasmImportFunction, fun.span, fun.name);
             }
             add_library_function(inout library, in ir, fun, in module, link.kind, 0);
+            if fun.group == FNPTR_GROUP {
+                add_address_import(inout library, in ir, fun, in module);
+            }
         }
     }
     for i in 0..ir.funs.len() {
@@ -4529,6 +4535,27 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
     }
 }
 
+// The `from_raw` of a `fnptr` type: `None` for address 0, else the pointer
+// there. It performs the module's `Ffi`, as `from_raw` of a resource does.
+fn put_from_raw_pointer(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "pub fn ");
+    put(inout text_out, FROM_RAW);
+    put(inout text_out, "(address: usize) -> Option[");
+    put_name(inout text_out, in ir, fun.name);
+    put(inout text_out, "] eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n    ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put_address_name(inout text_out, in ir, fun, in module);
+    put(inout text_out, "(address, 0, 0)\n}\n");
+}
+
 // The wrapper of `fun`: a `pub fn` of its name, or for one called through a
 // pointer the `call` method of the pointer type.
 // `R` or `Option[R]`, the type `ty`, as a wrapper spells it: by the mounted
@@ -4637,7 +4664,11 @@ fn put_wrapper(
         }
         put(inout text_out, "impl ");
         put_callee_name(inout text_out, in ir, fun, in module);
-        put(inout text_out, " {\npub fn call(");
+        put(inout text_out, " {\n");
+        if fun.group == FNPTR_GROUP {
+            put_from_raw_pointer(inout text_out, in ir, fun, in module);
+        }
+        put(inout text_out, "pub fn call(");
         put(inout text_out, RECEIVER);
     } else {
         put(inout text_out, "pub fn ");
