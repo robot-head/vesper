@@ -1,0 +1,539 @@
+// The pedantic and nursery checks of operators and calls.
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    ExprNode,
+    LIT_INT,
+    LIT_STRING,
+    LIT_WIDE_INT,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    stmt_at,
+};
+use @vesper/ast::generators::{EX_CLOSURE, STMT_EXPR};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+
+use @vesper-std/unicode::norm::is_nfc;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::pedantic::{
+    PedanticContainer,
+    PedanticFlow,
+    PedanticRestriction,
+    PedanticTautology,
+};
+
+use self::check_syntax::{constant_of, names_item, same_pure_tree, unsigned_place};
+use self::idioms::{IdiomFinding, same_place_ast};
+use self::pedantic_util::{
+    argument,
+    argument_count,
+    binary_written,
+    byte_at,
+    called_name,
+    ends_in,
+    has_prefix,
+    int_is,
+    is_comparison,
+    is_method_call,
+    is_name,
+    method_name,
+    method_receiver,
+    peeled,
+    report_expr,
+    starts_at,
+    type_of,
+};
+
+// `LIT_FLOAT`, the literal kind of a written float.
+const LIT_FLOAT: u8 = 2;
+const MIN_MASK: u64 = 3;
+const MAX_CHAIN_PARTS: u64 = 32;
+const MIN_GROUP: u64 = 3;
+// The longest extension a file name test is read for.
+const MAX_EXTENSION: u64 = 6;
+const DOT: u8 = 46;
+const LEFT_BRACE: u8 = 123;
+const QUOTE: u8 = 34;
+const DIGIT_0: u8 = 48;
+const U8_MAX: i64 = 255;
+const U16_MAX: i64 = 65535;
+const U32_MAX: i64 = 4294967295;
+
+pub fn operator_pedantic(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_BINARY {
+        bit_operators(in ast, e, fi, inout r#out);
+        upcast_comparison(in ast, in world, in tokens, in bytes, e, fi, inout r#out);
+        operator_grouping(in ast, in tokens, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_CALL {
+        call_shapes(in ast, in world, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_IF {
+        contains_then_insert(in ast, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_LITERAL {
+        literal_form(in ast, in bytes, e, fi, inout r#out);
+    }
+}
+
+fn container(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    report_expr(inout r#out, CheckedRule::ContainerMath, slot, fi, e);
+}
+
+// `x & mask == 0` with a mask of low ones.
+fn low_mask_test(in ast: Ast, e: ExprNode) -> bool {
+    if !is_name(in ast, e.a, in "==") || !int_is(in ast, e.c, 0) {
+        return false;
+    }
+    let masked = expr_at(in ast, peeled(in ast, e.b));
+    if masked.kind != EX_BINARY || !is_name(in ast, masked.a, in "&") {
+        return false;
+    }
+    let mask = expr_at(in ast, masked.c);
+    if mask.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in ast, mask.a);
+    lit.kind == LIT_INT
+        && !lit.neg
+        && lit.hi == 0
+        && lit.bits >= MIN_MASK
+        && (lit.bits & (lit.bits +% 1)) == 0
+}
+
+fn bit_operators(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    if low_mask_test(in ast, e) {
+        container(inout r#out, PedanticContainer::VerboseBitMask, fi, e);
+    }
+}
+
+// The value a lossless widening call widens, or `none()`.
+fn widened(in ast: Ast, id: u32) -> u32 {
+    let e = expr_at(in ast, peeled(in ast, id));
+    let name = called_name(in ast, e);
+    if name == none() || argument_count(in ast, e) != 1 {
+        return none();
+    }
+    if has_prefix(in lint_name_bytes(in ast, name).as_slice(), in "widen_") {
+        argument(in ast, e, 0)
+    } else {
+        none()
+    }
+}
+
+// The largest value of an unsigned type narrower than 64 bits.
+fn unsigned_limit(in ast: Ast, in world: LintWorld, id: u32) -> Option[i64] {
+    if !unsigned_place(in ast, in world, id) {
+        return Option::None;
+    }
+    let ty = type_of(in ast, in world, id);
+    let name = world.l.ctx.types.node(ty).name;
+    let known = world.l.ctx.world.k;
+    if name == known.u8_ {
+        Option::Some(U8_MAX)
+    } else if name == known.u16_ {
+        Option::Some(U16_MAX)
+    } else if name == known.u32_ {
+        Option::Some(U32_MAX)
+    } else {
+        Option::None
+    }
+}
+
+// `u32::MAX` and the like, widened: the bound `as?` checks.
+fn type_bound(in ast: Ast, in bytes: Slice[u8], id: u32) -> bool {
+    let value = widened(in ast, id);
+    if value == none() {
+        return false;
+    }
+    let e = expr_at(in ast, value);
+    if e.start >= e.end || widen_u64(e.end) > bytes.len() {
+        return false;
+    }
+    // The parser folds a bound into its value, so read what the source wrote.
+    let written = bytes[widen_u64(e.start)..widen_u64(e.end)];
+    ends_in(in written, in "::MAX") || ends_in(in written, in "::MIN")
+}
+
+// Whether `x op c` has one answer for every `x` in `0..=limit`.
+fn decided(in ast: Ast, op: u32, limit: i64, c: i64) -> bool {
+    if is_name(in ast, op, in ">") || is_name(in ast, op, in "<=") {
+        c >= limit || c < 0
+    } else if is_name(in ast, op, in "<") || is_name(in ast, op, in ">=") {
+        c > limit || c <= 0
+    } else {
+        c > limit || c < 0
+    }
+}
+
+// The same comparison with its sides exchanged.
+fn mirrored(in ast: Ast, op: u32, limit: i64, c: i64) -> bool {
+    if is_name(in ast, op, in "<") || is_name(in ast, op, in ">=") {
+        c >= limit || c < 0
+    } else if is_name(in ast, op, in ">") || is_name(in ast, op, in "<=") {
+        c > limit || c <= 0
+    } else {
+        c > limit || c < 0
+    }
+}
+
+fn upcast_comparison(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !is_comparison(in ast, e) || e.start >= e.end {
+        return;
+    }
+    let ordered = !is_name(in ast, e.a, in "==") && !is_name(in ast, e.a, in "!=");
+    if ordered && (type_bound(in ast, in bytes, e.b) || type_bound(in ast, in bytes, e.c)) {
+        container(inout r#out, PedanticContainer::CheckedConversions, fi, e);
+        return;
+    }
+    let left = widened(in ast, e.b);
+    let right = widened(in ast, e.c);
+    let mut always = false;
+    if left != none() {
+        if let Option::Some(limit) = unsigned_limit(in ast, in world, left) {
+            if let Option::Some(c) = constant_of(in ast, e.c) {
+                always = decided(in ast, e.a, limit, c);
+            }
+        }
+    } else if right != none() {
+        if let Option::Some(limit) = unsigned_limit(in ast, in world, right) {
+            if let Option::Some(c) = constant_of(in ast, e.b) {
+                always = mirrored(in ast, e.a, limit, c);
+            }
+        }
+    }
+    if always {
+        let slot = PedanticTautology::InvalidUpcastComparisons;
+        report_expr(inout r#out, CheckedRule::Tautology, slot, fi, e);
+    }
+}
+
+// A `field == field` comparison inside a chain.
+copy struct Pairing {
+    left: u32,
+    right: u32,
+    at: u32,
+    same: bool,
+}
+
+// The `field == field` comparisons of an `&&` chain, or `false` for a chain
+// that holds anything else.
+fn field_pairs(in ast: Ast, id: u32, inout pairs: ChunkSeq[Pairing]) -> bool {
+    if pairs.len() > MAX_CHAIN_PARTS {
+        return false;
+    }
+    let part = expr_at(in ast, id);
+    if part.kind != EX_BINARY {
+        return false;
+    }
+    if is_name(in ast, part.a, in "&&") {
+        return field_pairs(in ast, part.b, inout pairs) && field_pairs(in ast, part.c, inout pairs);
+    }
+    let first = expr_at(in ast, part.b);
+    let second = expr_at(in ast, part.c);
+    if !is_name(in ast, part.a, in "==") || first.kind != EX_FIELD || second.kind != EX_FIELD {
+        return false;
+    }
+    let same = lint_name_bytes(in ast, first.b)
+        .as_slice()
+        .eq(in lint_name_bytes(in ast, second.b).as_slice());
+    pairs.push(Pairing { left: first.a, right: second.a, at: id, same });
+    true
+}
+
+// `a.x == b.x && a.y == b.z && a.w == b.w`: one field differs from its pair.
+fn operator_grouping(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !binary_written(in ast, in tokens, in bytes, e, in "&&") {
+        return;
+    }
+    let mut pairs = ChunkSeq::new[Pairing]();
+    if !field_pairs(in ast, e.b, inout pairs) || !field_pairs(in ast, e.c, inout pairs) {
+        return;
+    }
+    if pairs.len() < MIN_GROUP {
+        return;
+    }
+    let mut odd: u64 = 0;
+    let mut differing: u64 = 0;
+    let head = pairs.try_get(0).unwrap_or(Pairing { left: 0, right: 0, at: 0, same: true });
+    for i in 0..pairs.len() {
+        if let Option::Some(pair) = pairs.try_get(i) {
+            if !same_place_ast(in ast, pair.left, head.left)
+                || !same_place_ast(in ast, pair.right, head.right)
+                || same_place_ast(in ast, pair.left, pair.right)
+            {
+                return;
+            }
+            if !pair.same {
+                odd = i;
+                differing = differing +% 1;
+            }
+        }
+    }
+    if differing != 1 {
+        return;
+    }
+    if let Option::Some(pair) = pairs.try_get(odd) {
+        let part = expr_at(in ast, pair.at);
+        // A shorter chain inside this one finds the same comparison.
+        for found in r#out.as_slice() {
+            if found.start == widen_u64(part.start) && found.end == widen_u64(part.end) {
+                return;
+            }
+        }
+        let slot = PedanticTautology::SuspiciousOperationGroupings;
+        report_expr(inout r#out, CheckedRule::Tautology, slot, fi, part);
+    }
+}
+
+// A string literal whose characters are not composed.
+fn literal_form(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if lit_at(in ast, e.a).kind != LIT_STRING
+        || e.start >= e.end
+        || widen_u64(e.end) > bytes.len()
+    {
+        return;
+    }
+    if !is_nfc(in bytes[widen_u64(e.start)..widen_u64(e.end)]) {
+        let slot = PedanticRestriction::UnicodeNotNfc;
+        report_expr(inout r#out, CheckedRule::Restriction, slot, fi, e);
+    }
+}
+
+// Whether the expression is a sequence with nothing in it yet.
+fn new_sequence(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, peeled(in ast, id));
+    let name = called_name(in ast, e);
+    name != none()
+        && (is_name(in ast, name, in "ChunkSeq::new")
+            || is_name(in ast, name, in "ChunkSeq::with_capacity"))
+}
+
+// `seq_stream(ChunkSeq::new())` and `for_each(inout s, |x| { .. })`.
+fn std_stream_calls(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    free: u32,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = argument_count(in ast, e);
+    if count == 1
+        && (names_item(in ast, free, in "seq_stream") || names_item(in ast, free, in "seq_source"))
+        && new_sequence(in ast, argument(in ast, e, 0))
+    {
+        container(inout r#out, PedanticContainer::IterOnEmptyCollections, fi, e);
+    } else if count == 2 && names_item(in ast, free, in "for_each") {
+        let visit = expr_at(in ast, argument(in ast, e, 1));
+        if visit.kind == EX_CLOSURE && visit.start < visit.end {
+            let body = expr_at(in ast, visit.e);
+            if body.kind == EX_BLOCK
+                && byte_at(in bytes, widen_u64(body.start)) == LEFT_BRACE
+                && list_len(in ast, body.a) != 0
+            {
+                let slot = PedanticFlow::NeedlessForEach;
+                report_expr(inout r#out, CheckedRule::RedundantFlow, slot, fi, e);
+            }
+        }
+    }
+}
+
+fn call_shapes(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let method = method_name(in ast, e);
+    let free = called_name(in ast, e);
+    let count = argument_count(in ast, e);
+    if method != none() {
+        if is_name(in ast, method, in "extend") && count == 1 {
+            let value = expr_at(in ast, argument(in ast, e, 0));
+            if value.start < value.end && starts_at(in bytes, widen_u64(value.start), in "fmt{") {
+                container(inout r#out, PedanticContainer::FormatPushString, fi, e);
+            }
+        } else if is_name(in ast, method, in "ends_with") && count == 1 {
+            extension_test(in ast, in bytes, e, argument(in ast, e, 0), fi, inout r#out);
+        }
+    }
+    if free == none() {
+        return;
+    }
+    std_stream_calls(in ast, in bytes, e, free, fi, inout r#out);
+    let text = lint_name_bytes(in ast, free);
+    if names_item(in ast, free, in "ends_with") && count == 2 {
+        extension_test(in ast, in bytes, e, argument(in ast, e, 1), fi, inout r#out);
+    } else if ends_in(in text.as_slice(), in "::with_capacity")
+        && count == 1
+        && int_is(in ast, argument(in ast, e, 0), 0)
+    {
+        container(inout r#out, PedanticContainer::WithCapacityZero, fi, e);
+    } else if names_item(in ast, free, in "stable_sort") && count == 1 {
+        if primitive_elements(in ast, in world, argument(in ast, e, 0)) {
+            container(inout r#out, PedanticContainer::StableSortPrimitive, fi, e);
+        }
+    } else if count == 1
+        && rounding(in ast, free)
+        && whole_float(in ast, in bytes, argument(in ast, e, 0))
+    {
+        container(inout r#out, PedanticContainer::UnusedRounding, fi, e);
+    }
+}
+
+fn rounding(in ast: Ast, name: u32) -> bool {
+    names_item(in ast, name, in "floor")
+        || names_item(in ast, name, in "ceil")
+        || names_item(in ast, name, in "round")
+        || names_item(in ast, name, in "trunc")
+}
+
+// A float literal with nothing after its point.
+fn whole_float(in ast: Ast, in bytes: Slice[u8], id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL || lit_at(in ast, e.a).kind != LIT_FLOAT || e.end <= e.start +% 2 {
+        return false;
+    }
+    let end = widen_u64(e.end);
+    byte_at(in bytes, end -% 1) == DIGIT_0 && byte_at(in bytes, end -% 2) == DOT
+}
+
+// `".rs"`, with or without `.as_bytes()`.
+fn extension_test(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    call: ExprNode,
+    id: u32,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut value = expr_at(in ast, id);
+    if is_method_call(in ast, value, in "as_bytes") {
+        value = expr_at(in ast, method_receiver(in ast, value));
+    }
+    if value.kind != EX_LITERAL || lit_at(in ast, value.a).kind != LIT_STRING {
+        return;
+    }
+    let start = widen_u64(value.start);
+    let end = widen_u64(value.end);
+    if end <= start +% 3 || end -% start > MAX_EXTENSION +% 3 {
+        return;
+    }
+    if byte_at(in bytes, start) != QUOTE || byte_at(in bytes, start +% 1) != DOT {
+        return;
+    }
+    for i in (start +% 2)..(end -% 1) {
+        if !self::pedantic_util::word_byte(byte_at(in bytes, i)) {
+            return;
+        }
+    }
+    container(inout r#out, PedanticContainer::CaseSensitiveFileExtensionComparisons, fi, call);
+}
+
+fn primitive_elements(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let ty = type_of(in ast, in world, id);
+    if ty == none() {
+        return false;
+    }
+    let node = world.l.ctx.types.node(ty);
+    let known = world.l.ctx.world.k;
+    if node.kind != TyKind::Named || (node.name != known.slice && node.name != known.chunk_seq) {
+        return false;
+    }
+    let element = world.l.ctx.types.node(world.l.ctx.types.arg(ty, 0));
+    element.kind == TyKind::Named && element.n == 0 && known.is_integer(element.name)
+}
+
+// The call that inserts `key` into `set`, among a block's first statements.
+fn inserts(in ast: Ast, block: u32, set: u32, key: u32) -> bool {
+    if block == none() {
+        return false;
+    }
+    let e = expr_at(in ast, block);
+    if e.kind != EX_BLOCK {
+        return false;
+    }
+    let mut first = e.b;
+    if list_len(in ast, e.a) != 0 {
+        let stmt = stmt_at(in ast, list_at(in ast, e.a, 0));
+        first = if stmt.kind == STMT_EXPR {
+            stmt.value
+        } else {
+            none()
+        };
+    }
+    if first == none() {
+        return false;
+    }
+    let call = expr_at(in ast, first);
+    is_method_call(in ast, call, in "insert")
+        && argument_count(in ast, call) == 1
+        && same_place_ast(in ast, method_receiver(in ast, call), set)
+        && same_pure_tree(in ast, argument(in ast, call, 0), key)
+}
+
+fn contains_then_insert(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.start >= e.end || !starts_at(in bytes, widen_u64(e.start), in "if") {
+        return;
+    }
+    let mut condition = expr_at(in ast, e.a);
+    let mut block = e.c;
+    if condition.kind == EX_UNARY && is_name(in ast, condition.a, in "!") {
+        condition = expr_at(in ast, condition.b);
+        block = e.b;
+    }
+    if !is_method_call(in ast, condition, in "contains") || argument_count(in ast, condition) != 1 {
+        return;
+    }
+    let set = method_receiver(in ast, condition);
+    if inserts(in ast, block, set, argument(in ast, condition, 0)) {
+        container(inout r#out, PedanticContainer::SetContainsOrInsert, fi, condition);
+    }
+}

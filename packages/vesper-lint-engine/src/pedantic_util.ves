@@ -1,0 +1,348 @@
+// What the pedantic and nursery checks share: reading names, tokens and source
+// text, and reporting.
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_LITERAL,
+    EX_NAME,
+    ExprNode,
+    LIT_INT,
+    LIT_WIDE_INT,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    stmt_at,
+};
+use @vesper/ast::generators::STMT_EXPR;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::check_id;
+
+use self::check_syntax::{call_argument, written_operator};
+use self::idioms::{IdiomFinding, add_finding, token_at, token_kind, tokens_start, trivia};
+
+/// The function index of a finding that belongs to no function.
+pub const NO_FUNCTION: u64 = 18446744073709551615;
+const MAX_BLOCK_DEPTH: u64 = 64;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const SLASH: u8 = 47;
+const UNDERSCORE: u8 = 95;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+
+pub fn report(
+    inout r#out: ChunkSeq[IdiomFinding],
+    rule: u64,
+    slot: u64,
+    fi: u64,
+    start: u64,
+    end: u64,
+) {
+    add_finding(inout r#out, check_id(rule, slot), fi, start, end, 0);
+}
+
+pub fn report_expr(
+    inout r#out: ChunkSeq[IdiomFinding],
+    rule: u64,
+    slot: u64,
+    fi: u64,
+    e: ExprNode,
+) {
+    report(inout r#out, rule, slot, fi, widen_u64(e.start), widen_u64(e.end));
+}
+
+pub fn is_name(in ast: Ast, symbol: u32, in text: Str) -> bool {
+    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
+}
+
+pub fn same_name(in ast: Ast, a: u32, b: u32) -> bool {
+    lint_name_bytes(in ast, a).as_slice().eq(in lint_name_bytes(in ast, b).as_slice())
+}
+
+pub fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    bytes.try_get(i).unwrap_or(0)
+}
+
+pub fn starts_at(in bytes: Slice[u8], at: u64, in prefix: Str) -> bool {
+    let wanted = prefix.as_bytes();
+    for i in 0..wanted.len() {
+        if bytes.try_get(at +% i) != wanted.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn has_prefix(in text: Slice[u8], in prefix: Str) -> bool {
+    starts_at(in text, 0, in prefix)
+}
+
+pub fn ends_in(in text: Slice[u8], in suffix: Str) -> bool {
+    let n = suffix.as_bytes().len();
+    text.len() >= n && starts_at(in text, text.len() -% n, in suffix)
+}
+
+/// Where `wanted` first starts at or after `from` and before `to`, else `to`.
+pub fn find_text(in bytes: Slice[u8], from: u64, to: u64, in wanted: Str) -> u64 {
+    for i in from..to {
+        if starts_at(in bytes, i, in wanted) {
+            return i;
+        }
+    }
+    to
+}
+
+pub fn word_byte(b: u8) -> bool {
+    b == UNDERSCORE
+        || (b >= DIGIT_0 && b <= DIGIT_9)
+        || (b >= UPPER_A && b <= UPPER_Z)
+        || (b >= LOWER_A && b <= LOWER_Z)
+}
+
+pub fn blank_byte(b: u8) -> bool {
+    b == SPACE || b == TAB || b == CARRIAGE_RETURN || b == NEWLINE
+}
+
+/// Whether `start..end` spans more than one line.
+pub fn multiline(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if byte_at(in bytes, i) == NEWLINE {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the text holds a `//` comment.
+pub fn commented(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if byte_at(in bytes, i) == SLASH && byte_at(in bytes, i +% 1) == SLASH {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the two spans hold the same text apart from spacing.
+pub fn same_text_squeezed(
+    in bytes: Slice[u8],
+    a_start: u64,
+    a_end: u64,
+    b_start: u64,
+    b_end: u64,
+) -> bool {
+    let mut a = a_start;
+    let mut b = b_start;
+    while a < a_end || b < b_end {
+        if a < a_end && blank_byte(byte_at(in bytes, a)) {
+            a = a +% 1;
+            continue;
+        }
+        if b < b_end && blank_byte(byte_at(in bytes, b)) {
+            b = b +% 1;
+            continue;
+        }
+        if a >= a_end || b >= b_end || byte_at(in bytes, a) != byte_at(in bytes, b) {
+            return false;
+        }
+        a = a +% 1;
+        b = b +% 1;
+    }
+    true
+}
+
+/// Whether the source writes `keyword` where the expression starts.
+pub fn starts_keyword(in tokens: Tokens, e: ExprNode, keyword: u8) -> bool {
+    token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == keyword
+}
+
+/// The first token at or after `at` that is not spacing or a comment.
+pub fn next_significant(in tokens: Tokens, at: u64) -> u64 {
+    let mut i = at;
+    while i < tokens.start.len() && trivia(token_kind(in tokens, i)) {
+        i = i +% 1;
+    }
+    i
+}
+
+/// The last token before `at` that is not spacing or a comment, or `at`.
+pub fn previous_significant(in tokens: Tokens, at: u64) -> u64 {
+    let mut i = at;
+    while i > 0 {
+        i = i -% 1;
+        if !trivia(token_kind(in tokens, i)) {
+            return i;
+        }
+    }
+    at
+}
+
+pub fn token_bytes_are(in tokens: Tokens, in bytes: Slice[u8], at: u64, in text: Str) -> bool {
+    let start = tokens_start(in tokens, at);
+    let end = token_end(in tokens, at);
+    end >= start && end -% start == text.as_bytes().len() && starts_at(in bytes, start, in text)
+}
+
+pub fn binary_written(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    in op: Str,
+) -> bool {
+    e.kind == EX_BINARY
+        && is_name(in ast, e.a, in op)
+        && written_operator(in tokens, in bytes, expr_at(in ast, e.b), expr_at(in ast, e.c), in op)
+}
+
+pub fn is_comparison(in ast: Ast, e: ExprNode) -> bool {
+    e.kind == EX_BINARY
+        && (is_name(in ast, e.a, in "==")
+            || is_name(in ast, e.a, in "!=")
+            || is_name(in ast, e.a, in "<")
+            || is_name(in ast, e.a, in "<=")
+            || is_name(in ast, e.a, in ">")
+            || is_name(in ast, e.a, in ">="))
+}
+
+/// The expression a chain of statement-free blocks holds, or `id` itself.
+pub fn peeled(in ast: Ast, id: u32) -> u32 {
+    let mut at = id;
+    for _ in 0..MAX_BLOCK_DEPTH {
+        if at == none() {
+            break;
+        }
+        let e = expr_at(in ast, at);
+        if e.kind != EX_BLOCK || list_len(in ast, e.a) != 0 || e.b == none() {
+            break;
+        }
+        at = e.b;
+    }
+    at
+}
+
+/// A block's tail, or else its last statement's expression, or `none()`.
+pub fn last_value(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return none();
+    }
+    let block = expr_at(in ast, id);
+    if block.kind != EX_BLOCK {
+        return id;
+    }
+    if block.b != none() {
+        return block.b;
+    }
+    let count = list_len(in ast, block.a);
+    if count == 0 {
+        return none();
+    }
+    let stmt = stmt_at(in ast, list_at(in ast, block.a, count -% 1));
+    if stmt.kind == STMT_EXPR {
+        stmt.value
+    } else {
+        none()
+    }
+}
+
+/// The statements and tail a block holds.
+pub fn block_size(in ast: Ast, id: u32) -> u64 {
+    if id == none() {
+        return 0;
+    }
+    let block = expr_at(in ast, id);
+    if block.kind != EX_BLOCK {
+        return 1;
+    }
+    let tail: u64 = if block.b == none() { 0 } else { 1 };
+    list_len(in ast, block.a) +% tail
+}
+
+/// Whether the expression is the non-negative integer literal `value`.
+pub fn int_is(in ast: Ast, id: u32, value: u64) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in ast, e.a);
+    (lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT)
+        && !lit.neg
+        && lit.hi == 0
+        && lit.bits == value
+}
+
+/// The name a plain call calls, or `none()`.
+pub fn called_name(in ast: Ast, e: ExprNode) -> u32 {
+    if e.kind != EX_CALL {
+        return none();
+    }
+    let callee = expr_at(in ast, e.a);
+    if callee.kind == EX_NAME {
+        callee.a
+    } else {
+        none()
+    }
+}
+
+/// The method name of a call written `receiver.method(..)`, or `none()`.
+pub fn method_name(in ast: Ast, e: ExprNode) -> u32 {
+    if e.kind != EX_CALL {
+        return none();
+    }
+    let callee = expr_at(in ast, e.a);
+    if callee.kind == EX_FIELD {
+        callee.b
+    } else {
+        none()
+    }
+}
+
+pub fn is_method_call(in ast: Ast, e: ExprNode, in name: Str) -> bool {
+    let method = method_name(in ast, e);
+    method != none() && is_name(in ast, method, in name)
+}
+
+pub fn method_receiver(in ast: Ast, e: ExprNode) -> u32 {
+    expr_at(in ast, e.a).a
+}
+
+pub fn argument_count(in ast: Ast, e: ExprNode) -> u64 {
+    list_len(in ast, e.c)
+}
+
+pub fn argument(in ast: Ast, e: ExprNode, i: u64) -> u32 {
+    if i >= list_len(in ast, e.c) {
+        return none();
+    }
+    call_argument(in ast, e, i)
+}
+
+/// The checked type of the expression, or `none()`.
+pub fn type_of(in ast: Ast, in world: LintWorld, id: u32) -> u32 {
+    if id == none() {
+        return none();
+    }
+    let e = expr_at(in ast, id);
+    if e.start >= e.end {
+        return none();
+    }
+    world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end))
+}
+
+/// Whether the name begins with an underscore and says more than that.
+pub fn underscore_name(in name: Slice[u8]) -> bool {
+    name.len() > 1 && byte_at(in name, 0) == UNDERSCORE
+}

@@ -1,0 +1,933 @@
+// The pedantic and nursery checks that read one function as a whole: its
+// signature, its bindings and how it uses them.
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    ExprNode,
+    FnNode,
+    PAT_CONSTRUCTOR,
+    ParamNode,
+    TYPE_NAMED,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    stmt_at,
+    type_at,
+};
+use @vesper/ast::generators::{
+    EX_ASSIGN,
+    EX_FOR,
+    EX_INDEX,
+    EX_LOOP,
+    EX_MATCH,
+    EX_RETURN,
+    EX_TRY,
+    PAT_BIND,
+    PAT_TUPLE,
+    STMT_EXPR,
+    STMT_LET,
+};
+use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_dot, k_lower};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::pedantic::{
+    PedanticBounds,
+    PedanticContainer,
+    PedanticFlow,
+    PedanticIgnored,
+    PedanticRestriction,
+};
+
+use @vesper-std/arena::idx_from_raw;
+
+use @vesper-std/sugar::guard;
+
+use self::check_syntax::{item_start, names_item};
+use self::idioms::{IdiomFinding, expression_walk, token_at, token_kind, tokens_start};
+use self::pedantic_util::{
+    argument,
+    argument_count,
+    block_size,
+    byte_at,
+    called_name,
+    commented,
+    find_text,
+    has_prefix,
+    is_comparison,
+    is_method_call,
+    is_name,
+    last_value,
+    method_name,
+    method_receiver,
+    peeled,
+    previous_significant,
+    report,
+    same_name,
+    starts_at,
+    underscore_name,
+};
+
+// Clippy's default thresholds.
+const MAX_SINGLE_CHAR_NAMES: u64 = 4;
+const MAX_COMPLEXITY: u64 = 25;
+// Names shorter than this are not compared with each other.
+const MIN_SIMILAR_LENGTH: u64 = 5;
+// Each binding is compared with the others, so a function with more is not read
+// for similar names.
+const MAX_COMPARED: u64 = 256;
+const MAX_TAIL_DEPTH: u64 = 64;
+const ARM_PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const UNDERSCORE: u8 = 95;
+const DOT: u8 = 46;
+const LEFT_PAREN: u8 = 40;
+// A name written twice: where it is declared and where one call is lent it.
+const DECLARED_AND_LENT: u64 = 2;
+const SELF_LENGTH: u64 = 4;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const SELF_NAME: Str = "self";
+const ERRORS_HEADING: Str = "# Errors";
+
+// A name a function binds and where its pattern is.
+copy struct Binding {
+    name: u32,
+    start: u32,
+    end: u32,
+    // The value of a `let`, or `none()`.
+    value: u32,
+    // The written type of a `let`, or `none()`.
+    ty: u32,
+    mutable: bool,
+}
+
+/// `method` is whether `f` is a method of an inherent `impl`.
+pub fn function_pedantic(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    method: bool,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let bound = bindings(in ast, f);
+    binding_names(in ast, in bound, f, fi, inout r#out);
+    binding_uses(in ast, in tokens, in bytes, in bound, f, fi, inout r#out);
+    body_shapes(in ast, f, fi, inout r#out);
+    signature(in ast, in bytes, f, fi, inout r#out);
+    if method {
+        receiver_uses(in ast, in tokens, in bytes, f, fi, inout r#out);
+    }
+}
+
+fn restriction(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, start: u64, end: u64) {
+    report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+}
+
+fn parameter(in ast: Ast, f: FnNode, i: u64) -> Option[ParamNode] {
+    ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+}
+
+// Every name the pattern binds.
+fn pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[Binding]) {
+    if id == none() {
+        return;
+    }
+    let pat = pat_at(in ast, id);
+    if pat.kind == PAT_BIND {
+        if pat.start < pat.end {
+            bound.push(
+                Binding {
+                    name: pat.a,
+                    start: pat.start,
+                    end: pat.end,
+                    value: none(),
+                    ty: none(),
+                    mutable: false,
+                },
+            );
+        }
+    } else if pat.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, pat.a) {
+            pattern_bindings(in ast, list_at(in ast, pat.a, i), inout bound);
+        }
+    } else if pat.kind == PAT_CONSTRUCTOR {
+        for i in 0..list_len(in ast, pat.b) / ARM_PAIR_WORDS {
+            let value = list_at(in ast, pat.b, i *% ARM_PAIR_WORDS +% PAIR_VALUE);
+            pattern_bindings(in ast, value, inout bound);
+        }
+    }
+}
+
+// Parameters first, then the bindings of the body in the order of the walk.
+fn bindings(in ast: Ast, f: FnNode) -> ChunkSeq[Binding] {
+    let mut bound = ChunkSeq::new[Binding]();
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(param) = parameter(in ast, f, i) {
+            bound.push(
+                Binding {
+                    name: param.name,
+                    start: param.start,
+                    end: param.end,
+                    value: none(),
+                    ty: none(),
+                    mutable: false,
+                },
+            );
+        }
+    }
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_BLOCK {
+            for i in 0..list_len(in ast, e.a) {
+                let stmt = stmt_at(in ast, list_at(in ast, e.a, i));
+                if stmt.kind != STMT_LET {
+                    continue;
+                }
+                let pat = pat_at(in ast, stmt.pat);
+                if pat.kind == PAT_BIND && pat.start < pat.end {
+                    bound.push(
+                        Binding {
+                            name: pat.a,
+                            start: pat.start,
+                            end: pat.end,
+                            value: stmt.value,
+                            ty: stmt.ty,
+                            mutable: stmt.mutable,
+                        },
+                    );
+                } else {
+                    pattern_bindings(in ast, stmt.pat, inout bound);
+                }
+            }
+        } else if e.kind == EX_MATCH {
+            for i in 0..list_len(in ast, e.b) / ARM_PAIR_WORDS {
+                pattern_bindings(in ast, list_at(in ast, e.b, i *% ARM_PAIR_WORDS), inout bound);
+            }
+        } else if e.kind == EX_FOR {
+            pattern_bindings(in ast, e.a, inout bound);
+        }
+    }
+    bound
+}
+
+fn digit(b: u8) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+// Two names of one length that differ in one letter.
+fn similar(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() || a.len() < MIN_SIMILAR_LENGTH {
+        return false;
+    }
+    let mut differing: u64 = 0;
+    for i in 0..a.len() {
+        let x = byte_at(in a, i);
+        let y = byte_at(in b, i);
+        if x != y {
+            // `part_1` and `part_2` are meant to differ.
+            if digit(x) || digit(y) {
+                return false;
+            }
+            differing = differing +% 1;
+        }
+    }
+    differing == 1
+}
+
+// Whether the binding at `i` is a one-letter name no earlier binding has.
+fn new_letter(in ast: Ast, in bound: Slice[Binding], i: u64) -> bool {
+    guard let Option::Some(binding) = bound.try_get(i) else {
+        return false;
+    };
+    let name = lint_name_bytes(in ast, binding.name);
+    if name.len() != 1 || byte_at(in name.as_slice(), 0) == UNDERSCORE {
+        return false;
+    }
+    for j in 0..i {
+        if let Option::Some(earlier) = bound.try_get(j) {
+            if same_name(in ast, earlier.name, binding.name) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn binding_names(
+    in ast: Ast,
+    in bound: ChunkSeq[Binding],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut single: u64 = 0;
+    for i in 0..bound.len() {
+        if single <= MAX_SINGLE_CHAR_NAMES && new_letter(in ast, in bound.as_slice(), i) {
+            single = single +% 1;
+        }
+    }
+    if single > MAX_SINGLE_CHAR_NAMES {
+        let slot = PedanticRestriction::ManySingleCharNames;
+        restriction(inout r#out, slot, fi, widen_u64(f.start), widen_u64(f.end));
+    }
+    if bound.len() > MAX_COMPARED {
+        return;
+    }
+    for i in 0..bound.len() {
+        guard let Option::Some(later) = bound.try_get(i) else {
+            return;
+        };
+        let name = lint_name_bytes(in ast, later.name);
+        for j in 0..i {
+            if let Option::Some(earlier) = bound.try_get(j) {
+                let other = lint_name_bytes(in ast, earlier.name);
+                if similar(in name.as_slice(), in other.as_slice()) {
+                    let slot = PedanticRestriction::SimilarNames;
+                    let start = widen_u64(later.start);
+                    restriction(inout r#out, slot, fi, start, widen_u64(later.end));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// How often the function reads or writes the name.
+fn name_uses(in ast: Ast, body: u32, name: u32) -> u64 {
+    let mut uses: u64 = 0;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && same_name(in ast, e.a, name) {
+            uses = uses +% 1;
+        }
+    }
+    uses
+}
+
+// How often the text of the function writes the name, fields aside.
+fn name_tokens(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], f: FnNode, name: u32) -> u64 {
+    let wanted = lint_name_bytes(in ast, name);
+    let mut found: u64 = 0;
+    let mut at = token_at(in tokens, widen_u64(f.start));
+    while at < tokens.start.len() && tokens_start(in tokens, at) < widen_u64(f.end) {
+        let start = tokens_start(in tokens, at);
+        let end = token_end(in tokens, at);
+        if token_kind(in tokens, at) == k_lower()
+            && end <= bytes.len()
+            && bytes[start..end].eq(in wanted.as_slice())
+        {
+            let before = previous_significant(in tokens, at);
+            if before == at || token_kind(in tokens, before) != k_dot() {
+                found = found +% 1;
+            }
+        }
+        at = at +% 1;
+    }
+    found
+}
+
+fn call_of(in ast: Ast, value: u32, in name: Str) -> bool {
+    if value == none() {
+        return false;
+    }
+    let e = expr_at(in ast, peeled(in ast, value));
+    let free = called_name(in ast, e);
+    (free != none() && names_item(in ast, free, in name)) || is_method_call(in ast, e, in name)
+}
+
+fn new_collection(in ast: Ast, value: u32) -> bool {
+    if value == none() {
+        return false;
+    }
+    let e = expr_at(in ast, peeled(in ast, value));
+    let free = called_name(in ast, e);
+    if free == none() {
+        return false;
+    }
+    is_name(in ast, free, in "ChunkSeq::new") || is_name(in ast, free, in "ChunkSeq::with_capacity")
+}
+
+fn grows(in ast: Ast, method: u32) -> bool {
+    is_name(in ast, method, in "push")
+        || is_name(in ast, method, in "extend")
+        || is_name(in ast, method, in "extend_from_slice")
+}
+
+fn mutates(in ast: Ast, method: u32) -> bool {
+    grows(in ast, method)
+        || is_name(in ast, method, in "clear")
+        || is_name(in ast, method, in "truncate")
+        || is_name(in ast, method, in "reserve")
+}
+
+// The statements that only write the collection, and whether one adds to it.
+fn writes(in ast: Ast, body: u32, name: u32) -> (u64, bool) {
+    let mut written: u64 = 0;
+    let mut filled = false;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let block = expr_at(in ast, id);
+        if block.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, block.a) {
+            let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+            if stmt.kind != STMT_EXPR {
+                continue;
+            }
+            let call = expr_at(in ast, stmt.value);
+            let method = method_name(in ast, call);
+            if method == none() || !mutates(in ast, method) {
+                continue;
+            }
+            let receiver = expr_at(in ast, method_receiver(in ast, call));
+            if receiver.kind == EX_NAME && same_name(in ast, receiver.a, name) {
+                written = written +% 1;
+                filled = filled || grows(in ast, method);
+            }
+        }
+    }
+    (written, filled)
+}
+
+// The uses of a name as the receiver of `method`, and as what a `for` reads.
+fn uses_through(in ast: Ast, body: u32, name: u32, in method: Str) -> u64 {
+    let mut found: u64 = 0;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        let mut read = none();
+        if e.kind == EX_CALL && is_method_call(in ast, e, in method) {
+            read = method_receiver(in ast, e);
+        } else if e.kind == EX_FOR {
+            read = e.b;
+        }
+        if read == none() {
+            continue;
+        }
+        let target = expr_at(in ast, read);
+        if target.kind == EX_NAME && same_name(in ast, target.a, name) {
+            found = found +% 1;
+        }
+    }
+    found
+}
+
+// Whether the value is computed without a call or an operation that can fail.
+fn inert(in ast: Ast, value: u32) -> bool {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(value);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        let comparison = e.kind == EX_BINARY && is_comparison(in ast, e);
+        if e.kind != EX_LITERAL
+            && e.kind != EX_NAME
+            && e.kind != EX_FIELD
+            && e.kind != EX_TUPLE
+            && !comparison
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The one integer type every use casts the name to, when there are two or more.
+fn cast_everywhere(in ast: Ast, body: u32, name: u32) -> u64 {
+    let mut casts: u64 = 0;
+    let mut target = none();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        let callee = called_name(in ast, e);
+        if callee == none() || argument_count(in ast, e) != 1 {
+            continue;
+        }
+        let text = lint_name_bytes(in ast, callee);
+        if !has_prefix(in text.as_slice(), in "widen_") {
+            continue;
+        }
+        let value = expr_at(in ast, argument(in ast, e, 0));
+        if value.kind != EX_NAME || !same_name(in ast, value.a, name) {
+            continue;
+        }
+        if target != none() && !same_name(in ast, callee, target) {
+            return 0;
+        }
+        target = callee;
+        casts = casts +% 1;
+    }
+    casts
+}
+
+// Whether the value is the name, or a view of it.
+fn views(in ast: Ast, value: u32, name: u32) -> bool {
+    let e = expr_at(in ast, value);
+    if e.kind == EX_NAME {
+        return same_name(in ast, e.a, name);
+    }
+    let viewed = is_method_call(in ast, e, in "as_slice")
+        || is_method_call(in ast, e, in "as_slice_mut");
+    if !viewed {
+        return false;
+    }
+    let receiver = expr_at(in ast, method_receiver(in ast, e));
+    receiver.kind == EX_NAME && same_name(in ast, receiver.a, name)
+}
+
+// Whether a short-circuiting consumer of streams is lent the name.
+fn lent_to_search(in ast: Ast, body: u32, name: u32) -> bool {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        let callee = called_name(in ast, e);
+        if callee == none() || argument_count(in ast, e) == 0 {
+            continue;
+        }
+        let searches = names_item(in ast, callee, in "find")
+            || names_item(in ast, callee, in "any_stream")
+            || names_item(in ast, callee, in "all_stream");
+        if searches && views(in ast, argument(in ast, e, 0), name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a `read_wait` is lent a view of the name.
+fn read_while_empty(in ast: Ast, body: u32, name: u32) -> bool {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        let callee = called_name(in ast, e);
+        if callee != none()
+            && names_item(in ast, callee, in "read_wait")
+            && argument_count(in ast, e) > 1
+            && views(in ast, argument(in ast, e, 1), name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn binding_uses(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in bound: ChunkSeq[Binding],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for binding in bound.as_slice() {
+        let start = widen_u64(binding.start);
+        let end = widen_u64(binding.end);
+        let name = lint_name_bytes(in ast, binding.name);
+        let underscored = underscore_name(in name.as_slice());
+        if underscored && name_uses(in ast, f.body, binding.name) != 0 {
+            let slot = PedanticRestriction::UsedUnderscoreBinding;
+            restriction(inout r#out, slot, fi, start, end);
+        }
+        if binding.value == none() {
+            continue;
+        }
+        if underscored
+            && inert(in ast, binding.value)
+            && name_tokens(in ast, in tokens, in bytes, f, binding.name) == 1
+        {
+            let slot = PedanticIgnored::NoEffectUnderscoreBinding;
+            report(inout r#out, CheckedRule::IgnoredValue, slot, fi, start, end);
+        }
+        if binding.mutable && new_collection(in ast, binding.value) {
+            let (written, filled) = writes(in ast, f.body, binding.name);
+            if filled && name_tokens(in ast, in tokens, in bytes, f, binding.name) == written +% 1 {
+                let slot = PedanticIgnored::CollectionIsNeverRead;
+                report(inout r#out, CheckedRule::IgnoredValue, slot, fi, start, end);
+            }
+        }
+        if call_of(in ast, binding.value, in "counter")
+            && lent_to_search(in ast, f.body, binding.name)
+        {
+            let slot = PedanticBounds::MaybeInfiniteIter;
+            report(inout r#out, CheckedRule::EmptyBounds, slot, fi, start, end);
+        }
+        if new_collection(in ast, binding.value)
+            && name_tokens(in ast, in tokens, in bytes, f, binding.name) == DECLARED_AND_LENT
+            && read_while_empty(in ast, f.body, binding.name)
+        {
+            let slot = PedanticContainer::ReadZeroByteVec;
+            report(inout r#out, CheckedRule::ContainerMath, slot, fi, start, end);
+        }
+        if call_of(in ast, binding.value, in "peekable") {
+            let used = name_uses(in ast, f.body, binding.name);
+            if used != 0 && uses_through(in ast, f.body, binding.name, in "next") == used {
+                let slot = PedanticIgnored::UnusedPeekable;
+                report(inout r#out, CheckedRule::IgnoredValue, slot, fi, start, end);
+            }
+        }
+        if binding.ty != none() && type_at(in ast, binding.ty).kind == TYPE_NAMED {
+            let casts = cast_everywhere(in ast, f.body, binding.name);
+            if casts > 1
+                && name_tokens(in ast, in tokens, in bytes, f, binding.name) == casts +% 1
+            {
+                let slot = PedanticFlow::NeedlessTypeCast;
+                report(inout r#out, CheckedRule::RedundantFlow, slot, fi, start, end);
+            }
+        }
+    }
+}
+
+// Whether the loop body moves the name or hands it on, rather than only calling
+// its methods or indexing it.
+fn handed_on(in ast: Ast, body: u32, name: u32) -> bool {
+    let mut all: u64 = 0;
+    let mut kept: u64 = 0;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && same_name(in ast, e.a, name) {
+            all = all +% 1;
+        }
+        let mut base = none();
+        if e.kind == EX_FIELD {
+            base = e.a;
+        } else if e.kind == EX_INDEX {
+            base = e.a;
+        } else if e.kind == EX_ASSIGN {
+            base = e.b;
+        }
+        if base == none() {
+            continue;
+        }
+        let target = expr_at(in ast, base);
+        if target.kind == EX_NAME && same_name(in ast, target.a, name) {
+            kept = kept +% 1;
+        }
+    }
+    all != kept
+}
+
+// `v = ChunkSeq::new()` inside a loop drops the storage that `clear` keeps.
+fn renewed(in ast: Ast, body: u32, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_ASSIGN || !is_name(in ast, e.a, in "=") || !new_collection(in ast, e.c) {
+            continue;
+        }
+        let target = expr_at(in ast, e.b);
+        if target.kind == EX_NAME && !handed_on(in ast, body, target.a) {
+            let slot = PedanticContainer::NewInsteadOfClear;
+            let start = widen_u64(e.start);
+            report(inout r#out, CheckedRule::ContainerMath, slot, fi, start, widen_u64(e.end));
+        }
+    }
+}
+
+// Every value the expression can leave as is a call of `wrapper`.
+fn all_wrapped(in ast: Ast, id: u32, in wrapper: Str, depth: u64) -> bool {
+    if id == none() || depth >= MAX_TAIL_DEPTH {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    let deeper = depth +% 1;
+    if e.kind == EX_BLOCK {
+        all_wrapped(in ast, last_value(in ast, id), in wrapper, deeper)
+    } else if e.kind == EX_IF {
+        e.c != none()
+            && all_wrapped(in ast, e.b, in wrapper, deeper)
+            && all_wrapped(in ast, e.c, in wrapper, deeper)
+    } else if e.kind == EX_MATCH {
+        let mut wrapped = list_len(in ast, e.b) != 0;
+        for arm in 0..list_len(in ast, e.b) / ARM_PAIR_WORDS {
+            let body = list_at(in ast, e.b, arm *% ARM_PAIR_WORDS +% PAIR_VALUE);
+            wrapped = wrapped && all_wrapped(in ast, body, in wrapper, deeper);
+        }
+        wrapped
+    } else if e.kind == EX_RETURN {
+        e.a != none() && all_wrapped(in ast, e.a, in wrapper, deeper)
+    } else {
+        let callee = called_name(in ast, e);
+        callee != none() && is_name(in ast, callee, in wrapper)
+    }
+}
+
+fn always_wraps(in ast: Ast, f: FnNode, in wrapper: Str) -> bool {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        // `?` leaves with the other variant.
+        if e.kind == EX_TRY {
+            return false;
+        }
+        if e.kind == EX_RETURN && (e.a == none() || !all_wrapped(in ast, e.a, in wrapper, 0)) {
+            return false;
+        }
+    }
+    all_wrapped(in ast, f.body, in wrapper, 0)
+}
+
+fn body_shapes(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut complexity: u64 = 0;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_IF || e.kind == EX_LOOP || e.kind == EX_FOR {
+            complexity = complexity +% 1;
+        } else if e.kind == EX_MATCH {
+            let arms = list_len(in ast, e.b) / ARM_PAIR_WORDS;
+            if arms != 0 {
+                complexity = complexity +% (arms -% 1);
+            }
+        } else if e.kind == EX_BINARY
+            && (is_name(in ast, e.a, in "&&") || is_name(in ast, e.a, in "||"))
+        {
+            complexity = complexity +% 1;
+        }
+        if e.kind == EX_LOOP {
+            renewed(in ast, e.a, fi, inout r#out);
+        } else if e.kind == EX_FOR {
+            renewed(in ast, e.c, fi, inout r#out);
+        } else if e.kind == EX_CALL {
+            underscore_call(in ast, e, fi, inout r#out);
+        }
+    }
+    if complexity > MAX_COMPLEXITY {
+        let slot = PedanticRestriction::CognitiveComplexity;
+        restriction(inout r#out, slot, fi, widen_u64(f.start), widen_u64(f.end));
+    }
+}
+
+fn underscore_call(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let callee = called_name(in ast, e);
+    if callee == none() || e.start >= e.end {
+        return;
+    }
+    let text = lint_name_bytes(in ast, callee);
+    let from = item_start(in text.as_slice());
+    if underscore_name(in text[from..text.len()]) {
+        let slot = PedanticRestriction::UsedUnderscoreItems;
+        restriction(inout r#out, slot, fi, widen_u64(e.start), widen_u64(e.end));
+    }
+}
+
+// Where the line holding `at` starts.
+fn line_start(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut start = at;
+    while start > 0 && byte_at(in bytes, start -% 1) != NEWLINE {
+        start = start -% 1;
+    }
+    start
+}
+
+fn after_blanks(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        let b = byte_at(in bytes, i);
+        if b != SPACE && b != TAB && b != CARRIAGE_RETURN {
+            break;
+        }
+        i = i +% 1;
+    }
+    i
+}
+
+// Whether the source marks the function `pub`.
+fn public_function(in bytes: Slice[u8], f: FnNode) -> bool {
+    let start = widen_u64(f.start);
+    let first = after_blanks(in bytes, line_start(in bytes, start));
+    starts_at(in bytes, start, in "pub") || starts_at(in bytes, first, in "pub")
+}
+
+// Whether the documentation above the function has an errors section.
+fn documents_errors(in bytes: Slice[u8], f: FnNode) -> bool {
+    let mut line = line_start(in bytes, widen_u64(f.start));
+    while line > 0 {
+        let end = line -% 1;
+        line = line_start(in bytes, end);
+        let first = after_blanks(in bytes, line);
+        if starts_at(in bytes, first, in "///") {
+            if find_text(in bytes, first, end, in ERRORS_HEADING) != end {
+                return true;
+            }
+        } else if !starts_at(in bytes, first, in "@") && !starts_at(in bytes, first, in "//") {
+            break;
+        }
+    }
+    false
+}
+
+fn signature(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let start = widen_u64(f.start);
+    let body = expr_at(in ast, f.body);
+    let header = widen_u64(body.start);
+    if header <= start || header > bytes.len() {
+        return;
+    }
+    let public = public_function(in bytes, f);
+    if public
+        && find_text(in bytes, start, header, in "Fail[") != header
+        && !commented(in bytes, start, header)
+        && !documents_errors(in bytes, f)
+    {
+        let slot = PedanticRestriction::MissingErrorsDoc;
+        restriction(inout r#out, slot, fi, start, header);
+    }
+    single_option_map(in ast, f, fi, inout r#out);
+    if f.result == none() {
+        return;
+    }
+    let result = type_at(in ast, f.result);
+    if result.kind != TYPE_NAMED {
+        return;
+    }
+    if is_name(in ast, result.a, in "Box")
+        && find_text(in bytes, start, header, in "dyn ") == header
+    {
+        let slot = PedanticRestriction::UnnecessaryBoxReturns;
+        restriction(inout r#out, slot, fi, start, header);
+    }
+    if public {
+        return;
+    }
+    let option = is_name(in ast, result.a, in "Option")
+        && always_wraps(in ast, f, in "Option::Some");
+    let either = is_name(in ast, result.a, in "Result") && always_wraps(in ast, f, in "Result::Ok");
+    if option || either {
+        let slot = PedanticRestriction::UnnecessaryWraps;
+        restriction(inout r#out, slot, fi, start, header);
+    }
+}
+
+// A function that is only `map(option, f)` of its own argument.
+fn single_option_map(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    if block_size(in ast, f.body) != 1 {
+        return;
+    }
+    let value = last_value(in ast, f.body);
+    if value == none() {
+        return;
+    }
+    let call = expr_at(in ast, value);
+    if call.kind != EX_CALL {
+        return;
+    }
+    let mut mapped = none();
+    if is_method_call(in ast, call, in "map") {
+        mapped = method_receiver(in ast, call);
+    } else {
+        let free = called_name(in ast, call);
+        if free != none()
+            && names_item(in ast, free, in "map")
+            && argument_count(in ast, call) == 2
+        {
+            mapped = argument(in ast, call, 0);
+        }
+    }
+    if mapped == none() {
+        return;
+    }
+    let source = expr_at(in ast, mapped);
+    if source.kind != EX_NAME {
+        return;
+    }
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(param) = parameter(in ast, f, i) {
+            let ty = type_at(in ast, param.ty);
+            if same_name(in ast, param.name, source.a)
+                && ty.kind == TYPE_NAMED
+                && is_name(in ast, ty.a, in "Option")
+            {
+                let slot = PedanticRestriction::SingleOptionMap;
+                restriction(inout r#out, slot, fi, widen_u64(f.start), widen_u64(f.end));
+            }
+        }
+    }
+}
+
+// How a method's body uses `self`.
+fn receiver_uses(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    guard let Option::Some(first) = parameter(in ast, f, 0) else {
+        return;
+    };
+    if !is_name(in ast, first.name, in SELF_NAME) {
+        return;
+    }
+    let body = expr_at(in ast, f.body);
+    let name = lint_name_bytes(in ast, f.name);
+    let from = item_start(in name.as_slice());
+    let mut uses: u64 = 0;
+    let mut recursions: u64 = 0;
+    let mut at = token_at(in tokens, widen_u64(body.start));
+    while at < tokens.start.len() && tokens_start(in tokens, at) < widen_u64(body.end) {
+        let start = tokens_start(in tokens, at);
+        if token_end(in tokens, at) == start +% SELF_LENGTH
+            && starts_at(in bytes, start, in SELF_NAME)
+        {
+            uses = uses +% 1;
+            let after = start +% SELF_LENGTH;
+            let wanted = name[from..name.len()];
+            let end = after +% 1 +% wanted.len();
+            if byte_at(in bytes, after) == DOT
+                && end < bytes.len()
+                && bytes[(after +% 1)..end].eq(in wanted)
+                && byte_at(in bytes, end) == LEFT_PAREN
+            {
+                recursions = recursions +% 1;
+            }
+        }
+        at = at +% 1;
+    }
+    let slot = if uses == 0 {
+        PedanticRestriction::UnusedSelf
+    } else if uses == recursions {
+        PedanticRestriction::SelfOnlyUsedInRecursion
+    } else {
+        return;
+    };
+    restriction(inout r#out, slot, fi, widen_u64(f.start), widen_u64(body.start));
+}

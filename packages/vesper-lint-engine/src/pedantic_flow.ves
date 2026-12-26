@@ -1,0 +1,644 @@
+// The pedantic and nursery checks of blocks, `if`, `match` and loops.
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    EX_UNARY,
+    ExprNode,
+    LIT_BOOL,
+    LIT_INT,
+    LIT_STRING,
+    LIT_WIDE_INT,
+    PAT_CONSTRUCTOR,
+    StmtNode,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    stmt_at,
+};
+use @vesper/ast::generators::{
+    EX_ASSIGN,
+    EX_BREAK,
+    EX_CONTINUE,
+    EX_LOOP,
+    EX_MATCH,
+    EX_RETURN,
+    PAT_BIND,
+    PAT_LITERAL,
+    PAT_WILD,
+    STMT_EXPR,
+    STMT_LET,
+};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::k_else;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::pedantic::{PedanticFlow, PedanticTautology};
+
+use self::check_syntax::{integer_place, same_pure_tree};
+use self::idioms::{IdiomFinding, expression_walk, token_at, token_kind};
+use self::pedantic_util::{
+    block_size,
+    byte_at,
+    is_comparison,
+    is_name,
+    last_value,
+    multiline,
+    peeled,
+    previous_significant,
+    report_expr,
+    same_name,
+    same_text_squeezed,
+    starts_at,
+    type_of,
+};
+
+const ARM_PAIR_WORDS: u64 = 2;
+const TWO_ARMS: u64 = 4;
+// A constructor pattern of one field holds its label and its pattern.
+const ONE_FIELD_WORDS: u64 = 2;
+const MAX_CHAIN: u64 = 64;
+// A shorter repeated statement is not worth moving.
+const MIN_SHARED_BYTES: u64 = 8;
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const NOT: Str = "!";
+const AND: Str = "&&";
+const OR: Str = "||";
+
+pub fn flow_pedantic(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_BLOCK {
+        if byte_at(in bytes, widen_u64(e.start)) == LEFT_BRACE {
+            unit_tail(in ast, in world, in bytes, e, fi, inout r#out);
+        }
+        let_statements(in ast, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_IF {
+        if starts_at(in bytes, widen_u64(e.start), in "if") {
+            if_shapes(in ast, in tokens, in bytes, e, fi, inout r#out);
+        }
+    } else if e.kind == EX_MATCH {
+        match_shapes(in ast, in world, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_LOOP {
+        loop_shapes(in ast, in world, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_UNARY {
+        negation(in ast, in world, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_BINARY {
+        boolean_parts(in ast, in bytes, e, fi, inout r#out);
+    }
+}
+
+fn flow(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    report_expr(inout r#out, CheckedRule::RedundantFlow, slot, fi, e);
+}
+
+fn written_at(in bytes: Slice[u8], e: ExprNode, in word: Str) -> bool {
+    e.start < e.end && starts_at(in bytes, widen_u64(e.start), in word)
+}
+
+fn has_else(in ast: Ast, e: ExprNode) -> bool {
+    if e.c == none() {
+        return false;
+    }
+    let other = expr_at(in ast, e.c);
+    other.start < other.end
+}
+
+fn after_else(in tokens: Tokens, start: u64) -> bool {
+    let first = token_at(in tokens, start);
+    let before = previous_significant(in tokens, first);
+    before != first && token_kind(in tokens, before) == k_else()
+}
+
+// The last expression of a block that yields nothing, written without `;`.
+fn unit_tail(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    block: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if block.b == none() {
+        return;
+    }
+    let tail = expr_at(in ast, block.b);
+    if tail.start <= block.start
+        || tail.start >= tail.end
+        || !multiline(in bytes, widen_u64(tail.end), widen_u64(block.end))
+    {
+        return;
+    }
+    let assigns = tail.kind == EX_ASSIGN;
+    let calls = tail.kind == EX_CALL && unit_typed(in ast, in world, block.b);
+    if assigns || calls {
+        flow(inout r#out, PedanticFlow::SemicolonIfNothingReturned, fi, tail);
+    }
+}
+
+fn unit_typed(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let ty = type_of(in ast, in world, id);
+    if ty == none() {
+        return false;
+    }
+    let node = world.l.ctx.types.node(ty);
+    node.kind == TyKind::Tuple && node.n == 0
+}
+
+fn let_statements(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    block: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = list_len(in ast, block.a);
+    for i in 0..count {
+        let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+        if stmt.kind != STMT_LET || pat_at(in ast, stmt.pat).kind != PAT_BIND {
+            continue;
+        }
+        if stmt.mutable && i +% 1 < count {
+            let next = stmt_at(in ast, list_at(in ast, block.a, i +% 1));
+            if next.kind == STMT_EXPR && set_by_if(in ast, in bytes, stmt, next.value) {
+                flow(inout r#out, PedanticFlow::UselessLetIfSeq, fi, expr_at(in ast, stmt.value));
+            }
+        }
+    }
+}
+
+fn mentions_name(in ast: Ast, root: u32, name: u32) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && same_name(in ast, e.a, name) {
+            return true;
+        }
+    }
+    false
+}
+
+// A block that only assigns to `name`, from a value that does not read it.
+fn only_assigns(in ast: Ast, block: u32, name: u32) -> bool {
+    if block_size(in ast, block) != 1 {
+        return false;
+    }
+    let id = last_value(in ast, block);
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_ASSIGN || !is_name(in ast, e.a, in "=") {
+        return false;
+    }
+    let target = expr_at(in ast, e.b);
+    target.kind == EX_NAME && same_name(in ast, target.a, name) && !mentions_name(in ast, e.c, name)
+}
+
+// `let mut x = a; if c { x = b; }`
+fn set_by_if(in ast: Ast, in bytes: Slice[u8], stmt: StmtNode, next: u32) -> bool {
+    let name = pat_at(in ast, stmt.pat).a;
+    let e = expr_at(in ast, next);
+    e.kind == EX_IF
+        && written_at(in bytes, e, in "if")
+        && !mentions_name(in ast, e.a, name)
+        && only_assigns(in ast, e.b, name)
+        && (!has_else(in ast, e) || only_assigns(in ast, e.c, name))
+}
+
+fn literal_bool(in ast: Ast, id: u32) -> Option[bool] {
+    if id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, e.a);
+    if lit.kind == LIT_BOOL {
+        Option::Some(lit.bits != 0)
+    } else {
+        Option::None
+    }
+}
+
+// An arm value that an operator can stand beside.
+fn operand_value(in ast: Ast, id: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    e.kind != EX_BLOCK
+        && e.kind != EX_IF
+        && e.kind != EX_MATCH
+        && e.kind != EX_RETURN
+        && e.kind != EX_BREAK
+        && e.kind != EX_CONTINUE
+        && e.kind != EX_LITERAL
+}
+
+fn if_shapes(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let chained = after_else(in tokens, widen_u64(e.start));
+    if !chained {
+        comparison_chain(in ast, in bytes, e, fi, inout r#out);
+        repeated_call_condition(in ast, in bytes, e, fi, inout r#out);
+    }
+    if !has_else(in ast, e) {
+        return;
+    }
+    let then = peeled(in ast, e.b);
+    let other = peeled(in ast, e.c);
+    let and = literal_bool(in ast, other) == Option::Some(false) && operand_value(in ast, then);
+    let or = literal_bool(in ast, then) == Option::Some(true) && operand_value(in ast, other);
+    if and || or {
+        flow(inout r#out, PedanticFlow::IfsAsLogicalOps, fi, e);
+    }
+    shared_code(in ast, in bytes, e, fi, inout r#out);
+}
+
+// The text of a statement: a binding from its pattern, else its expression.
+fn statement_span(in ast: Ast, stmt: StmtNode) -> (u64, u64) {
+    let value = expr_at(in ast, stmt.value);
+    if stmt.kind == STMT_LET {
+        (widen_u64(pat_at(in ast, stmt.pat).start), widen_u64(value.end))
+    } else {
+        (widen_u64(value.start), widen_u64(value.end))
+    }
+}
+
+fn shared_span(in bytes: Slice[u8], a: (u64, u64), b: (u64, u64)) -> bool {
+    let (a_start, a_end) = a;
+    let (b_start, b_end) = b;
+    a_end > a_start +% MIN_SHARED_BYTES
+        && b_end > b_start
+        && same_text_squeezed(in bytes, a_start, a_end, b_start, b_end)
+}
+
+fn shared_code(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let then = expr_at(in ast, e.b);
+    let other = expr_at(in ast, e.c);
+    if then.kind != EX_BLOCK
+        || other.kind != EX_BLOCK
+        || byte_at(in bytes, widen_u64(other.start)) != LEFT_BRACE
+        || block_size(in ast, e.b) < 2
+        || block_size(in ast, e.c) < 2
+    {
+        return;
+    }
+    let mut shared = false;
+    if list_len(in ast, then.a) != 0 && list_len(in ast, other.a) != 0 {
+        let first = stmt_at(in ast, list_at(in ast, then.a, 0));
+        let second = stmt_at(in ast, list_at(in ast, other.a, 0));
+        shared = first.kind == second.kind
+            && shared_span(in bytes, statement_span(in ast, first), statement_span(in ast, second));
+    }
+    let a = last_value(in ast, e.b);
+    let b = last_value(in ast, e.c);
+    if !shared && a != none() && b != none() {
+        let x = expr_at(in ast, a);
+        let y = expr_at(in ast, b);
+        shared = shared_span(
+            in bytes,
+            (widen_u64(x.start), widen_u64(x.end)),
+            (widen_u64(y.start), widen_u64(y.end)),
+        );
+    }
+    if shared {
+        flow(inout r#out, PedanticFlow::BranchesSharingCode, fi, e);
+    }
+}
+
+// `<` as -1, `>` as 1, `==` as 0, or 2 for another operator.
+fn order_of(in ast: Ast, e: ExprNode) -> i64 {
+    if is_name(in ast, e.a, in "<") {
+        -1
+    } else if is_name(in ast, e.a, in ">") {
+        1
+    } else if is_name(in ast, e.a, in "==") {
+        0
+    } else {
+        2
+    }
+}
+
+const NO_ORDER: i64 = 2;
+
+// `if a < b { .. } else if a > b { .. }`, which `match a.cmp(b)` says once.
+fn comparison_chain(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.c == none() {
+        return;
+    }
+    let next = expr_at(in ast, e.c);
+    if next.kind != EX_IF || !written_at(in bytes, next, in "if") {
+        return;
+    }
+    let first = expr_at(in ast, e.a);
+    let second = expr_at(in ast, next.a);
+    if first.kind != EX_BINARY || second.kind != EX_BINARY {
+        return;
+    }
+    let a = order_of(in ast, first);
+    let b = order_of(in ast, second);
+    if a == NO_ORDER || b == NO_ORDER {
+        return;
+    }
+    let straight = same_pure_tree(in ast, first.b, second.b)
+        && same_pure_tree(in ast, first.c, second.c);
+    let swapped = same_pure_tree(in ast, first.b, second.c)
+        && same_pure_tree(in ast, first.c, second.b);
+    if (straight && a != b) || (swapped && a != 0 -% b) {
+        flow(inout r#out, PedanticFlow::ComparisonChain, fi, e);
+    }
+}
+
+// Whether the expression calls something, so writing it twice may not be one
+// condition written twice by mistake.
+fn calls(in ast: Ast, root: u32) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        if expr_at(in ast, id).kind == EX_CALL {
+            return true;
+        }
+    }
+    false
+}
+
+// The `if` written after the `else` of `e`, or `None` at the end of a chain.
+fn next_if(in ast: Ast, in bytes: Slice[u8], e: ExprNode) -> Option[ExprNode] {
+    if e.c == none() {
+        return Option::None;
+    }
+    let next = expr_at(in ast, e.c);
+    if next.kind == EX_IF && written_at(in bytes, next, in "if") {
+        Option::Some(next)
+    } else {
+        Option::None
+    }
+}
+
+fn repeated_call_condition(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut current = e;
+    for depth in 0..MAX_CHAIN {
+        let condition = expr_at(in ast, current.a);
+        let mut earlier = e;
+        for _ in 0..depth {
+            let before = expr_at(in ast, earlier.a);
+            if calls(in ast, current.a)
+                && same_text_squeezed(
+                    in bytes,
+                    widen_u64(before.start),
+                    widen_u64(before.end),
+                    widen_u64(condition.start),
+                    widen_u64(condition.end),
+                )
+            {
+                report_expr(
+                    inout r#out,
+                    CheckedRule::Tautology,
+                    PedanticTautology::SameFunctionsInIfCondition,
+                    fi,
+                    condition,
+                );
+                return;
+            }
+            earlier = match next_if(in ast, in bytes, earlier) {
+                Option::Some(next) => next,
+                Option::None => break,
+            };
+        }
+        current = match next_if(in ast, in bytes, current) {
+            Option::Some(next) => next,
+            Option::None => return,
+        };
+    }
+}
+
+// `if let` against one constant.
+// Whether a `_` in this arm stands where the payload type is `()`.
+fn ignores_unit(in ast: Ast, in world: LintWorld, scrutinee: u32, id: u32) -> bool {
+    let pat = pat_at(in ast, id);
+    if pat.kind != PAT_CONSTRUCTOR || list_len(in ast, pat.b) != ONE_FIELD_WORDS {
+        return false;
+    }
+    if pat_at(in ast, list_at(in ast, pat.b, 1)).kind != PAT_WILD {
+        return false;
+    }
+    let argument: u64 = if is_name(in ast, pat.a, in "Result::Err") {
+        1
+    } else if is_name(in ast, pat.a, in "Result::Ok") || is_name(in ast, pat.a, in "Option::Some") {
+        0
+    } else {
+        return false;
+    };
+    let ty = type_of(in ast, in world, scrutinee);
+    if ty == none() || widen_u64(world.l.ctx.types.node(ty).n) <= argument {
+        return false;
+    }
+    let payload = world.l.ctx.types.node(world.l.ctx.types.arg(ty, argument));
+    payload.kind == TyKind::Tuple && payload.n == 0
+}
+
+fn match_shapes(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if list_len(in ast, e.b) == TWO_ARMS
+        && written_at(in bytes, e, in "if")
+        && constant_pattern(in ast, list_at(in ast, e.b, 0))
+    {
+        flow(inout r#out, PedanticFlow::EquatableIfLet, fi, e);
+    }
+    if !written_at(in bytes, e, in "match") {
+        return;
+    }
+    for arm in 0..list_len(in ast, e.b) / ARM_PAIR_WORDS {
+        let pattern = list_at(in ast, e.b, arm *% ARM_PAIR_WORDS);
+        if ignores_unit(in ast, in world, e.a, pattern) {
+            flow(inout r#out, PedanticFlow::IgnoredUnitPatterns, fi, e);
+            return;
+        }
+    }
+}
+
+fn constant_pattern(in ast: Ast, id: u32) -> bool {
+    let pat = pat_at(in ast, id);
+    if pat.kind == PAT_LITERAL {
+        let kind = lit_at(in ast, pat.a).kind;
+        kind == LIT_INT || kind == LIT_WIDE_INT || kind == LIT_BOOL || kind == LIT_STRING
+    } else {
+        pat.kind == PAT_CONSTRUCTOR
+            && list_len(in ast, pat.b) == 0
+            && is_name(in ast, pat.a, in "Option::None")
+    }
+}
+
+fn loop_shapes(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !written_at(in bytes, e, in "while") {
+        return;
+    }
+    let guard = expr_at(in ast, e.a);
+    if guard.kind == EX_IF && float_condition(in ast, in world, guard.a) {
+        flow(inout r#out, PedanticFlow::WhileFloat, fi, expr_at(in ast, guard.a));
+    }
+}
+
+fn float_operand(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let ty = type_of(in ast, in world, id);
+    if ty == none() {
+        return false;
+    }
+    let name = world.l.ctx.types.node(ty).name;
+    let known = world.l.ctx.world.k;
+    name == known.f32_ || name == known.f64_
+}
+
+fn float_condition(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    is_comparison(in ast, e)
+        && (float_operand(in ast, in world, e.b) || float_operand(in ast, in world, e.c))
+}
+
+fn negated_operand(in ast: Ast, id: u32) -> u32 {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_UNARY && is_name(in ast, e.a, in NOT) {
+        e.b
+    } else {
+        none()
+    }
+}
+
+fn ordered_integers(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
+    let ordered = is_name(in ast, e.a, in "<")
+        || is_name(in ast, e.a, in "<=")
+        || is_name(in ast, e.a, in ">")
+        || is_name(in ast, e.a, in ">=");
+    ordered && (integer_place(in ast, in world, e.b) || integer_place(in ast, in world, e.c))
+}
+
+// `!!a`, `!(a == b)` and `!(!a && !b)`.
+fn negation(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !is_name(in ast, e.a, in NOT) || !written_at(in bytes, e, in "!") {
+        return;
+    }
+    let inner = expr_at(in ast, peeled(in ast, e.b));
+    let double = inner.kind == EX_UNARY
+        && is_name(in ast, inner.a, in NOT)
+        && written_at(in bytes, inner, in "!");
+    let equality = inner.kind == EX_BINARY
+        && (is_name(in ast, inner.a, in "==") || is_name(in ast, inner.a, in "!="));
+    let ordered = inner.kind == EX_BINARY && ordered_integers(in ast, in world, inner);
+    let morgan = inner.kind == EX_BINARY
+        && (is_name(in ast, inner.a, in AND) || is_name(in ast, inner.a, in OR))
+        && negated_operand(in ast, inner.b) != none()
+        && negated_operand(in ast, inner.c) != none();
+    if double || equality || ordered || morgan {
+        flow(inout r#out, PedanticFlow::NonminimalBool, fi, e);
+    }
+}
+
+// `b` is `!a`.
+fn complements(in ast: Ast, a: u32, b: u32) -> bool {
+    let negated = negated_operand(in ast, b);
+    negated != none() && same_pure_tree(in ast, a, negated)
+}
+
+// `b` is `a || _` under `&&`, or `a && _` under `||`.
+fn absorbed(in ast: Ast, a: u32, b: u32, in inner_op: Str) -> bool {
+    let e = expr_at(in ast, b);
+    e.kind == EX_BINARY
+        && is_name(in ast, e.a, in inner_op)
+        && (same_pure_tree(in ast, a, e.b) || same_pure_tree(in ast, a, e.c))
+}
+
+// `a && !a`, `a || (a && b)` and `a && false`.
+fn boolean_parts(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let and = is_name(in ast, e.a, in AND);
+    if (!and && !is_name(in ast, e.a, in OR)) || e.start >= e.end {
+        return;
+    }
+    let inner = if and { OR } else { AND };
+    let fixed = !and;
+    let literal = literal_bool(in ast, e.b) == Option::Some(fixed)
+        || literal_bool(in ast, e.c) == Option::Some(fixed);
+    if literal
+        || complements(in ast, e.b, e.c)
+        || complements(in ast, e.c, e.b)
+        || absorbed(in ast, e.b, e.c, in inner)
+        || absorbed(in ast, e.c, e.b, in inner)
+    {
+        report_expr(
+            inout r#out,
+            CheckedRule::Tautology,
+            PedanticTautology::OverlyComplexBoolExpr,
+            fi,
+            e,
+        );
+    }
+}
