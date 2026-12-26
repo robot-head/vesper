@@ -15,6 +15,7 @@ use @vesper/check-names-packages::{
     AssembledModule,
     Assembly,
     AssemblyMetadata,
+    assembly_merged_module,
     assembly_source_size,
     assembly_sugar_policy,
     resolve_sugar_effect_row,
@@ -282,6 +283,11 @@ pub struct PolicyInputs {
     file_bases: ChunkSeq[u64],
     rows: ChunkSeq[u32],
     generated: ChunkSeq[GeneratedPolicy],
+    // The module that holds a package's merged modules, and the source range
+    // of each module number, which names a position's module inside it.
+    merged: Option[u64],
+    source_starts: ChunkSeq[u64],
+    source_ends: ChunkSeq[u64],
 }
 
 pub copy struct GeneratedPolicy {
@@ -306,6 +312,9 @@ pub fn empty_inputs() -> PolicyInputs {
         file_bases: ChunkSeq::new[u64](),
         rows: ChunkSeq::new[u32](),
         generated: ChunkSeq::new[GeneratedPolicy](),
+        merged: Option::None,
+        source_starts: ChunkSeq::new[u64](),
+        source_ends: ChunkSeq::new[u64](),
     }
 }
 
@@ -348,7 +357,17 @@ pub fn policy_inputs(
             Option::None => return Option::None,
         }
     }
-    let fault = module_access_fault(in policies, in bases.as_slice(), in mods.as_slice());
+    let merged = assembly_merged_module(in assembly);
+    let mut source_starts = ChunkSeq::new[u64]();
+    let mut source_ends = ChunkSeq::new[u64]();
+    if merged.is_some() {
+        for i in 0..mods.len() {
+            let base = bases.try_get(modules.try_get(i)?)?;
+            source_starts.push(base);
+            source_ends.push(base +% assembly_source_size(in assembly, i)?);
+        }
+    }
+    let fault = module_access_fault(in policies, in bases.as_slice(), in mods.as_slice(), merged);
     if fault != POLICY_OK {
         failure = materialize_policy_fault(in policies, fault);
         return Option::None;
@@ -359,24 +378,16 @@ pub fn policy_inputs(
         file_bases: bases,
         rows: ChunkSeq::new[u32](),
         generated: ChunkSeq::new[GeneratedPolicy](),
+        merged,
+        source_starts,
+        source_ends,
     })
 }
 
-// The modules that write a sugar region, whose policies are kept per module.
-// None: the package's policy metadata is invalid.
-pub fn policy_modules(
-    in assembly: Assembly,
-    in mods: ChunkSeq[AssembledModule],
-) -> Option[ChunkSeq[u64]] {
+// Whether the package's sugar policies hold of the modules `mods`.
+pub fn policies_hold(in assembly: Assembly, in mods: ChunkSeq[AssembledModule]) -> bool {
     let mut failure: Option[PolicyFailure] = Option::None;
-    let inputs = policy_inputs(in assembly, in mods, inout failure)?;
-    let mut modules = ChunkSeq::new[u64]();
-    for i in 0..inputs.policies.regions.len() {
-        if let Option::Some(region) = inputs.policies.regions.try_get(i) {
-            modules.push(region.caller_module);
-        }
-    }
-    Option::Some(modules)
+    policy_inputs(in assembly, in mods, inout failure).is_some()
 }
 
 pub fn resolve_rows(
@@ -437,6 +448,9 @@ pub fn copy_inputs(in src: PolicyInputs) -> PolicyInputs {
     r#out.rows.extend(in src.rows.as_slice());
     r#out.module_files.extend(in src.module_files.as_slice());
     r#out.file_bases.extend(in src.file_bases.as_slice());
+    r#out.merged = src.merged;
+    r#out.source_starts.extend(in src.source_starts.as_slice());
+    r#out.source_ends.extend(in src.source_ends.as_slice());
     for policy in src.generated.as_slice() {
         r#out.generated.push(GeneratedPolicy {
             module: policy.module,
@@ -479,8 +493,30 @@ pub fn codegen_effect_denied(
     }
 }
 
+// The number of the module that wrote `position`. In the merged module it is
+// the one whose source holds the offset; an offset past them all, of a node
+// the lowering made, has none.
+pub fn source_module(in src: PolicyInputs, position: u64) -> Option[u64] {
+    let module = position >> MODULE_SPAN_SHIFT;
+    if src.merged != Option::Some(module) {
+        return Option::Some(module);
+    }
+    let offset = widen_u64(wrapping_u32(position));
+    for i in 0..src.source_starts.len() {
+        let start = src.source_starts.try_get(i)?;
+        let end = src.source_ends.try_get(i)?;
+        if start <= offset && offset <= end {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
 pub fn has_policy_at(in src: PolicyInputs, start: u64) -> bool {
-    match src.module_files.try_get(start >> 32) {
+    let Option::Some(module) = source_module(in src, start) else {
+        return false;
+    };
+    match src.module_files.try_get(module) {
         Option::Some(file) => file_has_policy(in src.policies, file),
         Option::None => false,
     }
@@ -489,8 +525,11 @@ pub fn has_policy_at(in src: PolicyInputs, start: u64) -> bool {
 // Stage 2 expression spans use the module index in the high word and the
 // assembler's virtual source offset in the low word.
 pub fn resolved_span(in src: PolicyInputs, start: u64, end: u64) -> Option[PolicySpan] {
-    let module = start >> 32;
-    if module != end >> 32 {
+    if start >> MODULE_SPAN_SHIFT != end >> MODULE_SPAN_SHIFT {
+        return Option::None;
+    }
+    let module = source_module(in src, start)?;
+    if source_module(in src, end) != Option::Some(module) {
         return Option::None;
     }
     let Option::Some(file) = src.module_files.try_get(module) else {
@@ -1588,7 +1627,12 @@ pub fn explicit_access_valid(
     ) else {
         return false;
     };
-    module_access_fault(in policies, in meta.file_base.as_slice(), in modules.as_slice())
+    module_access_fault(
+        in policies,
+        in meta.file_base.as_slice(),
+        in modules.as_slice(),
+        Option::None,
+    )
         == POLICY_OK
 }
 
@@ -1596,8 +1640,13 @@ fn module_access_fault(
     in policies: SugarPolicies,
     in bases: Slice[u64],
     in modules: Slice[AssembledModule],
+    checked: Option[u64],
 ) -> u64 {
     for i in 0..modules.len() {
+        // The merged module's accesses were checked before the merge.
+        if checked == Option::Some(i) {
+            continue;
+        }
         match modules.try_get(i) {
             Option::Some(m) => {
                 let file = widen_u64(m.file);
