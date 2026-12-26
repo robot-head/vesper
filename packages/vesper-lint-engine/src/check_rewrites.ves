@@ -64,6 +64,7 @@ use self::check_support::{
     has_comment,
     imports,
     int_bits,
+    is_array,
     is_binary,
     is_copy,
     is_place,
@@ -755,7 +756,7 @@ fn guarded_index(
     if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
         advise(
             inout checks.found,
-            check_id(CheckedRule::Container, ContainerCheck::GuardedIndex),
+            check_id(CheckedRule::ContainerMath, ContainerCheck::GuardedIndex),
             fi,
             start,
             end,
@@ -763,7 +764,7 @@ fn guarded_index(
     } else {
         repair(
             inout checks,
-            check_id(CheckedRule::Container, ContainerCheck::GuardedIndex),
+            check_id(CheckedRule::ContainerMath, ContainerCheck::GuardedIndex),
             fi,
             start,
             end,
@@ -806,7 +807,7 @@ fn checked_read(
     if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
         advise(
             inout checks.found,
-            check_id(CheckedRule::Container, ContainerCheck::ManualTotalIndex),
+            check_id(CheckedRule::ContainerMath, ContainerCheck::ManualTotalIndex),
             fi,
             start,
             end,
@@ -814,7 +815,7 @@ fn checked_read(
     } else {
         repair(
             inout checks,
-            check_id(CheckedRule::Container, ContainerCheck::ManualTotalIndex),
+            check_id(CheckedRule::ContainerMath, ContainerCheck::ManualTotalIndex),
             fi,
             start,
             end,
@@ -876,53 +877,173 @@ fn unused_word(in tokens: Tokens, in bytes: Slice[u8], f: FnNode) -> Str {
     }
 }
 
-// The `subject[index]` reads in the body of the loop `e`, or nothing when one
-// is more than a scalar read or the body may change the subject.
-fn indexed_reads(
+// What a rewrite to an element loop writes over `[from, to)`: the element for a
+// read or an assigned `subject[index]`, and the head or the closer of a
+// `let _ = subject.try_set(index, value)` that becomes an assignment.
+copy struct ElementUse {
+    from: u64,
+    to: u64,
+    kind: u8,
+}
+
+const ELEMENT_READ: u8 = 0;
+const ELEMENT_WRITE: u8 = 1;
+const SET_HEAD: u8 = 2;
+const SET_TAIL: u8 = 3;
+// `try_set` takes the index and the value.
+const TRY_SET_ARGS: u64 = 2;
+
+// Whether `id` is `subject[index]` for the subject spelled `wanted`.
+fn is_element(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    id: u32,
+    index: u32,
+    in wanted: ChunkSeq[u8],
+) -> bool {
+    let x = expr_at(in ast, id);
+    if x.kind != EX_INDEX {
+        return false;
+    }
+    let at = expr_at(in ast, x.b);
+    let base = squeeze_expr(in tokens, in bytes, expr_at(in ast, x.a));
+    at.kind == EX_NAME && at.a == index && same_bytes(in base, in wanted)
+}
+
+// The byte where `let _ = ` starts before the discarded call `[start, end)`,
+// or nothing when the call is not a whole `let _` statement.
+fn discard_start(in tokens: Tokens, in bytes: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let equals = previous_token(in tokens, start)?;
+    if !token_is(in tokens, in bytes, equals, in "=") {
+        return Option::None;
+    }
+    let blank = previous_token(in tokens, tokens_start(in tokens, equals))?;
+    if !token_is(in tokens, in bytes, blank, in "_") {
+        return Option::None;
+    }
+    let keyword = previous_token(in tokens, tokens_start(in tokens, blank))?;
+    if !token_is(in tokens, in bytes, keyword, in "let")
+        || !next_is(in tokens, in bytes, end, in ";")
+    {
+        return Option::None;
+    }
+    Option::Some(tokens_start(in tokens, keyword))
+}
+
+// Adds the edits of `let _ = subject.try_set(index, value)`; false when `x` is
+// some other call.
+fn element_set(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    x: ExprNode,
+    index: u32,
+    in wanted: ChunkSeq[u8],
+    inout found: ChunkSeq[ElementUse],
+) -> bool {
+    let name = method(in ast, x);
+    if name == none()
+        || !spells(in ast, name, in "try_set")
+        || list_len(in ast, x.c) != TRY_SET_ARGS
+    {
+        return false;
+    }
+    let receiver = expr_at(in ast, expr_at(in ast, x.a).a);
+    let at = expr_at(in ast, argument(in ast, x, 0).expr);
+    if at.kind != EX_NAME
+        || at.a != index
+        || !same_bytes(in squeeze_expr(in tokens, in bytes, receiver), in wanted)
+    {
+        return false;
+    }
+    let start = widen_u64(x.start);
+    let end = widen_u64(x.end);
+    let close = match previous_token(in tokens, end) {
+        Option::Some(token) if token_is(in tokens, in bytes, token, in ")") => token,
+        _ => return false,
+    };
+    let comma = significant(in tokens, token_at(in tokens, widen_u64(at.end)));
+    if !token_is(in tokens, in bytes, comma, in ",") {
+        return false;
+    }
+    let value = tokens_start(in tokens, significant(in tokens, comma +% 1));
+    guard let Option::Some(head) = discard_start(in tokens, in bytes, start, end) else {
+        return false;
+    };
+    if has_comment(in tokens, head, value) {
+        return false;
+    }
+    found.push(ElementUse { from: head, to: value, kind: SET_HEAD });
+    found.push(ElementUse { from: tokens_start(in tokens, close), to: end, kind: SET_TAIL });
+    true
+}
+
+// The uses of `subject[index]` in the body of the loop `e`, or nothing when one
+// is more than a scalar read or a whole write, or the body may otherwise change
+// the subject.
+fn element_uses(
     in ast: Ast,
     in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
     e: ExprNode,
     index: u32,
-) -> Option[ChunkSeq[ExprNode]] {
+) -> Option[ChunkSeq[ElementUse]] {
     let length = expr_at(in ast, expr_at(in ast, e.b).b);
     let subject = expr_at(in ast, length.a).a;
     let root = root_name(in ast, subject);
     let wanted = squeeze_expr(in tokens, in bytes, expr_at(in ast, subject));
-    let mut reads = ChunkSeq::new[ExprNode]();
+    // The element written in `a[i] = v` carries no type of its own, so an
+    // array gives the element type.
+    let receiver = type_of(in world, expr_at(in ast, subject));
+    let element = if is_array(in world, receiver) && world.l.ctx.types.arity(receiver) > 0 {
+        world.l.ctx.types.arg(receiver, 0)
+    } else {
+        none()
+    };
+    let mut found = ChunkSeq::new[ElementUse]();
     let mut walk = expression_walk(in ast, true);
     walk.start(e.c);
     while let Option::Some(id) = walk.next(in ast) {
         let x = expr_at(in ast, id);
-        if x.kind == EX_INDEX {
-            let at = expr_at(in ast, x.b);
-            if at.kind == EX_NAME
-                && at.a == index
-                && same_bytes(in squeeze_expr(in tokens, in bytes, expr_at(in ast, x.a)), in wanted)
-            {
-                if !is_scalar(in world, type_of(in world, x))
-                    || next_is(in tokens, in bytes, widen_u64(x.end), in "=")
-                {
-                    return Option::None;
-                }
-                reads.push(x);
+        if is_element(in ast, in tokens, in bytes, id, index, in wanted) {
+            let ty = if element == none() {
+                type_of(in world, x)
+            } else {
+                element
+            };
+            if !is_scalar(in world, ty) {
+                return Option::None;
             }
+            let kind = if next_is(in tokens, in bytes, widen_u64(x.end), in "=") {
+                ELEMENT_WRITE
+            } else {
+                ELEMENT_READ
+            };
+            found.push(ElementUse { from: widen_u64(x.start), to: widen_u64(x.end), kind });
         } else if x.kind == EX_CALL {
+            if element_set(in ast, in tokens, in bytes, x, index, in wanted, inout found) {
+                continue;
+            }
             for i in 0..list_len(in ast, x.c) {
                 let arg = argument(in ast, x, i);
                 if arg.pass != 0 && root_name(in ast, arg.expr) == root {
                     return Option::None;
                 }
             }
-        } else if x.kind == EX_ASSIGN && root_name(in ast, x.b) == root {
+        } else if x.kind == EX_ASSIGN
+            && root_name(in ast, x.b) == root
+            && !is_element(in ast, in tokens, in bytes, x.b, index, in wanted)
+        {
             return Option::None;
         }
     }
-    Option::Some(reads)
+    Option::Some(found)
 }
 
-// `for i in 0..s.len()` whose body only reads `s[i]` loops over `s`.
+// `for i in 0..s.len()` whose body only reads `s[i]` loops over `s`, and one
+// that also writes it loops over `inout s`.
 fn index_loop(
     in ast: Ast,
     in world: LintWorld,
@@ -954,12 +1075,14 @@ fn index_loop(
         return;
     }
     let receiver = expr_at(in ast, subject);
-    if !has_elements(in world, type_of(in world, receiver)) {
+    // An array is offered only as `for x in inout a`.
+    let array = is_array(in world, type_of(in world, receiver));
+    if !array && !has_elements(in world, type_of(in world, receiver)) {
         return;
     }
     let view = slice_view(in world, type_of(in world, receiver));
     let root = root_name(in ast, subject);
-    guard let Option::Some(elements) = indexed_reads(
+    guard let Option::Some(elements) = element_uses(
         in ast,
         in world,
         in tokens,
@@ -969,8 +1092,19 @@ fn index_loop(
     ) else {
         return;
     };
-    let reads = elements.len();
-    if reads == 0 || uses(in ast, e.c, index) != reads || uses(in ast, e.c, root) != reads {
+    let mut spelled: u64 = 0;
+    let mut writes = false;
+    for x in elements.as_slice() {
+        if x.kind != SET_TAIL {
+            spelled = spelled +% 1;
+        }
+        writes = writes || x.kind == ELEMENT_WRITE || x.kind == SET_HEAD;
+    }
+    if spelled == 0
+        || array && !writes
+        || uses(in ast, e.c, index) != spelled
+        || uses(in ast, e.c, root) != spelled
+    {
         return;
     }
     let item = unused_word(in tokens, in bytes, f);
@@ -985,7 +1119,7 @@ fn index_loop(
     {
         advise(
             inout checks.found,
-            check_id(CheckedRule::Container, ContainerCheck::NeedlessRangeLoop),
+            check_id(CheckedRule::ContainerMath, ContainerCheck::NeedlessRangeLoop),
             fi,
             start,
             end,
@@ -995,18 +1129,25 @@ fn index_loop(
     let mut text = ChunkSeq::new[u8]();
     put(inout text, in "for ");
     put(inout text, in item);
-    put(inout text, in " in ");
+    put(inout text, in if writes { " in inout " } else { " in " });
     put_expr(inout text, in bytes, receiver);
-    put(inout text, in view);
+    if !writes {
+        put(inout text, in view);
+    }
     put(inout text, in " ");
     let mut at = body_start;
     while at < widen_u64(body.end) {
         let mut next = at +% 1;
         let mut replaced = false;
         for x in elements.as_slice() {
-            if widen_u64(x.start) == at {
-                put(inout text, in item);
-                next = widen_u64(x.end);
+            if x.from == at {
+                if x.kind != SET_TAIL {
+                    put(inout text, in item);
+                }
+                if x.kind == SET_HEAD {
+                    put(inout text, in " = ");
+                }
+                next = x.to;
                 replaced = true;
                 break;
             }
@@ -1018,7 +1159,7 @@ fn index_loop(
     }
     repair(
         inout checks,
-        check_id(CheckedRule::Container, ContainerCheck::NeedlessRangeLoop),
+        check_id(CheckedRule::ContainerMath, ContainerCheck::NeedlessRangeLoop),
         fi,
         start,
         end,
@@ -1123,7 +1264,7 @@ fn push_loop(
     {
         advise(
             inout checks.found,
-            check_id(CheckedRule::Container, ContainerCheck::PushInLoop),
+            check_id(CheckedRule::ContainerMath, ContainerCheck::PushInLoop),
             fi,
             start,
             end,
@@ -1131,7 +1272,7 @@ fn push_loop(
     } else {
         repair(
             inout checks,
-            check_id(CheckedRule::Container, ContainerCheck::PushInLoop),
+            check_id(CheckedRule::ContainerMath, ContainerCheck::PushInLoop),
             fi,
             start,
             end,
@@ -1639,7 +1780,7 @@ fn partial_base(
     // update, so no rewrite to one passes the recheck.
     advise(
         inout found,
-        check_id(CheckedRule::Flow, FlowCheck::CopiedUnchangedFields),
+        check_id(CheckedRule::RedundantFlow, FlowCheck::CopiedUnchangedFields),
         fi,
         widen_u64(e.start),
         widen_u64(e.end),
@@ -1799,7 +1940,7 @@ fn or_arms(
             if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
                 advise(
                     inout checks.found,
-                    check_id(CheckedRule::Flow, FlowCheck::MatchSameArms),
+                    check_id(CheckedRule::RedundantFlow, FlowCheck::MatchSameArms),
                     fi,
                     start,
                     end,
@@ -1807,7 +1948,7 @@ fn or_arms(
             } else {
                 repair(
                     inout checks,
-                    check_id(CheckedRule::Flow, FlowCheck::MatchSameArms),
+                    check_id(CheckedRule::RedundantFlow, FlowCheck::MatchSameArms),
                     fi,
                     start,
                     end,
@@ -1911,7 +2052,7 @@ fn range_chain(
     }
     // A longer chain reports once, at its outermost `||`.
     for found in checks.found.as_slice() {
-        if found.code == check_id(CheckedRule::Flow, FlowCheck::ComparisonRangeChain)
+        if found.code == check_id(CheckedRule::RedundantFlow, FlowCheck::ComparisonRangeChain)
             && found.start <= start
             && end <= found.end
         {
@@ -1932,7 +2073,7 @@ fn range_chain(
         inout checks,
         in tokens,
         in bytes,
-        check_id(CheckedRule::Flow, FlowCheck::ComparisonRangeChain),
+        check_id(CheckedRule::RedundantFlow, FlowCheck::ComparisonRangeChain),
         fi,
         wide,
         in text,
