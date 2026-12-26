@@ -11,12 +11,6 @@ use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
 use @vesper/check-collect::{
     SIGNATURE_NAME_QUOTE,
-    TYPING_BOUNDS,
-    TYPING_CONFORMANCE,
-    TYPING_GENERATOR,
-    TYPING_MODEL_USES,
-    TYPING_OTHER_FRONTEND,
-    TYPING_TRAIT,
     checked_declarations,
     decls_bytes_of,
     has_generator,
@@ -58,7 +52,6 @@ use @vesper/check-diagnostics::source_contracts::contract_erased;
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
     RunLowering,
-    TYPING_DETAIL_BASE,
     TensorModule,
     checked_all,
     checked_all_for_graph,
@@ -102,14 +95,7 @@ use @vesper/driver::{
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/ffi-drops::generate::has_drop_functions;
-use @vesper/ffi-rewrite::{
-    BridgeLowered,
-    bridge_declined,
-    bridge_lower,
-    bridge_needs_frontend,
-    decline_detail,
-    decline_name,
-};
+use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower, decline_name};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
 use @vesper/vsys::facts::descriptor_facts;
@@ -539,41 +525,8 @@ fn declined_code(inout s.{explain, text}: HostSession, in why: Str, code: u64) -
     if s.explain {
         s.text.extend(in DECLINE_NAME_SEPARATOR.as_bytes());
         s.text.extend(in decline_name(code).as_bytes());
-        let detail = decline_detail(code);
-        if detail != 0 {
-            s.text.extend(in DECLINE_NAME_SEPARATOR.as_bytes());
-            s.text.extend(in typing_detail_name(detail).as_bytes());
-            if detail >= TYPING_DETAIL_BASE {
-                let number = fmt{
-                    new;
-                    write_u64(detail -% TYPING_DETAIL_BASE)
-                };
-                s.text.extend(in number.as_slice());
-            }
-        }
     }
     answer
-}
-
-// Why the first Bridge pass's typing did not come back (`detail` of a
-// `slice-types` decline): the frontend syntax that keeps the module from core
-// typing, or the checker's typing decline code after this text.
-fn typing_detail_name(detail: u64) -> Str {
-    if detail == TYPING_BOUNDS {
-        "typing: bounded generics"
-    } else if detail == TYPING_MODEL_USES {
-        "typing: model uses"
-    } else if detail == TYPING_CONFORMANCE {
-        "typing: a conformance"
-    } else if detail == TYPING_TRAIT {
-        "typing: a used trait"
-    } else if detail == TYPING_OTHER_FRONTEND {
-        "typing: other frontend syntax"
-    } else if detail == TYPING_GENERATOR {
-        "typing: a generator"
-    } else {
-        "typing: declined, code "
-    }
 }
 
 // `declined` with the checker's own reason after `why`.
@@ -3155,15 +3108,9 @@ pub fn dh_lint_graph_check(inout s: HostSession, budget: u64, report: bool) -> L
         }
         // Use the same Bridge lowering as check. Keep that exact AST in
         // the session for authority, typed facts and per-file reporting.
-        let mut retry = false;
-        let lowered = match vsys_ast_for(in s, inout retry) {
+        let lowered = match vsys_ast_for(in s) {
             Option::Some(module) => module,
-            Option::None => {
-                if retry {
-                    return LintGraphCheck::LintGraphDeclined;
-                }
-                return LintGraphCheck::LintGraphInvalid;
-            },
+            Option::None => return LintGraphCheck::LintGraphInvalid,
         };
         s.merged.clear();
         s.merged.push(sink lowered);
@@ -3604,8 +3551,7 @@ fn graph_root_name(in graph: Slice[u8]) -> Option[ChunkSeq[u8]] {
 // libraries (the module `check` types against them), for an engine that
 // checks it itself; none when the Bridge lowering declines the package.
 pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
-    let mut retry = false;
-    vsys_ast_for(in s, inout retry)
+    vsys_ast_for(in s)
 }
 
 pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
@@ -3677,7 +3623,7 @@ pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
     Option::Some(libraries)
 }
 
-fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
+fn vsys_ast_for(in s: HostSession) -> Option[Ast] {
     let texts = match graph_descriptors(in s.graph.as_slice(), s.vsys_target) {
         Option::Some(t) => t,
         Option::None => return Option::None,
@@ -3702,18 +3648,14 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeRefused(_) => Option::None,
-        BridgeLowered::BridgeDeclined(reason) => {
-            retry = bridge_needs_frontend(reason);
-            Option::None
-        },
+        BridgeLowered::BridgeDeclined(_) => Option::None,
     }
 }
 
 // The session's module with its `.vsys` libraries lowered, over the joined
 // source.
 fn library_lowering(in s: HostSession) -> Lowering {
-    let mut retry = false;
-    let module = match vsys_ast_for(in s, inout retry) {
+    let module = match vsys_ast_for(in s) {
         Option::Some(module) => module,
         Option::None => return Lowering::LowerDeclined,
     };
@@ -3836,7 +3778,6 @@ fn check_libraries(
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
         BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
         BridgeLowered::BridgeDeclined(code) => {
-            s.retry_package_check = bridge_needs_frontend(code);
             return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code);
         },
     };
