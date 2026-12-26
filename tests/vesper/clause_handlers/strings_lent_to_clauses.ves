@@ -1,0 +1,101 @@
+// An operation borrows a `String`: a literal, a local the caller has read,
+// a temporary, and the names and messages of the built-in `Trace` effect.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+effect Name {
+    fn measure(name: String) -> u64;
+    fn stop(name: String) -> u64;
+}
+
+fn built(n: u64) -> String {
+    let mut text: String = "ab";
+    for i in 0..n {
+        text.push_str(in "c");
+    }
+    text
+}
+
+fn measured() -> u64 {
+    handle Name in {
+        let kept = built(3);
+        let before = kept.as_bytes().len();
+        let literal = Name::measure("one");
+        let local = Name::measure(kept);
+        let temporary = Name::measure(built(2));
+        literal *% 1000 +% local *% 100 +% temporary *% 10 +% before
+    } with {
+        return value => value,
+        measure(name, resume) => resume(name.as_bytes().len()),
+        stop(name, _) => name.as_bytes().len(),
+    }
+}
+
+fn stopped() -> u64 {
+    handle Name in {
+        let kept = built(3);
+        let first = Name::stop(built(4));
+        first +% Name::measure(kept)
+    } with {
+        return value => value,
+        measure(name, resume) => resume(name.as_bytes().len()),
+        stop(name, _) => name.as_bytes().len(),
+    }
+}
+
+fn span_context() -> SpanContext {
+    SpanContext { trace_id_hi: 1, trace_id_lo: 1, span_id: 1, flags: 1 }
+}
+
+fn traced() -> u64 {
+    handle Trace state seen = 0u64 in {
+        let outer = Trace::start_span(0, "outer");
+        let parent = Trace::current_ctx();
+        let inner = Trace::start_child(parent, 0, built(1));
+        Trace::emit_err(sink inner, 1, "closed");
+        Trace::emit_attr(sink outer, TelemetryAttr::NoAttr);
+    } with {
+        return (_, seen) => seen,
+        current_ctx(seen, resume) => resume(span_context(), seen),
+        start_span(schema, name, seen, resume) => resume(
+            ActiveSpan {
+                ctx: span_context(),
+                parent_span_id: 0,
+                start_mono_ns: 1,
+                schema_id: schema,
+            },
+            seen *% 100 +% name.as_bytes().len(),
+        ),
+        start_child(parent, schema, name, seen, resume) => resume(
+            ActiveSpan {
+                ctx: span_context(),
+                parent_span_id: parent.span_id,
+                start_mono_ns: 1,
+                schema_id: schema,
+            },
+            seen *% 100 +% name.as_bytes().len(),
+        ),
+        emit_ok(span, _, seen, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), seen)
+        },
+        emit_attr(span, _, seen, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), seen)
+        },
+        emit_err(span, _, message, seen, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), seen *% 100 +% message.as_bytes().len())
+        },
+    }
+}
+
+fn main() -> u64 {
+    measured() *% 1000000 +% stopped() *% 100000 +% traced()
+}
+
+test {
+    @test
+    fn lent_strings_reach_their_clauses() -> bool {
+        measured() == 3545 && stopped() == 6 && traced() == 50306
+    }
+}
