@@ -2693,17 +2693,28 @@ pub fn has_generator(in a: Ast) -> bool {
 
 // ------------------------------------------------- interface declarations
 
-// Optional preludes enter the checked world only when the source needs
-// them. A body can start or stop using one without changing the module's
-// exports. Keep the origin of each nominal and effect in world key order
-// so the exporter can still resolve a reference in a public signature.
-pub struct InterfacePrelude {
-    pub adts: ChunkSeq[bool],
-    pub effects: ChunkSeq[bool],
+// Optional preludes and synthetic model brands enter the checked world
+// on demand. A body may use either without changing the module's exports.
+// A public signature still needs their type identities in world key order.
+pub copy enum TypeOrigin {
+    TypeFromDeclaration,
+    TypeFromPrelude,
+    TypeFromBrand,
 }
 
-pub fn empty_interface_prelude() -> InterfacePrelude {
-    InterfacePrelude { adts: ChunkSeq::new[bool](), effects: ChunkSeq::new[bool]() }
+pub struct InterfaceOrigins {
+    pub adts: ChunkSeq[TypeOrigin],
+    pub prelude_effects: ChunkSeq[bool],
+}
+
+impl InterfaceOrigins {
+    pub fn type_origin(in self, index: u64) -> TypeOrigin {
+        self.adts.try_get(index).unwrap_or(TypeOrigin::TypeFromDeclaration)
+    }
+}
+
+pub fn empty_interface_origins() -> InterfaceOrigins {
+    InterfaceOrigins { adts: ChunkSeq::new[TypeOrigin](), prelude_effects: ChunkSeq::new[bool]() }
 }
 
 fn from_prelude(e: Entry) -> bool {
@@ -2716,17 +2727,21 @@ fn from_prelude(e: Entry) -> bool {
 // the signature. Tensor shapes, dyn types and projections survive in the
 // canonical signatures from `unrepresented_exports`. Only untyped members
 // need a separate check because collection removes their declarations.
-pub fn interface_input(sink probe: Ast) -> Option[(ChunkSeq[u8], InterfacePrelude)] {
+pub fn interface_input(
+    sink probe: Ast,
+    source_adts: u64,
+) -> Option[(ChunkSeq[u8], InterfaceOrigins)] {
     let _ = literal_member_names(in probe)?;
     let w = collected_ast(sink probe, true);
     let mut decls = ChunkSeq::new[u8]();
-    let mut prelude = empty_interface_prelude();
-    world_rows(in w, inout decls, true, inout prelude);
-    Option::Some((decls, prelude))
+    let mut origins = empty_interface_origins();
+    world_rows(in w, inout decls, Option::Some(source_adts), inout origins);
+    Option::Some((decls, origins))
 }
 
 pub fn interface_declarations_of(in _source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
-    let (decls, _) = interface_input(sink probe)?;
+    let source_adts = probe.adts.len();
+    let (decls, _) = interface_input(sink probe, source_adts)?;
     Option::Some(decls)
 }
 
@@ -4782,16 +4797,17 @@ pub fn key_text(in t: Table, id: u32) -> String {
 
 // The `WorldDecls` stream of a collected world without elaboration.
 fn world_words(in w: Collected, inout o: ChunkSeq[u8]) {
-    let mut prelude = empty_interface_prelude();
-    world_rows(in w, inout o, false, inout prelude);
+    let mut origins = empty_interface_origins();
+    world_rows(in w, inout o, Option::None, inout origins);
 }
 
 fn world_rows(
     in w: Collected,
     inout o: ChunkSeq[u8],
-    exporting: bool,
-    inout prelude: InterfacePrelude,
+    source_adts: Option[u64],
+    inout origins: InterfaceOrigins,
 ) {
+    let exporting = source_adts.is_some();
     let adts = sorted_keys(in w.c.adts);
     let effects = sorted_keys(in w.c.effects);
     let functions = sorted_keys(in w.c.functions);
@@ -4799,8 +4815,15 @@ fn world_rows(
     for i in 0..adts.len() {
         let id = word32(in adts, i);
         let e = entry_at(in w.c.adts, id);
-        if exporting {
-            prelude.adts.push(from_prelude(e));
+        if let Option::Some(limit) = source_adts {
+            let origin = if from_prelude(e) {
+                TypeOrigin::TypeFromPrelude
+            } else if e.src == SRC_MODULE && widen_u64(e.node) >= limit {
+                TypeOrigin::TypeFromBrand
+            } else {
+                TypeOrigin::TypeFromDeclaration
+            };
+            origins.adts.push(origin);
         }
         w_key(inout o, in w.c.adts, id);
         w_adt_head(inout o, in w, e, in key_text(in w.c.adts, id));
@@ -4810,7 +4833,7 @@ fn world_rows(
         let id = word32(in effects, i);
         let e = entry_at(in w.c.effects, id);
         if exporting {
-            prelude.effects.push(from_prelude(e));
+            origins.prelude_effects.push(from_prelude(e));
         }
         w_key(inout o, in w.c.effects, id);
         w_n(inout o, effect_generic_count(in w.s, e));

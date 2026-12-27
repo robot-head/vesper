@@ -27,6 +27,11 @@ defined by the library on `Option` belongs to that library. A public
 signature using a prelude type such as `Box` records its `std/core`
 identity, arity and mode in `external_types`.
 
+A compiler-generated type for an ordering model follows the same
+rule but keeps the model's package identity. Using `Canonical[Ord, u64]`
+only inside a body adds no export. Using it in a public signature
+records the brand. A `pub model` declaration has its own export.
+
 A package may use a private `sys` module in a public function body.
 Changing a constant there preserves the interface. With `visibility = "pub"` in
 the module’s manifest entry, a caller can name the constant directly.
