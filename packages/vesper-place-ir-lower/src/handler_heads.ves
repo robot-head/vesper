@@ -1,0 +1,252 @@
+// A handler with several heads, `handle A, B in`, reaches lowering as one
+// nested handler per head. Each inner head has only a marker return clause,
+// and every operation clause is still written on the outer head. This module
+// gives each head its own clauses.
+
+use @vesper/check-data::names::{HANDLER_HEAD, HANDLER_SELECTION, Names};
+use @vesper/check-data::util::{n32, u32_at, w};
+use @vesper/place-ir::codes::Pat;
+use self::ast::{Ast, Cl, Ex, Hd, Pt, X_HANDLE, X_NAME};
+use self::lower::{NONE32, NONE64};
+
+const PATH_COLON: u8 = 58;
+const PATH_SEPARATOR_LEN: u64 = 2;
+const DECIMAL_RADIX: u64 = 10;
+
+// `Ex.c` of a handler with an invalid operation-to-head association.
+pub const HANDLER_GROUP_UNKNOWN: u64 = 1;
+pub const HANDLER_GROUP_AMBIGUOUS: u64 = 2;
+pub const HANDLER_GROUP_DUPLICATE_LABEL: u64 = 3;
+
+// The last `::` segment of `sym`, or `sym` itself without one.
+pub fn last_colon_seg(inout names: Names, sym: u32) -> u32 {
+    if sym == 0 || sym == NONE32 {
+        return 0;
+    }
+    let end = names.end(sym);
+    let mut at = names.start(sym);
+    let mut last = NONE64;
+    while at +% 1 < end {
+        let from = match names.text[at..end].find_byte(PATH_COLON) {
+            Option::Some(i) => at +% i,
+            Option::None => break,
+        };
+        at = from +% 1;
+        if at < end && names.text.try_get(at) == Option::Some(PATH_COLON) {
+            at = from +% PATH_SEPARATOR_LEN;
+            last = at;
+        }
+    }
+    if last == NONE64 {
+        return sym;
+    }
+    let mut buf = ChunkSeq::with_capacity[u8](end -% last);
+    buf.extend(in names.text[last..end]);
+    names.intern(in buf.as_slice())
+}
+
+fn effect_declares(in ast: Ast, effect: u32, name: u32) -> bool {
+    let idx = ast.effect_index(effect);
+    if idx == NONE64 {
+        return false;
+    }
+    let decl = ast.effect_decl(idx);
+    for i in 0..decl.op_count {
+        if ast.eop(decl.op_start +% i).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The head of `effects` that the operation clause named `name` belongs to,
+// the operation's own name, and a `HANDLER_GROUP_*` fault or 0.
+pub fn operation_owner(
+    in ast: Ast,
+    inout names: Names,
+    in effects: ChunkSeq[u32],
+    name: u32,
+) -> (u64, u32, u64) {
+    if names.has_prefix(name, in HANDLER_SELECTION.as_bytes()) {
+        let mut index: u64 = 0;
+        let mut at: u64 = HANDLER_SELECTION.len();
+        while at < names.size(name) {
+            let digit = names.byte(name, at);
+            if digit < b'0' || digit > b'9' {
+                break;
+            }
+            index = (index *% DECIMAL_RADIX) +% widen_u64(digit -% b'0');
+            at = at +% 1;
+        }
+        let op = last_colon_seg(inout names, name);
+        if index < effects.len() && effect_declares(in ast, u32_at(in effects, index), op) {
+            return (index, op, 0);
+        }
+        return (0, op, HANDLER_GROUP_UNKNOWN);
+    }
+    if effects.len() == 1 {
+        return (0, name, 0);
+    }
+    let mut found = NONE64;
+    for i in 0..effects.len() {
+        if effect_declares(in ast, u32_at(in effects, i), name) {
+            if found != NONE64 {
+                return (0, name, HANDLER_GROUP_AMBIGUOUS);
+            }
+            found = i;
+        }
+    }
+    if found == NONE64 {
+        return (0, name, HANDLER_GROUP_UNKNOWN);
+    }
+    (found, name, 0)
+}
+
+// The identity return clause of a head that only passes the value of the head
+// it wraps on; a stateful head also takes and drops its state.
+pub fn forwarding_clause(
+    inout ast.{exs, pts, pxs, xs}: Ast,
+    inout names: Names,
+    span: u64,
+    stateful: bool,
+) -> Cl {
+    let name = names.intern(in "$handler_return".as_bytes());
+    let end = span +% 1;
+    let bind = ast.pts.len();
+    ast.pts.push(Pt { kind: Pat::Bind, s0: span, s1: end, a: w(name), b: 0, c: 0, n: 0 });
+    let mut pat = bind;
+    if stateful {
+        let wild = ast.pts.len();
+        ast.pts.push(Pt { kind: Pat::Wild, s0: span, s1: end, a: 0, b: 0, c: 0, n: 0 });
+        let fields = ast.pxs.len();
+        ast.pxs.push(bind);
+        ast.pxs.push(wild);
+        pat = ast.pts.len();
+        ast.pts.push(Pt { kind: Pat::Tuple, s0: span, s1: end, a: 0, b: fields, c: 0, n: 2 });
+    }
+    let at = ast.xs.len();
+    ast.xs.push(pat);
+    let body = ast.exs.len();
+    ast.exs.push(Ex { kind: X_NAME, s0: span, s1: end, a: w(name), b: 0, c: 0, n: 0, m: 0, x: 0 });
+    let ret = names.intern(in "return".as_bytes());
+    Cl { name: ret, pattern_start: at, pattern_count: 1, body }
+}
+
+// Whether expression `id` is the handler of a second or later head.
+fn extra_head(in ast: Ast, in names: Names, id: u64) -> bool {
+    let ex = ast.ex(id);
+    if ex.kind != X_HANDLE {
+        return false;
+    }
+    let h = ast.handler(ex.a);
+    names.spells(ast.clause(h.return_clause).name, in HANDLER_HEAD.as_bytes())
+}
+
+// Whether the handler `h` has another head or names one in a clause.
+fn grouped(in ast: Ast, in names: Names, h: Hd) -> bool {
+    if extra_head(in ast, in names, h.body) {
+        return true;
+    }
+    for i in 0..h.op_count {
+        let clause = ast.clause(h.return_clause +% 1 +% i);
+        if names.has_prefix(clause.name, in HANDLER_SELECTION.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Gives each head of every grouped handler its own return and operation
+// clauses. A handler with a clause no single head declares is left as it is,
+// which lowering declines.
+pub fn distribute_handler_clauses(inout ast: Ast, inout names: Names) {
+    let count = ast.exs.len();
+    for id in 0..count {
+        let ex = ast.ex(id);
+        if ex.kind != X_HANDLE || extra_head(in ast, in names, id) {
+            continue;
+        }
+        let outer = ast.handler(ex.a);
+        if grouped(in ast, in names, outer) {
+            distribute(inout ast, inout names, id, outer);
+        }
+    }
+}
+
+// The handler expressions of the group at `id`, outermost head first, and the
+// effect each one handles.
+fn group_heads(in ast: Ast, in names: Names, id: u64) -> (ChunkSeq[u64], ChunkSeq[u32]) {
+    let mut heads = ChunkSeq::new[u64]();
+    let mut effects = ChunkSeq::new[u32]();
+    let mut at = id;
+    loop {
+        let h = ast.handler(ast.ex(at).a);
+        heads.push(at);
+        effects.push(h.eff_name);
+        if !extra_head(in ast, in names, h.body) {
+            break;
+        }
+        at = h.body;
+    }
+    (heads, effects)
+}
+
+// The operation clauses of `outer` under their operations' own names, the
+// head each belongs to, and whether every clause has one.
+fn owned_clauses(
+    in ast: Ast,
+    inout names: Names,
+    in effects: ChunkSeq[u32],
+    outer: Hd,
+) -> (ChunkSeq[u64], ChunkSeq[Cl], bool) {
+    let mut owners = ChunkSeq::new[u64]();
+    let mut clauses = ChunkSeq::new[Cl]();
+    for i in 0..outer.op_count {
+        let mut clause = ast.clause(outer.return_clause +% 1 +% i);
+        let (owner, operation, fault) = operation_owner(
+            in ast,
+            inout names,
+            in effects,
+            clause.name,
+        );
+        if fault != 0 {
+            return (owners, clauses, false);
+        }
+        clause.name = operation;
+        owners.push(owner);
+        clauses.push(clause);
+    }
+    (owners, clauses, true)
+}
+
+fn distribute(inout ast: Ast, inout names: Names, id: u64, outer: Hd) {
+    let (heads, effects) = group_heads(in ast, in names, id);
+    let (owners, clauses, owned) = owned_clauses(in ast, inout names, in effects, outer);
+    if !owned {
+        return;
+    }
+    let explicit = ast.clause(outer.return_clause);
+    let innermost = heads.len() -% 1;
+    for k in 0..heads.len() {
+        let head = ast.ex(heads.try_get(k).unwrap_or(id));
+        let mut h = ast.handler(head.a);
+        let ret = if k == innermost {
+            explicit
+        } else {
+            forwarding_clause(inout ast, inout names, head.s0, h.has_state)
+        };
+        h.return_clause = ast.cls.len();
+        ast.cls.push(ret);
+        let mut ops: u64 = 0;
+        for j in 0..clauses.len() {
+            if owners.try_get(j) == Option::Some(k) {
+                if let Option::Some(clause) = clauses.try_get(j) {
+                    ast.cls.push(clause);
+                    ops = ops +% 1;
+                }
+            }
+        }
+        h.op_count = ops;
+        let stored = ast.hds.try_set(head.a, h);
+    }
+}
