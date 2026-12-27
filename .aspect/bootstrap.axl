@@ -4,6 +4,7 @@ load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path")
 
 _USAGE = "usage: aspect bootstrap run -- [stage1 [--reproduce] [--record | --outcome] [--require-cross-backend]]"
+_RUST_SEED_ROOT = "VESPER_RUST_SEED_ROOT"
 
 # Stage 1 measures the self-hosted frontend with the Stage 2 `vesper` named by
 # $VESPER (#6898): the evidence runner is a Vesper package that vesper builds,
@@ -104,11 +105,21 @@ def _build_seed(ctx: TaskContext, root: str, work: str, profile: str, profile_di
     ctx.std.fs.copy(target + "/" + profile_dir + "/vesper", work + "/seed-" + side)
 
 def _stage0(ctx: TaskContext, root: str) -> int:
-    if not ctx.std.fs.exists(root + "/src/main.rs"):
-        ctx.std.process.exit(2, "Stage 0 needs the Rust compiler. Run aspect bootstrap run in a rust-compiler-final checkout (see bootstrap/README.md).")
+    # Only the two compiler builds use the Rust checkout. The corpus, Lean
+    # reference and lock recorder belong to the tree under verification.
+    source = ctx.std.env.var(_RUST_SEED_ROOT)
+    seed_root = root_path(root, source) if source else root
+    if not ctx.std.fs.exists(seed_root + "/src/main.rs"):
+        ctx.std.process.exit(2, "Stage 0 needs the Rust compiler. Set " + _RUST_SEED_ROOT + " to a rust-compiler-final checkout (see bootstrap/README.md).")
+    if source:
+        if capture(ctx, "git", ["rev-parse", "--show-prefix"], seed_root).strip():
+            ctx.std.process.exit(2, _RUST_SEED_ROOT + " must point to the root of the Rust seed checkout")
+        seed_root = capture(ctx, "git", ["rev-parse", "--show-toplevel"], seed_root).strip()
+        if capture(ctx, "git", ["status", "--porcelain"], seed_root).strip():
+            ctx.std.process.exit(2, "Stage 0 requires a clean Rust seed checkout")
     profile, profile_dir = _profile(ctx)
-    work = root_path(root, ctx.std.env.var("WORK") or "target/bootstrap")
-    output = ctx.std.env.var("OUT") or root + "/bootstrap/stage0_seed.lock"
+    work = root_path(root, ctx.std.env.var("WORK") or seed_root + "/target/bootstrap")
+    output = ctx.std.env.var("OUT") or (work + "/stage0.fresh.lock" if source else root + "/bootstrap/stage0_seed.lock")
     lean = ctx.std.env.var("VESPER_LEAN") or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip() or "lean"
     cc = ctx.std.env.var("CC_B") or "gcc"
     invocation = ctx.std.env.current_dir()
@@ -119,17 +130,17 @@ def _stage0(ctx: TaskContext, root: str) -> int:
     if not cc or not ctx.std.process.which(cc):
         ctx.std.process.exit(2, "C compiler not found (set CC_B)")
     lean_home = capture(ctx, lean, ["--print-prefix"], invocation).strip()
-    epoch = ctx.std.env.var("SOURCE_DATE_EPOCH") or capture(ctx, "git", ["log", "-1", "--format=%ct"], root).strip()
-    commit = capture(ctx, "git", ["rev-parse", "HEAD"], root).strip()
+    epoch = ctx.std.env.var("SOURCE_DATE_EPOCH") or capture(ctx, "git", ["log", "-1", "--format=%ct"], seed_root).strip()
+    commit = capture(ctx, "git", ["rev-parse", "HEAD"], seed_root).strip()
     env = {"SOURCE_DATE_EPOCH": epoch, "CARGO_INCREMENTAL": "0"}
-    build_env = dict(env, CARGO_ENCODED_RUSTFLAGS = "\x1f".join(_remap_flags(ctx, root)))
+    build_env = dict(env, CARGO_ENCODED_RUSTFLAGS = "\x1f".join(_remap_flags(ctx, seed_root)))
     ctx.std.fs.create_dir_all(work)
     for name in ["seed-a", "seed-b", "objects-a", "objects-b", "exe", "path-b"]:
         _remove_tree(ctx, root, work + "/" + name)
     for name in ["objects-a", "objects-b", "exe", "path-b"]:
         ctx.std.fs.create_dir_all(work + "/" + name)
     for side in ["a", "b"]:
-        _build_seed(ctx, root, work, profile, profile_dir, side, build_env)
+        _build_seed(ctx, seed_root, work, profile, profile_dir, side, build_env)
     _remove_tree(ctx, root, work + "/target")
 
     programs = sorted([entry.path for entry in ctx.std.fs.read_dir(root + "/bootstrap/corpus") if entry.path.endswith(".ves")])
