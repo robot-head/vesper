@@ -535,6 +535,7 @@ enum ProjectionError: _ {
     TileArguments = 25,
     TileProfile = 26,
     TileIsa = 27,
+    CallIsa = 28,
 }
 
 copy struct ProjectionFault {
@@ -3300,6 +3301,7 @@ fn note_unresolved_call(inout tc.{unresolved_call_fault}: Tc, site: Ex, callee: 
 
 fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: bool) -> u32 {
     let signature = tc.types.node(callable);
+    check_call_isa(inout tc, e, signature.r2);
     let indexed = a.ex(e.a).kind == X_INDEX;
     if indexed {
         observe_region_call(inout tc, signature.r2, true);
@@ -3337,6 +3339,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: boo
 
 fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex) -> u32 {
     let signature = tc.types.node(callable);
+    check_call_isa(inout tc, e, signature.r2);
     observe_region_call(inout tc, signature.r2, true);
     check_sugar_call_row(inout tc, e, signature.r2);
     let site = sugar_operation_span(inout tc, e);
@@ -3868,6 +3871,14 @@ fn tiled_column(in tc: Tc, in a: Ast, call: Ex) -> u32 {
 const ISA_EFFECT: Str = "Isa";
 const ISA_SUPPORTED: Str = "Isa::supported";
 
+// A kernel's symbolic profile can state the required capability before
+// monomorphization. The concrete instance must also provide enough lanes
+// for the whole tile. No other type parameter grants an ISA capability.
+pub fn profile_parameter(in tc: Tc, profile: u32) -> bool {
+    let isa = u32_at(in tc.tr.isa_params, w(tc.cur_fn));
+    isa != 0 && profile == isa -% 1
+}
+
 fn tile_isa_row(in tc: Tc, id: u32, profile: u32, bits: u64) -> bool {
     let row = tc.types.row(id);
     for i in 0..w(row.n) {
@@ -3882,7 +3893,7 @@ fn tile_isa_row(in tc: Tc, id: u32, profile: u32, bits: u64) -> bool {
                 fixed
             };
             if profile == NONE32 {
-                if w(width) >= bits {
+                if w(width) >= bits || profile_parameter(in tc, granted) {
                     return true;
                 }
             } else {
@@ -3899,6 +3910,27 @@ fn tile_isa_row(in tc: Tc, id: u32, profile: u32, bits: u64) -> bool {
 fn tile_isa(in tc: Tc, profile: u32, bits: u64) -> bool {
     tile_isa_row(in tc, tc.sugar_ambient_row, profile, bits)
         || tile_isa_row(in tc, tc.sugar_handler_row, profile, bits)
+}
+
+// A specialized kernel needs its profile even when the caller never
+// handles a vector itself. The first pass sees symbolic rows. Their
+// concrete requirements are checked on each instantiation.
+fn check_call_isa(inout tc: Tc, site: Ex, effects: u32) {
+    let row = tc.types.row(effects);
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(w(row.a) +% i);
+        if effect.n != 1 || !is_op(in tc, effect.name, in ISA_EFFECT) {
+            continue;
+        }
+        let profile = tc.types.name(tc.types.effect_arg(effect, 0));
+        if (profile_bits(in tc.names, profile) != 0 || scalable_profile(in tc.names, profile))
+            && u32_at(in tc.tr.isa_params, w(tc.cur_fn)) == 0
+            && !tile_isa(in tc, profile, 0)
+        {
+            projection_fault(inout tc, site, ProjectionError::CallIsa);
+            return;
+        }
+    }
 }
 
 // A direct supported-test lends its witness to just the success arm.
@@ -4017,6 +4049,7 @@ fn check_tiled_method(
                 let profile = tc.types.name(n32(a.x(args.c)));
                 if profile_bits(in tc.names, profile) == 0
                     && !scalable_profile(in tc.names, profile)
+                    && !profile_parameter(in tc, profile)
                 {
                     projection_fault(inout tc, e, ProjectionError::TileProfile);
                     return tc.infer_ty;
@@ -4108,7 +4141,9 @@ fn check_tiled_projection(
     let writes = tc.names.spells(method, in "col_set".as_bytes());
     let column = if writes || tc.names.spells(method, in "col_get".as_bytes()) {
         col_name_from_type_args(in tc.types, in a, call, false)
-    } else if tc.names.spells(method, in "load_tile_vec".as_bytes()) {
+    } else if is_op(in tc, method, in "load_tile_vec")
+        || is_op(in tc, method, in "tile_active_mask")
+    {
         load_vec_col_name(in tc.types, in a, call, false)
     } else {
         NONE32
@@ -5037,6 +5072,7 @@ fn check_fn_call_with_buffers(
     }
     check_argument_count(inout tc, f, receiver_ty, e);
     check_region_call_row(inout tc, f.effects, e);
+    check_call_isa(inout tc, e, f.effects);
     check_sugar_call_access(
         inout tc,
         in a,
@@ -11069,6 +11105,8 @@ fn check_with_traits(
             "E1404 unknown ISA profile at "
         } else if fault.kind == ProjectionError::TileIsa {
             "E1403 tile operation requires a matching Isa effect or supported guard at "
+        } else if fault.kind == ProjectionError::CallIsa {
+            "E1403 call requires a matching Isa effect or supported guard at "
         } else if fault.kind == ProjectionError::BorrowedGeneratorCapture {
             "E0320 a generator cannot capture a shared borrow of a non-copy parameter at "
         } else if fault.kind == ProjectionError::AffineGeneratorOwner {

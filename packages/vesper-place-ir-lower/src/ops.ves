@@ -31,9 +31,12 @@ use @vesper/check-data::world::{
     RVV_SLOT,
     SCALABLE_SLOT_BITS,
     SVE_SLOT,
+    VECTOR_TYPE_ARGS,
     World,
     bounds_new,
     mode_of,
+    profile_bits,
+    profile_vector,
     vector_lanes,
 };
 use @vesper/place-ir::codes::Lit;
@@ -1067,10 +1070,19 @@ fn shape_of(in ctx: Ctx, ty: u32) -> u64 {
     }
     let node = ctx.types.node(ty);
     let known = ctx.world.k;
-    if node.kind != TyKind::Named
-        || (node.name != known.vec && node.name != known.mask)
-        || node.n != 2
-    {
+    if node.kind != TyKind::Named || node.n != VECTOR_TYPE_ARGS {
+        return NONE64;
+    }
+    if profile_vector(in ctx.names, node.name) {
+        let profile = ctx.types.name(ctx.types.arg(ty, 0));
+        let elem = elem_from_type(in ctx, ctx.types.arg(ty, 1));
+        let bits = profile_bits(in ctx.names, profile);
+        if bits == 0 || elem == E_NONE {
+            return NONE64;
+        }
+        return pack_shape(elem, vector_lanes(w(bits), elem_bits(elem)));
+    }
+    if node.name != known.vec && node.name != known.mask {
         return NONE64;
     }
     let elem = elem_from_type(in ctx, ctx.types.arg(ty, 0));
@@ -2557,7 +2569,65 @@ pub fn vector_method(in names: Names, mask: bool, method: u32) -> Str {
     ""
 }
 
-pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes {
+// The checked evaluator retains profile paths and types. Stage 2
+// specializes them before building Place IR. Share the operation name
+// in both paths so a tile comparison uses the same lane instructions.
+pub fn profile_operation(inout names: Names, sym: u32, mask: bool, method: u32) -> u32 {
+    let path = vector_method(in names, mask, method);
+    if !path.as_bytes().is_empty() {
+        return names.intern(in path.as_bytes());
+    }
+    if names.spells(sym, in "VVec::lanes".as_bytes()) {
+        return names.intern(in "Mask::count".as_bytes());
+    }
+    // The remaining operations differ by the leading V alone.
+    let mut buf = ChunkSeq::new[u8]();
+    for i in 1..names.size(sym) {
+        buf.push(names.byte(sym, i));
+    }
+    names.intern(in buf.as_slice())
+}
+
+const PROFILE_ACTIVE: Str = "active_mask";
+const PROFILE_LANES: Str = "lanes";
+
+fn vector_path(inout names: Names, sym: u32, sep: u64) -> u32 {
+    let mask = slice_prefix(in names, sym, sep, "VMask");
+    let start = inc(inc(sep));
+    if !mask && !slice_prefix(in names, sym, sep, "VVec") {
+        let active = slice_suffix(in names, sym, start, PROFILE_ACTIVE);
+        if !active && !slice_suffix(in names, sym, start, PROFILE_LANES) {
+            return sym;
+        }
+        let mut prefix = ChunkSeq::new[u8]();
+        for i in 0..sep {
+            prefix.push(names.byte(sym, i));
+        }
+        let profile = names.lookup(in prefix.as_slice());
+        if profile == NONE32 || profile_bits(in names, profile) == 0 {
+            return sym;
+        }
+        let path = if active {
+            "Mask::active"
+        } else {
+            "Mask::count"
+        };
+        return names.intern(in path.as_bytes());
+    }
+    let mut suffix = ChunkSeq::new[u8]();
+    for i in start..names.size(sym) {
+        suffix.push(names.byte(sym, i));
+    }
+    let method = names.intern(in suffix.as_slice());
+    profile_operation(inout names, sym, mask, method)
+}
+
+pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, symbol: u32) -> VecRes {
+    let sep = split_colons(in ctx.names, symbol);
+    if sep == NONE64 {
+        return no_vec();
+    }
+    let name = vector_path(inout ctx.names, symbol, sep);
     if eq(in ctx, name, "Isa::supported") {
         if ex.m != 1 {
             return no_vec();
@@ -2581,10 +2651,11 @@ pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes 
             const_hi: 0,
         };
     }
-    let sep_at = split_colons(in ctx.names, name);
-    if sep_at == NONE64 {
-        return no_vec();
-    }
+    let sep_at = if name == symbol {
+        sep
+    } else {
+        split_colons(in ctx.names, name)
+    };
     let mut intrinsic_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut is_convert = false;
     let mut const_mode = C_NONE;
