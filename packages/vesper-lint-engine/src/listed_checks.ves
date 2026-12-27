@@ -5,23 +5,45 @@ use @vesper/check-data::types::TyKind;
 use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes};
 use @vesper/front::Tokens;
 use @vesper/front::kinds::{
+    k_at,
+    k_byte,
+    k_character,
     k_colon_colon,
     k_comma,
-    k_dot_dot,
+    k_eff,
+    k_false,
+    k_float,
     k_fn,
+    k_in,
+    k_inout,
+    k_int,
     k_l_brace,
     k_l_paren,
+    k_let,
+    k_linear,
     k_lower,
     k_r_brace,
     k_semi,
+    k_sink,
+    k_slash,
+    k_state,
+    k_string,
+    k_suffixed_int,
+    k_true,
     k_upper,
+    k_with,
 };
 use @vesper/front::lex::token_end;
 use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::policy::{Listed, lint_listed, lint_lists};
 use @vesper/lint::restriction::GroupRestriction;
 
-use self::check_syntax::{ESCAPED_UNDERSCORE_MARK, UNDERSCORE_BYTE, item_start};
+use self::check_syntax::{
+    ASSEMBLY_PAIR_WIDTH,
+    ESCAPED_UNDERSCORE_MARK,
+    UNDERSCORE_BYTE,
+    item_start,
+};
 use self::idioms::{IdiomFinding, token_kind, tokens_start};
 use self::pedantic_util::{
     NO_FUNCTION,
@@ -36,8 +58,9 @@ use self::restriction_text::{matching, owner};
 
 // Between the parts of a written path.
 const PATH: Str = "::";
-// Assembly's `__` and `_1` are each two bytes.
-const ASSEMBLY_PAIR_WIDTH: u64 = 2;
+// Parts a package's scope from its name.
+const SCOPE_SLASH: Str = "/";
+const CAST_WORD: Str = "as";
 const RENAMED: Str = " as ";
 // Stands in a prefix where a group opens; no path holds it.
 const GROUP_OPEN: Str = "{";
@@ -95,7 +118,10 @@ fn listed_path(
 // Whether a segment of `path` starts at `at`.
 fn segment_start(in path: Slice[u8], at: u64) -> bool {
     let width = PATH.as_bytes().len();
-    at == 0 || at >= width && starts_at(in path, at -% width, in PATH)
+    let slash = SCOPE_SLASH.as_bytes().len();
+    at == 0
+        || at >= width && starts_at(in path, at -% width, in PATH)
+        || at >= slash && starts_at(in path, at -% slash, in SCOPE_SLASH)
 }
 
 // Every ending of a `Type::member` path that still names the type.
@@ -201,6 +227,29 @@ fn before_group(in prefix: Slice[u8]) -> u64 {
 }
 
 // One `use` item, from the token after `use`; answers its last token.
+// Where the package root that opens with the `@` at `at` ends. Its tokens
+// touch, and a `::` parts scope from name where no `/` does.
+fn package_end(in tokens: Tokens, at: u64) -> u64 {
+    let mut past = at +% 1;
+    let mut parted = false;
+    while past < tokens.start.len()
+        && tokens_start(in tokens, past) == token_end(in tokens, past -% 1)
+    {
+        let kind = token_kind(in tokens, past);
+        if kind == k_colon_colon() {
+            if parted {
+                break;
+            }
+            parted = true;
+        } else if kind == k_semi() || kind == k_l_brace() || kind == k_comma() {
+            break;
+        }
+        parted = parted || kind == k_slash();
+        past = past +% 1;
+    }
+    past
+}
+
 fn use_item(
     in levels: Slice[u64],
     in tokens: Tokens,
@@ -212,6 +261,18 @@ fn use_item(
     // The path so far, with a mark where each open group starts.
     let mut prefix = ChunkSeq::new[u8]();
     let mut at = from;
+    // A package's root is one part, however many tokens write it.
+    if at < count && token_kind(in tokens, at) == k_at() {
+        let past = package_end(in tokens, at);
+        if past < count && token_kind(in tokens, past) == k_colon_colon() {
+            let (start, end) = (tokens_start(in tokens, at), token_end(in tokens, past -% 1));
+            if start < end && end <= bytes.len() {
+                prefix.extend(in bytes[start..end]);
+                prefix.extend(in PATH.as_bytes());
+                at = next_significant(in tokens, past +% 1);
+            }
+        }
+    }
     while at < count {
         let kind = token_kind(in tokens, at);
         if kind == k_semi() {
@@ -317,6 +378,29 @@ fn member_name(in tokens: Tokens, at: u64) -> bool {
         && token_kind(in tokens, previous_significant(in tokens, colons)) == k_upper()
 }
 
+// Whether a token of this kind can begin what a sugar rule binds.
+fn begins_operand(kind: u8) -> bool {
+    kind == k_l_brace()
+        || kind == k_lower()
+        || kind == k_upper()
+        || kind == k_int()
+        || kind == k_suffixed_int()
+        || kind == k_float()
+        || kind == k_string()
+        || kind == k_character()
+        || kind == k_byte()
+        || kind == k_true()
+        || kind == k_false()
+        || kind == k_let()
+        || kind == k_in()
+        || kind == k_inout()
+        || kind == k_sink()
+        || kind == k_with()
+        || kind == k_state()
+        || kind == k_eff()
+        || kind == k_linear()
+}
+
 // A sugar rule's word opens a statement and is followed by what it binds.
 fn opens_sugar(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
     if token_kind(in tokens, at) != k_lower() || at == 0 {
@@ -330,12 +414,9 @@ fn opens_sugar(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
     if next >= tokens.start.len() {
         return false;
     }
-    let after = token_kind(in tokens, next);
-    after != k_l_paren()
-        && after != k_colon_colon()
-        && after != k_dot_dot()
-        && !token_bytes_are(in tokens, in bytes, next, "=")
-        && !token_bytes_are(in tokens, in bytes, next, ".")
+    // `value as T` is a cast of a variable.
+    begins_operand(token_kind(in tokens, next))
+        && !token_bytes_are(in tokens, in bytes, next, CAST_WORD)
 }
 
 /// The listed paths the source writes.
