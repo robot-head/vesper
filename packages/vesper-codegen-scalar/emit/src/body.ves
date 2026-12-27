@@ -4976,7 +4976,9 @@ impl Body {
                 let read = self.use_local(inout b, l);
                 let _coerced = body_coerce(inout b, read, read_kind, self.optimize);
                 let address = at32(in self.addresses.as_slice(), l);
-                let ptr = if address != invalid() {
+                // C takes a word's address, so a packed home is lent through
+                // a word of scratch and stored back after the call.
+                let ptr = if address != invalid() && self.home_width(address) == 0 {
                     use_var(inout b, Var { id: address })
                 } else {
                     let v = self.use_local(inout b, l);
@@ -10593,7 +10595,7 @@ impl Body {
                         scratch
                     };
                     let value = self.use_local(inout b, l);
-                    ins_store(inout b, PLAIN, value, ptr, 0);
+                    store_at(inout b, ptr, value, self.home_width(address));
                     lent.push(l);
                     lent_ptrs.push(ptr.id);
                     lent_lanes.push(lane);
@@ -10761,15 +10763,14 @@ impl Body {
             for k in 0..lent.len() {
                 let l = at64(in lent.as_slice(), k);
                 let ptr = Value { id: at32(in lent_ptrs.as_slice(), k) };
-                let value = ins_load(
+                let address = at32(in self.addresses.as_slice(), l);
+                let value = load_at(
                     inout b,
-                    lane_type(at64(in lent_lanes.as_slice(), k)),
-                    PLAIN,
                     ptr,
-                    0,
+                    lane_type(at64(in lent_lanes.as_slice(), k)),
+                    self.home_width(address),
                 );
                 self.def_local(inout b, l, value);
-                let address = at32(in self.addresses.as_slice(), l);
                 if address != invalid() {
                     let destination = use_var(inout b, Var { id: address });
                     store_at(inout b, destination, value, self.home_width(address));
@@ -13142,7 +13143,7 @@ impl Body {
             let home = self.closure_home(creation, capture);
             if home != invalid() {
                 let address = use_var(inout b, Var { id: home });
-                ins_store(inout b, PLAIN, written, address, 0);
+                store_at(inout b, address, written, self.home_width(home));
             }
         }
         recycle(inout self.free_words, sink values);
@@ -14703,8 +14704,8 @@ impl Body {
     }
 
     // A small enum's words read from its storage `from` by its shape
-    // (`Codegen::enum_words`: the tag, then each field word at its
-    // offset), returned.
+    // (`Codegen::enum_words`: the tag, then each field at its offset and
+    // packed width), returned.
     fn return_shape_words(
         inout self.{call_args},
         inout b.{raw}: Builder,
@@ -14716,8 +14717,9 @@ impl Body {
         let tag_bytes = wrapping_u32(w.arg(offsets));
         self.call_args.push(load_tag(inout b, mem_trusted(), from, tag_bytes).id);
         for k in (offsets +% 1)..w.at {
-            let at = ins_iadd_imm(inout b, from, wrapping_i64(w.arg(k)));
-            self.call_args.push(ins_load(inout b, ty_i64(), PLAIN, at, 0).id);
+            let field = w.arg(k);
+            let at = ins_iadd_imm(inout b, from, wrapping_i64(offset_bytes(field)));
+            self.call_args.push(load_at(inout b, at, ty_i64(), offset_width(field)).id);
         }
         ins_return(inout b, in self.call_args.as_slice());
     }
