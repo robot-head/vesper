@@ -111,6 +111,17 @@ const EMBED_NEW: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-ab
 const NAMED: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0--package\0@test/lib\0old.ves\0-o\0named.lib\0";
 const BOUND: Str = "semver\0old.vhir\0old.vhir\0--abi-baseline\0named.lib\0--abi-candidate\0named.lib\0--json\0";
 const OBJECTS: Str = "semver\0old.o\0new.o\0--abi\0--json\0";
+const WIRE_RELEASE: Str = "semver\0--schema-candidate\0new.proto\0old.o\0--abi\0new.o\0--schema-baseline\0old.proto\0--json\0--old-version\01.1.0\0--new-version\02.0.0\0";
+const OLD_PROTO: Str = "old.proto";
+const NEW_PROTO: Str = "new.proto";
+const PROTO_ERROR: Str = "E0720 Protobuf";
+const PROTO_ORIGINAL: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { uint64 id = 2; }\n";
+const PROTO_MOVED: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { uint64 id = 5; }\n";
+const PROTO_RESERVED: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved 2; reserved \"id\"; }\n";
+const PROTO_NUMBER_ONLY: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved 2; }\n";
+const PROTO_NAME_ONLY: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved \"id\"; }\n";
+const PROTO_REUSED_NAME: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved 2; uint64 id = 8; }\n";
+const PROTO_REUSED_NUMBER: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved \"id\"; uint64 other = 2; }\n";
 const LIBRARY: Str = "libreceipts.a";
 const BARE: Str = "receipts";
 const LIBRARIES: Str = "semver\0libreceipts.a\0receipts\0--abi\0--json\0";
@@ -915,6 +926,40 @@ fn object_pair(in p: Project) -> bool
     complains(in p, in OBJECTS, in "E0720 missing or invalid embedded ABI")
 }
 
+fn schema_rejected(in p: Project, in candidate: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in NEW_PROTO, in candidate);
+    complains(in p, in WIRE_RELEASE, in PROTO_ERROR)
+}
+
+// A major version can cover the change to Header in the embedded
+// interface. It cannot allow a peer to misinterpret a field on the wire.
+fn schema_gate(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in OLD_PROTO, in PROTO_ORIGINAL);
+    if !schema_rejected(in p, in PROTO_MOVED)
+        || !schema_rejected(in p, in PROTO_NUMBER_ONLY)
+        || !schema_rejected(in p, in PROTO_NAME_ONLY)
+    {
+        return false;
+    }
+    put(in p, in NEW_PROTO, in PROTO_RESERVED);
+    let Option::Some(release) = report(in p, in WIRE_RELEASE, true) else {
+        return false;
+    };
+    let top = root(in release);
+    let comparison = unique_field(in release, top, in COMPARISON);
+    let check = unique_field(in release, comparison, in ABI_CHECK);
+    if !is_true(in release, unique_field(in release, top, in ACCEPTED))
+        || !matches(in release, comparison, in CLASS, in MAJOR)
+        || !matches(in release, check, in EVIDENCE, in EMBEDDED)
+    {
+        return false;
+    }
+    put(in p, in OLD_PROTO, in PROTO_RESERVED);
+    schema_rejected(in p, in PROTO_REUSED_NAME) && schema_rejected(in p, in PROTO_REUSED_NUMBER)
+}
+
 // None of the functions exposes Header to C. The native symbol
 // and its machine signature alone cannot reveal a changed wire format.
 pub fn wire(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
@@ -957,6 +1002,7 @@ pub fn wire(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]
     evidence(in objects, in EMBEDDED)
         && matches(in objects, root(in objects), in CLASS, in MAJOR)
         && includes_rule(in objects, in ABI_BREAK)
+        && schema_gate(in p)
 }
 
 pub fn native(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {

@@ -38,6 +38,11 @@ even though both fields occupy three bytes.
 
 To check an external schema, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Use a pair of OpenAPI 3.1 scalar contracts, AsyncAPI Kafka channel descriptions, Protobuf source files or Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
 
+For example, removing `uint64 id = 2;` from a Protobuf message requires
+both `reserved 2;` and `reserved "id";` in its place. Later versions must
+keep those reservations. Reusing either the name or the number gives
+`E0720`, even with a major bump and `--abi` on the same command.
+
 ### Check an actual caller
 
 For a breaking issue, look for `caller_source` next to `caller_witness`. The former is a generated Vesper client. It can keep a linear value live across a call, hold a field loan, install an old handler or supply a counterexample from a failed implication. A rejected `vesper publish` includes the examples in `details.release_report.comparison.issues`. Save one as `client.ves` to try the same source against both releases. Some obligations have only a description, including ones too large to print.
