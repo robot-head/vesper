@@ -1,0 +1,375 @@
+// When a written declaration is the baseline, compare its complete
+// spelling with the candidate. Consume tokens directly, so neither an
+// untrusted name nor a shared type tree can grow an intermediate string.
+// This direction is intentional. A written candidate cannot replace the
+// independent guarantees of a structured baseline.
+use self::check::{
+    MAX_DEPTH,
+    Decl,
+    FIELD_WORDS,
+    FieldList,
+    Fields,
+    Grade,
+    Mode,
+    Param,
+    Proj,
+    ProjKind,
+    Resumption,
+    Ty,
+    TypeTag,
+    at,
+    cap_arg_count,
+    cap_at,
+    cap_count,
+    cap_effect,
+    cap_grade,
+    cap_has_ceiling,
+    cap_identity,
+    cap_resumption,
+    fn_effects,
+    fn_generics,
+    fn_mode,
+    fn_param,
+    fn_param_count,
+    fn_result,
+    fn_result_mode,
+    gen_count,
+    heap_free,
+    passing,
+    proof_only_post,
+    refined,
+    row_count,
+    str_len,
+    str_off,
+    type_mode,
+};
+use self::contract::DeclTag;
+use self::util::sb;
+use self::witness::{
+    BUILTIN,
+    COMMA,
+    FUNCTION_PATH,
+    SCOPE_SEPARATOR,
+    access,
+    identifier,
+    mode,
+    namespace,
+    primitive,
+    separator,
+};
+use self::written::{ARROW, BINDING, EFFECTS, END_BODY, NO_ALLOC, TRAIT_BODY, take, take_bytes};
+
+const TYPE: Str = "::type::";
+const FFI: Str = "std/core::effect::Ffi[";
+const LIBRARY: Str = "Ffi$";
+const NO_ARGUMENTS: Str = ":[]";
+const START_FN: Str = "fn(";
+const ANONYMOUS: Str = "_";
+const STRUCT: Str = " struct";
+
+const RECEIVER: Str = "self: _";
+
+// These names are reserved by the source exporter. They cannot refer to
+// a same-spelled type in the package that owns the function.
+fn intrinsic(in item: Slice[u8]) -> bool {
+    for name in [
+        "Option", "Result", "RuntimeError", "ArithOverflow", "Slice", "ChunkSeq", "TiledSeq",
+    ] {
+        if item.eq(in name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pop_name(in text: Slice[u8], inout pos: u64, in owner: Slice[u8], in name: Slice[u8]) -> bool {
+    let first = separator(in name, 0);
+    let mut k = first;
+    if !take(in name, inout k, in TYPE) {
+        return false;
+    }
+    let package = name[0..first];
+    let item = name[k..name.len()];
+    if package.eq(in BUILTIN.as_bytes()) {
+        return intrinsic(in item) && take_bytes(in text, inout pos, in item);
+    }
+    if !namespace(in package) {
+        return false;
+    }
+    // File-local types and generated library handles are unqualified.
+    // A dependency, or a name under a nested module, needs its full path.
+    let root = separator(in owner, 0);
+    if root < owner.len()
+        && package.eq(in owner[0..root])
+        && !intrinsic(in item)
+        && identifier(in item)
+        && sb(in item, 0) >= b'A'
+        && sb(in item, 0) <= b'Z'
+        && take_bytes(in text, inout pos, in item)
+    {
+        return true;
+    }
+    if !take_bytes(in text, inout pos, in package) {
+        return false;
+    }
+    while k < name.len() {
+        let end = separator(in name, k);
+        if !identifier(in name[k..end])
+            || !take(in text, inout pos, in "::")
+            || !take_bytes(in text, inout pos, in name[k..end])
+        {
+            return false;
+        }
+        if end == name.len() {
+            return true;
+        }
+        k = end +% SCOPE_SEPARATOR;
+    }
+    false
+}
+
+fn pop_type(
+    in text: Slice[u8],
+    inout pos: u64,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    in owner: Slice[u8],
+    ty: u64,
+    depth: u64,
+) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let kind = at(in w, ty, Ty::Tag);
+    if kind == TypeTag::Primitive {
+        let spelling = primitive(at(in w, ty, Ty::Name));
+        return !spelling.is_empty() && take(in text, inout pos, in spelling);
+    }
+    let tuple = kind == TypeTag::Tuple;
+    let mut n = at(in w, ty, Ty::ElementCount);
+    let mut base = Ty::FirstElement;
+    if kind == TypeTag::Named {
+        let name = at(in w, ty, Ty::Name);
+        let start = str_off(in w, name);
+        if !pop_name(in text, inout pos, in owner, in t[start..start +% str_len(in w, name)]) {
+            return false;
+        }
+        n = at(in w, ty, Ty::ArgCount);
+        if n == 0 {
+            return true;
+        }
+        base = Ty::FirstArg;
+        if !take(in text, inout pos, in "[") {
+            return false;
+        }
+    } else if !tuple || !take(in text, inout pos, in "(") {
+        return false;
+    }
+    for k in 0..n {
+        if (k > 0 && !take(in text, inout pos, in COMMA))
+            || !pop_type(
+                in text,
+                inout pos,
+                in w,
+                in t,
+                in owner,
+                at(in w, ty, base +% k),
+                depth +% 1,
+            )
+        {
+            return false;
+        }
+    }
+    if tuple {
+        take(in text, inout pos, in ")")
+    } else {
+        take(in text, inout pos, in "]")
+    }
+}
+
+// A .vsys library has a fixed resumption guarantee and a canonical key.
+// Requiring both prevents a renamed capability from comparing equal.
+fn pop_ffi(
+    in text: Slice[u8],
+    inout pos: u64,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    c: u64,
+) -> bool {
+    if cap_resumption(in w, c) != Resumption::Linear
+        || cap_arg_count(in w, c) != 0
+        || cap_has_ceiling(in w, c)
+        || cap_grade(in w, c) != Grade::UpperBound
+    {
+        return false;
+    }
+    let id = cap_effect(in w, c);
+    let start = str_off(in w, id);
+    let effect = t[start..start +% str_len(in w, id)];
+    let key = cap_identity(in w, c);
+    let offset = str_off(in w, key);
+    let identity = t[offset..offset +% str_len(in w, key)];
+    let mut p: u64 = 0;
+    if !take_bytes(in identity, inout p, in effect)
+        || !take(in identity, inout p, in NO_ARGUMENTS)
+        || p != identity.len()
+    {
+        return false;
+    }
+    let mut k: u64 = 0;
+    if !take(in effect, inout k, in FFI)
+        || k >= effect.len()
+        || sb(in effect, effect.len() -% 1) != b']'
+    {
+        return false;
+    }
+    let library = effect [k.. effect.len() -% 1];
+    identifier(in library)
+        && take(in text, inout pos, in LIBRARY)
+        && take_bytes(in text, inout pos, in library)
+}
+
+// In a method the written type of self is the enclosing type. Recover
+// that name from the full method path, including the module and package.
+fn receiver(in w: ChunkSeq[u64], in t: Slice[u8], in owner: Slice[u8], ty: u64) -> bool {
+    if at(in w, ty, Ty::Tag) != TypeTag::Named || at(in w, ty, Ty::ArgCount) != 0 {
+        return false;
+    }
+    let id = at(in w, ty, Ty::Name);
+    let start = str_off(in w, id);
+    let name = t[start..start +% str_len(in w, id)];
+    let root = separator(in name, 0);
+    let mut type_pos = root;
+    let mut path: u64 = 0;
+    if !namespace(in name[0..root])
+        || !take(in name, inout type_pos, in TYPE)
+        || type_pos == name.len()
+        || !take_bytes(in owner, inout path, in name[0..root])
+        || !take(in owner, inout path, in FUNCTION_PATH)
+        || !take_bytes(in owner, inout path, in name[type_pos..name.len()])
+        || !take(in owner, inout path, in "::")
+    {
+        return false;
+    }
+    identifier(in owner[path..owner.len()])
+}
+
+fn same_function(
+    in text: Slice[u8],
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    in owner: Slice[u8],
+    candidate: u64,
+    f: u64,
+) -> bool {
+    let g = fn_generics(in w, f);
+    let result = fn_result(in w, f);
+    let e = fn_effects(in w, f);
+    let mut p: u64 = 0;
+    if gen_count(in w, g) != 0
+        || fn_mode(in w, f) != Mode::Copy
+        || refined(in w, f)
+        || proof_only_post(in w, f)
+        || row_count(in w, e) != 0
+        || type_mode(in w, candidate, result, g, 0) != Option::Some(fn_result_mode(in w, f))
+        || !take(in text, inout p, in START_FN)
+    {
+        return false;
+    }
+    for k in 0..fn_param_count(in w, f) {
+        let arg = fn_param(in w, f, k);
+        let pass = passing(in w, arg);
+        if at(in w, arg, Param::Pass) != pass
+            || at(in w, at(in w, arg, Param::Projection), Proj::Kind) != ProjKind::All
+            || (k > 0 && !take(in text, inout p, in COMMA))
+            || !take(in text, inout p, in access(pass))
+        {
+            return false;
+        }
+        let ty = at(in w, arg, Param::Type);
+        if k == 0 && take(in text, inout p, in RECEIVER) {
+            if !receiver(in w, in t, in owner, ty) {
+                return false;
+            }
+        } else if !take(in text, inout p, in ANONYMOUS)
+            || !take(in text, inout p, in BINDING)
+            || !pop_type(in text, inout p, in w, in t, in owner, ty, 0)
+        {
+            return false;
+        }
+    }
+    if !take(in text, inout p, in ")")
+        || !take(in text, inout p, in ARROW)
+        || !pop_type(in text, inout p, in w, in t, in owner, result, 0)
+        || !take(in text, inout p, in EFFECTS)
+        || !take(in text, inout p, in "[")
+    {
+        return false;
+    }
+    for k in 0..cap_count(in w, e) {
+        if (k > 0 && !take(in text, inout p, in COMMA))
+            || !pop_ffi(in text, inout p, in w, in t, cap_at(in w, e, k))
+        {
+            return false;
+        }
+    }
+    take(in text, inout p, in "]")
+        && (!heap_free(in w, e) || take(in text, inout p, in NO_ALLOC))
+        && p == text.len()
+}
+
+fn same_struct(
+    in text: Slice[u8],
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    in owner: Slice[u8],
+    d: u64,
+) -> bool {
+    let fields = at(in w, d, Decl::Fields);
+    let usage = at(in w, d, Decl::Mode);
+    let mut p: u64 = 0;
+    if gen_count(in w, at(in w, d, Decl::Generics)) != 0
+        || usage > Mode::Linear
+        || at(in w, fields, FieldList::Kind) != Fields::Public
+        || !take(in text, inout p, in mode(usage))
+        || !take(in text, inout p, in STRUCT)
+        || !take(in text, inout p, in TRAIT_BODY)
+    {
+        return false;
+    }
+    for k in 0..at(in w, fields, FieldList::Count) {
+        let name = at(in w, fields, FieldList::FirstName +% k *% FIELD_WORDS);
+        let offset = str_off(in w, name);
+        let member = t[offset..offset +% str_len(in w, name)];
+        let ty = at(in w, fields, FieldList::FirstType +% k *% FIELD_WORDS);
+        if !identifier(in member)
+            || (k > 0 && !take(in text, inout p, in COMMA))
+            || !take_bytes(in text, inout p, in member)
+            || !take(in text, inout p, in BINDING)
+            || !pop_type(in text, inout p, in w, in t, in owner, ty, 0)
+        {
+            return false;
+        }
+    }
+    take(in text, inout p, in END_BODY) && p == text.len()
+}
+
+pub fn preserves_spelling(
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    candidate: u64,
+    name: u64,
+    spelling: u64,
+    d: u64,
+) -> bool {
+    let from = str_off(in w, name);
+    let owner = t[from..from +% str_len(in w, name)];
+    let start = str_off(in w, spelling);
+    let text = t[start..start +% str_len(in w, spelling)];
+    let kind = at(in w, d, Decl::Tag);
+    if kind == DeclTag::Function {
+        same_function(in text, in w, in t, in owner, candidate, at(in w, d, Decl::Function))
+    } else {
+        kind == DeclTag::Struct && same_struct(in text, in w, in t, in owner, d)
+    }
+}

@@ -118,6 +118,16 @@ access to a different field. Reordering the branches while leaving
 `inout` on `work` preserves the signature. A local `use model` inside
 the function body leaves the declared model identity alone.
 
+A saved written baseline can match a structured candidate by its
+complete spelling. The checker recognizes public records and functions
+without binders. It compares primitive, tuple and qualified named types,
+ordinary parameters and empty or foreign-library rows including
+`!Alloc`. A separate result restriction, predicate, projection, grade
+or changed foreign capability prevents the match. A bare local name must
+resolve to the same package, and a receiver must belong to the type
+named by the method path. A structured baseline keeps
+its independent obligations and requires a structured candidate.
+
 A public type alias records the expanded target with positional type
 parameters. A public constant records its declared type and any integer
 or Boolean value that the compiler folds for use in patterns. A caller

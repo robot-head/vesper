@@ -72,6 +72,7 @@ use self::refinement::{
     same_columns,
     word_filter,
 };
+use self::spelling::preserves_spelling;
 use self::util::{Class, put, put_i64, put_text, put_u64};
 use self::witness::programs;
 use self::word_term::scalar;
@@ -80,7 +81,7 @@ use self::word_term::scalar;
 const SCHEMA_VERSION: u64 = 1;
 const SEMANTICS_VERSION: u64 = 2;
 // Recursion limit of validation, `type_mode` and subtyping.
-const MAX_DEPTH: u64 = 128;
+pub const MAX_DEPTH: u64 = 128;
 // i64::MIN and i64::MAX as u64 bit patterns.
 const I64_MIN: u64 = 9223372036854775808;
 const I64_MAX: u64 = 9223372036854775807;
@@ -167,6 +168,7 @@ pub enum Fields: _ {
 pub enum FieldList: _ {
     Kind = 0,
     Count = 1,
+    FirstName = 2,
     FirstType = 3,
 }
 
@@ -585,7 +587,7 @@ pub fn heap_free(in w: ChunkSeq[u64], e: u64) -> bool {
     at(in w, row_base(in w, e), List::First +% row_count(in w, e)) != 0
 }
 
-fn cap_identity(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_identity(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Identity)
 }
 
@@ -593,7 +595,7 @@ pub fn cap_effect(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Effect)
 }
 
-fn cap_resumption(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_resumption(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Resumption)
 }
 
@@ -900,7 +902,7 @@ fn nominal_export(in w: ChunkSeq[u64], found: Option[u64]) -> Option[u64] {
 }
 
 // `type_mode`: the modal kind of a type, or none.
-fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option[u64] {
+pub fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option[u64] {
     if depth > MAX_DEPTH {
         return Option::None;
     }
@@ -1415,7 +1417,7 @@ fn same_integer(in w: ChunkSeq[u64], a: u64, b: u64) -> bool {
     (ua && ub) || (ia && ib)
 }
 
-fn refined(in w: ChunkSeq[u64], f: u64) -> bool {
+pub fn refined(in w: ChunkSeq[u64], f: u64) -> bool {
     (at(in w, f, Func::Mode) & HAS_PREDICATES) != 0
 }
 
@@ -2212,6 +2214,7 @@ fn declaration(
     in w: ChunkSeq[u64],
     in t: Slice[u8],
     new_i: u64,
+    name: u64,
     path: u64,
     a: u64,
     b: u64,
@@ -2222,8 +2225,27 @@ fn declaration(
         return;
     }
     if ta != tb {
+        if ta == DeclTag::Signature
+            && preserves_spelling(in w, in t, new_i, name, at(in w, a, Decl::Description), b)
+        {
+            return;
+        }
         if wire_record(in w, in t, a) {
             wire_break(inout q, path);
+            return;
+        }
+        if ta == DeclTag::Signature
+            || ta == DeclTag::NominalSignature
+            || tb == DeclTag::Signature
+            || tb == DeclTag::NominalSignature
+        {
+            breaking(
+                inout q,
+                path,
+                "SV-Signature",
+                "written and structured signatures do not establish the same contract",
+                "A caller relies on every part of the original signature. Export both versions with the same compiler to check the source change.",
+            );
             return;
         }
         breaking(
@@ -2611,7 +2633,7 @@ pub fn compare_q(in ws: Slice[u64], in t: Slice[u8]) -> Q {
         let name = export_name(in w, old, k);
         let path = path_node(inout q, Option::None, PathKind::Root, name);
         if let Option::Some(after) = find_export(in w, new, name) {
-            declaration(inout q, in w, in t, new, path, export_decl(in w, old, k), after);
+            declaration(inout q, in w, in t, new, name, path, export_decl(in w, old, k), after);
         } else if wire_record(in w, in t, export_decl(in w, old, k)) {
             wire_break(inout q, path);
         } else {
