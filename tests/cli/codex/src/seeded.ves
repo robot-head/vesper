@@ -1,0 +1,59 @@
+// The scoped form from the manuscript shares checking and deterministic
+// replay with an explicit sim(...) fence. Its anchors stay in the comment.
+use @vesper-std/fs::{IoError, write};
+use @vesper/json-doc::json::{Doc, field, is_true, item, root, str_is};
+use self::json::equals;
+use self::support::{Context, join, report};
+
+const COMMAND: Str = "test\t--doc\tseeded.ves\t--json";
+const REGION: Str = "/// ```vesper\n/// Region::scoped(64.kib(), |cap arena| {\n///     SimPulse::run_seeded(0x5EED_CAFE, 7, || {\n///         let count = arena.box(7);\n///         let start = Clock::now();\n///         assert_eq(start, 7);\n///         let woke = Clock::sleep(10);\n///         assert_eq(Clock::now() -% start, 10);\n///         assert_eq(arena.get(count), 7);\n///     })\n/// })\n/// ```\nlinear effect Clock {\n    fn now() -> u64;\n    fn sleep(ns: u64) -> u64;\n}\n";
+const LEAK: Str = "/// ```vesper\n/// SimPulse::run_seeded(42, 0, || {\n///     let t = Ticket { n: 1 };\n///     assert_eq(t.n, 1);\n/// })\n/// ```\nlinear struct Ticket { n: u64 }\n";
+const UNBOUND: Str = "/// ```vesper\n/// SimPulse::run_seeded(0xabc, 0, || {\n///     let n = unknown();\n/// })\n/// ```\nfn base() {}\n";
+const FAILURE: Str = "/// ```vesper\n/// SimPulse::run_seeded(0xabc, 0, || {\n///     assert_eq(41,42);\n/// })\n/// ```\nfn base() {}\n";
+
+fn first(in d: Doc) -> u64 {
+    let result = field(in d, root(in d), in "report");
+    item(in d, field(in d, result, in "examples"), 0)
+}
+
+fn diagnostic(in d: Doc) -> u64 {
+    item(in d, field(in d, first(in d), in "diagnostics"), 0)
+}
+
+pub fn scopes(in cx: Context, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let file = join(in dir, in "seeded.ves");
+    write(in file.as_str(), in REGION.as_bytes());
+    let d = report(in cx, in dir, in COMMAND, true);
+    let e = first(in d);
+    let replay = field(in d, e, in "sim");
+    if !is_true(in d, field(in d, e, in "passed"))
+        || !is_true(in d, field(in d, replay, in "replayed"))
+        || !equals(in d, field(in d, replay, in "seed"), in "1592642302")
+        || !equals(in d, field(in d, replay, in "start_ns"), in "7")
+        || !equals(in d, field(in d, replay, in "now_ns"), in "17")
+    {
+        return false;
+    }
+    write(in file.as_str(), in LEAK.as_bytes());
+    let leak = report(in cx, in dir, in COMMAND, false);
+    if !str_is(in leak, field(in leak, diagnostic(in leak), in "code"), in "E0302".as_bytes()) {
+        return false;
+    }
+    write(in file.as_str(), in UNBOUND.as_bytes());
+    let unbound = report(in cx, in dir, in COMMAND, false);
+    let problem = diagnostic(in unbound);
+    if !str_is(in unbound, field(in unbound, problem, in "code"), in "E0201".as_bytes())
+        || !equals(in unbound, field(in unbound, problem, in "line"), in "3")
+        || !equals(in unbound, field(in unbound, problem, in "column"), in "17")
+    {
+        return false;
+    }
+    write(in file.as_str(), in FAILURE.as_bytes());
+    let assertion = report(in cx, in dir, in COMMAND, false);
+    str_is(
+        in assertion,
+        field(in assertion, first(in assertion), in "message"),
+        in "doctest assertion failed".as_bytes(),
+    )
+}

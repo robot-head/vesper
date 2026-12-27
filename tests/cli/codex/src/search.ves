@@ -18,7 +18,18 @@ use @vesper/json-doc::json::{
     root,
 };
 use self::json::{equals, same};
-use self::support::{Context, diagnostic, fixture, has, invoke, join, report, status, string};
+use self::support::{
+    Context,
+    diagnostic,
+    fixture,
+    folder,
+    has,
+    invoke,
+    join,
+    report,
+    status,
+    string,
+};
 
 pub const BROKER: Str = "broker.ves";
 pub const BROKER_SOURCE: Str = "examples/broker.ves";
@@ -36,7 +47,9 @@ const BROKER_BUNDLE: Str = "doc\tbroker.ves\t--bundle\tsite";
 const BROKER_QUERIES: Str = "golden/broker-search-results.json";
 const PACKAGE_QUERIES: Str = "golden/codex-package-search-results.json";
 const BROKER_COUNT: u64 = 18;
-const PACKAGE_COUNT: u64 = 20;
+const PACKAGE_COUNT: u64 = 26;
+const BOUNDS_COUNT: u64 = 4;
+const BOUNDS: Str = "tests/fixtures/doc_stage2/bounds.ves";
 const QUERY: Str = "query";
 const HITS: Str = "hits";
 const SEARCH: Str = "text_search";
@@ -166,12 +179,15 @@ pub fn bundle(in cx: Context, in dir: Str, package: bool) -> bool
     let index = read_string(in join(in dir, in "site/search-index.json").as_str());
     let html = read_string(in join(in dir, in SITE_INDEX).as_str());
     let script = read_string(in join(in cx.repo.as_str(), in SCRIPT).as_str());
+    let client = read_string(in join(in dir, in "site/search.js").as_str());
     let expected = fixture(in cx, in if package { PACKAGE_GOLD } else { BROKER_GOLD });
     let d = parse(in index.as_bytes());
     if !offline(in page.as_str())
         || !offline(in html.as_str())
         || !has(in page.as_str(), in "id=\"codex-index\"")
         || !script_matches(in page.as_str(), in script.as_str())
+        || !has(in page.as_str(), in client.as_str())
+        || !has(in client.as_str(), in script.as_str())
         || !equals(in d, root(in d), in expected.as_str())
     {
         diagnostic(in "Offline search bundle index or matcher");
@@ -199,10 +215,48 @@ pub fn bundle(in cx: Context, in dir: Str, package: bool) -> bool
             BROKER_QUERIES
         },
     );
+    let key = if package { "package" } else { "broker" };
+    let count = if package { PACKAGE_COUNT } else { BROKER_COUNT };
+    let prefix = if package {
+        "doc\t.\t--json\t--search\t"
+    } else {
+        "doc\tbroker.ves\t--json\t--search\t"
+    };
+    vectors(in cx, in dir, in key, count, in prefix, in records.as_str(), in script.as_str())
+}
+
+pub fn bounded(in cx: Context) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "bounds");
+    let source = read_string(in join(in cx.repo.as_str(), in BOUNDS).as_str());
+    write(in join(in dir.as_str(), in "bounds.ves").as_str(), in source.as_bytes());
+    if !status(in cx, in dir.as_str(), in "doc\tbounds.ves\t--bundle\tsite", true) {
+        return false;
+    }
+    let script = read_string(in join(in dir.as_str(), in "site/search.js").as_str());
+    vectors(
+        in cx,
+        in dir.as_str(),
+        in "bounds",
+        BOUNDS_COUNT,
+        in "doc\tbounds.ves\t--json\t--search\t",
+        in include_str("data/bounds.golden"),
+        in script.as_str(),
+    )
+}
+
+fn vectors(
+    in cx: Context,
+    in dir: Str,
+    in key: Str,
+    count: u64,
+    in prefix: Str,
+    in records: Str,
+    in script: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let cases = parse(in records.as_bytes());
     let queries = parse(in include_str("data/queries.golden").as_bytes());
-    let order = field(in queries, root(in queries), in if package { "package" } else { "broker" });
-    let count = if package { PACKAGE_COUNT } else { BROKER_COUNT };
+    let order = field(in queries, root(in queries), in key);
     if failed(in cases)
         || items(in cases, root(in cases)) != count
         || failed(in queries)
@@ -210,11 +264,6 @@ pub fn bundle(in cx: Context, in dir: Str, package: bool) -> bool
     {
         return false;
     }
-    let prefix = if package {
-        "doc\t.\t--json\t--search\t"
-    } else {
-        "doc\tbroker.ves\t--json\t--search\t"
-    };
     let mut input = ChunkSeq::new[u8]();
     input.push(OPEN_BRACKET);
     for i in 0..count {
@@ -235,5 +284,5 @@ pub fn bundle(in cx: Context, in dir: Str, package: bool) -> bool
         put_string(inout input, in query.as_bytes());
     }
     input.push(CLOSE_BRACKET);
-    compare_offline(in cx, in dir, in cases, in script.as_str(), in input.as_slice())
+    compare_offline(in cx, in dir, in cases, in script, in input.as_slice())
 }

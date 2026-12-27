@@ -1,7 +1,5 @@
 // Bounded package discovery, snapshot, render and exclusive publication.
-use @vesper-std/sugar::guard;
 use @vesper-std/bytes::ascii::{
-    BACKSLASH,
     COLON,
     DIGIT_NINE,
     DIGIT_ZERO,
@@ -11,34 +9,27 @@ use @vesper-std/bytes::ascii::{
     LOWER_A,
     LOWER_Z,
     PERCENT,
-    SLASH,
     SPACE,
     UNDERSCORE,
     UPPER_A,
     UPPER_Z,
 };
-use @vesper-std/fs::{
-    IoError,
-    create_dir,
-    create_dir_all_path,
-    create_new,
-    error_text,
-    kind_dir,
-    kind_file,
-    symlink_metadata_path,
-};
+use @vesper-std/fs::{IoError, create_new, error_text, kind_dir, kind_file, symlink_metadata_path};
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/sugar::guard;
 use @vesper/ast::lower::lower_source;
-use @vesper/cli-commands::{join, parent, utf8};
+use @vesper/cli-commands::{join, utf8};
+use @vesper/cli-commands::doc_store::prepare_store;
+use @vesper/cli-platform::native_effect;
 use @vesper/doc::pretty_json;
-use @vesper/doc::codex::{FUNS, SPECS, signature_page};
+use @vesper/doc::codex::{FUNS, SPECS, search_script, signature_page};
 use @vesper/doc::package::render_package;
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::lex_raw;
 use @vesper/loom-calculus::loader::parse_manifest;
 use @vesper/proof-audit::strs::{Strs, byte, count, get, push, same, same_str, strs_new};
 use self::{DocRun, Request, checked_source, declined_run, failed_run, failed_text, read_source};
+use self::cache::{CACHE_ERROR, Lookup, Tree, add, lookup, snapshot, tree};
 use self::context::Job;
 use self::emit::{JSON_COMMA, push_word, put, put_json_string};
 use self::links::add_page;
@@ -55,11 +46,16 @@ pub const MANIFEST: Str = "Loom.toml";
 pub const SUFFIX: Str = ".ves";
 const BAZEL: Str = "bazel-";
 const TARGET: Str = "target";
-const INDEX: Str = "index.html";
+pub const INDEX: Str = "index.html";
 pub const SEARCH: Str = "search.html";
 const SEARCH_INDEX: Str = "search-index.json";
+const SEARCH_SCRIPT: Str = "search.js";
 const OVER_BUDGET: Str = "package documentation budget exceeded";
 const RESULT_OK: u8 = 0;
+
+native_effect NativeCasSys {
+    Ffi[CasSys]
+}
 
 fn regular(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
@@ -100,7 +96,7 @@ fn portable(in name: Slice[u8]) -> bool {
 const FILE_PREFIX: Str = "files/";
 const PAGE_SUFFIX: Str = ".html";
 
-fn page_path(in file: Slice[u8], url: bool) -> ChunkSeq[u8] {
+pub fn page_path(in file: Slice[u8], url: bool) -> ChunkSeq[u8] {
     let mut path = ChunkSeq::new[u8]();
     put(inout path, in FILE_PREFIX);
     for i in 0..file.len() {
@@ -184,7 +180,7 @@ fn lean(in root: Slice[u8], in name: Str, inout data: ChunkSeq[u8]) -> bool eff 
     true
 }
 
-fn success(json: bool, sink bytes: ChunkSeq[u8]) -> DocRun {
+pub fn success(json: bool, sink bytes: ChunkSeq[u8]) -> DocRun {
     DocRun { declined: false, error: ChunkSeq::new[u8](), json, stdout: bytes }
 }
 
@@ -210,7 +206,32 @@ fn index_json(in job: Job) -> ChunkSeq[u8] {
 }
 
 pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRun
-    eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[CodegenProgress], NativeCasSys] {
+    if !req.doc_store.is_empty() && !prepare_store(in req.doc_store.as_slice()) {
+        return failed_text(in "cannot open Loom documentation store", req.json);
+    }
+    let mut files = tree();
+    let result = collect(in root, in req, inout job, inout files, 0);
+    if req.json || result.declined || !result.error.is_empty() {
+        return result;
+    }
+    self::mount::publish(in root, in req, in files)
+}
+
+pub fn collect(
+    in root: Slice[u8],
+    in req: Request,
+    inout job: Job,
+    inout files: Tree,
+    depth: u64,
+) -> DocRun eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    files.packages = files.packages +% 1;
+    if files.packages > self::assembly::MAX_PACKAGES || depth > self::assembly::MAX_DEPTH {
+        return failed_text(
+            in "documentation dependency graph exceeds package or depth budget",
+            req.json,
+        );
+    }
     if !req.output.is_empty() {
         return failed_text(
             in "a package directory takes --json or --bundle (not -o, --query or --wire)",
@@ -258,7 +279,37 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
             return failed_run(in errors.as_slice(), req.json);
         }
     }
-    render(in req, inout job, in name, in sources, in release)
+    if !req.json && !job.manifest.is_empty() {
+        let children = self::dependencies::pages(
+            in req,
+            in job.scope,
+            in job.prefix.as_slice(),
+            in job.target.as_slice(),
+            inout job.dependencies,
+            inout files,
+            depth,
+        );
+        if children.declined || !children.error.is_empty() {
+            return children;
+        }
+    }
+    for i in 0..count(in sources) {
+        let src = get(in sources, i);
+        let error = self::proofs::extracted(in req, in src.as_slice(), i, inout job.proofs);
+        if !error.is_empty() {
+            return file_error(in get(in job.files, i).as_slice(), in error.as_bytes(), req.json);
+        }
+    }
+    job.snapshot = snapshot(in req, in job, in sources);
+    if !job.snapshot.is_empty() {
+        let names = paths(in job);
+        match lookup(inout files, in req.doc_store.as_slice(), in job, in names) {
+            Lookup::Hit => return success(false, ChunkSeq::new[u8]()),
+            Lookup::Damaged => return failed_text(in CACHE_ERROR, false),
+            Lookup::BundleMiss => {},
+        }
+    }
+    render(in req, inout job, in name, in sources, in release, inout files)
 }
 
 fn file_error(in file: Slice[u8], in message: Slice[u8], json: bool) -> DocRun {
@@ -352,26 +403,42 @@ fn prepare(
         if !lowered.ast.m_uses.is_empty() || !lowered.ast.m_model_uses.is_empty() {
             imports = true;
         }
-        if !inventory(inout job.symbols, in lowered.ast, true) {
+        if !inventory(
+            inout job.symbols,
+            in lowered.ast,
+            true,
+            false,
+            in src.bytes.as_slice(),
+            in tokens,
+        ) {
             return failed_text(in "intra-doc link budget exceeded", req.json);
         }
         push(inout sources, in src.bytes.as_slice());
     }
-    if imports || !req.baseline.is_empty() {
+    if has_manifest || imports {
+        let registry = job.scope.registry;
         let errors = self::assembly::check(
             inout job.symbols,
+            inout job.scope,
+            registry,
             in root,
             in manifest_bytes.as_slice(),
             in job.files,
             in sources,
             !req.baseline.is_empty(),
             inout api,
+            inout job.assembly_key,
+            inout job.graph,
         );
         if !errors.is_empty() {
             return failed_run(in errors.as_slice(), req.json);
         }
         job.package_checked = true;
+        if !api.is_empty() {
+            job.mif = @vesper/cli-commands::doc_store::interface_mif(in api.as_slice());
+        }
     }
+    job.manifest = manifest_bytes;
     success(req.json, ChunkSeq::new[u8]())
 }
 
@@ -381,6 +448,7 @@ fn render(
     in name: ChunkSeq[u8],
     in sources: Strs,
     in release: ChunkSeq[u8],
+    inout files: Tree,
 ) -> DocRun eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     let has_manifest = !job.version.is_empty();
 
@@ -420,8 +488,16 @@ fn render(
         if has_manifest {
             put(inout buf, in ",\"version\":");
             put_json_string(inout buf, in job.version.as_slice());
+            if !job.mif.as_bytes().is_empty() {
+                put(inout buf, in ",\"interface_mif\":");
+                put_json_string(inout buf, in job.mif.as_bytes());
+            }
         }
         put(inout buf, in "}");
+        if count(in job.graph.keys) != 0 {
+            put(inout buf, in ",");
+            self::states::document(inout buf, in job.graph);
+        }
         if !release.is_empty() {
             put(inout buf, in ",\"semver\":");
             buf.extend(in release.as_slice());
@@ -447,10 +523,18 @@ fn render(
     }
     put(inout buf, in "{\"name\":");
     put_json_string(inout buf, in name.as_slice());
+    if !job.mif.as_bytes().is_empty() {
+        put(inout buf, in ",\"interface_mif\":");
+        put_json_string(inout buf, in job.mif.as_bytes());
+    }
     put(inout buf, in ",\"files\":[");
     buf.extend(in job.summaries.as_slice());
     put(inout buf, in "],\"caps\":");
     self::package_caps::summary(inout buf, in job.caps);
+    put(inout buf, in ",\"dependencies\":[");
+    buf.extend(in job.dependencies.as_slice());
+    put(inout buf, in "],\"public_obligations\":");
+    self::states::obligations(inout buf, in job.graph);
     put(inout buf, in ",\"search_href\":\"search.html\"}");
     let mut page = ChunkSeq::new[u8]();
     if !render_package(
@@ -462,7 +546,7 @@ fn render(
     ) {
         return declined_run(false);
     }
-    publish(in req.bundle.as_slice(), in job, in page.as_slice(), in pages)
+    assemble(in req, in job, in page.as_slice(), in pages, inout files)
 }
 
 fn create(in path: Slice[u8], in bytes: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
@@ -473,56 +557,75 @@ fn create(in path: Slice[u8], in bytes: Slice[u8]) eff [Ffi[StdFs], Fail[IoError
     create_new(in name.as_str(), in bytes);
 }
 
-fn publish(in dir: Slice[u8], in job: Job, in page: Slice[u8], in pages: Strs) -> DocRun
-    eff [Ffi[StdFs]] {
-    guard let Option::Some(target) = String::from_utf8(in dir) else {
-        return failed_text(in "invalid bundle path", false);
-    };
-    let index = index_json(in job);
-    let search = signature_page(in job.search.html.as_slice(), in index.as_slice());
-    handle Fail[IoError] in {
-        create_dir(in target.as_str());
-        if count(in job.proofs.files.names) != 0 {
-            let cert_dir = @vesper/cli-commands::doc_store::CERT_DIR;
-            let folder = join(in dir, in cert_dir.as_bytes(), false);
-            create_dir_all_path(in folder.as_slice());
-            for i in 0..count(in job.proofs.files.names) {
-                let href = get(in job.proofs.files.names, i);
-                let path = join(in dir, in href.as_slice(), false);
-                let contents = get(in job.proofs.files.data, i);
-                create(in path.as_slice(), in contents.as_slice());
-            }
-        }
-        for i in 0..count(in pages) {
-            let file = get(in job.files, i);
-            let literal = page_path(in file.as_slice(), false);
-            let path = join(in dir, in literal.as_slice(), false);
-            let mut missing = false;
-            let parent_dir = parent(in path.as_slice(), false, inout missing);
-            create_dir_all_path(in parent_dir.as_slice());
-            let contents = get(in pages, i);
-            create(in path.as_slice(), in contents.as_slice());
-        }
-        let search_index_path = join(in dir, in SEARCH_INDEX.as_bytes(), false);
-        create(in search_index_path.as_slice(), in index.as_slice());
-        let search_path = join(in dir, in SEARCH.as_bytes(), false);
-        create(in search_path.as_slice(), in search.as_slice());
-        let index_path = join(in dir, in INDEX.as_bytes(), false);
-        create(in index_path.as_slice(), in page);
-        success(false, sink ChunkSeq::new[u8]())
-    } with {
-        return v => v,
-        raise(e, _) => {
-            let message = error_text(e);
-            failed_run(in message.as_slice(), false)
-        },
+// Exactly the same relative names are used for verified cache lookups
+// and for rendering. An input file can never choose a CAS object path.
+fn paths(in job: Job) -> Strs {
+    let mut names = strs_new();
+    for i in 0..count(in job.proofs.files.names) {
+        push(inout names, in get(in job.proofs.files.names, i).as_slice());
     }
+    for i in 0..count(in job.files) {
+        let file = get(in job.files, i);
+        let path = page_path(in file.as_slice(), false);
+        push(inout names, in path.as_slice());
+    }
+    push(inout names, in SEARCH_INDEX.as_bytes());
+    push(inout names, in SEARCH_SCRIPT.as_bytes());
+    push(inout names, in SEARCH.as_bytes());
+    push(inout names, in INDEX.as_bytes());
+    names
 }
 
-pub fn write_output(in req: Request, in job: Job, sink run: DocRun) -> DocRun eff [Ffi[StdFs]] {
+fn assemble(
+    in req: Request,
+    in job: Job,
+    in page: Slice[u8],
+    in pages: Strs,
+    inout files: Tree,
+) -> DocRun eff [Ffi[StdFs]] {
+    let index = index_json(in job);
+    let search = signature_page(in job.search.html.as_slice(), in index.as_slice());
+    let names = paths(in job);
+    let mut data = strs_new();
+    for i in 0..count(in job.proofs.files.data) {
+        push(inout data, in get(in job.proofs.files.data, i).as_slice());
+    }
+    for i in 0..count(in pages) {
+        push(inout data, in get(in pages, i).as_slice());
+    }
+    push(inout data, in index.as_slice());
+    push(inout data, in search_script().as_slice());
+    push(inout data, in search.as_slice());
+    push(inout data, in page);
+    if count(in data) != count(in names) {
+        return failed_text(in "inconsistent documentation inventory", false);
+    }
+    for i in 0..count(in names) {
+        let name = get(in names, i);
+        let bytes = get(in data, i);
+        if !add(
+            inout files,
+            in req.doc_store.as_slice(),
+            in job,
+            in name.as_slice(),
+            in bytes.as_slice(),
+        ) {
+            return failed_text(in CACHE_ERROR, false);
+        }
+    }
+    success(false, ChunkSeq::new[u8]())
+}
+
+pub fn write_output(in req: Request, in job: Job, sink run: DocRun) -> DocRun
+    eff [Ffi[StdFs], NativeCasSys] {
     if !req.bundle.is_empty() {
         let pages = strs_new();
-        return publish(in req.bundle.as_slice(), in job, in run.stdout.as_slice(), in pages);
+        let mut files = tree();
+        let made = assemble(in req, in job, in run.stdout.as_slice(), in pages, inout files);
+        if made.declined || !made.error.is_empty() {
+            return made;
+        }
+        return self::mount::publish(in "".as_bytes(), in req, in files);
     }
     if req.output.is_empty() {
         return run;

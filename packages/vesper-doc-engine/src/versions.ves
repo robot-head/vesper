@@ -1,39 +1,60 @@
 // Compare checked package interfaces using the same compatibility and
 // release policy as vesper semver. Never infer compatibility from prose,
 // body text, the list of searchable functions or a partial declaration set.
-use @vesper/ast::{Ast, none};
-use @vesper/check-collect::{decls_bytes_of, name_text};
-use @vesper/driver-front::interface::public_interface;
-use @vesper/driver-front::world::{interface_stream, world_of};
+use @vesper/ast::Ast;
+use @vesper/check-names-packages::Assembly;
+use @vesper/check-names-packages::state::push_sym;
+use @vesper/cli-commands::doc_store::interface_mif;
+use @vesper/driver-front::host::export_package_interface;
 use @vesper/semver::{compare, release};
 use @vesper/semver-core::{finish, json_release, new_enc, read_interface, version_error};
-use self::emit::put;
+use self::emit::{push_bytes, push_word, put, put_json_string};
+
+// Both the interface and the graph display the resolver's qualified
+// source names. Pairs use the driver's length-prefixed stream format.
+pub fn pairs(in assembly: Assembly) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    push_word(inout result, assembly.loader.qualified.len());
+    for i in 0..assembly.loader.qualified.len() {
+        if let Option::Some((key, value)) = assembly.loader.qualified.entry_at(i) {
+            let mut name = String::new();
+            push_sym(in assembly.loader, key, inout name);
+            push_bytes(inout result, in name.as_bytes());
+            name.clear();
+            push_sym(in assembly.loader, value, inout name);
+            push_bytes(inout result, in name.as_bytes());
+        }
+    }
+    result
+}
+
+pub fn publics(in assembly: Assembly) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    for id in assembly.loader.root_public.as_slice() {
+        let mut name = String::new();
+        push_sym(in assembly.loader, id, inout name);
+        result.extend(in name.as_bytes());
+        result.push(0);
+    }
+    result
+}
 
 pub fn export_api(
     inout api: ChunkSeq[u8],
     in source: Str,
     sink a: Ast,
-    count: u64,
+    in names: Slice[u8],
+    in aliases: Slice[u8],
     in package: Slice[u8],
+    capped: bool,
 ) -> bool {
-    // Root modules precede path dependencies in the assembly. Referenced
-    // dependency types remain in scope but are not exports of this package.
-    let first = api.len();
-    for i in 0..count {
-        api.extend(in name_text(in a, a.m_public.try_get(i).unwrap_or(none())).as_bytes());
-        api.push(0);
-    }
-    let bytes = match decls_bytes_of(in source, sink a) {
-        Option::Some(b) => b,
-        Option::None => {
-            api.truncate(first);
-            return false;
+    match export_package_interface(in source, sink a, in package, in names, in aliases, capped) {
+        Option::Some(bytes) => {
+            api = bytes;
+            true
         },
-    };
-    let w = world_of(sink bytes);
-    let input = interface_stream(in w, in package);
-    api = public_interface(in input.as_slice(), in api[first..api.len()]);
-    true
+        Option::None => false,
+    }
 }
 
 pub fn diff(
@@ -62,7 +83,14 @@ pub fn diff(
         let message = version_error(in r, in before, in after);
         error.extend(in message.as_slice());
     } else {
-        json_release(inout report, in q, in r);
+        let mut body = ChunkSeq::new[u8]();
+        json_release(inout body, in q, in r);
+        put(inout report, in "{\"old_mif\":");
+        put_json_string(inout report, in interface_mif(in old).as_bytes());
+        put(inout report, in ",\"new_mif\":");
+        put_json_string(inout report, in interface_mif(in new).as_bytes());
+        put(inout report, in ",");
+        report.extend(in body[1..body.len()]);
     }
     error
 }

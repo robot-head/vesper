@@ -1,17 +1,13 @@
 // Compile the Bridge wire declaration grammar before rendering anything.
 // A native integer needs its width's alignment, while an explicitly ordered
 // integer is a byte sequence. Gaps and tail padding must be declared.
-use @vesper/cli-commands::doc_json::{parse, field, elements, fields, text, value, number};
+use @vesper/ast::{Ast, TYPE_NAMED, is_wire_bytes, list_at, list_len, none, type_at};
 use @vesper-std/bytes::ascii::{CLOSE_BRACKET, DIGIT_NINE, DIGIT_ZERO, DOT, LOWER_U, NUL};
+use @vesper/check-collect::name_text;
+use @vesper/cli-commands::doc_json::{MISSING, elements, field, fields, number, parse, text, value};
 use @vesper/cli-commands::doc_store::bounded;
 use @vesper/doc::codex::MAX_OUTPUT_BYTES;
-use @vesper/doc::visual::{
-    CACHE_LINE_BYTES,
-    ENDIAN_BIG,
-    ENDIAN_LITTLE,
-    ENDIAN_NATIVE,
-    ENDIAN_ZERO_PAD,
-};
+use @vesper/doc::visual::{ENDIAN_BIG, ENDIAN_LITTLE, ENDIAN_NATIVE, ENDIAN_ZERO_PAD};
 use @vesper/proof-audit::strs::{
     Strs,
     byte,
@@ -23,8 +19,9 @@ use @vesper/proof-audit::strs::{
     same_str,
     strs_new,
 };
-use self::emit::{JSON_COMMA, put, put_json_string, put_number};
-use self::types::intern;
+use self::emit::{put, put_number};
+use self::layout::{Ruler, WIRE, append, diagram, slab, valid};
+use self::walk::{adt_node, field_node, variant_node};
 
 const LOWER_I: u8 = 105;
 const FORMAT: Str = "vesper-wire-layouts";
@@ -34,7 +31,6 @@ const MAX_RECORDS: u64 = 128;
 const MAX_FIELDS: u64 = 1024;
 const MAX_STEPS: u64 = 65536;
 const MAX_DEPTH: u64 = 128;
-const MAX_LINE: u64 = 65535;
 const MAX_WIDTH: u64 = 4294967295;
 const MAX_PATH: u64 = 4096;
 const HEADER_KEYS: u64 = 4;
@@ -47,6 +43,7 @@ const QUAD_BITS: u64 = 64;
 const DECIMAL: u64 = 10;
 const BYTES: Str = "bytes[";
 const PAD: Str = "pad[";
+const SOURCE_PAD: Str = "ZeroPad";
 const LE: Str = "le";
 const BE: Str = "be";
 
@@ -161,8 +158,7 @@ struct Walk {
     path: ChunkSeq[u64],
     field_path: ChunkSeq[u8],
     steps: u64,
-    spans: ChunkSeq[u8],
-    leaves: u64,
+    ruler: Ruler,
 }
 
 fn padding(inout layouts.{error}: Layouts, in label: Slice[u8], bytes: u64, align: u64) -> bool {
@@ -227,18 +223,12 @@ fn visit(in r: Registry, id: u64, base: u64, inout w: Walk, inout l: Layouts) ->
         if let Option::Some(nested) = f.nested {
             f = visit(in r, nested, offset, inout w, inout l)?;
         } else {
-            if offset / CACHE_LINE_BYTES > MAX_LINE || w.leaves >= MAX_FIELDS {
+            if w.ruler.names.len() +% w.field_path.len() > MAX_OUTPUT_BYTES
+                || w.ruler.fields.len() >= MAX_FIELDS
+            {
                 return Option::None;
             }
-            if w.leaves != 0 {
-                w.spans.push(JSON_COMMA);
-            }
-            w.leaves = w.leaves +% 1;
-            let symbol = intern(inout l.symbols, in w.field_path.as_slice());
-            self::types::span(inout w.spans, offset, f.width, f.endian, symbol);
-            if l.symbols.len() > MAX_OUTPUT_BYTES {
-                return Option::None;
-            }
+            append(inout w.ruler, in w.field_path.as_slice(), offset, f.width, f.endian);
         }
         if padding(inout l, in w.field_path.as_slice(), layout.width, f.alignment) {
             return Option::None;
@@ -260,6 +250,86 @@ fn visit(in r: Registry, id: u64, base: u64, inout w: Walk, inout l: Layouts) ->
     Option::Some(layout)
 }
 
+fn ruler(in r: Registry, id: u64, adt: u32, inout l: Layouts) -> Option[Ruler] {
+    let mut w = Walk {
+        path: ChunkSeq::new[u64](),
+        field_path: ChunkSeq::new[u8](),
+        steps: MAX_STEPS,
+        ruler: slab(adt, WIRE, 1, 0, 1),
+    };
+    let layout = visit(in r, id, 0, inout w, inout l)?;
+    w.ruler.bytes = layout.width;
+    w.ruler.alignment = layout.alignment;
+    if !valid(in w.ruler) {
+        return Option::None;
+    }
+    Option::Some(w.ruler)
+}
+
+fn registry() -> Registry {
+    Registry {
+        records: strs_new(),
+        offsets: ChunkSeq::new[u64](),
+        names: strs_new(),
+        types: ChunkSeq::new[Field](),
+    }
+}
+
+// Preserve the surface types. After wire lowering explicit byte order
+// becomes an ordinary scalar and both array forms become unit.
+fn source_field(in a: Ast, in records: Strs, ty: u32) -> Option[Field] {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED {
+        return Option::None;
+    }
+    let name = name_text(in a, node.a);
+    if !is_wire_bytes(in a, node.a) {
+        return field_type(in records, in name.as_bytes());
+    }
+    if list_len(in a, node.b) != 1 {
+        return Option::None;
+    }
+    let literal = type_at(in a, list_at(in a, node.b, 0));
+    if literal.kind != TYPE_NAMED || list_len(in a, literal.b) != 0 {
+        return Option::None;
+    }
+    let size = width(in name_text(in a, literal.a).as_bytes())?;
+    let endian = if same_str(in name.as_bytes(), in SOURCE_PAD) {
+        ENDIAN_ZERO_PAD
+    } else {
+        ENDIAN_NATIVE
+    };
+    Option::Some(Field { width: size, alignment: 1, endian, nested: MISSING })
+}
+
+pub fn source_layouts(in a: Ast, in adts: Slice[u32], inout maps: ChunkSeq[Ruler]) -> Option[bool] {
+    let mut r = registry();
+    let mut records = ChunkSeq::with_capacity[u32](adts.len());
+    for id in adts {
+        let n = adt_node(in a, id);
+        if n.wire {
+            records.push(id);
+            push(inout r.records, in name_text(in a, n.name).as_bytes());
+        }
+    }
+    for id in records.as_slice() {
+        r.offsets.push(count(in r.names));
+        let n = adt_node(in a, id);
+        let v = variant_node(in a, list_at(in a, n.variants, 0));
+        for j in 0..list_len(in a, v.fields) {
+            let f = field_node(in a, list_at(in a, v.fields, j));
+            push(inout r.names, in name_text(in a, f.name).as_bytes());
+            r.types.push(source_field(in a, in r.records, f.ty)?);
+        }
+    }
+    r.offsets.push(count(in r.names));
+    let mut l = empty();
+    for i in 0..records.len() {
+        maps.push(sink ruler(in r, i, records.try_get(i)?, inout l)?);
+    }
+    Option::Some(true)
+}
+
 fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
     let d = parse(in b, MAX_BYTES)?;
     let format = value(in d, in b, 0, in "format");
@@ -276,12 +346,7 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
     if decls.len() > MAX_RECORDS || roots.is_empty() || roots.len() > MAX_RECORDS {
         return Option::None;
     }
-    let mut r = Registry {
-        records: strs_new(),
-        offsets: ChunkSeq::new[u64](),
-        names: strs_new(),
-        types: ChunkSeq::new[Field](),
-    };
+    let mut r = registry();
     for i in 0..decls.len() {
         let id = decls.try_get(i)?;
         let name = value(in d, in b, id, in "name");
@@ -320,27 +385,9 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
     for i in 0..roots.len() {
         let name = text(in d, in b, roots.try_get(i)?);
         let id = index_of(in r.records, in name.as_slice())?;
-        let mut w = Walk {
-            path: ChunkSeq::new[u64](),
-            field_path: ChunkSeq::new[u8](),
-            steps: MAX_STEPS,
-            spans: ChunkSeq::new[u8](),
-            leaves: 0,
-        };
-        let layout = visit(in r, id, 0, inout w, inout l)?;
-        if i != 0 {
-            l.diagrams.push(JSON_COMMA);
-        }
-        put(inout l.diagrams, in "{\"name\":");
-        put_json_string(inout l.diagrams, in name.as_slice());
-        put(inout l.diagrams, in ",\"source\":\"wire\",\"bytes\":");
-        put_number(inout l.diagrams, layout.width);
-        put(inout l.diagrams, in ",\"alignment\":");
-        put_number(inout l.diagrams, layout.alignment);
-        put(inout l.diagrams, in ",\"spans\":[");
-        l.diagrams.extend(in w.spans.as_slice());
-        put(inout l.diagrams, in "]}");
-        if l.diagrams.len() > MAX_OUTPUT_BYTES {
+        let layout = ruler(in r, id, none(), inout l)?;
+        diagram(inout l.diagrams, inout l.symbols, in name.as_slice(), in layout);
+        if l.diagrams.len() > MAX_OUTPUT_BYTES || l.symbols.len() > MAX_OUTPUT_BYTES {
             return Option::None;
         }
     }

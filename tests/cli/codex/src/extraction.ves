@@ -1,0 +1,89 @@
+// A real extraction supplies source-bound evidence. Editing even a comment
+// detaches that evidence, and damaging the CAS object invalidates the link.
+use @vesper-std/bytes::views::find;
+use @vesper-std/fs::{IoError, kind_file, read_string, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use @vesper/json-doc::json::{Doc, field, item, items, root, str_is};
+use self::support::{Context, has, join, named, output, report, status, string};
+
+const SOURCE: Str = "tests/fixtures/lean_extract/structs.ves";
+const PROOFS: Str = "tests/fixtures/lean_extract/structs.proofs.lean";
+const ANCHOR: Str = "/// @proof(VesperProofs::Structs::main_value)\n";
+const FILE: Str = "checked.ves";
+const JSON: Str = "doc\tchecked.ves\t--json";
+const STORE: Str = ".vesper/store/objects/v1/artifact/blob";
+const GREEN: Str = "Verified (0 sorryAx)";
+
+fn badge(in d: Doc) -> u64 {
+    named(in d, field(in d, root(in d), in "badges"), in "item", in "main")
+}
+
+fn matches(in d: Doc) -> bool {
+    let row = badge(in d);
+    let models = field(in d, row, in "verified_models");
+    let m = item(in d, models, 0);
+    let evidence = item(in d, field(in d, row, in "evidence"), 0);
+    let certificate = item(in d, field(in d, row, in "certificates"), 0);
+    str_is(in d, field(in d, row, in "level"), in "proved".as_bytes())
+        && items(in d, models) == 1
+        && has(in string(in d, field(in d, m, in "Funs.lean")).as_str(), in "def «main»")
+        && has(in string(in d, field(in d, m, in "Specs.lean")).as_str(), in "theorem main_value")
+        && items(in d, field(in d, evidence, in "axioms")) == 0
+        && str_is(in d, field(in d, certificate, in "status"), in "linked".as_bytes())
+}
+
+fn damage(in cx: Context) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let root = join(in cx.scratch.as_str(), in STORE);
+    let entries = walk(in root.as_str());
+    for i in 0..entry_count(in entries) {
+        if entry_kind(in entries, i) == kind_file() {
+            let Option::Some(name) = entry_path(in entries, i) else {
+                return false;
+            };
+            write(in join(in root.as_str(), in name.as_str()).as_str(), in "damaged".as_bytes());
+            return true;
+        }
+    }
+    false
+}
+
+pub fn extraction(in cx: Context, in dir: Str, in lean: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let original = read_string(in join(in cx.repo.as_str(), in SOURCE).as_str());
+    let text = original.as_bytes();
+    let Option::Some(at) = find(in text, in "fn main(".as_bytes()) else {
+        return false;
+    };
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in text[0..at]);
+    source.extend(in ANCHOR.as_bytes());
+    source.extend(in text[at..text.len()]);
+    let path = join(in dir, in FILE);
+    write(in path.as_str(), in source.as_slice());
+    let mut args = String::new();
+    args.push_str(in "verify\tchecked.ves\t--extract\t--proofs\t");
+    args.push_str(in join(in cx.repo.as_str(), in PROOFS).as_str());
+    args.push_str(in "\t--theorem\tVesperProofs.Structs.main_value\t--lean\t");
+    args.push_str(in lean);
+    args.push_str(in "\t--timeout\t300\t--json");
+    if !status(in cx, in dir, in args.as_str(), true)
+        || !matches(in report(in cx, in dir, in JSON, true))
+    {
+        return false;
+    }
+    let html = output(in cx, in dir, in "doc\tchecked.ves", true);
+    if !has(in html.as_str(), in GREEN)
+        || !has(in html.as_str(), in "Kernel-audited axiom footprint")
+        || !has(in html.as_str(), in "theorem main_value")
+    {
+        return false;
+    }
+    let size = source.len();
+    source.extend(in "// A different revision.\n".as_bytes());
+    write(in path.as_str(), in source.as_slice());
+    let edited = report(in cx, in dir, in JSON, true);
+    write(in path.as_str(), in source[0..size]);
+    str_is(in edited, field(in edited, badge(in edited), in "level"), in "unverified".as_bytes())
+        && damage(in cx)
+        && status(in cx, in dir, in JSON, false)
+}

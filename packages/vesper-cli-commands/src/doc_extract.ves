@@ -1,0 +1,211 @@
+// A source digest locates candidate extraction receipts, never a verdict.
+// Each filename authenticates its contents against accidental corruption.
+// Rebuild the original verify-extract derivation from the audit and the
+// exact hashes, then read and rehash both objects before exposing evidence.
+use @vesper-std/bytes::ascii::NEWLINE;
+use @vesper-std/fs::{IoError, kind_file};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, list_dir_path};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper/proof-audit::audit::seq;
+use @vesper/proof-audit::strs::{Strs, count, get, push, put_str, same, same_str, set_of, strs_new};
+use @vesper/serde::index::tok;
+use @vesper/verify::extract::{Certificate, MODEL_ARTIFACT, MODEL_NAME, certificate_options};
+pub use @vesper/verify::extract::WITNESS_THEOREM;
+use self::{join, json_string, push_decimal};
+use self::doc_audit::{Audit, MAX_AUDIT, digest, parse_audit};
+use self::doc_json::{MISSING, elements, field, number, parse, text, value};
+use self::doc_store::{Downloads, absent, bounded, directory, extract_objects, link, safe};
+
+const INDEX: Str = "codex/v1/extracts";
+const SOURCE: Str = "source_blake3";
+const MODEL: Str = "lean_model_blake3";
+const PROOFS: Str = "proofs_blake3";
+const MAX_RECEIPTS: u64 = 16;
+const PAIR: u64 = 2;
+
+fn hash(in b: Slice[u8]) -> String {
+    let mut s = String::new();
+    digest_hex(blake3(in b), inout s);
+    s
+}
+
+fn option(in fields: Strs, in key: Str) -> ChunkSeq[u8] {
+    for i in 0..(count(in fields) / PAIR) {
+        let at = i *% PAIR;
+        if same_str(in get(in fields, at).as_slice(), in key) {
+            return get(in fields, at +% 1);
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+pub fn directory_for(in fields: Strs) -> ChunkSeq[u8] {
+    join(in INDEX.as_bytes(), in option(in fields, in SOURCE).as_slice(), false)
+}
+
+pub fn index(in cert: Certificate, in bundle: Slice[u8]) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    if cert.audit.is_empty()
+        || cert.audit.len() > MAX_AUDIT
+        || !digest(in option(in cert.options, in SOURCE).as_slice())
+    {
+        return b;
+    }
+    put_str(inout b, in "{\"bundle\":");
+    json_string(inout b, in bundle);
+    put_str(inout b, in ",\"source_blake3\":");
+    json_string(inout b, in option(in cert.options, in SOURCE).as_slice());
+    put_str(inout b, in ",\"lean_model_blake3\":");
+    json_string(inout b, in option(in cert.options, in MODEL).as_slice());
+    put_str(inout b, in ",\"proofs_blake3\":");
+    json_string(inout b, in option(in cert.options, in PROOFS).as_slice());
+    put_str(inout b, in ",\"model_bytes\":");
+    push_decimal(inout b, cert.model_bytes);
+    put_str(inout b, in ",\"proofs_bytes\":");
+    push_decimal(inout b, cert.proofs_bytes);
+    put_str(inout b, in ",\"audit\":");
+    b.extend(in cert.audit.as_slice());
+    put_str(inout b, in "}");
+    if b.len() > MAX_AUDIT {
+        b.clear();
+    }
+    b
+}
+
+pub struct Checked {
+    audit: Audit,
+    model: ChunkSeq[u8],
+    specs: ChunkSeq[u8],
+    links: ChunkSeq[u8],
+}
+
+fn check(
+    in store: Slice[u8],
+    in b: Slice[u8],
+    in source: Slice[u8],
+    bundle: bool,
+    inout files: Downloads,
+) -> Option[Checked] eff [Ffi[StdFs]] {
+    let d = parse(in b, MAX_AUDIT)?;
+    let audit = field(in d, in b, 0, in "audit");
+    if audit == MISSING || !same(in source, in value(in d, in b, 0, in SOURCE).as_slice()) {
+        return Option::None;
+    }
+    let token = tok(in d.tokens, audit);
+    let a = parse_audit(in b[token.start..token.end])?;
+    if !a.eligible
+        || !same_str(in a.module.as_slice(), in MODEL_NAME)
+        || count(in a.paths) != 1
+        || !same_str(in get(in a.paths, 0).as_slice(), in MODEL_ARTIFACT)
+    {
+        return Option::None;
+    }
+    let mut allowed = strs_new();
+    let policy = elements(in d, field(in d, in b, audit, in "allowed_axioms"))?;
+    for i in policy.as_slice() {
+        push(inout allowed, in text(in d, in b, i).as_slice());
+    }
+    let version = value(in d, in b, audit, in "lean_version");
+    let bundle = value(in d, in b, 0, in "bundle");
+    let model_hash = value(in d, in b, 0, in MODEL);
+    let proofs_hash = value(in d, in b, 0, in PROOFS);
+    let options = certificate_options(
+        in set_of(in allowed),
+        in model_hash.as_slice(),
+        in version.as_slice(),
+        in proofs_hash.as_slice(),
+        in source,
+        in set_of(in a.names),
+    );
+    let (lean, artifact) = extract_objects(
+        in store,
+        in bundle.as_slice(),
+        in options,
+        a.sizes.try_get(0)?,
+    )?;
+    let n = number(in d, in b, 0, in "model_bytes");
+    let m = number(in d, in b, 0, in "proofs_bytes");
+    if n == 0
+        || n > lean.len()
+        || m > lean.len() -% n
+        || !same(in hash(in lean[0..n]).as_bytes(), in model_hash.as_slice())
+        || String::from_utf8(in lean.as_slice()).is_none()
+    {
+        return Option::None;
+    }
+    if !proofs_hash.is_empty() {
+        let end = n +% 1 +% m;
+        if end >= lean.len()
+            || lean.try_get(n) != Option::Some(NEWLINE)
+            || lean.try_get(end) != Option::Some(NEWLINE)
+            || !same(in hash(in lean[(n +% 1)..end]).as_bytes(), in proofs_hash.as_slice())
+        {
+            return Option::None;
+        }
+    } else if m != 0 {
+        return Option::None;
+    }
+    let mut links = ChunkSeq::new[u8]();
+    if !link(in a, 0, in Option::Some(artifact), bundle, inout files, inout links) {
+        return Option::None;
+    }
+    Option::Some(Checked {
+        audit: a,
+        model: seq(in lean[0..n]),
+        specs: seq(in lean[n..lean.len()]),
+        links,
+    })
+}
+
+// No traversal of the object store and no choice of a "latest" proof.
+// Independent proof runs can contribute different anchors for one file.
+pub fn lookup(
+    in store: Slice[u8],
+    in source: Slice[u8],
+    bundle: bool,
+    inout files: Downloads,
+) -> Option[ChunkSeq[Checked]] eff [Ffi[StdFs]] {
+    let mut found = ChunkSeq::new[Checked]();
+    let key = hash(in source);
+    let rel = join(in INDEX.as_bytes(), in key.as_bytes(), false);
+    let dir = join(in store, in rel.as_slice(), false);
+    if absent(in dir.as_slice()) {
+        return Option::Some(found);
+    }
+    if !directory(in store, false)
+        || !safe(in store, in rel.as_slice(), false)
+        || !directory(in dir.as_slice(), false)
+    {
+        return Option::None;
+    }
+    let entries = handle Fail[IoError] in {
+        Option::Some(list_dir_path(in dir.as_slice()))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let rows = entries?;
+    if entry_count(in rows) > MAX_RECEIPTS {
+        return Option::None;
+    }
+    let mut remaining = MAX_AUDIT;
+    for i in 0..entry_count(in rows) {
+        let name = entry_path(in rows, i)?;
+        if entry_kind(in rows, i) != kind_file() || !digest(in name.as_bytes()) {
+            return Option::None;
+        }
+        let path = join(in dir.as_slice(), in name.as_bytes(), false);
+        let record = bounded(in path.as_slice(), remaining)?;
+        if hash(in record.as_slice()).as_str() != name.as_str() {
+            return Option::None;
+        }
+        let entry = check(in store, in record.as_slice(), in key.as_bytes(), bundle, inout files)?;
+        let used = record.len() +% entry.model.len() +% entry.specs.len();
+        if used > remaining {
+            return Option::None;
+        }
+        remaining = remaining -% used;
+        found.push(sink entry);
+    }
+    Option::Some(found)
+}
