@@ -140,13 +140,7 @@ After a successful scalar or void call the interpreter keeps the empty local and
 
 `wasm_filter_text` encodes the ring's WAT subset as a binary module without debug names. Both registration APIs accept the original UTF-8 text directly. They run the same binary validation, linking and startup checks for either encoding. The reader supports a memory import, integer parameters, results and locals, integer globals with constant initializers, inline function exports and a start declaration. It accepts flat and folded arithmetic, comparisons, memory operations, folded blocks, loops and conditionals, numeric and named labels, and the vector load, store, constant and addition used by the two-lane increment filter.
 
-Text and binary inputs each have a 1 MiB limit. Text supports up to 128 functions, 256 globals and 256 combined locals and parameters per function. Identifier length is limited to 256 bytes and expression depth to 64. Unsupported instructions and fields, including function calls and tables, return `UNSUPPORTED_WAT`. Malformed structure, invalid numbers and bad references return `INVALID`. A filter may import `nexus.private` as memory 0 and `nexus.ring` as memory 1. The text path does not handle components or general WAT.
-
-## Broker stream filters
-
-`compile_stream_filter` validates a binary or supported WAT filter once. `instantiate_with_fuel` takes its prepared storage for one invocation and `destroy_instance` returns it for reuse. `call_transform_zc` lends a read-only input slice as memory 0 and a writable output slice as memory 1. The 24-byte grant occupies the end of the output image. The caller supplies page-sized images and a tenant identity. The filter receives no host imports beyond these two memories. A call accounts for fuel, validates the returned length and reclaims guest-held resources on destruction, including after a trap. `apply_tenant_wasm_udf` records invocation, trap and fuel metrics. The native allocation acceptance test checks warmed calls against a fixed allocation count.
-
-The Wasmtime host in `@vesper/nexus-wasmtime` assigns each tenant its own ring memory and linker. It checks a fixed memory address before using a ring and reads a leased slot through a bounded view. Its Pulse worker yields at epoch ticks, enforces fuel, and reclaims resources when an instance is destroyed.
+Text and binary inputs each have a 1 MiB limit. Text supports up to 128 functions, 256 globals and 256 combined locals and parameters per function. Identifier length is limited to 256 bytes and expression depth to 64. Unsupported instructions and fields, including function calls and tables, return `UNSUPPORTED_WAT`. Malformed structure, invalid numbers and bad references return `INVALID`. A private memory fails with `LINK_ERROR`. The text path does not handle components or general WAT.
 
 ## WIT resource table
 
@@ -160,7 +154,7 @@ For typed storage, construct `resource_table[T]` with the same issuer, capacity 
 
 `begin_borrow` and `end_borrow` track outstanding lends. `transfer_own` advances the generation while the value stays in place. `drop_own` moves the value out. A failed drop preserves the value and returns its owner. `reclaim_tenant` moves out every value of the departing tenant in slot order. Call `forget` on each remaining stale obligation. The table releases its internal sequences and any remaining values when it goes out of scope.
 
-Use `lower` when handing ownership to a guest. `lift` consumes the guest-held state after checking its tenant and generation, so a copied integer cannot lift the same owner twice. The table rejects a host drop while the guest holds the resource. `WitResourceTable[Res]` and `WitOwn[Res]` provide typed linear owners. Run the Nexus ownership tests to check these transitions.
+Use `lower` when handing ownership to a guest. The host must remove the guest's handle from its table when lifting it back. The `lift` check verifies the tenant and generation but cannot prevent a second lift of a copied integer. Run `vesper test packages/vesper-nexus` to run the ownership tests.
 
 The replay in `tests/executable/nexus-kernels` checks 128,000 operations against an independent live-handle map. It also replays 4,850 table operations with recorded answers, under a small generation ceiling to exercise retirement, and `aspect ci check-nexus-lean-models` runs the same operations through the executable Lean model. The separate blob component allocator continues to support caller-provided slices.
 

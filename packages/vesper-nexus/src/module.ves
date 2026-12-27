@@ -169,11 +169,8 @@ const MAX_PAGES: u64 = 65536;
 const MAX_WIDE_PAGES: u64 = 0x1_0000_0000_0000;
 const HAS_MAXIMUM: u8 = 1;
 const WIDE_INDEX: u8 = 4;
-pub const RING_MODULE: Str = "nexus";
-pub const RING_MEMORY: Str = "ring";
-pub const PRIVATE_MEMORY: Str = "private";
-pub const PRIVATE_PAGES: u64 = 1;
-pub const BATCH_MEMORY: u64 = 1;
+const RING_MODULE: Str = "nexus";
+const RING_MEMORY: Str = "ring";
 
 // A core instantiation argument exposes only the exports of the
 // instance passed under that name. Each range indexes the flat link list.
@@ -1696,7 +1693,6 @@ pub fn read_linked(
     let mut imported_table = false;
     let mut element_trap = false;
     let mut imported_memory = false;
-    let mut needs_batch = false;
     let mut segments = ChunkSeq::new[Segment]();
     let mut passive_bytes = ChunkSeq::new[u8]();
     let mut counted = false;
@@ -1946,18 +1942,6 @@ pub fn read_linked(
                 } else if kind == MEMORY_IMPORT {
                     shared_memory = same(in bytes, module, namespace);
                     let guest_memory = storage.attaching || storage.memories.len() > 0;
-                    // A filter can request private scratch at memory 0 and
-                    // the host's fixed batch image at memory 1. Only this
-                    // ordered pair admits a second unlinked memory import.
-                    let broker = !checking
-                        && !guest_memory
-                        && provider.len() == 0
-                        && scopes.len() == 0
-                        && namespace.pos == namespace.end
-                        && named(in bytes, module, in RING_MODULE);
-                    let scratch = broker && !memory && named(in bytes, field, in PRIVATE_MEMORY);
-                    let batch = broker && named(in bytes, field, in RING_MEMORY);
-                    let secondary = needs_batch && batch;
                     let mut slot: u64 = 0;
                     let linked = if checking {
                         true
@@ -1981,11 +1965,12 @@ pub fn read_linked(
                     } else if shared_memory {
                         find(in bytes, in links, field) == SHARED_MEMORY
                     } else {
-                        scratch || batch
+                        namespace.pos == namespace.end
+                            && named(in bytes, module, in RING_MODULE)
+                            && named(in bytes, field, in RING_MEMORY)
                     };
                     require(
-                        images.len() < MAX_MEMORIES
-                            && (!memory || checking || storage.attaching || secondary)
+                        images.len() < MAX_MEMORIES && (!memory || checking || storage.attaching)
                     );
                     if !linked {
                         return Fail::raise(LINK_ERROR);
@@ -1993,11 +1978,7 @@ pub fn read_linked(
                     let requested = memory_type(
                         in bytes,
                         inout section,
-                        if scratch {
-                            PRIVATE_PAGES *% PAGE_BYTES
-                        } else {
-                            memory_size
-                        },
+                        memory_size,
                         true,
                         checking || guest_memory,
                     );
@@ -2006,19 +1987,7 @@ pub fn read_linked(
                     }
                     let mut actual = requested;
                     let mut base: Option[u64] = Option::None;
-                    if scratch {
-                        // Install this image in the instance's private bank.
-                        // Neither imported memory may grow beyond its backing.
-                        base = Option::Some(0);
-                        actual.limit = actual.initial;
-                        actual.bounded = true;
-                        needs_batch = true;
-                    } else if secondary {
-                        slot = BATCH_MEMORY;
-                        actual.limit = actual.initial;
-                        actual.bounded = true;
-                        needs_batch = false;
-                    } else if guest_memory {
+                    if guest_memory {
                         // A consumer's minimum may be smaller and its maximum
                         // larger. Execution uses the supplied memory's limits.
                         actual = Limits {
@@ -2045,8 +2014,7 @@ pub fn read_linked(
                             return Fail::raise(LINK_ERROR);
                         }
                     }
-                    // Storage.visible describes the caller-owned slice.
-                    if !memory || secondary {
+                    if !memory {
                         limits = actual;
                     }
                     images.push(Image { slot, base, limits: actual });
@@ -2376,9 +2344,6 @@ pub fn read_linked(
             return Fail::raise(INVALID);
         }
         require(section.pos == section.end);
-    }
-    if needs_batch {
-        return Fail::raise(LINK_ERROR);
     }
     require(functions.len() == declarations.len());
     require(!counted || data_count == segments.len());
