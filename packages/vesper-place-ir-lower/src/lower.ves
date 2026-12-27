@@ -14,6 +14,7 @@
 // vector and `Box` operations. Closures and handlers nest functions
 // (`add_nested`), lowered after the world's.
 
+use @vesper/check-core-typing::regions::type_contains_capability;
 use @vesper/check-core-typing::relations::unresolved;
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/check-data::names::{
@@ -6175,7 +6176,7 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
     // explicit arguments. Each record borrows its outer binding, including
     // when a specialized helper is the only mention of the region.
     let captured = if l.native_word_regions {
-        capture_region_records(inout l, body_ex)
+        capture_region_records(inout l, body_ex, effects)
     } else {
         0
     };
@@ -6374,59 +6375,78 @@ fn call_written_roots(inout l: L, ex: Ex, inout r#out: ChunkSeq[u32]) {
 }
 
 // Whether pattern `pattern_id` binds the name `name`.
-fn pattern_binds(in l: L, pattern_id: u64, name: u32) -> bool {
+pub fn pattern_binds(in l: L, pattern_id: u64, name: u32) -> bool {
     let mut state = free_names_new();
     free_pattern(in l.ast, inout state, pattern_id);
     u32_at(in state.bound, w(name)) != 0
 }
 
-// Whether a binder of the closure body (a block `let`, a match arm, a `for`
-// pattern or a nested closure parameter) that spells `name` is in scope at
-// source offset `at`. A write there is to that local, not to a captured name
-// of the same spelling; a write outside the local's scope still is one.
-pub fn shadowed_at(in l: L, in nodes: ChunkSeq[u64], name: u32, at: u64) -> bool {
-    for i in 0..nodes.len() {
-        let node = l.ast.ex(u64_at(in nodes, i));
-        if node.kind == X_BLOCK {
-            for j in 0..node.n {
-                let item_at = add(node.a, j *% BLOCK_STATEMENT_WORDS);
-                if l.ast.x(item_at) == BLOCK_LET {
-                    let pattern_id = l.ast.x(add(item_at, BLOCK_STATEMENT_PATTERN_OFFSET));
-                    // The binding is in scope after its initializer.
-                    let value_id = l.ast.x(add(item_at, BLOCK_STATEMENT_VALUE_OFFSET));
-                    let scope_start = if value_id == NONE64 {
-                        l.ast.pt(pattern_id).s0
-                    } else {
-                        l.ast.ex(value_id).s1
-                    };
-                    if scope_start <= at && at < node.s1 && pattern_binds(in l, pattern_id, name) {
-                        return true;
-                    }
-                }
-            }
-        } else if node.kind == X_MATCH {
-            for j in 0..node.n {
-                if l.ast.first_match_row(node, j) {
-                    let pattern_id = l.ast.match_pattern(node, j);
-                    let body = l.ast.ex(l.ast.match_body(node, j));
-                    if l.ast.pt(pattern_id).s0 <= at
-                        && at < body.s1
-                        && pattern_binds(in l, pattern_id, name)
-                    {
-                        return true;
-                    }
-                }
-            }
-        } else if node.kind == X_FOR {
-            if l.ast.ex(node.c).s0 <= at && at < node.s1 && pattern_binds(in l, node.a, name) {
-                return true;
-            }
-        } else if node.kind == X_CLOSURE && node.s0 <= at && at < node.s1 {
-            for j in 0..node.n {
-                if l.ast.param(add(node.b, j)).name == name {
+// Whether this block, pattern, or parameter list binds `name` at `at`.
+// A write inside the binding's scope updates the local. A write outside
+// it can still update a capture.
+pub fn binds_at(in l: L, node: Ex, name: u32, at: u64) -> bool {
+    if node.kind == X_BLOCK {
+        for j in 0..node.n {
+            let item_at = add(node.a, j *% BLOCK_STATEMENT_WORDS);
+            if l.ast.x(item_at) == BLOCK_LET {
+                let pattern_id = l.ast.x(add(item_at, BLOCK_STATEMENT_PATTERN_OFFSET));
+                // The binding is in scope after its initializer.
+                let value_id = l.ast.x(add(item_at, BLOCK_STATEMENT_VALUE_OFFSET));
+                let scope_start = if value_id == NONE64 {
+                    l.ast.pt(pattern_id).s0
+                } else {
+                    l.ast.ex(value_id).s1
+                };
+                if scope_start <= at && at < node.s1 && pattern_binds(in l, pattern_id, name) {
                     return true;
                 }
             }
+        }
+    } else if node.kind == X_MATCH {
+        for j in 0..node.n {
+            if l.ast.first_match_row(node, j) {
+                let pattern_id = l.ast.match_pattern(node, j);
+                let body = l.ast.ex(l.ast.match_body(node, j));
+                if l.ast.pt(pattern_id).s0 <= at
+                    && at < body.s1
+                    && pattern_binds(in l, pattern_id, name)
+                {
+                    return true;
+                }
+            }
+        }
+    } else if node.kind == X_FOR {
+        if l.ast.ex(node.c).s0 <= at && at < node.s1 && pattern_binds(in l, node.a, name) {
+            return true;
+        }
+    } else if node.kind == X_HANDLE && node.s0 <= at && at < node.s1 {
+        let h = l.ast.handler(node.a);
+        for j in 0..inc(h.op_count) {
+            let clause = l.ast.clause(add(h.return_clause, j));
+            let body = l.ast.ex(clause.body);
+            if body.s0 <= at && at < body.s1 {
+                for k in 0..clause.pattern_count {
+                    let pat = l.ast.x(add(clause.pattern_start, k));
+                    if pattern_binds(in l, pat, name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    } else if node.kind == X_CLOSURE && node.s0 <= at && at < node.s1 {
+        for j in 0..node.n {
+            if l.ast.param(add(node.b, j)).name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn shadowed_at(in l: L, in nodes: ChunkSeq[u64], name: u32, at: u64) -> bool {
+    for i in 0..nodes.len() {
+        if binds_at(in l, l.ast.ex(u64_at(in nodes, i)), name, at) {
+            return true;
         }
     }
     false
@@ -7195,15 +7215,10 @@ fn handler_term(
     {
         return NONE64;
     }
-    let row_id = if index < l.native_effect_row_limit {
-        f.effects
-    } else {
-        let effects = l.ctx.types.node(f.effects);
-        if effects.kind != TyKind::Row {
-            return NONE64;
-        }
-        effects.r2
-    };
+    let row_id = function_effect_row(in l, index);
+    if row_id == NONE32 {
+        return NONE64;
+    }
     let row = l.ctx.types.row(row_id);
     if row.tail != 0 || row.n > 1 || f.cap_count != w(row.n) {
         return NONE64;
@@ -9677,6 +9692,21 @@ fn region_record(in l: L, region_cap: u32) -> u32 {
     NONE32
 }
 
+// Stage 2's source functions hold a row id. The standalone checker and
+// nested graphs hold the type of a row. Their numeric ids can overlap.
+pub fn function_effect_row(in l: L, index: u64) -> u32 {
+    let effects = l.ast.function(index).effects;
+    if index < l.native_effect_row_limit {
+        return effects;
+    }
+    let node = l.ctx.types.node(effects);
+    if node.kind == TyKind::Row {
+        node.r2
+    } else {
+        NONE32
+    }
+}
+
 // The instantiated labels select records, not source-order arguments.
 // Every specialization uses the same order for the private parameter
 // suffix and the actual operands. A borrowed record is never closed here.
@@ -9816,13 +9846,18 @@ fn nested_uses_region(in l: L, body: Ex, row: WordRegion) -> bool {
     false
 }
 
-fn capture_region_records(inout l: L, body: Ex) -> u64 {
+fn capture_region_records(inout l: L, body: Ex, effects: u32) -> u64 {
     let mut count: u64 = 0;
     for i in 0..l.word_regions.len() {
         let Some(row) = l.word_regions.try_get(i) else {
             continue;
         };
-        if !nested_uses_region(in l, body, row) {
+        // Calling another closure can be the only use of a region.
+        // Its checked effect carries the brand even when no source
+        // label occurs in the body.
+        if !(effects != NONE32 && type_contains_capability(in l.ctx.types, effects, row.identity))
+            && !nested_uses_region(in l, body, row)
+        {
             continue;
         }
         if row.record == NONE32 {

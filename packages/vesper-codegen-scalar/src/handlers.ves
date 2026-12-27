@@ -3161,6 +3161,17 @@ fn static_function_scan(
     inc(root)
 }
 
+// The instruction defining a single immutable binding. Writes and
+// conflicting definitions prevent a static resolution in every graph.
+fn bound_definition(in scan: FnScan, in program: Program, fi: u64, slot: u64) -> u64 {
+    let f = program.function(fi);
+    let value = scan_bound_once(in scan, in program, f, fi, slot);
+    if value == NONE64 {
+        return NONE64;
+    }
+    scan_def_index(in scan, in program, f, fi, value)
+}
+
 // A handler sees the enclosing bindings through its alias table. In
 // particular, a closure holding a region may be called in the body or
 // in a clause. Both the site count and the emitted plans must resolve
@@ -3177,7 +3188,6 @@ fn handler_env(
     i: InstRow,
 ) -> ChunkSeq[u64] {
     let mut inner = ChunkSeq::new[u64]();
-    let f = program.function(fi);
     let aliases = add(i.a, HANDLE_ALIASES);
     for k in 0..program.op(aliases) {
         let at = add(inc(aliases), k *% PAIR_WORDS);
@@ -3193,11 +3203,7 @@ fn handler_env(
             }
             continue;
         }
-        let v = scan_bound_once(in scan, in program, f, fi, outer);
-        if v == NONE64 {
-            continue;
-        }
-        let def = scan_def_index(in scan, in program, f, fi, v);
+        let def = bound_definition(in scan, in program, fi, outer);
         if def == NONE64 {
             continue;
         }
@@ -3207,6 +3213,7 @@ fn handler_env(
         {
             continue;
         }
+        let v = widen_u64(source.dest);
         let target = static_function_scan(in program, in inline, in fns, in scan, fi, in env, v);
         if target != 0 {
             inner.push(local);
@@ -3478,6 +3485,91 @@ pub fn indirect_targets(
     indirect_targets_scan(in program, in inline, in fns, in empty, fi, in env, x)
 }
 
+// A closure carries the alias table in force where it was created. Two
+// closures in the same block can thus capture different slots for the
+// same source name, even if the calls are both in a later handler.
+pub fn capture_slot(in program: Program, literal: InstRow, name: u64, fallback: u64) -> u64 {
+    let aliases = inc(literal.a);
+    let mut k = program.op(aliases);
+    while k > 0 {
+        k = k -% 1;
+        let at = add(inc(aliases), k *% PAIR_WORDS);
+        if program.op(at) == name {
+            return program.op(inc(at));
+        }
+    }
+    fallback
+}
+
+fn literal_owner(in program: Program, at: u64) -> u64 {
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        if f.bc != 0 && program.block(f.b0).i0 <= at {
+            let last = program.block(add(f.b0, f.bc -% 1));
+            if at < add(last.i0, last.ic) {
+                return fi;
+            }
+        }
+    }
+    NO_GRAPH
+}
+
+fn literal_captures(
+    in program: Program,
+    in names: Names,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    fi: u64,
+    in env: ChunkSeq[u64],
+    at: u64,
+) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let literal = program.inst(at);
+    if literal.op != Op::Closure {
+        return found;
+    }
+    let g = closure_graph_of(in program, in names, at);
+    if g == NO_GRAPH || g >= program.fn_count() {
+        return found;
+    }
+    let captured = closure_captured_in(in inline, program.function(g).name);
+    if captured == NONE64 || captured == 0 {
+        return found;
+    }
+    let owner = if fi == NO_GRAPH {
+        literal_owner(in program, at)
+    } else {
+        fi
+    };
+    if owner == NO_GRAPH {
+        return found;
+    }
+    for k in 0..captured {
+        let name = graph_param_name(in program, program.function(g), k);
+        let slot = capture_slot(in program, literal, name, name);
+        let bound = if env_binds(in env, slot) {
+            env_lookup(in env, slot)
+        } else {
+            let def = bound_definition(in scan, in program, owner, slot);
+            if def == NONE64 {
+                continue;
+            }
+            let source = program.inst(def);
+            if source.op != Op::Closure && source.op != Op::Read {
+                continue;
+            }
+            let v = widen_u64(source.dest);
+            static_function_scan(in program, in inline, in fns, in scan, owner, in env, v)
+        };
+        if bound != 0 {
+            found.push(name);
+            found.push(bound);
+        }
+    }
+    found
+}
+
 fn static_captures_scan(
     in program: Program,
     in names: Names,
@@ -3496,23 +3588,16 @@ fn static_captures_scan(
     }
     let i = program.inst(def_at);
     if i.op == Op::Closure {
-        let g = closure_graph_of(in program, in names, def_at);
-        if g == NO_GRAPH || g >= program.fn_count() {
-            return found;
-        }
-        let captured = closure_captured_in(in inline, program.function(g).name);
-        if captured == NONE64 {
-            return found;
-        }
-        for k in 0..captured {
-            let name = graph_param_name(in program, program.function(g), k);
-            let bound = env_lookup(in env, name);
-            if bound != 0 {
-                found.push(name);
-                found.push(bound);
-            }
-        }
-        return found;
+        return literal_captures(
+            in program,
+            in names,
+            in inline,
+            in fns,
+            in scan,
+            fi,
+            in env,
+            def_at,
+        );
     }
     if i.op == Op::Call {
         let callee = inline_callee_in(in inline, n32(program.op(i.a)));
@@ -3548,7 +3633,22 @@ fn static_captures_scan(
         return found;
     }
     let root = program.op(i.a);
-    if env_lookup(in env, root) != 0 {
+    if env_binds(in env, root) {
+        let target = env_lookup(in env, root);
+        if target >= CLOSURE_TARGET {
+            // The call is in another graph. Only the creator's fixed
+            // bindings apply. The caller's slots belong to a new scope.
+            return literal_captures(
+                in program,
+                in names,
+                in inline,
+                in fns,
+                in scan,
+                NO_GRAPH,
+                in found,
+                target -% inc(CLOSURE_TARGET),
+            );
+        }
         return found;
     }
     let once = scan_bound_once(in scan, in program, f, fi, root);
@@ -3568,9 +3668,9 @@ fn static_captures_scan(
 }
 
 // The function values the captures of the closure `v` of graph `fi` statically
-// is bind (`native::StaticTarget::captures`): the pairs of `env` that name one
-// of the closure graph's captured parameters, empty for any other value. The
-// closure's creator is not followed past one function-value parameter.
+// is bind (`native::StaticTarget::captures`). A captured parameter can be a
+// function in `env` or a local bound once to a known function in the
+// closure's defining graph.
 pub fn static_captures_in(
     in program: Program,
     in names: Names,
