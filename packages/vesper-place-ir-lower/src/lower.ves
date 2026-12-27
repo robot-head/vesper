@@ -84,12 +84,13 @@ use @vesper/place-ir::tiled::{
     TILED_RT_COLD_STORE,
     TILED_RT_HOT_LOAD,
     TILED_RT_HOT_STORE,
-    TILED_RT_LANE_LOAD,
     TILED_RT_LEN,
     TILED_RT_NEW,
     TILED_RT_PUSH_BEGIN,
     TILED_RT_REGION_CLOSE,
     TILED_RT_REGION_OPEN,
+    TILED_RT_ROWS_LEFT,
+    TILED_RT_TILE_COL_PTR,
     TILED_RT_TILE_COUNT,
     tiled_runtime_name,
 };
@@ -140,6 +141,7 @@ use self::ops::{
     SeqRes,
     TiledRes,
     VecRes,
+    active_mask_label,
     elem_from_type,
     has_stream_dispatch,
     is_region_seq,
@@ -155,7 +157,6 @@ use self::ops::{
     stream_object,
     tiled_new_adt,
     tiled_seq_adt,
-    vector_from_label,
     vector_method,
 };
 use self::scalar_abort::{
@@ -3923,8 +3924,21 @@ fn native_tiled_call(
         },
         TiledNativeOp::NativeLoadTileVec => {
             match tiled_column(in layout, tiled_res.receiver_proj) {
+                Option::Some(column) => {
+                    // The runtime checks the tile once. The emitter reads
+                    // contiguous SIMD chunks into the result's own slot.
+                    let mut values = tiled_operands(inout l, seq);
+                    values.push(first);
+                    values.push(tiled_word(inout l, ex, column.offset));
+                    tiled_runtime(inout l, ex, TILED_RT_TILE_COL_PTR, sink values, result)
+                },
+                Option::None => tiled_unit(inout l, ex),
+            }
+        },
+        TiledNativeOp::NativeActiveMask => {
+            match tiled_column(in layout, tiled_res.receiver_proj) {
                 Option::Some(column) =>
-                    tiled_lane_vector(inout l, ex, column, seq, first, layout.width),
+                    tiled_active_mask(inout l, ex, column, seq, first, layout.width),
                 Option::None => tiled_unit(inout l, ex),
             }
         },
@@ -3965,9 +3979,11 @@ fn tiled_column(in layout: TiledLayout, name: u32) -> Option[TiledColumn] {
     Option::None
 }
 
-// `load_tile_vec`: the lanes of tile `tile` of a hot column, each loaded by a
-// runtime call, as a vector. A `bool` column loads as bytes.
-fn tiled_lane_vector(
+const ACTIVE_MASK_OPERANDS: u64 = 2;
+
+// Mask::active(0, len - tile * width) clamps to the column's lane count.
+// Checking the tile first makes the subtraction and multiplication safe.
+fn tiled_active_mask(
     inout l: L,
     ex: Ex,
     column: TiledColumn,
@@ -3980,25 +3996,19 @@ fn tiled_lane_vector(
     } else {
         column.ty
     };
-    let mut lanes = take_vector[u32](inout l.ctx.types.work.ids);
-    for lane in 0..width {
-        let mut values = tiled_operands(inout l, seq);
-        values.push(tile);
-        values.push(tiled_word(inout l, ex, column.offset));
-        values.push(tiled_word(inout l, ex, column.size));
-        values.push(tiled_word(inout l, ex, lane));
-        lanes.push(tiled_runtime(inout l, ex, TILED_RT_LANE_LOAD, sink values, lane_ty));
-    }
+    let mut values = tiled_operands(inout l, seq);
+    values.push(tile);
+    let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    let left = tiled_runtime(inout l, ex, TILED_RT_ROWS_LEFT, sink values, u64_ty);
+    let start = tiled_word(inout l, ex, 0);
     let elem = elem_from_type(in l.ctx, lane_ty);
-    let label = vector_from_label(inout l.ctx.names, elem, width);
+    let label = active_mask_label(inout l.ctx.names, elem, width);
     let pool_id = pool_entry(inout l, PoolKind::MakeVector, label);
     let ops_start = l.operands.len();
     put(inout l, pool_id, Tag::Pool);
-    put(inout l, lanes.len(), Tag::Raw);
-    for i in 0..lanes.len() {
-        put(inout l, w(u32_at(in lanes, i)), Tag::Value);
-    }
-    return_vector[u32](inout l.ctx.types.work.ids, sink lanes);
+    put(inout l, ACTIVE_MASK_OPERANDS, Tag::Raw);
+    put(inout l, w(start), Tag::Value);
+    put(inout l, w(left), Tag::Value);
     emit(inout l, Op::Vector, ops_start, ex.s0, ex.s1)
 }
 

@@ -52,7 +52,7 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{World, narrow_element_bytes};
+use @vesper/check-data::world::{World, narrow_element_bytes, vector_words};
 use @vesper/check-layout::{FN_FIELD_WORDS, L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
@@ -68,9 +68,21 @@ use @vesper/codegen-seq::{
     SHAPE_TEXT,
 };
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
-use @vesper/place-ir::box_slots::{BOX_IN_CALLER, BoxCredit, box_credit};
+use @vesper/place-ir::box_slots::{
+    BOX_DESTINATION,
+    BOX_IN_CALLER,
+    BoxCredit,
+    INST_BOX_JOIN,
+    RUNTIME_CALLER,
+    box_credit,
+};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, RANGE_BODY_WORDS, Tag, Term};
-use @vesper/place-ir::tiled::{TILED_RT_NAMES, tiled_runtime_name};
+use @vesper/place-ir::tiled::{
+    NODE_TILED,
+    TILED_RT_NAMES,
+    TILED_RT_TILE_COL_PTR,
+    tiled_runtime_name,
+};
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 use super::{
     APPEND_BUFFER_FORGET,
@@ -371,6 +383,7 @@ pub const FIELDS_SLOT: u64 = 524288;
 // data words) and its drop tree: the one `NODE_STR` word.
 pub const STRING_HEADER_BYTES: u64 = 24;
 pub const STRING_SLOT_TREE_WORDS: u64 = 1;
+const TILED_SLOT_TREE_WORDS: u64 = 1;
 // Where a local's kind word carries its name's symbol (above the flags): the
 // emitter finds the local a preheader view names by it (`PREHEADER_NAMED`),
 // since the rewritten graph this plan lists its locals of has locals the
@@ -851,10 +864,6 @@ const RUNTIME_BOX: u64 = 8;
 // The body is a tail-modulo-cons loop (§4.4, #8208): the emitter's
 // `RUNTIME_TMC`.
 const RUNTIME_TMC: u64 = 32;
-const RUNTIME_CALLER: u64 = 64;
-// An existing Box pointer supplied to a constructor or direct call.
-const BOX_DESTINATION: u64 = 281474976710656;
-const INST_BOX_JOIN: u64 = 177;
 // Whether the planner marks tail-modulo-cons steps. Off until a native
 // probe builds a million-deep list in constant stack.
 const TMC_ENABLED: bool = true;
@@ -929,7 +938,6 @@ const SHIFT_WRAPPING: u64 = 2;
 
 // A raise descriptor's absence, and the tag word of a product (no tag).
 pub const NO_RAISE: u64 = 18446744073709551615;
-// Whether a layout kind is an enum's, tagged or packed.
 // Whether the type `t` is a `TiledSeq`, whose value is the handle `tiled_seq`
 // names.
 fn is_tiled_handle(inout types: Types, tiled_seq: u32, t: u32) -> bool {
@@ -941,6 +949,7 @@ fn is_tiled_handle(inout types: Types, tiled_seq: u32, t: u32) -> bool {
     n.kind == TyKind::Named && n.name == tiled_seq
 }
 
+// Whether a layout kind is an enum's, tagged or packed.
 fn enum_kind(kind: u8) -> bool {
     kind == L_ENUM || kind == L_NICHE || kind == L_SENTINEL
 }
@@ -2482,7 +2491,23 @@ impl Gen {
             }
         }
         extra.push(widen_u64(function));
-        extra.push(self.body_lane(i.ty));
+        if function == TILED_RT_TILE_COL_PTR {
+            // The ABI carries a vector by address. Copy the whole lane
+            // payload, not just the word that holds this address.
+            let size = WORD_BYTES
+                *% widen_u64(vector_words(
+                    in self.ctx.types,
+                    in self.ctx.names,
+                    self.ctx.world.k,
+                    i.ty,
+                ));
+            if size == 0 || size % VECTOR_CHUNK_BYTES != 0 {
+                return false;
+            }
+            extra.push(READ_VECTOR_COPY +% size);
+        } else {
+            extra.push(self.body_lane(i.ty));
+        }
         true
     }
 
@@ -6909,8 +6934,8 @@ impl Gen {
                 let mut tree_size: u64 = 0;
                 let planned = if self.body_seq_type(owned_ty) {
                     self.body_seq_slot_tree(owned_ty, inout drop_tree)
-                } else if self.body_string_type(owned_ty) {
-                    // An owned `String` field frees its buffer (`NODE_STR`).
+                } else if self.body_string_type(owned_ty) || self.body_tiled_type(owned_ty) {
+                    // Release the owned field before replacing it.
                     self.body_drop_tree(owned_ty, inout drop_tree)
                 } else {
                     self.body_fields_tree(owned_ty, inout drop_tree, inout tree_size)
@@ -7116,7 +7141,7 @@ impl Gen {
             // compiler's object, so the walk keeps the write.
             let owned_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
             let freed_below = self.body_inout_root(in h, widen_u64(n32(place)))
-                && self.body_seq_type(owned_ty);
+                && (self.body_seq_type(owned_ty) || self.body_tiled_type(owned_ty));
             if !freed_below
                 && self.body_drop_bit(place) == 0
                 && type_needs_drop(inout self.ctx, owned_ty)
@@ -7134,19 +7159,20 @@ impl Gen {
             // holds one. Elements that own something are dropped before it.
             let mut free_old = WRITE_KEEP_OLD;
             let mut drop_tree = self.take_words();
-            let held_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
-            if self.body_inout_root(in h, widen_u64(n32(place)))
-                && self.body_seq_type(held_ty)
-                && (!self.enums.has_temporaries() || self.body_replaced(i))
-            {
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(held_ty, 0));
-                if !self.body_owns_memory(elem) {
-                    free_old = WRITE_FREE_OLD;
-                } else if self.body_seq_slot_tree(held_ty, inout drop_tree) {
+            if freed_below && (!self.enums.has_temporaries() || self.body_replaced(i)) {
+                if self.body_tiled_type(owned_ty) {
+                    drop_tree.push(NODE_TILED);
                     free_old = WRITE_DROP_TREE;
                 } else {
-                    self.recycle_words(sink drop_tree);
-                    return false;
+                    let elem = default_type(inout self.ctx.types, self.ctx.types.arg(owned_ty, 0));
+                    if !self.body_owns_memory(elem) {
+                        free_old = WRITE_FREE_OLD;
+                    } else if self.body_seq_slot_tree(owned_ty, inout drop_tree) {
+                        free_old = WRITE_DROP_TREE;
+                    } else {
+                        self.recycle_words(sink drop_tree);
+                        return false;
+                    }
                 }
             }
             extra.push(free_old);
@@ -9365,6 +9391,7 @@ impl Gen {
                 && kind != INST_PERFORM
                 && kind != INST_SESSION_PARK
                 && kind != INST_RESUME
+                && !(kind == INST_TILED && u64_at(in extra, 0) == widen_u64(TILED_RT_TILE_COL_PTR))
                 && kind != INST_VECTOR
             {
                 return false;
@@ -11728,6 +11755,7 @@ impl Gen {
                 // Sequence slots free their handles. Aggregate parameters
                 // need the walk's recursive field drops (SeqDrop::Owned).
                 if !self.body_seq_type(t)
+                    && !self.body_tiled_type(t)
                     && !self.body_string_type(t)
                     && type_needs_drop(inout self.ctx, t)
                     && (!self.body_aggregate_type(t) || self.body_register(t))
@@ -11740,6 +11768,14 @@ impl Gen {
             let name = u64_at(in h.lname, k);
             let t = n32(u64_at(in h.lty, k));
             if self.body_is_capture(in h, name) {
+                continue;
+            }
+            if self.body_tiled_type(t) {
+                // A tiled descriptor is moved by its handle. Only the
+                // owner releases the descriptor and its two backing slabs.
+                if !self.body_borrowed_param(in h, name) {
+                    slots.push(name);
+                }
                 continue;
             }
             if self.body_string_type(t)
@@ -11916,10 +11952,13 @@ impl Gen {
                 } else if i.op == Op::Read {
                     let name = self.program.op(i.a);
                     if word_in(in slots, name) {
-                        let fields = !self.body_seq_type(self.body_slot_type(in h, name));
+                        let slot_ty = self.body_slot_type(in h, name);
+                        let fields = !self.body_seq_type(slot_ty) && !self.body_tiled_type(slot_ty);
                         if fields {
                             let whole = self.program.path(self.program.op(inc(i.a))).n == 0;
-                            let handle = self.body_seq_type(i.ty) || self.body_string_type(i.ty);
+                            let handle = self.body_seq_type(i.ty)
+                                || self.body_tiled_type(i.ty)
+                                || self.body_string_type(i.ty);
                             let copied = self.body_lane(i.ty) == LANE_PRODUCT;
                             if self.program.op(add(i.a, READ_PASS)) == PASS_SINK
                                 && !whole
@@ -12084,6 +12123,9 @@ impl Gen {
     // (quarry's `Rel`).
     fn body_temp_supported(inout self, t: u32, inout tree: ChunkSeq[u64]) -> bool {
         tree.clear();
+        if self.body_tiled_type(t) {
+            return true;
+        }
         if self.body_seq_type(t) {
             let seq = default_type(inout self.ctx.types, t);
             // Unplanned element layouts stay with the walk.
@@ -12097,6 +12139,10 @@ impl Gen {
     // need only the sequence header's release.
     // Aggregate elements use their layout.
     fn body_temp_tree(inout self, t: u32, inout tree: ChunkSeq[u64]) -> bool {
+        if self.body_tiled_type(t) {
+            tree.push(NODE_TILED);
+            return true;
+        }
         if self.body_string_type(t) {
             tree.push(NODE_STR);
             return true;
@@ -13226,7 +13272,7 @@ impl Gen {
         if self.body_seq_type(ty) {
             return !self.body_seq_owns_elements(ty);
         }
-        if self.body_string_type(ty) {
+        if self.body_string_type(ty) || self.body_tiled_type(ty) {
             return true;
         }
         let node = self.layouts.node(layout);
@@ -14171,6 +14217,10 @@ impl Gen {
     fn body_aggregate_type(inout self.{ctx.types, ctx.world}, t: u32) -> bool {
         let d = default_type(inout self.ctx.types, t);
         self.ctx.types.kind(d) == TyKind::Tuple || self.body_adt_type(d)
+    }
+
+    fn body_tiled_type(inout self.{ctx.types, ctx.world.k.tiled_seq}, t: u32) -> bool {
+        is_tiled_handle(inout self.ctx.types, self.ctx.world.k.tiled_seq, t)
     }
 
     // Whether `t` is a `ChunkSeq[T]` (#2750).
@@ -15841,7 +15891,7 @@ impl Gen {
             }
             // A `Box` is a handle word like a sequence: it keeps a home slot
             // unless it is an `in` parameter left in a register.
-            let seq = self.body_seq_type(t) || self.body_is_box(t);
+            let seq = self.body_seq_type(t) || self.body_is_box(t) || self.body_tiled_type(t);
             // A `Unit` local (a `_` binding of a `()` result) is a zeroed
             // word like a register scalar.
             let never = self.body_never(t);
@@ -15910,6 +15960,13 @@ impl Gen {
                 }
                 graph_words.push(STRING_SLOT_TREE_WORDS);
                 graph_words.push(NODE_STR);
+            } else if drop != 0 && self.body_tiled_type(t) {
+                graph_words.push(
+                    self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT)
+                );
+                graph_words.push(OWNED_SLOT_SIZE);
+                graph_words.push(TILED_SLOT_TREE_WORDS);
+                graph_words.push(NODE_TILED);
             } else if drop != 0 && self.body_seq_type(t) && self.body_seq_owns_elements(t) {
                 // A sequence slot whose elements need a drop: no storage of
                 // its own (`OWNED_SLOT_SIZE`), its handle freed by the tree.
