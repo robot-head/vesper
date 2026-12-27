@@ -705,27 +705,45 @@ impl Gen {
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
-                    if r != NONE64 {
-                        let h = self.handler(r);
-                        n = add(n, self.graph_call_count_at(h.body, depth, in env));
-                        n = add(n, self.graph_call_count_at(h.ret_graph, depth, in env));
-                        for j in 0..h.op_n {
-                            n = add(
-                                n,
-                                self.graph_call_count_at(
-                                    self.handler_op(add(h.op_a, j)).graph,
-                                    depth,
-                                    in env,
-                                ),
-                            );
-                        }
-                    }
+                    n = add(n, self.handle_call_count(fi, x, r, depth, in env));
                 } else if op == Op::Data || op == Op::Write {
                     n = add(n, self.stored_call_count(fi, x, depth, in env));
                 }
             }
         }
         n
+    }
+
+    // The body and all clauses share the enclosing callable bindings.
+    fn handle_call_count(
+        in self,
+        fi: u64,
+        x: u64,
+        r: u64,
+        depth: u64,
+        in env: ChunkSeq[u64],
+    ) -> u64 {
+        if r == NONE64 {
+            return 0;
+        }
+        let h = self.handler(r);
+        let inner = handler_env(
+            in self.program,
+            in self.ctx,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            in self.fn_scan,
+            fi,
+            in env,
+            self.program.inst(x),
+        );
+        let body = self.graph_call_count_at(h.body, depth, in inner);
+        let mut count = add(body, self.graph_call_count_at(h.ret_graph, depth, in inner));
+        for j in 0..h.op_n {
+            let graph = self.handler_op(add(h.op_a, j)).graph;
+            count = add(count, self.graph_call_count_at(graph, depth, in inner));
+        }
+        count
     }
 
     // The calls of the graphs of the closures instruction `x` stores in
@@ -969,17 +987,7 @@ impl Gen {
                     hk = inc(hk);
                     grow_set(inout s.rows, off, if r == NONE64 { 0 } else { inc(r) });
                     grow_set(inout s.bases, off, n);
-                    if r != NONE64 {
-                        let h = self.handler(r);
-                        n = add(n, self.graph_call_count(h.body));
-                        n = add(n, self.graph_call_count(h.ret_graph));
-                        for j in 0..h.op_n {
-                            n = add(
-                                n,
-                                self.graph_call_count(self.handler_op(add(h.op_a, j)).graph),
-                            );
-                        }
-                    }
+                    n = add(n, self.handle_call_count(fi, x, r, 0, in self.fn_env));
                 }
             }
         }
@@ -1633,6 +1641,40 @@ impl Gen {
     // for `_`); the `raise` clause's error name and plan; the handled
     // body's plan; the `return` clause's plan.
     pub fn body_handle(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        row: u64,
+        base: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let mut inner = handler_env(
+            in self.program,
+            in self.ctx,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            in self.fn_scan,
+            self.fi,
+            in self.fn_env,
+            i,
+        );
+        swap(inout inner, inout self.fn_env);
+        let ok = self.body_bound_handle(
+            in h,
+            i,
+            row,
+            base,
+            inout builtin_calls,
+            inout ops,
+            inout extra,
+        );
+        swap(inout inner, inout self.fn_env);
+        ok
+    }
+
+    fn body_bound_handle(
         inout self,
         in h: Header,
         i: InstRow,
@@ -3119,6 +3161,61 @@ fn static_function_scan(
     inc(root)
 }
 
+// A handler sees the enclosing bindings through its alias table. In
+// particular, a closure holding a region may be called in the body or
+// in a clause. Both the site count and the emitted plans must resolve
+// that call to the same literal. Only a single immutable binding can
+// establish a new static target.
+fn handler_env(
+    in program: Program,
+    in ctx: Ctx,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    fi: u64,
+    in env: ChunkSeq[u64],
+    i: InstRow,
+) -> ChunkSeq[u64] {
+    let mut inner = ChunkSeq::new[u64]();
+    let f = program.function(fi);
+    let aliases = add(i.a, HANDLE_ALIASES);
+    for k in 0..program.op(aliases) {
+        let at = add(inc(aliases), k *% PAIR_WORDS);
+        let local = program.op(at);
+        let outer = program.op(inc(at));
+        if env_binds(in env, outer) {
+            for j in 0..env.len() / ENV_PAIR_WORDS {
+                let pair = j *% ENV_PAIR_WORDS;
+                if u64_at(in env, pair) == outer {
+                    inner.push(local);
+                    inner.push(u64_at(in env, inc(pair)));
+                }
+            }
+            continue;
+        }
+        let v = scan_bound_once(in scan, in program, f, fi, outer);
+        if v == NONE64 {
+            continue;
+        }
+        let def = scan_def_index(in scan, in program, f, fi, v);
+        if def == NONE64 {
+            continue;
+        }
+        let source = program.inst(def);
+        if source.op != Op::Closure
+            && (source.op != Op::Read || ctx.types.kind(source.ty) != TyKind::Fn)
+        {
+            continue;
+        }
+        let target = static_function_scan(in program, in inline, in fns, in scan, fi, in env, v);
+        if target != 0 {
+            inner.push(local);
+            inner.push(target);
+        }
+    }
+    inner
+}
+
 // `native::static_function`: the name + 1 of the function value `v` of graph
 // `fi` statically is, else 0: a read of a name `env` binds, or of a
 // generic-free top-level function that no local or parameter shadows.
@@ -3838,6 +3935,16 @@ fn graph_call_insts(
             } else if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
+                let inner = handler_env(
+                    in program,
+                    in ctx,
+                    in inline,
+                    in fns,
+                    in scan,
+                    fi,
+                    in env,
+                    program.inst(x),
+                );
                 handle_call_insts(
                     in program,
                     in ctx,
@@ -3848,7 +3955,7 @@ fn graph_call_insts(
                     in scan,
                     r,
                     depth,
-                    in env,
+                    in inner,
                     parent,
                     inout r#out,
                 );
@@ -4289,6 +4396,16 @@ pub fn nested_call_insts_with(
             if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
+                let inner = handler_env(
+                    in program,
+                    in ctx,
+                    in inline,
+                    in fns,
+                    in scan,
+                    fi,
+                    in none,
+                    program.inst(x),
+                );
                 handle_call_insts(
                     in program,
                     in ctx,
@@ -4299,7 +4416,7 @@ pub fn nested_call_insts_with(
                     in scan,
                     r,
                     0,
-                    in none,
+                    in inner,
                     0,
                     inout r#out,
                 );
