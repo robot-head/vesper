@@ -5,6 +5,7 @@
 // Forms outside the structural schema use their written signature.
 use @vesper-std/fmt::{write_u64};
 use @vesper-std/verify::decimal_bytes;
+use @vesper/ast::resource_grades::{MODULE_PULSE, PublishedGrade};
 use @vesper/semver::contract::{
     CONTENDED,
     LIFO,
@@ -435,8 +436,6 @@ const REALTIME_EFFECT: Str = "Realtime";
 copy struct Meter {
     graded: bool,
     exact: bool,
-    // `@ exact`: inferred, so no bound to publish.
-    inferred: bool,
     has_ceiling: bool,
     ceiling: u64,
     // The effect's own arguments, before its grade.
@@ -447,14 +446,7 @@ copy struct Meter {
 fn meter(in b: Slice[u8], p: u64) -> Meter {
     let mut q = p;
     let total = num(in b, inout q);
-    let mut m = Meter {
-        graded: false,
-        exact: false,
-        inferred: false,
-        has_ceiling: false,
-        ceiling: 0,
-        args: total,
-    };
+    let mut m = Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0, args: total };
     if total == 0 {
         return m;
     }
@@ -473,7 +465,6 @@ fn meter(in b: Slice[u8], p: u64) -> Meter {
     }
     m.graded = true;
     m.exact = !bounded;
-    m.inferred = inferred;
     m.args = own;
     if num(in b, inout q) != 1 || num(in b, inout q) != T_NAMED {
         return m;
@@ -1166,10 +1157,10 @@ fn generics(inout j.{depth, open, r#out, pretty}: J, in b: Slice[u8], gp: u64, i
 }
 
 // Why `Exporter::effects` rejects the effects at `p`, or "".
-fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
+fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> Str {
     let mut q = p;
     let n = num(in b, inout q);
-    for _ in 0..n {
+    for index in 0..n {
         let labeled = num(in b, inout q) == 1;
         if labeled {
             return "named capabilities require lexical binder scopes";
@@ -1180,13 +1171,19 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
         if e == NONE && !m.graded && !builtin_effect(in b, s, l) {
             return "unresolved effect declaration";
         }
-        if m.inferred {
-            return "inferred exact effect grade requires an explicit interface bound";
-        }
-        // Never collapse two different symbolic obligations into a pair
-        // of ungraded capabilities.
         if m.graded && !m.has_ceiling {
-            return "resource grades require a constant value";
+            let mut known = false;
+            for fact in h.grades {
+                if fact.position == index
+                    && fact.value.exact == m.exact
+                    && fact.name.as_str().as_bytes().eq(in b[s..s +% l])
+                {
+                    known = true;
+                }
+            }
+            if !known {
+                return "the resource bound is not representable in this interface";
+            }
         }
         let expected = if e == NONE {
             builtin_arity(in b, s, l)
@@ -1212,6 +1209,32 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
     ""
 }
 
+fn coefficients(inout j.{depth, open, pretty, r#out}: J, in values: Slice[u64]) {
+    begin_array(inout j);
+    for value in values {
+        elem(inout j);
+        write_u64(inout j.r#out, value);
+    }
+    end_array(inout j);
+}
+
+// Keep the numeric spelling for constants. An affine vector starts
+// with its constant term. A pair gives work and span in that order.
+fn write_grade(inout j.{depth, open, pretty, r#out}: J, in grade: PublishedGrade) {
+    if !grade.span.is_empty() {
+        begin_array(inout j);
+        elem(inout j);
+        coefficients(inout j, in grade.work.as_slice());
+        elem(inout j);
+        coefficients(inout j, in grade.span.as_slice());
+        end_array(inout j);
+    } else if grade.work.len() == 1 {
+        write_u64(inout j.r#out, grade.work.try_get(0).unwrap_or(0));
+    } else {
+        coefficients(inout j, in grade.work.as_slice());
+    }
+}
+
 // `Exporter::effects` of the effects at `p` (`effects_error` passed).
 fn effects(
     inout j: J,
@@ -1220,9 +1243,9 @@ fn effects(
     inout p: u64,
     gp: u64,
     heap_free: bool,
-    erased: Option[VerifiedMeter],
+    in h: Header,
 ) {
-    let mut pending = erased;
+    let mut pending = h.meter;
     let (pool, starts, lens, ids, args_at, linear) = effect_keys(in b, in x, inout p, gp);
     let tail = num(in b, inout p) == 1;
     let (ts, tl) = text(in b, inout p);
@@ -1274,7 +1297,18 @@ fn effects(
             if m.has_ceiling {
                 write_u64(inout j.r#out, m.ceiling);
             } else {
-                j.r#out.extend(in "null".as_bytes());
+                let mut emitted = false;
+                for fact in h.grades {
+                    if fact.position == i {
+                        write_grade(inout j, in fact.value);
+                        emitted = true;
+                        break;
+                    }
+                }
+                if !emitted {
+                    j.partial = true;
+                    j.r#out.extend(in "null".as_bytes());
+                }
             }
             member(
                 inout j,
@@ -1339,7 +1373,12 @@ fn effect_keys(
         // The identity: the effect and the compact JSON of its own arguments.
         let start = pool.len();
         ids.push(start);
-        if e == NONE {
+        // An imported Pulse also names the receiver of Pulse::scope.
+        // Keep its package prefix so written_names restores the same
+        // module path in the capability identity and in the effect.
+        let imported = l >= MODULE_PULSE.len()
+            && b[s +% l -% MODULE_PULSE.len()..s +% l].eq(in MODULE_PULSE.as_bytes());
+        if e == NONE && !imported {
             pool.extend(in BUILTIN_PACKAGE.as_bytes());
             pool.extend(in EFFECT_PATH.as_bytes());
             pool.extend(in b[s..s +% l]);
@@ -1495,7 +1534,7 @@ fn function(
     }
     mode_member(inout j, in "result_mode", ty_mode_at(in b, in x, result, gp, in h) | h.axes);
     key(inout j, "effects");
-    effects(inout j, in b, in x, inout p, gp, heap_free, h.meter);
+    effects(inout j, in b, in x, inout p, gp, heap_free, in h);
     clauses(inout j, in h, true);
     end_object(inout j);
 }
@@ -1819,7 +1858,7 @@ fn function_decl(inout j: J, in b: Slice[u8], in x: X, p: u64, heap_free: bool, 
     num(in b, inout q);
     let gp = q;
     skip_generics(in b, inout q);
-    let error = effects_error(in b, in x, effects_at(in b, q), gp);
+    let error = effects_error(in b, in x, effects_at(in b, q), gp, in h);
     if !error.as_bytes().is_empty() {
         unsupported(inout j, in error);
         return;

@@ -29,7 +29,7 @@
 //   parameter  [pass, type, projection, optional output type if HAS_OUTPUT]
 //   projection All [0], Paths [1, m, path * m]; path [m, string * m]
 //   effects    [m, capability * m, r, row variable * r, heap free]
-//   capability [identity, effect, resumption, has ceiling, ceiling,
+//   capability [identity, effect, resumption, cost form, scalar or cost node,
 //               grade relation, m, argument type * m]
 //   type       Primitive [0, name], I64Range [1, min, max], U64Range
 //              [2, min, max], Parameter [3, index], Named [4, name, m,
@@ -42,6 +42,7 @@ use @vesper-std/verify::{from_decimal, from_i64, from_u64};
 use self::{Countermodel, PathNode, Q};
 use self::contract::{
     ABI_RULE,
+    CostForm,
     DeclTag,
     HAS_DEFAULT,
     HAS_OUTPUT,
@@ -57,6 +58,7 @@ use self::contract::{
     join,
     output_column,
 };
+use self::cost::{covers, valid_grade};
 use self::refinement::{
     Assignment,
     Conditions,
@@ -83,10 +85,10 @@ const MAX_DEPTH: u64 = 128;
 const I64_MIN: u64 = 9223372036854775808;
 const I64_MAX: u64 = 9223372036854775807;
 // The upper bound of the whole u64 type.
-const U64_MAX: u64 = 18446744073709551615;
-const U32_MAX: u64 = 4294967295;
-const U8_MAX: u64 = 255;
-const U16_MAX: u64 = 65535;
+pub const U64_MAX: u64 = 18446744073709551615;
+pub const U32_MAX: u64 = 4294967295;
+pub const U8_MAX: u64 = 255;
+pub const U16_MAX: u64 = 65535;
 const I8_MIN: i64 = -128;
 const I8_MAX: i64 = 127;
 const I16_MIN: i64 = -32768;
@@ -293,7 +295,7 @@ enum Cap: _ {
     Identity,
     Effect,
     Resumption,
-    HasCeiling,
+    Form,
     Ceiling,
     Grade,
     ArgCount,
@@ -595,8 +597,12 @@ fn cap_resumption(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Resumption)
 }
 
+pub fn cap_form(in w: ChunkSeq[u64], c: u64) -> u64 {
+    at(in w, c, Cap::Form)
+}
+
 pub fn cap_has_ceiling(in w: ChunkSeq[u64], c: u64) -> bool {
-    at(in w, c, Cap::HasCeiling) != 0
+    cap_form(in w, c) != CostForm::Absent
 }
 
 pub fn cap_ceiling(in w: ChunkSeq[u64], c: u64) -> u64 {
@@ -1132,7 +1138,13 @@ fn validate_function(
     for k in 0..cap_count(in w, e) {
         let c = cap_at(in w, e, k);
         if cap_grade(in w, c) == Grade::Exact && !cap_has_ceiling(in w, c) {
-            unsupported(inout q, path, "an exact grade requires a constant value");
+            unsupported(inout q, path, "an exact grade requires a value");
+        } else if cap_form(in w, c) >= CostForm::Affine && !valid_grade(in w, in t, f, c) {
+            unsupported(
+                inout q,
+                path,
+                "invalid resource grade for this effect or parameter domain",
+            );
         }
         let id = cap_identity(in w, c);
         let mut fresh = !str_empty(in w, id) && !str_empty(in w, cap_effect(in w, c));
@@ -1921,7 +1933,7 @@ fn function(
                     "An equality contract cannot be replaced by an upper-bound contract.",
                 );
             } else if cap_grade(in w, o) == Grade::Exact {
-                if cap_has_ceiling(in w, o) != cap_has_ceiling(in w, n)
+                if cap_form(in w, o) != cap_form(in w, n)
                     || cap_ceiling(in w, o) != cap_ceiling(in w, n)
                 {
                     breaking(
@@ -1936,14 +1948,20 @@ fn function(
                 let oh = cap_has_ceiling(in w, o);
                 let nh = cap_has_ceiling(in w, n);
                 if oh && nh {
-                    if cap_ceiling(in w, n) > cap_ceiling(in w, o) {
-                        breaking(
+                    match covers(in w, in t, a, o, n) {
+                        Option::Some(false) => breaking(
                             inout q,
                             path,
                             "SV-Grade",
                             "resource ceiling increased",
                             "Call under the old resource ceiling.",
-                        );
+                        ),
+                        Option::None => unsupported(
+                            inout q,
+                            path,
+                            "cannot align the parameters of the resource grades",
+                        ),
+                        Option::Some(true) => (),
                     }
                 } else if oh != nh {
                     unsupported(

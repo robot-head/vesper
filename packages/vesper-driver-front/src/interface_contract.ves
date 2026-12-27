@@ -32,6 +32,8 @@ use @vesper/ast::{
     SUBSET_PRED_INDEX,
     TYPE_PART_I_EXPR,
     arg_at,
+    effect_node_at,
+    effects_at,
     expr_at,
     list_at,
     list_len,
@@ -42,6 +44,7 @@ use @vesper/ast::{
     type_name,
 };
 use @vesper/ast::lower::{fold_integer_suffix_kind, integer_fold_bounds, lower_source};
+use @vesper/ast::resource_grades::{PublishedGrade, published_grade};
 use @vesper/check-collect::{exported_fn_name, name_is, name_text};
 use @vesper/check-collect::signature::{SIGNATURE_NAME_QUOTE, put_default};
 use @vesper/check-data::types::TyPass;
@@ -172,6 +175,28 @@ pub copy struct VerifiedMeter {
     pub limit: u64,
 }
 
+// The checker and collector keep row order. Retain the position and
+// name to verify the association before sorting capabilities for output.
+pub struct GradeFact {
+    pub position: u64,
+    pub name: String,
+    pub value: PublishedGrade,
+}
+
+fn graded_row(in a: Ast, f: FnNode) -> ChunkSeq[GradeFact] {
+    let mut facts = ChunkSeq::new[GradeFact]();
+    if f.effects != none() {
+        let row = effects_at(in a, f.effects);
+        for position in 0..list_len(in a, row.instances) {
+            let entry = effect_node_at(in a, list_at(in a, row.instances, position));
+            if let Option::Some(value) = published_grade(in a, f, entry) {
+                facts.push(GradeFact { position, name: name_text(in a, entry.name), value });
+            }
+        }
+    }
+    facts
+}
+
 pub struct Header {
     pub name: String,
     pub nominal: bool,
@@ -183,6 +208,7 @@ pub struct Header {
     pub defaults: ChunkSeq[ChunkSeq[u8]],
     pub places: ChunkSeq[Place],
     pub meter: Option[VerifiedMeter],
+    pub grades: ChunkSeq[GradeFact],
     pub proof_only_post: bool,
     pub predicates: ChunkSeq[Predicate],
     pub ranges: ChunkSeq[Interval],
@@ -200,6 +226,7 @@ pub fn empty_header() -> Header {
         defaults: ChunkSeq::new[ChunkSeq[u8]](),
         places: ChunkSeq::new[Place](),
         meter: Option::None,
+        grades: ChunkSeq::new[GradeFact](),
         proof_only_post: false,
         predicates: ChunkSeq::new[Predicate](),
         ranges: ChunkSeq::new[Interval](),
@@ -948,6 +975,7 @@ fn function_header(
 ) -> Header {
     let mut h = empty_header();
     binders(inout h, in a, f.name, f.generics);
+    h.grades = graded_row(in a, f);
     let result = if name_is(in a, type_name(in a, f.result), in ENSURES_TYPE_NAME) {
         let args = type_at(in a, f.result).b;
         let test = type_at(in a, list_at(in a, args, 1));
@@ -1025,6 +1053,7 @@ fn relevant(in h: Header) -> bool {
         || h.explicit_modes
         || h.axes != 0
         || h.meter.is_some()
+        || !h.grades.is_empty()
         || !h.predicates.is_empty()
     {
         return true;

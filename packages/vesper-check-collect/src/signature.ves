@@ -12,9 +12,11 @@ use @vesper/ast::{
     AssocBindNode,
     AssocDeclNode,
     Ast,
+    BOUNDED_EFFECT_GRADE_NAME,
     BoundNode,
     ConfNode,
     ConstantDecl,
+    EQUALITY_EFFECT_GRADE_NAME,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
@@ -39,6 +41,8 @@ use @vesper/ast::{
     none,
     type_at,
 };
+use @vesper/ast::grade_terms::has_length;
+use @vesper/ast::resource_grades::{PublishedGrade, published_grade};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::push_u128_decimal;
 use super::{grade_name, literal_grade, name_text};
@@ -254,6 +258,9 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
     if node.kind == TYPE_NAMED {
         put_name(inout o, in a, in scope, node.a);
         let count = list_len(in a, node.b);
+        if count == 0 && grade_name(in a, node.a) {
+            return false;
+        }
         if count > 0 {
             o.push(b'[');
             if count == 1 && grade_name(in a, node.a) {
@@ -374,10 +381,84 @@ pub fn put_constant(inout o: ChunkSeq[u8], in a: Ast, decl: ConstantDecl) -> boo
 // ` eff [..]`, its effects sorted, or ` eff ?` for a function that writes none.
 fn put_effects(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32) -> bool {
     o.push(b' ');
-    put_row(inout o, in a, in scope, e)
+    put_row(inout o, in a, in scope, e, none())
 }
 
-fn put_row(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32) -> bool {
+// Grade variables are positional in the written signature, just like
+// generic binders. Distinguish a length from the argument's own value.
+const GRADE_PLUS: Str = " + ";
+const GRADE_FACTOR: Str = " * x";
+const GRADE_LENGTH: Str = ".len()";
+
+fn put_coordinates(inout o: ChunkSeq[u8], in a: Ast, params: u32, in values: Slice[u64]) {
+    put_number(inout o, values.try_get(0).unwrap_or(0));
+    for i in 1..values.len() {
+        let rate = values.try_get(i).unwrap_or(0);
+        if rate != 0 {
+            put(inout o, in GRADE_PLUS);
+            put_number(inout o, rate);
+            put(inout o, in GRADE_FACTOR);
+            put_number(inout o, i -% 1);
+            if has_length(in a, param_of(in a, list_at(in a, params, i -% 1))) {
+                put(inout o, in GRADE_LENGTH);
+            }
+        }
+    }
+}
+
+fn put_cost(inout o: ChunkSeq[u8], in a: Ast, params: u32, in value: PublishedGrade) {
+    if value.exact {
+        put(inout o, in EQUALITY_EFFECT_GRADE_NAME);
+    } else {
+        put(inout o, in BOUNDED_EFFECT_GRADE_NAME);
+    }
+    o.push(b'[');
+    if !value.span.is_empty() {
+        o.push(b'(');
+    }
+    put_coordinates(inout o, in a, params, in value.work.as_slice());
+    if !value.span.is_empty() {
+        put(inout o, in LIST_SEPARATOR);
+        put_coordinates(inout o, in a, params, in value.span.as_slice());
+        o.push(b')');
+    }
+    o.push(b']');
+}
+
+fn put_effect_arguments(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in scope: Scope,
+    f: u32,
+    entry: EffectNode,
+) -> bool {
+    let count = list_len(in a, entry.args);
+    if count == 0 {
+        return true;
+    }
+    o.push(b'[');
+    for i in 0..count {
+        if i > 0 {
+            put(inout o, in LIST_SEPARATOR);
+        }
+        let id = list_at(in a, entry.args, i);
+        let t = type_at(in a, id);
+        if f != none() && i +% 1 == count && t.kind == TYPE_NAMED && grade_name(in a, t.a) {
+            let node = fn_of(in a, f);
+            if let Option::Some(value) = published_grade(in a, node, entry) {
+                put_cost(inout o, in a, node.params, in value);
+                continue;
+            }
+        }
+        if !put_type(inout o, in a, in scope, id) {
+            return false;
+        }
+    }
+    o.push(b']');
+    true
+}
+
+fn put_row(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32, f: u32) -> bool {
     put(inout o, in "eff ");
     if e == none() {
         put(inout o, in NO_EFFECT_CLAUSE);
@@ -396,12 +477,8 @@ fn put_row(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32) -> bool {
             put(inout effects.text, in ": ");
         }
         put_name(inout effects.text, in a, in scope, one.name);
-        if list_len(in a, one.args) > 0 {
-            effects.text.push(b'[');
-            if !put_types(inout effects.text, in a, in scope, one.args) {
-                return false;
-            }
-            effects.text.push(b']');
+        if !put_effect_arguments(inout effects.text, in a, in scope, f, one) {
+            return false;
         }
         close_piece(inout effects);
     }
@@ -427,7 +504,7 @@ fn generic_at(in a: Ast, list: u32, i: u64) -> GenericNode {
 fn put_argument(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, id: u32) -> bool {
     let row = generic_default_effects(in a, id);
     if row != none() {
-        return put_row(inout o, in a, in scope, row);
+        return put_row(inout o, in a, in scope, row, none());
     }
     let ty = generic_default_type(in a, id);
     ty == none() || put_type(inout o, in a, in scope, ty)
@@ -639,7 +716,8 @@ fn put_fn_tail(
     heap_free: bool,
 ) -> bool {
     let node = fn_of(in a, f);
-    if !put_effects(inout o, in a, in scope, node.effects) {
+    o.push(b' ');
+    if !put_row(inout o, in a, in scope, node.effects, f) {
         return false;
     }
     if heap_free {

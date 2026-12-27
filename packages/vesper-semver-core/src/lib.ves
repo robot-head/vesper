@@ -54,6 +54,17 @@ test {
         in result: Str,
         in clauses: Str,
     ) -> String {
+        with_capability(in binder, in param, in ty, in result, in clauses, in "")
+    }
+
+    fn with_capability(
+        in binder: Str,
+        in param: Str,
+        in ty: Str,
+        in result: Str,
+        in clauses: Str,
+        in capability: Str,
+    ) -> String {
         let mut text = String::new();
         text.push_str(
             in "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"p::fn::f\":{\"declaration\":\"function\",\"signature\":{\"generics\":["
@@ -65,7 +76,9 @@ test {
         text.push_str(in ty);
         text.push_str(in "\"},\"result_mode\":");
         text.push_str(in result);
-        text.push_str(in ",\"effects\":{\"capabilities\":[],\"row_variables\":[]}");
+        text.push_str(in ",\"effects\":{\"capabilities\":[");
+        text.push_str(in capability);
+        text.push_str(in "],\"row_variables\":[]}");
         text.push_str(in clauses);
         text.push_str(in "}}},\"external_types\":{}}");
         text
@@ -201,6 +214,85 @@ test {
             && classified(in missing, in missing, Change::Unknown)
             && classified(in wrong, in wrong, Change::Unknown)
             && !read_interface(in incomplete.as_bytes(), inout e, inout error)
+    }
+
+    fn metered(in ty: Str, in cost: Str, exact: bool) -> String {
+        let mut param = String::new();
+        param.push_str(in "{\"pass\":\"in\",\"ty\":{\"kind\":\"primitive\",\"name\":\"");
+        param.push_str(in ty);
+        param.push_str(in "\"},\"projection\":{\"selection\":\"all\"}}");
+        let mut cap = String::new();
+        cap.push_str(
+            in "{\"identity\":\"pulse\",\"effect\":\"std/core::effect::Pulse\",\"arguments\":[],\"resumption\":\"linear\",\"ceiling\":"
+        );
+        cap.push_str(in cost);
+        if exact {
+            cap.push_str(in ",\"grade_relation\":\"exact\"");
+        }
+        cap.push_str(in "}");
+        with_capability(in "", in param.as_str(), in "u64", in "\"copy\"", in "", in cap.as_str())
+    }
+
+    fn test_affine_grade_uses_the_full_unsigned_domain() -> bool {
+        let affine = metered(in "u8", in "[1,2]", false);
+        let padded = metered(in "u8", in "[1,2,0]", false);
+        let limit = metered(in "u8", in "511", false);
+        let short = metered(in "u8", in "510", false);
+        let same = metered(in "u8", in "[510,0]", false);
+        let crossing = metered(in "u8", in "[255,1]", false);
+        classified(in affine, in padded, Change::Patch)
+            && classified(in short, in same, Change::Patch)
+            && classified(in limit, in affine, Change::Minor)
+            && classified(in short, in affine, Change::Major)
+            && classified(in affine, in limit, Change::Major)
+            && classified(in affine, in crossing, Change::Major)
+            && classified(in crossing, in affine, Change::Major)
+    }
+
+    fn test_exact_grades_and_independent_work_and_span() -> bool {
+        let exact = metered(in "u8", in "[1,2]", true);
+        let cheaper = metered(in "u8", in "[1,1]", true);
+        let missing = metered(in "u8", in "null", true);
+        let scalar = metered(in "u8", in "511", false);
+        let pair = metered(in "u8", in "[[1,2],[1,1]]", false);
+        let work = metered(in "u8", in "[[2,2],[1]]", false);
+        let span = metered(in "u8", in "[[1,1],[2,1]]", false);
+        classified(in exact, in exact, Change::Patch)
+            && classified(in exact, in cheaper, Change::Major)
+            && classified(in cheaper, in exact, Change::Major)
+            && classified(in missing, in missing, Change::Unknown)
+            && classified(in scalar, in pair, Change::Minor)
+            && classified(in pair, in scalar, Change::Major)
+            && classified(in pair, in work, Change::Major)
+            && classified(in pair, in span, Change::Major)
+    }
+
+    fn test_invalid_grade_domains_cannot_certify_a_release() -> bool {
+        let extra = metered(in "u32", in "[0,0,1]", false);
+        let signed = metered(in "i32", in "[0,1]", false);
+        let overflow = metered(in "u64", in "[1,1]", false);
+        let product = metered(in "u8", in "[0,18446744073709551615]", false);
+        let pair = metered(in "u8", in "[[3],[2]]", true);
+        let max = metered(in "u64", in "18446744073709551615", false);
+        let word = metered(in "u64", in "[0,1]", false);
+        classified(in extra, in extra, Change::Unknown)
+            && classified(in signed, in signed, Change::Unknown)
+            && classified(in overflow, in overflow, Change::Unknown)
+            && classified(in product, in product, Change::Unknown)
+            && classified(in pair, in pair, Change::Unknown)
+            && classified(in max, in word, Change::Minor)
+            && classified(in word, in max, Change::Major)
+    }
+
+    fn test_malformed_grade_vectors_have_no_verdict() -> bool {
+        let good = metered(in "u32", in "55", false);
+        for invalid in ["[]", "[[]]", "[[1],[]]", "[[1],2]", "[[1],[2],[3]]", "[1,-2]", "[true]"] {
+            let entry = metered(in "u32", in invalid, false);
+            if let Option::Some(_) = comparison(in good.as_str(), in entry.as_str()) {
+                return false;
+            }
+        }
+        true
     }
 
     fn test_mode_product_and_default_model_identity() -> bool {

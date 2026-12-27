@@ -11,11 +11,15 @@ use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper/semver::check::GenKind;
 use @vesper/semver::contract::{
     CONTENDED,
+    CostForm,
+    CostWord,
     DeclTag,
     HAS_DEFAULT,
     HAS_OUTPUT,
     HAS_PREDICATES,
     LIFO,
+    MEASURE_COUNT,
+    Measure,
     PARAM_MODE,
     PINNED,
     PROOF_ONLY_POST,
@@ -137,7 +141,7 @@ enum Ft: _ {
     Bool,
     Text,
     DefaultName,
-    OptU64,
+    Ceiling,
     VecType,
     VecGeneric,
     VecParam,
@@ -263,7 +267,7 @@ fn rec_ftype(rec: u64, i: u64) -> u64 {
         } else if i == 3 {
             Ft::Resumption
         } else if i == 4 {
-            Ft::OptU64
+            Ft::Ceiling
         } else {
             Ft::Grade
         };
@@ -682,24 +686,67 @@ fn dec_text(inout r: Reader, inout e: Enc, n: u64) -> bool {
     invalid_type(inout r, n, in A_STRING)
 }
 
-// An `Option<u64>`: `result` is whether there is a value, `value` the value.
-fn dec_opt_u64(
-    inout r: Reader,
-    inout e.{result}: Enc,
-    n: u64,
-    inout present: u64,
-    inout value: u64,
-) -> bool {
+// Coordinates are [base, coefficient for parameter 0, ...]. Strip
+// trailing zeroes so the position of the last nonzero term is canonical.
+fn dec_coordinates(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    if kind_of(in r, n) != Kind::Seq || seq_len(in r, n) == 0 {
+        return custom(inout r, in "a resource bound needs a constant term".as_bytes());
+    }
+    let first = e.lists.len();
+    let mut used: u64 = 1;
+    for i in 0..seq_len(in r, n) {
+        let item = seq_item(in r, n, i);
+        if !dec_unsigned(inout r, inout e, item, 0 -% 1, in "u64") {
+            return false;
+        }
+        e.lists.push(e.result);
+        if e.result != 0 {
+            used = i +% 1;
+        }
+    }
+    let mark = begin(in e);
+    w(inout e, used -% 1);
+    put_list(inout e, first, used);
+    e.lists.truncate(first);
+    e.result = end(inout e, Class::Cost, mark);
+    true
+}
+
+fn dec_ceiling(inout r: Reader, inout e: Enc, n: u64, inout form: u64, inout value: u64) -> bool {
     if kind_of(in r, n) == Kind::Unit {
-        present = 0;
+        form = CostForm::Absent;
         value = 0;
-        return true;
+    } else if kind_of(in r, n) != Kind::Seq {
+        if !dec_unsigned(inout r, inout e, n, 0 -% 1, in "u64") {
+            return false;
+        }
+        form = CostForm::Constant;
+        value = e.result;
+    } else if seq_len(in r, n) == MEASURE_COUNT
+        && kind_of(in r, seq_item(in r, n, Measure::Work)) == Kind::Seq
+    {
+        let mark = begin(in e);
+        for i in 0..MEASURE_COUNT {
+            let coordinate = seq_item(in r, n, i);
+            if !dec_coordinates(inout r, inout e, coordinate) {
+                return false;
+            }
+            w(inout e, e.result);
+        }
+        form = CostForm::WorkSpan;
+        value = end(inout e, Class::WorkSpan, mark);
+    } else {
+        if !dec_coordinates(inout r, inout e, n) {
+            return false;
+        }
+        if word_at(in e.words, e.result +% CostWord::Slopes) == 0 {
+            form = CostForm::Constant;
+            value = word_at(in e.words, e.result +% CostWord::Base);
+        } else {
+            form = CostForm::Affine;
+            value = e.result;
+        }
     }
-    if !dec_unsigned(inout r, inout e, n, 0 -% 1, in "u64") {
-        return false;
-    }
-    present = 1;
-    value = e.result;
     true
 }
 
@@ -1292,8 +1339,8 @@ fn dec_field(inout r: Reader, inout e: Enc, n: u64, ft: u64, inout a: u64, inout
             }
             b = 1;
         }
-    } else if ft == Ft::OptU64 {
-        if !dec_opt_u64(inout r, inout e, n, inout a, inout b) {
+    } else if ft == Ft::Ceiling {
+        if !dec_ceiling(inout r, inout e, n, inout a, inout b) {
             return false;
         }
     } else if ft == Ft::VecType {

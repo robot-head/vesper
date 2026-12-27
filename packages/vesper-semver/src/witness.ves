@@ -35,6 +35,7 @@ use self::check::{
     cap_ceiling,
     cap_count,
     cap_effect,
+    cap_form,
     cap_grade,
     cap_has_ceiling,
     entry_count,
@@ -75,6 +76,7 @@ use self::check::{
 use self::contract::{
     ARG_COLUMNS,
     CONTENDED,
+    CostForm,
     DeclTag,
     LIFO,
     PINNED,
@@ -82,6 +84,7 @@ use self::contract::{
     input_column,
     output_column,
 };
+use self::cost::{LENGTH, coefficient, maximum, measure, measures};
 use self::util::{put, put_i64, put_u64, sb};
 
 const REGION: Str = "std/core::effect::Region";
@@ -405,7 +408,7 @@ fn ty(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], node: u64, depth: u
         }
         put(inout s.code, in ") -> ");
         return ty(inout s, in w, in t, fn_result(in w, f), depth +% 1)
-            && row(inout s, in w, in t, fn_effects(in w, f));
+            && row(inout s, in w, in t, f, false);
     } else if tag == TypeTag::Named || tag == TypeTag::Tuple {
         let tuple = tag == TypeTag::Tuple;
         let count = at(
@@ -705,7 +708,74 @@ fn borrow(
     true
 }
 
-fn row(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], e: u64) -> bool {
+// Parameters used by a cost must stay in the caller's signature. A
+// local value introduced in its body is out of scope in the effect row.
+fn charged(in w: ChunkSeq[u64], f: u64, k: u64) -> bool {
+    let e = fn_effects(in w, f);
+    for i in 0..cap_count(in w, e) {
+        let c = cap_at(in w, e, i);
+        if cap_form(in w, c) >= CostForm::Affine {
+            for part in 0..measures(in w, c) {
+                if coefficient(in w, measure(in w, c, part), k) != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn charge(
+    inout code: ChunkSeq[u8],
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    f: u64,
+    c: u64,
+    named: bool,
+) -> bool {
+    let pair = cap_form(in w, c) == CostForm::WorkSpan;
+    if pair {
+        code.push(b'(');
+    }
+    for part in 0..measures(in w, c) {
+        separate(inout code, part);
+        let x = measure(in w, c, part);
+        if x.count > TYPE_BOUND || (!named && x.count != 0) {
+            return false;
+        }
+        let mut seen = false;
+        for k in 0..x.count {
+            let rate = coefficient(in w, x, k);
+            if rate != 0 {
+                if seen {
+                    put(inout code, in " + ");
+                }
+                if rate != 1 {
+                    put_u64(inout code, rate);
+                    put(inout code, in " * ");
+                }
+                arg(inout code, k);
+                if maximum(in w, in t, f, k) == Option::Some(LENGTH) {
+                    put(inout code, in ".len()");
+                }
+                seen = true;
+            }
+        }
+        if !seen || x.base != 0 {
+            if seen {
+                put(inout code, in " + ");
+            }
+            put_u64(inout code, x.base);
+        }
+    }
+    if pair {
+        code.push(b')');
+    }
+    true
+}
+
+fn row(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], f: u64, named: bool) -> bool {
+    let e = fn_effects(in w, f);
     let n = cap_count(in w, e);
     let vars = row_count(in w, e);
     if n > MAX_TERMS || vars > TYPE_BOUND {
@@ -741,7 +811,9 @@ fn row(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], e: u64) -> bool {
                     " @ <= "
                 },
             );
-            put_u64(inout s.code, cap_ceiling(in w, c));
+            if !charge(inout s.code, in w, in t, f, c, named) {
+                return false;
+            }
         }
     }
     for i in 0..vars {
@@ -821,7 +893,9 @@ fn inputs(
         let a = at(in w, p, Param::Type);
         let b = at(in w, paired_param(in w, f, g, k), Param::Type);
         let start = values.len();
-        if pass == Pass::In || (pass == Pass::Inout && !model.columns.is_empty()) {
+        if (pass == Pass::In || (pass == Pass::Inout && !model.columns.is_empty()))
+            && !charged(in w, if resume { g } else { f }, k)
+        {
             put(
                 inout values,
                 if pass == Pass::Inout {
@@ -910,7 +984,7 @@ fn region_budget(in w: ChunkSeq[u64], in t: Slice[u8], e: u64) -> Option[u64] {
         let id = cap_effect(in w, c);
         let off = str_off(in w, id);
         if cap_grade(in w, c) == Grade::UpperBound
-            && cap_has_ceiling(in w, c)
+            && cap_form(in w, c) == CostForm::Constant
             && t[off..off +% str_len(in w, id)].eq(in REGION.as_bytes())
         {
             return Option::Some(cap_ceiling(in w, c));
@@ -1007,15 +1081,15 @@ fn call(
             s.code.push(b')');
         }
     }
-    let effects = fn_effects(in w, if resume { g } else { f });
-    let capacity = region_budget(in w, in t, effects);
+    let owner = if resume { g } else { f };
+    let capacity = region_budget(in w, in t, fn_effects(in w, owner));
     if operation.is_some() {
         put(inout s.code, in " eff [");
         if !name(inout s, in w, in t, id) || !generics(inout s.code, in w, generics_id, false) {
             return false;
         }
         s.code.push(b']');
-    } else if capacity.is_none() && !row(inout s, in w, in t, effects) {
+    } else if capacity.is_none() && !row(inout s, in w, in t, owner, true) {
         return false;
     }
     put(inout s.code, in " {\n");
