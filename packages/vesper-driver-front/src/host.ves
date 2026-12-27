@@ -133,6 +133,8 @@ use @vesper/ast::{
     AdtNode,
     Ast,
     DYN_TYPE_NAME,
+    EffectNode,
+    EffectsNode,
     OPEN_ENUM_END_WORD,
     OPEN_ENUM_START_WORD,
     OPEN_ENUM_WORDS,
@@ -1110,8 +1112,8 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
         s.original.as_slice()
     };
     let contracts = match @vesper/check-diagnostics::refine_surface::refine_surface(in parsed) {
-        Option::Some(surface) => headers(in surface, in original, in text.as_bytes()),
-        Option::None => headers(in parsed, in original, in text.as_bytes()),
+        Option::Some(surface) => headers(in surface, in parsed, in original, in text.as_bytes()),
+        Option::None => headers(in parsed, in parsed, in original, in text.as_bytes()),
     };
     // Saturate applications before deciding which nominal declarations
     // they reference. Explicit and omitted canonical brands must agree.
@@ -1125,7 +1127,7 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
             _ => return Option::None,
         }
     };
-    let mut parsed = project_resolved(sink parsed, in text.as_str(), true)?;
+    let mut parsed = project_interface(sink parsed, in text.as_str())?;
     restore_destinations(inout parsed, in slots.as_slice());
     elaborate_model_brands(inout parsed);
     let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
@@ -1317,6 +1319,35 @@ fn projected_ast(sink ast: Ast, in text: Str, project_runtime: bool) -> Option[A
         ast
     };
     project_resolved(sink ast, in text, project_runtime)
+}
+
+// The source solver reads rows after the resource checker has validated
+// and erased their grades. Preserve the original rows for the interface.
+// Both passes keep arena indices and only append to the list pool.
+fn project_interface(sink parsed: Ast, in text: Str) -> Option[Ast] {
+    if !has_contracts(in parsed) || !has_source_contracts(in parsed) {
+        return project_resolved(sink parsed, in text, true);
+    }
+    let mut rows = ChunkSeq::new[EffectsNode]();
+    let mut entries = ChunkSeq::new[EffectNode]();
+    rows.extend(in parsed.effects.items.as_slice());
+    entries.extend(in parsed.effect_nodes.items.as_slice());
+    let mut checked = parsed;
+    if @vesper/ast::resource_grades::grades(inout checked).is_some() {
+        return Option::None;
+    }
+    let mut projected = project_resolved(sink checked, in text, true)?;
+    for i in 0..rows.len() {
+        if !projected.effects.items.try_set(i, rows.try_get(i)?) {
+            return Option::None;
+        }
+    }
+    for i in 0..entries.len() {
+        if !projected.effect_nodes.items.try_set(i, entries.try_get(i)?) {
+            return Option::None;
+        }
+    }
+    Option::Some(projected)
 }
 
 fn project_resolved(sink ast: Ast, in text: Str, project_runtime: bool) -> Option[Ast] {
@@ -2371,9 +2402,16 @@ pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] {
 // The parse the driver ran itself, over the source it read.
 impl HostSession {
     // A single-file object and its interface use the same source snapshot.
+    // The parser retains the exact file, including any unexpanded sugar.
+    // Only erasure requires the additional copy saved before verification.
     pub fn original_source(in self) -> ChunkSeq[u8] {
-        let mut copy = ChunkSeq::with_capacity[u8](self.original.len());
-        copy.extend(in self.original.as_slice());
+        let bytes = if self.original.is_empty() {
+            self.source.as_slice()
+        } else {
+            self.original.as_slice()
+        };
+        let mut copy = ChunkSeq::with_capacity[u8](bytes.len());
+        copy.extend(in bytes);
         copy
     }
 
