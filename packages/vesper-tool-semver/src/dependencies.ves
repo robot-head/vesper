@@ -1,0 +1,228 @@
+// A downstream caller can name a type or effect that the compared
+// library gets from another package. Give the caller a direct dependency
+// on the local package that supplied that name. Resolve paths relative
+// to each declaring package, before moving the caller to its scratch root.
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, canonicalize_path, read_path};
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_at, k_colon_colon, k_int, k_lower, k_minus, k_slash};
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
+use @vesper/loom-calculus::loader::{
+    DEP_HAS_PATH,
+    DEP_NAME_END,
+    DEP_NAME_START,
+    DEP_OPTIONAL,
+    DEP_PATH_END,
+    DEP_PATH_START,
+    DEP_WORDS,
+    LoadedManifest,
+    parse_manifest,
+};
+use @vesper/tool-kit::{byte_at, json_string};
+
+const SLASH: u8 = b'/';
+const BACKSLASH: u8 = b'\\';
+const DRIVE: u8 = b':';
+const VERSION: Str = " = { version = \"=";
+const LOCAL_PATH: Str = "\", path = ";
+const END_DEPENDENCY: Str = " }\n";
+pub const MANIFEST: Str = "Loom.toml";
+
+struct Location {
+    name: ChunkSeq[u8],
+    path: ChunkSeq[u8],
+}
+
+pub struct Pin {
+    name: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+}
+
+fn copy(in b: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in b);
+    bytes
+}
+
+fn absolute(in base: Slice[u8], in path: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    if byte_at(in path, 0) == SLASH
+        || (windows && (byte_at(in path, 0) == BACKSLASH || byte_at(in path, 1) == DRIVE))
+    {
+        return copy(in path);
+    }
+    let mut joined = copy(in base);
+    joined.push(SLASH);
+    joined.extend(in path);
+    joined
+}
+
+fn field(in m: LoadedManifest, index: u64, column: u64) -> u64 {
+    m.deps.try_get(index *% DEP_WORDS +% column).unwrap_or(0)
+}
+
+fn queued(in pending: Slice[Location], in name: Slice[u8]) -> bool {
+    for dep in pending {
+        if dep.name.as_slice().eq(in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn enqueue(inout pending: ChunkSeq[Location], in base: Slice[u8], in m: LoadedManifest) {
+    for i in 0..m.deps.len() / DEP_WORDS {
+        if field(in m, i, DEP_OPTIONAL) != 0 || field(in m, i, DEP_HAS_PATH) == 0 {
+            continue;
+        }
+        let name = m.pool[field(in m, i, DEP_NAME_START)..field(in m, i, DEP_NAME_END)];
+        if queued(in pending.as_slice(), in name) {
+            continue;
+        }
+        let path = m.pool[field(in m, i, DEP_PATH_START)..field(in m, i, DEP_PATH_END)];
+        pending.push(Location {
+            name: copy(in name),
+            path: absolute(in base, in path, os() == os_windows()),
+        });
+    }
+}
+
+// A package name is contiguous, but trivia may precede the item separator.
+// Normalize both @scope/name and @scope::name to the spelling in Loom.toml.
+// The lexer keeps comments and string literals opaque.
+fn imports(in caller: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in caller, inout diagnostics);
+    for i in 0..token_count(in tokens) {
+        if token_kind(in tokens, i) != k_at() {
+            continue;
+        }
+        let mut j = i +% 1;
+        let mut start = token_start(in tokens, i);
+        let mut separated = false;
+        let mut name = ChunkSeq::new[u8]();
+        while j < token_count(in tokens) {
+            let k = token_kind(in tokens, j);
+            if k == k_slash() {
+                separated = true;
+            } else if k == k_colon_colon()
+                && !separated
+                && token_kind(in tokens, j +% 1) == k_lower()
+            {
+                separated = true;
+                name.extend(in caller[start..token_start(in tokens, j)]);
+                name.push(SLASH);
+                start = token_end(in tokens, j);
+            } else if k != k_lower() && k != k_minus() && k != k_int() {
+                break;
+            }
+            j = j +% 1;
+        }
+        let end = token_start(in tokens, j);
+        while trivia_kind(token_kind(in tokens, j)) {
+            j = j +% 1;
+        }
+        if separated && token_kind(in tokens, j) == k_colon_colon() {
+            name.extend(in caller[start..end]);
+            names.push(sink name);
+        }
+    }
+    names
+}
+
+fn referenced(in names: Slice[ChunkSeq[u8]], in name: Slice[u8]) -> bool {
+    for item in names {
+        if item.as_slice().eq(in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn entry(inout data: ChunkSeq[u8], in m: LoadedManifest, in path: Slice[u8]) {
+    json_string(inout data, in m.pool[m.name_start..m.name_end]);
+    data.extend(in VERSION.as_bytes());
+    data.extend(in m.pool[m.version_start..m.version_end]);
+    data.extend(in LOCAL_PATH.as_bytes());
+    json_string(inout data, in path);
+    data.extend(in END_DEPENDENCY.as_bytes());
+}
+
+// Only follow nonoptional edges already in the exported library's graph.
+// A caller can never supply a filesystem path through an import.
+pub fn dependencies(
+    inout data: ChunkSeq[u8],
+    inout pins: ChunkSeq[Pin],
+    in root: Str,
+    in caller: Slice[u8],
+    baseline: bool,
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let names = imports(in caller);
+    let mut pending = ChunkSeq::new[Location]();
+    pending.push(Location { name: ChunkSeq::new[u8](), path: copy(in root.as_bytes()) });
+    let mut i: u64 = 0;
+    while i < pending.len() {
+        let dir = match pending.try_get(i) {
+            Option::Some(dep) => canonicalize_path(in dep.path.as_slice()),
+            Option::None => return false,
+        };
+        let mut file = copy(in dir.as_slice());
+        file.push(SLASH);
+        file.extend(in MANIFEST.as_bytes());
+        let contents = read_path(in file.as_slice());
+        let m = parse_manifest(in contents.as_slice());
+        if !m.ok {
+            return false;
+        }
+        let name = m.pool[m.name_start..m.name_end];
+        let expected = match pending.try_get(i) {
+            Option::Some(dep) => i == 0 || name.eq(in dep.name.as_slice()),
+            Option::None => false,
+        };
+        if !expected {
+            return false;
+        }
+        if i == 0 || referenced(in names.as_slice(), in name) {
+            let start = data.len();
+            entry(inout data, in m, in dir.as_slice());
+            if baseline && i != 0 {
+                pins.push(Pin { name: copy(in name), entry: copy(in data[start..data.len()]) });
+            }
+        }
+        enqueue(inout pending, in dir.as_slice(), in m);
+        i = i +% 1;
+    }
+    // Dropping the library's use of a package does not remove the
+    // downstream caller's independent import of it.
+    if !baseline {
+        for pin in pins {
+            if !queued(in pending.as_slice(), in pin.name.as_slice()) {
+                data.extend(in pin.entry.as_slice());
+            }
+        }
+    }
+    true
+}
+
+test {
+    fn test_only_a_complete_package_path_matches() -> bool {
+        let source = "use @test/extensions /* module */ ::Token;\nuse @test::api-v2::{item};\n// use @test/comment::read;\nconst MSG: Str = \"@test/literal::name\";";
+        let names = imports(in source.as_bytes());
+        names.len() == 2
+            && referenced(in names.as_slice(), in "@test/extensions".as_bytes())
+            && referenced(in names.as_slice(), in "@test/api-v2".as_bytes())
+            && !referenced(in names.as_slice(), in "@test/ext".as_bytes())
+    }
+
+    fn test_resolve_local_paths_on_the_host() -> bool {
+        let dir = "root";
+        let rel = absolute(in dir.as_bytes(), in "../shared".as_bytes(), false);
+        let unix = absolute(in dir.as_bytes(), in "/work/shared".as_bytes(), false);
+        let drive = absolute(in dir.as_bytes(), in "D:\\shared".as_bytes(), true);
+        let network = absolute(in dir.as_bytes(), in "\\\\host\\shared".as_bytes(), true);
+        rel.as_slice().eq(in "root/../shared".as_bytes())
+            && unix.as_slice().eq(in "/work/shared".as_bytes())
+            && drive.as_slice().eq(in "D:\\shared".as_bytes())
+            && network.as_slice().eq(in "\\\\host\\shared".as_bytes())
+    }
+}

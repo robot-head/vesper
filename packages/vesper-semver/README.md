@@ -163,7 +163,11 @@ includes the prelude and the example calls `f` in the same file.
 Use `vesper semver old.ves new.ves --caller client.ves --json` for a
 compiler-checked example. An `SV-Caller` issue needs a successful baseline
 and a candidate diagnostic in the unchanged caller. For package roots
-the client imports the package as a downstream dependency.
+the client imports the package as a downstream dependency. A caller
+can also import types or effects from its direct or transitive local
+path dependencies. The check follows nonoptional dependencies and
+pins each import to its package version and directory. An import that
+the candidate drops keeps its baseline pin.
 For target-specific sources, `--target` selects the same package
 directories for interface export, caller checks and native builds.
 

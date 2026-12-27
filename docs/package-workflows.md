@@ -59,7 +59,13 @@ vesper semver examples/interfaces/v2.ves examples/interfaces/v3-breaking.ves --c
 The command exports both libraries and checks the same caller against each.
 For two source files it appends the caller to copies. For two package
 directories it creates a downstream package, so the caller must import
-the library. A rejected baseline or a failure outside the caller stops
+the library. A caller can also import packages from the library’s
+nonoptional local dependency graph. For example, a client that passes
+`SeqSnap` can import it from `@vesper-std/collections`. Each check
+uses that revision’s copy of the dependency. If the library drops it,
+the caller keeps the baseline copy.
+
+A rejected baseline or a failure outside the caller stops
 the comparison. A rejection at the candidate call adds `SV-Caller`.
 Here `caller_check` contains `E0401` and the byte span in `client.ves`.
 A successful caller check covers only that use.

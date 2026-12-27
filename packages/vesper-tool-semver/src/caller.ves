@@ -1,6 +1,6 @@
 // Check one unchanged caller with both revisions. For files the caller is
 // appended to a private copy. For packages it is a downstream module with
-// an exact local dependency. The compiler never executes caller code.
+// exact local dependencies. The compiler never executes caller code.
 use @vesper-std/fs::{
     IoError,
     canonicalize_path,
@@ -26,11 +26,9 @@ use @vesper/json-doc::json::{
     u64_value,
     unique_field,
 };
-use @vesper/loom-calculus::loader::parse_manifest;
 use @vesper/semver::{CallerCheck, Q};
 use @vesper/semver-core::{Enc, new_enc, read_interface};
 use @vesper/semver::check::record_break;
-use @vesper/tool-kit::json_string;
 use self::artifact::{
     NativeRequest,
     PACKAGE_OPTION,
@@ -41,6 +39,7 @@ use self::artifact::{
     select_target,
 };
 use self::compiler::{Compiler, ask, child, cleanup, invocation, workspace};
+use self::dependencies::{MANIFEST, Pin, dependencies};
 
 const LIBRARY: Str = "library.ves";
 const WITH_CALLER: Str = "with-caller.ves";
@@ -49,11 +48,7 @@ const CANDIDATE: Str = "candidate";
 const SOURCE_DIR: Str = "src";
 const MAIN_FILE: Str = "src/main.ves";
 const WINDOWS_MAIN_FILE: Str = "src\\main.ves";
-const MANIFEST: Str = "Loom.toml";
 const PACKAGE_PREFIX: Str = "[package]\nname = \"@semver/caller\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\n";
-const VERSION: Str = " = { version = \"=";
-const LOCAL_PATH: Str = "\", path = ";
-const END_DEPENDENCY: Str = " }\n";
 const EMIT: Str = "emit";
 const EMIT_OPTION: Str = "--emit";
 const INTERFACE: Str = "interface";
@@ -189,22 +184,18 @@ fn diagnostic(
     false
 }
 
-fn project(in dir: Str, in dependency: Str, in caller: Slice[u8]) -> bool
-    eff [Ffi[StdFs], Fail[IoError]] {
-    let manifest = child(in dependency, in MANIFEST);
-    let text = read_path(in manifest.as_bytes());
-    let parsed = parse_manifest(in text.as_slice());
-    if !parsed.ok {
-        return false;
-    }
+fn project(
+    in dir: Str,
+    in dependency: Str,
+    in caller: Slice[u8],
+    baseline: bool,
+    inout pins: ChunkSeq[Pin],
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     let mut data = ChunkSeq::new[u8]();
     data.extend(in PACKAGE_PREFIX.as_bytes());
-    json_string(inout data, in parsed.pool[parsed.name_start..parsed.name_end]);
-    data.extend(in VERSION.as_bytes());
-    data.extend(in parsed.pool[parsed.version_start..parsed.version_end]);
-    data.extend(in LOCAL_PATH.as_bytes());
-    json_string(inout data, in dependency.as_bytes());
-    data.extend(in END_DEPENDENCY.as_bytes());
+    if !dependencies(inout data, inout pins, in dependency, in caller, baseline) {
+        return false;
+    }
     create_new(in child(in dir, in MANIFEST).as_str(), in data.as_slice());
     create_dir(in child(in dir, in SOURCE_DIR).as_str());
     create_new(in child(in dir, in MAIN_FILE).as_str(), in caller);
@@ -230,6 +221,7 @@ fn revision(
     in request: Sources,
     in caller: Slice[u8],
     baseline: bool,
+    inout pins: ChunkSeq[Pin],
     inout report.{
         caller.code,
         caller.end,
@@ -315,7 +307,7 @@ fn revision(
     if !request.caller.is_empty() {
         let mut offset = 0u64;
         let client = if package {
-            if !project(in dir.as_str(), in library.as_str(), in caller) {
+            if !project(in dir.as_str(), in library.as_str(), in caller, baseline, inout pins) {
                 message.extend(in "cannot read the package manifest for the caller".as_bytes());
                 return Option::None;
             }
@@ -395,6 +387,7 @@ fn compare_sources(
         message.extend(in "use two source files or two package directories".as_bytes());
         return Option::None;
     }
+    let mut pins = ChunkSeq::new[Pin]();
     let first = revision(
         in compiler,
         in before,
@@ -408,6 +401,7 @@ fn compare_sources(
         in request,
         in caller.as_slice(),
         true,
+        inout pins,
         inout report,
         inout message,
     )?;
@@ -428,6 +422,7 @@ fn compare_sources(
         in request,
         in caller.as_slice(),
         false,
+        inout pins,
         inout report,
         inout message,
     )?;
