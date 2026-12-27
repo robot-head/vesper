@@ -31,10 +31,17 @@ const TEST_VNNI: u64 = 0x0fbae10b; // bt ecx, 11 (CPUID.7.0)
 const SET_VNNI: u64 = 0x4183c920; // or r9d, 1 << VNNI_BIT
 
 const SAVE_RBX: u64 = 0x4989d8; // mov r8, rbx
-const SET_BASELINE: u64 = 0x41b901000000; // mov r9d, 1
+// The next spare bit distinguishes an empty answer from an unqueried
+// cache entry on CPUs that lack even the SSE4.2 profile.
+const SET_PROBED: u64 = 0x41b940000000; // mov r9d, 1 << 6
+const SET_BASELINE: u64 = 0x4183c901; // or r9d, 1
 const LEAF_ZERO: u64 = 0x31c0; // xor eax, eax
 const CPUID: u64 = 0x0fa2; // cpuid
-const CHECK_LEAF_SEVEN: u64 = 0x83f807; // cmp eax, 7
+const SAVE_MAX_LEAF: u64 = 0x4189c3; // mov r11d, eax
+const CHECK_LEAF_SEVEN: u64 = 0x4183fb07; // cmp r11d, 7
+const COPY_FEATURES: u64 = 0x89c8; // mov eax, ecx
+const MASK_SSE: u64 = 0x2501021800; // and eax, SSE3 | SSSE3 | SSE4.1 | SSE4.2
+const CHECK_SSE: u64 = 0x3d01021800; // cmp eax, SSE3 | SSSE3 | SSE4.1 | SSE4.2
 const LEAF_ONE: u64 = 0xb801000000; // mov eax, 1
 const MASK_AVX: u64 = 0x81e100100018; // and ecx, FMA | OSXSAVE | AVX
 const CHECK_AVX: u64 = 0x81f900100018; // cmp ecx, FMA | OSXSAVE | AVX
@@ -70,19 +77,25 @@ fn profile_exit(inout code: ChunkSeq[u8], condition: u8) -> u64 {
 }
 
 // The answer has bit `p` set for the profile numbered `p` in `Profile::ALL`
-// order: Baseline128 (0) always, Avx2 (1) and Avx512 (2) when CPUID reports
-// their instructions and XCR0 says the operating system saves their registers.
+// order. Baseline128 (0) uses the four features checked by the C ABI
+// scanner. Avx2 (1) and Avx512 (2) also need OS support in XCR0.
 // Avx2 is AVX2 with FMA; Avx512 is AVX-512 F, DQ, BW and VL.
 pub fn x86_profiles_code() -> ChunkSeq[u8] {
     let mut code = ChunkSeq::new[u8]();
     emit(inout code, SAVE_RBX);
-    emit(inout code, SET_BASELINE);
+    emit(inout code, SET_PROBED);
     emit(inout code, LEAF_ZERO);
     emit(inout code, CPUID);
-    emit(inout code, CHECK_LEAF_SEVEN);
-    let no_leaf_seven = profile_exit(inout code, JUMP_BELOW);
+    emit(inout code, SAVE_MAX_LEAF);
     emit(inout code, LEAF_ONE);
     emit(inout code, CPUID);
+    emit(inout code, COPY_FEATURES);
+    emit(inout code, MASK_SSE);
+    emit(inout code, CHECK_SSE);
+    let no_baseline = profile_exit(inout code, JUMP_NOT_EQUAL);
+    emit(inout code, SET_BASELINE);
+    emit(inout code, CHECK_LEAF_SEVEN);
+    let no_leaf_seven = profile_exit(inout code, JUMP_BELOW);
     emit(inout code, MASK_AVX);
     emit(inout code, CHECK_AVX);
     let no_avx = profile_exit(inout code, JUMP_NOT_EQUAL);
@@ -108,7 +121,7 @@ pub fn x86_profiles_code() -> ChunkSeq[u8] {
     emit(inout code, TEST_VNNI);
     let no_vnni = profile_exit(inout code, JUMP_NO_CARRY);
     emit(inout code, SET_VNNI);
-    for next in [no_leaf_seven, no_avx, no_ymm, no_avx2, no_zmm, no_avx512, no_vnni] {
+    for next in [no_baseline, no_leaf_seven, no_avx, no_ymm, no_avx2, no_zmm, no_avx512, no_vnni] {
         let distance = code.len() -% next;
         if distance > MAX_FORWARD_REL8 {
             // An empty definition makes the object writer report an error.

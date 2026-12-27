@@ -1,9 +1,12 @@
 use @vesper/cranelift-native::api::{
     Block,
     Builder,
+    F32_CANONICAL_NAN,
+    F64_CANONICAL_NAN,
     Module,
     Ty,
     Value,
+    WideOp,
     append_block_param,
     arch_x86_64,
     batch_binary,
@@ -19,11 +22,14 @@ use @vesper/cranelift-native::api::{
     batch_value,
     block_param,
     call_conv_default,
+    canonicalizes_nans,
     create_block,
     create_stack_slot,
     declare_function,
     emit,
     has_x86_fma_lowering,
+    has_x86_popcnt_lowering,
+    import_data,
     import_function,
     ins_binary,
     ins_binary_imm,
@@ -33,8 +39,11 @@ use @vesper/cranelift-native::api::{
     ins_call1,
     ins_convert,
     ins_extractlane,
+    ins_f32const,
+    ins_f64const,
     ins_fcmp,
     ins_fma,
+    ins_global_value,
     ins_iadd,
     ins_iadd_imm,
     ins_icmp,
@@ -45,12 +54,15 @@ use @vesper/cranelift-native::api::{
     ins_jump,
     ins_jump0,
     ins_load,
+    ins_packed_mask_bits,
+    ins_packed_pair,
     ins_select,
     ins_shuffle,
     ins_stack_addr,
     ins_store,
     ins_unary,
     ins_vconst,
+    intern_readonly_data,
     invalid,
     is_invalid,
     isa_triple_arch,
@@ -112,6 +124,8 @@ use self::shapes::{
     I_SPLAT,
     I_UNARY,
     LANE_BITS_16,
+    LANE_BITS_32,
+    LANE_BITS_8,
     RD_ADD,
     RD_AND,
     RD_MAX,
@@ -141,10 +155,10 @@ use self::x86::{Kernel, register_kernel};
 // the lent Cranelift builder. @vesper/codegen-scalar-emit's body
 // emitter calls `vector_lane_op` and `vector_slice_io`.
 //
-// A vector or mask is a pointer to its packed lane bytes. Each operation
-// loads it as one, two or four 128-bit chunks, computes chunk by chunk and
-// stores the result into a fresh stack slot, emitting its
-// Cranelift calls in one fixed order.
+// A vector or mask is a pointer to its packed lane bytes. Wide x86
+// operations can use a whole YMM or ZMM register. The portable path
+// computes one, two or four 128-bit chunks. Both paths write the result
+// into a fresh stack slot.
 //
 // The caller sends one request per operation (`NUM_VECTOR`'s words
 // below); this file reads it and never consults the IR.
@@ -209,7 +223,9 @@ const CM_LT: u32 = 2;
 const CM_LE: u32 = 3;
 const CM_GT: u32 = 4;
 const ALL_LANES_64: u32 = 64;
+const YMM_BYTES: u32 = 32;
 const ZMM_BYTES: u32 = 64;
+const ACTIVE_BYTE: u8 = 255;
 const BINARY_LANE_ARGS: u64 = 2;
 const TERNARY_LANE_ARGS: u64 = 3;
 const THIRD_OPERAND: u64 = 2;
@@ -439,6 +455,131 @@ fn vx_saturate(
     ins_bitselect(inout builder, clamp, limit, value)
 }
 
+fn wide_x86(in module: Module, size: u32) -> bool {
+    (size == YMM_BYTES || size == ZMM_BYTES) && isa_triple_arch(in module) == arch_x86_64()
+}
+
+// Choose a single packed instruction only when the requested shape and
+// signedness have that instruction. Other operations use the same portable
+// chunk lowering as the 128-bit path.
+fn packed_binary(family: u32, op: u32, elem: u32, zmm: bool) -> Option[u32] {
+    let bits = elem_bits(elem);
+    if family == I_MASK_BINARY {
+        return Option::Some(
+            if op == MO_AND {
+                WideOp::Vpand
+            } else if op == MO_OR {
+                WideOp::Vpor
+            } else {
+                WideOp::Vpxor
+            }
+        );
+    }
+    if family == I_COMPARE {
+        if op != CM_EQ || elem_is_float(elem) {
+            return Option::None;
+        }
+        return Option::Some(match bits {
+            LANE_BITS_8 => WideOp::Vpcmpeqb,
+            LANE_BITS_16 => WideOp::Vpcmpeqw,
+            LANE_BITS_32 => WideOp::Vpcmpeqd,
+            _ => WideOp::Vpcmpeqq,
+        });
+    }
+    if elem_is_float(elem) {
+        let single = elem == E_F32;
+        return match op {
+            B_ADD => Option::Some(
+                if single {
+                    WideOp::Vaddps
+                } else {
+                    WideOp::Vaddpd
+                }
+            ),
+            B_SUB => Option::Some(
+                if single {
+                    WideOp::Vsubps
+                } else {
+                    WideOp::Vsubpd
+                }
+            ),
+            B_MUL => Option::Some(
+                if single {
+                    WideOp::Vmulps
+                } else {
+                    WideOp::Vmulpd
+                }
+            ),
+            B_DIV => Option::Some(
+                if single {
+                    WideOp::Vdivps
+                } else {
+                    WideOp::Vdivpd
+                }
+            ),
+            _ => Option::None,
+        };
+    }
+    let byte = bits == LANE_BITS_8;
+    if op == B_SATURATING_ADD || op == B_SATURATING_SUB {
+        if bits > LANE_BITS_16 {
+            return Option::None;
+        }
+        let signed = elem_is_signed(elem);
+        let result = if op == B_SATURATING_ADD {
+            if signed {
+                if byte {
+                    WideOp::Vpaddsb
+                } else {
+                    WideOp::Vpaddsw
+                }
+            } else if byte {
+                WideOp::Vpaddusb
+            } else {
+                WideOp::Vpaddusw
+            }
+        } else if signed {
+            if byte {
+                WideOp::Vpsubsb
+            } else {
+                WideOp::Vpsubsw
+            }
+        } else if byte {
+            WideOp::Vpsubusb
+        } else {
+            WideOp::Vpsubusw
+        };
+        return Option::Some(result);
+    }
+    if op == B_MUL {
+        if bits == LANE_BITS_16 {
+            return Option::Some(WideOp::Vpmullw);
+        }
+        if bits == LANE_BITS_32 {
+            return Option::Some(WideOp::Vpmulld);
+        }
+        if !byte && zmm {
+            return Option::Some(WideOp::Vpmullq);
+        }
+        return Option::None;
+    }
+    if op == B_ADD || op == B_SUB {
+        let (add, sub) = match bits {
+            LANE_BITS_8 => (WideOp::Vpaddb, WideOp::Vpsubb),
+            LANE_BITS_16 => (WideOp::Vpaddw, WideOp::Vpsubw),
+            LANE_BITS_32 => (WideOp::Vpaddd, WideOp::Vpsubd),
+            _ => (WideOp::Vpaddq, WideOp::Vpsubq),
+        };
+        return Option::Some(if op == B_ADD { add } else { sub });
+    }
+    match op {
+        B_AND => Option::Some(WideOp::Vpand),
+        B_OR => Option::Some(WideOp::Vpor),
+        B_XOR => Option::Some(WideOp::Vpxor),
+        _ => Option::None,
+    }
+}
+
 fn vx_binary_chunk(
     inout builder.{raw}: Builder,
     op: u32,
@@ -580,10 +721,21 @@ fn full_lane_mask(lanes: u32) -> i64 {
 fn vx_bitmask(
     inout builder.{raw}: Builder,
     inout batch: ChunkSeq[u64],
+    in module: Module,
     ptr: Value,
     elem: u32,
     lanes: u32,
 ) -> Value {
+    let size = shape_bytes(elem, lanes);
+    if wide_x86(in module, size) {
+        let op = match elem_bits(elem) {
+            LANE_BITS_8 => WideOp::Mask8,
+            LANE_BITS_16 => WideOp::Mask16,
+            LANE_BITS_32 => WideOp::Mask32,
+            _ => WideOp::Mask64,
+        };
+        return ins_packed_mask_bits(inout builder, in module, op, size == ZMM_BYTES, ptr);
+    }
     let chunks = vx_load_chunks(inout builder, ptr, elem, lanes, true);
     let word = vx_i64();
     if chunks.len() <= 1 {
@@ -664,7 +816,7 @@ fn vx_active(
     inout chunks: ChunkSeq[u32],
     inout bytes: ChunkSeq[u8],
     inout builder.{raw}: Builder,
-    in module: Module,
+    inout module: Module,
     offset: Value,
     len: Value,
     elem: u32,
@@ -678,6 +830,35 @@ fn vx_active(
     batch_iconst(inout batch, vx_i64(), widen_i64(lanes));
     batch_icmp(inout batch, IntCc::Ult, available, lane_count);
     batch_select(inout batch, batch_ref(ACTIVE_IN_RANGE), available, lane_count);
+    let size = shape_bytes(elem, lanes);
+    if wide_x86(in module, size) {
+        // A window of `size` bytes across the ones/zeros boundary
+        // contains exactly `bound` live lanes. Clamping keeps the
+        // entire load inside the literal even for offset >= len.
+        let bound = vx_batch_result(inout builder, in batch.as_slice(), ACTIVE_CLAMPED);
+        let midpoint = widen_u64(ZMM_BYTES);
+        bytes.clear();
+        bytes.resize(midpoint, ACTIVE_BYTE);
+        bytes.resize(midpoint +% midpoint, 0);
+        let data = intern_readonly_data(inout module, in bytes.as_slice(), midpoint);
+        let global = import_data(inout builder, in module, data);
+        let base = ins_global_value(inout builder, vx_i64(), global);
+        let width = widen_i64(shape_bytes(elem, 1));
+        let covered = ins_imul_imm(inout builder, bound, width);
+        let end = ins_iconst(inout builder, vx_i64(), widen_i64(ZMM_BYTES));
+        let start = ins_binary(inout builder, Bin::Isub, end, covered);
+        let result = vx_alloc(inout builder, in module, size, false);
+        ins_packed_pair(
+            inout builder,
+            in module,
+            WideOp::Vmovups,
+            size == ZMM_BYTES,
+            base,
+            start,
+            result,
+        );
+        return result;
+    }
     let ty = mask_chunk_ty(elem);
     let lane_code = ty & 255;
     let bound = batch_ref(ACTIVE_CLAMPED);
@@ -706,7 +887,8 @@ fn vx_active(
             }
         }
         let iota = ins_vconst(inout builder, vty(ty), in bytes.as_slice());
-        let cmp = ins_icmp(inout builder, IntCc::Ugt, bounds, iota);
+        // Both the clamped bound and the indices fit even a signed byte.
+        let cmp = ins_icmp(inout builder, IntCc::Sgt, bounds, iota);
         chunks.push(cmp.id);
     }
     vx_store_chunks(inout builder, in module, elem, lanes, in chunks.as_slice())
@@ -801,44 +983,45 @@ pub fn vector_slice_full(
     (available, full)
 }
 
-// The whole vector at `start` into the buffer `out`, chunk by chunk
-// (`load_lanes_at`).
-fn vx_load_lanes_at(
-    inout builder.{raw}: Builder,
-    elem: u32,
-    lanes: u32,
-    start: Value,
-    r#out: Value,
-) {
-    for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
+// A fixed-width copy on either side of a view access or assignment.
+// A predicated tail reaches this only when the guard covers every lane.
+fn copy_chunks(inout builder.{raw}: Builder, from: Value, to: Value, size: u32) {
+    for k in 0..widen_u64(size / CHUNK_BYTES) {
+        let offset = vx_chunk_offset(k);
         let chunk = ins_load(
             inout builder,
             vty(chunk_ty(E_U8)),
             MemFlag::LittleEndian,
-            start,
-            vx_chunk_offset(chunk_index),
+            from,
+            offset,
         );
-        ins_store(inout builder, MemFlag::LittleEndian, chunk, r#out, vx_chunk_offset(chunk_index));
+        ins_store(inout builder, MemFlag::LittleEndian, chunk, to, offset);
     }
 }
 
-// The vector at `v` to the elements at `start` (`store_lanes_at`).
-fn vx_store_lanes_at(inout builder.{raw}: Builder, elem: u32, lanes: u32, v: Value, start: Value) {
-    for chunk_index in 0..widen_u64(shape_chunks(elem, lanes)) {
-        let chunk = ins_load(
+// The operation producing a vector result has the matching ISA
+// capability for its width. A scalable spill can be larger than a ZMM.
+pub fn store_vector_result(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    from: Value,
+    to: Value,
+    bytes: u64,
+) {
+    let size = wrapping_u32(bytes);
+    if wide_x86(in module, size) {
+        let zero = ins_iconst(inout builder, vx_i64(), 0);
+        ins_packed_pair(
             inout builder,
-            vty(chunk_ty(E_U8)),
-            MemFlag::LittleEndian,
-            v,
-            vx_chunk_offset(chunk_index),
+            in module,
+            WideOp::Vmovups,
+            size == ZMM_BYTES,
+            from,
+            zero,
+            to,
         );
-        ins_store(
-            inout builder,
-            MemFlag::LittleEndian,
-            chunk,
-            start,
-            vx_chunk_offset(chunk_index),
-        );
+    } else {
+        copy_chunks(inout builder, from, to, size);
     }
 }
 
@@ -867,7 +1050,7 @@ pub fn vector_slice_io(
     let mut bits = Value { id: invalid() };
     let mut whole = full;
     if predicated {
-        bits = vx_bitmask(inout builder, inout batch, predicate, elem, lanes);
+        bits = vx_bitmask(inout builder, inout batch, in module, predicate, elem, lanes);
         let entire = ins_icmp_imm(inout builder, IntCc::Eq, bits, full_lane_mask(lanes));
         whole = ins_binary(inout builder, Bin::Band, full, entire);
     }
@@ -932,11 +1115,23 @@ pub fn vector_slice_io(
         ins_brif0(inout builder, whole, fast, slow);
         switch_to_block(inout builder, fast);
     }
+    let size = shape_bytes(elem, lanes);
     if store {
-        vx_store_lanes_at(inout builder, elem, lanes, value, start);
+        store_vector_result(inout builder, in module, value, start, widen_u64(size));
+    } else if wide_x86(in module, size) {
+        ins_packed_pair(
+            inout builder,
+            in module,
+            WideOp::Vmovups,
+            size == ZMM_BYTES,
+            base,
+            offset,
+            result,
+        );
     } else {
-        vx_load_lanes_at(inout builder, elem, lanes, start, result);
+        copy_chunks(inout builder, start, result, size);
     }
+
     if masked {
         ins_jump0(inout builder, join);
         // A sparse mask can take this path even with a full view.
@@ -1047,7 +1242,19 @@ fn vx_fma_libcall(
         let z = ins_load(inout builder, lane, flags, vx_operand(in call, THIRD_OPERAND), at);
         let args = vals3(x, y, z);
         let product = ins_call1(inout builder, reference, in args.as_slice());
-        ins_store(inout builder, flags, product, result, at);
+        // A foreign return bypasses the target's float instruction pass.
+        let rounded = if canonicalizes_nans(in module) {
+            let nan = if elem == E_F32 {
+                ins_f32const(inout builder, wrapping_u32(F32_CANONICAL_NAN))
+            } else {
+                ins_f64const(inout builder, F64_CANONICAL_NAN)
+            };
+            let unordered = ins_fcmp(inout builder, FloatCc::Uno, product, product);
+            ins_select(inout builder, unordered, nan, product)
+        } else {
+            product
+        };
+        ins_store(inout builder, flags, rounded, result, at);
     }
     result
 }
@@ -1111,7 +1318,7 @@ fn vx_well_formed(in call: Slice[u64], intrinsic: u32, elem: u32, lanes: u32) ->
             return false;
         }
         let target_lanes = if conv == C_DOT || conv == C_DOT_ADD || conv == C_SUM_QUADS {
-            lanes / wrapping_u32(DOT_GROUP_LANES)
+            wrapping_u32(wide / DOT_GROUP_LANES)
         } else {
             lanes
         };
@@ -1181,6 +1388,27 @@ fn vx_emit(
         return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
     }
     if family == I_BINARY || family == I_COMPARE || family == I_MASK_BINARY {
+        let size = shape_bytes(elem, lanes);
+        // The float instruction pass canonicalizes each result on targets
+        // that request it. Keep those operations visible to the pass.
+        if wide_x86(in module, size)
+            && (!elem_is_float(elem) || family != I_BINARY || !canonicalizes_nans(in module))
+        {
+            let zmm = size == ZMM_BYTES;
+            if let Option::Some(op) = packed_binary(family, sub_op, elem, zmm) {
+                let slot = vx_alloc(inout builder, in module, size, false);
+                ins_packed_pair(
+                    inout builder,
+                    in module,
+                    op,
+                    zmm,
+                    vx_operand(in call, 0),
+                    vx_operand(in call, 1),
+                    slot,
+                );
+                return slot;
+            }
+        }
         let mask = family == I_MASK_BINARY;
         let first_chunks = vx_load_chunks(inout builder, vx_operand(in call, 0), elem, lanes, mask);
         let second_chunks = vx_load_chunks(
@@ -1241,7 +1469,7 @@ fn vx_emit(
             // The width already requires Avx2 with FMA or Avx512. The
             // dispatcher guarded this kernel, even in a baseline object.
             let size = shape_bytes(elem, lanes);
-            if size > CHUNK_BYTES {
+            if size > CHUNK_BYTES && !canonicalizes_nans(in module) {
                 let slot = vx_alloc(inout builder, in module, size, false);
                 let _ = register_kernel(
                     inout builder,
@@ -1435,14 +1663,48 @@ fn vx_emit(
         return vx_store_chunks(inout builder, in module, elem, lanes, in r#out.as_slice());
     }
     if family == I_MASK_BITMASK {
-        return vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
+        return vx_bitmask(
+            inout builder,
+            inout batch,
+            in module,
+            vx_operand(in call, 0),
+            elem,
+            lanes,
+        );
     }
     if family == I_MASK_COUNT {
-        let bits = vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
+        let size = shape_bytes(elem, lanes);
+        if elem_bits(elem) == LANE_BITS_8
+            && wide_x86(in module, size)
+            && !has_x86_popcnt_lowering(in module)
+        {
+            return ins_packed_mask_bits(
+                inout builder,
+                in module,
+                WideOp::Count8,
+                size == ZMM_BYTES,
+                vx_operand(in call, 0),
+            );
+        }
+        let bits = vx_bitmask(
+            inout builder,
+            inout batch,
+            in module,
+            vx_operand(in call, 0),
+            elem,
+            lanes,
+        );
         return ins_unary(inout builder, Un::Popcnt, bits);
     }
     if family == I_MASK_ANY || family == I_MASK_ALL {
-        let bits = vx_bitmask(inout builder, inout batch, vx_operand(in call, 0), elem, lanes);
+        let bits = vx_bitmask(
+            inout builder,
+            inout batch,
+            in module,
+            vx_operand(in call, 0),
+            elem,
+            lanes,
+        );
         let flag = if family == I_MASK_ANY {
             ins_icmp_imm(inout builder, IntCc::Ne, bits, 0)
         } else {
@@ -1554,7 +1816,7 @@ fn vx_emit(
             inout r#out,
             inout mask,
             inout builder,
-            in module,
+            inout module,
             vx_operand(in call, 1),
             len,
             elem,
@@ -1567,7 +1829,7 @@ fn vx_emit(
         inout r#out,
         inout mask,
         inout builder,
-        in module,
+        inout module,
         vx_operand(in call, 0),
         vx_operand(in call, 1),
         elem,

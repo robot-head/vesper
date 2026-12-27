@@ -202,6 +202,7 @@ use super::refusals::{
     why_of,
 };
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
+use super::vectors::IO_PREDICATED_OPERANDS;
 
 // The plan's lane codes (`native::scalar` of a value's type).
 pub const LANE_I64: u64 = 1;
@@ -1519,11 +1520,12 @@ const WIDE_BITS: u64 = 128;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
-// Added to the size of a vector in the read kind of an `in` argument that
-// names a local: the call takes a copy of it (@vesper/codegen-scalar-emit).
+// Added to the size of a vector copied to a call argument or from a
+// vector operation into a local (@vesper/codegen-scalar-emit).
 pub const READ_VECTOR_COPY: u64 = 4294967296;
 // The bytes of one 128-bit chunk of a vector.
 const VECTOR_CHUNK_BYTES: u64 = 16;
+const VECTOR_PREDICATE_INDEX: u64 = 2;
 // A call's operands (place-ir `operands`): the callee, the argument count,
 // then each argument's pass, value, place root and place path.
 pub const CALL_ARGS: u64 = 2;
@@ -3119,6 +3121,21 @@ impl Gen {
         } else {
             0
         }
+    }
+
+    // A predicated access consumes its mask before touching the view.
+    // Keep the ordinary copying rule for the view and payload themselves.
+    fn body_vector_predicate(in self, i: InstRow, id: u64) -> bool {
+        if i.op != Op::Seq || self.program.op(inc(i.a)) != IO_PREDICATED_OPERANDS {
+            return false;
+        }
+        let at = add(add(i.a, CALL_ARGS), VECTOR_PREDICATE_INDEX *% CALL_ARG_WORDS);
+        if self.program.op(inc(at)) != id {
+            return false;
+        }
+        let row = self.program.pool_row(self.program.op(i.a));
+        row.kind != PoolKind::Hoisted
+            && self.ctx.names.has_prefix(row.label, in VECTOR_PREFIX.as_bytes())
     }
 
     // The read kind of the `in` argument of type `t` whose words start at
@@ -6925,9 +6942,25 @@ impl Gen {
             }
             field_kind
         };
-        let temp = self.body_kind(val_ty);
+        let mut temp = self.body_kind(val_ty);
         if temp == NONE64 {
             return false;
+        }
+        // An Op::Vector producing a complete vector already has the ISA
+        // capability for its width. Keep the width on its assignment so
+        // the next iteration can load the result with store forwarding.
+        if store > STORE_AGGREGATE && parts.len() == 1 {
+            let f = self.program.function(self.fi);
+            // The operand table holds compact body indices. Look up the
+            // producer by its original Place IR value number.
+            let at = self.table_def(f, self.program.op(add(i.a, WRITE_VALUE)));
+            let bytes = store -% STORE_AGGREGATE;
+            if at != NONE64
+                && self.program.inst(at).op == Op::Vector
+                && bytes % VECTOR_CHUNK_BYTES == 0
+            {
+                temp = READ_VECTOR_COPY +% bytes;
+            }
         }
         kind = INST_WRITE_FIELD;
         extra.push(k);
@@ -8380,12 +8413,12 @@ impl Gen {
                         extra.push(k);
                         extra.push(0);
                     } else if pass == PASS_SINK {
-                        // An array read only indexed right away (`read_in_place`)
-                        // is its place, and so is a read a split local's
-                        // binding loads from (`split_sources`, #2924).
+                        // A local consumed by an index or a vector operation
+                        // can be read directly, as can a split local's source.
                         let f = self.program.function(self.fi);
                         let at = self.table_def(f, widen_u64(i.dest));
-                        if (at != NONE64 && self.array_in_place(f, at))
+                        let allow_vector = self.body_drop_bit(root) == 0;
+                        if (at != NONE64 && self.read_in_place(f, at, allow_vector))
                             || self.split_source(widen_u64(i.dest))
                         {
                             kind = INST_READ;

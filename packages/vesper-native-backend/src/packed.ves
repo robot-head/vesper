@@ -1,0 +1,287 @@
+// Packed x86 operations reserve RAX and R10 for the inputs and R11
+// for the destination. Arithmetic reads the second input from memory.
+// VMOVUPS takes a base and byte offset, including for integer lanes.
+pub enum WideOp: _ {
+    Vpaddb = 0,
+    Vpaddw = 1,
+    Vpaddd = 2,
+    Vpaddq = 3,
+    Vpsubb = 4,
+    Vpsubw = 5,
+    Vpsubd = 6,
+    Vpsubq = 7,
+    Vpmullw = 8,
+    Vpmulld = 9,
+    Vpmullq = 10,
+    Vpaddsb = 11,
+    Vpaddsw = 12,
+    Vpaddusb = 13,
+    Vpaddusw = 14,
+    Vpsubsb = 15,
+    Vpsubsw = 16,
+    Vpsubusb = 17,
+    Vpsubusw = 18,
+    Vpand = 19,
+    Vpor = 20,
+    Vpxor = 21,
+    Vpcmpeqb = 22,
+    Vpcmpeqw = 23,
+    Vpcmpeqd = 24,
+    Vpcmpeqq = 25,
+    Vaddps = 26,
+    Vaddpd = 27,
+    Vsubps = 28,
+    Vsubpd = 29,
+    Vmulps = 30,
+    Vmulpd = 31,
+    Vdivps = 32,
+    Vdivpd = 33,
+    Vmovups = 34,
+    Mask8 = 35,
+    Mask16 = 36,
+    Mask32 = 37,
+    Mask64 = 38,
+    Count8 = 39,
+}
+
+// A machine record in this range names a packed store. Each operand is
+// a value number, like the operands of a ternary instruction. Keep the
+// operation and width in the tag so all three operands remain visible
+// to last-use analysis and register allocation.
+const FIRST_PAIR: u32 = 256;
+const ZMM: u32 = 64;
+const KIND_MASK: u32 = ZMM - 1;
+
+pub fn pair_code(op: u32, zmm: bool) -> u32 {
+    if zmm {
+        FIRST_PAIR | ZMM | op
+    } else {
+        FIRST_PAIR | op
+    }
+}
+
+pub fn is_pair(code: u64) -> bool {
+    if code < widen_u64(FIRST_PAIR) || code > widen_u64(pair_code(WideOp::Vmovups, true)) {
+        return false;
+    }
+    let tag = wrapping_u32(code);
+    let op = tag & KIND_MASK;
+    op <= WideOp::Vmovups && (op != WideOp::Vpmullq || (tag & ZMM) != 0)
+}
+
+// A read of one mask address with an integer result.
+pub fn is_mask_bits(code: u64) -> bool {
+    if code < widen_u64(pair_code(WideOp::Mask8, false))
+        || code > widen_u64(pair_code(WideOp::Count8, true))
+    {
+        return false;
+    }
+    let op = wrapping_u32(code) & KIND_MASK;
+    op >= WideOp::Mask8 && op <= WideOp::Count8
+}
+
+// (VEX.256, EVEX.512), using ymm14 or zmm14 and [r10]. VPMULLQ
+// requires AVX-512DQ. The validator excludes it from the AVX2 set.
+fn encodings(op: u32) -> (u64, u64) {
+    match op {
+        WideOp::Vpaddb => (0xc4410dfc32, 0x62510d48fc32),
+        WideOp::Vpaddw => (0xc4410dfd32, 0x62510d48fd32),
+        WideOp::Vpaddd => (0xc4410dfe32, 0x62510d48fe32),
+        WideOp::Vpaddq => (0xc4410dd432, 0x62518d48d432),
+        WideOp::Vpsubb => (0xc4410df832, 0x62510d48f832),
+        WideOp::Vpsubw => (0xc4410df932, 0x62510d48f932),
+        WideOp::Vpsubd => (0xc4410dfa32, 0x62510d48fa32),
+        WideOp::Vpsubq => (0xc4410dfb32, 0x62518d48fb32),
+        WideOp::Vpmullw => (0xc4410dd532, 0x62510d48d532),
+        WideOp::Vpmulld => (0xc4420d4032, 0x62520d484032),
+        WideOp::Vpmullq => (0, 0x62528d484032),
+        WideOp::Vpaddsb => (0xc4410dec32, 0x62510d48ec32),
+        WideOp::Vpaddsw => (0xc4410ded32, 0x62510d48ed32),
+        WideOp::Vpaddusb => (0xc4410ddc32, 0x62510d48dc32),
+        WideOp::Vpaddusw => (0xc4410ddd32, 0x62510d48dd32),
+        WideOp::Vpsubsb => (0xc4410de832, 0x62510d48e832),
+        WideOp::Vpsubsw => (0xc4410de932, 0x62510d48e932),
+        WideOp::Vpsubusb => (0xc4410dd832, 0x62510d48d832),
+        WideOp::Vpsubusw => (0xc4410dd932, 0x62510d48d932),
+        WideOp::Vpand => (0xc4410ddb32, 0x62510d48db32),
+        WideOp::Vpor => (0xc4410deb32, 0x62510d48eb32),
+        WideOp::Vpxor => (0xc4410def32, 0x62510d48ef32),
+        WideOp::Vpcmpeqb => (0xc4410d7432, 0x62d10d48740a),
+        WideOp::Vpcmpeqw => (0xc4410d7532, 0x62d10d48750a),
+        WideOp::Vpcmpeqd => (0xc4410d7632, 0x62d10d48760a),
+        WideOp::Vpcmpeqq => (0xc4420d2932, 0x62d28d48290a),
+        WideOp::Vaddps => (0xc4410c5832, 0x62510c485832),
+        WideOp::Vaddpd => (0xc4410d5832, 0x62518d485832),
+        WideOp::Vsubps => (0xc4410c5c32, 0x62510c485c32),
+        WideOp::Vsubpd => (0xc4410d5c32, 0x62518d485c32),
+        WideOp::Vmulps => (0xc4410c5932, 0x62510c485932),
+        WideOp::Vmulpd => (0xc4410d5932, 0x62518d485932),
+        WideOp::Vdivps => (0xc4410c5e32, 0x62510c485e32),
+        WideOp::Vdivpd => (0xc4410d5e32, 0x62518d485e32),
+        _ => (0, 0),
+    }
+}
+
+// VMOVUPS from [rax+r10]. The offset is in bytes.
+const INDEXED_YMM14: u64 = 0xc4217c103410;
+const INDEXED_ZMM14: u64 = 0x62317c48103410;
+const WIN_INDEXED_YMM: u64 = 0x8000001000;
+const WIN_INDEXED_ZMM: u64 = 0x800000001000;
+const LOAD_YMM14: u64 = 0xc57c1030;
+const LOAD_ZMM14: u64 = 0x62717c481030;
+const STORE_YMM14: u64 = 0xc4417c1133;
+const STORE_ZMM14: u64 = 0x62517c481133;
+const VZEROUPPER: u64 = 0xc5f877;
+const PMOVM2B: u64 = 0x62727e4828f1;
+const PMOVM2W: u64 = 0x6272fe4828f1;
+const PMOVM2D: u64 = 0x62727e4838f1;
+const PMOVM2Q: u64 = 0x6272fe4838f1;
+const BYTE_BITS: u32 = 8;
+const HIGHEST_SHIFT: u32 = 56;
+
+// Win64 reserves vector register 4 for scratch and preserves 14.
+// These XOR masks change just the register bits of the encodings.
+const WIN_LOAD_YMM: u64 = 0x800010;
+const WIN_STORE_YMM: u64 = 0x80000010;
+const WIN_EVEX_REGISTER: u64 = 0x8000000010;
+const WIN_YMM_BINARY: u64 = 0x80500010;
+const WIN_ZMM_BINARY: u64 = 0x8050000010;
+const WIN_ZMM_COMPARE: u64 = 0x50000000;
+
+// Encodings are written most significant byte first. Each starts
+// with a nonzero VEX or EVEX prefix.
+fn instruction(inout bytes: ChunkSeq[u8], code: u64, windows_mask: u64, windows: bool) {
+    let value = if windows { code ^ windows_mask } else { code };
+    let mut shift = HIGHEST_SHIFT;
+    while shift != 0 && wrapping_shr_u64(value, shift) == 0 {
+        shift = shift -% BYTE_BITS;
+    }
+    loop {
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+        if shift == 0 {
+            break;
+        }
+        shift = shift -% BYTE_BITS;
+    }
+}
+
+pub fn emit_pair(inout bytes: ChunkSeq[u8], code: u64, windows: bool) {
+    let tag = wrapping_u32(code);
+    let op = tag & KIND_MASK;
+    let (ymm, zmm) = encodings(op);
+    if (tag & ZMM) == 0 {
+        if op == WideOp::Vmovups {
+            instruction(inout bytes, INDEXED_YMM14, WIN_INDEXED_YMM, windows);
+        } else {
+            instruction(inout bytes, LOAD_YMM14, WIN_LOAD_YMM, windows);
+            instruction(inout bytes, ymm, WIN_YMM_BINARY, windows);
+        }
+        instruction(inout bytes, STORE_YMM14, WIN_STORE_YMM, windows);
+    } else if op == WideOp::Vmovups {
+        instruction(inout bytes, INDEXED_ZMM14, WIN_INDEXED_ZMM, windows);
+        instruction(inout bytes, STORE_ZMM14, WIN_EVEX_REGISTER, windows);
+    } else {
+        instruction(inout bytes, LOAD_ZMM14, WIN_EVEX_REGISTER, windows);
+        // Vector compares use k1 on AVX-512. Materialize the lane
+        // mask before handing it back to any other operation.
+        let expand = match op {
+            WideOp::Vpcmpeqb => PMOVM2B,
+            WideOp::Vpcmpeqw => PMOVM2W,
+            WideOp::Vpcmpeqd => PMOVM2D,
+            WideOp::Vpcmpeqq => PMOVM2Q,
+            _ => 0,
+        };
+        if expand == 0 {
+            instruction(inout bytes, zmm, WIN_ZMM_BINARY, windows);
+        } else {
+            instruction(inout bytes, zmm, WIN_ZMM_COMPARE, windows);
+            instruction(inout bytes, expand, WIN_EVEX_REGISTER, windows);
+        }
+        instruction(inout bytes, STORE_ZMM14, WIN_EVEX_REGISTER, windows);
+    }
+    instruction(inout bytes, VZEROUPPER, 0, windows);
+}
+
+// RAX holds the mask's address at entry and the zero-extended bitmask
+// or population count at exit.
+const KMOVQ_RAX_K1: u64 = 0xc4e1fb93c1;
+const VPACKSSWB: u64 = 0xc4410d63f6;
+const VPERMQ_EVEN_FIRST: u64 = 0xc443fd00f6d8;
+const WIN_VEX_REGISTERS: u64 = 0xc484d00012;
+const WIN_VEX_PERMUTE: u64 = 0xa000001200;
+const WIN_MOVMSK: u64 = 0xc404800002;
+const WIN_PMOV_TO_K: u64 = 0x2000000002;
+
+// A byte mask contains only zero or -1. Negating it gives zeros and
+// ones. VPSADBW against zero sums groups of eight lanes without a
+// scalar POPCNT requirement. The total is at most 64. The two scratch
+// registers are 14 and 15 on System V and 4 and 5 on Win64.
+const ZERO_YMM15: u64 = 0xc44105efff;
+const YMM_NEGATE_BYTES: u64 = 0xc505f830;
+const YMM_SUM_BYTES: u64 = 0xc4410df6f7;
+const ZERO_ZMM15: u64 = 0x62510548efff;
+const ZMM_NEGATE_BYTES: u64 = 0x62710548f830;
+const ZMM_SUM_BYTES: u64 = 0x62510d48f6f7;
+const ZMM_HIGH_HALF: u64 = 0x6253fd483bf701;
+const YMM_ADD_SUMS: u64 = 0xc4410dfef7;
+const YMM_HIGH_HALF: u64 = 0xc4437d39f701;
+const XMM_ADD_SUMS: u64 = 0xc44109fef7;
+const XMM_HIGH_QWORD: u64 = 0xc4c10173de08;
+const LOW_SUM_TO_EAX: u64 = 0xc5797ef0;
+const WIN_YMM_NEGATE: u64 = 0xd00010;
+const WIN_ZMM_REGISTERS: u64 = 0xa050000012;
+const WIN_ZMM_HIGH_HALF: u64 = 0xa00000001200;
+const WIN_XMM_HIGH_QWORD: u64 = 0xc404d0000200;
+
+fn count_bytes(inout bytes: ChunkSeq[u8], zmm: bool, windows: bool) {
+    if zmm {
+        instruction(inout bytes, ZERO_ZMM15, WIN_ZMM_REGISTERS, windows);
+        instruction(inout bytes, ZMM_NEGATE_BYTES, WIN_ZMM_BINARY, windows);
+        instruction(inout bytes, ZMM_SUM_BYTES, WIN_ZMM_REGISTERS, windows);
+        instruction(inout bytes, ZMM_HIGH_HALF, WIN_ZMM_HIGH_HALF, windows);
+        instruction(inout bytes, YMM_ADD_SUMS, WIN_VEX_REGISTERS, windows);
+    } else {
+        instruction(inout bytes, ZERO_YMM15, WIN_VEX_REGISTERS, windows);
+        instruction(inout bytes, YMM_NEGATE_BYTES, WIN_YMM_NEGATE, windows);
+        instruction(inout bytes, YMM_SUM_BYTES, WIN_VEX_REGISTERS, windows);
+    }
+    instruction(inout bytes, YMM_HIGH_HALF, WIN_VEX_PERMUTE, windows);
+    instruction(inout bytes, XMM_ADD_SUMS, WIN_VEX_REGISTERS, windows);
+    instruction(inout bytes, XMM_HIGH_QWORD, WIN_XMM_HIGH_QWORD, windows);
+    instruction(inout bytes, XMM_ADD_SUMS, WIN_VEX_REGISTERS, windows);
+    instruction(inout bytes, LOW_SUM_TO_EAX, WIN_LOAD_YMM, windows);
+}
+
+pub fn emit_mask_bits(inout bytes: ChunkSeq[u8], code: u64, windows: bool) {
+    let tag = wrapping_u32(code);
+    let op = tag & KIND_MASK;
+    if op == WideOp::Count8 {
+        count_bytes(inout bytes, (tag & ZMM) != 0, windows);
+    } else if (tag & ZMM) == 0 {
+        instruction(inout bytes, LOAD_YMM14, WIN_LOAD_YMM, windows);
+        if op == WideOp::Mask16 {
+            // Pack each half to signed bytes, keeping its sign bits.
+            // VPERMQ places the two distinct groups in the low 128 bits.
+            instruction(inout bytes, VPACKSSWB, WIN_VEX_REGISTERS, windows);
+            instruction(inout bytes, VPERMQ_EVEN_FIRST, WIN_VEX_PERMUTE, windows);
+        }
+        let movmsk = match op {
+            WideOp::Mask8 => 0xc4c17dd7c6,
+            WideOp::Mask16 => 0xc4c179d7c6,
+            WideOp::Mask32 => 0xc4c17c50c6,
+            _ => 0xc4c17d50c6,
+        };
+        instruction(inout bytes, movmsk, WIN_MOVMSK, windows);
+    } else {
+        instruction(inout bytes, LOAD_ZMM14, WIN_EVEX_REGISTER, windows);
+        let to_k = match op {
+            WideOp::Mask8 => 0x62d27e4829ce,
+            WideOp::Mask16 => 0x62d2fe4829ce,
+            WideOp::Mask32 => 0x62d27e4839ce,
+            _ => 0x62d2fe4839ce,
+        };
+        instruction(inout bytes, to_k, WIN_PMOV_TO_K, windows);
+        instruction(inout bytes, KMOVQ_RAX_K1, 0, windows);
+    }
+    instruction(inout bytes, VZEROUPPER, 0, windows);
+}
