@@ -4222,6 +4222,8 @@ Semantic versioning (SemVer) communicates the impact of a change through a relea
 
 A generic bound goes the other way. A function accepting `T: mod copy` admits only copyable arguments for `T`. Relaxing the bound to `T: mod linear` retains every old instantiation. For a mode bound $b$, require $b_o subset.eq.sq b_n$. The checker orders `usage`, `portability`, `contention` and `order` componentwise. A usage name alone abbreviates a portable, uncontended, unordered mode. One shorthand is specific to file exports. On the implicit type binders of the builtins `Option`, `Result` and `Fail`, including `Fail.raise`, `"linear"` denotes the unannotated bound (`linear`, `pinned`, `contended`, `unordered`). Turning a portable result into a pinned one or imposing a last-in, first-out release order breaks the contract even if usage stays the same.
 
+Check a generic result at the caller's original type arguments. For example, `keep[T: mod copy](sink x: T) -> T` can admit `T: mod linear` and still return a copyable value for every old `T`. A retained row variable also stands for the caller's original row. Lowering the minimum resumption bound admits new rows without changing the guarantee of an old one.
+
 *Which places must the caller lend?* Consider `apply_index(inout state, inout state.pending)`. This call sets the current index to the pending value and clears the pending field. With `state.{index}` as the first parameter's selection, the two writes are disjoint. Widen the selection to `state.{index, pending}` and this call fails #link(<ch-4-3>)[`[T-CallProj]`]. Narrowing works because any leaf shared with a second argument after narrowing would already have been shared before it.
 
 For a projection $pi$, let $L(pi)$ be the set of leaves under its selected paths. Write $pi_n subset.eq pi_o$ for $L(pi_n) subset.eq L(pi_o)$. The checker looks for an old prefix of every new path. For example, `state.index` covers `state.index.count` if `index` is itself a record. Selecting the whole record covers every path. `semver_narrowing_preserves_disjoint` in #link(<app-a-2>)[Appendix A.2] proves the disjointness implication given this inclusion.
@@ -4382,6 +4384,8 @@ Some clients perform an effect's operations and others supply their handlers. Wr
    (S_o arrow.r.double q_o subset.eq.sq q_n) quad (not S_o arrow.r.double q_n = q_o)$,
   $E_n prec.curly.eq_(upright("pub")) E_o$,
 )
+
+Compare the operations at the same old effect arguments. For example, if `Swap[T]` declares `fn swap(sink value: T) -> T`, relaxing the effect's bound on `T` preserves that signature for each old `T`. Binders local to the operation stay fixed.
 
 The source exporter writes `"sealed": false` for structured effects. An open effect must keep its resumption guarantee. Changing it from `affine` to `linear` rules out an outside handler that drops its continuation. The reverse change invalidates a caller that keeps a linear value live across the operation.
 

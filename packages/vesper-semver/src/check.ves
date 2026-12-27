@@ -958,6 +958,26 @@ fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option
     }
 }
 
+// A generic result's published mode is the join over all admitted
+// instantiations. A wider binder can raise that join without changing the
+// mode of any result at an old instantiation. Recompute only a mode
+// determined by the same type. Keep independent restrictions intact.
+// At a callback input the baseline and candidate exchange roles.
+pub fn instantiated_mode(in w: ChunkSeq[u64], a: u64, b: u64, reversed: bool) -> u64 {
+    let result = fn_result(in w, b);
+    let advertised = fn_result_mode(in w, b);
+    let old = fn_generics(in w, a);
+    let new = fn_generics(in w, b);
+    if old == new || fn_result(in w, a) != result || gen_count(in w, old) != gen_count(in w, new) {
+        return advertised;
+    }
+    let interface = word(in w.as_slice(), if reversed { Input::Old } else { Input::New });
+    if type_mode(in w, interface, result, new, 0) != Option::Some(advertised) {
+        return advertised;
+    }
+    type_mode(in w, interface, result, old, 0).unwrap_or(advertised)
+}
+
 // Validation (`Checker::validate`, `validate_function`, `validate_type`).
 
 fn validate_type(
@@ -1631,6 +1651,7 @@ fn function(
     path: u64,
     a: u64,
     b: u64,
+    reversed: bool,
     depth: u64,
 ) {
     if depth > MAX_DEPTH {
@@ -1777,7 +1798,7 @@ fn function(
         // input and must establish the old post-state on normal return.
         let accepts = old_pass == Pass::Out
             || (input_query && same_integer(in w, old_ty, new_ty))
-            || subtype(inout q, in w, in t, old_ty, new_ty, xpath, depth +% 1);
+            || subtype(inout q, in w, in t, old_ty, new_ty, xpath, !reversed, depth +% 1);
         let writes = old_pass == Pass::Inout || old_pass == Pass::Out;
         let ok = accepts
             && (!writes
@@ -1790,6 +1811,7 @@ fn function(
                     updated_type(in w, new),
                     updated_type(in w, old),
                     xpath,
+                    reversed,
                     depth +% 1,
                 ));
         if !ok {
@@ -1839,7 +1861,7 @@ fn function(
             breaking_witness(inout q, xpath, "SV-Fn", "parameter type is incompatible", wo, wl);
         }
     }
-    if !below(fn_result_mode(in w, b), fn_result_mode(in w, a)) {
+    if !below(instantiated_mode(in w, a, b, reversed), fn_result_mode(in w, a)) {
         breaking(
             inout q,
             path,
@@ -1852,7 +1874,7 @@ fn function(
     let br = fn_result(in w, b);
     let ar = fn_result(in w, a);
     if !(output_query && same_integer(in w, br, ar))
-        && !subtype(inout q, in w, in t, br, ar, rpath, depth +% 1)
+        && !subtype(inout q, in w, in t, br, ar, rpath, reversed, depth +% 1)
     {
         let wo = q.pool.len();
         let (fu, vu) = u64_counterexample(in w, br, ar);
@@ -1891,7 +1913,8 @@ fn function(
             break;
         }
     }
-    if !subset || !rows_subset(in w, eb, ea) {
+    let retained_rows = rows_subset(in w, eb, ea);
+    if !subset || !retained_rows {
         breaking(
             inout q,
             path,
@@ -1990,7 +2013,15 @@ fn function(
             }
         }
     }
-    if resumption(in w, eb, fn_generics(in w, b)) < resumption(in w, ea, fn_generics(in w, a)) {
+    // Retained row variables stand for the caller's original arguments.
+    // A relaxed minimum admits more rows without weakening any old row.
+    let old_bounds = fn_generics(in w, a);
+    let bounds = if retained_rows {
+        old_bounds
+    } else {
+        fn_generics(in w, b)
+    };
+    if resumption(in w, eb, bounds) < resumption(in w, ea, old_bounds) {
         breaking(
             inout q,
             path,
@@ -2008,6 +2039,7 @@ fn subtype(
     sub: u64,
     sup: u64,
     path: u64,
+    reversed: bool,
     depth: u64,
 ) -> bool {
     if depth > MAX_DEPTH {
@@ -2053,6 +2085,7 @@ fn subtype(
             path,
             at(in w, sup, Ty::Function),
             at(in w, sub, Ty::Function),
+            reversed,
             (depth +% 1),
         );
         return before == issue_count(in q) && adapters == q.adapts.len();
@@ -2065,7 +2098,7 @@ fn subtype(
         for k in 0..n {
             let x = at(in w, sub, Ty::FirstElement +% k);
             let y = at(in w, sup, Ty::FirstElement +% k);
-            if !subtype(inout q, in w, in t, x, y, path, depth +% 1) {
+            if !subtype(inout q, in w, in t, x, y, path, reversed, depth +% 1) {
                 return false;
             }
         }
@@ -2123,6 +2156,55 @@ fn wire_break(inout q.{found, pool}: Q, path: u64) {
         "wire layout removed or changed",
         "Read the same bytes at the old offsets, with the old field widths and byte order.",
     );
+}
+
+// After the fixed function header come parameter ids and, when present,
+// two lists of interned predicates. Each list starts with its length.
+fn signature_length(in w: ChunkSeq[u64], f: u64) -> u64 {
+    let pre = Func::FirstParam +% fn_param_count(in w, f);
+    if !refined(in w, f) {
+        return pre;
+    }
+    let post = pre +% List::First +% at(in w, f, pre);
+    post +% List::First +% at(in w, f, post)
+}
+
+// The effect binders are repeated at the front of each operation. Compare
+// operations at the same old effect arguments. The operation's own binders,
+// parameter contracts, result, row and predicates are still invariant.
+fn same_operation(in w: ChunkSeq[u64], a: u64, b: u64, ag: u64, bg: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let outer = gen_count(in w, ag);
+    let left = fn_generics(in w, a);
+    let right = fn_generics(in w, b);
+    if ag == bg
+        || outer != gen_count(in w, bg)
+        || gen_count(in w, left) != gen_count(in w, right)
+        || at(in w, a, Func::Mode) != at(in w, b, Func::Mode)
+        || fn_result(in w, a) != fn_result(in w, b)
+        || fn_result_mode(in w, a) != instantiated_mode(in w, a, b, false)
+    {
+        return false;
+    }
+    for k in outer..gen_count(in w, left) {
+        if gen_tag(in w, left, k) != gen_tag(in w, right, k)
+            || gen_word(in w, left, k) != gen_word(in w, right, k)
+        {
+            return false;
+        }
+    }
+    let length = signature_length(in w, a);
+    if length != signature_length(in w, b) {
+        return false;
+    }
+    for k in Func::Effects..length {
+        if at(in w, a, k) != at(in w, b, k) {
+            return false;
+        }
+    }
+    true
 }
 
 fn declaration(
@@ -2196,6 +2278,7 @@ fn declaration(
             path,
             at(in w, a, Decl::Function),
             at(in w, b, Decl::Function),
+            false,
             0,
         );
     } else if ta == DeclTag::Struct {
@@ -2329,12 +2412,15 @@ fn declaration(
                 "An old handler implements exactly the old operation set.",
             );
         }
-        // Even sealed operation signature changes are conservatively
-        // invariant until bidirectional handler/caller variance exists.
+        let ag = at(in w, a, Decl::Generics);
+        let bg = at(in w, b, Decl::Generics);
         for k in 0..n {
             let name = entry_name(in w, a, k);
-            let new = find_entry(in w, b, name);
-            if new != Option::None && new != Option::Some(entry_value(in w, a, k)) {
+            let new = match find_entry(in w, b, name) {
+                Option::Some(op) => op,
+                Option::None => continue,
+            };
+            if !same_operation(in w, entry_value(in w, a, k), new, ag, bg) {
                 let vpath = path_node(inout q, Option::Some(path), PathKind::Field, name);
                 breaking(
                     inout q,

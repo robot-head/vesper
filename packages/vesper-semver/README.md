@@ -20,6 +20,13 @@ bound denotes `linear`, `pinned`, `contended` and `unordered`. An explicit
 four-axis bound keeps its given components. A user declaration follows
 the ordinary rule even when its last name is `Fail`.
 
+Check a generic result at the old type arguments. Relaxing the bound on
+`T` from `copy` to `linear` in a function returning `T` still gives every
+old caller a copyable result. A retained row variable likewise denotes
+the caller's original row. An operation that repeats the effect's
+binders uses the same arguments. Its local binders and signature must
+stay fixed.
+
 A default type argument must still resolve to the same model for an old instantiation.
 A default effect row must keep the same capabilities. The exporter
 sorts those capabilities and names earlier binders by position, so
