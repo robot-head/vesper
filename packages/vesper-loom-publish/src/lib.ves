@@ -38,6 +38,7 @@ use @vesper/loom-tlog::{
     new_log,
     signed_note,
     tile_path,
+    truncate_log,
 };
 use @vesper/loom-tuf::tuf_percent_encode_role;
 use @vesper/loom-vpkg::{Files, VpkgError, decode, source_id};
@@ -108,6 +109,8 @@ pub copy enum PublishError {
     // There is no such release to yank.
     NotPublished,
     AlreadyYanked,
+    // Cloud KMS gave no signature that its key verifies.
+    SignatureRefused,
 }
 
 // The 32-byte Ed25519 seeds of the keys the registry holds while it runs. The
@@ -121,6 +124,10 @@ pub struct Seeds {
     pub log: ChunkSeq[u8],
     // Stands in for the key of a witness outside the registry.
     pub witness: ChunkSeq[u8],
+    // A Cloud KMS key ring that holds the four daily keys in place of their
+    // seeds, or empty, and the directory that keeps what it has given.
+    pub ring: ChunkSeq[u8],
+    pub cache: ChunkSeq[u8],
 }
 
 pub struct Settings {
@@ -281,7 +288,7 @@ fn verifier(in name: Slice[u8], kind: KeyKind, in public: Slice[u8]) -> ChunkSeq
 
 // The `registry-keys.json` target.
 fn keys_document(in seeds: Seeds, in settings: Settings) -> ChunkSeq[u8]
-    eff [Ffi[Crypto], Fail[PublishError]] {
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let countersign_public = daily_public(in seeds, DailyKey::DailyCountersign);
     let countersig = hex(in countersign_public.as_slice());
     let log_public = daily_public(in seeds, DailyKey::DailyLog);
@@ -425,7 +432,7 @@ fn write_metadata(
     in seeds: Seeds,
     in settings: Settings,
     in releases: Slice[Held],
-) eff [Ffi[Crypto], Fail[PublishError]] {
+) eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let expires = settings.expires.as_slice();
     let names = package_names(in releases);
     let keys = keys_document(in seeds, in settings);
@@ -540,7 +547,7 @@ fn write_log(
     in seeds: Seeds,
     in settings: Settings,
     time: u64,
-) eff [Ffi[Crypto], Fail[PublishError]] {
+) eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let origin = settings.log_origin.as_slice();
     let mut text = ChunkSeq::new[u8]();
     let written = handle Fail[TlogError] in {
@@ -579,7 +586,8 @@ fn write_log(
 }
 
 // The root metadata a registry serves, signed with the root seed `root`:
-// `online` is the 32-byte public key of the registry's `DailyMetadata` key.
+// `online` is the public key of the registry's `DailyMetadata` key, as
+// `daily_public` answers it.
 // The root key is used here and nowhere else.
 pub fn sign_root(in root: Slice[u8], in online: Slice[u8], in expires: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[PublishError]] {
@@ -589,7 +597,7 @@ pub fn sign_root(in root: Slice[u8], in online: Slice[u8], in expires: Slice[u8]
 // Whether the root role of `root` leaves out the key of every seed in `seeds`,
 // all of which the running registry holds.
 fn keeps_root_apart(in root: Slice[u8], in seeds: Seeds) -> bool
-    eff [Ffi[Crypto], Fail[PublishError]] {
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let metadata = daily_public(in seeds, DailyKey::DailyMetadata);
     let package = daily_public(in seeds, DailyKey::DailyPackage);
     let countersign = daily_public(in seeds, DailyKey::DailyCountersign);
@@ -611,7 +619,7 @@ pub fn create(
     sink seeds: Seeds,
     sink settings: Settings,
     time: u64,
-) -> TestRegistry eff [Ffi[Crypto], Fail[PublishError]] {
+) -> TestRegistry eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let online = daily_public(in seeds, DailyKey::DailyMetadata);
     let delegates = root_delegates(in root, in online.as_slice());
     ensure delegates else PublishError::RootRefused;
@@ -815,12 +823,60 @@ fn release_at(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8
     Option::None
 }
 
+// How much of the registry there is. A change only adds to each of these.
+struct Extent {
+    releases: u64,
+    yanked: u64,
+    files: u64,
+    logged: u64,
+}
+
+fn extent_of(in registry: TestRegistry) -> Extent {
+    Extent {
+        releases: registry.releases.len(),
+        yanked: registry.yanked.len(),
+        files: registry.files.len(),
+        logged: log_size(in registry.log),
+    }
+}
+
+// Drops what a change added since `before`, for one that was refused part way.
+fn rewind(inout registry.{files, log, releases, yanked}: TestRegistry, before: Extent) {
+    while registry.releases.len() > before.releases {
+        let _ = registry.releases.pop();
+    }
+    while registry.yanked.len() > before.yanked {
+        let _ = registry.yanked.pop();
+    }
+    while registry.files.len() > before.files {
+        let _ = registry.files.pop();
+    }
+    truncate_log(inout registry.log, before.logged);
+}
+
 // Withdraws the release `name` at `version` from new resolutions, with a
 // checkpoint cosigned at `time`: its record is logged and indexed again as
 // yanked. The archive stays, for the lockfiles that hold it, and the version
 // stays taken. A refusal leaves the registry as it was.
 pub fn yank(inout registry: TestRegistry, in name: Slice[u8], in version: Slice[u8], time: u64)
-    eff [Ffi[Crypto], Fail[PublishError]] {
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let before = extent_of(in registry);
+    let refused: Option[PublishError] = handle Fail[PublishError] in {
+        yank_into(inout registry, in name, in version, time);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = refused {
+        rewind(inout registry, before);
+        Fail::raise(e);
+    }
+}
+
+fn yank_into(inout registry: TestRegistry, in name: Slice[u8], in version: Slice[u8], time: u64)
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let found = release_at(in registry.releases.as_slice(), in name, in version);
     let at = found.unwrap_or(registry.releases.len());
     let there = at < registry.releases.len();
@@ -856,7 +912,28 @@ pub fn publish(
     in archive: Slice[u8],
     in interface: Slice[u8],
     time: u64,
-) eff [Ffi[Crypto], Ffi[Blake3], Fail[PublishError]] {
+) eff [Ffi[Crypto], Ffi[Blake3], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let before = extent_of(in registry);
+    let refused: Option[PublishError] = handle Fail[PublishError] in {
+        publish_into(inout registry, in archive, in interface, time);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = refused {
+        rewind(inout registry, before);
+        Fail::raise(e);
+    }
+}
+
+fn publish_into(
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in interface: Slice[u8],
+    time: u64,
+) eff [Ffi[Crypto], Ffi[Blake3], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let package = unpacked(in archive);
     let manifest = read_manifest(in package);
     ensure package_name_ok(in manifest.name.as_slice()) else PublishError::NameRefused;

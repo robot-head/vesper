@@ -1,6 +1,7 @@
 // A registry kept in a directory, for testing on one machine:
 //
-//     init DIR                  an empty registry
+//     init DIR [--kms RING]     an empty registry; with a Cloud KMS key ring,
+//                               its daily keys are those in the ring
 //     publish DIR PACKAGE_DIR   one release, its interface exported from the
 //                               packed archive by the confined compiler
 //     yank DIR NAME VERSION     withdraw a release from new resolutions
@@ -13,8 +14,9 @@
 //     yank URL NAME VERSION REASON
 //                               withdraw a release through a server
 //
-// Its signing seeds, and the test identity provider's, are fixed and public. It is
-// not a registry to share.
+// Its signing seeds, and the test identity provider's, are fixed and public. It
+// is not a registry to share: with `--kms` the daily signatures come from Cloud
+// KMS, but the root and witness keys are still the test ones.
 use self::api::{grant, new_service};
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/sugar::guard;
@@ -37,7 +39,7 @@ use self::disk::{initialize, load, write_public};
 use self::release::{Outcome, Tools, find_tools, now, release, retract, say};
 use self::serve::{listen_local, serve};
 
-const HELP: Str = "Usage: loom-local init DIR | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined] [--github-keys FILE]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs, and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\nupload and yank URL take an identity token from VESPER_ID_TOKEN.\nWith --github-keys, the server takes GitHub Actions tokens signed by a key in FILE, and ACCOUNT is the repository, owner/name.\n";
+const HELP: Str = "Usage: loom-local init DIR [--kms RING] | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined] [--github-keys FILE]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs, and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\nWith --kms, the daily keys are those in the Google Cloud KMS key ring RING, projects/P/locations/L/keyRings/R, reached through gcloud (VESPER_GCLOUD, or gcloud on PATH). The root and witness keys are still the test ones.\nupload and yank URL take an identity token from VESPER_ID_TOKEN.\nWith --github-keys, the server takes GitHub Actions tokens signed by a key in FILE, and ACCOUNT is the repository, owner/name.\n";
 const OPTION_HELP: Str = "--help";
 const COMMAND_INIT: Str = "init";
 const COMMAND_PUBLISH: Str = "publish";
@@ -46,6 +48,8 @@ const COMMAND_SERVE: Str = "serve";
 const COMMAND_GRANT: Str = "grant";
 const COMMAND_LOGIN: Str = "login";
 const COMMAND_UPLOAD: Str = "upload";
+const OPTION_KMS: Str = "--kms";
+const RING_PREFIX: Str = "projects/";
 const OPTION_PORT: Str = "--port";
 const OPTION_UNCONFINED: Str = "--unconfined";
 const OPTION_GITHUB_KEYS: Str = "--github-keys";
@@ -55,6 +59,12 @@ const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
 const DECIMAL: u64 = 10;
 const WARNING: Str = "warning: fixed test keys; anyone can sign what this registry signs\n";
+
+// Whether `text` is how a Cloud KMS key ring's name starts.
+fn names_ring(in text: Slice[u8]) -> bool {
+    let prefix = RING_PREFIX.as_bytes();
+    text.len() > prefix.len() && same(in text[0..prefix.len()], in prefix)
+}
 
 // The port a `--port` argument names; 0 when it names none.
 fn port_of(in text: Slice[u8]) -> u64 {
@@ -215,11 +225,21 @@ pub fn main() -> u64
         print(in HELP.as_bytes())
     } else if count < 2 {
         refused_usage(inout message)
-    } else if same(in command.as_slice(), in COMMAND_INIT.as_bytes()) && count == 2 {
-        let time = now(inout message);
-        time != 0
-            && initialize(in directory.as_slice(), time, inout message)
-            && print(in WARNING.as_bytes())
+    } else if same(in command.as_slice(), in COMMAND_INIT.as_bytes())
+        && (count == 2 || count == 4)
+    {
+        let option = argument(in args, 2);
+        let ring = argument(in args, 3);
+        let asks = same(in option.as_slice(), in OPTION_KMS.as_bytes())
+            && names_ring(in ring.as_slice());
+        if count == 4 && !asks {
+            refused_usage(inout message)
+        } else {
+            let time = now(inout message);
+            time != 0
+                && initialize(in directory.as_slice(), time, in ring.as_slice(), inout message)
+                && print(in WARNING.as_bytes())
+        }
     } else if same(in command.as_slice(), in COMMAND_LOGIN.as_bytes()) && count == 2 {
         identity(in directory.as_slice(), inout message)
     } else if same(in command.as_slice(), in COMMAND_PUBLISH.as_bytes())

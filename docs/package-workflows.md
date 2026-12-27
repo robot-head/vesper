@@ -84,6 +84,8 @@ The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fe
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
+`init DIR --kms RING` makes a registry whose daily keys are in the Google Cloud KMS key ring `RING`, `projects/P/locations/L/keyRings/R`, in place of the test seeds. The ring holds a signing key for each of `loom-metadata`, `loom-package`, `loom-countersign` and `loom-log`, each used at version 1: an ECDSA P-256 key with SHA-256 for `loom-metadata`, and Ed25519 keys for the others. The tool reaches them through `gcloud`, the one `VESPER_GCLOUD` names or the one on `PATH`, signed in as an account that may sign with the keys and read their public halves. It keeps what Cloud KMS gives in `DIR/kms`, so rebuilding the registry from its journal asks for nothing again. Keep that directory with the registry: an ECDSA signature differs each time it is made, so without it a rebuild serves other bytes under the same metadata versions. The root and witness keys are still the test ones, so such a registry is for testing too.
+
 The commands above change the directory itself and ask for no token. The tool runs on Linux and macOS and takes one request or command at a time. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export.
 
 ### Publishing through the server

@@ -394,7 +394,9 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - A registry is written only by `@vesper/loom-publish`, a library that holds it
   in memory and signs with seeds its caller supplies, for tests. It takes a root
   that `sign_root` signed apart from it, and makes its daily signatures through
-  `daily_public` and `daily_signature`. No key service fills those, the root
+  `daily_public` and `daily_signature`, which use keys in a Cloud KMS key
+  ring, through `gcloud`, when the seeds name one: an ECDSA P-256 key for the
+  targets, snapshot and timestamp, and Ed25519 keys for the rest. The root
   cannot be rotated, and every document expires on the one date the caller gives.
   `@vesper/loom-replay` publishes into it from the upload alone: the compiler
   exports the interface `--as-published`, against the newest published release
