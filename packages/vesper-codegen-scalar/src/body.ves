@@ -2088,7 +2088,7 @@ impl Gen {
             return LANE_I64;
         }
         // The word is a frame address or a checked handle in a region record.
-        if n.kind == TyKind::Named && (n.name == k.region_box || n.name == k.watermark) {
+        if n.kind == TyKind::Named && k.region_word(n.name) {
             return LANE_I64;
         }
         // A slice is its view `{handle, start, len}` (#2653).
@@ -2539,7 +2539,7 @@ impl Gen {
             return 0;
         }
         let operation = region_call_kind(in self.ctx.names, callee);
-        if operation != RegionCall::NotRegion && nargs == inc(region_arity(operation)) {
+        if operation != RegionCall::NotRegion && region_arity(operation, nargs) {
             INST_REGION_RUNTIME
         } else if operation == RegionCall::Allocate {
             INST_REGION_BOX
@@ -2606,6 +2606,11 @@ impl Gen {
             || operation == RegionCall::Usage
             || operation == RegionCall::Restore
             || operation == RegionCall::Forget
+            || operation == RegionCall::Length
+            || operation == RegionCall::View
+            || operation == RegionCall::At
+            || operation == RegionCall::Key
+            || operation == RegionCall::Lookup
         {
             extra.push(widen_u64(operation));
             extra.push(LANE_I64);
@@ -2613,7 +2618,8 @@ impl Gen {
             extra.push(0);
             return true;
         }
-        let holder = if operation == RegionCall::Allocate {
+        let table = operation == RegionCall::Table;
+        let holder = if operation == RegionCall::Allocate || table {
             i.ty
         } else {
             n32(u64_at(in h.vty, u64_at(in ops, 1)))
@@ -2622,13 +2628,16 @@ impl Gen {
         let k = self.ctx.world.k;
         let node = self.ctx.types.node(boxed);
         if node.kind != TyKind::Named
-            || node.name != k.region_box
+            || !(k.region_pointer(node.name) || k.region_collection(node.name))
             || self.ctx.types.arity(boxed) != 2
         {
             return false;
         }
         let inner = default_type(inout self.ctx.types, self.ctx.types.arg(boxed, 1));
-        if operation == RegionCall::Allocate || operation == RegionCall::WriteSlot {
+        if operation == RegionCall::Allocate
+            || operation == RegionCall::WriteSlot
+            || operation == RegionCall::Insert
+        {
             let value = u64_at(in ops, nargs -% 1);
             if default_type(inout self.ctx.types, n32(u64_at(in h.vty, value))) != inner {
                 return false;
@@ -2637,6 +2646,15 @@ impl Gen {
         let lane = self.body_lane(inner);
         let mut size = WORD_BYTES;
         let mut call = operation;
+        if k.region_collection(node.name) {
+            if operation == RegionCall::ReadSlot {
+                call = RegionCall::ReadFirst;
+            } else if operation == RegionCall::WriteSlot {
+                call = RegionCall::WriteFirst;
+            } else if operation == RegionCall::TakeSlot {
+                call = RegionCall::TakeTable;
+            }
+        }
         if lane == LANE_PRODUCT {
             let bounds = bounds_new();
             let mode = mode_of(
@@ -2648,30 +2666,62 @@ impl Gen {
             );
             if mode != TyMode::Copy
                 && (self.body_owns_memory(inner)
-                    || (operation != RegionCall::Allocate && operation != RegionCall::TakeSlot))
+                    || (!table
+                        && operation != RegionCall::Allocate
+                        && operation != RegionCall::TakeSlot))
             {
                 return false;
             }
             if operation == RegionCall::Allocate && mode == TyMode::Linear {
                 call = RegionCall::AllocateLinear;
             }
+            if table && mode != TyMode::Copy {
+                call = if mode == TyMode::Linear {
+                    RegionCall::TableLinear
+                } else {
+                    RegionCall::TableAffine
+                };
+            }
             size = self.body_product_size(inner);
             if size == 0 || size % WORD_BYTES != 0 {
                 return false;
             }
-        } else {
+        } else if !self.body_unit(inner) {
             let payload = self.ctx.types.node(inner);
-            if payload.kind != TyKind::Named
-                || payload.n != 0
-                || !k.is_scalar(payload.name)
-                || payload.name == k.never
-                || payload.name == k.unit
-                || lane == 0
-            {
+            let scalar = payload.n == 0 && k.is_scalar(payload.name) && payload.name != k.never;
+            let handle = k.region_word(payload.name);
+            if payload.kind != TyKind::Named || !(scalar || handle) || lane == 0 {
                 return false;
             }
             if lane == LANE_I128 {
                 size = WORD_BYTES *% 2;
+            }
+        }
+        if table {
+            // A unique collection of several elements is one tuple.
+            // Its elements must be contiguous whole-word products.
+            let count = nargs -% 1;
+            let unique = call != RegionCall::Table && count > 1;
+            let mut item = inner;
+            if unique {
+                let shape = self.ctx.types.node(inner);
+                if shape.kind != TyKind::Tuple || widen_u64(shape.n) != count {
+                    return false;
+                }
+                item = default_type(inout self.ctx.types, self.ctx.types.arg(inner, 0));
+                let bytes = self.body_product_size(item);
+                if self.body_lane(item) != LANE_PRODUCT
+                    || bytes *% count != size
+                    || bytes % WORD_BYTES != 0
+                {
+                    return false;
+                }
+            }
+            for index in 1..nargs {
+                let value = u64_at(in ops, index);
+                if default_type(inout self.ctx.types, n32(u64_at(in h.vty, value))) != item {
+                    return false;
+                }
             }
         }
         extra.push(widen_u64(call));
@@ -3282,9 +3332,7 @@ impl Gen {
         if n.kind == TyKind::Fn {
             return self.fn_lane;
         }
-        if n.kind == TyKind::Named
-            && (n.name == self.ctx.world.k.region_box || n.name == self.ctx.world.k.watermark)
-        {
+        if n.kind == TyKind::Named && self.ctx.world.k.region_word(n.name) {
             return true;
         }
         if n.kind == TyKind::Named && n.name == self.ctx.world.k.tiled_seq {
@@ -11476,6 +11524,9 @@ impl Gen {
             return (self.body_product_size(elem), lane);
         }
         let en = self.ctx.types.node(elem);
+        if en.kind == TyKind::Named && k.region_word(en.name) {
+            return (STRIDE_WORD, LANE_I64);
+        }
         if en.kind != TyKind::Named
             || en.n != 0
             || (lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64)
@@ -11531,8 +11582,11 @@ impl Gen {
         let lane = self.body_lane(elem);
         // A struct or enum payload (generic ones included) is copied whole.
         let product = lane == LANE_PRODUCT && kept == 0;
-        // A popped `Box` is one word, as an inner sequence is.
-        let handle = self.body_seq_type(elem) || (self.is_box(elem) && !self.body_box_dyn(elem));
+        // A region reference carries its brand and generation through
+        // the same Option payload path as other one-word handles.
+        let handle = self.ctx.world.k.region_word(en.name)
+            || self.body_seq_type(elem)
+            || (self.is_box(elem) && !self.body_box_dyn(elem));
         if en.kind != TyKind::Named || (en.n != 0 && !product && !handle) || en.name != elem_name {
             return false;
         }

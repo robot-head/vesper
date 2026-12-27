@@ -57,9 +57,11 @@ pub enum RegionFunction: _ {
     Commit = 10,
     Used = 11,
     SequenceReserve = 12,
+    Entries = 13,
+    Item = 14,
 }
 
-pub const REGION_FUNCTIONS: u32 = 13;
+pub const REGION_FUNCTIONS: u32 = 15;
 fn region_function_name(i: u32) -> Str {
     if i == RegionFunction::Open {
         tiled_runtime_name(TILED_RT_REGION_OPEN)
@@ -85,6 +87,10 @@ fn region_function_name(i: u32) -> Str {
         "vesper_region_commit"
     } else if i == RegionFunction::SequenceReserve {
         SEQ_RESERVE_NAME
+    } else if i == RegionFunction::Entries {
+        "vesper_region_entries"
+    } else if i == RegionFunction::Item {
+        "vesper_region_item"
     } else {
         "vesper_region_used"
     }
@@ -99,7 +105,11 @@ pub fn region_function_params(i: u32) -> u32 {
         1
     } else if i == RegionFunction::Load {
         3
-    } else if i == RegionFunction::Store || i == RegionFunction::SequenceReserve {
+    } else if i == RegionFunction::Store
+        || i == RegionFunction::SequenceReserve
+        || i == RegionFunction::Entries
+        || i == RegionFunction::Item
+    {
         4
     } else {
         2
@@ -155,6 +165,9 @@ pub fn region_sequence_reserve(
 const RF_PLAIN: u32 = 0;
 const WORD_SHIFT: u32 = 3;
 const WORD_BYTES: u64 = 8;
+pub const TABLE_LENGTH: u64 = 0;
+pub const TABLE_VIEW: u64 = 1;
+pub const TABLE_HEADER_WORDS: u64 = 2;
 
 fn rty(code: u32) -> Ty {
     Ty { code }
@@ -258,6 +271,7 @@ fn r_store_payload(
     record: Value,
     handle: Value,
     value: Value,
+    start: u64,
     size: u64,
     aggregate: bool,
     ty_code: u32,
@@ -277,10 +291,85 @@ fn r_store_payload(
         } else {
             high
         };
-        let index = r_iconst(inout builder, i);
+        let index = r_iconst(inout builder, start +% i);
         let args = vals4(record, handle, index, word);
         let _ = r_call(inout builder, inout module, RegionFunction::Store, in args.as_slice());
     }
+}
+
+fn r_write_word(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    record: Value,
+    table: Value,
+    offset: u64,
+    word: Value,
+) {
+    let index = r_iconst(inout builder, offset);
+    let args = vals4(record, table, index, word);
+    let _ = r_call(inout builder, inout module, RegionFunction::Store, in args.as_slice());
+}
+
+fn r_table(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    record: Value,
+    length: Value,
+    entries: u64,
+) -> Value {
+    let bytes = r_iconst(inout builder, (TABLE_HEADER_WORDS +% entries) *% WORD_BYTES);
+    let args = vals2(record, bytes);
+    let table = r_call(inout builder, inout module, RegionFunction::Alloc, in args.as_slice());
+    r_write_word(inout builder, inout module, record, table, TABLE_LENGTH, length);
+    table
+}
+
+// A copy collection has one live handle per element. A unique collection
+// stores the complete product in a single slot, reclaimed by one take.
+pub fn region_emit_table(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    operation: u32,
+    record: Value,
+    in values: Slice[Value],
+    size: u64,
+    aggregate: bool,
+    ty_code: u32,
+) -> Value {
+    let count = values.len();
+    let unique = operation != RegionCall::Table;
+    let length = r_iconst(inout builder, count);
+    let entries = if unique { 1 } else { count };
+    let table = r_table(inout builder, inout module, record, length, entries);
+    let which = if operation == RegionCall::TableLinear {
+        RegionFunction::AllocLinear
+    } else {
+        RegionFunction::Alloc
+    };
+    let bytes = r_iconst(inout builder, size);
+    let width = if unique { size / count } else { size };
+    let mut slot = table;
+    for i in 0..count {
+        if !unique || i == 0 {
+            let args = vals2(record, bytes);
+            slot = r_call(inout builder, inout module, which, in args.as_slice());
+            r_write_word(inout builder, inout module, record, table, TABLE_HEADER_WORDS +% i, slot);
+        }
+        let start = if unique { i *% r_words_of(width) } else { 0 };
+        let value = values.try_get(i).unwrap_or(record);
+        r_store_payload(
+            inout builder,
+            inout module,
+            record,
+            slot,
+            value,
+            start,
+            width,
+            aggregate,
+            ty_code,
+        );
+    }
+    table
 }
 
 // The record is an explicit operand, including when a call borrows an
@@ -292,6 +381,7 @@ pub fn region_emit_call(
     record: Value,
     first: Value,
     second: Value,
+    third: Value,
     size: u64,
     aggregate: bool,
     ty_code: u32,
@@ -320,26 +410,78 @@ pub fn region_emit_call(
             record,
             handle,
             first,
+            0,
             size,
             aggregate,
             ty_code,
         );
         return handle;
     }
-    if operation == RegionCall::WriteSlot {
+    if operation == RegionCall::Length {
+        let zero = r_iconst(inout builder, TABLE_LENGTH);
+        let args = vals3(record, first, zero);
+        return r_call(inout builder, inout module, RegionFunction::Load, in args.as_slice());
+    }
+    if operation == RegionCall::View {
+        let args = vals4(record, first, second, third);
+        let entries = r_call(
+            inout builder,
+            inout module,
+            RegionFunction::Entries,
+            in args.as_slice(),
+        );
+        let view = r_table(inout builder, inout module, record, third, 0);
+        r_write_word(inout builder, inout module, record, view, TABLE_VIEW, entries);
+        return view;
+    }
+    let mut handle = first;
+    let at_first = operation == RegionCall::ReadFirst
+        || operation == RegionCall::WriteFirst
+        || operation == RegionCall::TakeTable;
+    let indexed = operation == RegionCall::At
+        || operation == RegionCall::Key
+        || operation == RegionCall::Lookup
+        || operation == RegionCall::Remove
+        || operation == RegionCall::Insert;
+    if at_first || indexed {
+        let index = if at_first {
+            r_iconst(inout builder, 0)
+        } else {
+            second
+        };
+        let kind = r_iconst(inout builder, widen_u64(operation));
+        let args = vals4(record, first, index, kind);
+        handle = r_call(inout builder, inout module, RegionFunction::Item, in args.as_slice());
+        if indexed && operation != RegionCall::Insert && operation != RegionCall::Remove {
+            return handle;
+        }
+    }
+    if operation == RegionCall::WriteSlot
+        || operation == RegionCall::WriteFirst
+        || operation == RegionCall::Insert
+    {
+        let value = if operation == RegionCall::Insert {
+            third
+        } else {
+            second
+        };
         r_store_payload(
             inout builder,
             inout module,
             record,
-            first,
-            second,
+            handle,
+            value,
+            0,
             size,
             aggregate,
             ty_code,
         );
+        if operation == RegionCall::Insert {
+            return handle;
+        }
         return r_iconst(inout builder, 0);
     }
-    let args = vals2(record, first);
+    let args = vals2(record, handle);
     if operation == RegionCall::Restore {
         return r_call(inout builder, inout module, RegionFunction::Rewind, in args.as_slice());
     }
@@ -350,13 +492,22 @@ pub fn region_emit_call(
         inout builder,
         inout module,
         record,
-        first,
+        handle,
         size,
         aggregate,
         ty_code,
     );
-    if operation == RegionCall::TakeSlot {
+    if operation == RegionCall::TakeSlot || operation == RegionCall::TakeTable {
         let _ = r_call(inout builder, inout module, RegionFunction::Release, in args.as_slice());
+        if operation == RegionCall::TakeTable {
+            let parent = vals2(record, first);
+            let _ = r_call(
+                inout builder,
+                inout module,
+                RegionFunction::Release,
+                in parent.as_slice(),
+            );
+        }
     }
     value
 }

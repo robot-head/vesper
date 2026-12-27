@@ -52,6 +52,7 @@ use @vesper/cranelift-native::api::{
     vals2,
     vals3,
 };
+use @vesper/place-ir::region_calls::RegionCall;
 use self::alloc_stats::{
     alloc_stats_allocated,
     alloc_stats_freed,
@@ -70,6 +71,9 @@ use self::region_ops::{
     SEQ_LENGTH,
     SEQ_MAX_ALIGNMENT,
     SEQ_STRIDE,
+    TABLE_HEADER_WORDS,
+    TABLE_LENGTH,
+    TABLE_VIEW,
     region_function,
     region_function_params,
 };
@@ -87,13 +91,9 @@ use self::rt::{
     rt_sig,
     rt_text,
 };
-// The region runtime of AOT executables (src/regions/aot_runtime.rs),
-// transliterated function by function: `define` declares the libc imports
-// and the fault messages and defines the four helpers and the thirteen
-// `vesper_region_*` entry points as local functions of the module.
-//
-// Original record offsets and handle encoding are preserved. The new
-// trailing word owns the backing allocation, including alignment slack.
+// The region runtime defines local functions in the executable's module.
+// The trailing record word owns the backing allocation, including
+// alignment slack. Slot and checkpoint ledgers grow independently.
 
 const R_BASE: i32 = 0;
 const R_CAP: i32 = 8;
@@ -134,6 +134,9 @@ const MAX_ALLOCATIONS: i64 = 1048576;
 const INDEX_MASK: i64 = MAX_ALLOCATIONS - 1;
 const MAX_SERIAL: i64 = 4398046511104;
 const MAX_CHECKPOINTS: i64 = 256;
+// A checked handle uses at most 63 bits. Only a table entry may set
+// its high bit, to keep a rekeyed slot vacant until a matching insert.
+const VACANT_BIT: i64 = -9223372036854775808;
 
 // Exit status of an executable after a region fault.
 pub const REGION_FAULT_STATUS: i64 = 70;
@@ -313,7 +316,12 @@ fn region_emit(
     } else if which == RegionFunction::Release {
         rg_release(inout builder, in module, in imports, param0, param1);
     } else if which == RegionFunction::Rekey {
-        rg_rekey(inout builder, in module, in imports, param0, param1);
+        let fresh = rg_rekey(inout builder, in module, in imports, param0, param1);
+        rg_ret(inout builder, fresh);
+    } else if which == RegionFunction::Entries {
+        rg_entries(inout builder, in module, in imports, param0, param1, param2, param3);
+    } else if which == RegionFunction::Item {
+        rg_item(inout builder, in module, in imports, param0, param1, param2, param3);
     } else if which == RegionFunction::Checkpoint {
         rg_checkpoint(inout builder, in module, in imports, param0);
     } else if which == RegionFunction::Rewind {
@@ -928,7 +936,7 @@ fn rg_rekey(
     in imports: RegionImports,
     record: Value,
     handle: Value,
-) {
+) -> Value {
     let args = vals2(record, handle);
     let entry = rt_call1(inout builder, in module, imports.resolve, in args.as_slice());
     let serial = rg_ld(inout builder, record, R_SERIAL);
@@ -939,8 +947,104 @@ fn rg_rekey(
     rg_st(inout builder, next, record, R_SERIAL);
     let index = ins_band_imm(inout builder, handle, INDEX_MASK);
     let high = ins_ishl_imm(inout builder, serial, INDEX_BITS);
-    let fresh = ins_bor(inout builder, high, index);
+    ins_bor(inout builder, high, index)
+}
+
+// A full collection has its entries immediately after the two-word
+// header. Views store the first entry's address. Only the slot ledger
+// can move, so borrowed views stay valid as that ledger grows.
+fn rg_table(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    handle: Value,
+) -> (Value, Value) {
+    let index = rt_k(inout builder, wrapping_i64(TABLE_LENGTH));
+    let table = rg_word(inout builder, in module, in imports, record, handle, index);
+    let count = rg_ld(inout builder, table, 0);
+    let view = rg_ld(inout builder, table, wrapping_i32(TABLE_VIEW) *% wrapping_i32(WORD_BYTES));
+    let direct = ins_icmp_imm(inout builder, cc_eq(), view, 0);
+    let inline = ins_iadd_imm(inout builder, table, wrapping_i64(TABLE_HEADER_WORDS) *% WORD_BYTES);
+    let entries = ins_select(inout builder, direct, inline, view);
+    (count, entries)
+}
+
+fn rg_entries(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    table: Value,
+    start: Value,
+    length: Value,
+) {
+    let (count, entries) = rg_table(inout builder, in module, in imports, record, table);
+    let outside = ins_icmp(inout builder, cc_ugt(), start, count);
+    let left = ins_isub(inout builder, count, start);
+    let too_long = ins_icmp(inout builder, cc_ugt(), length, left);
+    let bad = ins_bor(inout builder, outside, too_long);
+    rg_fault_if(inout builder, in module, in imports, bad, F_BOUNDS);
+    let bytes = ins_imul_imm(inout builder, start, WORD_BYTES);
+    let first = ins_iadd(inout builder, entries, bytes);
+    rg_ret(inout builder, first);
+}
+
+// A SlotArena's cells are consecutive ledger entries immediately after
+// the table. A key must land in this interval and match the entire live
+// handle, including its serial. A slice uses only positional operations.
+fn rg_item(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    table: Value,
+    operand: Value,
+    mode: Value,
+) {
+    let (count, entries) = rg_table(inout builder, in module, in imports, record, table);
+    let lookup = ins_icmp_imm(inout builder, cc_eq(), mode, widen_i64(RegionCall::Lookup));
+    let remove = ins_icmp_imm(inout builder, cc_eq(), mode, widen_i64(RegionCall::Remove));
+    let insert = ins_icmp_imm(inout builder, cc_eq(), mode, widen_i64(RegionCall::Insert));
+    let keyed = ins_bor(inout builder, lookup, remove);
+    let parent = ins_band_imm(inout builder, table, INDEX_MASK);
+    let first = ins_iadd_imm(inout builder, parent, 1);
+    let slot = ins_band_imm(inout builder, operand, INDEX_MASK);
+    let position = ins_isub(inout builder, slot, first);
+    let index = ins_select(inout builder, keyed, position, operand);
+    let outside = ins_icmp(inout builder, cc_uge(), index, count);
+    rg_fault_if(inout builder, in module, in imports, outside, F_BOUNDS);
+    let offset = ins_imul_imm(inout builder, index, WORD_BYTES);
+    let entry = ins_iadd(inout builder, entries, offset);
+    let raw = rg_ld(inout builder, entry, 0);
+    let flag = ins_band_imm(inout builder, raw, VACANT_BIT);
+    let vacant = ins_icmp_imm(inout builder, cc_ne(), flag, 0);
+    let wrong_state = ins_icmp(inout builder, cc_ne(), vacant, insert);
+    let expected = ins_select(inout builder, keyed, operand, raw);
+    let mismatch = ins_icmp(inout builder, cc_ne(), expected, raw);
+    let stale = ins_bor(inout builder, wrong_state, mismatch);
+    rg_fault_if(inout builder, in module, in imports, stale, F_STALE);
+    let retire = create_block(inout builder);
+    let other = create_block(inout builder);
+    ins_brif0(inout builder, remove, retire, other);
+    switch_to_block(inout builder, retire);
+    // Return the new handle only to the immediate payload load. Old
+    // aliases are stale before control returns to the source program.
+    let fresh = rg_rekey(inout builder, in module, in imports, record, raw);
+    let bit = rt_k(inout builder, VACANT_BIT);
+    let retired = ins_bor(inout builder, fresh, bit);
+    rg_st(inout builder, retired, entry, 0);
     rg_ret(inout builder, fresh);
+    switch_to_block(inout builder, other);
+    let publish = create_block(inout builder);
+    let read = create_block(inout builder);
+    ins_brif0(inout builder, insert, publish, read);
+    switch_to_block(inout builder, publish);
+    let handle = ins_isub(inout builder, raw, flag);
+    rg_st(inout builder, handle, entry, 0);
+    rg_ret(inout builder, handle);
+    switch_to_block(inout builder, read);
+    rg_ret(inout builder, raw);
 }
 
 fn rg_release(
