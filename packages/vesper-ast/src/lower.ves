@@ -405,7 +405,14 @@ use self::lazy::{
 use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::refined_values::packed_alias;
 use self::region_calls::specialize_regions;
-use self::simd::{erase_isa_cap, forward_isa_cap, lower_dispatch, lower_simd_views};
+use self::simd::{
+    DISPATCH_SIMD,
+    FORWARDED_CAP,
+    erase_isa_cap,
+    forward_isa_cap,
+    lower_dispatch,
+    lower_simd_views,
+};
 use self::text::{decode_string, float_literal};
 use self::wire_consts::WIRE_CONST;
 use self::wire_views::{WIRE_VIEW_CHECKED_METHOD, WIRE_VIEW_METHOD};
@@ -8573,12 +8580,11 @@ fn mk_call_or_scoped_region(
         if expanded != none() {
             return expanded;
         }
+        let args = forward_isa_cap(inout l, types, call_args);
+        if args != call_args {
+            return mk5(inout l, EX_CALL, start, end, callee, types, args, FORWARDED_CAP, none());
+        }
     }
-    let call_args = if target.kind == EX_NAME && !l.p.surface {
-        forward_isa_cap(inout l, types, call_args)
-    } else {
-        call_args
-    };
     if target.kind == EX_NAME
         && l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE)
     {
@@ -11011,6 +11017,12 @@ fn run(inout l: L) {
         l.symmap.try_set(inc(k), s +% 1);
     }
     index_events(inout l);
+    // The unqualified dispatcher, like contextual keywords, yields to a
+    // function of that name even when its definition follows the call.
+    let dispatch = match l.ast.names.lookup(in DISPATCH_SIMD) {
+        Option::Some(sym) => sym.id(),
+        Option::None => none(),
+    };
     // `contextual_item_names`: `fn break` and friends stay names.
     let mut prev_fn = false;
     let mut depth: u64 = 0;
@@ -11040,9 +11052,13 @@ fn run(inout l: L) {
         }
         if !skipping_test && prev_fn && k == k_lower() {
             let wd = tword(in l, i);
-            if wd == w_break() || wd == w_continue() || wd == w_for() || wd == w_loop() {
+            let contextual = wd == w_break()
+                || wd == w_continue()
+                || wd == w_for()
+                || wd == w_loop();
+            if contextual || (dispatch != none() && depth == 0) {
                 let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
-                if !bound(in l, n) {
+                if (contextual || n == dispatch) && !bound(in l, n) {
                     val_insert(inout l, n);
                 }
             }

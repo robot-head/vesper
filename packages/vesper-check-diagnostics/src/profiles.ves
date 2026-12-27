@@ -32,7 +32,6 @@ use @vesper/ast::{
     list_at,
     list_len,
     none,
-    param_at,
     symbol_eq,
     symbol_has_prefix,
     type_at,
@@ -42,12 +41,15 @@ use @vesper/ast::resource_grades::has_stack_grade;
 use @vesper/ast::simd::{
     CAPABILITY,
     DISPATCH_ROOT,
+    FORWARDED_CAP,
     ISA,
     REGISTER_MASK,
     REGISTER_VECTOR,
     SUPPORTED,
     count_parameter,
+    requires_isa,
     valid_count,
+    vector_builtin,
     vector_lane_bits,
 };
 use @vesper/check-collect::name_text;
@@ -70,6 +72,7 @@ use @vesper/check-data::world::{
     SVE_PROFILE,
 };
 use self::generators::starts_with;
+use self::modal_storage::storage_site;
 use self::pact_ast::{AstCloner, clone_function, cloner_new, fn_at, substitute_in_place};
 use self::simd_types::{Axis, Parameter, default_argument, inferred_shape};
 
@@ -98,6 +101,7 @@ const FAULT_CAP_PARAMETER: u8 = 3;
 const FAULT_DISPATCH_TARGET: u8 = 4;
 pub const FAULT_ELEMENT: u8 = 5;
 pub const FAULT_LANES: u8 = 6;
+const FAULT_CAP_FORWARD: u8 = 7;
 pub copy struct ProfileFault {
     kind: u8,
     // The function, for `FAULT_PROFILE_REQUIRED`.
@@ -249,19 +253,13 @@ pub fn uses_vector_syntax(in a: Ast) -> bool {
     {
         for i in 0..a.adts.len() {
             let name = adt_at(in a, wrapping_u32(i)).name;
-            if symbol_eq(in a, name, in FIXED_VECTOR) || symbol_eq(in a, name, in FIXED_MASK) {
+            if vector_builtin(in a, name) {
                 return true;
             }
         }
         for i in 0..a.types.len() {
             let t = type_at(in a, wrapping_u32(i));
-            if t.kind == TYPE_NAMED
-                && (symbol_eq(in a, t.a, in FIXED_VECTOR)
-                    || symbol_eq(in a, t.a, in FIXED_MASK)
-                    || symbol_eq(in a, t.a, in CAPABILITY)
-                    || symbol_eq(in a, t.a, in REGISTER_VECTOR)
-                    || symbol_eq(in a, t.a, in REGISTER_MASK))
-            {
+            if t.kind == TYPE_NAMED && vector_builtin(in a, t.a) {
                 return true;
             }
         }
@@ -645,6 +643,9 @@ fn retarget(inout a: Ast, in plan: Plan, id: u32, instance: u64) {
     let _ = a.exprs.set(idx_from_raw[ExprNode](call.a), renamed);
     let mut plain = call;
     plain.b = types;
+    if plain.d == FORWARDED_CAP {
+        plain.d = none();
+    }
     let _ = a.exprs.set(idx_from_raw[ExprNode](id), plain);
 }
 
@@ -865,37 +866,73 @@ pub fn drop_profile_bounds(inout a: Ast) {
     a.m_bounds.truncate(kept);
 }
 
-// A well-formed IsaCap parameter has already been erased. Report malformed
-// witnesses before general type validity checks see an unbound profile.
+// The parser erases a well-formed leading witness. Any other use of
+// IsaCap as a type would materialize a capability as an ordinary value.
 fn witness_errors(in a: Ast, inout faults: ChunkSeq[ProfileFault]) {
-    if a.names.lookup(in CAPABILITY).is_none() {
-        return;
-    }
-    for i in 0..a.fns.len() {
-        let f = fn_at(in a, wrapping_u32(i));
-        for j in 0..list_len(in a, f.params) {
-            let p = param_at(in a, list_at(in a, f.params, j));
-            let name = type_name(in a, p.ty);
-            if name != none() && symbol_eq(in a, name, in CAPABILITY) {
-                faults.push(ProfileFault {
-                    kind: FAULT_CAP_PARAMETER,
-                    name,
-                    start: p.start,
-                    end: p.end,
-                });
-            }
+    let name = match a.names.lookup(in CAPABILITY) {
+        Option::Some(cap) => cap.id(),
+        Option::None => return,
+    };
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, wrapping_u32(i));
+        if adt.name == name {
+            faults.push(ProfileFault {
+                kind: FAULT_CAP_PARAMETER,
+                name,
+                start: adt.start,
+                end: adt.end,
+            });
         }
     }
+    for i in 0..a.types.len() {
+        let ty = wrapping_u32(i);
+        if type_name(in a, ty) != name {
+            continue;
+        }
+        let (start, end) = storage_site(in a, ty);
+        faults.push(ProfileFault {
+            kind: FAULT_CAP_PARAMETER,
+            name,
+            start: wrapping_u32(start),
+            end: wrapping_u32(end),
+        });
+    }
+}
+
+// A forwarded witness is the erased argument for the first profile.
+// Resolve the callee after package imports and the full set of function
+// declarations are available, before dropping its profile arguments.
+fn forwarded_cap(in a: Ast, call: ExprNode, inout faults: ChunkSeq[ProfileFault]) {
+    if list_len(in a, call.b) == 0 {
+        return;
+    }
+    let name = expr_at(in a, call.a).a;
+    let index = function_named(in a, name);
+    if index == none() {
+        return;
+    }
+    let f = fn_at(in a, index);
+    if list_len(in a, f.generics) != 0 {
+        let first = generic_at(in a, list_at(in a, f.generics, 0));
+        if requires_isa(in a, f.effects, first.name) {
+            return;
+        }
+    }
+    faults.push(ProfileFault { kind: FAULT_CAP_FORWARD, name, start: call.start, end: call.end });
 }
 
 // The dispatcher puts the profile in the first type argument. After
 // monomorphization a direct call no longer carries that argument.
 fn dispatch_errors(in a: Ast, inout faults: ChunkSeq[ProfileFault]) {
-    if a.names.lookup(in SVE_PROFILE).is_none() {
+    if a.names.lookup(in SVE_PROFILE).is_none() && a.names.lookup(in ISA).is_none() {
         return;
     }
     for i in 0..a.exprs.len() {
         let branch = expr_at(in a, wrapping_u32(i));
+        if branch.kind == EX_CALL && branch.d == FORWARDED_CAP {
+            forwarded_cap(in a, branch, inout faults);
+            continue;
+        }
         if branch.kind != EX_IF || branch.d != DISPATCH_ROOT {
             continue;
         }
@@ -1054,6 +1091,8 @@ pub fn fault_message(in a: Ast, fault: ProfileFault) -> String {
         text.push_str(in "SimdElem requires a concrete integer or floating-point SIMD lane type");
     } else if fault.kind == FAULT_LANES {
         text.push_str(in "a fixed SIMD shape requires a concrete lane count");
+    } else if fault.kind == FAULT_CAP_FORWARD {
+        text.push_str(in "a forwarded IsaCap[P] requires a callee with eff [Isa[P]]");
     } else if fault.kind == FAULT_CAP_PARAMETER {
         text.push_str(
             in "IsaCap[P] requires a leading shared parameter and a matching eff [Isa[P]]"
