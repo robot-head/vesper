@@ -47,6 +47,7 @@ use @vesper/cranelift-native::api::{
     vals2,
     vals3,
 };
+use @vesper/place-ir::region_pages::GUARD;
 use @vesper/place-ir::tile_ops::{COLUMN_ALIGN_BYTES, SIDE_ALIGN_BYTES};
 use @vesper/place-ir::tiled::{
     TILED_RT_COLD_LOAD,
@@ -70,7 +71,15 @@ use self::alloc_stats::{
     alloc_stats_of,
 };
 use self::region_ops::{RegionFunction, region_function};
-use self::regions::define_region_runtime;
+use self::region_pages::{
+    PageFunctions,
+    obtain_pages,
+    page_functions,
+    release_pages,
+    reserve_header,
+    round_up,
+};
+use self::regions::{R_CAP, define_region_runtime};
 use self::rt::{
     no_vals,
     rt_call,
@@ -98,15 +107,21 @@ const T_STRIDE: i32 = 8;
 const T_COLD_W: i32 = 16;
 const T_LEN: i32 = 24;
 const T_CAP: i32 = 32;
-const T_HOT_RAW: i32 = 40;
-const T_HOT_PTR: i32 = 48;
+// A heap column owns its original unaligned pointer. The same word
+// following a region column's pointer records its accessible prefix.
+const T_HOT_PTR: i32 = 40;
+const T_HOT_RAW: i32 = 48;
 const T_COLD_PTR: i32 = 56;
-const T_REGION_ID: i32 = 64;
-const T_CHARGED: i32 = 72;
-const T_ROW_CHARGE: i32 = 80;
-const T_HOT_BYTES: i32 = 88;
-const T_COLD_RAW: i32 = 96;
+const T_COLD_RAW: i32 = 64;
+const T_REGION_ID: i32 = 72;
+const T_CHARGED: i32 = 80;
+const T_ROW_CHARGE: i32 = 88;
+const T_HOT_BYTES: i32 = 96;
 const T_RECORD_BYTES: i64 = 104;
+// Only present on a region record.
+const T_HOT_LIMIT: i32 = 104;
+const T_COLD_LIMIT: i32 = 112;
+const T_MAPPING_BYTES: i32 = 120;
 
 // Exit status of an executable after a tiled fault.
 pub const TILED_FAULT_STATUS: i64 = 71;
@@ -138,7 +153,8 @@ struct TiledImports {
     memmove: FuncId,
     write: FuncId,
     exit: FuncId,
-    region_alloc: FuncId,
+    region_charge: FuncId,
+    vm: PageFunctions,
     fault: FuncId,
     ensure_tiles: FuncId,
     charge_region: FuncId,
@@ -146,8 +162,7 @@ struct TiledImports {
     lengths: ChunkSeq[i64],
 }
 
-// `define` after the region runtime: `region_alloc` is its
-// `vesper_region_alloc`, which a second declaration of the same name finds.
+// The region runtime also defines the shared page growth helper.
 pub fn define_tiled_runtime(inout module: Module) -> bool {
     match module_get_function(in module, in "vesper_tiled_fault".as_bytes()) {
         Some(_) => return true,
@@ -169,7 +184,7 @@ pub fn define_tiled_runtime(inout module: Module) -> bool {
             None => return false,
         }
     }
-    let region_alloc = region_function(inout module, RegionFunction::Alloc);
+    let region_charge = region_function(inout module, RegionFunction::Charge);
     let imports = TiledImports {
         stats: alloc_stats_of(in module),
         malloc: rt_import(inout module, in "malloc".as_bytes(), 1, true),
@@ -178,7 +193,8 @@ pub fn define_tiled_runtime(inout module: Module) -> bool {
         memmove: rt_import(inout module, in "memmove".as_bytes(), 3, true),
         write: rt_import(inout module, in "write".as_bytes(), 3, true),
         exit: rt_import(inout module, in "exit".as_bytes(), 1, false),
-        region_alloc,
+        region_charge,
+        vm: page_functions(inout module),
         fault: rt_local(inout module, in "vesper_tiled_fault".as_bytes(), 1, false),
         ensure_tiles: rt_local(inout module, in "vesper_tiled_ensure_tiles".as_bytes(), 2, false),
         charge_region: rt_local(inout module, in "vesper_tiled_charge_region".as_bytes(), 2, false),
@@ -413,6 +429,31 @@ fn tl_grow_column(
     bytes: Value,
     old_bytes: Value,
 ) {
+    let id = tl_ld(inout builder, seq, T_REGION_ID);
+    let mapped = create_block(inout builder);
+    let heap = create_block(inout builder);
+    let done = create_block(inout builder);
+    ins_brif0(inout builder, id, mapped, heap);
+    switch_to_block(inout builder, mapped);
+    let limit_offset = if data_offset == T_HOT_PTR {
+        T_HOT_LIMIT
+    } else {
+        T_COLD_LIMIT
+    };
+    let limit = tl_ld(inout builder, seq, limit_offset);
+    let overflow = ins_icmp(inout builder, cc_ugt(), bytes, limit);
+    let failed = create_block(inout builder);
+    let grow = create_block(inout builder);
+    ins_brif0(inout builder, overflow, failed, grow);
+    switch_to_block(inout builder, grow);
+    let pair = ins_iadd_imm(inout builder, seq, widen_i64(data_offset));
+    // Fresh anonymous pages start at zero, including every unused lane.
+    // Neither column ever moves or shrinks.
+    let _ = obtain_pages(inout builder, in module, imports.vm, pair, limit, bytes, failed);
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, failed);
+    tl_trigger_fault(inout builder, in module, in imports, TF_MEMORY);
+    switch_to_block(inout builder, heap);
     let mask = wrapping_i64(0 -% alignment);
     let padding = wrapping_i64(alignment -% 1);
     let overflow = ins_icmp_imm(inout builder, cc_ugt(), bytes, mask);
@@ -454,6 +495,8 @@ fn tl_grow_column(
     rt_call(inout builder, in module, imports.memset, in clear.as_slice());
     tl_st(inout builder, raw, seq, raw_offset);
     tl_st(inout builder, data, seq, data_offset);
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, done);
 }
 
 fn tl_release(
@@ -467,6 +510,15 @@ fn tl_release(
     let done = create_block(inout builder);
     ins_brif0(inout builder, present, release, done);
     switch_to_block(inout builder, release);
+    let id = tl_ld(inout builder, seq, T_REGION_ID);
+    let mapped = create_block(inout builder);
+    let heap = create_block(inout builder);
+    ins_brif0(inout builder, id, mapped, heap);
+    switch_to_block(inout builder, mapped);
+    let total = tl_ld(inout builder, seq, T_MAPPING_BYTES);
+    release_pages(inout builder, in module, imports.vm, seq, total);
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, heap);
     let hot = tl_ld(inout builder, seq, T_HOT_RAW);
     let cold = tl_ld(inout builder, seq, T_COLD_RAW);
     let hot_args = vals1(hot);
@@ -545,7 +597,7 @@ fn tl_charge_region(
     switch_to_block(inout builder, do_alloc);
     let delta = ins_isub(inout builder, target, charged);
     let args = vals2(region_id, delta);
-    rt_call(inout builder, in module, imports.region_alloc, in args.as_slice());
+    rt_call(inout builder, in module, imports.region_charge, in args.as_slice());
     tl_st(inout builder, target, seq, T_CHARGED);
     ins_jump0(inout builder, done);
     switch_to_block(inout builder, done);
@@ -575,7 +627,11 @@ fn tl_ensure_tiles(
     let shifted = ins_ishl_imm(inout builder, base_cap, 1);
     let doubled = ins_select(inout builder, can_double, shifted, needed);
     let use_doubled = ins_icmp(inout builder, cc_uge(), doubled, needed);
-    let new_tiles = ins_select(inout builder, use_doubled, doubled, needed);
+    let heap_tiles = ins_select(inout builder, use_doubled, doubled, needed);
+    // VM growth rounds up to whole granules within a fixed reservation.
+    let id = tl_ld(inout builder, seq, T_REGION_ID);
+    let mapped = ins_icmp_imm(inout builder, cc_ne(), id, 0);
+    let new_tiles = ins_select(inout builder, mapped, needed, heap_tiles);
 
     let stride = tl_ld(inout builder, seq, T_STRIDE);
     let new_hot_bytes = tl_checked_mul(
@@ -671,15 +727,6 @@ fn tl_new(
     tl_trigger_fault(inout builder, in module, in imports, TF_INVALID);
     switch_to_block(inout builder, ok_blk);
 
-    let record_size = rt_k(inout builder, T_RECORD_BYTES);
-    let malloc_args = vals1(record_size);
-    let seq = rt_call1(inout builder, in module, imports.malloc, in malloc_args.as_slice());
-    alloc_stats_allocated(inout builder, in module, imports.stats, record_size);
-    tl_check_non_null(inout builder, in module, in imports, seq, TF_MEMORY);
-    let zero = rt_k(inout builder, 0);
-    let memset_args = vals3(seq, zero, record_size);
-    rt_call(inout builder, in module, imports.memset, in memset_args.as_slice());
-
     let width_minus_1 = ins_iadd_imm(inout builder, width, -1);
     let numerator = ins_iadd(inout builder, stride, width_minus_1);
     let hot_per_row = ins_udiv(inout builder, numerator, width);
@@ -688,6 +735,54 @@ fn tl_new(
     let eight = rt_k(inout builder, 8);
     let at_least_8 = ins_icmp_imm(inout builder, cc_uge(), sum, 8);
     let row_charge = ins_select(inout builder, at_least_8, sum, eight);
+
+    let mapped = create_block(inout builder);
+    let heap = create_block(inout builder);
+    let ready = create_block(inout builder);
+    append_block_param(inout builder, ready, ty_i64());
+    ins_brif0(inout builder, region_id, mapped, heap);
+    switch_to_block(inout builder, mapped);
+    // Even when another owner releases its slots, this owner can never
+    // fit more than floor(capacity / row_charge) rows. Allow for one
+    // partial tile at the end of each column. Width and stride come from
+    // the checked layout. The region capacity is below 2^31 bytes.
+    let capacity = tl_ld(inout builder, region_id, R_CAP);
+    let rows = ins_udiv(inout builder, capacity, row_charge);
+    let tiles = tl_safe_div_ceil(inout builder, rows, width);
+    let hot = ins_imul(inout builder, tiles, stride);
+    let hot_limit = round_up(inout builder, hot);
+    let cold_rows = ins_imul(inout builder, tiles, width);
+    let cold = ins_imul(inout builder, cold_rows, cold_bytes);
+    let cold_limit = round_up(inout builder, cold);
+    let columns = ins_iadd(inout builder, hot_limit, cold_limit);
+    let total = ins_iadd_imm(inout builder, columns, wrapping_i64(GUARD));
+    let failed = create_block(inout builder);
+    let base = reserve_header(inout builder, in module, imports.vm, total, failed);
+    let hot_ptr = ins_iadd_imm(inout builder, base, wrapping_i64(GUARD));
+    let cold_ptr = ins_iadd(inout builder, hot_ptr, hot_limit);
+    tl_st(inout builder, hot_ptr, base, T_HOT_PTR);
+    tl_st(inout builder, cold_ptr, base, T_COLD_PTR);
+    tl_st(inout builder, hot_limit, base, T_HOT_LIMIT);
+    tl_st(inout builder, cold_limit, base, T_COLD_LIMIT);
+    tl_st(inout builder, total, base, T_MAPPING_BYTES);
+    let mapped_args = vals1(base);
+    ins_jump(inout builder, ready, in mapped_args.as_slice());
+    switch_to_block(inout builder, failed);
+    tl_trigger_fault(inout builder, in module, in imports, TF_MEMORY);
+
+    switch_to_block(inout builder, heap);
+    let record_size = rt_k(inout builder, T_RECORD_BYTES);
+    let malloc_args = vals1(record_size);
+    let seq = rt_call1(inout builder, in module, imports.malloc, in malloc_args.as_slice());
+    alloc_stats_allocated(inout builder, in module, imports.stats, record_size);
+    tl_check_non_null(inout builder, in module, in imports, seq, TF_MEMORY);
+    let zero = rt_k(inout builder, 0);
+    let memset_args = vals3(seq, zero, record_size);
+    rt_call(inout builder, in module, imports.memset, in memset_args.as_slice());
+    let heap_args = vals1(seq);
+    ins_jump(inout builder, ready, in heap_args.as_slice());
+    switch_to_block(inout builder, ready);
+    let seq = block_param(inout builder, ready, 0);
 
     tl_st(inout builder, width, seq, T_W);
     tl_st(inout builder, stride, seq, T_STRIDE);

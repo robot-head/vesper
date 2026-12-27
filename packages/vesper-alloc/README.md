@@ -29,6 +29,17 @@ Rewind the newest outstanding mark first. Committing an older mark leaves
 younger marks valid. A handle uses both a slot and a serial, so reclaiming
 and reusing storage cannot revive a stale handle.
 
+The native module backend keeps the region record in the opening stack
+frame. It reserves guarded ranges for payloads, allocation records and
+checkpoints on first use. Rewind offers whole pages beyond the surviving
+prefix back to the OS. The next allocation initializes the bytes it uses.
+
+For `TiledSeq::with_region`, the same cursor pays for the requested rows.
+The descriptor and the hot and cold columns share a separate guarded
+mapping. Each column grows at a stable address. A partial last tile has
+zero-filled lanes that do not count towards the region limit. The mapping
+belongs to the sequence and is released when its owner drops.
+
 ## A backing store
 
 `bounded_book(capacity, max_align)` tracks the cursor, live records and

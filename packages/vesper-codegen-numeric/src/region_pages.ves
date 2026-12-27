@@ -106,11 +106,11 @@ fn system_function(
     declare_function(inout m, in name.as_bytes(), linkage_import(), sig)
 }
 
-pub fn define_pages(inout m: Module) -> Option[PageFunctions] {
+pub fn page_functions(inout m.{config.cc, config.format, raw}: Module) -> PageFunctions {
     let windows = m.config.format == FORMAT_COFF;
     let darwin = m.config.format == FORMAT_MACHO;
     let grow = rt_local(inout m, in "vesper_region_grow_pages".as_bytes(), GROW_PARAMS, true);
-    let functions = if windows {
+    if windows {
         let alloc = system_function(inout m, in "VirtualAlloc", 2, false, true);
         let release = system_function(inout m, in "VirtualFree", 1, false, false);
         PageFunctions {
@@ -128,7 +128,11 @@ pub fn define_pages(inout m: Module) -> Option[PageFunctions] {
         let release = system_function(inout m, in "munmap", 0, false, false);
         let advise = system_function(inout m, in "madvise", 1, false, false);
         PageFunctions { windows, darwin, reserve, protect, release, advise, grow }
-    };
+    }
+}
+
+pub fn define_pages(inout m: Module) -> Option[PageFunctions] {
+    let functions = page_functions(inout m);
     let sig = rt_sig(inout m, GROW_PARAMS, true);
     let mut b = match builder_new(in m, sig) {
         Some(b) => b,
@@ -139,7 +143,7 @@ pub fn define_pages(inout m: Module) -> Option[PageFunctions] {
     let bytes = block_param(inout b, entry, LIMIT);
     let need = block_param(inout b, entry, REQUIRED);
     grow_pages(inout b, in m, functions, pair, bytes, need);
-    if !rt_finish(inout m, grow, sink b) {
+    if !rt_finish(inout m, functions.grow, sink b) {
         return None;
     }
     Some(functions)
@@ -226,7 +230,29 @@ fn protect(
     }
 }
 
-fn round_up(inout b.{raw}: Builder, n: Value) -> Value {
+// A tiled descriptor sits in the first granule of a single mapping.
+// The hot and cold ranges that follow grow independently in that mapping.
+pub fn reserve_header(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    total: Value,
+    failed: Block,
+) -> Value {
+    let base = reserve(inout b, in m, vm, total, failed);
+    let size = rt_k(inout b, wrapping_i64(GUARD));
+    let bad = protect(inout b, in m, vm, base, size);
+    let rollback = create_block(inout b);
+    let ready = create_block(inout b);
+    ins_brif0(inout b, bad, rollback, ready);
+    switch_to_block(inout b, rollback);
+    unmap(inout b, in m, vm, base, total);
+    ins_jump0(inout b, failed);
+    switch_to_block(inout b, ready);
+    base
+}
+
+pub fn round_up(inout b.{raw}: Builder, n: Value) -> Value {
     let end = ins_iadd_imm(inout b, n, wrapping_i64(GUARD) -% 1);
     ins_band_imm(inout b, end, -wrapping_i64(GUARD))
 }
