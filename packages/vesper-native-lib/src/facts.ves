@@ -63,24 +63,47 @@ use @vesper/place-ir::{Op, Program};
 const WORD_BYTES: u64 = 8;
 const BITS_PER_BYTE: u64 = 8;
 
+const ABI_TABLE_MIN: u64 = 16;
+const ABI_HASH_MULT: u64 = 2654435761;
+const ABI_LOAD_FACTOR: u64 = 2;
+
+fn abi_table_size(count: u64) -> u64 {
+    let want = count *% ABI_LOAD_FACTOR;
+    let mut size = ABI_TABLE_MIN;
+    while size < want {
+        size = size *% 2;
+    }
+    size
+}
+
 // Each instance's register-result words, by instance key.
 pub struct Abis {
     keys: ChunkSeq[u32],
     words: ChunkSeq[u64],
+    slots: ChunkSeq[u32],
+    mask: u64,
 }
 
 impl Abis {
     // The result words of the instance keyed `key`, or 0.
     fn of(in self, key: u32) -> u64 {
-        for i in 0..self.keys.len() {
-            if u32_at(in self.keys, i) == key {
-                return match self.words.try_get(i) {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let mut at = (w(key) *% ABI_HASH_MULT) & self.mask;
+        loop {
+            let idx = u32_at(in self.slots, at);
+            if idx == NONE32 {
+                return 0;
+            }
+            if u32_at(in self.keys, w(idx)) == key {
+                return match self.words.try_get(w(idx)) {
                     Option::Some(v) => v,
                     Option::None => 0,
                 };
             }
+            at = (at +% 1) & self.mask;
         }
-        0
     }
 }
 
@@ -96,9 +119,15 @@ pub fn instance_abis(
     in roots: ChunkSeq[u32],
     optimize: bool,
 ) -> Abis {
-    let mut r#out = Abis { keys: ChunkSeq::new[u32](), words: ChunkSeq::new[u64]() };
+    let count = found.insts.len();
+    let mut keys = ChunkSeq::with_capacity[u32](count);
+    let mut words = ChunkSeq::with_capacity[u64](count);
+    let size = abi_table_size(count);
+    let mask = size -% 1;
+    let mut slots = ChunkSeq::with_capacity[u32](size);
+    slots.resize(size, NONE32);
     let mut errs = Errs { text: ChunkSeq::new[u8]() };
-    for i in 0..found.insts.len() {
+    for i in 0..count {
         let inst = found.inst(i);
         let vars = found.vars_of(inst);
         let f = concrete(inout c.types, inout c.names, in calls, inst.name, in vars);
@@ -119,10 +148,23 @@ pub fn instance_abis(
         {
             abi = default_abi();
         }
-        r#out.keys.push(inst.key);
-        r#out.words.push(widen_u64(abi.result_words));
+        let idx = keys.len();
+        keys.push(inst.key);
+        words.push(widen_u64(abi.result_words));
+        let mut at = (w(inst.key) *% ABI_HASH_MULT) & mask;
+        loop {
+            let cur = u32_at(in slots, at);
+            if cur == NONE32 {
+                let _ = slots.try_set(at, n32(idx));
+                break;
+            }
+            if u32_at(in keys, w(cur)) == inst.key {
+                break;
+            }
+            at = (at +% 1) & mask;
+        }
     }
-    r#out
+    Abis { keys, words, slots, mask }
 }
 
 // Whether graph `fi` can be planned from these facts: when the world has
@@ -149,13 +191,14 @@ pub fn plannable(in calls: Calls, in p: Program, fi: u64) -> bool {
     calls.view_spans_known
 }
 
-fn put_text(inout o: ChunkSeq[u64], in names: Names, sym: u32) {
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+fn put_text_with(inout o: ChunkSeq[u64], in names: Names, sym: u32, inout text: ChunkSeq[u8]) {
+    text.clear();
     names.write(sym, inout text);
-    o.push(text.len());
+    let len = text.len();
+    o.push(len);
     let mut x: u64 = 0;
     let mut k: u64 = 0;
-    for i in 0..text.len() {
+    for i in 0..len {
         let b = match text.try_get(i) {
             Option::Some(v) => widen_u64(v),
             Option::None => 0,
@@ -171,6 +214,32 @@ fn put_text(inout o: ChunkSeq[u64], in names: Names, sym: u32) {
     if k != 0 {
         o.push(x);
     }
+}
+
+fn put_text(inout o: ChunkSeq[u64], in names: Names, sym: u32) {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text_with(inout o, in names, sym, inout text);
+}
+
+pub fn put_facts_prefix(
+    inout o: ChunkSeq[u64],
+    in names: Names,
+    in types: Types,
+    in calls: Calls,
+) {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let count = calls.fns.len();
+    o.push(count);
+    for i in 0..count {
+        let info = calls.fn_info(n32(i));
+        put_text_with(inout o, in names, info.name, inout text);
+        let row = types.row(info.row);
+        o.push(if row.n == 0 && row.tail == 0 { 1 } else { 0 });
+        o.push(if info.fip { 1 } else { 0 });
+    }
+    // The element views' spans (none unless the calls input names them;
+    // `plannable` refuses where they would matter).
+    put_view_spans(inout o, in calls.view_spans);
 }
 
 // The words of the call's result shape the callee's instance returns:
@@ -313,11 +382,7 @@ impl RowVars {
     }
 }
 
-// The facts of a planner input whose graphs are `rows` of `p`, in output
-// order, graph `q` planned as instance `keys[q]` (its own name for a
-// plain function); the graph at output position `instance` (or none, past
-// the end) is that instance's with `vars` substituted.
-pub fn put_facts(
+fn put_facts_suffix(
     inout o: ChunkSeq[u64],
     inout c: Ctx,
     in calls: Calls,
@@ -330,17 +395,6 @@ pub fn put_facts(
     in vars: Vars,
     in row_vars: RowVars,
 ) {
-    o.push(calls.fns.len());
-    for i in 0..calls.fns.len() {
-        let info = calls.fn_info(n32(i));
-        put_text(inout o, in c.names, info.name);
-        let row = c.types.row(info.row);
-        o.push(if row.n == 0 && row.tail == 0 { 1 } else { 0 });
-        o.push(if info.fip { 1 } else { 0 });
-    }
-    // The element views' spans (none unless the calls input names them;
-    // `plannable` refuses where they would matter).
-    put_view_spans(inout o, in calls.view_spans);
     for _ in 0..rows.len() {
         o.push(0);
     }
@@ -434,6 +488,69 @@ pub fn put_facts(
             release_scratch(inout c, mark);
         }
     }
+}
+
+pub fn put_facts_with_prefix(
+    inout o: ChunkSeq[u64],
+    in prefix: Slice[u64],
+    inout c: Ctx,
+    in calls: Calls,
+    k: Syms,
+    in abis: Abis,
+    in p: Program,
+    in rows: ChunkSeq[u64],
+    in keys: ChunkSeq[u32],
+    instance: u64,
+    in vars: Vars,
+    in row_vars: RowVars,
+) {
+    o.extend(in prefix);
+    put_facts_suffix(
+        inout o,
+        inout c,
+        in calls,
+        k,
+        in abis,
+        in p,
+        in rows,
+        in keys,
+        instance,
+        in vars,
+        in row_vars,
+    );
+}
+
+// The facts of a planner input whose graphs are `rows` of `p`, in output
+// order, graph `q` planned as instance `keys[q]` (its own name for a
+// plain function); the graph at output position `instance` (or none, past
+// the end) is that instance's with `vars` substituted.
+pub fn put_facts(
+    inout o: ChunkSeq[u64],
+    inout c: Ctx,
+    in calls: Calls,
+    k: Syms,
+    in abis: Abis,
+    in p: Program,
+    in rows: ChunkSeq[u64],
+    in keys: ChunkSeq[u32],
+    instance: u64,
+    in vars: Vars,
+    in row_vars: RowVars,
+) {
+    put_facts_prefix(inout o, in c.names, in c.types, in calls);
+    put_facts_suffix(
+        inout o,
+        inout c,
+        in calls,
+        k,
+        in abis,
+        in p,
+        in rows,
+        in keys,
+        instance,
+        in vars,
+        in row_vars,
+    );
 }
 
 // `stage2_heap_mark` outside Stage 2's self-built heap.

@@ -22,7 +22,18 @@ use @vesper/check-data::types::{
     substitute_row,
     vars_new,
 };
-use @vesper/check-data::util::{add, inc, inc32, n32, return_vector, take_vector, u32_at, u8_at, w};
+use @vesper/check-data::util::{
+    add,
+    inc,
+    inc32,
+    n32,
+    return_vector,
+    stage2_heap_mark,
+    take_vector,
+    u32_at,
+    u8_at,
+    w,
+};
 use @vesper/check-data::world::{World, set_by_symbol};
 use @vesper/place-ir::Program;
 use @vesper/place-ir::codes::Op;
@@ -473,25 +484,134 @@ impl Conc {
 
 // ----- predicates ---------------------------------------------------------------
 
-// `contains_function`.
-pub fn contains_function(inout types: Types, in world: World, ty: u32) -> bool {
+const FN_CACHE_UNKNOWN: u8 = 0;
+const FN_CACHE_FALSE: u8 = 1;
+const FN_CACHE_TRUE: u8 = 2;
+const NO_HEAP_MARK: u64 = 0;
+const WORLD_SIG_ADT_MIX: u64 = 1315423911;
+const WORLD_SIG_VARIANT_MIX: u64 = 2654435761;
+const WORLD_SIG_FIELD_MIX: u64 = 97531;
+const WORLD_SIG_NONZERO: u64 = 1;
+
+fn world_fn_sig(in world: World) -> u64 {
+    ((world.adts.len() *% WORLD_SIG_ADT_MIX)
+        ^ (world.variants.len() *% WORLD_SIG_VARIANT_MIX)
+        ^ (world.fields.len() *% WORLD_SIG_FIELD_MIX))
+        | WORLD_SIG_NONZERO
+}
+
+fn set_fn_cache(inout cache: ChunkSeq[u8], size: u64, ty: u32, val: u8) {
+    if w(ty) >= cache.len() {
+        let need = if w(ty) >= size { inc(w(ty)) } else { size };
+        cache.resize(need, FN_CACHE_UNKNOWN);
+    }
+    let _ = cache.try_set(w(ty), val);
+}
+
+// `contains_function` using a caller-owned cache across queries.
+pub fn contains_function_cached(
+    inout types: Types,
+    in world: World,
+    ty: u32,
+    inout cache: ChunkSeq[u8],
+) -> bool {
+    let cached = match cache.try_get(w(ty)) {
+        Option::Some(v) => v,
+        Option::None => FN_CACHE_UNKNOWN,
+    };
+    if cached == FN_CACHE_FALSE {
+        return false;
+    }
+    if cached == FN_CACHE_TRUE {
+        return true;
+    }
     let mut seen = take_vector[u32](inout types.work.ids);
-    let yes = contains_fn_in(inout types, in world, ty, inout seen);
+    let mut hit_cycle = false;
+    let yes = contains_fn_cached(
+        inout types,
+        in world,
+        ty,
+        inout seen,
+        inout cache,
+        inout hit_cycle,
+    );
     return_vector(inout types.work.ids, sink seen);
     yes
 }
 
-fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
+// `contains_function`.
+pub fn contains_function(inout types: Types, in world: World, ty: u32) -> bool {
+    if stage2_heap_mark() == NO_HEAP_MARK {
+        let sig = world_fn_sig(in world);
+        if types.fn_cache_world != sig {
+            types.fn_cache.clear();
+            types.fn_cache_world = sig;
+        }
+        let cached = match types.fn_cache.try_get(w(ty)) {
+            Option::Some(v) => v,
+            Option::None => FN_CACHE_UNKNOWN,
+        };
+        if cached == FN_CACHE_FALSE {
+            return false;
+        }
+        if cached == FN_CACHE_TRUE {
+            return true;
+        }
+        let mut cache = ChunkSeq::new[u8]();
+        swap(inout cache, inout types.fn_cache);
+        let yes = contains_function_cached(inout types, in world, ty, inout cache);
+        swap(inout types.fn_cache, inout cache);
+        return yes;
+    }
+    let mut cache = take_vector[u8](inout types.work.bytes);
+    let yes = contains_function_cached(inout types, in world, ty, inout cache);
+    return_vector(inout types.work.bytes, sink cache);
+    yes
+}
+
+fn contains_fn_cached(
+    inout types: Types,
+    in world: World,
+    ty: u32,
+    inout seen: ChunkSeq[u32],
+    inout cache: ChunkSeq[u8],
+    inout hit_cycle: bool,
+) -> bool {
+    let cached = match cache.try_get(w(ty)) {
+        Option::Some(v) => v,
+        Option::None => FN_CACHE_UNKNOWN,
+    };
+    if cached == FN_CACHE_FALSE {
+        return false;
+    }
+    if cached == FN_CACHE_TRUE {
+        return true;
+    }
     let node = types.node(ty);
     if node.kind == TyKind::Fn {
+        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_TRUE);
         return true;
     }
     if node.kind == TyKind::Tuple {
+        let mut sub_cycle = false;
         for i in 0..w(node.n) {
             let arg_ty = types.arg(ty, i);
-            if contains_fn_in(inout types, in world, arg_ty, inout seen) {
+            if contains_fn_cached(
+                inout types,
+                in world,
+                arg_ty,
+                inout seen,
+                inout cache,
+                inout sub_cycle,
+            ) {
+                set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_TRUE);
                 return true;
             }
+        }
+        if !sub_cycle || seen.is_empty() {
+            set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_FALSE);
+        } else {
+            hit_cycle = true;
         }
         return false;
     }
@@ -505,16 +625,19 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
                     return true;
                 }
             }
+            hit_cycle = true;
             return false;
         }
     }
     let adt_index = world.lookup(node.name);
     if adt_index == NONE32 {
+        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_FALSE);
         return false;
     }
     seen.push(node.name);
     let adt = world.adt(adt_index);
     let mut result = false;
+    let mut sub_cycle = false;
     if adt.gn == 0 {
         for vi in 0..w(adt.vn) {
             let variant = world.variant(add(w(adt.va), vi));
@@ -524,7 +647,14 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
                 // A struct's field that is a function holds a record's address,
                 // which is data; an enum's payload holds the value itself.
                 if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
-                    && contains_fn_in(inout types, in world, field_ty, inout seen)
+                    && contains_fn_cached(
+                        inout types,
+                        in world,
+                        field_ty,
+                        inout seen,
+                        inout cache,
+                        inout sub_cycle,
+                    )
                 {
                     result = true;
                     break;
@@ -544,7 +674,14 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
                 // A struct's field that is a function holds a record's address,
                 // which is data; an enum's payload holds the value itself.
                 if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
-                    && contains_fn_in(inout types, in world, field_ty, inout seen)
+                    && contains_fn_cached(
+                        inout types,
+                        in world,
+                        field_ty,
+                        inout seen,
+                        inout cache,
+                        inout sub_cycle,
+                    )
                 {
                     result = true;
                     break;
@@ -558,6 +695,13 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
     // `seen.remove(n)`: the name is the last pushed.
     let last = seen.len() -% 1;
     seen.truncate(last);
+    if result {
+        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_TRUE);
+    } else if !sub_cycle || seen.is_empty() {
+        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_FALSE);
+    } else {
+        hit_cycle = true;
+    }
     result
 }
 

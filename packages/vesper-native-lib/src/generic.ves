@@ -20,6 +20,7 @@ use @vesper/check-data::input::{
     GivenNames,
     Reader,
     WORLD_VIEW_SPANS,
+    ctx_clone_in_heap,
     given_from,
     put_view_spans,
     put_world_declarations,
@@ -64,7 +65,8 @@ use @vesper/codegen-calls::instances::{
 use @vesper/codegen-scalar::{
     NESTED_CALLS_ENTRY,
     codegen_scalar_body_plan_bytes_with_homes,
-    codegen_scalar_body_plan_bytes_with_homes_given,
+    codegen_scalar_body_plan_parsed_with_homes,
+    codegen_scalar_body_plan_parsed_with_homes_reuse_program,
     codegen_scalar_body_plan_prefix_why,
 };
 use @vesper/codegen-scalar::handlers::closure_graph_of;
@@ -77,7 +79,18 @@ use @vesper/codegen-scalar::refusals::{
 };
 use @vesper/codegen-scalar::views::graph_views;
 use @vesper/lanes::map as lanes_map;
-use @vesper/place-ir::{Op, Program, Tag, put_names, put_names_after, put_types, read_program_sized};
+use @vesper/place-ir::{
+    FnRow,
+    Op,
+    Program,
+    Tag,
+    clone_program,
+    program_new,
+    put_names,
+    put_names_after,
+    put_types,
+    read_program_sized,
+};
 use super::OK;
 use super::facts::{
     Abis,
@@ -85,6 +98,8 @@ use super::facts::{
     instance_abis,
     plannable,
     put_facts,
+    put_facts_prefix,
+    put_facts_with_prefix,
     release_scratch,
     row_vars_none,
     subst,
@@ -378,12 +393,12 @@ fn instance_plans_from(
 ) -> InstancePlans {
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in walk);
-    let p = read_program_sized(inout r, in walk, in c);
+    let mut p = read_program_sized(inout r, in walk, in c);
     let program_end = r.pos;
     let calls = read_calls(inout r, in walk, in c);
     instance_plans_parsed(
         inout c,
-        in p,
+        inout p,
         in calls,
         in walk[0..program_end],
         in foreign,
@@ -397,7 +412,7 @@ fn instance_plans_from(
 
 pub fn instance_plans_parsed(
     inout c: Ctx,
-    in p: Program,
+    inout p: Program,
     in calls: Calls,
     in prefix: Slice[u8],
     in foreign: Slice[u8],
@@ -487,7 +502,7 @@ pub fn instance_plans_parsed(
     } else if optimize {
         let (main, main_why) = main_plans(
             inout c,
-            in p,
+            inout p,
             in calls,
             k,
             in abis,
@@ -507,6 +522,7 @@ pub fn instance_plans_parsed(
     let mut fixed_input = InstanceStaticInput {
         declarations: ChunkSeq::new[u8](),
         pool: ChunkSeq::new[u8](),
+        facts_prefix: ChunkSeq::new[u64](),
     };
     // The names every instance's input starts with: `c.names` as it is now,
     // and the names the instances add to it (each one's own is named in its
@@ -588,14 +604,14 @@ pub fn instance_plans_parsed(
                 continue;
             }
             if fixed_input.pool.is_empty() {
-                // The world declarations and the original pool stay fixed.
-                fixed_input = instance_fixed_input(inout c, in p);
+                // The world declarations, original pool, and facts prefix stay fixed.
+                fixed_input = instance_fixed_input(inout c, in p, in calls);
             }
             if inlined {
                 let text = instance_name(in c, p.function(fi).name, in vars);
                 let own = c.names.intern(in text.as_slice());
                 let ok = mini.name.try_set(0, own);
-                mini_prepare(inout c, in p, in mini);
+                mini_prepare(in c.names, inout c.types, in p, in mini);
             } else {
                 instance_prepare(inout c, in p, fi, in vars);
             }
@@ -773,22 +789,23 @@ fn planned_instance(in jobs: InstanceJobs, in input: InstanceInput) -> PlannedIn
             hoist: HOIST_NONE,
         };
     }
-    let (plans, whys, homes) = codegen_scalar_body_plan_bytes_with_homes_given(
-        in input.bytes.as_slice(),
-        in jobs.foreign.as_slice(),
-        in jobs.given,
-    );
+    let bytes_s = input.bytes.as_slice();
+    let mut ir = Reader { pos: 0 };
+    let mut ic = read_ctx_given(inout ir, in bytes_s, in jobs.given);
+    let ip = read_program_sized(inout ir, in bytes_s, in ic);
+    let facts_pos = ir.pos;
     let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut hoist = HOIST_NONE;
     let row = input.from.row;
-    // The slice parameters and sequence fields the walk reads once at
-    // entry (`entry_views`): the instance's own graph, read back from
-    // its input.
-    if plan_of(in plans, row) != NO_INSTANCE_PLAN {
-        let mut ir = Reader { pos: 0 };
-        let mut ic = read_ctx_given(inout ir, in input.bytes.as_slice(), in jobs.given);
-        let ip = read_program_sized(inout ir, in input.bytes.as_slice(), in ic);
-        hoist = graph_views(inout ic, in ip, row, inout views);
+    let mut hoist = graph_views(inout ic, in ip, row, inout views);
+    let (plans, whys, homes) = codegen_scalar_body_plan_parsed_with_homes(
+        sink ic,
+        sink ip,
+        in bytes_s[facts_pos..bytes_s.len()],
+        in jobs.foreign.as_slice(),
+    );
+    if plan_of(in plans, row) == NO_INSTANCE_PLAN {
+        views.clear();
+        hoist = HOIST_NONE;
     }
     PlannedInstance { plans, whys, homes, views, hoist }
 }
@@ -1612,8 +1629,9 @@ fn instance_input(
             order.push(x);
             keys.push(p.function(x).name);
         }
-        put_facts(
+        put_facts_with_prefix(
             inout section,
+            in fixed_input.facts_prefix.as_slice(),
             inout c,
             in calls,
             k,
@@ -1657,11 +1675,13 @@ fn instance_input(
 struct InstanceStaticInput {
     declarations: ChunkSeq[u8],
     pool: ChunkSeq[u8],
+    facts_prefix: ChunkSeq[u64],
 }
 
 fn instance_fixed_input(
-    inout c.{types.work.words, world}: Ctx,
+    inout c.{names, types, world}: Ctx,
     in p: Program,
+    in calls: Calls,
 ) -> InstanceStaticInput {
     let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
     put_world_declarations(in c.world, inout words);
@@ -1672,7 +1692,9 @@ fn instance_fixed_input(
     let mut pool = ChunkSeq::with_capacity[u8](words.len() *% WORD_BYTES);
     put_words_raw(inout pool, in words);
     return_vector[u64](inout c.types.work.words, sink words);
-    InstanceStaticInput { declarations, pool }
+    let mut facts_prefix: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    put_facts_prefix(inout facts_prefix, in c.names, in c.types, in calls);
+    InstanceStaticInput { declarations, pool, facts_prefix }
 }
 
 struct InstanceSpans {
@@ -1779,13 +1801,42 @@ fn put_instance_flags(
 // `HOMES_ENTRY` entry.
 fn main_plans(
     inout c: Ctx,
-    in p: Program,
+    inout p: Program,
     in calls: Calls,
     k: Syms,
     in abis: Abis,
     in prefix: Slice[u8],
     in foreign: Slice[u8],
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    if prefix.is_empty() && stage2_heap_mark() == NO_HEAP_MARK {
+        let (o, can) = main_facts(inout c, in p, in calls, k, in abis);
+        let mut facts_bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](o.len() *% WORD_BYTES);
+        put_words_raw(inout facts_bytes, in o);
+        let old_ops = p.ops.len();
+        let old_tags = p.tags.len();
+        let old_insts = p.insts.len();
+        let old_blocks = p.blocks.len();
+        let mut old_fns: ChunkSeq[FnRow] = ChunkSeq::with_capacity[FnRow](p.fns.len());
+        old_fns.extend(in p.fns.as_slice());
+        let mut moved_p = program_new();
+        swap(inout moved_p, inout p);
+        let (
+            plans, whys, homes, returned_p,
+        ) = codegen_scalar_body_plan_parsed_with_homes_reuse_program(
+            ctx_clone_in_heap(in c),
+            sink moved_p,
+            in facts_bytes.as_slice(),
+            in foreign,
+        );
+        let mut back_p = returned_p;
+        back_p.ops.truncate(old_ops);
+        back_p.tags.truncate(old_tags);
+        back_p.insts.truncate(old_insts);
+        back_p.blocks.truncate(old_blocks);
+        back_p.fns = old_fns;
+        swap(inout p, inout back_p);
+        return main_finish(sink plans, sink whys, in homes, in can.as_slice(), NO_HEAP_MARK);
+    }
     let (input, can) = main_input(inout c, in p, in calls, k, in abis, in prefix);
     main_from_input(in input.as_slice(), in can.as_slice(), in foreign)
 }
@@ -1866,38 +1917,93 @@ pub fn main_from_input(
     in can: Slice[u8],
     in foreign: Slice[u8],
 ) -> (ChunkSeq[u64], ChunkSeq[u64]) {
-    let fn_count = can.len();
     // Keep the result homes from the split-local pass: both queries use
     // the same rewritten graph and aggregate placement decisions.
     let planned_from = stage2_heap_mark();
     let (plans, whys, homes) = codegen_scalar_body_plan_bytes_with_homes(in input, in foreign);
-    let mut r#out = ChunkSeq::with_capacity[u64](add(
-        add(plans.len(), PLAN_HEADER_WORDS),
-        homes.len(),
-    ));
+    main_finish(sink plans, sink whys, in homes, in can, planned_from)
+}
+
+fn main_finish(
+    sink plans: ChunkSeq[u64],
+    sink whys: ChunkSeq[u64],
+    in homes: ChunkSeq[u64],
+    in can: Slice[u8],
+    planned_from: u64,
+) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let fn_count = can.len();
     let mut want = ChunkSeq::with_capacity[u8](fn_count);
     want.resize(fn_count, 0);
     let mut why = whys;
-    let mut j: u64 = 0;
-    loop {
-        if add(j, PLAN_HEADER_WORDS) > plans.len() {
-            break;
+    let mut r#out = ChunkSeq::new[u64]();
+    if planned_from == NO_HEAP_MARK {
+        let mut skipped = false;
+        let mut j: u64 = 0;
+        let plans_len = plans.len();
+        loop {
+            if add(j, PLAN_HEADER_WORDS) > plans_len {
+                break;
+            }
+            let function = u64_of(in plans.as_slice(), j);
+            let n = u64_of(in plans.as_slice(), inc(j));
+            let start = add(j, PLAN_HEADER_WORDS);
+            let end = add(start, n);
+            if function < NESTED_CALLS_ENTRY {
+                if can_plan(in can, function) {
+                    let ok = want.try_set(function, 1);
+                } else {
+                    skipped = true;
+                }
+            }
+            j = end;
         }
-        let function = u64_of(in plans.as_slice(), j);
-        let n = u64_of(in plans.as_slice(), inc(j));
-        let start = add(j, PLAN_HEADER_WORDS);
-        // A handler's nested calls (`NESTED_CALLS_ENTRY`) name no graph
-        // of `p`; they pass through for `call_words_of`.
-        let end = add(start, n);
-        if function >= NESTED_CALLS_ENTRY {
-            r#out.extend(in plans[j..end]);
-        } else if can_plan(in can, function) {
-            r#out.extend(in plans[j..end]);
-            let ok = want.try_set(function, 1);
+        if !skipped {
+            r#out = plans;
+            r#out.reserve(add(PLAN_HEADER_WORDS, homes.len()));
         } else {
-            let ok = why.try_set(function, why_of(WHY_ENUM_FACTS, 0));
+            let plans_in = plans;
+            r#out.reserve(add(add(plans_in.len(), PLAN_HEADER_WORDS), homes.len()));
+            let mut j2: u64 = 0;
+            loop {
+                if add(j2, PLAN_HEADER_WORDS) > plans_in.len() {
+                    break;
+                }
+                let function = u64_of(in plans_in.as_slice(), j2);
+                let n = u64_of(in plans_in.as_slice(), inc(j2));
+                let start = add(j2, PLAN_HEADER_WORDS);
+                let end = add(start, n);
+                if function >= NESTED_CALLS_ENTRY || can_plan(in can, function) {
+                    r#out.extend(in plans_in[j2..end]);
+                } else {
+                    let ok = why.try_set(function, why_of(WHY_ENUM_FACTS, 0));
+                }
+                j2 = end;
+            }
         }
-        j = end;
+    } else {
+        let plans_in = plans;
+        r#out.reserve(add(add(plans_in.len(), PLAN_HEADER_WORDS), homes.len()));
+        let mut j: u64 = 0;
+        loop {
+            if add(j, PLAN_HEADER_WORDS) > plans_in.len() {
+                break;
+            }
+            let function = u64_of(in plans_in.as_slice(), j);
+            let n = u64_of(in plans_in.as_slice(), inc(j));
+            let start = add(j, PLAN_HEADER_WORDS);
+            // A handler's nested calls (`NESTED_CALLS_ENTRY`) name no graph
+            // of `p`; they pass through for `call_words_of`.
+            let end = add(start, n);
+            if function >= NESTED_CALLS_ENTRY {
+                r#out.extend(in plans_in[j..end]);
+            } else if can_plan(in can, function) {
+                r#out.extend(in plans_in[j..end]);
+                let ok = want.try_set(function, 1);
+            } else {
+                let ok = why.try_set(function, why_of(WHY_ENUM_FACTS, 0));
+            }
+            j = end;
+        }
     }
     r#out.push(HOMES_ENTRY);
     let size_at = r#out.len();
@@ -2429,15 +2535,15 @@ fn mini_input_none(row: u64) -> MiniInput {
 
 // What `mini_input` adds to `c`: the substituted types of the program's
 // graphs (the words it writes are dropped).
-fn mini_prepare(inout c: Ctx, in p: Program, in m: Mini) {
-    let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
+fn mini_prepare(in names: Names, inout types: Types, in p: Program, in m: Mini) {
+    let mut words: ChunkSeq[u64] = take_vector[u64](inout types.work.words);
     let no_bound = bound_none();
     for g in 0..m.src.len() {
-        let vars = mini_ivars(in m, in c.names, g).vars();
+        let vars = mini_ivars(in m, in names, g).vars();
         let renames = mini_renames(in m, g);
         put_graph(
             inout words,
-            inout c.types,
+            inout types,
             in p,
             u64_at(in m.src, g),
             u32_at(in m.name, g),
@@ -2447,7 +2553,7 @@ fn mini_prepare(inout c: Ctx, in p: Program, in m: Mini) {
             in no_bound,
         );
     }
-    return_vector[u64](inout c.types.work.words, sink words);
+    return_vector[u64](inout types.work.words, sink words);
 }
 
 // `instance_input` for a program of its own.
@@ -2526,8 +2632,9 @@ fn mini_input(
             }
         }
         let root_vars = mini_ivars(in m, in c.names, 0).vars();
-        put_facts(
+        put_facts_with_prefix(
             inout section,
+            in fixed_input.facts_prefix.as_slice(),
             inout c,
             in calls,
             k,

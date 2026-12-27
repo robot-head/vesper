@@ -23,9 +23,19 @@ use @vesper/clif::codes::{
     OP_UEXTEND,
     TY_I8,
 };
-use super::layout_blocks;
-use super::branches::{Cfg, cfg_of, dom_of, pred_hi, pred_lo};
-use super::loops::{Loops, dominates, has, in_loop, loops_found, loops_of, pred_block, ranks};
+use super::layout_blocks_into;
+use super::branches::{
+    Cfg,
+    CycleWork,
+    Loops,
+    cycle_cfg_dom,
+    cycle_work_new,
+    has_cycle_with,
+    loops_empty,
+    pred_hi,
+    pred_lo,
+};
+use super::loops::{dominates, has, in_loop, loops_found, loops_of_into, pred_block, ranks_into};
 
 // How many guard blocks the walk up from a loop header looks through.
 const MAX_GUARD_CHAIN: u64 = 16;
@@ -271,15 +281,21 @@ fn collect_ovf_flags(in f: Func, flag: u32, hi: u32, inout p: Proofs, inout flag
 }
 
 // The distinct predecessor blocks of `b` outside loop `lp`.
-fn outside_preds(in f: Func, in cfg: Cfg, in l: Loops, b: u32, lp: u32) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::new[u32]();
+fn outside_preds_into(
+    in f: Func,
+    in cfg: Cfg,
+    in l: Loops,
+    b: u32,
+    lp: u32,
+    inout r#out: ChunkSeq[u32],
+) {
+    r#out.clear();
     for p in pred_lo(in cfg, b)..pred_hi(in cfg, b) {
         let pb = pred_block(in f, in cfg, p);
         if !in_loop(in l, pb, lp) && !has(in r#out, pb) {
             r#out.push(pb);
         }
     }
-    r#out
 }
 
 // `resolve_guard_val`: a guard value, followed through a parameter of
@@ -364,13 +380,21 @@ struct GuardWalk {
 }
 
 pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
-    if f.first_block() == NONE {
+    let mut cw = cycle_work_new();
+    eliminate_guarded_loop_add_overflows_with(inout f, inout cw);
+}
+
+pub fn eliminate_guarded_loop_add_overflows_with(inout f: Func, inout cw: CycleWork) {
+    if f.first_block() == NONE || !has_cycle_with(in f, inout cw) {
         return;
     }
-    let cfg = cfg_of(in f);
-    let dom = dom_of(in f, in cfg);
-    let rank = ranks(in f, in dom);
-    let l = loops_of(in f, in cfg, in dom, in rank);
+    cycle_cfg_dom(in f, inout cw);
+    let mut rank = ChunkSeq::new[u64]();
+    swap(inout rank, inout cw.rank);
+    ranks_into(in f, in cw.dom, inout rank);
+    let mut l = loops_empty();
+    swap(inout l, inout cw.loops);
+    loops_of_into(in f, in cw.cfg, in cw.dom, in rank, inout l);
     let mut flags = FlagSearch {
         pending: ChunkSeq::new[u32](),
         seen: ChunkSeq::new[u32](),
@@ -378,16 +402,19 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
     };
     let all = loops_found(in f, in l);
     let mut walk = GuardWalk { work: ChunkSeq::new[u32](), visited: ChunkSeq::new[u32]() };
+    let mut outside = ChunkSeq::new[u32]();
+    let mut blocks = ChunkSeq::new[u32]();
+    let mut p = Proofs { bases: no_keys(), sums: no_keys() };
 
     for o in 0..all.len() {
         let lp = u32_at(in all, o);
         let header = u32_at(in l.header, w(lp));
-        let outside = outside_preds(in f, in cfg, in l, header, lp);
+        outside_preds_into(in f, in cw.cfg, in l, header, lp, inout outside);
         if outside.len() != 1 {
             continue;
         }
         let preheader = u32_at(in outside, 0);
-        if !dominates(in dom, in rank, preheader, header) {
+        if !dominates(in cw.dom, in rank, preheader, header) {
             continue;
         }
         let pre_term = f.last_inst(preheader);
@@ -429,15 +456,20 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
             continue;
         }
         let lo = f.resolve(lo0);
-        let mut p = Proofs { bases: no_keys(), sums: no_keys() };
+        p.bases.kind.clear();
+        p.bases.v.clear();
+        p.bases.c.clear();
+        p.sums.kind.clear();
+        p.sums.v.clear();
+        p.sums.c.clear();
         let mut target = header;
         for _ in 0..MAX_GUARD_CHAIN {
-            let preds = outside_preds(in f, in cfg, in l, target, lp);
-            if preds.len() != 1 {
+            outside_preds_into(in f, in cw.cfg, in l, target, lp, inout outside);
+            if outside.len() != 1 {
                 break;
             }
-            let pred = u32_at(in preds, 0);
-            if !dominates(in dom, in rank, pred, header) {
+            let pred = u32_at(in outside, 0);
+            if !dominates(in cw.dom, in rank, pred, header) {
                 break;
             }
             let pred_term = f.last_inst(pred);
@@ -449,7 +481,7 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
             let cond = f.arg(pred_term, ARG_A);
             let mut g = Guard { some: false, v: NONE, from: NONE };
             if pb0 == target && pb1 != target {
-                g = resolve_guard_val(in f, in cfg, pred, cond);
+                g = resolve_guard_val(in f, in cw.cfg, pred, cond);
                 if !g.some {
                     break;
                 }
@@ -459,7 +491,7 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
                     target = pred;
                     continue;
                 }
-                g = resolve_guard_val(in f, in cfg, pred, inner);
+                g = resolve_guard_val(in f, in cw.cfg, pred, inner);
                 if !g.some {
                     break;
                 }
@@ -519,10 +551,12 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
         if p.bases.kind.is_empty() {
             continue;
         }
-        let blocks = layout_blocks(in f);
+        if blocks.is_empty() {
+            layout_blocks_into(in f, inout blocks);
+        }
         for q in 0..blocks.len() {
             let b = u32_at(in blocks, q);
-            if !in_loop(in l, b, lp) || b == header || !dominates(in dom, in rank, body, b) {
+            if !in_loop(in l, b, lp) || b == header || !dominates(in cw.dom, in rank, body, b) {
                 continue;
             }
             let mut i = f.first_inst(b);
@@ -538,6 +572,8 @@ pub fn eliminate_guarded_loop_add_overflows(inout f: Func) {
             }
         }
     }
+    swap(inout cw.loops, inout l);
+    swap(inout cw.rank, inout rank);
 }
 
 // Whether `i` is an `icmp ult (iadd x, y), bound` with `bound` one of the

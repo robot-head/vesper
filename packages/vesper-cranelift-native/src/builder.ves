@@ -119,7 +119,9 @@ const HIGH_32: u64 = 18446744069414584320;
 
 const SEAL_INST_SHARE: u64 = 8;
 const SEAL_UNDEF_INST_MULT: u64 = 1;
-const SEAL_UNDEF_VAL_MULT: u64 = 2;
+const SEAL_UNDEF_VAL_MULT: u64 = 6;
+const SEAL_UNDEF_PARAM_MULT: u64 = 16;
+const SEAL_UNDEF_ARG_MULT: u64 = 6;
 
 pub struct Builder {
     f: Func,
@@ -1082,7 +1084,8 @@ impl Builder {
         if !self.ok() {
             return NONE;
         }
-        let mut all = single(callee);
+        let mut all = take_vector[u32](inout self.f.work.ids);
+        all.push(callee);
         for k in 0..args.len() {
             let arg = match args.try_get(k) {
                 Option::Some(x) => x,
@@ -1092,7 +1095,9 @@ impl Builder {
         }
         let mut r = row(Cat::CallIndirect, 0, 0);
         r.ent = sigref;
-        self.call_with(r, sigref, in all.as_slice())
+        let n = self.call_with(r, sigref, in all.as_slice());
+        return_vector(inout self.f.work.ids, sink all);
+        n
     }
 
     pub fn return_call(inout self, fref: u32, in args: Slice[u32]) {
@@ -1134,8 +1139,7 @@ impl Builder {
     fn br_table(inout self, x: u32, table: u32) {
         let mut r = row(Cat::BrTable, 0, 0);
         r.ent = table;
-        let args = single(x);
-        let i = self.none(r, in args.as_slice());
+        let _i = self.none1(r, x);
     }
 
     pub fn return_(inout self, in vals: Slice[u32]) {
@@ -1143,17 +1147,18 @@ impl Builder {
     }
 
     pub fn trap(inout self, code: u32) {
+        if !self.ok() {
+            return;
+        }
         let mut r = row(Cat::Trap, 0, 0);
         r.imm = w(code);
-        let args = ChunkSeq::new[u32]();
-        let i = self.none(r, in args.as_slice());
+        let _i = self.none_row(r);
     }
 
     pub fn trap_if(inout self, c: u32, if_nonzero: bool, code: u32) {
         let mut r = row(if if_nonzero { Cat::Trapnz } else { Cat::Trapz }, 0, 0);
         r.imm = w(code);
-        let args = single(c);
-        let i = self.none(r, in args.as_slice());
+        let _i = self.none1(r, c);
     }
 
     // Result `k` of the last instruction.
@@ -1261,14 +1266,29 @@ impl Builder {
             if pc >= code.len() {
                 break;
             }
-            let head = code.try_get(pc).unwrap_or(0);
+            let head = match code.try_get(pc) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
             let kind = head & BATCH_KIND_MASK;
             let op = n32(wrapping_shr_u64(head, BATCH_OP_SHIFT) & BATCH_OP_MASK);
             let ty = n32(wrapping_shr_u64(head, BATCH_TY_SHIFT));
-            let a1 = code.try_get(pc +% 1).unwrap_or(0);
-            let a2 = code.try_get(pc +% 2).unwrap_or(0);
-            let a3 = code.try_get(pc +% 3).unwrap_or(0);
-            let a4 = code.try_get(pc +% 4).unwrap_or(0);
+            let a1 = match code.try_get(pc +% 1) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let a2 = match code.try_get(pc +% 2) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let a3 = match code.try_get(pc +% 3) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let a4 = match code.try_get(pc +% 4) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
             let mut v = NONE;
             let mut width: u64 = 0;
             if kind == BATCH_ICONST {
@@ -1371,15 +1391,36 @@ impl Builder {
         let mut idx = take_vector[u64](inout self.f.work.words);
         let mut blk = take_vector[u32](inout self.f.work.ids);
         for k in 0..indices.len() {
-            let i = indices.try_get(k).unwrap_or(0);
-            let b = blocks.try_get(k).unwrap_or(NONE);
+            let i = match indices.try_get(k) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let b = match blocks.try_get(k) {
+                Option::Some(val) => val,
+                Option::None => NONE
+            };
             let mut at = idx.len();
             for s in 0..idx.len() {
-                if idx.try_get(s).unwrap_or(0) == i {
+                if (
+                    match idx.try_get(s) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    }
+                )
+                    == i
+                {
                     self.fail("Tried to set the same switch entry twice");
                     return;
                 }
-                if at == idx.len() && idx.try_get(s).unwrap_or(0) > i {
+                if at == idx.len()
+                    && (
+                        match idx.try_get(s) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        }
+                    )
+                        > i
+                {
                     at = s;
                 }
             }
@@ -1390,8 +1431,16 @@ impl Builder {
                 if s <= at {
                     break;
                 }
-                let ok = idx.try_set(s, idx.try_get(s -% 1).unwrap_or(0));
-                let ok2 = blk.try_set(s, blk.try_get(s -% 1).unwrap_or(NONE));
+                let prev_idx = match idx.try_get(s -% 1) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                };
+                let ok = idx.try_set(s, prev_idx);
+                let prev_blk = match blk.try_get(s -% 1) {
+                    Option::Some(val) => val,
+                    Option::None => NONE
+                };
+                let ok2 = blk.try_set(s, prev_blk);
                 s = s -% 1;
             }
             let ok3 = idx.try_set(at, i);
@@ -1402,16 +1451,33 @@ impl Builder {
         let mut r0 = take_vector[u64](inout self.f.work.words);
         let mut rn = take_vector[u64](inout self.f.work.words);
         for k in 0..idx.len() {
-            let i = idx.try_get(k).unwrap_or(0);
+            let i = match idx.try_get(k) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
             let n = first.len();
-            let start = k == 0 || i > (idx.try_get(k -% 1).unwrap_or(0) +% 1);
+            let start = k == 0
+                || i
+                    > (
+                        (
+                            match idx.try_get(k -% 1) {
+                                Option::Some(val) => val,
+                                Option::None => 0
+                            }
+                        )
+                            +% 1
+                    );
             if start {
                 first.push(i);
                 r0.push(k);
                 rn.push(1);
             } else {
                 let last = n -% 1;
-                let ok = rn.try_set(last, rn.try_get(last).unwrap_or(0) +% 1);
+                let prev_rn = match rn.try_get(last) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                };
+                let ok = rn.try_set(last, prev_rn +% 1);
             }
         }
         self.search_tree(x, otherwise, in first, in r0, in rn, in blk);
@@ -1455,8 +1521,14 @@ impl Builder {
             }
             let top = depth -% 1;
             let b = u32_at(in sb, top);
-            let lo = slo.try_get(top).unwrap_or(0);
-            let hi = shi.try_get(top).unwrap_or(0);
+            let lo = match slo.try_get(top) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let hi = match shi.try_get(top) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
             let p1 = sb.pop();
             let p2 = slo.pop();
             let p3 = shi.pop();
@@ -1470,7 +1542,10 @@ impl Builder {
                 let split = lo +% (len / 2);
                 let left = self.create_block();
                 let right = self.create_block();
-                let first_index = first.try_get(split).unwrap_or(0);
+                let first_index = match first.try_get(split) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                };
                 let take_right = self.icmp_imm_wide(CC_UGE, x, first_index);
                 let none = ChunkSeq::new[u32]();
                 self.brif(take_right, right, in none.as_slice(), left, in none.as_slice());
@@ -1513,9 +1588,18 @@ impl Builder {
             } else {
                 self.create_block()
             };
-            let fi = first.try_get(ix).unwrap_or(0);
-            let start = r0.try_get(ix).unwrap_or(0);
-            let len = rn.try_get(ix).unwrap_or(0);
+            let fi = match first.try_get(ix) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let start = match r0.try_get(ix) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let len = match rn.try_get(ix) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
             if fi == 0 {
                 if len == 1 {
                     let only = u32_at(in blk, start);
@@ -1638,7 +1722,157 @@ impl Builder {
     ) {
         self.f.reserve_hint(blocks, insts, vals);
         self.ssa.reserve_hint(blocks, vals);
+        if blocks > 0 {
+            self.status.reserve(blocks);
+        }
+    }
+
+    pub fn reserve_blocks(
+        inout self.{
+            f.blocks,
+            f.dests,
+            f.params,
+            ssa.pred_pool,
+            ssa.preds,
+            ssa.sealed,
+            ssa.single,
+            ssa.stamp,
+            ssa.undef,
+            ssa.undef_pool,
+            status,
+        },
+        blocks: u64,
+    ) {
+        self.f.reserve_blocks(blocks);
+        self.ssa.reserve_blocks(blocks);
         self.status.reserve(blocks);
+    }
+
+    pub fn reserve_insts(inout self.{f.args, f.insts, f.results, f.vals}, insts: u64) {
+        self.f.reserve_insts(insts);
+    }
+
+    pub fn reserve_vars(inout self.{var_types}, n: u64) {
+        self.var_types.reserve(n);
+    }
+
+    pub fn drop_large_ssa(inout self.{ssa}, max_keys: u64) {
+        if self.ssa.keys.len() > max_keys {
+            self.ssa = empty_ssa();
+        }
+    }
+
+    pub fn reset_with_abi(inout self, sig: SigData) {
+        self.f.reset_with_abi(sig);
+        self.ssa.reset();
+        self.status.clear();
+        self.var_types.clear();
+        self.position = NONE;
+        self.srcloc = NONE;
+        self.last = NONE;
+        self.error.clear();
+        self.finalized = false;
+    }
+
+    pub fn undef_pool_len(in self) -> u64 {
+        self.ssa.undef_pool_len()
+    }
+
+    pub fn reserve_for_seal(
+        inout self.{
+            f.args,
+            f.params,
+            f.vals,
+            f.work.ids,
+            f.work.words,
+            ssa.defs,
+            ssa.keys,
+            ssa.preds,
+            ssa.used,
+        },
+        undef: u64,
+    ) {
+        if undef != 0 {
+            self.f.vals.reserve(undef *% SEAL_UNDEF_VAL_MULT);
+            self.f.params.reserve(undef *% SEAL_UNDEF_PARAM_MULT);
+            self.f.args.reserve(undef *% SEAL_UNDEF_ARG_MULT);
+            self.ssa.reserve_for_seal_with(undef, inout self.f.work);
+        }
+    }
+
+    fn one_direct(
+        inout self,
+        cat: u32,
+        op: u32,
+        ty: u32,
+        imm: u64,
+        offset: u64,
+        flags: u32,
+        ent: u32,
+        a0: u32,
+        an: u32,
+        res_ty: u32,
+    ) -> u32 {
+        if !self.ensure_inserted_block() {
+            return NONE;
+        }
+        let (inst, val) = self.f.append_one_direct(
+            cat,
+            op,
+            ty,
+            imm,
+            offset,
+            flags,
+            ent,
+            a0,
+            an,
+            self.position,
+            res_ty,
+            self.srcloc,
+        );
+        self.last = inst;
+        val
+    }
+
+    fn none_direct(
+        inout self,
+        cat: u32,
+        op: u32,
+        ty: u32,
+        imm: u64,
+        offset: u64,
+        flags: u32,
+        ent: u32,
+        a0: u32,
+        an: u32,
+    ) -> u32 {
+        if !self.ensure_inserted_block() {
+            return NONE;
+        }
+        let inst = self.f.append_no_result_direct(
+            cat,
+            op,
+            ty,
+            imm,
+            offset,
+            flags,
+            ent,
+            a0,
+            an,
+            self.position,
+            self.srcloc,
+        );
+        self.last = inst;
+        inst
+    }
+
+    fn one_row_plain(inout self, row: InstData, ty: u32) -> u32 {
+        if !self.ensure_inserted_block() {
+            return NONE;
+        }
+        let (inst, val) = self.f.append_one_result(row, self.position, ty, self.srcloc);
+        self.last = inst;
+        val
     }
 
     fn one_row(inout self, row: InstData, ty: u32) -> u32 {
@@ -1652,19 +1886,7 @@ impl Builder {
             }
             return self.f.result(i, 0);
         }
-        let b = self.position;
-        let mut st = EMPTY;
-        if b != NONE {
-            if let Option::Some(s) = self.status.try_get(widen_u64(b)) {
-                st = s;
-            }
-        }
-        if st != PARTIAL && !self.ensure_inserted_block() {
-            return NONE;
-        }
-        let (inst, val) = self.f.append_one_result(row, self.position, ty, self.srcloc);
-        self.last = inst;
-        val
+        self.one_row_plain(row, ty)
     }
 
     fn one0(inout self, data: InstData, ty: u32) -> u32 {
@@ -1674,7 +1896,7 @@ impl Builder {
         let mut row = data;
         row.a0 = n32(self.f.args.len());
         row.an = 0;
-        self.one_row(row, ty)
+        self.one_row_plain(row, ty)
     }
 
     fn one1(inout self, data: InstData, v0: u32, ty: u32) -> u32 {
@@ -1684,7 +1906,7 @@ impl Builder {
         let mut row = data;
         row.a0 = self.f.push_arg1(v0);
         row.an = 1;
-        self.one_row(row, ty)
+        self.one_row_plain(row, ty)
     }
 
     fn one2(inout self, data: InstData, v0: u32, v1: u32, ty: u32) -> u32 {
@@ -1694,7 +1916,7 @@ impl Builder {
         let mut row = data;
         row.a0 = self.f.push_arg2(v0, v1);
         row.an = 2;
-        self.one_row(row, ty)
+        self.one_row_plain(row, ty)
     }
 
     fn one3(inout self, data: InstData, v0: u32, v1: u32, v2: u32, ty: u32) -> u32 {
@@ -1704,7 +1926,7 @@ impl Builder {
         let mut row = data;
         row.a0 = self.f.push_arg3(v0, v1, v2);
         row.an = 3;
-        self.one_row(row, ty)
+        self.one_row_plain(row, ty)
     }
 
     fn none_row(inout self, row: InstData) -> u32 {
@@ -1712,14 +1934,7 @@ impl Builder {
             let types = ChunkSeq::new[u32]();
             return self.build(row, in types.as_slice());
         }
-        let b = self.position;
-        let mut st = EMPTY;
-        if b != NONE {
-            if let Option::Some(s) = self.status.try_get(widen_u64(b)) {
-                st = s;
-            }
-        }
-        if st != PARTIAL && !self.ensure_inserted_block() {
+        if !self.ensure_inserted_block() {
             return NONE;
         }
         let inst = self.f.append_no_result(row, self.position, self.srcloc);
@@ -1745,6 +1960,318 @@ impl Builder {
         row.a0 = self.f.push_arg2(v0, v1);
         row.an = 2;
         self.none_row(row)
+    }
+
+    pub fn iconst_fast(inout self, ty: u32, imm: u64) -> u32 {
+        if !self.error.is_empty() || self.finalized {
+            return NONE;
+        }
+        let a0 = n32(self.f.args.len());
+        self.one_direct(Cat::Iconst, 0, ty, mask(imm, lane_bits(lane(ty))), 0, 0, 0, a0, 0, ty)
+    }
+
+    pub fn binary_fast(inout self, op: u32, x: u32, y: u32) -> u32 {
+        if op == 0 || op > 38 {
+            self.fail("unknown binary opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) || !self.valid(y) {
+            return NONE;
+        }
+        let ty = self.ty_of(x);
+        let a0 = self.f.push_arg2(x, y);
+        self.one_direct(Cat::Binary, op, ty, 0, 0, 0, 0, a0, 2, ty)
+    }
+
+    pub fn binary_imm_fast(inout self, op: u32, x: u32, imm: u64) -> u32 {
+        let known = (op >= 1 && op <= 7) || (op >= 10 && op <= 12) || (op >= 16 && op <= 20);
+        if !known {
+            self.fail("unknown binary_imm opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let ty = self.ty_of(x);
+        let val_imm = if op == BIN_IMM_SDIV || op == BIN_IMM_SREM {
+            mask(imm, bits_of(ty))
+        } else {
+            imm
+        };
+        let a0 = self.f.push_arg1(x);
+        self.one_direct(Cat::BinaryImm, op, ty, val_imm, 0, 0, 0, a0, 1, ty)
+    }
+
+    pub fn unary_fast(inout self, op: u32, x: u32) -> u32 {
+        if op == 0 || op > UN_FVDEMOTE || op == 17 {
+            self.fail("unknown unary opcode");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let tx = self.ty_of(x);
+        let ty = if op == UN_VANY_TRUE || op == UN_VALL_TRUE {
+            TY_I8
+        } else if op == UN_FVPROMOTE_LOW {
+            vector(TY_F64, F64X2_LOG2)
+        } else if op == UN_FVDEMOTE {
+            vector(TY_F32, F32X4_LOG2)
+        } else {
+            tx
+        };
+        let a0 = self.f.push_arg1(x);
+        self.one_direct(Cat::Unary, op, ty, 0, 0, 0, 0, a0, 1, ty)
+    }
+
+    pub fn convert_fast(inout self, op: u32, ty: u32, x: u32) -> u32 {
+        if op == 0 || op > CONVERT_LAST {
+            self.fail("unknown convert opcode");
+            return NONE;
+        }
+        if !self.error.is_empty() || self.finalized || !self.valid(x) {
+            return NONE;
+        }
+        let a0 = self.f.push_arg1(x);
+        self.one_direct(Cat::Convert, op, ty, 0, 0, 0, 0, a0, 1, ty)
+    }
+
+    pub fn icmp_fast(inout self, cc: u32, x: u32, y: u32) -> u32 {
+        if cc > CC_LAST {
+            self.fail("unknown IntCC");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) || !self.valid(y) {
+            return NONE;
+        }
+        let tx = self.ty_of(x);
+        let a0 = self.f.push_arg2(x, y);
+        self.one_direct(Cat::Icmp, 0, tx, 0, 0, cc, 0, a0, 2, truthy(tx))
+    }
+
+    pub fn icmp_imm_fast(inout self, cc: u32, x: u32, imm: u64) -> u32 {
+        if cc > CC_LAST {
+            self.fail("unknown IntCC");
+            return NONE;
+        }
+        if !self.ok() || !self.valid(x) {
+            return NONE;
+        }
+        let tx = self.ty_of(x);
+        let val_imm = if cc >= CC_SLT && cc <= CC_SLE {
+            mask(imm, bits_of(tx))
+        } else {
+            imm
+        };
+        let a0 = self.f.push_arg1(x);
+        self.one_direct(Cat::IcmpImm, 0, tx, val_imm, 0, cc, 0, a0, 1, truthy(tx))
+    }
+
+    pub fn load_fast(inout self, op: u32, ty: u32, flags: u32, addr: u32, offset: u64) -> u32 {
+        if op == 0 || op > LOAD_LAST {
+            self.fail("unknown load opcode");
+            return NONE;
+        }
+        if !self.error.is_empty() || self.finalized || !self.valid(addr) {
+            return NONE;
+        }
+        let rt = if op == LOAD_UNSIGNED_32 || op == LOAD_SIGNED_32 {
+            TY_I64
+        } else {
+            ty
+        };
+        let a0 = self.f.push_arg1(addr);
+        self.one_direct(Cat::Load, op, rt, 0, offset, flags, 0, a0, 1, rt)
+    }
+
+    pub fn store_fast(inout self, op: u32, flags: u32, x: u32, addr: u32, offset: u64) {
+        if op == 0 || op > STORE_LAST {
+            self.fail("unknown store opcode");
+            return;
+        }
+        if !self.error.is_empty() || self.finalized || !self.valid(x) || !self.valid(addr) {
+            return;
+        }
+        let a0 = self.f.push_arg2(x, addr);
+        let _i = self.none_direct(Cat::Store, op, 0, 0, offset, flags, 0, a0, 2);
+    }
+
+    pub fn stack_addr_fast(inout self, ty: u32, slot: u32, offset: u64) -> u32 {
+        if !self.error.is_empty() || self.finalized {
+            return NONE;
+        }
+        let a0 = n32(self.f.args.len());
+        self.one_direct(Cat::StackAddr, 0, ty, 0, offset, 0, slot, a0, 0, ty)
+    }
+
+    pub fn jump_fast(inout self, b: u32, in args: Slice[u32]) {
+        if !self.ok() || !self.valid_block(b) || !self.valid_all(in args) {
+            return;
+        }
+        if !self.ensure_inserted_block() {
+            return;
+        }
+        let mut r = row(Cat::Jump, 0, 0);
+        r.d0 = self.f.push_dest(b, in args);
+        r.dn = 1;
+        let i = self.f.append_no_result(r, self.position, self.srcloc);
+        self.ssa.declare_block_predecessor(b, i);
+        self.set_status(self.position, FILLED);
+        self.last = i;
+    }
+
+    pub fn brif_fast(
+        inout self,
+        c: u32,
+        t: u32,
+        in targs: Slice[u32],
+        e: u32,
+        in eargs: Slice[u32],
+    ) {
+        if !self.ok() || !self.valid(c) || !self.valid_block(t) || !self.valid_block(e) {
+            return;
+        }
+        if !self.valid_all(in targs) || !self.valid_all(in eargs) {
+            return;
+        }
+        if !self.ensure_inserted_block() {
+            return;
+        }
+        let mut r = row(Cat::Brif, 0, 0);
+        r.a0 = self.f.push_arg1(c);
+        r.an = 1;
+        r.d0 = self.f.push_dest(t, in targs);
+        let _d1 = self.f.push_dest(e, in eargs);
+        r.dn = 2;
+        let i = self.f.append_no_result(r, self.position, self.srcloc);
+        self.ssa.declare_block_predecessor(t, i);
+        if t != e {
+            self.ssa.declare_block_predecessor(e, i);
+        }
+        self.set_status(self.position, FILLED);
+        self.last = i;
+    }
+
+    pub fn call_fast(inout self, fref: u32, in args: Slice[u32]) -> u32 {
+        if !self.ok() || !self.valid_all(in args) {
+            return NONE;
+        }
+        let sig = self.f.ext_func(fref).sig;
+        let mut r = row(Cat::Call, 0, 0);
+        r.ent = fref;
+        let sd = self.f.sig_data(sig);
+        if sd.rn == 0 {
+            if !self.ensure_inserted_block() {
+                return NONE;
+            }
+            r.a0 = self.f.push_args(in args);
+            r.an = n32(args.len());
+            self.last = self.f.append_no_result(r, self.position, self.srcloc);
+            return 0;
+        }
+        if sd.rn == 1 {
+            if !self.ensure_inserted_block() {
+                return NONE;
+            }
+            r.a0 = self.f.push_args(in args);
+            r.an = n32(args.len());
+            let (inst, _val) = self.f.append_one_result(
+                r,
+                self.position,
+                self.f.sig_return_abi(sig, 0).ty,
+                self.srcloc,
+            );
+            self.last = inst;
+            return 1;
+        }
+        self.call_with(r, sig, in args)
+    }
+
+    pub fn call1_fast(inout self, fref: u32, in args: Slice[u32]) -> u32 {
+        if !self.ok() || !self.valid_all(in args) {
+            return NONE;
+        }
+        let sig = self.f.ext_func(fref).sig;
+        let sd = self.f.sig_data(sig);
+        let mut r = row(Cat::Call, 0, 0);
+        r.ent = fref;
+        if sd.rn == 1 {
+            if !self.ensure_inserted_block() {
+                return NONE;
+            }
+            r.a0 = self.f.push_args(in args);
+            r.an = n32(args.len());
+            let (inst, val) = self.f.append_one_result(
+                r,
+                self.position,
+                self.f.sig_return_abi(sig, 0).ty,
+                self.srcloc,
+            );
+            self.last = inst;
+            return val;
+        }
+        let n = self.call_with(r, sig, in args);
+        if n == NONE || n == 0 {
+            return NONE;
+        }
+        self.inst_result(0)
+    }
+
+    pub fn return1_fast(inout self, v: u32) {
+        if !self.ok() || !self.valid(v) {
+            return;
+        }
+        if !self.ensure_inserted_block() {
+            return;
+        }
+        let mut r = row(Cat::Return, 0, 0);
+        r.a0 = self.f.push_arg1(v);
+        r.an = 1;
+        let i = self.f.append_no_result(r, self.position, self.srcloc);
+        self.set_status(self.position, FILLED);
+        self.last = i;
+    }
+
+    pub fn def_var_fast(inout self, var: u32, v: u32) {
+        if !self.ok() || !self.valid(v) {
+            return;
+        }
+        let ty = self.var_types.try_get(w(var)).unwrap_or(NONE);
+        if ty == NONE {
+            self.fail("variable is used but its type has not been declared");
+            return;
+        }
+        if ty != self.f.value_type(v) {
+            self.fail("declared type of variable doesn't match type of value");
+            return;
+        }
+        if self.position == NONE {
+            self.fail("no current block");
+            return;
+        }
+        self.ssa.def_var_fast(var, v, self.position);
+    }
+
+    pub fn use_var_fast(inout self, var: u32) -> u32 {
+        if !self.ok() {
+            return NONE;
+        }
+        if self.position == NONE || self.status_of(self.position) != PARTIAL {
+            if !self.ensure_inserted_block() {
+                return NONE;
+            }
+        }
+        let ty = self.var_types.try_get(w(var)).unwrap_or(NONE);
+        if ty == NONE {
+            self.fail("variable is used but its type has not been declared");
+            return NONE;
+        }
+        self.ssa.added.clear();
+        let v = self.ssa.use_var_fast(inout self.f, var, ty, self.position);
+        if !self.ssa.added.is_empty() {
+            self.handle_side_effects();
+        }
+        v
     }
 }
 

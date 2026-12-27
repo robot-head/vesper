@@ -8,6 +8,7 @@
 // clif_words.rs for the layout. `words.ves` is a different thing: the
 // tables themselves, for the builder differential.
 
+use @vesper-std/sugar::guard;
 use @vesper/clif::{Blk, Dst, Func as ClifFunc, Ins, Slot, Val};
 use @vesper/clif::codes::{
     F_BRANCH,
@@ -70,7 +71,7 @@ use self::clif_codes::{
     store_code,
     trap_raw,
 };
-use self::func::{Cat, Func, InstData, NONE, ValKind, n32, u32_at, w};
+use self::func::{Cat, Dest, Func, InstData, NONE, ValKind, ValueData, n32, u32_at, w};
 use self::types::{TY_I128, lane, lane_bits};
 
 // The words' version (clif_words.rs `VERSION`).
@@ -97,8 +98,10 @@ const F_PARK: u64 = 2;
 const F_LOAD: u64 = 4;
 const BLOCK_ARG_VALUE: u64 = 0;
 const BLOCK_ARG_OTHER: u64 = 1;
-const TABLE_HEADROOM_SHARE: u64 = 4;
+const TABLE_HEADROOM_SHARE: u64 = 8;
 const TABLE_HEADROOM_MIN: u64 = 16;
+const NO_REALLOC_MIN_HWM: u64 = 1024;
+const NO_REALLOC_GROW_FACTOR: u64 = 2;
 
 fn with_headroom(n: u64) -> u64 {
     let extra = n / TABLE_HEADROOM_SHARE;
@@ -106,6 +109,24 @@ fn with_headroom(n: u64) -> u64 {
         TABLE_HEADROOM_MIN
     } else {
         extra
+    }
+}
+
+fn reset_seq_no_copy[T: mod affine](inout seq: ChunkSeq[T], inout hwm: u64, want: u64) {
+    if want > hwm && hwm >= NO_REALLOC_MIN_HWM {
+        let mut cap = hwm *% NO_REALLOC_GROW_FACTOR;
+        if want > cap {
+            cap = want;
+        }
+        seq = ChunkSeq::new[T]();
+        seq = ChunkSeq::with_capacity[T](cap);
+        hwm = cap;
+    } else {
+        seq.clear();
+        seq.reserve(want);
+        if want > hwm {
+            hwm = want;
+        }
     }
 }
 
@@ -396,14 +417,25 @@ pub fn empty_clif_tables() -> ClifFunc {
 
 // The function as `@vesper/clif` tables, written into reusable buffers in `t`.
 pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) {
+    let mut work = shape_work_new();
+    clif_tables_into_with(in f, flags, ptr_ty, inout t, inout work);
+}
+
+pub fn clif_tables_into_with(
+    in f: Func,
+    flags: u32,
+    ptr_ty: u32,
+    inout t: ClifFunc,
+    inout work: ShapeWork,
+) {
     let nv = f.nvalues();
     let ni = f.ninsts();
     let nb = f.nblocks();
     let add_headroom = (flags & WORDS_SHAPES) == 0 && ptr_ty == NO_POINTER_TYPE;
     t.returns.clear();
-    t.returns.reserve(w(f.sig.rn));
+    t.returns.reserve(widen_u64(f.sig.rn));
     for k in 0..w(f.sig.rn) {
-        t.returns.push(clif_type(f.return_abi(n32(k)).ty));
+        t.returns.push(clif_type(f.return_abi(wrapping_u32(k)).ty));
     }
     let fslots = f.slots.as_slice();
     t.slots.clear();
@@ -413,11 +445,15 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
             Option::Some(v) => v,
             Option::None => self::func::SlotData { size: 0, align_shift: 0 },
         };
-        t.slots.push(Slot { kind: S_EXPLICIT, size: w(s.size), align_shift: w(s.align_shift) });
+        t.slots.push(Slot {
+            kind: S_EXPLICIT,
+            size: widen_u64(s.size),
+            align_shift: widen_u64(s.align_shift),
+        });
     }
     let fvals = f.vals.as_slice();
-    t.vals.clear();
-    t.vals.reserve(if add_headroom { with_headroom(nv) } else { nv });
+    let want_vals = if add_headroom { with_headroom(nv) } else { nv };
+    reset_seq_no_copy(inout t.vals, inout work.vals_hwm, want_vals);
     for v in 0..nv {
         if let Option::Some(x) = fvals.try_get(v) {
             let ty = if x.ty <= TY_I128 {
@@ -437,8 +473,8 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
                 a = x.a;
                 b = x.b;
             } else if x.kind == ValKind::Alias && x.a != NONE {
-                let r = f.resolve(n32(v));
-                if r != n32(v) {
+                let r = f.resolve(wrapping_u32(v));
+                if r != wrapping_u32(v) {
                     kind = V_ALIAS;
                     a = r;
                 }
@@ -448,7 +484,20 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
     }
     let fblks = f.blocks.as_slice();
     let fparams = f.params.as_slice();
-    t.blks.clear();
+    if nb > work.blks_hwm && work.blks_hwm >= NO_REALLOC_MIN_HWM {
+        let mut cap = work.blks_hwm *% NO_REALLOC_GROW_FACTOR;
+        if nb > cap {
+            cap = nb;
+        }
+        t.blks = ChunkSeq::new[Blk]();
+        t.blks = ChunkSeq::with_capacity[Blk](cap);
+        work.blks_hwm = cap;
+    } else {
+        t.blks.clear();
+        if nb > work.blks_hwm {
+            work.blks_hwm = nb;
+        }
+    }
     t.blks.resize(
         nb,
         Blk {
@@ -462,14 +511,12 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
             cold: false,
         },
     );
-    t.params.clear();
-    t.params.reserve(
-        if add_headroom {
-            with_headroom(fparams.len())
-        } else {
-            fparams.len()
-        },
-    );
+    let want_params = if add_headroom {
+        with_headroom(fparams.len())
+    } else {
+        fparams.len()
+    };
+    reset_seq_no_copy(inout t.params, inout work.params_hwm, want_params);
     t.params.extend(in fparams);
     let mut lfirst = NONE;
     let mut llast = NONE;
@@ -480,14 +527,14 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
             break;
         }
         placed_blocks = placed_blocks +% 1;
-        let row = match fblks.try_get(w(b)) {
+        let row = match fblks.try_get(widen_u64(b)) {
             Option::Some(r) => r,
             Option::None => break,
         };
         if lfirst == NONE {
             lfirst = b;
         }
-        t.blks[? w(b)] = Blk {
+        t.blks[? widen_u64(b)] = Blk {
             p0: row.p0,
             pn: row.pn,
             first: row.first,
@@ -505,34 +552,28 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
     let fresults = f.results.as_slice();
     let fdests = f.dests.as_slice();
     let plain_dests = f.tables.is_empty();
-    t.insts.clear();
-    t.insts.reserve(if add_headroom { with_headroom(ni) } else { ni });
-    t.args.clear();
-    t.args.reserve(
-        if add_headroom {
-            with_headroom(fargs.len())
-        } else {
-            fargs.len()
-        },
-    );
+    let want_insts = if add_headroom { with_headroom(ni) } else { ni };
+    reset_seq_no_copy(inout t.insts, inout work.insts_hwm, want_insts);
+    let want_args = if add_headroom {
+        with_headroom(fargs.len())
+    } else {
+        fargs.len()
+    };
+    reset_seq_no_copy(inout t.args, inout work.args_hwm, want_args);
     t.args.extend(in fargs);
-    t.results.clear();
-    t.results.reserve(
-        if add_headroom {
-            with_headroom(fresults.len())
-        } else {
-            fresults.len()
-        },
-    );
+    let want_results = if add_headroom {
+        with_headroom(fresults.len())
+    } else {
+        fresults.len()
+    };
+    reset_seq_no_copy(inout t.results, inout work.results_hwm, want_results);
     t.results.extend(in fresults);
-    t.dests.clear();
-    t.dests.reserve(
-        if add_headroom {
-            with_headroom(fdests.len())
-        } else {
-            fdests.len()
-        },
-    );
+    let want_dests = if add_headroom {
+        with_headroom(fdests.len())
+    } else {
+        fdests.len()
+    };
+    reset_seq_no_copy(inout t.dests, inout work.dests_hwm, want_dests);
     if plain_dests {
         for k in 0..fdests.len() {
             if let Option::Some(d) = fdests.try_get(k) {
@@ -662,17 +703,17 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
                 d0 = 0;
                 nd = 0;
             } else {
-                d0 = n32(t.dests.len());
+                d0 = wrapping_u32(t.dests.len());
                 if cat == Cat::BrTable {
-                    nd = f.ndests(n32(i));
+                    nd = f.ndests(wrapping_u32(i));
                 }
                 for k in 0..w(nd) {
                     let did = if cat == Cat::BrTable {
-                        f.dest_id(n32(i), n32(k))
+                        f.dest_id(wrapping_u32(i), wrapping_u32(k))
                     } else {
-                        row.d0 +% n32(k)
+                        row.d0 +% wrapping_u32(k)
                     };
-                    if let Option::Some(d) = fdests.try_get(w(did)) {
+                    if let Option::Some(d) = fdests.try_get(widen_u64(did)) {
                         t.dests.push(Dst { block: d.block, a0: d.a0, an: d.an });
                     } else {
                         t.dests.push(Dst { block: NONE, a0: 0, an: 0 });
@@ -700,7 +741,7 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
     }
     t.shapes.clear();
     if (flags & WORDS_SHAPES) != 0 && placed_blocks >= 2 {
-        t.shapes = shape_ids(in f);
+        shape_ids_into(in f, inout work, inout t.shapes);
     }
     t.simd = (flags & WORDS_SIMD) != 0;
     t.no_outline = false;
@@ -714,7 +755,11 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
     t.r#out.clear();
 }
 
-pub fn fill_clif_shapes(in f: Func, inout t.{shapes}: ClifFunc) {
+pub fn fill_clif_shapes_with(
+    in f: Func,
+    inout t.{shapes}: ClifFunc,
+    inout work.{key, key_pool, slots}: ShapeWork,
+) {
     let mut count: u64 = 0;
     let mut b = f.first_block();
     while b != NONE && count < 2 {
@@ -722,10 +767,15 @@ pub fn fill_clif_shapes(in f: Func, inout t.{shapes}: ClifFunc) {
         b = f.next_block(b);
     }
     if count >= 2 {
-        t.shapes = shape_ids(in f);
+        shape_ids_into(in f, inout work, inout t.shapes);
     } else {
         t.shapes.clear();
     }
+}
+
+pub fn fill_clif_shapes(in f: Func, inout t.{shapes}: ClifFunc) {
+    let mut work = shape_work_new();
+    fill_clif_shapes_with(in f, inout t, inout work);
 }
 
 // The function as `@vesper/clif` tables: what `read_func` makes of
@@ -896,6 +946,50 @@ const FNV_PRIME: u64 = 1099511628211;
 const SHAPE_TABLE_MIN: u64 = 16;
 const SHAPE_TABLE_LOAD: u64 = 2;
 const SHAPE_KEY_POOL_WORDS: u64 = 4;
+const SHAPE_KEY_INIT_WORDS: u64 = 16;
+
+fn u32_s(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => NONE,
+    }
+}
+
+fn resolve_s(in fvals: Slice[ValueData], v0: u32) -> u32 {
+    let mut v = v0;
+    for _ in 0..fvals.len() {
+        let x = match fvals.try_get(w(v)) {
+            Option::Some(row) => row,
+            Option::None => return v,
+        };
+        if x.kind != ValKind::Alias || x.a == NONE {
+            return v;
+        }
+        v = x.a;
+    }
+    v
+}
+
+fn type_text_row_s(in fvals: Slice[ValueData], in fargs: Slice[u32], in row: InstData) -> u64 {
+    let mode = typevar_mode(row.cat, row.op);
+    if mode == TV_NEVER {
+        return NO_TEXT_TYPE;
+    }
+    if mode == TV_ALWAYS {
+        return w(row.ty);
+    }
+    if mode >= w(row.an) {
+        return NO_TEXT_TYPE;
+    }
+    let v = u32_s(in fargs, w(row.a0) +% mode);
+    if v == NONE {
+        return NO_TEXT_TYPE;
+    }
+    match fvals.try_get(w(v)) {
+        Option::Some(vd) => w(vd.ty),
+        Option::None => 0,
+    }
+}
 
 fn mix(h: u64, x: u64) -> u64 {
     (h ^ x) *% FNV_PRIME
@@ -946,10 +1040,95 @@ fn note_constant(in f: Func, v: u32, inout key: ChunkSeq[u64]) {
     }
 }
 
+fn note_constant_s(
+    in fvals: Slice[ValueData],
+    in finsts: Slice[InstData],
+    v: u32,
+    inout key: ChunkSeq[u64],
+) {
+    let rv = resolve_s(in fvals, v);
+    guard let Option::Some(x) = fvals.try_get(w(rv)) else {
+        return;
+    };
+    if x.kind != ValKind::Result {
+        return;
+    }
+    guard let Option::Some(src) = finsts.try_get(w(x.a)) else {
+        return;
+    };
+    if src.cat == Cat::Iconst {
+        key.push(NOTE_INT);
+        key.push(sign_extend_from(src.imm, lane_bits(lane(src.ty))));
+    } else if src.cat == Cat::F32const {
+        key.push(NOTE_F32);
+        key.push(src.imm);
+    } else if src.cat == Cat::F64const {
+        key.push(NOTE_F64);
+        key.push(src.imm);
+    } else if src.cat == Cat::Vconst {
+        key.push(NOTE_CONST);
+        key.push(w(src.ent));
+    }
+}
+
 // Fills `key` with the text of an instruction with its values and blocks
 // written as `%`, as words: what `shapes` numbers by. The fixed fields come
 // first, then the annotations of the constants its values are (in value order,
 // which the text does not tie to a position).
+fn fill_shape_key_s(
+    in f: Func,
+    in fvals: Slice[ValueData],
+    in finsts: Slice[InstData],
+    in fargs: Slice[u32],
+    in fdests: Slice[Dest],
+    i: u32,
+    in row: InstData,
+    inout key: ChunkSeq[u64],
+) {
+    key.clear();
+    key.push(w(row.cat));
+    key.push(w(row.op));
+    key.push(type_text_row_s(in fvals, in fargs, in row));
+    key.push(if has_imm(row.cat) { row.imm } else { 0 });
+    key.push(if has_offset(row.cat) { row.offset } else { 0 });
+    key.push(if has_flags(row.cat) { w(row.flags) } else { 0 });
+    key.push(if names_entity(row.cat) { w(row.ent) } else { 0 });
+    key.push(w(row.an));
+    key.push(w(row.rn));
+    let is_br_table = row.cat == Cat::BrTable;
+    let nd = if is_br_table { f.ndests(i) } else { row.dn };
+    key.push(w(nd));
+    for k in 0..w(nd) {
+        let did = if is_br_table {
+            f.dest_id(i, n32(k))
+        } else {
+            row.d0 +% n32(k)
+        };
+        let dan = match fdests.try_get(w(did)) {
+            Option::Some(d) => w(d.an),
+            Option::None => 0,
+        };
+        key.push(dan);
+    }
+    let a0 = w(row.a0);
+    for k in 0..w(row.an) {
+        note_constant_s(in fvals, in finsts, u32_s(in fargs, a0 +% k), inout key);
+    }
+    for k in 0..w(nd) {
+        let did = if is_br_table {
+            f.dest_id(i, n32(k))
+        } else {
+            row.d0 +% n32(k)
+        };
+        if let Option::Some(d) = fdests.try_get(w(did)) {
+            let da0 = w(d.a0);
+            for j in 0..w(d.an) {
+                note_constant_s(in fvals, in finsts, u32_s(in fargs, da0 +% j), inout key);
+            }
+        }
+    }
+}
+
 fn fill_shape_key(in f: Func, i: u32, in row: InstData, inout key: ChunkSeq[u64]) {
     key.clear();
     key.push(w(row.cat));
@@ -1036,11 +1215,39 @@ fn table_size(n: u64) -> u64 {
     size
 }
 
-copy struct ShapeSlot {
+pub copy struct ShapeSlot {
     id: u64,
     key_off: u32,
     key_len: u32,
     hash: u64,
+}
+
+pub struct ShapeWork {
+    slots: ChunkSeq[ShapeSlot],
+    key: ChunkSeq[u64],
+    key_pool: ChunkSeq[u64],
+    vals_hwm: u64,
+    blks_hwm: u64,
+    params_hwm: u64,
+    insts_hwm: u64,
+    args_hwm: u64,
+    results_hwm: u64,
+    dests_hwm: u64,
+}
+
+pub fn shape_work_new() -> ShapeWork {
+    ShapeWork {
+        slots: ChunkSeq::new[ShapeSlot](),
+        key: ChunkSeq::new[u64](),
+        key_pool: ChunkSeq::new[u64](),
+        vals_hwm: 0,
+        blks_hwm: 0,
+        params_hwm: 0,
+        insts_hwm: 0,
+        args_hwm: 0,
+        results_hwm: 0,
+        dests_hwm: 0,
+    }
 }
 
 // `clif_words::shapes`: the instruction count, then each instruction's
@@ -1059,9 +1266,16 @@ fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
 }
 
 // The shape number of each instruction (`push_shapes`' words, without the
-// count).
-fn shape_ids(in f: Func) -> ChunkSeq[u64] {
+// count), reusing `work` and writing into `ids`.
+fn shape_ids_into(
+    in f: Func,
+    inout work.{key, key_pool, slots}: ShapeWork,
+    inout ids: ChunkSeq[u64],
+) {
     let finsts = f.insts.as_slice();
+    let fvals = f.vals.as_slice();
+    let fargs = f.args.as_slice();
+    let fdests = f.dests.as_slice();
     let n = finsts.len();
     let mut live_insts: u64 = 0;
     for i in 0..n {
@@ -1073,14 +1287,17 @@ fn shape_ids(in f: Func) -> ChunkSeq[u64] {
             live_insts = live_insts +% 1;
         }
     }
-    let mut ids = ChunkSeq::with_capacity[u64](n);
+    ids.clear();
+    ids.reserve(n);
     let size = table_size(live_insts);
     let mask = size -% 1;
     let empty = ShapeSlot { id: NO_SHAPE, key_off: 0, key_len: 0, hash: 0 };
-    let mut slots = ChunkSeq::new[ShapeSlot]();
-    slots.resize(size, empty);
-    let mut key = ChunkSeq::new[u64]();
-    let mut key_pool = ChunkSeq::with_capacity[u64](live_insts *% SHAPE_KEY_POOL_WORDS);
+    work.slots.clear();
+    work.slots.resize(size, empty);
+    work.key.clear();
+    work.key.reserve(SHAPE_KEY_INIT_WORDS);
+    work.key_pool.clear();
+    work.key_pool.reserve(live_insts *% SHAPE_KEY_POOL_WORDS);
     let mut distinct: u64 = 0;
     for i in 0..n {
         let row = match finsts.try_get(i) {
@@ -1091,37 +1308,56 @@ fn shape_ids(in f: Func) -> ChunkSeq[u64] {
             ids.push(NO_SHAPE);
             continue;
         }
-        fill_shape_key(in f, n32(i), in row, inout key);
-        let kslice = key.as_slice();
+        fill_shape_key_s(
+            in f,
+            in fvals,
+            in finsts,
+            in fargs,
+            in fdests,
+            n32(i),
+            in row,
+            inout work.key,
+        );
+        let kslice = work.key.as_slice();
         let h = key_hash(in kslice);
-        let mut at = h & mask;
-        let mut found = NO_SHAPE;
-        loop {
-            let s = match slots.try_get(at) {
-                Option::Some(x) => x,
-                Option::None => empty,
-            };
-            if s.id == NO_SHAPE {
-                break;
+        let (at, found0) = {
+            let mut probe_at = h & mask;
+            let mut probe_found = NO_SHAPE;
+            let slots_s = work.slots.as_slice();
+            let kpool_s = work.key_pool.as_slice();
+            loop {
+                let s = match slots_s.try_get(probe_at) {
+                    Option::Some(x) => x,
+                    Option::None => empty,
+                };
+                if s.id == NO_SHAPE {
+                    break;
+                }
+                if s.hash == h && same_pool_key(in kpool_s, w(s.key_off), w(s.key_len), in kslice) {
+                    probe_found = s.id;
+                    break;
+                }
+                probe_at = (probe_at +% 1) & mask;
             }
-            if s.hash == h
-                && same_pool_key(in key_pool.as_slice(), w(s.key_off), w(s.key_len), in kslice)
-            {
-                found = s.id;
-                break;
-            }
-            at = (at +% 1) & mask;
-        }
+            (probe_at, probe_found)
+        };
+        let mut found = found0;
         if found == NO_SHAPE {
             found = distinct;
             distinct = distinct +% 1;
-            let key_off = n32(key_pool.len());
+            let key_off = n32(work.key_pool.len());
             let key_len = n32(kslice.len());
-            key_pool.extend(in kslice);
-            slots[? at] = ShapeSlot { id: found, key_off, key_len, hash: h };
+            work.key_pool.extend(in kslice);
+            work.slots[? at] = ShapeSlot { id: found, key_off, key_len, hash: h };
         }
         ids.push(found);
     }
+}
+
+fn shape_ids(in f: Func) -> ChunkSeq[u64] {
+    let mut work = shape_work_new();
+    let mut ids = ChunkSeq::new[u64]();
+    shape_ids_into(in f, inout work, inout ids);
     ids
 }
 
