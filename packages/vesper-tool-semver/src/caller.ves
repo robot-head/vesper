@@ -29,6 +29,7 @@ use @vesper/json-doc::json::{
 use @vesper/semver::{CallerCheck, Q};
 use @vesper/semver-core::{Enc, new_enc, read_interface};
 use @vesper/semver::check::record_break;
+use @vesper/semver::written::take;
 use self::artifact::{
     NativeRequest,
     PACKAGE_OPTION,
@@ -64,6 +65,9 @@ const SPAN: Str = "span";
 const START: Str = "start";
 const END: Str = "end";
 const CALLER_RULE: Str = "SV-Caller";
+const GENERATOR: Str = "gen fn ";
+const AFFINE_GENERATOR: Str = "affine gen fn ";
+const LINEAR_GENERATOR: Str = "linear gen fn ";
 
 pub struct Sources {
     pub native: NativeRequest,
@@ -121,13 +125,35 @@ pub fn evidence(in request: Sources) -> Evidence {
     }
 }
 
+// Generator lowering keys synthesized expressions by a real declaration
+// start and a unique end beyond the source (ast::generators::generator_at).
+// Only project such a span when its start names a generator in this client.
+// Never expose the synthetic end as a byte offset into the caller file.
+fn source_end(in caller: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    if start >= end || start >= caller.len() {
+        return Option::None;
+    }
+    if end <= caller.len() {
+        return Option::Some(end);
+    }
+    let mut after = start;
+    if (take(in caller, inout after, in GENERATOR)
+        || take(in caller, inout after, in AFFINE_GENERATOR)
+        || take(in caller, inout after, in LINEAR_GENERATOR))
+        && after < caller.len()
+    {
+        return Option::Some(after -% 1);
+    }
+    Option::None
+}
+
 // Distinguish an actual semantic error at the caller from an invalid
 // library, a resolver failure, an unavailable compiler or a crashed child.
 fn diagnostic(
     in output: Output,
     package: bool,
     offset: u64,
-    len: u64,
+    in caller: Slice[u8],
     inout report.{code, end, message, start}: CallerCheck,
 ) -> bool {
     if !output.status.exited || output.status.code != SEMANTIC_FAILURE {
@@ -167,9 +193,12 @@ fn diagnostic(
         let Option::Some(end) = u64_value(in doc, unique_field(in doc, span, in END)) else {
             continue;
         };
-        if start < offset || start >= end || end -% offset > len {
+        if start < offset || start >= end {
             continue;
         }
+        let Option::Some(limit) = source_end(in caller, start -% offset, end -% offset) else {
+            continue;
+        };
         let mut id = ChunkSeq::new[u8]();
         put_str_of(inout id, in doc, code);
         if id.try_get(0) != Option::Some(DIAGNOSTIC_PREFIX) {
@@ -178,7 +207,7 @@ fn diagnostic(
         report.code = id;
         put_str_of(inout report.message, in doc, message);
         report.start = start -% offset;
-        report.end = end -% offset;
+        report.end = limit;
         return true;
     }
     false
@@ -327,8 +356,7 @@ fn revision(
         select_target(inout check, in request.native.target.as_slice());
         let result = ask(sink check);
         if !success(result.status)
-            && (baseline
-                || !diagnostic(in result, package, offset, caller.len(), inout report.caller))
+            && (baseline || !diagnostic(in result, package, offset, in caller, inout report.caller))
         {
             if baseline {
                 message.extend(in "the caller does not check against the baseline".as_bytes());
@@ -471,5 +499,20 @@ pub fn load_sources(
             message.extend(in error_text(err).as_slice());
             Option::None
         },
+    }
+}
+
+test {
+    fn test_lowered_span_requires_a_real_generator_anchor() -> bool {
+        let client = "fn use_it() {}\nlinear gen fn items() -> u64 { yield 1; }";
+        let start = "fn use_it() {}\n".len();
+        let synthetic = client.len() +% 1;
+        source_end(in client.as_bytes(), start, synthetic)
+            == Option::Some(start +% "linear gen fn".len())
+            && source_end(in client.as_bytes(), 0, synthetic).is_none()
+            && source_end(in client.as_bytes(), start +% 1, synthetic).is_none()
+            && source_end(in client.as_bytes(), client.len(), synthetic).is_none()
+            && source_end(in client.as_bytes(), start, start).is_none()
+            && source_end(in client.as_bytes(), 0, start) == Option::Some(start)
     }
 }

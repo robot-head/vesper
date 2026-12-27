@@ -94,15 +94,19 @@ use self::util::{put, put_i64, put_u64, sb};
 
 const REGION: Str = "std/core::effect::Region";
 pub const BUILTIN: Str = "std/core";
-const FRAME: Str = "_generator_frame_";
-pub const STEP: Str = "::next";
+const MODEL_PATH: Str = "::model::";
+const CONSTANT_PATH: Str = "::const::";
+const TRAIT_PATH: Str = "::trait::";
+const REAPER_PATH: Str = "::fn::$reap$";
+const ATOMIC_PATH: Str = "::fn::Atomic::";
+const ORDER_PATH: Str = "::type::MemoryOrder";
+const RELAXED: Str = "MemoryOrder::Relaxed";
 pub const FUNCTION_PATH: Str = "::fn::";
 const TYPE_KIND: Str = "type";
 const CONSTANT_KIND: Str = "const";
 const TRAIT_KIND: Str = "trait";
 const EFFECT_KIND: Str = "effect";
 const IMPL_KIND: Str = "impl";
-const GENERATOR: Str = "gen ";
 const CANONICAL: Str = "Canonical$";
 pub const TYPE_BOUND: u64 = 32;
 const MAX_TERMS: u64 = 256;
@@ -121,6 +125,7 @@ struct Source {
     code: ChunkSeq[u8],
     module: bool,
     terms: u64,
+    atomic: bool,
     loan: Option[u64],
     fixed: ChunkSeq[ChunkSeq[u8]],
 }
@@ -131,6 +136,7 @@ fn source(module: bool) -> Source {
         code: ChunkSeq::new[u8](),
         module,
         terms: 0,
+        atomic: false,
         loan: Option::None,
         fixed: ChunkSeq::new[ChunkSeq[u8]](),
     }
@@ -238,6 +244,18 @@ fn repeated(in imports: Slice[u8], start: u64) -> bool {
     false
 }
 
+// A method can be defined directly on a primitive type.
+pub fn primitive_name(in part: Slice[u8]) -> bool {
+    let first: u64 = Prim::Never;
+    let last: u64 = Prim::StrView;
+    for kind in first..last +% 1 {
+        if part.eq(in primitive(kind).as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
 // The compiler writes package::kind::module::item. A short module::item
 // path names an item in a sibling module. File exports include the prelude
 // and share a module with the caller. Package callers import each used item.
@@ -291,8 +309,8 @@ fn name(
         && second < len
         && (text[first +% SCOPE_SEPARATOR..second].eq(in CONSTANT_KIND.as_bytes())
             || text[first..start].eq(in FUNCTION_PATH.as_bytes()))
-        && sb(in text, parent) >= b'A'
-        && sb(in text, parent) <= b'Z';
+        && ((sb(in text, parent) >= b'A' && sb(in text, parent) <= b'Z')
+            || primitive_name(in text[parent..at -% SCOPE_SEPARATOR]));
     if s.module
         && (second == len || !text[first +% SCOPE_SEPARATOR..second].eq(in IMPL_KIND.as_bytes()))
         && !text[0..first].eq(in BUILTIN.as_bytes())
@@ -428,7 +446,11 @@ fn ty(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], node: u64, depth: u
     } else if tag == TypeTag::U64Range {
         put(inout s.code, in "u64");
     } else if tag == TypeTag::Parameter {
-        binder(inout s.code, at(in w, node, Ty::Index));
+        if s.atomic {
+            put(inout s.code, in "u64");
+        } else {
+            binder(inout s.code, at(in w, node, Ty::Index));
+        }
     } else if tag == TypeTag::Function {
         let f = at(in w, node, Ty::Function);
         let count = fn_param_count(in w, f);
@@ -553,8 +575,6 @@ fn generics(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], g: u64, declare: bool
             }
             if (bound & LIFO) != 0 {
                 put(inout code, in " + lifo");
-            } else {
-                put(inout code, in " + unordered");
             }
         }
     }
@@ -915,6 +935,29 @@ fn paired_param(in w: ChunkSeq[u64], f: u64, g: u64, k: u64) -> u64 {
     }
 }
 
+fn export_path(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> (u64, u64) {
+    let off = str_off(in w, id);
+    let path = t[off..off +% str_len(in w, id)];
+    let split = separator(in path, 0);
+    (off +% split, off +% path.len())
+}
+
+fn path_kind(in w: ChunkSeq[u64], in t: Slice[u8], id: u64, in kind: Str) -> bool {
+    let (first, end) = export_path(in w, in t, id);
+    first +% kind.len() < end && t[first..first +% kind.len()].eq(in kind.as_bytes())
+}
+
+// The Atomic prelude accepts a concrete machine type and requires
+// literal orders. Relaxed is legal for both sides of a compare-exchange.
+fn literal_order(in w: ChunkSeq[u64], in t: Slice[u8], param: u64) -> bool {
+    let node = at(in w, param, Param::Type);
+    if passing(in w, param) != Pass::In || at(in w, node, Ty::Tag) != TypeTag::Named {
+        return false;
+    }
+    let (first, end) = export_path(in w, in t, at(in w, node, Ty::Name));
+    t[first..end].eq(in ORDER_PATH.as_bytes())
+}
+
 fn inputs(
     inout s: Source,
     in w: ChunkSeq[u64],
@@ -932,6 +975,10 @@ fn inputs(
         let pass = passing(in w, p);
         let a = at(in w, p, Param::Type);
         let b = at(in w, paired_param(in w, f, g, k), Param::Type);
+        if s.atomic && literal_order(in w, in t, p) {
+            s.fixed.push(ChunkSeq::new[u8]());
+            continue;
+        }
         let start = values.len();
         if !symbolic
             && (pass == Pass::In
@@ -1105,7 +1152,11 @@ fn call(
     }
     put(inout s.code, in PROBE);
     let generics_id = fn_generics(in w, f);
-    if !generics(inout s.code, in w, generics_id, true) {
+    s.atomic = operation.is_none()
+        && gen_count(in w, generics_id) == 1
+        && gen_kind(in w, generics_id, 0) == GenKind::Type
+        && path_kind(in w, in t, id, in ATOMIC_PATH);
+    if !s.atomic && !generics(inout s.code, in w, generics_id, true) {
         return false;
     }
     s.code.push(b'(');
@@ -1167,7 +1218,12 @@ fn call(
         arg(inout s.code, loan);
         put(inout s.code, in ", sink ");
     }
-    if !name(inout s, in w, in t, id) || !generics(inout s.code, in w, generics_id, false) {
+    if !name(inout s, in w, in t, id) {
+        return false;
+    }
+    if s.atomic {
+        put(inout s.code, in "[u64]");
+    } else if !generics(inout s.code, in w, generics_id, false) {
         return false;
     }
     if let Option::Some(op) = operation {
@@ -1179,8 +1235,13 @@ fn call(
     s.code.push(b'(');
     for k in 0..n {
         separate(inout s.code, k);
-        put(inout s.code, in access(passing(in w, fn_param(in w, f, k))));
-        arg(inout s.code, k);
+        let p = fn_param(in w, f, k);
+        if s.atomic && literal_order(in w, in t, p) {
+            put(inout s.code, in RELAXED);
+        } else {
+            put(inout s.code, in access(passing(in w, p)));
+            arg(inout s.code, k);
+        }
     }
     if s.loan.is_some() {
         s.code.push(b')');
@@ -1570,60 +1631,11 @@ fn export_id(in q: Q, offset: u64) -> Option[u64] {
     }
 }
 
-// A single-file export also exposes lowered generator frames. Use the
-// public generator and its item type to exercise a changed step method.
-fn generator(in w: ChunkSeq[u64], in t: Slice[u8], old: u64, id: u64) -> Option[u64] {
-    let start = str_off(in w, id);
-    let len = str_len(in w, id);
-    if len > MAX_PATH || len <= FRAME.len() {
-        return Option::None;
-    }
-    let path = t[start..start +% len];
-    let pkg = separator(in path, 0);
-    let head = separator(in path, pkg +% SCOPE_SEPARATOR) +% SCOPE_SEPARATOR;
-    let first = head +% FRAME.len();
-    if first >= len || !path[head..first].eq(in FRAME.as_bytes()) {
-        return Option::None;
-    }
-    let end = separator(in path, first);
-    if end < len && !path[end..len].eq(in STEP.as_bytes()) {
-        return Option::None;
-    }
-    for i in 0..export_count(in w, old) {
-        let other = export_name(in w, old, i);
-        let n = str_len(in w, other);
-        let tail = pkg +% FUNCTION_PATH.len();
-        if n != tail +% (end -% first) {
-            continue;
-        }
-        let off = str_off(in w, other);
-        let candidate = t[off..off +% n];
-        if !candidate[0..pkg].eq(in path[0..pkg])
-            || !candidate[pkg..tail].eq(in FUNCTION_PATH.as_bytes())
-            || !candidate[tail..n].eq(in path[first..end])
-        {
-            continue;
-        }
-        let d = export_decl(in w, old, i);
-        if at(in w, d, Decl::Tag) != DeclTag::Signature {
-            return Option::None;
-        }
-        let sig = at(in w, d, Decl::Description);
-        let offset = str_off(in w, sig);
-        if str_len(in w, sig) >= GENERATOR.len()
-            && t[offset..offset +% GENERATOR.len()].eq(in GENERATOR.as_bytes())
-        {
-            return Option::Some(other);
-        }
-    }
-    Option::None
-}
-
-// The new declaration can be a blanket impl. In that case the old trait,
-// not the newly introduced impl, is the client's point of reference.
+// An added blanket conformance is witnessed by a downstream
+// implementation of the original trait.
 fn client_item(in w: ChunkSeq[u64], in t: Slice[u8], old: u64, id: u64) -> Option[u64] {
     if find_export(in w, old, id).is_some() {
-        return Option::Some(generator(in w, in t, old, id).unwrap_or(id));
+        return Option::Some(id);
     }
     let Option::Some(mark) = blanket_mark(in w, in t, id) else {
         return Option::None;
@@ -1705,6 +1717,7 @@ fn from_signature(
     old: u64,
     id: u64,
     text: u64,
+    removed: bool,
 ) -> bool {
     let pos = str_off(in w, text);
     let size = str_len(in w, text);
@@ -1719,8 +1732,139 @@ fn from_signature(
     let mut item = ChunkSeq::new[u8]();
     item.extend(in s.code[mark..s.code.len()]);
     s.code.truncate(mark);
-    imports(inout s, in w, in t, old, in sig)
-        && self::written::render(inout s.code, in sig, in item.as_slice())
+    if removed && path_kind(in w, in t, id, in TRAIT_PATH) {
+        return self::written::trait_use(inout s.code, in sig, in item.as_slice());
+    }
+    if !imports(inout s, in w, in t, old, in sig) {
+        return false;
+    }
+    if path_kind(in w, in t, id, in MODEL_PATH) {
+        return self::written::model(inout s.code, in sig, in item.as_slice());
+    }
+    self::written::render(inout s.code, in sig, in item.as_slice())
+}
+
+// A reaper is invoked implicitly when a caller exits with live escrow.
+// Find a public constructor matching the reaper's ticket and places.
+// The interface interns types, so these comparisons include type arguments.
+fn produces_ticket(in w: ChunkSeq[u64], f: u64, reap: u64, owner: u64, n: u64) -> bool {
+    let row = fn_effects(in w, f);
+    if fn_result(in w, f) != owner
+        || fn_param_count(in w, f) != n
+        || gen_count(in w, fn_generics(in w, f)) != 0
+        || cap_count(in w, row) != 0
+        || row_count(in w, row) != 0
+    {
+        return false;
+    }
+    for j in 0..n {
+        let from = fn_param(in w, f, j);
+        let to = fn_param(in w, reap, j +% 1);
+        if passing(in w, from) != Pass::Escrow
+            || passing(in w, to) != Pass::Escrow
+            || at(in w, from, Param::Type) != at(in w, to, Param::Type)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn early_return(
+    inout s: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    reap: u64,
+) -> bool {
+    let count = fn_param_count(in w, reap);
+    if count == 0 || count > TYPE_BOUND || gen_count(in w, fn_generics(in w, reap)) != 0 {
+        return false;
+    }
+    let first = fn_param(in w, reap, 0);
+    let owner = at(in w, first, Param::Type);
+    if passing(in w, first) != Pass::Sink || at(in w, owner, Ty::Tag) != TypeTag::Named {
+        return false;
+    }
+    let n = count -% 1;
+    for k in 0..export_count(in w, old) {
+        let d = export_decl(in w, old, k);
+        if at(in w, d, Decl::Tag) != DeclTag::Function
+            || !produces_ticket(in w, at(in w, d, Decl::Function), reap, owner, n)
+        {
+            continue;
+        }
+        put(inout s.code, in PROBE);
+        s.code.push(b'(');
+        for j in 0..n {
+            let place = fn_param(in w, reap, j +% 1);
+            put(inout s.code, in access(Pass::Escrow));
+            arg(inout s.code, j);
+            put(inout s.code, in self::written::BINDING);
+            if !ty(inout s, in w, in t, at(in w, place, Param::Type), 0) {
+                return false;
+            }
+            put(inout s.code, in COMMA);
+        }
+        put(inout s.code, in "checked: Result[u64, u64]) -> Result[");
+        if !ty(inout s, in w, in t, owner, 0) {
+            return false;
+        }
+        put(inout s.code, in ", u64]");
+        if !row(inout s, in w, in t, reap, true) {
+            return false;
+        }
+        put(inout s.code, in " {\n    let ticket = ");
+        if !name(inout s, in w, in t, export_name(in w, old, k)) {
+            return false;
+        }
+        s.code.push(b'(');
+        for j in 0..n {
+            separate(inout s.code, j);
+            put(inout s.code, in access(Pass::Escrow));
+            arg(inout s.code, j);
+        }
+        put(inout s.code, in ");\n    let _ = checked?;\n    Result::Ok(ticket)\n}");
+        return true;
+    }
+    false
+}
+
+// For a removed free function it suffices to resolve the name. A
+// method, a bounded generic or a mutable loan needs a typed call.
+fn by_name(in w: ChunkSeq[u64], in t: Slice[u8], id: u64, decl: u64) -> bool {
+    let (first, end) = export_path(in w, in t, id);
+    let path = t[first..end];
+    let start = FUNCTION_PATH.len();
+    if start >= path.len()
+        || !path[0..start].eq(in FUNCTION_PATH.as_bytes())
+        || separator(in path, start) < path.len()
+    {
+        return false;
+    }
+    let tag = at(in w, decl, Decl::Tag);
+    if tag == DeclTag::Signature {
+        let sig = at(in w, decl, Decl::Description);
+        let off = str_off(in w, sig);
+        return self::written::by_name(in t[off..off +% str_len(in w, sig)]);
+    }
+    if tag != DeclTag::Function {
+        return false;
+    }
+    let f = at(in w, decl, Decl::Function);
+    let g = fn_generics(in w, f);
+    for j in 0..gen_count(in w, g) {
+        if gen_kind(in w, g, j) != GenKind::Type || gen_value(in w, g, j) % PINNED != Mode::Linear {
+            return false;
+        }
+    }
+    for j in 0..fn_param_count(in w, f) {
+        let pass = passing(in w, fn_param(in w, f, j));
+        if pass != Pass::In && pass != Pass::Sink {
+            return false;
+        }
+    }
+    true
 }
 
 fn render(
@@ -1764,7 +1908,81 @@ fn render(
         return false;
     };
     let tag = at(in w, a, Decl::Tag);
-    let next = find_export(in w, new, id).unwrap_or(a);
+    let candidate = find_export(in w, new, id);
+    // A removed declaration needs only a reference. Borrowing the type
+    // doesn't require returning a scoped value. Naming an effect doesn't
+    // require an implementation of its operations or a legal handler.
+    let removed = id == root && candidate.is_none();
+    if tag == DeclTag::Function && path_kind(in w, in t, id, in REAPER_PATH) {
+        return early_return(inout s, in w, in t, old, at(in w, a, Decl::Function));
+    }
+    if removed {
+        if by_name(in w, in t, id, a)
+            || (tag == DeclTag::Signature && path_kind(in w, in t, id, in CONSTANT_PATH))
+        {
+            put(inout s.code, in PROBE);
+            put(inout s.code, in "() { let _ = ");
+            if !name(inout s, in w, in t, id) {
+                return false;
+            }
+            put(inout s.code, in "; }");
+            return true;
+        }
+        if tag == DeclTag::NominalSignature
+            || ((tag == DeclTag::Struct || tag == DeclTag::Enum)
+                && at(in w, a, Decl::Mode) % PINNED == Mode::Linear)
+        {
+            let g = at(in w, a, Decl::Generics);
+            let mut variable = false;
+            if tag == DeclTag::NominalSignature {
+                let symbol = at(in w, a, Decl::NominalText);
+                let pos = str_off(in w, symbol);
+                let len = str_len(in w, symbol);
+                if pos > t.len() || len > t.len() -% pos {
+                    return false;
+                }
+                variable = self::written::abstract_arguments(in t[pos..pos +% len]);
+            }
+            put(inout s.code, in PROBE);
+            if variable && !generics(inout s.code, in w, g, true) {
+                return false;
+            }
+            put(inout s.code, in "(in item: ");
+            // Bounded generic functions can be checked only when
+            // instantiated. Use a concrete argument whenever possible.
+            if variable {
+                if !name(inout s, in w, in t, id) || !generics(inout s.code, in w, g, false) {
+                    return false;
+                }
+            } else if !instance(
+                inout s,
+                in w,
+                in t,
+                id,
+                Option::Some(g),
+                gen_count(in w, g),
+                false,
+            ) {
+                return false;
+            }
+            put(inout s.code, in ") {}");
+            return true;
+        }
+        if tag == DeclTag::Effect {
+            let g = at(in w, a, Decl::Generics);
+            put(inout s.code, in PROBE);
+            if !generics(inout s.code, in w, g, true) {
+                return false;
+            }
+            put(inout s.code, in "() -> u64 eff [");
+            if !name(inout s, in w, in t, id) || !generics(inout s.code, in w, g, false) {
+                return false;
+            }
+            put(inout s.code, in "] { 0 }");
+            return true;
+        }
+    }
+    let next = candidate.unwrap_or(a);
     let b = if at(in w, next, Decl::Tag) == tag {
         next
     } else {
@@ -1816,7 +2034,7 @@ fn render(
         } else {
             Decl::NominalText
         };
-        return from_signature(inout s, in w, in t, old, id, at(in w, a, field));
+        return from_signature(inout s, in w, in t, old, id, at(in w, a, field), removed);
     }
     if tag == DeclTag::Enum && at(in w, a, Decl::Open) != 0 {
         let Option::Some(node) = q.paths.try_get(found_word(in q, offset +% Found::Path)) else {
