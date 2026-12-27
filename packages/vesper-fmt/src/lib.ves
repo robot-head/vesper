@@ -3321,6 +3321,23 @@ fn last_arm_comment(in at: Atoms, pos: u64, has_prev: bool, prev: u8) -> bool {
         && akind(in at, pos +% 1) == K_R_BRACE
 }
 
+// Only a standalone annotation has a proof meaning. Its continuations must
+// have the very same indentation as its first line. The tokens alone don't
+// distinguish a continued clause from a shorter one followed by a comment.
+fn proof_clause_lines(in src: Slice[u8], marker: u64) -> u64 {
+    match clause(in src, marker) {
+        Option::Some(c) => 1 +% newlines(in src, c.start, c.end),
+        Option::None => 0,
+    }
+}
+
+fn proof_needs_break(in src: Slice[u8], start: u64, end: u64, indent: u64) -> bool {
+    let lines = proof_clause_lines(in src, start);
+    // A flat clause that only fits outside the header's continuation nest
+    // must not alternate between one and two lines when proofs are wrapped.
+    lines > 1 || lines == 1 && indent +% INDENT_WIDTH +% (end -% start) > LINE_WIDTH
+}
+
 fn sequence(
     in at: Atoms,
     inout pos: u64,
@@ -3512,8 +3529,18 @@ fn sequence(
         };
         let spacing = if !has_prev {
             G_NONE
-        } else if trailing_comment {
+        } else if trailing_comment
+            || c == K_COMMENT
+                && (f & ATOM_SAME_LINE) != 0
+                && ce0 -% cs0 >= MARKER.len()
+                && text_is(in src, cs0, cs0 +% MARKER.len(), in MARKER.as_bytes())
+        {
+            // Moving an inline marker onto a line of its own would activate it.
             G_SPACE
+        } else if c == K_COMMENT && proof_needs_break(in src, cs0, ce0, indent) {
+            // Close an indented return type or effect row before the whole
+            // annotation, so its first line doesn't inherit a different nest.
+            G_HARD
         } else if after_attribute {
             G_HARD
         } else if sugar != SGAP_NONE {
@@ -4056,7 +4083,7 @@ fn atoms(inout w.{bytes}: Work, in src: Slice[u8], in t: Tokens, in ev: ChunkSeq
 }
 
 // Whether two gated sources have the same significant tokens (kinds and
-// texts).
+// texts) and each annotation still covers the same comment tokens.
 fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -> bool {
     let na = ta.kind.len();
     let nb = tb.kind.len();
@@ -4093,7 +4120,10 @@ fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -
         let e = tok_end(in ta, i);
         let s2 = tok_start(in tb, j);
         let e2 = tok_end(in tb, j);
-        if (e -% s) != (e2 -% s2) {
+        if (e -% s) != (e2 -% s2)
+            || tok_kind(in ta, i) == K_COMMENT
+                && proof_clause_lines(in a, s) != proof_clause_lines(in b, s2)
+        {
             return false;
         }
         for x in 0..(e -% s) {
@@ -5451,20 +5481,23 @@ pub fn format(
     max_depth: u64,
     max_work: u64,
 ) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
-    format_items(
-        in source,
+    let lim = Limits {
+        compact_items: true,
         max_input_bytes,
         max_output_bytes,
         max_tokens,
         max_doc_nodes,
         max_depth,
         max_work,
-        true,
-    )
+    };
+    // Stylus only changes layout. Check against the authored tokens, even
+    // when a use list is out of order or a list changes its line breaks.
+    let mut w = work_new(max_work);
+    format_work(in source.as_bytes(), in lim, inout w, false)
 }
 
-// The browser tour keeps single-expression declarations expanded so that
-// each body has its own editable line. All syntax and work limits still apply.
+// The browser tour additionally organizes imports and list punctuation.
+// It can keep each single-expression body on its own editable line.
 pub fn format_items(
     in source: Str,
     max_input_bytes: u64,
@@ -5581,9 +5614,11 @@ fn next_token(in t: Tokens, i: u64) -> u64 {
     }
 }
 
-// `format_with_proof_comments`: `format`, then the standalone `// @verify`
-// comments of its output wrapped to the same ribbon, in one call. Text the
-// comment pass cannot lex keeps the layout `format` gave it.
+// One pass wraps the annotated clauses. Changing the number of lines can
+// change the indentation of a function header, so allow a second wrap at
+// the resulting column. All code layouts share the same work allowance.
+const MAX_PROOF_REFLOWS: u64 = 2;
+
 pub fn format_with_proof_comments(
     in source: Str,
     max_input_bytes: u64,
@@ -5593,24 +5628,42 @@ pub fn format_with_proof_comments(
     max_depth: u64,
     max_work: u64,
 ) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
-    let formatted = format(
-        in source,
+    let mut lim = Limits {
+        compact_items: true,
         max_input_bytes,
         max_output_bytes,
         max_tokens,
         max_doc_nodes,
         max_depth,
         max_work,
-    );
-    let text = match String::from_utf8(in formatted.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return formatted,
     };
-    handle Fail[FmtFail] in {
-        format_comments(in text.as_str(), max_input_bytes, max_output_bytes)
-    } with {
-        return v => v,
-        raise(_e, _) => formatted,
+    let mut w = work_new(max_work);
+    let mut formatted = format_work(in source.as_bytes(), in lim, inout w, false);
+    lim.max_input_bytes = max_output_bytes;
+    let mut reflows = 0u64;
+    loop {
+        let text = match String::from_utf8(in formatted.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return formatted,
+        };
+        let candidate = handle Fail[FmtFail] in {
+            format_comments(in text.as_str(), max_output_bytes, max_output_bytes)
+        } with {
+            return v => Option::Some(v),
+            raise(_e, _) => Option::None,
+        };
+        let wrapped = match candidate {
+            Option::Some(v) => v,
+            Option::None => return formatted,
+        };
+        if same_source_bytes(in formatted.as_slice(), in wrapped.as_slice()) {
+            return wrapped;
+        }
+        if reflows == MAX_PROOF_REFLOWS {
+            fail(E_IDEMPOTENT);
+        }
+        reflows = reflows +% 1;
+        formatted = format_work(in wrapped.as_slice(), in lim, inout w, false);
     }
 }
 
@@ -6165,14 +6218,10 @@ fn same_source_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     }
 }
 
-// `format_with_work`: `format` charging `w`, which the recovery formatter
-// shares across its declarations. Unless `normalize` is false (a recovery
-// declaration, whose tokens the recovery check compares exactly), the source's
-// imports are normalized, then
-// it is laid out: a list's trailing comma follows whether the list breaks
-// (`list_commas`), which only the layout's own output shows, so the output's
-// layout is read for the commas it needs, and the source with them laid out
-// again until none is left.
+// Default and recovery formatting compare the authored tokens directly.
+// Only the tour's `format_items` opts into normalizing imports and commas.
+// A list's breaks determine its trailing comma, so that mode repeats the
+// layout until the breaks and commas agree.
 fn format_work(in src: Slice[u8], in lim: Limits, inout w: Work, normalize: bool) -> ChunkSeq[u8]
     eff [Fail[FmtFail]] {
     if src.len() > lim.max_input_bytes {
@@ -6710,16 +6759,13 @@ fn proof_format_limits() -> Limits {
 // `format_with_capture` with a capture: `format`, projecting the first
 // pass. A projection error comes back in the result; a formatter error is
 // raised.
-fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLimits) -> Verified
+fn capture(in src: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLimits) -> Verified
     eff [Fail[FmtFail]] {
-    if original.len() > lim.max_input_bytes {
+    if src.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
-    // The model describes the layout of the canonical source: `original` with
-    // its imports and trailing commas as `format_work` leaves them, which
-    // the formatter lays out as itself.
-    let canonical = format_work(in original, in lim, inout w, true);
-    let src = canonical.as_slice();
+    // Capture and compare the actual source, including every comment and
+    // every delimiter. No preparatory rewrite may change the proof input.
     let g = gate_once(in src, in lim, inout w);
     let first = once_tokens(in src, sink g.t, in lim, inout w, g.opaque);
     let opaque = first.opaque;
@@ -6749,15 +6795,7 @@ fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLi
             fail(E_IDEMPOTENT);
         }
     }
-    let mut changed = original.len() != output.len();
-    if !changed {
-        for i in 0..original.len() {
-            if byte(in original, i) != byte(in output.as_slice(), i) {
-                changed = true;
-                break;
-            }
-        }
-    }
+    let changed = !same_source_bytes(in src, in output.as_slice());
     // Pay for the source association before it runs.
     let assoc = ((src.len() *% 8) +% (lim.max_tokens *% SIZE_TOKEN))
         +% ((output.len() *% 2) +% (m.text_bytes *% 2));
@@ -7462,52 +7500,8 @@ fn recovery_check(
     let after = recovery_snapshot(in r#out, after_tokens.kind.len(), in after_lim, inout w);
     charge(inout w, cadd(before_tokens.kind.len(), after_tokens.kind.len()));
     charge(inout w, cadd(src.len(), r#out.len()));
-    // The same tokens apart from whitespace, spelled the same.
-    let mut i: u64 = 0;
-    let mut j: u64 = 0;
-    let na = before_tokens.kind.len();
-    let nb = after_tokens.kind.len();
-    loop {
-        loop {
-            if i >= na {
-                break;
-            }
-            let k = tok_kind(in before_tokens, i);
-            if k != K_WHITESPACE && k != K_EOF {
-                break;
-            }
-            i = i +% 1;
-        }
-        loop {
-            if j >= nb {
-                break;
-            }
-            let k = tok_kind(in after_tokens, j);
-            if k != K_WHITESPACE && k != K_EOF {
-                break;
-            }
-            j = j +% 1;
-        }
-        if i >= na && j >= nb {
-            break;
-        }
-        if i >= na || j >= nb {
-            fail(E_CONSERVATION);
-        }
-        if tok_kind(in before_tokens, i) != tok_kind(in after_tokens, j)
-            || !same_text(
-                in src,
-                tok_start(in before_tokens, i),
-                tok_end(in before_tokens, i),
-                in r#out,
-                tok_start(in after_tokens, j),
-                tok_end(in after_tokens, j),
-            )
-        {
-            fail(E_CONSERVATION);
-        }
-        i = i +% 1;
-        j = j +% 1;
+    if !same_pieces(in src, in before_tokens, in r#out, in after_tokens) {
+        fail(E_CONSERVATION);
     }
     if !inventory_equal(in src, in before, in r#out, in after, inout w) {
         fail(E_CONSERVATION);
@@ -7593,6 +7587,41 @@ pub fn recovery_formatted(in r: RecoveryFormat) -> u64 {
 }
 
 test {
+    fn test_proof_conservation_includes_the_extent_of_an_annotation() -> bool {
+        let original = "// @verify requires n > 1\r\n// @verify     && n < 8\r\n";
+        let aligned = "\t// @verify requires n > 1\r\n\t// @verify     && n < 8\r\n";
+        let detached = "    // @verify requires n > 1\r\n// @verify     && n < 8\r\n";
+        handle Fail[FmtFail] in {
+            let a = lex_hard(in original.as_bytes());
+            let b = lex_hard(in aligned.as_bytes());
+            let c = lex_hard(in detached.as_bytes());
+            same_pieces(in original.as_bytes(), in a, in aligned.as_bytes(), in b)
+                && !same_pieces(in original.as_bytes(), in a, in detached.as_bytes(), in c)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_proof_capture_projects_the_authored_source() -> bool {
+        let pl = proof_limits_default();
+        let lim = proof_format_limits();
+        let mut w = work_new(lim.max_work +% pl.max_work);
+        w.used = pl.max_work;
+        let src = "use @a/b::{z,y};\n// keep  this\nfn f()->u64{g(1,2,)}";
+        let v = handle Fail[FmtFail] in {
+            capture(in src.as_bytes(), in lim, inout w, in pl)
+        } with {
+            return v => v,
+            raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
+        };
+        let expected = "use @a/b::{z, y};\n// keep  this\nfn f() -> u64 { g(1, 2,) }\n";
+        v.fail.code == P_NONE
+            && v.changed
+            && v.model.comments == 1
+            && v.output.as_slice().eq(in expected.as_bytes())
+    }
+
     // The proof model lists a region's comments like any others.
     fn test_fmt_off_comments_stay_in_the_proof_model() -> bool {
         let pl = proof_limits_default();

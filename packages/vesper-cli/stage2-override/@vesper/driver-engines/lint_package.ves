@@ -30,9 +30,7 @@ use @vesper/driver-front::host::{
     dh_lint_compiler_input,
     dh_lint_expansion_matches,
     dh_lint_graph_check,
-    dh_lint_has_sugar,
     dh_lint_module_base,
-    dh_lint_needs_width_prelude,
     dh_lint_package_clean,
     dh_lint_root_declarations,
     dh_lint_root_expansion,
@@ -55,8 +53,6 @@ use @vesper/driver-front::load::{
     LintPackageSugarCatalog,
     SourceOverlay,
     copy_lint_package_sugar_catalog,
-    has_dev_catalog,
-    has_standard_catalog,
     is_lint_suite,
     lint_suite_paths,
     load_lint_package_sugar_catalog,
@@ -84,17 +80,14 @@ use @vesper/lint-engine::{
     collect_authority,
     compiler_lint_index,
     empty_layout,
-    exceeds_projection_limit,
     lens_candidate,
+    lens_package_surface,
     lint_compiler_plan_with_sugars,
     lint_engine_structure_ok,
     lint_indexed_module_rewrites,
     lint_indexed_module_with_sugars,
     lint_offset,
     lint_prepare_checked_graph_with_origin,
-    lint_prepare_mapped_policy,
-    lint_prepare_package_body_with_origin,
-    lint_prepare_package_policy,
     lint_prepare_package_policy_with_decline,
     lint_prepare_package_report_with_decline,
     lint_prepare_package_report_with_origin,
@@ -110,7 +103,7 @@ use @vesper/lint-engine::{
     replay_report,
     retain_operators,
 };
-use @vesper/lsp-session::{PackageSelection, package_actions};
+use @vesper/lsp-session::{DOCUMENT_BOUND_BYTES, PackageSelection, package_actions};
 use @vesper/stage2::loader::{lint_derived_source, lint_has_descriptors, standalone_lint_graph};
 use self::lint_transaction::PackageEdit;
 
@@ -399,7 +392,6 @@ pub fn lint_checked_report(
                 let mut buffers = saved;
                 buffers.authority_complete = authority_complete;
                 let planned = lint_buffered_plan(
-                    true,
                     in root,
                     in target,
                     windows,
@@ -408,7 +400,6 @@ pub fn lint_checked_report(
                     json,
                     in config,
                     in origin,
-                    true,
                     semver_safe,
                     known_permissions,
                     inout buffers,
@@ -490,16 +481,17 @@ pub fn lint_checked_report(
     }
 }
 
-// A standalone check cannot resolve imports in a tests/*.ves consumer.
-// Only accept a complete merged check and a unique, unchanged authored
-// module. Unknown graphs and expanded sources retain their diagnostics.
-pub fn clean_open_suite(
+// A standalone parser cannot resolve package imports or expand their
+// sugars. Retry a single open buffer, requiring the graph to include its
+// exact authored bytes and to pass the full check. No offsets are reused.
+pub fn clean_open_module(
     in root: Slice[u8],
     in path: Slice[u8],
     windows: bool,
     in source: Slice[u8],
 ) -> bool eff [Ffi[StdFs]] {
-    if !is_lint_suite(in root, in path, windows) {
+    let suite = is_lint_suite(in root, in path, windows);
+    if source.len() > DOCUMENT_BOUND_BYTES || (!suite && !lens_package_surface(in source)) {
         return false;
     }
     let canonical = handle Fail[IoError] in {
@@ -511,19 +503,43 @@ pub fn clean_open_suite(
     if !canonical.as_slice().eq(in path) {
         return false;
     }
+    let mark = stage2_heap_mark();
     let mut session = host_session_new();
-    match read_lint_overlay(inout session, in root, in "".as_bytes(), windows, in path, in source) {
+    let clean = match read_lint_overlay(
+        inout session,
+        in root,
+        in "".as_bytes(),
+        windows,
+        in path,
+        in source
+    ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
-            if session.assembled(in words.as_slice(), in bytes.as_slice()) != 0 {
-                return false;
-            }
-            let base = dh_lint_module_base(in session, in path, in source);
-            base.is_some() && dh_lint_package_clean(in session)
+            session.assembled(in words.as_slice(), in bytes.as_slice()) == 0
+                && dh_lint_expansion_matches(in session, in path, in source, in "".as_bytes())
+                && dh_lint_package_clean(in session)
         },
         _ => false,
+    };
+    stage2_heap_reset(mark);
+    // A suite is already checked as a test consumer. A module with test
+    // blocks needs a second pass because production erases those blocks.
+    if !clean || suite || !changed_test_items(in source, in "".as_bytes()) {
+        return clean;
     }
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    overlays.push(test_overlay(in path, in source));
+    let mut active = host_session_new();
+    assemble_tests(
+        inout active,
+        in root,
+        in "".as_bytes(),
+        windows,
+        in "".as_bytes(),
+        sink overlays
+    )
+        && dh_lint_expansion_matches(in active, in path, in source, in "".as_bytes())
 }
 
 // Each alternative starts from the same open document, including any
@@ -607,8 +623,9 @@ pub fn package_lens(
             in plan,
             i,
         ) {
+            let replay = stage2_heap_mark();
             let mut next = host_session_new();
-            match read_lint_overlay(
+            let checked = match read_lint_overlay(
                 inout next,
                 in root,
                 in target,
@@ -633,17 +650,20 @@ pub fn package_lens(
                         )
                             .unwrap_or(false)
                         && lint_candidate_formats(in candidate.as_slice(), MAX_SOURCE_BYTES)
-                        && prove_test_overlay(
-                            in root,
-                            in target,
-                            windows,
-                            in file.as_slice(),
-                            in selection.text.as_slice(),
-                            in candidate.as_slice(),
-                        )
                 },
                 _ => false,
-            }
+            };
+            // The independent test graph needs just the two source buffers.
+            stage2_heap_reset(replay);
+            checked
+                && prove_test_overlay(
+                    in root,
+                    in target,
+                    windows,
+                    in file.as_slice(),
+                    in selection.text.as_slice(),
+                    in candidate.as_slice(),
+                )
         } else {
             false
         };
@@ -675,11 +695,22 @@ fn lint_checked_module(
     native_regions: bool,
     inout decline_reason: ChunkSeq[u8],
 ) -> Option[PackageLintModule] eff [Ffi[StdFs]] {
+    let input = if info.include_sites.is_empty() {
+        source
+    } else {
+        info.included_text.as_slice()
+    };
     let base = match (
-        if info.include_sites.is_empty() {
-            dh_lint_module_base(in session, in file, in source)
+        if !info.sugar_map.is_empty() {
+            // The graph stores both the expanded module and its authored
+            // counterpart. Verify the selected file before using its map.
+            if dh_lint_expansion_matches(in session, in file, in input, in "".as_bytes()) {
+                Option::Some(info.base)
+            } else {
+                Option::None
+            }
         } else {
-            dh_lint_module_base(in session, in file, in info.included_text.as_slice())
+            dh_lint_module_base(in session, in file, in input)
         }
     ) {
         Option::Some(b) => b,
@@ -704,7 +735,21 @@ fn lint_checked_module(
     };
     let mut include_sites = ChunkSeq::new[u64]();
     include_sites.extend(in info.include_sites.as_slice());
-    Option::Some(PackageLintModule { text, ast, base, native_regions, include_sites })
+    let mut included_text = ChunkSeq::new[u8]();
+    if !info.sugar_map.is_empty() {
+        included_text.extend(in info.included_text.as_slice());
+    }
+    let mut sugar_map = ChunkSeq::new[u64]();
+    sugar_map.extend(in info.sugar_map.as_slice());
+    Option::Some(PackageLintModule {
+        text,
+        ast,
+        base,
+        native_regions,
+        include_sites,
+        included_text,
+        sugar_map,
+    })
 }
 
 pub const LINT_WORD_BYTES: u64 = 8;
@@ -855,7 +900,6 @@ fn read_lint_overlay(
 pub copy enum PackagePaths {
     LintPathsCompiler,
     LintPathsOrdinary,
-    LintPathsSugar,
     LintPathsInvalidGraph,
     LintPathsLoadFailed,
     LintPathsAssemblyFailed,
@@ -962,45 +1006,26 @@ pub fn lint_package_paths(
                         buffers.ordinary_result = Option::Some(LintGraphCheck::LintGraphClean);
                         return PackagePaths::LintPathsCompiler;
                     }
-                    // The ordinary graph does not carry generated integer
-                    // intrinsics, and read-only package reports use the
-                    // compiler loader for uniform module and sugar indexing.
                     let bridge = dh_has_vsys(in session);
-                    // The compiler path has no session to audit, so measure
-                    // the manifest's capabilities before giving this one up.
-                    if report
-                        && !dh_lint_needs_width_prelude(in ast)
-                        && (bridge || !exceeds_projection_limit(in ast))
-                    {
-                        buffers.authority_complete = collect_authority(
-                            in manifest,
-                            in ast,
-                            inout buffers.unused,
-                        );
-                    }
-                    if report
-                        || dh_lint_needs_width_prelude(in ast)
-                        || (!bridge && exceeds_projection_limit(in ast))
-                    {
+                    // Audit the checked effect closure before releasing
+                    // the session. Width intrinsics and function counts
+                    // do not change which host capabilities it mentions.
+                    complete = collect_authority(in manifest, in ast, inout buffers.unused);
+                    if report {
                         if bridge {
                             buffers.checked_sessions.push(sink session);
                         } else {
                             stage2_heap_reset(scratch);
                         }
+                        buffers.authority_complete = complete;
                         buffers.ordinary_result = Option::Some(LintGraphCheck::LintGraphClean);
                         return PackagePaths::LintPathsCompiler;
                     }
-                    complete = collect_authority(in manifest, in ast, inout buffers.unused);
                 }
-                if !suites.is_empty()
-                    || dh_lint_has_sugar(in session)
-                    || has_dev_catalog(in root, windows, in manifest)
-                    || has_standard_catalog(in root, windows)
-                {
-                    PackagePaths::LintPathsSugar
-                } else {
-                    PackagePaths::LintPathsOrdinary
-                }
+                // A directory repair needs the same checked module as a
+                // single file, even when the import catalog is empty. A
+                // sibling can pin a signature by using it as a value.
+                PackagePaths::LintPathsOrdinary
             }
         },
         GraphRead::GraphLoadFailed(message) | GraphRead::GraphManifestErrors(_, _, message) => {
@@ -1022,7 +1047,7 @@ pub fn lint_package_paths(
     } else {
         stage2_heap_reset(scratch);
     }
-    if result == PackagePaths::LintPathsOrdinary || result == PackagePaths::LintPathsSugar {
+    if result == PackagePaths::LintPathsOrdinary {
         buffers.authority_complete = complete;
         buffers.ordinary_result = Option::Some(LintGraphCheck::LintGraphClean);
     }
@@ -1031,7 +1056,9 @@ pub fn lint_package_paths(
 
 pub const BATCH_REPORT_BYTES: u64 = 4194304;
 const BATCH_EXPANSION_BYTES: u64 = 1048576;
-const MAX_FIX_ROUNDS: u64 = 8;
+// A round can discover just one inner fold or one dependent caller. Reserve
+// the same bounded walk for both and one final pass to confirm convergence.
+const MAX_FIX_ROUNDS: u64 = MAX_CALL_DEPTH +% 1;
 
 // Lower the target graph once with Stage 2, retaining module-local spans.
 // Only a fix request retains a span-independent replay witness. A report
@@ -1375,7 +1402,7 @@ pub fn standalone_compiler_report(
         in encoded.as_slice(),
         in table.as_slice(),
     );
-    let mut compiler = CompilerGraph {
+    let compiler = CompilerGraph {
         checked,
         operators,
         compiler_input: encoded,
@@ -1398,7 +1425,7 @@ pub fn standalone_compiler_report(
         in origin,
         in table.as_slice(),
         offset,
-        inout compiler,
+        in compiler,
         false,
         false,
         false,
@@ -1409,7 +1436,6 @@ pub fn standalone_compiler_report(
 
 fn resolve_compiler_module_sugars(
     in root: Slice[u8],
-    windows: bool,
     in path: Slice[u8],
     in source: Slice[u8],
     in sugar_catalog: ChunkSeq[LintPackageSugarCatalog],
@@ -1438,21 +1464,6 @@ fn resolve_compiler_module_sugars(
             return Option::Some(info);
         }
     }
-    if is_lint_suite(in root, in canonical.as_slice(), windows) {
-        let mut session = host_session_new();
-        let mut lint: Option[LintSugarGraph] = Option::None;
-        let _ = read_lint_graph(
-            inout session,
-            in root,
-            in "".as_bytes(),
-            windows,
-            in canonical.as_slice(),
-            in source,
-            0,
-            inout lint,
-        );
-        return lint;
-    }
     Option::None
 }
 
@@ -1466,7 +1477,7 @@ pub fn compiler_report(
     in origin: PolicyOrigin,
     in paths: Slice[u8],
     offset: u64,
-    inout buffers: CompilerGraph,
+    in buffers: CompilerGraph,
     fix: bool,
     semver_safe: bool,
     authority_complete: bool,
@@ -1504,12 +1515,10 @@ pub fn compiler_report(
     {
         match expand_includes_mapped(in root, in source, windows, true, inout sites) {
             IncludeText::IncludesExpanded(text) => {
-                let matched = !sites.is_empty()
-                    && buffers.compiler_input[start..end].eq(in text.as_slice());
-                if matched {
-                    expanded_include = text;
-                }
-                matched
+                // The compiler row may also contain expanded sugar.
+                // Pass the intermediate bytes so both maps are checked.
+                expanded_include = text;
+                !sites.is_empty()
             },
             _ => false,
         }
@@ -1520,19 +1529,12 @@ pub fn compiler_report(
         if included {
             resolve_compiler_module_sugars(
                 in root,
-                windows,
                 in path,
                 in expanded_include.as_slice(),
                 in buffers.sugar_catalog,
             )
         } else {
-            resolve_compiler_module_sugars(
-                in root,
-                windows,
-                in path,
-                in source,
-                in buffers.sugar_catalog,
-            )
+            resolve_compiler_module_sugars(in root, in path, in source, in buffers.sugar_catalog,)
         }
     } else {
         Option::None
@@ -1549,11 +1551,11 @@ pub fn compiler_report(
         if !included {
             sites.clear();
         }
-        let original = if exact || derived {
+        let original = if included {
+            expanded_include.as_slice()
+        } else if exact || derived {
             source
-        } else if !included
-            && @vesper/stage2::loader::lint_declaration_source(in source, in compiled)
-        {
+        } else if @vesper/stage2::loader::lint_declaration_source(in source, in compiled) {
             compiled
         } else {
             source[0..0]
@@ -1972,7 +1974,6 @@ fn retain_layout(
 // Copy the plan into already allocated storage before releasing the checker
 // scratch heap. The native allocator does not need the heap rewind.
 pub fn lint_buffered_plan(
-    has_sugar: bool,
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
@@ -1981,14 +1982,12 @@ pub fn lint_buffered_plan(
     json: bool,
     in config: Str,
     in origin: PolicyOrigin,
-    fix: bool,
     semver_safe: bool,
     known_permissions: bool,
     inout buffers: BatchBuffers,
 ) -> bool eff [Ffi[StdFs]] {
     buffers.fold_base.clear();
     if !lint_plan_round(
-        has_sugar,
         in root,
         in target,
         windows,
@@ -1997,7 +1996,6 @@ pub fn lint_buffered_plan(
         json,
         in config,
         in origin,
-        fix,
         semver_safe,
         false,
         inout buffers,
@@ -2007,7 +2005,7 @@ pub fn lint_buffered_plan(
     if json && buffers.report.is_empty() {
         return false;
     }
-    if !fix || buffers.candidate.is_empty() {
+    if buffers.candidate.is_empty() {
         return true;
     }
     // Do not build a sequence of overlay graphs for a replacement that
@@ -2029,14 +2027,7 @@ pub fn lint_buffered_plan(
     let mut next = batch_buffers();
     next.authority_complete = buffers.authority_complete;
     next.unused.extend(in buffers.unused.as_slice());
-    // A projection can expose one more caller per recheck. Allow the
-    // same depth as the standalone caller walk, plus the final replay.
-    let rounds = if buffers.narrowed {
-        MAX_CALL_DEPTH +% 1
-    } else {
-        MAX_FIX_ROUNDS
-    };
-    for _round in 1..rounds {
+    for _round in 1..MAX_FIX_ROUNDS {
         if !check_overlay(
             in root,
             in target,
@@ -2056,7 +2047,6 @@ pub fn lint_buffered_plan(
         current.clear();
         current.extend(in buffers.candidate.as_slice());
         if !lint_plan_round(
-            has_sugar,
             in root,
             in target,
             windows,
@@ -2065,7 +2055,6 @@ pub fn lint_buffered_plan(
             json,
             in config,
             in origin,
-            true,
             semver_safe,
             true,
             inout next,
@@ -2073,15 +2062,37 @@ pub fn lint_buffered_plan(
             buffers.error.extend(in next.error.as_slice());
             return false;
         }
-        if next.candidate.is_empty() || next.candidate.as_slice().eq(in current.as_slice()) {
-            buffers.denied = next.denied;
-            return !json || !buffers.report.is_empty();
+        // A clean package typecheck alone does not justify hiding a rule
+        // whose input became unavailable after a fold or a new import.
+        if next.partial && !buffers.partial {
+            buffers.error.extend(in OVERLAY_COVERAGE.as_bytes());
+            return false;
         }
-        buffers.report.clear();
-        buffers.report.extend(in next.report.as_slice());
-        let narrowed = buffers.narrowed || next.narrowed;
-        retain_layout(inout buffers, batch_layout(in next));
-        buffers.narrowed = narrowed;
+        if next.candidate.is_empty() || next.candidate.as_slice().eq(in current.as_slice()) {
+            // Only the first report has spans in the authored source. Later
+            // plans describe overlays, whose coordinates may shift after
+            // each import. Publish the original findings with the accumulated
+            // edit count and the final rechecked status.
+            let mut layout = batch_layout(in buffers);
+            let merged = replay_report(
+                in buffers.report.as_slice(),
+                inout layout,
+                in next.report.as_slice(),
+                batch_layout(in next),
+                json,
+            );
+            if merged.is_empty() || merged.len() > BATCH_REPORT_BYTES {
+                return false;
+            }
+            buffers.report.clear();
+            buffers.report.extend(in merged.as_slice());
+            retain_layout(inout buffers, layout);
+            buffers.partial = next.partial;
+            buffers.denied = next.denied;
+            return true;
+        }
+        buffers.edits = buffers.edits +% next.edits;
+        buffers.narrowed = buffers.narrowed || next.narrowed;
         buffers.candidate.clear();
         buffers.candidate.extend(in next.candidate.as_slice());
         buffers.expansion.clear();
@@ -2094,7 +2105,6 @@ pub fn lint_buffered_plan(
 }
 
 fn lint_plan_round(
-    has_sugar: bool,
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
@@ -2103,7 +2113,6 @@ fn lint_plan_round(
     json: bool,
     in config: Str,
     in origin: PolicyOrigin,
-    fix: bool,
     semver_safe: bool,
     overlay: bool,
     inout buffers.{
@@ -2121,8 +2130,7 @@ fn lint_plan_round(
         outcome,
         partial,
         report,
-        unused,
-        checked_sessions
+        unused
     }: BatchBuffers,
 ) -> bool eff [Ffi[StdFs]] {
     buffers.report.clear();
@@ -2142,7 +2150,6 @@ fn lint_plan_round(
     let scratch = stage2_heap_mark();
     let mut expanded = ChunkSeq::new[u8]();
     let ok = match lint_batch_file(
-        has_sugar,
         in root,
         in target,
         windows,
@@ -2151,12 +2158,10 @@ fn lint_plan_round(
         json,
         in config,
         in origin,
-        fix,
         semver_safe,
         overlay,
         buffers.authority_complete,
         in buffers.unused.as_slice(),
-        in buffers.checked_sessions.as_slice(),
         inout expanded,
     ) {
         Option::Some(run) => {
@@ -2182,263 +2187,7 @@ fn lint_plan_round(
             ReportLayout { findings, diagnostics, edits_at, edits_end, outcome, edits, narrowed },
         );
     }
-    // A sibling can use an imported function as a value, pinning its
-    // signature even when the defining file permits a narrower loan.
-    if ok && fix && narrowed && !has_sugar {
-        return lint_buffered_graph_body(
-            in root,
-            in target,
-            windows,
-            in path,
-            in source,
-            json,
-            in config,
-            in origin,
-            semver_safe,
-            false,
-            inout buffers,
-        );
-    }
-    if ok && has_sugar && fix {
-        if !buffers.candidate.is_empty() {
-            // Prefer authored typed edits while the module still has a
-            // contiguous source range. The next round rediscovers sugar
-            // against the checked overlay, including edited holes.
-            return lint_buffered_graph_body(
-                in root,
-                in target,
-                windows,
-                in path,
-                in source,
-                json,
-                in config,
-                in origin,
-                semver_safe,
-                true,
-                inout buffers,
-            );
-        }
-        // Ordinary repairs can run the lowerer twice. Reclaim the catalog
-        // graph and lint analysis before starting that independent plan.
-        let plain_scratch = stage2_heap_mark();
-        let generated = read_generated_ranges(in path, in source);
-        let run = lint_prepare_package_body_with_origin(
-            in source,
-            json,
-            in config,
-            in origin,
-            true,
-            semver_safe,
-            in generated.as_slice(),
-            native_regions_for_target(in target),
-            buffers.authority_complete,
-            in buffers.unused.as_slice(),
-        );
-        // An unchanged standalone pass has no import catalog. Keep the
-        // original graph advisories, including tied sugar alternatives.
-        if findings != 0
-            && run.layout.findings == 0
-            && !run.partial
-            && !run.declined
-            && !run.denied
-            && run.candidate.is_empty()
-            && run.error.as_bytes().is_empty()
-        {
-            stage2_heap_reset(plain_scratch);
-            return true;
-        }
-        let needs_graph = run.layout.narrowed || checked_analysis_required(in run);
-        let plain_partial = run.partial;
-        let plain_denied = run.denied;
-        findings = run.layout.findings;
-        diagnostics = run.layout.diagnostics;
-        edits_at = run.layout.edits_at;
-        edits_end = run.layout.edits_end;
-        outcome = run.layout.outcome;
-        edits = run.layout.edits;
-        narrowed = run.layout.narrowed;
-        let plain_ok = needs_graph || retain_batch_plan(in run, in "".as_bytes(), inout buffers);
-        stage2_heap_reset(plain_scratch);
-        if needs_graph {
-            return lint_buffered_graph_body(
-                in root,
-                in target,
-                windows,
-                in path,
-                in source,
-                json,
-                in config,
-                in origin,
-                semver_safe,
-                false,
-                inout buffers,
-            );
-        }
-        if plain_ok {
-            buffers.partial = plain_partial;
-            buffers.denied = plain_denied;
-            retain_layout(
-                inout buffers,
-                ReportLayout {
-                    findings,
-                    diagnostics,
-                    edits_at,
-                    edits_end,
-                    outcome,
-                    edits,
-                    narrowed,
-                },
-            );
-        }
-        return plain_ok;
-    }
     ok
-}
-
-fn lint_buffered_graph_body(
-    in root: Slice[u8],
-    in target: Slice[u8],
-    windows: bool,
-    in path: Slice[u8],
-    in source: Slice[u8],
-    json: bool,
-    in config: Str,
-    in origin: PolicyOrigin,
-    semver_safe: bool,
-    only_edit: bool,
-    inout buffers.{
-        candidate,
-        denied,
-        diagnostics,
-        edits,
-        edits_at,
-        edits_end,
-        error,
-        expansion,
-        findings,
-        narrowed,
-        outcome,
-        partial,
-        report,
-        authority_complete,
-        unused
-    }: BatchBuffers,
-) -> bool eff [Ffi[StdFs]] {
-    let mut replace = false;
-    let mut partial = false;
-    let mut denied = false;
-    let mut findings: u64 = 0;
-    let mut diagnostics: u64 = 0;
-    let mut edits_at: u64 = 0;
-    let mut edits_end: u64 = 0;
-    let mut outcome: u64 = 0;
-    let mut edits: u64 = 0;
-    let mut narrowed = false;
-    let scratch = stage2_heap_mark();
-    let retained = if let Option::Some(run) = lint_graph_body_plan(
-        in root,
-        in target,
-        windows,
-        in path,
-        in source,
-        json,
-        in config,
-        in origin,
-        semver_safe,
-        buffers.authority_complete,
-        in buffers.unused.as_slice(),
-    ) {
-        replace = !run.declined
-            && !(only_edit && run.error.as_bytes().is_empty() && run.candidate.is_empty());
-        partial = run.partial;
-        denied = run.denied;
-        findings = run.layout.findings;
-        diagnostics = run.layout.diagnostics;
-        edits_at = run.layout.edits_at;
-        edits_end = run.layout.edits_end;
-        outcome = run.layout.outcome;
-        edits = run.layout.edits;
-        narrowed = run.layout.narrowed;
-        !replace || retain_batch_plan(in run, in "".as_bytes(), inout buffers)
-    } else {
-        true
-    };
-    stage2_heap_reset(scratch);
-    if retained && replace {
-        buffers.partial = partial;
-        buffers.denied = denied;
-        retain_layout(
-            inout buffers,
-            ReportLayout { findings, diagnostics, edits_at, edits_end, outcome, edits, narrowed },
-        );
-    }
-    retained && (replace || !buffers.narrowed)
-}
-
-fn lint_graph_body_plan(
-    in root: Slice[u8],
-    in target: Slice[u8],
-    windows: bool,
-    in path: Slice[u8],
-    in source: Slice[u8],
-    json: bool,
-    in config: Str,
-    in origin: PolicyOrigin,
-    semver_safe: bool,
-    authority_complete: bool,
-    in unused_authority: Slice[u8],
-) -> Option[LintRun] eff [Ffi[StdFs]] {
-    let canonical = handle Fail[IoError] in {
-        Option::Some(canonicalize_path(in path))
-    } with {
-        raise(_e, _) => Option::None,
-    };
-    let file = canonical?;
-    let mut session = host_session_new();
-    let graph = read_lint_overlay(
-        inout session,
-        in root,
-        in target,
-        windows,
-        in file.as_slice(),
-        in source,
-    );
-    match graph {
-        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
-            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
-            dh_set_quiet(inout session);
-            if session.assembled(in words.as_slice(), in bytes.as_slice()) != 0 {
-                return Option::None;
-            }
-            let base = dh_lint_module_base(in session, in file.as_slice(), in source)?;
-            let text = dh_session_text(in session)?;
-            let ast = dh_session_ast(in session, in text.as_str())?;
-            let generated = read_generated_ranges(in path, in source);
-            Option::Some(lint_prepare_checked_graph_with_origin(
-                in source,
-                json,
-                in config,
-                in origin,
-                true,
-                semver_safe,
-                in generated.as_slice(),
-                in text.as_str(),
-                in ast,
-                base,
-                native_regions_for_target(in target),
-                authority_complete,
-                in unused_authority,
-            ))
-        },
-        GraphRead::GraphSourceLimit => Option::Some(lint_source_limit_run()),
-        _ => Option::None,
-    }
-}
-
-fn checked_analysis_required(in run: LintRun) -> bool {
-    run.error
-        .as_bytes()
-        .eq(in "autofix requires checked lint analysis; no changes were made".as_bytes())
 }
 
 // A field assignment would move the entire record above the caller's mark.
@@ -2471,7 +2220,6 @@ fn retain_batch_plan(
 }
 
 fn lint_batch_file(
-    has_sugar: bool,
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
@@ -2480,59 +2228,13 @@ fn lint_batch_file(
     json: bool,
     in config: Str,
     in origin: PolicyOrigin,
-    fix: bool,
     semver_safe: bool,
     overlay: bool,
     authority_complete: bool,
     in unused_authority: Slice[u8],
-    in checked_sessions: Slice[HostSession],
     inout expanded: ChunkSeq[u8],
 ) -> Option[LintRun] eff [Ffi[StdFs]] {
     let generated = read_generated_ranges(in path, in source);
-    if fix && !has_sugar {
-        let run = lint_prepare_package_body_with_origin(
-            in source,
-            json,
-            in config,
-            in origin,
-            fix,
-            semver_safe,
-            in generated.as_slice(),
-            native_regions_for_target(in target),
-            authority_complete,
-            in unused_authority,
-        );
-        if fix && checked_analysis_required(in run) {
-            return Option::Some(lint_prepare_mapped_policy(
-                in source,
-                json,
-                in config,
-                in origin,
-                false,
-                false,
-                in generated.as_slice(),
-            ));
-        }
-        return Option::Some(run);
-    }
-    if !fix {
-        return lint_checked_package(
-            in root,
-            in target,
-            windows,
-            in path,
-            in source,
-            json,
-            in config,
-            in origin,
-            false,
-            false,
-            !unused_authority.is_empty(),
-            false,
-            in checked_sessions,
-            inout expanded,
-        );
-    }
     let file = handle Fail[IoError] in {
         canonicalize_path(in path)
     } with {
@@ -2552,12 +2254,29 @@ fn lint_batch_file(
         MAX_SOURCE_BYTES,
         inout lint,
     ) {
-        GraphRead::GraphReadDone(_, _, _, _) => {},
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if session.assembled(in words.as_slice(), in bytes.as_slice()) != 0 {
+                return Option::None;
+            }
+        },
         GraphRead::GraphSourceLimit => return Option::Some(lint_source_limit_run()),
         _ => return Option::None,
     };
     if let Option::Some(info) = lint {
-        return Option::Some(lint_prepare_package_policy(
+        // Recheck imported names against this overlay. A standalone pass
+        // cannot resolve the caller's aliases or a changed sibling.
+        let mut module_decline = ChunkSeq::new[u8]();
+        let checked_module = lint_checked_module(
+            in session,
+            in file.as_slice(),
+            in source,
+            in info,
+            native_regions_for_target(in target),
+            inout module_decline,
+        );
+        return Option::Some(lint_prepare_package_policy_with_decline(
             in source,
             json,
             in config,
@@ -2567,9 +2286,10 @@ fn lint_batch_file(
             authority_complete,
             in unused_authority,
             in generated.as_slice(),
-            fix,
+            true,
             semver_safe,
-            in Option::None,
+            in checked_module,
+            in module_decline.as_slice(),
             inout expanded,
         ));
     }
@@ -2580,6 +2300,9 @@ fn lint_batch_file(
 // signatures. Diagnostics still address the first authored buffer.
 pub struct BatchReport {
     pub path: ChunkSeq[u8],
+    // Rechecking a caller must retain the policy and layout findings for
+    // that file, even when its whole report is replaced.
+    pub origin: PolicyOrigin,
     pub text: ChunkSeq[u8],
     pub layout: ReportLayout,
     pub denied: bool,
@@ -2602,7 +2325,7 @@ fn next_caller(
     start: u64,
     json: bool,
     in config: Str,
-    in origin: PolicyOrigin,
+    in reports: Slice[BatchReport],
     semver_safe: bool,
     in unused: Slice[u8],
     authority_complete: bool,
@@ -2644,21 +2367,25 @@ fn next_caller(
             if i == 0 {
                 authority.extend(in unused);
             }
-            let run = lint_prepare_checked_graph_with_origin(
-                in source.as_slice(),
-                json,
-                in config,
-                in origin,
-                true,
-                semver_safe,
-                in generated.as_slice(),
-                in text.as_str(),
-                in ast,
-                base,
-                native_regions_for_target(in target),
-                authority_complete,
-                in authority.as_slice(),
-            );
+            let run = if let Option::Some(report) = reports.try_get(i) {
+                lint_prepare_checked_graph_with_origin(
+                    in source.as_slice(),
+                    json,
+                    in config,
+                    in report.origin,
+                    true,
+                    semver_safe,
+                    in generated.as_slice(),
+                    in text.as_str(),
+                    in ast,
+                    base,
+                    native_regions_for_target(in target),
+                    authority_complete,
+                    in authority.as_slice(),
+                )
+            } else {
+                return Option::None;
+            };
             if run.declined || !run.error.as_bytes().is_empty() {
                 return Option::None;
             }
@@ -2688,7 +2415,6 @@ pub fn lint_follow_callers(
     inout reports: ChunkSeq[BatchReport],
     json: bool,
     in config: Str,
-    in origin: PolicyOrigin,
     semver_safe: bool,
     in unused: Slice[u8],
     authority_complete: bool,
@@ -2710,7 +2436,7 @@ pub fn lint_follow_callers(
                 start,
                 json,
                 in config,
-                in origin,
+                in reports.as_slice(),
                 semver_safe,
                 in unused,
                 authority_complete,
@@ -2791,10 +2517,11 @@ pub fn lint_recheck_batch(
     let mut session = host_session_new();
     let checked = checked_batch(inout session, in root, in target, windows, in edits.as_slice())
         && batch_matches(in root, windows, in session, in edits.as_slice())
-        && prove_batch_sugar(in root, in target, windows, in session, in edits.as_slice())
-        && prove_batch_tests(in root, in target, windows, in edits);
+        && prove_batch_sugar(in root, in target, windows, in session, in edits.as_slice());
     stage2_heap_reset(scratch);
-    checked
+    let verified = checked && prove_batch_tests(in root, in target, windows, in edits);
+    stage2_heap_reset(scratch);
+    verified
 }
 
 // Load and check the package with every pending candidate as an overlay.
@@ -3045,6 +2772,7 @@ fn prove_test_overlay(
 // references to static text until the scratch space has been released.
 const OVERLAY_ASSEMBLY: Str = "autofix candidate failed package assembly";
 const OVERLAY_CHECK: Str = "autofix candidate failed package recheck";
+const OVERLAY_COVERAGE: Str = "autofix candidate lost checked lint coverage";
 const OVERLAY_EXPANSION: Str = "autofix candidate expansion differs in the package graph";
 const OVERLAY_FOLD: Str = "autofix could not prove checked equivalence of the sugar fold";
 const OVERLAY_TESTS: Str = "autofix could not prove checked equivalence with tests enabled";
@@ -3092,17 +2820,6 @@ fn check_overlay(
                 )
             {
                 OVERLAY_FOLD
-            } else if !expected.is_empty()
-                && !prove_test_overlay(
-                    in root,
-                    in target,
-                    windows,
-                    in file,
-                    in original,
-                    in candidate,
-                )
-            {
-                OVERLAY_TESTS
             } else {
                 OVERLAY_OK
             }
@@ -3110,9 +2827,28 @@ fn check_overlay(
         GraphRead::GraphSourceLimit => SOURCE_LIMIT,
         _ => OVERLAY_GRAPH,
     };
+    // Neither production assembly is needed while checking the test bodies.
     stage2_heap_reset(scratch);
-    error.extend(in failure.as_bytes());
-    failure == OVERLAY_OK
+    if failure != OVERLAY_OK {
+        error.extend(in failure.as_bytes());
+        return false;
+    }
+    if expected.is_empty() {
+        return true;
+    }
+    let verified = prove_test_overlay(
+        in root,
+        in target,
+        windows,
+        in file,
+        in original,
+        in candidate
+    );
+    stage2_heap_reset(scratch);
+    if !verified {
+        error.extend(in OVERLAY_TESTS.as_bytes());
+    }
+    verified
 }
 
 // Replay the pre-fold module in the same package and target configuration.

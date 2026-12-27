@@ -211,6 +211,7 @@ use @vesper/check-diagnostics::pact_ast::{
     SELF_PARAM,
     SELF_TYPE,
     conformance_function_name,
+    impl_method_name,
 };
 use @vesper/check-diagnostics::telemetry::telemetry_rows;
 use @vesper/check-diagnostics::trace::{
@@ -1367,7 +1368,69 @@ pub fn lint_replay_world_with_target(
     };
     let mut replay = lint_world_from_typed(inout typed, native_regions, 0, inout code)?;
     replay.private_effects = private_replay_effects(in a, in replay);
+    replay.replay_names = replay_method_names(in a, inout replay.l);
     Option::Some(replay)
+}
+
+// Importing a package with bounded functions can cause Pact to elaborate a
+// previously plain conformance. Use the compiler's generated method key on
+// both sides, but only for a checked body at that declaration's exact span.
+// A similarly named inherent method must keep its own identity.
+fn replay_method_names(in a: Ast, inout l.{ast, ctx.names}: L) -> ChunkSeq[u32] {
+    let mut keys = ChunkSeq::new[u32]();
+    for id in a.m_items.as_slice() {
+        let Option::Some(item) = a.items.get(idx_from_raw[ItemNode](id)) else {
+            continue;
+        };
+        if item.kind != PACT_ITEM_CONF {
+            continue;
+        }
+        let Option::Some(conf) = a.confs.get(idx_from_raw[ConfNode](item.node)) else {
+            continue;
+        };
+        let head = type_at(in a, conf.self_ty);
+        if conf.model != none()
+            || list_len(in a, conf.generics) != 0
+            || head.kind != TYPE_NAMED
+            || list_len(in a, head.b) != 0
+        {
+            continue;
+        }
+        let Option::Some(tr) = a.trait_refs.get(idx_from_raw[TraitRefNode](conf.trait_ref)) else {
+            continue;
+        };
+        for i in 0..list_len(in a, conf.methods) {
+            let method = fn_node_at(in a, list_at(in a, conf.methods, i));
+            let plain = impl_method_name(in a, head.a, method.name);
+            let symbol = l.ctx.names.lookup(in plain.as_bytes());
+            let row = l.ast.fn_index(symbol);
+            if row == NONE64 || method.body == none() {
+                continue;
+            }
+            let f = l.ast.function(row);
+            if f.name != symbol || !f.has_body {
+                continue;
+            }
+            let body = l.ast.ex(f.body);
+            let source = expr_at(in a, method.body);
+            if body.s0 != widen_u64(source.start) || body.s1 != widen_u64(source.end) {
+                continue;
+            }
+            if let Option::Some(generated) = conformance_function_name(
+                in a,
+                conf,
+                tr.name,
+                method.name
+            ) {
+                if keys.is_empty() {
+                    keys.resize(l.ctx.names.len(), NONE32_WORD);
+                }
+                let key = l.ctx.names.intern(in generated.as_bytes());
+                let _ = keys.try_set(widen_u64(symbol), key);
+            }
+        }
+    }
+    keys
 }
 
 const EFFECT_DECLARATION_ITEM: u8 = 3;
@@ -1414,14 +1477,14 @@ fn lint_world_from_typed(
         return Option::None;
     }
     let l = lowered_world_from(inout t, false, false, after, native_regions, false, inout code)?;
-    Option::Some(
-        self::lint_input::indexed_world(
-            sink l,
-            0,
-            sink copy_seq(in t.ck.calls),
-            sink copy_seq(in t.ck.call_vars),
-        )
-    )
+    let mut world = self::lint_input::indexed_world(
+        sink l,
+        0,
+        sink copy_seq(in t.ck.calls),
+        sink copy_seq(in t.ck.call_vars),
+    );
+    self::lint_input::record_heap_growth(inout world, in t.ck);
+    Option::Some(world)
 }
 
 // What the editor tools read of a module the Vesper checker accepts
@@ -2894,6 +2957,33 @@ test {
         words.try_get(0) == Option::Some(PRODUCED) && words.try_get(1).unwrap_or(0) != 0
     }
 
+    // Package lint replays retain the first check's diagnostic coordinates
+    // while the compiler uses the same scratch space to check the repair.
+    fn test_graph_diagnostics_survive_checked_replay() -> bool {
+        let bad = "fn read() -> u64 { true }";
+        let original = lower_source(in bad).ast;
+        let rows = match checked_all_of(in bad, in original) {
+            CheckedFields::Fields(n, bytes) if n != 0 => bytes,
+            _ => return false,
+        };
+        let saved = copy_seq(in rows);
+        let good = "fn read() -> u64 { 1 }";
+        let repaired = lower_source(in good).ast;
+        let reason = match checked_complete_of(in good, in repaired) {
+            CheckedFields::Declined(why) => why,
+            _ => return false,
+        };
+        // Even a clean response carries the encoded diagnostic count.
+        let clean = match post_checks_of(in good, in repaired) {
+            CheckedFields::Fields(n, bytes) => n == 0 && bytes.len() == WORD_BYTES,
+            _ => false,
+        };
+        clean
+            && saved.len() > WORD_BYTES
+            && rows.as_slice().eq(in saved.as_slice())
+            && reason.as_slice().eq(in REASON_CLEAN.as_bytes())
+    }
+
     // A closure literal for a lent parameter borrows its captures `in`
     // (§4.2), so calling a captured lent callback twice only reads it.
     // A closure that owns an affine callback still consumes it per call.
@@ -3145,16 +3235,48 @@ fn lowered_post_checks(in source: Str, in lowered: Elaborated) -> CheckedFields 
     }
 }
 
+// A package lint pass can check the same graph again after each repair.
+// The caller owns the graph and needs only the diagnostic bytes or decline
+// reason. Keep that payload clear of both sides of the Stage 2 heap rewind.
+fn keep_check_bytes(base: u64, sink bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let top = stage2_heap_mark();
+    if top <= base {
+        return bytes;
+    }
+    let high = copy_seq(in bytes);
+    if (stage2_heap_mark() -% top) > (top -% base) {
+        // No room to copy back below the scratch copy. Keep ownership of
+        // the original payload and release just the scratch allocation.
+        stage2_heap_reset(top);
+        return bytes;
+    }
+    stage2_heap_reset(base);
+    copy_seq(in high)
+}
+
+fn retain_checked_fields(base: u64, sink fields: CheckedFields) -> CheckedFields {
+    if base == NO_HEAP_MARK {
+        return fields;
+    }
+    match fields {
+        CheckedFields::Fields(count, bytes) =>
+            CheckedFields::Fields(count, keep_check_bytes(base, sink bytes)),
+        CheckedFields::Declined(reason) =>
+            CheckedFields::Declined(keep_check_bytes(base, sink reason)),
+    }
+}
+
 // `post_checks_from_source` over the module `a` the caller lowered (a
 // package graph's merged module), `source` being the text its spans index.
 pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     // Rust's checks all read the module with each early-returning `?` on
     // `Option` rewritten to a match and return.
-    match option_try_module(in source, in a) {
-        Option::Some(rewritten) => return post_checks_ast(in source, in rewritten),
-        Option::None => {},
-    }
-    post_checks_ast(in source, in a)
+    let base = stage2_heap_mark();
+    let fields = match option_try_module(in source, in a) {
+        Option::Some(rewritten) => post_checks_ast(in source, in rewritten),
+        Option::None => post_checks_ast(in source, in a),
+    };
+    retain_checked_fields(base, sink fields)
 }
 
 // The post-checks over the module `a` as given (`post_checks_of` has rewritten
@@ -3669,6 +3791,7 @@ pub fn completed(in source: Str, sink deferred: DeferredFields) -> CheckedFields
 
 // `checked_complete` over the module `a` the caller lowered.
 pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
+    let base = stage2_heap_mark();
     let fields = match checked_fields_of_deferred(in source, in a) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
@@ -3676,7 +3799,8 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
         },
         DeferredFields::CleanModule(_) => post_declined(REASON_CLEAN),
     };
-    with_member_rows(in a, sink fields)
+    let complete = with_member_rows(in a, sink fields);
+    retain_checked_fields(base, sink complete)
 }
 
 const OUTPUT_READ_HEAD: Str = "cannot read write-only or uninitialized destination '";
@@ -3811,6 +3935,7 @@ pub fn checked_all_for_graph(
     in capped: Slice[u64],
     inout retry: bool,
 ) -> CheckedFields {
+    let base = stage2_heap_mark();
     let mut markers = ChunkSeq::new[u64]();
     let fields = graph_before_markers(
         in source,
@@ -3820,7 +3945,8 @@ pub fn checked_all_for_graph(
         inout markers,
         inout retry,
     );
-    with_marker_rows(sink fields, in markers)
+    let complete = with_marker_rows(sink fields, in markers);
+    retain_checked_fields(base, sink complete)
 }
 
 // A sugar may not strengthen a captured place's mode. Diagnose this

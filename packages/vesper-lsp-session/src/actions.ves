@@ -11,10 +11,16 @@
 // Never send mutually exclusive choices as source.fixAll.
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::interface_scalar_only;
+use @vesper/editor-guard::{editor_limits, lexical_trip};
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{k_handle, k_lower};
 use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
-use @vesper/lint-engine::{SugarImportFix, lexical_sugar_choices, lint_source};
+use @vesper/lint-engine::{
+    SugarImportFix,
+    lexical_sugar_choices,
+    lexical_sugar_source,
+    lint_source,
+};
 use @vesper/lsp::{NO_TOKEN, decoded};
 use @vesper/lsp-features::{
     SELECTION_ACCEPTED,
@@ -168,6 +174,27 @@ fn lint_clean(in text: Slice[u8]) -> bool {
 
 fn word_u32(in words: Slice[u64], at: u64) -> u32 {
     wrapping_u32(words.try_get(at).unwrap_or(0))
+}
+
+// Only the verdict comes from the expanded core program. Positions and
+// edits always refer to the original, versioned text. Never transfer a
+// diagnostic span from the expansion into the editor buffer.
+pub fn checked_lexical_sugar(in text: Slice[u8]) -> bool {
+    if text.len() > DOCUMENT_BOUND_BYTES {
+        return false;
+    }
+    let Option::Some(raw) = String::from_utf8(in text) else {
+        return false;
+    };
+    if lexical_trip(in raw.as_str(), editor_limits()) != 0 {
+        return false;
+    }
+    let Option::Some(expanded) = lexical_sugar_source(in text) else {
+        return false;
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    analyze(in expanded.as_str(), inout count, inout fields) == Standing::StChecked
 }
 
 // `textDocument/codeAction`.
@@ -412,9 +439,12 @@ pub fn code_action_result(
         }
         return Answer::AnsDeclined;
     }
-    let rejected = snapshot_error(in uri.as_slice(), in docs, found, inout result);
-    if rejected != Answer::AnsDeclined {
-        return rejected;
+    let lexical = checked_lexical_sugar(in text);
+    if !lexical {
+        let rejected = snapshot_error(in uri.as_slice(), in docs, found, inout result);
+        if rejected != Answer::AnsDeclined {
+            return rejected;
+        }
     }
     let source = match String::from_utf8(in text) {
         Option::Some(v) => v,
@@ -431,6 +461,11 @@ pub fn code_action_result(
             inout result,
         )
     {
+        return Answer::AnsResult;
+    }
+    if lexical {
+        result.clear();
+        result.extend(in NO_ACTIONS.as_bytes());
         return Answer::AnsResult;
     }
     if analyze(in source.as_str(), inout count, inout fields) != Standing::StChecked {
@@ -451,25 +486,49 @@ pub fn code_action_result(
 }
 
 test {
+    // Exercise the session request, including the snapshot gate that a
+    // direct call to the edit renderer would bypass.
+    fn lexical_request(in source: Str, inout result: ChunkSeq[u8]) -> u64 {
+        let uri = "file:///t.ves";
+        let mut docs = ChunkSeq::new[u8]();
+        self::lens::put_word(inout docs, 1);
+        self::lens::put_word(inout docs, uri.as_bytes().len());
+        docs.extend(in uri.as_bytes());
+        self::lens::put_word(inout docs, 17);
+        self::lens::put_word(inout docs, source.as_bytes().len());
+        docs.extend(in source.as_bytes());
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.ves\"},\"range\":{\"start\":{\"line\":3,\"character\":25},\"end\":{\"line\":3,\"character\":25}},\"context\":{\"only\":[\"quickfix\"],\"diagnostics\":[]}}}";
+        let mut record = ChunkSeq::new[u8]();
+        self::request::session_request(
+            in body.as_bytes(),
+            in docs.as_slice(),
+            SESSION_CODE_ACTIONS,
+            in "".as_bytes(),
+            in "".as_bytes(),
+            inout result,
+            inout record,
+        )
+    }
+
     fn test_tied_sugar_actions_keep_version_and_utf16_range() -> bool {
         let source = "sugar a: stmt { rule (a $c:expr $b:block) => { if $c $b } }\nsugar b: stmt { rule (b $c:expr $b:block) => { if $c $b } }\nfn ping() {}\n/*😀*/ fn f(ok: bool) { if (ok) { ping(); } }";
-        let mut positions = ChunkSeq::new[u64]();
-        positions.push(3);
-        positions.push(25);
-        positions.push(3);
-        positions.push(25);
         let mut result = ChunkSeq::new[u8]();
-        if !sugar_actions(
-            in source.as_bytes(),
-            in "file:///t.ves".as_bytes(),
-            17,
-            in positions.as_slice(),
-            inout result,
-        ) {
+        if lexical_request(in source, inout result) != Answer::AnsResult {
             return false;
         }
         let expected = "[{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":\"a ok { ping(); }\",\"range\":{\"end\":{\"character\":43,\"line\":3},\"start\":{\"character\":24,\"line\":3}}}],\"textDocument\":{\"uri\":\"file:///t.ves\",\"version\":17}}]},\"kind\":\"quickfix\",\"title\":\"Fold into a ok { ping(); }\"},{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":\"b ok { ping(); }\",\"range\":{\"end\":{\"character\":43,\"line\":3},\"start\":{\"character\":24,\"line\":3}}}],\"textDocument\":{\"uri\":\"file:///t.ves\",\"version\":17}}]},\"kind\":\"quickfix\",\"title\":\"Fold into b ok { ping(); }\"}]";
         result.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_lexical_actions_preserve_comments_and_unsafe_snapshots() -> bool {
+        let commented = "sugar a: stmt { rule (a $c:expr $b:block) => { if $c $b } }\n\nfn ping() {}\n/*😀*/ fn f(ok: bool) { if (ok) { /*keep*/ ping(); } }";
+        let invalid = "sugar a: stmt { rule (a $c:expr $b:block) => { if $c $b } }\n\nfn ping() {}\n/*😀*/ fn f(ok: bool) { if (ok) { missing(); } }";
+        let imported = "use @demo/pkg::ping;\nsugar a: stmt { rule (a $c:expr $b:block) => { if $c $b } }\n\n/*😀*/ fn f(ok: bool) { if (ok) { ping(); } }";
+        let mut result = ChunkSeq::new[u8]();
+        lexical_request(in commented, inout result) == Answer::AnsResult
+            && result.as_slice().eq(in NO_ACTIONS.as_bytes())
+            && !checked_lexical_sugar(in invalid.as_bytes())
+            && !checked_lexical_sugar(in imported.as_bytes())
     }
 
     fn test_lint_clean_declines_handler_token_not_comment() -> bool {
