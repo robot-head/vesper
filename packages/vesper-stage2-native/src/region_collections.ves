@@ -1,6 +1,6 @@
-//! A two-word header holds the length and entry stride. Each generation
-//! word immediately precedes its payload. One offset addresses both, so
-//! a loan uses exactly the same handle in an owning or a borrowed frame.
+//! A two-word header holds the length, stride and address of the entries.
+//! A subslice points into the same entries. Each generation word precedes
+//! its payload, so a loan uses the same handle in an owning or borrowed frame.
 
 use @vesper/check-data::util::{add, inc, return_vector, take_vector};
 use @vesper/native-backend::scalar::{
@@ -48,6 +48,7 @@ use self::region::{
     REGION_WORD_BYTES,
     RegionOp,
     box_payload,
+    makes_subslice,
 };
 use self::region_fault::{BOUND_MESSAGE, REGION_FAULT_STATUS, STDERR_FD};
 use self::region_timeline::{MAX_CHECKPOINTS, discardable_payload};
@@ -59,11 +60,15 @@ const EPOCH_STEP: u64 = 1 << DWORD_BITS;
 const ALIGNED_OFFSET_MASK: u64 = EPOCH_STEP - REGION_WORD_BYTES;
 const INDEXED: u64 = 1;
 const VACANT: u64 = 2;
+// A native region spans at most 1 GiB. Its entry count and byte stride
+// each fit in a half word, even at the largest supported capacity.
 const LENGTH: u64 = 0;
-const STRIDE: u64 = REGION_WORD_BYTES;
-const FIRST_ENTRY: u64 = STRIDE + REGION_WORD_BYTES;
+const STRIDE: u64 = REGION_WORD_BYTES / 2;
+const ENTRIES: u64 = REGION_WORD_BYTES;
+const FIRST_ENTRY: u64 = ENTRIES + REGION_WORD_BYTES;
 const PRODUCT_START: u64 = FIRST_ENTRY + REGION_WORD_BYTES;
 const INSERT_VALUE: u64 = 2;
+const SUBSLICE_LENGTH: u64 = 2;
 
 pub fn indexed_operation(op: u8) -> bool {
     op == RegionOp::Len
@@ -83,6 +88,9 @@ fn records(in low: L, inst: InstRow) -> u64 {
 }
 
 pub fn collection_bytes(in low: L, inst: InstRow) -> u64 {
+    if makes_subslice(in low, inst) {
+        return FIRST_ENTRY;
+    }
     let count = records(in low, inst);
     let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
     if cells == 0
@@ -142,6 +150,44 @@ pub fn table_base(base: u64, shared: bool, inout m: Function) -> u64 {
     }
 }
 
+fn collection_header(table: u64, length: u64, stride: u64, entries: u64, inout m: Function) {
+    m.store_addressed(table, length, ScalarKind::U32, LENGTH);
+    m.store_addressed(table, stride, ScalarKind::U32, STRIDE);
+    m.store_addressed(table, entries, ScalarKind::U64, ENTRIES);
+}
+
+// The offset is relative to the parent's first entry, even when that
+// parent is already a view. Check both operands before advancing the
+// cursor or computing a byte offset.
+fn view_entries(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) -> (u64, u64, u64) {
+    let source = arg(in low, inst, 0, in m);
+    let start_arg = arg(in low, inst, 1, in m);
+    let len_arg = arg(in low, inst, SUBSLICE_LENGTH, in m);
+    let parent = m.read(source, block);
+    let start = m.read(start_arg, block);
+    let len = m.read(len_arg, block);
+    if parent == NO_VALUE || start == NO_VALUE || len == NO_VALUE {
+        return (NO_VALUE, NO_VALUE, NO_VALUE);
+    }
+    let n = m.record(LOAD, parent, LENGTH, DWORD_BITS);
+    let outside = m.record(COMPARE, start, n, UNSIGNED_GREATER);
+    let left = m.record(SUB, n, start, QWORD_BITS);
+    let too_long = m.record(COMPARE, len, left, UNSIGNED_GREATER);
+    let bad = m.record(OR, outside, too_long, QWORD_BITS);
+    guard(bad, inout m, inout graph);
+    let step = m.record(LOAD, parent, STRIDE, DWORD_BITS);
+    let entries = m.record(LOAD, parent, ENTRIES, QWORD_BITS);
+    let delta = m.record(MUL, start, step, QWORD_BITS);
+    let first = m.record(ADD, entries, delta, QWORD_BITS);
+    (len, step, first)
+}
+
 pub fn collection_store(
     in low: L,
     inst: InstRow,
@@ -156,7 +202,16 @@ pub fn collection_store(
         return NO_VALUE;
     }
     let count = low.program.op(add(inst.a, CALL_COUNT));
-    let entries = records(in low, inst);
+    let view = makes_subslice(in low, inst);
+    let (len, step, data) = if view {
+        view_entries(in low, inst, block, inout m, inout graph)
+    } else {
+        (0, 0, 0)
+    };
+    if len == NO_VALUE {
+        return NO_VALUE;
+    }
+    let entries = if view { 0 } else { records(in low, inst) };
     let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
     let stride = inc(cells) *% REGION_WORD_BYTES;
     let before = advance_cursor(base, size, inc(entries), shared, inout m, inout graph);
@@ -170,10 +225,14 @@ pub fn collection_store(
     };
     let origin = table_base(base, shared, inout m);
     let table = m.record(ADD, origin, first, QWORD_BITS);
+    if view {
+        collection_header(table, len, step, data, inout m);
+        return table;
+    }
     let length = constant(count, inout m);
-    m.store_addressed(table, length, ScalarKind::U64, LENGTH);
-    let step = constant(stride, inout m);
-    m.store_addressed(table, step, ScalarKind::U64, STRIDE);
+    let width = constant(stride, inout m);
+    let start = offset(table, FIRST_ENTRY, inout m);
+    collection_header(table, length, width, start, inout m);
     let mut fields = take_vector[u64](inout m.work.words);
     for i in 0..entries {
         fields.clear();
@@ -204,17 +263,21 @@ pub fn collection_value(table: u64, inout m: Function) -> u64 {
     offset(table, PRODUCT_START, inout m)
 }
 
-// get/set on a copy collection select position zero. The table always
-// has a first entry, but removal can leave that entry vacant.
+// get/set on a copy collection select position zero. A view can be
+// empty, and removal can leave the first slot of an arena vacant.
 pub fn first_address(
     table: u64,
     base: u64,
     inout m: Function,
     inout graph.{imports, pending}: CallGraph,
 ) -> u64 {
-    let handle = m.record(LOAD, table, FIRST_ENTRY, QWORD_BITS);
-    let empty = masked(handle, VACANT, inout m);
     let zero = constant(0, inout m);
+    let length = m.record(LOAD, table, LENGTH, DWORD_BITS);
+    let past = m.record(COMPARE, length, zero, EQUAL);
+    guard(past, inout m, inout graph);
+    let first = m.record(LOAD, table, ENTRIES, QWORD_BITS);
+    let handle = m.record(LOAD, first, 0, QWORD_BITS);
+    let empty = masked(handle, VACANT, inout m);
     let absent = m.record(COMPARE, empty, zero, NOT_EQUAL);
     guard(absent, inout m, inout graph);
     payload_address(handle, base, inout m)
@@ -571,7 +634,7 @@ pub fn collection_access(
     if table == NO_VALUE {
         return NO_VALUE;
     }
-    let count = m.record(LOAD, table, LENGTH, QWORD_BITS);
+    let count = m.record(LOAD, table, LENGTH, DWORD_BITS);
     if op == RegionOp::Len {
         return count;
     }
@@ -580,8 +643,8 @@ pub fn collection_access(
     if operand == NO_VALUE {
         return NO_VALUE;
     }
-    let first = offset(table, FIRST_ENTRY, inout m);
-    let stride = m.record(LOAD, table, STRIDE, QWORD_BITS);
+    let first = m.record(LOAD, table, ENTRIES, QWORD_BITS);
+    let stride = m.record(LOAD, table, STRIDE, DWORD_BITS);
     let keyed = op == RegionOp::Lookup || op == RegionOp::Remove;
     let entry = if keyed {
         let address = generation_address(operand, base, inout m);

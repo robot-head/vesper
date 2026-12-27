@@ -53,7 +53,15 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{World, bounds_new, mode_of, narrow_element_bytes, vector_words};
+use @vesper/check-data::world::{
+    MAX_REGION_ALIGNMENT,
+    World,
+    bounds_new,
+    mode_of,
+    narrow_element_bytes,
+    region_sequence_layout,
+    vector_words,
+};
 use @vesper/check-layout::{FN_FIELD_WORDS, L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
@@ -80,13 +88,19 @@ use @vesper/place-ir::box_slots::{
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, RANGE_BODY_WORDS, Tag, Term};
 use @vesper/place-ir::region_calls::{
     INST_REGION_RUNTIME,
+    LANE_REGION_RECORD,
+    RESERVE_EXACT_OP,
     RegionCall,
+    RegionGrowth,
+    SEQ_REGION_GROW,
+    TRY_RESERVE_EXACT_OP,
     region_arity,
     region_call_kind,
 };
 use @vesper/place-ir::tiled::{
     NODE_TILED,
     TILED_RT_NAMES,
+    TILED_RT_REGION_OPEN,
     TILED_RT_TILE_COL_PTR,
     tiled_runtime_name,
 };
@@ -2556,6 +2570,37 @@ impl Gen {
             if !self.body_operand(in h, inc(at), inout ops) {
                 return false;
             }
+        }
+        if operation == RegionCall::Sequence {
+            let sequence = default_type(inout self.ctx.types, i.ty);
+            let k = self.ctx.world.k;
+            let descriptor = self.ctx.types.node(sequence);
+            if descriptor.kind != TyKind::Named
+                || descriptor.name != k.region_seq
+                || descriptor.n != 2
+            {
+                return false;
+            }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(sequence, 1));
+            let bytes = self.body_product_size(elem);
+            let (stride, alignment) = region_sequence_layout(
+                in self.ctx.types,
+                in self.ctx.names,
+                k,
+                elem,
+                bytes,
+            );
+            if (stride == 0 && !self.body_unit(elem) && self.body_lane(elem) != LANE_PRODUCT)
+                || alignment == 0
+                || alignment > MAX_REGION_ALIGNMENT
+            {
+                return false;
+            }
+            extra.push(widen_u64(operation));
+            extra.push(stride);
+            extra.push(alignment);
+            extra.push(self.body_product_size(sequence));
+            return true;
         }
         if operation == RegionCall::Mark
             || operation == RegionCall::Usage
@@ -9719,6 +9764,70 @@ impl Gen {
         }
     }
 
+    // Only the first three fields of a RegionSeq have the ChunkSeq header
+    // layout. Never send its backing store through heap reserve or free.
+    fn body_region_growth(
+        inout self,
+        in h: Header,
+        label: u32,
+        receiver: u32,
+        in ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        if ops.len() != 2 {
+            return false;
+        }
+        let mut kind: u64 = 0;
+        let mut stride: u64 = 0;
+        let growth: u32 = if label == self.ops.seq_push || label == self.ops.seq_extend {
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let (word_stride, _) = self.body_loaded_elem(receiver, true);
+            if !self.body_unit(elem) {
+                stride = self.body_stored_stride(receiver);
+                if stride == 0 && self.body_lane(elem) != LANE_PRODUCT {
+                    return false;
+                }
+            }
+            if label == self.ops.seq_push {
+                kind = if word_stride == 0 {
+                    PUSH_KIND_PRODUCT
+                } else {
+                    self.body_kind(elem)
+                };
+                RegionGrowth::Push
+            } else {
+                let source = default_type(
+                    inout self.ctx.types,
+                    n32(u64_at(in h.vty, u64_at(in ops, 1))),
+                );
+                let sn = self.ctx.types.node(source);
+                let k = self.ctx.world.k;
+                if sn.kind != TyKind::Named {
+                    return false;
+                }
+                if (sn.name == k.chunk_seq && sn.n == 1) || (sn.name == k.region_seq && sn.n == 2) {
+                    kind = 1;
+                } else if sn.name != k.slice || sn.n != 1 {
+                    return false;
+                }
+                RegionGrowth::Extend
+            }
+        } else if label == self.ops.seq_reserve {
+            RegionGrowth::Reserve
+        } else if self.ctx.names.spells(label, in RESERVE_EXACT_OP.as_bytes()) {
+            RegionGrowth::ReserveExact
+        } else if self.ctx.names.spells(label, in TRY_RESERVE_EXACT_OP.as_bytes()) {
+            RegionGrowth::TryReserveExact
+        } else {
+            return false;
+        };
+        extra.push(SEQ_REGION_GROW);
+        extra.push(widen_u64(growth));
+        extra.push(stride);
+        extra.push(kind);
+        true
+    }
+
     fn body_seq(
         inout self,
         in h: Header,
@@ -9762,9 +9871,40 @@ impl Gen {
             extra.push(stride);
             return true;
         }
-        let receiver = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
-        let node = self.ctx.types.node(receiver);
+        let owner = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let k = self.ctx.world.k;
+        let actual = self.ctx.types.node(owner);
+        let regional = actual.kind == TyKind::Named && actual.name == k.region_seq && actual.n == 2;
+        // Whole-place swap and replace move all six words. Other operations
+        // borrow the common header and use the ordinary sequence stride.
+        let receiver = if regional
+            && !self.ctx.names.spells(label, in SWAP_LABEL.as_bytes())
+            && !self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
+        {
+            let elem = self.ctx.types.arg(owner, 1);
+            let header = self.ctx.types.named1(k.chunk_seq, elem);
+            if label == self.ops.seq_push
+                || label == self.ops.seq_extend
+                || label == self.ops.seq_reserve
+                || self.ctx.names.spells(label, in RESERVE_EXACT_OP.as_bytes())
+                || self.ctx.names.spells(label, in TRY_RESERVE_EXACT_OP.as_bytes())
+            {
+                return self.body_region_growth(in h, label, header, in ops, inout extra);
+            }
+            if label == self.ops.seq_resize
+                || self.ctx.names.spells(label, in FINISH_LABEL.as_bytes())
+                || self.ctx.names.spells(label, in EXTEND_REVERSED_LABEL.as_bytes())
+                || self.ctx.names.spells(label, in EXTEND_LOWER_LABEL.as_bytes())
+                || self.ctx.names.spells(label, in EXTEND_WITHIN_LABEL.as_bytes())
+                || self.ctx.names.spells(label, in TRY_EXTEND_WITHIN_LABEL.as_bytes())
+            {
+                return false;
+            }
+            header
+        } else {
+            owner
+        };
+        let node = self.ctx.types.node(receiver);
         let text = node.kind == TyKind::Named
             && node.n == 0
             && (node.name == k.string || node.name == k.str_);
@@ -10043,7 +10183,7 @@ impl Gen {
                     SEQ_FUSED_TRY_GET
                 },
             ));
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             return true;
         }
         // An `Option` result kept as its tag and payload words (#2653).
@@ -10096,7 +10236,7 @@ impl Gen {
                 return false;
             }
             extra.push(SEQ_POP_MEMORY);
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(lane);
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
         }
@@ -10128,7 +10268,7 @@ impl Gen {
             }
             extra.push(SEQ_COPY_WITHIN);
             extra.push(if chunk { 1 } else { 0 });
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(if within_total { 1 } else { 0 });
             if within_total {
                 return true;
@@ -10169,7 +10309,7 @@ impl Gen {
             extra.push(SEQ_COPY_FROM);
             extra.push(if chunk { 1 } else { 0 });
             extra.push(if from_seq { 1 } else { 0 });
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(if copy_total { 1 } else { 0 });
             if copy_total {
                 return true;
@@ -10193,7 +10333,7 @@ impl Gen {
             }
             extra.push(SEQ_SWAP_ELEMENTS);
             extra.push(if chunk { 1 } else { 0 });
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             return self.body_raise(
                 in h,
                 ops_s.runtime_error,
@@ -10338,10 +10478,9 @@ impl Gen {
             }
             let mut stride = word_stride;
             let mut kind = self.body_kind(elem);
-            if stride == 0 && (try_set || hoisted) {
-                // A struct or enum element with nothing to drop: `try_set`
-                // (and a store `bounds_hoist` proved in bounds) copies its
-                // words (`seq_store_elem`), as `push` does.
+            if stride == 0 {
+                // A store of a plain product copies its words after the
+                // bounds check, just like the total try_set path.
                 if self.body_lane(elem) != LANE_PRODUCT || self.body_owns_memory(elem) {
                     return false;
                 }
@@ -10367,7 +10506,7 @@ impl Gen {
                     SEQ_SET
                 },
             ));
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(kind);
             if try_set || hoisted {
                 return true;
@@ -10565,7 +10704,7 @@ impl Gen {
             let (flags, ty) = self.body_elem_desc(elem, stride, lane);
             extra.push(SEQ_FILL);
             extra.push(if chunk { 1 } else { 0 });
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(flags);
             extra.push(ty);
             return true;
@@ -10583,7 +10722,7 @@ impl Gen {
             let (flags, ty) = self.body_elem_desc(elem, stride, lane);
             extra.push(SEQ_FILL_RANGE);
             extra.push(if chunk { 1 } else { 0 });
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(flags);
             extra.push(ty);
             extra.push(if fill_total { 1 } else { 0 });
@@ -10654,6 +10793,19 @@ impl Gen {
                     SEQ_EXTEND
                 }
             );
+            // A Slice[Unit] can be a length with no backing store.
+            // Supply the source kind and a resize plan for the heap tail.
+            if self.access_stride(receiver, stride) == 0 {
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+                extra.push(0);
+                extra.push(if from_seq { 1 } else { 0 });
+                extra.push(stride);
+                extra.push(flags);
+                extra.push(ty);
+                extra.push(l);
+                return self.body_receiver_steps(in h, i, l, inout extra);
+            }
             extra.push(stride);
             if reversed {
                 if word_stride == 0 {
@@ -10740,7 +10892,7 @@ impl Gen {
                 lane = LANE_PRODUCT;
             }
             extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(lane);
             if unchecked != 0 {
                 return true;
@@ -10787,7 +10939,7 @@ impl Gen {
                     },
                 ));
             }
-            extra.push(stride);
+            extra.push(self.access_stride(receiver, stride));
             extra.push(lane);
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
         }
@@ -11303,6 +11455,13 @@ impl Gen {
         self.body_stored_size(elem)
     }
 
+    // A Unit read, write or view checks an index but has no payload.
+    // This also holds for a Slice[Unit] lent by a RegionSeq.
+    fn access_stride(inout self, receiver: u32, stride: u64) -> u64 {
+        let elem = self.ctx.types.arg(receiver, 0);
+        if self.body_unit(elem) { 0 } else { stride }
+    }
+
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
         self.body_elem_lane(receiver, false)
     }
@@ -11480,7 +11639,7 @@ impl Gen {
             return false;
         }
         extra.push(form);
-        extra.push(stride);
+        extra.push(self.access_stride(receiver, stride));
         // The tags of `Option`'s variants (`Layout::variant`).
         let mark = self.layouts.mark();
         let d = default_type(inout self.ctx.types, i.ty);
@@ -14983,6 +15142,31 @@ impl Gen {
         self.body_no_trailer(f) || has_box_schedule(in self.program, self.fi)
     }
 
+    // An abort can bypass a normal region close. Mark the opening
+    // instruction's result in its own graph, including a handled body.
+    // No other copy or borrowed argument owns the allocation.
+    pub fn mark_region_registers(in self, in h: Header, f: FnRow, inout plan: ChunkSeq[u64]) {
+        let open = self.ctx.names.lookup(in tiled_runtime_name(TILED_RT_REGION_OPEN).as_bytes());
+        if open == NONE32 {
+            return;
+        }
+        let first = plan.len() -% h.vty.len();
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, ii));
+                if inst.op == Op::Tiled
+                    && self.program.pool_row(self.program.op(inst.a)).label == open
+                {
+                    let slot = self.body_value(in h, widen_u64(inst.dest));
+                    if slot != NONE64 {
+                        set(inout plan, add(first, slot), LANE_REGION_RECORD);
+                    }
+                }
+            }
+        }
+    }
+
     // Each block's parameters, then the lowering order and the blocks
     // sealed on the way; false for a parameter the plan does not carry.
     pub fn body_layout(in self, in h: Header, f: FnRow, inout graph_words: ChunkSeq[u64]) -> bool {
@@ -16128,6 +16312,7 @@ impl Gen {
             }
             graph_words.push(lane);
         }
+        self.mark_region_registers(in h, f, inout graph_words);
         if !self.body_layout_with(in h, f, in fn_layout, inout graph_words) {
             self.why = why_of(WHY_LAYOUT, 0);
             return;

@@ -505,6 +505,13 @@ pub copy struct Sq {
     cap: u64,
 }
 
+impl Sq {
+    // A RegionSeq[_, Unit] has a logical length and no seq_items range.
+    pub fn units(self) -> bool {
+        self.at == NONE64
+    }
+}
+
 // A slice: elements `start..start + len` of sequence `seq`.
 pub copy struct Sl {
     seq: u64,
@@ -3802,7 +3809,7 @@ fn render(in machine: M, value: Val, inout r#out: ChunkSeq[u8], items: bool, dep
                     put(inout r#out, "..");
                     break;
                 }
-                let element = val_at(in machine.seq_items, add(seq.at, i));
+                let element = seq_element(in machine, seq, i);
                 render(in machine, element, inout r#out, items, inc(depth));
             }
             r#out.push(93);
@@ -7601,13 +7608,24 @@ pub fn new_slice(inout machine.{slices}: M, view: Sl) -> Val {
     Val { tag: T_SLICE, payload: id, sym: 0 }
 }
 
+fn seq_element(in machine: M, seq: Sq, i: u64) -> Val {
+    if seq.units() {
+        return unit();
+    }
+    val_at(in machine.seq_items, add(seq.at, i))
+}
+
 // Element `i` of a view.
 pub fn item(in machine: M, view: Sl, i: u64) -> Val {
-    val_at(in machine.seq_items, add(add(sq_at(in machine, view.seq).at, view.start), i))
+    seq_element(in machine, sq_at(in machine, view.seq), add(view.start, i))
 }
 
 pub fn set_item(inout machine: M, view: Sl, i: u64, value: Val) {
-    let at = add(add(sq_at(in machine, view.seq).at, view.start), i);
+    let seq = sq_at(in machine, view.seq);
+    if seq.units() {
+        return;
+    }
+    let at = add(add(seq.at, view.start), i);
     let ok = machine.seq_items.try_set(at, value);
     let mut bi = machine.arr_backs.len();
     while bi != 0 {
@@ -7640,7 +7658,7 @@ pub fn set_item(inout machine: M, view: Sl, i: u64, value: Val) {
 pub fn grow(inout machine: M, id: u64, extra: u64) {
     let sq = sq_at(in machine, id);
     let need = add(sq.len, extra);
-    if need <= sq.cap {
+    if sq.units() || need <= sq.cap {
         return;
     }
     let mut cap = sq.cap *% 2;
@@ -7661,7 +7679,9 @@ pub fn grow(inout machine: M, id: u64, extra: u64) {
 pub fn push_item(inout machine: M, id: u64, value: Val) {
     grow(inout machine, id, 1);
     let sq = sq_at(in machine, id);
-    let ok = machine.seq_items.try_set(add(sq.at, sq.len), value);
+    if !sq.units() {
+        let ok = machine.seq_items.try_set(add(sq.at, sq.len), value);
+    }
     let set = machine.seqs
         .try_set(id, Sq { at: sq.at, len: inc(sq.len), cap: sq.cap, buffer: sq.buffer });
 }
@@ -8124,7 +8144,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         if machine.failed || sq.len == 0 {
             return option_val(inout machine, false, unit());
         }
-        let value = val_at(in machine.seq_items, add(sq.at, sq.len -% 1));
+        let value = seq_element(in machine, sq, sq.len -% 1);
         set_len(inout machine, id, sq.len -% 1);
         return option_val(inout machine, true, value);
     }
@@ -8197,6 +8217,11 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
         let view = seq_view(inout machine, arg1);
         let id = seq_id(inout machine, arg0);
         if machine.failed || !reserve_region(inout machine, id, view.len, false, false) {
+            return unit();
+        }
+        let dst = sq_at(in machine, id);
+        if dst.units() {
+            set_len(inout machine, id, add(dst.len, view.len));
             return unit();
         }
         // Copy out first: the source may be a view of the same sequence.
@@ -8332,6 +8357,9 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
     }
     if code == SQ_FILL {
         let view = seq_view(inout machine, arg0);
+        if sq_at(in machine, view.seq).units() {
+            return unit();
+        }
         for i in 0..view.len {
             set_item(inout machine, view, i, arg1);
         }
@@ -8351,6 +8379,9 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
             }
             oob = true;
             return unit();
+        }
+        if sq_at(in machine, view.seq).units() || sq_at(in machine, src.seq).units() {
+            return if total { bool_val(true) } else { unit() };
         }
         let mut items: ChunkSeq[Val] = ChunkSeq::new[Val]();
         for i in 0..src.len {

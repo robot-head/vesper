@@ -58,9 +58,11 @@ cover the values read and the operations that follow; they do not inspect
 hidden metadata or prove every allocator failure path. The matrix exercises
 the standalone Wasm backend only.
 
-The native compiler accepts only the region-sequence layouts and control flow
-it can lower. For example, repeated construction needs a local receiver whose
-uses cannot carry the descriptor across a loop edge.
+The native module backend passes a region sequence as a descriptor. Moves,
+returns and swaps transfer the descriptor, including the link to its
+region. Views use the initialized length. A view of `Unit` has bounds but
+no payload bytes. The hosted region backend checks its own restrictions
+on live descriptors across loop edges.
 
 ## Programs
 

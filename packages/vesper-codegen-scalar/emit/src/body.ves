@@ -9,7 +9,13 @@ use @vesper/codegen-control-emit::{
 };
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
-use @vesper/codegen-numeric::region_ops::region_emit_call;
+use @vesper/codegen-numeric::region_ops::{
+    RegionFunction,
+    region_emit_call,
+    region_function,
+    region_sequence_new,
+    region_sequence_reserve,
+};
 use @vesper/codegen-numeric::regions::define_region_runtime;
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
@@ -248,8 +254,14 @@ use @vesper/ffi-emit::{
     restore_u32_wire,
 };
 use @vesper/place-ir::box_slots::{BOX_DESTINATION, INST_BOX_JOIN, RUNTIME_CALLER};
-use @vesper/place-ir::region_calls::{INST_REGION_RUNTIME, RegionCall};
-use @vesper/place-ir::tiled::{NODE_TILED, tiled_runtime_name};
+use @vesper/place-ir::region_calls::{
+    INST_REGION_RUNTIME,
+    LANE_REGION_RECORD,
+    RegionCall,
+    RegionGrowth,
+    SEQ_REGION_GROW,
+};
+use @vesper/place-ir::tiled::{NODE_TILED, TILED_RT_REGION_CLOSE, tiled_runtime_name};
 use self::memory::{MemoryAccess, emit_memory_access, memory_access};
 use super::{
     BODY_ERROR,
@@ -941,6 +953,10 @@ const VTABLE_WORDS_SHIFT: u64 = 48;
 // A raise a handler in scope takes: the handler's depth above this base
 // (@vesper/codegen-scalar's `handlers.ves`).
 const HANDLER_BASE: u64 = 4294967296;
+// Drop entries below this are local indices. A region entry encodes
+// the u32 builder variable of an open record, scoped by the same handler
+// bases as the other owned values.
+const REGION_DROP_BASE: u64 = 4294967296;
 // A local's kind word: its kind below `KIND_MASK`; a nested local the
 // optimize path keeps in a register; a function's local a handler names,
 // which keeps its slot on the optimize path too.
@@ -3130,7 +3146,7 @@ impl Body {
         let var = at32(in self.locals.as_slice(), local);
         for k in 0..self.drops.len() {
             let slot = at64(in self.drops.as_slice(), k);
-            if at32(in self.fn_locals.as_slice(), slot) == var {
+            if slot < REGION_DROP_BASE && at32(in self.fn_locals.as_slice(), slot) == var {
                 return slot;
             }
         }
@@ -4024,7 +4040,21 @@ impl Body {
     fn drop_from(inout self, inout b: Builder, inout m: Module, from: u64) {
         for k in from..self.drops.len() {
             let done = self.unless_resumed(inout b, FRAME_DROPS, k);
-            self.drop_free(inout b, inout m, at64(in self.drops.as_slice(), k));
+            let entry = at64(in self.drops.as_slice(), k);
+            if entry >= REGION_DROP_BASE {
+                // The runtime accepts zero on paths that skipped the open
+                // or reached the normal close before this exit.
+                let var = Var { id: wrapping_u32(entry -% REGION_DROP_BASE) };
+                let record = use_var(inout b, var);
+                let close = region_function(inout m, RegionFunction::Close);
+                let reference = m.import_function(inout b, close);
+                let args = vals1(record);
+                let _ = ins_call(inout b, reference, in args.as_slice());
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                def_var(inout b, var, zero);
+            } else {
+                self.drop_free(inout b, inout m, entry);
+            }
             self.close_unless(inout b, done);
         }
     }
@@ -7131,6 +7161,9 @@ impl Body {
             let gv = import_data(inout b, in m, id);
             return ins_symbol_value(inout b, ty_i64(), gv);
         }
+        if form == SEQ_REGION_GROW {
+            return self.grow_region_sequence(inout b, inout m, inout w, x, y);
+        }
         if form == SEQ_PUSH {
             return self.seq_push(inout b, inout m, inout w, x, y);
         }
@@ -7377,6 +7410,9 @@ impl Body {
             let stride = w.next();
             let flags = w.next();
             let ty = w.next();
+            if stride == 0 {
+                return ins_iconst(inout b, ty_i64(), 0);
+            }
             let (handle, start, len) = if chunk {
                 self.chunk_view(inout b, x)
             } else {
@@ -7420,6 +7456,9 @@ impl Body {
                 let ordered = ins_icmp(inout b, cc_ule(), y, z);
                 let inside = ins_icmp(inout b, cc_ule(), z, len);
                 let valid = ins_band(inout b, ordered, inside);
+                if stride == 0 {
+                    return ins_uextend(inout b, ty_i64(), valid);
+                }
                 let yes = create_block(inout b);
                 let done = create_block(inout b);
                 ins_brif0(inout b, valid, yes, done);
@@ -7442,6 +7481,9 @@ impl Body {
                 ins_jump(inout b, done, in none.as_slice());
                 switch_to_block(inout b, done);
                 return ins_uextend(inout b, ty_i64(), valid);
+            }
+            if stride == 0 {
+                return ins_iconst(inout b, ty_i64(), 0);
             }
             let from = ins_iadd(inout b, start, y);
             let count = ins_isub(inout b, z, y);
@@ -8332,6 +8374,80 @@ impl Body {
         ins_uextend(inout b, ty_i64(), valid)
     }
 
+    // The descriptor address never changes. Reserve checks all budgets
+    // before publishing a new data pointer, then the normal push or extend
+    // tail writes the initialized prefix and publishes the length.
+    fn grow_region_sequence(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        desc: Value,
+        argument: Value,
+    ) -> Value {
+        let operation = wrapping_u32(w.next());
+        let stride = w.next();
+        let kind = w.next();
+        let backend = module_kind(in m);
+        if backend == module_jit()
+            || backend == module_freestanding()
+            || !define_region_runtime(inout m)
+        {
+            return Value { id: invalid() };
+        }
+        let extend = operation == RegionGrowth::Extend;
+        let push = operation == RegionGrowth::Push;
+        let source = if extend {
+            if kind != 0 {
+                self.chunk_view(inout b, argument)
+            } else {
+                self.seq_view(inout b, argument)
+            }
+        } else {
+            (desc, desc, desc)
+        };
+        let additional = if push {
+            ins_iconst(inout b, ty_i64(), 1)
+        } else if extend {
+            let (_, _, len) = source;
+            len
+        } else {
+            argument
+        };
+        let fallible = operation == RegionGrowth::TryReserveExact;
+        let exact = fallible || operation == RegionGrowth::ReserveExact;
+        let ok = region_sequence_reserve(inout b, inout m, desc, additional, exact, fallible);
+        if fallible {
+            return ok;
+        }
+        if push || extend {
+            let len = self.seq_word(inout b, desc, HEADER_LEN);
+            let to = ins_iadd(inout b, len, additional);
+            if stride == 0 {
+                ins_store(inout b, PLAIN, to, desc, HEADER_LEN);
+            } else if push {
+                self.push_tail(inout b, desc, len, to, argument, stride, kind);
+            } else {
+                self.tail(
+                    inout b,
+                    in m,
+                    desc,
+                    Tail {
+                        form: TAIL_EXTEND,
+                        len,
+                        to,
+                        value: argument,
+                        stride,
+                        kind: 0,
+                        desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+                        source,
+                    },
+                );
+            }
+        }
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
     // A sequence's `push` of `y` (`seq_op`, `seq_reserve_then`): the
     // element stored at the end on the fast path; on the cold path the
     // handle grown (`vesper_seq_grow`), written back to the receiver's
@@ -8831,6 +8947,9 @@ impl Body {
         n: Value,
         stride: u64,
     ) {
+        if stride == 0 {
+            return;
+        }
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let src = self.seq_elem_addr(inout b, h, start, lo, stride);
         let bytes = ins_imul_imm(inout b, n, wrapping_i64(stride));
@@ -8851,6 +8970,9 @@ impl Body {
         n: Value,
         stride: u64,
     ) {
+        if stride == 0 {
+            return;
+        }
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let z = ins_iconst(inout b, ty_i64(), 0);
         let src = self.seq_elem_addr(inout b, sh, sstart, z, stride);
@@ -8900,6 +9022,19 @@ impl Body {
         reversed: bool,
     ) -> Value {
         let stride = w.next();
+        if stride == 0 {
+            // Extending by Unit reads only the source length. A heap
+            // sequence still initializes its own slots, in either order.
+            let (_, _, count) = if w.next() != 0 {
+                self.chunk_view(inout b, y)
+            } else {
+                self.seq_view(inout b, y)
+            };
+            let len = self.seq_word(inout b, x, HEADER_LEN);
+            let needed = ins_iadd(inout b, len, count);
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            return self.seq_resize(inout b, inout m, inout w, x, needed, zero);
+        }
         let desc = if reversed {
             let flags = w.next();
             let ty = w.next();
@@ -9015,6 +9150,9 @@ impl Body {
         let tag = w.next();
         if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
             return Value { id: invalid() };
+        }
+        if stride == 0 {
+            return ins_iconst(inout b, ty_i64(), 0);
         }
         let at_i = self.seq_elem_addr(inout b, h, start, i, stride);
         let at_j = self.seq_elem_addr(inout b, h, start, j, stride);
@@ -9292,6 +9430,15 @@ impl Body {
         i: Value,
         stride: u64,
     ) -> Value {
+        if stride == 0 {
+            // Even a fused element view can lend this value. Supply a
+            // local Unit word without loading a null region data pointer.
+            let slot = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
+            let ptr = ins_stack_addr(inout b, ty_i64(), slot, 0);
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            ins_store(inout b, PLAIN, zero, ptr, 0);
+            return ptr;
+        }
         let data = self.seq_word(inout b, handle, HEADER_DATA);
         if self.is_invariant(handle) {
             let first = ins_imul_imm(inout b, start, wrapping_i64(stride));
@@ -11665,6 +11812,11 @@ impl Body {
             if is_invalid(result) {
                 return false;
             }
+            if function == TILED_RT_REGION_CLOSE {
+                let owner = at64(in ops.as_slice(), 0);
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                def_var(inout b, var_at(in self.registers, owner), zero);
+            }
             if lane > READ_VECTOR_COPY {
                 // Snapshot the column before the next push can move it.
                 vector_copy(inout b, result, lane -% READ_VECTOR_COPY)
@@ -11673,9 +11825,6 @@ impl Body {
             }
         } else if kind == INST_REGION_RUNTIME {
             let operation = wrapping_u32(w.next());
-            let lane = w.next();
-            let size = w.next();
-            let value_kind = w.next();
             let backend = module_kind(in m);
             if backend == module_jit()
                 || backend == module_freestanding()
@@ -11684,38 +11833,51 @@ impl Body {
                 return false;
             }
             let record = self.value(at64(in ops.as_slice(), 0));
-            let mut first = if ops.len() > 1 {
-                self.value(at64(in ops.as_slice(), 1))
-            } else {
-                record
-            };
-            let mut second = if ops.len() > 2 {
-                self.value(at64(in ops.as_slice(), 2))
-            } else {
-                record
-            };
-            if lane != LANE_I128 && lane != LANE_PRODUCT {
-                if operation == RegionCall::Allocate {
-                    first = runtime_word(inout b, first);
-                } else if operation == RegionCall::WriteSlot {
-                    second = runtime_word(inout b, second);
+            if operation == RegionCall::Sequence {
+                let stride = wrapping_u32(w.next());
+                let alignment = wrapping_u32(w.next());
+                let size = wrapping_u32(w.next());
+                match region_sequence_new(inout b, in m, record, size, stride, alignment) {
+                    Option::Some(descriptor) => descriptor,
+                    Option::None => return false,
                 }
-            }
-            let answer = region_emit_call(
-                inout b,
-                inout m,
-                operation,
-                record,
-                first,
-                second,
-                size,
-                lane == LANE_PRODUCT,
-                lane_type(lane).code,
-            );
-            if operation == RegionCall::ReadSlot || operation == RegionCall::TakeSlot {
-                body_coerce(inout b, answer, value_kind, self.optimize)
             } else {
-                answer
+                let lane = w.next();
+                let size = w.next();
+                let value_kind = w.next();
+                let mut first = if ops.len() > 1 {
+                    self.value(at64(in ops.as_slice(), 1))
+                } else {
+                    record
+                };
+                let mut second = if ops.len() > 2 {
+                    self.value(at64(in ops.as_slice(), 2))
+                } else {
+                    record
+                };
+                if lane != LANE_I128 && lane != LANE_PRODUCT {
+                    if operation == RegionCall::Allocate {
+                        first = runtime_word(inout b, first);
+                    } else if operation == RegionCall::WriteSlot {
+                        second = runtime_word(inout b, second);
+                    }
+                }
+                let answer = region_emit_call(
+                    inout b,
+                    inout m,
+                    operation,
+                    record,
+                    first,
+                    second,
+                    size,
+                    lane == LANE_PRODUCT,
+                    lane_type(lane).code,
+                );
+                if operation == RegionCall::ReadSlot || operation == RegionCall::TakeSlot {
+                    body_coerce(inout b, answer, value_kind, self.optimize)
+                } else {
+                    answer
+                }
             }
         } else if kind == INST_REGION_BOX {
             let _lane = w.next();
@@ -12283,17 +12445,29 @@ impl Body {
     }
 
     fn declare_registers(
-        inout self.{optimize, params, refresh_all, registers, values},
+        inout self.{drops, optimize, params, refresh_all, registers, values},
         inout b.{raw}: Builder,
         inout w: Words,
     ) -> (u64, u64) {
         let nv = w.next();
         let lanes = w.at;
+        let mut owned = false;
         for k in 0..nv {
             let lane = w.next();
+            owned = owned || lane == LANE_REGION_RECORD;
             self.registers.push(zeroed(inout b, lane));
             self.params.push(invalid());
             self.values.push(invalid());
+        }
+        if owned {
+            // Inner records close before their enclosing records.
+            for i in 0..nv {
+                let k = nv -% i -% 1;
+                if w.arg(lanes +% k) == LANE_REGION_RECORD {
+                    let var = var_at(in self.registers, k);
+                    self.drops.push(REGION_DROP_BASE +% widen_u64(var.id));
+                }
+            }
         }
         self.refresh_all = !self.optimize && nv <= FULL_REFRESH_VALUES;
         (nv, lanes)
