@@ -1,0 +1,145 @@
+//! Handlers whose result is a generic enum built inside them: each
+//! constructor names one type argument, and the handler's clauses together
+//! name both. The exit status is the number of the first case that fails,
+//! or 0.
+
+use @vesper-std/core::txn::transact;
+use @vesper-std/sugar::errdefer;
+
+copy struct Config {
+    rate: u64,
+}
+
+const START_RATE: u64 = 1;
+const NEW_RATE: u64 = 50;
+// The largest step that does not fail.
+const LIMIT: u64 = 5;
+const PASSES: u64 = 3;
+const FAILS: u64 = 9;
+const PASSED: u64 = 7;
+
+const VALUE_CASE: i32 = 1;
+const ERROR_CASE: i32 = 2;
+const WRAPPING_CASE: i32 = 3;
+const ALWAYS_RAISES_CASE: i32 = 4;
+const COMMIT_CASE: i32 = 5;
+const ROLLBACK_CASE: i32 = 6;
+const CLEANUP_CASE: i32 = 7;
+const NO_CLEANUP_CASE: i32 = 8;
+
+fn step(n: u64) eff [Fail[u64]] {
+    if n > LIMIT {
+        Fail::raise(n);
+    }
+}
+
+// The body builds `Ok` and the clause `Err`.
+fn built_inside(n: u64) -> u64 {
+    let res = handle Fail[u64] in {
+        step(n);
+        Result::Ok(PASSED)
+    } with {
+        return value => value,
+        raise(error, _) => Result::Err(error),
+    };
+    match res {
+        Result::Ok(value) => value,
+        Result::Err(error) => error,
+    }
+}
+
+// The `return` clause builds `Ok` around what the body gives it.
+fn wrapped(n: u64) -> u64 {
+    let res: Result[u64, u64] = handle Fail[u64] in {
+        step(n);
+        PASSED
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match res {
+        Result::Ok(value) => value,
+        Result::Err(error) => error,
+    }
+}
+
+// A body that always raises has no value for the `return` clause.
+fn always_raises() -> u64 {
+    let res: Result[u64, u64] = handle Fail[u64] in {
+        Fail::raise(FAILS);
+        0u64
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    match res {
+        Result::Ok(value) => value,
+        Result::Err(error) => error,
+    }
+}
+
+fn configure(inout config: Config, n: u64) -> u64 eff [Fail[u64]] {
+    transact inout config on[u64] returning[u64] {
+        config.rate = NEW_RATE;
+        step(n);
+        PASSED
+    }
+}
+
+fn cleaned(n: u64, inout log: u64) -> u64 eff [Fail[u64]] {
+    errdefer(error, u64) {
+        log = error;
+    }
+    step(n);
+    PASSED
+}
+
+fn configured(inout config: Config, n: u64) -> u64 {
+    handle Fail[u64] in {
+        configure(inout config, n)
+    } with {
+        return value => value,
+        raise(error, _) => error,
+    }
+}
+
+fn logged(n: u64, inout log: u64) -> u64 {
+    handle Fail[u64] in {
+        cleaned(n, inout log)
+    } with {
+        return value => value,
+        raise(error, _) => error,
+    }
+}
+
+fn main() -> i32 {
+    if built_inside(PASSES) != PASSED {
+        return VALUE_CASE;
+    }
+    if built_inside(FAILS) != FAILS {
+        return ERROR_CASE;
+    }
+    if wrapped(PASSES) != PASSED || wrapped(FAILS) != FAILS {
+        return WRAPPING_CASE;
+    }
+    if always_raises() != FAILS {
+        return ALWAYS_RAISES_CASE;
+    }
+    let mut config = Config { rate: START_RATE };
+    if configured(inout config, PASSES) != PASSED || config.rate != NEW_RATE {
+        return COMMIT_CASE;
+    }
+    config.rate = START_RATE;
+    if configured(inout config, FAILS) != FAILS || config.rate != START_RATE {
+        return ROLLBACK_CASE;
+    }
+    let mut log: u64 = 0;
+    if logged(FAILS, inout log) != FAILS || log != FAILS {
+        return CLEANUP_CASE;
+    }
+    log = 0;
+    if logged(PASSES, inout log) != PASSED || log != 0 {
+        return NO_CLEANUP_CASE;
+    }
+    0
+}
