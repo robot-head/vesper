@@ -1,0 +1,161 @@
+// The on-disk format emitted by @vesper-codegen/planning. Require every
+// member exactly once. The only file named by the request is its sibling
+// component, already admitted and copied by the scheduler.
+use @vesper-codegen/planning::build_request::{REQUEST_COMPONENT_FILE, REQUEST_VERSION};
+use @vesper-codegen/planning::derivation::{Span, valid_text};
+use @vesper-codegen/planning::paths::valid_guest_mount;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    str_is,
+    u64_value,
+    unique_field,
+};
+use @vesper/loom-host::{Determinism, InputMount, StepConfig, default_resource_limits};
+use @vesper/loom-host::bytes::copy_bytes;
+use @vesper/loom-transport::flat::{Invocation, PROTOCOL_VERSION, StepKind, Token};
+use self::key::{Derivation, add_option, new_derivation};
+use self::run::bytes_of;
+
+const REQUEST_FIELDS: u64 = 8;
+const LIMIT_FIELDS: u64 = 2;
+const MOUNT_FIELDS: u64 = 2;
+const MAX_INPUTS: u64 = 4096;
+const MAX_OPTIONS: u64 = 4096;
+pub const SLASH: u8 = 47;
+const MAX_ARGS: u64 = 4096;
+const BUILDER: Str = "vesper-loom-step";
+const BUILDER_VERSION: Str = "1";
+const USER_PREFIX: Str = "user.";
+const NETWORK: Str = "network";
+const DENIED: Str = "denied";
+
+pub struct Scheduled {
+    pub config: StepConfig,
+    pub invocation: Invocation,
+    pub derivation: Derivation,
+}
+
+fn label(in doc: Doc, id: u64, required: bool) -> Option[ChunkSeq[u8]] {
+    if kind(in doc, id) != STRING {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    put_str_of(inout bytes, in doc, id);
+    let span = Span { start: 0, end: bytes.len() };
+    if valid_text(in bytes.as_slice(), span, required) {
+        Option::Some(bytes)
+    } else {
+        Option::None
+    }
+}
+
+fn options(in doc: Doc, id: u64) -> Option[Derivation] {
+    if kind(in doc, id) != OBJECT || entries(in doc, id) > MAX_OPTIONS {
+        return Option::None;
+    }
+    let mut d = new_derivation(in BUILDER, in BUILDER_VERSION);
+    add_option(inout d, in "vlb.network".as_bytes(), in DENIED.as_bytes());
+    for i in 0..entries(in doc, id) {
+        let key = label(in doc, entry_key(in doc, id, i), true)?;
+        let name = String::from_utf8(in key.as_slice())?;
+        let value = entry_value(in doc, id, i);
+        if unique_field(in doc, id, in name.as_str()) != value {
+            return Option::None;
+        }
+        let mut bytes = bytes_of(USER_PREFIX);
+        bytes.extend(in key.as_slice());
+        let setting = label(in doc, value, true)?;
+        add_option(inout d, in bytes.as_slice(), in setting.as_slice());
+    }
+    Option::Some(d)
+}
+
+fn mounts(in doc: Doc, id: u64) -> Option[ChunkSeq[InputMount]] {
+    let count = items(in doc, id);
+    if count == 0 || count > MAX_INPUTS {
+        return Option::None;
+    }
+    let mut inputs = ChunkSeq::new[InputMount]();
+    for i in 0..count {
+        let row = item(in doc, id, i);
+        if entries(in doc, row) != MOUNT_FIELDS {
+            return Option::None;
+        }
+        let host_path = label(in doc, unique_field(in doc, row, in "host_path"), true)?;
+        let guest_path = label(in doc, unique_field(in doc, row, in "guest_path"), true)?;
+        if host_path.try_get(0) != Option::Some(SLASH)
+            || !valid_guest_mount(in guest_path.as_slice())
+        {
+            return Option::None;
+        }
+        inputs.push(InputMount { host_path, guest_path });
+    }
+    Option::Some(inputs)
+}
+
+pub fn decode(in bytes: Slice[u8], in scratch: Slice[u8]) -> Option[Scheduled] {
+    let doc = parse(in bytes);
+    let row = root(in doc);
+    if failed(in doc)
+        || entries(in doc, row) != REQUEST_FIELDS
+        || u64_value(in doc, unique_field(in doc, row, in "version"))
+            != Option::Some(REQUEST_VERSION)
+        || !str_is(in doc, unique_field(in doc, row, in NETWORK), in DENIED.as_bytes())
+        || !str_is(
+            in doc,
+            unique_field(in doc, row, in "component"),
+            in REQUEST_COMPONENT_FILE.as_bytes(),
+        )
+    {
+        return Option::None;
+    }
+    let bounds = unique_field(in doc, row, in "limits");
+    let mut limits = default_resource_limits();
+    limits.fuel = u64_value(in doc, unique_field(in doc, bounds, in "fuel"))?;
+    limits.max_output_bytes = u64_value(
+        in doc,
+        unique_field(in doc, bounds, in "max_output_bytes"),
+    )?;
+    if entries(in doc, bounds) != LIMIT_FIELDS || limits.fuel == 0 || limits.max_output_bytes == 0 {
+        return Option::None;
+    }
+    let entry = label(in doc, unique_field(in doc, row, in "entry"), true)?;
+    let arguments = unique_field(in doc, row, in "args");
+    if kind(in doc, arguments) != ARRAY || items(in doc, arguments) > MAX_ARGS {
+        return Option::None;
+    }
+    let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..items(in doc, arguments) {
+        let argument = label(in doc, item(in doc, arguments, i), false)?;
+        args.push(sink argument);
+    }
+    let inputs = mounts(in doc, unique_field(in doc, row, in "inputs"))?;
+    let derivation = options(in doc, unique_field(in doc, row, in "options"))?;
+    let config = StepConfig {
+        inputs,
+        output_dir: copy_bytes(in scratch),
+        limits,
+        determinism: Determinism { wall_clock_ns: 0, monotonic_ns: 0, random_seed: 0 },
+    };
+    let invocation = Invocation {
+        protocol_version: PROTOCOL_VERSION,
+        step: StepKind::StepBuildScript,
+        entry,
+        args,
+        tokens: ChunkSeq::new[Token](),
+    };
+    Option::Some(Scheduled { config, invocation, derivation })
+}
