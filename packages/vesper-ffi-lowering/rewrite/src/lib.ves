@@ -11,10 +11,7 @@
 // per slice-length vector, recording the vectors used and the calls.
 //
 // The input is each imported library's canonical descriptor bytes (as in
-// @vesper/ffi-lowering), then the pass 2 lengths; the source is a second
-// argument. The text entries (`ffi_rewrite_text` and the others) read
-// this word format and write the rewritten module as text, one entry per
-// stage of the rewrite.
+// @vesper/ffi-lowering) and the module with its source.
 //
 // The tree is the @vesper/ast index graph. A rewrite overwrites an
 // expression row (a call's callee) or an effect row (`Ffi[Lib]`) in place;
@@ -52,9 +49,7 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
-use @vesper/ast::dump::dump_ast;
 use @vesper/ast::lower::lower_source;
-use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-lower-input::{
     TYPE_ROW_NAMED,
     TYPE_ROW_TUPLE,
@@ -63,7 +58,6 @@ use @vesper/check-lower-input::{
 };
 use @vesper/ffi-drops::generate::append_drops;
 use @vesper/ffi-lowering::{
-    ConstRow,
     Err,
     H_DIRECT,
     Inst,
@@ -71,12 +65,8 @@ use @vesper/ffi-lowering::{
     PASS_IN,
     PASS_SINK,
     P_FUNCTION,
-    Reader,
     S,
-    Sh,
-    Sp,
     UNPORTED_CALLBACK,
-    UNPORTED_NONE,
     callback_takes_context,
     check_collisions,
     generate,
@@ -103,15 +93,6 @@ use self::generated::{append_generated, append_open_type, buffer_names};
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
-// Handler tiers.
-const H_MPK: u64 = 1;
-
-// `FfiErrorKind`s: the five of @vesper/ffi-lowering, then the rewriter's.
-const K_DUPLICATE: u8 = 0;
-const K_COLLISION: u8 = 1;
-const K_SLICE: u8 = 2;
-const K_TARGET: u8 = 3;
-const K_ISOLATION: u8 = 4;
 const K_MALFORMED: u8 = 10;
 const K_UNKNOWN_LIBRARY: u8 = 11;
 const K_REALTIME: u8 = 12;
@@ -1652,83 +1633,6 @@ fn call(
 
 // ---------------------------------------------------------------- output
 
-fn put_kind(inout state.{r#out}: S, kind: u8) {
-    if kind == K_DUPLICATE {
-        state.put(in "DuplicateLibrary");
-    } else if kind == K_COLLISION {
-        state.put(in "NameCollision");
-    } else if kind == K_SLICE {
-        state.put(in "SliceArgument");
-    } else if kind == K_TARGET {
-        state.put(in "TargetMismatch");
-    } else if kind == K_ISOLATION {
-        state.put(in "IsolationUnavailable");
-    } else if kind == K_MALFORMED {
-        state.put(in "MalformedCapability");
-    } else if kind == K_UNKNOWN_LIBRARY {
-        state.put(in "UnknownLibrary");
-    } else if kind == K_REALTIME {
-        state.put(in "Realtime");
-    } else if kind == K_FOREIGN_VALUE {
-        state.put(in "ForeignValue");
-    } else if kind == K_HANDLE_MISUSE {
-        state.put(in "HandleMisuse");
-    } else if kind == K_FOREIGN_HANDLER {
-        state.put(in "ForeignHandler");
-    } else if kind == K_UNKNOWN_FUNCTION {
-        state.put(in "UnknownForeignFunction");
-    } else if kind == K_CALLBACK_ARGUMENT {
-        state.put(in "CallbackArgument");
-    } else {
-        state.put(in "UnsupportedType");
-    }
-}
-
-fn put_err(inout state: S, err: Err) {
-    put_kind(inout state, err.kind);
-    if err.has_span {
-        state.put(in " @");
-        state.put_u64(err.start);
-        state.put(in "..");
-        state.put_u64(err.end);
-    } else {
-        state.put(in " -");
-    }
-    state.put(in " ");
-    state.put_q(err.msg);
-}
-
-fn put_span(inout state: S, start: u64, end: u64) {
-    state.put(in " @");
-    state.put_u64(start);
-    state.put(in "..");
-    state.put_u64(end);
-}
-
-fn put_lengths(inout state: S, in lens: ChunkSeq[u64], len_start: u64, len_count: u64) {
-    state.put(in "[");
-    for i in 0..len_count {
-        if i > 0 {
-            state.put(in ",");
-        }
-        let len = u64_at(in lens.as_slice(), len_start +% i);
-        if len == NONE64 {
-            state.put(in "s");
-        } else {
-            state.put_u64(len);
-        }
-    }
-    state.put(in "]");
-}
-
-fn put_flag(inout state.{r#out}: S, flag: bool) {
-    if flag {
-        state.put(in "1");
-    } else {
-        state.put(in "0");
-    }
-}
-
 // Byte order of two S names (`str::cmp`), then of two length vectors
 // (`Vec<usize>`'s `Ord`): -1, 0 or 1.
 fn vector_cmp(in r: R, left_start: u64, left_len: u64, right_start: u64, right_len: u64) -> i32 {
@@ -1812,218 +1716,9 @@ fn sorted_inst_rows(in r: R) -> ChunkSeq[u64] {
     order
 }
 
-// Writes pass `pass`'s outcome: its first error, its tables, then the
-// canonical dump of the rewritten module.
-fn report(inout r: R) {
-    if r.has_err {
-        r.state.put(in " err ");
-        let e = r.err;
-        put_err(inout r.state, e);
-    } else {
-        r.state.put(in " ok");
-    }
-    r.state.nl();
-    if !r.pass2 {
-        let mut i: u64 = 0;
-        let total = r.sites.len();
-        for step in 0..total {
-            if i >= total {
-                break;
-            }
-            r.state.put(in "site");
-            put_span(
-                inout r.state,
-                u64_at(in r.sites.as_slice(), i),
-                u64_at(in r.sites.as_slice(), i +% 1),
-            );
-            r.state.nl();
-            let arg_count = u64_at(in r.sites.as_slice(), i +% 2);
-            i = i +% 3;
-            for j in 0..arg_count {
-                r.state.put(in " slice");
-                put_span(
-                    inout r.state,
-                    u64_at(in r.sites.as_slice(), i),
-                    u64_at(in r.sites.as_slice(), i +% 1),
-                );
-                r.state.put(in " ");
-                r.state.put_display(n32(u64_at(in r.sites.as_slice(), i +% 2)));
-                r.state.put(in " nullable=");
-                put_flag(inout r.state, u64_at(in r.sites.as_slice(), i +% 3) == 1);
-                r.state.put(in " in_place=");
-                put_flag(inout r.state, u64_at(in r.sites.as_slice(), i +% 4) == 1);
-                r.state.nl();
-                i = i +% 5;
-            }
-        }
-    } else {
-        let inst_count = r.insts.len() >> 2;
-        let order = sorted_inst_rows(in r);
-        for i in 0..inst_count {
-            let row = u64_at(in order.as_slice(), i) << 2;
-            r.state.put(in "instance ");
-            let lib_name = r.state.lib(u64_at(in r.insts.as_slice(), row)).name;
-            r.state.put_q(lib_name);
-            r.state.put(in " ");
-            let fn_sym = r.state.fun(u64_at(in r.insts.as_slice(), row +% 1)).sym;
-            r.state.put_q(fn_sym);
-            r.state.put(in " ");
-            put_lengths(
-                inout r.state,
-                in r.inst_lens,
-                u64_at(in r.insts.as_slice(), row +% 2),
-                u64_at(in r.insts.as_slice(), row +% 3),
-            );
-            r.state.nl();
-        }
-        let call_count = r.calls.len() / 6;
-        for i in 0..call_count {
-            let row = i *% 6;
-            r.state.put(in "call");
-            put_span(
-                inout r.state,
-                u64_at(in r.calls.as_slice(), row),
-                u64_at(in r.calls.as_slice(), row +% 1),
-            );
-            r.state.put(in " ");
-            let lib = r.state.lib(u64_at(in r.calls.as_slice(), row +% 2));
-            r.state.put_q(lib.name);
-            r.state.put(in " ");
-            let fn_sym = r.state.fun(u64_at(in r.calls.as_slice(), row +% 3)).sym;
-            r.state.put_q(fn_sym);
-            if lib.handler == H_MPK {
-                r.state.put(in " isolated(mpk) ");
-            } else {
-                r.state.put(in " direct ");
-            }
-            put_lengths(
-                inout r.state,
-                in r.call_lens,
-                u64_at(in r.calls.as_slice(), row +% 4),
-                u64_at(in r.calls.as_slice(), row +% 5),
-            );
-            r.state.nl();
-        }
-    }
-    dump_ast(in r.ast, inout r.state.r#out);
-}
-
 // ---------------------------------------------------------------- entries
 
-// The libraries and the pass 2 lengths of a case's input words.
-struct Case {
-    has_pass2: bool,
-    len_rows: ChunkSeq[u64],
-    lens: ChunkSeq[u64],
-}
-
-fn read_case(in bytes: Slice[u8], inout state: S) -> Case {
-    let mut reader = Reader { pos: 0, stop: bytes.len() };
-    let lib_count = reader.word(in bytes);
-    for i in 0..lib_count {
-        let handler = reader.word(in bytes);
-        let (desc_start, desc_end) = reader.text(in bytes);
-        read_library(in bytes, desc_start, desc_end, handler, inout state);
-    }
-    read_lengths(inout reader, in bytes)
-}
-
-fn read_lengths(inout reader.{pos}: Reader, in bytes: Slice[u8]) -> Case {
-    let has_pass2 = reader.word(in bytes) == 1;
-    let mut len_rows = ChunkSeq::new[u64]();
-    let mut lens = ChunkSeq::new[u64]();
-    if has_pass2 {
-        let call_count = reader.word(in bytes);
-        for i in 0..call_count {
-            len_rows.push(reader.word(in bytes));
-            len_rows.push(reader.word(in bytes));
-            len_rows.push(lens.len());
-            let len_count = reader.word(in bytes);
-            len_rows.push(len_count);
-            for j in 0..len_count {
-                lens.push(reader.word(in bytes));
-            }
-        }
-    }
-    Case { has_pass2, len_rows, lens }
-}
-
-// One case: reads the libraries and the pass 2 lengths from `bytes`, then runs
-// pass 1 and (when asked) pass 2 over `source`; returns the state with its
-// text.
-fn run(in bytes: Slice[u8], in source: Str) -> S {
-    let mut state = s_new();
-    let case = read_case(in bytes, inout state);
-    let has_pass2 = case.has_pass2;
-    let len_rows = case.len_rows;
-    let lens = case.lens;
-    let gen_error = generate(inout state);
-    if gen_error.msg != NONE {
-        state.put(in "G err ");
-        put_err(inout state, gen_error);
-        state.nl();
-        return state;
-    }
-    let pass1 = lower_source(in source);
-    let mut r = r_new(sink state, sink pass1.ast, false, in len_rows, in lens);
-    r.state.put(in "pass1");
-    module(inout r);
-    report(inout r);
-    if !has_pass2 {
-        return r.state;
-    }
-    let pass2 = lower_source(in source);
-    let mut r2 = r_new(sink r.state, sink pass2.ast, true, in len_rows, in lens);
-    r2.state.put(in "pass2");
-    module(inout r2);
-    report(inout r2);
-    r2.state
-}
-
-// The harness entry: the case `input` and `source`
-// to its text, packed as a byte
-// length and eight bytes per word.
-pub fn ffi_rewrite_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let state = run(in input.as_bytes(), in source);
-    pack(in state.r#out)
-}
-
-// `drops::span_base` + `drops::generated` + pass-1 `Rewriter`, packed as
-// a byte length and eight bytes per word.
-pub fn ffi_drops_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let bytes = input.as_bytes();
-    let mut state = s_new();
-    let mut reader = Reader { pos: 0, stop: bytes.len() };
-    let lib_count = reader.word(in bytes);
-    for i in 0..lib_count {
-        let handler = reader.word(in bytes);
-        let (desc_start, desc_end) = reader.text(in bytes);
-        read_library(in bytes, desc_start, desc_end, handler, inout state);
-    }
-    let gen_error = generate(inout state);
-    if gen_error.msg != NONE {
-        state.put(in "G err ");
-        put_err(inout state, gen_error);
-        state.nl();
-        return pack(in state.r#out);
-    }
-    let lowered = lower_source(in source);
-    let mut ast = lowered.ast;
-    append_drops(inout ast, in state);
-    let mut r = r_new(
-        sink state,
-        sink ast,
-        false,
-        in ChunkSeq::new[u64](),
-        in ChunkSeq::new[u64](),
-    );
-    r.state.put(in "drops");
-    module(inout r);
-    report(inout r);
-    pack(in r.state.r#out)
-}
-
-// The instances pass 2 used, as `append` takes them: sorted, with the
+// The instances pass 2 used, as `append_generated` takes them: sorted, with the
 // lengths of each vector in `r.inst_lens`.
 fn used_instances(in r: R) -> ChunkSeq[Inst] {
     let order = sorted_inst_rows(in r);
@@ -2038,61 +1733,6 @@ fn used_instances(in r: R) -> ChunkSeq[Inst] {
         });
     }
     insts
-}
-
-// One case as `run` reads it, but each pass's text is only the canonical
-// dump of the module after the rewrite and `Generated::append` (the module
-// the checker gets), for the passes the rewriter accepts.
-fn run_generated(in bytes: Slice[u8], in source: Str) -> S {
-    let mut state = s_new();
-    let case = read_case(in bytes, inout state);
-    let gen_error = generate(inout state);
-    if gen_error.msg != NONE {
-        state.put(in "G err ");
-        put_err(inout state, gen_error);
-        state.nl();
-        return state;
-    }
-    let pass1 = lower_source(in source);
-    let mut r = r_new(sink state, sink pass1.ast, false, in case.len_rows, in case.lens);
-    module(inout r);
-    if r.has_err {
-        r.state.put(in "pass1 err");
-        r.state.nl();
-        return r.state;
-    }
-    let no_insts = ChunkSeq::new[Inst]();
-    let no_lens = ChunkSeq::new[u64]();
-    r.state.put(in "pass1");
-    r.state.nl();
-    append_generated(inout r.ast, inout r.state, false, in no_insts, in no_lens);
-    dump_ast(in r.ast, inout r.state.r#out);
-    if !case.has_pass2 {
-        return r.state;
-    }
-    let pass2 = lower_source(in source);
-    let mut r2 = r_new(sink r.state, sink pass2.ast, true, in case.len_rows, in case.lens);
-    module(inout r2);
-    if r2.has_err {
-        r2.state.put(in "pass2 err");
-        r2.state.nl();
-        return r2.state;
-    }
-    let insts = used_instances(in r2);
-    let inst_lens = r2.inst_lens;
-    r2.state.put(in "pass2");
-    r2.state.nl();
-    append_generated(inout r2.ast, inout r2.state, true, in insts, in inst_lens);
-    dump_ast(in r2.ast, inout r2.state.r#out);
-    r2.state
-}
-
-// The harness entry of the generated declarations: the case `input` and
-// `source` to the text of
-// `run_generated`, packed as a byte length and eight bytes per word.
-pub fn ffi_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let state = run_generated(in input.as_bytes(), in source);
-    pack(in state.r#out)
 }
 
 // The names and spans of the module's ADTs and effects, in the state's
@@ -2994,144 +2634,4 @@ pub fn bridge_lower(
         Memory::MemoryMisused(why) => BridgeLowered::BridgeRefused(why),
         Memory::MemoryUntyped => BridgeLowered::BridgeDeclined(DECLINE_BUFFER_TYPES),
     }
-}
-
-// The same work without the text: its length, for timing.
-pub fn ffi_rewrite_count(in input: Str, in source: Str) -> u64 {
-    let state = run(in input.as_bytes(), in source);
-    state.r#out.len()
-}
-
-fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
-    let n = text.len();
-    let mut r#out = ChunkSeq::with_capacity[u64]((n >> 3) +% 2);
-    r#out.push(n);
-    let mut word: u64 = 0;
-    let mut filled: u32 = 0;
-    for i in 0..n {
-        let byte = widen_u64(u8_at(in text.as_slice(), i));
-        word = word | wrapping_shl_u64(byte, filled *% 8);
-        filled = filled +% 1;
-        if filled == 8 {
-            r#out.push(word);
-            word = 0;
-            filled = 0;
-        }
-    }
-    if filled != 0 {
-        r#out.push(word);
-    }
-    r#out
-}
-
-// A type of the buffer check's input (`buffer_input`): 0 other, 1 named
-// (name, n, n
-// types), 2 tuple (n, n types).
-fn read_ty(inout reader: Reader, in bytes: Slice[u8], inout ast: Ast, inout walk: W) -> u32 {
-    let kind = reader.word(in bytes);
-    if kind == 0 {
-        return 0;
-    }
-    let mut name: u32 = NONE;
-    if kind == 1 {
-        let (name_start, name_end) = reader.text(in bytes);
-        let mut text = String::new();
-        for i in name_start..name_end {
-            match bytes.try_get(i) {
-                Option::Some(byte) => {
-                    let _ = text.push_char(wrapping_u32(widen_u64(byte)));
-                }
-                Option::None => {}
-            }
-        }
-        name = ast.names.intern(in text).id();
-    }
-    let item_count = reader.word(in bytes);
-    let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
-    for i in 0..item_count {
-        let item = read_ty(inout reader, in bytes, inout ast, inout walk);
-        items.push(item);
-    }
-    let resolved = walk.ty(if kind == 1 { 1 } else { 2 }, name, in items);
-    return_vector[u32](inout walk.work.ids, sink items);
-    resolved
-}
-
-// The harness entry of buffers.ves: the case `input` (the rewrite's, then
-// the buffer type names and the checker's expression types) and `source`.
-// The source gets its drop items and the pass-2 rewrite, as in
-// `check_module`; the text is `ok`, or the first refusal (`err @start..end
-// message`).
-pub fn ffi_buffer_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let bytes = input.as_bytes();
-    let mut state = s_new();
-    let mut reader = Reader { pos: 0, stop: bytes.len() };
-    let lib_count = reader.word(in bytes);
-    for i in 0..lib_count {
-        let handler = reader.word(in bytes);
-        let (desc_start, desc_end) = reader.text(in bytes);
-        read_library(in bytes, desc_start, desc_end, handler, inout state);
-    }
-    let lengths = read_lengths(inout reader, in bytes);
-
-    let gen_error = generate(inout state);
-    state.r#out.clear();
-    if gen_error.msg != NONE {
-        state.r#out.extend(in "generate err\n".as_bytes());
-        return pack(in state.r#out);
-    }
-    let lowered = lower_source(in source);
-    let mut ast = lowered.ast;
-    append_drops(inout ast, in state);
-    let mut r = r_owned(sink state, sink ast, true, sink lengths.len_rows, sink lengths.lens);
-    module(inout r);
-    r.bytes.clear();
-    if r.has_err {
-        r.bytes.extend(in "rewrite err\n".as_bytes());
-        return pack(in r.bytes);
-    }
-    let mut walk = w_new(inout r.ast);
-    let buffer_count = reader.word(in bytes);
-    for i in 0..buffer_count {
-        let (name_start, name_end) = reader.text(in bytes);
-        let mut text = String::new();
-        for j in name_start..name_end {
-            match bytes.try_get(j) {
-                Option::Some(byte) => {
-                    let _ = text.push_char(wrapping_u32(widen_u64(byte)));
-                }
-                Option::None => {}
-            }
-        }
-        let name = r.ast.names.intern(in text).id();
-        walk.add_buffer(name);
-    }
-    let type_count = reader.word(in bytes);
-    for i in 0..type_count {
-        let start = reader.word(in bytes);
-        let end = reader.word(in bytes);
-        let ty = read_ty(inout reader, in bytes, inout r.ast, inout walk);
-        walk.record(start, end, ty);
-    }
-    if check_buffers(in r.ast, inout walk) {
-        r.bytes.extend(in "err @".as_bytes());
-        push_dec(inout r.bytes, widen_u64(walk.err_start));
-        r.bytes.extend(in "..".as_bytes());
-        push_dec(inout r.bytes, widen_u64(walk.err_end));
-        r.bytes.push(32);
-        for i in 0..walk.msg.len() {
-            r.bytes.push(u8_at(in walk.msg.as_slice(), i));
-        }
-        r.bytes.push(10);
-    } else {
-        r.bytes.extend(in "ok\n".as_bytes());
-    }
-    pack(in r.bytes)
-}
-
-fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {
-    if value >= 10 {
-        push_dec(inout r#out, value / 10);
-    }
-    r#out.push(wrapping_u8((value % 10) +% 48));
 }
