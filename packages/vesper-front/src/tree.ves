@@ -4,8 +4,7 @@
 // start event to the offset at its finish event, as in rowan.
 
 use self::{Diags, P, Tokens, Tree};
-use self::lex::token_end;
-use self::util::{add, narrow, u32_at, u8_at, w32};
+use self::util::{add, narrow, u8_at, w32};
 
 // Event words encode a token index, the start base plus the node kind,
 // or a finish.
@@ -98,14 +97,28 @@ pub fn build_events(inout tree: Tree, in t: Tokens, in ev: ChunkSeq[u32]) {
     // The parent link already records the enclosing open node.
     let mut parent = Parent::Root;
     let mut offset: u64 = 0;
-    tree.node_kind.reserve(ev.len() >> 2);
-    tree.leaf_token.reserve(t.kind.len());
-    for i in 0..ev.len() {
-        let e = u32_at(in ev, i);
+    let est_nodes = ev.len() >> 2;
+    let ntok = t.kind.len();
+    tree.node_kind.reserve(est_nodes);
+    tree.node_parent.reserve(est_nodes);
+    tree.node_start.reserve(est_nodes);
+    tree.node_end.reserve(est_nodes);
+    tree.leaf_token.reserve(ntok);
+    tree.leaf_parent.reserve(ntok);
+    let ev_s = ev.as_slice();
+    let starts_s = t.start.as_slice();
+    for i in 0..ev_s.len() {
+        let mut e: u32 = 0;
+        if let Option::Some(v) = ev_s.try_get(i) {
+            e = v;
+        }
         if e == Event::NodeFinish {
             let node = widen_u64(parent);
             tree.node_end.try_set(node, narrow(offset));
-            parent = u32_at(in tree.node_parent, node);
+            parent = 0;
+            if let Option::Some(v) = tree.node_parent.try_get(node) {
+                parent = v;
+            }
         } else if e >= Event::NodeStartBase {
             let node = narrow(tree.node_kind.len());
             tree.node_kind.push(wrapping_u8(e -% Event::NodeStartBase));
@@ -114,7 +127,14 @@ pub fn build_events(inout tree: Tree, in t: Tokens, in ev: ChunkSeq[u32]) {
             tree.node_end.push(narrow(offset));
             parent = node;
         } else {
-            offset = token_end(in t, widen_u64(e));
+            let idx = widen_u64(e);
+            if let Option::Some(v) = starts_s.try_get(add(idx, 1)) {
+                offset = widen_u64(v);
+            } else if let Option::Some(v) = starts_s.try_get(idx) {
+                offset = widen_u64(v);
+            } else {
+                offset = 0;
+            }
             tree.leaf_token.push(e);
             tree.leaf_parent.push(parent);
         }
@@ -136,16 +156,60 @@ pub fn report_into(inout r#out: ChunkSeq[u64], in tree: Tree, in t: Tokens, in d
     r#out.push(leaves);
     r#out.push(nodes);
     r#out.push(diags);
+    let leaf_tokens = tree.leaf_token.as_slice();
+    let leaf_parents = tree.leaf_parent.as_slice();
+    let kinds = t.kind.as_slice();
+    let starts = t.start.as_slice();
     for i in 0..leaves {
-        let k = w32(in tree.leaf_token, i);
-        r#out.push(widen_u64(u8_at(in t.kind, k)));
-        r#out.push(w32(in t.start, k));
-        r#out.push(token_end(in t, k));
-        r#out.push(w32(in tree.leaf_parent, i));
+        let mut tok: u32 = 0;
+        if let Option::Some(v) = leaf_tokens.try_get(i) {
+            tok = v;
+        }
+        let k = widen_u64(tok);
+        let mut start_k: u32 = 0;
+        if let Option::Some(v) = starts.try_get(k) {
+            start_k = v;
+        }
+        let mut end_k = start_k;
+        if let Option::Some(v) = starts.try_get(add(k, 1)) {
+            end_k = v;
+        }
+        let mut kind_k: u8 = 0;
+        if let Option::Some(v) = kinds.try_get(k) {
+            kind_k = v;
+        }
+        let mut lp: u32 = 0;
+        if let Option::Some(v) = leaf_parents.try_get(i) {
+            lp = v;
+        }
+        r#out.push(widen_u64(kind_k));
+        r#out.push(widen_u64(start_k));
+        r#out.push(widen_u64(end_k));
+        r#out.push(widen_u64(lp));
     }
+    let nkinds = tree.node_kind.as_slice();
+    let nparents = tree.node_parent.as_slice();
+    let nstarts = tree.node_start.as_slice();
+    let nends = tree.node_end.as_slice();
     for i in 0..nodes {
-        r#out.push(widen_u64(u8_at(in tree.node_kind, i)));
-        let parent = w32(in tree.node_parent, i);
+        let mut nk: u8 = 0;
+        if let Option::Some(v) = nkinds.try_get(i) {
+            nk = v;
+        }
+        let mut parent_raw: u32 = 0;
+        if let Option::Some(v) = nparents.try_get(i) {
+            parent_raw = v;
+        }
+        let parent = widen_u64(parent_raw);
+        let mut ns: u32 = 0;
+        if let Option::Some(v) = nstarts.try_get(i) {
+            ns = v;
+        }
+        let mut ne: u32 = 0;
+        if let Option::Some(v) = nends.try_get(i) {
+            ne = v;
+        }
+        r#out.push(widen_u64(nk));
         r#out.push(
             if parent == Parent::Root {
                 nodes
@@ -153,8 +217,8 @@ pub fn report_into(inout r#out: ChunkSeq[u64], in tree: Tree, in t: Tokens, in d
                 parent
             }
         );
-        r#out.push(w32(in tree.node_start, i));
-        r#out.push(w32(in tree.node_end, i));
+        r#out.push(widen_u64(ns));
+        r#out.push(widen_u64(ne));
     }
     for i in 0..diags {
         r#out.push(widen_u64(u8_at(in d.code, i)));
