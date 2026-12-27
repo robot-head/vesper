@@ -93,6 +93,8 @@ use self::projections::{
 };
 use self::slice_proof::{disjoint_intervals, distinct_indices, pure};
 use self::linear::{
+    PLACE_REPLACE,
+    PLACE_SWAP,
     SPAN_WIDTH,
     drain_checkpoint,
     never_of,
@@ -2932,6 +2934,11 @@ fn reads_only_in(inout ck: Ck, in uses: NameUses, root: u32, e: u32, temporary: 
     if !indexed_name_inside(in ck, in uses, root, ex.start, ex.end) {
         return true;
     }
+    // The caller copies a scalar before activating a reserved loan.
+    // A bare aggregate may still alias the place at call entry.
+    if ex.kind == E_NAME {
+        return scalar_value(in ck, ex_type(in ck, e));
+    }
     if ex.kind == E_BINARY {
         return reads_only_in(inout ck, in uses, root, ex.x, temporary)
             && reads_only_in(inout ck, in uses, root, ex.z, temporary);
@@ -4023,7 +4030,6 @@ fn call_conflicts(
     let store_shared = slice_store_shared(in ck, in user, ex, inout found);
     let pair = store_shared
         || inout_pair(in ck, ex, inout found)
-        || inout_shared(in ck, ex, inout found)
         || later_write(inout ck, ex, inout found)
         || slice_loan(inout ck, ex, inout found)
         || slice_overlap(inout ck, ex, inout found)
@@ -4421,27 +4427,67 @@ fn field_depth(in ck: Ck, e: u32) -> u64 {
     depth
 }
 
+// A two-place call activates the exclusive loan at entry. A scalar
+// read has finished by then. An aggregate can still be lent by address,
+// and moving the replacement also conflicts with the reservation.
+const PAIR_ARGUMENTS: u32 = 2;
 fn inout_pair(in ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     let callee = ck.ex(ex.x);
-    if callee.kind != E_NAME || ex.n != 2 {
-        return false;
-    }
-    let f = fn_index(in ck, callee.x);
-    if f == NONE32 || param_pass(in ck, f, 0) != P_INOUT || param_pass(in ck, f, 1) != P_INOUT {
+    if callee.kind != E_NAME || ex.n != PAIR_ARGUMENTS {
         return false;
     }
     let first = arg_at(in ck, widen_u64(ex.a));
-    let second = arg_at(in ck, widen_u64(ex.a) +% 1);
-    if !first.explicit || first.pass != P_INOUT || !second.explicit || second.pass != P_INOUT {
+    if !first.explicit || first.pass != P_INOUT {
         return false;
     }
-    // Projected parameters may lend disjoint parts of one place.
-    if projected_param(in ck, f, 0) || projected_param(in ck, f, 1) {
+    let second = arg_at(in ck, widen_u64(ex.a) +% 1);
+    let f = fn_index(in ck, callee.x);
+    let pass = if f == NONE32 {
+        if ex_site(in ck, ex.x) != NONE64 {
+            return false;
+        }
+        if is_method(in ck, callee.x, PLACE_SWAP) {
+            P_INOUT
+        } else if is_method(in ck, callee.x, PLACE_REPLACE) {
+            if second.explicit && second.pass == P_SINK {
+                P_SINK
+            } else {
+                P_IN
+            }
+        } else {
+            return false;
+        }
+    } else {
+        // A declaration takes precedence over the place primitives.
+        if param_pass(in ck, f, 0) != P_INOUT
+            || projected_param(in ck, f, 0)
+            || projected_param(in ck, f, 1)
+        {
+            return false;
+        }
+        let mode = param_pass(in ck, f, 1);
+        if mode != P_IN && mode != P_INOUT {
+            return false;
+        }
+        mode
+    };
+    if (second.explicit && second.pass != pass) || (!second.explicit && pass == P_INOUT) {
         return false;
+    }
+    if pass == P_IN {
+        let ty = ex_type(in ck, second.expr);
+        if ty == NONE32 || known_scalar(in ck, ty) {
+            return false;
+        }
     }
     let root = overlapping_root(in ck, first.expr, second.expr);
     if root == NONE32 {
         return false;
+    }
+    if f == NONE32 && pass == P_INOUT {
+        // The primitive swap checks these two field paths during
+        // typing. It has already reported the conflicting argument.
+        return true;
     }
     let name = ck.ex(root).x;
     let site = ex_site(in ck, root);
@@ -4459,68 +4505,16 @@ fn inout_pair(in ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     }
     let one = ck.ex(first.expr);
     let two = ck.ex(second.expr);
+    let moves = pass == P_SINK
+        || (f == NONE32 && mode_at(in ck, ex_type(in ck, second.expr), two.start) != TyMode::Copy);
     found.push(FailUnwind {
-        kind: FINDING_LOAN,
-        effect: NONE32,
-        start: two.start,
-        end: two.end,
-        name,
-        binding_start,
-        binding_end,
-        use_start: one.start,
-        use_end: one.end,
-    });
-    true
-}
-
-// A call `f(inout x, in x)` of a user function whose parameters are `inout`
-// then `in`, with `x` a parameter of the function and an aggregate (a scalar
-// passed `in` is read into a word first, two-phase borrows): one E0301 row at
-// the second argument. Answers whether the call is exactly that.
-fn inout_shared(in ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
-    let callee = ck.ex(ex.x);
-    if callee.kind != E_NAME || ex.n != 2 {
-        return false;
-    }
-    let f = fn_index(in ck, callee.x);
-    if f == NONE32 || param_pass(in ck, f, 0) != P_INOUT || param_pass(in ck, f, 1) != P_IN {
-        return false;
-    }
-    let first = arg_at(in ck, widen_u64(ex.a));
-    let second = arg_at(in ck, widen_u64(ex.a) +% 1);
-    if !first.explicit || first.pass != P_INOUT || second.explicit && second.pass != P_IN {
-        return false;
-    }
-    // Projected parameters may lend disjoint parts of one place.
-    if projected_param(in ck, f, 0) || projected_param(in ck, f, 1) {
-        return false;
-    }
-    let ty = ex_type(in ck, second.expr);
-    if ty == NONE32 || known_scalar(in ck, ty) {
-        return false;
-    }
-    let root = overlapping_root(in ck, first.expr, second.expr);
-    if root == NONE32 {
-        return false;
-    }
-    let name = ck.ex(root).x;
-    let site = ex_site(in ck, root);
-    // A parameter must be one the function may lend `inout`; a frozen `let`
-    // adds E0313.
-    for i in 0..ck.params.len() {
-        let p = ck.param(i);
-        if p.start == site && p.name == name && p.pass != P_SINK && p.pass != P_INOUT {
-            return false;
-        }
-    }
-    let (binding_start, binding_end) = binder_span(in ck, name, site);
-    if binding_start == NONE64 {
-        return false;
-    }
-    let one = ck.ex(first.expr);
-    let two = ck.ex(second.expr);
-    found.push(FailUnwind {
-        kind: FINDING_OVERLAP,
+        kind: if moves {
+            FINDING_NESTED_LOAN
+        } else if pass == P_IN {
+            FINDING_OVERLAP
+        } else {
+            FINDING_LOAN
+        },
         effect: NONE32,
         start: two.start,
         end: two.end,
@@ -4798,6 +4792,12 @@ fn later_write(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool 
 // `site` or lends it `inout`. `None` also when a closure in `arg` leaves
 // that open.
 fn first_write(inout ck: Ck, arg: Ex, site: u64) -> Option[u32] {
+    // A name contains no nested operations. A generated read may
+    // share its start with earlier statements in the same match arm,
+    // so searching its span can find a write from a different call.
+    if arg.kind == E_NAME {
+        return Option::None;
+    }
     let mut first: Option[u32] = Option::None;
     let mut first_start = NONE64;
     let mut inside = ck.inside(arg.start, arg.end);

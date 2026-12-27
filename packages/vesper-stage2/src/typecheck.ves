@@ -186,7 +186,7 @@ use self::expr_marks::{BITS_PER_WORD, mark, mark_words, marked, merge_marks};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
 use self::ffi::OPEN_TYPE;
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
-use self::guards::{guarded_arms_cover, stream_pattern_irrefutable};
+use self::guards::{checked_arms_cover, stream_pattern_irrefutable};
 use self::handler_facts::region_block;
 use self::passing_modes::{
     PassingFault,
@@ -454,7 +454,7 @@ const SEQ_FILL_RANGE_ARGS: u64 = 3;
 const SWAP_OPERATION: Str = "swap";
 pub const REPLACE_OPERATION: Str = "replace";
 const CHUNK_SEQ_FINISH_OPERATION: Str = "ChunkSeq::finish";
-const PLACE_SECOND_ARG: u64 = 1;
+pub const PLACE_SECOND_ARG: u64 = 1;
 
 enum ConstantFaultKind: _ {
     FixedKind = 0,
@@ -3308,8 +3308,20 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: boo
         check_region_call_row(inout tc, signature.r2, e);
     }
     let check_signature = indexed || shadowed;
-    if check_signature && e.n != w(signature.n) {
-        note_callable_fault(inout tc, e);
+    if e.n != w(signature.n) {
+        // A named callback parameter has the same arity requirement
+        // as a direct call. Otherwise a malformed lazy predicate can
+        // reach an indirect call with the wrong machine signature.
+        let callee = a.ex(e.a);
+        if !check_signature && callee.kind == X_NAME {
+            if tc.passing_mode_fault.is_none() {
+                tc.passing_mode_fault = Option::Some(
+                    (e, PassingFault::ArgumentCount, n32(callee.a))
+                );
+            }
+        } else {
+            note_callable_fault(inout tc, e);
+        }
     }
     let _ct = check_expr(inout tc, in a, e.a, callable);
     for i in 0..e.n {
@@ -7910,7 +7922,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             check_value_place(inout tc, in a, e.a, vt, !borrowed);
         }
         if tc.guard_fault.is_none()
-            && !guarded_arms_cover(in a, e, inout tc.names, inout tc.types, in tc.world, vt)
+            && !checked_arms_cover(in a, e, inout tc.names, inout tc.types, in tc.world, vt)
         {
             tc.guard_fault = Option::Some(GuardFault { start: e.s0, end: e.s1, coverage: true });
         }
@@ -11053,7 +11065,7 @@ fn check_with_traits(
     }
     if let Option::Some(fault) = tc.guard_fault {
         let message = if fault.coverage {
-            "E0212 guarded arms do not make a match exhaustive at "
+            "E0212 non-exhaustive match, cover every case with unguarded arms at "
         } else {
             "E0200 match guard requires bool at "
         };
