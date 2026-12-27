@@ -384,22 +384,28 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - Nothing removes what `vesper fetch` keeps in the content store, which every
   workspace shares and which does not record who uses a blob; `vesper cas`
   maintains a store.
-- `vesper fetch` accepts at most 32,768 delegated roles, which bounds the
+- `vesper fetch` accepts at most 262,144 delegated roles, which bounds the
   packages of one registry. It fetches only the roles of the packages it
   resolves, and reads the whole `targets.json` and snapshot, which list every
-  package.
+  package: about 80 MB and 30 seconds for each package fetched at that size.
 - Requests are HTTP/1.1, one at a time.
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
 - A registry is written only by `@vesper/loom-publish`, a library that holds it
-  in memory and signs with seeds its caller supplies, for tests.
+  in memory and signs with seeds its caller supplies, for tests. It takes a root
+  that `sign_root` signed apart from it, and makes its daily signatures through
+  `daily_public` and `daily_signature`, which use keys in a Cloud KMS key
+  ring, through `gcloud`, when the seeds name one: an ECDSA P-256 key for the
+  targets, snapshot and timestamp, and Ed25519 keys for the rest. The root
+  cannot be rotated, and every document expires on the one date the caller gives.
   `@vesper/loom-replay` publishes into it from the upload alone: the compiler
   exports the interface `--as-published`, against the newest published release
   that meets each dependency, without backtracking. The caller may have the
   compiler run under `vesper-confine`, which on Linux keeps it off the network
-  and, apart from what the run needs, off the file system. That is not the
-  gVisor or microVM isolation of the design: the compiler shares the host's
-  kernel, can read the system's directories and has no memory limit. A release
+  and, apart from what the run needs, off the file system, or under
+  `vesper-gvisor`, which runs it in gVisor where `runsc` is installed. Neither
+  limits its memory, it can read the system's directories, and nothing makes a
+  registry use gVisor rather than the host's own kernel. A release
   whose interface the compiler cannot export is refused. It yanks a release
   by logging a new revision of its record, which carries no withdrawal reason and
   asks for no token; the library's caller is trusted. Nothing tombstones a release.
@@ -408,10 +414,13 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   Linux and macOS, takes one request at a time and confines the compiler on
   Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
   and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
-  the client's key, and a proof of that key on every request. The identity
-  provider is a test one whose seed is public, so the server authenticates
-  nobody. It does not read a real provider's OIDC token or JWKS and does not do
-  WebAuthn, its accounts and grants are lines in a file, and it remembers the
+  the client's key, and a proof of that key on every request. Its identity
+  provider is a test one whose seed is public, so by default the server
+  authenticates nobody. Given GitHub's key set in a file it takes GitHub Actions
+  OIDC tokens instead, and then keeps each scope to the GitHub owner of the same
+  name, by the owner's numeric id. It does not fetch or refresh the key set,
+  takes no other provider and no WebAuthn, has no way to move or release a scope,
+  and compares a new scope only with the scopes it has recorded and with `std`. Its accounts and grants are lines in a file, and it remembers the
   proofs it has taken only while it runs. A yank's reason is kept beside the
   journal and is not in the log or the index. The directory commands `publish`
   and `yank` ask for no token.
@@ -422,7 +431,8 @@ check, the SemVer gate over the package's interface, the SBOM and advisory
 gates over a solution snapshot, the Lean replay gate and the builder quorum gate
 over the archive's source tree. A signature that holds a constant expression is not written,
 so a package that exports one cannot pass the gate after its first release. There is
-no exchange with a real OIDC or WebAuthn provider, no `vesper login`, `yank`, `owner`
+no exchange with a WebAuthn provider or any OIDC provider but GitHub Actions, no
+`vesper login`, `yank`, `owner`
 or `add` command, no hosted registry service and no `[L-RegPublish]`
 implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement

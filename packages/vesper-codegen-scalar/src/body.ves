@@ -227,6 +227,9 @@ pub const LANE_PRODUCT: u64 = 5;
 // never reads; its words are values of their own.
 pub const LANE_WORDS: u64 = 6;
 
+// The receiver of a lowered generator's step (@vesper/ast's
+// `GENERATOR_RECEIVER`).
+const GENERATOR_RECEIVER: Str = "$generator_self";
 // The workers prelude's scheduler (src/atomics.rs `PARALLEL_FOR`).
 const PARALLEL_FOR: Str = "parallel_for";
 const PARALLEL_FOR_LEN: u64 = 12;
@@ -1439,6 +1442,16 @@ pub const PNODE_BORROWED_BOX: u64 = 8;
 pub const PNODE_DROP: u64 = 9;
 // How many block parameters `body_owned_temporary` follows a value through.
 const MAX_FORWARD_DEPTH: u64 = 32;
+// What one block gives a parameter of another (`body_block_entry`).
+enum BlockEntry {
+    // It does not enter that block.
+    AbsentEntry,
+    // It jumps there with a value that nothing else reads.
+    PassesOne(u64),
+    // It enters another way, or passes a value that has another reader.
+    SharedEntry,
+}
+
 // An enum packed into its payload's niche (`L_NICHE`, #8153): whether the
 // variant has its payload (1 for `Some`, 0 for `None`), then the field count
 // and the fields as `PNODE_FIELDS` has them. The condition reads the one
@@ -1886,7 +1899,7 @@ pub fn seq_pool_label(inout names: Names, kind: u64, label: u32) -> u32 {
     names.intern(in text.as_slice())
 }
 
-fn f32_bits_of_f64(bits64: u64) -> u64 {
+pub fn f32_bits_of_f64(bits64: u64) -> u64 {
     widen_u64(to_bits_f32(nearest_f32(from_bits_f64(bits64))))
 }
 
@@ -3630,7 +3643,10 @@ impl Gen {
         let outer_base = self.scope_base;
         self.scope_fn = fi;
         self.scope_base = self.hstack.len();
+        let bound = self.bindings.len();
+        self.bind_labels(effects);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.bindings.truncate(bound);
         self.scope_fn = outer_scope;
         self.scope_base = outer_base;
         swap(inout taken, inout self.taken_names);
@@ -3842,7 +3858,9 @@ impl Gen {
         let outer_scope = self.scope_fn;
         let outer_base = self.scope_base;
         let shadowing = self.mask_shadowing(x);
+        let hidden = self.hide_bindings(x);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.restore_bindings(in hidden);
         self.unmask(in shadowing);
         self.scope_fn = outer_scope;
         self.scope_base = outer_base;
@@ -4409,6 +4427,8 @@ impl Gen {
         swap(inout outer_taken, inout self.taken_names);
         let mut handlers = ChunkSeq::new[u64]();
         swap(inout handlers, inout self.hstack);
+        let mut bindings = ChunkSeq::new[u64]();
+        swap(inout bindings, inout self.bindings);
         let outer_base = self.scope_base;
         self.scope_base = 0;
         let planned = self.body_nested(
@@ -4419,6 +4439,7 @@ impl Gen {
             inout records,
         );
         self.scope_base = outer_base;
+        swap(inout bindings, inout self.bindings);
         swap(inout handlers, inout self.hstack);
         swap(inout outer_taken, inout self.taken_names);
         swap(inout outer, inout self.record_names);
@@ -8925,7 +8946,8 @@ impl Gen {
             kind = INST_PERFORM;
             let callee_sym = n32(self.program.op(i.a));
             let type_arg = self.call_type_arg(i);
-            let (depth, index, forwarded) = self.effect_site(callee_sym, type_arg);
+            let label = self.call_capability(i);
+            let (depth, index, forwarded) = self.effect_site(callee_sym, type_arg, label);
             if depth == NONE64 {
                 return false;
             }
@@ -9177,7 +9199,7 @@ impl Gen {
                     // follows the size word.
                     if dyn_stub
                         && ((kind != INST_CALL && kind != INST_FAIL_CALL)
-                            || self.body_lane(i.ty) == LANE_PRODUCT
+                            || (kind == INST_FAIL_CALL && product)
                             || self.body_kind(i.ty) != 0)
                     {
                         return false;
@@ -9853,11 +9875,11 @@ impl Gen {
             let (word_stride, word_lane) = self.body_loaded_elem(receiver, true);
             let mut stride = word_stride;
             let mut lane = word_lane;
-            // A view of a `Box` element names the word holding its block's
-            // address. A `Box[dyn]` is not one word.
+            // A view of a `Box` element, `Box[dyn]` too, names the word
+            // holding its block's address.
             let view = u64_at(in self.fused, add(fused, FUSED_VIEW)) != 0;
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-            if stride == 0 && view && self.is_box(elem) && !self.body_box_dyn(elem) {
+            if stride == 0 && view && self.is_box(elem) {
                 stride = STRIDE_WORD;
                 lane = LANE_I64;
             }
@@ -12740,8 +12762,6 @@ impl Gen {
             return false;
         }
         let mut made = false;
-        let mut block: u64 = NONE64;
-        let mut index: u64 = 0;
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for j in 0..row.ic {
@@ -12754,44 +12774,97 @@ impl Gen {
                     made = true;
                 }
             }
-            let params = self.body_params_at(row.ha);
-            for k in 0..self.program.op(params) {
-                if self.program.op(add(inc(params), k)) == value {
-                    block = bi;
-                    index = k;
-                }
-            }
         }
-        if block == NONE64 {
-            return made;
-        }
+        let (block, index) = match self.body_param_position(f, value) {
+            Option::Some(param) => param,
+            Option::None => return made,
+        };
         // The entry block's parameters are the function's.
         if made || block == 0 {
             return false;
         }
         let mut jumps: u64 = 0;
         for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
-            let mut enters = false;
-            for k in 0..row.tn {
-                let at = add(row.ta, k);
-                if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
-                    enters = true;
+            match self.body_block_entry(f, bi, block, index) {
+                BlockEntry::AbsentEntry => {},
+                BlockEntry::SharedEntry => return false,
+                BlockEntry::PassesOne(source) => {
+                    if !self.body_owned_temporary(f, source, inc(depth)) {
+                        return false;
+                    }
+                    jumps = inc(jumps);
+                },
+            }
+        }
+        jumps != 0
+    }
+
+    // The block and position of `value` where it is a block parameter.
+    fn body_param_position(in self, f: FnRow, value: u64) -> Option[(u64, u64)] {
+        let mut found: Option[(u64, u64)] = Option::None;
+        for bi in 0..f.bc {
+            let params = self.body_params_at(self.program.block(add(f.b0, bi)).ha);
+            for k in 0..self.program.op(params) {
+                if self.program.op(add(inc(params), k)) == value {
+                    found = Option::Some((bi, k));
                 }
             }
-            if !enters {
-                continue;
+        }
+        found
+    }
+
+    // What block `from` gives parameter `index` of block `block`.
+    fn body_block_entry(in self, f: FnRow, from: u64, block: u64, index: u64) -> BlockEntry {
+        let row = self.program.block(add(f.b0, from));
+        let mut enters = false;
+        for k in 0..row.tn {
+            let at = add(row.ta, k);
+            if self.program.tag(at) == Tag::Block && self.program.op(at) == block {
+                enters = true;
             }
-            if row.term != Term::Jump {
-                return false;
+        }
+        if !enters {
+            return BlockEntry::AbsentEntry;
+        }
+        if row.term != Term::Jump {
+            return BlockEntry::SharedEntry;
+        }
+        let source = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
+        if self.body_operand_uses(f, source) != 1 {
+            return BlockEntry::SharedEntry;
+        }
+        BlockEntry::PassesOne(source)
+    }
+
+    // Whether only this use of `value` owns it: a temporary, a moved local,
+    // or a block parameter every jump passes one of these, as an `if` over
+    // locals and an inlined callee that returns its argument do.
+    fn body_sole_owner(inout self, in h: Header, f: FnRow, value: u64, depth: u64) -> bool {
+        if depth > MAX_FORWARD_DEPTH {
+            return false;
+        }
+        if self.body_owned_temporary(f, value, depth) || self.body_local_move(in h, f, value) {
+            return true;
+        }
+        let (block, index) = match self.body_param_position(f, value) {
+            Option::Some(param) => param,
+            Option::None => return false,
+        };
+        if block == 0 {
+            return false;
+        }
+        let mut jumps: u64 = 0;
+        for bi in 0..f.bc {
+            match self.body_block_entry(f, bi, block, index) {
+                BlockEntry::AbsentEntry => {},
+                BlockEntry::SharedEntry => return false,
+                BlockEntry::PassesOne(source) => {
+                    if !self.body_sole_owner(in h, f, source, inc(depth)) {
+                        return false;
+                    }
+                    jumps = inc(jumps);
+                },
             }
-            let passed = self.program.op(add(add(row.ta, JUMP_ARGUMENTS), index));
-            if self.body_operand_uses(f, passed) != 1
-                || !self.body_owned_temporary(f, passed, inc(depth))
-            {
-                return false;
-            }
-            jumps = inc(jumps);
         }
         jumps != 0
     }
@@ -12948,13 +13021,13 @@ impl Gen {
 
     // Whether the match or destructuring `let` over `value`, of type `t`,
     // takes it for good, so that what its patterns discard has no other
-    // owner: a temporary or a moved local, matched once, that only the arms'
-    // binds use.
+    // owner (`body_sole_owner`), matched once, that only the arms' binds
+    // use.
     fn body_takes(inout self, in h: Header, f: FnRow, value: u64, t: u32) -> bool {
         if !self.body_owns_memory(t) {
             return false;
         }
-        if !self.body_owned_temporary(f, value, 0) && !self.body_local_move(in h, f, value) {
+        if !self.body_sole_owner(in h, f, value, 0) {
             return false;
         }
         if !self.body_scrutinee(f, value) {
@@ -14668,8 +14741,10 @@ impl Gen {
         // width, so the element must fill its slot: a narrower or product
         // element is not lent this way.
         let element_lane = self.body_lane(element.ty);
-        let filled = (element_lane == LANE_I64 || element_lane == LANE_F64)
-            && (stride == WORD_BYTES || stride == self.body_width(element.ty));
+        let scalar = element_lane == LANE_I64
+            || element_lane == LANE_F64
+            || element_lane == LANE_F32;
+        let filled = scalar && (stride == WORD_BYTES || stride == self.body_width(element.ty));
         if !filled || element_lane != lane {
             return false;
         }
@@ -16109,9 +16184,45 @@ pub fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
     ctx.types.node(effects).r2
 }
 
-fn inline_effect_row(in program: Program, in ctx: Ctx, ops: Ops, syms: Syms, f: FnRow) -> bool {
+// Whether some function of `program` is a generator's step.
+fn has_generators(in program: Program, in names: Names) -> bool {
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        if program.op(f.ha) != 0
+            && names.spells(n32(program.op(inc(f.ha))), in GENERATOR_RECEIVER.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the row `effects` names a capability label.
+fn labelled_row(in types: Types, effects: u32) -> bool {
+    let row = types.row(effects);
+    for k in 0..widen_u64(row.n) {
+        if types.effect_at(add(widen_u64(row.a), k)).label != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// A generator's operations go to the handlers its row arguments named where
+// it was made, not the ones around the step that runs them, so a program with
+// generators expands no labelled row: a generator's instance can name one.
+fn inline_effect_row(
+    in program: Program,
+    in ctx: Ctx,
+    ops: Ops,
+    syms: Syms,
+    f: FnRow,
+    generators: bool,
+) -> bool {
     let effects = function_effects(in program, in ctx, f);
-    if handler_inline_row(in ctx.types, in ctx.names, syms, effects) {
+    if handler_inline_row(in ctx.types, in ctx.names, syms, effects)
+        && !(generators && labelled_row(in ctx.types, effects))
+    {
         return true;
     }
     let row = ctx.types.row(effects);
@@ -16300,9 +16411,10 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let syms = syms_new(inout ctx.names, in ctx.world);
+    let generators = has_generators(in program, in ctx.names);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
-        if inline_effect_row(in program, in ctx, ops, syms, f)
+        if inline_effect_row(in program, in ctx, ops, syms, f, generators)
             || inline_function_param(in program, inout ctx, ops, f)
         {
             grow_set(inout rows, widen_u64(f.name), inc(fi));
