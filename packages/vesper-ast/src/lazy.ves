@@ -81,6 +81,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::inc;
 use self::{
+    AdtNode,
     ArgNode,
     Ast,
     BoundNode,
@@ -92,6 +93,7 @@ use self::{
     EX_TUPLE,
     EX_UNARY,
     ExprNode,
+    FieldNode,
     FnNode,
     ItemNode,
     MATCH_INOUT,
@@ -113,9 +115,19 @@ use self::{
     type_at,
     variant_at,
 };
-use self::generators::{EX_ASSIGN, EX_LOOP, EX_MATCH, PAT_BIND, PAT_TUPLE, PAT_WILD, STMT_LET};
+use self::generators::{
+    EX_ASSIGN,
+    EX_LOOP,
+    EX_MATCH,
+    GENERATOR_MATCH_ARM_WORDS,
+    NAMED_PATTERN_FIELD_WORDS,
+    PAT_BIND,
+    PAT_TUPLE,
+    PAT_WILD,
+    STMT_LET,
+};
 use self::lazy_append::{JOIN_FIELDS, concatenates};
-use self::lazy_demand::{demands_match, first_force, parameter_index};
+use self::lazy_demand::{demands_match, first_force, parameter_index, predicate_guard};
 use self::lazy_probe::scalar_demand;
 use self::lower::{
     FUNCTION_ITEM,
@@ -360,6 +372,8 @@ pub fn expand(inout l: L) {
             check_match(inout l, node);
         }
     }
+    let start = l.span_base +% inc(written *% PAST_SOURCE_STRIDE);
+    let mut end = predicate_steps(inout l, written, start);
     for i in 0..l.lazy_enums.len() {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
             if item.declared && has_spine(in l, item.name) && plan_spines(inout l, item.name) {
@@ -367,7 +381,6 @@ pub fn expand(inout l: L) {
             }
         }
     }
-    let mut end = l.span_base +% inc(l.ast.exprs.len() *% PAST_SOURCE_STRIDE);
     for i in 0..l.lazy_enums.len() {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
             if item.declared {
@@ -535,17 +548,18 @@ fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> b
     if force.kind != EX_CALL || expr_at(in l.ast, force.a).a != boxed {
         return false;
     }
-    let count = list_len(in l.ast, node.b) / 2;
+    let count = list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS;
     let mut refill = false;
     for i in 0..count {
-        let pattern = pat_at(in l.ast, list_at(in l.ast, node.b, i *% 2));
+        let arm = i *% GENERATOR_MATCH_ARM_WORDS;
+        let pattern = pat_at(in l.ast, list_at(in l.ast, node.b, arm));
         if pattern.kind != PAT_CONSTRUCTOR
-            || list_len(in l.ast, pattern.b) != 2
+            || list_len(in l.ast, pattern.b) != NAMED_PATTERN_FIELD_WORDS
             || !l.ast.names.symbol_eq(symbol_from_id(pattern.a), in BOX_NAME)
         {
             return false;
         }
-        let body = result_expr(in l, list_at(in l.ast, node.b, inc(i *% 2)));
+        let body = result_expr(in l, list_at(in l.ast, node.b, inc(arm)));
         refill = refill || tail_field(in l, row.owner, variants, param.ty, body) != NO_SPINE;
     }
     if !refill {
@@ -568,9 +582,10 @@ fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> b
     let release = prefixed(inout l, in RELEASE_PREFIX, row.owner);
     let arms = mark(in l);
     for i in 0..count {
-        let pattern = pat_at(in l.ast, list_at(in l.ast, node.b, i *% 2));
+        let arm = i *% GENERATOR_MATCH_ARM_WORDS;
+        let pattern = pat_at(in l.ast, list_at(in l.ast, node.b, arm));
         let inner = list_at(in l.ast, pattern.b, 1);
-        let original = list_at(in l.ast, node.b, inc(i *% 2));
+        let original = list_at(in l.ast, node.b, inc(arm));
         let body = result_expr(in l, original);
         let index = tail_field(in l, row.owner, variants, param.ty, body);
         let value = if index == NO_SPINE {
@@ -590,6 +605,198 @@ fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> b
     let body = with_result(inout l, f.body, filled);
     l.ast.fns.set(idx_from_raw[FnNode](id), FnNode { body, ..f });
     true
+}
+
+// A predicate supplied in the constructor is an owned function. Calling
+// it a second time on ascent would reuse a moved value. Split
+//
+//     Step(n, pred, link) => if pred(n) { ... } else { ... }
+//
+// into one step returning After(n, pred(n), link) and a private lazy
+// constructor with a Boolean in that slot. Both steps run in the driver.
+// The suspended value still fits the original cell, and the usual
+// demand analysis can read the saved decision in either direction.
+const AFTER_PREFIX: Str = "$lazy_after$";
+
+fn predicate_steps(inout l: L, written: u64, start: u64) -> u64 {
+    let mut end = start;
+    let first = l.lazy_rows.len();
+    for i in 0..first {
+        let Option::Some(row) = l.lazy_rows.try_get(i) else {
+            continue;
+        };
+        if row.spine == NO_SPINE {
+            continue;
+        }
+        let name = body_name(inout l, row.owner, row.variant);
+        for j in 0..l.ast.fns.len() {
+            let f = fn_at(in l, n32(j));
+            if f.name != name {
+                continue;
+            }
+            if let Option::Some((test, field)) = predicate_guard(in l.ast, f, row.spine) {
+                end = split_predicate(inout l, i, row, n32(j), test, field, end);
+            }
+            break;
+        }
+    }
+    if first != l.lazy_rows.len() {
+        continuation_arms(inout l, first, written);
+    }
+    end
+}
+
+fn split_predicate(
+    inout l: L,
+    index: u64,
+    row: LazyRow,
+    id: u32,
+    test: u32,
+    field: u64,
+    start: u64,
+) -> u64 {
+    let mut at = spans(start);
+    let f = fn_at(in l, id);
+    let after = prefixed(inout l, in AFTER_PREFIX, row.variant);
+    let path = join_names(inout l, row.owner, in "::", after);
+    let entry = mark(in l);
+    for i in 0..row.fields {
+        let p = param_at(in l.ast, list_at(in l.ast, f.params, i));
+        let name = payload_name(inout l, i);
+        let start = at.end;
+        let bound = take(inout at);
+        param(inout l, name, false, p.ty, start, bound);
+    }
+    let params = list_from(inout l, entry);
+    at.start = at.end;
+    let args = mark(in l);
+    for i in 0..row.fields {
+        let value = if i == field {
+            let scope = TestScope { params: f.params, site: none(), floor: 0 };
+            let mut locals = ChunkSeq::new[TestLocal]();
+            guard_test(inout l, scope, inout locals, test, inout at)
+        } else {
+            let name = payload_name(inout l, i);
+            read(inout l, name, inout at)
+        };
+        let arg = sink_arg(inout l, value);
+        push(inout l, arg);
+    }
+    let arguments = list_from(inout l, args);
+    let callee = read(inout l, path, inout at);
+    let value = mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, arguments);
+    let body = mk(inout l, EX_BLOCK, at.start, take(inout at), 0, value, none());
+    let wrapper = FnNode { body, params, start: n32(at.first), end: n32(at.end), ..f };
+    let step = l.ast.fns.alloc(wrapper);
+    let item = item_node(inout l, FUNCTION_ITEM, step.raw());
+    l.ast.m_items.push(item);
+
+    // Keep the source arms, their bindings and their spans. Only the
+    // leading call becomes a read of the result held by the new tag.
+    let pred = param_at(in l.ast, list_at(in l.ast, f.params, field));
+    let ty = type_at(in l.ast, pred.ty).b;
+    let input = l.ast.params.alloc(ParamNode { ty, ..pred });
+    let inputs = replacing(inout l, f.params, field, input.raw());
+    let node = expr_at(in l.ast, test);
+    let saved = ExprNode { kind: EX_NAME, a: pred.name, b: none(), c: none(), ..node };
+    l.ast.exprs.set(idx_from_raw[ExprNode](test), saved);
+    let name = body_name(inout l, row.owner, after);
+    let continuation = FnNode { name, params: inputs, ..f };
+    l.ast.fns.set(idx_from_raw[FnNode](id), continuation);
+    copy_bounds(inout l, row.owner, name);
+    continuation_tag(inout l, row, after, field, ty);
+    let _ = l.lazy_rows.try_set(index, LazyRow { spine: NO_SPINE, ..row });
+    l.lazy_rows.push(LazyRow { variant: after, path, ..row });
+    at.end
+}
+
+fn replacing(inout l: L, list: u32, index: u64, value: u32) -> u32 {
+    let base = mark(in l);
+    for j in 0..list_len(in l.ast, list) {
+        let word = if j == index {
+            value
+        } else {
+            list_at(in l.ast, list, j)
+        };
+        push(inout l, word);
+    }
+    list_from(inout l, base)
+}
+
+fn continuation_tag(inout l: L, row: LazyRow, name: u32, field: u64, ty: u32) {
+    for i in 0..l.ast.adts.len() {
+        let adt = adt_at(in l.ast, n32(i));
+        if adt.name != row.owner {
+            continue;
+        }
+        for j in 0..list_len(in l.ast, adt.variants) {
+            let v = variant_at(in l.ast, list_at(in l.ast, adt.variants, j));
+            if v.name != row.variant {
+                continue;
+            }
+            let original = field_at(in l.ast, list_at(in l.ast, v.fields, field));
+            let value = l.ast.fields.alloc(FieldNode { ty, ..original });
+            let fields = replacing(inout l, v.fields, field, value.raw());
+            let added = l.ast.variants.alloc(VariantNode { name, fields, named: false });
+            let base = mark(in l);
+            for k in 0..list_len(in l.ast, adt.variants) {
+                let v = list_at(in l.ast, adt.variants, k);
+                push(inout l, v);
+            }
+            push(inout l, added.raw());
+            let variants = list_from(inout l, base);
+            l.ast.adts.set(idx_from_raw[AdtNode](n32(i)), AdtNode { variants, ..adt });
+            return;
+        }
+    }
+}
+
+// The source matches already have a trap for the private marker.
+// Extend those arms for each new tag, leaving user catch-alls and
+// diagnostics for missing strict constructors alone.
+fn continuation_arms(inout l: L, first: u64, written: u64) {
+    for i in 0..written {
+        let node = expr_at(in l.ast, n32(i));
+        if node.kind != EX_MATCH || list_len(in l.ast, node.b) < GENERATOR_MATCH_ARM_WORDS {
+            continue;
+        }
+        let count = list_len(in l.ast, node.b);
+        let last = pat_at(in l.ast, list_at(in l.ast, node.b, count -% GENERATOR_MATCH_ARM_WORDS));
+        if last.kind != PAT_CONSTRUCTOR || last.start != node.start +% n32(ADDED_PATTERN_OFFSET) {
+            continue;
+        }
+        let boxed = list_len(in l.ast, last.b) == NAMED_PATTERN_FIELD_WORDS
+            && l.ast.names.symbol_eq(symbol_from_id(last.a), in BOX_NAME);
+        let marker = if boxed {
+            pat_at(in l.ast, list_at(in l.ast, last.b, 1)).a
+        } else {
+            last.a
+        };
+        let trap = list_at(in l.ast, node.b, count -% 1);
+        let mut at = spans(w(last.start));
+        at.end = w(last.end);
+        let base = mark(in l);
+        for j in first..l.lazy_rows.len() {
+            if let Option::Some(row) = l.lazy_rows.try_get(j) {
+                if marker != forcing_path(inout l, row.owner) {
+                    continue;
+                }
+                if mark(in l) == base {
+                    for k in 0..count {
+                        let word = list_at(in l.ast, node.b, k);
+                        push(inout l, word);
+                    }
+                }
+                let pat = unreachable_pattern(inout l, row, boxed, inout at);
+                push(inout l, pat);
+                push(inout l, trap);
+            }
+        }
+        if mark(in l) != base {
+            let arms = list_from(inout l, base);
+            l.ast.exprs.set(idx_from_raw[ExprNode](n32(i)), ExprNode { b: arms, ..node });
+        }
+    }
 }
 
 fn plan_spines(inout l: L, owner: u32) -> bool {
@@ -1247,7 +1454,7 @@ const TEST_PREFIX: Str = "$lazy_test";
 fn test_name(
     inout l.{ast, buf}: L,
     scope: TestScope,
-    in locals: ChunkSeq[TestLocal],
+    in locals: Slice[TestLocal],
     name: u32,
 ) -> u32 {
     let mut i = locals.len();
@@ -1282,7 +1489,7 @@ fn guard_test(
 ) -> u32 {
     let node = expr_at(in l.ast, id);
     if node.kind == EX_NAME {
-        let name = test_name(inout l, scope, in locals, node.a);
+        let name = test_name(inout l, scope, in locals.as_slice(), node.a);
         return read(inout l, name, inout at);
     }
     if node.kind == EX_MATCH {
@@ -1319,7 +1526,7 @@ fn guard_test(
                 let name = if p.kind != PAT_BIND {
                     p.a
                 } else if node.c != none() {
-                    test_name(inout l, nested, in locals, p.a)
+                    test_name(inout l, nested, in locals.as_slice(), p.a)
                 } else {
                     let prefix = l.ast.names.intern(in TEST_LOCAL).id();
                     let tag = decimal_name(inout l, w(stmt.pat));
@@ -1418,7 +1625,11 @@ fn split_link(
     let parts = list_from(inout l, fields);
     let pair = mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), row.path, parts, 0);
     let stmts = mark(in l);
-    let tail = join_cell(inout l, row, right, other, inout at);
+    // The new tail is the second argument of turn. Its span must not
+    // enclose the first turn, which also wrote through this link.
+    let mut part = spans(at.end);
+    let tail = join_cell(inout l, row, right, other, inout part);
+    at.end = part.end;
     let older = turn_cell(inout l, turn, link, tail, inout at);
     local_binding(inout l, rest, older, false, inout at);
     let statements = list_from(inout l, stmts);

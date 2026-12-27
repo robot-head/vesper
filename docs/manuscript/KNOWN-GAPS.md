@@ -131,10 +131,16 @@ The driver can evaluate a prefix of scalar computations, assignments
 to local variables and direct calls to functions on integers or
 Booleans. It does so before descending, so a trap in the prefix takes
 precedence over a divergent child. The pure body repeats the computation
-on the way back. These matches take constant stack, as does following a
-body that returns another lazy variant. The compiler bounds the amount
-of code it inspects and duplicates. A force beyond that limit, after an
-indirect call or after a write through a borrow can still recurse.
+on the way back. A leading `if` can instead test a predicate stored in
+the constructor. When this is the predicate's only use and the arguments
+are scalar expressions available at entry, the driver calls it once and
+saves the Boolean result in a private variant. This works even when
+calling the predicate consumes it.
+
+These matches take constant stack, as does following a body that returns
+another lazy variant. The compiler bounds the amount of code it inspects
+and duplicates. A force beyond that limit, after other indirect calls
+or after a write through a borrow can still recurse.
 
 An owned scrutinee is consumed. For a place lent `inout` or the operand of
 `match inout`, the driver replaces the value with a private marker and writes
