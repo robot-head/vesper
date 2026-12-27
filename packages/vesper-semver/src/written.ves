@@ -1,0 +1,652 @@
+// Render clients for the canonical written signatures emitted by
+// @vesper/check-collect. A signature is untrusted text. Read only known
+// productions, never copy an unrestricted fragment into a program.
+// Failure to print an example has no bearing on compatibility.
+use self::util::{put, sb};
+use self::witness::{
+    COMMA,
+    MAX_SOURCE,
+    PROBE,
+    TYPE_BOUND,
+    arg,
+    digit,
+    identifier,
+    letter,
+    separate,
+};
+
+const UPPER: Str = "[$effect_grade_bounded[";
+const EXACT: Str = "[$effect_grade_exact[";
+const STOP_GRADE: Str = "]]";
+const BINDING: Str = ": ";
+const CONSTRAINT: Str = " where ";
+const YIELDS: Str = " yields ";
+const ARROW: Str = " -> ";
+const TAIL: Str = " | $";
+const EFFECTS: Str = " eff ";
+const TRAIT_BODY: Str = " { ";
+const END_BODY: Str = " }";
+const NEXT_ITEM: Str = "; ";
+const EXAMPLE: Str = "SemverClient";
+
+fn take(in t: Slice[u8], inout p: u64, in token: Str) -> bool {
+    let end = p +% token.len();
+    if end > t.len() || !t[p..end].eq(in token.as_bytes()) {
+        return false;
+    }
+    p = end;
+    true
+}
+
+fn spell(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    let start = p;
+    while letter(sb(in t, p)) || digit(sb(in t, p)) {
+        p = p +% 1;
+    }
+    if !identifier(in t[start..p]) {
+        return false;
+    }
+    o.extend(in t[start..p]);
+    true
+}
+
+fn digits(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    let start = p;
+    while digit(sb(in t, p)) {
+        p = p +% 1;
+    }
+    if p == start {
+        return false;
+    }
+    o.extend(in t[start..p]);
+    true
+}
+
+fn token(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    if take(in t, inout p, in "$") {
+        o.push(b'T');
+        return digits(inout o, in t, inout p);
+    }
+    spell(inout o, in t, inout p)
+}
+
+fn list(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64, in end: Str) -> bool {
+    if !take(in t, inout p, end) {
+        loop {
+            if !ty(inout o, in t, inout p, depth +% 1) {
+                return false;
+            }
+            if take(in t, inout p, end) {
+                break;
+            }
+            if !take(in t, inout p, in COMMA) {
+                return false;
+            }
+            put(inout o, in COMMA);
+        }
+    }
+    put(inout o, end);
+    true
+}
+
+// A callback's effect row is nested inside its type. Its parameter
+// modes and result are part of the caller's old assumptions as well.
+fn callback(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if take(in t, inout p, in "copy") {
+        put(inout o, in "copy ");
+    } else if take(in t, inout p, in "linear") {
+        put(inout o, in "linear ");
+    } else if !take(in t, inout p, in "affine") {
+        return false;
+    }
+    if !take(in t, inout p, in "(") {
+        return false;
+    }
+    put(inout o, in "fn(");
+    let mut count = 0u64;
+    if !take(in t, inout p, in ")") {
+        loop {
+            separate(inout o, count);
+            let mode = pass(in t, inout p);
+            if count >= TYPE_BOUND || mode.is_empty() {
+                return false;
+            }
+            put(inout o, in mode);
+            if !ty(inout o, in t, inout p, depth +% 1) {
+                return false;
+            }
+            if take(in t, inout p, in ")") {
+                break;
+            }
+            if !take(in t, inout p, in COMMA) {
+                return false;
+            }
+            count = count +% 1;
+        }
+    }
+    put(inout o, in ") -> ");
+    take(in t, inout p, in ARROW)
+        && ty(inout o, in t, inout p, depth +% 1)
+        && effects(inout o, in t, inout p, depth +% 1)
+}
+
+fn ty(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if depth >= TYPE_BOUND || o.len() >= MAX_SOURCE {
+        return false;
+    }
+    if take(in t, inout p, in "fn ") {
+        return callback(inout o, in t, inout p, depth);
+    }
+    if take(in t, inout p, in "(") {
+        o.push(b'(');
+        return list(inout o, in t, inout p, depth, in ")");
+    }
+    if !token(inout o, in t, inout p) {
+        return false;
+    }
+    let bounded = take(in t, inout p, in UPPER);
+    if bounded || take(in t, inout p, in EXACT) {
+        put(inout o, if bounded { " @ <= " } else { " @ == " });
+        return digits(inout o, in t, inout p) && take(in t, inout p, in STOP_GRADE);
+    }
+    if take(in t, inout p, in "[") {
+        o.push(b'[');
+        return list(inout o, in t, inout p, depth, in "]");
+    }
+    true
+}
+
+fn effects(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if !take(in t, inout p, in EFFECTS) {
+        return false;
+    }
+    if !take(in t, inout p, in "?") {
+        if !take(in t, inout p, in "[") {
+            return false;
+        }
+        put(inout o, in " eff [");
+        let mut start = true;
+        while !take(in t, inout p, in "]") {
+            if take(in t, inout p, in TAIL) {
+                if !start {
+                    put(inout o, in COMMA);
+                }
+                o.push(b'r');
+                if !digits(inout o, in t, inout p) || !take(in t, inout p, in "]") {
+                    return false;
+                }
+                break;
+            }
+            if !start {
+                if !take(in t, inout p, in COMMA) {
+                    return false;
+                }
+                put(inout o, in COMMA);
+            }
+            if !ty(inout o, in t, inout p, depth +% 1) {
+                return false;
+            }
+            start = false;
+        }
+        o.push(b']');
+    }
+    let _ = take(in t, inout p, in " !Alloc");
+    true
+}
+
+fn bounds(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    if !take(in t, inout p, in CONSTRAINT) {
+        return true;
+    }
+    put(inout o, in CONSTRAINT);
+    for i in 0..TYPE_BOUND {
+        separate(inout o, i);
+        if !token(inout o, in t, inout p) || !take(in t, inout p, in BINDING) {
+            return false;
+        }
+        put(inout o, in BINDING);
+        if !ty(inout o, in t, inout p, 0) {
+            return false;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return true;
+        }
+    }
+    false
+}
+
+// Write the declaration and application of the same positional binders.
+fn generic(
+    inout o: ChunkSeq[u8],
+    inout args: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+) -> bool {
+    if !take(in t, inout p, in "[") {
+        return true;
+    }
+    o.push(b'[');
+    args.push(b'[');
+    for i in 0..TYPE_BOUND {
+        separate(inout o, i);
+        separate(inout args, i);
+        let start = o.len();
+        if !token(inout o, in t, inout p) || !take(in t, inout p, in BINDING) {
+            return false;
+        }
+        if take(in t, inout p, in "row linear") {
+            let _ = o.try_set(start, b'r');
+            put(inout args, in "eff [");
+            args.extend(in o[start..o.len()]);
+            args.push(b']');
+            put(inout o, in ": eff");
+        } else {
+            args.extend(in o[start..o.len()]);
+            put(inout o, in ": mod ");
+            if !spell(inout o, in t, inout p) {
+                return false;
+            }
+        }
+        if take(in t, inout p, in "]") {
+            o.push(b']');
+            args.push(b']');
+            return true;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return false;
+        }
+    }
+    false
+}
+
+fn pass(in t: Slice[u8], inout p: u64) -> Str {
+    if take(in t, inout p, in "in ") {
+        "in "
+    } else if take(in t, inout p, in "sink ") {
+        "sink "
+    } else if take(in t, inout p, in "inout ") {
+        "inout "
+    } else if take(in t, inout p, in "out ") {
+        "out "
+    } else {
+        ""
+    }
+}
+
+fn parameters(
+    inout o: ChunkSeq[u8],
+    inout args: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+) -> bool {
+    if !take(in t, inout p, in "(") {
+        return false;
+    }
+    o.push(b'(');
+    args.push(b'(');
+    if !take(in t, inout p, in ")") {
+        let mut i = 0u64;
+        loop {
+            separate(inout o, i);
+            separate(inout args, i);
+            let mode = pass(in t, inout p);
+            if mode.is_empty() || i >= TYPE_BOUND {
+                return false;
+            }
+            put(inout o, in mode);
+            if take(in t, inout p, in "self: _") {
+                put(inout o, in "self");
+            } else {
+                if !take(in t, inout p, in "_: ") {
+                    return false;
+                }
+                put(inout args, in mode);
+                arg(inout args, i);
+                arg(inout o, i);
+                put(inout o, in BINDING);
+                if !ty(inout o, in t, inout p, 0) {
+                    return false;
+                }
+            }
+            if take(in t, inout p, in ")") {
+                break;
+            }
+            if !take(in t, inout p, in COMMA) {
+                return false;
+            }
+            i = i +% 1;
+        }
+    }
+    o.push(b')');
+    args.push(b')');
+    true
+}
+
+// Keep the fragments owned until the whole signature has been recognized.
+struct Parts {
+    args: ChunkSeq[u8],
+    result: ChunkSeq[u8],
+    members: ChunkSeq[u8],
+    body: ChunkSeq[u8],
+}
+
+fn parts() -> Parts {
+    Parts {
+        args: ChunkSeq::new[u8](),
+        result: ChunkSeq::new[u8](),
+        members: ChunkSeq::new[u8](),
+        body: ChunkSeq::new[u8](),
+    }
+}
+
+fn function(
+    inout o: ChunkSeq[u8],
+    inout a.{args, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+    generator: bool,
+) -> bool {
+    put(inout o, in PROBE);
+    if !generic(inout o, inout a.args, in t, inout p)
+        || !parameters(inout o, inout a.args, in t, inout p)
+        || !take(in t, inout p, if generator { YIELDS } else { ARROW })
+        || !ty(inout a.result, in t, inout p, 0)
+    {
+        return false;
+    }
+    if !generator {
+        put(inout o, in ARROW);
+        o.extend(in a.result.as_slice());
+    }
+    if !effects(inout o, in t, inout p, 0) || !bounds(inout o, in t, inout p) {
+        return false;
+    }
+    let unit = a.result.as_slice().eq(in "()".as_bytes());
+    put(inout o, in " {\n    ");
+    if generator {
+        put(inout o, in "for item in ");
+    } else if !unit {
+        put(inout o, in "let observed = ");
+    }
+    o.extend(in name);
+    o.extend(in a.args.as_slice());
+    if generator {
+        put(inout o, in " {\n        let expected: ");
+        o.extend(in a.result.as_slice());
+        put(inout o, in " = item;\n    }\n}");
+    } else if unit {
+        put(inout o, in ";\n}");
+    } else {
+        put(inout o, in ";\n    observed\n}");
+    }
+    true
+}
+
+// A downstream implementation must supply every method, including when
+// the new library supplies a conflicting conformance for every type.
+fn implement(
+    inout o: ChunkSeq[u8],
+    inout a.{args, body, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    if !take(in t, inout p, in TRAIT_BODY) {
+        return false;
+    }
+    put(inout o, in "struct ");
+    put(inout o, in EXAMPLE);
+    put(inout o, in TRAIT_BODY);
+    let mut i = 0u64;
+    if !take(in t, inout p, in END_BODY) {
+        loop {
+            if i >= TYPE_BOUND || !take(in t, inout p, in "fn ") {
+                return false;
+            }
+            put(inout a.body, in "    fn ");
+            if !spell(inout a.body, in t, inout p)
+                || !parameters(inout a.body, inout a.args, in t, inout p)
+                || !take(in t, inout p, in ARROW)
+            {
+                return false;
+            }
+            a.result.truncate(0);
+            if !ty(inout a.result, in t, inout p, 0) {
+                return false;
+            }
+            put(inout a.body, in ARROW);
+            a.body.extend(in a.result.as_slice());
+            if !effects(inout a.body, in t, inout p, 0) {
+                return false;
+            }
+            separate(inout o, i);
+            arg(inout o, i);
+            put(inout o, in BINDING);
+            o.extend(in a.result.as_slice());
+            put(inout a.body, in " { self.");
+            arg(inout a.body, i);
+            put(inout a.body, in " }\n");
+            if take(in t, inout p, in END_BODY) {
+                break;
+            }
+            if !take(in t, inout p, in NEXT_ITEM) {
+                return false;
+            }
+            i = i +% 1;
+        }
+    }
+    put(inout o, in " }\nimpl ");
+    o.extend(in name);
+    put(inout o, in " for ");
+    put(inout o, in EXAMPLE);
+    put(inout o, in " {\n");
+    o.extend(in a.body.as_slice());
+    o.push(b'}');
+    true
+}
+
+// A caller can depend on the existence of the old conformance without
+// ever calling its methods directly.
+fn conforms(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    put(inout o, in "fn semver_require[T: ");
+    if !ty(inout o, in t, inout p, 0) || !take(in t, inout p, in " for ") {
+        return false;
+    }
+    put(inout o, in "](in value: T) {}\n");
+    put(inout o, in PROBE);
+    put(inout o, in "(in item: ");
+    if !ty(inout o, in t, inout p, 0) || !take(in t, inout p, in TRAIT_BODY) {
+        return false;
+    }
+    put(inout o, in ") {\n    semver_require(in item);\n}");
+    true
+}
+
+fn members(
+    inout a.{members, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    named: bool,
+    in end: Str,
+) -> bool {
+    if take(in t, inout p, end) {
+        return true;
+    }
+    for i in 0..TYPE_BOUND {
+        separate(inout a.members, i);
+        if named {
+            if !spell(inout a.members, in t, inout p) || !take(in t, inout p, in BINDING) {
+                return false;
+            }
+        } else {
+            arg(inout a.members, i);
+        }
+        a.result.truncate(0);
+        if !ty(inout a.result, in t, inout p, 0) {
+            return false;
+        }
+        if take(in t, inout p, end) {
+            return true;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return false;
+        }
+    }
+    false
+}
+
+fn alternatives(
+    inout a.{body, members, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    put(inout a.body, in "    match original {\n");
+    for i in 0..TYPE_BOUND {
+        a.members.truncate(0);
+        a.members.extend(in name);
+        put(inout a.members, in "::");
+        if !spell(inout a.members, in t, inout p) {
+            return false;
+        }
+        if take(in t, inout p, in "{") {
+            put(inout a.members, in TRAIT_BODY);
+            if !members(inout a, in t, inout p, true, in "}") {
+                return false;
+            }
+            put(inout a.members, in END_BODY);
+        } else if !take(in t, inout p, in "()") {
+            if !take(in t, inout p, in "(") {
+                return false;
+            }
+            a.members.push(b'(');
+            if !members(inout a, in t, inout p, false, in ")") {
+                return false;
+            }
+            a.members.push(b')');
+        }
+        put(inout a.body, in "        ");
+        a.body.extend(in a.members.as_slice());
+        put(inout a.body, in " => ");
+        a.body.extend(in a.members.as_slice());
+        put(inout a.body, in ",\n");
+        if take(in t, inout p, in END_BODY) {
+            put(inout a.body, in "    }\n");
+            return true;
+        }
+        if !take(in t, inout p, in NEXT_ITEM) {
+            return false;
+        }
+    }
+    false
+}
+
+fn nominal(
+    inout o: ChunkSeq[u8],
+    inout a: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    if !spell(inout a.result, in t, inout p) {
+        return false;
+    }
+    let variants = take(in t, inout p, in " enum");
+    if !variants && !take(in t, inout p, in " struct") {
+        return false;
+    }
+    put(inout o, in PROBE);
+    if !generic(inout o, inout a.args, in t, inout p) || !take(in t, inout p, in TRAIT_BODY) {
+        return false;
+    }
+    put(inout o, in "(sink original: ");
+    o.extend(in name);
+    o.extend(in a.args.as_slice());
+    put(inout o, in ") -> ");
+    o.extend(in name);
+    o.extend(in a.args.as_slice());
+    if variants {
+        if !alternatives(inout a, in t, inout p, in name) {
+            return false;
+        }
+    } else {
+        a.members.extend(in name);
+        put(inout a.members, in TRAIT_BODY);
+        if !members(inout a, in t, inout p, true, in END_BODY) {
+            return false;
+        }
+        put(inout a.members, in END_BODY);
+        put(inout a.body, in "    let ");
+        a.body.extend(in a.members.as_slice());
+        put(inout a.body, in " = original;\n    ");
+        a.body.extend(in a.members.as_slice());
+        a.body.push(b'\n');
+    }
+    if !bounds(inout o, in t, inout p) {
+        return false;
+    }
+    put(inout o, in " {\n");
+    o.extend(in a.body.as_slice());
+    o.push(b'}');
+    true
+}
+
+pub fn render(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> bool {
+    if t.is_empty() || t.len() > MAX_SOURCE || !identifier(in name) {
+        return false;
+    }
+    let mut p = 0u64;
+    let mut a = parts();
+    if take(in t, inout p, in "impl ") {
+        return conforms(inout o, in t, inout p);
+    }
+    let ok = if take(in t, inout p, in "fn") {
+        function(inout o, inout a, in t, inout p, in name, false)
+    } else if take(in t, inout p, in "gen ") {
+        let _ = take(in t, inout p, in "linear ");
+        function(inout o, inout a, in t, inout p, in name, true)
+    } else if take(in t, inout p, in "trait") {
+        implement(inout o, inout a, in t, inout p, in name)
+    } else {
+        let _ = take(in t, inout p, in "wire ");
+        nominal(inout o, inout a, in t, inout p, in name)
+    };
+    ok && p == t.len() && o.len() <= MAX_SOURCE
+}
+
+test {
+    fn test_signature_is_data() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        !render(
+            inout code,
+            in "fn() -> u64 eff []\nfn injected() {}".as_bytes(),
+            in "load".as_bytes(),
+        )
+            && !render(
+                inout code,
+                in "fn() -> u64 eff []".as_bytes(),
+                in "load() {} //".as_bytes(),
+            )
+            && !render(
+                inout code,
+                in "fn() -> u64 eff [Fuel[$effect_grade_bounded[1;]]]".as_bytes(),
+                in "load".as_bytes(),
+            )
+    }
+
+    fn test_effect_argument_in_callback() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        render(
+            inout code,
+            in "fn[$0: row linear](sink _: fn affine() -> i64 eff [ | $0]) -> i64 eff [ | $0]"
+                .as_bytes(),
+            in "apply".as_bytes(),
+        )
+            && code.as_slice()
+                .eq(
+                    in "fn semver_witness[r0: eff](sink x0: fn() -> i64 eff [r0]) -> i64 eff [r0] {\n    let observed = apply[eff [r0]](sink x0);\n    observed\n}"
+                        .as_bytes(),
+                )
+    }
+}

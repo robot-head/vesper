@@ -1,0 +1,351 @@
+// A word clause is a bounded postfix expression. Only column numbers,
+// integer/Boolean literals and the fixed operators below are allowed.
+// Column types come from the signature, never from the predicate text.
+use @vesper-std/verify::{from_decimal, to_u64};
+use self::check::Prim;
+use self::contract::{ARG_COLUMNS, ORIGIN, RESULT};
+use self::util::sb;
+
+pub const BYTE_WIDTH: u64 = 8;
+pub const HALF_WIDTH: u64 = 16;
+pub const SINGLE_WIDTH: u64 = 32;
+pub const DOUBLE_WIDTH: u64 = 64;
+pub const WIDE_WIDTH: u64 = 128;
+pub const BIT: u64 = 1;
+pub const COLUMN: u8 = b'$';
+pub const SPACE: u8 = b' ';
+pub const MAX_TOKENS: u64 = 256;
+pub const MAX_LENGTH: u64 = 8192;
+const MAX_DEPTH: u64 = 64;
+const DECIMAL_DIGITS: u64 = 20;
+const NEGATIVE: u8 = b'-';
+
+pub copy struct Sort {
+    pub width: u64,
+    pub signed: bool,
+}
+
+pub fn untyped() -> Sort {
+    Sort { width: 0, signed: false }
+}
+
+pub fn boolean() -> Sort {
+    Sort { width: BIT, signed: false }
+}
+
+pub fn scalar(primitive: u64) -> Sort {
+    let signed = primitive == Prim::I8
+        || primitive == Prim::I16
+        || primitive == Prim::I32
+        || primitive == Prim::I64
+        || primitive == Prim::Isize
+        || primitive == Prim::I128;
+    let width = match primitive {
+        Prim::Bool => BIT,
+        Prim::I8 => BYTE_WIDTH,
+        Prim::U8 => BYTE_WIDTH,
+        Prim::I16 => HALF_WIDTH,
+        Prim::U16 => HALF_WIDTH,
+        Prim::I32 => SINGLE_WIDTH,
+        Prim::U32 => SINGLE_WIDTH,
+        Prim::I64 => DOUBLE_WIDTH,
+        Prim::U64 => DOUBLE_WIDTH,
+        Prim::Isize => DOUBLE_WIDTH,
+        Prim::Usize => DOUBLE_WIDTH,
+        Prim::I128 => WIDE_WIDTH,
+        Prim::U128 => WIDE_WIDTH,
+        _ => 0,
+    };
+    Sort { width, signed }
+}
+
+pub fn same(a: Sort, b: Sort) -> bool {
+    a.width == b.width && a.signed == b.signed
+}
+
+pub enum Op: _ {
+    Column,
+    Literal,
+    Not,
+    Complement,
+    Negate,
+    And,
+    Or,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Mask,
+    Union,
+    Xor,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    SaturateAdd,
+    SaturateSub,
+    ShiftLeft,
+    ShiftRight,
+    End,
+}
+
+pub const WORD_NEGATE: Str = "neg";
+
+fn spelling(op: u64) -> Str {
+    match op {
+        Op::Not => "!",
+        Op::Complement => "~",
+        Op::Negate => WORD_NEGATE,
+        Op::And => "&&",
+        Op::Or => "||",
+        Op::Eq => "==",
+        Op::Ne => "!=",
+        Op::Lt => "<",
+        Op::Le => "<=",
+        Op::Gt => ">",
+        Op::Ge => ">=",
+        Op::Mask => "&",
+        Op::Union => "|",
+        Op::Xor => "^",
+        Op::Add => "+",
+        Op::Sub => "-",
+        Op::Mul => "*",
+        Op::Div => "/",
+        Op::Rem => "%",
+        Op::WrapAdd => "+%",
+        Op::WrapSub => "-%",
+        Op::WrapMul => "*%",
+        Op::SaturateAdd => "+|",
+        Op::SaturateSub => "-|",
+        Op::ShiftLeft => "<<%",
+        Op::ShiftRight => ">>%",
+        _ => "",
+    }
+}
+
+pub fn operator(in symbol: Slice[u8]) -> Option[u64] {
+    for code in Op::Not..Op::End {
+        if symbol.eq(in spelling(code).as_bytes()) {
+            return Option::Some(code);
+        }
+    }
+    Option::None
+}
+
+pub fn comparison(op: u64) -> bool {
+    op >= Op::Eq && op <= Op::Ge
+}
+
+pub fn unary(op: u64) -> bool {
+    op == Op::Not || op == Op::Negate || op == Op::Complement
+}
+
+// The operands of a literal are its magnitude and sign. For a column,
+// left is its index. All other operands point strictly backwards.
+pub copy struct Node {
+    pub op: u64,
+    pub left: u64,
+    pub right: u64,
+    pub sort: Sort,
+}
+
+pub struct Program {
+    pub nodes: ChunkSeq[Node],
+}
+
+fn decimal(in value: Slice[u8]) -> Option[u64] {
+    if value.is_empty() || value.len() > DECIMAL_DIGITS {
+        return Option::None;
+    }
+    for digit in value {
+        if digit < b'0' || digit > b'9' {
+            return Option::None;
+        }
+    }
+    let number = from_decimal(in value)?;
+    to_u64(in number)
+}
+
+fn leaf(in columns: Slice[Sort], in text: Slice[u8], post: bool) -> Option[Node] {
+    if sb(in text, 0) == COLUMN {
+        let column = decimal(in text[1..text.len()])?;
+        if column == ORIGIN || (!post && (column == RESULT || column % ARG_COLUMNS != 0)) {
+            return Option::None;
+        }
+        let sort = columns.try_get(column)?;
+        if sort.width == 0 {
+            return Option::None;
+        }
+        return Option::Some(Node { op: Op::Column, left: column, right: 0, sort });
+    }
+    let truth = text.eq(in "true".as_bytes());
+    if truth || text.eq(in "false".as_bytes()) {
+        return Option::Some(Node {
+            op: Op::Literal,
+            left: if truth { 1 } else { 0 },
+            right: 0,
+            sort: boolean(),
+        });
+    }
+    let sign = if sb(in text, 0) == NEGATIVE {
+        1u64
+    } else {
+        0u64
+    };
+    let value = decimal(in text[sign..text.len()])?;
+    Option::Some(Node { op: Op::Literal, left: value, right: sign, sort: untyped() })
+}
+
+fn fits(n: Node, target: Sort) -> bool {
+    if target.width == 0 || (n.right != 0 && !target.signed) {
+        return false;
+    }
+    let magnitude = target.width -% (if target.signed { 1 } else { 0 });
+    if magnitude >= DOUBLE_WIDTH {
+        return true;
+    }
+    let limit = wrapping_shl_u64(1, wrapping_u32(magnitude));
+    n.left < limit || (n.right != 0 && n.left == limit)
+}
+
+fn merge(a: Sort, b: Sort) -> Option[Sort] {
+    if a.width == 0 {
+        return Option::Some(b);
+    }
+    if b.width == 0 || same(a, b) {
+        return Option::Some(a);
+    }
+    Option::None
+}
+
+fn combine(op: u64, left: u64, right: u64, a: Sort, b: Sort) -> Option[Node] {
+    let operand = merge(a, b)?;
+    let logic = op == Op::Not || op == Op::And || op == Op::Or;
+    let equality = op == Op::Eq || op == Op::Ne;
+    if (logic && operand.width != BIT) || (!logic && !equality && operand.width == BIT) {
+        return Option::None;
+    }
+    let sort = if comparison(op) || logic {
+        boolean()
+    } else {
+        operand
+    };
+    Option::Some(Node { op, left, right, sort })
+}
+
+fn resolve(inout nodes: ChunkSeq[Node], index: u64, expected: Sort, depth: u64) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let Option::Some(node) = nodes.try_get(index) else {
+        return false;
+    };
+    let Option::Some(target) = merge(node.sort, expected) else {
+        return false;
+    };
+    if target.width == 0 {
+        return false;
+    }
+    let op = node.op;
+    if node.sort.width == 0
+        && (
+            target.width == BIT
+                || !nodes.try_set(
+                    index,
+                    Node { op, left: node.left, right: node.right, sort: target },
+                )
+        )
+    {
+        return false;
+    }
+    if op == Op::Column {
+        return true;
+    }
+    if op == Op::Literal {
+        return fits(node, target);
+    }
+    let mut operand = target;
+    if comparison(op) {
+        let Option::Some(left) = nodes.try_get(node.left) else {
+            return false;
+        };
+        let Option::Some(right) = nodes.try_get(node.right) else {
+            return false;
+        };
+        let Option::Some(sort) = merge(left.sort, right.sort) else {
+            return false;
+        };
+        operand = if sort.width == 0 {
+            scalar(Prim::I64)
+        } else {
+            sort
+        };
+    }
+    resolve(inout nodes, node.left, operand, depth +% 1)
+        && (unary(op) || resolve(inout nodes, node.right, operand, depth +% 1))
+}
+
+// Walk postfix right-to-left so the operands of an operator are read
+// immediately. The depth bound also bounds parser stack use. Both children
+// are stored before their parent, as the circuit builder requires.
+fn expression(
+    inout nodes: ChunkSeq[Node],
+    in columns: Slice[Sort],
+    in text: Slice[u8],
+    post: bool,
+    inout end: u64,
+    depth: u64,
+) -> Option[u64] {
+    if depth > MAX_DEPTH || end == 0 || nodes.len() >= MAX_TOKENS {
+        return Option::None;
+    }
+    let stop = end;
+    while end > 0 && sb(in text, end -% 1) != SPACE {
+        end = end -% 1;
+    }
+    if end == stop {
+        return Option::None;
+    }
+    let token = text[end..stop];
+    if end > 0 {
+        end = end -% 1;
+    }
+    let node = if let Option::Some(op) = operator(in token) {
+        let right = expression(inout nodes, in columns, in text, post, inout end, depth +% 1)?;
+        let left = if unary(op) {
+            right
+        } else {
+            expression(inout nodes, in columns, in text, post, inout end, depth +% 1)?
+        };
+        let a = nodes.try_get(left)?;
+        let b = nodes.try_get(right)?;
+        combine(op, left, right, a.sort, b.sort)?
+    } else {
+        leaf(in columns, in token, post)?
+    };
+    let index = nodes.len();
+    if index >= MAX_TOKENS {
+        return Option::None;
+    }
+    nodes.push(node);
+    Option::Some(index)
+}
+
+pub fn parse(in columns: Slice[Sort], in text: Slice[u8], post: bool) -> Option[Program] {
+    if text.is_empty() || text.len() > MAX_LENGTH || sb(in text, 0) == SPACE {
+        return Option::None;
+    }
+    let mut nodes = ChunkSeq::new[Node]();
+    let mut end = text.len();
+    let root = expression(inout nodes, in columns, in text, post, inout end, 0)?;
+    if end != 0 || !resolve(inout nodes, root, boolean(), 0) {
+        return Option::None;
+    }
+    Option::Some(Program { nodes })
+}

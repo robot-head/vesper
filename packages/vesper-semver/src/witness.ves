@@ -1,0 +1,1637 @@
+// A source witness uses the baseline signature and the same integer model
+// that justified the issue. It is a call to check, never an assertion that
+// the compiler rejected a program. Only --caller records that observation.
+use self::{Countermodel, Q};
+use self::check::{
+    Decl,
+    FIELD_WORDS,
+    FOUND_WORDS,
+    FieldList,
+    Fields,
+    Found,
+    GenKind,
+    Grade,
+    IssueKind,
+    List,
+    Mode,
+    Param,
+    Pass,
+    PathKind,
+    Prim,
+    Proj,
+    ProjKind,
+    RESUME,
+    Resumption,
+    Ty,
+    TypeTag,
+    WIDEN,
+    at,
+    blanket_mark,
+    cap_arg,
+    cap_arg_count,
+    cap_at,
+    cap_ceiling,
+    cap_count,
+    cap_effect,
+    cap_grade,
+    cap_has_ceiling,
+    default_type,
+    entry_count,
+    entry_name,
+    entry_value,
+    export_count,
+    export_decl,
+    export_name,
+    find_export,
+    fn_effects,
+    fn_generics,
+    fn_mode,
+    fn_param,
+    fn_param_count,
+    fn_result,
+    fn_result_mode,
+    found_word,
+    gen_count,
+    gen_kind,
+    gen_value,
+    heap_free,
+    i64_counterexample,
+    is_trait_of,
+    passing,
+    path_starts_with,
+    proof_only_post,
+    row_at,
+    row_count,
+    str_len,
+    str_off,
+    u64_counterexample,
+    updated_type,
+};
+use self::contract::{
+    ARG_COLUMNS,
+    CONTENDED,
+    DeclTag,
+    LIFO,
+    PINNED,
+    RESULT,
+    input_column,
+    output_column,
+};
+use self::util::{put, put_i64, put_u64, sb};
+
+const REGION: Str = "std/core::effect::Region";
+const BUILTIN: Str = "std/core";
+const PRELUDE: Str = "std/core::effect::Fail";
+const FRAME: Str = "_generator_frame_";
+const STEP: Str = "::next";
+const FUNCTION_PATH: Str = "::fn::";
+const TYPE_KIND: Str = "type";
+const TRAIT_KIND: Str = "trait";
+const EFFECT_KIND: Str = "effect";
+const IMPL_KIND: Str = "impl";
+const GENERATOR: Str = "gen ";
+const CANONICAL: Str = "Canonical$";
+pub const TYPE_BOUND: u64 = 32;
+const MAX_TERMS: u64 = 256;
+pub const MAX_SOURCE: u64 = 8192;
+const MAX_TOTAL: u64 = 1048576;
+const MAX_PATH: u64 = 512;
+const SCOPE_SEPARATOR: u64 = 2;
+pub const COMMA: Str = ", ";
+pub const PROBE: Str = "fn semver_witness";
+const TICKET: Str = "linear struct SemverTicket { id: u64 }\n";
+// A pattern followed by the corresponding construction.
+const FIELD_PASSES: u64 = 2;
+
+struct Source {
+    imports: ChunkSeq[u8],
+    names: ChunkSeq[u64],
+    code: ChunkSeq[u8],
+    module: bool,
+    terms: u64,
+    loan: Option[u64],
+}
+
+fn source(module: bool) -> Source {
+    Source {
+        imports: ChunkSeq::new[u8](),
+        names: ChunkSeq::new[u64](),
+        code: ChunkSeq::new[u8](),
+        module,
+        terms: 0,
+        loan: Option::None,
+    }
+}
+
+pub fn separate(inout code: ChunkSeq[u8], index: u64) {
+    if index != 0 {
+        put(inout code, in COMMA);
+    }
+}
+
+pub fn arg(inout code: ChunkSeq[u8], index: u64) {
+    code.push(b'x');
+    put_u64(inout code, index);
+}
+
+fn binder(inout code: ChunkSeq[u8], index: u64) {
+    code.push(b'T');
+    put_u64(inout code, index);
+}
+
+pub fn letter(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+pub fn digit(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+}
+
+// A .vhir is caller-supplied data. Never interpolate punctuation, strings
+// or comments from a path into generated Vesper.
+pub fn identifier(in text: Slice[u8]) -> bool {
+    if text.is_empty() || text.len() > MAX_PATH || !letter(sb(in text, 0)) {
+        return false;
+    }
+    for c in text {
+        if !letter(c) && !digit(c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn namespace(in text: Slice[u8]) -> bool {
+    if text.is_empty() || sb(in text, 0) != b'@' {
+        return false;
+    }
+    let mut slash = false;
+    for i in 1..text.len() {
+        let c = sb(in text, i);
+        if c == b'/' && !slash && i > 1 && i +% 1 < text.len() {
+            slash = true;
+        } else if !letter(c) && !digit(c) && c != b'-' {
+            return false;
+        }
+    }
+    slash
+}
+
+fn separator(in text: Slice[u8], start: u64) -> u64 {
+    for i in start..text.len() {
+        if sb(in text, i) == b':' && sb(in text, i +% 1) == b':' {
+            return i;
+        }
+    }
+    text.len()
+}
+
+fn has_name(in names: Slice[u64], id: u64) -> bool {
+    for saved in names {
+        if saved == id {
+            return true;
+        }
+    }
+    false
+}
+
+// Paths are package::kind::module::item. File exports include the prelude
+// and share a module with the caller. Package callers import each used item.
+fn name(
+    inout s.{code, imports, module, names}: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+) -> bool {
+    let off = str_off(in w, id);
+    let len = str_len(in w, id);
+    if off > t.len() || len > MAX_PATH || len > t.len() -% off {
+        return false;
+    }
+    let text = t[off..off +% len];
+    let first = separator(in text, 0);
+    if first == len {
+        if !identifier(in text) {
+            return false;
+        }
+        s.code.extend(in text);
+        return true;
+    }
+    let second = separator(in text, first +% SCOPE_SEPARATOR);
+    let start = second +% SCOPE_SEPARATOR;
+    if start >= len {
+        return false;
+    }
+    let mut at = start;
+    loop {
+        let end = separator(in text, at);
+        if !identifier(in text[at..end]) {
+            return false;
+        }
+        if end == len {
+            break;
+        }
+        at = end +% SCOPE_SEPARATOR;
+        if at >= len {
+            return false;
+        }
+    }
+    if s.module
+        && !text[first +% SCOPE_SEPARATOR..second].eq(in IMPL_KIND.as_bytes())
+        && !text[0..first].eq(in BUILTIN.as_bytes())
+        && !has_name(in s.names.as_slice(), id)
+    {
+        if !namespace(in text[0..first]) {
+            return false;
+        }
+        s.names.push(id);
+        put(inout s.imports, in "use ");
+        s.imports.extend(in text[0..first]);
+        put(inout s.imports, in "::");
+        s.imports.extend(in text[start..len]);
+        put(inout s.imports, in ";\n");
+    }
+    s.code.extend(in text[at..len]);
+    true
+}
+
+fn primitive(p: u64) -> Str {
+    if p == Prim::Unit {
+        "()"
+    } else if p == Prim::Bool {
+        "bool"
+    } else if p == Prim::U8 {
+        "u8"
+    } else if p == Prim::U16 {
+        "u16"
+    } else if p == Prim::U32 {
+        "u32"
+    } else if p == Prim::U64 {
+        "u64"
+    } else if p == Prim::U128 {
+        "u128"
+    } else if p == Prim::I8 {
+        "i8"
+    } else if p == Prim::I16 {
+        "i16"
+    } else if p == Prim::I32 {
+        "i32"
+    } else if p == Prim::I64 {
+        "i64"
+    } else if p == Prim::I128 {
+        "i128"
+    } else if p == Prim::F32 {
+        "f32"
+    } else if p == Prim::F64 {
+        "f64"
+    } else if p == Prim::Usize {
+        "usize"
+    } else if p == Prim::Isize {
+        "isize"
+    } else if p == Prim::String {
+        "String"
+    } else if p == Prim::StrView {
+        "Str"
+    } else if p == Prim::Never {
+        "Never"
+    } else {
+        ""
+    }
+}
+
+fn within(in s: Source) -> bool {
+    s.terms < MAX_TERMS && s.imports.len() +% s.code.len() < MAX_SOURCE
+}
+
+// The interned marker Canonical$Trait is spelled Canonical[Trait, ...]
+// at a use site, both as a nested argument and on its own.
+fn type_name(
+    inout s.{code, imports, module, names}: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+) -> Option[bool] {
+    let start = str_off(in w, id);
+    let len = str_len(in w, id);
+    if start > t.len() || len > MAX_PATH || len > t.len() -% start {
+        return Option::None;
+    }
+    let end = start +% len;
+    let mut local = start;
+    for k in start..end {
+        if sb(in t, k) == b':' {
+            local = k +% 1;
+        }
+    }
+    let prefix = local +% CANONICAL.len();
+    if prefix < end && t[local..prefix].eq(in CANONICAL.as_bytes()) {
+        if !identifier(in t[prefix..end]) {
+            return Option::None;
+        }
+        put(inout s.code, in "Canonical[");
+        s.code.extend(in t[prefix..end]);
+        return Option::Some(true);
+    }
+    if name(inout s, in w, in t, id) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+fn ty(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], node: u64, depth: u64) -> bool {
+    if depth >= TYPE_BOUND || !within(in s) {
+        return false;
+    }
+    s.terms = s.terms +% 1;
+    let tag = at(in w, node, Ty::Tag);
+    if tag == TypeTag::Primitive {
+        let text = primitive(at(in w, node, Ty::Name));
+        if text.is_empty() {
+            return false;
+        }
+        put(inout s.code, in text);
+    } else if tag == TypeTag::I64Range {
+        put(inout s.code, in "i64");
+    } else if tag == TypeTag::U64Range {
+        put(inout s.code, in "u64");
+    } else if tag == TypeTag::Parameter {
+        binder(inout s.code, at(in w, node, Ty::Index));
+    } else if tag == TypeTag::Function {
+        let f = at(in w, node, Ty::Function);
+        let count = fn_param_count(in w, f);
+        if gen_count(in w, fn_generics(in w, f)) != 0 || count > TYPE_BOUND {
+            return false;
+        }
+        let m = fn_mode(in w, f);
+        if m != Mode::Affine {
+            put(inout s.code, in mode(m));
+            s.code.push(b' ');
+        }
+        put(inout s.code, in "fn(");
+        for k in 0..count {
+            separate(inout s.code, k);
+            let param = fn_param(in w, f, k);
+            put(inout s.code, in access(passing(in w, param)));
+            if !ty(inout s, in w, in t, at(in w, param, Param::Type), depth +% 1) {
+                return false;
+            }
+        }
+        put(inout s.code, in ") -> ");
+        return ty(inout s, in w, in t, fn_result(in w, f), depth +% 1)
+            && row(inout s, in w, in t, fn_effects(in w, f));
+    } else if tag == TypeTag::Named || tag == TypeTag::Tuple {
+        let tuple = tag == TypeTag::Tuple;
+        let count = at(
+            in w,
+            node,
+            if tuple {
+                Ty::ElementCount
+            } else {
+                Ty::ArgCount
+            },
+        );
+        let first = if tuple {
+            Ty::FirstElement
+        } else {
+            Ty::FirstArg
+        };
+        let mut branded = false;
+        if !tuple {
+            let Option::Some(canonical) = type_name(
+                inout s,
+                in w,
+                in t,
+                at(in w, node, Ty::Name),
+            ) else {
+                return false;
+            };
+            branded = canonical;
+        }
+        if !tuple && count == 0 && !branded {
+            return true;
+        }
+        if !branded {
+            s.code.push(if tuple { b'(' } else { b'[' });
+        }
+        for i in 0..count {
+            if i != 0 || branded {
+                put(inout s.code, in COMMA);
+            }
+            if !ty(inout s, in w, in t, at(in w, node, first +% i), depth +% 1) {
+                return false;
+            }
+        }
+        if tuple && count == 1 {
+            s.code.push(b',');
+        }
+        s.code.push(if tuple { b')' } else { b']' });
+    } else {
+        return false;
+    }
+    true
+}
+
+fn mode(m: u64) -> Str {
+    if m % PINNED == Mode::Copy {
+        "copy"
+    } else if m % PINNED == Mode::Affine {
+        "affine"
+    } else {
+        "linear"
+    }
+}
+
+fn generics(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], g: u64, declare: bool) -> bool {
+    let count = gen_count(in w, g);
+    if count == 0 {
+        return true;
+    }
+    if count > TYPE_BOUND {
+        return false;
+    }
+    code.push(b'[');
+    for k in 0..count {
+        separate(inout code, k);
+        if gen_kind(in w, g, k) == GenKind::Row {
+            if !declare {
+                put(inout code, in "eff [");
+            }
+            code.push(b'r');
+            put_u64(inout code, k);
+            if declare {
+                put(inout code, in ": eff");
+            } else {
+                code.push(b']');
+            }
+            continue;
+        }
+        binder(inout code, k);
+        if declare {
+            let bound = gen_value(in w, g, k);
+            put(inout code, in ": mod ");
+            put(inout code, in mode(bound));
+            if bound >= PINNED {
+                if (bound & PINNED) == 0 {
+                    put(inout code, in " + portable");
+                }
+                if (bound & CONTENDED) == 0 {
+                    put(inout code, in " + uncontended");
+                }
+                if (bound & LIFO) == 0 {
+                    put(inout code, in " + unordered");
+                }
+            }
+        }
+    }
+    code.push(b']');
+    true
+}
+
+fn access(pass: u64) -> Str {
+    if pass == Pass::In {
+        "in "
+    } else if pass == Pass::Inout {
+        "inout "
+    } else if pass == Pass::Sink {
+        "sink "
+    } else if pass == Pass::Out {
+        "out "
+    } else {
+        "escrow "
+    }
+}
+
+fn field_path(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], in t: Slice[u8], path: u64) -> bool {
+    let size = at(in w, path, List::Count);
+    if size == 0 || size > TYPE_BOUND {
+        return false;
+    }
+    for k in 0..size {
+        if k > 0 {
+            code.push(b'.');
+        }
+        let id = at(in w, path, List::First +% k);
+        let off = str_off(in w, id);
+        let part = t[off..off +% str_len(in w, id)];
+        if !identifier(in part) || code.len() +% part.len() > MAX_SOURCE {
+            return false;
+        }
+        code.extend(in part);
+    }
+    true
+}
+
+fn fields(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], in t: Slice[u8], p: u64) -> bool {
+    if at(in w, p, Proj::Kind) == ProjKind::All {
+        return true;
+    }
+    let count = at(in w, p, Proj::Count);
+    if count == 0 || count > MAX_TERMS {
+        return false;
+    }
+    put(inout code, in ".{");
+    for i in 0..count {
+        separate(inout code, i);
+        let path = at(in w, p, Proj::First +% i);
+        if !field_path(inout code, in w, in t, path) {
+            return false;
+        }
+    }
+    code.push(b'}');
+    true
+}
+
+// Hold a shared loan while evaluating the old call. A freshly selected
+// field or subtree disjoint from every old path makes the conflict local
+// to the nested call. A whole-argument projection needs a public field.
+fn untouched(in w: ChunkSeq[u64], p: u64, id: u64) -> bool {
+    for j in 0..at(in w, p, Proj::Count) {
+        let path = at(in w, p, Proj::First +% j);
+        if at(in w, path, List::Count) == 0 || at(in w, path, List::First) == id {
+            return false;
+        }
+    }
+    true
+}
+
+fn free_field(
+    inout code: ChunkSeq[u8],
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    node: u64,
+    p: u64,
+    q: u64,
+) -> bool {
+    if at(in w, p, Proj::Kind) == ProjKind::All || at(in w, p, Proj::Count) > MAX_TERMS {
+        return false;
+    }
+    if at(in w, q, Proj::Kind) == ProjKind::Paths {
+        let count = at(in w, q, Proj::Count);
+        if count > MAX_TERMS {
+            return false;
+        }
+        for j in 0..count {
+            let next = at(in w, q, Proj::First +% j);
+            if at(in w, next, List::Count) == 0 {
+                break;
+            }
+            let mut disjoint = true;
+            for k in 0..at(in w, p, Proj::Count) {
+                let prior = at(in w, p, Proj::First +% k);
+                if path_starts_with(in w, next, prior) || path_starts_with(in w, prior, next) {
+                    disjoint = false;
+                    break;
+                }
+            }
+            if disjoint {
+                return field_path(inout code, in w, in t, next);
+            }
+        }
+        if count != 0 {
+            return false;
+        }
+    }
+    if at(in w, node, Ty::Tag) != TypeTag::Named {
+        return false;
+    }
+    let Option::Some(d) = find_export(in w, old, at(in w, node, Ty::Name)) else {
+        return false;
+    };
+    if at(in w, d, Decl::Tag) != DeclTag::Struct {
+        return false;
+    }
+    let members = at(in w, d, Decl::Fields);
+    if at(in w, members, FieldList::Kind) != Fields::Public {
+        return false;
+    }
+    let count = at(in w, members, FieldList::Count);
+    if count > MAX_TERMS {
+        return false;
+    }
+    for i in 0..count {
+        let id = at(in w, members, FieldList::FirstType -% 1 +% i *% FIELD_WORDS);
+        if untouched(in w, p, id) {
+            let off = str_off(in w, id);
+            let len = str_len(in w, id);
+            if len > MAX_PATH || !identifier(in t[off..off +% len]) {
+                return false;
+            }
+            code.extend(in t[off..off +% len]);
+            return true;
+        }
+    }
+    false
+}
+
+fn borrow(
+    inout s: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    f: u64,
+    g: u64,
+    i: u64,
+) -> bool {
+    if i >= fn_param_count(in w, f) || i >= fn_param_count(in w, g) {
+        return false;
+    }
+    let a = fn_param(in w, f, i);
+    let b = fn_param(in w, g, i);
+    if passing(in w, a) != Pass::Inout || passing(in w, b) != Pass::Inout {
+        return true;
+    }
+    let start = s.code.len();
+    put(inout s.code, in "fn semver_hold");
+    if !generics(inout s.code, in w, fn_generics(in w, f), true) {
+        return false;
+    }
+    put(inout s.code, in "(in owner.{");
+    let node = at(in w, a, Param::Type);
+    if !free_field(
+        inout s.code,
+        in w,
+        in t,
+        old,
+        node,
+        at(in w, a, Param::Projection),
+        at(in w, b, Param::Projection),
+    ) {
+        s.code.truncate(start);
+        return true;
+    }
+    s.loan = Option::Some(i);
+    put(inout s.code, in "}: ");
+    if !ty(inout s, in w, in t, node, 0) {
+        return false;
+    }
+    put(inout s.code, in ", sink r: ");
+    let result = fn_result(in w, f);
+    if !ty(inout s, in w, in t, result, 0) {
+        return false;
+    }
+    put(inout s.code, in ") -> ");
+    if !ty(inout s, in w, in t, result, 0) {
+        return false;
+    }
+    put(inout s.code, in " { r }\n");
+    true
+}
+
+fn row(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], e: u64) -> bool {
+    let n = cap_count(in w, e);
+    let vars = row_count(in w, e);
+    if n > MAX_TERMS || vars > TYPE_BOUND {
+        return false;
+    }
+    if n == 0 && vars == 0 && !heap_free(in w, e) {
+        return true;
+    }
+    put(inout s.code, in " eff [");
+    for i in 0..n {
+        let c = cap_at(in w, e, i);
+        separate(inout s.code, i);
+        if !within(in s) || !name(inout s, in w, in t, cap_effect(in w, c)) {
+            return false;
+        }
+        let count = cap_arg_count(in w, c);
+        if count != 0 {
+            s.code.push(b'[');
+            for k in 0..count {
+                separate(inout s.code, k);
+                if !ty(inout s, in w, in t, cap_arg(in w, c, k), 0) {
+                    return false;
+                }
+            }
+            s.code.push(b']');
+        }
+        if cap_has_ceiling(in w, c) {
+            put(
+                inout s.code,
+                if cap_grade(in w, c) == Grade::Exact {
+                    " @ == "
+                } else {
+                    " @ <= "
+                },
+            );
+            put_u64(inout s.code, cap_ceiling(in w, c));
+        }
+    }
+    for i in 0..vars {
+        separate(inout s.code, n +% i);
+        s.code.push(b'r');
+        put_u64(inout s.code, row_at(in w, e, i));
+    }
+    s.code.push(b']');
+    true
+}
+
+fn digits(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], t: u64, x: u64) {
+    if at(in w, t, Ty::Tag) == TypeTag::I64Range {
+        put_i64(inout code, x);
+    } else {
+        put_u64(inout code, x);
+    }
+}
+
+fn ranged(in w: ChunkSeq[u64], node: u64) -> bool {
+    let tag = at(in w, node, Ty::Tag);
+    tag == TypeTag::I64Range || tag == TypeTag::U64Range
+}
+
+// Use the endpoint that separated two direct ranges. Other range inputs
+// take an admitted value. A solver model takes priority over either.
+fn literal(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    let (unsigned, u) = u64_counterexample(in w, a, b);
+    if unsigned {
+        put_u64(inout code, u);
+        return true;
+    }
+    let (signed, i) = i64_counterexample(in w, a, b);
+    if signed {
+        put_i64(inout code, i);
+        return true;
+    }
+    if !ranged(in w, a) {
+        return false;
+    }
+    digits(inout code, in w, a, at(in w, a, Ty::Min));
+    true
+}
+
+fn sample(inout code: ChunkSeq[u8], in model: Countermodel, column: u64) -> bool {
+    if let Option::Some(value) = model.columns.try_get(column) {
+        if !value.is_empty() {
+            code.extend(in value.as_slice());
+            return true;
+        }
+    }
+    false
+}
+
+fn paired_param(in w: ChunkSeq[u64], f: u64, g: u64, k: u64) -> u64 {
+    if k < fn_param_count(in w, g) {
+        fn_param(in w, g, k)
+    } else {
+        fn_param(in w, f, k)
+    }
+}
+
+fn inputs(
+    inout s: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    f: u64,
+    g: u64,
+    in model: Countermodel,
+    resume: bool,
+) -> Option[ChunkSeq[u8]] {
+    let mut values = ChunkSeq::new[u8]();
+    let mut count = 0u64;
+    for k in 0..fn_param_count(in w, f) {
+        let p = fn_param(in w, f, k);
+        let pass = passing(in w, p);
+        let a = at(in w, p, Param::Type);
+        let b = at(in w, paired_param(in w, f, g, k), Param::Type);
+        let start = values.len();
+        if pass == Pass::In || (pass == Pass::Inout && !model.columns.is_empty()) {
+            put(
+                inout values,
+                if pass == Pass::Inout {
+                    "    let mut "
+                } else {
+                    "    let "
+                },
+            );
+            arg(inout values, k);
+            let previous = s.code.len();
+            if !ty(inout s, in w, in t, a, 0) {
+                return Option::None;
+            }
+            put(inout values, in ": ");
+            values.extend(in s.code[previous..s.code.len()]);
+            s.code.truncate(previous);
+            put(inout values, in " = ");
+            if sample(inout values, in model, input_column(k))
+                || literal(inout values, in w, a, b)
+            {
+                put(inout values, in ";\n");
+                continue;
+            }
+            values.truncate(start);
+        }
+        separate(inout s.code, count);
+        count = count +% 1;
+        put(inout s.code, in access(pass));
+        arg(inout s.code, k);
+        if s.loan != Option::Some(k)
+            && !fields(inout s.code, in w, in t, at(in w, p, Param::Projection))
+        {
+            return Option::None;
+        }
+        put(inout s.code, in ": ");
+        if !promised(inout s, in w, in t, a) {
+            return Option::None;
+        }
+        if pass == Pass::Inout && (ranged(in w, a) || updated_type(in w, p) != a) {
+            put(inout s.code, in " ~> ");
+            if !promised(inout s, in w, in t, updated_type(in w, p)) {
+                return Option::None;
+            }
+        }
+    }
+    if resume {
+        separate(inout s.code, count);
+        put(inout s.code, in "sink ticket: SemverTicket");
+    }
+    Option::Some(values)
+}
+
+// Exclude exactly the result and post-state tuple admitted by the new
+// contract. A caller relying on the old postcondition can assert this.
+fn excludes(inout code: ChunkSeq[u8], in model: Countermodel) -> bool {
+    let mut seen = false;
+    for column in RESULT..model.columns.len() {
+        if column != RESULT && column % ARG_COLUMNS == 0 {
+            continue;
+        }
+        if let Option::Some(d) = model.columns.try_get(column) {
+            if d.is_empty() {
+                continue;
+            }
+            if seen {
+                put(inout code, in " || ");
+            }
+            if column == RESULT {
+                put(inout code, in "observed");
+            } else {
+                arg(inout code, (column -% output_column(0)) / ARG_COLUMNS);
+            }
+            put(inout code, in " != ");
+            code.extend(in d.as_slice());
+            seen = true;
+        }
+    }
+    seen
+}
+
+// A lexical region reserves the actual upper bound in the caller. A new
+// annotation on the caller would ask the word verifier to analyze its body.
+fn region_budget(in w: ChunkSeq[u64], in t: Slice[u8], e: u64) -> Option[u64] {
+    if cap_count(in w, e) == 1 && row_count(in w, e) == 0 {
+        let c = cap_at(in w, e, 0);
+        let id = cap_effect(in w, c);
+        let off = str_off(in w, id);
+        if cap_grade(in w, c) == Grade::UpperBound
+            && cap_has_ceiling(in w, c)
+            && t[off..off +% str_len(in w, id)].eq(in REGION.as_bytes())
+        {
+            return Option::Some(cap_ceiling(in w, c));
+        }
+    }
+    Option::None
+}
+
+fn require_mode(inout code: ChunkSeq[u8], before: u64, after: u64) -> bool {
+    let restriction = (after & (before ^ after)) & (PINNED | CONTENDED | LIFO);
+    if restriction == 0 {
+        return false;
+    }
+    put(inout code, in "fn semver_require[T: mod ");
+    if (restriction & PINNED) != 0 {
+        put(inout code, in "portable");
+    } else if (restriction & CONTENDED) != 0 {
+        put(inout code, in "uncontended");
+    } else {
+        put(inout code, in "unordered");
+    }
+    put(inout code, in "](in item: T) {}\n");
+    true
+}
+
+fn promised(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], node: u64) -> bool {
+    if !ranged(in w, node) {
+        return ty(inout s, in w, in t, node, 0);
+    }
+    put(inout s.code, in "{ n: ");
+    if !ty(inout s, in w, in t, node, 0) {
+        return false;
+    }
+    put(inout s.code, in " | n >= ");
+    digits(inout s.code, in w, node, at(in w, node, Ty::Min));
+    put(inout s.code, in " && n <= ");
+    digits(inout s.code, in w, node, at(in w, node, Ty::Max));
+    put(inout s.code, in " }");
+    true
+}
+
+fn call(
+    inout s: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+    f: u64,
+    g: u64,
+    in model: Countermodel,
+    resume: bool,
+    operation: Option[u64],
+) -> bool {
+    let n = fn_param_count(in w, f);
+    if n > TYPE_BOUND {
+        return false;
+    }
+    let old_result = fn_result(in w, f);
+    let unit = at(in w, old_result, Ty::Tag) == TypeTag::Primitive
+        && at(in w, old_result, Ty::Name) == Prim::Unit;
+    let before = fn_result_mode(in w, f);
+    let after = fn_result_mode(in w, g);
+    let duplicate = before % PINNED == Mode::Copy && after % PINNED != Mode::Copy;
+    let discard = before % PINNED == Mode::Affine && after % PINNED == Mode::Linear;
+    let check_mode = !duplicate && !discard && require_mode(inout s.code, before, after);
+    if resume {
+        put(inout s.code, in TICKET);
+    }
+    put(inout s.code, in PROBE);
+    let generics_id = fn_generics(in w, f);
+    if !generics(inout s.code, in w, generics_id, true) {
+        return false;
+    }
+    s.code.push(b'(');
+    let Option::Some(values) = inputs(inout s, in w, in t, f, g, in model, resume) else {
+        return false;
+    };
+    put(inout s.code, in ") -> ");
+    if model.post && !proof_only_post(in w, f) {
+        put(inout s.code, in "{ valid: bool | valid }");
+    } else if model.post || discard {
+        put(inout s.code, in "bool");
+    } else {
+        if duplicate {
+            s.code.push(b'(');
+        }
+        if !promised(inout s, in w, in t, old_result) {
+            return false;
+        }
+        if duplicate {
+            put(inout s.code, in COMMA);
+            if !ty(inout s, in w, in t, old_result, 0) {
+                return false;
+            }
+            s.code.push(b')');
+        }
+    }
+    let effects = fn_effects(in w, if resume { g } else { f });
+    let capacity = region_budget(in w, in t, effects);
+    if operation.is_some() {
+        put(inout s.code, in " eff [");
+        if !name(inout s, in w, in t, id) || !generics(inout s.code, in w, generics_id, false) {
+            return false;
+        }
+        s.code.push(b']');
+    } else if capacity.is_none() && !row(inout s, in w, in t, effects) {
+        return false;
+    }
+    put(inout s.code, in " {\n");
+    s.code.extend(in values.as_slice());
+    put(inout s.code, in "    ");
+    if !unit {
+        put(inout s.code, in "let observed = ");
+    }
+    if let Option::Some(bytes) = capacity {
+        put(inout s.code, in "region budget(");
+        put_u64(inout s.code, bytes);
+        put(inout s.code, in ") {\n        ");
+    }
+    if let Option::Some(loan) = s.loan {
+        put(inout s.code, in "semver_hold");
+        if !generics(inout s.code, in w, generics_id, false) {
+            return false;
+        }
+        put(inout s.code, in "(in ");
+        arg(inout s.code, loan);
+        put(inout s.code, in ", sink ");
+    }
+    if !name(inout s, in w, in t, id) || !generics(inout s.code, in w, generics_id, false) {
+        return false;
+    }
+    if let Option::Some(op) = operation {
+        put(inout s.code, in "::");
+        if !name(inout s, in w, in t, op) {
+            return false;
+        }
+    }
+    s.code.push(b'(');
+    for k in 0..n {
+        separate(inout s.code, k);
+        put(inout s.code, in access(passing(in w, fn_param(in w, f, k))));
+        arg(inout s.code, k);
+    }
+    if s.loan.is_some() {
+        s.code.push(b')');
+    }
+    if capacity.is_some() {
+        put(inout s.code, in ")\n    };\n");
+    } else {
+        put(inout s.code, in ");\n");
+    }
+    if resume {
+        put(inout s.code, in "    let SemverTicket { id } = ticket;\n");
+    }
+    if check_mode && !unit {
+        put(inout s.code, in "    semver_require(in observed);\n");
+    }
+    if model.post {
+        put(inout s.code, in "    ");
+        if !excludes(inout s.code, in model) {
+            return false;
+        }
+    } else if duplicate {
+        put(inout s.code, in "    (observed, observed)");
+    } else if discard {
+        put(inout s.code, in "    let _ = observed;\n    true");
+    } else if !unit {
+        put(inout s.code, in "    observed");
+    }
+    if !unit || model.post {
+        s.code.push(b'\n');
+    }
+    s.code.push(b'}');
+    true
+}
+
+// A default argument can be a type expression with positional binders.
+// Restrict the example to a concrete, identifier-only application.
+fn default_name(inout code: ChunkSeq[u8], in text: Slice[u8]) -> bool {
+    if text.is_empty() || text.len() > MAX_PATH {
+        return false;
+    }
+    let mut i = 0u64;
+    while i < text.len() {
+        let c = sb(in text, i);
+        i = i +% 1;
+        if c == b'$' {
+            if !digit(sb(in text, i)) {
+                return false;
+            }
+            while i < text.len() && digit(sb(in text, i)) {
+                i = i +% 1;
+            }
+            put(inout code, in "u64");
+        } else if letter(c) || digit(c) || c == b'[' || c == b']' || c == b',' || c == b' ' {
+            code.push(c);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn instance(
+    inout s.{code, imports, module, names}: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+    gen: u64,
+    count: u64,
+    explicit: bool,
+) -> bool {
+    let Option::Some(branded) = type_name(inout s, in w, in t, id) else {
+        return false;
+    };
+    if count > TYPE_BOUND {
+        return false;
+    }
+    if !branded {
+        if count == 0 {
+            return true;
+        }
+        s.code.push(b'[');
+    }
+    for k in 0..count {
+        if branded || k != 0 {
+            put(inout s.code, in COMMA);
+        }
+        if gen_kind(in w, gen, k) != GenKind::Type {
+            return false;
+        }
+        if explicit {
+            if let Option::Some(symbol) = default_type(in w, gen, k) {
+                let off = str_off(in w, symbol);
+                if !default_name(inout s.code, in t[off..off +% str_len(in w, symbol)]) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        put(inout s.code, in "u64");
+    }
+    s.code.push(b']');
+    true
+}
+
+fn nominal(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], id: u64, a: u64, b: u64) -> bool {
+    let ga = at(in w, a, Decl::Generics);
+    let gb = at(in w, b, Decl::Generics);
+    let count = gen_count(in w, ga);
+    if count > TYPE_BOUND {
+        return false;
+    }
+    let mut omitted = count;
+    for i in 0..count {
+        if let Option::Some(symbol) = default_type(in w, ga, i) {
+            if i >= gen_count(in w, gb) || default_type(in w, gb, i) != Option::Some(symbol) {
+                omitted = i;
+                break;
+            }
+        }
+    }
+    let before = at(in w, a, Decl::Mode);
+    let after = at(in w, b, Decl::Mode);
+    let consume = before % PINNED == Mode::Affine && after % PINNED == Mode::Linear;
+    let duplicate = before % PINNED == Mode::Copy && after % PINNED != Mode::Copy;
+    let check_mode = !duplicate
+        && !consume
+        && omitted == count
+        && require_mode(inout s.code, before, after);
+    put(inout s.code, in PROBE);
+    put(inout s.code, in "(sink item: ");
+    if !instance(inout s, in w, in t, id, ga, omitted, false) {
+        return false;
+    }
+    if consume {
+        put(inout s.code, in ") {\n    let _ = item;\n}");
+        return true;
+    }
+    put(inout s.code, in ") -> ");
+    if duplicate {
+        s.code.push(b'(');
+    }
+    if !instance(inout s, in w, in t, id, ga, count, omitted != count) {
+        return false;
+    }
+    if duplicate {
+        put(inout s.code, in COMMA);
+        if !instance(inout s, in w, in t, id, ga, count, false) {
+            return false;
+        }
+        put(inout s.code, in ") {\n    let first = item;\n    (first, item)\n}");
+        return true;
+    }
+    put(inout s.code, in " {\n");
+    if check_mode {
+        put(inout s.code, in "    semver_require(in item);\n");
+    }
+    if a != b && at(in w, a, Decl::Tag) == DeclTag::Struct && omitted == count && !check_mode {
+        let fields = at(in w, a, Decl::Fields);
+        let n = at(in w, fields, FieldList::Count);
+        if at(in w, fields, FieldList::Kind) != Fields::Public || n > TYPE_BOUND {
+            return false;
+        }
+        for k in 0..FIELD_PASSES {
+            put(inout s.code, if k == 0 { "    let " } else { "    " });
+            if !name(inout s, in w, in t, id) {
+                return false;
+            }
+            put(inout s.code, in " { ");
+            for j in 0..n {
+                separate(inout s.code, j);
+                let field = at(in w, fields, FieldList::FirstType -% 1 +% j *% FIELD_WORDS);
+                if !name(inout s, in w, in t, field) {
+                    return false;
+                }
+            }
+            put(inout s.code, if k == 0 { " } = item;\n" } else { " }\n}" });
+        }
+        return true;
+    }
+    if a != b && at(in w, a, Decl::Tag) == DeclTag::Enum && omitted == count && !check_mode {
+        let n = entry_count(in w, a);
+        if n == 0 || n > TYPE_BOUND {
+            return false;
+        }
+        put(inout s.code, in "    match item {\n");
+        for i in 0..n {
+            put(inout s.code, in "        ");
+            let payload = entry_value(in w, a, i);
+            let arity = at(in w, payload, List::Count);
+            if arity > TYPE_BOUND || !within(in s) {
+                return false;
+            }
+            for k in 0..FIELD_PASSES {
+                if k != 0 {
+                    put(inout s.code, in " => ");
+                }
+                if !name(inout s, in w, in t, id) {
+                    return false;
+                }
+                put(inout s.code, in "::");
+                if !name(inout s, in w, in t, entry_name(in w, a, i)) {
+                    return false;
+                }
+                if arity != 0 {
+                    s.code.push(b'(');
+                    for j in 0..arity {
+                        separate(inout s.code, j);
+                        arg(inout s.code, j);
+                    }
+                    s.code.push(b')');
+                }
+            }
+            put(inout s.code, in ",\n");
+        }
+        put(inout s.code, in "    }\n}");
+        return true;
+    }
+    put(inout s.code, in "    item\n}");
+    true
+}
+
+// An external handler supplies exactly the old set of clauses. It can
+// discard each affine continuation. A linear handler receives a result of
+// the advertised type for each operation and resumes exactly once.
+fn handler(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], id: u64, a: u64) -> bool {
+    let n = entry_count(in w, a);
+    let linear = at(in w, a, Decl::Resumption) == Resumption::Linear;
+    let g = at(in w, a, Decl::Generics);
+    put(inout s.code, in PROBE);
+    if !generics(inout s.code, in w, g, true) {
+        return false;
+    }
+    s.code.push(b'(');
+    if linear {
+        for j in 0..n {
+            let op = entry_value(in w, a, j);
+            if gen_count(in w, fn_generics(in w, op)) != gen_count(in w, g) {
+                return false;
+            }
+            separate(inout s.code, j);
+            put(inout s.code, in "in ");
+            arg(inout s.code, j);
+            put(inout s.code, in ": ");
+            if !ty(inout s, in w, in t, fn_result(in w, op), 0) {
+                return false;
+            }
+        }
+    }
+    put(inout s.code, in ") -> u64 {\n    handle ");
+    if !name(inout s, in w, in t, id) || !generics(inout s.code, in w, g, false) {
+        return false;
+    }
+    put(inout s.code, in " in { 0u64 } with {\n        return value => value,\n");
+    for j in 0..n {
+        put(inout s.code, in "        ");
+        if !name(inout s, in w, in t, entry_name(in w, a, j)) {
+            return false;
+        }
+        s.code.push(b'(');
+        let arity = fn_param_count(in w, entry_value(in w, a, j));
+        if arity > TYPE_BOUND || !within(in s) {
+            return false;
+        }
+        for k in 0..arity {
+            put(inout s.code, in "p");
+            put_u64(inout s.code, k);
+            put(inout s.code, in COMMA);
+        }
+        put(inout s.code, in "k) => ");
+        if linear {
+            put(inout s.code, in "k(");
+            arg(inout s.code, j);
+            s.code.push(b')');
+        } else {
+            put(inout s.code, in "0u64");
+        }
+        put(inout s.code, in ",\n");
+    }
+    put(inout s.code, in "    }\n}");
+    true
+}
+
+fn effect_use(
+    inout s: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+    a: u64,
+    b: u64,
+    changed: Option[u64],
+) -> bool {
+    let n = entry_count(in w, a);
+    if n > TYPE_BOUND {
+        return false;
+    }
+    let weaker = at(in w, a, Decl::Resumption) > at(in w, b, Decl::Resumption);
+    if at(in w, a, Decl::Sealed) == 0 && !weaker && changed.is_none() {
+        return handler(inout s, in w, in t, id, a);
+    }
+    // Sealed operations can still be called. For a weaker guarantee,
+    // keep a live obligation across the operation as in [T-Let].
+    for j in 0..n {
+        let op = entry_name(in w, a, j);
+        if changed.is_none() || changed == Option::Some(op) {
+            let f = entry_value(in w, a, j);
+            if gen_count(in w, fn_generics(in w, f))
+                != gen_count(in w, at(in w, a, Decl::Generics))
+            {
+                return false;
+            }
+            let empty = Countermodel {
+                issue: 0,
+                post: false,
+                columns: ChunkSeq::new[ChunkSeq[u8]](),
+            };
+            return call(inout s, in w, in t, id, f, f, in empty, weaker, Option::Some(op));
+        }
+    }
+    false
+}
+
+fn export_id(in q: Q, offset: u64) -> Option[u64] {
+    let mut path = found_word(in q, offset +% Found::Path);
+    loop {
+        let Option::Some(node) = q.paths.try_get(path) else {
+            return Option::None;
+        };
+        if node.kind == PathKind::Root {
+            return Option::Some(node.value);
+        }
+        let Option::Some(parent) = node.parent else {
+            return Option::None;
+        };
+        path = parent;
+    }
+}
+
+// A single-file export also exposes lowered generator frames. Use the
+// public generator and its item type to exercise a changed step method.
+fn generator(in w: ChunkSeq[u64], in t: Slice[u8], old: u64, id: u64) -> Option[u64] {
+    let start = str_off(in w, id);
+    let len = str_len(in w, id);
+    if len > MAX_PATH || len <= FRAME.len() {
+        return Option::None;
+    }
+    let path = t[start..start +% len];
+    let pkg = separator(in path, 0);
+    let head = separator(in path, pkg +% SCOPE_SEPARATOR) +% SCOPE_SEPARATOR;
+    let first = head +% FRAME.len();
+    if first >= len || !path[head..first].eq(in FRAME.as_bytes()) {
+        return Option::None;
+    }
+    let end = separator(in path, first);
+    if end < len && !path[end..len].eq(in STEP.as_bytes()) {
+        return Option::None;
+    }
+    for i in 0..export_count(in w, old) {
+        let other = export_name(in w, old, i);
+        let n = str_len(in w, other);
+        let tail = pkg +% FUNCTION_PATH.len();
+        if n != tail +% (end -% first) {
+            continue;
+        }
+        let off = str_off(in w, other);
+        let candidate = t[off..off +% n];
+        if !candidate[0..pkg].eq(in path[0..pkg])
+            || !candidate[pkg..tail].eq(in FUNCTION_PATH.as_bytes())
+            || !candidate[tail..n].eq(in path[first..end])
+        {
+            continue;
+        }
+        let d = export_decl(in w, old, i);
+        if at(in w, d, Decl::Tag) != DeclTag::Signature {
+            return Option::None;
+        }
+        let sig = at(in w, d, Decl::Description);
+        let offset = str_off(in w, sig);
+        if str_len(in w, sig) >= GENERATOR.len()
+            && t[offset..offset +% GENERATOR.len()].eq(in GENERATOR.as_bytes())
+        {
+            return Option::Some(other);
+        }
+    }
+    Option::None
+}
+
+// The new declaration can be a blanket impl. In that case the old trait,
+// not the newly introduced impl, is the client's point of reference.
+fn client_item(in w: ChunkSeq[u64], in t: Slice[u8], old: u64, id: u64) -> Option[u64] {
+    if find_export(in w, old, id).is_some() {
+        return Option::Some(generator(in w, in t, old, id).unwrap_or(id));
+    }
+    let Option::Some(mark) = blanket_mark(in w, in t, id) else {
+        return Option::None;
+    };
+    for k in 0..export_count(in w, old) {
+        let key = export_name(in w, old, k);
+        if is_trait_of(in w, in t, key, id, mark) {
+            return Option::Some(key);
+        }
+    }
+    Option::None
+}
+
+// Written signatures refer to the public type, trait and effect names
+// in scope. In a downstream package the client must import these too.
+// Only names from the baseline export table are eligible for an import.
+fn mentioned(in sig: Slice[u8], in item: Slice[u8]) -> bool {
+    let mut p = 0u64;
+    while p < sig.len() {
+        if !letter(sb(in sig, p)) {
+            p = p +% 1;
+            continue;
+        }
+        let start = p;
+        while letter(sb(in sig, p)) || digit(sb(in sig, p)) {
+            p = p +% 1;
+        }
+        if item.eq(in sig[start..p]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn imports(
+    inout s.{code, imports, module, names}: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    in sig: Slice[u8],
+) -> bool {
+    if !s.module {
+        return true;
+    }
+    let mark = s.code.len();
+    for index in 0..export_count(in w, old) {
+        let key = export_name(in w, old, index);
+        let off = str_off(in w, key);
+        let len = str_len(in w, key);
+        if len > MAX_PATH || off > t.len() || len > t.len() -% off {
+            continue;
+        }
+        let path = t[off..off +% len];
+        let first = separator(in path, 0) +% SCOPE_SEPARATOR;
+        let second = separator(in path, first);
+        let from = second +% SCOPE_SEPARATOR;
+        if from >= len || separator(in path, from) != len {
+            continue;
+        }
+        let kind = path[first..second];
+        if (kind.eq(in TYPE_KIND.as_bytes())
+            || kind.eq(in TRAIT_KIND.as_bytes())
+            || kind.eq(in EFFECT_KIND.as_bytes()))
+            && mentioned(in sig, in path[from..len])
+        {
+            if !name(inout s, in w, in t, key) || s.imports.len() >= MAX_SOURCE {
+                return false;
+            }
+            s.code.truncate(mark);
+        }
+    }
+    true
+}
+
+fn from_signature(
+    inout s.{code, imports, module, names}: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    id: u64,
+    text: u64,
+) -> bool {
+    let pos = str_off(in w, text);
+    let size = str_len(in w, text);
+    if pos > t.len() || size > MAX_SOURCE || size > t.len() -% pos {
+        return false;
+    }
+    let sig = t[pos..pos +% size];
+    let mark = s.code.len();
+    if !name(inout s, in w, in t, id) {
+        return false;
+    }
+    let mut item = ChunkSeq::new[u8]();
+    item.extend(in s.code[mark..s.code.len()]);
+    s.code.truncate(mark);
+    imports(inout s, in w, in t, old, in sig)
+        && self::written::render(inout s.code, in sig, in item.as_slice())
+}
+
+fn render(
+    inout s: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    in q: Q,
+    old: u64,
+    new: u64,
+    issue: u64,
+) -> bool {
+    let offset = issue *% FOUND_WORDS;
+    if found_word(in q, offset +% Found::Kind) != IssueKind::Breaking {
+        return false;
+    }
+    let Option::Some(root) = export_id(in q, offset) else {
+        return false;
+    };
+    let Option::Some(id) = client_item(in w, in t, old, root) else {
+        return false;
+    };
+    let Option::Some(a) = find_export(in w, old, id) else {
+        return false;
+    };
+    let tag = at(in w, a, Decl::Tag);
+    let next = find_export(in w, new, id).unwrap_or(a);
+    let b = if at(in w, next, Decl::Tag) == tag {
+        next
+    } else {
+        a
+    };
+    // Both labels are fixed checker strings. Never paste interface text
+    // into a comment or use unchecked names as source.
+    let rule = found_word(in q, offset +% Found::Rule);
+    let start = found_word(in q, offset +% Found::Message);
+    let end = start +% found_word(in q, offset +% Found::MessageLength);
+    put(inout s.code, in "// [");
+    s.code.extend(in q.pool[rule..rule +% found_word(in q, offset +% Found::RuleLength)]);
+    put(inout s.code, in "] ");
+    s.code.extend(in q.pool[start..end]);
+    s.code.push(b'\n');
+    if tag == DeclTag::Effect {
+        let Option::Some(node) = q.paths.try_get(found_word(in q, offset +% Found::Path)) else {
+            return false;
+        };
+        let op = if node.kind == PathKind::Field {
+            Option::Some(node.value)
+        } else {
+            Option::None
+        };
+        return effect_use(inout s, in w, in t, id, a, b, op);
+    }
+    if tag == DeclTag::Function {
+        let f = at(in w, a, Decl::Function);
+        let g = at(in w, b, Decl::Function);
+        if q.pool[start..end].eq(in WIDEN.as_bytes()) {
+            let Option::Some(node) = q.paths.try_get(found_word(in q, offset +% Found::Path)) else {
+                return false;
+            };
+            if node.kind != PathKind::Parameter
+                || !borrow(inout s, in w, in t, old, f, g, node.value)
+            {
+                return false;
+            }
+        }
+        let resume = q.pool[start..end].eq(in RESUME.as_bytes());
+        for model in q.models {
+            if model.issue == issue {
+                return call(inout s, in w, in t, id, f, g, in model, resume, Option::None);
+            }
+        }
+        let empty = Countermodel { issue, post: false, columns: ChunkSeq::new[ChunkSeq[u8]]() };
+        return call(inout s, in w, in t, id, f, g, in empty, resume, Option::None);
+    }
+    if tag == DeclTag::Signature || tag == DeclTag::NominalSignature {
+        let field = if tag == DeclTag::Signature {
+            Decl::Description
+        } else {
+            Decl::NominalText
+        };
+        return from_signature(inout s, in w, in t, old, id, at(in w, a, field));
+    }
+    if tag == DeclTag::Struct || tag == DeclTag::Enum {
+        return nominal(inout s, in w, in t, id, a, b);
+    }
+    false
+}
+
+pub fn programs(
+    in q: Q,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    new: u64,
+) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut module = true;
+    for i in 0..export_count(in w, old) {
+        let id = export_name(in w, old, i);
+        let off = str_off(in w, id);
+        if t[off..off +% str_len(in w, id)].eq(in PRELUDE.as_bytes()) {
+            module = false;
+            break;
+        }
+    }
+    let mut total = 0u64;
+    let mut examples = ChunkSeq::new[ChunkSeq[u8]]();
+    for issue in 0..(q.found.len() / FOUND_WORDS) {
+        let mut s = source(module);
+        if render(inout s, in w, in t, in q, old, new, issue) && within(in s) {
+            total = total +% s.imports.len() +% s.code.len();
+            if total > MAX_TOTAL {
+                break;
+            }
+            s.imports.extend(in s.code.as_slice());
+            examples.push(sink s.imports);
+        } else {
+            examples.push(sink ChunkSeq::new[u8]());
+        }
+    }
+    examples
+}

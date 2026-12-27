@@ -8,6 +8,19 @@
 // itself for a scalar. Every error here has no position (serde's
 // `Error::custom`); the caller positions it where serde_json does.
 use @vesper/tool-kit::{take_vector, return_vector};
+use @vesper/semver::contract::{
+    CONTENDED,
+    DEFAULT_TYPE,
+    DeclTag,
+    HAS_OUTPUT,
+    HAS_PREDICATES,
+    LIFO,
+    PARAM_MODE,
+    PINNED,
+    PROOF_ONLY_POST,
+    WORD_CLAUSE,
+    WORD_TEST,
+};
 use @vesper/tool-kit::{byte_at, push_decimal};
 use self::enc::{Class, Enc, abandon, begin, end, intern, s, w, word_at};
 use self::reader::{Kind, MAP_ENTRY_WORDS, Node, Reader, custom, split_position, text_is};
@@ -65,6 +78,7 @@ pub enum Rec: _ {
     DeclEffect,
     DeclUnsupported,
     DeclSignature,
+    Difference,
     // A unit variant: no record.
     NoRecord,
 }
@@ -85,7 +99,28 @@ pub enum Unit: _ {
     Pass,
     Primitive,
     Grade,
+    Portability,
+    Contention,
+    Order,
 }
+
+enum Axis: _ {
+    Usage,
+    Portability,
+    Contention,
+    Order,
+    Count,
+}
+
+const AXES: Str = "usage|portability|contention|order";
+const SIGNATURE_GENERICS: u64 = 1;
+const SIGNATURE_MODE: u64 = 2;
+const GENERIC_DEFAULT: u64 = 1;
+const OUTPUT_TYPE: u64 = 3;
+const PARAMETER_MODE: u64 = 4;
+const PRECONDITIONS: u64 = 6;
+const POSTCONDITIONS: u64 = 7;
+const PROOF_FLAG: u64 = 8;
 
 // The types of fields.
 enum Ft: _ {
@@ -100,11 +135,13 @@ enum Ft: _ {
     Usize,
     Bool,
     Text,
+    DefaultName,
     OptU64,
     VecType,
     VecGeneric,
     VecParam,
     VecCap,
+    VecClause,
     SetUsize,
     SetPaths,
     MapType,
@@ -124,6 +161,8 @@ enum Item: _ {
     Cap,
     Usize,
     Path,
+    Clause,
+    Difference,
 }
 
 // What a map's values are.
@@ -138,6 +177,7 @@ enum Value: _ {
 
 fn rec_expecting(rec: u64) -> Str {
     match rec {
+        Rec::Difference => "integer difference predicate",
         Rec::Parameter => "struct Parameter",
         Rec::Capability => "struct Capability",
         Rec::Effects => "struct Effects",
@@ -167,10 +207,12 @@ fn rec_expecting(rec: u64) -> Str {
 // The field names, in declaration order.
 pub fn rec_names(rec: u64) -> Str {
     match rec {
-        Rec::Parameter => "pass|ty|projection",
+        Rec::Difference => "lhs|rhs|bound",
+        Rec::Parameter => "pass|ty|projection|output_ty|mode",
         Rec::Capability => "identity|effect|arguments|resumption|ceiling|grade_relation",
         Rec::Effects => "capabilities|row_variables|heap_free",
-        Rec::Function => "generics|mode|parameters|result|result_mode|effects",
+        Rec::Function =>
+            "generics|mode|parameters|result|result_mode|effects|requires|ensures|proof_only_post",
         Rec::External => "arity|mode",
         Rec::TyPrimitive => "name",
         Rec::TyI64Range => "min|max",
@@ -180,7 +222,7 @@ pub fn rec_names(rec: u64) -> Str {
         Rec::TyTuple => "elements",
         Rec::TyFunction => "signature",
         Rec::TyUnsupported => "description",
-        Rec::GenType => "bound",
+        Rec::GenType => "bound|default",
         Rec::GenRow => "minimum_resumption",
         Rec::ProjPaths => "paths",
         Rec::FieldsPublic => "fields",
@@ -188,17 +230,26 @@ pub fn rec_names(rec: u64) -> Str {
         Rec::DeclStruct => "generics|mode|fields",
         Rec::DeclEnum => "generics|mode|open|variants",
         Rec::DeclEffect => "generics|sealed|resumption|operations",
-        Rec::DeclSignature => "signature",
+        Rec::DeclSignature => "signature|generics|mode",
         _ => "description",
     }
 }
 
 fn rec_ftype(rec: u64, i: u64) -> u64 {
+    if rec == Rec::Difference {
+        return if i == 0 || i == 1 {
+            Ft::Usize
+        } else {
+            Ft::Text
+        };
+    }
     if rec == Rec::Parameter {
         return if i == 0 {
             Ft::Pass
-        } else if i == 1 {
+        } else if i == 1 || i == OUTPUT_TYPE {
             Ft::TypeV
+        } else if i == PARAMETER_MODE {
+            Ft::Mode
         } else {
             Ft::ProjectionV
         };
@@ -234,6 +285,10 @@ fn rec_ftype(rec: u64, i: u64) -> u64 {
             Ft::VecParam
         } else if i == 3 {
             Ft::TypeV
+        } else if i == PROOF_FLAG {
+            Ft::Bool
+        } else if i >= PRECONDITIONS {
+            Ft::VecClause
         } else {
             Ft::EffectsV
         };
@@ -262,11 +317,24 @@ fn rec_ftype(rec: u64, i: u64) -> u64 {
     if rec == Rec::TyFunction || rec == Rec::DeclFunction {
         return Ft::FunctionV;
     }
-    if rec == Rec::TyUnsupported || rec == Rec::DeclUnsupported || rec == Rec::DeclSignature {
+    if rec == Rec::DeclSignature {
+        return if i == SIGNATURE_GENERICS {
+            Ft::VecGeneric
+        } else if i == SIGNATURE_MODE {
+            Ft::Mode
+        } else {
+            Ft::Text
+        };
+    }
+    if rec == Rec::TyUnsupported || rec == Rec::DeclUnsupported {
         return Ft::Text;
     }
     if rec == Rec::GenType {
-        return Ft::Mode;
+        return if i == GENERIC_DEFAULT {
+            Ft::DefaultName
+        } else {
+            Ft::Mode
+        };
     }
     if rec == Rec::GenRow {
         return Ft::Resumption;
@@ -309,10 +377,14 @@ fn rec_ftype(rec: u64, i: u64) -> u64 {
     }
 }
 
-// Fields with `#[serde(default)]`: the last two of a capability, and the
-// heap promise of an effect row.
+// Omitted output_ty means the input and output types of an update agree.
 fn rec_defaulted(rec: u64, i: u64) -> bool {
-    (rec == Rec::Capability && i >= 4) || (rec == Rec::Effects && i == 2)
+    (rec == Rec::Capability && i >= 4)
+        || (rec == Rec::Effects && i == 2)
+        || (rec == Rec::Parameter && i >= OUTPUT_TYPE)
+        || (rec == Rec::DeclSignature && i >= SIGNATURE_GENERICS)
+        || (rec == Rec::GenType && i == GENERIC_DEFAULT)
+        || (rec == Rec::Function && i >= PRECONDITIONS)
 }
 
 pub fn tag_name(t: u64) -> Str {
@@ -373,8 +445,12 @@ pub fn unit_names(u: u64) -> Str {
     match u {
         Unit::Mode => "copy|affine|linear",
         Unit::Resumption => "affine|linear",
-        Unit::Pass => "in|inout|sink|escrow",
-        Unit::Primitive => "unit|never|bool|u8|u32|u64|i64|f64|string",
+        Unit::Pass => "in|inout|sink|escrow|out",
+        Unit::Portability => "portable|pinned",
+        Unit::Contention => "uncontended|contended",
+        Unit::Order => "unordered|lifo",
+        Unit::Primitive =>
+            "unit|never|bool|u8|u32|u64|i64|f64|string|i8|i16|i32|i128|u16|u128|f32|usize|isize|str",
         _ => "upper_bound|exact",
     }
 }
@@ -519,6 +595,39 @@ fn invalid_length_with_buffers(
 
 // ---------------------------------------------------------------------------
 // Scalars.
+
+// Both the short usage spelling and the full four-axis object share this
+// decoder, including modes in the external type table.
+pub fn dec_mode(inout r: Reader, inout e.{result}: Enc, n: u64) -> bool {
+    if kind_of(in r, n) != Kind::Map || map_len(in r, n) == 1 {
+        return dec_unit_enum(inout r, inout e, n, Unit::Mode);
+    }
+    if map_len(in r, n) != Axis::Count {
+        return custom(inout r, in "expected all four mode components".as_bytes());
+    }
+    let mut mode: u64 = 0;
+    let mut seen: u64 = 0;
+    for i in 0..Axis::Count {
+        let axis = name_index(in AXES, in r, key_off(in r, n, i), key_len(in r, n, i));
+        if axis >= Axis::Count || (seen & (1 << axis)) != 0 {
+            return custom(inout r, in "unknown or duplicate mode component".as_bytes());
+        }
+        seen = seen | (1 << axis);
+        let (unit, weight): (u64, u64) = match axis {
+            Axis::Portability => (Unit::Portability, PINNED),
+            Axis::Contention => (Unit::Contention, CONTENDED),
+            Axis::Order => (Unit::Order, LIFO),
+            _ => (Unit::Mode, 1),
+        };
+        let value = entry_value(in r, n, i);
+        if !dec_unit_enum(inout r, inout e, value, unit) {
+            return false;
+        }
+        mode = mode | (weight *% e.result);
+    }
+    e.result = mode;
+    true
+}
 
 // A `u32`, `u64` or `usize` (named by `name`, at most `max`).
 fn dec_unsigned(inout r: Reader, inout e.{result}: Enc, n: u64, max: u64, in name: Str) -> bool {
@@ -681,6 +790,49 @@ fn dec_list(
     result
 }
 
+// Predicates are a conjunction of clauses. A single difference is the
+// shorthand for an "any" clause with one alternative.
+const ANY: Str = "any";
+
+fn dec_clause(inout r: Reader, inout e: Enc, n: u64) -> bool {
+    let mark = begin(in e);
+    let single = kind_of(in r, n) == Kind::Map && map_len(in r, n) == 1;
+    if single && text_is(in r, key_off(in r, n, 0), key_len(in r, n, 0), in WORD_TEST) {
+        if !dec_text(inout r, inout e, entry_value(in r, n, 0)) {
+            return false;
+        }
+        w(inout e, WORD_CLAUSE);
+        s(inout e, e.result);
+    } else if single && text_is(in r, key_off(in r, n, 0), key_len(in r, n, 0), in ANY) {
+        let mut start: u64 = 0;
+        let mut count: u64 = 0;
+        if !dec_list(
+            inout r,
+            inout e,
+            entry_value(in r, n, 0),
+            Item::Difference,
+            false,
+            inout start,
+            inout count,
+        ) {
+            return false;
+        }
+        if count == 0 {
+            return custom(inout r, in "a disjunction needs at least one alternative".as_bytes());
+        }
+        w(inout e, count);
+        put_list(inout e, start, count);
+    } else {
+        if !dec_record(inout r, inout e, n, Rec::Difference) {
+            return false;
+        }
+        w(inout e, 1);
+        w(inout e, e.result);
+    }
+    e.result = end(inout e, Class::Clause, mark);
+    true
+}
+
 fn dec_list_with_buffers(
     inout r: Reader,
     inout e: Enc,
@@ -704,6 +856,16 @@ fn dec_list_with_buffers(
             items.push(e.result);
         } else if ik == Item::Param {
             if !dec_record(inout r, inout e, item, Rec::Parameter) {
+                return false;
+            }
+            items.push(e.result);
+        } else if ik == Item::Clause {
+            if !dec_clause(inout r, inout e, item) {
+                return false;
+            }
+            items.push(e.result);
+        } else if ik == Item::Difference {
+            if !dec_record(inout r, inout e, item, Rec::Difference) {
                 return false;
             }
             items.push(e.result);
@@ -1070,7 +1232,7 @@ fn set_slot(inout slots: ChunkSeq[u64], fi: u64, a: u64, b: u64) {
 // Decode the value of a field of type `ft` into slot words `a` and `b`.
 fn dec_field(inout r: Reader, inout e: Enc, n: u64, ft: u64, inout a: u64, inout b: u64) -> bool {
     if ft == Ft::Mode {
-        if !dec_unit_enum(inout r, inout e, n, Unit::Mode) {
+        if !dec_mode(inout r, inout e, n) {
             return false;
         }
         a = e.result;
@@ -1119,11 +1281,17 @@ fn dec_field(inout r: Reader, inout e: Enc, n: u64, ft: u64, inout a: u64, inout
             return false;
         }
         a = e.result;
-    } else if ft == Ft::Text {
+    } else if ft == Ft::Text || ft == Ft::DefaultName {
         if !dec_text(inout r, inout e, n) {
             return false;
         }
         a = e.result;
+        if ft == Ft::DefaultName {
+            if word_at(in r.tape, n +% Node::TextLength) == 0 {
+                return custom(inout r, in "expected a nonempty default type identity".as_bytes());
+            }
+            b = 1;
+        }
     } else if ft == Ft::OptU64 {
         if !dec_opt_u64(inout r, inout e, n, inout a, inout b) {
             return false;
@@ -1138,6 +1306,10 @@ fn dec_field(inout r: Reader, inout e: Enc, n: u64, ft: u64, inout a: u64, inout
         }
     } else if ft == Ft::VecParam {
         if !dec_list(inout r, inout e, n, Item::Param, false, inout a, inout b) {
+            return false;
+        }
+    } else if ft == Ft::VecClause {
+        if !dec_list(inout r, inout e, n, Item::Clause, false, inout a, inout b) {
             return false;
         }
     } else if ft == Ft::VecCap {
@@ -1227,7 +1399,7 @@ fn dec_generics_with_buffers(
     true
 }
 
-// One `Generic`: its kind word (0 type, 1 row) and value word, pushed.
+// One `Generic`: its binder tag and value or default node, pushed.
 fn dec_tagged_generic(inout r: Reader, inout e: Enc, n: u64, inout pairs: ChunkSeq[u64]) -> bool {
     if !dec_tagged(inout r, inout e, n, Tagged::Generic) {
         return false;
@@ -1344,6 +1516,7 @@ fn dec_record_with_buffers(
                     return false;
                 }
                 set_slot(inout slots, fi, a, b);
+                let _ = present.try_set(fi, 1);
             } else if !rec_defaulted(rec, fi) {
                 expected.clear();
                 put(inout expected, in rec_expecting(rec));
@@ -1370,6 +1543,11 @@ fn dec_record_with_buffers(
     } else {
         return invalid_type(inout r, n, in rec_expecting(rec));
     }
+    if rec == Rec::DeclSignature
+        && word_at(in present, SIGNATURE_GENERICS) != word_at(in present, SIGNATURE_MODE)
+    {
+        return custom(inout r, in "a nominal signature needs both generics and mode".as_bytes());
+    }
     build(inout e, rec, in slots)
 }
 
@@ -1385,9 +1563,15 @@ fn put_list(inout e.{stack, lists}: Enc, start: u64, count: u64) {
 fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
     let m = begin(in e);
     if rec == Rec::Parameter {
-        w(inout e, slot(in slots, 0, 0));
+        let output = slot(in slots, OUTPUT_TYPE, 0);
+        let flag = if output == 0 { 0 } else { HAS_OUTPUT };
+        let mode = slot(in slots, PARAMETER_MODE, 0);
+        w(inout e, slot(in slots, 0, 0) | flag | (mode *% PARAM_MODE));
         w(inout e, slot(in slots, 1, 0));
         w(inout e, slot(in slots, 2, 0));
+        if output != 0 {
+            w(inout e, output);
+        }
         e.result = end(inout e, Class::Parameter, m);
     } else if rec == Rec::Capability {
         s(inout e, slot(in slots, 0, 0));
@@ -1406,14 +1590,34 @@ fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
         put_list(inout e, slot(in slots, 1, 0), slot(in slots, 1, 1));
         w(inout e, slot(in slots, 2, 0));
         e.result = end(inout e, Class::Effects, m);
-    } else if rec == Rec::Function {
+    } else if rec == Rec::Difference {
         w(inout e, slot(in slots, 0, 0));
         w(inout e, slot(in slots, 1, 0));
+        s(inout e, slot(in slots, 2, 0));
+        e.result = end(inout e, Class::Difference, m);
+    } else if rec == Rec::Function {
+        let refined = slot(in slots, PRECONDITIONS, 1) != 0
+            || slot(in slots, POSTCONDITIONS, 1) != 0;
+        let flag = if refined { HAS_PREDICATES } else { 0 };
+        let proof = if slot(in slots, PROOF_FLAG, 0) != 0 {
+            PROOF_ONLY_POST
+        } else {
+            0
+        };
+        w(inout e, slot(in slots, 0, 0));
+        w(inout e, slot(in slots, 1, 0) | flag | proof);
         w(inout e, slot(in slots, 3, 0));
         w(inout e, slot(in slots, 4, 0));
         w(inout e, slot(in slots, 5, 0));
         w(inout e, slot(in slots, 2, 1));
         put_list(inout e, slot(in slots, 2, 0), slot(in slots, 2, 1));
+        if refined {
+            for index in PRECONDITIONS..(POSTCONDITIONS +% 1) {
+                let count = slot(in slots, index, 1);
+                w(inout e, count);
+                put_list(inout e, slot(in slots, index, 0), count);
+            }
+        }
         e.result = end(inout e, Class::Function, m);
     } else if rec == Rec::TyPrimitive {
         w(inout e, 0);
@@ -1450,9 +1654,17 @@ fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
     } else if rec == Rec::GenType || rec == Rec::GenRow {
         // A generic is not a node: its kind and value words go to the end of
         // `e.lists` for `dec_tagged_generic`.
-        abandon(inout e, m);
-        e.lists.push(if rec == Rec::GenType { 0 } else { 1 });
-        e.lists.push(slot(in slots, 0, 0));
+        if rec == Rec::GenType && slot(in slots, GENERIC_DEFAULT, 1) != 0 {
+            w(inout e, slot(in slots, 0, 0));
+            s(inout e, slot(in slots, GENERIC_DEFAULT, 0));
+            let node = end(inout e, Class::DefaultType, m);
+            e.lists.push(DEFAULT_TYPE);
+            e.lists.push(node);
+        } else {
+            abandon(inout e, m);
+            e.lists.push(if rec == Rec::GenType { 0 } else { 1 });
+            e.lists.push(slot(in slots, 0, 0));
+        }
     } else if rec == Rec::ProjPaths {
         w(inout e, 1);
         w(inout e, slot(in slots, 0, 1));
@@ -1468,17 +1680,17 @@ fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
         }
         e.result = end(inout e, Class::Fields, m);
     } else if rec == Rec::DeclFunction {
-        w(inout e, 0);
+        w(inout e, DeclTag::Function);
         w(inout e, slot(in slots, 0, 0));
         e.result = end(inout e, Class::Declaration, m);
     } else if rec == Rec::DeclStruct {
-        w(inout e, 1);
+        w(inout e, DeclTag::Struct);
         w(inout e, slot(in slots, 0, 0));
         w(inout e, slot(in slots, 1, 0));
         w(inout e, slot(in slots, 2, 0));
         e.result = end(inout e, Class::Declaration, m);
     } else if rec == Rec::DeclEnum {
-        w(inout e, 2);
+        w(inout e, DeclTag::Enum);
         w(inout e, slot(in slots, 0, 0));
         w(inout e, slot(in slots, 1, 0));
         w(inout e, slot(in slots, 2, 0));
@@ -1490,7 +1702,7 @@ fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
         }
         e.result = end(inout e, Class::Declaration, m);
     } else if rec == Rec::DeclEffect {
-        w(inout e, 3);
+        w(inout e, DeclTag::Effect);
         w(inout e, slot(in slots, 0, 0));
         w(inout e, slot(in slots, 1, 0));
         w(inout e, slot(in slots, 2, 0));
@@ -1502,11 +1714,17 @@ fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
         }
         e.result = end(inout e, Class::Declaration, m);
     } else if rec == Rec::DeclUnsupported {
-        w(inout e, 4);
+        w(inout e, DeclTag::Unsupported);
         s(inout e, slot(in slots, 0, 0));
         e.result = end(inout e, Class::Declaration, m);
     } else if rec == Rec::DeclSignature {
-        w(inout e, 5);
+        if slot(in slots, SIGNATURE_GENERICS, 0) != 0 {
+            w(inout e, DeclTag::NominalSignature);
+            w(inout e, slot(in slots, SIGNATURE_GENERICS, 0));
+            w(inout e, slot(in slots, SIGNATURE_MODE, 0));
+        } else {
+            w(inout e, DeclTag::Signature);
+        }
         s(inout e, slot(in slots, 0, 0));
         e.result = end(inout e, Class::Declaration, m);
     } else {

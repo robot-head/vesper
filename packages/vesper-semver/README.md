@@ -4,13 +4,59 @@
 check a release number. `@vesper/tool-semver` handles the command line.
 `@vesper/semver-core` reads the two interfaces into a shared word stream and text pool. `compare(in w, in t)` classifies the supported source contracts as `patch`, `minor`, `major` or `unknown` and records issues and required reborrow adapters in `Q`. The comparison is independent of the version numbers. See [package workflows](../../docs/package-workflows.md) for the commands and [Chapter 12](https://vesper-lang.org/docs/chapter-12.html) for the rules.
 
-An interface can supply an inclusive constant range such as
-`{"kind":"i64_range","min":0,"max":10}` or its `u64_range` counterpart.
-The checker compares endpoints within the same integer type. Inputs are
-contravariant, results covariant and `inout` types invariant. Reversed bounds
-give `unknown`. For incompatible direct input or result ranges the witness
-can name a distinguishing integer. The source exporter does not translate
-general predicates into ranges. The comparison uses no SMT solver.
+## Source contracts
+
+A mode is a usage name or an object with four ordered components.
+`usage` is `copy`, `affine` or `linear`. The other components are
+`portability` (`portable` or `pinned`), `contention` (`uncontended` or
+`contended`) and `order` (`unordered` or `lifo`). A usage name implies
+the first alternative on each of those axes. Compare the components
+independently, reversing the order for generic bounds. A default type
+argument must still resolve to the same model for an old instantiation.
+
+Inputs are contravariant and results covariant. An `out` parameter promises
+its `ty` on return. An `inout` parameter accepts `ty` and promises
+`output_ty`, which defaults to `ty`. Projections may narrow except for
+`out`, which must initialize the same selection.
+
+An inclusive range such as `{"kind":"i64_range","min":0,"max":10}` or its
+`u64_range` counterpart compares by endpoints within the same integer type.
+Reversed bounds give `unknown`. A direct range witness can name a
+distinguishing integer.
+
+The `requires` and `ensures` arrays are conjunctions. An atom
+`{"lhs":1,"rhs":2,"bound":"0"}` means that column 1 minus column 2 is
+at most zero. Column 0 is the origin, 1 the result, and each parameter
+has an incoming and outgoing column starting with 2 and 3. This atom
+therefore says `result <= first_argument`. A clause can also be
+`{"any":[...atoms...]}`, a nonempty disjunction. Sundance checks
+implication under the old inputs, including the integer domains and
+definedness of checked offsets. A failed implication supplies an
+assignment. Unsupported predicates or exhausted case splits give
+`unknown`.
+
+A word clause such as `{"word":"$2 1 & 0 =="}` tests whether the first
+input is even. Tokens are separated by one space. Operators follow their
+operands. A column token `$k` takes its width and signedness from the
+function signature. Precondition columns must name inputs and a
+postcondition can also use the result or an updated place. Integer
+literals are decimal with an optional minus sign and a magnitude that
+fits in a `u64`. Boolean constants are `true` and `false`.
+
+The reader accepts comparisons, `!`, `&&`, `||`, `~`, `&`, `|`, `^`,
+`neg`, `+`, `-`, `*`, `/`, `%`, `+%`, `-%`, `*%`, `+|`, `-|`, `<<%` and
+`>>%`. The word and integer clauses share one Sundance query. Checked
+operations must be defined when evaluated. A short-circuited operand
+places no such requirement on the input. The checker replays the
+circuit after each simplification of a satisfying assignment. A
+malformed clause, an unsupported operation at the specified width or
+an exhausted query budget gives `unknown`.
+
+The optional `proof_only_post` flag identifies a standalone verification
+promise. Replacing a postcondition the caller can use at type checking
+time with a verifier-only promise breaks that use. A generated caller
+for the latter returns the Boolean test. A caller for an ordinary
+refinement can require the test to produce `true`.
 
 An effect capability can have a constant `ceiling`. Lowering an upper bound
 is compatible and raising it is breaking. A bound on only one side of a
@@ -20,11 +66,35 @@ or replacing the exact grade with an upper bound is breaking. An exact grade
 without a value gives `unknown`. The checker does not prove inequalities
 between symbolic costs.
 
-Check which promises the two exports record. A literal grade can reach the
-interface as `ceiling` and `grade_relation`. If the exported rows both omit
-the meter, changing its limit can give `patch`. A standalone file export
-also omits the package’s `heap_free` mark. For a release, compare two
-directory exports made under the same package identity.
+File and directory exports preserve checked resource grades and
+`heap_free` before lowering. A directory can also inherit a package
+ceiling. For a release, compare two directory exports under the same
+package identity.
+
+## Evidence
+
+Every breaking issue describes a use in `caller_witness`. When the
+baseline declaration and the obligation have a supported source form,
+`caller_source` gives a Vesper client for that issue. For a failed
+implication, its literals come from the same checked assignment as the
+diagnostic. Example generation is bounded and has no effect on the
+classification. A contract can weaken even if the two bodies behave
+identically on the example.
+
+Use `vesper semver old.ves new.ves --caller client.ves --json` for a
+compiler-checked example. An `SV-Caller` issue needs a successful baseline
+and a candidate diagnostic in the unchanged caller. For package roots
+the client imports the package as a downstream dependency.
+
+`vesper semver --abi old.o new.o --json` checks the source contracts and
+native layouts in objects built with `vesper build --lib --embed-abi`.
+A record covers the object bytes and identifies the target. The command
+checks the external symbols and the private record before comparing
+the declarations. A build's provenance is a separate assumption.
+See [package workflows](../../docs/package-workflows.md) for reproducible
+builds and comparisons against saved interfaces.
+
+## Release numbers
 
 `release(in old, in new, classification)` checks the two version strings
 against the comparison’s class. The result `R` identifies an invalid old or
@@ -41,7 +111,7 @@ policy issues. The CLI combines these with the comparison in one report.
 
 An intentional major release can pass the policy with a breaking change.
 The nested comparison still lists affected callers and any required
-reborrow adapters. The command does not generate wrappers, check binary
-compatibility or publish the package.
+reborrow adapters. A release decision leaves adapter generation and
+publication to the maintainer.
 
 [`tests/goldens/semver`](../../tests/goldens/semver) replays recorded calls into this package with their expected results (`aspect acceptance test-goldens`).

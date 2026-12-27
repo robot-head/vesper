@@ -7,6 +7,7 @@
 // tool's text and `serde_json::to_string_pretty` forms. It was the core of
 // the `vesper-semver` executable (#6800).
 use self::reader::{error_text as reader_error_text, new_reader};
+use @vesper/semver::util::Class as Change;
 use self::stream::decode_interface;
 
 pub use self::enc::{Enc, finish, new_enc, word_at};
@@ -38,4 +39,302 @@ pub fn read_interface(in data: Slice[u8], inout e: Enc, inout detail: ChunkSeq[u
         return false;
     }
     true
+}
+
+test {
+    fn contract(in binder: Str, in param: Str, in result: Str, in clauses: Str) -> String {
+        let mut text = String::new();
+        text.push_str(
+            in "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"p::fn::f\":{\"declaration\":\"function\",\"signature\":{\"generics\":["
+        );
+        text.push_str(in binder);
+        text.push_str(in "],\"mode\":\"copy\",\"parameters\":[");
+        text.push_str(in param);
+        text.push_str(in "],\"result\":{\"kind\":\"primitive\",\"name\":\"u64\"},\"result_mode\":");
+        text.push_str(in result);
+        text.push_str(in ",\"effects\":{\"capabilities\":[],\"row_variables\":[]}");
+        text.push_str(in clauses);
+        text.push_str(in "}}},\"external_types\":{}}");
+        text
+    }
+
+    fn classified(in old: String, in new: String, expected: u64) -> bool {
+        let mut buffer = ChunkSeq::new[u8]();
+        let mut e = new_enc();
+        if !read_interface(in old.as_bytes(), inout e, inout buffer) {
+            return false;
+        }
+        let left = e.result;
+        if !read_interface(in new.as_bytes(), inout e, inout buffer) {
+            return false;
+        }
+        let right = e.result;
+        let words = finish(inout e, left, right, inout buffer);
+        let report = @vesper/semver::compare(in words.as_slice(), in buffer.as_slice());
+        report.class == expected
+    }
+
+    // Shape has a named payload. Its signature binds the nominal type used by Box.
+    fn written_type(in metadata: Str) -> String {
+        let mut text = String::new();
+        text.push_str(
+            in "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"p::type::Shape\":{\"declaration\":\"signature\",\"signature\":\"enum Shape { Dot { x: i128 } }\""
+        );
+        text.push_str(in metadata);
+        text.push_str(
+            in "},\"p::type::Box\":{\"declaration\":\"struct\",\"generics\":[],\"mode\":\"linear\",\"fields\":{\"visibility\":\"public\",\"fields\":{\"shape\":{\"kind\":\"named\",\"name\":\"p::type::Shape\",\"arguments\":[]}}}}},\"external_types\":{}}"
+        );
+        text
+    }
+
+    fn test_written_type_arity_and_usage() -> bool {
+        let copyable = written_type(in ",\"mode\":\"copy\",\"generics\":[]");
+        let strict = written_type(in ",\"mode\":\"linear\",\"generics\":[]");
+        let missing = written_type(in "");
+        let incomplete = written_type(in ",\"mode\":\"copy\"");
+        let wrong = written_type(
+            in ",\"mode\":\"linear\",\"generics\":[{\"kind\":\"type\",\"bound\":\"linear\"}]"
+        );
+        let mut e = new_enc();
+        let mut error = ChunkSeq::new[u8]();
+        classified(in copyable, in copyable, Change::Patch)
+            && classified(in copyable, in strict, Change::Major)
+            && classified(in strict, in copyable, Change::Minor)
+            && classified(in missing, in missing, Change::Unknown)
+            && classified(in wrong, in wrong, Change::Unknown)
+            && !read_interface(in incomplete.as_bytes(), inout e, inout error)
+    }
+
+    fn test_mode_product_and_default_model_identity() -> bool {
+        let base = contract(in "", in "", in "\"copy\"", in "");
+        let full = contract(
+            in "",
+            in "",
+            in "{\"usage\":\"copy\",\"portability\":\"portable\",\"contention\":\"uncontended\",\"order\":\"unordered\"}",
+            in "",
+        );
+        let pinned = contract(
+            in "",
+            in "",
+            in "{\"usage\":\"copy\",\"portability\":\"pinned\",\"contention\":\"uncontended\",\"order\":\"unordered\"}",
+            in "",
+        );
+        let lifo = contract(
+            in "",
+            in "",
+            in "{\"usage\":\"copy\",\"portability\":\"portable\",\"contention\":\"contended\",\"order\":\"lifo\"}",
+            in "",
+        );
+        let model = contract(
+            in "{\"kind\":\"type\",\"bound\":\"copy\",\"default\":\"@p::Ord\"}",
+            in "",
+            in "\"copy\"",
+            in "",
+        );
+        let relaxed = contract(
+            in "{\"kind\":\"type\",\"bound\":\"linear\",\"default\":\"@p::Ord\"}",
+            in "",
+            in "\"copy\"",
+            in "",
+        );
+        let changed = contract(
+            in "{\"kind\":\"type\",\"bound\":\"linear\",\"default\":\"@q::Ord\"}",
+            in "",
+            in "\"copy\"",
+            in "",
+        );
+        let removed = contract(
+            in "{\"kind\":\"type\",\"bound\":\"copy\"}",
+            in "",
+            in "\"copy\"",
+            in "",
+        );
+        classified(in base, in full, Change::Patch)
+            && classified(in base, in pinned, Change::Major)
+            && classified(in pinned, in base, Change::Minor)
+            && classified(in lifo, in pinned, Change::Major)
+            && classified(in pinned, in lifo, Change::Major)
+            && classified(in model, in relaxed, Change::Minor)
+            && classified(in model, in changed, Change::Major)
+            && classified(in model, in removed, Change::Major)
+            && classified(in removed, in model, Change::Minor)
+    }
+
+    fn update(in input: Str, in output: Str) -> String {
+        let mut param = String::new();
+        param.push_str(
+            in "{\"pass\":\"inout\",\"projection\":{\"selection\":\"all\"},\"ty\":{\"kind\":\"u64_range\",\"min\":0,\"max\":"
+        );
+        param.push_str(in input);
+        param.push_str(in "},\"output_ty\":{\"kind\":\"u64_range\",\"min\":0,\"max\":");
+        param.push_str(in output);
+        param.push_str(in "}}");
+        contract(in "", in param.as_str(), in "\"copy\"", in "")
+    }
+
+    fn test_destination_and_update_variance() -> bool {
+        let base = update(in "80", in "40");
+        let wider = update(in "100", in "30");
+        let narrower = update(in "70", in "30");
+        let weaker = update(in "100", in "50");
+        let invalid = update(in "80", in "-1");
+        let destination = contract(
+            in "",
+            in "{\"pass\":\"out\",\"projection\":{\"selection\":\"all\"},\"ty\":{\"kind\":\"u64_range\",\"min\":0,\"max\":50}}",
+            in "\"copy\"",
+            in "",
+        );
+        let partial = contract(
+            in "",
+            in "{\"pass\":\"out\",\"projection\":{\"selection\":\"paths\",\"paths\":[[\"x\"]]},\"ty\":{\"kind\":\"u64_range\",\"min\":0,\"max\":20}}",
+            in "\"copy\"",
+            in "",
+        );
+        let stronger = contract(
+            in "",
+            in "{\"pass\":\"out\",\"projection\":{\"selection\":\"all\"},\"ty\":{\"kind\":\"u64_range\",\"min\":0,\"max\":20}}",
+            in "\"copy\"",
+            in "",
+        );
+        let mut e = new_enc();
+        let mut error = ChunkSeq::new[u8]();
+        classified(in base, in wider, Change::Minor)
+            && classified(in base, in narrower, Change::Major)
+            && classified(in base, in weaker, Change::Major)
+            && classified(in destination, in stronger, Change::Minor)
+            && classified(in stronger, in destination, Change::Major)
+            && classified(in destination, in partial, Change::Major)
+            && classified(in base, in destination, Change::Major)
+            && !read_interface(in invalid.as_bytes(), inout e, inout error)
+    }
+
+    fn page(in clauses: Str) -> String {
+        contract(
+            in "",
+            in "{\"pass\":\"in\",\"projection\":{\"selection\":\"all\"},\"ty\":{\"kind\":\"u64_range\",\"min\":1,\"max\":100}}",
+            in "\"copy\"",
+            in clauses,
+        )
+    }
+
+    fn test_disjunctions_and_impossible_exceptions() -> bool {
+        let step = page(in ",\"ensures\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"}]");
+        let safe = page(
+            in ",\"ensures\":[{\"any\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"},{\"lhs\":2,\"rhs\":0,\"bound\":\"0\"}]}]"
+        );
+        let weaker = page(
+            in ",\"ensures\":[{\"any\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"},{\"lhs\":2,\"rhs\":0,\"bound\":\"1\"}]}]"
+        );
+        let odd = page(
+            in ",\"requires\":[{\"any\":[{\"lhs\":2,\"rhs\":0,\"bound\":\"1\"},{\"lhs\":0,\"rhs\":2,\"bound\":\"-3\"}]},{\"lhs\":2,\"rhs\":0,\"bound\":\"3\"}]"
+        );
+        let upto = page(in ",\"requires\":[{\"lhs\":2,\"rhs\":0,\"bound\":\"3\"}]");
+        let first = page(in ",\"requires\":[{\"lhs\":2,\"rhs\":0,\"bound\":\"1\"}]");
+        let bad = page(in ",\"requires\":[{\"any\":[]}]");
+        let mut e = new_enc();
+        let mut error = ChunkSeq::new[u8]();
+        classified(in step, in safe, Change::Minor)
+            && classified(in step, in weaker, Change::Major)
+            && classified(in odd, in odd, Change::Patch)
+            && classified(in odd, in upto, Change::Minor)
+            && classified(in upto, in odd, Change::Major)
+            && classified(in first, in odd, Change::Minor)
+            && classified(in odd, in first, Change::Major)
+            && !read_interface(in bad.as_bytes(), inout e, inout error)
+    }
+
+    fn guard(in name: Str, in expression: Str) -> String {
+        let mut param = String::new();
+        param.push_str(
+            in "{\"pass\":\"in\",\"projection\":{\"selection\":\"all\"},\"ty\":{\"kind\":\"primitive\",\"name\":\""
+        );
+        param.push_str(in name);
+        param.push_str(in "\"}}");
+        let mut pre = String::new();
+        pre.push_str(in ",\"requires\":[{\"word\":\"");
+        pre.push_str(in expression);
+        pre.push_str(in "\"}]");
+        contract(in "", in param.as_str(), in "\"copy\"", in pre.as_str())
+    }
+
+    fn test_word_and_integer_clauses_share_values() -> bool {
+        let even = page(in ",\"requires\":[{\"word\":\"$2 1 & 0 ==\"}]");
+        let remainder = page(in ",\"requires\":[{\"word\":\"$2 2 % 0 ==\"}]");
+        let four = page(in ",\"requires\":[{\"word\":\"$2 3 & 0 ==\"}]");
+        let exact = page(
+            in ",\"requires\":[{\"word\":\"$2 1 & 0 ==\"}],\"ensures\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"},{\"lhs\":2,\"rhs\":1,\"bound\":\"0\"}]"
+        );
+        let promised = page(
+            in ",\"requires\":[{\"word\":\"$2 1 & 0 ==\"}],\"ensures\":[{\"word\":\"$1 1 & 0 ==\"}]"
+        );
+        classified(in even, in even, Change::Patch)
+            && classified(in even, in four, Change::Major)
+            && classified(in four, in even, Change::Minor)
+            && classified(in even, in remainder, Change::Minor)
+            && classified(in promised, in exact, Change::Minor)
+            && classified(in exact, in promised, Change::Major)
+    }
+
+    fn test_word_arithmetic_is_partial_and_short_circuits() -> bool {
+        let small = guard(in "u8", in "$2 9 <");
+        let wrap = guard(in "u8", in "$2 1 +% 10 <");
+        let guarded = guard(in "u8", in "$2 255 == $2 1 + 10 < ||");
+        let late = guard(in "u8", in "$2 1 + 10 < $2 255 == ||");
+        let nonzero = guard(in "u8", in "$2 0 !=");
+        let divide = guard(in "u8", in "$2 $2 / 1 ==");
+        let neg = guard(in "i8", in "$2 0 <");
+        let negated = guard(in "i8", in "$2 neg 0 >");
+        classified(in small, in wrap, Change::Minor)
+            && classified(in wrap, in small, Change::Major)
+            && classified(in guarded, in wrap, Change::Minor)
+            && classified(in wrap, in guarded, Change::Minor)
+            && classified(in guarded, in late, Change::Major)
+            && classified(in nonzero, in divide, Change::Minor)
+            && classified(in divide, in nonzero, Change::Minor)
+            && classified(in neg, in negated, Change::Major)
+            && classified(in negated, in neg, Change::Minor)
+    }
+
+    fn test_malformed_words_have_no_verdict() -> bool {
+        let baseline = guard(in "u8", in "$2 1 & 0 ==");
+        let wider = guard(in "u16", in "$2 1 & 0 ==");
+        let output = guard(in "u8", in "$1 0 ==");
+        let bad_type = guard(in "u8", in "$2 false &&");
+        let bad_width = guard(in "u8", in "$2 256 <");
+        let missing = guard(in "u8", in "$2 ==");
+        let extra = guard(in "u8", in "$2 0 == true");
+        let injected = guard(in "u8", in "$2 1 call");
+        let post = page(in ",\"ensures\":[{\"word\":\"$3 1 ==\"}]");
+        classified(in baseline, in output, Change::Unknown)
+            && classified(in baseline, in wider, Change::Major)
+            && classified(in baseline, in bad_type, Change::Unknown)
+            && classified(in baseline, in bad_width, Change::Unknown)
+            && classified(in baseline, in missing, Change::Unknown)
+            && classified(in baseline, in extra, Change::Unknown)
+            && classified(in baseline, in injected, Change::Unknown)
+            && classified(in post, in post, Change::Unknown)
+    }
+
+    fn test_dependent_contract_under_old_inputs() -> bool {
+        let old = page(in ",\"ensures\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"}]");
+        let small = page(in ",\"ensures\":[{\"lhs\":1,\"rhs\":0,\"bound\":\"1\"}]");
+        let large = page(in ",\"ensures\":[{\"lhs\":1,\"rhs\":0,\"bound\":\"80\"}]");
+        let strict = page(
+            in ",\"requires\":[{\"lhs\":0,\"rhs\":2,\"bound\":\"-10\"}],\"ensures\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"}]"
+        );
+        let invalid = page(in ",\"requires\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"}]");
+        let absent = page(in ",\"ensures\":[{\"lhs\":3,\"rhs\":2,\"bound\":\"0\"}]");
+        let proof = page(
+            in ",\"ensures\":[{\"lhs\":1,\"rhs\":2,\"bound\":\"0\"}],\"proof_only_post\":true"
+        );
+        let missing = page(in ",\"proof_only_post\":true");
+        classified(in old, in small, Change::Minor)
+            && classified(in old, in proof, Change::Major)
+            && classified(in proof, in old, Change::Minor)
+            && classified(in old, in missing, Change::Unknown)
+            && classified(in old, in large, Change::Major)
+            && classified(in old, in strict, Change::Major)
+            && classified(in old, in invalid, Change::Unknown)
+            && classified(in old, in absent, Change::Unknown)
+    }
 }
