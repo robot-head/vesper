@@ -21,6 +21,7 @@ use @vesper/place-ir-lower::ast::{
     Ast,
     Ex,
     FnSpan,
+    LOCAL_CALLABLE,
     X_BLOCK,
     X_CALL,
     X_FIELD,
@@ -201,6 +202,17 @@ fn recursive_tail(in a: Ast, in c: Ctx, result: u32, body: u64, id: u64) -> bool
         && returned_field(in a, in c, body, id)
 }
 
+// A direct raise must agree with the handler or the forwarding row even
+// if the call's inferred type arguments came from that same context.
+fn matching_payload(in a: Ast, in c: Ctx, call: Ex, name: u32, expected: u32) -> bool {
+    if call.n != 1 || !c.names.spells(name, in FAIL_NAME.as_bytes()) {
+        return true;
+    }
+    let value = a.ex(call_arg_expr(in a, call, 0));
+    let ty = c.world.expr_type(value.s0, value.s1);
+    ty == NONE32 || c.types.kind(ty) != TyKind::Named || ty == expected
+}
+
 // A handler outside the body could abandon a suspended cell's update.
 // A handler inside it finishes before the update, including on failure.
 fn locally_handled(
@@ -222,20 +234,10 @@ fn locally_handled(
                         continue;
                     }
                 } else {
-                    // The argument to a direct raise can settle the
-                    // instance even when the call has no type arguments.
-                    if call.n == 1
-                        && h.arg_ty_count == 1
-                        && c.names.spells(name, in FAIL_NAME.as_bytes())
+                    if h.arg_ty_count == 1
+                        && !matching_payload(in a, in c, call, name, n32(a.x(h.arg_ty_start)))
                     {
-                        let value = a.ex(call_arg_expr(in a, call, 0));
-                        let ty = c.world.expr_type(value.s0, value.s1);
-                        if ty != NONE32
-                            && c.types.kind(ty) == TyKind::Named
-                            && w(ty) != a.x(h.arg_ty_start)
-                        {
-                            continue;
-                        }
+                        continue;
                     }
                     if call.m == 0 {
                         return true;
@@ -258,6 +260,60 @@ fn locally_handled(
         }
     }
     false
+}
+
+// Check one edge of the call graph. A helper can forward an effect to its
+// caller only through the corresponding instance in its own signature.
+// The suspended body itself has no such allowance.
+fn covered(
+    in a: Ast,
+    in c: Ctx,
+    span: FnSpan,
+    outgoing: u32,
+    call: Ex,
+    name: u32,
+    request: Option[EffNode],
+) -> bool {
+    let row = c.types.row(outgoing);
+    let count = match request {
+        Some(effect) => w(effect.n),
+        None => call.m,
+    };
+    for i in 0..w(row.n) {
+        let declared = c.types.effect_at(w(row.a) +% i);
+        if declared.name != name {
+            continue;
+        }
+        if request.is_none()
+            && declared.n == 1
+            && !matching_payload(in a, in c, call, name, c.types.effect_arg(declared, 0))
+        {
+            continue;
+        }
+        // An operation in generic code can have no written or recorded
+        // arguments. Its checked payload still fixes the Fail instance.
+        if request.is_none() && count == 0 {
+            return true;
+        }
+        if w(declared.n) != count {
+            continue;
+        }
+        let mut same = true;
+        for j in 0..count {
+            let ty = match request {
+                Some(effect) => c.types.effect_arg(effect, j),
+                None => n32(a.x(call.c +% j)),
+            };
+            if ty != c.types.effect_arg(declared, j) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    locally_handled(in a, in c, span, call, name, request)
 }
 
 // A helper can expose Fail to its caller, which must handle it before
@@ -296,6 +352,7 @@ fn lazy_effect(
     in a: Ast,
     inout c: Ctx,
     span: FnSpan,
+    outgoing: u32,
     site: u64,
     target: u64,
     in rows: ChunkSeq[CallRow],
@@ -313,12 +370,12 @@ fn lazy_effect(
     } else {
         if raises(in c, in a, site) {
             let fail = c.names.lookup(in FAIL_NAME.as_bytes());
-            return !locally_handled(in a, in c, span, call, fail, Option::None);
+            return !covered(in a, in c, span, outgoing, call, fail, Option::None);
         }
         let callee = a.ex(call.a);
-        if callee.kind == X_NAME {
+        if callee.kind == X_NAME && callee.x != LOCAL_CALLABLE {
             if let Option::Some((ef, _)) = find_eop(in a, inout c.names, n32(callee.a)) {
-                return !locally_handled(in a, in c, span, call, ef.name, Option::None);
+                return !covered(in a, in c, span, outgoing, call, ef.name, Option::None);
             }
         }
         let ty = c.world.expr_type(callee.s0, callee.s1);
@@ -330,7 +387,7 @@ fn lazy_effect(
     for i in 0..w(row.n) {
         let effect = c.types.effect_at(w(row.a) +% i);
         let name = effect.name;
-        if locally_handled(in a, in c, span, call, name, Option::Some(effect)) {
+        if covered(in a, in c, span, outgoing, call, name, Option::Some(effect)) {
             continue;
         }
         if !c.names.spells(name, in DIV_EFFECT.as_bytes()) {
@@ -356,6 +413,9 @@ fn use_site(
     fip: bool,
 ) -> (u64, bool) {
     if e.kind == X_NAME {
+        if e.x == LOCAL_CALLABLE {
+            return (NONE64, false);
+        }
         let target = a.fn_index(n32(e.a));
         if target != NONE64 {
             let ty = c.world.expr_type(e.s0, e.s1);
@@ -367,7 +427,7 @@ fn use_site(
     }
     let callee = a.ex(e.a);
     let known = c.world.k;
-    if callee.kind == X_NAME {
+    if callee.kind == X_NAME && callee.x != LOCAL_CALLABLE {
         let name = n32(callee.a);
         let target = a.fn_index(name);
         if prelude_growth(in c.names, name, fip)
@@ -422,7 +482,7 @@ fn forwards_cell(in a: Ast, in names: Names, in cells: ChunkSeq[bool], id: u64) 
     let e = a.ex(id);
     if e.kind == X_CALL {
         let callee = a.ex(e.a);
-        if callee.kind == X_NAME {
+        if callee.kind == X_NAME && callee.x != LOCAL_CALLABLE {
             let name = n32(callee.a);
             return names.spells(name, in BOX_IN_CALLER.as_bytes())
                 || cells.try_get(a.fn_index(name)) == Option::Some(true);
@@ -606,9 +666,9 @@ fn check_reachable(
                 push_decimal(inout err, site & SOURCE_OFFSET_MASK);
                 return false;
             }
-            if lazy_body
+            if suspension
                 && e.kind == X_CALL
-                && lazy_effect(in a, inout c, span, ei, target, in rows, in pairs)
+                && lazy_effect(in a, inout c, span, f.effects, ei, target, in rows, in pairs)
             {
                 err.extend(in "E0401 effect in a lazy variant body at byte ".as_bytes());
                 push_decimal(inout err, site & SOURCE_OFFSET_MASK);

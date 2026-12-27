@@ -114,6 +114,7 @@ use @vesper/place-ir-lower::ast::{
     Ex,
     FnR,
     Hd,
+    LOCAL_CALLABLE,
     MATCH_OR_LIMIT,
     MATCH_WRITABLE,
     PATTERN_FIELD_VALUE_OFFSET,
@@ -600,6 +601,7 @@ pub struct Tc {
     projection_child: u64,
     sequence_match_subject: u64,
     projected_methods: ChunkSeq[u64],
+    local_callables: ChunkSeq[u64],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -696,6 +698,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         projection_child: NONE64,
         sequence_match_subject: NONE64,
         projected_methods: ChunkSeq::new[u64](),
+        local_callables: ChunkSeq::new[u64](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -7125,6 +7128,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         if tc.names.spells(nm, in OUT_STORAGE.as_bytes()) {
             expected
         } else if lv != NONE32 {
+            if !tc.lit_probe && tc.types.kind(lv) == TyKind::Fn {
+                mark(inout tc.local_callables, eid);
+            }
             if tc.region_closure && tc.region_active {
                 observe_sequence_capture(inout tc, lv);
             }
@@ -10053,6 +10059,7 @@ fn copy_checked_rows(
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
         projected_methods: tc_projected_methods,
+        local_callables: tc_local_callables,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -10150,6 +10157,7 @@ fn copy_checked_rows(
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
         projected_methods: tc_projected_methods,
+        local_callables: tc_local_callables,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -10201,6 +10209,7 @@ fn check_shard(in inputs: BodyInputs, part: u64) -> Option[Tc] {
     tc.rust_literals = inputs.tc.rust_literals;
     tc.region_active = inputs.tc.region_active;
     tc.projected_methods.resize(inputs.tc.projected_methods.len(), 0);
+    tc.local_callables.resize(inputs.tc.local_callables.len(), 0);
     tc.sugar_checked_calls.resize(inputs.tc.sugar_checked_calls.len(), 0);
     let start = u64_at(in inputs.cuts, part);
     let end = u64_at(in inputs.cuts, part +% 1);
@@ -10220,7 +10229,16 @@ fn merge_pairs(inout dest: ChunkSeq[Pair], in src: Slice[Pair], in ids: Rebase) 
 }
 
 fn merge_body(
-    inout tc.{calls, names, pairs, projected_methods, sugar_checked_calls, trait_calls, types}: Tc,
+    inout tc.{
+        calls,
+        local_callables,
+        names,
+        pairs,
+        projected_methods,
+        sugar_checked_calls,
+        trait_calls,
+        types
+    }: Tc,
     in src: Tc,
     base: Prefix,
 ) -> Rebase {
@@ -10275,6 +10293,7 @@ fn merge_body(
         }
     }
     merge_marks(inout tc.projected_methods, in src.projected_methods);
+    merge_marks(inout tc.local_callables, in src.local_callables);
     merge_marks(inout tc.sugar_checked_calls, in src.sugar_checked_calls);
     ids
 }
@@ -10322,6 +10341,7 @@ fn rebase_spans(in batch: CheckedBodies, lane: u64) -> Option[ChunkSeq[SpanRow]]
 fn join_bodies(
     inout tc.{
         calls,
+        local_callables,
         names,
         pairs,
         projected_methods,
@@ -10924,12 +10944,28 @@ fn check_with_traits(
     }
     tc.tr = tr;
     prepare_row_captures(inout tc.tr, in a, inout tc.names, inout tc.types);
+    if !for_plan {
+        tc.local_callables.resize(mark_words(a.exs.len()), 0);
+    }
     tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);
     if !tc.sugar.policies.regions.is_empty() {
         tc.sugar_checked_calls.resize(mark_words(a.exs.len()), 0);
     }
     let (a, mut_tc) = check_bodies(sink a, sink tc);
     let mut tc = mut_tc;
+    // Record lexical resolution before discarding the checking scopes.
+    // One word usually covers a whole function with no value call.
+    let mut a = a;
+    for i in 0..tc.local_callables.len() {
+        let mut bits = u64_at(in tc.local_callables, i);
+        while bits != 0 {
+            let id = i *% BITS_PER_WORD +% w(trailing_zeros_u64(bits));
+            if let Option::Some(e) = a.exs.try_get_mut(id) {
+                e.x = LOCAL_CALLABLE;
+            }
+            bits = bits & (bits -% 1);
+        }
+    }
     let filtered = if for_plan {
         receiver_spans(in a, in tc, in sites.receivers.as_slice())
     } else {
