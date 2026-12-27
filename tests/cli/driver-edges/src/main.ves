@@ -41,6 +41,11 @@ const OBJECT: Str = "main.o";
 // register parameter. Object emission must specialize both together.
 const REGISTER_CALLBACK: Str = "tests/run/vector/register_callback.ves";
 const REGISTER_OBJECT: Str = "register-callback.o";
+const REGISTER_RESULT: Str = "0\n";
+const REGISTER_KERNEL: Str = "kernel";
+const JIT: Str = "jit";
+const ENTRY: Str = "--entry";
+const JIT_ARGUMENTS: Str = "vesper: JIT entry must take no arguments\n";
 // A fixed profile in an unrelated helper leaves ordinary lexical
 // callbacks on the entry lowering path.
 const SHADOWED_CALLBACK: Str = "tests/run/closure_params/locals_shadow_functions.ves";
@@ -163,6 +168,34 @@ fn emit_object(in compiler: Str, in dir: Str, in source: Str, in dest: Str, succ
         && starts_with(in output.stderr_bytes.as_slice(), in ERROR_PREFIX.as_bytes())
 }
 
+// The same file runs with a zero-argument entry. Selecting the generic
+// kernel directly must still produce the JIT's entry-arity diagnostic.
+fn jit_registers(in compiler: Str, in repo: Str, kernel: bool) -> bool eff [Ffi[StdProcess]] {
+    let mut spec = match command(in compiler, in repo) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in JIT)
+        || !arg(inout spec, in REGISTER_CALLBACK)
+        || (kernel && (!arg(inout spec, in ENTRY) || !arg(inout spec, in REGISTER_KERNEL)))
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if kernel {
+        return exited(in output, REFUSED)
+            && output.stdout_bytes.is_empty()
+            && output.stderr_bytes.as_slice().eq(in JIT_ARGUMENTS.as_bytes());
+    }
+    exited(in output, 0)
+        && output.stderr_bytes.is_empty()
+        && output.stdout_bytes.as_slice().eq(in REGISTER_RESULT.as_bytes())
+}
+
 fn elf_object(in compiler: Str, in dir: Str, in source: Str, in object: Str) -> bool
     eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     if !emit_object(in compiler, in dir, in source, in object, true) {
@@ -221,7 +254,10 @@ fn driver_edges(in compiler: Str, in repo: Str, in dir: Str) -> bool
     if !staged_file(in compiler, in dir, in source.as_str()) {
         return false;
     }
-    if !self::exports::export_constants(in compiler, in dir) {
+    if !self::exports::export_constants(in compiler, in dir)
+        || !jit_registers(in compiler, in repo, false)
+        || !jit_registers(in compiler, in repo, true)
+    {
         return false;
     }
     if os() != os_linux() {
