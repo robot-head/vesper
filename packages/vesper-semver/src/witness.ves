@@ -86,6 +86,7 @@ use self::contract::{
     PINNED,
     PRELUDE_FAIL,
     RESULT,
+    below,
     input_column,
     output_column,
 };
@@ -574,6 +575,22 @@ fn generics(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], g: u64, declare: bool
     generic_prefix(inout code, in w, g, gen_count(in w, g), declare)
 }
 
+fn type_bound(inout code: ChunkSeq[u8], bound: u64) {
+    put(inout code, in ": mod ");
+    put(inout code, in mode(bound));
+    // A source binder without these markers allows pinned,
+    // contended arguments and excludes a lifo obligation.
+    if (bound & PINNED) == 0 {
+        put(inout code, in " + portable");
+    }
+    if (bound & CONTENDED) == 0 {
+        put(inout code, in " + uncontended");
+    }
+    if (bound & LIFO) != 0 {
+        put(inout code, in " + lifo");
+    }
+}
+
 fn generic_prefix(
     inout code: ChunkSeq[u8],
     in w: ChunkSeq[u64],
@@ -605,20 +622,7 @@ fn generic_prefix(
         }
         binder(inout code, k);
         if declare {
-            let bound = gen_value(in w, g, k);
-            put(inout code, in ": mod ");
-            put(inout code, in mode(bound));
-            // A source binder without these markers allows pinned,
-            // contended arguments and excludes a lifo obligation.
-            if (bound & PINNED) == 0 {
-                put(inout code, in " + portable");
-            }
-            if (bound & CONTENDED) == 0 {
-                put(inout code, in " + uncontended");
-            }
-            if (bound & LIFO) != 0 {
-                put(inout code, in " + lifo");
-            }
+            type_bound(inout code, gen_value(in w, g, k));
         }
     }
     code.push(b']');
@@ -1914,6 +1918,56 @@ fn visible_subject(
     false
 }
 
+// A downstream bound accepts every type argument admitted by the old
+// trait. A stricter trait can reject the bound before any method is called.
+fn trait_demand(
+    inout code: ChunkSeq[u8],
+    in old: Slice[u8],
+    in new: Slice[u8],
+    in item: Slice[u8],
+    removed: bool,
+) -> bool {
+    if !identifier(in item) {
+        return false;
+    }
+    let Option::Some(before) = self::written::trait_modes(in old) else {
+        return false;
+    };
+    if !removed {
+        let Option::Some(after) = self::written::trait_modes(in new) else {
+            return false;
+        };
+        if before.len() != after.len() {
+            return false;
+        }
+        let mut narrower = false;
+        for i in 0..before.len() {
+            let a = before.try_get(i).unwrap_or(0);
+            let b = after.try_get(i).unwrap_or(0);
+            narrower = narrower || !below(a, b);
+        }
+        if !narrower {
+            return false;
+        }
+    }
+    put(inout code, in PROBE);
+    code.push(b'[');
+    for i in 0..before.len() {
+        separate(inout code, i);
+        binder(inout code, i);
+        type_bound(inout code, before.try_get(i).unwrap_or(0));
+    }
+    put(inout code, in ", Client: ");
+    code.extend(in item);
+    code.push(b'[');
+    for i in 0..before.len() {
+        separate(inout code, i);
+        binder(inout code, i);
+    }
+    put(inout code, in "]](in item: Client) {}");
+    true
+}
+
 fn from_signature(
     inout s.{code, imports, module}: Source,
     in w: ChunkSeq[u64],
@@ -1921,6 +1975,7 @@ fn from_signature(
     old: u64,
     id: u64,
     text: u64,
+    candidate: u64,
     removed: bool,
 ) -> bool {
     let pos = str_off(in w, text);
@@ -1937,8 +1992,18 @@ fn from_signature(
     let mut item = ChunkSeq::new[u8]();
     item.extend(in s.code[mark..s.code.len()]);
     s.code.truncate(mark);
-    if removed && path_kind(in w, in t, id, in TRAIT_PATH) {
-        return self::written::trait_use(inout s.code, in sig, in item.as_slice());
+    if path_kind(in w, in t, id, in TRAIT_PATH) {
+        let at = str_off(in w, candidate);
+        let len = str_len(in w, candidate);
+        if at <= t.len()
+            && len <= t.len() -% at
+            && trait_demand(inout s.code, in sig, in t[at..at +% len], in item.as_slice(), removed)
+        {
+            return true;
+        }
+        if removed {
+            return self::written::trait_use(inout s.code, in sig, in item.as_slice());
+        }
     }
     if !imports(inout s, in w, in t, old, in sig) {
         return false;
@@ -2303,7 +2368,16 @@ fn render(
         } else {
             Decl::NominalText
         };
-        return from_signature(inout s, in w, in t, old, id, at(in w, a, field), removed);
+        return from_signature(
+            inout s,
+            in w,
+            in t,
+            old,
+            id,
+            at(in w, a, field),
+            at(in w, b, field),
+            removed,
+        );
     }
     if tag == DeclTag::Enum && at(in w, a, Decl::Open) != 0 {
         let Option::Some(node) = q.paths.try_get(found_word(in q, offset +% Found::Path)) else {

@@ -172,6 +172,21 @@ access to a different field. Reordering the branches while leaving
 `inout` on `work` preserves the signature. A local `use model` inside
 the function body leaves the declared model identity alone.
 
+A public trait retains the mode bounds on its parameters and the mode
+annotations on its methods. Consider the change from
+`Stage[T: mod pinned]` to `Stage[T: mod portable]`. The two declarations
+can have identical method lists. An implementation of `Stage[Local]` for
+a pinned `Local` still breaks. The report gives `SV-Signature` and can
+express the old requirement as a generic caller.
+
+```vesper
+fn semver_witness[T0: mod linear, Client: Stage[T0]](in item: Client) {}
+```
+
+The caller makes no portability promise for `T0`. Checking it against the
+second declaration produces `E1596`. Renaming a parameter or reordering
+its bounds preserves the signature.
+
 A generator exposes its parameters, yield type and effect row. The
 exporter resolves an omitted yield type before recording the signature.
 An inherent method numbers the enclosing impl's parameters before its

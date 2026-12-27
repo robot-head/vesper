@@ -2,6 +2,8 @@
 // @vesper/check-collect. A signature is untrusted text. Read only known
 // productions, never copy an unrestricted fragment into a program.
 // Failure to print an example has no bearing on compatibility.
+use self::check::Mode;
+use self::contract::{CONTENDED, LIFO, PINNED};
 use self::util::{put, sb};
 use self::witness::{
     COMMA,
@@ -15,6 +17,7 @@ use self::witness::{
     digit,
     identifier,
     letter,
+    mode,
     namespace,
     separate,
     separator,
@@ -34,6 +37,8 @@ pub const FOR_TYPE: Str = " for ";
 const CAPABILITY: Str = "capability$[";
 const DYNAMIC: Str = "dyn[";
 const CONSTRAINT: Str = " where ";
+const MODE_BOUND: Str = ": mod ";
+const DEFAULT_AXES: u64 = PINNED | CONTENDED;
 const GENERATOR: Str = "gen ";
 const LINEAR_GENERATOR: Str = "linear ";
 const ROW_BINDER: Str = "row linear";
@@ -518,7 +523,7 @@ fn generic(
             put(inout o, in ": eff");
         } else {
             args.extend(in o[start..o.len()]);
-            put(inout o, in ": mod ");
+            put(inout o, in MODE_BOUND);
             if !spell(inout o, in t, inout p) {
                 return Option::None;
             }
@@ -827,6 +832,74 @@ fn function(
         put(inout o, in ";\n    observed\n}");
     }
     true
+}
+
+// Parse the positional, type-only subset needed for a trait demand.
+// Bounds are sorted by the emitter, so each clause names its own binder.
+// Ignore the method body. None of its bytes enter the generated client.
+pub fn trait_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    let mut p = 0u64;
+    if t.len() > MAX_SOURCE || !take(in t, inout p, in TRAIT) || !take(in t, inout p, in "[") {
+        return Option::None;
+    }
+    let mut modes = ChunkSeq::new[u64]();
+    loop {
+        let i = modes.len();
+        if position(in t, inout p, TYPE_BOUND) != Option::Some(i)
+            || !take(in t, inout p, in BINDING)
+        {
+            return Option::None;
+        }
+        let usage = if take(in t, inout p, in mode(Mode::Copy)) {
+            Mode::Copy
+        } else if take(in t, inout p, in mode(Mode::Affine)) {
+            Mode::Affine
+        } else if take(in t, inout p, in mode(Mode::Linear)) {
+            Mode::Linear
+        } else {
+            return Option::None;
+        };
+        modes.push(usage | DEFAULT_AXES);
+        if take(in t, inout p, in "]") {
+            break;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return Option::None;
+        }
+    }
+    if take(in t, inout p, in CONSTRAINT) {
+        loop {
+            let Option::Some(i) = position(in t, inout p, modes.len()) else {
+                return Option::None;
+            };
+            if !take(in t, inout p, in MODE_BOUND) {
+                return Option::None;
+            }
+            let value = modes.try_get(i).unwrap_or(0);
+            let changed = if take(in t, inout p, in "portable") {
+                value ^ (value & PINNED)
+            } else if take(in t, inout p, in "uncontended") {
+                value ^ (value & CONTENDED)
+            } else if take(in t, inout p, in "lifo") {
+                value | LIFO
+            } else if take(in t, inout p, in "pinned")
+                || take(in t, inout p, in "contended")
+                || take(in t, inout p, in "unordered")
+            {
+                value
+            } else {
+                return Option::None;
+            };
+            let _ = modes.try_set(i, changed);
+            if !take(in t, inout p, in COMMA) {
+                break;
+            }
+        }
+    }
+    if !take(in t, inout p, in TRAIT_BODY) {
+        return Option::None;
+    }
+    Option::Some(modes)
 }
 
 // A bound keeps a use of the trait even when its associated types
@@ -1320,6 +1393,27 @@ pub fn render(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> boo
 }
 
 test {
+    fn rejects_trait_modes(in signature: Str) -> bool {
+        match trait_modes(in signature.as_bytes()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_trait_mode_bounds_keep_their_positions() -> bool {
+        let Option::Some(modes) = trait_modes(
+            in "trait[$0: linear, $1: copy] where $0: mod portable, $1: mod uncontended { }"
+                .as_bytes()
+        ) else {
+            return false;
+        };
+        modes.try_get(0) == Option::Some(Mode::Linear | CONTENDED)
+            && modes.try_get(1) == Option::Some(Mode::Copy | PINNED)
+            && rejects_trait_modes(in "trait[$0: linear] where $1: mod pinned { }")
+            && rejects_trait_modes(in "trait[$0: copy] where $0: mod unknown { }")
+            && rejects_trait_modes(in "trait[$0: copy] where $0: mod pinned] {} { }")
+    }
+
     fn test_omitted_arguments_expand_only_earlier_defaults() -> bool {
         let mut pool = ChunkSeq::new[u8]();
         let mut ends = ChunkSeq::new[u64]();

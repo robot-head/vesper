@@ -4401,7 +4401,9 @@ The source exporter writes `"sealed": false` for structured effects. An open eff
   $D_n prec.curly.eq_(upright("pub")) D_o$,
 )
 
-The signature covers public traits, conformances, generators, trait bounds, effectful function arguments and explicit field modes. Adding a required trait method changes it because every implementer must supply the method. A generator exposes its yield type, even when inferred. A different private frame leaves the signature intact. No structural relaxation applies inside this form.
+The signature covers public traits, conformances, generators, trait bounds, effectful function arguments and explicit field modes. Adding a required trait method makes every implementer supply it. Even with the same methods, changing `Stage[T: mod pinned]` to `Stage[T: mod portable]` rules out `impl Stage[Local] for Reader` when `Local` is pinned. Renaming `T` preserves the signature.
+
+A generator exposes its yield type, even when inferred. A different private frame leaves the signature intact. No structural relaxation applies inside this form.
 
 For a written baseline, $upright("sig")$ can also recover the complete spelling from a structured candidate. For example, `fn(in _: Str) -> u64 eff []` requires one shared argument of type `Str`, a `u64` result and the stated row. The checker accepts this correspondence for simple functions, public records and enums only when every part agrees. A structured baseline can promise more, such as a result refinement. A written candidate cannot replace it.
 

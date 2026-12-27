@@ -147,6 +147,28 @@ const TARGET_INTEL_MAC: Str = "semver\0before\0after\0--target\0x86_64-apple-dar
 const INVALID_TARGET: Str = "semver\0before\0after\0--target\0mistyped-system\0--json\0";
 const IMPORTING: Str = "use @test/package::receipt;\nfn main() -> u64 { receipt(42) }\n";
 const REBUILD: Str = "semver\0old.o\0old.o\0--abi\0--lib-name\0receipts\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0--json\0";
+const DEFAULT_EFFECT_PINNED: Str = "pub linear effect Swap[T: mod pinned = u64] { fn swap(sink value: T) -> T; }\n";
+const DEFAULT_EFFECT_PORTABLE: Str = "pub linear effect Swap[T: mod portable = u64] { fn swap(sink value: T) -> T; }\n";
+const OPERATION_ARGUMENT_PINNED: Str = "pub linear effect Swap { fn swap(sink value: u64 @ pinned) -> u64; }\n";
+const OPERATION_ARGUMENT_PORTABLE: Str = "pub linear effect Swap { fn swap(sink value: u64 @ portable) -> u64; }\n";
+const OPERATION_RESULT_PINNED: Str = "pub linear effect Swap { fn swap(sink value:u64) -> u64 @ pinned; }\n";
+const OPERATION_RESULT_PORTABLE: Str = "pub linear effect Swap { fn swap(sink value:u64) -> u64 @ portable; }\n";
+const ANNOTATED_ALIAS_PINNED: Str = "pub type Stage = u64 @ pinned;\n";
+const ANNOTATED_ALIAS_PORTABLE: Str = "pub type Stage = u64 @ portable;\n";
+const CALLBACK_PINNED: Str = "pub fn read(in item: copy fn(u64 @ pinned) -> u64) -> u64 {0}\n";
+const CALLBACK_PORTABLE: Str = "pub fn read(in item: copy fn(u64 @ portable) -> u64) -> u64 {0}\n";
+const TRAIT_CALLBACK_PINNED: Str = "pub trait Stage { fn read(in self, item: copy fn(u64 @ pinned) -> u64) -> u64; }\n";
+const TRAIT_CALLBACK_PORTABLE: Str = "pub trait Stage { fn read(in self, item: copy fn(u64 @ portable) -> u64) -> u64; }\n";
+const PINNED_STAGE: Str = "pub trait Stage[T: mod pinned] { fn read(in self) -> u64; }\n";
+const RENAMED_STAGE: Str = "pub trait Stage[U: mod pinned] { fn read(in self) -> u64; }\nfn read[U: mod portable](in value: U) {}\n";
+const PORTABLE_STAGE: Str = "pub trait Stage[T: mod portable] { fn read(in self) -> u64; }\n";
+const STAGE_CLIENT: Str = "use @test/package::Stage;\npinned struct Local { n: u64 }\nstruct Example { n: u64 }\nimpl Stage[Local] for Example { fn read(in self) -> u64 { self.n } }\n";
+const STAGE_AXES: Str = "pub trait Stage[T: mod pinned + contended] { fn read(in self) -> T; }\n";
+const REORDERED_AXES: Str = "pub trait Stage[X: mod contended + pinned] { fn read(in self) -> X; }\n";
+const PINNED_PARAMETER: Str = "pub trait Stage { fn read(in self, item: u64 @ pinned) -> u64; }\n";
+const PORTABLE_PARAMETER: Str = "pub trait Stage { fn read(in self, item: u64 @ portable) -> u64; }\n";
+const PINNED_RETURN: Str = "pub trait Stage { fn read(in self) -> u64 @ pinned; }\n";
+const PORTABLE_RETURN: Str = "pub trait Stage { fn read(in self) -> u64 @ portable; }\n";
 const FALLIBLE_ROW: Str = "pub trait Source[r: eff = [Fail[u32]]] { fn get(in self) -> u64 eff [r]; }\n";
 const EMPTY_ROW: Str = "pub trait Source[r: eff = []] { fn get(in self) -> u64 eff [r]; }\n";
 const TWO_EFFECTS: Str = "pub trait Source[r: eff = [Fail[u32], Alloc]] { fn get(in self) -> u64 eff [r]; }\n";
@@ -1486,6 +1508,50 @@ pub fn method_defaults(in p: Project) -> bool
     };
     includes_rule(in changed, in EFFECT_ROW)
         && replay(in p, in changed, 0, in CHECK_PACKAGE, in UNKNOWN_EFFECT)
+}
+
+fn signature_breaks(in p: Project, in old: Str, in new: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in old);
+    violation(in p, in new, in SIGNATURE, in "")
+}
+
+// Trait signatures keep binder positions and method annotations through
+// projection. Check a real implementation against the two package versions.
+pub fn trait_bounds(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in STAGE_AXES);
+    if !change(in p, in REORDERED_AXES, in PATCH, true)
+        || !signature_breaks(in p, in DEFAULT_EFFECT_PINNED, in DEFAULT_EFFECT_PORTABLE)
+        || !signature_breaks(in p, in OPERATION_ARGUMENT_PINNED, in OPERATION_ARGUMENT_PORTABLE)
+        || !signature_breaks(in p, in OPERATION_RESULT_PINNED, in OPERATION_RESULT_PORTABLE)
+        || !signature_breaks(in p, in ANNOTATED_ALIAS_PINNED, in ANNOTATED_ALIAS_PORTABLE)
+        || !signature_breaks(in p, in CALLBACK_PINNED, in CALLBACK_PORTABLE)
+        || !signature_breaks(in p, in TRAIT_CALLBACK_PINNED, in TRAIT_CALLBACK_PORTABLE)
+        || !signature_breaks(in p, in PINNED_PARAMETER, in PORTABLE_PARAMETER)
+        || !signature_breaks(in p, in PORTABLE_RETURN, in PINNED_RETURN)
+        || !demonstrates(in p, in PINNED_STAGE, in PORTABLE_STAGE, in MODE_REQUIREMENT)
+    {
+        return false;
+    }
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
+    manifest_at(in p, in "after/Loom.toml", in "1.0.1", in "", in "");
+    put(in p, in "before/src/lib.ves", in PINNED_STAGE);
+    put(in p, in "after/src/lib.ves", in RENAMED_STAGE);
+    put(in p, in CLIENT, in STAGE_CLIENT);
+    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in PORTABLE_STAGE);
+    let Option::Some(changed) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    matches(in changed, root(in changed), in CLASS, in MAJOR)
+        && includes_rule(in changed, in SIGNATURE)
+        && rejected_caller(in p, in CHECK_PACKAGE, in MODE_REQUIREMENT)
+        && replay(in p, in changed, 0, in CHECK_PACKAGE, in MODE_REQUIREMENT)
 }
 
 // Compare complete written declarations. Local spelling and ordering are
