@@ -79,7 +79,7 @@ loom-local serve /tmp/registry --port 8787
 
 The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
 
-- `init` makes an empty registry.
+- `init` makes an empty registry and signs its TUF root into `root.json`. The root names a key of its own for the targets, snapshot and timestamp metadata, and only `init` reads the root key's seed: the registry runs on the daily keys and the signed root, as it would with the root key kept offline.
 - `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead.
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
