@@ -8254,9 +8254,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
                 let literal_handler = is_int_lit_expr(in tc, in a, eid);
                 let effect = a.effect_decl(a.effect_index(h.eff_name));
-                // An already bound continuation carries the original output
-                // type. Infer a new output only for non-resuming handlers.
-                let mut infer_output = !tc.rust_literals && unresolved(in tc.types, rt);
+                // A bound continuation carries the original output type.
+                // Fail's operation returns Never, so even a named continuation
+                // cannot resume a body that always raises.
+                let abortive = rt == tc.never_ty
+                    && tc.names.spells(h.eff_name, in FAIL_NAME.as_bytes());
+                let mut infer_output = abortive
+                    || (!tc.rust_literals && unresolved(in tc.types, rt));
                 let mut joined = rt;
                 for oi in 0..h.op_count {
                     match a.cls.try_get(h.return_clause +% (oi +% 1)) {
@@ -8278,7 +8282,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     break;
                                 }
                             }
-                            if infer_output {
+                            if infer_output && !abortive {
                                 if oc.pattern_count == 0 || oc.pattern_count != params.len() {
                                     infer_output = false;
                                 } else {
@@ -8299,7 +8303,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             // Rust unifies the literal a literal handler's operation
                             // clause makes with its other operands: `wrapping_add(1000,
                             // widen_u64(x))` is `u64`, not the handler's `i64`.
-                            let clause_expected = if tc.rust_literals && literal_handler {
+                            let clause_expected = if abortive {
+                                expected
+                            } else if tc.rust_literals && literal_handler {
                                 tc.infer_ty
                             } else {
                                 rt
@@ -8307,7 +8313,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             let ot = check_owned_expr(inout tc, in a, oc.body, clause_expected);
                             pop_scope(inout tc);
                             if infer_output {
-                                joined = join_control_flow(inout tc, joined, ot, a.ex(oc.body));
+                                // A body that always raises cannot reach the
+                                // return clause. Its Never result contributes
+                                // no value to the handler's output type.
+                                joined = if joined == tc.never_ty {
+                                    ot
+                                } else {
+                                    join_control_flow(inout tc, joined, ot, a.ex(oc.body))
+                                };
                             }
                         },
                         Option::None => {

@@ -121,16 +121,20 @@ variant of the enum forces its scrutinee first, as do `if let`, `while let` and
 `let else` with such a pattern. When a match on the `!` child is the first
 observable operation in the body, the driver reverses the links in the
 existing `Box` cells and restores them on the way back. It follows local
-moves, skips simple operands such as wrapping arithmetic, and can test
-scalar fields to select a branch or the right side of `&&` or `||`.
+moves and `Box` unpacking. A helper in the same module can perform the
+match if it takes the child by `sink` and forces it unconditionally
+before any other observable operation. The driver skips simple operands
+such as wrapping arithmetic and can test scalar fields to select a branch
+or the right side of `&&` or `||`.
 For nested conditions, the driver can evaluate a prefix of scalar
 computations, assignments to local variables and direct calls to
 functions on integers or Booleans. It runs these before descending, so
 a trap in the prefix takes precedence over a divergent child. The pure
 body repeats the computation on the way back. These matches take
 constant stack, as does following a body that returns another lazy
-variant. A force after an indirect call or a write through a borrow
-can still recurse.
+variant. A conditional force inside a helper or a force after an indirect
+call or a write through a borrow can still recurse.
+
 An owned scrutinee is consumed. For a place lent `inout` or the operand of
 `match inout`, the driver replaces the value with a private marker and writes
 the result back. Forcing a marked cell traps. A forcing match through a

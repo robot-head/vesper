@@ -17,6 +17,7 @@ use self::{
     EX_TUPLE,
     EX_UNARY,
     ExprNode,
+    FnNode,
     GHOST_ARG_OPERATOR,
     LIT_BOOL,
     LIT_INT,
@@ -46,11 +47,13 @@ use self::lazy::{NO_SPINE, SpineGuard};
 use self::lazy_demand::{
     first_operand,
     forces,
+    forces_first,
     parameter_index,
     scalar_parameter,
     scalar_type,
     short_circuit,
     simple,
+    unboxed,
 };
 use self::lower::{L, fn_at, list_from, lit, mark, mk, n32, push, w};
 use self::refined_values::AND;
@@ -73,39 +76,84 @@ fn local(in p: Probe, name: u32) -> bool {
     false
 }
 
+// Only a direct reference to a declaration in this module. A local or
+// parameter of the same name might hold a function that ignores the box.
+fn direct(in l: L, e: ExprNode, params: u32, in p: Probe) -> Option[FnNode] {
+    let callee = expr_at(in l.ast, e.a);
+    if callee.kind != EX_NAME
+        || local(in p, callee.a)
+        || parameter_index(in l.ast, params, callee.a) != NO_SPINE
+    {
+        return Option::None;
+    }
+    for i in 0..l.ast.fns.len() {
+        let f = fn_at(in l, n32(i));
+        if f.name == callee.a && list_len(in l.ast, f.params) == list_len(in l.ast, e.c) {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+// A helper may take ownership and do the match. Descend only when all
+// arguments are total and that parameter is unconditionally forced first.
+// Follow simple forwarding bodies within the same finite probe budget.
+fn forwarded(in l: L, call: ExprNode, name: u32, in p: Probe) -> bool {
+    let mut e = call;
+    let mut params = p.params;
+    let mut child = name;
+    for _ in 0..p.remaining {
+        if e.kind != EX_CALL || first_operand(in l.ast, e) != none() {
+            return false;
+        }
+        let Option::Some(f) = direct(in l, e, params, in p) else {
+            return false;
+        };
+        let mut moved = none();
+        for j in 0..list_len(in l.ast, e.c) {
+            let arg = arg_at(in l.ast, list_at(in l.ast, e.c, j));
+            let value = expr_at(in l.ast, arg.expr);
+            if value.kind == EX_NAME && value.a == child {
+                let param = param_at(in l.ast, list_at(in l.ast, f.params, j));
+                if param.pass == TyPass::Sink {
+                    moved = param.name;
+                }
+            }
+        }
+        if moved == none() {
+            return false;
+        }
+        if forces_first(in l.ast, f.body, f.params, moved) {
+            return true;
+        }
+        params = f.params;
+        child = moved;
+        e = expr_at(in l.ast, f.body);
+        if e.kind == EX_BLOCK && list_len(in l.ast, e.a) == 0 && e.b != none() {
+            e = expr_at(in l.ast, e.b);
+        }
+    }
+    false
+}
+
 // Only direct calls with primitive arguments and results. Calls in a
 // lazy body must pass the body's effect and allocation checks. Inout,
 // indirect calls and generic instantiations stay in the body.
 fn scalar_call(in l: L, e: ExprNode, in p: Probe) -> bool {
-    let callee = expr_at(in l.ast, e.a);
-    if callee.kind != EX_NAME
-        || local(in p, callee.a)
-        || parameter_index(in l.ast, p.params, callee.a) != NO_SPINE
-    {
+    let Option::Some(f) = direct(in l, e, p.params, in p) else {
+        return false;
+    };
+    if list_len(in l.ast, f.generics) != 0 || !scalar_type(in l.ast, f.result) {
         return false;
     }
-    for i in 0..l.ast.fns.len() {
-        let f = fn_at(in l, n32(i));
-        if f.name != callee.a {
-            continue;
-        }
-        let count = list_len(in l.ast, f.params);
-        if count != list_len(in l.ast, e.c)
-            || list_len(in l.ast, f.generics) != 0
-            || !scalar_type(in l.ast, f.result)
-        {
+    for j in 0..list_len(in l.ast, f.params) {
+        let param = param_at(in l.ast, list_at(in l.ast, f.params, j));
+        let arg = arg_at(in l.ast, list_at(in l.ast, e.c, j));
+        if param.pass != TyPass::In || arg.explicit || !scalar_type(in l.ast, param.ty) {
             return false;
         }
-        for j in 0..count {
-            let param = param_at(in l.ast, list_at(in l.ast, f.params, j));
-            let arg = arg_at(in l.ast, list_at(in l.ast, e.c, j));
-            if param.pass != TyPass::In || arg.explicit || !scalar_type(in l.ast, param.ty) {
-                return false;
-            }
-        }
-        return true;
     }
-    false
+    true
 }
 
 fn scalar(in l: L, id: u32, inout p: Probe) -> bool {
@@ -171,6 +219,7 @@ fn decision(inout l: L, id: u32, name: u32, inout p: Probe) -> u32 {
     let e = expr_at(in l.ast, id);
     match e.kind {
         EX_MATCH if forces(in l.ast, e, name) => truth(inout l, e, true),
+        EX_CALL if forwarded(in l, e, name, in p) => truth(inout l, e, true),
         EX_BLOCK => {
             let depth = p.locals.len();
             let base = mark(in l);
@@ -228,6 +277,14 @@ fn block_path(inout l: L, e: ExprNode, name: u32, inout p: Probe) -> u32 {
         let v = expr_at(in l.ast, stmt.value);
         if stmt.kind == STMT_LET {
             let pat = pat_at(in l.ast, stmt.pat);
+            let payload = unboxed(in l.ast, stmt.pat, stmt.value, child);
+            if payload != none()
+                && !local(in p, payload)
+                && (payload == child || parameter_index(in l.ast, p.params, payload) == NO_SPINE)
+            {
+                child = payload;
+                continue;
+            }
             if pat.kind == PAT_BIND {
                 if local(in p, pat.a)
                     || pat.a == child

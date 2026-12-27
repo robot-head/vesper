@@ -123,7 +123,34 @@ affine enum Count {
             Count::Done(0)
         }
     },
+    lazy Through(next: !Box[Count]) => forward(sink next),
+    lazy Unpack(next: !Box[Count]) => {
+        let Box(head) = next;
+        match head {
+            Count::Done(n) => Count::Done(n +% 1),
+        }
+    },
+    lazy Ignore(next: !Box[Count]) => maybe(false, sink next),
     lazy Forever() => Count::Forever(),
+}
+
+fn forward(sink next: Box[Count]) -> Count eff [] {
+    increment(sink next)
+}
+
+fn increment(sink next: Box[Count]) -> Count eff [] {
+    match next {
+        Box(Count::Done(n)) => Count::Done(n +% 1),
+    }
+}
+
+// Passing the child to a helper need not force it.
+fn maybe(want: bool, sink next: Box[Count]) -> Count eff [] {
+    if want {
+        increment(sink next)
+    } else {
+        Count::Done(42)
+    }
 }
 
 fn next_index(index: u64) -> u64 eff [] {
@@ -134,10 +161,44 @@ fn count_chain(links: u64) -> u64 {
     let mut chain = Count::Step(0, Box::new(Count::Forever()));
     for i in 1..=links {
         let previous = replace(inout chain, Count::Done(0));
-        chain = Count::Step(i, Box::new(sink previous));
+        let link = Box::new(sink previous);
+        chain = match i % 3 {
+            0 => Count::Through(sink link),
+            1 => Count::Unpack(sink link),
+            _ => Count::Step(i, sink link),
+        };
     }
     match chain {
         Count::Done(n) => n
+    }
+}
+
+// The handler still has a concrete result when the body has type Never.
+// A bound continuation cannot resume Fail::raise. The generic call also
+// has to select its handler after substituting the narrow payload type.
+affine enum Answer {
+    Ready(u64),
+    lazy Direct(x: u64) => handle Fail[u64] in {
+        Fail::raise(x)
+    } with {
+        return y => y,
+        raise(e, k) => Answer::Ready(e),
+    },
+    lazy Indirect(x: u32) => handle Fail[u32] in {
+        signal(x, false)
+    } with {
+        return y => y,
+        raise(e, _) => Answer::Ready(widen_u64(e)),
+    },
+}
+
+fn signal[Z: mod copy, A: mod copy](x: Z, _tag: A) -> Answer eff [Fail[Z]] {
+    Fail::raise(x)
+}
+
+fn answer(sink a: Answer) -> u64 eff [] {
+    match a {
+        Answer::Ready(n) => n,
     }
 }
 
@@ -165,6 +226,15 @@ fn main() -> u64 {
     }
     if count_chain(LINKS) != LINKS {
         return 7;
+    }
+    let Count::Done(skipped) = Count::Ignore(Box::new(Count::Forever())) else {
+        return 8;
+    };
+    if skipped != 42 {
+        return 9;
+    }
+    if answer(Answer::Direct(5)) +% answer(Answer::Indirect(37u32)) != 42 {
+        return 10;
     }
     0
 }

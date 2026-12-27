@@ -16,6 +16,7 @@ use self::{
     EX_UNARY,
     ExprNode,
     GHOST_ARG_OPERATOR,
+    PAT_CONSTRUCTOR,
     TYPE_NAMED,
     arg_at,
     expr_at,
@@ -39,7 +40,7 @@ use self::generators::{
     STMT_EXPR,
     STMT_LET,
 };
-use self::lazy::{NO_SPINE, SpineGuard};
+use self::lazy::{BOX_NAME, NO_SPINE, SpineGuard};
 use self::lower::{
     FOLD_AND,
     FOLD_OR,
@@ -140,6 +141,27 @@ pub fn simple(in a: Ast, id: u32, params: u32) -> bool {
     total(in a, id, params, inout budget)
 }
 
+// Unpacking Box(payload) moves a value without forcing its constructor.
+// Only a later strict match on that payload can demand the child.
+pub fn unboxed(in a: Ast, pat: u32, value: u32, child: u32) -> u32 {
+    let e = expr_at(in a, value);
+    let outer = pat_at(in a, pat);
+    if e.kind != EX_NAME
+        || e.a != child
+        || outer.kind != PAT_CONSTRUCTOR
+        || !spells(in a, outer.a, in BOX_NAME)
+        || list_len(in a, outer.b) != 2
+    {
+        return none();
+    }
+    let inner = pat_at(in a, list_at(in a, outer.b, 1));
+    if inner.kind == PAT_BIND {
+        inner.a
+    } else {
+        none()
+    }
+}
+
 // A sequence of ordinary let bindings may move the marked box. Keep
 // its current name. Stop at patterns that inspect a value, and never
 // mistake a shadowing local for an original parameter.
@@ -155,6 +177,13 @@ fn block_first(in a: Ast, node: ExprNode, params: u32, inout child: u32) -> u32 
         if stmt.kind == STMT_LET {
             let pat = pat_at(in a, stmt.pat);
             if pat.kind == PAT_WILD {
+                continue;
+            }
+            let payload = unboxed(in a, stmt.pat, stmt.value, child);
+            if payload != none()
+                && (payload == child || parameter_index(in a, params, payload) == NO_SPINE)
+            {
+                child = payload;
                 continue;
             }
             if pat.kind != PAT_BIND
@@ -208,6 +237,17 @@ fn first(in a: Ast, body: u32, params: u32, name: u32) -> (ExprNode, u32) {
         let next = match node.kind {
             EX_BLOCK => block_first(in a, node, params, inout child),
             EX_TUPLE | EX_STRUCT | EX_CALL => first_operand(in a, node),
+            EX_MATCH if list_len(in a, node.b) == 2 => {
+                let name = unboxed(in a, list_at(in a, node.b, 0), node.a, child);
+                if name == none()
+                    || (name != child && parameter_index(in a, params, name) != NO_SPINE)
+                {
+                    none()
+                } else {
+                    child = name;
+                    list_at(in a, node.b, 1)
+                }
+            },
             EX_FIELD | EX_INDEX | EX_TRY | EX_RETURN => node.a,
             EX_UNARY if !spells(in a, node.a, in GHOST_ARG_OPERATOR) => node.b,
             EX_BINARY if !simple(in a, node.b, none()) => node.b,
@@ -242,7 +282,7 @@ pub fn demands_match(in a: Ast, body: u32, params: u32, name: u32, result: ExprN
     node.start == result.start && node.end == result.end && forces(in a, node, child)
 }
 
-fn forces_first(in a: Ast, body: u32, params: u32, name: u32) -> bool {
+pub fn forces_first(in a: Ast, body: u32, params: u32, name: u32) -> bool {
     let (node, child) = first(in a, body, params, name);
     forces(in a, node, child)
 }

@@ -3522,13 +3522,81 @@ impl Gen {
                 inout extra,
             );
         }
-        if n != self.program.op(inc(i.a))
-            || fi == self.fi
-            || self.nested_depth >= INLINE_CALL_DEPTH
-        {
+        if fi == self.fi || self.nested_depth >= INLINE_CALL_DEPTH {
             return false;
         }
         let mut vars = vars_new();
+        if !self.body_call_bindings(in h, i, f, bounds, inout vars) {
+            return false;
+        }
+        // Preserve the graphs and their instruction numbers, which index
+        // call slots, aliases and closure targets. Restore each changed
+        // word and row on either success or refusal before planning another
+        // site. A row goes back as the record the table held, not a copy:
+        // Stage 2 stores a record by address, and a copy made here is freed
+        // when `body_plans_why` resets the heap after this function.
+        // The function's closure and handler graphs name its type
+        // parameters, so they are instantiated with it.
+        let mut graphs = self.nested_graphs_of(fi);
+        graphs.push(fi);
+        let mut saved = self.take_words();
+        let mut originals = ChunkSeq::new[InstRow]();
+        let mark = self.instantiated.len();
+        for g in 0..graphs.len() {
+            let graph = self.program.function(u64_at(in graphs, g));
+            self.body_substitute_graph(graph, in vars, inout saved, inout originals);
+            self.instantiated.push(inc(graph.ha));
+        }
+        let ok = self.body_inline_call(
+            in h,
+            i,
+            call,
+            fi,
+            inout builtin_calls,
+            inout ops,
+            inout extra,
+        );
+        self.instantiated.truncate(mark);
+        for k in 0..saved.len() / 2 {
+            let off = k *% 2;
+            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
+        }
+        let mut index: u64 = 0;
+        for g in 0..graphs.len() {
+            let graph = self.program.function(u64_at(in graphs, g));
+            for bi in 0..graph.bc {
+                let block = self.program.block(add(graph.b0, bi));
+                for j in 0..block.ic {
+                    match originals.try_get(index) {
+                        Option::Some(original) => {
+                            let _ = self.program.insts.try_set(add(block.i0, j), original);
+                        },
+                        Option::None => {},
+                    }
+                    index = inc(index);
+                }
+            }
+        }
+        self.recycle_words(sink saved);
+        ok
+    }
+
+    // Both inlining and direct failure dispatch use the concrete types at
+    // this call. Bounds follow name order, so zipping them with the written
+    // type arguments would swap parameters in e.g. fn f[Z, A].
+    fn body_call_bindings(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        f: FnRow,
+        bounds: u64,
+        inout vars: Vars,
+    ) -> bool {
+        let n = self.program.op(f.ha);
+        if n != self.program.op(inc(i.a)) {
+            return false;
+        }
+        let count = self.program.op(bounds);
         let mut names = ChunkSeq::new[u32]();
         swap(inout names, inout self.inline_types);
         names.clear();
@@ -3574,61 +3642,18 @@ impl Gen {
         }
         for name in names.as_slice() {
             if vars.get(name) == NONE32 {
-                return false;
-            }
-        }
-        // Preserve the graphs and their instruction numbers, which index
-        // call slots, aliases and closure targets. Restore each changed
-        // word and row on either success or refusal before planning another
-        // site. A row goes back as the record the table held, not a copy:
-        // Stage 2 stores a record by address, and a copy made here is freed
-        // when `body_plans_why` resets the heap after this function.
-        // The function's closure and handler graphs name its type
-        // parameters, so they are instantiated with it.
-        let mut graphs = self.nested_graphs_of(fi);
-        graphs.push(fi);
-        let mut saved = self.take_words();
-        let mut originals = ChunkSeq::new[InstRow]();
-        // The generic names are dead once inference is complete.
-        self.inline_types = names;
-        let mark = self.instantiated.len();
-        for g in 0..graphs.len() {
-            let graph = self.program.function(u64_at(in graphs, g));
-            self.body_substitute_graph(graph, in vars, inout saved, inout originals);
-            self.instantiated.push(inc(graph.ha));
-        }
-        let ok = self.body_inline_call(
-            in h,
-            i,
-            call,
-            fi,
-            inout builtin_calls,
-            inout ops,
-            inout extra,
-        );
-        self.instantiated.truncate(mark);
-        for k in 0..saved.len() / 2 {
-            let off = k *% 2;
-            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
-        }
-        let mut index: u64 = 0;
-        for g in 0..graphs.len() {
-            let graph = self.program.function(u64_at(in graphs, g));
-            for bi in 0..graph.bc {
-                let block = self.program.block(add(graph.b0, bi));
-                for j in 0..block.ic {
-                    match originals.try_get(index) {
-                        Option::Some(original) => {
-                            let _ = self.program.insts.try_set(add(block.i0, j), original);
-                        },
-                        Option::None => {},
-                    }
-                    index = inc(index);
+                // A sole parameter can occur only in Fail[T]. No value
+                // mentions it, but its written argument is unambiguous.
+                let types = add(add(i.a, CALL_ARGS), n *% CALL_ARG_WORDS);
+                if count != 1 || self.program.op(types) != 1 {
+                    return false;
                 }
+                let ty = n32(self.program.op(inc(types)));
+                vars.set(name, default_type(inout self.ctx.types, ty));
             }
         }
-        self.recycle_words(sink saved);
-        ok
+        self.inline_types = names;
+        true
     }
 
     // Substitute `vars` into graph `f`, recording each changed word in
@@ -5115,7 +5140,13 @@ impl Gen {
     }
 
     // Callee summary (`plain`, `result`, `fails`) without reading `nv`/`nl`.
-    fn body_callee_summary(inout self, f: FnRow, inout fails: ChunkSeq[u64]) -> (bool, u32) {
+    fn body_callee_summary(
+        inout self,
+        in h: Header,
+        call: InstRow,
+        f: FnRow,
+        inout fails: ChunkSeq[u64],
+    ) -> (bool, u32) {
         let mut i = f.ha;
         let np = self.program.op(i);
         i = inc(i);
@@ -5132,6 +5163,16 @@ impl Gen {
         let nb = self.program.op(i);
         if nb != 0 {
             plain = false;
+            // A direct call uses the specialized callee's failure record.
+            // Resolve Fail[T] before choosing a handler or a payload layout.
+            if call.op == Op::Call && !fails.is_empty() && !self.body_instantiated(inc(f.ha)) {
+                let mut vars = vars_new();
+                if self.body_call_bindings(in h, call, f, i, inout vars) {
+                    let concrete = substitute(inout self.ctx.types, effects, in vars);
+                    fails.clear();
+                    let _ = self.body_header_effects(concrete, tail_ok, false, inout fails);
+                }
+            }
         }
         (plain, result)
     }
@@ -9309,6 +9350,8 @@ impl Gen {
             }
             let mut ch_fails = self.take_words();
             let (ch_plain, ch_result) = self.body_callee_summary(
+                in h,
+                i,
                 self.program.function(callee),
                 inout ch_fails,
             );
@@ -9404,6 +9447,8 @@ impl Gen {
                     let mut never_result = false;
                     if callee != NONE64 {
                         let (_, ch_result) = self.body_callee_summary(
+                            in h,
+                            i,
                             self.program.function(callee),
                             inout callee_fails,
                         );
