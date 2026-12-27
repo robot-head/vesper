@@ -9,6 +9,7 @@ use @vesper/check-collect::prelude::uses_of;
 use @vesper-std/env::var_bytes;
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
+use @vesper/ast::generators::generator_shells;
 use @vesper/check-collect::{
     SIGNATURE_NAME_QUOTE,
     TYPING_BOUNDS,
@@ -44,7 +45,7 @@ use @vesper/check-diagnostics::{
 use @vesper/check-diagnostics::builtin_prelude::CONSTRUCTOR_MARK;
 use @vesper/check-diagnostics::callbacks::callback_source;
 use @vesper/check-diagnostics::dyn_lower::native_fn_module;
-use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
+use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells, typed_push_shells};
 use @vesper/check-diagnostics::ghost::project;
 use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes, holds_hole_slots};
 use @vesper/check-diagnostics::lent_state::lent_state_source;
@@ -1127,7 +1128,8 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
             _ => return Option::None,
         }
     };
-    let mut parsed = project_interface(sink parsed, in text.as_str())?;
+    let parsed = project_interface(sink parsed, in text.as_str())?;
+    let mut parsed = interface_items(in text.as_str(), sink parsed);
     restore_destinations(inout parsed, in slots.as_slice());
     elaborate_model_brands(inout parsed);
     let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
@@ -1152,6 +1154,32 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
         sink contracts,
     );
     Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
+}
+
+// A shell can omit its yield type. Type borrowed streams in place.
+// A generator that consumes another may need several rounds of lowering
+// before its item type is known. Keep the original declarations on
+// refusal so that the unresolved signature blocks compatibility.
+fn interface_items(in text: Str, sink parsed: Ast) -> Ast {
+    let shells = generator_shells(in parsed);
+    if shells.is_empty() {
+        return parsed;
+    }
+    let parsed = typed_push_shells(in text, sink parsed);
+    for shell in shells.as_slice() {
+        if let Option::Some(f) = parsed.fns.at(widen_u64(shell.id)) {
+            if type_at(in parsed, f.result).kind == TYPE_INFER {
+                if let ShellLowering::Lowered(typed) = lower_shells(
+                    in text,
+                    sink ast_clone_in_heap(in parsed),
+                ) {
+                    return typed;
+                }
+                break;
+            }
+        }
+    }
+    parsed
 }
 
 const NAME_QUOTE: u8 = b'"';

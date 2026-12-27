@@ -3,9 +3,10 @@
 // it (its frames decide where an error without a position gets one); the
 // internally tagged enums below it are buffered into content and decoded by
 // module decode.
-use @vesper/semver::check::{Decl, FIELD_WORDS, FieldList, Fields};
+use @vesper/semver::check::{Decl, FIELD_WORDS, FieldList, Fields, Ty, TypeTag};
 use @vesper/semver::contract::{DeclTag, PRELUDE_FAIL, PRELUDE_OPTION, PRELUDE_RESULT};
-use @vesper/semver::witness::{FUNCTION_PATH, STEP, separator};
+use @vesper/semver::witness::{FUNCTION_PATH, separator};
+use @vesper/semver::written::{BINDING, TRAIT_BODY, take};
 use @vesper/tool-kit::{byte_at, return_vector, take_vector};
 use self::content::{
     de_any,
@@ -580,29 +581,78 @@ fn stream_map(
 // state alongside the source signature. Only discard a frame with the
 // reserved state field. A similar source name by itself proves nothing.
 const FRAME_TYPE: Str = "::type::_generator_";
+const CONTINUATION: Str = "::type::_generator_continuation_";
 const INLINE_CONSTRUCTOR: Str = "::fn::$inline_generator_";
 const STATE: Str = "$generator_state";
+const STEP: Str = "::next";
 const DRAIN: Str = "::drain";
 const EXHAUST: Str = "::$generator_exhaust";
 const TYPE_PATH: Str = "::type::";
 
-fn has_state(in e: Enc, decl: u64) -> bool {
+fn frame_state(in e: Enc, decl: u64) -> Option[u64] {
     if word_at(in e.words, decl +% Decl::Tag) != DeclTag::Struct {
-        return false;
+        return Option::None;
     }
     let fields = word_at(in e.words, decl +% Decl::Fields);
     if word_at(in e.words, fields +% FieldList::Kind) != Fields::Public {
-        return false;
+        return Option::None;
     }
     for j in 0..word_at(in e.words, fields +% FieldList::Count) {
         let symbol = word_at(in e.words, fields +% FieldList::FirstName +% j *% FIELD_WORDS);
         let start = word_at(in e.s_off, symbol);
         let size = word_at(in e.s_len, symbol);
         if e.pool[start..start +% size].eq(in STATE.as_bytes()) {
+            return Option::Some(word_at(
+                in e.words,
+                fields +% FieldList::FirstType +% j *% FIELD_WORDS,
+            ));
+        }
+    }
+    Option::None
+}
+
+// A frame that captures a callback can have a written declaration.
+// Its reserved state field still distinguishes it from a user struct.
+fn written_frame(in e: Enc, decl: u64) -> bool {
+    if word_at(in e.words, decl +% Decl::Tag) != DeclTag::NominalSignature {
+        return false;
+    }
+    let id = word_at(in e.words, decl +% Decl::NominalText);
+    let off = word_at(in e.s_off, id);
+    let len = word_at(in e.s_len, id);
+    let signature = e.pool[off..off +% len];
+    for pos in 0..len {
+        let mut at = pos;
+        if take(in signature, inout at, in TRAIT_BODY)
+            && take(in signature, inout at, in STATE)
+            && take(in signature, inout at, in BINDING)
+        {
             return true;
         }
     }
     false
+}
+
+// Hide a continuation only when this frame stores that exact type in
+// the reserved field. The prefix alone is legal in a source declaration.
+fn continuation(in e: Enc, state: u64, start: u64, split: u64, end: u64) -> Option[u64] {
+    if word_at(in e.words, state +% Ty::Tag) != TypeTag::Named {
+        return Option::None;
+    }
+    let id = word_at(in e.words, state +% Ty::Name);
+    let off = word_at(in e.s_off, id);
+    let len = word_at(in e.s_len, id);
+    let path = e.pool[off..off +% len];
+    let root = split -% start;
+    let tail = root +% CONTINUATION.len();
+    if tail <= len
+        && path[0..root].eq(in e.pool[start..split])
+        && path[root..tail].eq(in CONTINUATION.as_bytes())
+        && path[tail..len].eq(in e.pool[split +% TYPE_PATH.len()..end])
+    {
+        return Option::Some(id);
+    }
+    Option::None
 }
 
 fn private_method(inout e: Enc, inout hidden: Ids, in owner: Slice[u8], in suffix: Str) {
@@ -638,8 +688,15 @@ fn source_exports(inout e: Enc, inout entries: ChunkSeq[u64]) {
             }
         } else if split +% FRAME_TYPE.len() < end
             && e.pool[split..split +% FRAME_TYPE.len()].eq(in FRAME_TYPE.as_bytes())
-            && has_state(in e, word_at(in entries, at +% 1))
         {
+            let decl = word_at(in entries, at +% 1);
+            if let Option::Some(state) = frame_state(in e, decl) {
+                if let Option::Some(saved) = continuation(in e, state, start, split, end) {
+                    let _ = ids_insert(inout hidden, saved);
+                }
+            } else if !written_frame(in e, decl) {
+                continue;
+            }
             let _ = ids_insert(inout hidden, id);
             any = true;
             let mut owner = ChunkSeq::new[u8]();

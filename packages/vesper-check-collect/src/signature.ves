@@ -521,32 +521,42 @@ pub fn has_default(in a: Ast, id: u32) -> bool {
 
 // Write the binders in declaration order, including canonical defaults.
 fn put_generics(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope) -> bool {
-    if scope.visible == 0 {
+    put_binders(inout o, in a, in scope, false)
+}
+
+// A separately exported inherent method includes the impl parameters
+// before its own. A method inside a trait already has them in scope.
+fn put_binders(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, include_outer: bool) -> bool {
+    let prefix = if include_outer {
+        list_len(in a, scope.outer)
+    } else {
+        0
+    };
+    if prefix +% scope.visible == 0 {
         return true;
     }
     o.push(b'[');
-    let outer = list_len(in a, scope.outer);
-    for i in 0..scope.visible {
-        let g = generic_at(in a, scope.list, i);
-        if i > 0 {
+    for k in 0..prefix +% scope.visible {
+        let (outer, list, i) = if k < prefix {
+            (none(), scope.outer, k)
+        } else {
+            (scope.outer, scope.list, k -% prefix)
+        };
+        let g = generic_at(in a, list, i);
+        if k > 0 {
             put(inout o, in LIST_SEPARATOR);
         }
         o.push(GENERIC_MARK);
-        put_number(inout o, outer +% i);
+        put_number(inout o, list_len(in a, outer) +% i);
         put(inout o, in ": ");
         if g.row {
             put(inout o, in "row ");
         }
         put_mode(inout o, g.bound);
-        let id = list_at(in a, scope.list, i);
+        let id = list_at(in a, list, i);
         if has_default(in a, id) {
             put(inout o, in " = ");
-            let earlier = Scope {
-                outer: scope.outer,
-                list: scope.list,
-                visible: i,
-                symbols: false,
-            };
+            let earlier = Scope { outer, list, visible: i, symbols: false };
             if !put_argument(inout o, in a, in earlier, id) {
                 return false;
             }
@@ -647,7 +657,7 @@ pub fn mixed_access(in a: Ast, p: ParamNode) -> bool {
 }
 
 // `(pass name[.{paths}]: type, ..)`, where only `self` keeps its name.
-fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> bool {
+fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32, receiver: u32) -> bool {
     o.push(b'(');
     for i in 0..list_len(in a, list) {
         let p = param_of(in a, list_at(in a, list, i));
@@ -656,7 +666,8 @@ fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> b
         }
         put_pass(inout o, p.pass);
         let name = name_text(in a, p.name);
-        if same_text(in name.as_str(), in SELF_NAME) {
+        let is_self = same_text(in name.as_str(), in SELF_NAME);
+        if is_self {
             put(inout o, in SELF_NAME);
         } else {
             put(inout o, in "_");
@@ -688,7 +699,12 @@ fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> b
             o.push(b'}');
         }
         put(inout o, in ": ");
-        if !put_type(inout o, in a, in scope, p.ty) {
+        let ty = if is_self && receiver != none() {
+            receiver
+        } else {
+            p.ty
+        };
+        if !put_type(inout o, in a, in scope, ty) {
             return false;
         }
     }
@@ -713,16 +729,39 @@ fn fn_of(in a: Ast, f: u32) -> FnNode {
     )
 }
 
+// The generator constructor and step method can have distinct owners.
+// The exported method is always bound by the constructor's impl.
+fn method_context(in a: Ast, f: u32, in owner: Str, outer: u32) -> (Scope, u32) {
+    let list = fn_of(in a, f).generics;
+    for c in owner.as_bytes() {
+        if c != b':' {
+            continue;
+        }
+        for block in a.impls.items.as_slice() {
+            if list_len(in a, block.generics) == 0 {
+                continue;
+            }
+            for j in 0..list_len(in a, block.methods) {
+                if list_at(in a, block.methods, j) == f {
+                    return (binders(in a, block.generics, list), block.ty);
+                }
+            }
+        }
+        break;
+    }
+    (binders(in a, outer, list), none())
+}
+
 // The generics and parameters of function `f`.
-fn put_fn_head(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, f: u32) -> bool {
+fn put_fn_head(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, f: u32, receiver: u32) -> bool {
     let node = fn_of(in a, f);
     if node.fip {
         put(inout o, in "fip ");
     }
-    if !put_generics(inout o, in a, in scope) {
+    if !put_binders(inout o, in a, in scope, receiver != none()) {
         return false;
     }
-    put_params(inout o, in a, in scope, node.params)
+    put_params(inout o, in a, in scope, node.params, receiver)
 }
 
 // The effects of function `f` and the bounds `owner` declares. `heap_free`
@@ -761,8 +800,8 @@ pub fn put_fn(
     in owner: Str,
     in heap_free: Slice[bool],
 ) -> bool {
-    let scope = binders(in a, outer, fn_of(in a, f).generics);
-    if !put_fn_head(inout o, in a, in scope, f) {
+    let (scope, receiver) = method_context(in a, f, in owner, outer);
+    if !put_fn_head(inout o, in a, in scope, f, receiver) {
         return false;
     }
     put(inout o, in " -> ");
@@ -784,12 +823,16 @@ pub fn put_generator(
     in owner: Str,
     in heap_free: Slice[bool],
 ) -> bool {
+    // A placeholder cannot prove that two inferred yield types agree.
+    if item == none() || type_at(in a, item).kind == TYPE_PLACEHOLDER {
+        return false;
+    }
     put(inout o, in "gen ");
     if linear {
         put(inout o, in "linear ");
     }
-    let scope = binders(in a, none(), fn_of(in a, f).generics);
-    if !put_fn_head(inout o, in a, in scope, f) {
+    let (scope, receiver) = method_context(in a, f, in owner, none());
+    if !put_fn_head(inout o, in a, in scope, f, receiver) {
         return false;
     }
     put(inout o, in " yields ");
