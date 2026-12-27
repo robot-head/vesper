@@ -205,25 +205,40 @@ pub fn separator(in text: Slice[u8], start: u64) -> u64 {
     text.len()
 }
 
-// The interface stores the decoded name. A passing keyword can only
-// stand for a user identifier with its raw spelling in caller source.
+// The interface stores decoded names. Recreate raw identifiers when
+// a component is a keyword, even inside a hyphenated package ID.
 pub const RAW: Str = "r#";
-const IN_NAME: Str = "in";
-const MUTABLE_NAME: Str = "inout";
-const OUT_NAME: Str = "out";
-const SINK_NAME: Str = "sink";
-const ESCROW_NAME: Str = "escrow";
 
 fn spelled(inout code: ChunkSeq[u8], in part: Slice[u8]) {
-    if part.eq(in IN_NAME.as_bytes())
-        || part.eq(in MUTABLE_NAME.as_bytes())
-        || part.eq(in OUT_NAME.as_bytes())
-        || part.eq(in SINK_NAME.as_bytes())
-        || part.eq(in ESCROW_NAME.as_bytes())
-    {
-        put(inout code, in RAW);
+    for word in [
+        "affine", "copy", "eff", "effect", "else", "enum", "escrow", "false", "fn",
+        "handle", "if", "impl", "in", "inout", "let", "linear", "match", "out",
+        "reap", "return", "self", "sink", "state", "struct", "true", "with",
+    ] {
+        if part.eq(in word.as_bytes()) {
+            put(inout code, in RAW);
+            break;
+        }
     }
     code.extend(in part);
+}
+
+// Every part and separator has already been checked by name.
+fn spelled_path(inout code: ChunkSeq[u8], in path: Slice[u8]) {
+    let mut start = 0u64;
+    for i in 0..path.len() {
+        let c = sb(in path, i);
+        if c == b'@' || c == b'/' || c == b'-' || c == b':' {
+            if i > start {
+                spelled(inout code, in path[start..i]);
+            }
+            code.push(c);
+            start = i +% 1;
+        }
+    }
+    if start < path.len() {
+        spelled(inout code, in path[start..path.len()]);
+    }
 }
 
 // A method and the type of its receiver have distinct export paths
@@ -325,13 +340,12 @@ fn name(
         } else {
             put(inout s.imports, in "use ");
         }
-        s.imports.extend(in text[0..first]);
+        spelled_path(inout s.imports, in text[0..first]);
         put(inout s.imports, in "::");
         if group {
-            s.imports.extend(in text[start..at -% SCOPE_SEPARATOR]);
+            spelled_path(inout s.imports, in text[start..at -% SCOPE_SEPARATOR]);
         } else {
-            s.imports.extend(in text[start..at]);
-            spelled(inout s.imports, in text[at..len]);
+            spelled_path(inout s.imports, in text[start..len]);
         }
         put(inout s.imports, in ";\n");
         if repeated(in s.imports.as_slice(), mark) {
@@ -1893,6 +1907,29 @@ fn by_name(in w: ChunkSeq[u64], in t: Slice[u8], id: u64, decl: u64) -> bool {
     true
 }
 
+// A downstream wrapper can re-export a free function without being
+// able to construct its arguments. This works for private parameter
+// types and for generic functions with trait bounds. For an associated
+// function the import names its owner, so generate a call instead.
+fn reexport(
+    inout s.{code, imports, module}: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+) -> bool {
+    let mark = s.code.len();
+    let direct = name(inout s, in w, in t, id)
+        && !s.imports.is_empty()
+        && separator(in s.code[mark..s.code.len()], 0) == s.code.len() -% mark;
+    s.code.truncate(mark);
+    if direct {
+        put(inout s.code, in "pub ");
+        s.code.extend(in s.imports.as_slice());
+    }
+    s.imports.clear();
+    direct
+}
+
 fn render(
     inout s: Source,
     in w: ChunkSeq[u64],
@@ -1952,6 +1989,14 @@ fn render(
                 return false;
             }
             put(inout s.code, in "; }");
+            return true;
+        }
+        if s.module
+            && sb(in t, str_off(in w, id)) == b'@'
+            && (tag == DeclTag::Function || tag == DeclTag::Signature)
+            && path_kind(in w, in t, id, in FUNCTION_PATH)
+            && reexport(inout s, in w, in t, id)
+        {
             return true;
         }
         if tag == DeclTag::NominalSignature

@@ -29,7 +29,8 @@ identity, arity and mode in `external_types`.
 
 A package may use a private `sys` module in a public function body.
 Changing a constant there preserves the interface. With `visibility = "pub"` in
-the module’s manifest entry, a caller can name the constant directly. Its type and folded value then belong to the interface.
+the module’s manifest entry, a caller can name the constant directly.
+Its type and folded value then belong to the interface.
 
 Check a generic result at the old type arguments. Relaxing the bound on
 `T` from `copy` to `linear` in a function returning `T` still gives every
@@ -198,7 +199,11 @@ a sibling module with `use self::api::f;`. A package path such as
 `@test/lib::fn::f` gives `use @test/lib::f;`. A standalone file export
 includes the prelude and the example calls `f` in the same file.
 For a method such as `Reader::size`, the example imports `Reader`
-and qualifies the call with the type name.
+and qualifies the call with the type name. To show that a free
+function is missing, a client can re-export it with `pub use` even if
+a parameter has a private type. A package name such as
+`@test/match-struct` is written `@test/r#match-r#struct` in the
+import. The manifest uses the original spelling.
 
 A reaper runs implicitly. When the library exports a constructor for
 the ticket and its escrow places, the example obtains a ticket and
