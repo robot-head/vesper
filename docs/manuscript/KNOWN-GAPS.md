@@ -410,23 +410,29 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   by logging a new revision of its record, which carries no withdrawal reason and
   asks for no token; the library's caller is trusted. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
-  plain HTTP on the loopback address, with fixed public test seeds. It runs on
-  Linux and macOS, takes one request at a time and confines the compiler on
-  Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
-  and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
-  the client's key, and a proof of that key on every request. Its identity
-  provider is a test one whose seed is public, so by default the server
-  authenticates nobody. Given GitHub's key set in a file it takes GitHub Actions
-  OIDC tokens instead, and then keeps each scope to the GitHub owner of the same
-  name, by the owner's numeric id. It does not fetch or refresh the key set,
-  takes no other provider and no WebAuthn, has no way to move or release a scope,
-  and compares a new scope only with the scopes it has recorded and with `std`. Its accounts and grants are lines in a file, and it remembers the
-  proofs it has taken only while it runs. A yank's reason is kept beside the
-  journal and is not in the log or the index. The directory commands `publish`
-  and `yank` ask for no token.
+  plain HTTP on the loopback address. A test registry has fixed public seeds. A
+  public one signs with a Cloud KMS key ring and a witness key of its own, under
+  a root that `vesper-loom-root` signs on another machine from a key in a file,
+  and is reached by an `https` URL through a web server that ends TLS, as
+  `deploy/registry` sets up. It runs on Linux and macOS, takes one request at a
+  time and confines the compiler on Linux; elsewhere only a test registry
+  publishes, `--unconfined`. Its server takes uploads and yanks with the tokens
+  of `@vesper/loom-auth`: a capability token bound to the client's key, and a
+  proof of that key on every request. A test registry's identity provider is a
+  test one whose seed is public, so it authenticates nobody unless given GitHub's
+  key set. A public one takes GitHub Actions OIDC tokens alone, and reads
+  GitHub's key set again as it ages. With those tokens a scope is kept to the
+  GitHub owner of the same name, by the owner's numeric id. It takes no other
+  provider and no WebAuthn, has no way to move or release a scope, compares a new
+  scope only with the scopes it has recorded and with `std`, and limits no
+  account's requests. Its accounts and grants are lines in a file, and it
+  remembers the proofs it has taken only while it runs. A yank's reason is kept
+  beside the journal and is not in the log or the index. The server is the only
+  witness of its log. The directory commands `publish` and `yank` ask for no
+  token.
 
-Only `loom-local` uploads a package, and only to itself. For a package directory
-`vesper publish` runs the
+Only `loom-local upload` uploads a package, and only to a `loom-local` server.
+For a package directory `vesper publish` runs the
 check, the SemVer gate over the package's interface, the SBOM and advisory
 gates over a solution snapshot, the Lean replay gate and the builder quorum gate
 over the archive's source tree. A signature that holds a constant expression is not written,
