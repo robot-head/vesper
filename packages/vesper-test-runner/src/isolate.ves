@@ -3,13 +3,25 @@
 use @vesper-std/bytes::ascii::UNDERSCORE;
 use @vesper/ast::{Ast, EX_BLOCK, EX_NAME, expr_at, list_at, list_len, none, param_at, stmt_at};
 use @vesper/ast::generators::{EX_CLOSURE, EX_FOR, EX_MATCH, STMT_LET, binding_matches};
-use @vesper/front::kinds::{k_block_comment, k_comment, k_fn, k_lower, k_upper, k_whitespace};
+use @vesper/front::kinds::{
+    k_block_comment,
+    k_colon,
+    k_comment,
+    k_fn,
+    k_lower,
+    k_upper,
+    k_whitespace,
+};
 use self::discover::toks;
 use self::source::function_of;
 use self::util::push_decimal;
 
 const ARM_WORDS: u64 = 2;
 const HELPER: Str = "_fn";
+// `ExprNode.kind` of a struct literal: `b` lists (field, value) pairs.
+const EX_STRUCT: u8 = 4;
+const FIELD_WORDS: u64 = 2;
+const FIELD_VALUE: Str = ": ";
 
 pub struct Edit {
     start: u64,
@@ -99,6 +111,28 @@ fn refers(in a: Ast, name: u32, at: u64, end: u64) -> bool {
     false
 }
 
+// Whether the name at `at` is a shorthand struct field, which spells both the
+// field's label and its value.
+fn shorthand_field(in a: Ast, name: u32, at: u64) -> bool {
+    for i in 0..a.exprs.len() {
+        let node = expr_at(in a, wrapping_u32(i));
+        if node.kind != EX_STRUCT {
+            continue;
+        }
+        for j in 0..(list_len(in a, node.b) / FIELD_WORDS) {
+            let row = j *% FIELD_WORDS;
+            if list_at(in a, node.b, row) != name {
+                continue;
+            }
+            let value = expr_at(in a, list_at(in a, node.b, row +% 1));
+            if value.kind == EX_NAME && value.a == name && widen_u64(value.start) == at {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn replacement(
     in a: Ast,
     in base: Ast,
@@ -143,6 +177,8 @@ pub fn edits(
             continue;
         }
         let header = previous == k_fn();
+        // An explicit `label: value` has a colon before its value.
+        let labeled = previous == k_colon();
         previous = kind;
         if kind != k_lower() && kind != k_upper() {
             continue;
@@ -167,11 +203,14 @@ pub fn edits(
             }
         }
         if definition || refers(in a, name, start, end) {
-            changes.push(Edit {
-                start,
-                end,
-                name: replacement(in a, in base, in wrapper, name, sym.id()),
-            });
+            let mut renamed = ChunkSeq::new[u8]();
+            if !definition && !labeled && shorthand_field(in a, name, start) {
+                renamed.extend(in src[start..end]);
+                renamed.extend(in FIELD_VALUE.as_bytes());
+            }
+            let fresh = replacement(in a, in base, in wrapper, name, sym.id());
+            renamed.extend(in fresh.as_slice());
+            changes.push(Edit { start, end, name: renamed });
         }
     }
     changes

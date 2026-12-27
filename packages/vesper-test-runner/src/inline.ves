@@ -1,12 +1,15 @@
 // Positive example elaboration. Only edit calls identified by the AST,
 // never strings or comments. Retain a byte map for the diagnostic verdict.
 // Negative examples must reach the checker exactly as originally written.
+use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     Ast,
     EX_BLOCK,
     EX_CALL,
     EX_NAME,
     FnNode,
+    UseNameNode,
+    UseNode,
     arg_at,
     expr_at,
     list_at,
@@ -120,6 +123,40 @@ copy struct Check {
     equality: bool,
 }
 
+// Whether the documented module imports something as `name`.
+fn imported(in a: Ast, in name: Slice[u8]) -> bool {
+    for i in 0..a.m_uses.len() {
+        let id = a.m_uses.try_get(i).unwrap_or(none());
+        let Option::Some(u) = a.uses.get(idx_from_raw[UseNode](id)) else {
+            continue;
+        };
+        for j in 0..list_len(in a, u.names) {
+            let entry = idx_from_raw[UseNameNode](list_at(in a, u.names, j));
+            let Option::Some(row) = a.use_names.get(entry) else {
+                continue;
+            };
+            let visible = if row.alias == none() {
+                row.name
+            } else {
+                row.alias
+            };
+            if name_bytes(in a, visible).as_slice().eq(in name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the documented module declares or imports `name`. A parameter or
+// local of one of its functions is not visible in an example.
+fn module_binds(in a: Ast, in name: Slice[u8]) -> bool {
+    let Option::Some(symbol) = a.names.lookup_view(in name) else {
+        return false;
+    };
+    declared(in a, symbol.id()) || imported(in a, in name)
+}
+
 // An authored binding always wins over the implicit test assertions.
 fn checks(in a: Ast, in base: Ast) -> ChunkSeq[Check] {
     let mut items = ChunkSeq::new[Check]();
@@ -136,7 +173,8 @@ fn checks(in a: Ast, in base: Ast) -> ChunkSeq[Check] {
         let equality = name.as_slice().eq(in EXPECT_EQ.as_bytes());
         let single = name.as_slice().eq(in EXPECT.as_bytes());
         if (!single && !equality && !name.as_slice().eq(in EXPECT_NE.as_bytes()))
-            || base.names.lookup_view(in name.as_slice()).is_some()
+            || module_binds(in base, in name.as_slice())
+            || imported(in a, in name.as_slice())
             || declared(in a, f.a)
             || bound(in a, f.a, call.start)
             || list_len(in a, call.c) != (if single { 1u64 } else { TWO_ARGS })
@@ -189,6 +227,61 @@ fn entry_function(in a: Ast, in entry: Slice[u8]) -> Option[FnNode] {
     Option::None
 }
 
+// The outermost assertion inside `from..to`, if any.
+fn outermost(in items: ChunkSeq[Check], from: u64, to: u64) -> Option[Check] {
+    let mut found: Option[Check] = Option::None;
+    for c in items.as_slice() {
+        if c.start < from || c.end > to {
+            continue;
+        }
+        let wider = match found {
+            Option::Some(best) =>
+                c.start < best.start || (c.start == best.start && c.end > best.end),
+            Option::None => true,
+        };
+        if wider {
+            found = Option::Some(c);
+        }
+    }
+    found
+}
+
+// Copy `from..to`, rewriting each assertion in it. An assertion's arguments
+// are expanded the same way, so a nested one is rewritten too.
+fn expand_range(
+    inout e.{assertions, offsets, source, start}: Expansion,
+    in src: Slice[u8],
+    in items: ChunkSeq[Check],
+    from: u64,
+    to: u64,
+    in marker: Slice[u8],
+) {
+    let mut at = from;
+    while let Option::Some(c) = outermost(in items, at, to) {
+        copy_range(inout e, in src, at, c.start);
+        emit(inout e, in ASSERT_OPEN.as_bytes(), c.start);
+        expand_range(inout e, in src, in items, c.lhs, c.lhs_end, marker);
+        if c.rhs != c.lhs {
+            emit(
+                inout e.{offsets, source, start},
+                in if c.equality {
+                    EQUAL.as_bytes()
+                } else {
+                    DIFFERENT.as_bytes()
+                },
+                c.lhs_end,
+            );
+            expand_range(inout e, in src, in items, c.rhs, c.rhs_end, marker);
+        }
+        emit(inout e, in ASSERT_THEN.as_bytes(), c.end);
+        emit(inout e, in marker, c.end);
+        emit(inout e, in ASSERT_CLOSE.as_bytes(), c.end);
+        e.assertions = true;
+        at = c.end;
+    }
+    copy_range(inout e, in src, at, to);
+}
+
 fn inline_body(
     inout e.{assertions, offsets, source, start}: Expansion,
     in src: Slice[u8],
@@ -223,32 +316,7 @@ fn inline_body(
         copy_range(inout e, in src, 0, from);
         emit(inout e, in BLOCK.as_bytes(), from);
     }
-    for c in items.as_slice() {
-        if c.start < from || c.end > end {
-            continue;
-        }
-        copy_range(inout e, in src, from, c.start);
-        emit(inout e, in ASSERT_OPEN.as_bytes(), c.start);
-        copy_range(inout e, in src, c.lhs, c.lhs_end);
-        if c.rhs != c.lhs {
-            emit(
-                inout e,
-                in if c.equality {
-                    EQUAL.as_bytes()
-                } else {
-                    DIFFERENT.as_bytes()
-                },
-                c.lhs_end,
-            );
-            copy_range(inout e, in src, c.rhs, c.rhs_end);
-        }
-        emit(inout e, in ASSERT_THEN.as_bytes(), c.end);
-        emit(inout e, in marker, c.end);
-        emit(inout e, in ASSERT_CLOSE.as_bytes(), c.end);
-        e.assertions = true;
-        from = c.end;
-    }
-    copy_range(inout e, in src, from, end);
+    expand_range(inout e, in src, in items, from, end, marker);
     if discard {
         emit(inout e, in END_BLOCK.as_bytes(), end);
         copy_range(inout e, in src, end, src.len());
