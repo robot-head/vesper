@@ -529,6 +529,13 @@ private theorem decode_encode_cbnz (h : (Inst.cbnz t off).Wf) :
   change decode (0xb5 * s24 + bits 19 off * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, sext18 hb.1 hb.2 hoff]; rfl
 
+private theorem decode_sreg_opcode (w : Nat) (op : SOp) (sh : Shift)
+    (opcode : fld w 26 6 = op.code / 4) (format : fld w 22 4 = op.code % 4 * 4 + sh.code) :
+    decode w = sregD op sh w := by
+  unfold decode
+  rw [opcode, format]
+  cases op <;> cases sh <;> rfl
+
 private theorem decode_encode_sreg (h : (Inst.sreg op sh d n m amt).Wf) :
     encode (Inst.sreg op sh d n m amt) < 2 ^ 32 ∧ decode (encode (Inst.sreg op sh d n m amt)) = some (Inst.sreg op sh d n m amt) := by
   obtain ⟨h1, h2, h3, h4⟩ := h
@@ -536,8 +543,22 @@ private theorem decode_encode_sreg (h : (Inst.sreg op sh d n m amt).Wf) :
     fields_sreg op.code_lt sh.code_lt h1 h2 h3 h4
   refine ⟨lt, ?_⟩
   change decode (op.code * s24 + sh.code * s22 + m * s16 + amt * s10 + n * s5 + d) = _
-  unfold decode; rw [e0, e1]; unfold sregD; rw [e2, e3, e4, e5, e6]
-  cases op <;> cases sh <;> rfl
+  rw [decode_sreg_opcode _ op sh e0 e1]
+  unfold sregD
+  rw [e2, e3, e4, e5, e6]
+  rfl
+
+private theorem decode_dp3_fields (w : Nat) (op : D3) (a : Nat)
+    (opcode : fld w 26 6 = 0x26) (format : fld w 21 5 = 24 + op.code.1)
+    (mode : fld w 15 1 = op.code.2) (acc : fld w 10 5 = a)
+    (high : op = .smulh ∨ op = .umulh → a = 31) :
+    decode w = some (.dp3 op (rd w) (rn w) (rm w) a) := by
+  unfold decode
+  rw [opcode, format, mode, acc]
+  cases op with
+  | madd | msub => rfl
+  | smulh => rw [high (.inl rfl)]; rfl
+  | umulh => rw [high (.inr rfl)]; rfl
 
 private theorem decode_encode_dp3 (h : (Inst.dp3 op d n m a).Wf) :
     encode (Inst.dp3 op d n m a) < 2 ^ 32 ∧ decode (encode (Inst.dp3 op d n m a)) = some (Inst.dp3 op d n m a) := by
@@ -546,11 +567,15 @@ private theorem decode_encode_dp3 (h : (Inst.dp3 op d n m a).Wf) :
     fields_dp3 op.code_lt.1 op.code_lt.2 h1 h2 h3 h4
   refine ⟨lt, ?_⟩
   change decode (0x9b * s24 + op.code.1 * s21 + m * s16 + op.code.2 * s15 + a * s10 + n * s5 + d) = _
-  unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]
-  cases op with
-  | madd | msub => rfl
-  | smulh => have ha := h5 (.inl rfl); subst ha; rfl
-  | umulh => have ha := h5 (.inr rfl); subst ha; rfl
+  rw [decode_dp3_fields _ op a e0 e1 e2 e6 h5, e3, e4, e5]
+
+private theorem decode_dp2_fields (w : Nat) (op : D2)
+    (opcode : fld w 26 6 = 0x26) (format : fld w 21 5 = 22)
+    (mode : fld w 10 6 = op.code) :
+    decode w = some (.dp2 op (rd w) (rn w) (rm w)) := by
+  unfold decode
+  rw [opcode, format, mode]
+  cases op <;> rfl
 
 private theorem decode_encode_dp2 (h : (Inst.dp2 op d n m).Wf) :
     encode (Inst.dp2 op d n m) < 2 ^ 32 ∧ decode (encode (Inst.dp2 op d n m)) = some (Inst.dp2 op d n m) := by
@@ -558,8 +583,7 @@ private theorem decode_encode_dp2 (h : (Inst.dp2 op d n m).Wf) :
   obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_dp2 op.code_lt h1 h2 h3
   refine ⟨lt, ?_⟩
   change decode (0x4d6 * s21 + m * s16 + op.code * s10 + n * s5 + d) = _
-  unfold decode; rw [e0, e1, e2, e3, e4, e5]
-  cases op <;> rfl
+  rw [decode_dp2_fields _ op e0 e1 e2, e3, e4, e5]
 
 private theorem decode_aimm_fields (w : Nat) (op : IOp) (d n imm sh : Nat)
     (opcode : fld w 26 6 = op.code / 8) (format : fld w 23 3 = op.code % 8)
@@ -575,14 +599,21 @@ private theorem decode_encode_aimm (h : (Inst.aimm op d n imm sh).Wf) :
   obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_aimm op.code_lt h1 h2 h3 h4
   exact ⟨lt, decode_aimm_fields _ op d n imm sh e0 e1 e2 e3 e4 e5⟩
 
+private theorem decode_fp_fields (w : Nat) (op : FOp)
+    (opcode : fld w 26 6 = 0x07) (format : fld w 21 5 = 19)
+    (arity : fld w 10 2 = 2) (mode : fld w 12 4 = op.code) :
+    decode w = some (.fp op (rd w) (rn w) (rm w)) := by
+  unfold decode
+  rw [opcode, format, arity, mode]
+  cases op <;> rfl
+
 private theorem decode_encode_fp (h : (Inst.fp op d n m).Wf) :
     encode (Inst.fp op d n m) < 2 ^ 32 ∧ decode (encode (Inst.fp op d n m)) = some (Inst.fp op d n m) := by
   obtain ⟨h1, h2, h3⟩ := h
   obtain ⟨lt, e0, e1, e2, e3, e4, e5, e6⟩ := fields_fp op.code_lt h1 h2 h3
   refine ⟨lt, ?_⟩
   change decode (0x0f3 * s21 + m * s16 + op.code * s12 + 2 * s10 + n * s5 + d) = _
-  unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]
-  cases op <;> rfl
+  rw [decode_fp_fields _ op e0 e1 e2 e3, e4, e5, e6]
 
 private theorem decode_encode_eori (h : (Inst.eori d n k immr imms).Wf) :
     encode (Inst.eori d n k immr imms) < 2 ^ 32 ∧ decode (encode (Inst.eori d n k immr imms)) = some (Inst.eori d n k immr imms) := by
@@ -660,6 +691,13 @@ private theorem decode_encode_fcmp (h : (Inst.fcmp n m).Wf) :
   have e7 : rm (encode (.fcmp n m)) = m := by fields
   unfold decode; rw [e0, e1, e2, e3, e4, e5, e6, e7]; rfl
 
+private theorem decode_stpPre_fields (w : Nat)
+    (opcode : fld w 26 6 = 0x2a) (format : fld w 22 4 = 6) :
+    decode w = some (.stpPre (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7))) := by
+  unfold decode
+  rw [opcode, format]
+  rfl
+
 private theorem decode_encode_stpPre (h : (Inst.stpPre t t2 n imm).Wf) :
     encode (Inst.stpPre t t2 n imm) < 2 ^ 32 ∧ decode (encode (Inst.stpPre t t2 n imm)) = some (Inst.stpPre t t2 n imm) := by
   obtain ⟨h1, h2, h3, hoff⟩ := h
@@ -667,7 +705,14 @@ private theorem decode_encode_stpPre (h : (Inst.stpPre t t2 n imm).Wf) :
   obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : 0x2a6 < 1024) (by simpa using hb.1) h1 h2 h3
   refine ⟨lt, ?_⟩
   change decode (0x2a6 * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
-  unfold decode; rw [e0, e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]; rfl
+  rw [decode_stpPre_fields _ e0 e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]
+
+private theorem decode_ldpPost_fields (w : Nat)
+    (opcode : fld w 26 6 = 0x2a) (format : fld w 22 4 = 3) :
+    decode w = some (.ldpPost (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7))) := by
+  unfold decode
+  rw [opcode, format]
+  rfl
 
 private theorem decode_encode_ldpPost (h : (Inst.ldpPost t t2 n imm).Wf) :
     encode (Inst.ldpPost t t2 n imm) < 2 ^ 32 ∧ decode (encode (Inst.ldpPost t t2 n imm)) = some (Inst.ldpPost t t2 n imm) := by
@@ -676,7 +721,7 @@ private theorem decode_encode_ldpPost (h : (Inst.ldpPost t t2 n imm).Wf) :
   obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : 0x2a3 < 1024) (by simpa using hb.1) h1 h2 h3
   refine ⟨lt, ?_⟩
   change decode (0x2a3 * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
-  unfold decode; rw [e0, e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]; rfl
+  rw [decode_ldpPost_fields _ e0 e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]
 
 private theorem decode_encode_ret (h : (Inst.ret n).Wf) :
     encode (Inst.ret n) < 2 ^ 32 ∧ decode (encode (Inst.ret n)) = some (Inst.ret n) := by
