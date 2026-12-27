@@ -31,9 +31,11 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-diagnostics::{
     CheckedFields,
+    DeferredFields,
     InjectedModule,
     REASON_FRONTEND,
     REASON_PUSH_GENERATOR,
+    checked_fields_of_deferred,
     contract_free_module,
     empty_effect_row,
     has_source_contracts,
@@ -57,7 +59,7 @@ use @vesper/check-diagnostics::match_writes::{
 };
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
-use @vesper/check-diagnostics::profiles::{drop_profile_bounds, has_simd_bound};
+use @vesper/check-diagnostics::profiles::{drop_profile_bounds, has_simd_bound, uses_vector_syntax};
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
@@ -888,9 +890,24 @@ fn session_has_generator(in s: HostSession) -> bool {
 // an expression (`optimize::optimize`'s answer): when it did not, the
 // shipped compiler lowers the module it checked, as it would without the
 // optimizer. `lowered` says the module's generators were lowered.
-fn optimized_ast_of(in text: Str, sink ast: Ast, lowered: bool) -> Option[(Ast, bool)] {
+fn optimized_ast_of(
+    in text: Str,
+    sink ast: Ast,
+    lowered: bool,
+    specialized: bool,
+) -> Option[(Ast, bool)] {
     let typed = if lowered {
         optimizer_types_lowered(in text, sink ast)
+    } else if specialized && (has_modal(in ast) || typing_declined(in text, in ast)) {
+        // A SIMD kernel can share its graph with modal or trait-bounded
+        // helpers. Read their resolved types, but apply the rewrites to
+        // the specialized source. The recheck needs the original bounds
+        // to build the runtime projection itself.
+        let resolved = match checked_fields_of_deferred(in text, in ast) {
+            DeferredFields::CleanModule(m) => m,
+            _ => return Option::None,
+        };
+        optimizer_types_parsed(in resolved, in ast, text.len())
     } else {
         optimizer_types(in text, sink ast)
     };
@@ -950,7 +967,13 @@ fn hir_input(inout s: HostSession) -> i64 {
         }
     };
     let ast = if s.ast_optimize {
-        match optimized_ast_of(in text.as_str(), sink parsed, lowered) {
+        // The optimizer needs a concrete profile for each register and
+        // receiver. Use the instances that run and emit-ir also lower.
+        let (text, parsed, specialized) = match vector_lowering_module(sink text, sink parsed) {
+            Option::Some(module) => module,
+            Option::None => return declined(inout s, WHY_HIR_OPTIMIZER_DECLINED),
+        };
+        match optimized_ast_of(in text.as_str(), sink parsed, lowered, specialized) {
             Option::Some(result) => {
                 let (a, changed) = result;
                 // A rewritten tensor module is checked again, as
@@ -1529,6 +1552,7 @@ fn lowering_module_of(
             in text.as_str(),
             sink parsed,
             lowered_generators,
+            specialized,
         ) {
             Option::Some(result) => result,
             // Lean can elaborate a standalone Pact module after injecting
@@ -1615,6 +1639,16 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
             if words.try_get(0).unwrap_or(0) == INPUT_PRODUCED {
                 return emit_ir_answer(inout s, in words);
             }
+            // Keep the kernel copies and their source spans when another
+            // generic in the module still needs Pact elaboration.
+            if uses_vector_syntax(in parsed) && typing_declined(in text.as_str(), in parsed) {
+                if let Option::Some(m) = pact_lowering_module(in text.as_str(), in parsed) {
+                    if let Option::Some(json) = pact_ir_of(in m, s.ir_optimize, text.len()) {
+                        s.text = json;
+                        return EMIT_IR_JSON;
+                    }
+                }
+            }
             WHY_IR_INPUT_NOT_PRODUCED
         },
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
@@ -1635,13 +1669,17 @@ fn pact_ir_json(in s: HostSession) -> Option[ChunkSeq[u8]] {
     let text = pact_emit_text(in s)?;
     let parsed = session_ast_mode(in s, in text.as_str(), false)?;
     let m = pact_resolved_module(in text.as_str(), in parsed, s.ast_optimize)?;
+    pact_ir_of(in m, s.ir_optimize, text.len())
+}
+
+fn pact_ir_of(in m: InjectedModule, optimize: bool, source_len: u64) -> Option[ChunkSeq[u8]] {
     let words = emit_ir_input_words_pact(in m);
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return Option::None;
     }
     let mut input = ChunkSeq::new[u8]();
     push_word_bytes(inout input, in words.as_slice(), 1);
-    let (status, json) = emit_ir_json_of_source(in input.as_slice(), s.ir_optimize, text.len());
+    let (status, json) = emit_ir_json_of_source(in input.as_slice(), optimize, source_len);
     if status != IrStatus::Ok {
         return Option::None;
     }

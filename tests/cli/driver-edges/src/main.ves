@@ -3,7 +3,7 @@
 use @vesper-std/bytes::views::{find, starts_with};
 use @vesper-std/env::{os, os_linux, os_windows, var};
 use @vesper-std/fmt::write_u64;
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read, write, write_stderr};
+use @vesper-std/fs::{IoError, create_dir_all, is_dir_path, is_file_path, read, write, write_stderr};
 use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
 use @vesper-test/blackbox::{
     Captured,
@@ -44,6 +44,14 @@ const REGISTER_OBJECT: Str = "register-callback.o";
 const REGISTER_RESULT: Str = "0\n";
 const REGISTER_KERNEL: Str = "kernel";
 const JIT: Str = "jit";
+const RUN: Str = "run";
+const NO_EMIT: Str = "";
+const KIND_IR: Str = "ir";
+const KIND_HIR: Str = "hir";
+const REGISTER_PACKAGE: Str = "registers";
+const REGISTER_SOURCE: Str = "tests/run/vector/profile_helpers.ves";
+const REGISTER_MANIFEST: Str = "[package]\nname = \"@test/registers\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const REGISTER_INSTANCE: Str = "count$isa$";
 const ENTRY: Str = "--entry";
 const JIT_ARGUMENTS: Str = "vesper: JIT entry must take no arguments\n";
 // A fixed profile in an unrelated helper leaves ordinary lexical
@@ -168,15 +176,32 @@ fn emit_object(in compiler: Str, in dir: Str, in source: Str, in dest: Str, succ
         && starts_with(in output.stderr_bytes.as_slice(), in ERROR_PREFIX.as_bytes())
 }
 
-// The same file runs with a zero-argument entry. Selecting the generic
-// kernel directly must still produce the JIT's entry-arity diagnostic.
-fn jit_registers(in compiler: Str, in repo: Str, kernel: bool) -> bool eff [Ffi[StdProcess]] {
+copy enum RegisterCheck {
+    JitMain,
+    JitKernel,
+    Run,
+    Hir,
+    Ir,
+}
+
+// The package and single-source paths must preserve the concrete ISA
+// kernels. Selecting the callback kernel itself checks the JIT arity error.
+fn registers(in compiler: Str, in repo: Str, in source: Str, check: RegisterCheck) -> bool
+    eff [Ffi[StdProcess]] {
     let mut spec = match command(in compiler, in repo) {
         Option::Some(spec) => spec,
         Option::None => return false,
     };
-    if !arg(inout spec, in JIT)
-        || !arg(inout spec, in REGISTER_CALLBACK)
+    let (action, format, kernel) = match check {
+        RegisterCheck::JitMain => (JIT, NO_EMIT, false),
+        RegisterCheck::JitKernel => (JIT, NO_EMIT, true),
+        RegisterCheck::Run => (RUN, NO_EMIT, false),
+        RegisterCheck::Hir => (EMIT, KIND_HIR, false),
+        RegisterCheck::Ir => (EMIT, KIND_IR, false),
+    };
+    if !arg(inout spec, in action)
+        || !arg(inout spec, in source)
+        || (action == EMIT && (!arg(inout spec, in EMIT_FLAG) || !arg(inout spec, in format)))
         || (kernel && (!arg(inout spec, in ENTRY) || !arg(inout spec, in REGISTER_KERNEL)))
     {
         discard(sink spec);
@@ -191,9 +216,30 @@ fn jit_registers(in compiler: Str, in repo: Str, kernel: bool) -> bool eff [Ffi[
             && output.stdout_bytes.is_empty()
             && output.stderr_bytes.as_slice().eq(in JIT_ARGUMENTS.as_bytes());
     }
-    exited(in output, 0)
-        && output.stderr_bytes.is_empty()
-        && output.stdout_bytes.as_slice().eq(in REGISTER_RESULT.as_bytes())
+    if !exited(in output, 0) || !output.stderr_bytes.is_empty() {
+        return false;
+    }
+    if action == EMIT {
+        return find(in output.stdout_bytes.as_slice(), in REGISTER_INSTANCE.as_bytes()).is_some();
+    }
+    output.stdout_bytes.as_slice().eq(in REGISTER_RESULT.as_bytes())
+}
+
+fn register_package(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let package_dir = join(in dir, in REGISTER_PACKAGE);
+    let src = join(in package_dir.as_str(), in "src");
+    create_dir_all(in src.as_str());
+    let manifest = join(in package_dir.as_str(), in "Loom.toml");
+    write(in manifest.as_str(), in REGISTER_MANIFEST.as_bytes());
+    let source = join(in src.as_str(), in SOURCE);
+    let content = read(in join(in repo, in REGISTER_SOURCE).as_str());
+    write(in source.as_str(), in content.as_slice());
+    registers(in compiler, in repo, in package_dir.as_str(), RegisterCheck::Run)
+        && registers(in compiler, in repo, in package_dir.as_str(), RegisterCheck::Hir)
+        && registers(in compiler, in repo, in package_dir.as_str(), RegisterCheck::Ir)
+        && registers(in compiler, in repo, in source.as_str(), RegisterCheck::Hir)
+        && registers(in compiler, in repo, in source.as_str(), RegisterCheck::Ir)
 }
 
 fn elf_object(in compiler: Str, in dir: Str, in source: Str, in object: Str) -> bool
@@ -255,8 +301,9 @@ fn driver_edges(in compiler: Str, in repo: Str, in dir: Str) -> bool
         return false;
     }
     if !self::exports::export_constants(in compiler, in dir)
-        || !jit_registers(in compiler, in repo, false)
-        || !jit_registers(in compiler, in repo, true)
+        || !registers(in compiler, in repo, in REGISTER_CALLBACK, RegisterCheck::JitMain)
+        || !registers(in compiler, in repo, in REGISTER_CALLBACK, RegisterCheck::JitKernel)
+        || !register_package(in compiler, in repo, in dir)
     {
         return false;
     }
