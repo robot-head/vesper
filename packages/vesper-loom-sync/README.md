@@ -15,8 +15,9 @@ unless it is tombstoned, the package's signed TUF role lists its `source_id` and
 `interface_id`.
 
 A registry delegates one TUF role to each package. The client fetches only the
-roles of the packages it resolves, and accepts repositories with up to 32,768
-of them.
+roles of the packages it resolves, and accepts repositories with up to 262,144
+of them. It reads `targets.json` and the snapshot whole, so what a fetch
+downloads grows with the registry: about 80 MB at that size.
 
 ## State
 

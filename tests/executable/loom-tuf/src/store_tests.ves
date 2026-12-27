@@ -1,7 +1,17 @@
 // Checkpoint store host checks: the exclusive lock, private permissions, a
 // commit that fails half way, a process that exits holding the lock and a
 // relative path that outlives a change of working directory.
-use @vesper/loom-tuf::{Store, store_close, store_commit, store_create, store_load, store_open};
+use @vesper/loom-tuf::{
+    Columns,
+    Store,
+    ck_decode,
+    ck_encode,
+    store_close,
+    store_commit,
+    store_create,
+    store_load,
+    store_open,
+};
 use @vesper-std/fs::sys::os_list;
 use @vesper/ffi::c_str;
 use self::check::{Report, check, check_text};
@@ -25,8 +35,16 @@ const SCRATCH_NUMBER: u64 = 900000;
 const CHECKPOINT_LIMIT: u64 = 4096;
 // A write past this many bytes fails (the file size limit).
 const WRITE_LIMIT: u64 = 16;
+// A checkpoint whose root and roles are past what the decoder first makes room
+// for.
+const LONG_ROOT_BYTES: u64 = 10000;
+const MANY_ROLES: u64 = 100;
+const LONG_CHECKPOINT_LIMIT: u64 = 65536;
+const DIGEST_BYTES: u64 = 64;
+const DECIMAL: u64 = 10;
 const BIG_WIRE_BYTES: u64 = 2048;
 const BYTE_FILL: u8 = 120;
+const BYTE_ZERO: u8 = 48;
 const WAIT_ANY: i32 = 0;
 const CHILD_EXIT: i32 = 0;
 const CHILD_FAILED: i32 = 3;
@@ -45,6 +63,67 @@ fn wire_of(len: u64) -> ChunkSeq[u8] {
         wire.push(BYTE_FILL);
     }
     wire
+}
+
+// The role `number`: `p` and three digits, so that the names are in order.
+fn push_role(inout names: ChunkSeq[u8], inout lens: ChunkSeq[u64], number: u64) {
+    let before = names.len();
+    names.push(BYTE_FILL);
+    let mut place = DECIMAL *% DECIMAL;
+    while place > 0 {
+        names.push(BYTE_ZERO +% wrapping_u8((number / place) % DECIMAL));
+        place = place / DECIMAL;
+    }
+    lens.push(names.len() -% before);
+}
+
+fn long_columns() -> Columns {
+    let mut lens = ChunkSeq::new[u64]();
+    lens.push(LONG_ROOT_BYTES);
+    let mut names = ChunkSeq::new[u8]();
+    let mut name_lens = ChunkSeq::new[u64]();
+    let mut versions = ChunkSeq::new[u64]();
+    for i in 0..MANY_ROLES {
+        push_role(inout names, inout name_lens, i);
+        versions.push(i +% 1);
+    }
+    Columns {
+        schema_version: 2,
+        repository_id: wire_of(DIGEST_BYTES),
+        bootstrap_sha256: wire_of(DIGEST_BYTES),
+        roots_flat: wire_of(LONG_ROOT_BYTES),
+        root_lens: lens,
+        timestamp_version: 1,
+        snapshot_version: 1,
+        role_names_flat: names,
+        role_name_lens: name_lens,
+        role_versions: versions,
+        verified_at: wire_of(DIGEST_BYTES),
+        checksum: wire_of(DIGEST_BYTES),
+    }
+}
+
+// The decoder grows its room until the whole checkpoint fits, and loses
+// nothing of it.
+fn long_checkpoint(inout report: Report) eff [Ffi[StdFs]] {
+    let wire = ck_encode(in long_columns());
+    match ck_decode(in wire.as_slice(), LONG_CHECKPOINT_LIMIT) {
+        Result::Ok(columns) => {
+            check(
+                inout report,
+                columns.roots_flat.len() == LONG_ROOT_BYTES
+                    && columns.role_versions.len() == MANY_ROLES,
+                in "a long checkpoint decodes whole",
+            );
+            let again = ck_encode(in columns);
+            check(
+                inout report,
+                again.as_slice().eq(in wire.as_slice()),
+                in "a long checkpoint encodes as it was",
+            );
+        },
+        Result::Err(_) => check(inout report, false, in "a long checkpoint decodes"),
+    }
 }
 
 fn entries(in directory: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
@@ -330,6 +409,7 @@ fn relative_tests(inout report: Report, in root: Slice[u8])
 }
 
 pub fn store_tests(inout report: Report) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypto], Ffi[HostTest]] {
+    long_checkpoint(inout report);
     let root = scratch(SCRATCH_NUMBER);
     lock_tests(inout report, in root.as_slice());
     missing_tests(inout report, in root.as_slice());

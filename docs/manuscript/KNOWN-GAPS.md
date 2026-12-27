@@ -377,10 +377,10 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
 - Nothing removes what `vesper fetch` keeps in the content store, which every
   workspace shares and which does not record who uses a blob; `vesper cas`
   maintains a store.
-- `vesper fetch` accepts at most 32,768 delegated roles, which bounds the
+- `vesper fetch` accepts at most 262,144 delegated roles, which bounds the
   packages of one registry. It fetches only the roles of the packages it
   resolves, and reads the whole `targets.json` and snapshot, which list every
-  package.
+  package: about 80 MB and 30 seconds for each package fetched at that size.
 - Requests are HTTP/1.1, one at a time.
 - A `releases` row records no builder receipt or `.olean` certificate digest,
   and no tool verifies either.
