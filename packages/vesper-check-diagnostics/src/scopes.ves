@@ -31,7 +31,7 @@ use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-core-typing::exprs::Ck;
 use @vesper/check-core-typing::regions::region_active;
 use @vesper/check-data::util::{find_byte, identifier_end, return_vector, take_vector};
-use @vesper/check-data::world::profile_vector;
+use @vesper/check-data::world::{REGION_GENERIC_BOUND, profile_vector};
 use self::effects::isa_profile_uses;
 
 const NONE32: u32 = 4294967295;
@@ -1157,25 +1157,45 @@ pub fn unscoped_generic(
             projected.push(node);
         }
     }
+    // The regions the structs and enums name, and where a region goes.
+    let region_names = region_generic_names(in a);
+    let region_nodes = region_argument_nodes(in a, in region_names.as_slice());
     for i in 0..a.types.len() {
         let t = a.types.get_or(
             idx_from_raw[TypeNode](wrapping_u32(i)),
             TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 },
         );
-        if t.kind == TYPE_NAMED
-            && t.a != none()
-            && !contains32(in names.as_slice(), t.a)
-            && !contains32(in projected.as_slice(), wrapping_u32(i))
-            && !name_is(in a, t.a, PROJECTION_TYPE)
-            && !name_is(in a, t.a, ASSOC_EQ_TYPE_NAME)
+        if t.kind != TYPE_NAMED
+            || t.a == none()
+            || contains32(in projected.as_slice(), wrapping_u32(i))
+            || name_is(in a, t.a, PROJECTION_TYPE)
+            || name_is(in a, t.a, ASSOC_EQ_TYPE_NAME)
         {
+            continue;
+        }
+        if list_len(in a, t.b) == 0 && contains32(in region_names.as_slice(), t.a) {
+            // `vesper-ast` writes a region argument as the region's name.
+            if contains32(in region_nodes.as_slice(), wrapping_u32(i)) {
+                continue;
+            }
+            // Elsewhere the name is a region where a type goes (`x: r`),
+            // unless it is also a type parameter's.
+            if !plain_generic_name(in a, t.a) {
+                let text = name_text(in a, t.a);
+                let sym = ck.ctx.names.intern(in text.as_bytes());
+                if !contains32(in explained.as_slice(), sym) {
+                    return true;
+                }
+            }
+        }
+        if !contains32(in names.as_slice(), t.a) {
             names.push(t.a);
         }
     }
     let mut tails: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     // The row tails that are the region label of a `RegionBox[r, T]` or
     // `Watermark[r]` (`regions::normalize` resolves them in scope).
-    let region_rows = region_label_rows(in a);
+    let region_rows = region_label_rows(in a, in region_nodes.as_slice());
     let mut labels: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..a.effects.len() {
         if contains32(in column_rows.as_slice(), wrapping_u32(i)) {
@@ -1364,14 +1384,17 @@ fn text_starts(in a: Ast, sym: u32, in prefix: Str) -> bool {
     word.len() >= head.len() && same_bytes(in word, 0, in head)
 }
 
-// The `Effects` nodes that are the first argument of a `RegionBox[r, T]` or
-// `Watermark[r]` spelled with a bare row variable `r`.
-fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
-    let mut rows: ChunkSeq[u32] = ChunkSeq::new[u32]();
+// The type nodes written where a region goes: the region argument of a
+// handle type and the arguments for the `regions` of a struct or enum.
+fn region_argument_nodes(in a: Ast, in regions: Slice[u32]) -> ChunkSeq[u32] {
+    let mut nodes: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..a.types.len() {
         let t = type_at(in a, wrapping_u32(i));
         if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
             continue;
+        }
+        if !regions.is_empty() {
+            push_adt_region_arguments(in a, t, inout nodes);
         }
         // The region argument of a handle is its first, of a `TiledSeq[T, r]`
         // its second.
@@ -1387,19 +1410,78 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         {
             continue;
         }
-        let region = type_at(in a, list_at(in a, t.b, if tiled { TILED_REGION_ARG } else { 0 }));
-        if region.kind != TYPE_ROW {
-            continue;
-        }
-        let e = a.effects.get_or(
-            idx_from_raw[EffectsNode](region.a),
-            EffectsNode { instances: 0, tail: none() },
-        );
-        if e.tail != none() && list_len(in a, e.instances) == 0 {
-            rows.push(region.a);
+        let at = if tiled { TILED_REGION_ARG } else { 0 };
+        nodes.push(list_at(in a, t.b, at));
+    }
+    nodes
+}
+
+// The `Effects` nodes of the region arguments `nodes` that spell a bare row
+// variable `r`, a region label.
+fn region_label_rows(in a: Ast, in nodes: Slice[u32]) -> ChunkSeq[u32] {
+    let mut rows: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..nodes.len() {
+        if let Option::Some(node) = nodes.try_get(i) {
+            push_label_row(in a, node, inout rows);
         }
     }
     rows
+}
+
+fn generic_at(in a: Ast, id: u32) -> GenericNode {
+    a.generics.get_or(idx_from_raw[GenericNode](id), GenericNode { name: 0, bound: 0, row: false })
+}
+
+// The arguments `t` passes for the region parameters of a struct or enum.
+fn push_adt_region_arguments(in a: Ast, t: TypeNode, inout nodes: ChunkSeq[u32]) {
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, wrapping_u32(i));
+        if adt.name != t.a {
+            continue;
+        }
+        for j in 0..list_len(in a, adt.generics) {
+            let generic = generic_at(in a, list_at(in a, adt.generics, j));
+            if generic.bound == REGION_GENERIC_BOUND && j < list_len(in a, t.b) {
+                nodes.push(list_at(in a, t.b, j));
+            }
+        }
+    }
+}
+
+// Add the row of the type `ty` when it is a row of only a tail, a label.
+fn push_label_row(in a: Ast, ty: u32, inout rows: ChunkSeq[u32]) {
+    let region = type_at(in a, ty);
+    if region.kind != TYPE_ROW {
+        return;
+    }
+    let e = a.effects
+        .get_or(idx_from_raw[EffectsNode](region.a), EffectsNode { instances: 0, tail: none() });
+    if e.tail != none() && list_len(in a, e.instances) == 0 {
+        rows.push(region.a);
+    }
+}
+
+// The names of the region parameters that structs and enums keep.
+fn region_generic_names(in a: Ast) -> ChunkSeq[u32] {
+    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.generics.len() {
+        let generic = generic_at(in a, wrapping_u32(i));
+        if generic.bound == REGION_GENERIC_BOUND && !contains32(in names.as_slice(), generic.name) {
+            names.push(generic.name);
+        }
+    }
+    names
+}
+
+// Whether a generic parameter that is not a region is named `name`.
+fn plain_generic_name(in a: Ast, name: u32) -> bool {
+    for i in 0..a.generics.len() {
+        let generic = generic_at(in a, wrapping_u32(i));
+        if generic.name == name && generic.bound != REGION_GENERIC_BOUND {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the effect row `row` declares `name` as the label of a `Region`
