@@ -2153,7 +2153,7 @@ The standard library sugars have two jobs. They move ad hoc syntax out of the co
     [`@vesper-std/core::pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr`], [Expands two-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
     [`@vesper-std/core::pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
     [`@vesper-std/bytes::bits::bits`], [`bits{ version: 4 = 4, length: 12 = n }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word, or `None` when a value does not fit.],
-    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@0` ghost, `@lean_notation`)], [Chains intermediate arithmetic equalities and bounds at no runtime cost, mirrored to a Lean `calc` block.],
+    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@lean_notation`)], [Chains an intermediate arithmetic equality and bound that the checker must prove, mirrored to a Lean `calc` block.],
   ),
   kind: table,
 )
