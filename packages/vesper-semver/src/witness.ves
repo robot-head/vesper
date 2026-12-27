@@ -1046,6 +1046,19 @@ fn inputs(
     Option::Some(values)
 }
 
+fn arguments(inout s.{atomic, code}: Source, in w: ChunkSeq[u64], in t: Slice[u8], f: u64) {
+    for k in 0..fn_param_count(in w, f) {
+        separate(inout s.code, k);
+        let p = fn_param(in w, f, k);
+        if s.atomic && literal_order(in w, in t, p) {
+            put(inout s.code, in RELAXED);
+        } else {
+            put(inout s.code, in access(passing(in w, p)));
+            arg(inout s.code, k);
+        }
+    }
+}
+
 // Exclude exactly the result and post-state tuple admitted by the new
 // contract. A caller relying on the old postcondition can assert this.
 fn excludes(inout code: ChunkSeq[u8], in model: Countermodel) -> bool {
@@ -1233,16 +1246,7 @@ fn call(
         }
     }
     s.code.push(b'(');
-    for k in 0..n {
-        separate(inout s.code, k);
-        let p = fn_param(in w, f, k);
-        if s.atomic && literal_order(in w, in t, p) {
-            put(inout s.code, in RELAXED);
-        } else {
-            put(inout s.code, in access(passing(in w, p)));
-            arg(inout s.code, k);
-        }
-    }
+    arguments(inout s, in w, in t, f);
     if s.loan.is_some() {
         s.code.push(b')');
     }
@@ -1604,11 +1608,7 @@ fn effect_use(
             {
                 return false;
             }
-            let empty = Countermodel {
-                issue: 0,
-                post: false,
-                columns: ChunkSeq::new[ChunkSeq[u8]](),
-            };
+            let empty = no_assignment(0);
             return call(inout s, in w, in t, id, f, f, in empty, weaker, Option::Some(op));
         }
     }
@@ -1744,30 +1744,45 @@ fn from_signature(
     self::written::render(inout s.code, in sig, in item.as_slice())
 }
 
-// A reaper is invoked implicitly when a caller exits with live escrow.
-// Find a public constructor matching the reaper's ticket and places.
+fn no_assignment(issue: u64) -> Countermodel {
+    Countermodel { issue, post: false, columns: ChunkSeq::new[ChunkSeq[u8]]() }
+}
+
+// A reaper is invoked implicitly when a caller exits with a live ticket.
+// Compare only the constructor's escrow places against those of the
+// reaper, in order. Other inputs (a transaction ID, for example) are
+// arguments to the constructor alone.
 // The interface interns types, so these comparisons include type arguments.
 fn produces_ticket(in w: ChunkSeq[u64], f: u64, reap: u64, owner: u64, n: u64) -> bool {
     let row = fn_effects(in w, f);
+    let arity = fn_param_count(in w, f);
     if fn_result(in w, f) != owner
-        || fn_param_count(in w, f) != n
+        || arity < n
+        || arity > TYPE_BOUND
         || gen_count(in w, fn_generics(in w, f)) != 0
         || cap_count(in w, row) != 0
         || row_count(in w, row) != 0
     {
         return false;
     }
-    for j in 0..n {
+    let mut matched = 0u64;
+    for j in 0..arity {
         let from = fn_param(in w, f, j);
-        let to = fn_param(in w, reap, j +% 1);
-        if passing(in w, from) != Pass::Escrow
-            || passing(in w, to) != Pass::Escrow
+        if passing(in w, from) != Pass::Escrow {
+            continue;
+        }
+        if matched == n {
+            return false;
+        }
+        matched = matched +% 1;
+        let to = fn_param(in w, reap, matched);
+        if passing(in w, to) != Pass::Escrow
             || at(in w, from, Param::Type) != at(in w, to, Param::Type)
         {
             return false;
         }
     }
-    true
+    matched == n
 }
 
 fn early_return(
@@ -1794,16 +1809,25 @@ fn early_return(
         {
             continue;
         }
+        let f = at(in w, d, Decl::Function);
         put(inout s.code, in PROBE);
         s.code.push(b'(');
-        for j in 0..n {
-            let place = fn_param(in w, reap, j +% 1);
-            put(inout s.code, in access(Pass::Escrow));
-            arg(inout s.code, j);
-            put(inout s.code, in self::written::BINDING);
-            if !ty(inout s, in w, in t, at(in w, place, Param::Type), 0) {
-                return false;
-            }
+        let start = s.code.len();
+        let empty = no_assignment(0);
+        let symbolic = guarded(in w, f, f);
+        let Option::Some(values) = inputs(
+            inout s,
+            in w,
+            in t,
+            f,
+            f,
+            in empty,
+            false,
+            symbolic,
+        ) else {
+            return false;
+        };
+        if s.code.len() != start {
             put(inout s.code, in COMMA);
         }
         put(inout s.code, in "checked: Result[u64, u64]) -> Result[");
@@ -1811,19 +1835,21 @@ fn early_return(
             return false;
         }
         put(inout s.code, in ", u64]");
-        if !row(inout s, in w, in t, reap, true) {
+        // Reaper charges are constants. Its parameter positions are
+        // unrelated to the constructor's ordinary arguments.
+        if !row(inout s, in w, in t, reap, false)
+            || (symbolic && !assumptions(inout s.code, in w, in t, f))
+        {
             return false;
         }
-        put(inout s.code, in " {\n    let ticket = ");
+        put(inout s.code, in " {\n");
+        s.code.extend(in values.as_slice());
+        put(inout s.code, in "    let ticket = ");
         if !name(inout s, in w, in t, export_name(in w, old, k)) {
             return false;
         }
         s.code.push(b'(');
-        for j in 0..n {
-            separate(inout s.code, j);
-            put(inout s.code, in access(Pass::Escrow));
-            arg(inout s.code, j);
-        }
+        arguments(inout s, in w, in t, f);
         put(inout s.code, in ");\n    let _ = checked?;\n    Result::Ok(ticket)\n}");
         return true;
     }
@@ -2025,7 +2051,7 @@ fn render(
                 return call(inout s, in w, in t, id, f, g, in model, resume, Option::None);
             }
         }
-        let empty = Countermodel { issue, post: false, columns: ChunkSeq::new[ChunkSeq[u8]]() };
+        let empty = no_assignment(issue);
         return call(inout s, in w, in t, id, f, g, in empty, resume, Option::None);
     }
     if tag == DeclTag::Signature || tag == DeclTag::NominalSignature {
