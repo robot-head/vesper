@@ -90,6 +90,11 @@ access to a different field. Reordering the branches while leaving
 `inout` on `work` preserves the signature. A local `use model` inside
 the function body leaves the declared model identity alone.
 
+A `wire struct` keeps the layout checked by `@vesper/check-tensor-types`.
+The signature records each field at its byte offset, including explicit
+padding and the layouts of nested records. Reordering two four-byte
+fields or changing `u32be` to `u32le` is a breaking change (`E0720`).
+
 ## Evidence
 
 Every breaking issue describes a use in `caller_witness`. When the

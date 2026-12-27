@@ -4551,6 +4551,8 @@ vesper semver b.vhir b.vhir --schema-baseline id2.proto --schema-candidate id5.p
 
 The interface alone gives `patch`. With these flags the CLI checks the schemas first. A peer looking for field 2 will miss an `id` sent as field 5. The schema check stops the command even with a major bump. Supply a pair of the same format, either OpenAPI 3.1 JSON in the scalar profile, Protobuf source or Protobuf descriptor sets. #link(<ch-10-10>)[Section 11.10] describes the wire obligations.
 
+A #link(<ch-15-2>)[`wire struct`] makes byte offsets part of the declaration. If `kind` and `id` are consecutive `u32be` fields, `id` starts at byte 4. Swapping them moves it to byte 0. The written signature records offsets, byte order, explicit padding, nested layouts, size and alignment. Changing the layout gives `E0720` and `major` even when no C function takes the record.
+
 #block(breakable: false)[
 *Binary compatibility.* Consider a second receipt type in a file that exports a function to C.
 

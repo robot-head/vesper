@@ -1,12 +1,8 @@
-// `vesper emit --emit interface` (hd_step group 2, #1893): the source
-// contract export of src/interface.rs over the checked world's
-// declarations, as serde_json's pretty text of `vesper_semver::Interface`.
-// It reads the interface's package name, then the world the driver holds
-// (world.ves): LEB128 numbers, and texts as their length and bytes.
-//
-// Builtins export under `std/core`; traits, conformances, named enum
-// payloads, effectful arrows and the like export as `unsupported`, as the
-// Rust exporter does.
+// `vesper emit --emit interface` joins the checked world's declarations
+// with contracts from the source headers. The input starts with the
+// package name, then the world (world.ves), encoded as LEB128 numbers
+// and length-prefixed texts. Builtins export under `std/core`.
+// Forms outside the structural schema use their written signature.
 use @vesper-std/fmt::{write_u64};
 use @vesper-std/verify::decimal_bytes;
 use @vesper/semver::contract::{
@@ -19,7 +15,7 @@ use @vesper/semver::contract::{
     join,
     output_column,
 };
-use self::interface_contract::{Header, Place, VerifiedMeter, empty_header, in_range};
+use self::interface_contract::{Header, Place, VerifiedMeter, binder_axes, empty_header, in_range};
 // The marks of `unrepresented_exports`' records.
 use @vesper/check-collect::{
     BLANKET_SUBJECT,
@@ -916,13 +912,13 @@ fn refers(in b: Slice[u8], inout p: u64, gp: u64) -> bool {
 }
 
 // `Exporter::ty_mode` of the type at `p`.
-fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64) -> u64 {
+fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64, in h: Header) -> u64 {
     let tag = num(in b, inout p);
     if tag == T_NAMED {
         let (s, l) = text(in b, inout p);
         let (index, _, bound) = generic(in b, gp, s, l, false);
         let mut m = if index != NONE {
-            bound
+            bound | binder_axes(in h, index)
         } else if is_name(in b, s, l, "String")
             || is_name(in b, s, l, "Str")
             || !sequence_name(in b, s, l).is_empty()
@@ -940,7 +936,7 @@ fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64) -> u64 {
         };
         let n = num(in b, inout p);
         for _ in 0..n {
-            let am = ty_mode(in b, in x, inout p, gp);
+            let am = ty_mode(in b, in x, inout p, gp, in h);
             m = join(m, am);
         }
         m
@@ -948,7 +944,7 @@ fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64) -> u64 {
         let mut m = MODE_COPY;
         let n = num(in b, inout p);
         for _ in 0..n {
-            let am = ty_mode(in b, in x, inout p, gp);
+            let am = ty_mode(in b, in x, inout p, gp, in h);
             m = join(m, am);
         }
         m
@@ -966,9 +962,9 @@ fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64) -> u64 {
     }
 }
 
-fn ty_mode_at(in b: Slice[u8], in x: X, p: u64, gp: u64) -> u64 {
+fn ty_mode_at(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> u64 {
     let mut q = p;
-    ty_mode(in b, in x, inout q, gp)
+    ty_mode(in b, in x, inout q, gp, in h)
 }
 
 // `Exporter::ty` of the type at `p`.
@@ -1107,7 +1103,11 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
             let result = p;
             key(inout j, "result");
             ty(inout j, in b, in x, inout p, NONE);
-            mode_member(inout j, "result_mode", ty_mode_at(in b, in x, result, NONE));
+            mode_member(
+                inout j,
+                "result_mode",
+                ty_mode_at(in b, in x, result, NONE, in empty_header()),
+            );
             key(inout j, "effects");
             begin_object(inout j);
             key(inout j, "capabilities");
@@ -1152,7 +1152,7 @@ fn generics(inout j.{depth, open, r#out, pretty}: J, in b: Slice[u8], gp: u64, i
             member(inout j, "minimum_resumption", "affine");
         } else {
             member(inout j, "kind", "type");
-            mode_member(inout j, "bound", bound | h.bounds.try_get(index).unwrap_or(0));
+            mode_member(inout j, "bound", bound | binder_axes(in h, index));
         }
         if let Option::Some(identity) = h.defaults.try_get(index) {
             if !identity.is_empty() {
@@ -1493,7 +1493,7 @@ fn function(
     } else {
         ty(inout j, in b, in x, inout p, gp);
     }
-    mode_member(inout j, in "result_mode", ty_mode_at(in b, in x, result, gp) | h.axes);
+    mode_member(inout j, in "result_mode", ty_mode_at(in b, in x, result, gp, in h) | h.axes);
     key(inout j, "effects");
     effects(inout j, in b, in x, inout p, gp, heap_free, h.meter);
     clauses(inout j, in h, true);
@@ -1979,6 +1979,8 @@ fn put_declaration(
                     unsupported(inout j, in UNSUPPORTED_CONTRACT);
                     // Falling back to a runtime signature would forget the contract.
                     j.partial = false;
+                } else if !h.wire.is_empty() {
+                    written_declaration(inout j, in b, in x, kind, q, aux, in h.wire.as_slice());
                 } else if kind == E_ADT {
                     adt(inout j, in b, in x, q, aux, in h);
                 } else {
@@ -2033,11 +2035,17 @@ fn interface_render(
         x.adt_len.push(l);
         x.adt_generics.push(num(in b, inout p));
         let index = header_index(in x, in b[s..s +% l], true);
-        let axes = match x.headers.try_get(index) {
-            Option::Some(h) => h.axes,
-            Option::None => 0,
-        };
-        x.adt_mode.push(num(in b, inout p) | axes);
+        let mode = num(in b, inout p);
+        // An endian-qualified scalar can be opaque to the ordinary
+        // collector. Only a checked copy type has a wire layout.
+        x.adt_mode.push(match x.headers.try_get(index) {
+            Option::Some(h) => if !h.wire.is_empty() {
+                h.axes
+            } else {
+                mode | h.axes
+            },
+            Option::None => mode,
+        });
     }
     let effs = num(in b, inout p);
     for _ in 0..effs {

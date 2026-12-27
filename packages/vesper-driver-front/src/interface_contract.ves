@@ -43,7 +43,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::{fold_integer_suffix_kind, integer_fold_bounds, lower_source};
 use @vesper/check-collect::{exported_fn_name, name_is, name_text};
-use @vesper/check-collect::signature::put_default;
+use @vesper/check-collect::signature::{SIGNATURE_NAME_QUOTE, put_default};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-diagnostics::gate_diagnostic::GateDiagnostic;
 use @vesper/check-diagnostics::modal_graph::{facts, graph_of, nominal};
@@ -52,6 +52,7 @@ use @vesper/check-diagnostics::modal_types::{abstract_bits, modal_bits};
 use @vesper/check-diagnostics::modes_4axis::{annotation, base_type, bound, has_mode_spec};
 use @vesper/check-diagnostics::source_contracts::{after, base, before};
 use @vesper/check-diagnostics::source_proof::resolve;
+use @vesper/check-tensor-types::wire_layouts;
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{k_comma, k_int, k_r_bracket};
@@ -63,6 +64,7 @@ use @vesper/semver::contract::{
     ORIGIN,
     PINNED,
     RESULT,
+    WIRE_SIGNATURE,
     input_column,
     output_column,
 };
@@ -176,6 +178,7 @@ pub struct Header {
     pub valid: bool,
     pub explicit_modes: bool,
     pub axes: u64,
+    pub wire: ChunkSeq[u8],
     pub bounds: ChunkSeq[u64],
     pub defaults: ChunkSeq[ChunkSeq[u8]],
     pub places: ChunkSeq[Place],
@@ -192,6 +195,7 @@ pub fn empty_header() -> Header {
         valid: true,
         explicit_modes: false,
         axes: 0,
+        wire: ChunkSeq::new[u8](),
         bounds: ChunkSeq::new[u64](),
         defaults: ChunkSeq::new[ChunkSeq[u8]](),
         places: ChunkSeq::new[Place](),
@@ -214,6 +218,12 @@ fn restrictions(mask: u64) -> u64 {
         bits = bits | LIFO;
     }
     bits
+}
+
+// Unannotated binders in the built-in declarations have no source
+// header. They admit the same arguments as an unannotated source binder.
+pub fn binder_axes(in h: Header, index: u64) -> u64 {
+    h.bounds.try_get(index).unwrap_or(restrictions(generic_restrictions(0, modal_bits())))
 }
 
 fn binders(
@@ -1011,6 +1021,7 @@ fn function_header(
 
 fn relevant(in h: Header) -> bool {
     if !h.valid
+        || !h.wire.is_empty()
         || h.explicit_modes
         || h.axes != 0
         || h.meter.is_some()
@@ -1044,10 +1055,18 @@ pub fn headers(in a: Ast, in original: Slice[u8], in checked: Slice[u8]) -> Chun
     } else {
         ChunkSeq::new[u64]()
     };
+    let layouts = wire_layouts(in a, SIGNATURE_NAME_QUOTE);
     for adt in a.adts.items.as_slice() {
         let mut h = empty_header();
         h.nominal = true;
-        h.valid = error.is_none();
+        for layout in layouts {
+            if layout.name == adt.name {
+                h.wire.extend(in WIRE_SIGNATURE.as_bytes());
+                h.wire.extend(in layout.text.as_slice());
+                break;
+            }
+        }
+        h.valid = error.is_none() && (!adt.wire || !h.wire.is_empty());
         if !graph.is_empty() {
             h.axes = restrictions(nominal(in a, in graph, adt.name));
         }

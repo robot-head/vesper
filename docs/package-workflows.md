@@ -16,7 +16,12 @@ Export runs after checking and before optimization. A single file uses the names
 
 The experimental `.vhir` JSON describes source contracts. A declaration can have a structured form or a normalized written signature, including for an effectful function argument or an enum with named payloads. An `unsupported` entry makes even a comparison with the same file `unknown`. Binary layout and calling conventions require separate evidence.
 
-To check a wire format too, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Supply two OpenAPI 3.1 JSON schemas in the scalar profile, two Protobuf source files or two Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
+A public `wire struct` includes its byte layout in the source interface.
+The signature records the checked offsets, type and byte order of each
+field, explicit padding, nested layouts, size and alignment. A change to
+the layout reports `E0720` even if no C function takes the record.
+
+To check an external schema, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Supply two OpenAPI 3.1 JSON schemas in the scalar profile, two Protobuf source files or two Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
 
 ### Check an actual caller
 
