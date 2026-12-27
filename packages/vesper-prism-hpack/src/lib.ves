@@ -684,4 +684,83 @@ test {
             Result::Err(_) => false,
         }
     }
+
+    const HPACK_PROP_MAX_BYTES: u64 = 128;
+    const HPACK_PROP_MAX_FIELDS: u64 = 16;
+    const HPACK_PROP_MAX_LIST: u64 = 512;
+    const HPACK_PROP_MAX_CAP: u64 = 4096;
+    const HPACK_SIZE_UPDATE_ZERO: u8 = 0x20;
+    const HPACK_STATIC_GET: u8 = 0x82;
+
+    fn prop_limits() -> HpackLimits {
+        HpackLimits {
+            max_block_bytes: HPACK_PROP_MAX_BYTES,
+            max_fields: HPACK_PROP_MAX_FIELDS,
+            max_header_list_bytes: HPACK_PROP_MAX_LIST,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_hpack_arbitrary_wire_is_total_and_bounded(in wire: ChunkSeq[u8]) -> bool {
+        let mut d0 = hpack_zero_decoder();
+        let lim = prop_limits();
+        let ok0 = match decode_hpack_zero(inout d0, in wire.as_slice(), lim) {
+            Result::Ok(blk) => {
+                if blk.fields.len() > HPACK_PROP_MAX_FIELDS {
+                    return false;
+                }
+                let mut valid = true;
+                for i in 0..blk.fields.len() {
+                    if let Option::Some(f) = blk.fields.try_get(i) {
+                        if f.name_start > f.value_start
+                            || f.value_start > f.value_end
+                            || f.value_end > blk.bytes.len()
+                        {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                valid
+            },
+            Result::Err(_) => true,
+        };
+        let mut ds = hpack_zero_decoder();
+        let oks = match decode_hpack_stream(inout ds, in wire.as_slice(), lim, HPACK_PROP_MAX_CAP) {
+            Result::Ok(blk) => blk.fields.len() <= HPACK_PROP_MAX_FIELDS,
+            Result::Err(_) => true,
+        };
+        ok0 && oks
+    }
+
+    @fuzz_prop
+    fn prop_hpack_zero_error_leaves_decoder_unchanged(in bad: ChunkSeq[u8]) -> bool {
+        let mut decoder = hpack_zero_decoder();
+        let lim = prop_limits();
+        match decode_hpack_zero(inout decoder, in bad.as_slice(), lim) {
+            Result::Ok(_) => true,
+            Result::Err(_) => {
+                let mut no_update = ChunkSeq::new[u8]();
+                no_update.push(HPACK_STATIC_GET);
+                let mut valid_open = ChunkSeq::new[u8]();
+                valid_open.push(HPACK_SIZE_UPDATE_ZERO);
+                valid_open.push(HPACK_STATIC_GET);
+                let rejected = rejects(
+                    inout decoder,
+                    in no_update.as_slice(),
+                    lim,
+                    HpackError::HpackMissingZeroTableUpdate,
+                );
+                let recovered = match decode_hpack_zero(
+                    inout decoder,
+                    in valid_open.as_slice(),
+                    lim,
+                ) {
+                    Result::Ok(blk) => blk.fields.len() == 1,
+                    Result::Err(_) => false,
+                };
+                rejected && recovered
+            },
+        }
+    }
 }
