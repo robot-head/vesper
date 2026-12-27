@@ -2,6 +2,7 @@
 // that justified the issue. It is a call to check, never an assertion that
 // the compiler rejected a program. Only --caller records that observation.
 use self::{Countermodel, Q};
+use self::assumptions::{assumptions, guarded};
 use self::check::{
     DEFAULT_ROW_CHANGED,
     DEFAULT_TYPE_CHANGED,
@@ -80,6 +81,7 @@ use self::contract::{
     DeclTag,
     LIFO,
     PINNED,
+    PRELUDE_FAIL,
     RESULT,
     input_column,
     output_column,
@@ -89,7 +91,6 @@ use self::util::{put, put_i64, put_u64, sb};
 
 const REGION: Str = "std/core::effect::Region";
 const BUILTIN: Str = "std/core";
-const PRELUDE: Str = "std/core::effect::Fail";
 const FRAME: Str = "_generator_frame_";
 const STEP: Str = "::next";
 const FUNCTION_PATH: Str = "::fn::";
@@ -119,6 +120,7 @@ struct Source {
     module: bool,
     terms: u64,
     loan: Option[u64],
+    fixed: ChunkSeq[ChunkSeq[u8]],
 }
 
 fn source(module: bool) -> Source {
@@ -129,6 +131,7 @@ fn source(module: bool) -> Source {
         module,
         terms: 0,
         loan: Option::None,
+        fixed: ChunkSeq::new[ChunkSeq[u8]](),
     }
 }
 
@@ -708,25 +711,11 @@ fn borrow(
     true
 }
 
-// Parameters used by a cost must stay in the caller's signature. A
-// local value introduced in its body is out of scope in the effect row.
-fn charged(in w: ChunkSeq[u64], f: u64, k: u64) -> bool {
-    let e = fn_effects(in w, f);
-    for i in 0..cap_count(in w, e) {
-        let c = cap_at(in w, e, i);
-        if cap_form(in w, c) >= CostForm::Affine {
-            for part in 0..measures(in w, c) {
-                if coefficient(in w, measure(in w, c, part), k) != 0 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
+// If the model fixes an argument in the body, substitute the same
+// literal in the row. A local binding is out of scope in the header.
 fn charge(
     inout code: ChunkSeq[u8],
+    in fixed: Slice[ChunkSeq[u8]],
     in w: ChunkSeq[u64],
     in t: Slice[u8],
     f: u64,
@@ -754,9 +743,17 @@ fn charge(
                     put_u64(inout code, rate);
                     put(inout code, in " * ");
                 }
-                arg(inout code, k);
-                if maximum(in w, in t, f, k) == Option::Some(LENGTH) {
-                    put(inout code, in ".len()");
+                if let Option::Some(value) = fixed.try_get(k) {
+                    if value.is_empty() {
+                        arg(inout code, k);
+                        if maximum(in w, in t, f, k) == Option::Some(LENGTH) {
+                            put(inout code, in ".len()");
+                        }
+                    } else {
+                        code.extend(in value.as_slice());
+                    }
+                } else {
+                    return false;
                 }
                 seen = true;
             }
@@ -811,7 +808,7 @@ fn row(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], f: u64, named: boo
                     " @ <= "
                 },
             );
-            if !charge(inout s.code, in w, in t, f, c, named) {
+            if !charge(inout s.code, in s.fixed.as_slice(), in w, in t, f, c, named) {
                 return false;
             }
         }
@@ -884,6 +881,7 @@ fn inputs(
     g: u64,
     in model: Countermodel,
     resume: bool,
+    symbolic: bool,
 ) -> Option[ChunkSeq[u8]] {
     let mut values = ChunkSeq::new[u8]();
     let mut count = 0u64;
@@ -893,8 +891,10 @@ fn inputs(
         let a = at(in w, p, Param::Type);
         let b = at(in w, paired_param(in w, f, g, k), Param::Type);
         let start = values.len();
-        if (pass == Pass::In || (pass == Pass::Inout && !model.columns.is_empty()))
-            && !charged(in w, if resume { g } else { f }, k)
+        if !symbolic
+            && (pass == Pass::In
+                || pass == Pass::Sink
+                || (pass == Pass::Inout && !model.columns.is_empty()))
         {
             put(
                 inout values,
@@ -913,14 +913,19 @@ fn inputs(
             values.extend(in s.code[previous..s.code.len()]);
             s.code.truncate(previous);
             put(inout values, in " = ");
+            let digits_start = values.len();
             if sample(inout values, in model, input_column(k))
                 || literal(inout values, in w, a, b)
             {
+                let mut value = ChunkSeq::new[u8]();
+                value.extend(in values[digits_start..values.len()]);
+                s.fixed.push(sink value);
                 put(inout values, in ";\n");
                 continue;
             }
             values.truncate(start);
         }
+        s.fixed.push(ChunkSeq::new[u8]());
         separate(inout s.code, count);
         count = count +% 1;
         put(inout s.code, in access(pass));
@@ -931,7 +936,11 @@ fn inputs(
             return Option::None;
         }
         put(inout s.code, in ": ");
-        if !promised(inout s, in w, in t, a) {
+        if symbolic && (pass == Pass::In || pass == Pass::Sink) {
+            if !ty(inout s, in w, in t, a, 0) {
+                return Option::None;
+            }
+        } else if !promised(inout s, in w, in t, a) {
             return Option::None;
         }
         if pass == Pass::Inout && (ranged(in w, a) || updated_type(in w, p) != a) {
@@ -1058,7 +1067,8 @@ fn call(
         return false;
     }
     s.code.push(b'(');
-    let Option::Some(values) = inputs(inout s, in w, in t, f, g, in model, resume) else {
+    let symbolic = model.columns.is_empty() && guarded(in w, f, g);
+    let Option::Some(values) = inputs(inout s, in w, in t, f, g, in model, resume, symbolic) else {
         return false;
     };
     put(inout s.code, in ") -> ");
@@ -1090,6 +1100,9 @@ fn call(
         }
         s.code.push(b']');
     } else if capacity.is_none() && !row(inout s, in w, in t, owner, true) {
+        return false;
+    }
+    if symbolic && !assumptions(inout s.code, in w, in t, f) {
         return false;
     }
     put(inout s.code, in " {\n");
@@ -1786,7 +1799,7 @@ pub fn programs(
     for i in 0..export_count(in w, old) {
         let id = export_name(in w, old, i);
         let off = str_off(in w, id);
-        if t[off..off +% str_len(in w, id)].eq(in PRELUDE.as_bytes()) {
+        if t[off..off +% str_len(in w, id)].eq(in PRELUDE_FAIL.as_bytes()) {
             module = false;
             break;
         }
