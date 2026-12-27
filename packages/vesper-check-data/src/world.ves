@@ -414,6 +414,29 @@ pub fn has_linear_region_payload(
     cap: u32,
     in bounds: Bounds,
 ) -> bool {
+    let mut walk = PayloadWalk { seen: ChunkSeq::new[u32]() };
+    region_payload_in(inout types, in names, in world, ty, cap, in bounds, inout walk)
+}
+
+// The compound types one payload walk has visited.
+struct PayloadWalk {
+    seen: ChunkSeq[u32],
+}
+
+// The instances of one struct or enum a payload walk opens before it answers
+// that a linear payload may be there. A polymorphic recursion never repeats an
+// instance, and its arguments can double in size at each one.
+const MAX_PAYLOAD_INSTANCES: u64 = 8;
+
+fn region_payload_in(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    cap: u32,
+    in bounds: Bounds,
+    inout walk: PayloadWalk,
+) -> bool {
     if ty == NONE32 || cap == 0 {
         return false;
     }
@@ -421,6 +444,15 @@ pub fn has_linear_region_payload(
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return false;
     }
+    // Types are shared, so one visit of each answers for them all.
+    for i in 0..walk.seen.len() {
+        if let Option::Some(other) = walk.seen.try_get(i) {
+            if other == ty {
+                return false;
+            }
+        }
+    }
+    walk.seen.push(ty);
     if node.kind == TyKind::Named
         && world.lookup(node.name) == NO_ADT
         && world.k.region_storage(node.name)
@@ -434,8 +466,68 @@ pub fn has_linear_region_payload(
     }
     for i in 0..w(node.n) {
         let part = types.arg(ty, i);
-        if has_linear_region_payload(inout types, in names, in world, part, cap, in bounds) {
+        if region_payload_in(inout types, in names, in world, part, cap, in bounds, inout walk) {
             return true;
+        }
+    }
+    node.kind == TyKind::Named
+        && field_region_payload(inout types, in names, in world, ty, cap, in bounds, inout walk)
+}
+
+// The only argument of `H[r]` is the capability, so the boxes of a struct or
+// enum with a region parameter are found in its fields.
+fn field_region_payload(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    cap: u32,
+    in bounds: Bounds,
+    inout walk: PayloadWalk,
+) -> bool {
+    let adt_index = world.lookup(types.node(ty).name);
+    if adt_index == NO_ADT {
+        return false;
+    }
+    let adt = world.adt(adt_index);
+    let mut takes_region = false;
+    for i in 0..w(adt.gn) {
+        takes_region = takes_region
+            || world.generic(add(w(adt.ga), i)).bound == REGION_GENERIC_BOUND;
+    }
+    if !takes_region {
+        return false;
+    }
+    let name = types.node(ty).name;
+    let mut instances: u64 = 0;
+    for i in 0..walk.seen.len() {
+        if let Option::Some(other) = walk.seen.try_get(i) {
+            let node = types.node(other);
+            if node.kind == TyKind::Named && node.name == name {
+                instances = instances +% 1;
+            }
+        }
+    }
+    if instances > MAX_PAYLOAD_INSTANCES {
+        return true;
+    }
+    let vars = world.vars_of(in types, adt, ty);
+    for vi in 0..w(adt.vn) {
+        let variant = world.variant(add(w(adt.va), vi));
+        for fi in 0..w(variant.fc) {
+            let field = world.field(add(w(variant.fa), fi));
+            let part = substitute(inout types, field.ty, in vars);
+            if region_payload_in(
+                inout types,
+                in names,
+                in world,
+                part,
+                cap,
+                in bounds,
+                inout walk,
+            ) {
+                return true;
+            }
         }
     }
     false
