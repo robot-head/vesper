@@ -214,6 +214,12 @@ For a short export path such as `api::f`, the example imports `f` from
 a sibling module with `use self::api::f;`. A package path such as
 `@test/lib::fn::f` gives `use @test/lib::f;`. A standalone file export
 includes the prelude and the example calls `f` in the same file.
+A prelude name can mask a removal. The example for a local copyable
+`Box` uses its argument twice. The prelude's affine `Box` can be consumed
+at most once. A client requiring only `Stream[u64]` can still compile
+when the prelude supplies the same trait. In that case the report
+records a missing export and two successful caller checks.
+
 For a method such as `Reader::size`, the example imports `Reader`
 and qualifies the call with the type name. To show that a free
 function is missing, a client can re-export it with `pub use` even if
