@@ -113,6 +113,30 @@ pub fn calls_wire_view(in source: Slice[u8]) -> bool {
     false
 }
 
+// Borrowed `.view_wire[T]()` calls are lowered by Bridge. A checked view or
+// an explicit `T::view_wire` call needs the value decoder instead.
+fn needs_value_decoder(in source: Slice[u8]) -> bool {
+    for at in 0..source.len() {
+        let Option::Some(b) = source.try_get(at) else {
+            break;
+        };
+        if b == DOT
+            && calls_at(in source, at +% 1, in WIRE_VIEW_CHECKED_METHOD.as_bytes(), OPEN_BRACKET)
+        {
+            return true;
+        }
+        if b == COLON && source.try_get(at +% 1) == Option::Some(COLON) {
+            let after = at +% PATH_SEPARATOR_LENGTH;
+            if calls_at(in source, after, in WIRE_VIEW_METHOD.as_bytes(), OPEN_PAREN)
+                || calls_at(in source, after, in WIRE_VIEW_CHECKED_METHOD.as_bytes(), OPEN_PAREN)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Whether `method` and then `open` follow `at`.
 fn calls_at(in source: Slice[u8], at: u64, in method: Slice[u8], open: u8) -> bool {
     let start = skip_trivia(in source, at);
@@ -254,7 +278,7 @@ pub fn wire_view_items(in source: Slice[u8], in a: Ast, in mark: Str) -> String 
         return items;
     }
     items.push_str(in WIRE_VIEW_ERROR_DECL);
-    if calls_wire_view(in source) {
+    if needs_value_decoder(in source) {
         items.push_str(in wire_view_decoders(in a, in mark).as_str());
     }
     items
@@ -304,6 +328,19 @@ fn has_method(in a: Ast, adt: AdtNode, in method: Str) -> bool {
                 if names_method(in a, written.name, in method) {
                     return true;
                 }
+            }
+        }
+    }
+    false
+}
+
+// A hand-written decoder, or one synthesized for checked value views.
+// Bridge leaves these calls to the declared method.
+pub fn has_decoder(in a: Ast, in name: Slice[u8]) -> bool {
+    for k in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(k) {
+            if a.names.spells(widen_u64(adt.name), in name) {
+                return has_method(in a, adt, in WIRE_VIEW_METHOD);
             }
         }
     }

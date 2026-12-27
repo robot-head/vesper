@@ -32,12 +32,19 @@ use @vesper/ast::generators::{
     lower_deferred_generators,
 };
 use @vesper/ast::lower::lower_source;
-use @vesper/ast::merge::{ast_merge, ast_merge_public, copy_effect_decl_into};
+use @vesper/ast::merge::{
+    ast_merge,
+    ast_merge_public,
+    copy_effect_decl_into,
+    merge_wire_declarations,
+    merger_new,
+};
 use @vesper/ast::region_calls::{
     passes_region_argument,
     region_argument_message,
     specialize_regions,
 };
+use @vesper/ast::wire::has_wire;
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
@@ -84,6 +91,7 @@ use @vesper/check-lower-input::{
     record_package_storage,
     tensor_module_of,
 };
+use @vesper/check-lower-input::wire::{lower_package_wires, package_wires, wire_support};
 use @vesper/check-names-packages::{
     AssembledModule,
     Assembly,
@@ -979,6 +987,19 @@ pub struct Lowered {
     foreign: Foreign,
     // The vtable stubs and vtables of boxed trait objects (traits.ves).
     dyn_out: DynOut,
+}
+
+// Tests already hold checked, specialized IR. Only closed, effect-free
+// functions can be roots of a native call from an assembly routine.
+pub fn assembly_test_program(sink low: L) -> Lowered {
+    Lowered {
+        verifier_graph: ChunkSeq::new[u8](),
+        low,
+        call_rows: ChunkSeq::new[CallRow](),
+        call_pairs: ChunkSeq::new[Pair](),
+        foreign: foreign_none(),
+        dyn_out: dyn_out_new(),
+    }
 }
 
 /// `stage2_compile_dir`'s front end for the package at `root_dir`, for
@@ -2845,11 +2866,43 @@ fn import_handled_effects(inout mods: ChunkSeq[AssembledModule]) {
 // all of this. The probe's own diagnostics are not reported: the callers of a
 // shell see the wrong result type there, and the real pipeline checks the
 // rewritten modules.
+fn prepare_wires(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
+    let mut declarations = merger_new();
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            if has_wire(in module.ast) {
+                merge_wire_declarations(inout declarations, in module.ast);
+            }
+        }
+    }
+    if declarations.ast.m_items.is_empty() {
+        return true;
+    }
+    let mut pkg = match package_wires(in declarations.ast, inout err) {
+        Option::Some(pkg) => pkg,
+        Option::None => return false,
+    };
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if !lower_package_wires(inout pkg, inout module.ast, inout err) {
+                return false;
+            }
+        }
+    }
+    if let Option::Some(root) = mods.try_get_mut(0) {
+        wire_support(in pkg, inout root.ast);
+    }
+    true
+}
+
 fn prepare_modules(
     inout mods: ChunkSeq[AssembledModule],
     prelude: Option[u32],
     inout err: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
+    if !prepare_wires(inout mods, inout err) {
+        return false;
+    }
     // A failing specialization leaves its original module intact. Check
     // it before constructing an IR that would lose the call-site labels.
     for i in 0..mods.len() {

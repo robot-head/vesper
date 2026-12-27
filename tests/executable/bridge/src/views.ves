@@ -32,11 +32,15 @@ use @vesper/bridge::{
     verify_artifact,
     view_bytes,
     view_project,
+    view_read_i128,
     view_read_i64,
+    view_read_u128,
     view_read_u64,
     view_validate_padding,
     view_wire,
+    view_write_i128,
     view_write_i64,
+    view_write_u128,
     view_write_u64,
 };
 use @vesper/vsys::lexer::default_limits;
@@ -411,6 +415,46 @@ fn is_misaligned(result: Result[WireView, ViewError], required: u64) -> bool {
         },
         Result::Ok(_) => false,
     }
+}
+
+// Big- and little-endian double words exercise both halves at odd addresses.
+fn wide() -> bool eff [Ffi[bridge_memory]] {
+    let mut d = declarations_new();
+    record(inout d, in "Record");
+    typed_field(inout d, in "prefix", WireType::ByteArray(1));
+    number_field(inout d, in "big", unsigned_integer(128, Endian::Big));
+    number_field(inout d, in "little", signed_integer(128, Endian::Little));
+    let layout = match compile(in d, in "Record".as_bytes()) {
+        Result::Ok(l) => l,
+        Result::Err(_) => return false,
+    };
+    let mut buf = filled(33, FILL);
+    let view = match view_wire(in layout, in buf.as_slice()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let big = "big".as_bytes();
+    let little = "little".as_bytes();
+    let value: u128 = 0x0123456789abcdeffedcba9876543210;
+    if wrote(view_write_u64(in layout, view, inout buf.as_slice_mut(), in big, 1))
+        || wrote(view_write_i128(in layout, view, inout buf.as_slice_mut()[0..32], in little, -1))
+        || !all_are(in buf.as_slice(), FILL)
+    {
+        return false;
+    }
+    wrote(view_write_u128(in layout, view, inout buf.as_slice_mut(), in big, value))
+        && wrote(view_write_i128(in layout, view, inout buf.as_slice_mut(), in little, i128::MIN))
+        && at(in buf, 0) == FILL
+        && at(in buf, 1) == 1
+        && at(in buf, 16) == 16
+        && at(in buf, 17) == 0
+        && at(in buf, 32) == 128
+        && view_read_u128(in layout, view, in buf.as_slice(), in big) == Result::Ok(value)
+        && view_read_i128(in layout, view, in buf.as_slice(), in little) == Result::Ok(i128::MIN)
+        && view_read_i64(in layout, view, in buf.as_slice(), in little)
+            == Result::Err(ViewError::OutOfRange)
+        && view_read_u128(in layout, view, in buf.as_slice()[0..16], in big)
+            == Result::Err(ViewError::ShortBuffer { needed: 33, actual: 16 })
 }
 
 // Length and natural base alignment are checked, and a refused view changes no byte.
@@ -928,6 +972,7 @@ pub fn views(inout tally: Tally)
         boundaries(inout tally, 32, endian);
         boundaries(inout tally, 64, endian);
     }
+    expect(inout tally, in "wide fields and stale descriptors", wide());
     alignment(inout tally);
     nested(inout tally);
     paths(inout tally);

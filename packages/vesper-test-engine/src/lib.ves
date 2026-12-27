@@ -45,6 +45,7 @@ use @vesper/driver-front::front::{
 use @vesper/driver-front::host::{
     HostSession,
     VsysLibrary,
+    dh_assembly_target,
     dh_check_fields,
     dh_file_text,
     dh_first_diagnostic,
@@ -62,8 +63,10 @@ use @vesper/driver-front::host::{
     host_session_new,
 };
 use @vesper/driver-front::load::{GraphRead, SourceOverlay, package_display, read_graph_overlays};
+use @vesper/exe-builder::jit_check::{assembly_test_program, compile_test_imports};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/place-ir-lower::lower::L;
+use @vesper/run-host::{add_assembly, bind_externs, jit_host_new};
 use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
 use @vesper/test-runner::fingerprint::source_digest;
 use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases, function_of};
@@ -785,7 +788,7 @@ fn file_step(
     // The package the source belongs to, or empty: a test the evaluator
     // cannot run is built from it (native.ves).
     in package_root: Slice[u8],
-) -> FileStep eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> FileStep eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
     let original = if origins.is_empty() {
         original_text.as_bytes()
     } else {
@@ -1018,6 +1021,7 @@ fn file_step(
         verdicts.dir.extend(in o.cache_dir.as_slice());
         verdicts.declarations = source_digest(text.as_bytes());
     }
+    let mut host = jit_host_new();
     let mut program = if packaged {
         // `package_errors` checked the assembled modules.
         joined = match dh_session_text(in session) {
@@ -1037,6 +1041,34 @@ fn file_step(
         };
         // No tensor lowering runs on a package.
         lower_wire_fields(inout merged);
+        let triple = dh_assembly_target(in session);
+        for i in 0..session.asm_sources.len() {
+            if let Option::Some(body) = session.asm_sources.try_get(i) {
+                add_assembly(inout host, in triple.as_bytes(), in body.as_slice());
+            }
+        }
+        if !session.asm_imports.functions.is_empty() {
+            // Native projection consumes some of the type facts that the
+            // evaluator uses. Lower both from the same checked module.
+            let native = match lowered_program_of(in joined.as_str(), in merged) {
+                Option::Some(l) => l,
+                Option::None => match lowered_package_pass(in joined.as_str(), in merged) {
+                    Option::Some((l, _)) => l,
+                    Option::None =>
+                        return step_declined("the test's assembly imports do not lower"),
+                },
+            };
+            let mut imports = session.asm_imports.declarations();
+            let (ok, reason) = compile_test_imports(
+                assembly_test_program(sink native),
+                in triple.as_bytes(),
+                inout imports,
+            );
+            if !ok {
+                return FileStep::StepReported(file_error(in display, sink reason), total);
+            }
+            bind_externs(inout host, sink imports);
+        }
         match lowered_program_of(in joined.as_str(), in merged) {
             Option::Some(l) => l,
             Option::None => match lowered_package_pass(in joined.as_str(), in merged) {
@@ -1417,6 +1449,7 @@ fn file_step(
                 in entry.as_str(),
                 o.fuel,
                 in libraries.as_slice(),
+                inout host,
                 inout host_table,
                 o.json,
             )
@@ -1537,7 +1570,7 @@ fn file_step(
 // files' (`whole`) or only the file `o.path`'s. The package is loaded with
 // its test blocks.
 fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follows: bool) -> Run
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut plain = host_session_new();
     if o.explain {
         dh_set_explain(inout plain);
@@ -1674,7 +1707,7 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
 // A configured project can have only consumer tests. Anvil still has to
 // discover and pass at least one suite before the command can succeed.
 pub fn before_integration(in root: Slice[u8]) -> Run
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
     let options = parse_options(in root);
     run_package(in options, in root, true, true)
 }
@@ -2218,7 +2251,7 @@ struct KeptReports {
 // back once its report is kept, so the whole directory runs in the memory
 // of its largest file.
 fn run_directory(in o: Options) -> Run
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
     let start = o.path.as_slice();
     let found = walk_sources(in start);
     if found.declined {
@@ -2319,7 +2352,7 @@ fn conclude_kept(
 // `vesper test` over the packed arguments `@vesper/cli-engine-commands`
 // validated.
 pub fn run_unit_tests(in packed: Slice[u8]) -> Run
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
     let o = parse_options(in packed);
     if o.unsupported || o.path.is_empty() {
         return declined_run(in o, "an option or path this engine does not take");

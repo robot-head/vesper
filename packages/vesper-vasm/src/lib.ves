@@ -29,6 +29,7 @@ use self::check::{
     FINDING_ALIGN,
     FINDING_CALL_WRITES,
     FINDING_CLOBBER,
+    FINDING_FALLOFF,
     FINDING_NONE,
     FINDING_PRESERVE,
     FINDING_RETURN,
@@ -57,8 +58,9 @@ use self::check::{
     SIGIL_NONE,
     SIGIL_STACK,
     Set,
-    add_windows_unwind,
+    add_frames,
     check,
+    correct_sigils,
     new_program,
     no_registers,
     put_registers,
@@ -69,6 +71,9 @@ use self::check::{
 use self::symbols::{add_import, add_references, add_symbol, new_assembly, resolves};
 pub use self::symbols::{
     Assembly,
+    FrameChange,
+    FrameRule,
+    MachineFrame,
     Import,
     Reference,
     Symbol,
@@ -78,6 +83,7 @@ pub use self::symbols::{
     symbol_named,
 };
 use self::lex::{TOKEN_END, TOKEN_NUMBER, TOKEN_PUNCT, TOKEN_WORD, Token, byte_at, tokens};
+use self::style::grid;
 use self::wire::{Pin, PinField, Pins, difference};
 
 // The tag of a library request's `.vasm` trailer, which
@@ -357,6 +363,7 @@ struct File {
 // error.
 pub struct AssembledFile {
     pub ok: bool,
+    pub library: ChunkSeq[u8],
     pub assembly: Assembly,
     pub line: u64,
     pub message: ChunkSeq[u8],
@@ -403,7 +410,7 @@ pub fn assemble_file(in source: Slice[u8]) -> AssembledFile {
         let File {
             toks: _,
             pos: _,
-            library: _,
+            library,
             layouts: _,
             fields: _,
             contracts: _,
@@ -414,13 +421,19 @@ pub fn assemble_file(in source: Slice[u8]) -> AssembledFile {
             assembly,
             program: _,
         } = file;
-        AssembledFile { ok: true, assembly, line: 0, message: ChunkSeq::new[u8]() }
+        AssembledFile { ok: true, library, assembly, line: 0, message: ChunkSeq::new[u8]() }
     } with {
         return v => v,
         raise(e, _) => {
             let refused = refusal(in source, e);
             let Lowered { ok, text: _, line, message } = refused;
-            AssembledFile { ok, assembly: new_assembly(), line, message }
+            AssembledFile {
+                ok,
+                library: ChunkSeq::new[u8](),
+                assembly: new_assembly(),
+                line,
+                message,
+            }
         },
     }
 }
@@ -803,6 +816,8 @@ fn put_finding(inout m: ChunkSeq[u8], in source: Slice[u8], e: VasmError) {
         put(inout m, in " leaves the stack pointer moved (E0839)");
     } else if e.detail == FINDING_RETURN {
         put(inout m, in " does not return to its caller's address (E0839)");
+    } else if e.detail == FINDING_FALLOFF {
+        put(inout m, in " falls through the end of its body (E0839)");
     } else if e.detail == FINDING_ALIGN {
         put(inout m, in " makes this call with the stack not 16-byte aligned");
     } else if e.detail == FINDING_STUB {
@@ -1603,6 +1618,8 @@ fn parse_blocks(
                     start,
                     end: text.len(),
                     source_line: first.line,
+                    token_start: file.pos,
+                    token_end: file.pos,
                     written: no_registers(),
                     calls: false,
                     stores: false,
@@ -1612,6 +1629,7 @@ fn parse_blocks(
             put(inout text, in ":\n");
         } else {
             let start = text.len();
+            let token_start = file.pos;
             let left = statement(inout file, in source, in roles, target, inout text);
             checked.push(
                 Line {
@@ -1619,6 +1637,8 @@ fn parse_blocks(
                     start,
                     end: text.len(),
                     source_line: first.line,
+                    token_start,
+                    token_end: file.pos,
                     written: left.written,
                     calls: left.calls,
                     stores: left.stores,
@@ -1643,9 +1663,8 @@ fn emit_routine(
     const_time: bool,
 ) eff [Fail[VasmError]] {
     let ledger = parse_ledger(inout file, in source, target);
-    let contract = match file.contracts.try_get(index) {
-        Option::Some(c) => c,
-        Option::None => return fail_token(ERROR_NO_CONTRACT, name),
+    let Option::Some(contract) = file.contracts.try_get(index) else {
+        return fail_token(ERROR_NO_CONTRACT, name);
     };
     if ledger.frame != FRAME_STUB && (ledger.frame == FRAME_SWITCH) != contract.switches {
         refuse_token(ERROR_FRAME, name);
@@ -2048,7 +2067,7 @@ fn has_routine(in file: File, in source: Slice[u8], name: Range, target: u64) ->
     found
 }
 
-fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
+fn parse_file(inout file: File, in source: Slice[u8], fix: bool) eff [Fail[VasmError]] {
     parse_module(inout file, in source);
     while peek(in file).kind != TOKEN_END {
         if eat(inout file, in source, in "layout") {
@@ -2098,6 +2117,9 @@ fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
             }
         }
     }
+    if fix {
+        correct_sigils(inout file.program);
+    }
     let found = check(in file.program);
     if found.kind != FINDING_NONE {
         let at = Range { start: found.source_start, end: found.source_end };
@@ -2108,7 +2130,7 @@ fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         refused.vector = found.registers.vector;
         Fail::raise(refused);
     }
-    add_windows_unwind(inout file.assembly, in file.program);
+    add_frames(inout file.assembly, in file.program);
 }
 
 fn parse_address(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
@@ -2177,6 +2199,10 @@ fn put_field(inout r#out: ChunkSeq[u8], in source: Slice[u8], field: Field) {
 }
 
 fn read_file(in source: Slice[u8]) -> File eff [Fail[VasmError]] {
+    read_checked(in source, false)
+}
+
+fn read_checked(in source: Slice[u8], fix: bool) -> File eff [Fail[VasmError]] {
     let mut file = File {
         toks: tokens(in source),
         pos: 0,
@@ -2191,8 +2217,83 @@ fn read_file(in source: Slice[u8]) -> File eff [Fail[VasmError]] {
         assembly: new_assembly(),
         program: new_program(),
     };
-    parse_file(inout file, in source);
+    parse_file(inout file, in source, fix);
     file
+}
+
+// Formatting keeps the offending byte offset even when a diagnostic
+// refers to an instruction from a body shared by multiple targets.
+pub copy enum GridStatus {
+    GridReady,
+    GridBadAssembly,
+    GridWrongSigil,
+    GridWrongWrites,
+    GridTooManyTokens,
+    GridUnstableGrid,
+}
+
+pub struct Formatted {
+    pub status: GridStatus,
+    pub offset: u64,
+    pub text: ChunkSeq[u8],
+}
+
+fn unformatted(status: GridStatus, offset: u64) -> Formatted {
+    Formatted { status, offset, text: ChunkSeq::new[u8]() }
+}
+
+fn format_error(in source: Slice[u8], e: VasmError) -> Formatted {
+    let status = if e.code == ERROR_CHECK && e.detail >= FINDING_SIGIL {
+        GridStatus::GridWrongSigil
+    } else if e.code == ERROR_CHECK
+        && (e.detail == FINDING_CALL_WRITES || e.detail == FINDING_WRITES)
+    {
+        GridStatus::GridWrongWrites
+    } else {
+        GridStatus::GridBadAssembly
+    };
+    // A register or sigil finding carries the routine name for diagnostics
+    // but its source line is that of the offending instruction.
+    if e.code == ERROR_CHECK {
+        let mut pos: u64 = 0;
+        let mut line: u64 = 1;
+        while pos < source.len() && line < e.line {
+            if byte_at(in source, pos) == ASCII_NEWLINE {
+                line = line +% 1;
+            }
+            pos = pos +% 1;
+        }
+        while pos < source.len()
+            && (byte_at(in source, pos) == b' ' || byte_at(in source, pos) == b'\t')
+        {
+            pos = pos +% 1;
+        }
+        return unformatted(status, pos);
+    }
+    unformatted(status, e.start)
+}
+
+// A repaired body must check on every target. Re-read without correction
+// and require a fixed point before making any of the edits available.
+pub fn format_file(in source: Slice[u8], fix: bool, max_tokens: u64) -> Formatted {
+    handle Fail[VasmError] in {
+        let file = read_checked(in source, fix);
+        if file.toks.len() > max_tokens {
+            return unformatted(GridStatus::GridTooManyTokens, 0);
+        }
+        let text = grid(in source, in file.toks, in file.program);
+        if !text.as_slice().eq(in source) {
+            let second = read_file(in text.as_slice());
+            let again = grid(in text.as_slice(), in second.toks, in second.program);
+            if !again.as_slice().eq(in text.as_slice()) {
+                return unformatted(GridStatus::GridUnstableGrid, 0);
+            }
+        }
+        Formatted { status: GridStatus::GridReady, offset: 0, text }
+    } with {
+        return v => v,
+        raise(e, _) => format_error(in source, e),
+    }
 }
 
 fn translate(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VasmError]] {
@@ -2569,9 +2670,8 @@ fn put_offset(inout r#out: ChunkSeq[u8], in file: File, in source: Slice[u8], to
         return false;
     }
     let index = layout_named(in file, in source, Range { start: token.start, end: dot });
-    let layout = match file.layouts.try_get(index) {
-        Option::Some(l) => l,
-        Option::None => return false,
+    let Option::Some(layout) = file.layouts.try_get(index) else {
+        return false;
     };
     let field = Range { start: dot +% 1, end: token.end };
     for k in layout.first..(layout.first +% layout.count) {

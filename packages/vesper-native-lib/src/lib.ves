@@ -112,6 +112,7 @@ use @vesper/native-walk::{
 };
 use @vesper/native-walk::frame::graph_plain;
 use @vesper/place-ir::{Program, read_program_sized};
+use @vesper/vasm::bindings::NativeText;
 use self::assembly::{clear_macho_flags, define_library_routines};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
 use self::coverage::{Plan, emit_definition, start_coverage};
@@ -151,6 +152,7 @@ use self::generic::{
     main_plan_word,
     read_instance_batches,
 };
+use self::jit_exports::linked_text;
 use self::scope_threads::define_scope_runtime;
 use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
 use self::wcsd::observe_body;
@@ -1292,6 +1294,8 @@ fn kept_stats(in stats: BuildStats) -> BuildStats {
     BuildStats {
         // Coverage owns live site tables and never enters keep_group.
         coverage_arity: Option::None,
+        native_requested: stats.native_requested,
+        native_bindings: Option::None,
         instrument: stats.instrument,
         probes: ChunkSeq::new[Plan](),
         verdict: kept_bytes(in stats.verdict),
@@ -2088,6 +2092,9 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
 // excludes generated adapters and counts their cold helpers separately.
 pub struct BuildStats {
     pub coverage_arity: Option[u64],
+    // The request is copyable while the resulting code buffer is affine.
+    pub native_requested: bool,
+    pub native_bindings: Option[NativeText],
     pub instrument: bool,
     pub probes: ChunkSeq[Plan],
     pub verdict: ChunkSeq[u8],
@@ -2102,6 +2109,8 @@ pub struct BuildStats {
 pub fn build_stats() -> BuildStats {
     BuildStats {
         coverage_arity: Option::None,
+        native_requested: false,
+        native_bindings: Option::None,
         instrument: false,
         probes: ChunkSeq::new[Plan](),
         verdict: ChunkSeq::new[u8](),
@@ -3371,6 +3380,19 @@ fn define_walked(
             module_free(sink m);
             return failure(sink why);
         }
+    }
+    if stats.native_requested {
+        guard let Option::Some(code) = linked_text(in m, in exports, executable) else {
+            return {
+                module_free(sink m);
+                let mut why = ChunkSeq::new[u8]();
+                why.extend(
+                    in "jit: assembly calls a function with unresolved native references".as_bytes()
+                );
+                failure(sink why)
+            };
+        };
+        stats.native_bindings = Option::Some(code);
     }
     match module_finish(sink m) {
         Option::Some(product) => {

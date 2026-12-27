@@ -347,6 +347,9 @@ const COMPILER_LABEL_PREFIX: Str = "$";
 const RESERVE_EXACT_LABEL: Str = "ReserveExact";
 const TRY_RESERVE_EXACT_LABEL: Str = "TryReserveExact";
 const SQ_WIDE: u64 = 64;
+const PROVED_PREFIX: Str = "Hoisted(";
+const PROVED_GET: Str = "Hoisted(TryGet)";
+const PROVED_SET: Str = "Hoisted(TrySet)";
 const SK_OTHER: u8 = 0;
 const SK_BUF: u8 = 1;
 const SK_VIEW: u8 = 2;
@@ -8374,14 +8377,18 @@ impl L {
         if self.ctx.names.spells(label, in "Set".as_bytes()) {
             return 7;
         }
-        if self.ctx.names.spells(label, in "TryGet".as_bytes()) {
+        if self.ctx.names.spells(label, in "TryGet".as_bytes())
+            || self.ctx.names.spells(label, in PROVED_GET.as_bytes())
+        {
             return wrapping_u8(SQ_TRY_GET);
         }
         if self.ctx.names.spells(label, in "Last".as_bytes()) {
             return 9;
         }
-        if self.ctx.names.spells(label, in "TrySet".as_bytes()) {
-            return 10;
+        if self.ctx.names.spells(label, in "TrySet".as_bytes())
+            || self.ctx.names.spells(label, in PROVED_SET.as_bytes())
+        {
+            return wrapping_u8(SQ_TRY_SET);
         }
         if self.ctx.names.spells(label, in "Clear".as_bytes()) {
             return 11;
@@ -8503,8 +8510,12 @@ impl L {
         if self.ctx.names.spells(label, in SWAP_ELEMENTS_LABEL.as_bytes()) {
             return wrapping_u8(SQ_SWAP_ELEMENTS);
         }
+        let proved = self.ctx.names.has_prefix(label, in PROVED_PREFIX.as_bytes());
         for k in 0..24 {
             let mut spelled = ChunkSeq::new[u8]();
+            if proved {
+                append_text(inout spelled, PROVED_PREFIX);
+            }
             append_text(inout spelled, "Wide(Wide { bytes: ");
             let bytes = wide_bytes(k);
             spelled.push(48 +% wrapping_u8(bytes));
@@ -8515,6 +8526,9 @@ impl L {
             append_text(inout spelled, ", total: ");
             append_bool(inout spelled, (k & 1) != 0);
             append_text(inout spelled, " })");
+            if proved {
+                append_text(inout spelled, ")");
+            }
             if self.ctx.names.spells(label, in spelled.as_slice()) {
                 return wrapping_u8(add(SQ_WIDE, k));
             }
@@ -9475,11 +9489,28 @@ impl L {
             return;
         }
         let stride = self.stride(recv_ty);
+        let label = self.ctx.ir.program.pool_row(self.ctx.ir.word(args_at)).label;
+        let proved = self.ctx.names.has_prefix(label, in PROVED_PREFIX.as_bytes());
         if seq_op >= SQ_WIDE {
-            self.wide(args_at, seq_op -% SQ_WIDE, recv, recv_ty, ty, dest_val, block_index);
+            self.wide(args_at, seq_op -% SQ_WIDE, recv, recv_ty, ty, dest_val, block_index, proved);
             return;
         }
         let (base, n) = self.parts(recv, recv_ty);
+        if proved && (seq_op == SQ_TRY_GET || seq_op == SQ_TRY_SET) {
+            let index = self.seq_val(args_at, 1);
+            if seq_op == SQ_TRY_SET {
+                let val = self.seq_val(args_at, 2);
+                self.refuse_counted_elements(recv_ty);
+                self.elem_store(base, index, stride, val);
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.i64_const(1);
+                self.cur_fn.code.set(dest);
+            } else {
+                let val = self.elem_load(base, index, stride);
+                self.proved_read(block_index, dest_val, ty, val);
+            }
+            return;
+        }
         if seq_op >= 36 && seq_op <= 38 {
             self.find_scan(args_at, seq_op, base, n, recv_ty, ty, dest_val, block_index);
         } else if seq_op == SQ_LEN || seq_op == SQ_SLICE_LEN || seq_op == SQ_STR_LEN {
@@ -9913,6 +9944,17 @@ impl L {
 
     // `read_u32_le`, `try_write_u64_be` and the other fixed-width accesses
     // of a byte sequence or slice (`Wide`, variant `k` of `seq_code`).
+    // A projected scalar is immediately matched on Some. Keep the tag
+    // and payload in locals, including on single-threaded targets.
+    fn proved_read(inout self, block: u64, result: u64, ty: u32, val: u32) eff [Fail[WErr]] {
+        let dest = if self.option_match_only(block, result) {
+            self.option_dest(result)
+        } else {
+            self.dest(result)
+        };
+        self.option_into(dest, ty, val);
+    }
+
     fn wide(
         inout self,
         args_at: u64,
@@ -9922,6 +9964,7 @@ impl L {
         ty: u32,
         dest_val: u64,
         block_index: u64,
+        proved: bool,
     ) eff [Fail[WErr]] {
         let bytes = wide_bytes(k);
         let big = (k & 4) != 0;
@@ -9929,6 +9972,37 @@ impl L {
         let total = (k & 1) != 0;
         let (base, n) = self.parts(recv, recv_ty);
         let at = self.seq_val(args_at, 1);
+        if proved && total {
+            let addr = self.add_locals(base, at);
+            if write {
+                let val = self.seq_val(args_at, 2);
+                if big {
+                    self.wide_store_big(addr, val, bytes);
+                } else {
+                    self.cur_fn.code.get(addr);
+                    self.cur_fn.code.addr();
+                    self.cur_fn.code.get(val);
+                    self.cur_fn.code.mem(wide_store_op(bytes), UNALIGNED, 0);
+                }
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.i64_const(1);
+                self.cur_fn.code.set(dest);
+            } else {
+                let val = self.local();
+                if big {
+                    self.cur_fn.code.i64_const(0);
+                    self.cur_fn.code.set(val);
+                    self.wide_load_big(addr, val, bytes);
+                } else {
+                    self.cur_fn.code.get(addr);
+                    self.cur_fn.code.addr();
+                    self.cur_fn.code.mem(wide_load_op(bytes), UNALIGNED, 0);
+                    self.cur_fn.code.set(val);
+                }
+                self.proved_read(block_index, dest_val, ty, val);
+            }
+            return;
+        }
         // In bounds when `at <= n && n - at >= bytes`.
         let in_bounds = self.local();
         self.cur_fn.code.get(at);

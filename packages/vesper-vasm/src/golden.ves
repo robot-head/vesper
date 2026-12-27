@@ -6,14 +6,17 @@
 test {
     use self::{
         Assembly,
+        GridStatus,
         Lowered,
         assemble_file,
         check_wire,
+        format_file,
         lower,
         module_files,
         name_of,
         wire_modules,
     };
+    use self::symbols::FrameRule;
 
     fn switch_source() -> Str {
         include_str("data/switch.vasm")
@@ -34,6 +37,8 @@ test {
     const DECIMAL_RADIX: u64 = 10;
     const ASCII_ZERO: u8 = 48;
     const HEX_RADIX: u64 = 16;
+    const SAVED_WORD_BYTES: u64 = 8;
+    const ARM_STACK_BYTES: u64 = 16;
 
     fn put_digits(inout r#out: ChunkSeq[u8], value: u64) {
         if value >= DECIMAL_RADIX {
@@ -153,13 +158,76 @@ test {
         r#out
     }
 
-    // Only a Win64 routine has records, and none where its stack pointer is
+    // Only a Win64 routine has UNWIND_INFO records, none where its stack pointer is
     // as the caller left it.
     fn test_win64_unwind_records() -> bool {
         let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = win64)\nroutine f { preserves : [rbx, xmm6] clobbers : [flags] } {\n-- push rbx\n~~ rsp, flags <- sub.u64 rsp, 48\n[rsp + 32] <= movaps.u128 xmm6\nrbx <- mov.u64 1\nxmm6 <- movaps.u128 [rsp]\nxmm6 <- movaps.u128 [rsp + 32]\n~~ rsp, flags <- add.u64 rsp, 48\nrbx <- pop\n>> -- ret\nexport @second:\n~~ rsp, flags <- sub.u64 rsp, 136\n~~ rsp, flags <- add.u64 rsp, 136\n>> -- ret\n}\ncontract h() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine h {} {\n-- push rax\nrax <- pop\n>> -- ret\n}";
         let file = assemble_file(in source.as_bytes());
         let want = "f 1 5 0100010000020000\nf 5 17 0100010000620000\nf 17 21 010003000034060000620000\nf 21 26 01000500003406000068020000620000\nf 26 30 010003000034060000620000\nf 30 31 010003000034000000020000\nsecond 7 14 0100020000011100\n";
         file.ok && unwind_listing(in file.assembly).as_slice().eq(in want.as_bytes())
+    }
+
+    // A save and restore produce distinct rows in the native DWARF plan.
+    fn test_sysv_frame_changes() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { preserves : [rbx] } {\n-- push rbx\nrbx <- mov.u64 1\nrbx <- pop\n>> -- ret\n}";
+        let checked = assemble_file(in source.as_bytes());
+        if !checked.ok {
+            return false;
+        }
+        let assembly = checked.assembly;
+        let Option::Some(symbol) = assembly.symbols.try_get(0) else {
+            return false;
+        };
+        if !symbol.has_cfi || symbol.cfi_start == symbol.cfi_end {
+            return false;
+        }
+        let mut depth = false;
+        let mut saved = false;
+        let mut restored = false;
+        for i in symbol.cfi_start..symbol.cfi_end {
+            if let Option::Some(change) = assembly.changes.try_get(i) {
+                match change.rule {
+                    FrameRule::CfaDepth => if change.value == SAVED_WORD_BYTES {
+                        depth = true;
+                    },
+                    FrameRule::SavedOnStack => saved = true,
+                    FrameRule::OriginalRegister => restored = true,
+                    _ => (),
+                }
+            }
+        }
+        depth && saved && restored
+    }
+
+    fn test_aarch64_frame_changes() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [x16, x17] } {\n~~ sp <- sub.u64 sp, #16\n[sp] <= str.u64 lr\nlr <- ldr.u64 [sp]\n~~ sp <- add.u64 sp, #16\n>> -- ret\n}";
+        let checked = assemble_file(in source.as_bytes());
+        if !checked.ok {
+            return false;
+        }
+        let assembly = checked.assembly;
+        let Option::Some(symbol) = assembly.symbols.try_get(0) else {
+            return false;
+        };
+        if !symbol.has_cfi || symbol.cfi_start == symbol.cfi_end {
+            return false;
+        }
+        let mut depth = false;
+        let mut saved = false;
+        let mut restored = false;
+        for i in symbol.cfi_start..symbol.cfi_end {
+            if let Option::Some(change) = assembly.changes.try_get(i) {
+                match change.rule {
+                    FrameRule::CfaDepth => if change.value == ARM_STACK_BYTES {
+                        depth = true;
+                    },
+                    FrameRule::SavedOnStack => saved = true,
+                    FrameRule::OriginalRegister => restored = true,
+                    _ => (),
+                }
+            }
+        }
+        depth && saved && restored
     }
 
     // Whether `source` is refused at `line` with `message`.
@@ -274,6 +342,42 @@ test {
     fn test_switch_matches_golden() -> bool {
         let lowered = lower(in switch_source().as_bytes());
         lowered.ok && lowered.text.as_slice().eq(in switch_library().as_bytes())
+    }
+
+    fn round_trip(in src: Str) -> bool {
+        let original = assemble_file(in src.as_bytes());
+        let first = format_file(in src.as_bytes(), false, 10000);
+        if !original.ok || first.status != GridStatus::GridReady {
+            return false;
+        }
+        let second = format_file(in first.text.as_slice(), false, 10000);
+        let after = assemble_file(in first.text.as_slice());
+        after.ok
+            && second.status == GridStatus::GridReady
+            && second.text.as_slice().eq(in first.text.as_slice())
+            && listing(in after.assembly).as_slice().eq(in listing(in original.assembly).as_slice())
+    }
+
+    fn test_grid_conserves_instructions_and_symbols() -> bool {
+        round_trip(in switch_source()) && round_trip(in symbols_source())
+    }
+
+    fn test_grid_repairs_the_gutter_and_preserves_comments() -> bool {
+        let source = "//! Example\nmodule a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n@start:\n -- lfence // fence\n!! -- ret\n}\n";
+        let expected = "//! Example\nmodule a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n@start:\n !!                      -- lfence // fence\n >>                      -- ret\n}\n";
+        let original = format_file(in source.as_bytes(), false, 200);
+        let fixed = format_file(in source.as_bytes(), true, 200);
+        original.status == GridStatus::GridWrongSigil
+            && original.text.is_empty()
+            && fixed.status == GridStatus::GridReady
+            && fixed.text.as_slice().eq(in expected.as_bytes())
+            && round_trip(in expected)
+    }
+
+    fn test_grid_does_not_repair_write_lists() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, flags] } {\n >> eax <- xor.u32 eax, eax\n -- ret\n}\n";
+        let fixed = format_file(in source.as_bytes(), true, 200);
+        fixed.status == GridStatus::GridWrongWrites && fixed.text.is_empty()
     }
 
     // @case no_module("layout P (size = 8, align = 8) { a @ 0 : u64 }", 1, "a file starts with `module package::name;`")

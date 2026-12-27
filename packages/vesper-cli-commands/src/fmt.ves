@@ -24,12 +24,17 @@ use @vesper-std/process::{read_wait, stdin_handle};
 use @vesper-std/sugar::guard;
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/fmt::{
+    E_ASM_SIGIL,
+    E_ASM_WRITES,
     FmtFail,
     fail_code,
     fail_offset,
+    format_assembly,
     format_comments,
     format_recovery,
     format_with_proof_comments,
+    is_assembly,
+    is_assembly_path,
     recovery_changed,
     recovery_edits,
     recovery_error,
@@ -90,7 +95,7 @@ fn stat_has_edits() -> u64 { 3 }
 fn stat_edits() -> u64 { 4 }
 
 fn fmt_help() -> Str {
-    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments] [--check] [--diff] [--json]\n                   [--exclude PATH]... [--exclude-from FILE]... [--no-default-excludes]\n       vesper fmt (- | --stdin) [--recovery | --proof-comments] [--check] [--diff]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves and .vsys files in\nsorted order without following symlinks, skipping hidden, target/ and bazel-* directories, the paths of\n--exclude and --exclude-from (one path per line; # starts a comment) and, below a walked\ndirectory, the paths of its scripts/fmt-exclude.txt unless --no-default-excludes is given.\nPaths named on the command line are always formatted.\nWith - or --stdin the source is read from standard input and the formatted text written to\nstandard output.\nDiff mode (--diff) never writes: it prints a unified diff of each file that needs formatting and\nexits nonzero, as --check does.\nA syntax error names its line and column.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nA .vsys `sys module` file is laid out the same way in every mode; a walk skips `sys library` files,\nwhich fmt does not format.\nRecovery mode formats only complete top-level declarations and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
+    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments | --fix] [--check] [--diff] [--json]\n                   [--exclude PATH]... [--exclude-from FILE]... [--no-default-excludes]\n       vesper fmt (- | --stdin) [--recovery | --proof-comments | --fix] [--check] [--diff]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves, .vsys and .vasm files in\nsorted order without following symlinks, skipping hidden, target/ and bazel-* directories, the paths of\n--exclude and --exclude-from (one path per line; # starts a comment) and, below a walked\ndirectory, the paths of its scripts/fmt-exclude.txt unless --no-default-excludes is given.\nPaths named on the command line are always formatted.\nWith - or --stdin the source is read from standard input and the formatted text written to\nstandard output.\nDiff mode (--diff) never writes: it prints a unified diff of each file that needs formatting and\nexits nonzero, as --check does.\nA syntax error names its line and column.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nA .vsys `sys module` file is laid out the same way in every mode; a walk skips `sys library` files,\nwhich fmt does not format.\nAssembly mode aligns four columns. --fix also corrects hazard sigils in .vasm files.\nRecovery mode formats only complete top-level declarations and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
 }
 
 // A list of paths in one byte arena: path `i` is `bytes[start(i)..ends[i]]`.
@@ -150,12 +155,14 @@ copy enum FormatMode {
     Standard,
     Recovery,
     ProofComments,
+    RepairSigils,
 }
 
 fn mode_name(mode: FormatMode) -> Str {
     match mode {
         FormatMode::Recovery => "recovery",
         FormatMode::Standard => "source",
+        FormatMode::RepairSigils => "fix",
         FormatMode::ProofComments => "proof-comments"
     }
 }
@@ -471,7 +478,9 @@ fn walk(
                     }
                 }
             } else if kind == kind_file()
-                && (ves_name(in name.as_slice()) || vsys_name(in name.as_slice()))
+                && (ves_name(in name.as_slice())
+                    || vsys_name(in name.as_slice())
+                    || is_assembly_path(in name.as_slice()))
             {
                 let child_path = join(in dir.as_slice(), in name.as_slice(), windows);
                 if !excluded(in excludes, in child_path.as_slice())
@@ -594,7 +603,7 @@ fn format_failure_message(
         r#out.extend(in "cannot format source: ".as_bytes());
     }
     fmt_error_name(inout r#out, code, offset);
-    if code == FMT_E_SYNTAX && line != 0 {
+    if has_location(code) && line != 0 {
         r#out.extend(in " at line ".as_bytes());
         push_decimal(inout r#out, line);
         r#out.extend(in ", column ".as_bytes());
@@ -718,6 +727,22 @@ fn sys_run(in text: Str) -> FmtRun {
 }
 
 fn fmt_run(in text: Str, mode: FormatMode) -> FmtRun {
+    if is_assembly(in text.as_bytes()) {
+        return handle Fail[FmtFail] in {
+            let output = format_assembly(
+                in text.as_bytes(),
+                mode == FormatMode::RepairSigils,
+                FMT_LIMIT_INPUT,
+                FMT_LIMIT_OUTPUT,
+                FMT_LIMIT_TOKENS,
+            );
+            let changed = !eq(in output.as_slice(), in text);
+            FmtRun { ok: true, fail: FmtFail { code: 0, offset: 0 }, output, changed, edits: 0 }
+        } with {
+            return v => v,
+            raise(e, _) => fmt_run_failed(e),
+        };
+    }
     let kind = sys_file_kind(in text.as_bytes());
     if kind == SysFileKind::YkiModule {
         return sys_run(in text);
@@ -787,6 +812,10 @@ const FMT_E_IDEMPOTENT: u64 = 12;
 // Not a formatter error: the source is a `sys library` file.
 const FMT_E_SYS_LIBRARY: u64 = 13;
 
+fn has_location(code: u64) -> bool {
+    code == FMT_E_SYNTAX || code == E_ASM_SIGIL || code == E_ASM_WRITES
+}
+
 // The `Debug` text of a vesper_fmt `Error`.
 fn fmt_error_name(inout r#out: ChunkSeq[u8], code: u64, offset: u64) {
     let name = if code == FMT_E_INPUT {
@@ -813,6 +842,10 @@ fn fmt_error_name(inout r#out: ChunkSeq[u8], code: u64, offset: u64) {
         "OpaqueMacro"
     } else if code == FMT_E_CONSERVATION {
         "Conservation"
+    } else if code == E_ASM_SIGIL {
+        "E0838 incorrect assembly hazard sigil (use vesper fmt --fix)"
+    } else if code == E_ASM_WRITES {
+        "E0837 incorrect assembly write list"
     } else if code == FMT_E_SYS_LIBRARY {
         "`sys library` files are not formatted, only `sys module` files"
     } else {
@@ -878,7 +911,7 @@ fn fmt_steps(in path: Slice[u8], check: bool, mode: FormatMode, next: u64) -> Fm
     };
     let run = fmt_run(in text.as_str(), mode);
     if !run.ok {
-        let place = if fail_code(run.fail) == FMT_E_SYNTAX {
+        let place = if has_location(fail_code(run.fail)) {
             place_of(in input.bytes.as_slice(), fail_offset(run.fail))
         } else {
             Place { line: 0, column: 0 }
@@ -1249,7 +1282,7 @@ fn run_stdin(check: bool, diff: bool, mode: FormatMode) -> i64
     let run = fmt_run(in text.as_str(), mode);
     if !run.ok {
         let code = fail_code(run.fail);
-        let place = if code == FMT_E_SYNTAX {
+        let place = if has_location(code) {
             place_of(in input.as_slice(), fail_offset(run.fail))
         } else {
             Place { line: 0, column: 0 }
@@ -1369,13 +1402,24 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
                 taken = true;
             } else if eq(in arg_text, in "--json") {
                 taken = true;
-            } else if eq(in arg_text, in "--recovery") || eq(in arg_text, in "--proof-comments") {
+            } else if eq(in arg_text, in "--recovery")
+                || eq(in arg_text, in "--proof-comments")
+                || eq(in arg_text, in "--fix")
+            {
                 let selected = if eq(in arg_text, in "--recovery") {
                     FormatMode::Recovery
+                } else if eq(in arg_text, in "--fix") {
+                    FormatMode::RepairSigils
                 } else {
                     FormatMode::ProofComments
                 };
                 if mode != FormatMode::Standard && mode != selected {
+                    if mode == FormatMode::RepairSigils || selected == FormatMode::RepairSigils {
+                        return fmt_failed(
+                            in "--fix selects its own formatting mode".as_bytes(),
+                            json,
+                        );
+                    }
                     return fmt_failed(
                         in "--proof-comments and --recovery select different formatting modes"
                             .as_bytes(),

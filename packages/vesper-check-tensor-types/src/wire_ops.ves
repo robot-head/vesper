@@ -1,0 +1,451 @@
+// The core expressions behind §16.2 projections. The receiver is always a
+// byte place. There is no native reference to the field, including for
+// native-order fields of a view that starts at an odd address.
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    ArgNode,
+    Ast,
+    ExprNode,
+    LIT_INT,
+    Lit,
+    PatNode,
+    StmtNode,
+    TYPE_INFER,
+    TypeNode,
+    ast_clone_in_heap,
+    expr_at,
+    none,
+};
+use @vesper/ast::contracts::named;
+use @vesper/ast::generators::PAT_WILD;
+use @vesper/ast::lower::push_decimal;
+use @vesper/ast::wire::{DOUBLE, HALF, Integer, Order, QUAD, SINGLE, WORD, carrier};
+use @vesper/check-data::names::WIRE_ACCESS;
+use self::codes::{
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_INDEX,
+    EX_LITERAL,
+    EX_MATCH,
+    EX_NAME,
+    PASS_IN,
+    PASS_INOUT,
+    PAT_BIND,
+    PAT_CONSTRUCTOR,
+    STMT_LET,
+};
+use self::elaborate_ast::{Elaborated, max_end};
+
+const FRESH_STRIDE: u64 = 2;
+const IMPLICIT: u8 = 2;
+const HALF_BITS: u64 = 64;
+const VALUE_PREFIX: Str = "$wire_value";
+pub const CHECK_VIEW: Str = "$wire_view";
+pub const CHECK_SPLIT: Str = "$wire_split";
+
+pub struct Builder {
+    result: Elaborated,
+    next: u64,
+    origin: ExprNode,
+}
+
+pub fn builder(in a: Ast) -> Builder {
+    let base = max_end(in a) +% FRESH_STRIDE;
+    let result = Elaborated {
+        ast: ast_clone_in_heap(in a),
+        base,
+        prelude_base: base,
+        syn_starts: ChunkSeq::new[u64](),
+        orig_starts: ChunkSeq::new[u64](),
+        orig_ends: ChunkSeq::new[u64](),
+        unsupported: false,
+    };
+    Builder { result, next: base, origin: expr_at(in a, none()) }
+}
+
+fn fresh(
+    inout b.{next, origin, result.orig_ends, result.orig_starts, result.syn_starts}: Builder
+) -> u32 {
+    let pos = b.next;
+    b.result.syn_starts.push(pos);
+    b.result.orig_starts.push(widen_u64(b.origin.start));
+    b.result.orig_ends.push(widen_u64(b.origin.end));
+    b.next = pos +% FRESH_STRIDE;
+    wrapping_u32(pos)
+}
+
+fn node(
+    inout b.{
+        next,
+        origin,
+        result.ast.exprs,
+        result.orig_ends,
+        result.orig_starts,
+        result.syn_starts
+    }: Builder,
+    kind: u8,
+    a: u32,
+    second: u32,
+    c: u32,
+) -> u32 {
+    let start = fresh(inout b);
+    b.result.ast
+        .exprs
+        .alloc(ExprNode { kind, start, end: start +% 1, a, b: second, c, d: none(), e: none() })
+        .raw()
+}
+
+// Preserve the source span of the replaced expression for type information,
+// ownership checks and the optimizer. Its children have distinct fresh spans.
+pub fn install(inout b.{result.ast}: Builder, id: u32, replacement: u32) {
+    let old = expr_at(in b.result.ast, id);
+    let mut new_node = expr_at(in b.result.ast, replacement);
+    new_node.start = old.start;
+    new_node.end = old.end;
+    b.result.ast.exprs.set(idx_from_raw[ExprNode](id), new_node);
+}
+
+fn constant(inout b: Builder, value: u64) -> u32 {
+    let lit = b.result.ast.lits.alloc(Lit { kind: LIT_INT, neg: false, bits: value, hi: 0 }).raw();
+    node(inout b, EX_LITERAL, lit, none(), none())
+}
+
+fn name(inout b: Builder, sym: u32) -> u32 {
+    node(inout b, EX_NAME, sym, none(), none())
+}
+
+fn argument(inout b.{result.ast.args}: Builder, expr: u32, pass: u8) -> u32 {
+    b.result.ast
+        .args
+        .alloc(ArgNode {
+            pass: if pass == IMPLICIT { PASS_IN } else { pass },
+            explicit: pass != IMPLICIT,
+            expr,
+            projections: 0,
+        })
+        .raw()
+}
+
+fn pair(
+    inout b.{result.ast.list_spare, result.ast.lists, result.ast.pool}: Builder,
+    first: u32,
+    second: u32,
+) -> u32 {
+    let mark = b.result.ast.list_mark();
+    b.result.ast.list_word(first);
+    if second != none() {
+        b.result.ast.list_word(second);
+    }
+    b.result.ast.finish_list(mark)
+}
+
+fn arguments(
+    inout b.{result.ast.args, result.ast.list_spare, result.ast.lists, result.ast.pool}: Builder,
+    first: u32,
+    second: u32,
+) -> u32 {
+    if first == none() {
+        return 0;
+    }
+    let x = argument(inout b, first, IMPLICIT);
+    let y = if second == none() {
+        none()
+    } else {
+        argument(inout b, second, IMPLICIT)
+    };
+    pair(inout b, x, y)
+}
+
+fn method(inout b: Builder, base: u32, in op: Str, first: u32, second: u32) -> u32 {
+    let sym = b.result.ast.names.intern(in op).id();
+    let callee = node(inout b, EX_FIELD, base, sym, none());
+    // Only reusing an unchanged byte place with a constant field offset
+    // carries the entry check's proof. An explicit reborrow through a
+    // method may return a different slice and keeps the regular checks.
+    if first != none() && expr_at(in b.result.ast, base).kind == EX_NAME {
+        let mut field = expr_at(in b.result.ast, callee);
+        field.d = WIRE_ACCESS;
+        b.result.ast.exprs.set(idx_from_raw[ExprNode](callee), field);
+    }
+    let args = arguments(inout b, first, second);
+    node(inout b, EX_CALL, callee, 0, args)
+}
+
+fn cast(inout b: Builder, in op: Str, value: u32) -> u32 {
+    let sym = b.result.ast.names.intern(in op).id();
+    let callee = name(inout b, sym);
+    let args = arguments(inout b, value, none());
+    node(inout b, EX_CALL, callee, 0, args)
+}
+
+// Duplicate only a place or a builtin reborrow of a place. A call with
+// arbitrary computation can never be duplicated by the rewrite.
+fn receiver(inout b: Builder, source: u32) -> u32 {
+    let n = expr_at(in b.result.ast, source);
+    if n.kind == EX_NAME {
+        return name(inout b, n.a);
+    }
+    let base = receiver(inout b, n.a);
+    if n.kind == EX_FIELD {
+        return node(inout b, EX_FIELD, base, n.b, n.c);
+    }
+    node(inout b, EX_CALL, base, 0, 0)
+}
+
+pub fn check(inout b: Builder, source: u32, size: u64, write: bool) -> u32 {
+    let op = if write { CHECK_SPLIT } else { CHECK_VIEW };
+    let sym = b.result.ast.names.intern(in op).id();
+    let callee = name(inout b, sym);
+    let data = argument(inout b, source, if write { PASS_INOUT } else { PASS_IN });
+    let amount = constant(inout b, size);
+    let length = argument(inout b, amount, IMPLICIT);
+    let args = pair(inout b, data, length);
+    node(inout b, EX_CALL, callee, 0, args)
+}
+
+fn binary(inout b: Builder, in op: Str, lhs: u32, rhs: u32) -> u32 {
+    let sym = b.result.ast.names.intern(in op).id();
+    node(inout b, EX_BINARY, sym, lhs, rhs)
+}
+
+pub fn bytes(inout b: Builder, source: u32, offset: u64, size: Option[u64]) -> u32 {
+    let base = receiver(inout b, source);
+    let first = constant(inout b, offset);
+    let end = match size {
+        Option::Some(width) => constant(inout b, offset +% width),
+        Option::None => {
+            let data = receiver(inout b, source);
+            let length = method(inout b, data, in "len", none(), none());
+            length
+        },
+    };
+    let range = binary(inout b, in "..", first, end);
+    node(inout b, EX_INDEX, base, range, none())
+}
+
+fn reader(t: Integer) -> Str {
+    let big = t.order == Order::Big;
+    match t.bytes {
+        SINGLE => "try_get",
+        HALF => if big {
+            "try_read_u16_be"
+        } else {
+            "try_read_u16_le"
+        },
+        WORD => if big {
+            "try_read_u32_be"
+        } else {
+            "try_read_u32_le"
+        },
+        _ => if big {
+            "try_read_u64_be"
+        } else {
+            "try_read_u64_le"
+        },
+    }
+}
+
+fn writer(t: Integer) -> Str {
+    let big = t.order == Order::Big;
+    match t.bytes {
+        SINGLE => "try_set",
+        HALF => if big {
+            "try_write_u16_be"
+        } else {
+            "try_write_u16_le"
+        },
+        WORD => if big {
+            "try_write_u32_be"
+        } else {
+            "try_write_u32_le"
+        },
+        _ => if big {
+            "try_write_u64_be"
+        } else {
+            "try_write_u64_le"
+        },
+    }
+}
+
+fn from_bits(t: Integer) -> Str {
+    match t.bytes {
+        SINGLE => "wrapping_i8",
+        HALF => "wrapping_i16",
+        WORD => "wrapping_i32",
+        DOUBLE => "wrapping_i64",
+        _ => "wrapping_i128",
+    }
+}
+
+fn to_bits(t: Integer) -> Str {
+    match t.bytes {
+        SINGLE => "wrapping_u8",
+        HALF => "wrapping_u16",
+        WORD => "wrapping_u32",
+        DOUBLE => "wrapping_u64",
+        _ => "wrapping_u128",
+    }
+}
+
+// Match the primitive result directly. A program using only wire access
+// does not otherwise require Option's method prelude. The bounds proof at
+// entry means every reachable read takes the Some arm.
+fn read_bits(inout b: Builder, value: u32) -> u32 {
+    let start = fresh(inout b);
+    let mut text = String::new();
+    text.push_str(in VALUE_PREFIX);
+    push_decimal(inout text, widen_u64(start));
+    let temp = b.result.ast.names.intern(in text).id();
+    let binder = b.result.ast
+        .pats
+        .alloc(PatNode { kind: PAT_BIND, start, end: start +% 1, a: temp, b: none(), c: none() })
+        .raw();
+    let payload = b.result.ast.names.intern(in "0").id();
+    let fields = pair(inout b, payload, binder);
+    let some = b.result.ast.names.intern(in "Option::Some").id();
+    let from = fresh(inout b);
+    let present = b.result.ast
+        .pats
+        .alloc(PatNode {
+            kind: PAT_CONSTRUCTOR,
+            start: from,
+            end: from +% 1,
+            a: some,
+            b: fields,
+            c: 0,
+        })
+        .raw();
+    let result = name(inout b, temp);
+    let absent = wildcard(inout b);
+    let zero = constant(inout b, 0);
+    let mark = b.result.ast.list_mark();
+    b.result.ast.list_word(present);
+    b.result.ast.list_word(result);
+    b.result.ast.list_word(absent);
+    b.result.ast.list_word(zero);
+    let arms = b.result.ast.finish_list(mark);
+    node(inout b, EX_MATCH, value, arms, none())
+}
+
+fn read_word(inout b: Builder, source: u32, offset: u64, t: Integer) -> u32 {
+    let base = receiver(inout b, source);
+    let start = constant(inout b, offset);
+    let value = method(inout b, base, in reader(t), start, none());
+    read_bits(inout b, value)
+}
+
+// Both halves lie inside the extent proved by the same entry check. Split
+// into two unaligned accesses on every target, including 64-bit hosts.
+pub fn load(inout b: Builder, source: u32, offset: u64, t: Integer) -> u32 {
+    let bits = if t.bytes == QUAD {
+        let first = read_word(inout b, source, offset, t);
+        let second = read_word(inout b, source, offset +% DOUBLE, t);
+        let big = t.order == Order::Big;
+        let high = cast(inout b, in "widen_u128", if big { first } else { second });
+        let low = cast(inout b, in "widen_u128", if big { second } else { first });
+        let count = constant(inout b, HALF_BITS);
+        let shifted = binary(inout b, in "<<", high, count);
+        binary(inout b, in "|", shifted, low)
+    } else {
+        read_word(inout b, source, offset, t)
+    };
+    if t.signed {
+        cast(inout b, in from_bits(t), bits)
+    } else {
+        bits
+    }
+}
+
+pub fn wildcard(
+    inout b.{
+        next,
+        origin,
+        result.ast.pats,
+        result.orig_ends,
+        result.orig_starts,
+        result.syn_starts
+    }: Builder,
+) -> u32 {
+    let start = fresh(inout b);
+    b.result.ast
+        .pats
+        .alloc(PatNode { kind: PAT_WILD, start, end: start +% 1, a: none(), b: none(), c: none() })
+        .raw()
+}
+
+pub fn infer(inout b.{result.ast.types}: Builder) -> u32 {
+    b.result.ast
+        .types
+        .alloc(TypeNode { kind: TYPE_INFER, a: none(), b: none(), c: none(), d: none() })
+        .raw()
+}
+
+fn bind(inout b.{result.ast.stmts}: Builder, pat: u32, ty: u32, value: u32) -> u32 {
+    b.result.ast.stmts.alloc(StmtNode { kind: STMT_LET, pat, ty, value, mutable: false }).raw()
+}
+
+fn write_word(
+    inout b: Builder,
+    source: u32,
+    offset: u64,
+    t: Integer,
+    temp: u32,
+    high: bool,
+) -> u32 {
+    let local = name(inout b, temp);
+    let raw = if t.signed {
+        cast(inout b, in to_bits(t), local)
+    } else {
+        local
+    };
+    let bits = if t.bytes == QUAD {
+        let half = if high {
+            let count = constant(inout b, HALF_BITS);
+            binary(inout b, in ">>", raw, count)
+        } else {
+            raw
+        };
+        cast(inout b, in "wrapping_u64", half)
+    } else {
+        raw
+    };
+    let base = receiver(inout b, source);
+    let off = constant(inout b, offset);
+    let write = method(inout b, base, in writer(t), off, bits);
+    let wild = wildcard(inout b);
+    let empty = infer(inout b);
+    bind(inout b, wild, empty, write)
+}
+
+// Evaluate and check the RHS in the field's *source* type before reborrowing
+// the receiver. In particular a negative literal is signed before its bits
+// are reinterpreted, and a read/modify/write never aliases two loans.
+pub fn store(inout b: Builder, source: u32, offset: u64, t: Integer, value: u32) -> u32 {
+    let start = fresh(inout b);
+    let mut text = String::new();
+    text.push_str(in VALUE_PREFIX);
+    push_decimal(inout text, widen_u64(start));
+    let temp = b.result.ast.names.intern(in text).id();
+    let pat = b.result.ast
+        .pats
+        .alloc(PatNode { kind: PAT_BIND, start, end: start +% 1, a: temp, b: none(), c: none() })
+        .raw();
+    let ty_name = b.result.ast.names.intern(in carrier(t)).id();
+    let ty = named(inout b.result.ast, ty_name, 0);
+    let saved = bind(inout b, pat, ty, value);
+    let big = t.order == Order::Big;
+    let first = write_word(inout b, source, offset, t, temp, big);
+    let statements = if t.bytes == QUAD {
+        let second = write_word(inout b, source, offset +% DOUBLE, t, temp, !big);
+        let mark = b.result.ast.list_mark();
+        b.result.ast.list_word(saved);
+        b.result.ast.list_word(first);
+        b.result.ast.list_word(second);
+        b.result.ast.finish_list(mark)
+    } else {
+        pair(inout b, saved, first)
+    };
+    node(inout b, EX_BLOCK, statements, none(), none())
+}
