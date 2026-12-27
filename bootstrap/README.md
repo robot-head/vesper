@@ -54,9 +54,9 @@ both locks together.
 [compiler.json](compiler.json) pins the source commit and archive SHA-256
 for each host. Bazel uses these compilers to build the Stage 2 driver.
 Build each release with the previous compiler from one commit across all
-three hosts. Verify the archive digests before updating the manifest and
-the SIMD replay matrix together. Run `aspect ci tests workflows` to check
-the pins.
+three hosts. Verify the archive digests before updating the manifest.
+Run `aspect ci tests workflows` to check the pins. The SIMD host checks
+use the same archives through `bazel run //:simd_host_replay`.
 
 Release 2 has two source revisions. Linux and macOS use `34b634e80` and
 Windows uses `d4f05a87`. Both resolve `packages/vesper-cli` to the Git tree
