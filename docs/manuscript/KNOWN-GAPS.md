@@ -182,8 +182,11 @@ by a variable of any width, or multiplies, divides or takes a remainder of an
 `i128`. It does not prove a signed checked product such as `x * 2`, for an
 `i64` `x` in `0..=10`, free of overflow. Its proof budget leaves some true bounds undecided, among them some products of
 two variables, and an undecided obligation is rejected. `vesper semver`
-compares constant integer ranges itself, calls no solver and builds no witness
-from a solver model.
+compares constant integer ranges by their endpoints and uses Sundance for
+integer difference constraints and typed word expressions. The word
+reader accepts Boolean and integer columns, literals with one word of
+magnitude and a fixed set of operators. Arbitrary calls, missing types
+and exhausted search budgets give `unknown`.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
@@ -438,16 +441,16 @@ implementation. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
-**Compatibility (Chapter 12).** The source comparison covers the contracts
-recorded in the interface. A standalone file can omit the package’s
-`heap_free` mark. A stack ceiling can disappear before comparison. The
-checker cannot recover omitted refinements, all four mode components or
-distinct input and output types for an updated place.
-A caller witness describes a failure without checking a caller program.
-The separate ABI check compares a matched pair of exports given faithful
-identities, layouts and costs. Deriving a complete contract from a binary,
-transporting model brands and proving that every old client remains valid
-across a compatible upgrade are open.
+**Compatibility (Chapter 12).** The checker decides constant resource
+grades, bounded integer differences and fixed-width word predicates.
+Symbolic cost inequalities and general program predicates are outside
+this decision procedure. A checked caller witnesses one use. The client
+theorem covers every finite
+prefix under the stated ABI, model, precondition and postcondition
+assumptions. An embedded interface binds a compiler record to object
+bytes. Establishing the provenance of those bytes and proving that their
+instructions implement every recorded contract remain separate obligations.
+An object with no record needs a reproducible source build.
 
 ## Part III: runtime (Chapters 13–17)
 

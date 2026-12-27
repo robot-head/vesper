@@ -4220,7 +4220,7 @@ Semantic versioning (SemVer) communicates the impact of a change through a relea
 
 *Which uses remain legal?* In the order of #link(<ch-3-1>)[Section 3.1], $upright("copy") subset.eq.sq upright("affine") subset.eq.sq upright("linear")$. A smaller mode permits more uses. For a result, require $bold(m)_n subset.eq.sq bold(m)_o$. The receipt example works because using a value once remains legal at every point in this order. Reverse the change and a caller that copies the receipt loses that right.
 
-A generic bound goes the other way. A function accepting `T: mod copy` admits only copyable arguments for `T`. Relaxing the bound to `T: mod linear` retains every old instantiation. For a mode bound $b$, require $b_o subset.eq.sq b_n$. The calculus orders usage, portability, contention and release order componentwise. The structured interface records only the usage component. For example, the rule also forbids turning a portable result into a pinned one or imposing a last-in, first-out release order. A comparison of usage modes alone cannot detect either change.
+A generic bound goes the other way. A function accepting `T: mod copy` admits only copyable arguments for `T`. Relaxing the bound to `T: mod linear` retains every old instantiation. For a mode bound $b$, require $b_o subset.eq.sq b_n$. The checker orders `usage`, `portability`, `contention` and `order` componentwise. A usage name alone abbreviates a portable, uncontended, unordered mode. Turning a portable result into a pinned one or imposing a last-in, first-out release order breaks the contract even if usage stays the same.
 
 *Which places must the caller lend?* Consider `apply_index(inout state, inout state.pending)`. This call sets the current index to the pending value and clears the pending field. With `state.{index}` as the first parameter's selection, the two writes are disjoint. Widen the selection to `state.{index, pending}` and this call fails #link(<ch-4-3>)[`[T-CallProj]`]. Narrowing works because any leaf shared with a second argument after narrowing would already have been shared before it.
 
@@ -4252,7 +4252,7 @@ An expression that needs fewer effects and keeps the old guarantees can run in a
 
 Adding `Fail[u32]` to the receipt constructor violates $C_n subset.eq C_o$. It also lowers the row minimum from `linear` to `affine`. Suppose the client commits its linear transaction after obtaining the receipt. Failure can skip the commit, so the live transaction fails the frame check in #link(<ch-5-2>)[Section 5.2]. Removing the last abortable effect restores the stronger guarantee.
 
-Omitting `eff` can allow #link(<ch-12>)[heap growth] even when the row names no capabilities. The package exporter sets `heap_free` on a structured function with `eff []`, with `@fip`, with `@realtime` or `Realtime` without `Alloc`, or under a package ceiling that excludes `Alloc`. Dropping that promise breaks a caller with `eff []`. The standalone file export omits this flag, so it can miss that break.
+Omitting `eff` can allow #link(<ch-12>)[heap growth] even when the row names no capabilities. Both file and package exports mark the function `heap_free` for `eff []`, `@fip` or a realtime promise that excludes `Alloc`. A package ceiling that excludes `Alloc` also supplies this guarantee. Dropping the promise breaks a caller with `eff []`.
 
 === 12.2 Declaration, Refinement, and Resource-Grade Compatibility Rules
 <ch-11-2>
@@ -4280,7 +4280,7 @@ Write $A_i$ for the type read on entry and $Z_i$ for the type promised on normal
 
 An argument flows from caller to callee, so its type is _contravariant_. The result flows back, so its type is _covariant_. An `inout` place crosses the boundary twice. If its contract names just one stored type, that type has to work in both directions. An #link(<ch-4-4>)[`out` destination] has no input value.
 
-The structured format has one type per parameter. It checks `inout` types for equality and other inputs contravariantly. Its passing tags are `in`, `inout`, `sink` and `escrow`. It requires the whole argument for `sink`. It cannot express a separate `out` tag or distinct pre- and post-update types. The `escrow` tag alone cannot establish the reaper and cancellation obligations of #link(<ch-fission-7>)[Section 6.7].
+The passing tags are `in`, `inout`, `out`, `sink` and `escrow`. For `inout`, `ty` describes the incoming value. An optional `output_ty` gives the type on return and defaults to `ty`. A place that admitted 0 through 40 and promised 0 through 50 may admit 0 through 50 and promise 0 through 45. Promising 0 through 60 breaks the old caller. For `out`, `ty` describes only the initialized value. A `sink` takes the whole argument. The `escrow` tag alone cannot establish the reaper and cancellation obligations of #link(<ch-fission-7>)[Section 6.7].
 
 A change of passing mode is breaking. The checker reports `SV-Pass` for a changed mode and `SV-Fn` for a wider projection. Replacing `sink` with `in` leaves a linear argument with a caller that relied on transferring it. Replacing `inout` with `in` invalidates the old explicit `inout` syntax. For the latter change, if the projection stays the same or narrows, the report lists the function path and zero-based parameter index in `required_adapters`. The maintainer can keep the old entry point and reborrow the place as `in` inside it. The tool does not generate this wrapper.
 
@@ -4314,7 +4314,15 @@ Assume both rules. The old input passes the new precondition. Every new result t
 
 *What the checker can decide.* The checker compares inclusive `i64_range` or `u64_range` intervals within the same integer type. For $[a,b]$ to be a subtype of $[c,d]$, the endpoints must satisfy $c <= a <= b <= d$. The bare integer type stands for its full range. For a direct input narrowed from $[1, 100]$ to $[10, 100]$ the `SV-Fn` issue can name $1$, the old lower endpoint. For a direct result widened from $[0, 5]$ to $[0, 6]$ it can name $6$. A reversed interval gives `unknown`.
 
-The exporter does not translate arbitrary `where` or `ensures` clauses to these intervals. The comparator does not invoke Sundance. In particular, it cannot check the dependent relation $y <= x$ in the page example.
+For dependent bounds the exporter records integer comparisons from checked `where`, `requires` and `ensures` clauses. A comparison of the form $y - x <= k$ is a difference constraint. The checker asks Sundance for an old input violating the new precondition or an old input and new result violating the old promise. It checks each assignment or certificate of inconsistency. A disjunction can require several cases. Unsupported predicates and exhausted search limits give `unknown`.
+
+For a bitwise example, change `where (n & 1) == 0` on a `u64` argument to `where (n & 3) == 0`. The old function accepts every even number. The new function accepts only multiples of four. The generated caller passes 2. In the interface the old clause reads `{"word":"$2 1 & 0 =="}`. Here `$2` names the first input and each operator follows its operands.
+
+Sundance encodes the word operations and any accompanying integer constraints over the same values. Checked arithmetic must be defined on every evaluated branch. For a `u8`, `n +% 1 < 10` admits 255 by wrapping. The checked operation `n + 1` overflows there. A failed implication supplies an assignment that the checker replays on the original circuit. A successful implication requires a checked refutation of the counterexample query.
+
+A result refinement or an updated place can provide a fact to the caller's type checker. A standalone `ensures` clause checked only by the source verifier carries `"proof_only_post":true`. Moving a caller-visible guarantee into that form can break an old caller even when the mathematical predicates agree. The generated client tests a verifier-only promise with a Boolean result. For a caller-visible postcondition it can also require the result of that test to be true.
+
+For the page reader, write `requires n >= 1`, `requires n <= 100` and `ensures result <= n`. Raising the minimum to ten yields an `SV-Refine-Pre` witness with $n = 1$. Replacing the promise with `ensures result <= 80` yields an `SV-Refine-Post` witness with $n = 1$ and a result of 2. This pair satisfies the new contract even if today's implementation happens to return only one row.
 
 *Resource grades.* For a retained capability with the same unit of measure, compare upper bounds by order and exact observations by equality. Write $U(a)$ for a ceiling, $E(a)$ for an exact cost and $bot$ for an absent grade.
 
@@ -4336,7 +4344,7 @@ pub fn answer() -> u64 eff [Fail[u32], Stack @<= 384] {
 }
 ```
 
-The `Stack` entry has `ceiling` 384 and `grade_relation` `upper_bound`. Raising the ceiling to 512 gives `major`. Repeat the comparison with only `Stack` in each row. For this function, both `eff [Stack @<= 384]` and `eff [Stack @<= 512]` export an empty row. The comparison returns `patch` because it cannot see the change.
+The exporter records the `Stack` ceiling of 384 with `grade_relation` set to `upper_bound`. Raising it to 512 gives `major`. Lowering it to 256 gives `minor`. Both answers hold if we remove `Fail[u32]` from both rows. File and package exports retain the checked grade before the compiler erases it for execution. The same comparison applies to a region ceiling. For `Fuel @== 1`, changing the charge to two or dropping the meter gives `major`.
 ]
 
 #link(<ch-5-3>)[Section 5.3] explains how costs compose within a body. Suppose the actual cost satisfies the new contract. Then it satisfies the old one by transitivity of $<=$ for ceilings or by equality for exact grades. See `ResourceGrades.compatible_contract_preserves_callers` in #link(<app-a-1>)[Appendix A.1].
@@ -4465,10 +4473,12 @@ vesper semver b.vhir c.vhir --json
 
 The first comparison returns `minor`. The second returns `major` and a nonzero exit status. With `--json` the report still goes to standard output. Each issue names its `path`, `rule`, `kind` and `message`. For the new `Fail` requirement the `caller_witness` of one `SV-EffRow` issue reads “A caller grants exactly the old capability ceiling.”
 
-A breaking issue describes a caller at risk. Even when the witness names a concrete endpoint, the tool does not generate or type-check a program. An `unsupported` issue describes a limit of the comparison.
+A `caller_witness` describes the obligation at risk. For a breaking change the checker also constructs a small Vesper client in `caller_source` when it can express that obligation. It uses the baseline signature. A handler supplies the old clauses, a projection example holds a disjoint loan while making the call, and a failed precondition supplies concrete arguments from the solver. For a weaker postcondition the example tests whether the result or an updated place differs from the counterexample. The weaker contract permits the counterexample even if the current body never produces it.
+
+The example is source to inspect and check. A declaration outside the printer's vocabulary or a program beyond its size limit can have a witness in words alone. An `unsupported` issue describes a limit of the comparison. To test an actual use, save `caller_source` as `client.ves` or supply a client of your own.
 
 #block(breakable: false)[
-*Test the witness.* Append these functions to a copy of each receipt file. Like the first two constructors, the caller omits `eff`. This allows ambient allocation. It gives no permission to fail.
+*Test the witness.* Save these two functions as `client.ves`. Like the first two constructors, the caller omits `eff`. This allows ambient allocation. It gives no permission to fail.
 
 ```vesper
 fn redeem(sink item: Receipt) -> u64 {
@@ -4483,7 +4493,12 @@ fn main() -> u64 {
 ```
 ]
 
-The first two programs return `42`. In both, `redeem` consumes the receipt exactly once. In the third, `vesper check` reports `E0401` at `receipt(42)` for the unhandled effect. The body still returns a receipt.
+```text
+vesper semver v1.ves v2.ves --caller client.ves --json
+vesper semver v2.ves v3-breaking.ves --caller client.ves --json
+```
+
+For files, the command appends the same caller to a private copy of each library. For package directories, it checks a separate package that imports the library. The first comparison accepts both uses. In the second, `caller_check` records that the baseline accepted the call and the candidate rejected it. The `SV-Caller` issue gives the compiler diagnostic `E0401` at `receipt(42)` for the unhandled effect. A caller that fails against the baseline cannot witness a regression. The command checks these programs without running them.
 
 The second `SV-EffRow` issue reports a weaker resumption guarantee. Even a helper that declares `eff [Alloc, Fail[u32]]` gets `E0402` if it keeps a linear transaction live across the call. The helper has permission to fail, but failure could abandon the transaction.
 
@@ -4516,7 +4531,7 @@ vesper publish receipts --initial --json
 vesper emit receipts --emit interface -o old.vhir
 ```
 
-For the next release, replace `--initial` with `--baseline old.vhir --old-version 1.1.0`. The new version comes from `Loom.toml`. A rejection includes `details.release_report` and `details.caller_witnesses`. A successful receipt records the decision in `semver_gate` and a `mif:blake3:` digest in `interface_mif`. A different digest tells us the interface bytes changed. The comparison tells us which callers are affected. #link(<ch-10-7>)[Section 11.7] gives the conditions for reusing an object.
+For the next release, replace `--initial` with `--baseline old.vhir --old-version 1.1.0`. The new version comes from `Loom.toml`. A rejection includes `details.release_report` and `details.caller_witnesses`. The comparison inside `details.release_report` carries the same generated callers as `vesper semver`. A successful receipt records the decision in `semver_gate` and a `mif:blake3:` digest in `interface_mif`. A different digest tells us the interface bytes changed. The comparison tells us which callers are affected. #link(<ch-10-7>)[Section 11.7] gives the conditions for reusing an object.
 
 #block(breakable: false)[
 *Wire compatibility.* A field can keep its Vesper name and type while changing its meaning on the wire. Use `b.vhir` on both sides to isolate the change. Save this schema as `id2.proto`. Make a copy called `id5.proto` and change the field number from 2 to 5.
@@ -4554,14 +4569,26 @@ To check one matched pair against an application binary interface (ABI), `@vespe
 ]
 
 #block(breakable: false)[
-When the offset counts fit in `u64` and the extracted computation has enough fuel, `ExportCorrespondence.comparison` proves that its decision agrees with these checks. `checked_client` uses `ReleaseContract.client_transport` to carry a predicate on identity and cost to the new export. The client must establish it for every cost the old contract permits, and the new implementation must respect its own contract. #link(<app-a-1>)[Appendix A.1] lists the proofs. The release command does not derive these facts from binaries.
+When the offset counts fit in `u64` and the extracted computation has enough fuel, `ExportCorrespondence.comparison` proves that its decision agrees with these checks. `checked_client` uses `ReleaseContract.client_transport` to carry a predicate on identity and cost to the new export. The client must establish it for every cost the old contract permits, and the new implementation must respect its own contract. #link(<app-a-1>)[Appendix A.1] lists the proofs.
 ]
 
-*Check the builds.* Given two source roots and their objects, `aspect ci compare-export-builds` rebuilds each object and checks its bytes, external symbols and generated Rust bindings for the selected target. A Rust consumer checks the size, alignment, offsets and field widths of each public C mirror. A 128-bit integer occupies two eight-byte words in a mirror. Converted values have no mirror to measure.
+*Check the builds.* Save the two versions as `old.ves` and `new.ves`. Build both for the same target with the same library name.
 
-For the reordered fields the task reports `removed or changed type Receipt`. Keeping the field order and adding a function to read `total` passes the check. The same client still gets 42.
+```text
+vesper build --lib --lib-name receipts --embed-abi old.ves -o old.o
+vesper build --lib --lib-name receipts --embed-abi new.ves -o new.o
+vesper semver --abi old.o new.o --json
+```
 
-The task generates Lean tables from both sets of declarations and layouts. The proofs check that each old lookup returns the same declaration. At an aligned base where the object fits, each checked field lies inside the payload and does not overlap any later field in its variant. These checks leave open whether the machine instructions implement the declared calling convention.
+Each object carries a private record of its target, native declarations, layouts and checked source interface. The command checks the record against the object's bytes and symbols, then compares both contracts. The report identifies the evidence in `abi_check`. A digest ties the record to the bytes. Trust in the build still requires provenance.
+
+For the reordered fields the comparison gives `major`. Keeping the field order and adding a function to read `total` gives `minor`. The old client still gets 42.
+
+The `E0720` issue at `abi::Receipt` identifies the changed layout. To check objects without records, supply `--source-baseline old.ves --source-candidate new.ves --lib-name receipts` as well. The compiler must reproduce both objects byte for byte. Two native JSON manifests alone support a comparison of declarations and layouts. They provide no evidence about a particular object.
+
+*Model identity.* A tree ordered by `Canonical[Ord, K]` and a tree ordered by `ReverseOrd` can have identical fields. A client writing `MiniTree[K, V]` relies on the default third argument. Changing that default gives `SV-ModelBrand` even if the exported C functions stay fixed. The checker resolves omitted arguments and compares model identities. The proof `brand_transport` shows that preserving this choice carries any invariant indexed by the same model, wire and dynamic identity.
+
+*What follows for a client?* Suppose every old lookup still succeeds, each new method preserves the resolved brands and authenticated ABI, and the two refinement implications hold. A client may use one call's answer and cost to choose its next call. `ReleaseContract.all_client_upgrades` proves safety for every finite prefix of such a client, including any assertion it reaches. `upgrade_transitive` composes these upgrades. The proof assumes faithful declarations and implementations that meet them. It makes no claim of termination or of equivalence between arbitrary machine instructions and a declaration.
 
 #block(breakable: false)[
 *Finish the transaction.* Suppose the client chooses to migrate to the major release. Return to `v3-breaking.ves` and keep `redeem`. The client has a linear `Transaction` and two functions, `commit` and `rollback`, that each consume one transaction without further effects. Move the handler into a helper that takes only an identifier.
@@ -14356,6 +14383,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. At every aligned base where the object fits, each checked field starts on a word boundary and each of its bytes lies inside the payload before every later field in the variant.],
+  [#_evidence("ReleaseContract", "resolved_brand", "brand_transport", "all_client_upgrades", "upgrade_transitive")],
+  [Preserving the default model carries invariants of branded payloads. Compatible method contracts compose and preserve safety for every finite prefix of a client that chooses its next call from earlier observations.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],
   [Common inequalities survive joins. In bounded address space, accesses to ordered slices serialize if every byte lies in its slice and the layout fits. Wraparound can invalidate separation.],
   [#_evidence("CutCorrespondence", "comparisons", "both_truths", "continuation", "guard_valid", "graph_valid", "follow_exact", "QueueOK.size", "scan_safe", "search_total", "ordered_sound")],

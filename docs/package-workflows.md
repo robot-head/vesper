@@ -12,11 +12,74 @@ vesper semver /tmp/receipts-v1.vhir /tmp/receipts-v2.vhir --json
 
 The move from `linear` to `copy` lets a caller do more with a `Receipt`. The comparison returns `minor`. Export `v3-breaking.ves` under the same package name and compare it with v2 to see why the extra `Fail[u32]` requirement gives `major`. Without version flags, `major` and `unknown` exit nonzero. With `--json`, the command still writes the report to standard output. Each `caller_witness` describes a caller or an obligation in words. [Chapter 12](https://vesper-lang.org/docs/chapter-12.html) works through the reports.
 
-Export runs after checking and before optimization. A single file uses the namespace given by `--package` and includes builtins such as `std/core::effect::Fail`. A directory uses its manifest and exports the package’s public declarations and root re-exports. Compare like inputs. For a package release, export the whole directory both times. Mixing the two forms can report removed builtins or miss a package guarantee such as `heap_free`. A supplied name does not authenticate its owner.
+Export runs after checking and before optimization. A single file uses the namespace given by `--package` and includes builtins such as `std/core::effect::Fail`. A directory uses its manifest and exports the package’s public declarations and root re-exports. Compare like inputs. For a package release, export the whole directory both times. Mixing the two forms can report removed builtins. Both preserve checked grades and heap guarantees. The directory also supplies the package ceiling. A supplied name does not authenticate its owner.
 
 The experimental `.vhir` JSON describes source contracts. A declaration can have a structured form or a normalized written signature, including for an effectful function argument or an enum with named payloads. An `unsupported` entry makes even a comparison with the same file `unknown`. Binary layout and calling conventions require separate evidence.
 
 To check a wire format too, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Supply two OpenAPI 3.1 JSON schemas in the scalar profile, two Protobuf source files or two Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
+
+### Check an actual caller
+
+For a breaking issue, look for `caller_source` next to `caller_witness`. The former is a generated Vesper client. It can keep a linear value live across a call, hold a field loan, install an old handler or supply a counterexample from a failed implication. A rejected `vesper publish` includes the examples in `details.release_report.comparison.issues`. Save one as `client.ves` to try the same source against both releases. Some obligations have only a description, including ones too large to print.
+
+For example, narrowing `where (n & 1) == 0` to `where (n & 3) == 0` on a `u64` produces a caller that passes 2. A checked word counterexample uses the same input values in the diagnostic and in the generated Vesper. A standalone `ensures` promise marked `proof_only_post` can weaken while both versions still compile with the caller. The report distinguishes this contract change from a rejection by the type checker.
+
+For the receipt example you can also write your own `client.ves`.
+
+```vesper
+fn main() -> u64 {
+    let Receipt { id } = receipt(42);
+    id
+}
+```
+
+```text
+vesper semver examples/interfaces/v2.ves examples/interfaces/v3-breaking.ves --caller client.ves --json
+```
+
+The command exports both libraries and checks the same caller against each.
+For two source files it appends the caller to copies. For two package
+directories it creates a downstream package, so the caller must import
+the library. A rejected baseline or a failure outside the caller stops
+the comparison. A rejection at the candidate call adds `SV-Caller`.
+Here `caller_check` contains `E0401` and the byte span in `client.ves`.
+A successful caller check covers only that use.
+
+To tie the check to two saved interfaces, pass the `.vhir` files as the
+positional inputs and supply `--source-baseline OLD --source-candidate NEW`.
+Use the same `--package` as in the original file exports. A mismatch
+between either export and its sources stops the command.
+
+### Check a native library
+
+Use the same library name and target for both releases.
+
+```text
+vesper build --lib --lib-name receipts --embed-abi old.ves -o old.o
+vesper build --lib --lib-name receipts --embed-abi new.ves -o new.o
+vesper semver --abi old.o new.o --json
+```
+
+The private record binds a source interface and native ABI to the object
+bytes. The command verifies the digest, target and symbols, then checks
+the source promises, exported signatures and ordered layouts. Swapping
+two fields can yield `E0720` even for identical source interfaces.
+`abi_check.evidence` identifies what the command checked.
+
+| Evidence | Inputs |
+| --- | --- |
+| `embedded` | Two objects with embedded records |
+| `objects` | Two objects and the source pair that reproduces them byte for byte |
+| `rebuilt` | Two source files or package roots built by the command |
+| `manifests` | Two native JSON declarations, with no object verification |
+
+For objects without records, add `--source-baseline old.ves`,
+`--source-candidate new.ves` and `--lib-name receipts`. For a cross-build,
+supply the original `--target` too. To require both a saved source
+comparison and a native comparison, use `vesper semver old.vhir new.vhir
+--abi-baseline old.o --abi-candidate new.o`. Each embedded source
+interface must match its supplied file. A record by itself does not
+authenticate the builder or prove the behavior of the machine code.
 
 ### Release-version policy
 
@@ -24,7 +87,7 @@ To check a wire format too, pass `--schema-baseline OLD` and `--schema-candidate
 vesper semver /tmp/receipts-v1.vhir /tmp/receipts-v2.vhir --old-version 1.0.0 --new-version 1.1.0 --json
 ```
 
-Supplying both version flags checks whether the proposed release bump covers the actual interface classification. Patch requires at least a patch increase, Minor at least a minor increase, and Major a numeric major increase. Larger bumps are allowed. Unknown interface comparisons always fail, including across a major bump. Without these flags, the command reports only the source-compatibility classification.
+Supplying both version flags checks whether the proposed release bump covers the actual interface classification. Patch requires at least a patch increase, Minor at least a minor increase, and Major a numeric major increase. Larger bumps are allowed. Unknown interface comparisons always fail, including across a major bump. Without the version flags, the command reports the comparison alone.
 
 Release policy version 1 compares SemVer precedence, so changing build metadata alone is not an increase. It applies the same conservative numeric-component rules to `0.x`; there is no automatic exception for breaking pre-1.0 changes. Prerelease comparisons are explicitly unsupported by this policy. Invalid version strings and unpaired/duplicate flags are errors.
 
