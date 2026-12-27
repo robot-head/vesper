@@ -4565,7 +4565,7 @@ vesper semver b.vhir b.vhir --schema-baseline id2.proto --schema-candidate id5.p
 ```
 ]
 
-The interface alone gives `patch`. With these flags the CLI checks the schemas first. A peer looking for field 2 will miss an `id` sent as field 5. The schema check stops the command even with a major bump. Supply a pair of the same format, either OpenAPI 3.1 JSON in the scalar profile, Protobuf source or Protobuf descriptor sets. #link(<ch-10-10>)[Section 11.10] describes the wire obligations.
+The interface alone gives `patch`. With these flags the CLI checks the schemas first. A peer looking for field 2 will miss an `id` sent as field 5. The schema check stops the command even with a major bump. Supply a pair of the same format. The checker covers OpenAPI 3.1 scalar contracts, AsyncAPI Kafka channel bindings, Protobuf source and Protobuf descriptor sets. #link(<ch-10-10>)[Section 11.10] describes the wire obligations.
 
 A #link(<ch-15-2>)[`wire struct`] makes byte offsets part of the declaration. If `kind` and `id` are consecutive `u32be` fields, `id` starts at byte 4. Swapping them moves it to byte 0. The signature records offsets, byte order, constant values, padding, nested layouts, size and alignment. Changing the layout gives `E0720` and `major` even when no C function takes the record.
 
@@ -4585,7 +4585,7 @@ pub fn receipt_id(in item: Receipt) -> u64 {
 
 Swap the two fields. The `.vhir` map still pairs the same names with the same types, so the comparison gives `patch`. On `x86_64-unknown-linux-gnu` the record still occupies 16 bytes. The native interface counts offsets in eight-byte words. A compiled C client passes `id` 42 in word 0 and `total` 99 in word 1. Link that same client against the new object. The new `receipt_id` reads word 1 and returns 99.
 
-To check one matched pair against an application binary interface (ABI), `@vesper/semver` provides `abi::export_compatible`. The producer supplies canonical, nonempty identities for the target signature, ordered fields and model brand. The signature includes the symbol and calling convention. Even an unbranded type needs an explicit identity. The identities, size, nonzero alignment, offset sequence and grade relation must agree. A ceiling can fall, and an exact cost must stay fixed. Offsets cannot exceed the payload size. An offset at the end can describe a zero-width field, so proving that each field fits requires its width as well.
+To check one matched pair against an application binary interface (ABI), `@vesper/semver` provides `abi::export_compatible`. The producer supplies canonical, nonempty identities for the target signature, ordered fields and model brand. `vesper semver old.json new.json --abi` checks every baseline name in two JSON `exports` arrays. The signature includes the symbol and calling convention. Even an unbranded type needs an explicit identity. The identities, size, nonzero alignment, offset sequence and grade relation must agree. A ceiling can fall, and an exact cost must stay fixed. Offsets cannot exceed the payload size. An offset at the end can describe a zero-width field, so proving that each field fits requires its width as well.
 ]
 
 #block(breakable: false)[
