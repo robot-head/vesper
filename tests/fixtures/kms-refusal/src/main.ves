@@ -1,0 +1,277 @@
+// A change that Cloud KMS refuses a signature for part way leaves a registry
+// held in memory as it was: it then serves, byte for byte, what a registry
+// that never met a refusal serves. The argument is a directory to work in,
+// `VESPER_GCLOUD` names the stand-in for `gcloud` and `VESPER_FAKE_KMS_WRONG`
+// the file by which that stand-in is told which key signs wrongly.
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{IoError, create_dir_all_path, remove_file, write_path, write_stderr};
+use @vesper/loom-publish::{
+    DailyKey,
+    PublishError,
+    Seeds,
+    Settings,
+    TestRegistry,
+    create,
+    daily_public,
+    file,
+    publish,
+    releases,
+    served_paths,
+    sign_root,
+    yank,
+};
+use @vesper/loom-vpkg::{VpkgError, pack_dir};
+use @vesper/tool-kit::{argument, arguments};
+
+const WRONG_VARIABLE: Str = "VESPER_FAKE_KMS_WRONG";
+const KEY_RING: Str = "projects/test/locations/global/keyRings/loom";
+const METADATA_KEY: Str = "loom-metadata";
+const LOG_KEY: Str = "loom-log";
+const CACHE: Str = "/cache";
+const SEED_BYTES: u64 = 32;
+const ROOT_SEED: u8 = 1;
+const WITNESS_SEED: u8 = 5;
+// When the checkpoints are cosigned, in seconds since 1970.
+const COSIGNED_AT: u64 = 1700000000;
+const EXPIRES: Str = "2999-01-01T00:00:00Z";
+const INTERFACE: Str = "an interface";
+const FIRST_NAME: Str = "@acme/first";
+const SECOND_NAME: Str = "@acme/second";
+const VERSION: Str = "1.0.0";
+const FIRST_DIRECTORY: Str = "/first";
+const SECOND_DIRECTORY: Str = "/second";
+const SOURCE: Str = "pub fn one() -> u64 {\n    1\n}\n";
+const FAILED: u64 = 1;
+
+// Where the test works and what tells the stand-in to sign wrongly.
+struct Places {
+    work: ChunkSeq[u8],
+    marker: ChunkSeq[u8],
+}
+
+fn text(in value: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in value.as_bytes());
+    r#out
+}
+
+fn under(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in directory);
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+fn expect(ok: bool, in what: Str, inout all: bool) eff [Ffi[StdFs], Fail[IoError]] {
+    if !ok {
+        write_stderr(in "failed: ".as_bytes());
+        write_stderr(in what.as_bytes());
+        write_stderr(in "\n".as_bytes());
+        all = false;
+    }
+}
+
+// The `.vpkg` of a package called `name`, written under `directory`.
+fn archive(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut manifest = text(in "[package]\nname = \"");
+    manifest.extend(in name.as_bytes());
+    manifest.extend(in "\"\nversion = \"".as_bytes());
+    manifest.extend(in VERSION.as_bytes());
+    manifest.extend(in "\"\nedition = \"2026\"\nlicense = \"MIT\"\n".as_bytes());
+    let sources = under(in directory, in "/src");
+    create_dir_all_path(in sources.as_slice());
+    let described = under(in directory, in "/Loom.toml");
+    write_path(in described.as_slice(), in manifest.as_slice());
+    let library = under(in directory, in "/src/lib.ves");
+    write_path(in library.as_slice(), in SOURCE.as_bytes());
+    let mut r#out = ChunkSeq::new[u8]();
+    handle Fail[VpkgError] in {
+        r#out = pack_dir(in directory);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    r#out
+}
+
+// Seeds whose daily keys are in the key ring, their answers kept under `work`.
+fn ring_seeds(in work: Slice[u8]) -> Seeds {
+    let mut witness = ChunkSeq::new[u8]();
+    witness.resize(SEED_BYTES, WITNESS_SEED);
+    Seeds {
+        online: ChunkSeq::new[u8](),
+        role: ChunkSeq::new[u8](),
+        countersig: ChunkSeq::new[u8](),
+        log: ChunkSeq::new[u8](),
+        witness,
+        ring: text(in KEY_RING),
+        cache: under(in work, in CACHE),
+    }
+}
+
+fn empty_registry(in work: Slice[u8]) -> TestRegistry
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let seeds = ring_seeds(in work);
+    let online = daily_public(in seeds, DailyKey::DailyMetadata);
+    let mut secret = ChunkSeq::new[u8]();
+    secret.resize(SEED_BYTES, ROOT_SEED);
+    let expires = text(in EXPIRES);
+    let root = sign_root(in secret.as_slice(), in online.as_slice(), in expires.as_slice());
+    create(
+        in root.as_slice(),
+        sink seeds,
+        Settings {
+            log_origin: text(in "registry.test/log"),
+            witness_name: text(in "witness.test/a"),
+            operator_group: text(in "op-a"),
+            expires: text(in EXPIRES),
+            issuer: text(in "https://ci.test"),
+        },
+        COSIGNED_AT,
+    )
+}
+
+fn publication(inout registry: TestRegistry, in bytes: Slice[u8]) -> Option[PublishError]
+    eff [Ffi[Crypto], Ffi[Blake3], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    handle Fail[PublishError] in {
+        publish(inout registry, in bytes, in INTERFACE.as_bytes(), COSIGNED_AT);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+fn withdrawal(inout registry: TestRegistry) -> Option[PublishError]
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    handle Fail[PublishError] in {
+        yank(inout registry, in FIRST_NAME.as_bytes(), in VERSION.as_bytes(), COSIGNED_AT);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Whether the two registries serve the same paths with the same bytes.
+fn serve_alike(in a: TestRegistry, in b: TestRegistry) -> bool {
+    let paths = served_paths(in a);
+    if paths.len() != served_paths(in b).len() {
+        return false;
+    }
+    for i in 0..paths.len() {
+        if let Option::Some(path) = paths.try_get(i) {
+            let held = file(in a, in path.as_slice());
+            let other = file(in b, in path.as_slice());
+            if !held.as_slice().eq(in other.as_slice()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Has the stand-in sign wrongly with the key `name`; a refused change must
+// then follow.
+fn spoils(in places: Places, in name: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    write_path(in places.marker.as_slice(), in name.as_bytes());
+}
+
+fn mends(in places: Places) eff [Ffi[StdFs], Fail[IoError]] {
+    if let Option::Some(marker) = String::from_utf8(in places.marker.as_slice()) {
+        remove_file(in marker.as_str());
+    }
+}
+
+fn cases(in places: Places, inout all: bool)
+    eff [
+        Ffi[Crypto],
+        Ffi[Blake3],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Ffi[StdEnv],
+        Fail[IoError],
+        Fail[PublishError],
+    ] {
+    let first_at = under(in places.work.as_slice(), in FIRST_DIRECTORY);
+    let first = archive(in first_at.as_slice(), in FIRST_NAME);
+    let second_at = under(in places.work.as_slice(), in SECOND_DIRECTORY);
+    let second = archive(in second_at.as_slice(), in SECOND_NAME);
+
+    let mut tried = empty_registry(in places.work.as_slice());
+    let made = publication(inout tried, in first.as_slice()) == Option::None;
+    expect(made, in "a release", inout all);
+
+    spoils(in places, in LOG_KEY);
+    let refused = publication(inout tried, in second.as_slice());
+    expect(
+        refused == Option::Some(PublishError::SignatureRefused),
+        in "a release whose checkpoint cannot be signed",
+        inout all,
+    );
+    spoils(in places, in METADATA_KEY);
+    let refused = publication(inout tried, in second.as_slice());
+    expect(
+        refused == Option::Some(PublishError::SignatureRefused),
+        in "a release whose metadata cannot be signed",
+        inout all,
+    );
+    expect(releases(in tried).len() == 1, in "a refused release is not held", inout all);
+    spoils(in places, in LOG_KEY);
+    expect(
+        withdrawal(inout tried) == Option::Some(PublishError::SignatureRefused),
+        in "a yank whose checkpoint cannot be signed",
+        inout all,
+    );
+    mends(in places);
+
+    let mut untroubled = empty_registry(in places.work.as_slice());
+    let made = publication(inout untroubled, in first.as_slice()) == Option::None;
+    expect(made, in "a release of the registry that meets no refusal", inout all);
+    expect(serve_alike(in tried, in untroubled), in "a refused change leaves nothing", inout all);
+
+    expect(
+        publication(inout tried, in second.as_slice()) == Option::None,
+        in "the release once its signatures can be had",
+        inout all,
+    );
+    expect(withdrawal(inout tried) == Option::None, in "the yank once it can be", inout all);
+    let made = publication(inout untroubled, in second.as_slice()) == Option::None;
+    expect(made && withdrawal(inout untroubled) == Option::None, in "the same again", inout all);
+    expect(serve_alike(in tried, in untroubled), in "the two serve alike after", inout all);
+}
+
+pub fn main() -> u64
+    eff [
+        Ffi[Crypto],
+        Ffi[Blake3],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+        Ffi[StdEnv],
+    ] {
+    let args = arguments();
+    let work = argument(in args, 0);
+    let Option::Some(marker) = var_bytes(WRONG_VARIABLE) else {
+        return FAILED;
+    };
+    if work.is_empty() {
+        return FAILED;
+    }
+    let places = Places { work, marker };
+    let mut all = true;
+    let finished = handle Fail[IoError] in {
+        handle Fail[PublishError] in {
+            cases(in places, inout all);
+            true
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if finished && all { 0 } else { FAILED }
+}

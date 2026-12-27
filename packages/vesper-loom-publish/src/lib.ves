@@ -38,6 +38,7 @@ use @vesper/loom-tlog::{
     new_log,
     signed_note,
     tile_path,
+    truncate_log,
 };
 use @vesper/loom-tuf::tuf_percent_encode_role;
 use @vesper/loom-vpkg::{Files, VpkgError, decode, source_id};
@@ -821,11 +822,59 @@ fn release_at(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8
     Option::None
 }
 
+// How much of the registry there is. A change only adds to each of these.
+struct Extent {
+    releases: u64,
+    yanked: u64,
+    files: u64,
+    logged: u64,
+}
+
+fn extent_of(in registry: TestRegistry) -> Extent {
+    Extent {
+        releases: registry.releases.len(),
+        yanked: registry.yanked.len(),
+        files: registry.files.len(),
+        logged: log_size(in registry.log),
+    }
+}
+
+// Drops what a change added since `before`, for one that was refused part way.
+fn rewind(inout registry.{files, log, releases, yanked}: TestRegistry, before: Extent) {
+    while registry.releases.len() > before.releases {
+        let _ = registry.releases.pop();
+    }
+    while registry.yanked.len() > before.yanked {
+        let _ = registry.yanked.pop();
+    }
+    while registry.files.len() > before.files {
+        let _ = registry.files.pop();
+    }
+    truncate_log(inout registry.log, before.logged);
+}
+
 // Withdraws the release `name` at `version` from new resolutions, with a
 // checkpoint cosigned at `time`: its record is logged and indexed again as
 // yanked. The archive stays, for the lockfiles that hold it, and the version
 // stays taken. A refusal leaves the registry as it was.
 pub fn yank(inout registry: TestRegistry, in name: Slice[u8], in version: Slice[u8], time: u64)
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let before = extent_of(in registry);
+    let refused: Option[PublishError] = handle Fail[PublishError] in {
+        yank_into(inout registry, in name, in version, time);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = refused {
+        rewind(inout registry, before);
+        Fail::raise(e);
+    }
+}
+
+fn yank_into(inout registry: TestRegistry, in name: Slice[u8], in version: Slice[u8], time: u64)
     eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let found = release_at(in registry.releases.as_slice(), in name, in version);
     let at = found.unwrap_or(registry.releases.len());
@@ -858,6 +907,27 @@ pub fn yank(inout registry: TestRegistry, in name: Slice[u8], in version: Slice[
 // `interface`, with a checkpoint cosigned at `time`. A refusal leaves the
 // registry as it was.
 pub fn publish(
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in interface: Slice[u8],
+    time: u64,
+) eff [Ffi[Crypto], Ffi[Blake3], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let before = extent_of(in registry);
+    let refused: Option[PublishError] = handle Fail[PublishError] in {
+        publish_into(inout registry, in archive, in interface, time);
+        let none: Option[PublishError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = refused {
+        rewind(inout registry, before);
+        Fail::raise(e);
+    }
+}
+
+fn publish_into(
     inout registry: TestRegistry,
     in archive: Slice[u8],
     in interface: Slice[u8],

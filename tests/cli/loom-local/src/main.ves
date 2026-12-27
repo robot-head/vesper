@@ -16,6 +16,7 @@ use @vesper-std/fs::{
     is_file_path,
     read_path,
     remove_dir_all,
+    remove_file,
     write_path,
     write_stderr,
 };
@@ -139,10 +140,13 @@ const SECOND_VERSION: Str = "\"vers\":\"1.1.0\"";
 // The registry on Cloud KMS keys, its ring, and what the stand-in for `gcloud`
 // reads and writes down.
 const FAKE_GCLOUD_PACKAGE: Str = "/tests/fixtures/fake-gcloud";
+// The registry held in memory that has signatures refused part way.
+const REFUSAL_PACKAGE: Str = "/tests/fixtures/kms-refusal";
+const REFUSAL_WORK: Str = "/kms-refusal";
 const GCLOUD_VARIABLE: Str = "VESPER_GCLOUD";
 const FAKE_LOG_VARIABLE: Str = "VESPER_FAKE_KMS_LOG";
 const FAKE_WRONG_VARIABLE: Str = "VESPER_FAKE_KMS_WRONG";
-const FAKE_WRONG: Str = "1";
+const FAKE_WRONG: Str = "/kms.wrong";
 const KMS_FLAG: Str = "--kms";
 const KMS_RING: Str = "projects/test/locations/global/keyRings/loom";
 const KMS_REGISTRY: Str = "/kms-registry";
@@ -1029,6 +1033,8 @@ struct Kms {
     gcloud: ChunkSeq[u8],
     registry: ChunkSeq[u8],
     log: ChunkSeq[u8],
+    // While the file here is there, the stand-in signs with the wrong key.
+    wrong: ChunkSeq[u8],
 }
 
 // The registry's tool with the stand-in for `gcloud` in its environment, about
@@ -1041,20 +1047,17 @@ fn kms_command(in kms: Kms, in command: Str) -> ProcCommand {
     env_bytes(inout c, in TOOL_CONFINE, in kms.confine.as_slice());
     env_bytes(inout c, in GCLOUD_VARIABLE, in kms.gcloud.as_slice());
     env_bytes(inout c, in FAKE_LOG_VARIABLE, in kms.log.as_slice());
+    env_bytes(inout c, in FAKE_WRONG_VARIABLE, in kms.wrong.as_slice());
     c
 }
 
-// Publishes `package` into the registry on Cloud KMS keys, with the stand-in
-// signing with the wrong key when `wrong`.
-fn kms_publishes(in kms: Kms, in package: Slice[u8], wrong: bool, inout said: ChunkSeq[u8]) -> bool
+// Publishes `package` into the registry on Cloud KMS keys.
+fn kms_publishes(in kms: Kms, in package: Slice[u8], inout said: ChunkSeq[u8]) -> bool
     eff [Ffi[StdProcess], Fail[IoError]] {
     let mut c = kms_command(in kms, in PUBLISH);
     arg_bytes(inout c, in package);
     if kms.confine.is_empty() {
         arg_bytes(inout c, in UNCONFINED_FLAG.as_bytes());
-    }
-    if wrong {
-        env_bytes(inout c, in FAKE_WRONG_VARIABLE, in FAKE_WRONG.as_bytes());
     }
     success(finish(sink c, inout said))
 }
@@ -1088,7 +1091,7 @@ fn kms_cases(
     if !made {
         return;
     }
-    let published = kms_publishes(in kms, in first, false, inout said);
+    let published = kms_publishes(in kms, in first, inout said);
     expect(published, in "KMS: a release", in said.as_slice(), inout all);
     let asked = read_path(in kms.log.as_slice());
     expect(
@@ -1100,7 +1103,7 @@ fn kms_cases(
         in asked.as_slice(),
         inout all,
     );
-    let again = kms_publishes(in kms, in first, false, inout said);
+    let again = kms_publishes(in kms, in first, inout said);
     let after = read_path(in kms.log.as_slice());
     expect(
         !again && holds(in said.as_slice(), in DUPLICATE) && after.len() == asked.len(),
@@ -1108,7 +1111,11 @@ fn kms_cases(
         in after.as_slice(),
         inout all,
     );
-    let wrong = kms_publishes(in kms, in second, true, inout said);
+    write_path(in kms.wrong.as_slice(), in "".as_bytes());
+    let wrong = kms_publishes(in kms, in second, inout said);
+    if let Option::Some(marker) = String::from_utf8(in kms.wrong.as_slice()) {
+        remove_file(in marker.as_str());
+    }
     let records = read_path(in index);
     expect(
         !wrong
@@ -1118,7 +1125,7 @@ fn kms_cases(
         in said.as_slice(),
         inout all,
     );
-    let next = kms_publishes(in kms, in second, false, inout said);
+    let next = kms_publishes(in kms, in second, inout said);
     let records = read_path(in index);
     expect(
         next && line_count(in records.as_slice()) == 2,
@@ -1199,6 +1206,27 @@ fn cases(
     if !built {
         return false;
     }
+    let refusal = under(in work, in "/kms-refusal-program");
+    let built = builds(
+        in compiler,
+        in repository,
+        in REFUSAL_PACKAGE,
+        in libraries,
+        in refusal.as_slice(),
+        inout said,
+    );
+    expect(built, in "the refused-signature program builds", in said.as_slice(), inout all);
+    if !built {
+        return false;
+    }
+    let mut c = command_path(in refusal.as_slice());
+    let refusal_work = under(in work, in REFUSAL_WORK);
+    arg_bytes(inout c, in refusal_work.as_slice());
+    let marker = under(in work, in FAKE_WRONG);
+    env_bytes(inout c, in GCLOUD_VARIABLE, in fake.as_slice());
+    env_bytes(inout c, in FAKE_WRONG_VARIABLE, in marker.as_slice());
+    let kept = success(finish(sink c, inout said));
+    expect(kept, in "KMS: a change refused part way leaves nothing", in said.as_slice(), inout all);
     let first = under(in work, in "/first");
     write_package(in first.as_slice(), in "1.0.0", in FIRST_SOURCE);
     let second = under(in work, in "/second");
@@ -1296,6 +1324,7 @@ fn cases(
         gcloud: fake,
         registry: under(in work, in KMS_REGISTRY),
         log: under(in work, in KMS_LOG),
+        wrong: under(in work, in FAKE_WRONG),
     };
     let kms_index = under(in work, in KMS_INDEX);
     kms_cases(
