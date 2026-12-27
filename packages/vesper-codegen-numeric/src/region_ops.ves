@@ -1,36 +1,30 @@
 use @vesper/cranelift-native::api::{
     Builder,
+    FuncId,
     Module,
     Ty,
     Value,
-    call_conv_default,
     create_stack_slot,
-    declare_function,
-    import_function,
-    ins_call,
     ins_convert,
     ins_iconcat,
     ins_iconst,
+    ins_isplit,
+    ins_load,
     ins_stack_addr,
     ins_store,
     inst_result,
-    linkage_import,
-    linkage_local,
     module_pointer_type,
-    sig_new,
-    sig_param,
-    sig_return,
+    vals1,
+    vals2,
+    vals3,
 };
 use @vesper/cranelift-native::codes::{Cv, TyCode};
-// The `numeric` family's region blocks: `region_enter`, `region_exit` and
-// `region_perform`, emitted through the lent
-// Cranelift builder and module.
-//
-// The caller sends one `REGION` request (`NUM_REGION`) per
-// step, after evaluating the operands and defining the region runtime of
-// an object module (the words are documented below). Every emission makes
-// its Cranelift calls in one fixed order. A 128-bit
-// payload (`isplit`/`iconcat`, which the shim lacks) is never requested.
+use @vesper/place-ir::region_calls::RegionCall;
+use @vesper/place-ir::tiled::{TILED_RT_REGION_CLOSE, TILED_RT_REGION_OPEN, tiled_runtime_name};
+use self::rt::{rt_call1, rt_local, vals4};
+
+// Calls of the region runtime in a native module. The first argument is
+// always the record shared by the block's boxes, checkpoints and sequences.
 
 pub const NUM_REGION: u32 = 10;
 
@@ -46,7 +40,71 @@ pub const SEQ_MAX_ALIGNMENT: i64 = 64;
 pub const SEQ_RESERVE_NAME: Str = "vesper_region_seq_reserve";
 pub const SEQ_EXACT: i64 = 1;
 pub const SEQ_FALLIBLE: i64 = 2;
-const SEQ_RESERVE_ARGS: u32 = 4;
+
+// A declaration and all its call sites must agree on the symbol and
+// word arity. The declaration order also determines later function IDs.
+pub enum RegionFunction: _ {
+    Open = 0,
+    Close = 1,
+    Alloc = 2,
+    AllocLinear = 3,
+    Load = 4,
+    Store = 5,
+    Release = 6,
+    Rekey = 7,
+    Checkpoint = 8,
+    Rewind = 9,
+    Commit = 10,
+    Used = 11,
+    SequenceReserve = 12,
+}
+
+pub const REGION_FUNCTIONS: u32 = 13;
+fn region_function_name(i: u32) -> Str {
+    if i == RegionFunction::Open {
+        tiled_runtime_name(TILED_RT_REGION_OPEN)
+    } else if i == RegionFunction::Close {
+        tiled_runtime_name(TILED_RT_REGION_CLOSE)
+    } else if i == RegionFunction::Alloc {
+        "vesper_region_alloc"
+    } else if i == RegionFunction::AllocLinear {
+        "vesper_region_alloc_linear"
+    } else if i == RegionFunction::Load {
+        "vesper_region_load"
+    } else if i == RegionFunction::Store {
+        "vesper_region_store"
+    } else if i == RegionFunction::Release {
+        "vesper_region_release"
+    } else if i == RegionFunction::Rekey {
+        "vesper_region_rekey"
+    } else if i == RegionFunction::Checkpoint {
+        "vesper_region_checkpoint"
+    } else if i == RegionFunction::Rewind {
+        "vesper_region_rewind"
+    } else if i == RegionFunction::Commit {
+        "vesper_region_commit"
+    } else if i == RegionFunction::SequenceReserve {
+        SEQ_RESERVE_NAME
+    } else {
+        "vesper_region_used"
+    }
+}
+
+pub fn region_function_params(i: u32) -> u32 {
+    if i == RegionFunction::Open
+        || i == RegionFunction::Close
+        || i == RegionFunction::Checkpoint
+        || i == RegionFunction::Used
+    {
+        1
+    } else if i == RegionFunction::Load {
+        3
+    } else if i == RegionFunction::Store || i == RegionFunction::SequenceReserve {
+        4
+    } else {
+        2
+    }
+}
 
 // The caller supplies the checked target layout. Refuse an invalid
 // layout before allocating a stack slot or changing the builder.
@@ -84,30 +142,13 @@ pub fn region_sequence_reserve(
 ) -> Value {
     let flags = (if exact { SEQ_EXACT } else { 0 }) | (if fallible { SEQ_FALLIBLE } else { 0 });
     let policy = ins_iconst(inout builder, rty(TyCode::I64), flags);
-    let args = r_args(record, desc, additional, policy, SEQ_RESERVE_ARGS);
-    r_call(inout builder, inout module, false, in SEQ_RESERVE_NAME, in args.as_slice())
+    let args = vals4(record, desc, additional, policy);
+    r_call(inout builder, inout module, RegionFunction::SequenceReserve, in args.as_slice())
 }
 
-// `numeric::REGION_*`.
-const RK_OPEN: u64 = 1;
-const RK_CLOSE: u64 = 2;
-const RK_BOX: u64 = 3;
-const RK_GET: u64 = 4;
-const RK_TAKE: u64 = 5;
-const RK_SET: u64 = 6;
-const RK_CHECKPOINT: u64 = 7;
-const RK_REWIND: u64 = 8;
-const RK_COMMIT: u64 = 9;
-const RK_USED: u64 = 10;
-
-// The request's first words: the kind, then 1 in a JIT module.
-const RW_KIND: u64 = 0;
-const RW_JIT: u64 = 1;
-const RW_FIRST: u64 = 2;
-
-// The shim's type codes.
-// `MemFlags::new()`; convert ops `uextend`, `ireduce`, `bitcast`.
 const RF_PLAIN: u32 = 0;
+const WORD_SHIFT: u32 = 3;
+const WORD_BYTES: u64 = 8;
 
 fn rty(code: u32) -> Ty {
     Ty { code }
@@ -117,75 +158,43 @@ fn r_iconst(inout builder.{raw}: Builder, value: u64) -> Value {
     ins_iconst(inout builder, rty(TyCode::I64), wrapping_i64(value))
 }
 
-// The operand words of each kind after `[kind, jit]`.
-fn r_operands(kind: u64) -> u64 {
-    if kind == RK_OPEN || kind == RK_CLOSE || kind == RK_CHECKPOINT || kind == RK_USED {
-        1
-    } else if kind == RK_REWIND || kind == RK_COMMIT {
-        2
-    } else if kind == RK_SET {
-        6
-    } else {
-        5
-    }
+pub fn region_function(inout module.{config.cc, raw}: Module, which: u32) -> FuncId {
+    rt_local(
+        inout module,
+        in region_function_name(which).as_bytes(),
+        region_function_params(which),
+        true,
+    )
 }
 
-// Whether `call` is a `REGION` request this file emits.
-
-// `region_call`: declare `name` with one `i64` per argument and an `i64`
-// result (imported in a JIT module, local otherwise), and call it.
 fn r_call(
     inout builder.{raw}: Builder,
     inout module: Module,
-    jit: bool,
-    in name: Str,
+    which: u32,
     in args: Slice[u32],
 ) -> Value {
-    let sig = sig_new(inout module, call_conv_default());
-    for _ in 0..args.len() {
-        sig_param(inout module, sig, rty(TyCode::I64));
-    }
-    sig_return(inout module, sig, rty(TyCode::I64));
-    let linkage = if jit {
-        linkage_import()
-    } else {
-        linkage_local()
-    };
-    let func_id = declare_function(inout module, in name.as_bytes(), linkage, sig);
-    let func_ref = module.import_function(inout builder, func_id);
-    ins_call(inout builder, func_ref, in args);
-    inst_result(inout builder, 0)
-}
-
-fn r_args(first: Value, second: Value, third: Value, fourth: Value, count: u32) -> ChunkSeq[u32] {
-    let mut values = ChunkSeq::with_capacity[u32](4);
-    values.push(first.id);
-    if count > 1 {
-        values.push(second.id);
-    }
-    if count > 2 {
-        values.push(third.id);
-    }
-    if count > 3 {
-        values.push(fourth.id);
-    }
-    values
+    let id = region_function(inout module, which);
+    rt_call1(inout builder, in module, id, in args)
 }
 
 // `alloc`: a zeroed stack slot of `max(size, 8)` bytes.
 fn r_alloc(inout builder.{raw}: Builder, in module: Module, size: u32) -> Value {
-    let bytes = if size < 8 { 8 } else { size };
-    let slot = create_stack_slot(inout builder, bytes, 3);
+    let bytes = wrapping_u32(r_words_of(widen_u64(size)) *% WORD_BYTES);
+    let slot = create_stack_slot(inout builder, bytes, WORD_SHIFT);
     let ptr = ins_stack_addr(inout builder, module_pointer_type(in module), slot, 0);
-    for i in 0..(widen_u64(bytes) >> 3) {
-        let zero = ins_iconst(inout builder, rty(TyCode::I64), 0);
-        ins_store(inout builder, RF_PLAIN, zero, ptr, wrapping_i32((i *% 8)));
+    for i in 0..r_words_of(widen_u64(bytes)) {
+        let zero = r_iconst(inout builder, 0);
+        ins_store(inout builder, RF_PLAIN, zero, ptr, wrapping_i32(i *% WORD_BYTES));
     }
     ptr
 }
 
 fn r_words_of(size: u64) -> u64 {
-    ((size +% 7)) >> 3
+    if size == 0 {
+        1
+    } else {
+        ((size -% 1) >> WORD_SHIFT) +% 1
+    }
 }
 
 // `region_load_payload`: the payload `handle`, a scalar of shim type `ty_code`
@@ -193,7 +202,6 @@ fn r_words_of(size: u64) -> u64 {
 fn r_load_payload(
     inout builder.{raw}: Builder,
     inout module: Module,
-    jit: bool,
     id: Value,
     handle: Value,
     size: u64,
@@ -204,37 +212,24 @@ fn r_load_payload(
         let ptr = r_alloc(inout builder, in module, wrapping_u32(size));
         for i in 0..r_words_of(size) {
             let index = r_iconst(inout builder, i);
-            let args = r_args(id, handle, index, index, 3);
+            let args = vals3(id, handle, index);
             let word = r_call(
                 inout builder,
                 inout module,
-                jit,
-                in "vesper_region_load",
+                RegionFunction::Load,
                 in args.as_slice(),
             );
-            ins_store(inout builder, RF_PLAIN, word, ptr, wrapping_i32((i *% 8)));
+            ins_store(inout builder, RF_PLAIN, word, ptr, wrapping_i32(i *% WORD_BYTES));
         }
         return ptr;
     }
     let index = r_iconst(inout builder, 0);
-    let args = r_args(id, handle, index, index, 3);
-    let word = r_call(
-        inout builder,
-        inout module,
-        jit,
-        in "vesper_region_load",
-        in args.as_slice(),
-    );
+    let args = vals3(id, handle, index);
+    let word = r_call(inout builder, inout module, RegionFunction::Load, in args.as_slice());
     if ty_code == TyCode::I128 {
         let index1 = r_iconst(inout builder, 1);
-        let args1 = r_args(id, handle, index1, index1, 3);
-        let high = r_call(
-            inout builder,
-            inout module,
-            jit,
-            in "vesper_region_load",
-            in args1.as_slice(),
-        );
+        let args1 = vals3(id, handle, index1);
+        let high = r_call(inout builder, inout module, RegionFunction::Load, in args1.as_slice());
         return ins_iconcat(inout builder, word, high);
     }
     if ty_code == TyCode::F64 {
@@ -249,4 +244,113 @@ fn r_load_payload(
     }
 }
 
-// One `REGION` request; the result value.
+// Scalars already carry their bits in a word. Products are snapshots,
+// copied word by word to the slot. A wide integer has two register halves.
+fn r_store_payload(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    record: Value,
+    handle: Value,
+    value: Value,
+    size: u64,
+    aggregate: bool,
+    ty_code: u32,
+) {
+    let mut low = value;
+    let mut high = value;
+    if ty_code == TyCode::I128 {
+        low = ins_isplit(inout builder, value);
+        high = inst_result(inout builder, 1);
+    }
+    for i in 0..r_words_of(size) {
+        let word = if aggregate {
+            let offset = wrapping_i32(i *% WORD_BYTES);
+            ins_load(inout builder, rty(TyCode::I64), RF_PLAIN, value, offset)
+        } else if i == 0 {
+            low
+        } else {
+            high
+        };
+        let index = r_iconst(inout builder, i);
+        let args = vals4(record, handle, index, word);
+        let _ = r_call(inout builder, inout module, RegionFunction::Store, in args.as_slice());
+    }
+}
+
+// The record is an explicit operand, including when a call borrows an
+// enclosing region. Release after the load so a take returns a snapshot.
+pub fn region_emit_call(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    operation: u32,
+    record: Value,
+    first: Value,
+    second: Value,
+    size: u64,
+    aggregate: bool,
+    ty_code: u32,
+) -> Value {
+    if operation == RegionCall::Mark || operation == RegionCall::Usage {
+        let args = vals1(record);
+        let which = if operation == RegionCall::Mark {
+            RegionFunction::Checkpoint
+        } else {
+            RegionFunction::Used
+        };
+        return r_call(inout builder, inout module, which, in args.as_slice());
+    }
+    if operation == RegionCall::Allocate || operation == RegionCall::AllocateLinear {
+        let bytes = r_iconst(inout builder, size);
+        let args = vals2(record, bytes);
+        let which = if operation == RegionCall::AllocateLinear {
+            RegionFunction::AllocLinear
+        } else {
+            RegionFunction::Alloc
+        };
+        let handle = r_call(inout builder, inout module, which, in args.as_slice());
+        r_store_payload(
+            inout builder,
+            inout module,
+            record,
+            handle,
+            first,
+            size,
+            aggregate,
+            ty_code,
+        );
+        return handle;
+    }
+    if operation == RegionCall::WriteSlot {
+        r_store_payload(
+            inout builder,
+            inout module,
+            record,
+            first,
+            second,
+            size,
+            aggregate,
+            ty_code,
+        );
+        return r_iconst(inout builder, 0);
+    }
+    let args = vals2(record, first);
+    if operation == RegionCall::Restore {
+        return r_call(inout builder, inout module, RegionFunction::Rewind, in args.as_slice());
+    }
+    if operation == RegionCall::Forget {
+        return r_call(inout builder, inout module, RegionFunction::Commit, in args.as_slice());
+    }
+    let value = r_load_payload(
+        inout builder,
+        inout module,
+        record,
+        first,
+        size,
+        aggregate,
+        ty_code,
+    );
+    if operation == RegionCall::TakeSlot {
+        let _ = r_call(inout builder, inout module, RegionFunction::Release, in args.as_slice());
+    }
+    value
+}

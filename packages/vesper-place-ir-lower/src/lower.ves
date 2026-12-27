@@ -31,6 +31,8 @@ use @vesper/check-data::names::{
     SCOPE_FORK_END,
     SCOPE_FORK_MID,
     SEQUENCE_IS_EMPTY,
+    function_region_name,
+    region_identity_lookup,
 };
 use @vesper/check-data::types::{
     EffNode,
@@ -495,12 +497,13 @@ pub copy struct Tail {
     header: u64,
 }
 
-// A `region` block a native build lowers in its own function, so each box is
-// a stack slot: the block's label, the loops open around it, the boxes
-// lowered into it, and the runtime region record a `TiledSeq` of the block
-// allocates from, or NONE32.
+// A native block has one record for all its allocations. A block of
+// statically bounded word slots can use static frame addresses instead
+// (record == NONE32). A dereference names the box's original identity,
+// even inside a block that shadows the written label.
 pub copy struct WordRegion {
     label: u32,
+    identity: u32,
     loops: u64,
     boxes: u64,
     record: u32,
@@ -1820,6 +1823,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
             if capability != 0 {
                 let name = intern(inout l.ctx, "Region::get");
                 let mut args = ChunkSeq::new[Arg]();
+                region_argument(in l, capability, inout args);
                 args.push(argument(inout l, ex.b, TyPass::In, 0, 0));
                 let ops_start = l.operands.len();
                 put(inout l, w(name), Tag::Name);
@@ -4601,7 +4605,10 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
         } else if base.kind == X_NAME && cap_of(in l, n32(base.a)) != NONE32 {
             capability = n32(base.a) +% 1;
             let eff = cap_of(in l, n32(base.a));
-            if l.native_word_regions && is_region_box(in l, eff, method) {
+            if l.native_word_regions
+                && is_region_box(in l, eff, method)
+                && region_record(in l, capability) == NONE32
+            {
                 note_word_box(inout l, capability);
             }
             let mut eff_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -4719,6 +4726,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
     let param_start = wrapping_shr_u64(param_range, 32);
     let param_count = param_range & LOW32;
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    region_argument(in l, capability, inout args);
     let mut i: u64 = 0;
     if receiver != NONE64 {
         let arg = param_argument(inout l, receiver, param_start, param_count, 0);
@@ -4735,6 +4743,9 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
         );
         args.push(arg);
         i = inc(i);
+    }
+    if l.native_word_regions && capability == 0 {
+        pass_region_records(inout l, name, inout args);
     }
     let ops_start = l.operands.len();
     put(inout l, w(name), Tag::Name);
@@ -9519,11 +9530,13 @@ fn lower_word_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     // A tail call that jumps back would reuse the slots of a live box.
     l.tail = Tail { name: NONE32, header: 0 };
     let depth = l.word_regions.len();
-    let record = open_tiled_region(inout l, ex, h.label, marker);
-    l.word_regions.push(WordRegion { label: h.label, loops: l.loops.len(), boxes: 0, record });
+    let record = open_runtime_region(inout l, ex, h.label, marker);
+    let identity = region_identity_lookup(in l.ctx.names, ex.s0) +% 1;
+    l.word_regions
+        .push(WordRegion { label: h.label, identity, loops: l.loops.len(), boxes: 0, record });
     let value = expr(inout l, h.body);
     if record != NONE32 {
-        close_tiled_region(inout l, ex, record);
+        close_runtime_region(inout l, ex, record);
     }
     let boxes = match l.word_regions.try_get(depth) {
         Option::Some(row) => row.boxes,
@@ -9543,50 +9556,92 @@ fn lower_word_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     value
 }
 
-// Whether a `TiledSeq::with_region` call inside `block` names its region,
-// `label`.
-fn holds_tiled_sequence(in l: L, block: Ex, label: u32) -> bool {
+// Static word slots suffice only if every possible path fits, no site
+// can run twice, and no operation can observe the cursor or invalidate a
+// handle. Tiled rows must share the same cursor as the block's boxes.
+fn needs_region_record(in l: L, block: Ex, label: u32, capacity: u64) -> bool {
     // NONE32 when the program spells no such call, which no callee matches.
     let wanted = l.ctx.names.lookup(in WITH_REGION_CALL.as_bytes());
+    let mut boxes: u64 = 0;
+    let mut repeated = false;
     for i in 0..l.ast.exs.len() {
         let call = l.ast.ex(i);
-        if call.kind != X_CALL || call.n == 0 || call.s0 < block.s0 || call.s1 > block.s1 {
+        if call.s0 < block.s0 || call.s1 > block.s1 {
+            continue;
+        }
+        if call.kind == X_LOOP || call.kind == X_FOR {
+            repeated = true;
+        }
+        if call.kind != X_CALL {
             continue;
         }
         let callee = l.ast.ex(call.a);
-        let region = l.ast.ex(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)));
-        if callee.kind == X_NAME
-            && n32(callee.a) == wanted
-            && region.kind == X_NAME
-            && inc(region.a) == w(label)
+        if callee.kind == X_NAME && lends_region(in l, n32(callee.a), label) {
+            return true;
+        }
+        if callee.kind == X_NAME && n32(callee.a) == wanted && call.n != 0 {
+            let region = l.ast.ex(call_argument(in l, call, 0));
+            if region.kind == X_NAME && inc(region.a) == w(label) {
+                return true;
+            }
+        }
+        if callee.kind != X_FIELD {
+            continue;
+        }
+        let receiver = l.ast.ex(callee.a);
+        if receiver.kind != X_NAME || inc(receiver.a) != w(label) {
+            continue;
+        }
+        let method = n32(callee.b);
+        if l.ctx.names.spells(method, in REGION_BOX_METHOD.as_bytes()) && call.n == 1 {
+            let ty = span_type(in l, call.s0, call.s1);
+            let inner = l.ctx.types.node(l.ctx.types.arg(ty, 1));
+            if inner.kind != TyKind::Named
+                || inner.n != 0
+                || !l.ctx.world.k.is_scalar(inner.name)
+                || l.ctx.world.k.is_wide(inner.name)
+            {
+                return true;
+            }
+            boxes = inc(boxes);
+        } else if !l.ctx.names.spells(method, in "get".as_bytes())
+            && !l.ctx.names.spells(method, in "set".as_bytes())
         {
             return true;
         }
     }
-    false
+    (repeated && boxes != 0) || boxes > capacity / SCALAR_REGION_WORD_BYTES
 }
 
-// The record of a runtime region of the block's capacity, for a native block
-// that holds a region-backed `TiledSeq`, else NONE32. A block is left only
-// past its end (`E0213`), where the region closes.
-fn open_tiled_region(inout l: L, ex: Ex, label: u32, marker: u32) -> u32 {
-    if !l.native_tiled || !holds_tiled_sequence(in l, ex, label) {
-        return NONE32;
-    }
+// A block is left only past its end (E0213), where the region closes.
+fn open_runtime_region(inout l: L, ex: Ex, label: u32, marker: u32) -> u32 {
     let capacity = match verification_region_capacity(in l.ctx.names, marker) {
         Option::Some(found) => found,
         Option::None => return NONE32,
     };
+    if !needs_region_record(in l, ex, label, capacity) {
+        return NONE32;
+    }
     let bytes = tiled_word(inout l, ex, capacity);
     let values = tiled_operands(inout l, bytes);
     let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
     tiled_runtime(inout l, ex, TILED_RT_REGION_OPEN, sink values, u64_ty)
 }
 
-fn close_tiled_region(inout l: L, ex: Ex, record: u32) {
+fn close_runtime_region(inout l: L, ex: Ex, record: u32) {
     let values = tiled_operands(inout l, record);
     let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
     let _closed = tiled_runtime(inout l, ex, TILED_RT_REGION_CLOSE, sink values, u64_ty);
+}
+
+// A private first operand used only by the runtime-backed operations.
+fn region_argument(in l: L, capability: u32, inout args: ChunkSeq[Arg]) {
+    if l.native_word_regions && capability != 0 {
+        let record = region_record(in l, capability);
+        if record != NONE32 {
+            args.push(Arg { pass: TyPass::In, value: record, root: 0, path: 0 });
+        }
+    }
 }
 
 // The region record of the enclosing block `region_cap` names, or NONE32.
@@ -9595,7 +9650,7 @@ fn region_record(in l: L, region_cap: u32) -> u32 {
     while at != 0 {
         at = at -% 1;
         match l.word_regions.try_get(at) {
-            Option::Some(row) => if row.label == region_cap {
+            Option::Some(row) => if row.label == region_cap || row.identity == region_cap {
                 return row.record;
             },
             Option::None => {},
@@ -9604,11 +9659,95 @@ fn region_record(in l: L, region_cap: u32) -> u32 {
     NONE32
 }
 
-// A native build has no value for a region, so a function that only carries
-// regions, naming none of their capabilities in its body, is compiled without
-// its `Region` effects. A function that does name one keeps them, and the
-// code generator refuses its calls. Runs after the effect rows are
-// normalized.
+// The instantiated labels select records, not source-order arguments.
+// Every specialization uses the same order for the private parameter
+// suffix and the actual operands. A borrowed record is never closed here.
+fn record_label(in l: L, f: FnR, index: u64) -> u32 {
+    l.ast.cap(f.cap_start +% index *% CAPABILITY_WORDS) +% 1
+}
+
+fn lends_region(in l: L, name: u32, label: u32) -> bool {
+    let index = l.ast.fn_index(name);
+    if index == NONE64 {
+        return false;
+    }
+    let f = l.ast.function(index);
+    if carries_regions_only(in l, f) {
+        for i in 0..f.cap_count {
+            if record_label(in l, f, i) == label {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn pass_region_records(inout l: L, name: u32, inout args: ChunkSeq[Arg]) {
+    let index = l.ast.fn_index(name);
+    if index == NONE64 {
+        return;
+    }
+    let f = l.ast.function(index);
+    if !carries_regions_only(in l, f) {
+        return;
+    }
+    for i in 0..f.cap_count {
+        let record = region_record(in l, record_label(in l, f, i));
+        if record == NONE32 {
+            l.skip = true;
+            return;
+        }
+        args.push(Arg { pass: TyPass::In, value: record, root: 0, path: 0 });
+    }
+}
+
+// Extend only the native signatures, after type and ownership checks.
+// The synthetic names are also the identities of the region types in
+// the function body, including dereferences of its RegionBox arguments.
+fn prepare_region_parameters(inout l: L) {
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        if !carries_regions_only(in l, f) {
+            continue;
+        }
+        let start = l.ast.pms.len();
+        for j in 0..f.param_count {
+            let param = l.ast.param(f.param_start +% j);
+            l.ast.pms.push(param);
+        }
+        let ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+        let at = l.ast.ex(f.body).s0;
+        for j in 0..f.cap_count {
+            let name = function_region_name(inout l.ctx.names, f.name, j);
+            l.ast.pms.push(Pm {
+                name,
+                pass: TyPass::In,
+                proj_start: 0,
+                proj_count: 0,
+                ty,
+                s0: at,
+                s1: at,
+            });
+        }
+        let _ = l.ast.fns.try_set(
+            i,
+            FnR { param_start: start, param_count: f.param_count +% f.cap_count, ..f },
+        );
+    }
+}
+
+fn borrow_region_records(inout l: L, f: FnR) {
+    for i in 0..f.cap_count {
+        let label = record_label(in l, f, i);
+        let param = l.ast.param(f.param_start +% f.param_count -% f.cap_count +% i);
+        let record = read(inout l, param.name, 0, TyPass::In, 0, 0, param.s0, param.s0);
+        l.word_regions
+            .push(WordRegion { label, identity: param.name +% 1, loops: 0, boxes: 0, record });
+    }
+}
+
+// The explicit records account for every effect of a closed Region-only
+// row. Erase that row once the native body and all call sites are lowered.
 pub fn erase_carried_regions(inout l: L) {
     if !l.native_word_regions {
         return;
@@ -9629,8 +9768,7 @@ pub fn erase_carried_regions(inout l: L) {
     }
 }
 
-// Whether `f` declares only `Region` effects, each with a capability that its
-// body does not name.
+// Whether `f` declares only labelled `Region` effects.
 fn carries_regions_only(in l: L, f: FnR) -> bool {
     if f.cap_count == 0 || !f.has_body {
         return false;
@@ -9643,18 +9781,6 @@ fn carries_regions_only(in l: L, f: FnR) -> bool {
         let effect = l.ctx.types.effect_at(add(w(row.a), i));
         if !l.ctx.names.spells(effect.name, in REGION_EFFECT.as_bytes()) {
             return false;
-        }
-    }
-    let body = l.ast.ex(f.body);
-    for i in 0..l.ast.exs.len() {
-        let e = l.ast.ex(i);
-        if e.kind != X_NAME || e.s0 < body.s0 || e.s1 > body.s1 {
-            continue;
-        }
-        for c in 0..f.cap_count {
-            if n32(e.a) == l.ast.cap(f.cap_start +% (c *% CAPABILITY_WORDS)) {
-                return false;
-            }
         }
     }
     true
@@ -9678,6 +9804,7 @@ fn note_word_box(inout l.{loops, skip, word_regions}: L, label: u32) {
                 }
                 let counted = WordRegion {
                     label,
+                    identity: row.identity,
                     loops: row.loops,
                     boxes: inc(row.boxes),
                     record: row.record,
@@ -9855,6 +9982,9 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         l.cap_labels.push(label);
     }
     let entry_block = new_block(inout l);
+    if l.native_word_regions && carries_regions_only(in l, func) {
+        borrow_region_records(inout l, func);
+    }
     l.tail = Tail { name: NONE32, header: 0 };
     if !l.keep_self_calls && loops_on_self(in l, func.name) {
         open_tail_loop(inout l, func.name, l.ast.ex(func.body));
@@ -10340,6 +10470,9 @@ pub fn lower_all(inout l: L) {
     expand_pattern_rests(inout l);
     distribute_handler_clauses(inout l.ast, inout l.ctx.names);
     copy_field_captures(inout l);
+    if l.native_word_regions {
+        prepare_region_parameters(inout l);
+    }
     let _ = lower_range(inout l, 0, NONE64);
 }
 

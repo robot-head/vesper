@@ -69,6 +69,94 @@ fn region_per_iteration(rounds: u64) -> u64 {
     total
 }
 
+// The generator in main keeps this on the module backend. Every box
+// below shares its caller's record across a call or a loop back edge.
+fn put[r: Region](value: u64) -> RegionBox[r, u64] {
+    r.box(value)
+}
+
+fn transfer[source: Region, target: Region](
+    in cell: RegionBox[source, u64],
+) -> RegionBox[target, u64] {
+    put[target: Region](source.get(cell) +% 1)
+}
+
+fn two_records() -> u64 {
+    region a(8) {
+        let p = put[a: Region](25);
+        region b(8) {
+            let q = transfer[a: Region, b: Region](in p);
+            * q +% b.used() +% a.used()
+        }
+    }
+}
+
+fn read[r: Region](in cell: RegionBox[r, u64]) -> u64 {
+    * cell
+}
+
+fn shadow() -> u64 {
+    region r(8) {
+        let outer = r.box(1u64);
+        region r(8) {
+            let inner = r.box(41u64);
+            * outer +% read[r: Region](in inner)
+        }
+    }
+}
+
+copy struct Pair {
+    left: u64,
+    right: u64,
+}
+
+fn snapshots() -> u64 {
+    region rows(32) {
+        let cell = rows.box(Pair { left: 1, right: 2 });
+        let before = rows.get(cell);
+        rows.set(cell, Pair { left: 8, right: 4 });
+        let after = * cell;
+        before.left +% before.right +% after.left +% after.right +% rows.used()
+    }
+}
+
+fn nested_marks() -> u64 {
+    region r(24) {
+        let total = r.box(0u64);
+        for i in 0..16 {
+            let outer = r.checkpoint();
+            let one = r.box(i);
+            let inner = r.checkpoint();
+            let two = r.box(r.get(one));
+            r.commit(sink inner);
+            r.set(total, r.get(total) +% r.get(two));
+            r.rewind(sink outer);
+        }
+        r.get(total) +% r.used()
+    }
+}
+
+linear struct Ticket {
+    number: u64,
+}
+
+fn issue[r: Region](sink ticket: Ticket) -> RegionBox[r, Ticket] {
+    r.box(sink ticket)
+}
+
+// Each take has to reclaim the tip, or only the first ticket fits.
+fn tickets() -> u64 {
+    region r(8) {
+        let mut sum: u64 = 0;
+        for i in 0..16 {
+            let cell = issue[r: Region](Ticket { number: i });
+            let Ticket { number } = r.take(sink cell);
+            sum = sum +% number;
+        }
+        sum +% r.used()
+    }
+}
+
 gen fn counting(upto: u64) -> u64 {
     let mut i: u64 = 0;
     while i < upto {
@@ -100,6 +188,21 @@ pub fn main() -> u64 {
     }
     if region_per_iteration(100) != 4950 {
         return 5;
+    }
+    if two_records() != 42 {
+        return 8;
+    }
+    if shadow() != 42 {
+        return 9;
+    }
+    if snapshots() != 31 {
+        return 10;
+    }
+    if nested_marks() != 128 {
+        return 11;
+    }
+    if tickets() != 120 {
+        return 12;
     }
     let cell: AtomicBox[u64] = AtomicBox::new(Box::new(summed()));
     match cell.take(MemoryOrder::SeqCst) {

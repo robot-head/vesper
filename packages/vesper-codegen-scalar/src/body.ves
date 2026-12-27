@@ -41,6 +41,7 @@ use @vesper/check-data::names::{Names, OUT_STORAGE, SHARED_NAME};
 use @vesper/check-data::types::{
     FAIL_NAME,
     TyKind,
+    TyMode,
     TyPass,
     Types,
     Vars,
@@ -52,7 +53,7 @@ use @vesper/check-data::types::{
     vars_new,
 };
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{World, narrow_element_bytes, vector_words};
+use @vesper/check-data::world::{World, bounds_new, mode_of, narrow_element_bytes, vector_words};
 use @vesper/check-layout::{FN_FIELD_WORDS, L_ENUM, L_NICHE, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
@@ -77,6 +78,12 @@ use @vesper/place-ir::box_slots::{
     box_credit,
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, RANGE_BODY_WORDS, Tag, Term};
+use @vesper/place-ir::region_calls::{
+    INST_REGION_RUNTIME,
+    RegionCall,
+    region_arity,
+    region_call_kind,
+};
 use @vesper/place-ir::tiled::{
     NODE_TILED,
     TILED_RT_NAMES,
@@ -1053,9 +1060,6 @@ pub const INST_REGION_STORE: u64 = 172;
 // A call of the `TiledSeq` runtime: `extra` holds the `TILED_RT_*` and the
 // result's lane.
 pub const INST_TILED: u64 = 177;
-const REGION_BOX_CALL: Str = "Region::box";
-const REGION_GET_CALL: Str = "Region::get";
-const REGION_SET_CALL: Str = "Region::set";
 const SHARED_VARIANT: Str = "Shared::Shared";
 // An arm's `Bind` of a fused `try_get` that is an element view (§13,
 // `seq_bind_view` of an eight-byte element): `Some(x)` loads the element
@@ -2069,8 +2073,8 @@ impl Gen {
         if n.kind == TyKind::Named && n.name == k.tiled_seq {
             return LANE_I64;
         }
-        // A `RegionBox` is the address of its slot (`INST_REGION_BOX`).
-        if n.kind == TyKind::Named && n.name == k.region_box {
+        // The word is a frame address or a checked handle in a region record.
+        if n.kind == TyKind::Named && (n.name == k.region_box || n.name == k.watermark) {
             return LANE_I64;
         }
         // A slice is its view `{handle, start, len}` (#2653).
@@ -2520,15 +2524,116 @@ impl Gen {
         if self.program.op(add(inc(after), ntypes)) == 0 || self.body_function(callee) != NONE64 {
             return 0;
         }
-        if self.ctx.names.spells(callee, in REGION_BOX_CALL.as_bytes()) {
+        let operation = region_call_kind(in self.ctx.names, callee);
+        if operation != RegionCall::NotRegion && nargs == inc(region_arity(operation)) {
+            INST_REGION_RUNTIME
+        } else if operation == RegionCall::Allocate {
             INST_REGION_BOX
-        } else if self.ctx.names.spells(callee, in REGION_GET_CALL.as_bytes()) {
+        } else if operation == RegionCall::ReadSlot {
             INST_REGION_LOAD
-        } else if self.ctx.names.spells(callee, in REGION_SET_CALL.as_bytes()) {
+        } else if operation == RegionCall::WriteSlot {
             INST_REGION_STORE
         } else {
             0
         }
+    }
+
+    // Runtime operations carry the record before the source arguments.
+    // A product with no external storage can transfer its words directly.
+    // Other owning payloads need the region drop chain.
+    fn body_runtime_region(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let callee = n32(self.program.op(i.a));
+        let operation = region_call_kind(in self.ctx.names, callee);
+        let nargs = self.program.op(inc(i.a));
+        for m in 0..nargs {
+            let at = add(add(i.a, CALL_ARGS), m *% CALL_ARG_WORDS);
+            if !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+        }
+        if operation == RegionCall::Mark
+            || operation == RegionCall::Usage
+            || operation == RegionCall::Restore
+            || operation == RegionCall::Forget
+        {
+            extra.push(widen_u64(operation));
+            extra.push(LANE_I64);
+            extra.push(0);
+            extra.push(0);
+            return true;
+        }
+        let holder = if operation == RegionCall::Allocate {
+            i.ty
+        } else {
+            n32(u64_at(in h.vty, u64_at(in ops, 1)))
+        };
+        let boxed = default_type(inout self.ctx.types, holder);
+        let k = self.ctx.world.k;
+        let node = self.ctx.types.node(boxed);
+        if node.kind != TyKind::Named
+            || node.name != k.region_box
+            || self.ctx.types.arity(boxed) != 2
+        {
+            return false;
+        }
+        let inner = default_type(inout self.ctx.types, self.ctx.types.arg(boxed, 1));
+        if operation == RegionCall::Allocate || operation == RegionCall::WriteSlot {
+            let value = u64_at(in ops, nargs -% 1);
+            if default_type(inout self.ctx.types, n32(u64_at(in h.vty, value))) != inner {
+                return false;
+            }
+        }
+        let lane = self.body_lane(inner);
+        let mut size = WORD_BYTES;
+        let mut call = operation;
+        if lane == LANE_PRODUCT {
+            let bounds = bounds_new();
+            let mode = mode_of(
+                in self.ctx.types,
+                in self.ctx.names,
+                in self.ctx.world,
+                inner,
+                in bounds,
+            );
+            if mode != TyMode::Copy
+                && (self.body_owns_memory(inner)
+                    || (operation != RegionCall::Allocate && operation != RegionCall::TakeSlot))
+            {
+                return false;
+            }
+            if operation == RegionCall::Allocate && mode == TyMode::Linear {
+                call = RegionCall::AllocateLinear;
+            }
+            size = self.body_product_size(inner);
+            if size == 0 || size % WORD_BYTES != 0 {
+                return false;
+            }
+        } else {
+            let payload = self.ctx.types.node(inner);
+            if payload.kind != TyKind::Named
+                || payload.n != 0
+                || !k.is_scalar(payload.name)
+                || payload.name == k.never
+                || payload.name == k.unit
+                || lane == 0
+            {
+                return false;
+            }
+            if lane == LANE_I128 {
+                size = WORD_BYTES *% 2;
+            }
+        }
+        extra.push(widen_u64(call));
+        extra.push(lane);
+        extra.push(size);
+        extra.push(self.body_kind(inner));
+        true
     }
 
     // A region operation `kind` on a box of one word-sized scalar. `ops` holds
@@ -2542,6 +2647,9 @@ impl Gen {
         inout extra: ChunkSeq[u64],
     ) -> bool {
         let nargs = self.program.op(inc(i.a));
+        if kind == INST_REGION_RUNTIME {
+            return self.body_runtime_region(in h, i, inout ops, inout extra);
+        }
         let wanted: u64 = if kind == INST_REGION_STORE { 2 } else { 1 };
         // A tail-modulo-cons loop would reuse the slot of a live box.
         if nargs != wanted || !self.tmc.is_empty() {
@@ -3129,7 +3237,9 @@ impl Gen {
         if n.kind == TyKind::Fn {
             return self.fn_lane;
         }
-        if n.kind == TyKind::Named && n.name == self.ctx.world.k.region_box {
+        if n.kind == TyKind::Named
+            && (n.name == self.ctx.world.k.region_box || n.name == self.ctx.world.k.watermark)
+        {
             return true;
         }
         if n.kind == TyKind::Named && n.name == self.ctx.world.k.tiled_seq {
@@ -9335,13 +9445,13 @@ impl Gen {
                 return false;
             }
         }
-        // A product is only built (INST_DATA) and returned: any other
-        // instruction that makes or reads one is left to the walk.
-        // A sequence operation reads its view and may make one
-        // (`body_seq`).
+        // Accept products only when the instruction handles their address.
+        // A checked region call copies the payload into or out of its slot,
+        // just as a sequence operation can read and return a view.
         if kind != INST_DATA
             && kind != INST_PINNED_DATA
             && kind != INST_BOX_NEW
+            && kind != INST_REGION_RUNTIME
             && kind != INST_DYN_BOX_NEW
             && kind != INST_PROJECT_COPY
             && kind != INST_HOLE
