@@ -128,6 +128,10 @@ struct Source {
     module: bool,
     terms: u64,
     atomic: bool,
+    omit: u64,
+    defaults: ChunkSeq[u8],
+    default_ends: ChunkSeq[u64],
+    used_default: bool,
     loan: Option[u64],
     fixed: ChunkSeq[ChunkSeq[u8]],
 }
@@ -139,6 +143,10 @@ fn source(module: bool) -> Source {
         module,
         terms: 0,
         atomic: false,
+        omit: TYPE_BOUND,
+        defaults: ChunkSeq::new[u8](),
+        default_ends: ChunkSeq::new[u64](),
+        used_default: false,
         loan: Option::None,
         fixed: ChunkSeq::new[ChunkSeq[u8]](),
     }
@@ -462,10 +470,20 @@ fn ty(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], node: u64, depth: u
     } else if tag == TypeTag::U64Range {
         put(inout s.code, in "u64");
     } else if tag == TypeTag::Parameter {
-        if s.atomic {
+        let index = at(in w, node, Ty::Index);
+        if index >= s.omit {
+            let Option::Some((start, end)) = self::written::default_range(
+                in s.default_ends.as_slice(),
+                index -% s.omit,
+            ) else {
+                return false;
+            };
+            s.used_default = true;
+            s.code.extend(in s.defaults[start..end]);
+        } else if s.atomic {
             put(inout s.code, in "u64");
         } else {
-            binder(inout s.code, at(in w, node, Ty::Index));
+            binder(inout s.code, index);
         }
     } else if tag == TypeTag::Function {
         let f = at(in w, node, Ty::Function);
@@ -553,7 +571,16 @@ pub fn mode(m: u64) -> Str {
 }
 
 fn generics(inout code: ChunkSeq[u8], in w: ChunkSeq[u64], g: u64, declare: bool) -> bool {
-    let count = gen_count(in w, g);
+    generic_prefix(inout code, in w, g, gen_count(in w, g), declare)
+}
+
+fn generic_prefix(
+    inout code: ChunkSeq[u8],
+    in w: ChunkSeq[u64],
+    g: u64,
+    count: u64,
+    declare: bool,
+) -> bool {
     if count == 0 {
         return true;
     }
@@ -891,10 +918,28 @@ fn row(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], f: u64, named: boo
             }
         }
     }
+    let mut printed = n;
     for i in 0..vars {
-        separate(inout s.code, n +% i);
-        s.code.push(b'r');
-        put_u64(inout s.code, row_at(in w, e, i));
+        let index = row_at(in w, e, i);
+        if index >= s.omit {
+            let Option::Some((start, end)) = self::written::default_range(
+                in s.default_ends.as_slice(),
+                index -% s.omit,
+            ) else {
+                return false;
+            };
+            s.used_default = true;
+            if start == end {
+                continue;
+            }
+            separate(inout s.code, printed);
+            s.code.extend(in s.defaults[start..end]);
+        } else {
+            separate(inout s.code, printed);
+            s.code.push(b'r');
+            put_u64(inout s.code, index);
+        }
+        printed = printed +% 1;
     }
     s.code.push(b']');
     true
@@ -1153,6 +1198,55 @@ fn promised(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], node: u64) ->
     true
 }
 
+// Supply the unchanged prefix explicitly. After the first changed
+// default the caller has to omit every remaining argument, including
+// any whose default refers to one of the earlier choices.
+fn omitted_arguments(
+    inout s.{default_ends, defaults, omit}: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    a: u64,
+    b: u64,
+    effect: bool,
+) -> bool {
+    let count = gen_count(in w, a);
+    if count > TYPE_BOUND || count != gen_count(in w, b) {
+        return false;
+    }
+    for k in 0..count {
+        let prior = generic_default(in w, a, k);
+        let row = gen_kind(in w, a, k) == GenKind::Row;
+        if s.default_ends.is_empty() {
+            if row != effect || prior.is_none() || prior == generic_default(in w, b, k) {
+                continue;
+            }
+            s.omit = k;
+        }
+        let Option::Some(id) = prior else {
+            return false;
+        };
+        let off = str_off(in w, id);
+        let len = str_len(in w, id);
+        if off > t.len()
+            || len > t.len() -% off
+            || !self::written::default_value(
+                inout s.defaults,
+                in t[off..off +% len],
+                row,
+                s.omit,
+                in s.default_ends.as_slice(),
+            )
+        {
+            return false;
+        }
+        if s.defaults.len() > MAX_SOURCE {
+            return false;
+        }
+        s.default_ends.push(s.defaults.len());
+    }
+    !s.default_ends.is_empty()
+}
+
 fn call(
     inout s: Source,
     in w: ChunkSeq[u64],
@@ -1185,7 +1279,8 @@ fn call(
         && gen_count(in w, generics_id) == 1
         && gen_kind(in w, generics_id, 0) == GenKind::Type
         && path_kind(in w, in t, id, in ATOMIC_PATH);
-    if !s.atomic && !generics(inout s.code, in w, generics_id, true) {
+    let explicit = gen_count(in w, generics_id) -% s.default_ends.len();
+    if !s.atomic && !generic_prefix(inout s.code, in w, generics_id, explicit, true) {
         return false;
     }
     s.code.push(b'(');
@@ -1193,6 +1288,11 @@ fn call(
     let Option::Some(values) = inputs(inout s, in w, in t, f, g, in model, resume, symbolic) else {
         return false;
     };
+    // A parameter mentioning the binder can cause ordinary inference
+    // to choose it. Such a call cannot isolate default selection.
+    if s.used_default {
+        return false;
+    }
     put(inout s.code, in ") -> ");
     if model.post && !proof_only_post(in w, f) {
         put(inout s.code, in "{ valid: bool | valid }");
@@ -1224,6 +1324,9 @@ fn call(
     } else if capacity.is_none() && !row(inout s, in w, in t, owner, true) {
         return false;
     }
+    if !s.default_ends.is_empty() && !s.used_default {
+        return false;
+    }
     if symbolic && !assumptions(inout s.code, in w, in t, f) {
         return false;
     }
@@ -1252,7 +1355,7 @@ fn call(
     }
     if s.atomic {
         put(inout s.code, in "[u64]");
-    } else if !generics(inout s.code, in w, generics_id, false) {
+    } else if !generic_prefix(inout s.code, in w, generics_id, explicit, false) {
         return false;
     }
     if let Option::Some(op) = operation {
@@ -2141,10 +2244,16 @@ fn render(
     if tag == DeclTag::Function {
         let f = at(in w, a, Decl::Function);
         let g = at(in w, b, Decl::Function);
-        // The generic call below supplies every argument explicitly.
-        // It cannot demonstrate a failure caused by omitting one.
-        if q.pool[start..end].eq(in DEFAULT_ROW_CHANGED.as_bytes())
-            || q.pool[start..end].eq(in DEFAULT_TYPE_CHANGED.as_bytes())
+        let effect = q.pool[start..end].eq(in DEFAULT_ROW_CHANGED.as_bytes());
+        if (effect || q.pool[start..end].eq(in DEFAULT_TYPE_CHANGED.as_bytes()))
+            && !omitted_arguments(
+                inout s,
+                in w,
+                in t,
+                fn_generics(in w, f),
+                fn_generics(in w, g),
+                effect,
+            )
         {
             return false;
         }

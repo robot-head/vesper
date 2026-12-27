@@ -412,6 +412,81 @@ fn position(in t: Slice[u8], inout p: u64, limit: u64) -> Option[u64] {
     Option::Some(index)
 }
 
+// A default may be an empty row. Store each end separately to
+// distinguish an omitted pure row from a missing entry.
+pub fn default_range(in ends: Slice[u64], k: u64) -> Option[(u64, u64)] {
+    let end = ends.try_get(k)?;
+    let start = if k == 0 { 0 } else { ends.try_get(k -% 1)? };
+    Option::Some((start, end))
+}
+
+// Render one declaration default after the earlier arguments have
+// been chosen. A positional reference must point backwards. Keep
+// explicit binders symbolic and inline only those the client omits.
+// Reparse the result as a complete type or effect row before using it.
+pub fn default_value(
+    inout o: ChunkSeq[u8],
+    in raw: Slice[u8],
+    row: bool,
+    first: u64,
+    in ends: Slice[u64],
+) -> bool {
+    if raw.is_empty() || raw.len() > MAX_SOURCE {
+        return false;
+    }
+    let mut expanded = ChunkSeq::new[u8]();
+    if row {
+        // The stored default starts at "eff". The signature grammar
+        // also consumes the separating space before that keyword.
+        expanded.push(b' ');
+    }
+    let mut p = 0u64;
+    while p < raw.len() && expanded.len() < MAX_SOURCE {
+        let start = p;
+        if sb(in raw, p) == b'$' && digit(sb(in raw, p +% 1)) {
+            let Option::Some(index) = position(in raw, inout p, first +% ends.len()) else {
+                return false;
+            };
+            if index < first {
+                expanded.extend(in raw[start..p]);
+            } else {
+                let Option::Some((from, to)) = default_range(in ends, index -% first) else {
+                    return false;
+                };
+                if from > to || to > o.len() {
+                    return false;
+                }
+                expanded.extend(in o[from..to]);
+            }
+        } else {
+            expanded.push(sb(in raw, p));
+            p = p +% 1;
+        }
+    }
+    if p != raw.len() || expanded.len() > MAX_SOURCE {
+        return false;
+    }
+    p = 0;
+    if !row {
+        return ty(inout o, in expanded.as_slice(), inout p, 0)
+            && p == expanded.len()
+            && o.len() <= MAX_SOURCE;
+    }
+    let mut checked = ChunkSeq::new[u8]();
+    if !effects(inout checked, in expanded.as_slice(), inout p, 0)
+        || p != expanded.len()
+        || checked.len() > MAX_SOURCE
+        || checked.len() < EMPTY_ROW.len()
+    {
+        return false;
+    }
+    // The enclosing function supplies its own brackets and may have
+    // other capabilities. Preserve only the entries inside this row.
+    let start = EFFECTS.len() +% 1;
+    o.extend(in checked[start..checked.len() -% 1]);
+    true
+}
+
 // Write the declaration and application of the same positional binders.
 fn generic(
     inout o: ChunkSeq[u8],
@@ -1245,6 +1320,32 @@ pub fn render(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> boo
 }
 
 test {
+    fn test_omitted_arguments_expand_only_earlier_defaults() -> bool {
+        let mut pool = ChunkSeq::new[u8]();
+        let mut ends = ChunkSeq::new[u64]();
+        if default_value(inout pool, in "$0".as_bytes(), false, 0, in ends.as_slice())
+            || !default_value(inout pool, in "u64".as_bytes(), false, 0, in ends.as_slice())
+        {
+            return false;
+        }
+        ends.push(pool.len());
+        if !default_value(inout pool, in "eff []".as_bytes(), true, 0, in ends.as_slice()) {
+            return false;
+        }
+        ends.push(pool.len());
+        default_range(in ends.as_slice(), 1) == Option::Some((pool.len(), pool.len()))
+            && default_value(
+                inout pool,
+                in "eff [Fail[$0]]".as_bytes(),
+                true,
+                0,
+                in ends.as_slice(),
+            )
+            && pool.as_slice().eq(in "u64Fail[u64]".as_bytes())
+            && !default_value(inout pool, in "eff []; x".as_bytes(), true, 0, in ends.as_slice())
+            && !default_value(inout pool, in "u64; x".as_bytes(), false, 0, in ends.as_slice())
+    }
+
     fn test_shapes_and_rows_need_arguments_of_their_own_kind() -> bool {
         abstract_arguments(in "copy struct[$0: linear] { values: Tensor[F32, [][$0]] }".as_bytes())
             && abstract_arguments(in "affine struct[$0: row linear] { }".as_bytes())
