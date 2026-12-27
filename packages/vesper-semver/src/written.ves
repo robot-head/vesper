@@ -5,6 +5,7 @@
 use self::util::{put, sb};
 use self::witness::{
     COMMA,
+    MAX_PATH,
     MAX_SOURCE,
     PROBE,
     RAW,
@@ -14,8 +15,10 @@ use self::witness::{
     digit,
     identifier,
     letter,
+    namespace,
     separate,
     separator,
+    spelled_path,
 };
 
 const UPPER: Str = "[$effect_grade_bounded[";
@@ -27,6 +30,7 @@ const STOP_GRADE: Str = "]]";
 pub const BINDING: Str = ": ";
 const DEFINITION: Str = " = ";
 const CONFORMANCE: Str = "impl";
+pub const FOR_TYPE: Str = " for ";
 const CAPABILITY: Str = "capability$[";
 const DYNAMIC: Str = "dyn[";
 const CONSTRAINT: Str = " where ";
@@ -219,6 +223,39 @@ fn grade(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, bounded: bool) ->
     take(in t, inout p, in STOP_GRADE)
 }
 
+// Read only a scoped package ID, zero or more module names and one
+// type or trait. Keep the path qualified so two modules can both export
+// a Point. An arbitrary signature fragment never becomes caller source.
+pub fn qualified_end(in t: Slice[u8], start: u64) -> Option[u64] {
+    if sb(in t, start) != b'@' {
+        return Option::None;
+    }
+    let mut p = start +% 1;
+    loop {
+        let c = sb(in t, p);
+        if !letter(c) && !digit(c) && c != b'/' && c != b'-' {
+            break;
+        }
+        p = p +% 1;
+    }
+    if !namespace(in t[start..p]) {
+        return Option::None;
+    }
+    while take(in t, inout p, in "::") {
+        let word = p;
+        while letter(sb(in t, p)) || digit(sb(in t, p)) {
+            p = p +% 1;
+        }
+        if p -% start > MAX_PATH || !identifier(in t[word..p]) {
+            return Option::None;
+        }
+        if sb(in t, word) >= b'A' && sb(in t, word) <= b'Z' {
+            return Option::Some(p);
+        }
+    }
+    Option::None
+}
+
 fn ty(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
     if depth >= TYPE_BOUND || o.len() >= MAX_SOURCE {
         return false;
@@ -262,7 +299,13 @@ fn ty(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool 
         o.push(b'(');
         return list(inout o, in t, inout p, depth, in ")");
     }
-    if !token(inout o, in t, inout p) {
+    if sb(in t, p) == b'@' {
+        let Option::Some(end) = qualified_end(in t, p) else {
+            return false;
+        };
+        spelled_path(inout o, in t[p..end]);
+        p = end;
+    } else if !token(inout o, in t, inout p) {
         return false;
     }
     let bounded = take(in t, inout p, in UPPER);
@@ -819,7 +862,7 @@ fn implement(
     }
     put(inout o, in " }\nimpl ");
     o.extend(in name);
-    put(inout o, in " for ");
+    put(inout o, in FOR_TYPE);
     put(inout o, in EXAMPLE);
     put(inout o, in " {\n");
     o.extend(in a.body.as_slice());
@@ -831,7 +874,7 @@ fn implement(
 // ever calling its methods directly.
 fn conforms(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, in selected: Slice[u8]) -> bool {
     put(inout o, in "fn semver_require[T: ");
-    if !ty(inout o, in t, inout p, 0) || !take(in t, inout p, in " for ") {
+    if !ty(inout o, in t, inout p, 0) || !take(in t, inout p, in FOR_TYPE) {
         return false;
     }
     put(inout o, in "](in value: T) {}\n");
@@ -896,10 +939,10 @@ fn conformance(
 }
 
 // A named conformance must be in scope at the call that requires it.
-pub fn model(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> bool {
+pub fn conformance_use(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> bool {
     let mut p = 0u64;
     t.len() <= MAX_SOURCE
-        && identifier(in name)
+        && (name.is_empty() || identifier(in name))
         && take(in t, inout p, in CONFORMANCE)
         && conformance(inout o, in t, inout p, in name)
         && o.len() <= MAX_SOURCE
@@ -1248,6 +1291,33 @@ test {
             && !render(inout code, in "const u8 = 2;".as_bytes(), in "END".as_bytes())
             && !render(inout code, in "const u8 = 2".as_bytes(), in "State::Done()".as_bytes())
             && !render(inout code, in "type = u64 {}".as_bytes(), in "Id".as_bytes())
+    }
+
+    fn test_fully_qualified_conformance_paths_stay_distinct() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        if !conformance_use(
+            inout code,
+            in "impl @demo/traits::right::Read[u64] for @demo/traits::left::Point {  }".as_bytes(),
+            in "Chosen".as_bytes(),
+        )
+            || !contains(in code.as_slice(), in "T: @demo/traits::right::Read[u64]")
+            || !contains(in code.as_slice(), in "in item: @demo/traits::left::Point")
+            || !contains(in code.as_slice(), in "use model Chosen;")
+        {
+            return false;
+        }
+        code.clear();
+        !conformance_use(
+            inout code,
+            in "impl @demo/traits::right::Read for @demo/traits::left::Point; fn extra() {  }"
+                .as_bytes(),
+            in "".as_bytes(),
+        )
+            && !conformance_use(
+                inout code,
+                in "impl @demo/traits::right::Read for @demo/traits::bad!::Point {  }".as_bytes(),
+                in "".as_bytes(),
+            )
     }
 
     fn test_conformances_and_capability_aliases_keep_only_source_names() -> bool {

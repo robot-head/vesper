@@ -205,6 +205,12 @@ a parameter has a private type. A package name such as
 `@test/match-struct` is written `@test/r#match-r#struct` in the
 import. The manifest uses the original spelling.
 
+For a conformance to a trait in another module, the example uses the
+qualified trait and type names in a generic bound and a call. Selecting
+a named model also requires `use model`. If the type is private, the
+report can describe the missing conformance even when the caller
+cannot name the type directly.
+
 A reaper runs implicitly. When the library exports a constructor for
 the ticket and its escrow places, the example obtains a ticket and
 uses `?` before returning it. The error path needs the reaper and its

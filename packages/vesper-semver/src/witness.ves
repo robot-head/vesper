@@ -95,6 +95,8 @@ use self::util::{put, put_i64, put_u64, sb};
 const REGION: Str = "std/core::effect::Region";
 pub const BUILTIN: Str = "std/core";
 const MODEL_PATH: Str = "::model::";
+const IMPL_PATH: Str = "::impl::";
+const TYPE_PATH: Str = "::type::";
 const CONSTANT_PATH: Str = "::const::";
 const TRAIT_PATH: Str = "::trait::";
 const REAPER_PATH: Str = "::fn::$reap$";
@@ -112,7 +114,7 @@ pub const TYPE_BOUND: u64 = 32;
 const MAX_TERMS: u64 = 256;
 pub const MAX_SOURCE: u64 = 8192;
 const MAX_TOTAL: u64 = 1048576;
-const MAX_PATH: u64 = 512;
+pub const MAX_PATH: u64 = 512;
 pub const SCOPE_SEPARATOR: u64 = 2;
 pub const COMMA: Str = ", ";
 pub const PROBE: Str = "fn semver_witness";
@@ -223,8 +225,8 @@ fn spelled(inout code: ChunkSeq[u8], in part: Slice[u8]) {
     code.extend(in part);
 }
 
-// Every part and separator has already been checked by name.
-fn spelled_path(inout code: ChunkSeq[u8], in path: Slice[u8]) {
+// The caller validates every part and separator before spelling a path.
+pub fn spelled_path(inout code: ChunkSeq[u8], in path: Slice[u8]) {
     let mut start = 0u64;
     for i in 0..path.len() {
         let c = sb(in path, i);
@@ -1677,7 +1679,11 @@ fn mentioned(in sig: Slice[u8], in item: Slice[u8]) -> bool {
         while letter(sb(in sig, p)) || digit(sb(in sig, p)) {
             p = p +% 1;
         }
-        if item.eq(in sig[start..p]) {
+        if (start < SCOPE_SEPARATOR
+            || sb(in sig, start -% 1) != b':'
+            || sb(in sig, start -% SCOPE_SEPARATOR) != b':')
+            && item.eq(in sig[start..p])
+        {
             return true;
         }
     }
@@ -1724,6 +1730,66 @@ fn imports(
     true
 }
 
+// A public trait may be implemented for an internal type. Preserve the
+// conformance in the comparison, but a direct demand for the implementation
+// can only name a local subject that clients can import.
+fn visible_subject(
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    id: u64,
+    in sig: Slice[u8],
+) -> bool {
+    let root = str_off(in w, id);
+    let (stop, _) = export_path(in w, in t, id);
+    for i in 0..sig.len() {
+        let mut p = i;
+        if !self::written::take(in sig, inout p, in self::written::FOR_TYPE) {
+            continue;
+        }
+        let start = p;
+        let end = if sb(in sig, start) == b'@' {
+            if !self::written::take_bytes(in sig, inout p, in t[root..stop])
+                || !self::written::take(in sig, inout p, in "::")
+            {
+                // A dependency owns this declaration.
+                return true;
+            }
+            let Option::Some(end) = self::written::qualified_end(in sig, start) else {
+                return false;
+            };
+            end
+        } else {
+            // Primitive types, tuples and generic parameters need no import.
+            if sb(in sig, p) < b'A' || sb(in sig, p) > b'Z' {
+                return true;
+            }
+            let mut end = p;
+            while letter(sb(in sig, end)) || digit(sb(in sig, end)) {
+                end = end +% 1;
+            }
+            if self::spelling::intrinsic(in sig[p..end]) || primitive_name(in sig[p..end]) {
+                return true;
+            }
+            end
+        };
+        for index in 0..export_count(in w, old) {
+            let key = export_name(in w, old, index);
+            let off = str_off(in w, key);
+            let path = t[off..off +% str_len(in w, key)];
+            let mut at_name = 0u64;
+            if self::written::take_bytes(in path, inout at_name, in t[root..stop])
+                && self::written::take(in path, inout at_name, in TYPE_PATH)
+                && path[at_name..path.len()].eq(in sig[p..end])
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
 fn from_signature(
     inout s.{code, imports, module}: Source,
     in w: ChunkSeq[u64],
@@ -1739,8 +1805,9 @@ fn from_signature(
         return false;
     }
     let sig = t[pos..pos +% size];
+    let implementation = path_kind(in w, in t, id, in IMPL_PATH);
     let mark = s.code.len();
-    if !name(inout s, in w, in t, id) {
+    if !implementation && !name(inout s, in w, in t, id) {
         return false;
     }
     let mut item = ChunkSeq::new[u8]();
@@ -1752,8 +1819,9 @@ fn from_signature(
     if !imports(inout s, in w, in t, old, in sig) {
         return false;
     }
-    if path_kind(in w, in t, id, in MODEL_PATH) {
-        return self::written::model(inout s.code, in sig, in item.as_slice());
+    if implementation || path_kind(in w, in t, id, in MODEL_PATH) {
+        return (!s.module || visible_subject(in w, in t, old, id, in sig))
+            && self::written::conformance_use(inout s.code, in sig, in item.as_slice());
     }
     self::written::render(inout s.code, in sig, in item.as_slice())
 }
