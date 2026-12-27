@@ -138,9 +138,10 @@ parameter domains. A scalar limit covers both work and span. A pair
 must satisfy each limit separately. A bound on only one side of a
 retained capability gives `unknown`. With `"grade_relation":"exact"`,
 the cost must stay equal. The exporter infers the value of `@ exact`
-from the checked body. Removing an exact charge or replacing it with
-an upper bound is breaking. An exact grade without a value gives
-`unknown`.
+from the checked body. Removing an exact charge breaks the contract.
+Switching between equality and an upper bound in either direction
+also breaks it, even when the two amounts agree. An exact grade
+without a value gives `unknown`.
 
 A named constant in an affine bound contributes its folded value.
 File and directory exports preserve checked resource grades and
