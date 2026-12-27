@@ -1,0 +1,465 @@
+// The checks of Clippy's `restriction` group that a function's tree decides.
+use @vesper-std/sugar::guard;
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_LITERAL,
+    EX_NAME,
+    ExprNode,
+    FnNode,
+    LIT_INT,
+    ParamNode,
+    StmtNode,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    stmt_at,
+    type_at,
+};
+use @vesper/ast::generators::{EX_ASSIGN, EX_CLOSURE, EX_INDEX, EX_LOOP, EX_RETURN, EX_STRUCT};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{
+    k_colon,
+    k_false,
+    k_int,
+    k_l_brace,
+    k_let,
+    k_r_brace,
+    k_semi,
+    k_string,
+    k_suffixed_float,
+    k_suffixed_int,
+    k_true,
+};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::restriction::GroupRestriction;
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::check_syntax::names_item;
+use self::idioms::{IdiomFinding, expression_walk, token_at, token_kind, tokens_start};
+use self::pedantic_util::{
+    argument,
+    argument_count,
+    binary_written,
+    byte_at,
+    called_name,
+    find_text,
+    is_method_call,
+    next_significant,
+    peeled,
+    previous_significant,
+    report,
+    same_name,
+    token_bytes_are,
+    type_of,
+};
+
+const UNDERSCORE: u8 = 95;
+const LAMBDA_AND_VALUE: u64 = 2;
+
+fn found(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    let (start, end) = (widen_u64(e.start), widen_u64(e.end));
+    report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+}
+
+fn calls(in ast: Ast, e: ExprNode, in name: Str) -> bool {
+    let callee = called_name(in ast, e);
+    callee != none() && names_item(in ast, callee, in name)
+}
+
+// Whether the checked type of the expression is a named type spelled `name`.
+fn typed(in ast: Ast, in world: LintWorld, id: u32, in name: Str) -> bool {
+    let ty = type_of(in ast, in world, id);
+    if ty == none() {
+        return false;
+    }
+    let node = world.l.ctx.types.node(ty);
+    node.kind == TyKind::Named && world.l.ctx.names.spells(node.name, in name.as_bytes())
+}
+
+fn integer(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let ty = type_of(in ast, in world, id);
+    if ty == none() {
+        return false;
+    }
+    let node = world.l.ctx.types.node(ty);
+    node.kind == TyKind::Lit
+        || (node.kind == TyKind::Named && world.l.ctx.world.k.is_integer(node.name))
+}
+
+fn signed_or_float(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    typed(in ast, in world, id, in "i8")
+        || typed(in ast, in world, id, in "i16")
+        || typed(in ast, in world, id, in "i32")
+        || typed(in ast, in world, id, in "i64")
+        || typed(in ast, in world, id, in "i128")
+        || typed(in ast, in world, id, in "f32")
+        || typed(in ast, in world, id, in "f64")
+}
+
+// `/`, `%` and their assignments on integers, and `%` whose sign matters.
+fn division(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let assigns = e.kind == EX_ASSIGN;
+    let remainder = if assigns {
+        find_text(in bytes, widen_u64(e.start), widen_u64(e.end), "%=") < widen_u64(e.end)
+    } else {
+        binary_written(in ast, in tokens, in bytes, e, in "%")
+    };
+    let quotient = if assigns {
+        find_text(in bytes, widen_u64(e.start), widen_u64(e.end), "/=") < widen_u64(e.end)
+    } else {
+        binary_written(in ast, in tokens, in bytes, e, in "/")
+    };
+    if (remainder || quotient) && integer(in ast, in world, e.b) {
+        found(inout r#out, GroupRestriction::IntegerDivisionRemainderUsed, fi, e);
+    }
+    if remainder && signed_or_float(in ast, in world, e.b) {
+        found(inout r#out, GroupRestriction::ModuloArithmetic, fi, e);
+    }
+}
+
+// Whether `root` holds an expression that reads the local `name`.
+fn reads(in ast: Ast, root: u32, name: u32) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && same_name(in ast, e.a, name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether one operand assigns a local that the other one reads.
+fn writes_read(in ast: Ast, writer: u32, reader: u32) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(writer);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_ASSIGN {
+            let target = expr_at(in ast, e.b);
+            if target.kind == EX_NAME && reads(in ast, reader, target.a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mixed(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    // Only a block can write inside an operand.
+    let (start, end) = (widen_u64(e.start), widen_u64(e.end));
+    if find_text(in bytes, start, end, "{") >= end {
+        return;
+    }
+    if writes_read(in ast, e.b, e.c) || writes_read(in ast, e.c, e.b) {
+        found(inout r#out, GroupRestriction::MixedReadWriteInExpression, fi, e);
+    }
+}
+
+// The closure that argument `i` writes, if it writes one.
+fn closure_argument(in ast: Ast, e: ExprNode, i: u64) -> Option[ExprNode] {
+    let id = argument(in ast, e, i);
+    if id == none() {
+        return Option::None;
+    }
+    let closure = expr_at(in ast, peeled(in ast, id));
+    if closure.kind == EX_CLOSURE {
+        Option::Some(closure)
+    } else {
+        Option::None
+    }
+}
+
+// Whether the closure never reads its one parameter.
+fn ignores_parameter(in ast: Ast, closure: ExprNode) -> bool {
+    if list_len(in ast, closure.a) != 1 {
+        return false;
+    }
+    let id = idx_from_raw[ParamNode](list_at(in ast, closure.a, 0));
+    guard let Option::Some(param) = ast.params.get(id) else {
+        return false;
+    };
+    let name = lint_name_bytes(in ast, param.name);
+    byte_at(in name.as_slice(), 0) == UNDERSCORE || !reads(in ast, closure.e, param.name)
+}
+
+fn call_shapes(
+    in ast: Ast,
+    in world: LintWorld,
+    e: ExprNode,
+    returns_result: bool,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if calls(in ast, e, in "unwrap") && argument_count(in ast, e) == 1 {
+        let inner = expr_at(in ast, peeled(in ast, argument(in ast, e, 0)));
+        if is_method_call(in ast, inner, in "try_get") || is_method_call(in ast, inner, in "get") {
+            found(inout r#out, GroupRestriction::GetUnwrap, fi, e);
+        }
+        if returns_result {
+            found(inout r#out, GroupRestriction::UnwrapInResult, fi, e);
+        }
+    } else if calls(in ast, e, in "create_dir") {
+        found(inout r#out, GroupRestriction::CreateDir, fi, e);
+    } else if calls(in ast, e, in "map_err") && argument_count(in ast, e) == LAMBDA_AND_VALUE {
+        if let Option::Some(closure) = closure_argument(in ast, e, 1) {
+            if ignores_parameter(in ast, closure) {
+                found(inout r#out, GroupRestriction::MapErrIgnore, fi, e);
+            }
+        }
+    }
+}
+
+// Whether the value is written so that it says it has the type `wanted`: a
+// struct literal, or one literal token that fixes its type.
+fn literal_says(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    value: ExprNode,
+    wanted: u32,
+) -> bool {
+    if value.kind == EX_STRUCT {
+        return same_name(in ast, value.a, wanted);
+    }
+    let at = token_at(in tokens, widen_u64(value.start));
+    let (start, end) = (tokens_start(in tokens, at), token_end(in tokens, at));
+    if end != widen_u64(value.end) || end > bytes.len() {
+        return false;
+    }
+    let kind = token_kind(in tokens, at);
+    if kind == k_true() || kind == k_false() {
+        return names_item(in ast, wanted, in "bool");
+    }
+    if kind == k_string() {
+        return names_item(in ast, wanted, in "Str");
+    }
+    let name = lint_name_bytes(in ast, wanted);
+    (kind == k_suffixed_int() || kind == k_suffixed_float())
+        && end -% start > name.len()
+        && bytes[(end -% name.len())..end].eq(in name.as_slice())
+}
+
+// What the `let` binding the value starting at `start` writes.
+copy struct LetShape {
+    discards: bool,
+    annotated: bool,
+}
+
+// The `let` whose value starts at `start`, or none when no `let` binds it.
+fn let_shape(in tokens: Tokens, in bytes: Slice[u8], start: u64) -> Option[LetShape] {
+    let mut at = token_at(in tokens, start);
+    loop {
+        let before = previous_significant(in tokens, at);
+        if before == at {
+            return Option::None;
+        }
+        at = before;
+        let kind = token_kind(in tokens, at);
+        if kind == k_semi() || kind == k_l_brace() || kind == k_r_brace() {
+            return Option::None;
+        }
+        if kind == k_let() {
+            let mut name = next_significant(in tokens, at +% 1);
+            if token_bytes_are(in tokens, in bytes, name, "mut") {
+                name = next_significant(in tokens, name +% 1);
+            }
+            let next = next_significant(in tokens, name +% 1);
+            return Option::Some(
+                LetShape {
+                    discards: token_bytes_are(in tokens, in bytes, name, "_"),
+                    annotated: token_kind(in tokens, next) == k_colon(),
+                },
+            );
+        }
+    }
+}
+
+// An unannotated binding of an unsuffixed integer that takes the kind `i64`.
+fn fallback(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    value: ExprNode,
+    id: u32,
+) -> bool {
+    if token_kind(in tokens, token_at(in tokens, widen_u64(value.start))) != k_int()
+        || value.kind != EX_LITERAL
+        || lit_at(in ast, value.a).kind != LIT_INT
+    {
+        return false;
+    }
+    let ty = type_of(in ast, in world, id);
+    ty != none()
+        && (world.l.ctx.types.node(ty).kind == TyKind::Lit || typed(in ast, in world, id, in "i64"))
+}
+
+fn binding(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    stmt: StmtNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if stmt.value == none() {
+        return;
+    }
+    let value = expr_at(in ast, stmt.value);
+    if value.start >= value.end {
+        return;
+    }
+    let shape = let_shape(in tokens, in bytes, widen_u64(value.start));
+    guard let Option::Some(shape) = shape else {
+        if value.kind == EX_CALL
+            && calls(in ast, value, in "ok")
+            && argument_count(in ast, value) == 1
+        {
+            found(inout r#out, GroupRestriction::UnusedResultOk, fi, value);
+        }
+        return;
+    };
+    if shape.discards {
+        if typed(in ast, in world, stmt.value, in "Result") {
+            found(inout r#out, GroupRestriction::LetUnderscoreMustUse, fi, value);
+        }
+        if !shape.annotated {
+            found(inout r#out, GroupRestriction::LetUnderscoreUntyped, fi, value);
+        }
+    } else if !shape.annotated {
+        if fallback(in ast, in world, in tokens, value, stmt.value) {
+            found(inout r#out, GroupRestriction::DefaultNumericFallback, fi, value);
+        }
+    } else if stmt.ty != none() {
+        let written = type_at(in ast, stmt.ty);
+        if written.kind == TYPE_NAMED
+            && list_len(in ast, written.b) == 0
+            && literal_says(in ast, in tokens, in bytes, value, written.a)
+        {
+            found(inout r#out, GroupRestriction::RedundantTypeAnnotations, fi, value);
+        }
+    }
+}
+
+// Each `let` and statement of a block.
+fn statements(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..list_len(in ast, e.a) {
+        let stmt = stmt_at(in ast, list_at(in ast, e.a, i));
+        binding(in ast, in world, in tokens, in bytes, stmt, fi, inout r#out);
+    }
+}
+
+// A value the function returns.
+fn returned(in ast: Ast, id: u32, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    if id == none() {
+        return;
+    }
+    let value = expr_at(in ast, id);
+    if value.kind == EX_CALL
+        && calls(in ast, value, in "and_then")
+        && argument_count(in ast, value) == LAMBDA_AND_VALUE
+        && closure_argument(in ast, value, 1).is_some()
+    {
+        found(inout r#out, GroupRestriction::ReturnAndThen, fi, value);
+    }
+}
+
+/// The checks of one expression of the function at `fi`.
+pub fn restriction_expr(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_BINARY || e.kind == EX_ASSIGN {
+        division(in ast, in world, in tokens, in bytes, e, fi, inout r#out);
+        if e.kind == EX_BINARY {
+            mixed(in ast, in bytes, e, fi, inout r#out);
+        }
+    } else if e.kind == EX_CALL {
+        let result = if f.result == none() {
+            false
+        } else {
+            let written = type_at(in ast, f.result);
+            written.kind == TYPE_NAMED && names_item(in ast, written.a, in "Result")
+        };
+        call_shapes(in ast, in world, e, result, fi, inout r#out);
+    } else if e.kind == EX_BLOCK {
+        statements(in ast, in world, in tokens, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_RETURN {
+        returned(in ast, e.a, fi, inout r#out);
+    } else if e.kind == EX_INDEX
+        && find_text(in bytes, widen_u64(e.start), widen_u64(e.end), "..") < widen_u64(e.end)
+        && (typed(in ast, in world, e.a, in "Str") || typed(in ast, in world, e.a, in "String"))
+    {
+        found(inout r#out, GroupRestriction::StringSlice, fi, e);
+    }
+}
+
+// Whether the written result is a value: not `()` or `Never`.
+fn has_value(in ast: Ast, result: u32) -> bool {
+    if result == none() {
+        return false;
+    }
+    let written = type_at(in ast, result);
+    if written.kind == TYPE_TUPLE {
+        return list_len(in ast, written.a) != 0;
+    }
+    written.kind != TYPE_NAMED || !names_item(in ast, written.a, in "Never")
+}
+
+/// The value a function ends in without `return`.
+pub fn restriction_tail(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    if f.body == none() || !has_value(in ast, f.result) {
+        return;
+    }
+    let body = expr_at(in ast, f.body);
+    if body.kind != EX_BLOCK || body.b == none() {
+        return;
+    }
+    let tail = expr_at(in ast, body.b);
+    if tail.start >= tail.end || tail.kind == EX_RETURN || tail.kind == EX_LOOP {
+        return;
+    }
+    found(inout r#out, GroupRestriction::ImplicitReturn, fi, tail);
+    returned(in ast, body.b, fi, inout r#out);
+}

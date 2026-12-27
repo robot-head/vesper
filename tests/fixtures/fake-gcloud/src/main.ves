@@ -1,0 +1,255 @@
+// A stand-in for `gcloud`, for the folder registry's tests:
+//
+//     kms asymmetric-sign --version V --input-file F --signature-file S
+//         [--digest-algorithm sha256]
+//     kms keys versions get-public-key V --output-file P
+//
+// The key V names chooses what it signs with, so it answers as a key ring of
+// four keys would: a fixed test ECDSA P-256 key for `loom-metadata`, which it
+// is to be asked to sign with by digest, and Ed25519 test seeds for the others,
+// which it signs at most 64 KiB with, as Cloud KMS does. Each request is added to the file that
+// `VESPER_FAKE_KMS_LOG` names. While there is a file at the path that
+// `VESPER_FAKE_KMS_WRONG` names, it signs with a seed that is no key's for the
+// key the file names, or for every key when the file is empty.
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{IoError, is_file_path, read_path, write_path};
+use @vesper/crypto::{CryptoError, SigningAlg, ed25519_public, ed25519_sign, pkcs8_sign};
+use @vesper/loom-tlog::base64::{base64_decode, base64_encode};
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, report_error, same};
+
+const LOG_VARIABLE: Str = "VESPER_FAKE_KMS_LOG";
+const WRONG_VARIABLE: Str = "VESPER_FAKE_KMS_WRONG";
+const KMS: Str = "kms";
+const SIGN: Str = "asymmetric-sign";
+const KEYS: Str = "keys";
+const PUBLIC: Str = "get-public-key";
+// Where the arguments of each command lie, and how many it has.
+const SIGN_ARGUMENTS: u64 = 8;
+// With `--digest-algorithm sha256`, which follows the others.
+const DIGEST_SIGN_ARGUMENTS: u64 = 10;
+const DIGEST_FLAG_AT: u64 = 8;
+const DIGEST_AT: u64 = 9;
+const DIGEST_FLAG: Str = "--digest-algorithm";
+const DIGEST: Str = "sha256";
+// The most an Ed25519 key of Cloud KMS signs.
+const MOST_RAW_BYTES: u64 = 65536;
+const SIGN_VERSION_AT: u64 = 3;
+const SIGN_INPUT_AT: u64 = 5;
+const SIGN_OUTPUT_AT: u64 = 7;
+const PUBLIC_ARGUMENTS: u64 = 7;
+const PUBLIC_VERSION_AT: u64 = 4;
+const PUBLIC_OUTPUT_AT: u64 = 6;
+// The keys' names, and what each one's seed is filled with.
+const METADATA_KEY: Str = "/cryptoKeys/loom-metadata/";
+const PACKAGE_KEY: Str = "/cryptoKeys/loom-package/";
+const COUNTERSIGN_KEY: Str = "/cryptoKeys/loom-countersign/";
+const LOG_KEY: Str = "/cryptoKeys/loom-log/";
+const PACKAGE_FILL: u8 = 12;
+const COUNTERSIGN_FILL: u8 = 13;
+const LOG_FILL: u8 = 14;
+const WRONG_FILL: u8 = 99;
+const SEED_BYTES: u64 = 32;
+const PUBLIC_KEY_BYTES: u64 = 32;
+const SIGNATURE_BYTES: u64 = 64;
+// A PEM public key up to the base64 of the key itself: the first line, and the
+// DER that comes before an Ed25519 key.
+const PEM_OPENING: Str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA";
+const PEM_CLOSING: Str = "\n-----END PUBLIC KEY-----\n";
+// The test ECDSA P-256 key whose secret number is 32 bytes of 11: its PKCS #8
+// DER, in base64, and its public half. It is for tests alone.
+const METADATA_PKCS8: Str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwuhRANCAAQgnDF7Y3k13T2hxU9jSV37Mfl9KT3whXEDIFlcmqy4P93kxp/Begx0wgzGkmYvBJiSujekukfSxwzYqZmGOR+b";
+const METADATA_PEM: Str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIJwxe2N5Nd09ocVPY0ld+zH5fSk9\n8IVxAyBZXJqsuD/d5MafwXoMdMIMxpJmLwSYkro3pLpH0scM2KmZhjkfmw==\n-----END PUBLIC KEY-----\n";
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+const FAILED: u64 = 1;
+
+fn contains(in haystack: Slice[u8], in wanted: Slice[u8]) -> bool {
+    if wanted.len() > haystack.len() {
+        return false;
+    }
+    for start in 0..haystack.len() -% wanted.len() +% 1 {
+        if same(in haystack[start..start +% wanted.len()], in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// The fill of the seed of the Ed25519 key `version` names; 0 for none.
+fn fill_of(in version: Slice[u8]) -> u8 {
+    if contains(in version, in PACKAGE_KEY.as_bytes()) {
+        PACKAGE_FILL
+    } else if contains(in version, in COUNTERSIGN_KEY.as_bytes()) {
+        COUNTERSIGN_FILL
+    } else if contains(in version, in LOG_KEY.as_bytes()) {
+        LOG_FILL
+    } else {
+        0
+    }
+}
+
+fn reads(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn writes(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Adds `command version` to the log, when there is one.
+fn records(in command: Str, in version: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let Option::Some(path) = var_bytes(LOG_VARIABLE) else {
+        return true;
+    };
+    let mut log = reads(in path.as_slice());
+    log.extend(in command.as_bytes());
+    log.push(SPACE);
+    log.extend(in version);
+    log.push(LINE_FEED);
+    writes(in path.as_slice(), in log.as_slice())
+}
+
+// Whether the file at `VESPER_FAKE_KMS_WRONG` says to sign wrongly with the
+// key `version` names.
+fn spoiled(in version: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let Option::Some(marker) = var_bytes(WRONG_VARIABLE) else {
+        return false;
+    };
+    if !is_file_path(in marker.as_slice()) {
+        return false;
+    }
+    let named = reads(in marker.as_slice());
+    named.is_empty() || contains(in version, in named.as_slice())
+}
+
+// The signature of `message` by the Ed25519 seed filled with `fill`; empty
+// when there is none.
+fn seed_signature(fill: u8, in message: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut seed = ChunkSeq::new[u8]();
+    seed.resize(SEED_BYTES, fill);
+    let mut signature = ChunkSeq::new[u8]();
+    signature.resize(SIGNATURE_BYTES, 0);
+    handle Fail[CryptoError] in {
+        ed25519_sign(in seed.as_slice(), in message, inout signature.as_slice_mut())
+    } with {
+        return _ => {},
+        raise(_, _) => signature.clear(),
+    };
+    signature
+}
+
+// The DER signature of `message` by the metadata key; empty when there is none.
+fn digest_signature(in message: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut key = ChunkSeq::new[u8]();
+    if !base64_decode(in METADATA_PKCS8.as_bytes(), inout key) {
+        return ChunkSeq::new[u8]();
+    }
+    handle Fail[CryptoError] in {
+        pkcs8_sign(SigningAlg::P256Sha256, in key.as_slice(), in message)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn signs(in args: Arguments, by_digest: bool) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Crypto]] {
+    let version = argument(in args, SIGN_VERSION_AT);
+    let input = argument(in args, SIGN_INPUT_AT);
+    let output = argument(in args, SIGN_OUTPUT_AT);
+    let metadata = contains(in version.as_slice(), in METADATA_KEY.as_bytes());
+    let mut fill = fill_of(in version.as_slice());
+    // The metadata key signs by digest, and the others never do.
+    if by_digest != metadata || (!metadata && fill == 0) {
+        return false;
+    }
+    if !records(in SIGN, in version.as_slice()) {
+        return false;
+    }
+    let mut message = reads(in input.as_slice());
+    let wrong = spoiled(in version.as_slice());
+    let signature = if metadata {
+        // A signature over more than it was given verifies as none.
+        if wrong {
+            message.push(LINE_FEED);
+        }
+        digest_signature(in message.as_slice())
+    } else {
+        if message.len() > MOST_RAW_BYTES {
+            return false;
+        }
+        if wrong {
+            fill = WRONG_FILL;
+        }
+        seed_signature(fill, in message.as_slice())
+    };
+    !signature.is_empty() && writes(in output.as_slice(), in signature.as_slice())
+}
+
+fn publishes_key(in args: Arguments) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Crypto]] {
+    let version = argument(in args, PUBLIC_VERSION_AT);
+    let output = argument(in args, PUBLIC_OUTPUT_AT);
+    let fill = fill_of(in version.as_slice());
+    let metadata = contains(in version.as_slice(), in METADATA_KEY.as_bytes());
+    if (!metadata && fill == 0) || !records(in PUBLIC, in version.as_slice()) {
+        return false;
+    }
+    if metadata {
+        return writes(in output.as_slice(), in METADATA_PEM.as_bytes());
+    }
+    let mut seed = ChunkSeq::new[u8]();
+    seed.resize(SEED_BYTES, fill);
+    let mut public = ChunkSeq::new[u8]();
+    public.resize(PUBLIC_KEY_BYTES, 0);
+    let made = handle Fail[CryptoError] in {
+        ed25519_public(in seed.as_slice(), inout public.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    let mut pem = ChunkSeq::new[u8]();
+    pem.extend(in PEM_OPENING.as_bytes());
+    base64_encode(in public.as_slice(), inout pem);
+    pem.extend(in PEM_CLOSING.as_bytes());
+    made && writes(in output.as_slice(), in pem.as_slice())
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Crypto]] {
+    let args = arguments();
+    let count = argument_count(in args);
+    let group = argument(in args, 0);
+    let command = argument(in args, 1);
+    let mut done = false;
+    if same(in group.as_slice(), in KMS.as_bytes()) {
+        if same(in command.as_slice(), in SIGN.as_bytes()) {
+            let flag = argument(in args, DIGEST_FLAG_AT);
+            let digest = argument(in args, DIGEST_AT);
+            if count == SIGN_ARGUMENTS {
+                done = signs(in args, false);
+            } else if count == DIGEST_SIGN_ARGUMENTS
+                && same(in flag.as_slice(), in DIGEST_FLAG.as_bytes())
+                && same(in digest.as_slice(), in DIGEST.as_bytes())
+            {
+                done = signs(in args, true);
+            }
+        } else if same(in command.as_slice(), in KEYS.as_bytes()) && count == PUBLIC_ARGUMENTS {
+            done = publishes_key(in args);
+        }
+    }
+    if done {
+        return 0;
+    }
+    report_error(in "fake gcloud: it cannot do that".as_bytes());
+    FAILED
+}

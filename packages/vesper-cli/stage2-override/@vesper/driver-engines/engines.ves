@@ -36,7 +36,13 @@ use @vesper/cli-commands::{
 };
 use @vesper/cli-commands::fmt::{lint_candidate_formats, lint_candidate_stable};
 use @vesper/driver-front::{editor_sys_triple, lint_verified_source};
-use @vesper/driver-front::host::{HostSession, stage2_heap_mark, stage2_heap_reset};
+use @vesper/driver-front::host::{
+    HostSession,
+    LintGraphCheck,
+    stage2_heap_mark,
+    stage2_heap_reset,
+};
+use @vesper/driver-front::includes::{IncludeText, expand_includes_mapped};
 use @vesper/lint-engine::{
     GeneratedSnapshot,
     LintDocument,
@@ -49,11 +55,14 @@ use @vesper/lint-engine::{
     lint_document,
     lint_policy_refusal,
     lint_preflight_refusal,
+    lint_prepare_manifest,
     lint_prepare_mapped_policy,
+    lint_prepare_module,
     lint_prepare_target_policy,
     lint_refusal,
     lint_report_limit,
     lint_verified_contracts_with_origin,
+    lint_wants_includes,
     read_generated_ranges,
 };
 use @vesper/lint-engine::preflight::{preflight_verdict, standalone_graph_budget};
@@ -722,6 +731,8 @@ fn read_batch_report(
         return Result::Err(refusal.error);
     }
     let mut requested = false;
+    // A read-only report plans no rewrite.
+    let mut rewrites = false;
     let run = if policy_only {
         let generated = read_generated_ranges(in path, in source);
         lint_prepare_target_policy(
@@ -750,6 +761,7 @@ fn read_batch_report(
             false,
             batch.authority_complete,
             in batch.unused.as_slice(),
+            inout rewrites,
         )
     } else {
         let mut expanded = ChunkSeq::new[u8]();
@@ -1003,6 +1015,7 @@ fn lint_compiler_fix_file(
     if refusal.found {
         return lint_bytes(in refusal.error.as_slice());
     }
+    let mut rewrites = false;
     let plan = compiler_report(
         in root,
         windows,
@@ -1018,7 +1031,9 @@ fn lint_compiler_fix_file(
         semver_safe,
         false,
         in "".as_bytes(),
+        inout rewrites,
     );
+    compiler.rewrites = compiler.rewrites || rewrites;
     at = at +% COMPILER_RANGE_BYTES;
     if !plan.error.as_bytes().is_empty() {
         return lint_bytes(in plan.error.as_bytes());
@@ -1381,6 +1396,9 @@ fn lint_batch(
                 in config_path,
             ),
     };
+    // A package the checker accepts whole can also be rewritten: its fix
+    // pass loads typed facts, and the type check verifies the result.
+    let rewriting = fix && buffers.ordinary_result == Option::Some(LintGraphCheck::LintGraphClean);
     let mut compiler = if kind == PackagePaths::LintPathsCompiler {
         match compiler_paths(
             in root,
@@ -1388,7 +1406,7 @@ fn lint_batch(
             windows,
             inout paths,
             MAX_LINT_PATH_BYTES,
-            fix,
+            fix && !rewriting,
             in buffers.checked_sessions.as_slice(),
             inout buffers.error,
         ) {
@@ -1414,6 +1432,9 @@ fn lint_batch(
         empty_compiler_graph()
     };
     let compiler_fix = fix && kind == PackagePaths::LintPathsCompiler;
+    if compiler_fix && rewriting {
+        compiler.can_fix = true;
+    }
     if compiler_fix && !compiler.can_fix {
         return lint_invalid(
             json,
@@ -1469,11 +1490,7 @@ fn lint_batch(
         // The package graph joins the Unix root component and the first
         // name with a separator. WASI preopens require a single leading /.
         let display = paths[start..at];
-        let skip_root_separator = !windows
-            && !policy_only
-            && root.try_get(0) == Option::Some(SLASH)
-            && display.try_get(0) == Option::Some(SLASH)
-            && display.try_get(1) == Option::Some(SLASH);
+        let skip_root_separator = !policy_only && doubled_root(in root, in display, windows);
         let raw_path = paths[
             if skip_root_separator {
                 start +% 1
@@ -1657,6 +1674,33 @@ fn lint_batch(
             }
         }
     }
+    // A denied manifest or layout finding also stops the replacement.
+    if !policy_only {
+        let run = lint_prepare_manifest(
+            in manifest_file.bytes.as_slice(),
+            json,
+            in config_text,
+            in origin,
+        );
+        if !run.stdout.is_empty() {
+            denied = denied || run.denied;
+            append_batch_report(inout details, in manifest, in run.stdout.as_slice(), json, count);
+        }
+        if selected.is_empty()
+            && lint_module_paths(
+                in root,
+                in paths.as_slice(),
+                kind == PackagePaths::LintPathsCompiler,
+                windows,
+                json,
+                in config_text,
+                in origin,
+                inout details,
+            )
+        {
+            denied = true;
+        }
+    }
     if !edits.is_empty() {
         // This is the final outcome after all ordinary fix rounds. A
         // resolved deny no longer contributes to it. An unavailable
@@ -1709,6 +1753,94 @@ fn lint_batch(
         in root,
         in manifest,
     )
+}
+
+// Whether the package graph joined the Unix root and the first name with a
+// second separator, which WASI preopens refuse.
+fn doubled_root(in root: Slice[u8], in path: Slice[u8], windows: bool) -> bool {
+    !windows
+        && root.try_get(0) == Option::Some(SLASH)
+        && path.try_get(0) == Option::Some(SLASH)
+        && path.try_get(1) == Option::Some(SLASH)
+}
+
+// What the packed paths say about where each module sits, appended to the
+// report. True when one of them is denied.
+fn lint_module_paths(
+    in root: Slice[u8],
+    in paths: Slice[u8],
+    compiler_ranges: bool,
+    windows: bool,
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    inout details: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let count = paths.try_read_u64_le(0).unwrap_or(0);
+    let mut at = LINT_WORD_BYTES;
+    let mut denied = false;
+    let measures = lint_wants_includes(in config);
+    for i in 0..count {
+        let size = paths.try_read_u64_le(at).unwrap_or(0);
+        let start = at +% LINT_WORD_BYTES;
+        at = start +% size;
+        let skip = doubled_root(in root, in paths[start..at], windows);
+        let path = normalize_batch_path(
+            in paths[
+                if skip {
+                    start +% 1
+                } else {
+                    start
+                }
+                ..at
+            ],
+            windows,
+        );
+        if compiler_ranges {
+            at = at +% COMPILER_RANGE_BYTES;
+        }
+        match read_lint_file(in path.as_slice(), false) {
+            Result::Ok(file) => {
+                let mut sites = ChunkSeq::new[u64]();
+                let mut expanded = ChunkSeq::new[u8]();
+                if measures {
+                    let included = expand_includes_mapped(
+                        in root,
+                        in file.bytes.as_slice(),
+                        windows,
+                        true,
+                        inout sites,
+                    );
+                    if let IncludeText::IncludesExpanded(text) = included {
+                        expanded = text;
+                    }
+                }
+                let run = lint_prepare_module(
+                    in path.as_slice(),
+                    in file.bytes.as_slice(),
+                    in expanded.as_slice(),
+                    in sites.as_slice(),
+                    json,
+                    in config,
+                    in origin,
+                );
+                if !run.stdout.is_empty() {
+                    denied = denied || run.denied;
+                    // Past the manifest's place in the list.
+                    let place = count +% 1 +% i;
+                    append_batch_report(
+                        inout details,
+                        in path.as_slice(),
+                        in run.stdout.as_slice(),
+                        json,
+                        place,
+                    );
+                }
+            },
+            Result::Err(_) => {},
+        }
+    }
+    denied
 }
 
 const SLASH: u8 = 47;
@@ -2158,8 +2290,8 @@ pub fn lsp_publish_diagnostics(
 }
 
 // The Vesper session's recovery mirror seam: the record the loop
-// keeps for a document after an accepted open or change (@vesper/lsp-session
-// recovery_mirror.ves); false when the session cannot tell what to record.
+// keeps for a document after an accepted open or change
+// (@vesper/recovery-mirror); false when the session cannot tell what to record.
 pub fn lsp_recovery_mirror(
     ready: bool,
     in old: Slice[u8],
