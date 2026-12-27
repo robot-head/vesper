@@ -46,6 +46,7 @@ use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
 use @vesper/loom-sources::{Pinned, root_releases, selected_release, source_tree};
+use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, ceiling_lists};
 use @vesper/preludes::{
     append_buffer_source,
     atomic_box_source,
@@ -1231,6 +1232,20 @@ pub struct PackageGraph {
     root: ChunkSeq[u8],
     packages: ChunkSeq[PkgNode],
     mounted: ChunkSeq[MountedModule],
+}
+
+// Indexed like assembly_module_packages, independently of the module order.
+// Only a generated graph needs to repeat the driver's package budget check.
+pub fn codegen_package_budgets(in graph: PackageGraph) -> Option[ChunkSeq[bool]] eff [Ffi[StdFs]] {
+    let mut capped = ChunkSeq::new[bool]();
+    for package in graph.packages.as_slice() {
+        let path = join_path(in package.dir.as_slice(), in "Loom.toml".as_bytes());
+        let manifest = try_read_file(in path.as_slice())?;
+        capped.push(
+            ceiling_lists(in manifest.as_slice(), in HEAP_CAPABILITY) == Option::Some(false)
+        );
+    }
+    Option::Some(capped)
 }
 
 pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
@@ -6744,6 +6759,13 @@ const SUGAR_MODULE_POLICY_RESERVE: u64 = 2048;
 const SUGAR_MODULE_SCOPES_RESERVE: u64 = 16384;
 const SUGAR_SCOPE_HEADER_BYTES: u64 = 8;
 
+// Kept before the per-module heap mark. When both word buffers fit in
+// their reservations they survive releasing the expansion's scratch.
+struct ExpansionWords {
+    mappings: ChunkSeq[u64],
+    policy: ChunkSeq[u64],
+}
+
 fn sugar_use(in sources: Slice[SugarUse], i: u64) -> SugarUse {
     sources.try_get(i).unwrap_or(SugarUse { surface: false, imported: false, shadowed: false })
 }
@@ -6963,11 +6985,11 @@ fn prepare_sugar_graph_in_scratch(
                     };
                     let reserve_source = source_len *% 2 +% SUGAR_MODULE_SOURCE_SLACK_BYTES;
                     let mut kept_source = ChunkSeq::with_capacity[u8](reserve_source);
-                    let mut kept_mappings = ChunkSeq::with_capacity[u64](
-                        SUGAR_MODULE_MAPPINGS_RESERVE,
-                    );
+                    let mut words = ExpansionWords {
+                        mappings: ChunkSeq::with_capacity[u64](SUGAR_MODULE_MAPPINGS_RESERVE),
+                        policy: ChunkSeq::with_capacity[u64](SUGAR_MODULE_POLICY_RESERVE),
+                    };
                     let mut extra = ChunkSeq::with_capacity[u8](SUGAR_MODULE_EXTRA_RESERVE);
-                    let mut mod_policy = ChunkSeq::with_capacity[u64](SUGAR_MODULE_POLICY_RESERVE);
                     let mut mod_scopes = ChunkSeq::with_capacity[u8](SUGAR_MODULE_SCOPES_RESERVE);
                     let mod_mark = stage2_heap_mark();
                     let expanded = match scopes.try_get(module) {
@@ -6981,7 +7003,7 @@ fn prepare_sugar_graph_in_scratch(
                                 in catalogue,
                                 in effects,
                                 in declaration_spans,
-                                inout mod_policy,
+                                inout words.policy,
                                 inout mod_scopes,
                                 inout extra,
                             )
@@ -6997,17 +7019,17 @@ fn prepare_sugar_graph_in_scratch(
                         Option::None => return Option::None,
                     };
                     kept_source.extend(in expanded.source.as_slice());
-                    kept_mappings.extend(in expanded.mappings.as_slice());
+                    words.mappings.extend(in expanded.mappings.as_slice());
                     if mod_mark != 0
                         && kept_source.len() <= reserve_source
-                        && kept_mappings.len() <= SUGAR_MODULE_MAPPINGS_RESERVE
+                        && words.mappings.len() <= SUGAR_MODULE_MAPPINGS_RESERVE
                         && extra.len() <= SUGAR_MODULE_EXTRA_RESERVE
-                        && mod_policy.len() <= SUGAR_MODULE_POLICY_RESERVE
+                        && words.policy.len() <= SUGAR_MODULE_POLICY_RESERVE
                         && mod_scopes.len() <= SUGAR_MODULE_SCOPES_RESERVE
                     {
                         stage2_heap_reset(mod_mark);
                     }
-                    sugar_policy_words.extend(in mod_policy.as_slice());
+                    sugar_policy_words.extend(in words.policy.as_slice());
                     if mod_scopes.len() > SUGAR_SCOPE_HEADER_BYTES {
                         let prev = sugar_scopes.try_read_u64_le(0).unwrap_or(0);
                         if prev == 0 {
@@ -7025,7 +7047,7 @@ fn prepare_sugar_graph_in_scratch(
                         Option::Some(source) => {
                             copy_bootstrap_mappings(
                                 source.file,
-                                in kept_mappings.as_slice(),
+                                in words.mappings.as_slice(),
                                 inout source_segments,
                             );
                             // The source map holds the expansion in place of
