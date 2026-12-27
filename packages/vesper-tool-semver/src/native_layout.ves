@@ -44,7 +44,17 @@ const ERRORS: Str = "errors";
 const FAIL_RECORD_WORDS: Str = "fail_record_words";
 const POINTER: Str = "pointer";
 const PASS: Str = "pass";
+const IN_MODE: Str = "in";
 const INOUT_MODE: Str = "inout";
+const SINK_MODE: Str = "sink";
+const IN_PLACE: Str = "in_place";
+const RESULT_IN_PLACE: Str = "result_in_place";
+const CALLING_CONVENTION: Str = "calling_convention";
+pub const RUNTIME: Str = "runtime";
+pub const DROP: Str = "drop_symbol";
+const FOREIGN: Str = "foreign";
+const HANDLER: Str = "handler";
+const SYMBOLS: Str = "symbols";
 const ALIGNMENT: Str = "alignment";
 const SIZE: Str = "size";
 const SCALAR: Str = "scalar";
@@ -339,19 +349,78 @@ fn passing(
     words
 }
 
-fn valid_function(in d: Doc, types: u64, f: u64, inout edges: ChunkSeq[Edge]) -> bool {
+fn valid_placement(in d: Doc, flag: u64, pointer: u64) -> bool {
+    flag == NONE || (kind(in d, flag) == BOOL && (!is_true(in d, flag) || is_true(in d, pointer)))
+}
+
+fn valid_convention(in d: Doc, row: u64) -> bool {
+    let name = field(in d, row, in CALLING_CONVENTION);
+    name == NONE || nonempty(in d, name)
+}
+
+// A function names its foreign libraries by the name in the top-level table.
+fn valid_imports(in d: Doc, libraries: u64) -> bool {
+    if libraries == NONE {
+        return true;
+    }
+    if !named_rows(in d, libraries, in NAME) {
+        return false;
+    }
+    for i in 0..items(in d, libraries) {
+        let lib = item(in d, libraries, i);
+        let names = field(in d, lib, in SYMBOLS);
+        if !nonempty(in d, field(in d, lib, in HANDLER)) || kind(in d, names) != ARRAY {
+            return false;
+        }
+        for j in 0..items(in d, names) {
+            if !nonempty(in d, item(in d, names, j)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn valid_function(
+    in d: Doc,
+    types: u64,
+    libraries: u64,
+    f: u64,
+    inout edges: ChunkSeq[Edge],
+) -> bool {
     let params = field(in d, f, in PARAMS);
     let errors = field(in d, f, in ERRORS);
+    let imports = field(in d, f, in FOREIGN);
     if !nonempty(in d, field(in d, f, in NAME))
+        || !valid_convention(in d, f)
+        || !valid_placement(
+            in d,
+            field(in d, f, in RESULT_IN_PLACE),
+            field(in d, f, in RESULT_POINTER),
+        )
         || kind(in d, params) != ARRAY
         || kind(in d, errors) != ARRAY
+        || (imports != NONE && kind(in d, imports) != ARRAY)
     {
         return false;
     }
+    for i in 0..items(in d, imports) {
+        if find(in d, item(in d, imports, i), in d, libraries, in NAME) == NONE {
+            return false;
+        }
+    }
     for i in 0..items(in d, params) {
         let p = item(in d, params, i);
-        let mutable = is(in d, field(in d, p, in PASS), in INOUT_MODE);
+        // ABI 1 omits the default pass. Other spellings must be understood
+        // before deciding whether the argument needs a writable pointer.
+        let pass = field(in d, p, in PASS);
+        let mutable = is(in d, pass, in INOUT_MODE);
         if !nonempty(in d, field(in d, p, in NAME))
+            || (pass != NONE
+                && !mutable
+                && !is(in d, pass, in IN_MODE)
+                && !is(in d, pass, in SINK_MODE))
+            || !valid_placement(in d, field(in d, p, in IN_PLACE), field(in d, p, in POINTER))
             || passing(
                 in d,
                 types,
@@ -393,19 +462,57 @@ fn valid_function(in d: Doc, types: u64, f: u64, inout edges: ChunkSeq[Edge]) ->
     u64_value(in d, failure) == Option::Some(FAIL_HEADER_WORDS +% largest)
 }
 
+// Getters, functions, runtime calls and destructors share one link namespace.
+fn unique_helper(in d: Doc, top: u64, name: u64) -> bool {
+    if !nonempty(in d, name)
+        || find(in d, name, in d, field(in d, top, in FUNCTIONS), in SYMBOL) != NONE
+        || find(in d, name, in d, field(in d, top, in CONSTANTS), in SYMBOL) != NONE
+    {
+        return false;
+    }
+    let runtime = field(in d, top, in RUNTIME);
+    let types = field(in d, top, in TYPES);
+    let mut count = 0u64;
+    for i in 0..entries(in d, runtime) {
+        if same_string(in d, name, in d, entry_value(in d, runtime, i)) {
+            count = count +% 1;
+        }
+    }
+    for i in 0..entries(in d, types) {
+        let drop = field(in d, entry_value(in d, types, i), in DROP);
+        if same_string(in d, name, in d, drop) {
+            count = count +% 1;
+        }
+    }
+    count == 1
+}
+
 pub fn valid_layouts(in d: Doc, top: u64) -> bool {
     let types = field(in d, top, in TYPES);
     let functions = field(in d, top, in FUNCTIONS);
     let constants = field(in d, top, in CONSTANTS);
+    let runtime = field(in d, top, in RUNTIME);
+    let libraries = field(in d, top, in FOREIGN);
     if kind(in d, types) != OBJECT
         || !named_rows(in d, functions, in SYMBOL)
         || (constants != NONE && !named_rows(in d, constants, in SYMBOL))
+        || (runtime != NONE && kind(in d, runtime) != OBJECT)
+        || !valid_convention(in d, top)
+        || !valid_imports(in d, libraries)
     {
         return false;
     }
+    for i in 0..entries(in d, runtime) {
+        if !unique_helper(in d, top, entry_value(in d, runtime, i)) {
+            return false;
+        }
+    }
     let mut edges = ChunkSeq::new[Edge]();
     for i in 0..entries(in d, types) {
-        if !valid_type(in d, types, i, inout edges) {
+        let drop = field(in d, entry_value(in d, types, i), in DROP);
+        if (drop != NONE && !unique_helper(in d, top, drop))
+            || !valid_type(in d, types, i, inout edges)
+        {
             return false;
         }
     }
@@ -413,7 +520,8 @@ pub fn valid_layouts(in d: Doc, top: u64) -> bool {
         return false;
     }
     for i in 0..items(in d, functions) {
-        if !valid_function(in d, types, item(in d, functions, i), inout edges) {
+        let f = item(in d, functions, i);
+        if !valid_function(in d, types, libraries, f, inout edges) {
             return false;
         }
     }
@@ -430,6 +538,7 @@ pub fn valid_layouts(in d: Doc, top: u64) -> bool {
         if !nonempty(in d, field(in d, c, in NAME))
             || words == 0
             || count(in d, c) != words
+            || !valid_placement(in d, field(in d, c, in IN_PLACE), field(in d, c, in POINTER))
             || find(in d, field(in d, c, in SYMBOL), in d, functions, in SYMBOL) != NONE
         {
             return false;

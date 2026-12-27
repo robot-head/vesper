@@ -105,6 +105,14 @@ for identical source interfaces.
 | `rebuilt` | Two source files or package roots built by the command |
 | `manifests` | Two native JSON declarations, with no object verification |
 
+To compare two native manifests, save each library's JSON with
+`vesper build --lib --interface FILE`, then run
+`vesper semver --abi old.json new.json --json`. Each function's
+foreign libraries must occur in the manifest. Functions, constant
+getters, runtime services and destructors share one set of link names.
+A duplicate symbol, an invalid parameter passing mode or an inconsistent
+layout gives `E0720` before the release policy can accept a version.
+
 For objects without records, add `--source-baseline old.ves`,
 `--source-candidate new.ves` and `--lib-name receipts`. For a cross-build,
 supply the original `--target` too. To require both a saved source
