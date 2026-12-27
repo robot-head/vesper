@@ -19,6 +19,7 @@ use @vesper-std/io::{
     file_writer_from_token,
     invalid_input as eff_invalid_input,
     io_error,
+    slash_parent_len,
     unsupported as eff_unsupported,
 };
 use self::{
@@ -33,6 +34,7 @@ use self::{
     create_dir_all_path,
     create_dir_mode,
     error_of,
+    file_readonly,
     is_executable_path,
     metadata_path,
     open_reader,
@@ -61,6 +63,9 @@ const OPEN_MODE_APPEND: u32 = 3;
 fn map_err(e: HostIoError) -> EffIoError {
     io_error(e.kind, e.os)
 }
+
+// Slots each handle table starts with.
+const HOST_TABLE_INITIAL_CAPACITY: u64 = 64;
 
 fn map_word(word: u64) -> EffIoError {
     map_err(error_of(word))
@@ -156,9 +161,9 @@ struct HostFsTable {
 
 fn host_table_new() -> HostFsTable {
     HostFsTable {
-        readers: ChunkSeq::with_capacity[HostReaderSlot](64),
-        writers: ChunkSeq::with_capacity[HostWriterSlot](64),
-        dirs: ChunkSeq::with_capacity[HostDirSlot](64),
+        readers: ChunkSeq::with_capacity[HostReaderSlot](HOST_TABLE_INITIAL_CAPACITY),
+        writers: ChunkSeq::with_capacity[HostWriterSlot](HOST_TABLE_INITIAL_CAPACITY),
+        dirs: ChunkSeq::with_capacity[HostDirSlot](HOST_TABLE_INITIAL_CAPACITY),
     }
 }
 
@@ -193,6 +198,8 @@ fn host_open_reader(inout table: HostFsTable, in path: Slice[u8]) -> Result[File
                     dev: 0,
                     ino: 0,
                     perm: 420,
+                    readonly: false,
+                    readonly_known: false,
                 },
             };
             let mut reuse: Option[u64] = Option::None;
@@ -401,6 +408,8 @@ fn host_read_nofollow(in path: Slice[u8], limit: u64) -> Result[IoOpened, EffIoE
             dev: opened.id.dev,
             ino: opened.id.ino,
             perm: opened.id.perm,
+            readonly: file_readonly(opened.id).unwrap_or(false),
+            readonly_known: file_readonly(opened.id) != Option::None,
         };
         let ok: Result[IoOpened, EffIoError] = Result::Ok(IoOpened { bytes: opened.bytes, id });
         ok
@@ -704,6 +713,7 @@ pub fn with_host_fs[T: mod affine, e: eff](
             let res = host_read_nofollow(in path.as_slice(), limit);
             resume(sink res, sink table)
         },
+        parent_len(path, table, resume) => resume(slash_parent_len(in path.as_slice()), sink table),
         sync_dir(path, table, resume) => {
             let res = host_sync_dir(in path.as_slice());
             resume(res, sink table)

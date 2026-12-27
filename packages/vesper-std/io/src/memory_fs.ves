@@ -30,12 +30,14 @@ use self::fs::{
     file_reader_from_token,
     file_writer_consume,
     file_writer_from_token,
+    slash_parent_len,
 };
 
 const DEFAULT_FILE_PERM: u32 = 0o644;
 const PRIVATE_FILE_PERM: u32 = 0o600;
 const DEFAULT_DIR_PERM: u32 = 0o755;
 const EXEC_BITS_MASK: u32 = 0o111;
+const FILE_WRITE_BITS: u32 = 0o222;
 const ASCII_SLASH: u8 = 47;
 const ASCII_DOT: u8 = 46;
 const ASCII_NUL: u8 = 0;
@@ -282,7 +284,17 @@ pub fn memory_fs_file_bytes(in vfs: MemoryFs, in path: Str) -> Option[ChunkSeq[u
 }
 
 fn empty_file_id() -> FileId {
-    FileId { regular: false, size: 0, mtime_s: 0, mtime_ns: 0, dev: 0, ino: 0, perm: 0 }
+    FileId {
+        regular: false,
+        size: 0,
+        mtime_s: 0,
+        mtime_ns: 0,
+        dev: 0,
+        ino: 0,
+        perm: 0,
+        readonly: false,
+        readonly_known: false,
+    }
 }
 
 fn vfs_open_reader(inout vfs: MemoryFs, in raw: Slice[u8]) -> Result[FileReader, IoError] {
@@ -305,6 +317,8 @@ fn vfs_open_reader(inout vfs: MemoryFs, in raw: Slice[u8]) -> Result[FileReader,
                 dev: 1,
                 ino: node.ino,
                 perm: node.mode,
+                readonly: (node.mode & FILE_WRITE_BITS) == 0,
+                readonly_known: true,
             };
             (copy_bytes(in node.data.as_slice()), id)
         },
@@ -548,6 +562,8 @@ fn vfs_read_nofollow_limit(
                 dev: 1,
                 ino: node.ino,
                 perm: node.mode,
+                readonly: (node.mode & FILE_WRITE_BITS) == 0,
+                readonly_known: true,
             };
             let bytes = if regular && size < limit {
                 copy_bytes(in node.data.as_slice())
@@ -762,27 +778,8 @@ fn vfs_next_entry(inout vfs: MemoryFs, slot_id: u64) -> Result[Option[DirEntry],
         },
         Option::None => return Result::Err(io_error(invalid_input(), 0)),
     };
-    let next_dir = match vfs.dirs.try_get(slot_id) {
-        Option::Some(slot) => {
-            let mut copied_names = ChunkSeq::new[ChunkSeq[u8]]();
-            for i in 0..slot.names.len() {
-                if let Option::Some(n) = slot.names.try_get(i) {
-                    copied_names.push(copy_bytes(in n.as_slice()));
-                }
-            }
-            let mut copied_kinds = ChunkSeq::new[u32]();
-            copied_kinds.extend(in slot.kinds.as_slice());
-            Option::Some(OpenDirSlot {
-                active: true,
-                names: copied_names,
-                kinds: copied_kinds,
-                at: next_at,
-            })
-        },
-        Option::None => Option::None,
-    };
-    if let Option::Some(updated) = next_dir {
-        let _ = vfs.dirs.try_set(slot_id, sink updated);
+    if let Option::Some(slot) = vfs.dirs.try_get_mut(slot_id) {
+        slot.at = next_at;
     }
     Result::Ok(Option::Some(item))
 }
@@ -870,6 +867,33 @@ fn vfs_remove_dir(
     Result::Ok(())
 }
 
+fn vfs_has_descendants(in vfs: MemoryFs, in dir: Slice[u8]) -> bool {
+    for i in 0..vfs.nodes.len() {
+        if let Option::Some(node) = vfs.nodes.try_get(i) {
+            if node.live && strict_child_start(in dir, in node.path.as_slice()) != Option::None {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Rewrite the `from` prefix of every path under the directory `from` to `to`.
+fn vfs_move_descendants(inout vfs: MemoryFs, in from: Slice[u8], in to: Slice[u8]) {
+    for i in 0..vfs.nodes.len() {
+        if let Option::Some(node) = vfs.nodes.try_get_mut(i) {
+            if node.live {
+                if let Option::Some(start) = strict_child_start(in from, in node.path.as_slice()) {
+                    let mut path = copy_bytes(in to);
+                    path.push(ASCII_SLASH);
+                    path.extend(in node.path.as_slice()[start..node.path.len()]);
+                    node.path = path;
+                }
+            }
+        }
+    }
+}
+
 fn vfs_rename(
     inout vfs: MemoryFs,
     in from_raw: Slice[u8],
@@ -894,6 +918,11 @@ fn vfs_rename(
         Option::Some(n) => n.is_dir,
         Option::None => false,
     };
+    if src_is_dir
+        && strict_child_start(in from_norm.as_slice(), in to_norm.as_slice()) != Option::None
+    {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
     if let Option::Some(dst_idx) = vfs_find(in vfs, in to_norm.as_slice()) {
         let dst_is_dir = match vfs.nodes.try_get(dst_idx) {
             Option::Some(n) => n.is_dir,
@@ -909,7 +938,13 @@ fn vfs_rename(
                 0,
             ));
         }
+        if dst_is_dir && vfs_has_descendants(in vfs, in to_norm.as_slice()) {
+            return Result::Err(io_error(directory_not_empty(), 0));
+        }
         vfs_tombstone(inout vfs, dst_idx);
+    }
+    if src_is_dir {
+        vfs_move_descendants(inout vfs, in from_norm.as_slice(), in to_norm.as_slice());
     }
     let src_info = match vfs.nodes.try_get(src_idx) {
         Option::Some(src) => Option::Some(
@@ -1086,6 +1121,7 @@ pub fn with_memory_fs[T: mod affine, e: eff](
             let res = vfs_read_nofollow_limit(in vfs, in path.as_slice(), limit);
             resume(sink res, sink vfs)
         },
+        parent_len(path, vfs, resume) => resume(slash_parent_len(in path.as_slice()), sink vfs),
         sync_dir(path, vfs, resume) => {
             let res = vfs_sync_dir(in vfs, in path.as_slice());
             resume(res, sink vfs)

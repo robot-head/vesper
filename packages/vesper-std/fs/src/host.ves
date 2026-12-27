@@ -24,24 +24,23 @@ use self::{
     HostFs,
     IoError as HostIoError,
     canonicalize_path,
-    copy,
     create_dir,
     create_dir_all_path,
-    create_dir_mode,
     error_of,
+    error_text,
+    file_readonly,
     interrupted,
     is_executable_path,
+    kind_file,
     metadata_path,
+    process_id,
     read_nofollow_limit,
     remove_dir,
-    remove_dir_all,
     remove_file,
     rename_path,
     set_permissions,
-    symlink_metadata_path,
-    error_text,
-    process_id,
     stderr_accepts_ansi,
+    symlink_metadata_path,
     write_stderr,
     write_stdout,
 };
@@ -52,6 +51,7 @@ use self::sys::{
     os_file_id,
     os_open,
     os_open_nofollow,
+    os_parent_len,
     os_read,
     os_set_file_perm,
     os_sync,
@@ -225,6 +225,8 @@ fn host_reader_file_id(in table: HostFsTable, slot: u64) -> Result[IoFileId, Eff
         dev: id.dev,
         ino: id.ino,
         perm: id.perm,
+        readonly: file_readonly(id).unwrap_or(false),
+        readonly_known: file_readonly(id) != Option::None,
     })
 }
 
@@ -355,6 +357,8 @@ fn host_read_nofollow(in path: Slice[u8], limit: u64) -> Result[IoOpened, EffIoE
             dev: opened.id.dev,
             ino: opened.id.ino,
             perm: opened.id.perm,
+            readonly: file_readonly(opened.id).unwrap_or(false),
+            readonly_known: file_readonly(opened.id) != Option::None,
         };
         let ok: Result[IoOpened, EffIoError] = Result::Ok(IoOpened { bytes: opened.bytes, id });
         ok
@@ -427,16 +431,8 @@ fn host_next_entry(
         },
         Option::None => return Result::Err(io_error(eff_invalid_input(), 0)),
     };
-    let next_dir = match table.dirs.try_get(slot_id) {
-        Option::Some(slot) => Option::Some(HostDirSlot {
-            active: true,
-            entries: copy_walk_entries(in slot.entries),
-            at: next_at,
-        }),
-        Option::None => Option::None,
-    };
-    if let Option::Some(updated) = next_dir {
-        let _ = table.dirs.try_set(slot_id, sink updated);
+    if let Option::Some(slot) = table.dirs.try_get_mut(slot_id) {
+        slot.at = next_at;
     }
     Result::Ok(Option::Some(item))
 }
@@ -496,20 +492,15 @@ fn host_create_dir(
             raise(e, _) => Result::Err(map_err(e)),
         };
     }
-    let Option::Some(text) = String::from_utf8(in path) else {
-        return Result::Err(io_error(eff_invalid_input(), 0));
+    let mut err: u64 = 0;
+    let failed = match mode {
+        Option::Some(m) => self::sys::os_create_dir_mode(in path, m, inout err),
+        Option::None => self::sys::os_create_dir(in path, false, inout err),
     };
-    handle Fail[HostIoError] in {
-        match mode {
-            Option::Some(m) => create_dir_mode(in text.as_str(), m),
-            Option::None => create_dir(in text.as_str()),
-        };
-        let ok: Result[Unit, EffIoError] = Result::Ok(());
-        ok
-    } with {
-        return v => v,
-        raise(e, _) => Result::Err(map_err(e)),
+    if failed != 0 {
+        return Result::Err(map_word(err));
     }
+    Result::Ok(())
 }
 
 fn host_remove_file(in path: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs] {
@@ -521,25 +512,11 @@ fn host_remove_file(in path: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs]
 }
 
 fn host_remove_dir(in path: Slice[u8], recursive: bool) -> Result[Unit, EffIoError] eff [HostFs] {
-    let Option::Some(text) = String::from_utf8(in path) else {
-        let mut err: u64 = 0;
-        if self::sys::os_remove_dir(in path, recursive, inout err) != 0 {
-            return Result::Err(map_word(err));
-        }
-        return Result::Ok(());
-    };
-    handle Fail[HostIoError] in {
-        if recursive {
-            remove_dir_all(in text.as_str());
-        } else {
-            remove_dir(in text.as_str());
-        }
-        let ok: Result[Unit, EffIoError] = Result::Ok(());
-        ok
-    } with {
-        return v => v,
-        raise(e, _) => Result::Err(map_err(e)),
+    let mut err: u64 = 0;
+    if self::sys::os_remove_dir(in path, recursive, inout err) != 0 {
+        return Result::Err(map_word(err));
     }
+    Result::Ok(())
 }
 
 fn host_rename(in from: Slice[u8], in to: Slice[u8]) -> Result[Unit, EffIoError] eff [HostFs] {
@@ -554,34 +531,27 @@ fn host_rename(in from: Slice[u8], in to: Slice[u8]) -> Result[Unit, EffIoError]
 }
 
 fn host_copy(in from: Slice[u8], in to: Slice[u8]) -> Result[u64, EffIoError] eff [HostFs] {
-    let (Option::Some(src_str), Option::Some(dst_str)) = (
-        String::from_utf8(in from),
-        String::from_utf8(in to),
-    ) else {
-        return Result::Err(io_error(eff_invalid_input(), 0));
-    };
-    handle Fail[HostIoError] in {
-        let n = copy(in src_str.as_str(), in dst_str.as_str());
-        let ok: Result[u64, EffIoError] = Result::Ok(n);
-        ok
-    } with {
-        return v => v,
-        raise(e, _) => Result::Err(map_err(e)),
+    let mut err: u64 = 0;
+    let source = self::sys::os_metadata(in from, true, inout err);
+    if err != 0 {
+        return Result::Err(map_word(err));
     }
+    if source.kind != kind_file() {
+        return Result::Err(io_error(eff_invalid_input(), 0));
+    }
+    let copied = self::sys::os_copy(in from, in to, source.mode, inout err);
+    if err != 0 {
+        return Result::Err(map_word(err));
+    }
+    Result::Ok(copied)
 }
 
 fn host_set_permissions(in path: Slice[u8], mode: u32) -> Result[Unit, EffIoError] eff [HostFs] {
-    let Option::Some(text) = String::from_utf8(in path) else {
-        return Result::Err(io_error(eff_invalid_input(), 0));
-    };
-    handle Fail[HostIoError] in {
-        set_permissions(in text.as_str(), mode);
-        let ok: Result[Unit, EffIoError] = Result::Ok(());
-        ok
-    } with {
-        return v => v,
-        raise(e, _) => Result::Err(map_err(e)),
+    let mut err: u64 = 0;
+    if self::sys::os_set_permissions(in path, mode, inout err) != 0 {
+        return Result::Err(map_word(err));
     }
+    Result::Ok(())
 }
 
 pub fn with_host_fs[T: mod affine, e: eff](
@@ -644,6 +614,7 @@ pub fn with_host_fs[T: mod affine, e: eff](
             let res = host_read_nofollow(in path.as_slice(), limit);
             resume(sink res, sink table)
         },
+        parent_len(path, table, resume) => resume(os_parent_len(in path.as_slice()), sink table),
         sync_dir(path, table, resume) => {
             let res = host_sync_dir(in path.as_slice());
             resume(res, sink table)

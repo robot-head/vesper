@@ -104,6 +104,7 @@ pub use self::fs::{
     replace_path,
     set_permissions,
     set_permissions_path,
+    slash_parent_len,
     symlink_metadata,
     symlink_metadata_path,
     sync_dir,
@@ -334,7 +335,6 @@ const ENTRY_KIND_DIR: u32 = 2;
 const ENTRY_KIND_SYMLINK: u32 = 3;
 const ENTRY_KIND_OTHER: u32 = 4;
 
-const FILE_WRITE_BITS: u32 = 0o222;
 const DECIMAL_RADIX: u64 = 10;
 const ASCII_ZERO: u64 = 48;
 const ASCII_MINUS: u8 = 45;
@@ -509,6 +509,10 @@ pub copy struct FileId {
     pub dev: u64,
     pub ino: u64,
     pub perm: u32,
+    // Whether the entry refuses writes, meaningful where the platform says
+    // (`readonly_known`).
+    pub readonly: bool,
+    pub readonly_known: bool,
 }
 
 impl Eq for FileId {}
@@ -519,7 +523,11 @@ pub struct Opened {
 }
 
 pub fn file_readonly(id: FileId) -> Option[bool] {
-    Option::Some((id.perm & FILE_WRITE_BITS) == 0)
+    if id.readonly_known {
+        Option::Some(id.readonly)
+    } else {
+        Option::None
+    }
 }
 
 pub fn same_file(a: FileId, b: FileId) -> bool {
@@ -805,5 +813,63 @@ test {
             Option::None => false,
         };
         ok && durable_ok
+    }
+
+    fn test_memory_fs_rename_moves_tree_and_chunk_replaces() -> bool {
+        let mut vfs = memory_fs_new();
+        memory_fs_make_dir(inout vfs, in "/a");
+        memory_fs_make_dir(inout vfs, in "/a/b");
+        memory_fs_put_file(inout vfs, in "/a/b/file", in "abcd".as_bytes());
+        let (ok, _) = with_memory_fs(
+            sink vfs,
+            || {
+                handle Fail[IoError] in {
+                    rename(in "/a", in "/moved");
+                    let gone = !exists(in "/a/b/file");
+                    let mut reader = open_reader(in "/moved/b/file".as_bytes());
+                    let mut chunk = ChunkSeq::new[u8]();
+                    let _ = read_chunk(inout reader, inout chunk, 2);
+                    let _ = read_chunk(inout reader, inout chunk, 2);
+                    close_reader(sink reader);
+                    gone && eq_bytes(in chunk.as_slice(), in "cd".as_bytes())
+                } with {
+                    return v => v,
+                    raise(_, _) => false,
+                }
+            },
+        );
+        ok
+    }
+
+    fn test_memory_storage_rejects_overflowing_write() -> bool {
+        let store = memory_storage_new();
+        let (ok, _) = with_memory_storage(
+            sink store,
+            || {
+                handle Fail[IoError] in {
+                    let mut f = match storage_open(
+                        in "/db/x".as_bytes(),
+                        storage_open_rw_create(),
+                    ) {
+                        Result::Ok(f) => f,
+                        Result::Err(e) => return Fail::raise(e),
+                    };
+                    let past_end = storage_write_at(
+                        inout f,
+                        18446744073709551615,
+                        in "ab".as_bytes(),
+                    );
+                    let _ = Storage::close(sink f);
+                    match past_end {
+                        Result::Ok(_) => false,
+                        Result::Err(e) => e.kind == invalid_input(),
+                    }
+                } with {
+                    return v => v,
+                    raise(_, _) => false,
+                }
+            },
+        );
+        ok
     }
 }
