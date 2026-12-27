@@ -107,16 +107,16 @@ merge base with `origin/main`. The job's tag filters still apply. A job with
 nothing affected passes without running Bazel, and so does one whose selection
 holds no test it runs.
 
-The whole job runs instead:
+The job runs its full set of tests in the following cases.
 
-- on main and scheduled runs;
-- when a commit message on the branch has `[ci full]`;
-- when the branch changes something every target can see: `MODULE.bazel`, a
-  `.bazelrc`, any `.bzl` file, `tools/bazel/`, a `Cargo.toml` or `Cargo.lock`,
-  `linux-checks.yml`, `lean-toolchain`, or the runner's own tasks
-  (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`);
-- when the selection cannot be worked out: no merge base, a failed query, or
-  a changed BUILD file whose package does not load.
+- The workflow runs on main or on a schedule.
+- A commit message on the branch has `[ci full]`.
+- The branch changes shared inputs such as `MODULE.bazel`,
+  `bootstrap/compiler.json`, a `.bazelrc`, any `.bzl` file, `tools/bazel/`,
+  a `Cargo.toml` or `Cargo.lock`, `linux-checks.yml`, `lean-toolchain`, or
+  the runner's own tasks (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`).
+- The selector cannot find a merge base, a query fails, or Bazel cannot
+  load the package of a changed BUILD file.
 
 A changed BUILD file, or a deleted file, starts the query from every rule of
 its package. A test that reads a file outside its Bazel inputs is invisible to
