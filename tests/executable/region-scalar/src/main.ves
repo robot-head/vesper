@@ -293,6 +293,63 @@ fn ticket_pairs() -> u64 {
     }
 }
 
+// Each parcel owns two independent allocations. The ledger grows while
+// the first value is still live, and one take below the top leaves a
+// disarmed finalizer in the chain. A commit keeps its suffix for rewind.
+struct Parcel {
+    label: String,
+    weight: Box[u64],
+}
+
+fn parcel(n: u64) -> Parcel {
+    let mut label = String::new();
+    label.push_str("sample");
+    Parcel { label, weight: Box::new(n) }
+}
+
+fn store[r: Region](n: u64) -> RegionBox[r, Parcel] {
+    r.box(parcel(n))
+}
+
+fn owned_ledger() -> u64 {
+    region r(4096) {
+        let keep = store[r: Region](36);
+        let start = r.checkpoint();
+        let first = store[r: Region](1);
+        let more = r.checkpoint();
+        for n in 0..64 {
+            let other = store[r: Region](n);
+        }
+        let Parcel { label: old, weight: Box(x) } = r.take(sink first);
+        r.commit(sink more);
+        r.rewind(sink start);
+        if r.used() != 32 || old.len() != 6 || x != 1 {
+            0
+        } else {
+            let Parcel { label, weight: Box(n) } = r.take(sink keep);
+            label.len() +% n +% r.used()
+        }
+    }
+}
+
+fn owned_pair() -> u64 {
+    region r(88) {
+        let before = r.checkpoint();
+        let first = r.slice(parcel(1), parcel(2));
+        r.rewind(sink before);
+        let second = r.slice(parcel(5), parcel(7));
+        let bytes = r.used();
+        let (a, b) = r.take(sink second);
+        let Parcel { label: left, weight: Box(x) } = a;
+        let Parcel { label: right, weight: Box(y) } = b;
+        if bytes == 88 && r.used() == 0 {
+            x +% left.len() +% y +% right.len()
+        } else {
+            0
+        }
+    }
+}
+
 gen fn counting(upto: u64) -> u64 {
     let mut i: u64 = 0;
     while i < upto {
@@ -354,6 +411,12 @@ pub fn main() -> u64 {
     }
     if ticket_pairs() != 42 {
         return 17;
+    }
+    if owned_ledger() != 42 {
+        return 18;
+    }
+    if owned_pair() != 24 {
+        return 19;
     }
     let cell: AtomicBox[u64] = AtomicBox::new(Box::new(summed()));
     match cell.take(MemoryOrder::SeqCst) {

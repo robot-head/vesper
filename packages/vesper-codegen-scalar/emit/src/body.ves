@@ -12,6 +12,7 @@ use @vesper/codegen-numeric::boxes::define_box_runtime;
 use @vesper/codegen-numeric::region_ops::{
     RegionFunction,
     region_emit_call,
+    region_emit_owned,
     region_emit_table,
     region_function,
     region_sequence_new,
@@ -356,8 +357,9 @@ const STORED_SLOT_PREFIX: Str = "__vesper_dyn_stored_";
 // The parameters every such slot starts with: the result's storage and the
 // value's address.
 const STORED_SLOT_PARAMS: u32 = 2;
-// The symbol prefix of a vtable's drop helper (`dyn_drop_helper`).
+// Per-type finalizers use separate hash namespaces for vtables and region slots.
 const DROP_HELPER_PREFIX: Str = "__vesper_dyn_drop_";
+const REGION_DROP_PREFIX: Str = "__vesper_region_drop_";
 const HASH_BITS: u64 = 64;
 const HEX_BITS: u64 = 4;
 const HEX_MASK: u64 = 15;
@@ -3436,11 +3438,19 @@ impl Body {
             Some(id) => id,
             None => {
                 let words = VTABLE_HEADER_WORDS +% slots.len();
-                // `dyn_drop_helper` comes before the data and the slots.
+                // The drop helper comes before the data and the slots.
                 let drop = if tree.is_empty() {
                     FuncId { id: invalid() }
                 } else {
-                    self.dyn_drop_helper(inout m, drop_hash, in tree)
+                    let mut pos: u64 = 0;
+                    self.drop_helper(
+                        inout m,
+                        in DROP_HELPER_PREFIX,
+                        drop_hash,
+                        false,
+                        in tree,
+                        inout pos,
+                    )
                 };
                 if !tree.is_empty() && drop.id == invalid() {
                     return Value { id: invalid() };
@@ -3961,18 +3971,25 @@ impl Body {
         result
     }
 
-    // `dyn_drop_helper` (#3987): `__vesper_dyn_drop_<hash>(data)`, which
-    // drops the self type stored at `data` through its drop tree (`tree`,
-    // the walk's `encode_drop_tree_world`), defined with the sequence
-    // runtime it calls at its first use. The invalid id when the module
-    // cannot build it.
-    fn dyn_drop_helper(inout self, inout m: Module, hash: u64, in tree: Slice[u64]) -> FuncId {
+    // A finalizer takes the address of the stored payload. A product
+    // lives inline there, a scalar handle must be loaded first. Consume
+    // one tree on both the first definition and each subsequent use.
+    fn drop_helper(
+        inout self,
+        inout m: Module,
+        in prefix: Str,
+        hash: u64,
+        handle: bool,
+        in tree: Slice[u64],
+        inout pos: u64,
+    ) -> FuncId {
         let mut sym = checkout(inout self.free_bytes);
-        sym.extend(in DROP_HELPER_PREFIX.as_bytes());
+        sym.extend(in prefix.as_bytes());
         hex16(inout sym, hash);
         match m.get_function(in sym.as_slice()) {
             Some(id) => {
                 recycle(inout self.free_bytes, sink sym);
+                skip_drop_tree_words(in tree, inout pos);
                 return id;
             },
             None => {},
@@ -3995,8 +4012,12 @@ impl Body {
         switch_to_block(inout h, entry);
         let data = block_param(inout h, entry, 0);
         self.ensure_runtime(inout m);
-        let mut pos: u64 = 0;
-        emit_drop_tree_words(in tree, inout pos, inout h, inout m, data);
+        let value = if handle {
+            ins_load(inout h, ty_i64(), PLAIN, data, 0)
+        } else {
+            data
+        };
+        emit_drop_tree_words(in tree, inout pos, inout h, inout m, value);
         let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_return(inout h, in empty.as_slice());
         seal_all_blocks(inout h);
@@ -11834,7 +11855,40 @@ impl Body {
                 return false;
             }
             let record = self.value(at64(in ops.as_slice(), 0));
-            if operation == RegionCall::Sequence {
+            if operation == RegionCall::AllocateOwned {
+                let handle = w.next() != LANE_PRODUCT;
+                let size = w.next();
+                let call = wrapping_u32(w.next());
+                let aggregate = w.next() == LANE_PRODUCT;
+                let hash = w.next();
+                let id = self.drop_helper(
+                    inout m,
+                    in REGION_DROP_PREFIX,
+                    hash,
+                    handle,
+                    in w.args.as_slice(),
+                    inout w.at,
+                );
+                if id.id == invalid() {
+                    return false;
+                }
+                let f = m.import_function(inout b, id);
+                let callback = ins_func_addr(inout b, module_pointer_type(in m), f);
+                let mut values = ChunkSeq::new[Value]();
+                for i in 1..ops.len() {
+                    values.push(self.value(at64(in ops.as_slice(), i)));
+                }
+                region_emit_owned(
+                    inout b,
+                    inout m,
+                    call,
+                    record,
+                    in values.as_slice(),
+                    size,
+                    aggregate,
+                    callback,
+                )
+            } else if operation == RegionCall::Sequence {
                 let stride = wrapping_u32(w.next());
                 let alignment = wrapping_u32(w.next());
                 let size = wrapping_u32(w.next());

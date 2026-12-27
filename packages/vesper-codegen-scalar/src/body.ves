@@ -2646,6 +2646,9 @@ impl Gen {
         let lane = self.body_lane(inner);
         let mut size = WORD_BYTES;
         let mut call = operation;
+        // A live slot is the sole owner of its contents. Only a take
+        // transfers them back to the caller and disarms the finalizer.
+        let owns = self.body_owns_memory(inner);
         if k.region_collection(node.name) {
             if operation == RegionCall::ReadSlot {
                 call = RegionCall::ReadFirst;
@@ -2655,33 +2658,32 @@ impl Gen {
                 call = RegionCall::TakeTable;
             }
         }
+        let bounds = bounds_new();
+        let mode = mode_of(
+            in self.ctx.types,
+            in self.ctx.names,
+            in self.ctx.world,
+            inner,
+            in bounds,
+        );
+        if (owns || mode != TyMode::Copy)
+            && !table
+            && operation != RegionCall::Allocate
+            && operation != RegionCall::TakeSlot
+        {
+            return false;
+        }
+        if operation == RegionCall::Allocate && mode == TyMode::Linear {
+            call = RegionCall::AllocateLinear;
+        }
+        if table && (owns || mode != TyMode::Copy) {
+            call = if mode == TyMode::Linear {
+                RegionCall::TableLinear
+            } else {
+                RegionCall::TableAffine
+            };
+        }
         if lane == LANE_PRODUCT {
-            let bounds = bounds_new();
-            let mode = mode_of(
-                in self.ctx.types,
-                in self.ctx.names,
-                in self.ctx.world,
-                inner,
-                in bounds,
-            );
-            if mode != TyMode::Copy
-                && (self.body_owns_memory(inner)
-                    || (!table
-                        && operation != RegionCall::Allocate
-                        && operation != RegionCall::TakeSlot))
-            {
-                return false;
-            }
-            if operation == RegionCall::Allocate && mode == TyMode::Linear {
-                call = RegionCall::AllocateLinear;
-            }
-            if table && mode != TyMode::Copy {
-                call = if mode == TyMode::Linear {
-                    RegionCall::TableLinear
-                } else {
-                    RegionCall::TableAffine
-                };
-            }
             size = self.body_product_size(inner);
             if size == 0 || size % WORD_BYTES != 0 {
                 return false;
@@ -2689,7 +2691,10 @@ impl Gen {
         } else if !self.body_unit(inner) {
             let payload = self.ctx.types.node(inner);
             let scalar = payload.n == 0 && k.is_scalar(payload.name) && payload.name != k.never;
-            let handle = k.region_word(payload.name);
+            let handle = k.region_word(payload.name)
+                || self.is_box(inner)
+                || self.body_seq_type(inner)
+                || self.body_tiled_type(inner);
             if payload.kind != TyKind::Named || !(scalar || handle) || lane == 0 {
                 return false;
             }
@@ -2697,23 +2702,29 @@ impl Gen {
                 size = WORD_BYTES *% 2;
             }
         }
+        let mut item = inner;
         if table {
             // A unique collection of several elements is one tuple.
-            // Its elements must be contiguous whole-word products.
+            // Its elements must be contiguous whole-word values.
             let count = nargs -% 1;
             let unique = call != RegionCall::Table && count > 1;
-            let mut item = inner;
             if unique {
                 let shape = self.ctx.types.node(inner);
                 if shape.kind != TyKind::Tuple || widen_u64(shape.n) != count {
                     return false;
                 }
                 item = default_type(inout self.ctx.types, self.ctx.types.arg(inner, 0));
-                let bytes = self.body_product_size(item);
-                if self.body_lane(item) != LANE_PRODUCT
-                    || bytes *% count != size
-                    || bytes % WORD_BYTES != 0
+                let bytes = if self.body_lane(item) == LANE_PRODUCT {
+                    self.body_product_size(item)
+                } else if self.is_box(item)
+                    || self.body_seq_type(item)
+                    || self.body_tiled_type(item)
                 {
+                    WORD_BYTES
+                } else {
+                    return false;
+                };
+                if bytes *% count != size || bytes % WORD_BYTES != 0 {
                     return false;
                 }
             }
@@ -2723,6 +2734,15 @@ impl Gen {
                     return false;
                 }
             }
+        }
+        if owns && (operation == RegionCall::Allocate || table) {
+            extra.push(widen_u64(RegionCall::AllocateOwned));
+            extra.push(lane);
+            extra.push(size);
+            extra.push(widen_u64(call));
+            extra.push(self.body_lane(item));
+            extra.push(self.body_display_hash(inner));
+            return self.body_seq_release_tree(inner, inout extra);
         }
         extra.push(widen_u64(call));
         extra.push(lane);
@@ -11505,7 +11525,7 @@ impl Gen {
 
     // A Unit read, write or view checks an index but has no payload.
     // This also holds for a Slice[Unit] lent by a RegionSeq.
-    fn access_stride(inout self, receiver: u32, stride: u64) -> u64 {
+    fn access_stride(inout self.{ctx.types, ctx.world.k.unit}, receiver: u32, stride: u64) -> u64 {
         let elem = self.ctx.types.arg(receiver, 0);
         if self.body_unit(elem) { 0 } else { stride }
     }

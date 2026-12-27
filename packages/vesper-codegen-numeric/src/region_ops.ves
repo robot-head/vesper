@@ -59,9 +59,11 @@ pub enum RegionFunction: _ {
     SequenceReserve = 12,
     Entries = 13,
     Item = 14,
+    AllocOwned = 15,
+    AllocLinearOwned = 16,
 }
 
-pub const REGION_FUNCTIONS: u32 = 15;
+pub const REGION_FUNCTIONS: u32 = 17;
 fn region_function_name(i: u32) -> Str {
     if i == RegionFunction::Open {
         tiled_runtime_name(TILED_RT_REGION_OPEN)
@@ -71,6 +73,10 @@ fn region_function_name(i: u32) -> Str {
         "vesper_region_alloc"
     } else if i == RegionFunction::AllocLinear {
         "vesper_region_alloc_linear"
+    } else if i == RegionFunction::AllocOwned {
+        "vesper_region_alloc_owned"
+    } else if i == RegionFunction::AllocLinearOwned {
+        "vesper_region_alloc_linear_owned"
     } else if i == RegionFunction::Load {
         "vesper_region_load"
     } else if i == RegionFunction::Store {
@@ -106,6 +112,8 @@ pub fn region_function_params(i: u32) -> u32 {
     } else if i == RegionFunction::Load {
         3
     } else if i == RegionFunction::Store
+        || i == RegionFunction::AllocOwned
+        || i == RegionFunction::AllocLinearOwned
         || i == RegionFunction::SequenceReserve
         || i == RegionFunction::Entries
         || i == RegionFunction::Item
@@ -370,6 +378,59 @@ pub fn region_emit_table(
         );
     }
     table
+}
+
+// The runtime takes ownership on entry, including on a failed
+// reservation. Supply the address the finalizer expects in either case.
+pub fn region_emit_owned(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    operation: u32,
+    record: Value,
+    in values: Slice[Value],
+    size: u64,
+    aggregate: bool,
+    callback: Value,
+) -> Value {
+    let count = values.len();
+    let source = if count == 1 && aggregate {
+        values.try_get(0).unwrap_or(record)
+    } else {
+        // Materialize the complete tuple before the first reservation.
+        // The drop tree uses the same contiguous product layout.
+        let ptr = r_alloc(inout builder, in module, wrapping_u32(size));
+        let width = size / count;
+        for i in 0..count {
+            let value = values.try_get(i).unwrap_or(record);
+            for j in 0..r_words_of(width) {
+                let offset = j *% WORD_BYTES;
+                let word = if aggregate {
+                    ins_load(inout builder, rty(TyCode::I64), RF_PLAIN, value, wrapping_i32(offset))
+                } else {
+                    value
+                };
+                ins_store(inout builder, RF_PLAIN, word, ptr, wrapping_i32(i *% width +% offset));
+            }
+        }
+        ptr
+    };
+    let bytes = r_iconst(inout builder, size);
+    let args = vals4(record, bytes, source, callback);
+    let which = if operation == RegionCall::AllocateLinear || operation == RegionCall::TableLinear {
+        RegionFunction::AllocLinearOwned
+    } else {
+        RegionFunction::AllocOwned
+    };
+    let slot = r_call(inout builder, inout module, which, in args.as_slice());
+    if operation == RegionCall::TableAffine || operation == RegionCall::TableLinear {
+        // Register the owner first. If the table does not fit, the
+        // terminal fault will drain it along with the older owners.
+        let length = r_iconst(inout builder, count);
+        let table = r_table(inout builder, inout module, record, length, 1);
+        r_write_word(inout builder, inout module, record, table, TABLE_HEADER_WORDS, slot);
+        return table;
+    }
+    slot
 }
 
 // The record is an explicit operand, including when a call borrows an
