@@ -14,6 +14,8 @@ use self::fun::{
     Blk,
     Fun,
     Ins,
+    T_JUMP,
+    T_MATCH,
     add,
     calls_out,
     copy_set,
@@ -29,9 +31,18 @@ use self::fun::{
     u8_at,
     w,
 };
-use self::graph::{Graph, graph, natural_loop, no_cut, outside_preds};
+use self::graph::{
+    Graph,
+    graph_empty,
+    graph_into,
+    graph_with,
+    is_loop_header,
+    natural_loop,
+    no_cut,
+    outside_preds,
+};
 use self::plans::sort_u64;
-use self::rules::{all_blocks, stable_place};
+use self::rules::{build_stable_summary_all, stable_from_summary, stable_place};
 use self::text::{Keys, keys_new, put, put_u64};
 
 // A hoist read's value, below its row (`Hoists.reads`).
@@ -87,61 +98,84 @@ pub struct Users {
     rows: ChunkSeq[u64],
 }
 
+fn return_users(inout work.{ids, words}: WorkVectors, sink us: Users) {
+    let Users { u0, un, rows } = us;
+    return_vector[u64](inout work.words, sink rows);
+    return_vector[u32](inout work.ids, sink un);
+    return_vector[u32](inout work.ids, sink u0);
+}
+
 fn users_of(inout work.{ids, words}: WorkVectors, in f: Fun) -> Users {
-    // the largest value used
-    let mut maxv: u64 = 0;
-    for x in 0..f.pool.len() {
-        let v = w(f.at(x));
-        if v > maxv {
-            maxv = v;
-        }
-    }
-    for b in 0..f.nblocks() {
-        let k = f.block(b);
-        if w(k.tv) > maxv {
-            maxv = w(k.tv);
-        }
-    }
-    let n = add(maxv, 1);
-    let mut count: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-    count.resize(n, 0);
-    // pairs (value, row) in program order
+    let blocks_s = f.blocks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let pool_s = f.pool.as_slice();
+    // pairs (value, row) in program order; track max value in the same scan
     let mut pv = take_vector[u32](inout work.ids);
     let mut pr = take_vector[u64](inout work.words);
-    for b in 0..f.nblocks() {
-        let k = f.block(b);
+    let mut maxv: u64 = 0;
+    for b in 0..blocks_s.len() {
+        let Option::Some(k) = blocks_s.try_get(b) else {
+            continue;
+        };
+        let brow = wrapping_shl_u64(b, 32);
         for j in 0..w(k.ic) {
             let x = add(w(k.i0), j);
-            let i = f.inst(x);
+            let Option::Some(i) = insts_s.try_get(x) else {
+                continue;
+            };
+            let u0 = w(i.u0);
+            let irow = brow | inc(x);
             for u in 0..w(i.un) {
-                pv.push(f.at(add(w(i.u0), u)));
-                pr.push(wrapping_shl_u64(b, 32) | inc(x));
+                let v = match pool_s.try_get(add(u0, u)) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                };
+                if w(v) > maxv {
+                    maxv = w(v);
+                }
+                pv.push(v);
+                pr.push(irow);
             }
         }
         // terminator uses
         if k.term == 0 || k.term == 2 || k.term == 3 {
+            if w(k.tv) > maxv {
+                maxv = w(k.tv);
+            }
             pv.push(k.tv);
-            pr.push(wrapping_shl_u64(b, 32));
+            pr.push(brow);
         } else if k.term == 1 {
+            let t0 = w(k.t0);
             for j in 0..w(k.tn) {
-                pv.push(f.at(add(w(k.t0), j)));
-                pr.push(wrapping_shl_u64(b, 32));
+                let v = match pool_s.try_get(add(t0, j)) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                };
+                if w(v) > maxv {
+                    maxv = w(v);
+                }
+                pv.push(v);
+                pr.push(brow);
             }
         }
     }
+    let n = add(maxv, 1);
+    let mut count = take_vector[u32](inout work.ids);
+    count.resize(n, 0);
     for q in 0..pv.len() {
         let v = w(u32_at(in pv, q));
         let ok = count.try_set(v, u32_at(in count, v) +% 1);
     }
-    let mut u0: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    let mut u0 = take_vector[u32](inout work.ids);
+    u0.reserve(n);
     let mut total: u32 = 0;
     for v in 0..n {
         u0.push(total);
         total = total +% u32_at(in count, v);
     }
-    let mut fill: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
+    let mut fill = take_vector[u32](inout work.ids);
     fill.resize(n, 0);
-    let mut rows: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](w(total));
+    let mut rows = take_vector[u64](inout work.words);
     rows.resize(w(total), 0);
     for q in 0..pv.len() {
         let v = w(u32_at(in pv, q));
@@ -151,6 +185,7 @@ fn users_of(inout work.{ids, words}: WorkVectors, in f: Fun) -> Users {
     }
     let users = Users { u0, un: count, rows };
     let answer = users;
+    return_vector[u32](inout work.ids, sink fill);
     return_vector[u64](inout work.words, sink pr);
     return_vector[u32](inout work.ids, sink pv);
     answer
@@ -279,7 +314,10 @@ fn stable_views(
     // Only a handler shares the function's names, so under an `in` borrow
     // a sequence field stays fixed whatever else runs.
     let handles = has_handle(in f);
-    let all = all_blocks(in f);
+    let mut whole_roots = take_vector[u8](inout work.bytes);
+    let mut sub_roots = take_vector[u8](inout work.bytes);
+    let mut sub_places = take_vector[u32](inout work.ids);
+    let mut summary_state: u8 = 0;
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let roots = copy_places(in f);
     for p in 0..f.params.len() {
@@ -290,8 +328,26 @@ fn stable_views(
         let Option::Some(place) = roots.lookup_root(q.name) else {
             continue;
         };
-        if (q.flags & TY_SLICE) == 0 && !stable_place(in f, in all, place) {
-            continue;
+        if (q.flags & TY_SLICE) == 0 {
+            if summary_state == 0 {
+                let ok_sum = build_stable_summary_all(
+                    in f,
+                    inout whole_roots,
+                    inout sub_roots,
+                    inout sub_places,
+                );
+                summary_state = if ok_sum { 2 } else { 1 };
+            }
+            if !stable_from_summary(
+                in f,
+                summary_state == 2,
+                in whole_roots,
+                in sub_roots,
+                in sub_places,
+                place,
+            ) {
+                continue;
+            }
         }
         let k = r#out.rows.len();
         let mut any = false;
@@ -408,6 +464,9 @@ fn stable_views(
     return_vector[u64](inout work.words, sink kreads);
     return_vector[u32](inout work.ids, sink kty);
     return_vector[u32](inout work.ids, sink kplace);
+    return_vector[u32](inout work.ids, sink sub_places);
+    return_vector[u8](inout work.bytes, sink sub_roots);
+    return_vector[u8](inout work.bytes, sink whole_roots);
 }
 
 // A key that orders like `Vec<String>` of the root and fields: each name,
@@ -448,6 +507,17 @@ fn header_hoists(
     in us: Users,
     inout r#out: Hoists,
 ) {
+    let mut g = graph_empty();
+    header_hoists_with_graph(inout work, in f, in us, inout g, inout r#out);
+}
+
+fn header_hoists_with_graph(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in us: Users,
+    inout g: Graph,
+    inout r#out: Hoists,
+) {
     if f.cslots.len() > 0 {
         return;
     }
@@ -456,25 +526,70 @@ fn header_hoists(
             return;
         }
     }
-    let g = graph(in f, in no_cut());
     stable_views(inout work, in f, in us, inout r#out);
+    let nb = f.nblocks();
+    if nb == 0 {
+        return;
+    }
+    if nb == 1 {
+        let k0 = f.block(0);
+        let mut self_loop = false;
+        if k0.term == T_JUMP {
+            self_loop = k0.yes == 0;
+        } else if k0.term == T_BRANCH {
+            self_loop = k0.yes == 0 || k0.no == 0;
+        } else if k0.term == T_MATCH {
+            for t in 0..w(k0.tn) {
+                if f.at(add(w(k0.t0), t)) == 0 {
+                    self_loop = true;
+                    break;
+                }
+            }
+        }
+        if !self_loop {
+            return;
+        }
+    }
     let nviews = r#out.rows.len();
+    let insts_s = f.insts.as_slice();
+    let mut has_cand_read = false;
+    for xi in 0..insts_s.len() {
+        let Option::Some(i) = insts_s.try_get(xi) else {
+            continue;
+        };
+        if i.op != OP_READ || !seq_like(i.flags) {
+            continue;
+        }
+        let pass = wrapping_u8(i.sub);
+        if !(pass == TyPass::In || pass == TyPass::Inout) {
+            continue;
+        }
+        let mut viewed = false;
+        for q in 0..nviews {
+            if row(in r#out, q).place == i.place {
+                viewed = true;
+                break;
+            }
+        }
+        if !viewed {
+            has_cand_read = true;
+            break;
+        }
+    }
+    if !has_cand_read {
+        return;
+    }
+    graph_into(inout g, in f, in no_cut(), inout work);
     // Found hoists: rows with their loop size, reads as (row << 32 | value).
     let mut found = hoists_new();
     let mut flen = take_vector[u64](inout work.words);
     let mut buf = take_vector[u8](inout work.bytes);
     for j in 0..g.order.len() {
         let h = u32_at(in g.order, j);
-        let blocks = natural_loop(inout work, in g, h);
-        let mut back = false;
-        for k in 0..g.npreds(w(h)) {
-            if has(in blocks, g.pred(w(h), k)) {
-                back = true;
-            }
-        }
-        if !back {
+        if !is_loop_header(in g, h) {
             continue;
         }
+        let blocks = natural_loop(inout work, in g, h);
         let outside = outside_preds(in g, h, in blocks);
         if outside.len() != 1 {
             continue;
@@ -500,17 +615,31 @@ fn header_hoists(
         let pk = f.block(w(pre));
         if pk.term == T_BRANCH && (pk.yes == h || pk.no == h) {
             let other = if pk.yes == h { pk.no } else { pk.yes };
-            let twin = natural_loop(inout work, in g, other);
-            let mut disjoint = true;
-            for q in 0..twin.len() {
-                if has(in blocks, u32_at(in twin, q)) {
-                    disjoint = false;
+            if !is_loop_header(in g, other) {
+                if !has(in blocks, other) {
+                    let mut single_ok = true;
+                    for k in 0..g.npreds(w(other)) {
+                        if g.pred(w(other), k) != pre {
+                            single_ok = false;
+                        }
+                    }
+                    if single_ok && g.npreds(w(other)) == 1 {
+                        let _new = insert(inout both, other);
+                    }
                 }
-            }
-            let tout = outside_preds(in g, other, in twin);
-            if disjoint && tout.len() == 1 && u32_at(in tout, 0) == pre {
+            } else {
+                let twin = natural_loop(inout work, in g, other);
+                let mut disjoint = true;
                 for q in 0..twin.len() {
-                    let new = insert(inout both, u32_at(in twin, q));
+                    if has(in blocks, u32_at(in twin, q)) {
+                        disjoint = false;
+                    }
+                }
+                let tout = outside_preds(in g, other, in twin);
+                if disjoint && tout.len() == 1 && u32_at(in tout, 0) == pre {
+                    for q in 0..twin.len() {
+                        let new = insert(inout both, u32_at(in twin, q));
+                    }
                 }
             }
         }
@@ -709,6 +838,7 @@ pub fn stable_views_text(in f: Fun, inout o: ChunkSeq[u8]) {
     let us = users_of(inout work, in f);
     let mut h = hoists_new();
     stable_views(inout work, in f, in us, inout h);
+    return_users(inout work, sink us);
     put_hoists(inout work, in f, in h, inout o);
 }
 
@@ -717,6 +847,7 @@ pub fn header_hoists_text(in f: Fun, inout o: ChunkSeq[u8]) {
     let us = users_of(inout work, in f);
     let mut h = hoists_new();
     header_hoists(inout work, in f, in us, inout h);
+    return_users(inout work, sink us);
     put_hoists(inout work, in f, in h, inout o);
 }
 
@@ -744,12 +875,32 @@ pub fn view_tail_words(word: u64) -> u64 {
 // hoist is any other (`HOIST_*`), which the body hook leaves to the walk.
 pub fn entry_view_rows(in f: Fun, inout r#out: ChunkSeq[u64]) -> u64 {
     let mut work = work_vectors();
+    entry_view_rows_with(inout work, in f, inout r#out)
+}
+
+pub fn entry_view_rows_with(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    inout r#out: ChunkSeq[u64],
+) -> u64 {
+    let mut g = graph_empty();
+    entry_view_rows_with_graph(inout work, in f, inout g, inout r#out)
+}
+
+pub fn entry_view_rows_with_graph(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    inout g: Graph,
+    inout r#out: ChunkSeq[u64],
+) -> u64 {
     let us = users_of(inout work, in f);
     let mut h = hoists_new();
-    header_hoists(inout work, in f, in us, inout h);
+    header_hoists_with_graph(inout work, in f, in us, inout g, inout h);
+    return_users(inout work, sink us);
     let mut reads = take_vector[u32](inout work.ids);
     let mut path = take_vector[u32](inout work.ids);
     let mut name = take_vector[u8](inout work.bytes);
+    let mut answer = HOIST_NONE;
     for k in 0..h.rows.len() {
         let x = row(in h, k);
         let root = f.root_of(x.place);
@@ -780,13 +931,15 @@ pub fn entry_view_rows(in f: Fun, inout r#out: ChunkSeq[u64]) -> u64 {
                 }
             }
             let Option::Some(param) = held else {
-                return HOIST_LOCAL;
+                answer = HOIST_LOCAL;
+                break;
             };
             // A whole parameter is a slice or a sequence (`is_slice_type`
             // or `is_seq_type`): a sequence's header is read
             // through its handle as the walk reads its name.
             if path.is_empty() && (f.param(param).flags & (TY_SLICE | TY_SEQ)) == 0 {
-                return HOIST_PARAM_TYPE;
+                answer = HOIST_PARAM_TYPE;
+                break;
             }
             param
         } else {
@@ -794,11 +947,13 @@ pub fn entry_view_rows(in f: Fun, inout r#out: ChunkSeq[u64]) -> u64 {
             // slice or sequence, or a sequence field, as the loop's reads
             // type it.
             if reads.is_empty() {
-                return HOIST_LOOP;
+                answer = HOIST_LOOP;
+                break;
             }
             let flags = f.flags(u32_at(in reads, 0));
             if (flags & (TY_SLICE | TY_SEQ)) == 0 || (!path.is_empty() && (flags & TY_SEQ) == 0) {
-                return HOIST_LOOP;
+                answer = HOIST_LOOP;
+                break;
             }
             if (flags & TY_SLICE) != 0 {
                 PREHEADER_VIEW | PREHEADER_SLICE
@@ -822,7 +977,6 @@ pub fn entry_view_rows(in f: Fun, inout r#out: ChunkSeq[u64]) -> u64 {
             r#out.push(w(x.pre));
         }
     }
-    let answer = HOIST_NONE;
     return_vector[u8](inout work.bytes, sink name);
     return_vector[u32](inout work.ids, sink path);
     return_vector[u32](inout work.ids, sink reads);

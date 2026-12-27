@@ -20,13 +20,18 @@ const NONE32: u32 = 4294967295;
 pub const PLACE_SLOTS: u64 = 1024;
 const PLACE_SLOTS_SMALL: u64 = 64;
 const PLACE_SLOTS_MEDIUM: u64 = 256;
+const PLACE_SLOTS_LARGE: u64 = 2048;
+const PLACE_SLOTS_XL: u64 = 4096;
 const SMALL_FN_INSTS: u64 = 32;
 const MEDIUM_FN_INSTS: u64 = 128;
+const LARGE_FN_INSTS: u64 = 512;
+const XL_FN_INSTS: u64 = 1024;
+const LOOP_PREFIX_LEN: u64 = 5;
 const INIT_PLACE_NODES: u64 = 16;
 const INIT_NAME_TEXT: u64 = 256;
 const INIT_NAME_ROWS: u64 = 32;
 const POOL_PER_INST: u64 = 2;
-const ARGS_INST_DIVISOR: u64 = 4;
+const ARGS_INST_DIVISOR: u64 = 2;
 
 // Terminators.
 pub const T_RETURN: u8 = 0;
@@ -36,23 +41,23 @@ pub const T_MATCH: u8 = 3;
 pub const T_UNREACHABLE: u8 = 4;
 
 // Binary operator classes.
-const B_OTHER: u32 = 0;
-const B_LT: u32 = 1;
-const B_LE: u32 = 2;
-const B_GT: u32 = 3;
-const B_GE: u32 = 4;
-const B_ADD: u32 = 5;
-const B_WADD: u32 = 6;
-const B_SUB: u32 = 7;
-const B_WSUB: u32 = 8;
-const B_EQ: u32 = 9;
-const B_MUL: u32 = 10;
-const B_WMUL: u32 = 11;
-const B_SHL: u32 = 12;
+pub const B_OTHER: u32 = 0;
+pub const B_LT: u32 = 1;
+pub const B_LE: u32 = 2;
+pub const B_GT: u32 = 3;
+pub const B_GE: u32 = 4;
+pub const B_ADD: u32 = 5;
+pub const B_WADD: u32 = 6;
+pub const B_SUB: u32 = 7;
+pub const B_WSUB: u32 = 8;
+pub const B_EQ: u32 = 9;
+pub const B_MUL: u32 = 10;
+pub const B_WMUL: u32 = 11;
+pub const B_SHL: u32 = 12;
 
 // Callee classes: a path (`E::op`), `Fail::raise`.
-const C_PATH: u32 = 1;
-const C_RAISE: u32 = 2;
+pub const C_PATH: u32 = 1;
+pub const C_RAISE: u32 = 2;
 
 // Name classes: a counted loop's index or bound slot.
 const N_INDEX: u8 = 1;
@@ -257,6 +262,7 @@ pub struct Fun {
     plast: ChunkSeq[u32],
     pdepth: ChunkSeq[u32],
     pslots: ChunkSeq[u32],
+    proot: ChunkSeq[u32],
     pmask: u64,
     params: ChunkSeq[Prm],
     // value id -> type flags (0 when the function has no type for it)
@@ -402,18 +408,40 @@ impl Fun {
     // Whether `p` and `q` overlap (`Place::overlaps`): one is the other or
     // a field path inside it.
     pub fn overlaps(in self, p: u32, q: u32) -> bool {
+        if p == q {
+            return true;
+        }
+        let pdepth_s = self.pdepth.as_slice();
+        let pparent_s = self.pparent.as_slice();
         let mut a = p;
         let mut b = q;
-        if self.depth(a) < self.depth(b) {
+        let mut da = match pdepth_s.try_get(w(a)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let mut db = match pdepth_s.try_get(w(b)) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if da < db {
             a = q;
             b = p;
+            let tmp = da;
+            da = db;
+            db = tmp;
         }
-        let db = self.depth(b);
         loop {
-            if self.depth(a) <= db {
+            if da <= db {
                 break;
             }
-            a = u32_at(in self.pparent, w(a));
+            a = match pparent_s.try_get(w(a)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            da = match pdepth_s.try_get(w(a)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
         }
         a == b
     }
@@ -430,10 +458,14 @@ impl Fun {
             PLACE_SLOTS_SMALL
         } else if ninsts < MEDIUM_FN_INSTS {
             PLACE_SLOTS_MEDIUM
-        } else {
+        } else if ninsts < LARGE_FN_INSTS {
             PLACE_SLOTS
+        } else if ninsts < XL_FN_INSTS {
+            PLACE_SLOTS_LARGE
+        } else {
+            PLACE_SLOTS_XL
         };
-        let place_cap = add(nparams, INIT_PLACE_NODES);
+        let place_cap = ((nparams) +% (INIT_PLACE_NODES));
         self.text.clear();
         self.nstart.clear();
         self.nlen.clear();
@@ -449,6 +481,8 @@ impl Fun {
         self.pdepth.push(0);
         self.pslots.clear();
         self.pslots.resize(pslots_cap, 0);
+        self.proot.clear();
+        self.proot.reserve(INIT_NAME_ROWS);
         self.pmask = pslots_cap -% 1;
         self.params.clear();
         self.params.reserve(nparams);
@@ -467,12 +501,35 @@ impl Fun {
         self.args.clear();
         self.args.reserve(ninsts / ARGS_INST_DIVISOR);
         self.pool.clear();
-        self.pool.reserve(add(ninsts *% POOL_PER_INST, nblocks));
+        self.pool.reserve(((ninsts *% POOL_PER_INST) +% (nblocks)));
         self.kind = 0;
         self.header = 0;
         self.has_enclosing = false;
         self.enclosing.clear();
         self.tried.clear();
+    }
+
+    // The root place of local symbol `root`, cached directly by symbol id.
+    pub fn root_place(
+        inout self.{pdepth, plast, pmask, pparent, proot, pslots},
+        root: u32,
+    ) -> u32 {
+        let rw = widen_u64(root);
+        if rw < self.proot.len() {
+            let cached = match self.proot.try_get(rw) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if cached != 0 {
+                return cached;
+            }
+        }
+        let p = self.child(0, root);
+        if self.proot.len() <= rw {
+            self.proot.resize(((rw) +% 1), 0);
+        }
+        let _ = self.proot.try_set(rw, p);
+        p
     }
 
     // Whether place `p` is the whole local `root` (no path).
@@ -482,21 +539,30 @@ impl Fun {
 
     fn slot_grow(inout self.{pmask, pslots, plast, pparent}) {
         let cap = inc(self.pmask) *% 2;
-        let mut slots: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](cap);
-        slots.resize(cap, 0);
+        self.pslots.clear();
+        self.pslots.resize(cap, 0);
         let mask = cap -% 1;
-        for id in 1..self.pparent.len() {
-            let h = place_hash(u32_at(in self.pparent, id), u32_at(in self.plast, id));
+        let pparent_s = self.pparent.as_slice();
+        let plast_s = self.plast.as_slice();
+        for id in 1..pparent_s.len() {
+            let par = match pparent_s.try_get(id) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let lst = match plast_s.try_get(id) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let h = place_hash(par, lst);
             let mut at = h & mask;
             loop {
-                if u32_at(in slots, at) == 0 {
+                if u32_at(in self.pslots, at) == 0 {
                     break;
                 }
                 at = inc(at) & mask;
             }
-            set_u32(inout slots, at, n32(id));
+            set_u32(inout self.pslots, at, n32(id));
         }
-        self.pslots = slots;
         self.pmask = mask;
     }
 
@@ -509,24 +575,50 @@ impl Fun {
     ) -> u32 {
         let h = place_hash(parent, last);
         let mut at = h & self.pmask;
-        loop {
-            let slot = u32_at(in self.pslots, at);
-            if slot == 0 {
-                break;
+        let found = {
+            let pparent_s = self.pparent.as_slice();
+            let plast_s = self.plast.as_slice();
+            let pslots_s = self.pslots.as_slice();
+            let mut hit: u32 = 0;
+            loop {
+                let slot = match pslots_s.try_get(at) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                if slot == 0 {
+                    break;
+                }
+                let par = match pparent_s.try_get(widen_u64(slot)) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                let lst = match plast_s.try_get(widen_u64(slot)) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                if par == parent && lst == last {
+                    hit = slot;
+                    break;
+                }
+                at = ((at) +% 1) & self.pmask;
             }
-            if u32_at(in self.pparent, w(slot)) == parent
-                && u32_at(in self.plast, w(slot)) == last
-            {
-                return slot;
-            }
-            at = inc(at) & self.pmask;
+            hit
+        };
+        if found != 0 {
+            return found;
         }
-        let id = n32(self.pparent.len());
-        let d = u32_at(in self.pdepth, w(parent)) +% 1;
+        let id = wrapping_u32(self.pparent.len());
+        let d = (
+            match self.pdepth.try_get(widen_u64(parent)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            }
+        )
+            +% 1;
         self.pparent.push(parent);
         self.plast.push(last);
         self.pdepth.push(d);
-        set_u32(inout self.pslots, at, id);
+        let _ = self.pslots.try_set(at, id);
         if (self.pparent.len() *% 2) > self.pmask {
             self.slot_grow();
         }
@@ -794,11 +886,11 @@ fn ends_with(in t: ChunkSeq[u8], a: u64, n: u64, in suffix: Str) -> bool {
 // (`$loop..`, then `_index` or `_bound` once the inliner's `$inl<n>`
 // suffixes are stripped, `uninlined`).
 pub fn name_class(in t: ChunkSeq[u8], a: u64, n: u64) -> u8 {
-    let pre = "$loop".as_bytes();
-    if n < pre.len() {
+    if n < LOOP_PREFIX_LEN || u8_at(in t, a) != Ascii::Dollar {
         return 0;
     }
-    for i in 0..pre.len() {
+    let pre = "$loop".as_bytes();
+    for i in 1..pre.len() {
         let c = match pre.try_get(i) {
             Option::Some(v) => v,
             Option::None => 0,
@@ -920,6 +1012,7 @@ pub fn fun_with_capacity(
         plast: ChunkSeq::with_capacity[u32](place_cap),
         pdepth: ChunkSeq::with_capacity[u32](place_cap),
         pslots: ChunkSeq::with_capacity[u32](pslots_cap),
+        proot: ChunkSeq::new[u32](),
         pmask: pslots_cap -% 1,
         params: ChunkSeq::with_capacity[Prm](nparams),
         vflags: ChunkSeq::with_capacity[u64](nvals),
@@ -954,6 +1047,7 @@ pub fn fun_empty() -> Fun {
         plast: ChunkSeq::new[u32](),
         pdepth: ChunkSeq::new[u32](),
         pslots: ChunkSeq::new[u32](),
+        proot: ChunkSeq::new[u32](),
         pmask: PLACE_SLOTS -% 1,
         params: ChunkSeq::new[Prm](),
         vflags: ChunkSeq::new[u64](),
@@ -1152,6 +1246,7 @@ pub fn read_fun(in b: Slice[u8]) -> Fun {
         plast: ChunkSeq::new[u32](),
         pdepth: ChunkSeq::new[u32](),
         pslots: ChunkSeq::new[u32](),
+        proot: ChunkSeq::new[u32](),
         pmask: PLACE_SLOTS -% 1,
         params: ChunkSeq::new[Prm](),
         vflags: ChunkSeq::new[u64](),

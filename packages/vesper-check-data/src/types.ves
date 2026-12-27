@@ -18,6 +18,7 @@ use self::util::{
     n32,
     push_decimal,
     return_vector,
+    stage2_heap_mark,
     take_vector,
     u32_at,
     u64_at,
@@ -27,6 +28,7 @@ use self::util::{
 };
 
 const NONE32: u32 = 4294967295;
+const NO_HEAP_MARK: u64 = 0;
 const HASH_OFFSET_BASIS: u64 = 14695981039346656037;
 const PAIR_ARITY: u32 = 2;
 // Parameter passes, as `Types::param_pass` gives them; 0 is `in`.
@@ -183,6 +185,11 @@ pub struct Types {
     literal_kind: u32,
     literal_max: u64,
     literal_min: u64,
+    // Memoized results of default_type when literal_kind is NONE32 (NONE32: uncached).
+    default_cache: ChunkSeq[u32],
+    // Memoized results of contains_function keyed by a fingerprint of World.
+    pub fn_cache: ChunkSeq[u8],
+    pub fn_cache_world: u64,
 }
 
 pub fn zero_slots(n: u64) -> ChunkSeq[u32] {
@@ -222,6 +229,9 @@ pub fn types_sized(inout names: Names, type_slots: u64, row_slots: u64) -> Types
         literal_kind: NONE32,
         literal_max: 0,
         literal_min: 0,
+        default_cache: ChunkSeq::new[u32](),
+        fn_cache: ChunkSeq::new[u8](),
+        fn_cache_world: 0,
     };
     let no_items: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let no_effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
@@ -447,6 +457,9 @@ impl Types {
             literal_kind,
             literal_max,
             literal_min,
+            default_cache: _old_default_cache,
+            fn_cache: _old_fn_cache,
+            fn_cache_world: _old_fn_cache_world,
         } = self;
         Types {
             work: work_vectors(),
@@ -473,6 +486,9 @@ impl Types {
             literal_kind,
             literal_max,
             literal_min,
+            default_cache: ChunkSeq::new[u32](),
+            fn_cache: ChunkSeq::new[u8](),
+            fn_cache_world: 0,
         }
     }
 
@@ -533,6 +549,9 @@ impl Types {
             literal_kind: self.literal_kind,
             literal_max: self.literal_max,
             literal_min: self.literal_min,
+            default_cache: ChunkSeq::new[u32](),
+            fn_cache: ChunkSeq::new[u8](),
+            fn_cache_world: 0,
         }
     }
 
@@ -629,7 +648,10 @@ impl Types {
     }
 
     fn grow(inout self.{mask, slots, hashes}) {
-        let cap = add(self.mask, 1) *% 2;
+        self.grow_to(add(self.mask, 1) *% 2);
+    }
+
+    fn grow_to(inout self.{mask, slots, hashes}, cap: u64) {
         let mut slots = zero_slots(cap);
         let mask = cap -% 1;
         for id in 0..self.hashes.len() {
@@ -644,6 +666,27 @@ impl Types {
         }
         self.slots = slots;
         self.mask = mask;
+    }
+
+    pub fn reserve(inout self.{hashes, mask, nodes, slots}, extra: u64) {
+        if extra == 0 {
+            return;
+        }
+        self.nodes.reserve(extra);
+        self.hashes.reserve(extra);
+        let want = add(self.hashes.len(), extra);
+        let mut cap = add(self.mask, 1);
+        let mut mask = self.mask;
+        loop {
+            if (want *% 2) <= mask {
+                break;
+            }
+            cap = cap *% 2;
+            mask = cap -% 1;
+        }
+        if cap > add(self.mask, 1) {
+            self.grow_to(cap);
+        }
     }
 
     fn same(
@@ -1747,6 +1790,16 @@ fn substitute_with(
 // `ast::substitute_effects`: arguments substituted, an open tail bound to
 // a row variable spliced in, duplicates removed (first wins).
 pub fn substitute_row(inout types: Types, row_id: u32, in vars: Vars) -> u32 {
+    let row = types.row(row_id);
+    if row.n == 0 {
+        if row.tail == 0 {
+            return row_id;
+        }
+        let bound = vars.get(row.tail -% 1);
+        if bound == NONE32 || types.kind(bound) != TyKind::Row {
+            return row_id;
+        }
+    }
     let mut work = work_vectors();
     substitute_row_with(inout types, row_id, in vars, inout work)
 }
@@ -1830,6 +1883,15 @@ fn substitute_row_with(
     inout work.{ids, bytes}: WorkVectors,
 ) -> u32 {
     let row = types.row(row_id);
+    if row.n == 0 {
+        if row.tail == 0 {
+            return row_id;
+        }
+        let bound = vars.get(row.tail -% 1);
+        if bound == NONE32 || types.kind(bound) != TyKind::Row {
+            return row_id;
+        }
+    }
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
     let mut args = take_vector[u32](inout work.ids);
     let mut open_vars = take_vector[u32](inout work.ids);
@@ -1944,27 +2006,67 @@ pub fn default_integer(in types: Types, negative: bool, lo: u64, hi: u64) -> u32
 }
 
 pub fn default_type(inout types: Types, ty: u32) -> u32 {
+    let use_cache = types.literal_kind == NONE32 && stage2_heap_mark() == NO_HEAP_MARK;
+    if use_cache {
+        if let Option::Some(cached) = types.default_cache.try_get(w(ty)) {
+            if cached != NONE32 {
+                return cached;
+            }
+        }
+    }
     let node = types.node(ty);
     if node.n == 0 && node.kind != TyKind::Fn {
-        if node.kind == TyKind::Lit {
+        let res = if node.kind == TyKind::Lit {
             let name = default_integer_name(in types, node);
-            return types.named0(name);
+            types.named0(name)
+        } else {
+            ty
+        };
+        if use_cache {
+            let need = types.nodes.len();
+            if w(ty) >= types.default_cache.len() && w(ty) < need {
+                types.default_cache.resize(need, NONE32);
+            }
+            if w(ty) < types.default_cache.len() {
+                let _ = types.default_cache.try_set(w(ty), res);
+            }
         }
-        return ty;
+        return res;
     }
     // A unary or binary application can intern its transformed children
     // directly. Larger shapes still share the traversal's scratch vectors.
-    if (node.kind == TyKind::Named || node.kind == TyKind::Tuple) && node.n <= PAIR_ARITY {
-        let first = default_type(inout types, u32_at(in types.items, w(node.a)));
-        let second = if node.n == PAIR_ARITY {
-            default_type(inout types, u32_at(in types.items, inc(w(node.a))))
+    let res = if (node.kind == TyKind::Named || node.kind == TyKind::Tuple)
+        && node.n <= PAIR_ARITY
+    {
+        let orig0 = u32_at(in types.items, w(node.a));
+        let first = default_type(inout types, orig0);
+        if node.n == PAIR_ARITY {
+            let orig1 = u32_at(in types.items, inc(w(node.a)));
+            let second = default_type(inout types, orig1);
+            if first == orig0 && second == orig1 {
+                ty
+            } else {
+                types.small_type(node.kind, node.name, node.n, first, second)
+            }
+        } else if first == orig0 {
+            ty
         } else {
-            0
-        };
-        return types.small_type(node.kind, node.name, node.n, first, second);
+            types.small_type(node.kind, node.name, node.n, first, 0)
+        }
+    } else {
+        let mut work = work_vectors();
+        default_with(inout types, ty, inout work)
+    };
+    if use_cache {
+        let need = types.nodes.len();
+        if w(ty) >= types.default_cache.len() && w(ty) < need {
+            types.default_cache.resize(need, NONE32);
+        }
+        if w(ty) < types.default_cache.len() {
+            let _ = types.default_cache.try_set(w(ty), res);
+        }
     }
-    let mut work = work_vectors();
-    default_with(inout types, ty, inout work)
+    res
 }
 
 fn default_with(inout types: Types, ty: u32, inout work.{ids, bytes}: WorkVectors) -> u32 {
@@ -1979,10 +2081,18 @@ fn default_with(inout types: Types, ty: u32, inout work.{ids, bytes}: WorkVector
         }
         let mut args = take_vector[u32](inout work.ids);
         args.reserve(w(node.n));
+        let mut changed = false;
         for i in 0..w(node.n) {
             let arg = u32_at(in types.items, add(w(node.a), i));
             let defaulted = default_with(inout types, arg, inout work);
+            if defaulted != arg {
+                changed = true;
+            }
             args.push(defaulted);
+        }
+        if !changed {
+            return_vector[u32](inout work.ids, sink args);
+            return ty;
         }
         let id = types.mk(node.kind, 0, node.name, in args, 0, 0, 0);
         return_vector[u32](inout work.ids, sink args);

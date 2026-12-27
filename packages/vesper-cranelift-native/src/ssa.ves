@@ -4,6 +4,7 @@
 // same order, and so the same entity numbers.
 
 use @vesper/check-data::util::{
+    WorkVectors,
     copy_seq,
     return_vector,
     stage2_heap_mark,
@@ -11,8 +12,12 @@ use @vesper/check-data::util::{
     take_vector,
 };
 use self::builder::single;
-use self::func::{Cat, Func, InstData, NONE, n32, u32_at, w};
+use self::func::{Cat, Func, InstData, NONE, ValKind, n32, u32_at, w};
 use self::types::{TY_F32, TY_F64, TY_I128, TY_I64, VECTOR_BYTES, is_int_lane, is_vector, lane};
+
+const HINT_SSA_DEF_MULT: u64 = 2;
+const SEAL_SSA_DEF_MULT: u64 = 10;
+const UNDEF_POOL_BLOCK_MULT: u64 = 4;
 
 const EMPTY_KEY: u64 = 18446744073709551615;
 const FIRST_TABLE: u64 = 64;
@@ -339,6 +344,12 @@ impl Ssa {
     }
 
     pub fn seal_all_blocks(inout self, inout f: Func) {
+        if stage2_heap_mark() == 0 {
+            for b in 0..self.preds.len() {
+                self.seal_one_block_fast(inout f, n32(b));
+            }
+            return;
+        }
         for b in 0..self.preds.len() {
             self.seal_one_block(inout f, n32(b));
         }
@@ -471,10 +482,9 @@ impl Ssa {
         self.undef_pool.len()
     }
 
-    pub fn reserve_hint(
-        inout self.{defs, keys, pred_pool, preds, sealed, single, stamp, undef, undef_pool, used},
+    pub fn reserve_blocks(
+        inout self.{pred_pool, preds, sealed, single, stamp, undef, undef_pool},
         blocks: u64,
-        defs_hint: u64,
     ) {
         self.preds.reserve(blocks);
         self.undef.reserve(blocks);
@@ -482,10 +492,27 @@ impl Ssa {
         self.single.reserve(blocks);
         self.stamp.reserve(blocks);
         self.pred_pool.reserve(blocks *% 2);
-        self.undef_pool.reserve(blocks);
+        self.undef_pool.reserve(blocks *% UNDEF_POOL_BLOCK_MULT);
+    }
+
+    pub fn reserve_hint(
+        inout self.{defs, keys, pred_pool, preds, sealed, single, stamp, undef, undef_pool, used},
+        blocks: u64,
+        defs_hint: u64,
+    ) {
+        if blocks > 0 {
+            self.preds.reserve(blocks);
+            self.undef.reserve(blocks);
+            self.sealed.reserve(blocks);
+            self.single.reserve(blocks);
+            self.stamp.reserve(blocks);
+            self.pred_pool.reserve(blocks *% 2);
+            self.undef_pool.reserve(blocks *% UNDEF_POOL_BLOCK_MULT);
+        }
         if defs_hint > 0 && self.used == 0 {
+            let want = defs_hint *% HINT_SSA_DEF_MULT;
             let mut target = FIRST_TABLE;
-            while (defs_hint *% PERCENT) > (target *% MAX_LOAD_PERCENT) {
+            while (want *% PERCENT) > (target *% MAX_LOAD_PERCENT) {
                 target = target *% 2;
             }
             if target > self.keys.len() {
@@ -493,6 +520,530 @@ impl Ssa {
                 self.defs.resize(target, NONE);
             }
         }
+    }
+
+    pub fn reset(inout self) {
+        self.keys.clear();
+        self.keys.resize(FIRST_TABLE, EMPTY_KEY);
+        self.defs.clear();
+        self.defs.resize(FIRST_TABLE, NONE);
+        self.used = 0;
+        self.preds.clear();
+        self.pred_pool.clear();
+        self.undef.clear();
+        self.undef_pool.clear();
+        self.sealed.clear();
+        self.single.clear();
+        self.stamp.clear();
+        self.generation = 0;
+        self.call_kind.clear();
+        self.call_a.clear();
+        self.call_b.clear();
+        self.results.clear();
+        self.added.clear();
+    }
+
+    pub fn reserve_for_seal(inout self.{defs, keys, preds, used}, undef: u64) {
+        if undef == 0 {
+            return;
+        }
+        let est = self.used +% (undef *% SEAL_SSA_DEF_MULT) +% self.preds.len();
+        let mut target = self.keys.len();
+        if target < FIRST_TABLE {
+            target = FIRST_TABLE;
+        }
+        while (est *% PERCENT) > (target *% MAX_LOAD_PERCENT) {
+            target = target *% 2;
+        }
+        if target <= self.keys.len() {
+            return;
+        }
+        if self.used == 0 {
+            self.keys.clear();
+            self.keys.resize(target, EMPTY_KEY);
+            self.defs.clear();
+            self.defs.resize(target, NONE);
+            return;
+        }
+        let mut keys = ChunkSeq::with_capacity[u64](target);
+        keys.resize(target, EMPTY_KEY);
+        let mut defs = ChunkSeq::with_capacity[u32](target);
+        defs.resize(target, NONE);
+        let _ = {
+            let old_keys = self.keys.as_slice();
+            let old_defs = self.defs.as_slice();
+            let mask = target -% 1;
+            for s in 0..old_keys.len() {
+                let k = match old_keys.try_get(s) {
+                    Option::Some(v) => v,
+                    Option::None => EMPTY_KEY,
+                };
+                if k != EMPTY_KEY {
+                    let mut t = slot_of(k, target);
+                    loop {
+                        let cur = match keys.try_get(t) {
+                            Option::Some(v) => v,
+                            Option::None => EMPTY_KEY,
+                        };
+                        if cur == EMPTY_KEY {
+                            break;
+                        }
+                        t = (t +% 1) & mask;
+                    }
+                    let ok = keys.try_set(t, k);
+                    let dv = match old_defs.try_get(s) {
+                        Option::Some(v) => v,
+                        Option::None => NONE,
+                    };
+                    let ok2 = defs.try_set(t, dv);
+                }
+            }
+        };
+        self.keys = keys;
+        self.defs = defs;
+    }
+
+    pub fn reserve_for_seal_with(
+        inout self.{defs, keys, preds, used},
+        undef: u64,
+        inout work.{ids, words}: WorkVectors,
+    ) {
+        if undef == 0 {
+            return;
+        }
+        let est = self.used +% (undef *% SEAL_SSA_DEF_MULT) +% self.preds.len();
+        let mut target = self.keys.len();
+        if target < FIRST_TABLE {
+            target = FIRST_TABLE;
+        }
+        while (est *% PERCENT) > (target *% MAX_LOAD_PERCENT) {
+            target = target *% 2;
+        }
+        if target <= self.keys.len() {
+            return;
+        }
+        if self.used == 0 {
+            self.keys.clear();
+            self.keys.resize(target, EMPTY_KEY);
+            self.defs.clear();
+            self.defs.resize(target, NONE);
+            return;
+        }
+        let mut live_k = take_vector[u64](inout work.words);
+        let mut live_d = take_vector[u32](inout work.ids);
+        live_k.reserve(self.used);
+        live_d.reserve(self.used);
+        let _ = {
+            let old_keys = self.keys.as_slice();
+            let old_defs = self.defs.as_slice();
+            for s in 0..old_keys.len() {
+                let k = match old_keys.try_get(s) {
+                    Option::Some(v) => v,
+                    Option::None => EMPTY_KEY,
+                };
+                if k != EMPTY_KEY {
+                    live_k.push(k);
+                    let dv = match old_defs.try_get(s) {
+                        Option::Some(v) => v,
+                        Option::None => NONE,
+                    };
+                    live_d.push(dv);
+                }
+            }
+        };
+        self.keys.clear();
+        self.keys.resize(target, EMPTY_KEY);
+        self.defs.clear();
+        self.defs.resize(target, NONE);
+        let mask = target -% 1;
+        let _ = {
+            let lk = live_k.as_slice();
+            let ld = live_d.as_slice();
+            for i in 0..lk.len() {
+                let k = match lk.try_get(i) {
+                    Option::Some(v) => v,
+                    Option::None => EMPTY_KEY,
+                };
+                let d = match ld.try_get(i) {
+                    Option::Some(v) => v,
+                    Option::None => NONE,
+                };
+                let mut t = slot_of(k, target);
+                loop {
+                    let cur = match self.keys.try_get(t) {
+                        Option::Some(v) => v,
+                        Option::None => EMPTY_KEY,
+                    };
+                    if cur == EMPTY_KEY {
+                        break;
+                    }
+                    t = (t +% 1) & mask;
+                }
+                let ok = self.keys.try_set(t, k);
+                let ok2 = self.defs.try_set(t, d);
+            }
+        };
+        return_vector[u32](inout work.ids, sink live_d);
+        return_vector[u64](inout work.words, sink live_k);
+    }
+
+    fn grow_fast(inout self.{defs, keys}) {
+        let size = self.keys.len() *% 2;
+        let mask = size -% 1;
+        let mut keys = ChunkSeq::with_capacity[u64](size);
+        keys.resize(size, EMPTY_KEY);
+        let mut defs = ChunkSeq::with_capacity[u32](size);
+        defs.resize(size, NONE);
+        let _ = {
+            let old_keys = self.keys.as_slice();
+            let old_defs = self.defs.as_slice();
+            for s in 0..old_keys.len() {
+                let k = match old_keys.try_get(s) {
+                    Option::Some(v) => v,
+                    Option::None => EMPTY_KEY,
+                };
+                if k != EMPTY_KEY {
+                    let mut t = slot_of(k, size);
+                    loop {
+                        let cur = match keys.try_get(t) {
+                            Option::Some(v) => v,
+                            Option::None => EMPTY_KEY,
+                        };
+                        if cur == EMPTY_KEY {
+                            break;
+                        }
+                        t = (t +% 1) & mask;
+                    }
+                    let _ok = keys.try_set(t, k);
+                    let dv = match old_defs.try_get(s) {
+                        Option::Some(v) => v,
+                        Option::None => NONE,
+                    };
+                    let _ok2 = defs.try_set(t, dv);
+                }
+            }
+        };
+        self.keys = keys;
+        self.defs = defs;
+    }
+
+    pub fn def_var_fast(inout self.{defs, keys, used}, var: u32, val: u32, block: u32) {
+        if ((self.used +% 1) *% PERCENT) > (self.keys.len() *% MAX_LOAD_PERCENT) {
+            self.grow_fast();
+        }
+        let k = key(var, block);
+        let (s, found_existing) = {
+            let keys_s = self.keys.as_slice();
+            let size = keys_s.len();
+            let mask = size -% 1;
+            let mut probe_s = slot_of(k, size);
+            let mut found = false;
+            loop {
+                let at = match keys_s.try_get(probe_s) {
+                    Option::Some(v) => v,
+                    Option::None => EMPTY_KEY,
+                };
+                if at == k {
+                    found = true;
+                    break;
+                }
+                if at == EMPTY_KEY {
+                    break;
+                }
+                probe_s = (probe_s +% 1) & mask;
+            }
+            (probe_s, found)
+        };
+        if found_existing {
+            let _ok = self.defs.try_set(s, val);
+            return;
+        }
+        let _ok = self.keys.try_set(s, k);
+        let _ok2 = self.defs.try_set(s, val);
+        self.used = self.used +% 1;
+    }
+
+    pub fn use_var_fast(inout self, inout f: Func, var: u32, ty: u32, block: u32) -> u32 {
+        let here = get_def_s(in self.keys.as_slice(), in self.defs.as_slice(), var, block);
+        if here != NONE {
+            return here;
+        }
+        self.use_var_nonlocal_fast(inout f, var, ty, block);
+        self.run_state_machine_fast(inout f, var, ty, NONE)
+    }
+
+    fn begin_predecessors_lookup_fast(inout self, sentinel: u32, dest: u32) {
+        self.call_kind.push(CALL_FINISH);
+        self.call_a.push(sentinel);
+        self.call_b.push(dest);
+        let l = list_at(in self.preds.as_slice(), w(dest));
+        let n = w(l.ln);
+        let l0 = w(l.l0);
+        let pool_s = self.pred_pool.as_slice();
+        for k in 0..n {
+            let p = u32_s(in pool_s, l0 +% ((n -% 1) -% k));
+            self.call_kind.push(CALL_USE_VAR);
+            self.call_a.push(p);
+            self.call_b.push(0);
+        }
+    }
+
+    fn find_var_fast(inout self, inout f: Func, var: u32, ty: u32, block0: u32) -> (u32, u32) {
+        let (block, found_val) = {
+            let mut cur_block = block0;
+            let mut hit = NONE;
+            let single_s = self.single.as_slice();
+            let keys_s = self.keys.as_slice();
+            let defs_s = self.defs.as_slice();
+            if u32_s(in single_s, w(cur_block)) != NONE {
+                self.generation = self.generation +% 1;
+                let gen = self.generation;
+                loop {
+                    let pred = u32_s(in single_s, w(cur_block));
+                    if pred == NONE {
+                        break;
+                    }
+                    let st = match self.stamp.try_get(w(cur_block)) {
+                        Option::Some(v) => v,
+                        Option::None => 0,
+                    };
+                    if st == gen {
+                        break;
+                    }
+                    let _ok = self.stamp.try_set(w(cur_block), gen);
+                    cur_block = pred;
+                    let val = get_def_s(in keys_s, in defs_s, var, cur_block);
+                    if val != NONE {
+                        hit = val;
+                        break;
+                    }
+                }
+            }
+            (cur_block, hit)
+        };
+        if found_val != NONE {
+            self.results.push(found_val);
+            return (found_val, block);
+        }
+        let val = f.append_param(block, ty);
+        self.def_var_fast(var, val, block);
+        if bool_s(in self.sealed.as_slice(), w(block)) {
+            self.begin_predecessors_lookup_fast(val, block);
+        } else {
+            let l = list_at(in self.undef.as_slice(), w(block));
+            let next = list_push(inout self.undef_pool, l, var);
+            let _ok = self.undef.try_set(w(block), next);
+            self.results.push(val);
+        }
+        (val, block)
+    }
+
+    fn use_var_nonlocal_fast(inout self, inout f: Func, var: u32, ty: u32, block0: u32) {
+        let here = get_def_s(in self.keys.as_slice(), in self.defs.as_slice(), var, block0);
+        if here != NONE {
+            self.results.push(here);
+            return;
+        }
+        let (val, from) = self.find_var_fast(inout f, var, ty, block0);
+        let mut block = block0;
+        loop {
+            if block == from {
+                break;
+            }
+            self.def_var_fast(var, val, block);
+            block = u32_s(in self.single.as_slice(), w(block));
+            if block == NONE {
+                break;
+            }
+        }
+    }
+
+    fn finish_predecessors_lookup_fast(
+        inout self,
+        inout f: Func,
+        sentinel: u32,
+        dest: u32,
+        defer_block: u32,
+    ) -> u32 {
+        let pred_list = list_at(in self.preds.as_slice(), w(dest));
+        let n = w(pred_list.ln);
+        let start = self.results.len() -% n;
+        let (pred_val0, any, same0) = {
+            let res_s = self.results.as_slice();
+            let mut pv = NONE;
+            let mut seen_any = false;
+            let mut all_same = true;
+            for k in 0..n {
+                let raw = u32_s(in res_s, start +% k);
+                let v = resolve_val_fast(in f, raw);
+                if v != sentinel {
+                    if !seen_any {
+                        pv = v;
+                        seen_any = true;
+                    } else if v != pv {
+                        all_same = false;
+                    }
+                }
+            }
+            (pv, seen_any, all_same)
+        };
+        let mut pred_val = pred_val0;
+        let mut same = same0;
+        if !any {
+            if !f.is_inserted(dest) {
+                f.append_block(dest);
+            }
+            self.added.push(dest);
+            pred_val = emit_zero(inout f, f.value_type(sentinel), dest);
+            same = true;
+        }
+        if same {
+            self.results.truncate(start);
+            if dest != defer_block {
+                f.remove_param_fast(sentinel);
+            }
+            f.change_to_alias_fast(sentinel, pred_val);
+            return pred_val;
+        }
+        let _ = {
+            let pred_pool_s = self.pred_pool.as_slice();
+            let res_s2 = self.results.as_slice();
+            let l0 = w(pred_list.l0);
+            for k in 0..n {
+                let branch = u32_s(in pred_pool_s, l0 +% k);
+                let v = u32_s(in res_s2, start +% k);
+                append_pred_dest_arg_fast(inout f, branch, dest, v);
+            }
+        };
+        self.results.truncate(start);
+        sentinel
+    }
+
+    fn run_state_machine_fast(
+        inout self,
+        inout f: Func,
+        var: u32,
+        ty: u32,
+        defer_block: u32,
+    ) -> u32 {
+        loop {
+            let Option::Some(kind) = self.call_kind.pop() else {
+                break;
+            };
+            let a = match self.call_a.pop() {
+                Option::Some(v) => v,
+                Option::None => NONE,
+            };
+            let b = match self.call_b.pop() {
+                Option::Some(v) => v,
+                Option::None => NONE,
+            };
+            if kind == CALL_USE_VAR {
+                let block = match f.insts.try_get(w(a)) {
+                    Option::Some(row) => row.block,
+                    Option::None => NONE,
+                };
+                self.use_var_nonlocal_fast(inout f, var, ty, block);
+            } else {
+                let val = self.finish_predecessors_lookup_fast(inout f, a, b, defer_block);
+                self.results.push(val);
+            }
+        }
+        match self.results.pop() {
+            Option::Some(v) => v,
+            Option::None => NONE,
+        }
+    }
+
+    fn seal_one_block_fast(inout self, inout f: Func, block: u32) {
+        if bool_s(in self.sealed.as_slice(), w(block)) {
+            return;
+        }
+        let _ok = self.sealed.try_set(w(block), true);
+        let pred_list = list_at(in self.preds.as_slice(), w(block));
+        let pred_n = pred_list.ln;
+        let mut pinst0 = NONE;
+        let mut pblk0 = NONE;
+        let mut pinst1 = NONE;
+        let mut pblk1 = NONE;
+        if pred_n == 1 || pred_n == 2 {
+            let pred_pool_s = self.pred_pool.as_slice();
+            pinst0 = u32_s(in pred_pool_s, w(pred_list.l0));
+            pblk0 = match f.insts.try_get(w(pinst0)) {
+                Option::Some(row) => row.block,
+                Option::None => NONE,
+            };
+            if pred_n == 1 {
+                let _ok2 = self.single.try_set(w(block), pblk0);
+            } else {
+                pinst1 = u32_s(in pred_pool_s, w(pred_list.l0) +% 1);
+                pblk1 = match f.insts.try_get(w(pinst1)) {
+                    Option::Some(row) => row.block,
+                    Option::None => NONE,
+                };
+            }
+        }
+        let undef = list_at(in self.undef.as_slice(), w(block));
+        let ssa_params = undef.ln;
+        if ssa_params == 0 {
+            return;
+        }
+        let orig_pn = f.nparams(block);
+        let base = orig_pn -% ssa_params;
+        let mut removed_any = false;
+        for idx in 0..w(ssa_params) {
+            let var = u32_s(in self.undef_pool.as_slice(), w(undef.l0) +% idx);
+            let val = f.param(block, base +% n32(idx));
+            if pred_n == 1 && pblk0 != NONE {
+                let here = get_def_s(in self.keys.as_slice(), in self.defs.as_slice(), var, pblk0);
+                if here != NONE {
+                    let pv = resolve_val_fast(in f, here);
+                    if pv != val {
+                        f.change_to_alias_fast(val, pv);
+                        removed_any = true;
+                        continue;
+                    }
+                }
+            } else if pred_n == 2 && pblk0 != NONE && pblk1 != NONE {
+                let keys_s = self.keys.as_slice();
+                let defs_s = self.defs.as_slice();
+                let h0 = get_def_s(in keys_s, in defs_s, var, pblk0);
+                let h1 = get_def_s(in keys_s, in defs_s, var, pblk1);
+                if h0 != NONE && h1 != NONE {
+                    let v0 = resolve_val_fast(in f, h0);
+                    let v1 = resolve_val_fast(in f, h1);
+                    if v0 == val && v1 != val {
+                        f.change_to_alias_fast(val, v1);
+                        removed_any = true;
+                        continue;
+                    } else if v1 == val && v0 != val {
+                        f.change_to_alias_fast(val, v0);
+                        removed_any = true;
+                        continue;
+                    } else if v0 != val && v0 == v1 {
+                        f.change_to_alias_fast(val, v0);
+                        removed_any = true;
+                        continue;
+                    } else if v0 != val && v1 != val {
+                        append_pred_dest_arg_fast(inout f, pinst0, block, h0);
+                        append_pred_dest_arg_fast(inout f, pinst1, block, h1);
+                        continue;
+                    }
+                }
+            }
+            self.begin_predecessors_lookup_fast(val, block);
+            let ty = f.value_type(val);
+            let _v = self.run_state_machine_fast(inout f, var, ty, block);
+            if let Option::Some(vd) = f.vals.try_get(w(val)) {
+                if vd.kind != ValKind::Param {
+                    removed_any = true;
+                }
+            }
+        }
+        if removed_any {
+            f.compact_block_params_from(block, base);
+        }
+        let _ok3 = self.undef.try_set(w(block), no_list());
     }
 }
 
@@ -577,6 +1128,91 @@ fn place(inout f: Func, block: u32, before: u32, data: InstData, ty: u32) -> u32
         f.insert_inst_before(i, before);
     }
     f.result(i, 0)
+}
+
+fn get_def_s(in keys: Slice[u64], in defs: Slice[u32], var: u32, block: u32) -> u32 {
+    let k = key(var, block);
+    let size = keys.len();
+    let mask = size -% 1;
+    let mut s = slot_of(k, size);
+    for _ in 0..size {
+        let at = match keys.try_get(s) {
+            Option::Some(v) => v,
+            Option::None => EMPTY_KEY,
+        };
+        if at == EMPTY_KEY {
+            return NONE;
+        }
+        if at == k {
+            return match defs.try_get(s) {
+                Option::Some(v) => v,
+                Option::None => NONE,
+            };
+        }
+        s = (s +% 1) & mask;
+    }
+    NONE
+}
+
+fn list_at(in lists: Slice[List], idx: u64) -> List {
+    match lists.try_get(idx) {
+        Option::Some(v) => v,
+        Option::None => no_list(),
+    }
+}
+
+fn u32_s(in s: Slice[u32], idx: u64) -> u32 {
+    match s.try_get(idx) {
+        Option::Some(v) => v,
+        Option::None => NONE,
+    }
+}
+
+fn bool_s(in s: Slice[bool], idx: u64) -> bool {
+    match s.try_get(idx) {
+        Option::Some(v) => v,
+        Option::None => false,
+    }
+}
+
+fn resolve_val_fast(in f: Func, raw: u32) -> u32 {
+    if let Option::Some(vd) = f.vals.try_get(w(raw)) {
+        if vd.kind == ValKind::Alias && vd.a != NONE {
+            return f.resolve(raw);
+        }
+    }
+    raw
+}
+
+fn append_pred_dest_arg_fast(inout f: Func, branch: u32, dest: u32, v: u32) {
+    let mut cat: u32 = 0;
+    let mut d0: u32 = 0;
+    let mut dn: u32 = 0;
+    if let Option::Some(row) = f.insts.try_get(w(branch)) {
+        cat = row.cat;
+        d0 = row.d0;
+        dn = row.dn;
+    }
+    if cat == Cat::BrTable {
+        let nd = f.ndests(branch);
+        for d in 0..w(nd) {
+            let id = f.dest_id(branch, n32(d));
+            if f.dest(id).block == dest {
+                f.append_dest_arg_fast(id, v);
+            }
+        }
+    } else {
+        for d in 0..w(dn) {
+            let id = d0 +% n32(d);
+            let mut db = NONE;
+            if let Option::Some(dst) = f.dests.try_get(w(id)) {
+                db = dst.block;
+            }
+            if db == dest {
+                f.append_dest_arg_fast(id, v);
+            }
+        }
+    }
 }
 
 pub fn empty_ssa() -> Ssa {

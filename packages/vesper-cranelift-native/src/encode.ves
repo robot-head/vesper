@@ -1,17 +1,38 @@
+use @vesper/check-data::util::{WorkVectors, return_vector, work_vectors};
 use @vesper/native-backend::{
+    ScalarWork,
     aarch64_darwin_function,
     aarch64_darwin_relocatable_block,
     aarch64_relocatable_block,
     aarch64_system_v_function,
+    scalar_work_new,
     x86_64_relocatable_block,
     x86_64_system_v_function,
+    x86_64_system_v_function_into,
+    x86_64_system_v_function_with,
     x86_64_windows_function,
 };
 use @vesper/native-backend::dwarf::frame_size;
 use @vesper/native-backend::scalar::{HEADER_WORDS, RECORD_WORDS, STACK_SLOT, is_call, word_at};
 use self::func::Func;
 use self::machine::{CC_APPLE_AARCH64, CC_WINDOWS, Decls, Target};
-use self::machine_cfg::hosted_program;
+use self::machine_cfg::{Program, hosted_program, hosted_program_with};
+
+pub struct EncodeWork {
+    vectors: WorkVectors,
+    scalar: ScalarWork,
+    relocations: ChunkSeq[u64],
+    program: ChunkSeq[u8],
+}
+
+pub fn encode_work_new() -> EncodeWork {
+    EncodeWork {
+        vectors: work_vectors(),
+        scalar: scalar_work_new(),
+        relocations: ChunkSeq::new[u64](),
+        program: ChunkSeq::new[u8](),
+    }
+}
 
 const RECORD_OP: u64 = 0;
 const RECORD_LEFT: u64 = 1;
@@ -45,6 +66,47 @@ fn encode_words(in words: Slice[u64], aarch64: bool, convention: u32, cfi: bool)
     x86_64_relocatable_block(in words)
 }
 
+fn encode_words_with(
+    in words: Slice[u64],
+    aarch64: bool,
+    convention: u32,
+    cfi: bool,
+    inout work.{program, relocations, scalar}: EncodeWork,
+) -> ChunkSeq[u8] {
+    if !aarch64 && convention != CC_WINDOWS && cfi {
+        return x86_64_system_v_function_with(
+            in words,
+            inout work.relocations,
+            inout work.program,
+            inout work.scalar,
+        );
+    }
+    encode_words(in words, aarch64, convention, cfi)
+}
+
+fn encode_words_into(
+    in words: Slice[u64],
+    aarch64: bool,
+    convention: u32,
+    cfi: bool,
+    inout work.{program, relocations, scalar}: EncodeWork,
+    inout packet: ChunkSeq[u8],
+) {
+    if !aarch64 && convention != CC_WINDOWS && cfi {
+        x86_64_system_v_function_into(
+            in words,
+            inout work.relocations,
+            inout work.program,
+            inout work.scalar,
+            inout packet,
+        );
+        return;
+    }
+    packet.clear();
+    let built = encode_words(in words, aarch64, convention, cfi);
+    packet.extend(in built.as_slice());
+}
+
 // The encoder's relocation packet for a completed function. An empty packet
 // means the machine lowering or byte encoder declined. The linear fallback
 // represents the same function with fewer frame homes.
@@ -61,6 +123,44 @@ pub fn encode_with_unwind(
     in declarations: Decls,
 ) -> ChunkSeq[u8] {
     encode_packet(in function, target, in declarations, true)
+}
+
+pub fn encode_hosted_with(
+    in function: Func,
+    target: Target,
+    in declarations: Decls,
+    inout work: EncodeWork,
+) -> ChunkSeq[u8] {
+    encode_packet_with(in function, target, in declarations, false, inout work)
+}
+
+pub fn encode_with_unwind_with(
+    in function: Func,
+    target: Target,
+    in declarations: Decls,
+    inout work: EncodeWork,
+) -> ChunkSeq[u8] {
+    encode_packet_with(in function, target, in declarations, true, inout work)
+}
+
+pub fn encode_hosted_into(
+    in function: Func,
+    target: Target,
+    in declarations: Decls,
+    inout work: EncodeWork,
+    inout packet: ChunkSeq[u8],
+) {
+    encode_packet_into(in function, target, in declarations, false, inout work, inout packet);
+}
+
+pub fn encode_with_unwind_into(
+    in function: Func,
+    target: Target,
+    in declarations: Decls,
+    inout work: EncodeWork,
+    inout packet: ChunkSeq[u8],
+) {
+    encode_packet_into(in function, target, in declarations, true, inout work, inout packet);
 }
 
 // What a refusal reports about the machine program the encoder declined.
@@ -158,6 +258,121 @@ fn encode_packet(
         return encode_words(in program.fallback.as_slice(), target.aarch64, convention, cfi);
     }
     packet
+}
+
+fn encode_packet_with(
+    in function: Func,
+    target: Target,
+    in declarations: Decls,
+    cfi: bool,
+    inout work: EncodeWork,
+) -> ChunkSeq[u8] {
+    if target.aarch64 == target.x86 {
+        return ChunkSeq::new[u8]();
+    }
+    let program = hosted_program_with(in function, target, in declarations, inout work.vectors);
+    let Program {
+        ok,
+        words,
+        relocations: _relocations,
+        has_fallback,
+        fallback,
+        fallback_relocations: _fallback_relocations,
+        failed: _failed,
+        reason: _reason,
+    } = program;
+    if !ok {
+        if !words.is_empty() {
+            return_vector[u64](inout work.vectors.words, sink words);
+        }
+        if !fallback.is_empty() {
+            return_vector[u64](inout work.vectors.words, sink fallback);
+        }
+        return ChunkSeq::new[u8]();
+    }
+    let convention = function.sig.cc;
+    let mut packet = encode_words_with(
+        in words.as_slice(),
+        target.aarch64,
+        convention,
+        cfi,
+        inout work,
+    );
+    if packet.is_empty() && has_fallback {
+        packet = encode_words_with(
+            in fallback.as_slice(),
+            target.aarch64,
+            convention,
+            cfi,
+            inout work,
+        );
+    }
+    if !words.is_empty() {
+        return_vector[u64](inout work.vectors.words, sink words);
+    }
+    if !fallback.is_empty() {
+        return_vector[u64](inout work.vectors.words, sink fallback);
+    }
+    packet
+}
+
+fn encode_packet_into(
+    in function: Func,
+    target: Target,
+    in declarations: Decls,
+    cfi: bool,
+    inout work: EncodeWork,
+    inout packet: ChunkSeq[u8],
+) {
+    packet.clear();
+    if target.aarch64 == target.x86 {
+        return;
+    }
+    let program = hosted_program_with(in function, target, in declarations, inout work.vectors);
+    let Program {
+        ok,
+        words,
+        relocations: _relocations,
+        has_fallback,
+        fallback,
+        fallback_relocations: _fallback_relocations,
+        failed: _failed,
+        reason: _reason,
+    } = program;
+    if !ok {
+        if !words.is_empty() {
+            return_vector[u64](inout work.vectors.words, sink words);
+        }
+        if !fallback.is_empty() {
+            return_vector[u64](inout work.vectors.words, sink fallback);
+        }
+        return;
+    }
+    let convention = function.sig.cc;
+    encode_words_into(
+        in words.as_slice(),
+        target.aarch64,
+        convention,
+        cfi,
+        inout work,
+        inout packet,
+    );
+    if packet.is_empty() && has_fallback {
+        encode_words_into(
+            in fallback.as_slice(),
+            target.aarch64,
+            convention,
+            cfi,
+            inout work,
+            inout packet,
+        );
+    }
+    if !words.is_empty() {
+        return_vector[u64](inout work.vectors.words, sink words);
+    }
+    if !fallback.is_empty() {
+        return_vector[u64](inout work.vectors.words, sink fallback);
+    }
 }
 
 test {

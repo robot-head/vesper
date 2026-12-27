@@ -117,6 +117,7 @@ pub const GENERATED_PRELUDE_FILE: Str = "$string_prelude.ves";
 pub const ARRAY_EXPANSION_LIMIT: u64 = 1048576;
 const CONST_PREFIX: Str = "const$";
 const SCOPED_CONST_PREFIX: Str = "__const$";
+const NO_NAME: u32 = 4294967295;
 
 pub const REGION_OPERATIONS: u64 = 19;
 pub const REGION_BOX_NAME: Str = "RegionBox";
@@ -429,11 +430,17 @@ impl Names {
     // later `grow`: a caller that keeps the table in a reserved region
     // (place-IR `lower_all`) can then free what a batch allocates.
     pub fn reserve_slots(inout self.{hashes, mask, slots}, names_cap: u64) {
+        let mut cap = add(self.mask, 1);
+        let mut mask = self.mask;
         loop {
-            if (names_cap *% 2) <= self.mask {
+            if (names_cap *% 2) <= mask {
                 break;
             }
-            self.grow();
+            cap = cap *% 2;
+            mask = cap -% 1;
+        }
+        if cap > add(self.mask, 1) {
+            self.grow_to(cap);
         }
     }
 
@@ -602,7 +609,10 @@ impl Names {
     }
 
     fn grow(inout self.{mask, slots, hashes}) {
-        let cap = add(self.mask, 1) *% 2;
+        self.grow_to(add(self.mask, 1) *% 2);
+    }
+
+    fn grow_to(inout self.{mask, slots, hashes}, cap: u64) {
         let mut slots: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](cap);
         slots.resize(cap, 0);
         let mask = cap -% 1;
@@ -629,6 +639,18 @@ impl Names {
         self.mask = mask;
     }
 
+    pub fn lookup_sub(in self, sym: u32, off: u64, len: u64) -> u32 {
+        let base = self.start(sym);
+        let end = self.end(sym);
+        let lo = base +% off;
+        let hi = lo +% len;
+        if lo > end || hi > end {
+            return NO_NAME;
+        }
+        let text = self.text.as_slice();
+        self.lookup(in text[lo..hi])
+    }
+
     pub fn lookup(in self, in bytes: Slice[u8]) -> u32 {
         let hash = hash_bytes(in bytes);
         let mut probe = hash & self.mask;
@@ -640,7 +662,7 @@ impl Names {
                 slot = x;
             }
             if slot == 0 {
-                return 4294967295;
+                return NO_NAME;
             }
             let id = slot -% 1;
             let mut entry_hash: u64 = 0;
@@ -660,23 +682,33 @@ impl Names {
 
     fn intern_hashed(inout self, in bytes: Slice[u8], hash: u64) -> u32 {
         let mut probe = hash & self.mask;
-        loop {
-            let mut slot: u32 = 0;
-            if let Option::Some(x) = self.slots.try_get(probe) {
-                slot = x;
+        let found = {
+            let slots_s = self.slots.as_slice();
+            let hashes_s = self.hashes.as_slice();
+            let mut hit: Option[u32] = Option::None;
+            loop {
+                let mut slot: u32 = 0;
+                if let Option::Some(x) = slots_s.try_get(probe) {
+                    slot = x;
+                }
+                if slot == 0 {
+                    break;
+                }
+                let id = slot -% 1;
+                let mut entry_hash: u64 = 0;
+                if let Option::Some(x) = hashes_s.try_get(widen_u64(id)) {
+                    entry_hash = x;
+                }
+                if entry_hash == hash && self.spells(id, in bytes) {
+                    hit = Option::Some(id);
+                    break;
+                }
+                probe = (probe +% 1) & self.mask;
             }
-            if slot == 0 {
-                break;
-            }
-            let id = slot -% 1;
-            let mut entry_hash: u64 = 0;
-            if let Option::Some(x) = self.hashes.try_get(widen_u64(id)) {
-                entry_hash = x;
-            }
-            if entry_hash == hash && self.spells(id, in bytes) {
-                return id;
-            }
-            probe = (probe +% 1) & self.mask;
+            hit
+        };
+        if let Option::Some(id) = found {
+            return id;
         }
         let id = n32(self.hashes.len());
         self.text.extend(in bytes);
@@ -687,6 +719,27 @@ impl Names {
             self.grow();
         }
         id
+    }
+
+    // Intern a suffix of `sym` starting at byte offset `cut` without copying
+    // on a cache hit.
+    pub fn intern_suffix(inout self, sym: u32, cut: u64) -> u32 {
+        let start = self.start(sym);
+        let end = self.end(sym);
+        if start > end || cut > (end -% start) || end > self.text.len() {
+            return self.intern(in "".as_bytes());
+        }
+        let from = start +% cut;
+        if from >= end {
+            return self.intern(in "".as_bytes());
+        }
+        let hit = self.lookup(in self.text[from..end]);
+        if hit != NO_NAME {
+            return hit;
+        }
+        let mut copy = ChunkSeq::with_capacity[u8](end -% from);
+        copy.extend(in self.text[from..end]);
+        self.intern(in copy.as_slice())
     }
 
     // Intern a symbol's spelling from another name table without copying it
@@ -765,5 +818,48 @@ impl Names {
             hash = fold(hash, widen_u64(byte));
         }
         fold(hash, 255)
+    }
+
+    pub fn less(in self, a: u32, b: u32) -> bool {
+        if a == b {
+            return false;
+        }
+        let starts = self.starts.as_slice();
+        let ai = widen_u64(a);
+        let sa = match starts.try_get(ai) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let ea = match starts.try_get(ai +% 1) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let bi = widen_u64(b);
+        let sb = match starts.try_get(bi) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let eb = match starts.try_get(bi +% 1) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let na = ea -% sa;
+        let nb = eb -% sb;
+        let lim = if na < nb { na } else { nb };
+        let text = self.text.as_slice();
+        for i in 0..lim {
+            let x = match text.try_get(sa +% i) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let y = match text.try_get(sb +% i) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if x != y {
+                return x < y;
+            }
+        }
+        na < nb
     }
 }

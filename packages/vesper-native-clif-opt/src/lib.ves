@@ -28,6 +28,7 @@ use @vesper/clif::{Func, inc, n32, read_func, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     CC_EQ,
     CC_NE,
+    E_END,
     F_STACK_SLOT,
     NONE,
     OP_BAND,
@@ -53,27 +54,70 @@ use @vesper/clif::codes::{
     TY_I32,
     TY_I64,
     TY_I8,
+    TY_OTHER,
 };
 use self::branches::{
+    BranchWork,
+    CycleWork,
+    branch_work_new,
+    cycle_work_new,
     g64_at,
     g8_at,
     localize_join_params,
     propagate_branch_conditions,
+    propagate_branch_conditions_with,
+    resolve_in,
     sink_compares,
+    sink_compares_with,
     thread_branches,
+    thread_branches_with,
     thread_constant_param_jumps,
+    thread_constant_param_jumps_with,
     thread_decided_branches,
+    thread_decided_branches_with,
 };
-use self::cleanup::{remove_dead, sink_slot_inits};
-use self::diamonds::{dense_icmp_chains_to_br_table, if_convert_pure_diamonds};
+use self::cleanup::{
+    CleanupWork,
+    cleanup_step_with,
+    cleanup_work_new,
+    remove_dead,
+    sink_slot_inits,
+};
+use self::diamonds::{
+    DiamondWork,
+    dense_icmp_chains_to_br_table,
+    dense_icmp_chains_to_br_table_with,
+    diamond_work_new,
+    if_convert_pure_diamonds,
+    if_convert_pure_diamonds_with,
+};
 use self::extends::{fold_narrow_extends, fold_trivial_arith_and_bool_extends};
-use self::folds::{canonicalize_imm_ops, cse_dom_pure, fold_load_store_offsets};
-use self::guards::eliminate_guarded_loop_add_overflows;
-use self::loops::{hoist_loop_invariants, share_invariant_loads};
+use self::folds::{
+    CseWork,
+    canonicalize_imm_ops,
+    canonicalize_imm_ops_with,
+    cse_dom_pure,
+    cse_dom_pure_with,
+    cse_work_new,
+    fold_load_store_offsets,
+    fold_load_store_offsets_with,
+};
+use self::guards::{eliminate_guarded_loop_add_overflows, eliminate_guarded_loop_add_overflows_with};
+use self::loops::{
+    hoist_loop_invariants,
+    hoist_loop_invariants_with,
+    share_invariant_loads,
+    share_invariant_loads_with,
+};
 use self::records::forward_error_records;
-use self::seqloads::reuse_seq_header_loads;
-use self::slots::{promote_slots, split_join_slots};
-use self::tails::merge_tails;
+use self::seqloads::{
+    SeqLoadWork,
+    reuse_seq_header_loads,
+    reuse_seq_header_loads_with,
+    seq_load_work_new,
+};
+use self::slots::{SlotWork, slot_step_with, slot_work_new};
+use self::tails::{TailWork, merge_tails, merge_tails_with, tail_work_new};
 use self::vector::vector_registers;
 
 // Step codes (the test maps `STEPS` names to them). 0 is a step not
@@ -262,9 +306,9 @@ fn constant(in f: Func, v0: u32, depth: u64) -> Konst {
     none()
 }
 
-// Every instruction in layout order (`insts`).
-pub fn layout_insts(in f: Func) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::with_capacity[u32](f.ninsts());
+// Writes every instruction in layout order into `r#out` after clearing it.
+pub fn layout_insts_into(in f: Func, inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
     let mut b = f.first_block();
     loop {
         if b == NONE {
@@ -280,6 +324,12 @@ pub fn layout_insts(in f: Func) -> ChunkSeq[u32] {
         }
         b = f.next_block(b);
     }
+}
+
+// Every instruction in layout order (`insts`).
+pub fn layout_insts(in f: Func) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::with_capacity[u32](f.ninsts());
+    layout_insts_into(in f, inout r#out);
     r#out
 }
 
@@ -288,15 +338,21 @@ pub fn layout_insts(in f: Func) -> ChunkSeq[u32] {
 // the layout.
 pub fn remove_unreachable(inout f: Func) {
     let mut seen = ChunkSeq::new[u8]();
+    let mut blocks = ChunkSeq::new[u32]();
+    remove_unreachable_with(inout f, inout seen, inout blocks);
+}
+
+fn remove_unreachable_with(inout f: Func, inout seen: ChunkSeq[u8], inout blocks: ChunkSeq[u32]) {
+    seen.clear();
     seen.resize(f.nblocks(), 0);
-    let mut work = ChunkSeq::with_capacity[u32](f.nblocks());
+    blocks.clear();
     let entry = f.first_block();
     if entry != NONE {
         let ok = seen.try_set(w(entry), 1);
-        work.push(entry);
+        blocks.push(entry);
     }
     loop {
-        let b = match work.pop() {
+        let b = match blocks.pop() {
             Option::Some(b) => b,
             Option::None => break,
         };
@@ -308,11 +364,10 @@ pub fn remove_unreachable(inout f: Func) {
             let d = f.dest_block(last, k);
             if d != NONE && g8_at(in seen.as_slice(), w(d), 1) == 0 {
                 let ok = seen.try_set(w(d), 1);
-                work.push(d);
+                blocks.push(d);
             }
         }
     }
-    let mut blocks = work;
     let mut b = f.first_block();
     loop {
         if b == NONE {
@@ -340,8 +395,17 @@ pub fn remove_unreachable(inout f: Func) {
 // `fold_constant_branches`: a `brif` on a constant becomes a jump to the
 // destination it takes, with that destination's arguments.
 fn fold_constant_branches(inout f: Func) {
-    let blocks = layout_blocks(in f);
+    let mut blocks = ChunkSeq::new[u32]();
     let mut args = ChunkSeq::new[u32]();
+    fold_constant_branches_with(inout f, inout blocks, inout args);
+}
+
+fn fold_constant_branches_with(
+    inout f: Func,
+    inout blocks: ChunkSeq[u32],
+    inout args: ChunkSeq[u32],
+) {
+    layout_blocks_into(in f, inout blocks);
     for k in 0..blocks.len() {
         let i = f.last_inst(u32_at(in blocks, k));
         if i == NONE || f.op(i) != OP_BRIF {
@@ -388,7 +452,12 @@ fn non_nan_float_const(in f: Func, v: u32) -> bool {
 // `float_constants`: a float `bitcast` of an integer constant becomes the
 // float constant, then `fadd`/`fmul` put a constant left operand right.
 fn float_constants(inout f: Func) {
-    let all = layout_insts(in f);
+    let mut all = ChunkSeq::new[u32]();
+    float_constants_with(inout f, inout all);
+}
+
+fn float_constants_with(inout f: Func, inout all: ChunkSeq[u32]) {
+    layout_insts_into(in f, inout all);
     for k in 0..all.len() {
         let i = u32_at(in all, k);
         if f.op(i) != OP_BITCAST {
@@ -429,9 +498,17 @@ fn float_constants(inout f: Func) {
 // `shrink_unused_slots`: sized slots no `stack_load`, `stack_store` or
 // `stack_addr` in the layout names get size 0.
 fn shrink_unused_slots(inout f: Func) {
+    let mut all = ChunkSeq::new[u32]();
+    shrink_unused_slots_with(inout f, inout all);
+}
+
+fn shrink_unused_slots_with(inout f: Func, inout all: ChunkSeq[u32]) {
+    if f.nslots() == 0 {
+        return;
+    }
     let mut used = ChunkSeq::new[u8]();
     used.resize(f.nslots(), 0);
-    let all = layout_insts(in f);
+    layout_insts_into(in f, inout all);
     for k in 0..all.len() {
         let row = f.inst(w(u32_at(in all, k)));
         if (row.eff & F_STACK_SLOT) != 0 {
@@ -445,9 +522,9 @@ fn shrink_unused_slots(inout f: Func) {
     }
 }
 
-// Every block in layout order.
-pub fn layout_blocks(in f: Func) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::with_capacity[u32](f.nblocks());
+// Writes every block in layout order into `r#out` after clearing it.
+pub fn layout_blocks_into(in f: Func, inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
     let mut b = f.first_block();
     loop {
         if b == NONE {
@@ -456,26 +533,51 @@ pub fn layout_blocks(in f: Func) -> ChunkSeq[u32] {
         r#out.push(b);
         b = f.next_block(b);
     }
+}
+
+// Every block in layout order.
+pub fn layout_blocks(in f: Func) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::with_capacity[u32](f.nblocks());
+    layout_blocks_into(in f, inout r#out);
     r#out
 }
 
 // How many destinations of instructions in the layout name each block.
-fn pred_counts(in f: Func) -> ChunkSeq[u32] {
-    let mut preds = ChunkSeq::new[u32]();
+fn dest_pred_counts_into(in f: Func, in blocks: ChunkSeq[u32], inout preds: ChunkSeq[u32]) {
+    preds.clear();
     preds.resize(f.nblocks(), 0);
-    let blocks = layout_blocks(in f);
-    for k in 0..blocks.len() {
-        let i = f.last_inst(u32_at(in blocks, k));
-        if i == NONE {
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    let blocks_s = blocks.as_slice();
+    for k in 0..blocks_s.len() {
+        let b_id = match blocks_s.try_get(k) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let blk = match blks_s.try_get(w(b_id)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if blk.last == NONE {
             continue;
         }
-        for d in 0..f.ndests(i) {
-            let b = w(f.dest_block(i, d));
-            let n = u32_at(in preds, b);
-            let ok = preds.try_set(b, n +% 1);
+        let row = match insts_s.try_get(w(blk.last)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let d0 = w(row.d0);
+        for d in 0..w(row.dn) {
+            let db = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x.block,
+                Option::None => continue,
+            };
+            let b = w(db);
+            if let Option::Some(prev) = preds.try_get(b) {
+                let _ = preds.try_set(b, prev +% 1);
+            }
         }
     }
-    preds
 }
 
 // The parameters of `b`.
@@ -487,17 +589,24 @@ pub fn params_of(in f: Func, b: u32) -> ChunkSeq[u32] {
     r#out
 }
 
-// `merge_blocks`: a block reached only by a `jump` from one other block
+// `merge_blocks_with`: a block reached only by a `jump` from one other block
 // joins that block. The predecessor counts are the ones before any merge.
-fn merge_blocks(inout f: Func) {
-    let preds = pred_counts(in f);
-    let preds_s = preds.as_slice();
+fn merge_blocks_with(
+    inout f: Func,
+    inout preds: ChunkSeq[u32],
+    inout blocks: ChunkSeq[u32],
+    inout args: ChunkSeq[u32],
+    inout params: ChunkSeq[u32],
+    inout moved: ChunkSeq[u32],
+) {
     let entry = f.first_block();
-    let blocks = layout_blocks(in f);
+    if entry == NONE || f.next_block(entry) == NONE {
+        return;
+    }
+    layout_blocks_into(in f, inout blocks);
+    dest_pred_counts_into(in f, in blocks, inout preds);
+    let preds_s = preds.as_slice();
     let blocks_s = blocks.as_slice();
-    let mut args = ChunkSeq::new[u32]();
-    let mut params = ChunkSeq::new[u32]();
-    let mut moved = ChunkSeq::new[u32]();
     for q in 0..blocks_s.len() {
         let mut a = NONE;
         if let Option::Some(x) = blocks_s.try_get(q) {
@@ -605,6 +714,115 @@ pub fn params_into(in f: Func, b: u32, inout r#out: ChunkSeq[u32]) {
     }
 }
 
+pub struct EdgesWork {
+    at: ChunkSeq[u64],
+    fill: ChunkSeq[u64],
+    inst: ChunkSeq[u32],
+    dest: ChunkSeq[u64],
+    blocks: ChunkSeq[u32],
+    params: ChunkSeq[u32],
+    class: ChunkSeq[u64],
+    members: ChunkSeq[u64],
+    sigs: ChunkSeq[u64],
+    unique: ChunkSeq[u8],
+    part_of: ChunkSeq[u64],
+    reps: ChunkSeq[u64],
+    part_class: ChunkSeq[u64],
+    merge_keep: ChunkSeq[u32],
+}
+
+pub fn edges_work_new() -> EdgesWork {
+    EdgesWork {
+        at: ChunkSeq::new[u64](),
+        fill: ChunkSeq::new[u64](),
+        inst: ChunkSeq::new[u32](),
+        dest: ChunkSeq::new[u64](),
+        blocks: ChunkSeq::new[u32](),
+        params: ChunkSeq::new[u32](),
+        class: ChunkSeq::new[u64](),
+        members: ChunkSeq::new[u64](),
+        sigs: ChunkSeq::new[u64](),
+        unique: ChunkSeq::new[u8](),
+        part_of: ChunkSeq::new[u64](),
+        reps: ChunkSeq::new[u64](),
+        part_class: ChunkSeq::new[u64](),
+        merge_keep: ChunkSeq::new[u32](),
+    }
+}
+
+fn edges_into(in f: Func, inout ew.{at, blocks, dest, fill, inst}: EdgesWork) {
+    let nb = f.nblocks();
+    ew.blocks.clear();
+    ew.blocks.reserve(nb);
+    let mut lb = f.first_block();
+    while lb != NONE {
+        ew.blocks.push(lb);
+        lb = f.next_block(lb);
+    }
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    ew.at.clear();
+    ew.at.resize(inc(nb), 0);
+    for k in 0..ew.blocks.len() {
+        let blk = match blks_s.try_get(w(u32_at(in ew.blocks, k))) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if blk.last == NONE {
+            continue;
+        }
+        let row = match insts_s.try_get(w(blk.last)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let d0 = w(row.d0);
+        for d in 0..w(row.dn) {
+            let db = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x.block,
+                Option::None => continue,
+            };
+            let b = inc(w(db));
+            let ok = ew.at.try_set(b, inc(u64_at(in ew.at, b)));
+        }
+    }
+    for b in 0..nb {
+        let ok = ew.at.try_set(inc(b), u64_at(in ew.at, b) +% u64_at(in ew.at, inc(b)));
+    }
+    let total = u64_at(in ew.at, nb);
+    ew.fill.clear();
+    ew.fill.extend(in ew.at.as_slice());
+    ew.inst.clear();
+    ew.inst.resize(total, NONE);
+    ew.dest.clear();
+    ew.dest.resize(total, 0);
+    for k in 0..ew.blocks.len() {
+        let blk = match blks_s.try_get(w(u32_at(in ew.blocks, k))) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if blk.last == NONE {
+            continue;
+        }
+        let row = match insts_s.try_get(w(blk.last)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let d0 = w(row.d0);
+        for d in 0..w(row.dn) {
+            let db = match dests_s.try_get(d0 +% d) {
+                Option::Some(x) => x.block,
+                Option::None => continue,
+            };
+            let b = w(db);
+            let slot = u64_at(in ew.fill, b);
+            let ok = ew.inst.try_set(slot, blk.last);
+            let ok2 = ew.dest.try_set(slot, d);
+            let ok3 = ew.fill.try_set(b, inc(slot));
+        }
+    }
+}
+
 pub fn edges_of(in f: Func) -> Edges {
     let nb = f.nblocks();
     let blocks = layout_blocks(in f);
@@ -697,24 +915,50 @@ pub fn has_block_params(in f: Func) -> bool {
 // every edge (or itself, around a loop), or one integer constant, becomes
 // an alias of that value or of a new `iconst` at the top of its block.
 fn remove_constant_params(inout f: Func) {
+    let mut ew = edges_work_new();
+    remove_constant_params_with(inout f, inout ew);
+}
+
+fn remove_constant_params_with(inout f: Func, inout ew: EdgesWork) {
     if !has_block_params(in f) {
         return;
     }
     let entry = f.first_block();
-    let mut params = ChunkSeq::new[u32]();
     let none_args = ChunkSeq::new[u32]();
     let none_dests = ChunkSeq::new[u32]();
+    let mut params = ChunkSeq::new[u32]();
+    swap(inout params, inout ew.params);
     for _ in 0..MAX_CONST_PARAM_ROUNDS {
-        let e = edges_of(in f);
+        edges_into(in f, inout ew);
+        let ew_blocks_s = ew.blocks.as_slice();
+        let ew_at_s = ew.at.as_slice();
+        let ew_inst_s = ew.inst.as_slice();
+        let ew_dest_s = ew.dest.as_slice();
         let mut changed = false;
-        let blocks = layout_blocks(in f);
-        for q in 0..blocks.len() {
-            let block = u32_at(in blocks, q);
+        for q in 0..ew_blocks_s.len() {
+            let block = match ew_blocks_s.try_get(q) {
+                Option::Some(v) => v,
+                Option::None => NONE,
+            };
             if block == entry {
                 continue;
             }
-            let lo = g64_at(in e.at.as_slice(), w(block), 0);
-            let hi = g64_at(in e.at.as_slice(), inc(w(block)), 0);
+            let block_w = widen_u64(block);
+            let pn = match f.blks.try_get(block_w) {
+                Option::Some(r) => r.pn,
+                Option::None => 0,
+            };
+            if pn == 0 {
+                continue;
+            }
+            let lo = match ew_at_s.try_get(block_w) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let hi = match ew_at_s.try_get(block_w +% 1) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
             if lo == hi {
                 continue;
             }
@@ -725,50 +969,86 @@ fn remove_constant_params(inout f: Func) {
                     break;
                 }
                 i = i -% 1;
-                let p = u32_at(in params, i);
-                let p_ty = f.value_type(p);
-                let mut only_val = NONE;
-                let mut only_const = none();
-                let mut saw_non_self = false;
-                let mut same_val = true;
-                let mut same_const = is_int_type(p_ty);
-                for x in lo..hi {
-                    let inst = u32_at(in e.inst, x);
-                    let k = g64_at(in e.dest.as_slice(), x, 0);
-                    let a = if i < f.dest_nargs(inst, k) {
-                        f.dest_arg(inst, k, i)
-                    } else {
-                        NONE
+                let p = match params.try_get(i) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                let (p_ty, saw_non_self, same_val, same_const, only_val, only_const) = {
+                    let insts_s = f.insts.as_slice();
+                    let dests_s = f.dests.as_slice();
+                    let args_s = f.args.as_slice();
+                    let vals_s = f.vals.as_slice();
+                    let pt = match vals_s.try_get(widen_u64(p)) {
+                        Option::Some(row) => row.ty,
+                        Option::None => TY_OTHER,
                     };
-                    if a == NONE {
-                        same_val = false;
-                        same_const = false;
-                    } else {
-                        let v = f.resolve(a);
-                        if v == p {
-                            continue;
-                        }
-                        saw_non_self = true;
-                        if only_val == NONE {
-                            only_val = v;
-                        } else if only_val != v {
-                            same_val = false;
-                        }
-                        if same_const {
-                            let c = constant(in f, v, 1);
-                            if !c.some {
-                                same_const = false;
-                            } else if !only_const.some {
-                                only_const = c;
-                            } else if only_const.v != c.v {
-                                same_const = false;
+                    let mut ov = NONE;
+                    let mut oc = none();
+                    let mut sns = false;
+                    let mut sv = true;
+                    let mut sc = is_int_type(pt);
+                    for x in lo..hi {
+                        let inst = match ew_inst_s.try_get(x) {
+                            Option::Some(v) => v,
+                            Option::None => NONE,
+                        };
+                        let k = match ew_dest_s.try_get(x) {
+                            Option::Some(v) => v,
+                            Option::None => 0,
+                        };
+                        let a = if args_s.len() == 0 {
+                            NONE
+                        } else {
+                            match insts_s.try_get(widen_u64(inst)) {
+                                Option::Some(row) => if k < widen_u64(row.dn) {
+                                    match dests_s.try_get(widen_u64(row.d0) +% k) {
+                                        Option::Some(d) => if i < widen_u64(d.an) {
+                                            match args_s.try_get(widen_u64(d.a0) +% i) {
+                                                Option::Some(av) => av,
+                                                Option::None => NONE,
+                                            }
+                                        } else {
+                                            NONE
+                                        },
+                                        Option::None => NONE,
+                                    }
+                                } else {
+                                    NONE
+                                },
+                                Option::None => NONE,
+                            }
+                        };
+                        if a == NONE {
+                            sv = false;
+                            sc = false;
+                        } else {
+                            let v = resolve_in(in vals_s, a);
+                            if v == p {
+                                continue;
+                            }
+                            sns = true;
+                            if ov == NONE {
+                                ov = v;
+                            } else if ov != v {
+                                sv = false;
+                            }
+                            if sc {
+                                let c = constant(in f, v, 1);
+                                if !c.some {
+                                    sc = false;
+                                } else if !oc.some {
+                                    oc = c;
+                                } else if oc.v != c.v {
+                                    sc = false;
+                                }
                             }
                         }
+                        if !sv && !sc {
+                            break;
+                        }
                     }
-                    if !same_val && !same_const {
-                        break;
-                    }
-                }
+                    (pt, sns, sv, sc, ov, oc)
+                };
                 if !saw_non_self || (!same_val && !same_const) {
                     continue;
                 }
@@ -792,8 +1072,14 @@ fn remove_constant_params(inout f: Func) {
                     replacement = f.result(made, 0);
                 }
                 for x in lo..hi {
-                    let inst = u32_at(in e.inst, x);
-                    let k = g64_at(in e.dest.as_slice(), x, 0);
+                    let inst = match ew_inst_s.try_get(x) {
+                        Option::Some(v) => v,
+                        Option::None => NONE,
+                    };
+                    let k = match ew_dest_s.try_get(x) {
+                        Option::Some(v) => v,
+                        Option::None => 0,
+                    };
                     f.remove_dest_arg(inst, k, i);
                 }
                 f.remove_param(p);
@@ -802,9 +1088,10 @@ fn remove_constant_params(inout f: Func) {
             }
         }
         if !changed {
-            return;
+            break;
         }
     }
+    swap(inout params, inout ew.params);
 }
 
 // The key of the argument an edge passes for parameter `i`: odd for a
@@ -843,47 +1130,87 @@ fn same_signature(in sigs: Slice[u64], n: u64, a: u64, b: u64) -> bool {
 // `merge_congruent_params`: parameters of one block and type that get
 // congruent values on every edge become one parameter (an optimistic
 // partition, refined to a fixed point).
-struct PartitionScratch {
-    members: ChunkSeq[u64],
-    sigs: ChunkSeq[u64],
-    unique: ChunkSeq[u8],
-    part_of: ChunkSeq[u64],
-    reps: ChunkSeq[u64],
-    part_class: ChunkSeq[u64],
-    merge_keep: ChunkSeq[u32],
+// Minimum parameters of one block that can be merged as congruent.
+const CONGRUENT_MIN_PARAMS: u64 = 2;
+
+// Whether any non-entry block in layout order has at least two parameters of
+// the same type.
+fn has_congruent_param_candidate(in f: Func) -> bool {
+    let entry = f.first_block();
+    let blks_s = f.blks.as_slice();
+    let params_s = f.params.as_slice();
+    let vals_s = f.vals.as_slice();
+    let mut b = entry;
+    while b != NONE {
+        let row = match blks_s.try_get(w(b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if b != entry && w(row.pn) >= CONGRUENT_MIN_PARAMS {
+            let p0 = w(row.p0);
+            let pn = w(row.pn);
+            for i in 1..pn {
+                let pi = match params_s.try_get(p0 +% i) {
+                    Option::Some(p) => p,
+                    Option::None => break,
+                };
+                let ti = match vals_s.try_get(w(pi)) {
+                    Option::Some(v) => v.ty,
+                    Option::None => continue,
+                };
+                for j in 0..i {
+                    let pj = match params_s.try_get(p0 +% j) {
+                        Option::Some(p) => p,
+                        Option::None => break,
+                    };
+                    let tj = match vals_s.try_get(w(pj)) {
+                        Option::Some(v) => v.ty,
+                        Option::None => continue,
+                    };
+                    if tj == ti {
+                        return true;
+                    }
+                }
+            }
+        }
+        b = row.next;
+    }
+    false
 }
 
 fn merge_congruent_params(inout f: Func) {
-    if !has_block_params(in f) {
+    let mut ew = edges_work_new();
+    merge_congruent_params_with(inout f, inout ew);
+}
+
+fn merge_congruent_params_with(inout f: Func, inout ew: EdgesWork) {
+    if !has_congruent_param_candidate(in f) {
         return;
     }
     let entry = f.first_block();
-    let e = edges_of(in f);
-    let mut class = ChunkSeq::new[u64]();
-    class.resize(f.nvalues(), 0);
-    let all_blocks = layout_blocks(in f);
-    let mut blocks = ChunkSeq::new[u32]();
-    let mut params = ChunkSeq::new[u32]();
+    edges_into(in f, inout ew);
+    ew.class.clear();
+    ew.class.resize(f.nvalues(), 0);
     let mut next_class: u64 = 0;
-    for q in 0..all_blocks.len() {
-        let block = u32_at(in all_blocks, q);
+    for q in 0..ew.blocks.len() {
+        let block = u32_at(in ew.blocks, q);
         if block == entry {
             continue;
         }
-        let lo = g64_at(in e.at.as_slice(), w(block), 0);
-        let hi = g64_at(in e.at.as_slice(), inc(w(block)), 0);
+        let lo = g64_at(in ew.at.as_slice(), w(block), 0);
+        let hi = g64_at(in ew.at.as_slice(), inc(w(block)), 0);
         if lo == hi {
             continue;
         }
-        params_into(in f, block, inout params);
-        for i in 0..params.len() {
-            let p = u32_at(in params, i);
+        params_into(in f, block, inout ew.params);
+        for i in 0..ew.params.len() {
+            let p = u32_at(in ew.params, i);
             let ty = f.value_type(p);
             let mut id = 0;
             for j in 0..i {
-                let pj = u32_at(in params, j);
+                let pj = u32_at(in ew.params, j);
                 if f.value_type(pj) == ty {
-                    id = g64_at(in class.as_slice(), w(pj), 0);
+                    id = g64_at(in ew.class.as_slice(), w(pj), 0);
                     break;
                 }
             }
@@ -891,92 +1218,88 @@ fn merge_congruent_params(inout f: Func) {
                 next_class = inc(next_class);
                 id = next_class;
             }
-            let ok = class.try_set(w(p), id);
+            let ok = ew.class.try_set(w(p), id);
         }
-        blocks.push(block);
     }
-    let mut partition = PartitionScratch {
-        members: ChunkSeq::new[u64](),
-        sigs: ChunkSeq::new[u64](),
-        unique: ChunkSeq::new[u8](),
-        part_of: ChunkSeq::new[u64](),
-        reps: ChunkSeq::new[u64](),
-        part_class: ChunkSeq::new[u64](),
-        merge_keep: ChunkSeq::new[u32](),
-    };
 
     loop {
         let mut changed = false;
-        for q in 0..blocks.len() {
-            let block = u32_at(in blocks, q);
-            let lo = g64_at(in e.at.as_slice(), w(block), 0);
-            let hi = g64_at(in e.at.as_slice(), inc(w(block)), 0);
+        for q in 0..ew.blocks.len() {
+            let block = u32_at(in ew.blocks, q);
+            if block == entry {
+                continue;
+            }
+            let lo = g64_at(in ew.at.as_slice(), w(block), 0);
+            let hi = g64_at(in ew.at.as_slice(), inc(w(block)), 0);
+            if lo == hi {
+                continue;
+            }
             let n = hi -% lo;
-            params_into(in f, block, inout params);
-            for i in 0..params.len() {
-                let c = g64_at(in class.as_slice(), w(u32_at(in params, i)), 0);
-                partition.members.clear();
+            params_into(in f, block, inout ew.params);
+            for i in 0..ew.params.len() {
+                let c = g64_at(in ew.class.as_slice(), w(u32_at(in ew.params, i)), 0);
+                ew.members.clear();
                 let mut first = true;
-                for j in 0..params.len() {
-                    if g64_at(in class.as_slice(), w(u32_at(in params, j)), 0) == c {
+                for j in 0..ew.params.len() {
+                    if g64_at(in ew.class.as_slice(), w(u32_at(in ew.params, j)), 0) == c {
                         if j < i {
                             first = false;
                             break;
                         }
-                        partition.members.push(j);
+                        ew.members.push(j);
                     }
                 }
-                if !first || partition.members.len() < 2 {
+                if !first || ew.members.len() < CONGRUENT_MIN_PARAMS {
                     continue;
                 }
-                partition.sigs.clear();
-                partition.unique.clear();
-                for m in 0..partition.members.len() {
-                    let idx = g64_at(in partition.members.as_slice(), m, 0);
+                ew.sigs.clear();
+                ew.unique.clear();
+                for m in 0..ew.members.len() {
+                    let idx = g64_at(in ew.members.as_slice(), m, 0);
                     let mut has_none = 0;
                     for x in lo..hi {
-                        let inst = u32_at(in e.inst, x);
-                        let k = g64_at(in e.dest.as_slice(), x, 0);
-                        let key = congruent_key(in f, in class.as_slice(), inst, k, idx);
+                        let inst = u32_at(in ew.inst, x);
+                        let k = g64_at(in ew.dest.as_slice(), x, 0);
+                        let key = congruent_key(in f, in ew.class.as_slice(), inst, k, idx);
                         if key == 0 {
                             has_none = 1;
                         }
-                        partition.sigs.push(key);
+                        ew.sigs.push(key);
                     }
-                    partition.unique.push(has_none);
+                    ew.unique.push(has_none);
                 }
-                partition.part_of.clear();
-                partition.reps.clear();
-                for m in 0..partition.members.len() {
-                    let mut found = partition.reps.len();
-                    if g8_at(in partition.unique.as_slice(), m, 0) == 0 {
-                        for r in 0..partition.reps.len() {
-                            let rm = g64_at(in partition.reps.as_slice(), r, 0);
-                            if g8_at(in partition.unique.as_slice(), rm, 0) == 0
-                                && same_signature(in partition.sigs.as_slice(), n, m, rm)
+                ew.part_of.clear();
+                ew.reps.clear();
+                for m in 0..ew.members.len() {
+                    let mut found = ew.reps.len();
+                    if g8_at(in ew.unique.as_slice(), m, 0) == 0 {
+                        for r in 0..ew.reps.len() {
+                            let rm = g64_at(in ew.reps.as_slice(), r, 0);
+                            if g8_at(in ew.unique.as_slice(), rm, 0) == 0
+                                && same_signature(in ew.sigs.as_slice(), n, m, rm)
                             {
                                 found = r;
                                 break;
                             }
                         }
                     }
-                    if found == partition.reps.len() {
-                        partition.reps.push(m);
+                    if found == ew.reps.len() {
+                        ew.reps.push(m);
                     }
-                    partition.part_of.push(found);
+                    ew.part_of.push(found);
                 }
-                if partition.reps.len() > 1 {
-                    partition.part_class.clear();
-                    partition.part_class.push(c);
-                    for r in 1..partition.reps.len() {
+                if ew.reps.len() > 1 {
+                    ew.part_class.clear();
+                    ew.part_class.push(c);
+                    for r in 1..ew.reps.len() {
                         next_class = inc(next_class);
-                        partition.part_class.push(next_class);
+                        ew.part_class.push(next_class);
                     }
-                    for m in 0..partition.members.len() {
-                        let idx = g64_at(in partition.members.as_slice(), m, 0);
-                        let part = g64_at(in partition.part_of.as_slice(), m, 0);
-                        let pc = g64_at(in partition.part_class.as_slice(), part, c);
-                        let ok = class.try_set(w(u32_at(in params, idx)), pc);
+                    for m in 0..ew.members.len() {
+                        let idx = g64_at(in ew.members.as_slice(), m, 0);
+                        let part = g64_at(in ew.part_of.as_slice(), m, 0);
+                        let pc = g64_at(in ew.part_class.as_slice(), part, c);
+                        let ok = ew.class.try_set(w(u32_at(in ew.params, idx)), pc);
                     }
                     changed = true;
                 }
@@ -986,38 +1309,44 @@ fn merge_congruent_params(inout f: Func) {
             break;
         }
     }
-    for q in 0..blocks.len() {
-        let block = u32_at(in blocks, q);
-        let lo = g64_at(in e.at.as_slice(), w(block), 0);
-        let hi = g64_at(in e.at.as_slice(), inc(w(block)), 0);
-        params_into(in f, block, inout params);
-        partition.members.clear();
-        partition.merge_keep.clear();
-        for i in 0..params.len() {
-            let c = g64_at(in class.as_slice(), w(u32_at(in params, i)), 0);
+    for q in 0..ew.blocks.len() {
+        let block = u32_at(in ew.blocks, q);
+        if block == entry {
+            continue;
+        }
+        let lo = g64_at(in ew.at.as_slice(), w(block), 0);
+        let hi = g64_at(in ew.at.as_slice(), inc(w(block)), 0);
+        if lo == hi {
+            continue;
+        }
+        params_into(in f, block, inout ew.params);
+        ew.members.clear();
+        ew.merge_keep.clear();
+        for i in 0..ew.params.len() {
+            let c = g64_at(in ew.class.as_slice(), w(u32_at(in ew.params, i)), 0);
             for j in 0..i {
-                if g64_at(in class.as_slice(), w(u32_at(in params, j)), 0) == c {
-                    partition.members.push(i);
-                    partition.merge_keep.push(u32_at(in params, j));
+                if g64_at(in ew.class.as_slice(), w(u32_at(in ew.params, j)), 0) == c {
+                    ew.members.push(i);
+                    ew.merge_keep.push(u32_at(in ew.params, j));
                     break;
                 }
             }
         }
-        let mut m = partition.members.len();
+        let mut m = ew.members.len();
         loop {
             if m == 0 {
                 break;
             }
             m = m -% 1;
-            let i = g64_at(in partition.members.as_slice(), m, 0);
-            let p = u32_at(in params, i);
+            let i = g64_at(in ew.members.as_slice(), m, 0);
+            let p = u32_at(in ew.params, i);
             for x in lo..hi {
-                let inst = u32_at(in e.inst, x);
-                let k = g64_at(in e.dest.as_slice(), x, 0);
+                let inst = u32_at(in ew.inst, x);
+                let k = g64_at(in ew.dest.as_slice(), x, 0);
                 f.remove_dest_arg(inst, k, i);
             }
             f.remove_param(p);
-            f.alias(p, u32_at(in partition.merge_keep, m));
+            f.alias(p, u32_at(in ew.merge_keep, m));
         }
     }
 }
@@ -1058,69 +1387,153 @@ pub fn is_ported(step: u64) -> bool {
 }
 
 // Step `step` on `f` (a ported one).
+pub struct OptWork {
+    uses: ChunkSeq[u32],
+    uses_valid: bool,
+    in_count: ChunkSeq[u32],
+    insts: ChunkSeq[u32],
+    blocks: ChunkSeq[u32],
+    seen: ChunkSeq[u8],
+    args: ChunkSeq[u32],
+    moved: ChunkSeq[u32],
+    cleanup: CleanupWork,
+    cse: CseWork,
+    tail: TailWork,
+    edges: EdgesWork,
+    slots: SlotWork,
+    diamond: DiamondWork,
+    branch: BranchWork,
+    cycle: CycleWork,
+    seqloads: SeqLoadWork,
+}
+
+pub fn opt_work_new() -> OptWork {
+    OptWork {
+        uses: ChunkSeq::new[u32](),
+        uses_valid: false,
+        in_count: ChunkSeq::new[u32](),
+        insts: ChunkSeq::new[u32](),
+        blocks: ChunkSeq::new[u32](),
+        seen: ChunkSeq::new[u8](),
+        args: ChunkSeq::new[u32](),
+        moved: ChunkSeq::new[u32](),
+        cleanup: cleanup_work_new(),
+        cse: cse_work_new(),
+        tail: tail_work_new(),
+        edges: edges_work_new(),
+        slots: slot_work_new(),
+        diamond: diamond_work_new(),
+        branch: branch_work_new(),
+        cycle: cycle_work_new(),
+        seqloads: seq_load_work_new(),
+    }
+}
+
 fn run_step(inout f: Func, step: u64) {
+    let mut work = opt_work_new();
+    run_step_with(inout f, step, inout work);
+}
+
+fn run_step_with(inout f: Func, step: u64, inout work: OptWork) {
     if step == STEP_REMOVE_UNREACHABLE {
-        remove_unreachable(inout f);
+        remove_unreachable_with(inout f, inout work.seen, inout work.blocks);
     } else if step == STEP_FLOAT_CONSTANTS {
-        float_constants(inout f);
+        float_constants_with(inout f, inout work.insts);
     } else if step == STEP_FOLD_CONSTANT_BRANCHES {
-        fold_constant_branches(inout f);
+        fold_constant_branches_with(inout f, inout work.blocks, inout work.args);
     } else if step == STEP_SHRINK_UNUSED_SLOTS {
-        shrink_unused_slots(inout f);
+        shrink_unused_slots_with(inout f, inout work.insts);
     } else if step == STEP_MERGE_BLOCKS {
-        merge_blocks(inout f);
+        let mb_before = f.edit_word_count();
+        merge_blocks_with(
+            inout f,
+            inout work.in_count,
+            inout work.blocks,
+            inout work.args,
+            inout work.insts,
+            inout work.moved,
+        );
+        if f.edit_word_count() != mb_before {
+            work.uses_valid = false;
+        }
     } else if step == STEP_FOLD_NARROW_EXTENDS {
         fold_narrow_extends(inout f);
     } else if step == STEP_FOLD_TRIVIAL_ARITH_AND_BOOL_EXTENDS {
         fold_trivial_arith_and_bool_extends(inout f);
     } else if step == STEP_SPLIT_JOIN_SLOTS {
-        split_join_slots(inout f);
+        slot_step_with(inout f, false, inout work.slots, inout work.cycle);
     } else if step == STEP_PROMOTE_SLOTS {
-        promote_slots(inout f);
+        slot_step_with(inout f, true, inout work.slots, inout work.cycle);
     } else if step == STEP_VECTOR_REGISTERS {
         vector_registers(inout f);
     } else if step == STEP_REMOVE_DEAD {
-        remove_dead(inout f);
+        cleanup_step_with(
+            inout f,
+            false,
+            inout work.uses,
+            inout work.uses_valid,
+            inout work.cleanup,
+            inout work.cycle,
+        );
     } else if step == STEP_SINK_SLOT_INITS {
-        sink_slot_inits(inout f);
+        cleanup_step_with(
+            inout f,
+            true,
+            inout work.uses,
+            inout work.uses_valid,
+            inout work.cleanup,
+            inout work.cycle,
+        );
     } else if step == STEP_SHARE_INVARIANT_LOADS {
-        share_invariant_loads(inout f);
+        share_invariant_loads_with(inout f, inout work.cycle);
     } else if step == STEP_HOIST_LOOP_INVARIANTS {
-        hoist_loop_invariants(inout f);
+        hoist_loop_invariants_with(inout f, inout work.cycle);
     } else if step == STEP_REUSE_SEQ_HEADER_LOADS {
-        reuse_seq_header_loads(inout f);
+        reuse_seq_header_loads_with(inout f, inout work.seqloads, inout work.cycle);
     } else if step == STEP_ELIMINATE_GUARDED_LOOP_ADD_OVERFLOWS {
-        eliminate_guarded_loop_add_overflows(inout f);
+        eliminate_guarded_loop_add_overflows_with(inout f, inout work.cycle);
     } else if step == STEP_MERGE_TAILS {
-        merge_tails(inout f);
+        merge_tails_with(inout f, inout work.tail);
     } else if step == STEP_SINK_COMPARES {
-        sink_compares(inout f);
+        sink_compares_with(
+            inout f,
+            inout work.uses,
+            inout work.uses_valid,
+            inout work.blocks,
+            inout work.seen,
+            inout work.args,
+        );
     } else if step == STEP_THREAD_BRANCHES {
-        thread_branches(inout f);
+        thread_branches_with(inout f, inout work.uses, inout work.uses_valid, inout work.branch);
     } else if step == STEP_THREAD_DECIDED_BRANCHES {
-        thread_decided_branches(inout f);
+        thread_decided_branches_with(inout f, inout work.cycle, inout work.branch);
     } else if step == STEP_THREAD_CONSTANT_PARAM_JUMPS {
-        thread_constant_param_jumps(inout f);
+        thread_constant_param_jumps_with(inout f, inout work.branch);
     } else if step == STEP_PROPAGATE_BRANCH_CONDITIONS {
-        propagate_branch_conditions(inout f);
+        propagate_branch_conditions_with(inout f, inout work.cycle, inout work.branch);
     } else if step == STEP_CANONICALIZE_IMM_OPS {
-        canonicalize_imm_ops(inout f);
+        canonicalize_imm_ops_with(inout f, inout work.uses, inout work.uses_valid);
     } else if step == STEP_FOLD_LOAD_STORE_OFFSETS {
-        fold_load_store_offsets(inout f);
+        fold_load_store_offsets_with(inout f, inout work.insts);
     } else if step == STEP_CSE_DOM_PURE {
-        cse_dom_pure(inout f);
+        cse_dom_pure_with(inout f, inout work.cse, inout work.cycle);
     } else if step == STEP_IF_CONVERT_PURE_DIAMONDS {
-        if_convert_pure_diamonds(inout f);
+        if_convert_pure_diamonds_with(inout f, inout work.diamond);
     } else if step == STEP_DENSE_ICMP_CHAINS_TO_BR_TABLE {
-        dense_icmp_chains_to_br_table(inout f);
+        dense_icmp_chains_to_br_table_with(
+            inout f,
+            inout work.uses,
+            inout work.uses_valid,
+            inout work.diamond,
+        );
     } else if step == STEP_FORWARD_ERROR_RECORDS {
         forward_error_records(inout f);
     } else if step == STEP_MERGE_CONGRUENT_PARAMS {
-        merge_congruent_params(inout f);
+        merge_congruent_params_with(inout f, inout work.edges);
     } else if step == STEP_LOCALIZE_JOIN_PARAMS {
         localize_join_params(inout f);
     } else {
-        remove_constant_params(inout f);
+        remove_constant_params_with(inout f, inout work.edges);
     }
 }
 
@@ -1283,22 +1696,137 @@ pub fn run_steps(in words: Slice[u8], in steps: Slice[u64]) -> ChunkSeq[u64] {
 // `run_steps` on tables the caller made: `base` is the heap mark from
 // before them, and nothing else lives above it.
 pub fn run_steps_on(inout f: Func, in steps: Slice[u64], base: u64) -> ChunkSeq[u64] {
+    let mut work = opt_work_new();
+    run_steps_on_with(inout f, in steps, base, inout work)
+}
+
+pub fn run_steps_on_with(
+    inout f: Func,
+    in steps: Slice[u64],
+    base: u64,
+    inout work: OptWork,
+) -> ChunkSeq[u64] {
+    run_steps_on_body_with(inout f, in steps, base, inout work);
+    f.script()
+}
+
+pub fn run_steps_on_into_with(
+    inout f: Func,
+    in steps: Slice[u64],
+    base: u64,
+    inout work: OptWork,
+) {
+    run_steps_on_body_with(inout f, in steps, base, inout work);
+    f.r#out.push(E_END);
+}
+
+fn step_preserves_cfg(step: u64) -> bool {
+    step == STEP_FLOAT_CONSTANTS
+        || step == STEP_SHRINK_UNUSED_SLOTS
+        || step == STEP_REMOVE_CONSTANT_PARAMS
+        || step == STEP_MERGE_CONGRUENT_PARAMS
+        || step == STEP_FOLD_NARROW_EXTENDS
+        || step == STEP_FOLD_TRIVIAL_ARITH_AND_BOOL_EXTENDS
+        || step == STEP_SPLIT_JOIN_SLOTS
+        || step == STEP_PROMOTE_SLOTS
+        || step == STEP_VECTOR_REGISTERS
+        || step == STEP_REMOVE_DEAD
+        || step == STEP_SINK_SLOT_INITS
+        || step == STEP_SHARE_INVARIANT_LOADS
+        || step == STEP_HOIST_LOOP_INVARIANTS
+        || step == STEP_REUSE_SEQ_HEADER_LOADS
+        || step == STEP_SINK_COMPARES
+        || step == STEP_CANONICALIZE_IMM_OPS
+        || step == STEP_FOLD_LOAD_STORE_OFFSETS
+        || step == STEP_CSE_DOM_PURE
+        || step == STEP_FORWARD_ERROR_RECORDS
+}
+
+const CLEAN_MASK_BITS: u64 = 64;
+
+fn step_bit(step: u64) -> u64 {
+    if step < CLEAN_MASK_BITS {
+        wrapping_shl_u64(1, wrapping_u32(step))
+    } else {
+        0
+    }
+}
+
+fn run_steps_on_body_with(inout f: Func, in steps: Slice[u64], base: u64, inout work: OptWork) {
     let interval = compact_interval();
     let mut last = base;
+    work.cycle.cfg_valid = false;
+    work.cycle.dom_valid = false;
+    work.uses_valid = false;
+    let mut dead_clean = false;
+    let mut clean_mask: u64 = 0;
     let mut k: u64 = 0;
     while k < steps.len() {
         last = compact_func(inout f, base, last, interval);
         if !is_cleanup_round(in steps, k) {
-            run_step(inout f, g64_at(in steps, k, STEP_REMOVE_UNREACHABLE));
+            let step = g64_at(in steps, k, STEP_REMOVE_UNREACHABLE);
+            let bit = step_bit(step);
+            if (step == STEP_REMOVE_DEAD && dead_clean) || (bit != 0 && (clean_mask & bit) != 0) {
+                k = inc(k);
+                continue;
+            }
+            let before = f.edit_word_count();
+            run_step_with(inout f, step, inout work);
+            if f.edit_word_count() != before {
+                work.uses_valid = false;
+                dead_clean = false;
+                clean_mask = 0;
+                if !step_preserves_cfg(step) {
+                    work.cycle.cfg_valid = false;
+                    work.cycle.dom_valid = false;
+                }
+            } else {
+                clean_mask = clean_mask | bit;
+            }
+            if step == STEP_REMOVE_DEAD {
+                dead_clean = true;
+            }
             k = inc(k);
             continue;
         }
         let before = f.edit_word_count();
-        merge_blocks(inout f);
+        merge_blocks_with(
+            inout f,
+            inout work.in_count,
+            inout work.blocks,
+            inout work.args,
+            inout work.insts,
+            inout work.moved,
+        );
+        if f.edit_word_count() != before {
+            work.uses_valid = false;
+            clean_mask = 0;
+        } else {
+            clean_mask = clean_mask | step_bit(STEP_MERGE_BLOCKS);
+        }
         last = compact_func(inout f, base, last, interval);
-        fold_constant_branches(inout f);
+        let before_fb = f.edit_word_count();
+        fold_constant_branches_with(inout f, inout work.blocks, inout work.args);
+        if f.edit_word_count() != before_fb {
+            work.uses_valid = false;
+            clean_mask = 0;
+        } else {
+            clean_mask = clean_mask | step_bit(STEP_FOLD_CONSTANT_BRANCHES);
+        }
         last = compact_func(inout f, base, last, interval);
-        remove_unreachable(inout f);
+        let before_ru = f.edit_word_count();
+        remove_unreachable_with(inout f, inout work.seen, inout work.blocks);
+        if f.edit_word_count() != before_ru {
+            work.uses_valid = false;
+            clean_mask = 0;
+        } else {
+            clean_mask = clean_mask | step_bit(STEP_REMOVE_UNREACHABLE);
+        }
+        if f.edit_word_count() != before {
+            dead_clean = false;
+            work.cycle.cfg_valid = false;
+            work.cycle.dom_valid = false;
+        }
         k = k +% CLEANUP_ROUND_STEPS;
         // These three passes record every edit. A round with no edits
         // leaves the same input for the following identical rounds.
@@ -1308,7 +1836,6 @@ pub fn run_steps_on(inout f: Func, in steps: Slice[u64], base: u64) -> ChunkSeq[
             }
         }
     }
-    f.script()
 }
 
 // Several steps in order on one function, with one edit script: the

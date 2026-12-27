@@ -3899,6 +3899,77 @@ impl Flow {
         }
     }
 
+    // The handled places each `match` of a handler's result finds unmoved on
+    // one arm (`errdefer`): the handled body consumes the place and so does
+    // exactly one arm, the one its aborts reach. The source checker proves
+    // that every abort leaves a linear place unconsumed, so only linear
+    // places are restored (`leave_restored`).
+    fn restores_build(inout self.{restores}, in program: Program, func: FnRow) {
+        self.restores.clear();
+        let mut search = Search {
+            seen: ChunkSeq::new[bool](),
+            pending: ChunkSeq::new[u32](),
+            next: ChunkSeq::new[u32](),
+        };
+        for b in 0..w(func.block_count) {
+            let block = program.block(add(w(func.block_start), b));
+            let term_start = w(block.term_start);
+            if block.term != TERM_MATCH || program.op(term_start) != RESULT_ARMS {
+                continue;
+            }
+            let handle = matched_handle(in program, block);
+            if handle == NO_INSTRUCTION {
+                continue;
+            }
+            let moves = w(program.inst(handle).operand_start);
+            let first = n32(program.op(inc(term_start)));
+            let second = n32(program.op(add(term_start, SECOND_ARM_OFFSET)));
+            for j in 0..program.op(moves) {
+                let moved = program.op(add(inc(moves), j));
+                let in_first = consumed_from(in program, func, first, n32(b), moved, inout search);
+                if in_first
+                    != consumed_from(in program, func, second, n32(b), moved, inout search)
+                {
+                    self.restores.push(Restore {
+                        block: n32(b),
+                        target: if in_first { first } else { second },
+                        place: moved,
+                    });
+                }
+            }
+        }
+    }
+
+    // Unmoves the linear places that the arm `target` of `block` finds as the
+    // handled body was given them.
+    fn leave_restored(
+        inout self.{bounds, has_linear, modes, restores},
+        inout edge: State,
+        in types: Types,
+        in names: Names,
+        in world: World,
+        in program: Program,
+        block: u32,
+        target: u32,
+    ) {
+        for i in 0..self.restores.len() {
+            let Option::Some(restore) = self.restores.try_get(i) else {
+                continue;
+            };
+            if restore.block != block || restore.target != target {
+                continue;
+            }
+            let rank = program.rank_of(place_root(restore.place));
+            let slot_index = edge.find_slot(rank);
+            if slot_index < LOOKUP_MISS
+                && self.mode(in types, in names, in world, edge.slot_at(slot_index).ty)
+                    == TyMode::Linear
+            {
+                edge.moved_retain_not_under(in program.paths, rank, place_path(restore.place));
+            }
+        }
+    }
+
     fn compute_rpo(
         inout self.{rpo_post, rpo_rank, rpo_seen, rpo_stack_b, rpo_stack_e, rpo_succ},
         in program: Program,
@@ -4003,77 +4074,6 @@ impl Flow {
         top
     }
 
-    // The handled places each `match` of a handler's result finds unmoved on
-    // one arm (`errdefer`): the handled body consumes the place and so does
-    // exactly one arm, the one its aborts reach. The source checker proves
-    // that every abort leaves a linear place unconsumed, so only linear
-    // places are restored (`leave_restored`).
-    fn restores_build(inout self.{restores}, in program: Program, func: FnRow) {
-        self.restores.clear();
-        let mut search = Search {
-            seen: ChunkSeq::new[bool](),
-            pending: ChunkSeq::new[u32](),
-            next: ChunkSeq::new[u32](),
-        };
-        for b in 0..w(func.block_count) {
-            let block = program.block(add(w(func.block_start), b));
-            let term_start = w(block.term_start);
-            if block.term != TERM_MATCH || program.op(term_start) != RESULT_ARMS {
-                continue;
-            }
-            let handle = matched_handle(in program, block);
-            if handle == NO_INSTRUCTION {
-                continue;
-            }
-            let moves = w(program.inst(handle).operand_start);
-            let first = n32(program.op(inc(term_start)));
-            let second = n32(program.op(add(term_start, SECOND_ARM_OFFSET)));
-            for j in 0..program.op(moves) {
-                let moved = program.op(add(inc(moves), j));
-                let in_first = consumed_from(in program, func, first, n32(b), moved, inout search);
-                if in_first
-                    != consumed_from(in program, func, second, n32(b), moved, inout search)
-                {
-                    self.restores.push(Restore {
-                        block: n32(b),
-                        target: if in_first { first } else { second },
-                        place: moved,
-                    });
-                }
-            }
-        }
-    }
-
-    // Unmoves the linear places that the arm `target` of `block` finds as the
-    // handled body was given them.
-    fn leave_restored(
-        inout self.{bounds, has_linear, modes, restores},
-        inout edge: State,
-        in types: Types,
-        in names: Names,
-        in world: World,
-        in program: Program,
-        block: u32,
-        target: u32,
-    ) {
-        for i in 0..self.restores.len() {
-            let Option::Some(restore) = self.restores.try_get(i) else {
-                continue;
-            };
-            if restore.block != block || restore.target != target {
-                continue;
-            }
-            let rank = program.rank_of(place_root(restore.place));
-            let slot_index = edge.find_slot(rank);
-            if slot_index < LOOKUP_MISS
-                && self.mode(in types, in names, in world, edge.slot_at(slot_index).ty)
-                    == TyMode::Linear
-            {
-                edge.moved_retain_not_under(in program.paths, rank, place_path(restore.place));
-            }
-        }
-    }
-
     pub fn function(
         inout self,
         inout types: Types,
@@ -4124,17 +4124,51 @@ impl Flow {
         self.views_inout.clear();
         self.inout_reads.clear();
         self.callees.clear();
+        let blocks_s = program.blocks.as_slice();
+        let insts_s = program.insts.as_slice();
+        let ops_s = program.operands.as_slice();
+        let empty_blk = Blk {
+            entry: 0,
+            in_start: 0,
+            in_count: 0,
+            out_tok: 0,
+            param_start: 0,
+            param_count: 0,
+            inst_start: 0,
+            inst_count: 0,
+            term: 4,
+            term_start: 0,
+        };
+        let empty_inst = Inst {
+            dest: 0,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+            tok_in: 0,
+            tok_out: 0,
+            flags: 0,
+            op: 0,
+            operand_start: 0,
+        };
         for bi in 0..w(func.block_count) {
-            let block = program.block(add(w(func.block_start), bi));
+            let block = match blocks_s.try_get(add(w(func.block_start), bi)) {
+                Option::Some(v) => v,
+                Option::None => empty_blk,
+            };
             if block.term == TERM_MATCH {
-                let n = program.op(w(block.term_start));
+                let ts = w(block.term_start);
+                let n = ops_s.try_get(ts).unwrap_or(0);
                 let added = set_insert(
                     inout self.scrutinees,
-                    n32(program.op(add(inc(w(block.term_start)), n))),
+                    n32(ops_s.try_get(add(inc(ts), n)).unwrap_or(0)),
                 );
             }
+            let i_base = w(block.inst_start);
             for ii in 0..w(block.inst_count) {
-                let inst = program.inst(add(w(block.inst_start), ii));
+                let inst = match insts_s.try_get(add(i_base, ii)) {
+                    Option::Some(v) => v,
+                    Option::None => empty_inst,
+                };
                 if !self.has_linear {
                     let _ = self.mode(in types, in names, in world, inst.ty);
                 }
@@ -4145,25 +4179,30 @@ impl Flow {
                 }
                 let operand_start = w(inst.operand_start);
                 if inst.op == OP_READ
-                    && wrapping_u8(program.op(add(operand_start, READ_PASS_OFFSET)))
+                    && wrapping_u8(ops_s.try_get(add(operand_start, READ_PASS_OFFSET)).unwrap_or(0))
                         == TyPass::Inout
                 {
                     let added = set_insert(inout self.inout_reads, inst.dest);
                 }
                 let args_start = if inst.op == OP_INDIRECT {
-                    let added = set_insert(inout self.callees, n32(program.op(operand_start)));
+                    let added = set_insert(
+                        inout self.callees,
+                        n32(ops_s.try_get(operand_start).unwrap_or(0)),
+                    );
                     inc(operand_start)
                 } else if inst.op == OP_SEQ || inst.op == OP_CALL {
                     operand_start
                 } else {
                     continue;
                 };
-                let n = program.op(args_start);
+                let n = ops_s.try_get(args_start).unwrap_or(0);
                 for j in 0..n {
-                    if wrapping_u8(program.op(add(args_start, inc(j *% 2)))) == TyPass::Inout {
+                    if wrapping_u8(ops_s.try_get(add(args_start, inc(j *% 2))).unwrap_or(0))
+                        == TyPass::Inout
+                    {
                         let added = set_insert(
                             inout self.reservable,
-                            n32(program.op(add(args_start, add(2, j *% 2)))),
+                            n32(ops_s.try_get(add(args_start, add(2, j *% 2))).unwrap_or(0)),
                         );
                     }
                 }
@@ -4559,6 +4598,11 @@ fn kept_rows(in diags: Diags) -> ChunkSeq[u64] {
     if n == 0 {
         return kept;
     }
+    if n == 1 {
+        kept.push(0);
+        return kept;
+    }
+    kept.reserve(n);
     let rows_s = diags.rows.as_slice();
     let text_s = diags.text.as_slice();
     let mut capacity: u64 = 1;
@@ -4566,33 +4610,34 @@ fn kept_rows(in diags: Diags) -> ChunkSeq[u64] {
         capacity = capacity *% 2;
     }
     let mask = capacity -% 1;
-    let mut slots = ChunkSeq::new[u64]();
+    let mut slots = ChunkSeq::with_capacity[u64](capacity);
     slots.resize(capacity, 0);
+    let mut slot_hashes = ChunkSeq::with_capacity[u64](capacity);
+    slot_hashes.resize(capacity, 0);
     for i in 0..n {
         let row = match rows_s.try_get(i) {
             Option::Some(r) => r,
             Option::None => continue,
         };
+        let code_len = row.msg_a -% row.code_a;
         let row_key = hash_range_words(
             in text_s,
-            row.msg_a,
+            row.code_a,
             row.msg_b,
-            hash_range_words(
-                in text_s,
-                row.code_a,
-                row.msg_a,
-                fold(fold(DIAG_HASH_SEED, row.start), row.stop),
-            ),
+            fold(fold(fold(DIAG_HASH_SEED, row.start), row.stop), code_len),
         );
         let mut pos = row_key & mask;
         loop {
             let entry = u64_at(in slots, pos);
             if entry == 0 {
                 let _ = slots.try_set(pos, inc(i));
+                let _ = slot_hashes.try_set(pos, row_key);
                 kept.push(i);
                 break;
             }
-            if same_key_row(in rows_s, in text_s, entry -% 1, row) {
+            if u64_at(in slot_hashes, pos) == row_key
+                && same_key_row(in rows_s, in text_s, entry -% 1, row)
+            {
                 break;
             }
             pos = inc(pos) & mask;
@@ -4615,8 +4660,8 @@ fn same_key_row(
     };
     first_row.start == row.start
         && first_row.stop == row.stop
-        && same_range_slice(in text_s, first_row.code_a, first_row.msg_a, row.code_a, row.msg_a)
-        && same_range_slice(in text_s, first_row.msg_a, first_row.msg_b, row.msg_a, row.msg_b)
+        && (first_row.msg_a -% first_row.code_a) == (row.msg_a -% row.code_a)
+        && same_range_slice(in text_s, first_row.code_a, first_row.msg_b, row.code_a, row.msg_b)
 }
 
 fn same_range_slice(in text: Slice[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> bool {

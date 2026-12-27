@@ -374,17 +374,24 @@ fn is_word_load(x: Access) -> bool {
     x.ok && x.ty == TY_I64 && x.value == NONE
 }
 
+fn has_chunk_val(in f: Func) -> bool {
+    let vals = f.vals.as_slice();
+    for k in 0..vals.len() {
+        if let Option::Some(v) = vals.try_get(k) {
+            if is_chunk(v.ty) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // `fuse_words`: word pairs that move or zero 16 bytes of a vector slot
 // become one i8x16 access. Answers whether anything changed. The other side
 // of a copy can be any memory, an escaped slot included: a vector slot never
 // escapes, so no other address reaches it. A pair left as two words would make
 // the 16-byte load of the vector slot wait for both stores to retire.
-fn fuse_words(inout f: Func) -> bool {
-    let a = slot_addresses(in f);
-    let vectors = vector_slots(in f, in a);
-    if !any_set(in vectors) {
-        return false;
-    }
+fn fuse_words_with(inout f: Func, in a: Addrs, in vectors: ChunkSeq[u8]) -> bool {
     let mut uses = ChunkSeq::new[u32]();
     uses.resize(f.nvalues(), 0);
     let all = layout_insts(in f);
@@ -500,12 +507,7 @@ fn fuse_words(inout f: Func) -> bool {
 
 // `retype_vector_accesses`: every 128-bit access of a vector slot at
 // i8x16, a register bitcast away from its lane type.
-fn retype_vector_accesses(inout f: Func) {
-    let a = slot_addresses(in f);
-    let vectors = vector_slots(in f, in a);
-    if !any_set(in vectors) {
-        return;
-    }
+fn retype_vector_accesses_with(inout f: Func, in a: Addrs, in vectors: ChunkSeq[u8]) {
     let none_dests = ChunkSeq::new[u32]();
     let blocks = layout_blocks(in f);
     let mut body = ChunkSeq::new[u32]();
@@ -558,10 +560,23 @@ fn retype_vector_accesses(inout f: Func) {
 
 // `vector_registers`.
 pub fn vector_registers(inout f: Func) {
+    if f.nslots() == 0 || !has_chunk_val(in f) {
+        return;
+    }
     for _ in 0..MAX_FUSE_ROUNDS {
-        if !fuse_words(inout f) {
-            break;
+        let a = slot_addresses(in f);
+        let vectors = vector_slots(in f, in a);
+        if !any_set(in vectors) {
+            return;
+        }
+        if !fuse_words_with(inout f, in a, in vectors) {
+            retype_vector_accesses_with(inout f, in a, in vectors);
+            return;
         }
     }
-    retype_vector_accesses(inout f);
+    let a = slot_addresses(in f);
+    let vectors = vector_slots(in f, in a);
+    if any_set(in vectors) {
+        retype_vector_accesses_with(inout f, in a, in vectors);
+    }
 }
