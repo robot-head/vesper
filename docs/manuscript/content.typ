@@ -4413,7 +4413,7 @@ Adding a trait, conformance or generator usually leaves old callers alone. A bla
 <ch-11-3>
 
 #block(breakable: false)[
-*Compare the exports.* `vesper emit --emit interface` writes JSON, conventionally to a `.vhir` file. Use the same package identity and the same kind of input on both sides. A file export includes builtins such as `std/core::effect::Fail`. A directory export lists the package's public declarations and root re-exports. Comparing a file with the directory can report the removal of builtins.
+*Compare the exports.* `vesper emit --emit interface` writes JSON, conventionally to a `.vhir` file. Use the same package identity and the same kind of input on both sides. A file export includes builtins such as `std/core::effect::Fail`. Calling `Option::is_some` in a body does not add that method to the exports. A method the library defines on `Option` belongs to the library. A directory export lists the package's public declarations and root re-exports. Comparing a file with the directory can report the removal of builtins.
 ]
 
 A path such as `@example/receipts::fn::receipt` identifies a declaration across releases. Moving it without keeping the old path removes an export. Referenced dependency types keep their defining identities.

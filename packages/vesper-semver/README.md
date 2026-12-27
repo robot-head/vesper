@@ -20,6 +20,13 @@ bound denotes `linear`, `pinned`, `contended` and `unordered`. An explicit
 four-axis bound keeps its given components. A user declaration follows
 the ordinary rule even when its last name is `Fail`.
 
+Calling `Option::is_some` inside a function brings the option methods
+into the checked program. Those methods belong to the prelude. Removing
+the call preserves the function’s public contract. An extension method
+defined by the library on `Option` belongs to that library. A public
+signature using a prelude type such as `Box` records its `std/core`
+identity, arity and mode in `external_types`.
+
 Check a generic result at the old type arguments. Relaxing the bound on
 `T` from `copy` to `linear` in a function returning `T` still gives every
 old caller a copyable result. A retained row variable likewise denotes

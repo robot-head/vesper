@@ -8,6 +8,7 @@ use @vesper/json-doc::json::{
     item,
     items,
     kind,
+    parse,
     put_str_of,
     root,
     u64_value,
@@ -19,6 +20,13 @@ use self::project::{Project, complains, exited, join, manifest_at, matches, put,
 const NESTED_OPTION: Str = "pub struct Entries[K, V] { key: Option[K], value: Result[V, K] }\npub fn retain[T](sink x: Option[T]) -> Option[T] { x }\n";
 const ALPHA_OPTION: Str = "pub struct Entries[A, B] { key: Option[A], value: Result[B, A] }\npub fn retain[Z](sink x: Option[Z]) -> Option[Z] { x }\n";
 const WORKER: Str = "fn step(in value: u64, i: u64) {}\npub fn work(n: u64) { parallel_for(in n, 4, step); }\n";
+const PRELUDE_BODY: Str = "pub fn inspect(in input: Option[u64]) -> bool {\n    let item = Box::new(1u64);\n    let counter = Atomic::new[u64](0);\n    let n = counter.load(MemoryOrder::Relaxed);\n    let bits = wrapping_shl_u64(n, 1);\n    input.is_some()\n}\n";
+const PLAIN_BODY: Str = "pub fn inspect(in input: Option[u64]) -> bool { true }\n";
+const SERIAL_WORK: Str = "fn step(in value: u64, i: u64) {}\npub fn work(n: u64) {}\n";
+const OWN_OPTION_METHOD: Str = "impl[T] Option[T] { fn is_something(in self) -> bool { true } }\n";
+const OWN_REGION: Str = "effect Region { fn peek() -> u64; }\n";
+const BOXED_INTEGER: Str = "pub fn keep(sink x: Box[u64]) -> Box[u64] { x }\n";
+const BOXED_SHORT: Str = "pub fn keep(sink x: Box[u32]) -> Box[u32] { x }\n";
 const WIRE_HEADER: Str = "pub wire struct Header { kind: u32be, id: u32be }\npub fn code() -> u64 { 1 }\n";
 const FIXED_HEADER: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VES\",\n    const pad: ZeroPad[2] = ZeroPad::ZERO,\n    const marker: i16be = -2,\n    const tag: u32le = 0xFACE,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
 const FIXED_LITERAL: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VES\",\n    const pad: ZeroPad[2] = ZeroPad::ZERO,\n    const marker: i16be = -2,\n    const tag: u32le = 64206,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
@@ -82,6 +90,12 @@ const COMPARE_ABI: Str = "semver\0old.ves\0new.ves\0--abi\0--json\0";
 const CHECK: Str = "semver\0old.ves\0new.ves\0--caller\0client.ves\0--json\0";
 const RELEASE: Str = "semver\0old.ves\0new.ves\0--caller\0client.ves\0--json\0--old-version\01.1.0\0--new-version\02.0.0\0";
 const EMIT: Str = "emit\0old.ves\0--emit\0interface\0--package\0@test/lib\0-o\0old.vhir\0";
+const BASE_INTERFACE: Str = "old.vhir";
+const EXTERNAL_TYPES: Str = "external_types";
+const BOX_TYPE: Str = "std/core::type::Box";
+const ARITY: Str = "arity";
+const MODE: Str = "mode";
+const AFFINE: Str = "affine";
 const UNPINNED: Str = "semver\0old.vhir\0old.vhir\0--caller\0client.ves\0";
 const PINNED: Str = "semver\0old.vhir\0old.vhir\0--caller\0client.ves\0--package\0@test/lib\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0";
 const BUILD: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0old.ves\0-o\0old.o\0";
@@ -1087,6 +1101,46 @@ fn removed_declarations(in p: Project) -> bool
         && demonstrates(in p, in REAP_TICKET, in REAP_COST, in REAP_BUDGET)
 }
 
+// A reference to Box must still be checked at its declared arity and
+// usage even though the caller's library does not define Box.
+fn boxed_signature(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in BOXED_INTEGER);
+    if !passes(in p, in EMIT) {
+        return false;
+    }
+    let bytes = read(in join(in p.work.as_str(), in BASE_INTERFACE).as_str());
+    let doc = parse(in bytes.as_slice());
+    let names = unique_field(in doc, root(in doc), in EXTERNAL_TYPES);
+    let boxed = unique_field(in doc, names, in BOX_TYPE);
+    u64_value(in doc, unique_field(in doc, boxed, in ARITY)) == Option::Some(1)
+        && matches(in doc, boxed, in MODE, in AFFINE)
+        && demonstrates(in p, in BOXED_INTEGER, in BOXED_SHORT, in RESULT_TYPE)
+}
+
+// The same source operation can pull several built-in declarations into
+// the checked world. None becomes a public name of its caller. Conversely
+// a user method on a built-in type still belongs to the source module.
+fn prelude_uses(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in WORKER);
+    if !change(in p, in SERIAL_WORK, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in PRELUDE_BODY);
+    if !change(in p, in PLAIN_BODY, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in PLAIN_BODY);
+    if !change(in p, in PRELUDE_BODY, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in OWN_REGION);
+    change(in p, in NO_PUBLIC_NAME, in MAJOR, false)
+        && demonstrates(in p, in OWN_OPTION_METHOD, in NO_PUBLIC_NAME, in UNKNOWN_VALUE)
+        && boxed_signature(in p)
+}
+
 // Compare complete written declarations. Local spelling and ordering are
 // immaterial. Retain the passing mode of each path and all omitted arguments.
 pub fn signatures(in p: Project) -> bool
@@ -1110,8 +1164,7 @@ pub fn signatures(in p: Project) -> bool
     if !change(in p, in ALPHA_OPTION, in PATCH, true) {
         return false;
     }
-    put(in p, in BASE, in WORKER);
-    if !change(in p, in WORKER, in PATCH, true) {
+    if !prelude_uses(in p) {
         return false;
     }
     put(in p, in BASE, in DEFAULT_PURE);

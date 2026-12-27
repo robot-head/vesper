@@ -26,6 +26,8 @@ use @vesper/check-collect::{
     EXPORT_FALLBACK_SIGNATURE,
     EXPORT_HEAP_FREE,
     EXPORT_REPLACED_SIGNATURE,
+    InterfacePrelude,
+    empty_interface_prelude,
 };
 // The world's declaration stream and its readers (world.ves, #2024).
 use @vesper/check-data::names::{ALLOC_EFFECT, GENERATOR_STATE_FIELD};
@@ -92,6 +94,7 @@ fn word(in s: Slice[u64], i: u64) -> u64 {
 
 struct X {
     headers: ChunkSeq[Header],
+    prelude: InterfacePrelude,
     pkg_start: u64,
     pkg_len: u64,
     adt_start: ChunkSeq[u64],
@@ -537,9 +540,11 @@ fn put_id(inout r#out: ChunkSeq[u8], in b: Slice[u8], in x: X, in kind: Str, s: 
         && (is_name(in b, s, l, "Option")
             || is_name(in b, s, l, "Result")
             || is_name(in b, s, l, "RuntimeError")
-            || is_name(in b, s, l, "ArithOverflow")))
+            || is_name(in b, s, l, "ArithOverflow")
+            || x.prelude.adts.try_get(adt_find(in b, in x, s, l)).unwrap_or(false)))
         || (effect
             && (is_name(in b, s, l, "Fail")
+                || x.prelude.effects.try_get(eff_find(in b, in x, s, l)).unwrap_or(false)
                 || (eff_find(in b, in x, s, l) == NONE && builtin_effect(in b, s, l))));
     if builtin {
         r#out.extend(in BUILTIN_PACKAGE.as_bytes());
@@ -1890,6 +1895,7 @@ pub fn interface_json(in b: Slice[u8]) -> ChunkSeq[u8] {
         in "".as_bytes(),
         false,
         ChunkSeq::new[Header](),
+        empty_interface_prelude(),
     )
 }
 
@@ -1903,6 +1909,7 @@ pub fn public_interface(in b: Slice[u8], in publics: Slice[u8]) -> ChunkSeq[u8] 
         in "".as_bytes(),
         true,
         ChunkSeq::new[Header](),
+        empty_interface_prelude(),
     )
 }
 
@@ -1912,10 +1919,34 @@ pub fn marked_interface(
     in b: Slice[u8],
     in publics: Slice[u8],
     in marks: Slice[u8],
+) -> ChunkSeq[u8] {
+    source_interface(
+        in b,
+        in publics,
+        in marks,
+        true,
+        ChunkSeq::new[Header](),
+        empty_interface_prelude(),
+    )
+}
+
+pub fn source_interface(
+    in b: Slice[u8],
+    in publics: Slice[u8],
+    in marks: Slice[u8],
     public_only: bool,
     sink headers: ChunkSeq[Header],
+    sink prelude: InterfacePrelude,
 ) -> ChunkSeq[u8] {
-    interface_render(in b, in publics, in "".as_bytes(), in marks, public_only, sink headers)
+    interface_render(
+        in b,
+        in publics,
+        in "".as_bytes(),
+        in marks,
+        public_only,
+        sink headers,
+        sink prelude,
+    )
 }
 
 // The script lock's interface projections (`world_interface_inputs`): per
@@ -1929,7 +1960,15 @@ pub fn interface_projections(
     in publics: Slice[u8],
     in deps: Slice[u8],
 ) -> ChunkSeq[u8] {
-    interface_render(in b, in publics, in deps, in "".as_bytes(), false, ChunkSeq::new[Header]())
+    interface_render(
+        in b,
+        in publics,
+        in deps,
+        in "".as_bytes(),
+        false,
+        ChunkSeq::new[Header](),
+        empty_interface_prelude(),
+    )
 }
 
 // The end of the NUL-terminated record of `t` that starts at `from`.
@@ -2061,11 +2100,13 @@ fn interface_render(
     in marks: Slice[u8],
     public_only: bool,
     sink headers: ChunkSeq[Header],
+    sink prelude: InterfacePrelude,
 ) -> ChunkSeq[u8] {
     let mut p: u64 = 0;
     let (pkg_start, pkg_len) = text(in b, inout p);
     let mut x = X {
         headers,
+        prelude,
         pkg_start,
         pkg_len,
         adt_start: ChunkSeq::new[u64](),
@@ -2284,9 +2325,7 @@ fn interface_render(
     end_object(inout j);
     key(inout j, "external_types");
     begin_object(inout j);
-    if public_only {
-        external_types(inout j, in b, in x, in publics);
-    }
+    external_types(inout j, in b, in x, in publics, public_only);
     let base = x.adt_start.len();
     intrinsic_type(inout j, base +% REF_CHUNK, in SEQUENCE);
     intrinsic_type(inout j, base +% REF_SLICE, in SLICE);
@@ -2350,6 +2389,7 @@ fn external_names(
     in x: X,
     in publics: Slice[u8],
     in refs: Slice[u64],
+    public_only: bool,
 ) -> ExternalNames {
     let package = b[x.pkg_start..(x.pkg_start +% x.pkg_len)];
     let mut names = ExternalNames {
@@ -2359,18 +2399,23 @@ fn external_names(
         adts: ChunkSeq::new[u64](),
     };
     for a in 0..x.adt_start.len() {
-        if !referenced(in refs, a) {
+        // File exports include every source type. Optional prelude
+        // types, like package dependencies, are external at a use.
+        let supplied = x.prelude.adts.try_get(a).unwrap_or(false);
+        if (!public_only && !supplied) || !referenced(in refs, a) {
             continue;
         }
         let id = type_id(in b, in x, a);
-        if dependency_declares(
-            in publics,
-            in "".as_bytes(),
-            in package,
-            in id.as_slice(),
-            0,
-            id.len(),
-        ) {
+        if !supplied
+            && dependency_declares(
+                in publics,
+                in "".as_bytes(),
+                in package,
+                in id.as_slice(),
+                0,
+                id.len(),
+            )
+        {
             continue;
         }
         names.starts.push(names.pool.len());
@@ -2386,8 +2431,9 @@ fn external_types(
     in b: Slice[u8],
     in x: X,
     in publics: Slice[u8],
+    public_only: bool,
 ) {
-    let names = external_names(in b, in x, in publics, in j.references.as_slice());
+    let names = external_names(in b, in x, in publics, in j.references.as_slice(), public_only);
     let order = map_order(in names.pool.as_slice(), in names.starts, in names.lens);
     for k in 0..order.len() {
         let e = word(in order.as_slice(), k);
@@ -2652,7 +2698,7 @@ fn export_keys(
     // Compact the positions in place. The next public slot is at
     // or before the declaration we just read.
     for a in 0..adts {
-        if internal.try_get(a).unwrap_or(false) {
+        if internal.try_get(a).unwrap_or(false) || x.prelude.adts.try_get(a).unwrap_or(false) {
             continue;
         }
         let q = word(in at.as_slice(), a);
@@ -2666,14 +2712,17 @@ fn export_keys(
         lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
     }
     at.truncate(kinds.len());
-    for _ in 0..effs {
-        at.push(p);
+    for e in 0..effs {
+        let q = p;
         let (s, l) = text(in b, inout p);
-        starts.push(pool.len());
-        put_id(inout pool, in b, in x, "effect", s, l);
-        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
-        kinds.push(E_EFFECT);
-        aux.push(0);
+        if !x.prelude.effects.try_get(e).unwrap_or(false) {
+            at.push(q);
+            starts.push(pool.len());
+            put_id(inout pool, in b, in x, "effect", s, l);
+            lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
+            kinds.push(E_EFFECT);
+            aux.push(0);
+        }
         num(in b, inout p);
         skip_generics(in b, inout p);
         let n = num(in b, inout p);

@@ -2693,17 +2693,41 @@ pub fn has_generator(in a: Ast) -> bool {
 
 // ------------------------------------------------- interface declarations
 
+// Optional preludes enter the checked world only when the source needs
+// them. A body can start or stop using one without changing the module's
+// exports. Keep the origin of each nominal and effect in world key order
+// so the exporter can still resolve a reference in a public signature.
+pub struct InterfacePrelude {
+    pub adts: ChunkSeq[bool],
+    pub effects: ChunkSeq[bool],
+}
+
+pub fn empty_interface_prelude() -> InterfacePrelude {
+    InterfacePrelude { adts: ChunkSeq::new[bool](), effects: ChunkSeq::new[bool]() }
+}
+
+fn from_prelude(e: Entry) -> bool {
+    e.src != SRC_MODULE && e.src != SRC_BASE
+}
+
 // The checker has already validated the module. Keep declarations as
 // written, before specializing calls or injecting implementation preludes.
 // A local model choice or a stream operation in a body has no bearing on
 // the signature. Tensor shapes, dyn types and projections survive in the
 // canonical signatures from `unrepresented_exports`. Only untyped members
 // need a separate check because collection removes their declarations.
+pub fn interface_input(sink probe: Ast) -> Option[(ChunkSeq[u8], InterfacePrelude)] {
+    let _ = literal_member_names(in probe)?;
+    let w = collected_ast(sink probe, true);
+    let mut decls = ChunkSeq::new[u8]();
+    let mut prelude = empty_interface_prelude();
+    world_rows(in w, inout decls, true, inout prelude);
+    Option::Some((decls, prelude))
+}
+
 pub fn interface_declarations_of(in _source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
-    match literal_member_names(in probe) {
-        Option::None => Option::None,
-        Option::Some(_) => Option::Some(checked_declarations(sink probe)),
-    }
+    let (decls, _) = interface_input(sink probe)?;
+    Option::Some(decls)
 }
 
 // A record of `unrepresented_exports` is a mark, the export's `kind::name` and
@@ -3129,14 +3153,6 @@ pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8]
     let heap_free = heap_free_fns(in a, in bounded);
     put_type_records(inout o, in a, in heap_free.as_slice());
     put_fn_records(inout o, in a, in heap_free.as_slice());
-    // A file also exports the worker prelude it uses. Its callback
-    // captures the enclosing type and effect row. Record the same
-    // written signature as for a caller-defined function of this form.
-    if needs_workers(in uses_of(in a), in a) {
-        let workers = lower_source(in workers_source()).ast;
-        let uncapped = ChunkSeq::new[bool]();
-        put_fn_records(inout o, in workers, in uncapped.as_slice());
-    }
     put_deferred_generators(inout o, in a, in heap_free.as_slice());
     for i in 0..a.m_items.len() {
         let id = word32(in a.m_items, i);
@@ -4766,19 +4782,36 @@ pub fn key_text(in t: Table, id: u32) -> String {
 
 // The `WorldDecls` stream of a collected world without elaboration.
 fn world_words(in w: Collected, inout o: ChunkSeq[u8]) {
+    let mut prelude = empty_interface_prelude();
+    world_rows(in w, inout o, false, inout prelude);
+}
+
+fn world_rows(
+    in w: Collected,
+    inout o: ChunkSeq[u8],
+    exporting: bool,
+    inout prelude: InterfacePrelude,
+) {
     let adts = sorted_keys(in w.c.adts);
     let effects = sorted_keys(in w.c.effects);
     let functions = sorted_keys(in w.c.functions);
     w_n(inout o, adts.len());
     for i in 0..adts.len() {
         let id = word32(in adts, i);
+        let e = entry_at(in w.c.adts, id);
+        if exporting {
+            prelude.adts.push(from_prelude(e));
+        }
         w_key(inout o, in w.c.adts, id);
-        w_adt_head(inout o, in w, entry_at(in w.c.adts, id), in key_text(in w.c.adts, id));
+        w_adt_head(inout o, in w, e, in key_text(in w.c.adts, id));
     }
     w_n(inout o, effects.len());
     for i in 0..effects.len() {
         let id = word32(in effects, i);
         let e = entry_at(in w.c.effects, id);
+        if exporting {
+            prelude.effects.push(from_prelude(e));
+        }
         w_key(inout o, in w.c.effects, id);
         w_n(inout o, effect_generic_count(in w.s, e));
         w_b(inout o, effect_head(in w.s, e).linear);
@@ -4807,7 +4840,7 @@ fn world_words(in w: Collected, inout o: ChunkSeq[u8]) {
         let generated = active
             && entry.src == SRC_MODULE
             && region_instance_shift(in w.s.module, fn_node(in w.s.module, entry.node)) != 0;
-        w_b(inout o, generated);
+        w_b(inout o, generated || (exporting && from_prelude(entry)));
         w_fn_entry(inout o, in w.s, entry, in key_text(in w.c.functions, id), active);
     }
 }
