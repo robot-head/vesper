@@ -3,7 +3,15 @@
 // same things at the same times again, which signs the same bytes. `public/`
 // holds the files it serves.
 use self::keys::{local_settings, ring_seeds, root_expires, root_seed};
-use @vesper-std/fs::{IoError, create_dir, create_dir_all_path, exists, read_path, write_path};
+use @vesper-std/fs::{
+    IoError,
+    create_dir,
+    create_dir_all_path,
+    exists,
+    read_path,
+    remove_file,
+    write_path,
+};
 use @vesper/loom-publish::{
     DailyKey,
     PublishError,
@@ -341,8 +349,37 @@ fn signs_root(in directory: Slice[u8]) -> bool
     signed && writes(in path.as_slice(), in root.as_slice())
 }
 
+// Removes the file at `path`; one that stays is left behind.
+fn removes(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in path) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_file(in name.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Writes what a new registry in `directory` serves; false when it cannot be
+// made.
+fn first_served(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut held = ChunkSeq::new[TestRegistry]();
+    let mut count: u64 = 0;
+    if !load(in directory, inout held, inout count, inout message) {
+        return false;
+    }
+    match held.pop() {
+        Option::Some(registry) => write_public(in directory, in registry, inout message),
+        Option::None => false,
+    }
+}
+
 // Makes an empty registry in `directory`, created at `time`, whose daily keys
 // are those of the Cloud KMS key ring `ring`, or the test ones when it is empty.
+// One that cannot be finished leaves no registry, so `init` can be run again.
 pub fn initialize(
     in directory: Slice[u8],
     time: u64,
@@ -367,15 +404,11 @@ pub fn initialize(
         say(inout message, in "cannot write the directory");
         return false;
     }
-    let mut held = ChunkSeq::new[TestRegistry]();
-    let mut count: u64 = 0;
-    if !load(in directory, inout held, inout count, inout message) {
-        return false;
+    let served = first_served(in directory, inout message);
+    if !served {
+        removes(in created.as_slice());
     }
-    match held.pop() {
-        Option::Some(registry) => write_public(in directory, in registry, inout message),
-        Option::None => false,
-    }
+    served
 }
 
 // Adds a published release to the journal as entry `number`. The archive is
