@@ -54,7 +54,7 @@ use @vesper/clif::codes::{
     TY_OTHER,
 };
 use super::{layout_blocks, low_bits};
-use super::branches::{block_insts, cfg_of, constant, pred_count, sext, use_count, use_counts};
+use super::branches::{block_insts, constant, pred_counts_of, sext, use_count, use_counts};
 
 // A diamond or triangle converts when its arms hold at most this many
 // instructions before their jumps.
@@ -238,15 +238,15 @@ fn select_into_jump(
 
 // The triangle case (one destination of the `brif` carries arguments):
 // whether it converted.
-fn convert_triangle(inout f: Func, in cfg: super::branches::Cfg, brif: u32, cond: u32) -> bool {
+fn convert_triangle(inout f: Func, in preds: ChunkSeq[u32], brif: u32, cond: u32) -> bool {
     let t_blk = f.dest_block(brif, THEN_DEST);
     let f_blk = f.dest_block(brif, ELSE_DEST);
     let t_len = f.dest_nargs(brif, THEN_DEST);
     let f_len = f.dest_nargs(brif, ELSE_DEST);
     let mut arm_is_then = true;
-    if pred_count(in cfg, t_blk) == 1 && t_len == 0 {
+    if u32_at(in preds, w(t_blk)) == 1 && t_len == 0 {
         arm_is_then = true;
-    } else if pred_count(in cfg, f_blk) == 1 && f_len == 0 {
+    } else if u32_at(in preds, w(f_blk)) == 1 && f_len == 0 {
         arm_is_then = false;
     } else {
         return false;
@@ -282,11 +282,11 @@ fn convert_triangle(inout f: Func, in cfg: super::branches::Cfg, brif: u32, cond
 
 // The full diamond case (block -> {then, else} -> join, no arguments on
 // the `brif`): whether it converted.
-fn convert_diamond(inout f: Func, in cfg: super::branches::Cfg, brif: u32, cond: u32) -> bool {
+fn convert_diamond(inout f: Func, in preds: ChunkSeq[u32], brif: u32, cond: u32) -> bool {
     let t_blk = f.dest_block(brif, THEN_DEST);
     let f_blk = f.dest_block(brif, ELSE_DEST);
-    let t_preds = pred_count(in cfg, t_blk);
-    let f_preds = pred_count(in cfg, f_blk);
+    let t_preds = u32_at(in preds, w(t_blk));
+    let f_preds = u32_at(in preds, w(f_blk));
     let t_term = f.last_inst(t_blk);
     if t_term == NONE {
         return false;
@@ -328,11 +328,55 @@ fn convert_diamond(inout f: Func, in cfg: super::branches::Cfg, brif: u32, cond:
     true
 }
 
+// Whether a block ends in a branch to two other blocks.
+fn has_two_way_branch(in f: Func) -> bool {
+    let mut has_brif = false;
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    let mut scan_b = f.lfirst;
+    loop {
+        if scan_b == NONE {
+            break;
+        }
+        let blk = match blks_s.try_get(w(scan_b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if blk.last != NONE {
+            let row = match insts_s.try_get(w(blk.last)) {
+                Option::Some(r) => r,
+                Option::None => break,
+            };
+            if row.op == OP_BRIF && row.dn >= 2 {
+                let d0 = w(row.d0);
+                let tb = match dests_s.try_get(d0) {
+                    Option::Some(x) => x.block,
+                    Option::None => NONE,
+                };
+                let fb = match dests_s.try_get(inc(d0)) {
+                    Option::Some(x) => x.block,
+                    Option::None => NONE,
+                };
+                if tb != fb && tb != scan_b && fb != scan_b {
+                    has_brif = true;
+                    break;
+                }
+            }
+        }
+        scan_b = blk.next;
+    }
+    has_brif
+}
+
 // `if_convert_pure_diamonds`: rounds over the blocks, each ending at the
 // first conversion, until one converts nothing.
 pub fn if_convert_pure_diamonds(inout f: Func) {
+    if !has_two_way_branch(in f) {
+        return;
+    }
     loop {
-        let cfg = cfg_of(in f);
+        let preds = pred_counts_of(in f);
         let blocks = layout_blocks(in f);
         let mut changed = false;
         for q in 0..blocks.len() {
@@ -354,13 +398,13 @@ pub fn if_convert_pure_diamonds(inout f: Func) {
                 continue;
             }
             if f.dest_nargs(brif, THEN_DEST) != 0 || f.dest_nargs(brif, ELSE_DEST) != 0 {
-                if convert_triangle(inout f, in cfg, brif, cond) {
+                if convert_triangle(inout f, in preds, brif, cond) {
                     changed = true;
                     break;
                 }
                 continue;
             }
-            if convert_diamond(inout f, in cfg, brif, cond) {
+            if convert_diamond(inout f, in preds, brif, cond) {
                 changed = true;
                 break;
             }
@@ -515,9 +559,40 @@ fn shift_key(inout f: Func, at: u32, key: u32, min: u64) -> u32 {
     f.result(i, 0)
 }
 
+// Whether enough blocks end in a conditional branch to make a table.
+fn has_table_of_branches(in f: Func) -> bool {
+    let mut brif_count: u64 = 0;
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let mut scan_b = f.lfirst;
+    loop {
+        if scan_b == NONE || brif_count >= MIN_TABLE_CASES {
+            break;
+        }
+        let blk = match blks_s.try_get(w(scan_b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if blk.last != NONE {
+            let row = match insts_s.try_get(w(blk.last)) {
+                Option::Some(r) => r,
+                Option::None => break,
+            };
+            if row.op == OP_BRIF {
+                brif_count = inc(brif_count);
+            }
+        }
+        scan_b = blk.next;
+    }
+    brif_count >= MIN_TABLE_CASES
+}
+
 // `dense_icmp_chains_to_br_table`.
 pub fn dense_icmp_chains_to_br_table(inout f: Func) {
-    let cfg = cfg_of(in f);
+    if !has_table_of_branches(in f) {
+        return;
+    }
+    let preds = pred_counts_of(in f);
     let uses = use_counts(in f);
     let blocks = layout_blocks(in f);
     let mut removed = ChunkSeq::new[u8]();
@@ -555,7 +630,7 @@ pub fn dense_icmp_chains_to_br_table(inout f: Func) {
             if g8(in seen.as_slice(), w(cur)) != 0
                 || g8(in removed.as_slice(), w(cur)) != 0
                 || !f.blk(w(cur)).placed
-                || pred_count(in cfg, cur) != 1
+                || u32_at(in preds, w(cur)) != 1
                 || f.nparams(cur) != 0
             {
                 break;

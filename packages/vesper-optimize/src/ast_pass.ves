@@ -22,6 +22,7 @@ use @vesper/egraph::rules::Rules;
 use self::budget::Budget;
 use self::input::{Cert, Tree, TypeRow, cap_at};
 use self::search::{O_BARRIER, O_CANDIDATE, builder_new, proposal_new, propose};
+use self::vrwc::{VrwcChain, emit_and_verify_cert, vrwc_chain_finish, vrwc_chain_new};
 use self::witness::{Ops, Scratch, ops_new, scratch_new, verify};
 
 const ITEM_FUNCTION: u8 = 2;
@@ -68,6 +69,7 @@ struct Pass {
     proposed: u64,
     checked: u64,
     changed: bool,
+    vrwc: VrwcChain,
 }
 
 fn inferred_at(in types: Slice[InferredType], start: u32, end: u32) -> u32 {
@@ -235,6 +237,7 @@ fn visit(inout p: Pass, id: u32) {
             inout p.scratch,
         )
             == 0
+            && emit_and_verify_cert(in proof, inout p.vrwc)
         {
             let replacement = expr_at(in p.tree.ast, candidate);
             let primary_cap = cap_at(in p.tree.primary_cap, candidate);
@@ -262,6 +265,27 @@ pub fn optimize_module(
     sink args_cap: ChunkSeq[u64],
     limits: Budget,
 ) -> (Ast, bool, u64, u64) {
+    let (ast, changed, proposed, checked, _) = optimize_module_with_vrwc(
+        sink ast,
+        sink types,
+        sink inferred,
+        sink primary_cap,
+        sink args_cap,
+        limits,
+    );
+    (ast, changed, proposed, checked)
+}
+
+// Same as `optimize_module`, also returning the replayed `VRWC\x01` rewrite
+// certificate chain covering the installed AST rewrites.
+pub fn optimize_module_with_vrwc(
+    sink ast: Ast,
+    sink types: ChunkSeq[TypeRow],
+    sink inferred: ChunkSeq[InferredType],
+    sink primary_cap: ChunkSeq[u64],
+    sink args_cap: ChunkSeq[u64],
+    limits: Budget,
+) -> (Ast, bool, u64, u64, ChunkSeq[u8]) {
     let mut tree = Tree { ast, primary_cap, args_cap, symbols: ChunkSeq::new[u32]() };
     let ops = ops_new(inout tree);
     let mut p = Pass {
@@ -275,6 +299,7 @@ pub fn optimize_module(
         proposed: 0,
         checked: 0,
         changed: false,
+        vrwc: vrwc_chain_new(),
     };
     for i in 0..p.tree.ast.m_items.len() {
         let id = p.tree.ast.m_items.try_get(i).unwrap_or(none());
@@ -294,5 +319,6 @@ pub fn optimize_module(
     let changed = p.changed;
     let proposed = p.proposed;
     let checked = p.checked;
-    (p.tree.ast, changed, proposed, checked)
+    let vrwc = vrwc_chain_finish(in p.vrwc);
+    (p.tree.ast, changed, proposed, checked, vrwc)
 }
