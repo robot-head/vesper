@@ -31,8 +31,16 @@ const LEAN_MODEL: Str = "lean/CapabilityEffects.lean";
 const CEILING_ACCEPTED: Str = "tests/fixtures/capability_ceiling/accept";
 const CEILING_REJECTED: Str = "tests/fixtures/capability_ceiling/reject";
 const CEILING_DIAGNOSTIC: Str = "[E0700]";
+// Packages that use the secrets and nonce tickets of `@vesper/vault`: the uses the checker accepts,
+// and one package for each it refuses, whose `main.ves` names the diagnostic.
+const VAULT_ACCEPTED: Str = "tests/fixtures/vault_secrets/accept";
+const VAULT_REJECTED: Str = "tests/fixtures/vault_secrets/reject";
+const PACKAGE_MAIN: Str = "src/main.ves";
+const MIN_VAULT_REJECTIONS: u64 = 8;
 const SOURCE_SUFFIX: Str = ".ves";
 const LINE_FEED: u8 = 10;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
 const MIN_TENSOR_REJECTIONS: u64 = 45;
 const MIN_EXAMPLES: u64 = 5;
 const SECRET_CHECK: Str = "const-time";
@@ -307,6 +315,47 @@ fn ceiling(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Ffi[StdProc
     }
 }
 
+// Secrets and tickets declared in another package keep their rules.
+fn vault(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let accepted = join(in repo, in VAULT_ACCEPTED);
+    if let Option::None = invoke(in compiler, in dir, Command::Check, in accepted.as_str(), true) {
+        return mismatch(in accepted.as_str());
+    }
+    let base = join(in repo, in VAULT_REJECTED);
+    let cases = list_dir(in base.as_str());
+    let mut count: u64 = 0;
+    for i in 0..entry_count(in cases) {
+        let name = match entry_path(in cases, i) {
+            Option::Some(name) => name,
+            Option::None => return false,
+        };
+        let package = join(in base.as_str(), in name.as_str());
+        let source = read(in join(in package.as_str(), in PACKAGE_MAIN).as_str());
+        let code = expected_code(in source.as_slice());
+        let mut bracketed = ChunkSeq::new[u8]();
+        bracketed.push(OPEN_BRACKET);
+        bracketed.extend(in code.as_slice());
+        bracketed.push(CLOSE_BRACKET);
+        let refused = match invoke(
+            in compiler,
+            in dir,
+            Command::Check,
+            in package.as_str(),
+            false,
+        ) {
+            Option::Some(output) =>
+                find(in output.stderr_bytes.as_slice(), in bracketed.as_slice()).is_some(),
+            Option::None => false,
+        };
+        if code.is_empty() || !refused {
+            return mismatch(in package.as_str());
+        }
+        count = count +% 1;
+    }
+    count >= MIN_VAULT_REJECTIONS
+}
+
 fn check_all(in compiler: Str, in dir: Str, in repo: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let doc = parse(in include_str("data/fixtures.golden").as_bytes());
@@ -332,6 +381,7 @@ fn check_all(in compiler: Str, in dir: Str, in repo: Str) -> bool
         && examples(in compiler, in dir, in join(in repo, in EXAMPLES).as_str())
         && inline_vsys(in compiler, in dir, in join(in repo, in INLINE_VSYS).as_str())
         && ceiling(in compiler, in dir, in repo)
+        && vault(in compiler, in dir, in repo)
         && secret_ops(in compiler, in dir, in join(in effects.as_str(), in SECRET_OPS).as_str())
         && model(in dir, in join(in repo, in LEAN_MODEL).as_str())
 }

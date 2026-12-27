@@ -7,19 +7,19 @@
 //
 // The gate is linear like its Vault parts: `gate_retire` is its one exit
 // and shreds both keys.
-use @vesper/crypto::{Aead, aead_free, aead_new, wipe};
+use @vesper/crypto::{Aead, aead_free, wipe};
 use @vesper/vault::{
     AeadKind,
+    AeadSealer,
     FrameHdr,
-    SealerSt,
+    SecretSlot,
+    ShredReceipt,
+    Vault,
     VaultErr,
-    alg_code,
     frame_header_parse,
     opener_open_frame,
-    sealer_mint_nonce,
     sealer_new,
-    sealer_remaining,
-    sealer_seal_frame,
+    slot_aead,
 };
 use self::gate::{GATE_ADMIT, GATE_REPLAYED, admit};
 use self::host_shell::{
@@ -38,22 +38,13 @@ use self::host_shell::{
     region_subslice,
     snapshot_from_host_bounce,
 };
-use self::secret_slot::{
-    LockPolicy,
-    SecretSlot,
-    ShredReceipt,
-    slot_from_bytes,
-    slot_read,
-    slot_shred,
-};
 use self::tee_error::TeeError;
 
 // Plaintext bytes of a gate reply.
 pub const REPLY_LEN: u64 = 64;
 // Bytes of a sealed reply frame.
 pub const VAULT_REPLY_FRAME_LEN: u64 = FRAME_HEADER_LEN +% REPLY_LEN;
-// Bytes of an AEAD key, and of an AEAD nonce.
-pub const KEY_LEN: u64 = 32;
+// Bytes of an AEAD nonce.
 const NONCE_LEN: u64 = 12;
 // Bytes of an AEAD tag.
 const TAG_LEN: u64 = 16;
@@ -101,11 +92,9 @@ pub copy struct GateReceipts {
 
 pub linear struct VaultGate {
     rx_key: SecretSlot,
-    tx_key: SecretSlot,
     rx_aead: Aead,
-    tx_aead: Aead,
     rx_epoch: u32,
-    tx: SealerSt,
+    tx: AeadSealer,
     aad: ChunkSeq[u8],
     work: ChunkSeq[u8],
     nonce: ChunkSeq[u8],
@@ -113,23 +102,11 @@ pub linear struct VaultGate {
     last_rx: u64,
 }
 
-// Expands the AEAD key schedule from the slot (the key bytes pass through a
-// buffer that is wiped before it is dropped).
-fn expand_aead(in key: SecretSlot, alg: AeadKind) -> Option[Aead] eff [Ffi[Crypto]] {
-    let mut buf = ChunkSeq::new[u8]();
-    buf.resize(KEY_LEN, 0);
-    if !slot_read(in key, inout buf.as_slice_mut()) {
-        return Option::None;
-    }
-    let aead = aead_new(alg_code(alg), in buf.as_slice());
-    wipe(inout buf.as_slice_mut());
-    aead
-}
-
 // A gate: requests are opened with `rx_key` at `rx_epoch`, replies sealed
 // with `tx_key` at `tx_epoch` up to `tx_limit` records, both with `aad` (the
 // 48-byte channel transcript hash) as associated data. `None` when a key
-// schedule cannot be expanded (both keys are shredded).
+// schedule cannot be expanded or the sealer cannot be made (both keys are
+// shredded).
 pub fn gate_new(
     sink rx_key: SecretSlot,
     sink tx_key: SecretSlot,
@@ -138,21 +115,20 @@ pub fn gate_new(
     tx_epoch: u32,
     tx_limit: u64,
     in aad: Slice[u8],
-) -> Option[VaultGate] eff [Ffi[Crypto]] {
-    let rx_aead = match expand_aead(in rx_key, alg) {
+) -> Option[VaultGate] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let rx_aead = match slot_aead(in rx_key, alg) {
         Option::Some(a) => a,
         Option::None => {
-            let _r1 = slot_shred(sink rx_key);
-            let _r2 = slot_shred(sink tx_key);
+            let _r1 = Vault::shred(sink rx_key);
+            let _r2 = Vault::shred(sink tx_key);
             return Option::None;
         },
     };
-    let tx_aead = match expand_aead(in tx_key, alg) {
-        Option::Some(a) => a,
-        Option::None => {
+    let tx = match sealer_new(sink tx_key, alg, tx_epoch, tx_limit) {
+        Result::Ok(sealer) => sealer,
+        Result::Err(_) => {
             aead_free(sink rx_aead);
-            let _r1 = slot_shred(sink rx_key);
-            let _r2 = slot_shred(sink tx_key);
+            let _r1 = Vault::shred(sink rx_key);
             return Option::None;
         },
     };
@@ -160,11 +136,9 @@ pub fn gate_new(
     own_aad.extend(in aad);
     Option::Some(VaultGate {
         rx_key,
-        tx_key,
         rx_aead,
-        tx_aead,
         rx_epoch,
-        tx: sealer_new(0, alg, tx_epoch, 0, tx_limit),
+        tx,
         aad: own_aad,
         work: ChunkSeq::new[u8](),
         nonce: ChunkSeq::new[u8](),
@@ -175,32 +149,19 @@ pub fn gate_new(
 
 // The transmit sealer's next sequence number and remaining records.
 pub fn gate_next_seq(in g: VaultGate) -> u64 {
-    g.tx.next_seq
+    g.tx.next_seq()
 }
 
 pub fn gate_remaining(in g: VaultGate) -> u64 {
-    sealer_remaining(in g.tx)
+    g.tx.remaining()
 }
 
 // Shreds both keys.
-pub fn gate_retire(sink g: VaultGate) -> GateReceipts eff [Ffi[Crypto]] {
-    let VaultGate {
-        rx_key,
-        tx_key,
-        rx_aead,
-        tx_aead,
-        rx_epoch,
-        tx,
-        aad,
-        work,
-        nonce,
-        has_last,
-        last_rx,
-    } = g;
+pub fn gate_retire(sink g: VaultGate) -> GateReceipts eff [Ffi[Crypto], Ffi[Cpu]] {
+    let VaultGate { rx_key, rx_aead, rx_epoch, tx, aad, work, nonce, has_last, last_rx } = g;
     aead_free(sink rx_aead);
-    aead_free(sink tx_aead);
-    let rx = slot_shred(sink rx_key);
-    let tx_receipt = slot_shred(sink tx_key);
+    let rx = Vault::shred(sink rx_key);
+    let tx_receipt = tx.retire();
     GateReceipts { rx, tx: tx_receipt }
 }
 
@@ -251,26 +212,16 @@ copy struct SealOutcome {
 
 // Mints a nonce and seals `frame` (header space then plaintext) in place.
 fn seal_reply(inout g: VaultGate, inout frame: Slice[u8]) -> SealOutcome eff [Ffi[Crypto]] {
-    let seq = handle Fail[VaultErr] in {
-        Option::Some(sealer_mint_nonce(inout g.tx.{limit, next_seq}))
-    } with {
-        return v => v,
-        raise(_e, _) => Option::None,
-    };
-    let seq = match seq {
-        Option::Some(s) => s,
-        Option::None => return SealOutcome { ok: false, rekey: true, err: VaultErr::Rng },
-    };
+    if g.tx.remaining() == 0 {
+        return SealOutcome { ok: false, rekey: true, err: VaultErr::Rng };
+    }
     let need = g.aad.len() +% frame.len() +% TAG_LEN;
     g.work.resize(need, 0);
     g.nonce.resize(NONCE_LEN, 0);
     let outcome = handle Fail[VaultErr] in {
-        sealer_seal_frame(
-            in g.tx,
-            g.tx.id,
-            g.tx.epoch,
-            seq,
-            in g.tx_aead,
+        let ticket = g.tx.mint_nonce();
+        g.tx.seal_in_place(
+            sink ticket,
             in g.aad.as_slice(),
             inout frame,
             inout g.nonce.as_slice_mut(),

@@ -1,24 +1,27 @@
-// @vesper/vault: the Vesper side of vesper-vault:
-// - §23.3 linear nonce-safe AEAD (`AeadSealer`, `AeadOpener`, `FrameHeader`,
-//   Doom-principle zeroize on every failure, per-algorithm record limits)
-// - §23.1.4 hybrid X25519MLKEM768 key establishment (`KemIsa`, client share,
-//   encapsulation/validation/decapsulation, non-contributory rejection)
-// - §23.2 constant-time 16-byte tag comparison (`verify_tag_16_ct`)
+// @vesper/vault (Chapter 30):
+// - §30.2 opaque secret scalars (`SecU8`, `SecU32`, `SecU64`, `SecMask64`,
+//   module secret), the data-independent timing scope (`ConstTime::scope`,
+//   module consttime) and the branch-free 16-byte tag comparison
+//   (`verify_tag_16_ct`)
+// - §30.1 locked key slots with a wiping exit (`SecretSlot`, `Vault::shred`,
+//   module slot)
+// - §30.3 linear nonce tickets (`AeadSealer`, `NonceTicket`), the frame opener
+//   (buffers are zeroized on every failure) and per-algorithm record limits
+// - hybrid X25519MLKEM768 key establishment (`KemIsa`, client share,
+//   encapsulation, validation, decapsulation, non-contributory rejection)
 //
-// All cryptographic primitives come from `@vesper/crypto` (`vesper-crypto-sys`).
-// The Rust crate keeps `SecretSlot` (`sys.rs`), `LeakAuditor` (`obligation.rs`),
-// `ConstTime` (`consttime.rs`), opaque secret scalars (`secret.rs`), and the
-// Cranelift SSA taint verifier (`verifier.rs`), and lends inline
-// `vesper_crypto_sys::Aead` schedules via export ABI 4 with zero heap allocations
-// on the seal/open hot path.
+// The cryptographic primitives come from `@vesper/crypto`
+// (`vesper-crypto-sys`), and their timing is that library's. What is and is
+// not guaranteed about secrets is in this package's README.md.
 //
 // @export abi 4 options
 use @vesper/crypto::{
     Aead,
     CryptoError,
+    aead_free,
+    aead_new,
     aead_open,
     aead_seal,
-    ct_eq,
     mlkem768_decaps,
     mlkem768_encaps,
     mlkem768_isa_available,
@@ -30,13 +33,38 @@ use @vesper/crypto::{
     x25519,
     x25519_base,
 };
+use @vesper/vault-cpu::scrub_stack;
+use self::secret::{SecU64, load_sec_u64le};
+use self::slot::{SecretSlot, ShredReceipt, Vault, slot_read};
+
+pub use self::consttime::{ConstTime, DataTiming};
+pub use self::secret::{SecMask64, SecU32, SecU64, SecU8, ct_select, load_sec_u64le};
+pub use self::slot::{
+    LockPolicy,
+    SecretSlot,
+    ShredReceipt,
+    SlotError,
+    SlotProtection,
+    Vault,
+    slot_from_bytes,
+    slot_load_sec_u64le,
+    slot_len,
+    slot_new,
+    slot_protection,
+    slot_read,
+    slot_write,
+};
 
 // ---------------------------------------------------------------------------
 // Constants and shared errors.
 
 const FRAME_HEADER_LEN: u64 = 28;
 const TAG_LEN: u64 = 16;
+const TAG_HALF_LEN: u64 = 8;
 const NONCE_LEN: u64 = 12;
+// Bytes of an AEAD key, and of a sealer's random identifier.
+pub const AEAD_KEY_LEN: u64 = 32;
+const SEALER_ID_LEN: u64 = 8;
 const SEQ_SPACE_LIMIT: u64 = 18446744073709551614;
 const AES256_RECORD_LIMIT: u64 = 23726566;
 const U32_MAX: u32 = 4294967295;
@@ -92,17 +120,45 @@ pub copy enum VaultErr {
 }
 
 // ---------------------------------------------------------------------------
-// §23.2 secret tag comparison.
+// §30.2 secret tag comparison.
 
-pub fn verify_tag_16_ct(in expected: Slice[u8], in computed: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+// Whether two 128-bit tags, each given as two words, are equal. Only the
+// verdict is declassified.
+pub fn verify_tag_words_ct(
+    expected_low: SecU64,
+    expected_high: SecU64,
+    computed_low: SecU64,
+    computed_high: SecU64,
+) -> bool eff [ConstTime] {
+    let low = expected_low.bit_xor(computed_low);
+    let high = expected_high.bit_xor(computed_high);
+    low.bit_or(high).ct_is_zero().declassify_bool()
+}
+
+// Whether two 16-byte tags are equal, in time that does not depend on their
+// bytes: the bytes are loaded as whole secret words and compared by
+// `verify_tag_words_ct`. False for any other length.
+pub fn verify_tag_16_ct(in expected: Slice[u8], in computed: Slice[u8]) -> bool {
     if expected.len() != TAG_LEN || computed.len() != TAG_LEN {
         return false;
     }
-    ct_eq(in expected, in computed)
+    let Option::Some(expected_low) = load_sec_u64le(in expected, 0) else {
+        return false;
+    };
+    let Option::Some(expected_high) = load_sec_u64le(in expected, TAG_HALF_LEN) else {
+        return false;
+    };
+    let Option::Some(computed_low) = load_sec_u64le(in computed, 0) else {
+        return false;
+    };
+    let Option::Some(computed_high) = load_sec_u64le(in computed, TAG_HALF_LEN) else {
+        return false;
+    };
+    verify_tag_words_ct(expected_low, expected_high, computed_low, computed_high)
 }
 
 // ---------------------------------------------------------------------------
-// §23.3 AEAD framing, sealer state, and Doom-principle opener.
+// §30.3 AEAD framing, linear nonce tickets, and the opener.
 
 pub copy struct FrameHdr {
     key_epoch: u32,
@@ -111,9 +167,22 @@ pub copy struct FrameHdr {
     tag_hi: u64,
 }
 
-pub copy struct SealerSt {
-    id: u64,
+// Permission to seal one record: the nonce (epoch, sequence number) and the
+// sealer that minted it. A ticket is used once, by `seal_in_place`, or given
+// up with `burn`.
+pub linear struct NonceTicket {
+    sealer: u64,
+    epoch: u32,
+    seq: u64,
+}
+
+// The sending half of one key: the key slot, its expanded schedule, and the
+// next sequence number. Only `mint_nonce` advances it.
+pub linear struct AeadSealer {
+    key_slot: SecretSlot,
+    aead: Aead,
     alg: AeadKind,
+    id: u64,
     epoch: u32,
     next_seq: u64,
     limit: u64,
@@ -156,39 +225,153 @@ pub fn frame_header_parse(in frame: Slice[u8]) -> Option[FrameHdr] {
     Option::Some(FrameHdr { key_epoch, nonce_seq, tag_lo, tag_hi })
 }
 
-pub fn sealer_new(id: u64, alg: AeadKind, epoch: u32, next_seq: u64, limit: u64) -> SealerSt {
-    let max_rec = alg_record_limit(alg);
-    let clamped_alg = if limit < max_rec { limit } else { max_rec };
-    let clamped = if clamped_alg < SEQ_SPACE_LIMIT {
-        clamped_alg
-    } else {
-        SEQ_SPACE_LIMIT
+// The key schedule of the key in `key`, from its first `AEAD_KEY_LEN` bytes.
+// They pass through a buffer that is wiped before it is dropped, and the stack
+// the library built the schedule on is zeroed.
+pub fn slot_aead(in key: SecretSlot, alg: AeadKind) -> Option[Aead] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(AEAD_KEY_LEN, 0);
+    if !slot_read(in key, inout buf.as_slice_mut()) {
+        return Option::None;
+    }
+    let aead = aead_new(alg_code(alg), in buf.as_slice());
+    scrub_stack();
+    wipe(inout buf.as_slice_mut());
+    aead
+}
+
+// A random number that tells one sealer's tickets from another's.
+fn sealer_id() -> Option[u64] eff [Ffi[Crypto]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(SEALER_ID_LEN, 0);
+    let drawn = handle Fail[CryptoError] in {
+        random(inout bytes.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
     };
-    SealerSt { id, alg, epoch, next_seq, limit: clamped }
+    if !drawn {
+        return Option::None;
+    }
+    bytes.as_slice().try_read_u64_le(0)
 }
 
-pub fn sealer_remaining(in s: SealerSt) -> u64 {
-    if s.next_seq >= s.limit {
-        0
-    } else {
-        s.limit -% s.next_seq
+// A sealer for `key` at `epoch`, starting at sequence number 0, that mints at
+// most `limit` tickets and never more than the algorithm's record limit. The
+// sealer owns the key; on an error the key is shredded.
+//
+// Nonces are unique for one sealer. Two sealers of the same key bytes must be
+// given different epochs.
+pub fn sealer_new(
+    sink key: SecretSlot,
+    alg: AeadKind,
+    epoch: u32,
+    limit: u64,
+) -> Result[AeadSealer, VaultErr] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let id = match sealer_id() {
+        Option::Some(id) => id,
+        Option::None => {
+            let _receipt = Vault::shred(sink key);
+            return Result::Err[AeadSealer, VaultErr](VaultErr::Rng);
+        },
+    };
+    let aead = match slot_aead(in key, alg) {
+        Option::Some(a) => a,
+        Option::None => {
+            let _receipt = Vault::shred(sink key);
+            return Result::Err[AeadSealer, VaultErr](VaultErr::CipherRejected);
+        },
+    };
+    let ceiling = alg_record_limit(alg);
+    let limit = if limit < ceiling { limit } else { ceiling };
+    Result::Ok[AeadSealer, VaultErr](AeadSealer {
+        key_slot: key,
+        aead,
+        alg,
+        id,
+        epoch,
+        next_seq: 0,
+        limit,
+    })
+}
+
+impl AeadSealer {
+    // The next ticket. Raises once the record limit is reached: rotate the
+    // key.
+    pub fn mint_nonce(
+        inout self.{next_seq, epoch, id, limit},
+    ) -> NonceTicket eff [Fail[VaultErr]] {
+        if self.next_seq >= self.limit {
+            Fail::raise(VaultErr::EpochExhaustedRekeyRequired);
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq +% 1;
+        NonceTicket { sealer: self.id, epoch: self.epoch, seq }
+    }
+
+    // Seals the frame in place with the ticket's nonce: `frame` holds 28
+    // bytes of header space, then the plaintext. `nonce` and `work` are
+    // scratch (12 bytes, and the associated data plus the plaintext plus the
+    // tag). The ticket is spent whether or not sealing succeeds.
+    pub fn seal_in_place(
+        in self,
+        sink ticket: NonceTicket,
+        in aad: Slice[u8],
+        inout frame: Slice[u8],
+        inout nonce: Slice[u8],
+        inout work: Slice[u8],
+    ) -> u64 eff [Ffi[Crypto], Fail[VaultErr]] {
+        let NonceTicket { sealer, epoch, seq } = ticket;
+        if sealer != self.id {
+            wipe(inout frame);
+            Fail::raise(VaultErr::ForeignTicket);
+        }
+        seal_frame(in self.aead, epoch, seq, in aad, inout frame, inout nonce, inout work)
+    }
+
+    pub fn remaining(in self) -> u64 {
+        if self.next_seq >= self.limit {
+            0
+        } else {
+            self.limit -% self.next_seq
+        }
+    }
+
+    pub fn next_seq(in self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn epoch(in self) -> u32 {
+        self.epoch
+    }
+
+    pub fn alg(in self) -> AeadKind {
+        self.alg
+    }
+
+    // The epoch a sealer that replaces this one takes.
+    pub fn next_epoch(in self) -> u32 eff [Fail[VaultErr]] {
+        if self.epoch == U32_MAX {
+            Fail::raise(VaultErr::EpochSpaceExhausted);
+        }
+        self.epoch +% 1
+    }
+
+    // Frees the key schedule and shreds the key slot.
+    pub fn retire(sink self) -> ShredReceipt eff [Ffi[Crypto], Ffi[Cpu]] {
+        let AeadSealer { key_slot, aead, alg, id, epoch, next_seq, limit } = self;
+        aead_free(sink aead);
+        Vault::shred(sink key_slot)
     }
 }
 
-pub fn sealer_mint_nonce(inout s.{limit, next_seq}: SealerSt) -> u64 eff [Fail[VaultErr]] {
-    if s.next_seq >= s.limit {
-        Fail::raise(VaultErr::EpochExhaustedRekeyRequired);
+impl NonceTicket {
+    // Gives up a ticket that will not seal anything, as when a send is
+    // abandoned before sealing.
+    pub fn burn(sink self) {
+        let NonceTicket { sealer, epoch, seq } = self;
     }
-    let seq = s.next_seq;
-    s.next_seq = seq +% 1;
-    seq
-}
-
-pub fn sealer_rotate_epoch(in s: SealerSt) -> u32 eff [Fail[VaultErr]] {
-    if s.epoch == U32_MAX {
-        Fail::raise(VaultErr::EpochSpaceExhausted);
-    }
-    (s.epoch +% 1)
 }
 
 fn write_nonce(epoch: u32, seq: u64, inout nonce: Slice[u8]) {
@@ -196,20 +379,15 @@ fn write_nonce(epoch: u32, seq: u64, inout nonce: Slice[u8]) {
     let _w2 = nonce.try_write_u64_be(4, seq);
 }
 
-pub fn sealer_seal_frame(
-    in s: SealerSt,
-    ticket_sealer: u64,
+fn seal_frame(
+    in a: Aead,
     ticket_epoch: u32,
     ticket_seq: u64,
-    in a: Aead,
     in aad: Slice[u8],
     inout frame: Slice[u8],
     inout nonce: Slice[u8],
     inout work: Slice[u8],
 ) -> u64 eff [Ffi[Crypto], Fail[VaultErr]] {
-    if ticket_sealer != s.id {
-        Fail::raise(VaultErr::ForeignTicket);
-    }
     if frame.len() < FRAME_HEADER_LEN {
         Fail::raise(VaultErr::VaultBufferTooSmall);
     }
@@ -295,7 +473,7 @@ pub fn opener_open_frame(
 }
 
 // ---------------------------------------------------------------------------
-// §23.1.4 hybrid X25519MLKEM768 key establishment.
+// §30.3 hybrid X25519MLKEM768 key establishment.
 
 fn isa_code(isa: KemIsaKind) -> u32 {
     match isa {

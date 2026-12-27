@@ -497,6 +497,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-unicode-tables",
     "packages/vesper-vasm",
     "packages/vesper-vault",
+    "packages/vesper-vault-cpu",
     "packages/vesper-verified-codegen",
     "packages/vesper-verified-input",
     "packages/vesper-verify",
