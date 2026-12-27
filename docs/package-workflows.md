@@ -115,6 +115,19 @@ Both `upload` and `yank` make a key for the one run. They exchange the identity 
 
 The server remembers the proofs it has taken until it stops.
 
+### Signing in from GitHub Actions
+
+With `--github-keys` the server takes [GitHub Actions identity tokens](https://docs.github.com/en/actions/concepts/security/openid-connect) in place of the test provider's, which it then refuses:
+
+```sh
+loom-local grant /tmp/registry owner/repository @scope/name
+loom-local serve /tmp/registry --github-keys github-keys.json
+```
+
+`github-keys.json` is the key set GitHub publishes at `https://token.actions.githubusercontent.com/.well-known/jwks`. The server reads it once at start and fetches nothing, so it needs a new copy when GitHub changes its keys. The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the audience `vesper-local-registry`, and passes it to `upload` or `yank` in `VESPER_ID_TOKEN`; both reach only a server on the same machine as the job.
+
+A token is taken when its RS256 signature verifies under a key in the set, its issuer and audience match and it is within its lifetime. The account is the repository's name alone: a repository that takes over a deleted or renamed one's name gets its grants.
+
 ## Running a program confined
 
 ```sh

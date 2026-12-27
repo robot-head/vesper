@@ -2,7 +2,8 @@
 // (`VESPER`), then run over sample packages. Each publication reads the
 // journal the ones before it wrote. It then serves the registry and publishes
 // and yanks through it. On Linux the compiler runs under `vesper-confine`,
-// built here too and tried on what it must refuse.
+// built here too and tried on what it must refuse. A second server takes GitHub
+// Actions tokens signed with the test key in tests/fixtures/github-oidc.
 use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{
     IoError,
@@ -30,6 +31,7 @@ use @vesper-std/process::{
     success,
     unix_seconds,
 };
+use @vesper/github-oidc-fixture::{KEYS, REPOSITORY as GITHUB_REPOSITORY, TOKEN};
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -94,6 +96,11 @@ const URL_PREFIX: Str = "http://127.0.0.1:";
 // The server's port: one of these, chosen by the clock.
 const FIRST_PORT: u64 = 20000;
 const PORTS: u64 = 20000;
+const GITHUB_KEYS_FLAG: Str = "--github-keys";
+const KEYS_FILE: Str = "/github-keys.json";
+const GITHUB_VERSION: Str = "1.3.0";
+const GITHUB_PUBLISHED: Str = "published @acme/str 1.3.0";
+const UNAUTHORIZED: Str = "401";
 // How many times to ask a server that has not started listening.
 const START_ATTEMPTS: u64 = 200;
 const DUPLICATE: Str = "already published";
@@ -556,29 +563,78 @@ fn served_cases(
     );
 }
 
-// Grants the publisher the package, serves the registry and runs the cases
-// against it.
+// Uploads to a server that takes GitHub's tokens: the repository's workflow
+// publishes, and the test provider's token is refused.
+fn github_cases(in tool: Slice[u8], in url: Slice[u8], in package: Slice[u8], inout all: bool)
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut publisher = ChunkSeq::new[u8]();
+    signs_in(in tool, in PUBLISHER, inout publisher);
+
+    // The first request waits for the server to listen.
+    for _attempt in 0..START_ATTEMPTS {
+        let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
+        arg_bytes(inout c, in package);
+        let _ = finish(sink c, inout said);
+        if !holds(in said.as_slice(), in NOT_ANSWERED) {
+            break;
+        }
+    }
+    expect(
+        holds(in said.as_slice(), in UNAUTHORIZED),
+        in "GitHub: the test provider's token",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in TOKEN.as_bytes(), in UPLOAD, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in GITHUB_PUBLISHED),
+        in "GitHub: a workflow's upload",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Grants an account the package, serves the registry and runs the cases
+// against it. With `keys`, the path of GitHub's key set, the server takes
+// GitHub's tokens and the account is the workflow's repository.
 fn serving(
     in tool: Slice[u8],
     in compiler: Slice[u8],
     in confine: Slice[u8],
     in registry: Slice[u8],
     in work: Slice[u8],
+    in keys: Slice[u8],
     inout all: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut said = ChunkSeq::new[u8]();
+    let github = !keys.is_empty();
     let mut c = command_path(in tool);
     arg_bytes(inout c, in GRANT.as_bytes());
     arg_bytes(inout c, in registry);
-    arg_bytes(inout c, in PUBLISHER.as_bytes());
+    if github {
+        arg_bytes(inout c, in GITHUB_REPOSITORY.as_bytes());
+    } else {
+        arg_bytes(inout c, in PUBLISHER.as_bytes());
+    }
     arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
     let status = finish(sink c, inout said);
     expect(success(status), in "a grant", in said.as_slice(), inout all);
 
-    let package = under(in work, in "/third");
-    write_package(in package.as_slice(), in THIRD_VERSION, in SECOND_SOURCE);
+    let package = under(in work, in "/served");
+    let mut first_port = FIRST_PORT;
+    if github {
+        write_package(in package.as_slice(), in GITHUB_VERSION, in SECOND_SOURCE);
+        // A range of its own, away from the server just stopped.
+        first_port = FIRST_PORT +% PORTS;
+    } else {
+        write_package(in package.as_slice(), in THIRD_VERSION, in SECOND_SOURCE);
+    }
     let time = unix_seconds().unwrap_or(0);
-    let port = decimal(FIRST_PORT +% time % PORTS);
+    let port = decimal(first_port +% time % PORTS);
     let mut server = command_path(in tool);
     env_bytes(inout server, in TOOL_COMPILER, in compiler);
     env_bytes(inout server, in TOOL_CONFINE, in confine);
@@ -588,6 +644,10 @@ fn serving(
     arg_bytes(inout server, in port.as_slice());
     if confine.is_empty() {
         arg_bytes(inout server, in UNCONFINED_FLAG.as_bytes());
+    }
+    if github {
+        arg_bytes(inout server, in GITHUB_KEYS_FLAG.as_bytes());
+        arg_bytes(inout server, in keys);
     }
     stdio(inout server, stdout_stream(), null());
     stdio(inout server, stderr_stream(), null());
@@ -599,13 +659,17 @@ fn serving(
             let mut child = started;
             // A failure must not leave the server running.
             let ran = handle Fail[IoError] in {
-                served_cases(
-                    in tool,
-                    in registry,
-                    in url.as_slice(),
-                    in package.as_slice(),
-                    inout all,
-                );
+                if github {
+                    github_cases(in tool, in url.as_slice(), in package.as_slice(), inout all);
+                } else {
+                    served_cases(
+                        in tool,
+                        in registry,
+                        in url.as_slice(),
+                        in package.as_slice(),
+                        inout all,
+                    );
+                }
                 true
             } with {
                 return v => v,
@@ -754,6 +818,18 @@ fn cases(
         in confine.as_slice(),
         in registry.as_slice(),
         in work,
+        in "".as_bytes(),
+        inout all,
+    );
+    let keys = under(in work, in KEYS_FILE);
+    write_path(in keys.as_slice(), in KEYS.as_bytes());
+    serving(
+        in tool.as_slice(),
+        in compiler,
+        in confine.as_slice(),
+        in registry.as_slice(),
+        in work,
+        in keys.as_slice(),
         inout all,
     );
     if !confine.is_empty() {

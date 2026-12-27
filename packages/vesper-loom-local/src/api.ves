@@ -18,6 +18,7 @@ use @vesper/loom-auth::{
     public_key,
     text_claim,
     verify_capability,
+    verify_github,
     verify_identity,
     verify_proof,
     verify_withdrawal,
@@ -84,17 +85,26 @@ pub struct Service {
     pub tools: Tools,
     // Why nothing can be published; empty when it can.
     pub unavailable: ChunkSeq[u8],
+    // GitHub's key set. When it holds one, accounts sign in with GitHub Actions
+    // tokens; when empty, with the test provider's.
+    github_keys: ChunkSeq[u8],
     // The identifiers of the proofs taken so far.
     seen: ChunkSeq[ChunkSeq[u8]],
     // An upload's number is its place here.
     staged: ChunkSeq[Staged],
 }
 
-pub fn new_service(port: u64, sink tools: Tools, sink unavailable: ChunkSeq[u8]) -> Service {
+pub fn new_service(
+    port: u64,
+    sink tools: Tools,
+    sink unavailable: ChunkSeq[u8],
+    sink github_keys: ChunkSeq[u8],
+) -> Service {
     Service {
         port,
         tools,
         unavailable,
+        github_keys,
         seen: ChunkSeq::new[ChunkSeq[u8]](),
         staged: ChunkSeq::new[Staged](),
     }
@@ -174,6 +184,7 @@ fn why_auth(e: AuthError) -> Str {
         AuthError::TokenExpired => "the token has expired",
         AuthError::TokenIssuer => "the token is from another issuer",
         AuthError::TokenAudience => "the token is for another audience",
+        AuthError::TokenEarly => "the token is not valid yet",
         AuthError::ProofRequest => "the proof is for another request",
         AuthError::ProofStale => "the proof's time is too far off",
         AuthError::ProofKey => "the token is bound to another key",
@@ -290,6 +301,38 @@ fn scoped_name(in scope: Slice[u8]) -> ChunkSeq[u8] {
     }
 }
 
+// Puts in `subject` the account the identity token `token` names: with
+// GitHub's key set, the repository its workflow runs in, as `owner/name`;
+// without one, the test provider's subject. `Option::Some` is why it is
+// refused.
+fn identified(
+    in github_keys: Slice[u8],
+    in token: Slice[u8],
+    time: u64,
+    inout subject: ChunkSeq[u8],
+) -> Option[AuthError] eff [Ffi[Crypto]] {
+    handle Fail[AuthError] in {
+        if github_keys.is_empty() {
+            let provider = public_key(in identity_seed().as_slice());
+            subject = verify_identity(
+                in token,
+                in provider.as_slice(),
+                in IDENTITY_ISSUER.as_bytes(),
+                in AUDIENCE.as_bytes(),
+                time,
+            );
+        } else {
+            let run = verify_github(in token, in github_keys, in AUDIENCE.as_bytes(), time);
+            subject = copy_of(in run.repository.as_slice());
+        }
+        let none: Option[AuthError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
 // Gives the holder of an identity token a capability token for one action.
 fn exchanges(
     in directory: Slice[u8],
@@ -309,22 +352,13 @@ fn exchanges(
         return refused(STATUS_UNAUTHORIZED, in "this proof was used already");
     }
     let identity = body_text(in request, in ID_TOKEN);
-    let provider = public_key(in identity_seed().as_slice());
     let mut subject = ChunkSeq::new[u8]();
-    let rejected: Option[AuthError] = handle Fail[AuthError] in {
-        subject = verify_identity(
-            in identity.as_slice(),
-            in provider.as_slice(),
-            in IDENTITY_ISSUER.as_bytes(),
-            in AUDIENCE.as_bytes(),
-            time,
-        );
-        let none: Option[AuthError] = Option::None;
-        none
-    } with {
-        return v => v,
-        raise(e, _) => Option::Some(e),
-    };
+    let rejected = identified(
+        in service.github_keys.as_slice(),
+        in identity.as_slice(),
+        time,
+        inout subject,
+    );
     if let Option::Some(e) = rejected {
         return refused(STATUS_UNAUTHORIZED, in why_auth(e));
     }

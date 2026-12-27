@@ -4,17 +4,21 @@
 //     publish DIR PACKAGE_DIR   one release, its interface exported from the
 //                               packed archive by the confined compiler
 //     yank DIR NAME VERSION     withdraw a release from new resolutions
-//     serve DIR [--port N]      on 127.0.0.1, with the write endpoints
+//     serve DIR [--port N] [--github-keys FILE]
+//                               on 127.0.0.1, with the write endpoints; with
+//                               GitHub's key set, its workflows sign in
 //     grant DIR ACCOUNT NAME    let an account publish and yank a package
 //     login ACCOUNT             an identity token for the account
 //     upload URL PACKAGE_DIR    publish through a server
 //     yank URL NAME VERSION REASON
 //                               withdraw a release through a server
 //
-// Its signing seeds, and the identity provider's, are fixed and public. It is
+// Its signing seeds, and the test identity provider's, are fixed and public. It is
 // not a registry to share.
 use self::api::{grant, new_service};
+use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/sugar::guard;
+use @vesper/loom-auth::github_keys_ok;
 use @vesper/loom-publish::{TestRegistry, root_digest};
 use @vesper/loom-vpkg::{VpkgError, pack_dir};
 use @vesper/tool-kit::{
@@ -33,7 +37,7 @@ use self::disk::{initialize, load, write_public};
 use self::release::{Outcome, Tools, find_tools, now, release, retract, say};
 use self::serve::{listen_local, serve};
 
-const HELP: Str = "Usage: loom-local init DIR | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs, and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\nupload and yank URL take an identity token from VESPER_ID_TOKEN.\n";
+const HELP: Str = "Usage: loom-local init DIR | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined] [--github-keys FILE]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs, and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\nupload and yank URL take an identity token from VESPER_ID_TOKEN.\nWith --github-keys, the server takes GitHub Actions tokens signed by a key in FILE, and ACCOUNT is the repository, owner/name.\n";
 const OPTION_HELP: Str = "--help";
 const COMMAND_INIT: Str = "init";
 const COMMAND_PUBLISH: Str = "publish";
@@ -44,6 +48,7 @@ const COMMAND_LOGIN: Str = "login";
 const COMMAND_UPLOAD: Str = "upload";
 const OPTION_PORT: Str = "--port";
 const OPTION_UNCONFINED: Str = "--unconfined";
+const OPTION_GITHUB_KEYS: Str = "--github-keys";
 const DEFAULT_PORT: u64 = 8787;
 const MAX_PORT: u64 = 65535;
 const DIGIT_0: u8 = 48;
@@ -118,7 +123,29 @@ fn configuration(in registry: TestRegistry, port: u64) -> ChunkSeq[u8] eff [Ffi[
     r#out
 }
 
-fn serves(in directory: Slice[u8], port: u64, confined: bool, inout message: ChunkSeq[u8]) -> bool
+// GitHub's key set from the file at `path`; false when it holds no usable key.
+fn read_keys(in path: Slice[u8], inout keys: ChunkSeq[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        keys = read_path(in path);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    if !github_keys_ok(in keys.as_slice()) {
+        say(inout message, in "no usable key in the GitHub key set");
+        return false;
+    }
+    true
+}
+
+fn serves(
+    in directory: Slice[u8],
+    port: u64,
+    confined: bool,
+    in keys_path: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool
     eff [
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -136,6 +163,10 @@ fn serves(in directory: Slice[u8], port: u64, confined: bool, inout message: Chu
     guard let Option::Some(registry) = held.pop() else {
         return false;
     };
+    let mut github_keys = ChunkSeq::new[u8]();
+    if !keys_path.is_empty() && !read_keys(in keys_path, inout github_keys, inout message) {
+        return false;
+    }
     let listener = listen_local(port);
     if listener < 0 {
         say(inout message, in "cannot listen on the port");
@@ -155,7 +186,7 @@ fn serves(in directory: Slice[u8], port: u64, confined: bool, inout message: Chu
         banner.extend(in "\n".as_bytes());
     }
     let _ = print(in banner.as_slice());
-    let mut service = new_service(port, sink tools, sink unavailable);
+    let mut service = new_service(port, sink tools, sink unavailable, sink github_keys);
     serve(listener, in directory, inout service);
     true
 }
@@ -235,12 +266,18 @@ pub fn main() -> u64
     } else if same(in command.as_slice(), in COMMAND_SERVE.as_bytes()) {
         let mut port = DEFAULT_PORT;
         let mut confined = true;
+        let mut keys_path = ChunkSeq::new[u8]();
         let mut at: u64 = 2;
         while at < count && port != 0 {
             let option = argument(in args, at);
             if same(in option.as_slice(), in OPTION_UNCONFINED.as_bytes()) {
                 confined = false;
                 at = at +% 1;
+            } else if same(in option.as_slice(), in OPTION_GITHUB_KEYS.as_bytes())
+                && at +% 1 < count
+            {
+                keys_path = argument(in args, at +% 1);
+                at = at +% 2;
             } else if same(in option.as_slice(), in OPTION_PORT.as_bytes()) && at +% 1 < count {
                 let value = argument(in args, at +% 1);
                 port = port_of(in value.as_slice());
@@ -252,7 +289,7 @@ pub fn main() -> u64
         if port == 0 {
             refused_usage(inout message)
         } else {
-            serves(in directory.as_slice(), port, confined, inout message)
+            serves(in directory.as_slice(), port, confined, in keys_path.as_slice(), inout message)
         }
     } else {
         refused_usage(inout message)
