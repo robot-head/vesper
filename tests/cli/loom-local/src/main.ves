@@ -2,14 +2,21 @@
 // (`VESPER`), then run over sample packages. Each publication reads the
 // journal the ones before it wrote. It then serves the registry and publishes
 // and yanks through it. On Linux the compiler runs under `vesper-confine`,
-// built here too and tried on what it must refuse.
+// built here too and tried on what it must refuse. A second server takes GitHub
+// Actions tokens signed with the test key in tests/fixtures/github-oidc. With
+// `VESPER_RUNSC` naming gVisor's `runsc`, `vesper-gvisor` is built and tried
+// too: what it must refuse, a publication under it and a client inside it,
+// which cannot reach the server. A registry on Cloud KMS keys is tried against
+// the stand-in for `gcloud` in tests/fixtures/fake-gcloud.
 use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{
     IoError,
     create_dir,
     create_dir_all_path,
+    is_file_path,
     read_path,
     remove_dir_all,
+    remove_file,
     write_path,
     write_stderr,
 };
@@ -30,6 +37,14 @@ use @vesper-std/process::{
     success,
     unix_seconds,
 };
+use @vesper/github-oidc-fixture::{
+    KEYS,
+    LOOKALIKE_TOKEN,
+    NEIGHBOUR_TOKEN,
+    REPOSITORY as GITHUB_REPOSITORY,
+    TAKEOVER_TOKEN,
+    TOKEN,
+};
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -40,6 +55,13 @@ const WARP_KEYS: Str = "VESPER_WARP_KEYS_DIR";
 // from.
 const TOOL_COMPILER: Str = "VESPER_COMPILER";
 const TOOL_CONFINE: Str = "VESPER_CONFINE";
+// gVisor's `runsc`; the cases that need it are not run without it.
+const RUNSC: Str = "VESPER_RUNSC";
+const GVISOR_PACKAGE: Str = "/packages/vesper-tool-gvisor";
+const ENVIRONMENT_FLAG: Str = "--env";
+const NOT_THERE: Str = "No such file";
+const READ_ONLY: Str = "Read-only file system";
+const NO_SANDBOX: Str = "loom local: gVisor cases not run; set VESPER_RUNSC to run them\n";
 const UNCONFINED_FLAG: Str = "--unconfined";
 const CONFINE_PACKAGE: Str = "/packages/vesper-tool-confine";
 const READ_FLAG: Str = "--read";
@@ -94,12 +116,51 @@ const URL_PREFIX: Str = "http://127.0.0.1:";
 // The server's port: one of these, chosen by the clock.
 const FIRST_PORT: u64 = 20000;
 const PORTS: u64 = 20000;
+const GITHUB_KEYS_FLAG: Str = "--github-keys";
+const KEYS_FILE: Str = "/github-keys.json";
+const GITHUB_VERSION: Str = "1.3.0";
+const GITHUB_PUBLISHED: Str = "published @acme/str 1.3.0";
+const UNAUTHORIZED: Str = "401";
+// The other fixture repositories, the package the lookalike owner is granted
+// and the file the registry keeps each scope's owner in.
+const NEIGHBOUR_REPOSITORY: Str = "other/tools";
+const LOOKALIKE_REPOSITORY: Str = "acm3/tools";
+const LOOKALIKE_PACKAGE: Str = "@acm3/str";
+const SCOPES: Str = "/scopes";
+const SCOPE_HELD: Str = "@acme 4242\n";
+const ID_CHANGED: Str = "another GitHub account of this name";
+const NOT_YOURS: Str = "belongs to another GitHub account";
+const LOOKS_LIKE: Str = "looks like one";
 // How many times to ask a server that has not started listening.
 const START_ATTEMPTS: u64 = 200;
 const DUPLICATE: Str = "already published";
 const INDEX: Str = "/registry/public/index/@acme/str/records.ndjson";
 const FIRST_VERSION: Str = "\"vers\":\"1.0.0\"";
 const SECOND_VERSION: Str = "\"vers\":\"1.1.0\"";
+// The registry on Cloud KMS keys, its ring, and what the stand-in for `gcloud`
+// reads and writes down.
+const FAKE_GCLOUD_PACKAGE: Str = "/tests/fixtures/fake-gcloud";
+// The registry held in memory that has signatures refused part way and grows
+// past what Cloud KMS signs whole.
+const HELD_PACKAGE: Str = "/tests/fixtures/kms-registry";
+const HELD_WORK: Str = "/kms-held";
+const GCLOUD_VARIABLE: Str = "VESPER_GCLOUD";
+const FAKE_LOG_VARIABLE: Str = "VESPER_FAKE_KMS_LOG";
+const FAKE_WRONG_VARIABLE: Str = "VESPER_FAKE_KMS_WRONG";
+const FAKE_WRONG: Str = "/kms.wrong";
+const LOG_KEY: Str = "loom-log";
+const UNUSABLE_KEYS: Str = "the registry's root or daily keys cannot be used";
+const KMS_FLAG: Str = "--kms";
+const KMS_RING: Str = "projects/test/locations/global/keyRings/loom";
+const KMS_REGISTRY: Str = "/kms-registry";
+const KMS_LOG: Str = "/kms.log";
+const KMS_INDEX: Str = "/kms-registry/public/index/@acme/str/records.ndjson";
+const SIGNED_METADATA: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-metadata/cryptoKeyVersions/1";
+const SIGNED_PACKAGE: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-package/cryptoKeyVersions/1";
+const SIGNED_COUNTERSIGN: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-countersign/cryptoKeyVersions/1";
+const SIGNED_LOG: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-log/cryptoKeyVersions/1";
+const NO_SIGNATURE: Str = "a daily key's signature cannot be had";
+const BAD_ARGUMENTS: Str = "bad arguments";
 const FIRST_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n";
 const SECOND_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
 
@@ -464,12 +525,43 @@ fn signs_in(in tool: Slice[u8], in account: Str, inout token: ChunkSeq[u8])
     let _ = token.pop();
 }
 
-// Publishes and yanks through the server at `url`, which is running.
+// A client inside `gvisor`, which may read `work`, with the publisher's token:
+// it finds no server at `url`, which is running outside.
+fn unreachable(
+    in gvisor: Slice[u8],
+    in tool: Slice[u8],
+    in token: Slice[u8],
+    in url: Slice[u8],
+    in package: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = confining(in gvisor, in work);
+    option(inout c, in ENVIRONMENT_FLAG, in ID_TOKEN.as_bytes());
+    env_bytes(inout c, in ID_TOKEN, in token);
+    option(inout c, in END_FLAG, in tool);
+    arg_bytes(inout c, in UPLOAD.as_bytes());
+    arg_bytes(inout c, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in NOT_ANSWERED),
+        in "gVisor: no network",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Publishes and yanks through the server at `url`, which is running. With
+// `gvisor`, first tries to reach it from inside the sandbox.
 fn served_cases(
     in tool: Slice[u8],
     in registry: Slice[u8],
     in url: Slice[u8],
     in package: Slice[u8],
+    in gvisor: Slice[u8],
+    in work: Slice[u8],
     inout all: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut said = ChunkSeq::new[u8]();
@@ -493,6 +585,18 @@ fn served_cases(
         in said.as_slice(),
         inout all,
     );
+    // The server has just answered outside the sandbox.
+    if !gvisor.is_empty() {
+        unreachable(
+            in gvisor,
+            in tool,
+            in publisher.as_slice(),
+            in url,
+            in package,
+            in work,
+            inout all,
+        );
+    }
 
     let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
     arg_bytes(inout c, in package);
@@ -556,29 +660,156 @@ fn served_cases(
     );
 }
 
-// Grants the publisher the package, serves the registry and runs the cases
-// against it.
-fn serving(
+// Grants `account` the package `name`.
+fn grants(
     in tool: Slice[u8],
-    in compiler: Slice[u8],
-    in confine: Slice[u8],
     in registry: Slice[u8],
-    in work: Slice[u8],
+    in account: Str,
+    in name: Str,
     inout all: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut said = ChunkSeq::new[u8]();
     let mut c = command_path(in tool);
     arg_bytes(inout c, in GRANT.as_bytes());
     arg_bytes(inout c, in registry);
-    arg_bytes(inout c, in PUBLISHER.as_bytes());
+    arg_bytes(inout c, in account.as_bytes());
+    arg_bytes(inout c, in name.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "a grant", in said.as_slice(), inout all);
+}
+
+// A yank of `name` with `token`, which the server must refuse with `why`.
+fn refuses_yank(
+    in tool: Slice[u8],
+    in url: Slice[u8],
+    in token: Str,
+    in name: Str,
+    in why: Str,
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = client(in tool, in token.as_bytes(), in YANK, in url);
+    arg_bytes(inout c, in name.as_bytes());
+    arg_bytes(inout c, in GITHUB_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status)
+            && holds(in said.as_slice(), in FORBIDDEN)
+            && holds(in said.as_slice(), in why),
+        in why,
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Uploads to a server that takes GitHub's tokens: the repository's workflow
+// publishes, and the test provider's token is refused. A grant alone does not
+// let another account into the scope.
+fn github_cases(
+    in tool: Slice[u8],
+    in registry: Slice[u8],
+    in url: Slice[u8],
+    in package: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut publisher = ChunkSeq::new[u8]();
+    signs_in(in tool, in PUBLISHER, inout publisher);
+
+    // The first request waits for the server to listen.
+    for _attempt in 0..START_ATTEMPTS {
+        let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
+        arg_bytes(inout c, in package);
+        let _ = finish(sink c, inout said);
+        if !holds(in said.as_slice(), in NOT_ANSWERED) {
+            break;
+        }
+    }
+    expect(
+        holds(in said.as_slice(), in UNAUTHORIZED),
+        in "GitHub: the test provider's token",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = client(in tool, in TOKEN.as_bytes(), in UPLOAD, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in GITHUB_PUBLISHED),
+        in "GitHub: a workflow's upload",
+        in said.as_slice(),
+        inout all,
+    );
+    let file = under(in registry, in SCOPES);
+    let held = read_path(in file.as_slice());
+    expect(
+        holds(in held.as_slice(), in SCOPE_HELD),
+        in "GitHub: the scope's owner is kept",
+        in held.as_slice(),
+        inout all,
+    );
+
+    grants(in tool, in registry, in NEIGHBOUR_REPOSITORY, in PACKAGE_NAME, inout all);
+    grants(in tool, in registry, in LOOKALIKE_REPOSITORY, in LOOKALIKE_PACKAGE, inout all);
+    refuses_yank(in tool, in url, in TAKEOVER_TOKEN, in PACKAGE_NAME, in ID_CHANGED, inout all);
+    refuses_yank(in tool, in url, in NEIGHBOUR_TOKEN, in PACKAGE_NAME, in NOT_YOURS, inout all);
+    refuses_yank(
+        in tool,
+        in url,
+        in LOOKALIKE_TOKEN,
+        in LOOKALIKE_PACKAGE,
+        in LOOKS_LIKE,
+        inout all,
+    );
+
+    let mut c = client(in tool, in TOKEN.as_bytes(), in YANK, in url);
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    arg_bytes(inout c, in GITHUB_VERSION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(success(status), in "GitHub: the owner's yank", in said.as_slice(), inout all);
+}
+
+// Grants an account the package, serves the registry and runs the cases
+// against it. With `keys`, the path of GitHub's key set, the server takes
+// GitHub's tokens and the account is the workflow's repository.
+fn serving(
+    in tool: Slice[u8],
+    in compiler: Slice[u8],
+    in confine: Slice[u8],
+    in registry: Slice[u8],
+    in work: Slice[u8],
+    in keys: Slice[u8],
+    in gvisor: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let github = !keys.is_empty();
+    let mut c = command_path(in tool);
+    arg_bytes(inout c, in GRANT.as_bytes());
+    arg_bytes(inout c, in registry);
+    if github {
+        arg_bytes(inout c, in GITHUB_REPOSITORY.as_bytes());
+    } else {
+        arg_bytes(inout c, in PUBLISHER.as_bytes());
+    }
     arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
     let status = finish(sink c, inout said);
     expect(success(status), in "a grant", in said.as_slice(), inout all);
 
-    let package = under(in work, in "/third");
-    write_package(in package.as_slice(), in THIRD_VERSION, in SECOND_SOURCE);
+    let package = under(in work, in "/served");
+    let mut first_port = FIRST_PORT;
+    if github {
+        write_package(in package.as_slice(), in GITHUB_VERSION, in SECOND_SOURCE);
+        // A range of its own, away from the server just stopped.
+        first_port = FIRST_PORT +% PORTS;
+    } else {
+        write_package(in package.as_slice(), in THIRD_VERSION, in SECOND_SOURCE);
+    }
     let time = unix_seconds().unwrap_or(0);
-    let port = decimal(FIRST_PORT +% time % PORTS);
+    let port = decimal(first_port +% time % PORTS);
     let mut server = command_path(in tool);
     env_bytes(inout server, in TOOL_COMPILER, in compiler);
     env_bytes(inout server, in TOOL_CONFINE, in confine);
@@ -588,6 +819,10 @@ fn serving(
     arg_bytes(inout server, in port.as_slice());
     if confine.is_empty() {
         arg_bytes(inout server, in UNCONFINED_FLAG.as_bytes());
+    }
+    if github {
+        arg_bytes(inout server, in GITHUB_KEYS_FLAG.as_bytes());
+        arg_bytes(inout server, in keys);
     }
     stdio(inout server, stdout_stream(), null());
     stdio(inout server, stderr_stream(), null());
@@ -599,13 +834,25 @@ fn serving(
             let mut child = started;
             // A failure must not leave the server running.
             let ran = handle Fail[IoError] in {
-                served_cases(
-                    in tool,
-                    in registry,
-                    in url.as_slice(),
-                    in package.as_slice(),
-                    inout all,
-                );
+                if github {
+                    github_cases(
+                        in tool,
+                        in registry,
+                        in url.as_slice(),
+                        in package.as_slice(),
+                        inout all,
+                    );
+                } else {
+                    served_cases(
+                        in tool,
+                        in registry,
+                        in url.as_slice(),
+                        in package.as_slice(),
+                        in gvisor,
+                        in work,
+                        inout all,
+                    );
+                }
                 true
             } with {
                 return v => v,
@@ -620,12 +867,297 @@ fn serving(
     }
 }
 
+// Tries `gvisor` on what it must allow and refuse, then publishes `package`
+// into a new registry with the compiler under it.
+fn sandboxed(
+    in gvisor: Slice[u8],
+    in tool: Slice[u8],
+    in compiler: Slice[u8],
+    in package: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let open = under(in work, in "/open-to-gvisor");
+    create_dir_all_path(in open.as_slice());
+    let note = under(in open.as_slice(), in "/note");
+    write_path(in note.as_slice(), in "readable".as_bytes());
+    let secret = under(in work, in "/kept-from-gvisor");
+    write_path(in secret.as_slice(), in SECRET.as_bytes());
+    let made = under(in open.as_slice(), in "/made");
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in note.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in "readable"),
+        in "gVisor: a file it may read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in secret.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in NOT_THERE),
+        in "gVisor: a file it was not given",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in made.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in READ_ONLY),
+        in "gVisor: writing where it may only read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in WRITE_FLAG, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in made.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && is_file_path(in made.as_slice()),
+        in "gVisor: writing where it may",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/usr/bin/env".as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && !holds(in said.as_slice(), in SECRET),
+        in "gVisor: no environment",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in note.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        status.exited && status.code == NOT_RUN,
+        in "gVisor: a program that cannot be run",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // A grant to write holds where the same place is also given to read.
+    let shared = under(in open.as_slice(), in "/shared");
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in WRITE_FLAG, in open.as_slice());
+    option(inout c, in READ_FLAG, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in shared.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && is_file_path(in shared.as_slice()),
+        in "gVisor: writing where it may also read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let around = under(in open.as_slice(), in "/../open-to-gvisor/./note");
+    let mut c = confining(in gvisor, in around.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in around.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in "readable"),
+        in "gVisor: a path with . and .. in it",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // The sandbox's own directory, made under the temporary one it is given.
+    let mut c = confining(in gvisor, in open.as_slice());
+    env_bytes(inout c, in TEMPORARY, in open.as_slice());
+    option(inout c, in END_FLAG, in "/usr/bin/find".as_bytes());
+    arg_bytes(inout c, in open.as_slice());
+    arg_bytes(inout c, in "-name".as_bytes());
+    arg_bytes(inout c, in "vesper-gvisor-*".as_bytes());
+    arg_bytes(inout c, in "-perm".as_bytes());
+    arg_bytes(inout c, in "700".as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in "/vesper-gvisor-"),
+        in "gVisor: its own directory is private",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let registry = under(in work, in "/sandboxed");
+    let made_registry = run(
+        in tool,
+        in compiler,
+        in gvisor,
+        in INIT.as_bytes(),
+        in registry.as_slice(),
+        in "".as_bytes(),
+        inout said,
+    );
+    expect(made_registry, in "gVisor: init", in said.as_slice(), inout all);
+    let published = run(
+        in tool,
+        in compiler,
+        in gvisor,
+        in PUBLISH.as_bytes(),
+        in registry.as_slice(),
+        in package,
+        inout said,
+    );
+    expect(published, in "gVisor: a publication", in said.as_slice(), inout all);
+}
+
+fn line_count(in data: Slice[u8]) -> u64 {
+    let mut lines: u64 = 0;
+    for i in 0..data.len() {
+        if data.try_get(i) == Option::Some(LINE_FEED) {
+            lines = lines +% 1;
+        }
+    }
+    lines
+}
+
+// Where the registry on Cloud KMS keys is, and what runs it.
+struct Kms {
+    tool: ChunkSeq[u8],
+    compiler: ChunkSeq[u8],
+    confine: ChunkSeq[u8],
+    gcloud: ChunkSeq[u8],
+    registry: ChunkSeq[u8],
+    log: ChunkSeq[u8],
+    // While the file here is there, the stand-in signs with the wrong key.
+    wrong: ChunkSeq[u8],
+}
+
+// The registry's tool with the stand-in for `gcloud` in its environment, about
+// to run `command` on the registry.
+fn kms_command(in kms: Kms, in command: Str) -> ProcCommand {
+    let mut c = command_path(in kms.tool.as_slice());
+    arg_bytes(inout c, in command.as_bytes());
+    arg_bytes(inout c, in kms.registry.as_slice());
+    env_bytes(inout c, in TOOL_COMPILER, in kms.compiler.as_slice());
+    env_bytes(inout c, in TOOL_CONFINE, in kms.confine.as_slice());
+    env_bytes(inout c, in GCLOUD_VARIABLE, in kms.gcloud.as_slice());
+    env_bytes(inout c, in FAKE_LOG_VARIABLE, in kms.log.as_slice());
+    env_bytes(inout c, in FAKE_WRONG_VARIABLE, in kms.wrong.as_slice());
+    c
+}
+
+// Publishes `package` into the registry on Cloud KMS keys.
+fn kms_publishes(in kms: Kms, in package: Slice[u8], inout said: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = kms_command(in kms, in PUBLISH);
+    arg_bytes(inout c, in package);
+    if kms.confine.is_empty() {
+        arg_bytes(inout c, in UNCONFINED_FLAG.as_bytes());
+    }
+    success(finish(sink c, inout said))
+}
+
+// A registry whose daily keys are in a Cloud KMS key ring: every daily key is
+// asked to sign, a replay asks nothing again, and a wrong signature publishes
+// nothing and is not kept.
+fn kms_cases(
+    in kms: Kms,
+    in index: Slice[u8],
+    in first: Slice[u8],
+    in second: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = kms_command(in kms, in INIT);
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    let refused = !success(finish(sink c, inout said));
+    expect(
+        refused && holds(in said.as_slice(), in BAD_ARGUMENTS),
+        in "KMS: a ring that is not named as one",
+        in said.as_slice(),
+        inout all,
+    );
+    write_path(in kms.wrong.as_slice(), in LOG_KEY.as_bytes());
+    let mut c = kms_command(in kms, in INIT);
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    arg_bytes(inout c, in KMS_RING.as_bytes());
+    let unsigned = !success(finish(sink c, inout said));
+    expect(
+        unsigned && holds(in said.as_slice(), in UNUSABLE_KEYS),
+        in "KMS: an init whose checkpoint cannot be signed",
+        in said.as_slice(),
+        inout all,
+    );
+    if let Option::Some(marker) = String::from_utf8(in kms.wrong.as_slice()) {
+        remove_file(in marker.as_str());
+    }
+    let mut c = kms_command(in kms, in INIT);
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    arg_bytes(inout c, in KMS_RING.as_bytes());
+    let made = success(finish(sink c, inout said));
+    expect(made, in "KMS: init", in said.as_slice(), inout all);
+    if !made {
+        return;
+    }
+    let published = kms_publishes(in kms, in first, inout said);
+    expect(published, in "KMS: a release", in said.as_slice(), inout all);
+    let asked = read_path(in kms.log.as_slice());
+    expect(
+        holds(in asked.as_slice(), in SIGNED_METADATA)
+            && holds(in asked.as_slice(), in SIGNED_PACKAGE)
+            && holds(in asked.as_slice(), in SIGNED_COUNTERSIGN)
+            && holds(in asked.as_slice(), in SIGNED_LOG),
+        in "KMS: each daily key signs",
+        in asked.as_slice(),
+        inout all,
+    );
+    let again = kms_publishes(in kms, in first, inout said);
+    let after = read_path(in kms.log.as_slice());
+    expect(
+        !again && holds(in said.as_slice(), in DUPLICATE) && after.len() == asked.len(),
+        in "KMS: a replay asks for no signature again",
+        in after.as_slice(),
+        inout all,
+    );
+    write_path(in kms.wrong.as_slice(), in "".as_bytes());
+    let wrong = kms_publishes(in kms, in second, inout said);
+    if let Option::Some(marker) = String::from_utf8(in kms.wrong.as_slice()) {
+        remove_file(in marker.as_str());
+    }
+    let records = read_path(in index);
+    expect(
+        !wrong
+            && holds(in said.as_slice(), in NO_SIGNATURE)
+            && line_count(in records.as_slice()) == 1,
+        in "KMS: a wrong signature publishes nothing",
+        in said.as_slice(),
+        inout all,
+    );
+    let next = kms_publishes(in kms, in second, inout said);
+    let records = read_path(in index);
+    expect(
+        next && line_count(in records.as_slice()) == 2,
+        in "KMS: the release after a wrong signature",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
 fn cases(
     in compiler: Slice[u8],
     in repository: Slice[u8],
     in libraries: Libraries,
     in work: Slice[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut all = true;
     let mut said = ChunkSeq::new[u8]();
     let tool = under(in work, in "/loom-local");
@@ -658,6 +1190,60 @@ fn cases(
             return false;
         }
     }
+    // `vesper-gvisor` is tried where there is a `runsc` to run it.
+    let mut gvisor = ChunkSeq::new[u8]();
+    let runsc = setting(in RUNSC);
+    if runsc.is_empty() {
+        write_stderr(in NO_SANDBOX.as_bytes());
+    } else {
+        gvisor = under(in work, in "/vesper-gvisor");
+        let built = builds(
+            in compiler,
+            in repository,
+            in GVISOR_PACKAGE,
+            in libraries,
+            in gvisor.as_slice(),
+            inout said,
+        );
+        expect(built, in "the gVisor program builds", in said.as_slice(), inout all);
+        if !built {
+            return false;
+        }
+    }
+    let fake = under(in work, in "/fake-gcloud");
+    let built = builds(
+        in compiler,
+        in repository,
+        in FAKE_GCLOUD_PACKAGE,
+        in libraries,
+        in fake.as_slice(),
+        inout said,
+    );
+    expect(built, in "the stand-in for gcloud builds", in said.as_slice(), inout all);
+    if !built {
+        return false;
+    }
+    let held = under(in work, in "/kms-held-program");
+    let built = builds(
+        in compiler,
+        in repository,
+        in HELD_PACKAGE,
+        in libraries,
+        in held.as_slice(),
+        inout said,
+    );
+    expect(built, in "the registry held in memory builds", in said.as_slice(), inout all);
+    if !built {
+        return false;
+    }
+    let mut c = command_path(in held.as_slice());
+    let held_work = under(in work, in HELD_WORK);
+    arg_bytes(inout c, in held_work.as_slice());
+    let marker = under(in work, in FAKE_WRONG);
+    env_bytes(inout c, in GCLOUD_VARIABLE, in fake.as_slice());
+    env_bytes(inout c, in FAKE_WRONG_VARIABLE, in marker.as_slice());
+    let kept = success(finish(sink c, inout said));
+    expect(kept, in "KMS: a registry held in memory", in said.as_slice(), inout all);
     let first = under(in work, in "/first");
     write_package(in first.as_slice(), in "1.0.0", in FIRST_SOURCE);
     let second = under(in work, in "/second");
@@ -748,14 +1334,55 @@ fn cases(
         in records.as_slice(),
         inout all,
     );
+    let kms = Kms {
+        tool: under(in tool.as_slice(), in ""),
+        compiler: under(in compiler, in ""),
+        confine: under(in confine.as_slice(), in ""),
+        gcloud: fake,
+        registry: under(in work, in KMS_REGISTRY),
+        log: under(in work, in KMS_LOG),
+        wrong: under(in work, in FAKE_WRONG),
+    };
+    let kms_index = under(in work, in KMS_INDEX);
+    kms_cases(
+        in kms,
+        in kms_index.as_slice(),
+        in first.as_slice(),
+        in second.as_slice(),
+        inout all,
+    );
     serving(
         in tool.as_slice(),
         in compiler,
         in confine.as_slice(),
         in registry.as_slice(),
         in work,
+        in "".as_bytes(),
+        in gvisor.as_slice(),
         inout all,
     );
+    let keys = under(in work, in KEYS_FILE);
+    write_path(in keys.as_slice(), in KEYS.as_bytes());
+    serving(
+        in tool.as_slice(),
+        in compiler,
+        in confine.as_slice(),
+        in registry.as_slice(),
+        in work,
+        in keys.as_slice(),
+        in "".as_bytes(),
+        inout all,
+    );
+    if !gvisor.is_empty() {
+        sandboxed(
+            in gvisor.as_slice(),
+            in tool.as_slice(),
+            in compiler,
+            in first.as_slice(),
+            in work,
+            inout all,
+        );
+    }
     if !confine.is_empty() {
         confinement(
             in confine.as_slice(),

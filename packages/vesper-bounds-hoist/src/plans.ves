@@ -45,7 +45,16 @@ use self::graph::{
     outside_preds,
     successors,
 };
-use self::rules::{all_blocks, escapes, invariant_local, opaque, single_binding, stable_place};
+use self::rules::{
+    all_blocks,
+    escapes,
+    invariant_local,
+    is_single_binding,
+    opaque,
+    single_binding,
+    single_binding_table,
+    stable_place,
+};
 use self::text::{Keys, keys_new, put, put_blocks, put_bool, put_i128, put_u128, put_u64};
 
 const MAX_DEPTH: u64 = 6;
@@ -279,6 +288,14 @@ pub struct Order {
 
 pub fn order_list(inout work.{bytes, ids, words}: WorkVectors, in f: Fun) -> Order {
     let g = graph(in f, in no_cut());
+    order_list_with_graph(inout work, in f, in g)
+}
+
+pub fn order_list_with_graph(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+) -> Order {
     let n = f.nblocks();
     let mut r#out = Order {
         hs: ChunkSeq::new[u32](),
@@ -1136,6 +1153,7 @@ fn countdown_step(
     inout work.{ids}: WorkVectors,
     in f: Fun,
     in g: Graph,
+    in sb: ChunkSeq[u8],
     inout c: Counted,
     h: u32,
     slot: u32,
@@ -1149,6 +1167,7 @@ fn countdown_step(
     let result = countdown_step_with_buffers(
         in f,
         in g,
+        in sb,
         inout c,
         h,
         slot,
@@ -1168,6 +1187,7 @@ fn countdown_step(
 fn countdown_step_with_buffers(
     in f: Fun,
     in g: Graph,
+    in sb: ChunkSeq[u8],
     inout c: Counted,
     h: u32,
     slot: u32,
@@ -1235,7 +1255,7 @@ fn countdown_step_with_buffers(
             read_at = Option::Some(dx -% 1);
             break;
         }
-        if !single_binding(in f, root) {
+        if !is_single_binding(in sb, root) {
             return false;
         }
         let mut found = false;
@@ -1312,6 +1332,15 @@ fn countdown_step_with_buffers(
 
 // `counted_plan` for the step's header.
 pub fn counted_plan(inout work.{bytes, ids, words}: WorkVectors, in f: Fun) -> CountedPlan {
+    let g = graph(in f, in no_cut());
+    counted_plan_with_graph(inout work, in f, in g)
+}
+
+pub fn counted_plan_with_graph(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+) -> CountedPlan {
     let mut latches = take_vector[u32](inout work.ids);
     let mut locals = take_vector[u32](inout work.ids);
     let mut kplace = take_vector[u32](inout work.ids);
@@ -1325,6 +1354,7 @@ pub fn counted_plan(inout work.{bytes, ids, words}: WorkVectors, in f: Fun) -> C
     let result = counted_plan_with_buffers(
         inout work,
         in f,
+        in g,
         inout latches,
         inout locals,
         inout kplace,
@@ -1350,8 +1380,9 @@ pub fn counted_plan(inout work.{bytes, ids, words}: WorkVectors, in f: Fun) -> C
 }
 
 fn counted_plan_with_buffers(
-    inout work.{ids}: WorkVectors,
+    inout work.{bytes, ids}: WorkVectors,
     in f: Fun,
+    in g: Graph,
     inout latches: ChunkSeq[u32],
     inout locals: ChunkSeq[u32],
     inout kplace: ChunkSeq[u32],
@@ -1368,7 +1399,6 @@ fn counted_plan_with_buffers(
     if !head.ok {
         return no_plan(head);
     }
-    let g = graph(in f, in no_cut());
     if g.npreds(w(h)) == 0 {
         return no_plan(head);
     }
@@ -1486,9 +1516,10 @@ fn counted_plan_with_buffers(
     }
     // A count-down loop's index values: the decremented value and the reads
     // of the slot after the decrement.
+    let sb = single_binding_table(in f);
     if head.down
         && (nwrites != 1
-            || !countdown_step(inout work, in f, in g, inout c, h, head.index, wb, wx, wv))
+            || !countdown_step(inout work, in f, in g, in sb, inout c, h, head.index, wb, wx, wv))
     {
         return no_plan(head);
     }
@@ -1498,7 +1529,7 @@ fn counted_plan_with_buffers(
             let i = f.inst(add(w(k.i0), j));
             if i.op == OP_BIND && i.bind != 0 && has(in c.induction, i.a) {
                 let name = i.bind -% 1;
-                if single_binding(in f, name) {
+                if is_single_binding(in sb, name) {
                     let new = insert(inout locals, name);
                 }
             }
@@ -1525,7 +1556,7 @@ fn counted_plan_with_buffers(
             let i = f.inst(add(w(k.i0), j));
             if i.op == OP_BIND && i.bind != 0 {
                 let name = i.bind -% 1;
-                if !has(in locals, name) && f.is_u64(i.a) && single_binding(in f, name) {
+                if !has(in locals, name) && f.is_u64(i.a) && is_single_binding(in sb, name) {
                     set_grow(inout c.bound_locals, w(name), inc(w(i.a)));
                 }
             }
@@ -1674,7 +1705,7 @@ fn counted_plan_with_buffers(
 // `loop_entry`: the preheader of loop `blocks` when it can be versioned,
 // none otherwise.
 fn loop_entry(
-    inout work.{ids}: WorkVectors,
+    inout work.{bytes}: WorkVectors,
     in f: Fun,
     in g: Graph,
     h: u32,
@@ -1740,7 +1771,7 @@ fn no_loop() -> LoopPlan {
 
 // `loop_candidate`: what to guard in loop `blocks` headed by `h`.
 fn loop_candidate(
-    inout work.{ids}: WorkVectors,
+    inout work.{bytes}: WorkVectors,
     in f: Fun,
     inout fa: Facts,
     in g: Graph,
@@ -1917,23 +1948,33 @@ fn put_loop(in f: Fun, in lp: LoopPlan, inout o: ChunkSeq[u8]) {
 // `next_loop`: the next untried loop with something to guard; adds the
 // headers it tries to `tried`.
 pub fn next_loop(
-    inout work.{ids, words}: WorkVectors,
+    inout work.{bytes, ids, words}: WorkVectors,
     in f: Fun,
     inout tried: ChunkSeq[u32],
 ) -> LoopPlan {
+    let g = graph(in f, in no_cut());
+    next_loop_with_graph(inout work, in f, in g, inout tried)
+}
+
+pub fn next_loop_with_graph(
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+    inout tried: ChunkSeq[u32],
+) -> LoopPlan {
     let mut keys = take_vector[u64](inout work.words);
-    let result = next_loop_with_buffers(inout work, in f, inout tried, inout keys);
+    let result = next_loop_with_buffers(inout work, in f, in g, inout tried, inout keys);
     return_vector[u64](inout work.words, sink keys);
     result
 }
 
 fn next_loop_with_buffers(
-    inout work.{ids}: WorkVectors,
+    inout work.{bytes, ids}: WorkVectors,
     in f: Fun,
+    in g: Graph,
     inout tried: ChunkSeq[u32],
     inout keys: ChunkSeq[u64],
 ) -> LoopPlan {
-    let g = graph(in f, in no_cut());
     // (loop size, header) of the untried non-counted loops.
     for j in 0..g.order.len() {
         let h = u32_at(in g.order, j);
@@ -2037,9 +2078,18 @@ impl ElementAccess {
 // checked access of the same stable place dominates at the same index (or,
 // for constant indices, at a larger or equal one).
 pub fn dominated_list(inout work.{words}: WorkVectors, in f: Fun) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let g = graph(in f, in no_cut());
+    dominated_list_with_graph(inout work, in f, in g)
+}
+
+pub fn dominated_list_with_graph(
+    inout work.{words}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let all = all_blocks(in f);
+    let sb = single_binding_table(in f);
     // value -> 1 + global index of its last definition
     let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // name -> 1 + the value its last whole-value binding binds
@@ -2113,7 +2163,7 @@ pub fn dominated_list(inout work.{words}: WorkVectors, in f: Fun) -> ChunkSeq[u6
                 if di.op == OP_READ && f.depth(di.place) == 1 {
                     let root = f.root_of(di.place);
                     let bv = u64_at(in bound, w(root));
-                    if bv != 0 && single_binding(in f, root) {
+                    if bv != 0 && is_single_binding(in sb, root) {
                         v = n32(bv -% 1);
                         continue;
                     }

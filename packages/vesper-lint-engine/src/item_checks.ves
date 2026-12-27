@@ -1,0 +1,638 @@
+// The checks of L0633 and L0615 about declarations: the names they give and
+// the types they write.
+use @vesper/ast::{AdtNode, Ast, EX_BLOCK, ExprNode, FnNode, GenericNode, ImplNode, ItemNode};
+use @vesper/ast::{
+    ParamNode,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    VariantNode,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    stmt_at,
+    type_at,
+};
+use @vesper/ast::generators::{PAT_BIND, STMT_LET};
+use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_l_brace, k_r_brace};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::{CheckedRule, ContainerMathCheck, RestrictionCheck, check_id};
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::check_syntax::item_start;
+use self::idioms::{IdiomFinding, add_finding, token_at, token_kind, tokens_start};
+use self::pedantic_items::declarations;
+use self::pedantic_util::NO_FUNCTION;
+
+const ITEM_IMPL: u8 = 4;
+const MIN_ACRONYM_LENGTH: u64 = 2;
+const MIN_SHARED_VARIANTS: u64 = 3;
+// Type nodes in one written type.
+const MAX_TYPE_NODES: u64 = 8;
+const MAX_TYPE_DEPTH: u64 = 32;
+const MAX_NESTING: u64 = 6;
+const RESULT_ARGUMENTS: u64 = 2;
+const UNDERSCORE: u8 = 95;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const CASE_STEP: u8 = 32;
+
+// A method of an inherent `impl` and the block's type.
+copy struct Member {
+    owner: u32,
+    block: u64,
+    method: FnNode,
+}
+
+pub fn item_checks(in ast: Ast, in bytes: Slice[u8], inout r#out: ChunkSeq[IdiomFinding]) {
+    let adts = declarations(in ast, in bytes);
+    for adt in adts.as_slice() {
+        adt_checks(in ast, adt, inout r#out);
+    }
+    impl_checks(in ast, in bytes, inout r#out);
+}
+
+fn base_name(in ast: Ast, symbol: u32) -> ChunkSeq[u8] {
+    let text = lint_name_bytes(in ast, symbol);
+    let mut name = ChunkSeq::new[u8]();
+    for i in item_start(in text.as_slice())..text.len() {
+        name.push(text.try_get(i).unwrap_or(0));
+    }
+    name
+}
+
+fn is(in name: ChunkSeq[u8], in text: Str) -> bool {
+    name.as_slice().eq(in text.as_bytes())
+}
+
+fn upper(b: u8) -> bool {
+    b >= UPPER_A && b <= UPPER_Z
+}
+
+fn lower(b: u8) -> bool {
+    b >= LOWER_A && b <= LOWER_Z
+}
+
+fn digit(b: u8) -> bool {
+    b >= DIGIT_0 && b <= DIGIT_9
+}
+
+fn at_byte(in name: Slice[u8], i: u64) -> u8 {
+    name.try_get(i).unwrap_or(0)
+}
+
+// A name of two or more letters, all capitals.
+fn acronym(in name: ChunkSeq[u8]) -> bool {
+    let mut letters: u64 = 0;
+    for i in 0..name.len() {
+        let b = at_byte(in name.as_slice(), i);
+        if upper(b) {
+            letters = letters +% 1;
+        } else if !digit(b) {
+            return false;
+        }
+    }
+    letters >= MIN_ACRONYM_LENGTH
+}
+
+fn restriction(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, start: u64, end: u64) {
+    add_finding(inout r#out, check_id(CheckedRule::Restriction, slot), fi, start, end, 0);
+}
+
+fn container(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, start: u64, end: u64) {
+    add_finding(inout r#out, check_id(CheckedRule::ContainerMath, slot), fi, start, end, 0);
+}
+
+// A name that the language or its prelude gives a type.
+fn builtin_type(in name: ChunkSeq[u8]) -> bool {
+    is(in name, in "Str")
+        || is(in name, in "String")
+        || is(in name, in "Slice")
+        || is(in name, in "ChunkSeq")
+        || is(in name, in "Vec")
+        || is(in name, in "Box")
+        || is(in name, in "Option")
+        || is(in name, in "Result")
+}
+
+fn generic_name(in ast: Ast, list: u32, i: u64) -> u32 {
+    match ast.generics.get(idx_from_raw[GenericNode](list_at(in ast, list, i))) {
+        Option::Some(generic) => generic.name,
+        Option::None => none(),
+    }
+}
+
+fn variant_name(in ast: Ast, adt: AdtNode, i: u64) -> ChunkSeq[u8] {
+    match ast.variants.get(idx_from_raw[VariantNode](list_at(in ast, adt.variants, i))) {
+        Option::Some(variant) => base_name(in ast, variant.name),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// Where the first capitalised word of a name ends.
+fn first_word(in name: ChunkSeq[u8]) -> u64 {
+    for i in 1..name.len() {
+        if upper(at_byte(in name.as_slice(), i)) {
+            return i;
+        }
+    }
+    name.len()
+}
+
+fn last_word(in name: ChunkSeq[u8]) -> u64 {
+    let mut start: u64 = 0;
+    for i in 1..name.len() {
+        if upper(at_byte(in name.as_slice(), i)) {
+            start = i;
+        }
+    }
+    start
+}
+
+// Whether every variant starts, or every one ends, with the first one's word.
+fn repeated_word(in ast: Ast, adt: AdtNode, leading: bool) -> bool {
+    let head = variant_name(in ast, adt, 0);
+    let (from, to) = if leading {
+        (0, first_word(in head))
+    } else {
+        (last_word(in head), head.len())
+    };
+    if to -% from < MIN_ACRONYM_LENGTH || to -% from == head.len() {
+        return false;
+    }
+    let word = head.as_slice()[from..to];
+    for i in 1..list_len(in ast, adt.variants) {
+        let name = variant_name(in ast, adt, i);
+        let n = word.len();
+        if name.len() <= n {
+            return false;
+        }
+        let at = if leading { 0 } else { name.len() -% n };
+        if !name.as_slice()[at..(at +% n)].eq(in word)
+            || (leading && !upper(at_byte(in name.as_slice(), n)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn adt_checks(in ast: Ast, adt: AdtNode, inout r#out: ChunkSeq[IdiomFinding]) {
+    let start = widen_u64(adt.start);
+    let end = widen_u64(adt.end);
+    let name = base_name(in ast, adt.name);
+    let mut shouted = acronym(in name);
+    let variants = list_len(in ast, adt.variants);
+    if adt.is_enum {
+        for i in 0..variants {
+            shouted = shouted || acronym(in variant_name(in ast, adt, i));
+        }
+        if variants >= MIN_SHARED_VARIANTS
+            && (repeated_word(in ast, adt, true) || repeated_word(in ast, adt, false))
+        {
+            let slot = RestrictionCheck::EnumVariantNames;
+            restriction(inout r#out, slot, NO_FUNCTION, start, end);
+        }
+    }
+    if shouted {
+        let slot = RestrictionCheck::UpperCaseAcronyms;
+        restriction(inout r#out, slot, NO_FUNCTION, start, end);
+    }
+    for i in 0..list_len(in ast, adt.generics) {
+        if builtin_type(in base_name(in ast, generic_name(in ast, adt.generics, i))) {
+            let slot = RestrictionCheck::BuiltinTypeShadow;
+            restriction(inout r#out, slot, NO_FUNCTION, start, end);
+        }
+    }
+    for i in 0..variants {
+        let id = idx_from_raw[VariantNode](list_at(in ast, adt.variants, i));
+        if let Option::Some(variant) = ast.variants.get(id) {
+            for j in 0..list_len(in ast, variant.fields) {
+                let field = idx_from_raw[@vesper/ast::FieldNode](list_at(
+                    in ast,
+                    variant.fields,
+                    j,
+                ));
+                if let Option::Some(f) = ast.fields.get(field) {
+                    type_checks(in ast, f.ty, NO_FUNCTION, start, end, inout r#out);
+                }
+            }
+        }
+    }
+}
+
+// The name of a written type, without its path.
+fn type_name(in ast: Ast, ty: u32) -> ChunkSeq[u8] {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_NAMED {
+        base_name(in ast, node.a)
+    } else {
+        ChunkSeq::new[u8]()
+    }
+}
+
+fn argument_type(in ast: Ast, ty: u32, i: u64) -> u32 {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_NAMED && i < list_len(in ast, node.b) {
+        list_at(in ast, node.b, i)
+    } else {
+        none()
+    }
+}
+
+fn collection(in name: ChunkSeq[u8]) -> bool {
+    is(in name, in "Vec")
+        || is(in name, in "ChunkSeq")
+        || is(in name, in "String")
+        || is(in name, in "BTreeMap")
+}
+
+// The number of named and tuple types written in `ty`.
+fn type_nodes(in ast: Ast, ty: u32, depth: u64) -> u64 {
+    if ty == none() || depth == MAX_TYPE_DEPTH {
+        return 0;
+    }
+    let node = type_at(in ast, ty);
+    let list = if node.kind == TYPE_NAMED {
+        node.b
+    } else if node.kind == TYPE_TUPLE {
+        node.a
+    } else {
+        return 1;
+    };
+    let mut total: u64 = 1;
+    for i in 0..list_len(in ast, list) {
+        total = total +% type_nodes(in ast, list_at(in ast, list, i), depth +% 1);
+    }
+    total
+}
+
+fn type_checks(
+    in ast: Ast,
+    ty: u32,
+    fi: u64,
+    start: u64,
+    end: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if ty == none() {
+        return;
+    }
+    let outer = type_name(in ast, ty);
+    let inner = type_name(in ast, argument_type(in ast, ty, 0));
+    if is(in outer, in "Box") && collection(in inner) {
+        container(inout r#out, ContainerMathCheck::BoxCollection, fi, start, end);
+    } else if is(in outer, in "Box") && is(in inner, in "Box") {
+        container(inout r#out, ContainerMathCheck::RedundantAllocation, fi, start, end);
+    } else if (is(in outer, in "Vec") || is(in outer, in "ChunkSeq")) && is(in inner, in "Box") {
+        container(inout r#out, ContainerMathCheck::VecBox, fi, start, end);
+    }
+    if type_nodes(in ast, ty, 0) > MAX_TYPE_NODES {
+        restriction(inout r#out, RestrictionCheck::TypeComplexity, fi, start, end);
+    }
+}
+
+fn item_at(in ast: Ast, i: u64) -> ItemNode {
+    ast.items.get_or(
+        idx_from_raw[ItemNode](ast.m_items.try_get(i).unwrap_or(none())),
+        ItemNode { kind: 0, node: none() },
+    )
+}
+
+// The methods of every inherent `impl` that this text writes.
+fn members(in ast: Ast, in bytes: Slice[u8]) -> ChunkSeq[Member] {
+    let mut found = ChunkSeq::new[Member]();
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](item.node)) else {
+            continue;
+        };
+        let target = type_at(in ast, block.ty);
+        if target.kind != TYPE_NAMED {
+            continue;
+        }
+        for j in 0..list_len(in ast, block.methods) {
+            let id = idx_from_raw[FnNode](list_at(in ast, block.methods, j));
+            if let Option::Some(method) = ast.fns.get(id) {
+                if widen_u64(method.end) <= bytes.len() && method.start < method.end {
+                    found.push(Member { owner: target.a, block: i, method });
+                }
+            }
+        }
+    }
+    found
+}
+
+// Whether `name` is `owner` written in lower case.
+fn named_after(in name: ChunkSeq[u8], in owner: ChunkSeq[u8]) -> bool {
+    if name.len() != owner.len() {
+        return false;
+    }
+    for i in 0..name.len() {
+        let mut b = at_byte(in owner.as_slice(), i);
+        if upper(b) {
+            b = b +% CASE_STEP;
+        }
+        if at_byte(in name.as_slice(), i) != b {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the type written is, or holds, `owner` or `Self`.
+fn mentions(in ast: Ast, ty: u32, in owner: ChunkSeq[u8], depth: u64) -> bool {
+    if ty == none() || depth == MAX_TYPE_DEPTH {
+        return false;
+    }
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_NAMED {
+        let name = base_name(in ast, node.a);
+        if is(in name, in "Self") || name.as_slice().eq(in owner.as_slice()) {
+            return true;
+        }
+    }
+    let list = if node.kind == TYPE_NAMED {
+        node.b
+    } else if node.kind == TYPE_TUPLE {
+        node.a
+    } else {
+        return false;
+    };
+    for i in 0..list_len(in ast, list) {
+        if mentions(in ast, list_at(in ast, list, i), in owner, depth +% 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn impl_checks(in ast: Ast, in bytes: Slice[u8], inout r#out: ChunkSeq[IdiomFinding]) {
+    let all = members(in ast, in bytes);
+    for i in 0..all.len() {
+        let Option::Some(member) = all.try_get(i) else {
+            continue;
+        };
+        let owner = base_name(in ast, member.owner);
+        let name = base_name(in ast, member.method.name);
+        let start = widen_u64(member.method.start);
+        let end = widen_u64(member.method.end);
+        if is(in name, in "len") && !has_method(in ast, in all, in owner, in "is_empty") {
+            let slot = RestrictionCheck::LenWithoutIsEmpty;
+            restriction(inout r#out, slot, NO_FUNCTION, start, end);
+        }
+        if is(in name, in "new") && !mentions(in ast, member.method.result, in owner, 0) {
+            let slot = RestrictionCheck::NewRetNoSelf;
+            restriction(inout r#out, slot, NO_FUNCTION, start, end);
+        }
+        if named_after(in name, in owner) {
+            let slot = RestrictionCheck::SelfNamedConstructors;
+            restriction(inout r#out, slot, NO_FUNCTION, start, end);
+        }
+        if first_of_later_block(in ast, in all, i, in owner.as_slice()) {
+            let slot = RestrictionCheck::MultipleInherentImpl;
+            restriction(inout r#out, slot, NO_FUNCTION, start, end);
+        }
+    }
+}
+
+fn has_method(in ast: Ast, in all: ChunkSeq[Member], in owner: ChunkSeq[u8], in name: Str) -> bool {
+    for member in all.as_slice() {
+        if base_name(in ast, member.owner).as_slice().eq(in owner.as_slice())
+            && is(in base_name(in ast, member.method.name), in name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether member `i` opens a block whose type an earlier block already has.
+fn first_of_later_block(
+    in ast: Ast,
+    in all: ChunkSeq[Member],
+    i: u64,
+    in owner: Slice[u8],
+) -> bool {
+    let Option::Some(member) = all.try_get(i) else {
+        return false;
+    };
+    let mut earlier = false;
+    let mut at: u64 = 0;
+    for other in all.as_slice() {
+        if at == i {
+            break;
+        }
+        at = at +% 1;
+        if other.block == member.block {
+            return false;
+        }
+        earlier = earlier || base_name(in ast, other.owner).as_slice().eq(in owner);
+    }
+    earlier
+}
+
+// The checks of one function's signature and body.
+pub fn item_function_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let start = widen_u64(f.start);
+    let end = widen_u64(f.end);
+    if start >= end || end > bytes.len() {
+        return;
+    }
+    let count = list_len(in ast, f.params);
+    for i in 0..count {
+        let id = idx_from_raw[ParamNode](list_at(in ast, f.params, i));
+        if let Option::Some(param) = ast.params.get(id) {
+            let name = base_name(in ast, param.name);
+            if !is(in name, in "self") {
+                let from = widen_u64(param.start);
+                let to = widen_u64(param.end);
+                binding_checks(in name, fi, from, to, inout r#out);
+                if underscored_twin(in ast, f, in name) {
+                    let slot = RestrictionCheck::DuplicateUnderscoreArgument;
+                    restriction(inout r#out, slot, fi, from, to);
+                }
+            }
+            type_checks(in ast, param.ty, fi, start, end, inout r#out);
+        }
+    }
+    type_checks(in ast, f.result, fi, start, end, inout r#out);
+    if silent_error(in ast, f.result) && starts_public(in bytes, start) {
+        restriction(inout r#out, RestrictionCheck::ResultUnitErr, fi, start, end);
+    }
+    for i in 0..list_len(in ast, f.generics) {
+        let symbol = generic_name(in ast, f.generics, i);
+        if symbol == none() {
+            continue;
+        }
+        let name = base_name(in ast, symbol);
+        if builtin_type(in name) {
+            restriction(inout r#out, RestrictionCheck::BuiltinTypeShadow, fi, start, end);
+        }
+        if written(in tokens, in bytes, start, end, in name) == 1 {
+            let slot = RestrictionCheck::ExtraUnusedTypeParameters;
+            restriction(inout r#out, slot, fi, start, end);
+        }
+    }
+    if nesting(in ast, in tokens, f) > MAX_NESTING {
+        restriction(inout r#out, RestrictionCheck::ExcessiveNesting, fi, start, end);
+    }
+}
+
+/// The names a block's `let` statements bind.
+pub fn item_binding_checks(
+    in ast: Ast,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind != EX_BLOCK {
+        return;
+    }
+    for i in 0..list_len(in ast, e.a) {
+        let stmt = stmt_at(in ast, list_at(in ast, e.a, i));
+        if stmt.kind != STMT_LET {
+            continue;
+        }
+        let pattern = pat_at(in ast, stmt.pat);
+        if pattern.kind == PAT_BIND && pattern.start < pattern.end {
+            let name = base_name(in ast, pattern.a);
+            let from = widen_u64(pattern.start);
+            binding_checks(in name, fi, from, widen_u64(pattern.end), inout r#out);
+        }
+    }
+}
+
+// Whether a name is `_` followed only by digits and `_`.
+fn blank_name(in name: ChunkSeq[u8]) -> bool {
+    if name.len() < MIN_ACRONYM_LENGTH || at_byte(in name.as_slice(), 0) != UNDERSCORE {
+        return false;
+    }
+    for i in 1..name.len() {
+        let b = at_byte(in name.as_slice(), i);
+        if b != UNDERSCORE && !digit(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn binding_checks(
+    in name: ChunkSeq[u8],
+    fi: u64,
+    start: u64,
+    end: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if blank_name(in name) {
+        let slot = RestrictionCheck::JustUnderscoresAndDigits;
+        restriction(inout r#out, slot, fi, start, end);
+    }
+    if is(in name, in "foo") || is(in name, in "baz") || is(in name, in "quux") {
+        restriction(inout r#out, RestrictionCheck::DisallowedNames, fi, start, end);
+    }
+    if name.len() == 1 && lower(at_byte(in name.as_slice(), 0)) {
+        restriction(inout r#out, RestrictionCheck::MinIdentChars, fi, start, end);
+    }
+}
+
+// Whether another parameter is named `_name`.
+fn underscored_twin(in ast: Ast, f: FnNode, in name: ChunkSeq[u8]) -> bool {
+    for i in 0..list_len(in ast, f.params) {
+        let id = idx_from_raw[ParamNode](list_at(in ast, f.params, i));
+        if let Option::Some(param) = ast.params.get(id) {
+            let other = base_name(in ast, param.name);
+            if other.len() == name.len() +% 1
+                && at_byte(in other.as_slice(), 0) == UNDERSCORE
+                && other.as_slice()[1..other.len()].eq(in name.as_slice())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `Result[T, ()]`
+fn silent_error(in ast: Ast, result: u32) -> bool {
+    if result == none() || !is(in type_name(in ast, result), in "Result") {
+        return false;
+    }
+    let node = type_at(in ast, result);
+    if list_len(in ast, node.b) != RESULT_ARGUMENTS {
+        return false;
+    }
+    let error = type_at(in ast, list_at(in ast, node.b, 1));
+    error.kind == TYPE_TUPLE && list_len(in ast, error.a) == 0
+}
+
+// Whether `pub` stands where the function starts or right before it.
+fn starts_public(in bytes: Slice[u8], start: u64) -> bool {
+    let keyword = "pub ".as_bytes();
+    let back = keyword.len();
+    (start +% back <= bytes.len() && bytes[start..(start +% back)].eq(in keyword))
+        || (start >= back && bytes[(start -% back)..start].eq(in keyword))
+}
+
+// How often the identifier `name` is written between `start` and `end`.
+fn written(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    start: u64,
+    end: u64,
+    in name: ChunkSeq[u8],
+) -> u64 {
+    let mut found: u64 = 0;
+    let mut at = token_at(in tokens, start);
+    while at < tokens.start.len() && tokens_start(in tokens, at) < end {
+        let from = tokens_start(in tokens, at);
+        let to = token_end(in tokens, at);
+        if to <= bytes.len() && bytes[from..to].eq(in name.as_slice()) {
+            found = found +% 1;
+        }
+        at = at +% 1;
+    }
+    found
+}
+
+// The deepest level of braces inside a function's body.
+fn nesting(in ast: Ast, in tokens: Tokens, f: FnNode) -> u64 {
+    if f.body == none() {
+        return 0;
+    }
+    let body = @vesper/ast::expr_at(in ast, f.body);
+    let mut depth: u64 = 0;
+    let mut deepest: u64 = 0;
+    let mut at = token_at(in tokens, widen_u64(body.start));
+    while at < tokens.start.len() && tokens_start(in tokens, at) < widen_u64(body.end) {
+        let k = token_kind(in tokens, at);
+        if k == k_l_brace() {
+            depth = depth +% 1;
+            if depth > deepest {
+                deepest = depth;
+            }
+        } else if k == k_r_brace() && depth > 0 {
+            depth = depth -% 1;
+        }
+        at = at +% 1;
+    }
+    // The body's own braces are not a level of nesting.
+    if deepest == 0 { 0 } else { deepest -% 1 }
+}

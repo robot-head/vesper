@@ -1,7 +1,7 @@
 // Compile the Bridge wire declaration grammar before rendering anything.
 // A native integer needs its width's alignment, while an explicitly ordered
 // integer is a byte sequence. Gaps and tail padding must be declared.
-use @vesper/cli-commands::doc_json::{MISSING, parse, field, elements, fields, text, value, number};
+use @vesper/cli-commands::doc_json::{parse, field, elements, fields, text, value, number};
 use @vesper-std/bytes::ascii::{CLOSE_BRACKET, DIGIT_NINE, DIGIT_ZERO, DOT, LOWER_U, NUL};
 use @vesper/cli-commands::doc_store::bounded;
 use @vesper/doc::codex::MAX_OUTPUT_BYTES;
@@ -68,7 +68,7 @@ copy struct Field {
     width: u64,
     alignment: u64,
     endian: u64,
-    nested: u64,
+    nested: Option[u64],
 }
 
 struct Registry {
@@ -116,7 +116,7 @@ fn array(in b: Slice[u8], in prefix: Str) -> bool {
 
 fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
     let end = b.len();
-    let mut f = Field { width: 0, alignment: 1, endian: ENDIAN_NATIVE, nested: MISSING };
+    let mut f = Field { width: 0, alignment: 1, endian: ENDIAN_NATIVE, nested: Option::None };
     let pad = array(in b, in PAD);
     if pad || array(in b, in BYTES) {
         let from = if pad { PAD.len() } else { BYTES.len() };
@@ -153,7 +153,7 @@ fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
             return Option::Some(f);
         }
     }
-    f.nested = index_of(in records, in b)?;
+    f.nested = Option::Some(index_of(in records, in b)?);
     Option::Some(f)
 }
 
@@ -200,7 +200,12 @@ fn visit(in r: Registry, id: u64, base: u64, inout w: Walk, inout l: Layouts) ->
         }
     }
     w.path.push(id);
-    let mut layout = Field { width: 0, alignment: 1, endian: ENDIAN_NATIVE, nested: id };
+    let mut layout = Field {
+        width: 0,
+        alignment: 1,
+        endian: ENDIAN_NATIVE,
+        nested: Option::Some(id),
+    };
     let from = r.offsets.try_get(id)?;
     let end = r.offsets.try_get(id +% 1)?;
     for j in from..end {
@@ -219,8 +224,8 @@ fn visit(in r: Registry, id: u64, base: u64, inout w: Walk, inout l: Layouts) ->
         }
         let offset = base +% layout.width;
         let mut f = r.types.try_get(j)?;
-        if f.nested != MISSING {
-            f = visit(in r, f.nested, offset, inout w, inout l)?;
+        if let Option::Some(nested) = f.nested {
+            f = visit(in r, nested, offset, inout w, inout l)?;
         } else {
             if offset / CACHE_LINE_BYTES > MAX_LINE || w.leaves >= MAX_FIELDS {
                 return Option::None;
@@ -260,12 +265,14 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
     let format = value(in d, in b, 0, in "format");
     if fields(in d, 0) != HEADER_KEYS
         || !same_str(in format.as_slice(), in FORMAT)
-        || number(in d, in b, 0, in "version") != VERSION
+        || number(in d, in b, 0, in "version") != Option::Some(VERSION)
     {
         return Option::None;
     }
-    let decls = elements(in d, field(in d, in b, 0, in "declarations"))?;
-    let roots = elements(in d, field(in d, in b, 0, in "roots"))?;
+    let decls_at = field(in d, in b, 0, in "declarations")?;
+    let decls = elements(in d, decls_at)?;
+    let roots_at = field(in d, in b, 0, in "roots")?;
+    let roots = elements(in d, roots_at)?;
     if decls.len() > MAX_RECORDS || roots.is_empty() || roots.len() > MAX_RECORDS {
         return Option::None;
     }
@@ -288,7 +295,8 @@ fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
     }
     for i in 0..decls.len() {
         r.offsets.push(count(in r.names));
-        let items = elements(in d, field(in d, in b, decls.try_get(i)?, in "fields"))?;
+        let fields_at = field(in d, in b, decls.try_get(i)?, in "fields")?;
+        let items = elements(in d, fields_at)?;
         if (items.len() +% count(in r.names)) > MAX_FIELDS {
             return Option::None;
         }

@@ -11,6 +11,7 @@ use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
+use @vesper/codegen-numeric::tiled::define_tiled_runtime;
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
@@ -205,6 +206,7 @@ use @vesper/cranelift-native::api::{
     module_jit,
     module_kind,
     module_pointer_type,
+    module_signature_params,
     module_signature_returns,
     seal_all_blocks,
     seal_block,
@@ -243,6 +245,7 @@ use @vesper/ffi-emit::{
     pack_u32_wire,
     restore_u32_wire,
 };
+use @vesper/place-ir::tiled::tiled_runtime_name;
 use self::memory::{MemoryAccess, emit_memory_access, memory_access};
 use super::{
     BODY_ERROR,
@@ -330,6 +333,12 @@ const VIEW_STEPS_MASK: u64 = 65535;
 const VTABLE_PREFIX: Str = "__vesper_vtable_";
 // The symbol prefix of the slot of a by-value scalar `self` (`value_slot`).
 const VALUE_SLOT_PREFIX: Str = "__vesper_dyn_value_";
+// The symbol prefix of the slot of a method with a struct or enum result
+// (`stored_slot`).
+const STORED_SLOT_PREFIX: Str = "__vesper_dyn_stored_";
+// The parameters every such slot starts with: the result's storage and the
+// value's address.
+const STORED_SLOT_PARAMS: u32 = 2;
 // The symbol prefix of a vtable's drop helper (`dyn_drop_helper`).
 const DROP_HELPER_PREFIX: Str = "__vesper_dyn_drop_";
 const HASH_BITS: u64 = 64;
@@ -636,8 +645,6 @@ const INDEX_UNCHECKED: u64 = 2;
 // The kind word of an `INST_INDEX` of a struct element answered in place
 // (the planner's `element_in_place`).
 const ELEMENT_IN_PLACE: u64 = 1;
-const INDEX_NARROW_TRAPS: u64 = 3;
-const INDEX_NARROW_RAISES: u64 = 4;
 const INDEX_TRAP: u32 = 2;
 const SEQ_WORD: u64 = 1;
 const SEQ_SAME: u64 = 2;
@@ -699,6 +706,15 @@ const TAIL_RESIZE: u64 = 1;
 const TAIL_EXTEND: u64 = 2;
 const TAIL_RESERVE: u64 = 3;
 const TAIL_EXTEND_REVERSED: u64 = 4;
+// `extend_from_within`: `to - len` elements of the grown buffer, from element
+// `value` on.
+const TAIL_EXTEND_WITHIN: u64 = 5;
+// `extend_from_within` of a `ChunkSeq` and `swap` of two of its elements
+// (`SEQ_EXTEND_WITHIN` and `SEQ_SWAP_ELEMENTS` of the planner).
+const SEQ_EXTEND_WITHIN: u64 = 94;
+const SEQ_SWAP_ELEMENTS: u64 = 95;
+// `make_ascii_lowercase` of a byte slice or sequence.
+const SEQ_MAKE_LOWER: u64 = 96;
 // A `ChunkSeq`'s `reserve` (`seq_reserve_then` with no tail).
 const SEQ_RESERVE: u64 = 63;
 // A `String`'s `reserve` (#2653), and the byte stride its growth takes.
@@ -1098,6 +1114,7 @@ const INST_SHARED: u64 = 158;
 const INST_REGION_BOX: u64 = 170;
 const INST_REGION_LOAD: u64 = 171;
 const INST_REGION_STORE: u64 = 172;
+const INST_TILED: u64 = 177;
 const SHARED_NEW: u64 = 1;
 const SHARED_CLONE: u64 = 2;
 const SHARED_COUNT: u64 = 3;
@@ -1918,6 +1935,35 @@ copy struct Tail {
     source: (Value, Value, Value),
 }
 
+// The widths of `swap_bytes`' pieces below a word: 32 and 16 bits.
+const HALF_WORD_PIECE: u64 = 4;
+const QUARTER_WORD_PIECE: u64 = 2;
+
+// Exchanges the `size` bytes at `a` with those at `b_addr`, both halves of
+// each piece read before either is written, so equal addresses change
+// nothing. Pieces are words, then the bytes past the last word.
+fn swap_bytes(inout b.{raw}: Builder, a: Value, b_addr: Value, size: u64) {
+    let mut done: u64 = 0;
+    while done < size {
+        let left = size -% done;
+        let (width, ty) = if left >= WORD_BYTES_64 {
+            (WORD_BYTES_64, ty_i64())
+        } else if left >= HALF_WORD_PIECE {
+            (HALF_WORD_PIECE, ty_i32())
+        } else if left >= QUARTER_WORD_PIECE {
+            (QUARTER_WORD_PIECE, ty_i16())
+        } else {
+            (1, ty_i8())
+        };
+        let off = wrapping_i32(done);
+        let first = ins_load(inout b, ty, PLAIN, a, off);
+        let second = ins_load(inout b, ty, PLAIN, b_addr, off);
+        ins_store(inout b, PLAIN, second, a, off);
+        ins_store(inout b, PLAIN, first, b_addr, off);
+        done = done +% width;
+    }
+}
+
 struct Words {
     args: ChunkSeq[u64],
     at: u64,
@@ -2192,6 +2238,34 @@ struct OptionEdges {
 }
 
 // Full `Codegen::coerce` including `I64 <-> I128` widening/narrowing.
+// `v` as the word the tiled runtime takes: the bits of a float, or an
+// integer extended to eight bytes.
+fn tiled_word(inout b.{raw}: Builder, v: Value) -> Value {
+    let code = value_type(inout b, v).code;
+    if code == TyCode::I64 {
+        v
+    } else if code == TyCode::F64 {
+        ins_bitcast(inout b, ty_i64(), v)
+    } else if code == TyCode::F32 {
+        let bits = ins_bitcast(inout b, ty_i32(), v);
+        ins_uextend(inout b, ty_i64(), bits)
+    } else {
+        ins_uextend(inout b, ty_i64(), v)
+    }
+}
+
+// The word the tiled runtime returned, as a value of lane `lane`.
+fn tiled_result(inout b.{raw}: Builder, word: Value, lane: u64) -> Value {
+    if lane == LANE_F64 {
+        ins_bitcast(inout b, ty_f64(), word)
+    } else if lane == LANE_F32 {
+        let bits = ins_ireduce(inout b, ty_i32(), word);
+        ins_bitcast(inout b, ty_f32(), bits)
+    } else {
+        word
+    }
+}
+
 fn body_coerce(inout b.{raw}: Builder, v: Value, kind: u64, optimize: bool) -> Value {
     if kind == 0 {
         return v;
@@ -3171,6 +3245,34 @@ impl Body {
         true
     }
 
+    // A call of the `TiledSeq` runtime function `function` (a `TILED_RT_*`)
+    // on the operands `ops`, each passed as a word. The invalid value when the
+    // module cannot hold the runtime.
+    fn tiled_call(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        function: u32,
+        in ops: ChunkSeq[u64],
+    ) -> Value {
+        let kind = module_kind(in m);
+        if kind == module_jit() || kind == module_freestanding() || !define_tiled_runtime(inout m) {
+            return Value { id: invalid() };
+        }
+        let reference = match m.get_function(in tiled_runtime_name(function).as_bytes()) {
+            Some(id) => m.import_function(inout b, id),
+            None => return Value { id: invalid() },
+        };
+        self.call_args.clear();
+        for k in 0..ops.len() {
+            let value = self.value(at64(in ops.as_slice(), k));
+            let word = tiled_word(inout b, value);
+            self.call_args.push(word.id);
+        }
+        let _ = ins_call(inout b, reference, in self.call_args.as_slice());
+        inst_result(inout b, 0)
+    }
+
     // `Codegen::fip_box_alloc` (#3987): a call of `vesper_box_alloc` for a
     // block of `size` bytes (at least a word), imported in a JIT and
     // looked up in a hosted object, which the walk defined first (the body
@@ -3299,11 +3401,15 @@ impl Body {
                         continue;
                     }
                     let mut func = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
-                    if (word & SLOT_BY_VALUE) != 0 {
+                    if (word & (WORDS_CALL | SRET_CALL)) != 0 {
+                        let in_registers = (word & WORDS_CALL) != 0;
+                        let by_value = (word & SLOT_BY_VALUE) != 0;
+                        func = self.stored_slot(inout m, func, in_registers, by_value, store);
+                    } else if (word & SLOT_BY_VALUE) != 0 {
                         func = self.value_slot(inout m, func, store);
-                        if func.id == invalid() {
-                            return Value { id: invalid() };
-                        }
+                    }
+                    if func.id == invalid() {
+                        return Value { id: invalid() };
                     }
                     let offset = VTABLE_SLOT_OFFSET +% (WORD_BYTES_64 *% k);
                     data_func_addr(inout d, in m, wrapping_u32(offset), func);
@@ -3376,6 +3482,104 @@ impl Body {
         id
     }
 
+    // The slot of method `target`, which returns a struct or enum: every
+    // such slot takes the result's storage, then the value's address, then
+    // the other arguments. A method that returns the value `in_registers`
+    // (`WORDS_CALL`) has its words stored there; one that writes through a
+    // result pointer (`SRET_CALL`) is handed the storage. A scalar `self` taken by value is loaded as
+    // `store` wrote it. The invalid id when the module cannot build it.
+    fn stored_slot(
+        inout self.{free_bytes, free_ids},
+        inout m: Module,
+        target: FuncId,
+        in_registers: bool,
+        by_value: bool,
+        store: u64,
+    ) -> FuncId {
+        let mut sym = checkout(inout self.free_bytes);
+        sym.extend(in STORED_SLOT_PREFIX.as_bytes());
+        hex16(inout sym, widen_u64(target.id));
+        hex16(inout sym, store);
+        match m.get_function(in sym.as_slice()) {
+            Some(id) => {
+                recycle(inout self.free_bytes, sink sym);
+                return id;
+            },
+            None => {},
+        }
+        let target_sig = module_function_signature(in m, target);
+        // A method that writes through a result pointer may also return a
+        // status word, which the slot drops.
+        let words = if in_registers {
+            module_signature_returns(in m, target_sig)
+        } else {
+            0
+        };
+        let params = module_signature_params(in m, target_sig);
+        // `self` follows the result pointer of a method that takes one.
+        let receiver: u64 = if in_registers { 0 } else { 1 };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, module_pointer_type(in m));
+        sig_param(inout m, sig, module_pointer_type(in m));
+        for k in (receiver +% 1)..params.len() {
+            if let Option::Some(ty) = params.try_get(k) {
+                sig_param(inout m, sig, ty);
+            }
+        }
+        let linkage = if module_kind(in m) == module_jit() {
+            linkage_preemptible()
+        } else {
+            linkage_local()
+        };
+        let id = declare_function(inout m, in sym.as_slice(), linkage, sig);
+        recycle(inout self.free_bytes, sink sym);
+        let mut h = match builder_new(in m, sig) {
+            Some(h) => h,
+            None => return FuncId { id: invalid() },
+        };
+        let entry = create_block(inout h);
+        let count = append_block_params_for_function_params(inout h, entry);
+        switch_to_block(inout h, entry);
+        if count < STORED_SLOT_PARAMS {
+            return FuncId { id: invalid() };
+        }
+        let storage = block_param(inout h, entry, 0);
+        let data = block_param(inout h, entry, 1);
+        let mut args = checkout(inout self.free_ids);
+        if !in_registers {
+            args.push(storage.id);
+        }
+        args.push(
+            if by_value {
+                load_stored(inout h, data, store).id
+            } else {
+                data.id
+            }
+        );
+        for k in STORED_SLOT_PARAMS..count {
+            args.push(block_param(inout h, entry, k).id);
+        }
+        let callee = m.import_function(inout h, target);
+        let _ = ins_call(inout h, callee, in args.as_slice());
+        args.clear();
+        for k in 0..words {
+            args.push(inst_result(inout h, k).id);
+        }
+        for k in 0..args.len() {
+            let value = Value { id: at32(in args.as_slice(), k) };
+            let offset = k *% widen_u64(WORD_BYTES);
+            ins_store(inout h, PLAIN, value, storage, wrapping_i32(offset));
+        }
+        args.clear();
+        ins_return(inout h, in args.as_slice());
+        recycle(inout self.free_ids, sink args);
+        seal_all_blocks(inout h);
+        if !define_function(inout m, id, sink h) {
+            return FuncId { id: invalid() };
+        }
+        id
+    }
+
     // A call through a boxed receiver's vtable (#3987, `dyn_dispatch_boxed`
     // and the indirect call of `call_function_into`): the arguments read
     // back, the table at the block's start, the value after the block's
@@ -3389,6 +3593,7 @@ impl Body {
         in temps: ChunkSeq[u32],
         n: u64,
         word: u64,
+        home: Value,
     ) -> Value {
         let mut args = checkout(inout self.free_ids);
         for k in 0..n {
@@ -3399,7 +3604,10 @@ impl Body {
             let tv = Var { id: at32(in temps.as_slice(), k) };
             args.push(body_operand(inout b, tv, read, self.optimize).id);
         }
-        if w.next() != 0 {
+        // The size of a struct or enum result, which the slot writes to
+        // storage passed first (`stored_slot`), or 0.
+        let size = w.next();
+        if (size != 0) != ((word & SRET_CALL) != 0) {
             return Value { id: invalid() };
         }
         let lane = w.next();
@@ -3436,19 +3644,51 @@ impl Body {
         } else {
             let _ = args.try_set(0, data.id);
         }
+        let mut stored = Value { id: invalid() };
+        if size != 0 {
+            if fails {
+                return Value { id: invalid() };
+            }
+            // The slot may store the value's registers, so whole words.
+            stored = if !is_invalid(home) {
+                home
+            } else {
+                let room = register_words(size) *% widen_u64(WORD_BYTES);
+                self.call_storage(inout b, in m, room, word)
+            };
+            let mut with_out = checkout(inout self.free_ids);
+            with_out.push(stored.id);
+            with_out.extend(in args.as_slice());
+            swap(inout args, inout with_out);
+            recycle(inout self.free_ids, sink with_out);
+            sig_param(inout m, sig, module_pointer_type(in m));
+        }
         sig_param(inout m, sig, module_pointer_type(in m));
-        for k in 1..args.len() {
+        // The first argument after the value's address, and after the result's
+        // storage that precedes it in a `stored_slot`.
+        let first: u64 = if size != 0 {
+            widen_u64(STORED_SLOT_PARAMS)
+        } else {
+            1
+        };
+        for k in first..args.len() {
             let v = Value { id: at32(in args.as_slice(), k) };
             sig_param(inout m, sig, value_type(inout b, v));
         }
-        sig_return(inout m, sig, lane_type(lane));
+        if size == 0 {
+            sig_return(inout m, sig, lane_type(lane));
+        }
         if status_call {
             sig_return(inout m, sig, ty_i64());
         }
         let sig_ref = import_signature(inout b, in m, sig);
         let _ = ins_call_indirect(inout b, sig_ref, target, in args.as_slice());
         recycle(inout self.free_ids, sink args);
-        let result = inst_result(inout b, 0);
+        let result = if size != 0 {
+            stored
+        } else {
+            inst_result(inout b, 0)
+        };
         let tag = if !fails {
             Value { id: invalid() }
         } else if status_call {
@@ -6718,14 +6958,9 @@ impl Body {
         stride: u64,
         mode: u64,
     ) -> Value {
-        let narrow = mode == INDEX_NARROW_TRAPS || mode == INDEX_NARROW_RAISES;
-        if narrow && !self.optimize {
-            // An unoptimized build does not coerce a narrow index here.
-            return Value { id: invalid() };
-        }
         if mode == INDEX_UNCHECKED {
             // No check: the index is in bounds by its definition.
-        } else if mode == INDEX_RAISES || mode == INDEX_NARROW_RAISES {
+        } else if mode == INDEX_RAISES {
             let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let raise = w.next();
             let size = w.next();
@@ -6849,6 +7084,16 @@ impl Body {
         if form == SEQ_RESERVE {
             self.ensure_runtime(inout m);
             return self.seq_reserve(inout b, inout m, inout w, x, y);
+        }
+        if form == SEQ_EXTEND_WITHIN {
+            self.ensure_runtime(inout m);
+            return self.seq_extend_within(inout b, inout m, inout w, x, y, z);
+        }
+        if form == SEQ_SWAP_ELEMENTS {
+            return self.seq_swap_elements(inout b, inout m, inout w, x, y, z);
+        }
+        if form == SEQ_MAKE_LOWER {
+            return self.seq_make_lower(inout b, inout m, inout w, x, y, z);
         }
         if form == SEQ_WITH_CAPACITY {
             let stride = w.next();
@@ -8631,6 +8876,139 @@ impl Body {
         ins_iconst(inout b, ty_i64(), 0)
     }
 
+    // `extend_from_within(lo, hi)`: the length grows by `hi - lo`, then those
+    // elements are copied from the buffer as it is after growing. Answers
+    // whether `lo <= hi <= len` in the total form.
+    fn seq_extend_within(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        lo: Value,
+        hi: Value,
+    ) -> Value {
+        let stride = w.next();
+        let total = w.next() != 0;
+        let local = w.next();
+        let steps = w.skip_path();
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
+        let inside = ins_icmp(inout b, cc_ule(), hi, len);
+        let valid = ins_band(inout b, ordered, inside);
+        let count = ins_isub(inout b, hi, lo);
+        let needed = ins_iadd(inout b, len, count);
+        let t = Tail {
+            form: TAIL_EXTEND_WITHIN,
+            len,
+            to: needed,
+            value: lo,
+            stride,
+            kind: 0,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: (x, lo, count),
+        };
+        if !total {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+            self.reserve_then(inout b, inout m, x, needed, local, in w, steps, t);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        self.reserve_then(inout b, inout m, x, needed, local, in w, steps, t);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `s.swap(i, j)`: both indices checked, then the two elements' bytes
+    // exchanged. `i == j` leaves the element as it is.
+    fn seq_swap_elements(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        i: Value,
+        j: Value,
+    ) -> Value {
+        let chunk = w.next() != 0;
+        let stride = w.next();
+        let (h, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let first = ins_icmp(inout b, cc_ult(), i, len);
+        let second = ins_icmp(inout b, cc_ult(), j, len);
+        let valid = ins_band(inout b, first, second);
+        let index = w.next();
+        let size = w.next();
+        let tag = w.next();
+        if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+            return Value { id: invalid() };
+        }
+        let at_i = self.seq_elem_addr(inout b, h, start, i, stride);
+        let at_j = self.seq_elem_addr(inout b, h, start, j, stride);
+        swap_bytes(inout b, at_i, at_j, stride);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `make_ascii_lowercase(lo, hi)` and its total form: the bytes `[lo, hi)`
+    // copied lowercased over themselves, behind `lo <= hi <= len`. The total
+    // form answers that test.
+    fn seq_make_lower(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        lo: Value,
+        hi: Value,
+    ) -> Value {
+        let chunk = w.next() != 0;
+        let total = w.next() != 0;
+        let (h, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let ordered = ins_icmp(inout b, cc_ule(), lo, hi);
+        let inside = ins_icmp(inout b, cc_ule(), hi, len);
+        let valid = ins_band(inout b, ordered, inside);
+        let done = create_block(inout b);
+        if total {
+            let yes = create_block(inout b);
+            ins_brif0(inout b, valid, yes, done);
+            switch_to_block(inout b, yes);
+        } else {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+        }
+        let bytes = self.seq_elem_addr(inout b, h, start, lo, STRIDE_BYTE);
+        let count = ins_isub(inout b, hi, lo);
+        let simd = byte_scans_vectorized(in m, self.optimize);
+        lowercase_copy(inout b, bytes, bytes, count, simd);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
+        if total {
+            ins_uextend(inout b, ty_i64(), valid)
+        } else {
+            ins_iconst(inout b, ty_i64(), 0)
+        }
+    }
+
     // `seq_reserve_then`: the tail through handle `x` when `needed` fits
     // its capacity, else (cold) through the handle `vesper_seq_grow`
     // returns, written back to the receiver's `local` first.
@@ -8690,6 +9068,16 @@ impl Body {
             ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
         } else if t.form == TAIL_RESERVE {
             // The room is all `reserve` makes.
+        } else if t.form == TAIL_EXTEND_WITHIN {
+            // The source ends at or before `len`, so the two do not overlap.
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let dst = self.seq_elem_addr(inout b, h, zero, t.len, t.stride);
+            let src = self.seq_elem_addr(inout b, h, zero, t.value, t.stride);
+            let count = ins_isub(inout b, t.to, t.len);
+            let bytes = ins_imul_imm(inout b, count, wrapping_i64(t.stride));
+            seq_move(inout b, in m, dst, src, bytes);
+            let some = ins_icmp_imm(inout b, cc_ne(), count, 0);
+            seq_set_len_if(inout b, h, some, t.to);
         } else {
             // `SEQ_EXTEND_TAIL`
             let (sh, sstart, slen) = t.source;
@@ -9685,7 +10073,7 @@ impl Body {
             }
             let callee = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
             let dynamic = (word & DYN_CALL) != 0;
-            if dynamic && (words_call || (word & SRET_CALL) != 0 || n == 0) {
+            if dynamic && (words_call || n == 0) {
                 return false;
             }
             let mut temps = checkout(inout self.free_ids);
@@ -9698,7 +10086,7 @@ impl Body {
             }
             self.early_temps.clear();
             // `call_function_into`'s storage, resolved before its arguments.
-            let home = if dynamic {
+            let home = if dynamic && (word & SRET_CALL) == 0 {
                 Value { id: invalid() }
             } else {
                 self.home_pointer(inout b, in m, dest)
@@ -9712,7 +10100,7 @@ impl Body {
                 }
             }
             let emitted = if dynamic {
-                self.dyn_call(inout b, inout m, inout w, in temps, n, word)
+                self.dyn_call(inout b, inout m, inout w, in temps, n, word, home)
             } else if words_call {
                 // A callee that returns its small aggregate result in
                 // registers, kept in memory here: the call, then its words
@@ -11177,6 +11565,14 @@ impl Body {
                 let zero = zero_of(inout b, arg);
                 body_coerce(inout b, zero, post, self.optimize)
             }
+        } else if kind == INST_TILED {
+            let function = wrapping_u32(w.next());
+            let lane = w.next();
+            let result = self.tiled_call(inout b, inout m, function, in ops);
+            if is_invalid(result) {
+                return false;
+            }
+            tiled_result(inout b, result, lane)
         } else if kind == INST_REGION_BOX {
             let _lane = w.next();
             let value_kind = w.next();
