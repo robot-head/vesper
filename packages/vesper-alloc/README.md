@@ -84,11 +84,14 @@ released and rejected keys separately. See the [fork-join example](../../tests/e
 
 The [Pulse worker pool](../vesper-pulse/pool/src/lib.ves) uses the same size
 classes for fiber records in shared memory. A worker and the injector each
-acquire a 64 KiB page on first use. Stealing a fiber preserves its record's
-owner. Under the pool lock, a retiring worker links remote returns into the
+map a 64 KiB page on first use with `mmap` on Linux and macOS or
+`VirtualAlloc` on Windows. Stealing a fiber preserves its record's owner.
+Under the pool lock, a retiring worker links remote returns into the
 owner's cache-line-aligned queue. The owner can reuse a full batch of 64
-records or drain a partial batch when its free list empties. The pool frees
+records or drain a partial batch when its free list empties. The pool unmaps
 the pages once the run ends and drivers have returned their last records.
+The control block stays allocated so copies of a closed pool handle can
+still report that the pool is closed.
 
 ## Registered I/O
 

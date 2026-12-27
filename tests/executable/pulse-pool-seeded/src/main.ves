@@ -499,77 +499,78 @@ fn transcript() -> ChunkSeq[u8] eff [Ffi[PoolSys], Ffi[PulseSys]] {
 // Finish a burst of I/O and remember the slots in retirement order. A
 // second burst from the same injector consumes the full batches first,
 // then drains the last partial batch. No state of the old I/O survives.
-fn record_reuse(pool: Pool, inout slots: Slice[u64]) -> bool eff [Ffi[PoolSys], Ffi[PulseSys]] {
-    let spawner = pool_spawner(pool);
-    pool_hold_open(pool);
-    let drivers = loop_drivers(1, 1, false);
-    let mut run = pool_seeded(pool, in drivers.as_slice());
-    let mut retired: u64 = 0;
-    let mut seen: u64 = 0;
-    let mut ok = true;
-    for burst in 0..2 {
-        for tag in 0..BURST {
-            let _ = pool_spawn(spawner, in fiber_of(tag, 0));
-        }
-        if burst != 0 {
-            pool_close_open(pool);
-        }
-        loop {
-            match pool_seeded_turn(inout run) {
-                PoolTurn::PoolStop => break,
-                PoolTurn::PoolResume(turn) => {
-                    let task = turn.task;
-                    let started = match turn.event {
-                        PoolEvent::PoolStarted => true,
-                        _ => false,
-                    };
-                    let step = if burst == 0 && started {
-                        PoolStep::PoolIo(PoolRequest {
-                            file: 1,
-                            write: true,
-                            offset: 0,
-                            buffer: bytes1(1),
-                            then: turn.fiber,
-                        })
-                    } else {
-                        if burst == 0 {
-                            ok = ok && slots.try_set(retired, task);
-                            retired = retired +% 1;
+fn record_reuse(pool: Pool) -> bool eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    // The sequence doubles to 1024 u64 slots for the last return.
+    Region::scoped(8 .kib(), |cap scratch| {
+        let spawner = pool_spawner(pool);
+        pool_hold_open(pool);
+        let drivers = loop_drivers(1, 1, false);
+        let mut run = pool_seeded(pool, in drivers.as_slice());
+        let mut slots = scratch.seq[u64]();
+        let mut seen: u64 = 0;
+        let mut ok = true;
+        for burst in 0..2 {
+            for tag in 0..BURST {
+                let _ = pool_spawn(spawner, in fiber_of(tag, 0));
+            }
+            if burst != 0 {
+                pool_close_open(pool);
+            }
+            loop {
+                match pool_seeded_turn(inout run) {
+                    PoolTurn::PoolStop => break,
+                    PoolTurn::PoolResume(turn) => {
+                        let task = turn.task;
+                        let started = match turn.event {
+                            PoolEvent::PoolStarted => true,
+                            _ => false,
+                        };
+                        let step = if burst == 0 && started {
+                            PoolStep::PoolIo(PoolRequest {
+                                file: 1,
+                                write: true,
+                                offset: 0,
+                                buffer: bytes1(1),
+                                then: turn.fiber,
+                            })
                         } else {
-                            let tag = turn.fiber.w0;
-                            let index = if tag < FULL_BATCHES {
-                                FULL_BATCHES -% 1 -% tag
+                            if burst == 0 {
+                                slots.push(task);
                             } else {
-                                tag
-                            };
-                            ok = ok
-                                && started
-                                && slots.try_get(index).unwrap_or(0) == task
-                                && turn.buffer.is_empty()
-                                && turn.file == 0
-                                && !turn.ok
-                                && turn.bytes == 0
-                                && turn.errno == 0;
-                            seen = seen +% 1;
-                        }
-                        PoolStep::PoolComplete(ChunkSeq::new[u8]())
-                    };
-                    pool_seeded_settle(inout run, task, sink step);
+                                let tag = turn.fiber.w0;
+                                let index = if tag < FULL_BATCHES {
+                                    FULL_BATCHES -% 1 -% tag
+                                } else {
+                                    tag
+                                };
+                                ok = ok
+                                    && started
+                                    && slots.try_get(index).unwrap_or(0) == task
+                                    && turn.buffer.is_empty()
+                                    && turn.file == 0
+                                    && !turn.ok
+                                    && turn.bytes == 0
+                                    && turn.errno == 0;
+                                seen = seen +% 1;
+                            }
+                            PoolStep::PoolComplete(ChunkSeq::new[u8]())
+                        };
+                        pool_seeded_settle(inout run, task, sink step);
+                    }
                 }
             }
         }
-    }
-    let _ = pool_seeded_end(inout run);
-    let left = pool_destroy(pool);
-    ok && left == 0 && retired == BURST && seen == BURST
+        let _ = pool_seeded_end(inout run);
+        let left = pool_destroy(pool);
+        ok && left == 0 && slots.len() == BURST && seen == BURST
+    })
 }
 
 /// 0 when the pool's seeded runs match the recording and its slots recycle.
 pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys]] {
     match pool_new(config_of(1, 1, false, false)) {
         Result::Ok(pool) => {
-            let mut slots: [u64; BURST] = [0; 513];
-            if !record_reuse(pool, inout slots[0..BURST]) {
+            if !record_reuse(pool) {
                 return EXIT_SLAB_REUSE;
             }
         }
