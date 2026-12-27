@@ -11,7 +11,6 @@
 // function: clif_outline.ves replays them.
 
 use @vesper/check-data::util::{return_vector, take_vector};
-use @vesper/clif::Ins;
 use @vesper/clif::codes::{
     E_ALIAS,
     E_APPEND_DEST_ARG,
@@ -116,8 +115,6 @@ use self::clif_codes::{
     UN_SCALAR_TO_VECTOR,
     UN_SWIDEN_HIGH,
     UN_SWIDEN_LOW,
-    effects,
-    mem_word,
     shim_cond,
     shim_mem,
     shim_op,
@@ -998,56 +995,8 @@ fn mem_addr(inout f: Func, in words: Slice[u64], inout rd: Reader) {
     f.put_inst(i, r);
 }
 
-fn peek32(in words: Slice[u64], at: u64) -> u32 {
-    match words.try_get(at) {
-        Option::Some(v) => n32(v),
-        Option::None => NONE,
-    }
-}
-
-fn sync_table_inst(in f: Func, inout insts: ChunkSeq[Ins], i: u32) {
-    let idx = w(i);
-    let mut tr = match insts.try_get(idx) {
-        Option::Some(v) => v,
-        Option::None => return,
-    };
-    let fr = f.inst(i);
-    let cat = fr.cat;
-    tr.eff = effects(cat, fr.op);
-    if cat == Cat::Trap {
-        // Keep the encoded trap code already stored by vesper-clif.
-    } else if cat == Cat::StackLoad || cat == Cat::StackStore || cat == Cat::StackAddr {
-        tr.imm = w(fr.ent);
-    } else if cat == Cat::Iconst
-        || cat == Cat::BinaryImm
-        || cat == Cat::IcmpImm
-        || cat == Cat::F32const
-        || cat == Cat::F64const
-        || cat == Cat::Extractlane
-        || cat == Cat::Insertlane
-    {
-        tr.imm = fr.imm;
-    } else {
-        tr.imm = 0;
-    }
-    if cat == Cat::Convert && fr.op == CV_BITCAST_LE {
-        tr.mem = MEM_BITCAST_LE;
-    } else if fr.flags != 0
-        && (cat == Cat::Load
-            || cat == Cat::Store
-            || cat == Cat::AtomicLoad
-            || cat == Cat::AtomicStore)
-    {
-        tr.mem = mem_word(fr.flags);
-    } else {
-        tr.mem = 0;
-    }
-    let _ = insts.try_set(idx, tr);
-}
-
-// One op after its code. Returns the instruction id whose table metadata
-// (`eff`, `imm`, `mem`) should be synced from `f`, or `NONE`.
-fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
+// One op after its code. Returns false at `E_END`.
+fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) {
     if op == E_REMOVE_INST {
         let i = next32(in words, inout rd);
         f.remove_inst(i);
@@ -1062,8 +1011,13 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
         let i = next32(in words, inout rd);
         let mut vals = take_vector[u32](inout f.work.ids);
         next_values(in words, inout rd, inout vals);
-        if rd.err == EDIT_APPLIED && !f.set_args(i, in vals.as_slice()) {
+        if rd.err == EDIT_APPLIED && f.inst(i).an != n32(vals.len()) {
             fail(inout rd, EDIT_SHAPE);
+        }
+        if rd.err == EDIT_APPLIED {
+            for k in 0..vals.len() {
+                f.set_arg(i, n32(k), u32_at(in vals, k));
+            }
         }
         return_vector(inout f.work.ids, sink vals);
     } else if op == E_MOVE_INST {
@@ -1091,32 +1045,18 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
         let i = next32(in words, inout rd);
         let from = next32(in words, inout rd);
         let to = next32(in words, inout rd);
-        let r = f.inst(i);
-        let (d0, nd) = if r.cat == Cat::BrTable {
-            let t = f.tables.try_get(w(r.ent)).unwrap_or(self::func::TableData { d0: 0, dn: 0 });
-            (t.d0, t.dn)
-        } else {
-            (r.d0, r.dn)
-        };
-        for k in 0..w(nd) {
-            if let Option::Some(dst) = f.dests.try_get_mut(w(d0) +% k) {
-                if dst.block == from {
-                    dst.block = to;
-                }
+        for k in 0..w(f.ndests(i)) {
+            let d = f.dest_id(i, n32(k));
+            if f.dest(d).block == from {
+                f.set_dest_block(d, to);
             }
         }
     } else if op == E_ICONST {
-        let target = peek32(in words, rd.at);
         replace_iconst(inout f, in words, inout rd);
-        return target;
     } else if op == E_SET_UNARY {
-        let target = peek32(in words, rd.at);
         set_op(inout f, in words, inout rd, false);
-        return target;
     } else if op == E_SET_BINARY {
-        let target = peek32(in words, rd.at);
         set_op(inout f, in words, inout rd, true);
-        return target;
     } else if op == E_REMOVE_PARAM {
         let p = next32(in words, inout rd);
         f.remove_param(p);
@@ -1125,39 +1065,26 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
         let i = build(inout f, in words, inout rd, b, NONE);
         let want = next32(in words, inout rd);
         expect(inout rd, i, want);
-        return i;
     } else if op == E_INS_BEFORE {
         let before = next32(in words, inout rd);
         let i = build(inout f, in words, inout rd, NONE, before);
         let want = next32(in words, inout rd);
         expect(inout rd, i, want);
-        return i;
     } else if op == E_MEM_ADDR {
         mem_addr(inout f, in words, inout rd);
     } else if op == E_TRUST_LOAD {
         let i = next32(in words, inout rd);
-        match f.insts.try_get_mut(w(i)) {
-            Option::Some(r) => {
-                if r.cat != Cat::Load {
-                    fail(inout rd, EDIT_TARGET);
-                    return NONE;
-                }
-                r.flags = trusted_mem();
-            },
-            Option::None => {
-                fail(inout rd, EDIT_TARGET);
-                return NONE;
-            },
+        let mut r = f.inst(i);
+        if r.cat != Cat::Load {
+            fail(inout rd, EDIT_TARGET);
+            return;
         }
-        return i;
+        r.flags = trusted_mem();
+        f.put_inst(i, r);
     } else if op == E_REPLACE_IMM {
-        let target = peek32(in words, rd.at);
         replace_imm(inout f, in words, inout rd);
-        return target;
     } else if op == E_REPLACE_ICMP_IMM {
-        let target = peek32(in words, rd.at);
         replace_icmp_imm(inout f, in words, inout rd);
-        return target;
     } else if op == E_BRIF {
         replace_brif(inout f, in words, inout rd);
     } else if op == E_REMOVE_DEST_ARG {
@@ -1191,7 +1118,7 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
         let want = next32(in words, inout rd);
         if ty == NONE {
             fail(inout rd, EDIT_CODE);
-            return NONE;
+            return;
         }
         let v = f.append_param(b, ty);
         expect(inout rd, v, want);
@@ -1204,9 +1131,7 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
         let after = next32(in words, inout rd);
         f.insert_block_after(b, after);
     } else if op == E_CLONE {
-        let target = peek32(in words, rd.at +% 2);
         clone_op(inout f, in words, inout rd);
-        return target;
     } else if op == E_FCONST {
         replace_fconst(inout f, in words, inout rd);
     } else if op == E_NEW_SLOT {
@@ -1221,19 +1146,14 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
         let want = next32(in words, inout rd);
         if ty == NONE {
             fail(inout rd, EDIT_CODE);
-            return NONE;
+            return;
         }
         let i = zero_before(inout f, ty, before);
         expect(inout rd, i, want);
-        return i;
     } else if op == E_REPLACE_BITCAST {
-        let target = peek32(in words, rd.at);
         replace_bitcast(inout f, in words, inout rd);
-        return target;
     } else if op == E_REPLACE_STORE {
-        let target = peek32(in words, rd.at);
         replace_store(inout f, in words, inout rd);
-        return target;
     } else if op == E_SLOT_SIZE {
         let s = next32(in words, inout rd);
         let size = next32(in words, inout rd);
@@ -1241,7 +1161,6 @@ fn step(inout f: Func, in words: Slice[u64], inout rd: Reader, op: u64) -> u32 {
     } else {
         fail(inout rd, EDIT_OP);
     }
-    NONE
 }
 
 // Replays the edit script `words` on `f` (`clif_words::apply`): 0, or the
@@ -1256,35 +1175,9 @@ pub fn apply_edits(inout f: Func, in words: Slice[u64]) -> u64 {
         if op == E_END {
             break;
         }
-        let _ = step(inout f, in words, inout rd, op);
+        step(inout f, in words, inout rd, op);
         if rd.err != EDIT_APPLIED {
             break;
-        }
-    }
-    if rd.err == EDIT_APPLIED {
-        return EDIT_APPLIED;
-    }
-    wrapping_shl_u64(rd.at, ERROR_SHIFT) | rd.err
-}
-
-// Replays `words` on `f` while syncing edited instruction metadata (`eff`,
-// `imm`, `mem`) into `t_insts` so the caller can reuse its `ClifFunc` tables.
-pub fn apply_edits_sync(inout f: Func, inout t_insts: ChunkSeq[Ins], in words: Slice[u64]) -> u64 {
-    let mut rd = Reader { at: 0, err: EDIT_APPLIED };
-    loop {
-        let op = next(in words, inout rd);
-        if rd.err != EDIT_APPLIED {
-            break;
-        }
-        if op == E_END {
-            break;
-        }
-        let synced = step(inout f, in words, inout rd, op);
-        if rd.err != EDIT_APPLIED {
-            break;
-        }
-        if synced != NONE {
-            sync_table_inst(in f, inout t_insts, synced);
         }
     }
     if rd.err == EDIT_APPLIED {

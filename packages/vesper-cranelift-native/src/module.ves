@@ -46,18 +46,8 @@ use @vesper/native-backend::elf::{
 use self::bare::{BareTarget, Failure, bare_code};
 use self::builder::{Builder, new_builder};
 use self::codes::{RelocKind as K, RelocLibcall as L, RelocTarget as T};
-use self::encode::{
-    EncodeWork,
-    encode_hosted,
-    encode_hosted_into,
-    encode_hosted_with,
-    encode_with_unwind,
-    encode_with_unwind_into,
-    encode_with_unwind_with,
-    rejection,
-    system_v_frame_size,
-};
-use self::func::{AbiParam, ExtFunc, Func, NONE, NameKind, SigData, n32, w};
+use self::encode::{encode_hosted, encode_with_unwind, rejection, system_v_frame_size};
+use self::func::{AbiParam, Func, NONE, SigData, n32, w};
 use self::machine::{CC_WINDOWS, Decls, Target};
 use self::reloc::{EXTERNAL_COUNT, REL32_ADDEND, Reloc, external_name, record};
 use self::symbols::{Index, copy_index, empty_index};
@@ -85,35 +75,6 @@ fn encode_function(
     }
 }
 
-fn encode_function_with(
-    in function: Func,
-    target: Target,
-    in decls: Decls,
-    dwarf: bool,
-    inout work: EncodeWork,
-) -> ChunkSeq[u8] {
-    if dwarf {
-        encode_with_unwind_with(in function, target, in decls, inout work)
-    } else {
-        encode_hosted_with(in function, target, in decls, inout work)
-    }
-}
-
-fn encode_function_into(
-    in function: Func,
-    target: Target,
-    in decls: Decls,
-    dwarf: bool,
-    inout work: EncodeWork,
-    inout packet: ChunkSeq[u8],
-) {
-    if dwarf {
-        encode_with_unwind_into(in function, target, in decls, inout work, inout packet);
-    } else {
-        encode_hosted_into(in function, target, in decls, inout work, inout packet);
-    }
-}
-
 // What encoding a function reads of its module, so that lanes can encode
 // functions the module does not define yet.
 pub struct Encoder {
@@ -133,35 +94,6 @@ impl Encoder {
         }
         let dwarf = has_dwarf(self.emit_dwarf, self.format, function.sig.cc == CC_WINDOWS);
         encode_function(in function, self.target, in self.decls, dwarf)
-    }
-
-    pub fn packet_with(in self, in function: Func, inout work: EncodeWork) -> ChunkSeq[u8] {
-        if !self.hosted {
-            return ChunkSeq::new[u8]();
-        }
-        let dwarf = has_dwarf(self.emit_dwarf, self.format, function.sig.cc == CC_WINDOWS);
-        encode_function_with(in function, self.target, in self.decls, dwarf, inout work)
-    }
-
-    pub fn packet_into(
-        in self,
-        in function: Func,
-        inout work: EncodeWork,
-        inout packet: ChunkSeq[u8],
-    ) {
-        if !self.hosted {
-            packet.clear();
-            return;
-        }
-        let dwarf = has_dwarf(self.emit_dwarf, self.format, function.sig.cc == CC_WINDOWS);
-        encode_function_into(
-            in function,
-            self.target,
-            in self.decls,
-            dwarf,
-            inout work,
-            inout packet,
-        );
     }
 }
 
@@ -1615,12 +1547,6 @@ impl Module {
     // `new_builder` takes them, and the `SigData` that indexes it.
     pub fn abi_of(in self, sig: u32) -> (SigData, ChunkSeq[AbiParam]) {
         let mut abi = ChunkSeq::new[AbiParam]();
-        let data = self.abi_of_into(sig, inout abi);
-        (data, abi)
-    }
-
-    pub fn abi_of_into(in self, sig: u32, inout abi: ChunkSeq[AbiParam]) -> SigData {
-        abi.clear();
         let s = self.signatures
             .try_get(w(sig))
             .unwrap_or(Signature { cc: NONE, last: NONE, params: 0, returns: 0 });
@@ -1642,42 +1568,12 @@ impl Module {
             }
             at = item.prev;
         }
-        SigData { cc: s.cc, p0: 0, pn: s.params, r0: s.params, rn: s.returns }
+        let data = SigData { cc: s.cc, p0: 0, pn: s.params, r0: s.params, rn: s.returns };
+        (data, abi)
     }
 
     fn same_signature(in self, a: u32, b: u32) -> bool {
         if a == b {
-            return true;
-        }
-        let empty = Signature { cc: NONE, last: NONE, params: 0, returns: 0 };
-        let sa = self.signatures.try_get(w(a)).unwrap_or(empty);
-        let sb = self.signatures.try_get(w(b)).unwrap_or(empty);
-        if sa.cc != sb.cc || sa.params != sb.params || sa.returns != sb.returns {
-            return false;
-        }
-        let mut at_a = sa.last;
-        let mut at_b = sb.last;
-        let mut aligned = true;
-        while at_a != NONE && at_b != NONE {
-            let ia = match self.sigs.try_get(w(at_a)) {
-                Option::Some(x) => x,
-                Option::None => break,
-            };
-            let ib = match self.sigs.try_get(w(at_b)) {
-                Option::Some(x) => x,
-                Option::None => break,
-            };
-            if ia.is_return != ib.is_return {
-                aligned = false;
-                break;
-            }
-            if ia.arg.ty != ib.arg.ty || ia.arg.ext != ib.arg.ext {
-                return false;
-            }
-            at_a = ia.prev;
-            at_b = ib.prev;
-        }
-        if aligned && at_a == NONE && at_b == NONE {
             return true;
         }
         let (lhs, left) = self.abi_of(a);
@@ -1704,64 +1600,18 @@ impl Module {
         Option::Some(new_builder(data, in abi.as_slice()))
     }
 
-    pub fn reset_builder(in self, inout b: Builder, sig: u32) -> bool {
-        if w(sig) >= self.signatures.len() {
-            return false;
-        }
-        let data = self.abi_of_into(sig, inout b.f.abi);
-        b.reset_with_abi(data);
-        true
-    }
-
     // Imports the declared function `func` into `b`.
     pub fn import_function(in self, inout b: Builder, func: u32) -> u32 {
-        if !b.ok() {
-            return NONE;
-        }
         let decl = match self.funcs.try_get(w(func)) {
             Option::Some(d) => d,
             Option::None => return NONE,
         };
-        let s = self.signatures
-            .try_get(w(decl.sig))
-            .unwrap_or(Signature { cc: NONE, last: NONE, params: 0, returns: 0 });
-        let base = b.f.abi.len();
-        let nparams = w(s.params);
-        let total = nparams +% w(s.returns);
-        b.f.abi.resize(base +% total, AbiParam { ty: 0, ext: 0 });
-        let mut p_at = base +% nparams;
-        let mut r_at = base +% total;
-        let mut at = s.last;
-        while at != NONE {
-            let item = match self.sigs.try_get(w(at)) {
-                Option::Some(x) => x,
-                Option::None => break,
-            };
-            if item.is_return {
-                r_at = r_at -% 1;
-                b.f.abi[? r_at] = item.arg;
-            } else {
-                p_at = p_at -% 1;
-                b.f.abi[? p_at] = item.arg;
-            }
-            at = item.prev;
-        }
-        let sig_idx = n32(b.f.sigs.len());
-        b.f.sigs.push(SigData {
-            cc: s.cc,
-            p0: n32(base),
-            pn: s.params,
-            r0: n32(base +% nparams),
-            rn: s.returns,
-        });
+        let (data, abi) = self.abi_of(decl.sig);
+        let split = w(data.pn);
+        let end = split +% w(data.rn);
+        let all = abi.as_slice();
         let local = binds_locally(decl.linkage);
-        b.f.new_ext_func(ExtFunc {
-            kind: NameKind::User,
-            ns: 0,
-            index: func,
-            sig: sig_idx,
-            colocated: local,
-        })
+        b.import_function(func, data.cc, in all[0..split], in all[split..end], local)
     }
 
     pub fn encoder(in self) -> Encoder {
@@ -1853,41 +1703,14 @@ impl Module {
         }
         let dwarf = has_dwarf(self.emit_dwarf, self.format, windows);
         let has_unwind = windows || dwarf;
-        if function.packet.is_empty() {
-            let start = stage2_heap_mark();
-            let packet = keep_packet(
-                sink encode_function(in function, self.target, in self.decls, dwarf),
-                start,
-            );
-            self.apply_encoded_packet(
-                func,
-                decl,
-                in function,
-                has_unwind,
-                dwarf,
-                in packet.as_slice(),
-            )
+        let start = stage2_heap_mark();
+        let packet = if function.packet.is_empty() {
+            encode_function(in function, self.target, in self.decls, dwarf)
         } else {
-            self.apply_encoded_packet(
-                func,
-                decl,
-                in function,
-                has_unwind,
-                dwarf,
-                in function.packet.as_slice(),
-            )
-        }
-    }
-
-    fn apply_encoded_packet(
-        inout self.{code, decls, error, format, func_relocs, funcs, last_function, target, unwinds},
-        func: u32,
-        decl: FuncDecl,
-        in function: Func,
-        has_unwind: bool,
-        dwarf: bool,
-        in bytes: Slice[u8],
-    ) -> bool {
+            copy_packet(in function.packet)
+        };
+        let packet = keep_packet(sink packet, start);
+        let bytes = packet.as_slice();
         let length = bytes.try_read_u64_le(0).unwrap_or(0);
         let code_end = WORD_BYTES +% length;
         // The length-prefixed program precedes the relocation records.

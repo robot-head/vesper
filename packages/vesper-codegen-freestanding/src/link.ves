@@ -48,7 +48,7 @@ use self::util::{
     align_up,
     bytes_eq,
     end_text,
-    hash_bytes,
+    fnv,
     max64,
     push64,
     push_dec,
@@ -453,18 +453,6 @@ impl Linker {
 
     // `link::link` after the objects are parsed.
     pub fn link(inout self, in req: Slice[u8], inout err: ChunkSeq[u8]) -> bool {
-        let mut piece_data_cap: u64 = 0;
-        let secs_pre = self.secs.as_slice();
-        for si in 0..secs_pre.len() {
-            if let Option::Some(s) = secs_pre.try_get(si) {
-                if s.rel_chain != 0 && s.data_ok && !is_nobits(s) && s.size != 0 {
-                    piece_data_cap = add(piece_data_cap, s.size);
-                }
-            }
-        }
-        if piece_data_cap != 0 {
-            self.piece_data.reserve(piece_data_cap);
-        }
         self.piece_of.resize(self.secs.len(), Absent::Row);
         // Collect pieces.
         for obj_index in 0..self.objs.len() {
@@ -658,7 +646,7 @@ impl Linker {
                 let address = add(piece.address, symbol.value);
                 let global = sym_global(symbol);
                 let name = req[symbol.name_at..add(symbol.name_at, symbol.name_len)];
-                let hash = hash_bytes(in name);
+                let hash = fnv(in name);
                 let mut next_global = Absent::Row;
                 if global {
                     if self.is_linker_symbol(in name) {
@@ -676,12 +664,11 @@ impl Linker {
                         head = v;
                     }
                     let mut row = head;
-                    let linked_s = self.linked.as_slice();
                     loop {
                         if row == Absent::Row {
                             break;
                         }
-                        let existing = linked_at(in linked_s, row);
+                        let existing = linked_at(in self.linked.as_slice(), row);
                         if existing.name_hash == hash
                             && existing.name_len == name.len()
                             && bytes_eq(in req, existing.name_at, in name, 0, name.len())
@@ -720,13 +707,7 @@ impl Linker {
         let riscv = is_riscv(self.opts.target);
         let mut sym_state: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut sym_target: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut piece_data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        swap(inout piece_data, inout self.piece_data);
-        let mut ok = true;
         for obj_index in 0..self.objs.len() {
-            if !ok {
-                break;
-            }
             let obj = obj_at(in self.objs.as_slice(), obj_index);
             let mut sym_ready = false;
             for sec_index in 1..obj.sec_count {
@@ -752,23 +733,17 @@ impl Linker {
                         piece_index,
                         rel_sec_index,
                         riscv,
-                        inout piece_data,
                         inout sym_state,
                         inout sym_target,
                         inout err,
                     ) {
-                        ok = false;
-                        break;
+                        return false;
                     }
                     rel_sec_index = sec(in self.secs, obj, rel_sec_index).rel_chain;
                 }
-                if !ok {
-                    break;
-                }
             }
         }
-        swap(inout piece_data, inout self.piece_data);
-        ok
+        true
     }
 
     fn is_linker_symbol(in self, in name: Slice[u8]) -> bool {
@@ -788,7 +763,7 @@ impl Linker {
 
     // Row of `linked` of the global `name`, Absent::Row for none.
     fn global(in self, in req: Slice[u8], in name: Slice[u8]) -> u64 {
-        self.global_hashed(in req, in name, hash_bytes(in name))
+        self.global_hashed(in req, in name, fnv(in name))
     }
 
     fn global_hashed(in self, in req: Slice[u8], in name: Slice[u8], hash: u64) -> u64 {
@@ -798,12 +773,11 @@ impl Linker {
             self.global_mask,
             hash,
         );
-        let linked_s = self.linked.as_slice();
         loop {
             if row == Absent::Row {
                 break;
             }
-            let linked_sym = linked_at(in linked_s, row);
+            let linked_sym = linked_at(in self.linked.as_slice(), row);
             if linked_sym.name_hash == hash
                 && linked_sym.name_len == name.len()
                 && bytes_eq(in req, linked_sym.name_at, in name, 0, name.len())
@@ -889,33 +863,6 @@ impl Linker {
         Option::Some(target)
     }
 
-    fn resolve_reloc_miss(
-        in self,
-        in req: Slice[u8],
-        obj_index: u64,
-        sym_index: u64,
-        inout sym_state: ChunkSeq[u8],
-        inout sym_target: ChunkSeq[u64],
-        inout err: ChunkSeq[u8],
-    ) -> Option[u64] {
-        let state = match sym_state.try_get(sym_index) {
-            Option::Some(v) => v,
-            Option::None => SYM_UNRESOLVED,
-        };
-        if state == SYM_RESOLVED {
-            return Option::Some(SYM_UNRESOLVED_ADDR);
-        }
-        let obj = obj_at(in self.objs.as_slice(), obj_index);
-        self.resolve_reloc_symbol(
-            in req,
-            obj,
-            sym_index,
-            inout sym_state,
-            inout sym_target,
-            inout err,
-        )
-    }
-
     fn fail_reloc_error(
         in self,
         in req: Slice[u8],
@@ -946,78 +893,69 @@ impl Linker {
     }
 
     fn relocate_aarch64_rela(
-        in self,
+        inout self,
         in req: Slice[u8],
-        obj_index: u64,
-        obj_sym_count: u64,
+        obj: Obj,
         piece_address: u64,
         piece_data_at: u64,
         piece_data_len: u64,
+        piece_end: u64,
         cursor_start: u64,
         count: u64,
-        inout piece_data: ChunkSeq[u8],
         inout sym_state: ChunkSeq[u8],
         inout sym_target: ChunkSeq[u64],
         inout err: ChunkSeq[u8],
     ) -> (u8, u64, u32) {
-        if count == 0 {
-            return (RELOC_OK, 0, 0);
-        }
-        if obj_sym_count == 0 {
-            let info = match req.try_read_u64_le(add(cursor_start, RelEnt::Info)) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let sym_index = wrapping_shr_u64(info, SYM_INDEX_SHIFT);
-            let r_type = wrapping_u32(info & REL_TYPE_MASK);
-            if sym_index == 0 {
-                return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
-            }
-            return (RELOC_ERR_INVALID_SYM, sym_index, r_type);
-        }
-        let max_sym = obj_sym_count -% 1;
-        let cursor_end = add(cursor_start, count *% RelEnt::RelaBytes);
         let mut cursor = cursor_start;
-        while cursor < cursor_end {
-            let offset = match req.try_read_u64_le(cursor) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let info = match req.try_read_u64_le(add(cursor, RelEnt::Info)) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let addend = match req.try_read_u64_le(add(cursor, RelEnt::Addend)) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+        let obj_sym_count = obj.sym_count;
+        for _rel_index in 0..count {
+            let mut offset: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(cursor) {
+                offset = v;
+            }
+            let mut info: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(add(cursor, RelEnt::Info)) {
+                info = v;
+            }
+            let mut addend: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(add(cursor, RelEnt::Addend)) {
+                addend = v;
+            }
             cursor = add(cursor, RelEnt::RelaBytes);
             let sym_index = wrapping_shr_u64(info, SYM_INDEX_SHIFT);
             let r_type = wrapping_u32(info & REL_TYPE_MASK);
-            if (sym_index -% 1) >= max_sym {
+            if obj_sym_count == 0 || (sym_index -% 1) >= (obj_sym_count -% 1) {
                 if sym_index == 0 {
                     return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
                 }
                 return (RELOC_ERR_INVALID_SYM, sym_index, r_type);
             }
-            let cached = match sym_target.try_get(sym_index) {
-                Option::Some(v) => v,
-                Option::None => SYM_UNRESOLVED_ADDR,
-            };
+            let mut cached = SYM_UNRESOLVED_ADDR;
+            if let Option::Some(v) = sym_target.try_get(sym_index) {
+                cached = v;
+            }
             let target = if cached != SYM_UNRESOLVED_ADDR {
                 cached
             } else {
-                guard let Option::Some(resolved) = self.resolve_reloc_miss(
-                    in req,
-                    obj_index,
-                    sym_index,
-                    inout sym_state,
-                    inout sym_target,
-                    inout err,
-                ) else {
-                    return (RELOC_ERR_RESOLVE, sym_index, r_type);
-                };
-                resolved
+                let mut state = SYM_UNRESOLVED;
+                if let Option::Some(v) = sym_state.try_get(sym_index) {
+                    state = v;
+                }
+                if state == SYM_RESOLVED {
+                    cached
+                } else {
+                    guard let Option::Some(resolved) = self.resolve_reloc_symbol(
+                        in req,
+                        obj,
+                        sym_index,
+                        inout sym_state,
+                        inout sym_target,
+                        inout err,
+                    ) else {
+                        return (RELOC_ERR_RESOLVE, sym_index, r_type);
+                    };
+                    resolved
+                }
             };
             // Checked first, so the widths added to `offset` below cannot wrap.
             if offset >= piece_data_len {
@@ -1029,24 +967,25 @@ impl Linker {
                 if add(offset, INSN_BYTES) > piece_data_len {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
-                let off = sub(s_plus_a, add(piece_address, offset));
+                let place = add(piece_address, offset);
+                let off = sub(s_plus_a, place);
                 if (off & AARCH64_CALL26_ALIGN_MASK) != 0
                     || add(off, AARCH64_CALL26_BIAS) >= AARCH64_CALL26_LIMIT
                 {
                     return (RELOC_ERR_RANGE, sym_index, r_type);
                 }
-                let word = match piece_data.try_read_u32_le(at) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
+                let mut word: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(at) {
+                    word = v;
+                }
                 let patched = (word & AARCH64_CALL26_OP_MASK)
                     | (wrapping_u32(off >> AARCH64_CALL26_SHIFT) & AARCH64_CALL26_IMM_MASK);
-                let _ = piece_data.try_write_u32_le(at, patched);
+                let _ = self.piece_data.try_write_u32_le(at, patched);
             } else if r_type == RelType::Aarch64Abs64 {
                 if add(offset, WORD_BYTES) > piece_data_len {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
-                let _ = piece_data.try_write_u64_le(at, s_plus_a);
+                let _ = self.piece_data.try_write_u64_le(at, s_plus_a);
             } else {
                 return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
             }
@@ -1055,36 +994,34 @@ impl Linker {
     }
 
     fn relocate_riscv_rela(
-        in self,
+        inout self,
         in req: Slice[u8],
-        obj_index: u64,
-        obj_sym_count: u64,
+        obj: Obj,
         piece_address: u64,
         piece_data_at: u64,
         piece_data_len: u64,
         piece_end: u64,
         cursor_start: u64,
         count: u64,
-        inout piece_data: ChunkSeq[u8],
         inout sym_state: ChunkSeq[u8],
         inout sym_target: ChunkSeq[u64],
         inout err: ChunkSeq[u8],
     ) -> (u8, u64, u32) {
-        let cursor_end = add(cursor_start, count *% RelEnt::RelaBytes);
         let mut cursor = cursor_start;
-        while cursor < cursor_end {
-            let offset = match req.try_read_u64_le(cursor) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let info = match req.try_read_u64_le(add(cursor, RelEnt::Info)) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let addend = match req.try_read_u64_le(add(cursor, RelEnt::Addend)) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
+        let obj_sym_count = obj.sym_count;
+        for _rel_index in 0..count {
+            let mut offset: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(cursor) {
+                offset = v;
+            }
+            let mut info: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(add(cursor, RelEnt::Info)) {
+                info = v;
+            }
+            let mut addend: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(add(cursor, RelEnt::Addend)) {
+                addend = v;
+            }
             cursor = add(cursor, RelEnt::RelaBytes);
             let sym_index = wrapping_shr_u64(info, SYM_INDEX_SHIFT);
             let r_type = wrapping_u32(info & REL_TYPE_MASK);
@@ -1097,24 +1034,32 @@ impl Linker {
             if sym_index >= obj_sym_count {
                 return (RELOC_ERR_INVALID_SYM, sym_index, r_type);
             }
-            let cached = match sym_target.try_get(sym_index) {
-                Option::Some(v) => v,
-                Option::None => SYM_UNRESOLVED_ADDR,
-            };
+            let mut cached = SYM_UNRESOLVED_ADDR;
+            if let Option::Some(v) = sym_target.try_get(sym_index) {
+                cached = v;
+            }
             let target = if cached != SYM_UNRESOLVED_ADDR {
                 cached
             } else {
-                guard let Option::Some(resolved) = self.resolve_reloc_miss(
-                    in req,
-                    obj_index,
-                    sym_index,
-                    inout sym_state,
-                    inout sym_target,
-                    inout err,
-                ) else {
-                    return (RELOC_ERR_RESOLVE, sym_index, r_type);
-                };
-                resolved
+                let mut state = SYM_UNRESOLVED;
+                if let Option::Some(v) = sym_state.try_get(sym_index) {
+                    state = v;
+                }
+                if state == SYM_RESOLVED {
+                    cached
+                } else {
+                    guard let Option::Some(resolved) = self.resolve_reloc_symbol(
+                        in req,
+                        obj,
+                        sym_index,
+                        inout sym_state,
+                        inout sym_target,
+                        inout err,
+                    ) else {
+                        return (RELOC_ERR_RESOLVE, sym_index, r_type);
+                    };
+                    resolved
+                }
             };
             if offset >= piece_data_len {
                 return (RELOC_ERR_OUT_OF_SEC, sym_index, r_type);
@@ -1130,14 +1075,14 @@ impl Linker {
                 if add(at, WORD_BYTES) > piece_end {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
-                let auipc = match piece_data.try_read_u32_le(at) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                let jalr = match piece_data.try_read_u32_le(add(at, INSN_BYTES)) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
+                let mut auipc: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(at) {
+                    auipc = v;
+                }
+                let mut jalr: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(add(at, INSN_BYTES)) {
+                    jalr = v;
+                }
                 if (auipc & RvOpcode::Mask) != RvOpcode::Auipc
                     || (jalr & RvOpcode::Mask) != RvOpcode::Jalr
                 {
@@ -1147,13 +1092,13 @@ impl Linker {
                 let lo = wrapping_u32(off & RISCV_LO_MASK);
                 let auipc_patched = (auipc & RISCV_AUIPC_RD_MASK) | (hi << RISCV_HI_SHIFT);
                 let jalr_patched = (jalr & RISCV_JALR_KEEP_MASK) | (lo << RISCV_LO_SHIFT);
-                let _ = piece_data.try_write_u32_le(at, auipc_patched);
-                let _ = piece_data.try_write_u32_le(add(at, INSN_BYTES), jalr_patched);
+                let _ = self.piece_data.try_write_u32_le(at, auipc_patched);
+                let _ = self.piece_data.try_write_u32_le(add(at, INSN_BYTES), jalr_patched);
             } else if r_type == RelType::Riscv64 {
                 if add(at, WORD_BYTES) > piece_end {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
-                let _ = piece_data.try_write_u64_le(at, s_plus_a);
+                let _ = self.piece_data.try_write_u64_le(at, s_plus_a);
             } else {
                 return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
             }
@@ -1162,10 +1107,9 @@ impl Linker {
     }
 
     fn relocate_general(
-        in self,
+        inout self,
         in req: Slice[u8],
-        obj_index: u64,
-        obj_sym_count: u64,
+        obj: Obj,
         piece_address: u64,
         piece_data_at: u64,
         piece_data_len: u64,
@@ -1176,30 +1120,27 @@ impl Linker {
         is_rela: bool,
         is_bss: bool,
         riscv: bool,
-        inout piece_data: ChunkSeq[u8],
         inout sym_state: ChunkSeq[u8],
         inout sym_target: ChunkSeq[u64],
         inout err: ChunkSeq[u8],
     ) -> (u8, u64, u32) {
-        let cursor_end = add(cursor_start, count *% rel_step);
+        let obj_sym_count = obj.sym_count;
         let mut cursor = cursor_start;
-        while cursor < cursor_end {
-            let offset = match req.try_read_u64_le(cursor) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let info = match req.try_read_u64_le(add(cursor, RelEnt::Info)) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let addend = if is_rela {
-                match req.try_read_u64_le(add(cursor, RelEnt::Addend)) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
+        for _rel_index in 0..count {
+            let mut offset: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(cursor) {
+                offset = v;
+            }
+            let mut info: u64 = 0;
+            if let Option::Some(v) = req.try_read_u64_le(add(cursor, RelEnt::Info)) {
+                info = v;
+            }
+            let mut addend: u64 = 0;
+            if is_rela {
+                if let Option::Some(v) = req.try_read_u64_le(add(cursor, RelEnt::Addend)) {
+                    addend = v;
                 }
-            } else {
-                0
-            };
+            }
             cursor = add(cursor, rel_step);
             let sym_index = wrapping_shr_u64(info, SYM_INDEX_SHIFT);
             let r_type = wrapping_u32(info & REL_TYPE_MASK);
@@ -1212,24 +1153,32 @@ impl Linker {
             if sym_index >= obj_sym_count {
                 return (RELOC_ERR_INVALID_SYM, sym_index, r_type);
             }
-            let cached = match sym_target.try_get(sym_index) {
-                Option::Some(v) => v,
-                Option::None => SYM_UNRESOLVED_ADDR,
-            };
+            let mut cached = SYM_UNRESOLVED_ADDR;
+            if let Option::Some(v) = sym_target.try_get(sym_index) {
+                cached = v;
+            }
             let target = if cached != SYM_UNRESOLVED_ADDR {
                 cached
             } else {
-                guard let Option::Some(resolved) = self.resolve_reloc_miss(
-                    in req,
-                    obj_index,
-                    sym_index,
-                    inout sym_state,
-                    inout sym_target,
-                    inout err,
-                ) else {
-                    return (RELOC_ERR_RESOLVE, sym_index, r_type);
-                };
-                resolved
+                let mut state = SYM_UNRESOLVED;
+                if let Option::Some(v) = sym_state.try_get(sym_index) {
+                    state = v;
+                }
+                if state == SYM_RESOLVED {
+                    cached
+                } else {
+                    guard let Option::Some(resolved) = self.resolve_reloc_symbol(
+                        in req,
+                        obj,
+                        sym_index,
+                        inout sym_state,
+                        inout sym_target,
+                        inout err,
+                    ) else {
+                        return (RELOC_ERR_RESOLVE, sym_index, r_type);
+                    };
+                    resolved
+                }
             };
             let s_plus_a = add(target, addend);
             let place = add(piece_address, offset);
@@ -1243,7 +1192,7 @@ impl Linker {
                 if add(at, WORD_BYTES) > piece_end {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
-                let _ = piece_data.try_write_u64_le(at, s_plus_a);
+                let _ = self.piece_data.try_write_u64_le(at, s_plus_a);
             } else if riscv && (r_type == RelType::RiscvCall || r_type == RelType::RiscvCallPlt) {
                 let off = sub(s_plus_a, place);
                 if add(off, RISCV_CALL_BIAS) >= RISCV_CALL_LIMIT {
@@ -1252,14 +1201,14 @@ impl Linker {
                 if add(at, WORD_BYTES) > piece_end {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
-                let auipc = match piece_data.try_read_u32_le(at) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                let jalr = match piece_data.try_read_u32_le(add(at, INSN_BYTES)) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
+                let mut auipc: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(at) {
+                    auipc = v;
+                }
+                let mut jalr: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(add(at, INSN_BYTES)) {
+                    jalr = v;
+                }
                 if (auipc & RvOpcode::Mask) != RvOpcode::Auipc
                     || (jalr & RvOpcode::Mask) != RvOpcode::Jalr
                 {
@@ -1269,8 +1218,8 @@ impl Linker {
                 let lo = wrapping_u32(off & RISCV_LO_MASK);
                 let auipc_patched = (auipc & RISCV_AUIPC_RD_MASK) | (hi << RISCV_HI_SHIFT);
                 let jalr_patched = (jalr & RISCV_JALR_KEEP_MASK) | (lo << RISCV_LO_SHIFT);
-                let _ = piece_data.try_write_u32_le(at, auipc_patched);
-                let _ = piece_data.try_write_u32_le(add(at, INSN_BYTES), jalr_patched);
+                let _ = self.piece_data.try_write_u32_le(at, auipc_patched);
+                let _ = self.piece_data.try_write_u32_le(add(at, INSN_BYTES), jalr_patched);
             } else if !riscv
                 && (r_type == RelType::Aarch64Call26 || r_type == RelType::Aarch64Jump26)
             {
@@ -1283,13 +1232,13 @@ impl Linker {
                 if add(at, INSN_BYTES) > piece_end {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
-                let word = match piece_data.try_read_u32_le(at) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
+                let mut word: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(at) {
+                    word = v;
+                }
                 let patched = (word & AARCH64_CALL26_OP_MASK)
                     | (wrapping_u32(off >> AARCH64_CALL26_SHIFT) & AARCH64_CALL26_IMM_MASK);
-                let _ = piece_data.try_write_u32_le(at, patched);
+                let _ = self.piece_data.try_write_u32_le(at, patched);
             } else {
                 return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
             }
@@ -1298,13 +1247,12 @@ impl Linker {
     }
 
     fn relocate_section(
-        in self,
+        inout self,
         in req: Slice[u8],
         obj_index: u64,
         piece_index: u64,
         rel_sec_index: u64,
         riscv: bool,
-        inout piece_data: ChunkSeq[u8],
         inout sym_state: ChunkSeq[u8],
         inout sym_target: ChunkSeq[u64],
         inout err: ChunkSeq[u8],
@@ -1337,15 +1285,13 @@ impl Linker {
             if riscv {
                 self.relocate_riscv_rela(
                     in req,
-                    obj_index,
-                    obj.sym_count,
+                    obj,
                     piece_address,
                     piece_data_at,
                     piece_data_len,
                     piece_end,
                     rel_sec.data_at,
                     count,
-                    inout piece_data,
                     inout sym_state,
                     inout sym_target,
                     inout err,
@@ -1353,14 +1299,13 @@ impl Linker {
             } else {
                 self.relocate_aarch64_rela(
                     in req,
-                    obj_index,
-                    obj.sym_count,
+                    obj,
                     piece_address,
                     piece_data_at,
                     piece_data_len,
+                    piece_end,
                     rel_sec.data_at,
                     count,
-                    inout piece_data,
                     inout sym_state,
                     inout sym_target,
                     inout err,
@@ -1369,8 +1314,7 @@ impl Linker {
         } else {
             self.relocate_general(
                 in req,
-                obj_index,
-                obj.sym_count,
+                obj,
                 piece_address,
                 piece_data_at,
                 piece_data_len,
@@ -1381,7 +1325,6 @@ impl Linker {
                 is_rela,
                 is_bss,
                 riscv,
-                inout piece_data,
                 inout sym_state,
                 inout sym_target,
                 inout err,
@@ -1482,10 +1425,9 @@ impl Linker {
         in req: Slice[u8],
     ) {
         self.obj_hashes.reserve(self.objs.len());
-        let objs_s = self.objs.as_slice();
-        for i in 0..objs_s.len() {
-            let name = obj_at(in objs_s, i).name;
-            self.obj_hashes.push(hash_bytes(in req[name.start..add(name.start, name.len)]));
+        for i in 0..self.objs.len() {
+            let name = obj_at(in self.objs.as_slice(), i).name;
+            self.obj_hashes.push(fnv(in req[name.start..add(name.start, name.len)]));
         }
         let count = self.linked.len();
         self.symbol_next.resize(count, Absent::Row);
@@ -1493,15 +1435,16 @@ impl Linker {
         self.symbol_keys.resize(cap, 0);
         self.symbol_heads.resize(cap, Absent::Row);
         self.symbol_mask = sub(cap, 1);
-        let linked_s = self.linked.as_slice();
-        let obj_hashes_s = self.obj_hashes.as_slice();
         for step in 0..count {
             let row = sub(count, add(step, 1));
-            let linked_sym = linked_at(in linked_s, row);
+            let linked_sym = linked_at(in self.linked.as_slice(), row);
             if linked_sym.obj_index == LINKER_OBJECT {
                 continue;
             }
-            let key = symbol_key(w_at(in obj_hashes_s, linked_sym.obj_index), linked_sym.name_hash);
+            let key = symbol_key(
+                w_at(in self.obj_hashes.as_slice(), linked_sym.obj_index),
+                linked_sym.name_hash,
+            );
             let next = table_swap(
                 inout self.symbol_keys,
                 inout self.symbol_heads,
@@ -1520,12 +1463,11 @@ impl Linker {
         in req: Slice[u8],
         object: Span,
         obj_hash: u64,
-        cached_obj_index: u64,
         function: Span,
     ) -> u64 {
         let object_name = req[object.start..add(object.start, object.len)];
         let name = req[function.start..add(function.start, function.len)];
-        let fn_hash = hash_bytes(in name);
+        let fn_hash = fnv(in name);
         let key = symbol_key(obj_hash, fn_hash);
         let linked_slice = self.linked.as_slice();
         let objs_slice = self.objs.as_slice();
@@ -1541,22 +1483,14 @@ impl Linker {
                 break;
             }
             let linked_sym = linked_at(in linked_slice, row);
-            if linked_sym.name_hash == fn_hash && linked_sym.name_len == function.len {
-                let obj_matches = if cached_obj_index != LINKER_OBJECT
-                    && linked_sym.obj_index == cached_obj_index
-                {
-                    true
-                } else {
-                    let name_span = obj_at(in objs_slice, linked_sym.obj_index).name;
-                    name_span.len == object.len
-                        && bytes_eq(in req, name_span.start, in object_name, 0, object.len)
-                };
-                if obj_matches
-                    && (linked_sym.name_at == function.start
-                        || bytes_eq(in req, linked_sym.name_at, in name, 0, function.len))
-                {
-                    return row;
-                }
+            let name_span = obj_at(in objs_slice, linked_sym.obj_index).name;
+            if linked_sym.name_hash == fn_hash
+                && linked_sym.name_len == function.len
+                && name_span.len == object.len
+                && bytes_eq(in req, name_span.start, in object_name, 0, object.len)
+                && bytes_eq(in req, linked_sym.name_at, in name, 0, function.len)
+            {
+                return row;
             }
             row = w_at(in next_slice, row);
         }
@@ -1567,7 +1501,7 @@ impl Linker {
     // in any object, Absent::Row for none.
     fn trap_table_row(in self, in req: Slice[u8]) -> u64 {
         let name = TRAP_TABLE_NAME.as_bytes();
-        let name_hash = hash_bytes(in name);
+        let name_hash = fnv(in name);
         let mut found = Absent::Row;
         for obj_index in 0..self.objs.len() {
             let key = symbol_key(w_at(in self.obj_hashes.as_slice(), obj_index), name_hash);
@@ -1607,20 +1541,13 @@ impl Linker {
         inout pcs: ChunkSeq[u64],
         inout err: ChunkSeq[u8],
     ) -> bool {
-        let entries_s = entries.as_slice();
-        let linked_s = self.linked.as_slice();
-        pcs.reserve(entries_s.len());
+        pcs.reserve(entries.len());
         let mut have_last = false;
         let mut last_obj_start: u64 = 0;
         let mut last_obj_len: u64 = 0;
         let mut last_obj_hash: u64 = 0;
-        let mut last_obj_index: u64 = LINKER_OBJECT;
-        let mut have_last_fn = false;
-        let mut last_fn_start: u64 = 0;
-        let mut last_fn_len: u64 = 0;
-        let mut last_fn_addr: u64 = 0;
-        for i in 0..entries_s.len() {
-            let trap = match entries_s.try_get(i) {
+        for i in 0..entries.len() {
+            let trap = match entries.try_get(i) {
                 Option::Some(v) => v,
                 Option::None => TrapEntry {
                     object: Span { start: 0, len: 0 },
@@ -1628,40 +1555,21 @@ impl Linker {
                     offset: 0,
                 },
             };
-            let same_obj = have_last
+            let obj_hash = if have_last
                 && trap.object.len == last_obj_len
                 && (trap.object.start == last_obj_start
-                    || bytes_eq(in req, trap.object.start, in req, last_obj_start, last_obj_len));
-            if same_obj
-                && have_last_fn
-                && trap.function.len == last_fn_len
-                && (trap.function.start == last_fn_start
-                    || bytes_eq(in req, trap.function.start, in req, last_fn_start, last_fn_len))
+                    || bytes_eq(in req, trap.object.start, in req, last_obj_start, last_obj_len))
             {
-                pcs.push(add(last_fn_addr, trap.offset));
-                continue;
-            }
-            let obj_hash = if same_obj {
                 last_obj_hash
             } else {
-                let h = hash_bytes(
-                    in req[trap.object.start..add(trap.object.start, trap.object.len)]
-                );
+                let h = fnv(in req[trap.object.start..add(trap.object.start, trap.object.len)]);
                 have_last = true;
                 last_obj_start = trap.object.start;
                 last_obj_len = trap.object.len;
                 last_obj_hash = h;
-                last_obj_index = LINKER_OBJECT;
-                have_last_fn = false;
                 h
             };
-            let found = self.trap_row_hashed(
-                in req,
-                trap.object,
-                obj_hash,
-                last_obj_index,
-                trap.function,
-            );
+            let found = self.trap_row_hashed(in req, trap.object, obj_hash, trap.function);
             if found == Absent::Row {
                 fail_unresolved(
                     inout err,
@@ -1670,14 +1578,7 @@ impl Linker {
                 );
                 return false;
             }
-            let found_sym = linked_at(in linked_s, found);
-            last_obj_index = found_sym.obj_index;
-            let addr = found_sym.address;
-            have_last_fn = true;
-            last_fn_start = trap.function.start;
-            last_fn_len = trap.function.len;
-            last_fn_addr = addr;
-            pcs.push(add(addr, trap.offset));
+            pcs.push(add(linked_at(in self.linked.as_slice(), found).address, trap.offset));
         }
         true
     }
@@ -1758,23 +1659,16 @@ impl Linker {
         let objs_slice = self.objs.as_slice();
         let linked_slice = self.linked.as_slice();
         let pcs_slice = pcs.as_slice();
-        let nlinked = linked_slice.len();
         let mut meta_bytes = (META_HEADER_WORDS
             +% 1
             +% (self.placements.len() *% META_PLACEMENT_WORDS))
             *% WORD_BYTES;
-        let mut last_obj = LINKER_OBJECT;
-        let mut last_name = Span { start: 0, len: 0 };
-        for i in 0..nlinked {
+        for i in 0..self.linked.len() {
             let linked_sym = linked_at(in linked_slice, i);
             let owner_len = if linked_sym.obj_index == LINKER_OBJECT {
                 LINKER_OWNER_LEN
-            } else if linked_sym.obj_index == last_obj {
-                last_name.len
             } else {
-                last_obj = linked_sym.obj_index;
-                last_name = obj_at(in objs_slice, linked_sym.obj_index).name;
-                last_name.len
+                obj_at(in objs_slice, linked_sym.obj_index).name.len
             };
             meta_bytes = add(
                 meta_bytes,
@@ -1784,15 +1678,14 @@ impl Linker {
                 ),
             );
         }
-        meta_bytes = add(meta_bytes, (1 +% pcs_slice.len()) *% WORD_BYTES);
+        meta_bytes = add(meta_bytes, (1 +% pcs.len()) *% WORD_BYTES);
         let mut pos = r#out.len();
         r#out.resize(add(pos, meta_bytes), 0);
         let _ = r#out.try_write_u64_le(pos, self.entry);
         pos = add(pos, WORD_BYTES);
-        let ranges_s = self.out_ranges.as_slice();
         for k in 0..OUTS {
-            let start = w_at(in ranges_s, k *% 2);
-            let end = w_at(in ranges_s, add(k *% 2, 1));
+            let start = w_at(in self.out_ranges.as_slice(), k *% 2);
+            let end = w_at(in self.out_ranges.as_slice(), add(k *% 2, 1));
             let _ = r#out.try_write_u64_le(pos, start);
             pos = add(pos, WORD_BYTES);
             let _ = r#out.try_write_u64_le(pos, sub(end, start));
@@ -1823,12 +1716,10 @@ impl Linker {
             let _ = r#out.try_write_u64_le(pos, widen_u64(flags));
             pos = add(pos, WORD_BYTES);
         }
-        let _ = r#out.try_write_u64_le(pos, nlinked);
+        let _ = r#out.try_write_u64_le(pos, self.linked.len());
         pos = add(pos, WORD_BYTES);
         let linker_owner = "linker".as_bytes();
-        last_obj = LINKER_OBJECT;
-        last_name = Span { start: 0, len: 0 };
-        for i in 0..nlinked {
+        for i in 0..self.linked.len() {
             let linked_sym = linked_at(in linked_slice, i);
             if linked_sym.obj_index == LINKER_OBJECT {
                 let _ = r#out.try_write_u64_le(pos, LINKER_OWNER_LEN);
@@ -1841,13 +1732,7 @@ impl Linker {
                 let _ = r#out.try_copy_from(pos, in sym_bytes);
                 pos = add(pos, sym_bytes.len());
             } else {
-                let name_span = if linked_sym.obj_index == last_obj {
-                    last_name
-                } else {
-                    last_obj = linked_sym.obj_index;
-                    last_name = obj_at(in objs_slice, linked_sym.obj_index).name;
-                    last_name
-                };
+                let name_span = obj_at(in objs_slice, linked_sym.obj_index).name;
                 let _ = r#out.try_write_u64_le(pos, name_span.len);
                 pos = add(pos, WORD_BYTES);
                 let _ = r#out.try_copy_from(
@@ -1870,9 +1755,9 @@ impl Linker {
             let _ = r#out.try_write_u64_le(pos, if linked_sym.global { 1 } else { 0 });
             pos = add(pos, WORD_BYTES);
         }
-        let _ = r#out.try_write_u64_le(pos, pcs_slice.len());
+        let _ = r#out.try_write_u64_le(pos, pcs.len());
         pos = add(pos, WORD_BYTES);
-        for i in 0..pcs_slice.len() {
+        for i in 0..pcs.len() {
             let _ = r#out.try_write_u64_le(pos, w_at(in pcs_slice, i));
             pos = add(pos, WORD_BYTES);
         }

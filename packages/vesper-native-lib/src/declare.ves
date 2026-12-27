@@ -18,7 +18,7 @@ use @vesper/codegen-calls::abi::{
     push_symbol_key,
     signature,
 };
-use @vesper/codegen-calls::data::{Calls, read_calls};
+use @vesper/codegen-calls::data::read_calls;
 use @vesper/codegen-calls::instances::{
     Conc,
     Syms,
@@ -49,7 +49,7 @@ use @vesper/cranelift-native::api::{
     ty_i64,
 };
 use @vesper/native-walk::frame::frame_plan;
-use @vesper/place-ir::{Program, read_program_sized};
+use @vesper/place-ir::read_program_sized;
 use self::entry::entry_graphs;
 use self::fission::projection;
 // Slice 2a-2a (#2349): the library's instances and declarations in Vesper,
@@ -377,12 +377,6 @@ fn has_wide(in sig: Sig) -> bool {
 // input: @vesper/check-data's context, @vesper/place-ir's program, the
 // calls section) in `m`, in instance order, into `d`. Empty on success,
 // else the error.
-pub struct DeclaredInput {
-    pub program: Program,
-    pub calls: Calls,
-    pub rest: u64,
-}
-
 pub fn declare_library(
     inout m: Module,
     in input: Slice[u8],
@@ -391,24 +385,6 @@ pub fn declare_library(
 ) -> ChunkSeq[u8] {
     let mut result = JitValue::Object;
     declare_task(inout m, in input, in exports, TaskKind::Library, inout d, inout result)
-}
-
-pub fn declare_library_keep(
-    inout m: Module,
-    in input: Slice[u8],
-    in exports: Exports,
-    inout d: Declared,
-) -> (ChunkSeq[u8], Option[DeclaredInput]) {
-    let mut result = JitValue::Object;
-    declare_task_inner(
-        inout m,
-        in input,
-        in exports,
-        TaskKind::Library,
-        inout d,
-        inout result,
-        true,
-    )
 }
 
 // Declares the instances of the first executable entry task of `input`
@@ -424,24 +400,6 @@ pub fn declare_executable(
 ) -> ChunkSeq[u8] {
     let mut result = JitValue::Object;
     declare_task(inout m, in input, in exports, TaskKind::Executable, inout d, inout result)
-}
-
-pub fn declare_executable_keep(
-    inout m: Module,
-    in input: Slice[u8],
-    in exports: Exports,
-    inout d: Declared,
-) -> (ChunkSeq[u8], Option[DeclaredInput]) {
-    let mut result = JitValue::Object;
-    declare_task_inner(
-        inout m,
-        in input,
-        in exports,
-        TaskKind::Executable,
-        inout d,
-        inout result,
-        true,
-    )
 }
 
 pub enum JitValue: _ {
@@ -486,26 +444,6 @@ fn declare_task(
     in input: Slice[u8],
     in exports: Exports,
     kind: u8,
-    inout d: Declared,
-    inout jit: u8,
-) -> ChunkSeq[u8] {
-    let (err, _kept) = declare_task_inner(
-        inout m,
-        in input,
-        in exports,
-        kind,
-        inout d,
-        inout jit,
-        false,
-    );
-    err
-}
-
-fn declare_task_inner(
-    inout m: Module,
-    in input: Slice[u8],
-    in exports: Exports,
-    kind: u8,
     inout d.{
         const_time,
         entry_locations,
@@ -538,14 +476,12 @@ fn declare_task_inner(
         select_entry
     }: Declared,
     inout jit: u8,
-    keep_parsed: bool,
-) -> (ChunkSeq[u8], Option[DeclaredInput]) {
+) -> ChunkSeq[u8] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in input);
     let p = read_program_sized(inout r, in input, in c);
     let calls = read_calls(inout r, in input, in c);
-    let rest = r.pos;
     let k = syms_new(inout c.names, in c.world);
     let facts = program_facts(in c.names, in calls, in p);
     let mut ls = layouts_new();
@@ -564,7 +500,7 @@ fn declare_task_inner(
     }
     if first == calls.tasks.len() {
         err.extend(in (if executable { NO_ENTRY } else { NO_LIBRARY }).as_bytes());
-        return (err, Option::None);
+        return err;
     }
     let task = calls.task(first);
     d.optimize = task.optimize;
@@ -576,7 +512,7 @@ fn declare_task_inner(
         let mut entry_ok = false;
         if func_index == NO_FUNCTION && jit == JitValue::Requested {
             err.extend(in "missing entry function".as_bytes());
-            return (err, Option::None);
+            return err;
         }
         if func_index != NO_FUNCTION {
             let info = calls.fn_info(func_index);
@@ -614,7 +550,7 @@ fn declare_task_inner(
             if jit == JitValue::Requested {
                 if info.param_count != 0 {
                     err.extend(in "JIT entry must take no arguments".as_bytes());
-                    return (err, Option::None);
+                    return err;
                 }
                 jit = if result == k.u64_ || result == k.usize_ {
                     JitValue::Unsigned
@@ -624,14 +560,14 @@ fn declare_task_inner(
                     JitValue::Bool
                 } else {
                     err.extend(in "Stage 2 JIT does not support this entry result type".as_bytes());
-                    return (err, Option::None);
+                    return err;
                 };
                 entry_ok = true;
             }
         }
         if !entry_ok {
             err.extend(in BAD_MAIN.as_bytes());
-            return (err, Option::None);
+            return err;
         }
         if !d.is_session {
             let mut entry_errs = Errs { text: ChunkSeq::new[u8]() };
@@ -653,7 +589,7 @@ fn declare_task_inner(
                 inout entry_errs,
             ) {
                 err.extend(in entry_errs.text.as_slice());
-                return (err, Option::None);
+                return err;
             }
         }
     }
@@ -677,7 +613,7 @@ fn declare_task_inner(
     );
     if !found.err.is_empty() {
         err.extend(in found.err.as_slice());
-        return (err, Option::None);
+        return err;
     }
     if executable && task.optimize && d.select_entry {
         d.walk_graphs = entry_graphs(inout c.names, in calls, in p, in facts, in found, task.entry);
@@ -697,7 +633,7 @@ fn declare_task_inner(
                 c.names.write(root, inout err);
                 err.push(QUOTE);
                 err.extend(in NOT_STANDALONE.as_bytes());
-                return (err, Option::None);
+                return err;
             }
         }
     }
@@ -724,7 +660,7 @@ fn declare_task_inner(
             )
         {
             err.extend(in errs.text.as_slice());
-            return (err, Option::None);
+            return err;
         }
         if !signature(
             inout ls,
@@ -739,7 +675,7 @@ fn declare_task_inner(
             inout errs,
         ) {
             err.extend(in errs.text.as_slice());
-            return (err, Option::None);
+            return err;
         }
         // The instance half of the plain gate: a library task has no
         // trace host, so no instance takes the trace flag.
@@ -764,7 +700,7 @@ fn declare_task_inner(
             inout plain,
         ) {
             err.extend(in errs.text.as_slice());
-            return (err, Option::None);
+            return err;
         }
         d.plain.push(if plain && !calls.const_denorm { 1 } else { 0 });
         let mut result_words: u64 = 0;
@@ -828,7 +764,7 @@ fn declare_task_inner(
             }
             if !valid {
                 err.extend(in PROJECTION_FAILED.as_bytes());
-                return (err, Option::None);
+                return err;
             }
             let mut captures = ChunkSeq::new[LayoutFacts]();
             let mut tickets: u64 = 0;
@@ -845,7 +781,7 @@ fn declare_task_inner(
                     );
                     if !facts.ok {
                         err.extend(in errs.text.as_slice());
-                        return (err, Option::None);
+                        return err;
                     }
                     if param.pass == TyPass::Sink {
                         tickets = (tickets +% 1);
@@ -872,7 +808,7 @@ fn declare_task_inner(
                 },
                 Option::None => {
                     err.extend(in PROJECTION_FAILED.as_bytes());
-                    return (err, Option::None);
+                    return err;
                 },
             }
         }
@@ -895,11 +831,7 @@ fn declare_task_inner(
     }
     let result_value = err;
     return_vector(inout m.raw.work.ids, sink roots);
-    if keep_parsed && result_value.is_empty() {
-        (result_value, Option::Some(DeclaredInput { program: p, calls, rest }))
-    } else {
-        (result_value, Option::None)
-    }
+    result_value
 }
 
 // The `RESULT_*` code of a frame plan's text (its first line's

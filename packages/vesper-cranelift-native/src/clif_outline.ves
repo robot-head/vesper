@@ -17,7 +17,7 @@
 
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/clif::codes::{E_END, E_OUTLINE, E_SKIP};
-use self::builder::row;
+use self::builder::{pair, row, single};
 use self::clif_apply::{
     EDIT_APPLIED,
     EDIT_OP,
@@ -86,13 +86,14 @@ pub struct Cloner {
     constants: ChunkSeq[u32],
     immediates: ChunkSeq[u32],
     tables: ChunkSeq[u32],
-    abi: ChunkSeq[AbiParam],
     err: u64,
 }
 
 pub fn nones(n: u64) -> ChunkSeq[u32] {
-    let mut s = ChunkSeq::with_capacity[u32](n);
-    s.resize(n, NONE);
+    let mut s = ChunkSeq::new[u32]();
+    for _ in 0..n {
+        s.push(NONE);
+    }
     s
 }
 
@@ -100,80 +101,20 @@ pub fn set(inout s: ChunkSeq[u32], at: u32, v: u32) {
     let ok = s.try_set(w(at), v);
 }
 
-pub struct OutlineWork {
-    cloner: Cloner,
-    plan: Plan,
-}
-
-fn plan_empty() -> Plan {
-    Plan {
-        root: NONE,
-        owned: ChunkSeq::new[u32](),
-        has_return: false,
-        trap_raw: 0,
-        live_ins: ChunkSeq::new[u32](),
-        remat_values: ChunkSeq::new[u32](),
-        remat_insts: ChunkSeq::new[u32](),
-        shared_slots: ChunkSeq::new[u32](),
-        exclusive_slots: ChunkSeq::new[u32](),
-        ordered: ChunkSeq::new[u32](),
-    }
-}
-
-pub fn outline_work_new() -> OutlineWork {
-    OutlineWork { cloner: cloner_empty(), plan: plan_empty() }
-}
-
-fn cloner_empty() -> Cloner {
+pub fn new_cloner(in f: Func) -> Cloner {
     Cloner {
-        vals: ChunkSeq::new[u32](),
-        blocks: ChunkSeq::new[u32](),
-        slots: ChunkSeq::new[u32](),
-        bases: ChunkSeq::new[u32](),
-        funcs: ChunkSeq::new[u32](),
-        sigs: ChunkSeq::new[u32](),
-        globals: ChunkSeq::new[u32](),
-        constants: ChunkSeq::new[u32](),
-        immediates: ChunkSeq::new[u32](),
-        tables: ChunkSeq::new[u32](),
-        abi: ChunkSeq::new[AbiParam](),
+        vals: nones(f.vals.len()),
+        blocks: nones(f.blocks.len()),
+        slots: nones(f.slots.len()),
+        bases: nones(f.slots.len()),
+        funcs: nones(f.ext_funcs.len()),
+        sigs: nones(f.sigs.len()),
+        globals: nones(f.globals.len()),
+        constants: nones(f.constants.len()),
+        immediates: nones(f.immediates.len()),
+        tables: nones(f.tables.len()),
         err: EDIT_APPLIED,
     }
-}
-
-fn reset_none(inout s: ChunkSeq[u32], n: u64) {
-    s.clear();
-    s.resize(n, NONE);
-}
-
-fn reset_cloner(inout c: Cloner, in f: Func) {
-    reset_none(inout c.vals, f.vals.len());
-    reset_none(inout c.blocks, f.blocks.len());
-    reset_none(inout c.slots, f.slots.len());
-    reset_none(inout c.bases, f.slots.len());
-    reset_none(inout c.funcs, f.ext_funcs.len());
-    reset_none(inout c.sigs, f.sigs.len());
-    reset_none(inout c.globals, f.globals.len());
-    reset_none(inout c.constants, f.constants.len());
-    reset_none(inout c.immediates, f.immediates.len());
-    reset_none(inout c.tables, f.tables.len());
-    c.err = EDIT_APPLIED;
-}
-
-fn block_inst_count(in f: Func, b: u32) -> u64 {
-    let mut n: u64 = 0;
-    let mut i = f.first_inst(b);
-    while i != NONE {
-        n = n +% 1;
-        i = f.next_inst(i);
-    }
-    n
-}
-
-pub fn new_cloner(in f: Func) -> Cloner {
-    let mut c = cloner_empty();
-    reset_cloner(inout c, in f);
-    c
 }
 
 fn bad(inout c.{err}: Cloner, code: u64) {
@@ -214,16 +155,15 @@ fn remap_sig(
         return NONE;
     }
     let sd = src.sig_data(s);
-    let abi_s = src.abi.as_slice();
-    let p0 = w(sd.p0);
-    let pn = w(sd.pn);
-    let r0 = w(sd.r0);
-    let rn = w(sd.rn);
-    if (p0 +% pn) > abi_s.len() || (r0 +% rn) > abi_s.len() {
-        bad(inout c, EDIT_TARGET);
-        return NONE;
+    let mut params = ChunkSeq::new[AbiParam]();
+    for k in 0..w(sd.pn) {
+        params.push(src.sig_param_abi(s, n32(k)));
     }
-    let m = dst.new_sig(sd.cc, in abi_s[p0..(p0 +% pn)], in abi_s[r0..(r0 +% rn)]);
+    let mut returns = ChunkSeq::new[AbiParam]();
+    for k in 0..w(sd.rn) {
+        returns.push(src.sig_return_abi(s, n32(k)));
+    }
+    let m = dst.new_sig(sd.cc, in params.as_slice(), in returns.as_slice());
     set(inout c.sigs, s, m);
     m
 }
@@ -508,13 +448,9 @@ fn clone_shared(
         let ty = src.value_type(src.result(i, 0));
         let mut r = row(Cat::BinaryImm, IMM_IADD, ty);
         r.imm = old.offset;
-        let mut args = take_vector[u32](inout dst.work.ids);
-        args.push(base);
-        let mut types = take_vector[u32](inout dst.work.ids);
-        types.push(ty);
+        let args = single(base);
+        let types = single(ty);
         let n = emit(inout dst, r, in args.as_slice(), in types.as_slice(), block, old.srcloc);
-        return_vector(inout dst.work.ids, sink types);
-        return_vector(inout dst.work.ids, sink args);
         map_results(inout c, in src, i, in dst, n);
         return;
     }
@@ -523,13 +459,9 @@ fn clone_shared(
         let mut r = row(Cat::Load, LD_LOAD, ty);
         r.flags = trusted_mem();
         r.offset = old.offset;
-        let mut args = take_vector[u32](inout dst.work.ids);
-        args.push(base);
-        let mut types = take_vector[u32](inout dst.work.ids);
-        types.push(ty);
+        let args = single(base);
+        let types = single(ty);
         let n = emit(inout dst, r, in args.as_slice(), in types.as_slice(), block, old.srcloc);
-        return_vector(inout dst.work.ids, sink types);
-        return_vector(inout dst.work.ids, sink args);
         map_results(inout c, in src, i, in dst, n);
         return;
     }
@@ -537,15 +469,12 @@ fn clone_shared(
     let mut r = row(Cat::Store, ST_STORE, 0);
     r.flags = trusted_mem();
     r.offset = old.offset;
+    let args = pair(value, base);
     let types = ChunkSeq::new[u32]();
     if c.err != EDIT_APPLIED {
         return;
     }
-    let mut args = take_vector[u32](inout dst.work.ids);
-    args.push(value);
-    args.push(base);
     let n = emit(inout dst, r, in args.as_slice(), in types.as_slice(), block, old.srcloc);
-    return_vector(inout dst.work.ids, sink args);
 }
 
 // Whether every entity the plan names is the parent's.
@@ -591,20 +520,13 @@ fn plan_is_valid(in f: Func, in p: Plan) -> bool {
 
 // Outlining `p` of `f`: the helper (named `user(0, index)`), and the stub
 // in `f`. `rd.err` is set when the plan names what `f` does not have.
-fn extract(
-    inout f: Func,
-    in p: Plan,
-    index: u32,
-    ptr_ty: u32,
-    inout c: Cloner,
-    inout rd.{err}: Reader,
-) -> Func {
-    c.abi.clear();
+fn extract(inout f: Func, in p: Plan, index: u32, ptr_ty: u32, inout rd.{err}: Reader) -> Func {
+    let mut abi = ChunkSeq::new[AbiParam]();
     for k in 0..p.live_ins.len() {
-        c.abi.push(AbiParam { ty: f.value_type(u32_at(in p.live_ins, k)), ext: 0 });
+        abi.push(AbiParam { ty: f.value_type(u32_at(in p.live_ins, k)), ext: 0 });
     }
     for _ in 0..p.shared_slots.len() {
-        c.abi.push(AbiParam { ty: ptr_ty, ext: 0 });
+        abi.push(AbiParam { ty: ptr_ty, ext: 0 });
     }
     // A helper that returns for a `status_in_record` parent stores the
     // failure tag too, so it takes the parent's record as its last parameter.
@@ -614,34 +536,29 @@ fn extract(
         NONE
     };
     if record != NONE {
-        c.abi.push(AbiParam { ty: f.value_type(record), ext: 0 });
+        abi.push(AbiParam { ty: f.value_type(record), ext: 0 });
     }
-    let nparams = n32(c.abi.len());
+    let nparams = n32(abi.len());
     let nreturns = if p.has_return { f.sig.rn } else { 0 };
     for k in 0..w(nreturns) {
-        c.abi.push(f.return_abi(n32(k)));
+        abi.push(f.return_abi(n32(k)));
     }
     let sig = SigData { cc: f.sig.cc, p0: 0, pn: nparams, r0: nparams, rn: nreturns };
-    let mut cold = new_func(sig, in c.abi.as_slice());
+    let mut cold = new_func(sig, in abi.as_slice());
     cold.set_name(FUNCTION_NAMESPACE, index);
     if !plan_is_valid(in f, in p) {
         fail(inout rd, EDIT_TARGET);
         return cold;
     }
 
-    let mut est_insts = p.remat_insts.len() +% block_inst_count(in f, p.root);
-    for k in 0..p.ordered.len() {
-        est_insts = est_insts +% block_inst_count(in f, u32_at(in p.ordered, k));
-    }
-    cold.reserve_hint(p.ordered.len() +% 1, est_insts, est_insts +% w(nparams));
-    reset_cloner(inout c, in f);
+    let mut c = new_cloner(in f);
     let entry = cold.make_block();
     cold.append_block(entry);
     // The entry block takes the parameters, not the returns `abi` ends with.
     for k in 0..w(nparams) {
         let param = cold.append_param(
             entry,
-            c.abi.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty,
+            abi.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty,
         );
         if k < p.live_ins.len() {
             set(inout c.vals, u32_at(in p.live_ins, k), param);
@@ -721,19 +638,24 @@ fn extract(
     for k in 0..p.shared_slots.len() {
         let mut r = row(Cat::StackAddr, 0, ptr_ty);
         r.ent = u32_at(in p.shared_slots, k);
-        let mut types = take_vector[u32](inout f.work.ids);
-        types.push(ptr_ty);
+        let types = single(ptr_ty);
         let n = emit(inout f, r, in none_args.as_slice(), in types.as_slice(), p.root, stub_loc);
-        return_vector(inout f.work.ids, sink types);
         call_args.push(f.result(n, 0));
     }
     if record != NONE {
         call_args.push(record);
     }
     // `declare_func_in_func`: the helper's signature, then its name.
-    let abi_s = c.abi.as_slice();
+    let mut params = ChunkSeq::new[AbiParam]();
+    for k in 0..w(nparams) {
+        params.push(abi.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }));
+    }
+    let mut returns = ChunkSeq::new[AbiParam]();
+    for k in 0..w(nreturns) {
+        returns.push(f.return_abi(n32(k)));
+    }
     let cc = f.sig.cc;
-    let call_sig = f.new_sig(cc, in abi_s[0..w(nparams)], in abi_s[w(nparams)..abi_s.len()]);
+    let call_sig = f.new_sig(cc, in params.as_slice(), in returns.as_slice());
     let call_ref = f.new_ext_func(ExtFunc {
         kind: NameKind::User,
         ns: FUNCTION_NAMESPACE,
@@ -744,8 +666,8 @@ fn extract(
     let mut call = row(Cat::Call, 0, 0);
     call.ent = call_ref;
     let mut result_types = take_vector[u32](inout f.work.ids);
-    for k in w(nparams)..abi_s.len() {
-        result_types.push(abi_s.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty);
+    for k in 0..returns.len() {
+        result_types.push(returns.try_get(k).unwrap_or(AbiParam { ty: 0, ext: 0 }).ty);
     }
     let call_inst = emit(
         inout f,
@@ -814,34 +736,46 @@ fn extract(
     cold
 }
 
-// Reads the `E_OUTLINE` plan at the reader into `plan`, reusing its storage.
-fn read_plan_into(in words: Slice[u64], inout rd: Reader, inout plan: Plan) {
-    plan.root = next32(in words, inout rd);
-    plan.owned.clear();
-    next_values(in words, inout rd, inout plan.owned);
+// Reads the `E_OUTLINE` plan at the reader.
+fn read_plan(in words: Slice[u64], inout rd: Reader) -> Plan {
+    let root = next32(in words, inout rd);
+    let mut owned = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout owned);
     // The blocks the region shares are the analysis's; the stub needs none.
-    plan.live_ins.clear();
-    next_values(in words, inout rd, inout plan.live_ins);
-    plan.live_ins.clear();
-    plan.has_return = next(in words, inout rd) != 0;
-    plan.trap_raw = next(in words, inout rd) & BYTE_MASK;
-    next_values(in words, inout rd, inout plan.live_ins);
-    plan.remat_values.clear();
-    plan.remat_insts.clear();
+    let mut live_ins = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout live_ins);
+    live_ins.clear();
+    let has_return = next(in words, inout rd) != 0;
+    let trap_raw = next(in words, inout rd) & BYTE_MASK;
+    next_values(in words, inout rd, inout live_ins);
+    let mut remat_values = ChunkSeq::new[u32]();
+    let mut remat_insts = ChunkSeq::new[u32]();
     let nremat = next(in words, inout rd);
     for _ in 0..nremat {
         if rd.err != EDIT_APPLIED {
             break;
         }
-        plan.remat_values.push(next32(in words, inout rd));
-        plan.remat_insts.push(next32(in words, inout rd));
+        remat_values.push(next32(in words, inout rd));
+        remat_insts.push(next32(in words, inout rd));
     }
-    plan.shared_slots.clear();
-    next_values(in words, inout rd, inout plan.shared_slots);
-    plan.exclusive_slots.clear();
-    next_values(in words, inout rd, inout plan.exclusive_slots);
-    plan.ordered.clear();
-    next_values(in words, inout rd, inout plan.ordered);
+    let mut shared_slots = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout shared_slots);
+    let mut exclusive_slots = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout exclusive_slots);
+    let mut ordered = ChunkSeq::new[u32]();
+    next_values(in words, inout rd, inout ordered);
+    Plan {
+        root,
+        owned,
+        has_return,
+        trap_raw,
+        live_ins,
+        remat_values,
+        remat_insts,
+        shared_slots,
+        exclusive_slots,
+        ordered,
+    }
 }
 
 // Replays the cold outliner's script `words` on `f`: each `E_OUTLINE`
@@ -854,18 +788,6 @@ pub fn outline_cold(
     next_index: u32,
     ptr_ty: u32,
     inout helpers: ChunkSeq[Func],
-) -> u64 {
-    let mut work = outline_work_new();
-    outline_cold_with(inout f, in words, next_index, ptr_ty, inout helpers, inout work)
-}
-
-pub fn outline_cold_with(
-    inout f: Func,
-    in words: Slice[u64],
-    next_index: u32,
-    ptr_ty: u32,
-    inout helpers: ChunkSeq[Func],
-    inout work: OutlineWork,
 ) -> u64 {
     let mut rd = Reader { at: 0, err: EDIT_APPLIED };
     loop {
@@ -885,11 +807,11 @@ pub fn outline_cold_with(
         let index = next_index +% n32(helpers.len());
         // Keep the outlining's own number for the CLIF diagnostic header.
         let number = next(in words, inout rd);
-        read_plan_into(in words, inout rd, inout work.plan);
+        let plan = read_plan(in words, inout rd);
         if rd.err != EDIT_APPLIED {
             break;
         }
-        let mut cold = extract(inout f, in work.plan, index, ptr_ty, inout work.cloner, inout rd);
+        let mut cold = extract(inout f, in plan, index, ptr_ty, inout rd);
         cold.cold_index = number;
         if rd.err != EDIT_APPLIED {
             break;

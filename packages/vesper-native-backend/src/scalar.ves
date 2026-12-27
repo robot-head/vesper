@@ -7,7 +7,7 @@ use self::dwarf::{
     FrameEvents,
     cfi_event,
     frame_events,
-    system_v_program_into,
+    system_v_program,
 };
 use self::x86_64::{
     ADC_RM_R64,
@@ -920,13 +920,20 @@ fn is_cfg_record(op: u64) -> bool {
 }
 
 fn has_no_result(op: u64) -> bool {
-    if op < OPCODE_MASK_BITS {
-        return (wrapping_shr_u64(NO_RESULT_LO_MASK, wrapping_u32(op)) & 1) != 0;
-    }
-    if op < OPCODE_MASK_BITS_TWO {
-        return (wrapping_shr_u64(NO_RESULT_HI_MASK, wrapping_u32(op -% OPCODE_MASK_BITS)) & 1) != 0;
-    }
-    op == TAIL_CALL || is_conditional_trap(op) || op == VECTOR_STORE || op == VECTOR_STACK_STORE
+    (op >= STORE_BYTE && op <= STACK_SLOT)
+        || is_stack_store(op)
+        || op == RETURN_PAIR
+        || op == CALL_ARGUMENT
+        || op == CALL_VOID
+        || op == TAIL_CALL
+        || op == TRAP
+        || is_conditional_trap(op)
+        || op == FENCE
+        || op == FLOAT_RETURN
+        || op == FLOAT_STORE32
+        || op == FLOAT_STORE64
+        || op == VECTOR_STORE
+        || is_cfg_record(op)
 }
 
 pub fn is_conditional_trap(op: u64) -> bool {
@@ -1348,66 +1355,60 @@ fn local_displacement(in frame: FrameLayout, in record: Record, local_frame: u64
     }
 }
 
-const OPCODE_MASK_BITS: u64 = 64;
-const OPCODE_MASK_BITS_TWO: u64 = 128;
-const READS_RIGHT_LO_MASK: u64 = 4433231143006334;
-const READS_RIGHT_HI_MASK: u64 = 18193981608810144752;
-const READS_LEFT_LO_MASK: u64 = 4611615779069100030;
-const READS_LEFT_HI_MASK: u64 = 18446741844621421562;
-const NO_RESULT_LO_MASK: u64 = 13835095157340372992;
-const NO_RESULT_HI_MASK: u64 = 2306800097295;
-
 fn reads_left(in record: Record) -> bool {
     let op = record.op;
-    if op < OPCODE_MASK_BITS {
-        if op == EARLY_RETURN {
-            return record.left != NO_VALUE && record.left != TRAP_VALUE;
-        }
-        return (wrapping_shr_u64(READS_LEFT_LO_MASK, wrapping_u32(op)) & 1) != 0;
-    }
-    if op < OPCODE_MASK_BITS_TWO {
-        if op == BLOCK_RETURN {
-            return record.left != NO_VALUE && record.left != TRAP_VALUE;
-        }
-        return (wrapping_shr_u64(READS_LEFT_HI_MASK, wrapping_u32(op -% OPCODE_MASK_BITS)) & 1)
-            != 0;
-    }
-    op != VECTOR_CONSTANT
+    op != CONSTANT
+        && op != VECTOR_CONSTANT
+        && op != STACK_SLOT
         && op != STACK_POINTER
         && op != READ_FRAME_POINTER
+        && op != STACK_ADDRESS
+        && op != STACK_LOAD
+        && op != FLOAT_STACK_LOAD
         && op != VECTOR_STACK_LOAD
-        && op != CALL_FLOAT32
-        && op != CALL_FLOAT_PAIR
-        && op != CALL_FLOAT32_PAIR
+        && op != RETURN_PAIR
+        && !is_call(op)
         && op != TAIL_CALL
-        && op != FUNCTION_GOT
+        && !is_symbol(op)
+        && op != CALL_ARGUMENT
         && op != CALL_STACK_ARGUMENT
+        && op != CALL_HIGH
+        && op != OVERFLOW_FLAG
+        && op != TRAP
+        && op != FENCE
+        && op != BLOCK_LABEL
+        && op != EDGE_LABEL
+        && op != JUMP_LABEL
+        && op != BRANCH_TABLE_TARGET
+        && op != FLOAT_ARGUMENT
         && op != STACK_ARGUMENT
         && op != FLOAT_STACK_ARGUMENT
+        && op != FLOAT_CONSTANT
+        && op != FLOAT_RETURN
+        && (!is_branch_return(op) || (record.left != NO_VALUE && record.left != TRAP_VALUE))
 }
 
 fn reads_right(in record: Record, paired: bool) -> bool {
     let op = record.op;
-    if op < OPCODE_MASK_BITS {
-        if op == EARLY_RETURN {
-            return paired && record.left != TRAP_VALUE;
-        }
-        return (wrapping_shr_u64(READS_RIGHT_LO_MASK, wrapping_u32(op)) & 1) != 0;
-    }
-    if op < OPCODE_MASK_BITS_TWO {
-        if op == BLOCK_RETURN {
-            return paired && record.left != TRAP_VALUE;
-        }
-        return (wrapping_shr_u64(READS_RIGHT_HI_MASK, wrapping_u32(op -% OPCODE_MASK_BITS)) & 1)
-            != 0;
-    }
-    is_float_min_max(op)
-        || is_float_fma(op)
+    (op >= ADD && op <= XOR)
+        || (is_comparison(op) && !is_immediate_comparison(op))
+        || op == SELECT
+        || op == FLOAT_SELECT
+        || is_float_binary(op)
         || is_vector_binary(op)
         || (is_vector_shift(op) && (record.extra & VECTOR_SHIFT_IMMEDIATE) == 0)
         || op == VECTOR_INSERT
-        || atomic_uses_retry(op)
-        || op == VECTOR_STORE
+        || is_float_fma(op)
+        || is_float_compare(op)
+        || is_register_shift(op)
+        || (is_bit_mix(op) && op != ROTATE_RIGHT)
+        || is_fixed_arithmetic(op)
+        || is_checked_arithmetic(op)
+        || is_atomic_update(op)
+        || is_atomic_cas(op)
+        || consumes_carry(op)
+        || is_store(op)
+        || (is_branch_return(op) && paired && record.left != TRAP_VALUE)
 }
 
 pub fn is_float_binary(op: u64) -> bool {
@@ -2071,11 +2072,9 @@ fn find_last_reads(
     labeled: bool,
     windows_abi: bool,
     inout frame: FrameLayout,
-    inout reads: ChunkSeq[u64],
-    inout arms: ChunkSeq[BranchArm],
-) -> bool {
+) -> Option[ChunkSeq[u64]] {
     let values = arguments +% count;
-    reads.clear();
+    let mut reads = ChunkSeq::with_capacity[u64](values);
     reads.resize(values, NEVER_READ);
     if result != NO_VALUE {
         let _ = reads.try_set(result, values);
@@ -2084,7 +2083,7 @@ fn find_last_reads(
     if second != NO_VALUE {
         let _ = reads.try_set(second, values);
     }
-    arms.clear();
+    let mut arms = ChunkSeq::new[BranchArm]();
     let mut depth: u64 = 0;
     let mut pending_arguments: u64 = 0;
     let mut has_calls = false;
@@ -2094,76 +2093,76 @@ fn find_last_reads(
         let index = (count -% 1) -% reverse_index;
         let value = arguments +% index;
         let record = read_record(in words, index);
-        let op = record.op;
         let mut tail_call = false;
         let mut bit_operation = false;
         let mut bit_mix = false;
         let mut cas = false;
         let mut atomic_retry = false;
-        if op > BYTE_SWAP {
-            tail_call = op == TAIL_CALL;
-            bit_operation = is_scalar_bit_operation(op);
-            bit_mix = is_bit_mix(op);
-            cas = is_atomic_cas(op);
-            atomic_retry = atomic_uses_retry(op);
-            if (op != CALL_FLOAT_PAIR
-                && op != FUNCTION_GOT
-                && op != STACK_POINTER
-                && op != READ_FRAME_POINTER
-                && op != FLOAT_TO_INTEGER_TRUNC
-                && !is_float_to_integer(op)
-                && !is_conditional_trap(op)
-                && !is_float_conversion(op)
-                && !(op >= FLOAT_CEIL && op <= FLOAT_FMA64)
-                && !(windows_abi && op == FLOAT_STACK_ARGUMENT)
+        if record.op > BYTE_SWAP {
+            tail_call = record.op == TAIL_CALL;
+            bit_operation = is_scalar_bit_operation(record.op);
+            bit_mix = is_bit_mix(record.op);
+            cas = is_atomic_cas(record.op);
+            atomic_retry = atomic_uses_retry(record.op);
+            if (record.op != CALL_FLOAT_PAIR
+                && record.op != FUNCTION_GOT
+                && record.op != STACK_POINTER
+                && record.op != READ_FRAME_POINTER
+                && record.op != FLOAT_TO_INTEGER_TRUNC
+                && !is_float_to_integer(record.op)
+                && !is_conditional_trap(record.op)
+                && !is_float_conversion(record.op)
+                && !(record.op >= FLOAT_CEIL && record.op <= FLOAT_FMA64)
+                && !(windows_abi && record.op == FLOAT_STACK_ARGUMENT)
                 && !tail_call
                 && !bit_operation
                 && !bit_mix
                 && !cas
                 && !atomic_retry
-                && !is_power_division(op)
-                && !is_vector_operation(op))
-                || (windows_abi && (tail_call || op == CALL_FLOAT32))
+                && !is_power_division(record.op)
+                && !is_vector_operation(record.op))
+                || (windows_abi && (tail_call || record.op == CALL_FLOAT32))
                 || (tail_call
                     && (reverse_index != 0
                         || labeled
                         || result != NO_VALUE
                         || arguments > ARGUMENTS))
             {
-                return false;
+                return Option::None;
             }
-            if op == FLOAT_STACK_ARGUMENT {
+            if record.op == FLOAT_STACK_ARGUMENT {
                 if record.left < WIN64_ARGUMENTS
                     || record.left >= arguments
                     || record.right != 0
                     || !vector_float_width(record.extra)
                 {
-                    return false;
+                    return Option::None;
                 }
                 frame.floating = true;
             }
         }
-        if op >= STACK_SLOT
-            && ((!labeled && is_cfg_record(op))
-                || (op == STACK_SLOT && index >= frame.slots.len())
-                || (op == RETURN_PAIR
-                    && (reverse_index != 0
-                        || record.left >= value
-                        || record.right != 0
-                        || (record.extra != 0 && record.extra != FLOAT_PAIR_LAYOUT)))
-                || (op == TRAP && (reverse_index != 0 || result != NO_VALUE))
-                || (op == FLOAT_RETURN && (reverse_index != 0 || result == NO_VALUE)))
+        if (!labeled && is_cfg_record(record.op))
+            || (record.op == STACK_SLOT && index >= frame.slots.len())
+            || (record.op == RETURN_PAIR
+                && (reverse_index != 0
+                    || record.left >= value
+                    || record.right != 0
+                    || (record.extra != 0 && record.extra != FLOAT_PAIR_LAYOUT)))
+            || (record.op == TRAP && (reverse_index != 0 || result != NO_VALUE))
+            || (record.op == FLOAT_RETURN && (reverse_index != 0 || result == NO_VALUE))
         {
-            return false;
+            return Option::None;
         }
-        if op >= FLOAT_ARGUMENT && (op <= FLOAT_COPY_SIGN || op == CALL_FLOAT_PAIR) {
+        if (record.op >= FLOAT_ARGUMENT && record.op <= FLOAT_COPY_SIGN)
+            || record.op == CALL_FLOAT_PAIR
+        {
             frame.floating = true;
             let entry_start = frame.slots.len() +% (if labeled { 1 } else { 0 });
-            if op == FLOAT_ARGUMENT && record.left < XMM_ARGUMENTS {
+            if record.op == FLOAT_ARGUMENT && record.left < XMM_ARGUMENTS {
                 frame.float_arguments = frame.float_arguments
                     | register_bit(XMM0 +% wrapping_u8(record.left));
             }
-            if op == FLOAT_ARGUMENT {
+            if record.op == FLOAT_ARGUMENT {
                 let valid = if windows_abi {
                     // Floating argument registers are allowed to have gaps in Win64.
                     let previous = read_record(in words, index -% 1);
@@ -2178,61 +2177,62 @@ fn find_last_reads(
                     record.left < XMM_ARGUMENTS && index == (entry_start +% record.left)
                 };
                 if !valid {
-                    return false;
+                    return Option::None;
                 }
             }
-            if ((op >= FLOAT_ARGUMENT && op <= FLOAT_ABS)
-                || op == FLOAT_LOAD
-                || op == BITS_TO_FLOAT
-                || op == FLOAT_TO_BITS
-                || op == FLOAT_COPY_SIGN)
+            if ((record.op >= FLOAT_ARGUMENT && record.op <= FLOAT_ABS)
+                || record.op == FLOAT_LOAD
+                || record.op == BITS_TO_FLOAT
+                || record.op == FLOAT_TO_BITS
+                || record.op == FLOAT_COPY_SIGN)
                 && record.extra != DWORD_BITS
                 && record.extra != QWORD_BITS
             {
-                return false;
+                return Option::None;
             }
-            if (is_float_compare(op) && record.extra > FLOAT_UNORDERED_OR_GREATER_EQUAL)
-                || (op == FLOAT_LOAD && record.right > DISP32_MASK)
+            if (is_float_compare(record.op) && record.extra > FLOAT_UNORDERED_OR_GREATER_EQUAL)
+                || (record.op == FLOAT_LOAD && record.right > DISP32_MASK)
             {
-                return false;
+                return Option::None;
             }
         }
         let last = last_read(in reads.as_slice(), value);
         let live = last != NEVER_READ
-            || (op >= UNSIGNED_ADD_OVERFLOW
-                && op <= SIGNED_MUL_OVERFLOW
-                && live_overflow_flag(in reads, value, op));
-        if op > BYTE_SWAP {
+            || (record.op >= UNSIGNED_ADD_OVERFLOW
+                && record.op <= SIGNED_MUL_OVERFLOW
+                && live_overflow_flag(in reads, value, record.op));
+        if record.op > BYTE_SWAP {
             if bit_operation {
-                let hardware = op == POPULATION_COUNT && record.right == X86_HARDWARE_POPCOUNT;
+                let hardware = record.op == POPULATION_COUNT
+                    && record.right == X86_HARDWARE_POPCOUNT;
                 if !valid_width(record.extra) || (record.right != 0 && !hardware) {
-                    return false;
+                    return Option::None;
                 }
                 if live && !hardware {
                     frame.temporary_registers = frame.temporary_registers
                         | register_bit(THIRD_SCRATCH);
-                    if op == POPULATION_COUNT || op == REVERSE_BITS {
+                    if record.op == POPULATION_COUNT || record.op == REVERSE_BITS {
                         frame.temporary_registers = frame.temporary_registers
                             | register_bit(RIGHT_SCRATCH);
                     }
                 }
             }
             if bit_mix {
-                let valid = if op == FUNNEL_RIGHT {
+                let valid = if record.op == FUNNEL_RIGHT {
                     record.extra < QWORD_BITS
                 } else {
                     valid_width(record.extra)
                 };
                 if !valid {
-                    return false;
+                    return Option::None;
                 }
-                if live && op >= AND_NOT {
+                if live && record.op >= AND_NOT {
                     frame.temporary_registers = frame.temporary_registers
                         | register_bit(THIRD_SCRATCH);
                 }
             }
-            if is_vector_operation(op) {
-                let valid = match op {
+            if is_vector_operation(record.op) {
+                let valid = match record.op {
                     VECTOR_CONSTANT | VECTOR_AND | VECTOR_OR | VECTOR_XOR => record.extra == 0,
                     VECTOR_LOAD => record.right <= DISP32_MASK && record.extra == 0,
                     VECTOR_STACK_LOAD => record.extra == VECTOR_BITS,
@@ -2298,21 +2298,22 @@ fn find_last_reads(
                     _ => record.extra == BYTE_BITS || record.extra == WORD_BITS,
                 };
                 if !valid {
-                    return false;
+                    return Option::None;
                 }
                 frame.floating = true;
                 frame.vectors = true;
                 frame.xmm_aux = frame.xmm_aux
-                    || op == VECTOR_INTEGER_COMPARE
-                    || (op == VECTOR_WIDEN
+                    || record.op == VECTOR_INTEGER_COMPARE
+                    || (record.op == VECTOR_WIDEN
                         && (record.extra & X86_VECTOR_WIDEN_SSE41) == 0
                         && ((record.extra & VECTOR_CONVERSION_SIGNED) == 0
                             || (record.extra & VECTOR_LANE_WIDTH_MASK) == DWORD_BITS))
-                    || is_vector_float_min_max(op)
-                    || (op == VECTOR_FLOAT_COMPARE && packed_float_compare_needs_temp(record.extra))
-                    || (op == VECTOR_PAIRWISE_ADD && record.extra == BYTE_BITS)
-                    || (op == VECTOR_SWIZZLE && record.extra == 0);
-                if op == VECTOR_MUL {
+                    || is_vector_float_min_max(record.op)
+                    || (record.op == VECTOR_FLOAT_COMPARE
+                        && packed_float_compare_needs_temp(record.extra))
+                    || (record.op == VECTOR_PAIRWISE_ADD && record.extra == BYTE_BITS)
+                    || (record.op == VECTOR_SWIZZLE && record.extra == 0);
+                if record.op == VECTOR_MUL {
                     let width = record.extra & VECTOR_LANE_WIDTH_MASK;
                     let hardware = (record.extra & X86_VECTOR_MUL_SSE41) != 0;
                     frame.xmm_aux = frame.xmm_aux
@@ -2324,34 +2325,34 @@ fn find_last_reads(
                     }
                 }
             }
-            if is_vector_shift(op) {
+            if is_vector_shift(record.op) {
                 frame.xmm_aux = frame.xmm_aux || (record.extra & VECTOR_SHIFT_IMMEDIATE) == 0;
             }
-            if is_conditional_trap(op) && (record.right != 0 || record.extra != 0) {
-                return false;
+            if is_conditional_trap(record.op) && (record.right != 0 || record.extra != 0) {
+                return Option::None;
             }
-            if op == STACK_POINTER || op == READ_FRAME_POINTER {
+            if record.op == STACK_POINTER || record.op == READ_FRAME_POINTER {
                 if record.left != 0 || record.right != 0 || record.extra != 0 {
-                    return false;
+                    return Option::None;
                 }
                 if live {
                     frame.promoted = 0;
                     frame.used = true;
                 }
             }
-            if op == FLOAT_TO_INTEGER_TRUNC || is_float_to_integer(op) {
-                let valid_width = if op == FLOAT_TO_INTEGER_TRUNC {
+            if record.op == FLOAT_TO_INTEGER_TRUNC || is_float_to_integer(record.op) {
+                let valid_width = if record.op == FLOAT_TO_INTEGER_TRUNC {
                     record.extra == DWORD_BITS || record.extra == QWORD_BITS
                 } else {
                     valid_width(record.extra)
                 };
                 if (record.right != DWORD_BITS && record.right != QWORD_BITS) || !valid_width {
-                    return false;
+                    return Option::None;
                 }
                 frame.floating = true;
             }
-            if is_float_conversion(op) {
-                let valid = match op {
+            if is_float_conversion(record.op) {
+                let valid = match record.op {
                     FLOAT_PROMOTE => record.right == DWORD_BITS && record.extra == QWORD_BITS,
                     FLOAT_DEMOTE => record.right == QWORD_BITS && record.extra == DWORD_BITS,
                     _ =>
@@ -2359,19 +2360,19 @@ fn find_last_reads(
                             && (record.extra == DWORD_BITS || record.extra == QWORD_BITS),
                 };
                 if !valid {
-                    return false;
+                    return Option::None;
                 }
                 frame.floating = true;
             }
-            if op >= FLOAT_CEIL && op <= FLOAT_MAX {
+            if record.op >= FLOAT_CEIL && record.op <= FLOAT_MAX {
                 if (record.extra != DWORD_BITS && record.extra != QWORD_BITS)
-                    || (!is_float_min_max(op) && record.right != 0)
+                    || (!is_float_min_max(record.op) && record.right != 0)
                 {
-                    return false;
+                    return Option::None;
                 }
                 frame.floating = true;
             }
-            if is_fused_float(op) {
+            if is_fused_float(record.op) {
                 frame.floating = true;
                 frame.xmm_aux = true;
             }
@@ -2381,16 +2382,17 @@ fn find_last_reads(
                     | register_bit(RIGHT_SCRATCH)
                     | register_bit(THIRD_SCRATCH);
             }
-            if is_power_division(op) {
+            if is_power_division(record.op) {
                 let shift = record.right & POWER_SHIFT_MASK;
                 let signed = (record.right & POWER_SIGNED) != 0;
                 if (record.extra != DWORD_BITS && record.extra != QWORD_BITS)
                     || shift == 0
                     || shift >= record.extra
                     || (record.right & ~POWER_DIVISOR_MASK) != 0
-                    || ((record.right & POWER_NEGATIVE) != 0 && (!signed || op == POWER_REMAINDER))
+                    || ((record.right & POWER_NEGATIVE) != 0
+                        && (!signed || record.op == POWER_REMAINDER))
                 {
-                    return false;
+                    return Option::None;
                 }
                 if signed {
                     frame.temporary_registers = frame.temporary_registers
@@ -2398,91 +2400,86 @@ fn find_last_reads(
                 }
             }
         }
-        let mut atomic = false;
-        if op >= ATOMIC_ADD {
-            atomic = is_atomic_update(op);
-            if atomic {
-                if !valid_width(record.extra) {
-                    return false;
-                }
-                frame.fixed = frame.fixed || live || op == ATOMIC_EXCHANGE;
+        let atomic = record.op >= ATOMIC_ADD && is_atomic_update(record.op);
+        if atomic {
+            if !valid_width(record.extra) {
+                return Option::None;
             }
-            if op == BYTE_SWAP && (record.extra < WORD_BITS || !valid_width(record.extra)) {
-                return false;
-            }
+            frame.fixed = frame.fixed || live || record.op == ATOMIC_EXCHANGE;
+        }
+        if record.op == BYTE_SWAP && (record.extra < WORD_BITS || !valid_width(record.extra)) {
+            return Option::None;
         }
         if labeled {
-            if op == BLOCK_LABEL {
+            if record.op == BLOCK_LABEL {
                 entry_end = block_end;
                 block_end = value;
             } else if last >= block_end {
                 // Every cross-block value must go through a frame home.
-                return false;
+                return Option::None;
             }
         }
-        if op >= SIGNED_DIV && op <= SUB_BORROW {
-            let fixed_arith = is_fixed_arithmetic(op);
-            let checked_arith = is_checked_arithmetic(op);
+        if record.op >= SIGNED_DIV && record.op <= SUB_BORROW {
+            let fixed_arith = is_fixed_arithmetic(record.op);
+            let checked_arith = is_checked_arithmetic(record.op);
             if fixed_arith || checked_arith {
                 if record.extra != DWORD_BITS && record.extra != QWORD_BITS {
-                    return false;
+                    return Option::None;
                 }
                 if fixed_arith {
-                    frame.fixed = frame.fixed || live || is_integer_division(op);
+                    frame.fixed = frame.fixed || live || is_integer_division(record.op);
                 }
             }
             if checked_arith
                 && ((index +% 1) == count || read_record(in words, index +% 1).op != OVERFLOW_FLAG)
             {
-                return false;
+                return Option::None;
             }
-            if op == OVERFLOW_FLAG
+            if record.op == OVERFLOW_FLAG
                 && (index == 0 || !is_checked_arithmetic(read_record(in words, index -% 1).op))
             {
-                return false;
+                return Option::None;
             }
-            if consumes_carry(op) {
+            if consumes_carry(record.op) {
                 if index < CHECKED_ARITHMETIC_RECORDS
                     || record.extra != (value -% 1)
                     || read_record(in words, index -% 1).op != OVERFLOW_FLAG
                 {
-                    return false;
+                    return Option::None;
                 }
                 let low = read_record(in words, index -% CHECKED_ARITHMETIC_RECORDS);
-                let expected = if op == ADD_CARRY {
+                let expected = if record.op == ADD_CARRY {
                     UNSIGNED_ADD_OVERFLOW
                 } else {
                     UNSIGNED_SUB_OVERFLOW
                 };
                 if low.op != expected || low.extra != QWORD_BITS {
-                    return false;
+                    return Option::None;
                 }
             }
         }
-        if op >= CALL {
-            if (op == SYMBOL_RELATIVE || op == SYMBOL_GOT || op == FUNCTION_GOT)
-                && (!allow_relocations
-                    || (windows_abi && op == SYMBOL_GOT)
-                    || record.left > DISP32_MASK
-                    || record.right != 0
-                    || record.extra != 0)
-            {
-                return false;
-            }
-            if is_pair_call(op)
-                && (reverse_index == 0 || read_record(in words, index +% 1).op != CALL_HIGH)
-            {
-                return false;
-            }
-            if op == CALL_HIGH
-                && (index == 0 || !is_pair_call(read_record(in words, index -% 1).op))
-            {
-                return false;
-            }
+        if (record.op == SYMBOL_RELATIVE || record.op == SYMBOL_GOT || record.op == FUNCTION_GOT)
+            && (!allow_relocations
+                || (windows_abi && record.op == SYMBOL_GOT)
+                || record.left > DISP32_MASK
+                || record.right != 0
+                || record.extra != 0)
+        {
+            return Option::None;
+        }
+        if is_pair_call(record.op)
+            && (reverse_index == 0 || read_record(in words, index +% 1).op != CALL_HIGH)
+        {
+            return Option::None;
+        }
+        if record.op == CALL_HIGH
+            && (index == 0 || !is_pair_call(read_record(in words, index -% 1).op))
+        {
+            return Option::None;
         }
         if record.op == CALL_ARGUMENT {
             if pending_arguments == 0 || last != NEVER_READ {
-                return false;
+                return Option::None;
             }
             pending_arguments = pending_arguments -% 1;
             continue;
@@ -2490,7 +2487,7 @@ fn find_last_reads(
         if record.op >= STACK_ADDRESS && is_stack_operation(record.op) {
             match stack_displacement(in frame, in record) {
                 Option::Some(_) => {},
-                Option::None => return false,
+                Option::None => return Option::None,
             };
             // Validate even dead reloads. A private home read inside the
             // allocated frame has no effect once its result is unused.
@@ -2500,7 +2497,7 @@ fn find_last_reads(
             }
         }
         if record.op >= ADD && record.op <= SAR && !valid_width(record.extra) {
-            return false;
+            return Option::None;
         }
         if (record.op >= ADD_IMMEDIATE
             && record.op <= XOR_IMMEDIATE
@@ -2509,33 +2506,33 @@ fn find_last_reads(
                 && record.op <= COMPARE_DWORD_IMMEDIATE
                 && record.right > DISP32_MASK)
         {
-            return false;
+            return Option::None;
         }
         if record.op >= SHL_REGISTER
             && record.op <= SAR_REGISTER
             && record.extra != DWORD_BITS
             && record.extra != QWORD_BITS
         {
-            return false;
+            return Option::None;
         }
         if record.op >= TRUNCATE && record.op <= SIGN_EXTEND {
             if !valid_width(record.extra) || !valid_width(record.right) {
-                return false;
+                return Option::None;
             }
             if (record.op == TRUNCATE && record.extra >= record.right)
                 || (record.op != TRUNCATE && record.extra <= record.right)
             {
-                return false;
+                return Option::None;
             }
         }
         if record.op == LOAD && (!valid_width(record.extra) || record.right > DISP32_MASK) {
-            return false;
+            return Option::None;
         }
         let no_result = has_no_result(record.op);
         if (no_result && last != NEVER_READ)
             || (is_store(record.op) && record.extra > DISP32_MASK)
         {
-            return false;
+            return Option::None;
         }
         let mut arm = BranchArm { start: NO_VALUE, end: values };
         if depth != 0 {
@@ -2549,7 +2546,7 @@ fn find_last_reads(
                 || record.extra >= value
                 || (depth != 0 && record.extra <= arm.start)
             {
-                return false;
+                return Option::None;
             }
             let nested = BranchArm { start: record.extra, end: value };
             if depth == arms.len() {
@@ -2560,18 +2557,18 @@ fn find_last_reads(
             depth = depth +% 1;
         } else if record.op == BRANCH_ZERO {
             if depth == 0 || arm.start != value {
-                return false;
+                return Option::None;
             }
             depth = depth -% 1;
         } else if depth != 0 && (value <= arm.start || last > arm.end) {
             // A definition in this arm cannot reach past its return.
-            return false;
+            return Option::None;
         }
         if record.op == BLOCK_RETURN
             && record.left != TRAP_VALUE
             && (record.left == NO_VALUE) != (return_arity == 0)
         {
-            return false;
+            return Option::None;
         }
         if record.op >= CALL && (is_call(record.op) || tail_call) {
             let valid = if windows_abi {
@@ -2596,7 +2593,7 @@ fn find_last_reads(
                 )
             };
             if !valid {
-                return false;
+                return Option::None;
             }
             has_calls = has_calls || !tail_call;
             pending_arguments = record.right;
@@ -2609,7 +2606,7 @@ fn find_last_reads(
             || (has_third && record.extra >= value)
             || (is_comparison(record.op) && record.extra > UNSIGNED_LESS_EQUAL)
         {
-            return false;
+            return Option::None;
         }
         if live
             || record.op == LOAD
@@ -2634,7 +2631,7 @@ fn find_last_reads(
         }
     }
     if depth != 0 {
-        return false;
+        return Option::None;
     }
     if frame.promoted == 0 {
         frame.gp_homes = 0;
@@ -2666,11 +2663,11 @@ fn find_last_reads(
     if labeled {
         for argument in 0..arguments {
             if last_read(in reads.as_slice(), argument) >= entry_end {
-                return false;
+                return Option::None;
             }
         }
     }
-    true
+    Option::Some(reads)
 }
 
 // Where a value computed straight into a promoted home goes: these results can
@@ -2845,21 +2842,19 @@ fn compatible_register(reg: u8, floating: bool) -> u8 {
     }
 }
 
-const GP_REGISTER_MASK: u32 = 65535;
-
 // The register that `operand` frees at `current`. A home register in `homes`
 // outlives the values that live in it.
 fn dying_register(
-    in reads: Slice[u64],
-    in locations: Slice[Location],
+    in reads: ChunkSeq[u64],
+    in locations: ChunkSeq[Location],
     operand: u64,
     current: u64,
     homes: u32,
 ) -> u8 {
-    if last_read(in reads, operand) != current {
+    if last_read(in reads.as_slice(), operand) != current {
         return UNASSIGNED;
     }
-    match assigned(in locations, operand) {
+    match assigned(in locations.as_slice(), operand) {
         Location::Register(reg) => if (homes & register_bit(reg)) != 0 {
             UNASSIGNED
         } else {
@@ -2956,18 +2951,9 @@ fn allocate(
     spills: bool,
     windows_abi: bool,
     in pinned: Slice[u8],
-    inout locations_in: ChunkSeq[Location],
-    inout saved_masks_in: ChunkSeq[u32],
-    inout holders: ChunkSeq[u64],
     inout spill_ends: ChunkSeq[u64],
 ) -> Option[Allocation] {
-    let mut locations = ChunkSeq::new[Location]();
-    let mut saved_masks = ChunkSeq::new[u32]();
-    swap(inout locations, inout locations_in);
-    swap(inout saved_masks, inout saved_masks_in);
-    locations.clear();
-    locations.reserve(arguments +% count);
-    saved_masks.clear();
+    let mut locations = ChunkSeq::with_capacity[Location](arguments +% count);
     // Incoming stack arguments materialize through the same scratch bank
     // as allocator spills, even when every result fits in a register.
     let register_arguments = if windows_abi {
@@ -3048,8 +3034,9 @@ fn allocate(
     spill_ends.clear();
     // The value last put in each register, for the values that may move to a
     // spill slot after their definition.
-    holders.clear();
+    let mut holders = ChunkSeq::new[u64]();
     holders.resize(register_codes, NO_VALUE);
+    let mut saved_masks = ChunkSeq::new[u32]();
     let mut save_slots: u64 = 0;
     let mut has_calls = false;
     let mut next_call: u64 = 0;
@@ -3088,66 +3075,52 @@ fn allocate(
         if home != UNASSIGNED {
             // The home is saved for the whole function, so it needs no other
             // bookkeeping, and the operands that die here free their registers.
-            let next_used = {
-                let locs_s = locations.as_slice();
-                let mut u = used;
-                if reads_left(in record) {
-                    let left = dying_register(in reads_s, in locs_s, record.left, value, homes);
-                    u = without_register(u, left);
-                }
-                if reads_right(in record, paired) {
-                    let right = dying_register(in reads_s, in locs_s, record.right, value, homes);
-                    u = without_register(u, right);
-                }
-                u
-            };
-            used = next_used;
+            if reads_left(in record) {
+                let left = dying_register(in reads, in locations, record.left, value, homes);
+                used = without_register(used, left);
+            }
+            if reads_right(in record, paired) {
+                let right = dying_register(in reads, in locations, record.right, value, homes);
+                used = without_register(used, right);
+            }
             locations.push(Location::Register(home));
             continue;
         }
         let call = is_call(op);
         let fixed = uses_fixed_registers(op);
         let atomic = op >= ATOMIC_ADD && is_atomic_rmw(op);
-        let (next_used, next_has_calls, left, right, third) = {
-            let locs_s = locations.as_slice();
-            let mut u = used;
-            let mut hc = has_calls;
-            if call {
-                hc = true;
-                if indirect_call(record.extra) {
-                    u = without_register(
-                        u,
-                        dying_register(in reads_s, in locs_s, record.left, value, homes),
-                    );
-                }
-                let start = index -% record.right;
-                for i in 0..record.right {
-                    let operand = call_argument(in words, start, i);
-                    u = without_register(
-                        u,
-                        dying_register(in reads_s, in locs_s, operand, value, homes),
-                    );
-                }
+        if call {
+            has_calls = true;
+            if indirect_call(record.extra) {
+                used = without_register(
+                    used,
+                    dying_register(in reads, in locations, record.left, value, homes),
+                );
             }
-            let l = if reads_left(in record) {
-                dying_register(in reads_s, in locs_s, record.left, value, homes)
-            } else {
-                UNASSIGNED
-            };
-            let r = if reads_right(in record, paired) {
-                dying_register(in reads_s, in locs_s, record.right, value, homes)
-            } else {
-                UNASSIGNED
-            };
-            let t = if reads_third(op) {
-                dying_register(in reads_s, in locs_s, record.extra, value, homes)
-            } else {
-                UNASSIGNED
-            };
-            (u, hc, l, r, t)
+            let start = index -% record.right;
+            for i in 0..record.right {
+                let operand = call_argument(in words, start, i);
+                used = without_register(
+                    used,
+                    dying_register(in reads, in locations, operand, value, homes),
+                );
+            }
+        }
+        let left = if reads_left(in record) {
+            dying_register(in reads, in locations, record.left, value, homes)
+        } else {
+            UNASSIGNED
         };
-        used = next_used;
-        has_calls = next_has_calls;
+        let right = if reads_right(in record, paired) {
+            dying_register(in reads, in locations, record.right, value, homes)
+        } else {
+            UNASSIGNED
+        };
+        let third = if reads_third(op) {
+            dying_register(in reads, in locations, record.extra, value, homes)
+        } else {
+            UNASSIGNED
+        };
         let survivors = without_register(
             without_register(without_register(used, left), right),
             third,
@@ -3275,8 +3248,6 @@ fn allocate(
                     slot_bytes,
                     frame.limit,
                 ) else {
-                    swap(inout locations, inout locations_in);
-                    swap(inout saved_masks, inout saved_masks_in);
                     return Option::None;
                 };
                 let _ = locations.try_set(holder, Location::Spill(offset));
@@ -3303,8 +3274,6 @@ fn allocate(
             callee_save_mask = callee_save_mask | (callee_saved & bit);
             Location::Register(register)
         } else if !spills {
-            swap(inout locations, inout locations_in);
-            swap(inout saved_masks, inout saved_masks_in);
             return Option::None;
         } else if !result_live {
             // A retained load can finish in a scratch register.
@@ -3324,8 +3293,6 @@ fn allocate(
                 slot_bytes,
                 frame.limit,
             ) else {
-                swap(inout locations, inout locations_in);
-                swap(inout saved_masks, inout saved_masks_in);
                 return Option::None;
             };
             Location::Spill(offset)
@@ -3403,43 +3370,6 @@ fn allocate(
         callee_save_xmm_frame,
         callee_save_mask,
     })
-}
-
-fn allocate_into(
-    in words: Slice[u64],
-    in reads: ChunkSeq[u64],
-    arguments: u64,
-    count: u64,
-    in frame: FrameLayout,
-    paired: bool,
-    spills: bool,
-    windows_abi: bool,
-    in pinned: Slice[u8],
-    inout allocation: Allocation,
-    inout holders: ChunkSeq[u64],
-    inout spill_ends: ChunkSeq[u64],
-) -> bool {
-    match allocate(
-        in words,
-        in reads,
-        arguments,
-        count,
-        in frame,
-        paired,
-        spills,
-        windows_abi,
-        in pinned,
-        inout allocation.locations,
-        inout allocation.saved_masks,
-        inout holders,
-        inout spill_ends,
-    ) {
-        Option::Some(made) => {
-            allocation = made;
-            true
-        },
-        Option::None => false,
-    }
 }
 
 fn materialize(inout output: ChunkSeq[u8], in location: Location, scratch: u8) -> u8 {
@@ -3691,20 +3621,8 @@ fn move_call_arguments(
     start: u64,
     arguments: u64,
     in registers: CallRegisters,
-    inout homes: ChunkSeq[Location],
 ) {
-    if arguments == 0 {
-        return;
-    }
-    if arguments == 1 {
-        let home = assigned(in locations.as_slice(), call_argument(in words, start, 0));
-        let destination = call_destination(in words, start, 0, in registers);
-        if !in_register(in home, destination) {
-            move_return(inout r#out, in home, destination);
-        }
-        return;
-    }
-    homes.clear();
+    let mut homes = ChunkSeq::with_capacity[Location](arguments);
     for i in 0..arguments {
         let home = assigned(in locations.as_slice(), call_argument(in words, start, i));
         homes.push(
@@ -3796,7 +3714,6 @@ fn emit_tail_call(
     index: u64,
     inout relocations: ChunkSeq[u64],
     inout cfi.{enabled, words}: FrameEvents,
-    inout call_homes: ChunkSeq[Location],
 ) {
     let start = index -% record.right;
     let gp = record.right -% record.extra;
@@ -3807,7 +3724,6 @@ fn emit_tail_call(
         start,
         gp,
         in CallRegisters::SystemVRegisters(false),
-        inout call_homes,
     );
     move_call_arguments(
         inout output,
@@ -3816,7 +3732,6 @@ fn emit_tail_call(
         start +% gp,
         record.extra,
         in CallRegisters::SystemVRegisters(true),
-        inout call_homes,
     );
     emit_frame_leave(inout output, in allocation, inout cfi);
     let offset = emit_direct_jump(inout output);
@@ -4098,7 +4013,6 @@ fn emit_call(
     in record: Record,
     in low: Location,
     in high: Location,
-    inout call_homes: ChunkSeq[Location],
 ) -> Option[u64] {
     let indirect = indirect_call(record.extra);
     let fp_arguments = record.extra & ~INDIRECT_CALL;
@@ -4137,7 +4051,6 @@ fn emit_call(
             start,
             register_arguments,
             in CallRegisters::SystemVRegisters(false),
-            inout call_homes,
         );
     }
     if fp_arguments != 0 {
@@ -4149,7 +4062,6 @@ fn emit_call(
             float_start,
             fp_arguments,
             in CallRegisters::SystemVRegisters(true),
-            inout call_homes,
         );
     }
     let reference: Option[u64] = if indirect {
@@ -4189,7 +4101,6 @@ fn emit_win64_call(
     in record: Record,
     in low: Location,
     in high: Location,
-    inout call_homes: ChunkSeq[Location],
 ) -> Option[u64] {
     let registers = if record.right < WIN64_ARGUMENTS {
         record.right
@@ -4229,7 +4140,6 @@ fn emit_win64_call(
         start,
         registers,
         in CallRegisters::WindowsRegisters,
-        inout call_homes,
     );
     let reference: Option[u64] = if indirect {
         emit_indirect_call(inout r#out, target);
@@ -4253,7 +4163,6 @@ fn emit_call_relocation(
     in result: Location,
     windows_abi: bool,
     inout relocations: ChunkSeq[u64],
-    inout call_homes: ChunkSeq[Location],
 ) {
     let start = index -% record.right;
     let high = if is_pair_call(record.op) {
@@ -4270,7 +4179,6 @@ fn emit_call_relocation(
             in record,
             in result,
             in high,
-            inout call_homes,
         ) {
             Option::Some(offset) => {
                 relocations.push(offset);
@@ -4292,16 +4200,7 @@ fn emit_call_relocation(
         };
         return;
     }
-    match emit_call(
-        inout r#out,
-        in words,
-        in allocation,
-        start,
-        in record,
-        in result,
-        in high,
-        inout call_homes,
-    ) {
+    match emit_call(inout r#out, in words, in allocation, start, in record, in result, in high) {
         Option::Some(offset) => {
             relocations.push(offset);
             if record.left >= LIBCALL_TARGET_BASE {
@@ -4316,53 +4215,14 @@ fn emit_call_relocation(
     };
 }
 
-// The folded attempt, register allocation retries, and sequential functions
-// share their scratch buffers.
-pub struct ScalarWork {
+// The folded attempt and register allocation retries share their scratch.
+struct ScalarWork {
     cfi: FrameEvents,
     spill_ends: ChunkSeq[u64],
-    reads: ChunkSeq[u64],
-    folded_reads: ChunkSeq[u64],
-    arms: ChunkSeq[BranchArm],
-    holders: ChunkSeq[u64],
-    allocation: Allocation,
-    labels: ChunkSeq[Label],
-    fixups: ChunkSeq[Fixup],
-    table_fixups: ChunkSeq[TableFixup],
-    branch_ends: ChunkSeq[u64],
-    call_homes: ChunkSeq[Location],
-    output: ChunkSeq[u8],
 }
 
 fn scalar_work(record: bool) -> ScalarWork {
-    ScalarWork {
-        cfi: frame_events(record),
-        spill_ends: ChunkSeq::new[u64](),
-        reads: ChunkSeq::new[u64](),
-        folded_reads: ChunkSeq::new[u64](),
-        arms: ChunkSeq::new[BranchArm](),
-        holders: ChunkSeq::new[u64](),
-        allocation: Allocation {
-            locations: ChunkSeq::new[Location](),
-            frame_size: 0,
-            saved_masks: ChunkSeq::new[u32](),
-            local_frame: 0,
-            save_frame: 0,
-            callee_save_frame: 0,
-            callee_save_xmm_frame: 0,
-            callee_save_mask: 0,
-        },
-        labels: ChunkSeq::new[Label](),
-        fixups: ChunkSeq::new[Fixup](),
-        table_fixups: ChunkSeq::new[TableFixup](),
-        branch_ends: ChunkSeq::new[u64](),
-        call_homes: ChunkSeq::new[Location](),
-        output: ChunkSeq::new[u8](),
-    }
-}
-
-pub fn scalar_work_new() -> ScalarWork {
-    scalar_work(true)
+    ScalarWork { cfi: frame_events(record), spill_ends: ChunkSeq::new[u64]() }
 }
 
 pub fn encode_block(
@@ -4372,8 +4232,7 @@ pub fn encode_block(
 ) -> ChunkSeq[u8] {
     let mut unwind = ChunkSeq::new[u8]();
     let mut work = scalar_work(false);
-    let mut output = ChunkSeq::new[u8]();
-    if !encode_block_pass(
+    encode_block_pass(
         in words,
         allow_relocations,
         inout relocations,
@@ -4381,11 +4240,7 @@ pub fn encode_block(
         false,
         inout unwind,
         inout work,
-        inout output,
-    ) {
-        return ChunkSeq::new[u8]();
-    }
-    output
+    )
 }
 
 // A System V x86-64 function with its DWARF call-frame instructions. The
@@ -4399,50 +4254,6 @@ pub fn encode_system_v_function(
     encode_dwarf_function(in words, false, inout relocations, inout program)
 }
 
-pub fn encode_system_v_function_into(
-    in words: Slice[u64],
-    inout relocations: ChunkSeq[u64],
-    inout program: ChunkSeq[u8],
-    inout work: ScalarWork,
-) -> bool {
-    if ((word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) != 0) {
-        work.output.clear();
-        return false;
-    }
-    work.cfi.words.clear();
-    work.cfi.saved.clear();
-    work.cfi.enabled = true;
-    let mut unwind = ChunkSeq::new[u8]();
-    let mut output = ChunkSeq::new[u8]();
-    swap(inout work.output, inout output);
-    let ok = encode_block_pass(
-        in words,
-        true,
-        inout relocations,
-        true,
-        false,
-        inout unwind,
-        inout work,
-        inout output,
-    );
-    if ok {
-        system_v_program_into(inout work.cfi, output.len(), false, inout program);
-    } else {
-        output.clear();
-    }
-    swap(inout work.output, inout output);
-    ok
-}
-
-pub fn encode_system_v_function_with(
-    in words: Slice[u64],
-    inout relocations: ChunkSeq[u64],
-    inout program: ChunkSeq[u8],
-    inout work: ScalarWork,
-) -> ChunkSeq[u8] {
-    encode_dwarf_function_with(in words, false, inout relocations, inout program, inout work)
-}
-
 // The fiber loader reads DWARF on every host. For Win64, collect the
 // register stores from the very prologue used to write UNWIND_INFO.
 pub fn encode_dwarf_function(
@@ -4451,26 +4262,12 @@ pub fn encode_dwarf_function(
     inout relocations: ChunkSeq[u64],
     inout program: ChunkSeq[u8],
 ) -> ChunkSeq[u8] {
-    let mut work = scalar_work(true);
-    encode_dwarf_function_with(in words, windows, inout relocations, inout program, inout work)
-}
-
-pub fn encode_dwarf_function_with(
-    in words: Slice[u64],
-    windows: bool,
-    inout relocations: ChunkSeq[u64],
-    inout program: ChunkSeq[u8],
-    inout work: ScalarWork,
-) -> ChunkSeq[u8] {
     if ((word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) != 0) != windows {
         return ChunkSeq::new[u8]();
     }
-    work.cfi.words.clear();
-    work.cfi.saved.clear();
-    work.cfi.enabled = true;
     let mut unwind = ChunkSeq::new[u8]();
-    let mut code = ChunkSeq::new[u8]();
-    if !encode_block_pass(
+    let mut work = scalar_work(true);
+    let code = encode_block_pass(
         in words,
         true,
         inout relocations,
@@ -4478,11 +4275,9 @@ pub fn encode_dwarf_function_with(
         windows,
         inout unwind,
         inout work,
-        inout code,
-    ) {
-        return ChunkSeq::new[u8]();
-    }
-    system_v_program_into(inout work.cfi, code.len(), false, inout program);
+    );
+    let frame_program = system_v_program(inout work.cfi, code.len(), false);
+    program.extend(in frame_program.as_slice());
     code
 }
 
@@ -4495,20 +4290,7 @@ pub fn encode_windows_function(
         return ChunkSeq::new[u8]();
     }
     let mut work = scalar_work(false);
-    let mut output = ChunkSeq::new[u8]();
-    if !encode_block_pass(
-        in words,
-        true,
-        inout relocations,
-        true,
-        true,
-        inout unwind,
-        inout work,
-        inout output,
-    ) {
-        return ChunkSeq::new[u8]();
-    }
-    output
+    encode_block_pass(in words, true, inout relocations, true, true, inout unwind, inout work)
 }
 
 fn packed_float_compare_needs_temp(mode: u64) -> bool {
@@ -4885,11 +4667,9 @@ fn encode_block_pass(
     windows_frames: bool,
     inout unwind: ChunkSeq[u8],
     inout work: ScalarWork,
-    inout output: ChunkSeq[u8],
-) -> bool {
+) -> ChunkSeq[u8] {
     if words.len() < HEADER_WORDS {
-        output.clear();
-        return false;
+        return ChunkSeq::new[u8]();
     }
     let body_words = words.len() -% HEADER_WORDS;
     let count = body_words / RECORD_WORDS;
@@ -4902,8 +4682,7 @@ fn encode_block_pass(
         || (windows_abi && allow_relocations && !windows_frames)
         || (result != NO_VALUE && result >= (arguments +% count))
     {
-        output.clear();
-        return false;
+        return ChunkSeq::new[u8]();
     }
     // Keep the one-page contract of the standalone integer block API.
     // Full function encoders generate stack probes, including for spills.
@@ -4914,17 +4693,13 @@ fn encode_block_pass(
     };
     let mut frame = match frame_layout(in words, count, limit) {
         Option::Some(layout) => layout,
-        Option::None => {
-            output.clear();
-            return false;
-        },
+        Option::None => return ChunkSeq::new[u8](),
     };
     let first = read_record(in words, frame.slots.len());
     let labeled = frame.slots.len() < count && first.op == BLOCK_LABEL;
     if labeled && first.right != 0 {
         if first.right != frame.slots.len() {
-            output.clear();
-            return false;
+            return ChunkSeq::new[u8]();
         }
         frame.home_slot = first.right -% 1;
         let mut home = FrameSlot { offset: 0, size: 0 };
@@ -4984,92 +4759,9 @@ fn encode_block_pass(
             && (result != NO_VALUE
                 || !valid_block_layout(in words, frame.slots.len(), count, first.extra)))
     {
-        output.clear();
-        return false;
+        return ChunkSeq::new[u8]();
     }
-    if optimize {
-        if !find_last_reads(
-            in words,
-            arguments,
-            count,
-            result,
-            second,
-            return_arity,
-            allow_relocations,
-            labeled,
-            windows_abi,
-            inout frame,
-            inout work.reads,
-            inout work.arms,
-        ) {
-            output.clear();
-            return false;
-        }
-        if !valid_scalar_frame(
-            in words,
-            in frame,
-            arguments,
-            count,
-            result,
-            second,
-            paired,
-            float_return,
-            windows_abi,
-            windows_frames,
-        ) {
-            output.clear();
-            return false;
-        }
-        let folded = optimize_scalar_block(in words, in work.reads, arguments, count);
-        if !folded.is_empty() {
-            let relocation_start = relocations.len();
-            let mut folded_unwind = ChunkSeq::new[u8]();
-            let event_start = work.cfi.words.len();
-            if encode_block_pass(
-                in folded.as_slice(),
-                allow_relocations,
-                inout relocations,
-                false,
-                windows_frames,
-                inout folded_unwind,
-                inout work,
-                inout output,
-            ) {
-                unwind.extend(in folded_unwind.as_slice());
-
-                return true;
-            }
-            relocations.truncate(relocation_start);
-            work.cfi.words.truncate(event_start);
-        }
-        return encode_block_allocate_and_emit(
-            in words,
-            in work.reads,
-            in frame,
-            arguments,
-            count,
-            result,
-            second,
-            paired,
-            float_return,
-            labeled,
-            windows_abi,
-            windows_frames,
-            inout relocations,
-            inout unwind,
-            inout work.allocation,
-            inout work.holders,
-            inout work.spill_ends,
-            inout work.cfi,
-            inout work.labels,
-            inout work.fixups,
-            inout work.table_fixups,
-            inout work.branch_ends,
-            inout work.call_homes,
-            inout output,
-        );
-    }
-    if !find_last_reads(
+    let reads = match find_last_reads(
         in words,
         arguments,
         count,
@@ -5080,121 +4772,59 @@ fn encode_block_pass(
         labeled,
         windows_abi,
         inout frame,
-        inout work.folded_reads,
-        inout work.arms,
     ) {
-        output.clear();
-        return false;
-    }
-    if !valid_scalar_frame(
-        in words,
-        in frame,
-        arguments,
-        count,
-        result,
-        second,
-        paired,
-        float_return,
-        windows_abi,
-        windows_frames,
-    ) {
-        output.clear();
-        return false;
-    }
-    encode_block_allocate_and_emit(
-        in words,
-        in work.folded_reads,
-        in frame,
-        arguments,
-        count,
-        result,
-        second,
-        paired,
-        float_return,
-        labeled,
-        windows_abi,
-        windows_frames,
-        inout relocations,
-        inout unwind,
-        inout work.allocation,
-        inout work.holders,
-        inout work.spill_ends,
-        inout work.cfi,
-        inout work.labels,
-        inout work.fixups,
-        inout work.table_fixups,
-        inout work.branch_ends,
-        inout work.call_homes,
-        inout output,
-    )
-}
-
-fn valid_scalar_frame(
-    in words: Slice[u64],
-    in frame: FrameLayout,
-    arguments: u64,
-    count: u64,
-    result: u64,
-    second: u64,
-    paired: bool,
-    float_return: bool,
-    windows_abi: bool,
-    windows_frames: bool,
-) -> bool {
+        Option::Some(last) => last,
+        Option::None => return ChunkSeq::new[u8](),
+    };
     // In a vector frame the allocator reserves full-width caller-save
     // slots for live volatile XMM registers. Win64's nonvolatile XMM
     // registers are saved separately by the unwindable prologue.
     if windows_abi && !windows_frames && (paired || !frame.slots.is_empty()) {
-        return false;
+        return ChunkSeq::new[u8]();
     }
     if frame.floating
         && ((result != NO_VALUE && float_value(in words, arguments, result) != float_return)
             || (second != NO_VALUE && float_value(in words, arguments, second))
             || !valid_float_operands(in words, arguments, count, paired, float_return))
     {
-        return false;
+        return ChunkSeq::new[u8]();
     }
     if frame.vectors
         && ((result != NO_VALUE && vector_value(in words, arguments, result))
             || !valid_vector_operands(in words, arguments, count, paired))
     {
-        return false;
+        return ChunkSeq::new[u8]();
     }
-    true
-}
+    if optimize {
+        let folded = optimize_scalar_block(in words, in reads, arguments, count);
+        if !folded.is_empty() {
+            let relocation_start = relocations.len();
+            let mut folded_unwind = ChunkSeq::new[u8]();
+            let event_start = work.cfi.words.len();
+            let output = encode_block_pass(
+                in folded.as_slice(),
+                allow_relocations,
+                inout relocations,
+                false,
+                windows_frames,
+                inout folded_unwind,
+                inout work,
+            );
+            if !output.is_empty() {
+                unwind.extend(in folded_unwind.as_slice());
 
-fn encode_block_allocate_and_emit(
-    in words: Slice[u64],
-    in reads: ChunkSeq[u64],
-    in frame: FrameLayout,
-    arguments: u64,
-    count: u64,
-    result: u64,
-    second: u64,
-    paired: bool,
-    float_return: bool,
-    labeled: bool,
-    windows_abi: bool,
-    windows_frames: bool,
-    inout relocations: ChunkSeq[u64],
-    inout unwind: ChunkSeq[u8],
-    inout allocation: Allocation,
-    inout holders: ChunkSeq[u64],
-    inout spill_ends: ChunkSeq[u64],
-    inout cfi.{enabled, words}: FrameEvents,
-    inout labels: ChunkSeq[Label],
-    inout fixups: ChunkSeq[Fixup],
-    inout table_fixups: ChunkSeq[TableFixup],
-    inout branch_ends: ChunkSeq[u64],
-    inout call_homes: ChunkSeq[Location],
-    inout output: ChunkSeq[u8],
-) -> bool {
+                return output;
+            }
+            relocations.truncate(relocation_start);
+            work.cfi.words.truncate(event_start);
+        }
+    }
     let pinned = if labeled {
         pin_homes(in words, in reads.as_slice(), arguments, count, paired, in frame)
     } else {
         ChunkSeq::new[u8]()
     };
-    if !allocate_into(
+    let allocation = match allocate(
         in words,
         in reads,
         arguments,
@@ -5204,57 +4834,46 @@ fn encode_block_allocate_and_emit(
         false,
         windows_abi,
         in pinned.as_slice(),
-        inout allocation,
-        inout holders,
-        inout spill_ends,
+        inout work.spill_ends,
     ) {
-        if windows_abi && !windows_frames {
-            {
-                output.clear();
-                return false;
+        Option::Some(result) => result,
+        Option::None => {
+            if windows_abi && !windows_frames {
+                return ChunkSeq::new[u8]();
             }
-        }
-        if !allocate_into(
-            in words,
-            in reads,
-            arguments,
-            count,
-            in frame,
-            paired,
-            true,
-            windows_abi,
-            in pinned.as_slice(),
-            inout allocation,
-            inout holders,
-            inout spill_ends,
-        ) {
-            {
-                output.clear();
-                return false;
+            match allocate(
+                in words,
+                in reads,
+                arguments,
+                count,
+                in frame,
+                paired,
+                true,
+                windows_abi,
+                in pinned.as_slice(),
+                inout work.spill_ends,
+            ) {
+                Option::Some(result) => result,
+                Option::None => return ChunkSeq::new[u8](),
             }
-        }
-    }
+        },
+    };
     let frame_size = allocation.frame_size;
     if windows_abi && !windows_frames && (frame_size != 0 || allocation.callee_save_mask != 0) {
-        {
-            output.clear();
-            return false;
-        }
+        return ChunkSeq::new[u8]();
     }
 
-    output.clear();
-    output.reserve((count *% BYTES_PER_RECORD_EST) +% OUTPUT_BASE_BYTES);
+    let mut output = ChunkSeq::with_capacity[u8](
+        (count *% BYTES_PER_RECORD_EST) +% OUTPUT_BASE_BYTES,
+    );
     if windows_abi && windows_frames {
-        if !emit_win64_prologue(inout output, in allocation, inout unwind, inout cfi) {
-            {
-                output.clear();
-                return false;
-            }
+        if !emit_win64_prologue(inout output, in allocation, inout unwind, inout work.cfi) {
+            return ChunkSeq::new[u8]();
         }
     } else {
         emit(inout output, in Instruction::FrameEnter(frame_size));
         if frame_size != 0 {
-            cfi_event(inout cfi, EVENT_ENTER, output.len(), widen_u64(frame_size), 0);
+            cfi_event(inout work.cfi, EVENT_ENTER, output.len(), widen_u64(frame_size), 0);
         }
         preserve_registers(
             inout output,
@@ -5262,19 +4881,23 @@ fn encode_block_allocate_and_emit(
             allocation.callee_save_frame,
             SPILL_SLOT_BYTES,
             false,
-            inout cfi,
+            inout work.cfi,
         );
     }
-    branch_ends.clear();
+    let mut branch_ends = ChunkSeq::new[u64]();
     let mut branch_depth: u64 = 0;
     let mut clobber_index: u64 = 0;
     let mut ignored_events = frame_events(false);
-    labels.clear();
-    fixups.clear();
-    table_fixups.clear();
+    let mut labels = ChunkSeq::with_capacity[Label](if labeled { count } else { 0 });
+    let mut fixups = ChunkSeq::with_capacity[Fixup](
+        if labeled {
+            (count / FIXUP_RECORD_DIVISOR) +% FIXUP_BASE_CAP
+        } else {
+            0
+        },
+    );
+    let mut table_fixups = ChunkSeq::new[TableFixup]();
     if labeled {
-        labels.reserve(count);
-        fixups.reserve((count / FIXUP_RECORD_DIVISOR) +% FIXUP_BASE_CAP);
         for index in 0..count {
             labels.push(Label { address: NO_VALUE, block: false });
         }
@@ -5315,10 +4938,7 @@ fn encode_block_allocate_and_emit(
                 old = l;
             }
             if old.address != NO_VALUE {
-                {
-                    output.clear();
-                    return false;
-                }
+                return ChunkSeq::new[u8]();
             }
             let _ = labels.try_set(
                 record.left,
@@ -5328,10 +4948,7 @@ fn encode_block_allocate_and_emit(
         }
         if record.op == JUMP_LABEL {
             if record.left == 0 {
-                {
-                    output.clear();
-                    return false;
-                }
+                return ChunkSeq::new[u8]();
             }
             let next = read_record(in words, index +% 1);
             if next.op == BLOCK_LABEL && next.left == record.left {
@@ -5345,10 +4962,7 @@ fn encode_block_allocate_and_emit(
             let home = assigned(in allocation.locations.as_slice(), record.left);
             let source = materialize(inout output, in home, RIGHT_SCRATCH);
             if !emit_jump_table(inout output, source, wrapping_u32(record.right)) {
-                {
-                    output.clear();
-                    return false;
-                }
+                return ChunkSeq::new[u8]();
             }
             let base = output.len();
             for case in 0..record.right {
@@ -5431,10 +5045,7 @@ fn encode_block_allocate_and_emit(
             emit(inout output, in Instruction::BranchWithFlags(cc));
             if record.op != BRANCH_ZERO {
                 if record.right == 0 {
-                    {
-                        output.clear();
-                        return false;
-                    }
+                    return ChunkSeq::new[u8]();
                 }
                 fixups.push(Fixup {
                     target: record.right,
@@ -5459,19 +5070,15 @@ fn encode_block_allocate_and_emit(
                 in record,
                 index,
                 inout relocations,
-                inout cfi,
-                inout call_homes,
+                inout work.cfi,
             );
-            return true;
+            return output;
         }
         let call = is_call(record.op);
         if call || uses_fixed_registers(record.op) {
             let saved = match allocation.saved_masks.try_get(clobber_index) {
                 Option::Some(saved) => saved,
-                Option::None => {
-                    output.clear();
-                    return false;
-                },
+                Option::None => return ChunkSeq::new[u8](),
             };
             let home = assigned(in allocation.locations.as_slice(), value);
             let slot_bytes = if frame.vectors {
@@ -5499,7 +5106,6 @@ fn encode_block_allocate_and_emit(
                     in home,
                     windows_abi,
                     inout relocations,
-                    inout call_homes,
                 );
                 preserve_vector_homes(inout output, in frame, allocation.local_frame, true);
             } else if is_atomic_cas(record.op) {
@@ -5522,7 +5128,7 @@ fn encode_block_allocate_and_emit(
         }
         if record.op == TRAP {
             emit(inout output, in Instruction::Trap);
-            return true;
+            return output;
         }
         if record.op == FENCE {
             emit(inout output, in Instruction::Fence);
@@ -5538,7 +5144,14 @@ fn encode_block_allocate_and_emit(
                 } else {
                     Location::NoHome
                 };
-                emit_return(inout output, in low, in high, in allocation, float_return, inout cfi);
+                emit_return(
+                    inout output,
+                    in low,
+                    in high,
+                    in allocation,
+                    float_return,
+                    inout work.cfi,
+                );
             }
             if record.op == BLOCK_RETURN {
                 continue;
@@ -5549,10 +5162,7 @@ fn encode_block_allocate_and_emit(
                 offset = v;
             }
             if !patch_forward_branch(inout output, offset) {
-                {
-                    output.clear();
-                    return false;
-                }
+                return ChunkSeq::new[u8]();
             }
             continue;
         }
@@ -5591,10 +5201,7 @@ fn encode_block_allocate_and_emit(
             } else {
                 let offset = match local_displacement(in frame, in record, allocation.local_frame) {
                     Option::Some(offset) => offset,
-                    Option::None => {
-                        output.clear();
-                        return false;
-                    },
+                    Option::None => return ChunkSeq::new[u8](),
                 };
                 let scratch = if float_left(record.op) {
                     XMM_LEFT_SCRATCH
@@ -5748,10 +5355,7 @@ fn encode_block_allocate_and_emit(
         } else if is_stack_operation(record.op) {
             let offset = match local_displacement(in frame, in record, allocation.local_frame) {
                 Option::Some(offset) => offset,
-                Option::None => {
-                    output.clear();
-                    return false;
-                },
+                Option::None => return ChunkSeq::new[u8](),
             };
             let promoted = if record.op == VECTOR_STACK_LOAD {
                 promoted_vector_home(in frame, in record)
@@ -5847,10 +5451,7 @@ fn encode_block_allocate_and_emit(
                 || target.block != fixup.block
                 || !patch_relative_branch(inout output, fixup.end, target.address)
             {
-                {
-                    output.clear();
-                    return false;
-                }
+                return ChunkSeq::new[u8]();
             }
         }
         for index in 0..table_fixups.len() {
@@ -5866,13 +5467,10 @@ fn encode_block_allocate_and_emit(
                 || !target.block
                 || !patch_relative_offset(inout output, fixup.offset, fixup.base, target.address)
             {
-                {
-                    output.clear();
-                    return false;
-                }
+                return ChunkSeq::new[u8]();
             }
         }
-        return true;
+        return output;
     }
     let low = assigned(in allocation.locations.as_slice(), result);
     let high = if paired {
@@ -5880,6 +5478,6 @@ fn encode_block_allocate_and_emit(
     } else {
         Location::NoHome
     };
-    emit_return(inout output, in low, in high, in allocation, float_return, inout cfi);
-    true
+    emit_return(inout output, in low, in high, in allocation, float_return, inout work.cfi);
+    output
 }
