@@ -1,0 +1,274 @@
+// Declarations and type applications are indexed by their full spelling.
+// Lists refer to consecutive rows owned by this source catalogue. Recursive
+// parsers build each list locally, then append it once all children exist.
+use self::lex::{Lex, Span, lexer, empty_span};
+use @vesper-std/bytes::ascii::COLON;
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+use self::text::{begins, copy_text, find, last_scope};
+
+pub const VALUE: u8 = 0;
+pub const INPUT: u8 = 1;
+pub const INOUT: u8 = 2;
+pub const MOVE: u8 = 3;
+pub const RECORD: u8 = 1;
+pub const VARIANTS: u8 = 2;
+pub const ALIAS: u8 = 3;
+pub const TUPLE: Str = "tuple";
+pub const UNKNOWN: Str = "_";
+pub const SCOPE: Str = "::";
+pub const SCOPE_LEN: u64 = 2;
+const MAX_REEXPORTS: u64 = 64;
+
+pub copy struct List {
+    pub at: u64,
+    pub len: u64,
+}
+
+pub fn empty() -> List {
+    List { at: 0, len: 0 }
+}
+
+pub copy struct Slot {
+    pub name: u64,
+    pub ty: u64,
+    pub mode: u8,
+}
+
+pub fn slot(name: u64, ty: u64) -> Slot {
+    Slot { name, ty, mode: VALUE }
+}
+
+pub copy struct TypeDecl {
+    pub params: List,
+    pub kind: u8,
+    pub fields: List,
+    pub target: u64,
+}
+
+pub copy struct Function {
+    pub owner: u64,
+    pub params: List,
+    pub args: List,
+    pub result: u64,
+    pub failures: List,
+    pub body: Span,
+}
+
+pub copy struct Constant {
+    pub owner: u64,
+    pub ty: u64,
+    pub value: Span,
+}
+
+pub copy struct Applied {
+    pub head: u64,
+    pub args: List,
+}
+
+pub struct Catalog {
+    pub lex: Lex,
+    pub aliases: FlatTable[u64, u64],
+    pub funcs: FlatTable[u64, Function],
+    pub types: FlatTable[u64, TypeDecl],
+    pub layouts: FlatTable[u64, TypeDecl],
+    pub labels: FlatTable[u64, List],
+    pub numbers: FlatTable[u64, Slot],
+    pub embeds: FlatTable[u64, u64],
+    pub constants: FlatTable[u64, Constant],
+    pub modules: FlatTable[u64, u64],
+    applied: FlatTable[u64, Applied],
+    ids: ChunkSeq[u64],
+    slots: ChunkSeq[Slot],
+}
+
+pub fn catalog() -> Catalog {
+    Catalog {
+        lex: lexer(),
+        aliases: flat_table_new[u64, u64](),
+        funcs: flat_table_new[u64, Function](),
+        types: flat_table_new[u64, TypeDecl](),
+        layouts: flat_table_new[u64, TypeDecl](),
+        labels: flat_table_new[u64, List](),
+        numbers: flat_table_new[u64, Slot](),
+        embeds: flat_table_new[u64, u64](),
+        constants: flat_table_new[u64, Constant](),
+        modules: flat_table_new[u64, u64](),
+        applied: flat_table_new[u64, Applied](),
+        ids: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[Slot](),
+    }
+}
+
+impl Catalog {
+    pub fn list(inout self.{ids}, in entries: ChunkSeq[u64]) -> List {
+        let at = self.ids.len();
+        self.ids.extend(in entries.as_slice());
+        List { at, len: entries.len() }
+    }
+
+    pub fn single(inout self.{ids}, t: u64) -> List {
+        let at = self.ids.len();
+        self.ids.push(t);
+        List { at, len: 1 }
+    }
+
+    pub fn fields(inout self.{slots}, in entries: ChunkSeq[Slot]) -> List {
+        let at = self.slots.len();
+        self.slots.extend(in entries.as_slice());
+        List { at, len: entries.len() }
+    }
+
+    pub fn get(in self, ids: List, i: u64) -> u64 {
+        if i >= ids.len {
+            return 0;
+        }
+        self.ids.try_get(ids.at +% i).unwrap_or(0)
+    }
+
+    pub fn field(in self, ids: List, i: u64) -> Slot {
+        if i >= ids.len {
+            return slot(0, 0);
+        }
+        self.slots.try_get(ids.at +% i).unwrap_or(slot(0, 0))
+    }
+
+    pub fn copy_ids(in self, ids: List, inout dest: ChunkSeq[u64]) {
+        dest.extend(in self.ids[ids.at..(ids.at +% ids.len)]);
+    }
+
+    pub fn append_slots(in self, ids: List, inout dest: ChunkSeq[Slot]) {
+        dest.extend(in self.slots[ids.at..(ids.at +% ids.len)]);
+    }
+
+    pub fn locate(in self, ids: List, key: u64) -> u64 {
+        for i in 0..ids.len {
+            if self.get(ids, i) == key {
+                return i;
+            }
+        }
+        ids.len
+    }
+
+    pub fn fail(inout self.{lex}, in why: Str, id: u64) {
+        if self.lex.good() {
+            let mut msg = copy_text(in why);
+            if id != 0 {
+                msg.push_str(in ": ");
+                self.lex.n.append_name(inout msg, id);
+            }
+            self.lex.error = msg;
+        }
+    }
+
+    pub fn lookup(in self, key: u64) -> Applied {
+        self.applied.get(key).unwrap_or(Applied { head: key, args: empty() })
+    }
+
+    pub fn head(in self, key: u64) -> u64 {
+        self.lookup(key).head
+    }
+
+    pub fn args(in self, key: u64) -> List {
+        self.lookup(key).args
+    }
+
+    pub fn arg(in self, key: u64, i: u64) -> u64 {
+        self.get(self.args(key), i)
+    }
+
+    pub fn is(in self, key: u64, in name: Str) -> bool {
+        self.lex.n.eq(self.head(key), in name)
+    }
+
+    pub fn apply(inout self, head: u64, ids: List) -> u64 {
+        if ids.len == 0 {
+            return head;
+        }
+        let mut name = self.lex.n.text(head);
+        name.push_str(in "[");
+        for i in 0..ids.len {
+            if i != 0 {
+                name.push_str(in ",");
+            }
+            self.lex.n.append_name(inout name, self.get(ids, i));
+        }
+        name.push_str(in "]");
+        let full = self.lex.n.sym(in name.as_str());
+        if !self.applied.contains_key(full) {
+            self.applied.insert(full, Applied { head, args: ids });
+        }
+        full
+    }
+
+    pub fn one(inout self, in name: Str, arg: u64) -> u64 {
+        let head = self.lex.n.sym(in name);
+        let args = self.single(arg);
+        self.apply(head, args)
+    }
+
+    pub fn tuple(inout self, args: List) -> u64 {
+        let head = self.lex.n.sym(in TUPLE);
+        self.apply(head, args)
+    }
+
+    pub fn package(inout self.{lex.n}, owner: u64) -> u64 {
+        let raw = self.lex.n.text(owner);
+        let i = find(in raw.as_str(), 0, COLON);
+        self.lex.n.sym(in raw[0..i])
+    }
+
+    // Replace the longest imported prefix, including aliases of re-exports.
+    // Resolving just the last component loses aliases of enum constructors.
+    pub fn resolve(inout self.{lex, aliases}, owner: u64, name: u64) -> u64 {
+        let raw = self.lex.n.text(name);
+        let mut full = name;
+        if begins(in raw.as_str(), in "self::") {
+            let base = self.package(owner);
+            let offset = "self::".len();
+            let tail = self.lex.n.sym(in raw[offset..raw.len()]);
+            full = self.lex.n.join(base, tail);
+        } else if begins(in raw.as_str(), in "super::") {
+            let base = self.lex.n.scope(owner);
+            let offset = "super::".len();
+            let tail = self.lex.n.sym(in raw[offset..raw.len()]);
+            full = self.lex.n.join(base, tail);
+        } else if !begins(in raw.as_str(), in "@") {
+            full = self.lex.n.join(owner, name);
+        }
+        for _ in 0..MAX_REEXPORTS {
+            if let Option::Some(exact) = self.aliases.get(full) {
+                if exact == full {
+                    return full;
+                }
+                full = exact;
+                continue;
+            }
+            let text = self.lex.n.text(full);
+            let mut end = text.len();
+            let mut next = full;
+            loop {
+                let i = last_scope(in text[0..end]);
+                if i == end {
+                    break;
+                }
+                end = i;
+                let prefix = self.lex.n.sym(in text[0..end]);
+                if let Option::Some(dest) = self.aliases.get(prefix) {
+                    let mut replacement = self.lex.n.text(dest);
+                    if begins(in replacement.as_str(), in text[0..(end +% SCOPE_LEN)]) {
+                        continue;
+                    }
+                    replacement.push_str(in text[end..text.len()]);
+                    next = self.lex.n.sym(in replacement.as_str());
+                    break;
+                }
+            }
+            if next == full {
+                return full;
+            }
+            full = next;
+        }
+        self.fail(in "cyclic import", name);
+        0
+    }
+}

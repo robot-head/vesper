@@ -1,0 +1,343 @@
+// The queue is the complete set of concrete function specializations
+// reachable from main and the sandbox policy. Enqueue before visiting a
+// body so recursive calls refer to the same prototype.
+use @vesper-std/sugar::guard;
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+use self::catalog::{ALIAS, Catalog, List, RECORD, TUPLE, VARIANTS};
+use self::text::digits;
+use self::tree::{Tree, syntax};
+use self::types::{
+    ARRAY_TYPE,
+    array,
+    by_ref,
+    callback_param,
+    element,
+    layout,
+    sequence,
+    unknown,
+    wide,
+};
+
+const MAX_INSTANCES: u64 = 100000;
+const UNIT_BYTES: u64 = 2097152;
+pub const IO_FAULT: Str = "V_IO";
+pub const USER_FAULT: Str = "(V_USER+";
+pub const NEVER: Str = "Never";
+
+pub copy struct Instance {
+    pub full: u64,
+    pub vars: List,
+    pub symbol: u64,
+}
+
+pub struct Gen {
+    pub db: Catalog,
+    pub t: Tree,
+    pub runtime: String,
+    pub header: String,
+    pub units: String,
+    pub ends: ChunkSeq[u64],
+    pub pending: ChunkSeq[Instance],
+    pub lambdas: u64,
+    pub layouts: u64,
+    types: FlatTable[u64, u64],
+    functions: FlatTable[u64, u64],
+    faults: FlatTable[u64, u64],
+}
+
+pub fn generator(sink db: Catalog) -> Gen {
+    Gen {
+        db,
+        t: syntax(),
+        runtime: String::new(),
+        header: String::new(),
+        units: String::new(),
+        ends: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[Instance](),
+        lambdas: 0,
+        layouts: 0,
+        types: flat_table_new[u64, u64](),
+        functions: flat_table_new[u64, u64](),
+        faults: flat_table_new[u64, u64](),
+    }
+}
+
+impl Gen {
+    pub fn lit(inout self.{db.lex.n}, in s: Str) -> u64 {
+        self.db.lex.n.sym(in s)
+    }
+
+    pub fn num(inout self.{db.lex.n}, n: u64) -> u64 {
+        self.db.lex.n.num(n)
+    }
+
+    pub fn eq(in self, k: u64, in s: Str) -> bool {
+        self.db.lex.n.eq(k, in s)
+    }
+
+    pub fn simple(inout self.{db.lex.n}, k: u64) -> u64 {
+        self.db.lex.n.simple(k)
+    }
+
+    pub fn one(inout self.{db.lex.n}, in form: Str, a: u64) -> u64 {
+        self.db.lex.n.one(in form, a)
+    }
+
+    pub fn two(inout self.{db.lex.n}, in form: Str, a: u64, b: u64) -> u64 {
+        self.db.lex.n.two(in form, a, b)
+    }
+
+    pub fn three(inout self.{db.lex.n}, in form: Str, a: u64, b: u64, c: u64) -> u64 {
+        self.db.lex.n.three(in form, a, b, c)
+    }
+
+    pub fn four(inout self.{db.lex.n}, in form: Str, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        self.db.lex.n.four(in form, a, b, c, d)
+    }
+
+    pub fn flag(inout self.{db.lex.n}, on: bool) -> u64 {
+        if on {
+            self.lit(in "1")
+        } else {
+            self.lit(in "0")
+        }
+    }
+
+    pub fn fail(inout self.{db.lex}, in why: Str, key: u64) -> u64 {
+        self.db.fail(in why, key);
+        0
+    }
+
+    pub fn fault_id(inout self, t: u64) -> u64 {
+        let head = self.db.head(t);
+        if self.eq(head, in "ArithOverflow") {
+            return self.lit(in "V_OVERFLOW");
+        }
+        if self.eq(head, in "RuntimeError") {
+            return self.lit(in "V_RUNTIME");
+        }
+        if self.eq(head, in "@vesper-std/fs::IoError") {
+            return self.lit(in IO_FAULT);
+        }
+        if let Option::Some(value) = self.faults.get(t) {
+            return value;
+        }
+        let index = self.num(self.faults.len());
+        let prefix = self.lit(in USER_FAULT);
+        let value = self.two(in "$$)", prefix, index);
+        self.faults.insert(t, value);
+        value
+    }
+
+    pub fn bound(inout self.{db}, ty: u64) -> u64 {
+        let name = self.db.lex.n.text(self.db.head(ty));
+        let n = name[(ARRAY_TYPE.len())..name.len()];
+        match digits(in n) {
+            Option::Some(v) => self.num(v),
+            Option::None => self.fail(in "invalid array bound", ty),
+        }
+    }
+
+    pub fn param(inout self, t: u64, mode: u8) -> u64 {
+        let name = self.ctype(t);
+        if by_ref(in self.db, t, mode) {
+            self.one(in "$*", name)
+        } else {
+            name
+        }
+    }
+
+    fn primitive(inout self, t: u64) -> u64 {
+        if self.eq(t, in "u8") || self.eq(t, in "bool") {
+            return self.lit(in "v_u8");
+        }
+        if self.eq(t, in "u16") {
+            return self.lit(in "v_u16");
+        }
+        if self.eq(t, in "u32")
+            || self.eq(t, in "char")
+            || self.eq(t, in "Ordering")
+            || self.eq(t, in "MemoryOrder")
+        {
+            return self.lit(in "v_u32");
+        }
+        if self.eq(t, in "u64") || self.eq(t, in "usize") {
+            return self.lit(in "v_u64");
+        }
+        if self.eq(t, in "i8") {
+            return self.lit(in "v_i8");
+        }
+        if self.eq(t, in "i16") {
+            return self.lit(in "v_i16");
+        }
+        if self.eq(t, in "i32") {
+            return self.lit(in "v_i32");
+        }
+        if self.eq(t, in "i64") || self.eq(t, in "isize") {
+            return self.lit(in "v_i64");
+        }
+        if wide(in self.db, t) {
+            return self.lit(in "v_wide");
+        }
+        if self.eq(t, in "f32") {
+            return self.lit(in "float");
+        }
+        if self.eq(t, in "f64") {
+            return self.lit(in "double");
+        }
+        if sequence(in self.db, t) {
+            return self.lit(in "v_seq");
+        }
+        if self.eq(t, in TUPLE) || self.eq(t, in "ArithOverflow") || self.eq(t, in "RuntimeError") {
+            return self.lit(in "v_unit");
+        }
+        if self.db.is(t, in "Atomic") {
+            return self.lit(in "v_u64 *");
+        }
+        0
+    }
+
+    fn callback(inout self, t: u64, inout body: String) {
+        let args = self.db.args(t);
+        if args.len == 0 {
+            self.fail(in "incomplete callback", t);
+            return;
+        }
+        let count = args.len -% 1;
+        let ret = self.db.get(args, count);
+        let ct = self.ctype(ret);
+        self.db.lex.n.template(inout body, in "$ (*call)(void *", ct, 0, 0, 0);
+        for i in 0..count {
+            let a = callback_param(in self.db, self.db.get(args, i));
+            let decl = self.param(a.ty, a.mode);
+            body.push_str(in ",");
+            self.db.lex.n.append_name(inout body, decl);
+        }
+        body.push_str(in "); void *env;");
+    }
+
+    fn field_decl(inout self, inout body: String, t: u64, i: u64) {
+        let name = self.ctype(t);
+        let index = self.num(i);
+        self.db.lex.n.template(inout body, in "$ f$;", name, index, 0, 0);
+    }
+
+    pub fn ctype(inout self, t: u64) -> u64 {
+        if let Option::Some(name) = self.types.get(t) {
+            return name;
+        }
+        if !self.db.lex.good() {
+            return 0;
+        }
+        if unknown(in self.db, t) {
+            return self.fail(in "missing concrete type", t);
+        }
+        let base = self.primitive(t);
+        if base != 0 {
+            self.types.insert(t, base);
+            return base;
+        }
+        let number = self.num(self.layouts);
+        let name = self.one(in "V$", number);
+        self.layouts = self.layouts +% 1;
+        self.types.insert(t, name);
+        let mut body = String::new();
+        if array(in self.db, t) {
+            let size = self.bound(t);
+            let inner = element(inout self.db, t);
+            let ct = self.ctype(inner);
+            self.db.lex.n.template(inout body, in "$ data[$];", ct, size, 0, 0);
+        } else if self.db.is(t, in "fn") {
+            self.callback(t, inout body);
+        } else {
+            let decl = layout(inout self.db, t);
+            if decl.kind == ALIAS {
+                let simple = self.ctype(decl.target);
+                self.types.insert(t, simple);
+                return simple;
+            }
+            if decl.kind == RECORD {
+                for i in 0..decl.fields.len {
+                    let a = self.db.field(decl.fields, i);
+                    self.field_decl(inout body, a.ty, i);
+                }
+                if decl.fields.len == 0 {
+                    body.push_str(in "v_unit empty;");
+                }
+            } else if decl.kind == VARIANTS {
+                body.push_str(in "v_u32 tag; union { v_unit empty;");
+                for i in 0..decl.fields.len {
+                    let args = self.db.args(self.db.field(decl.fields, i).ty);
+                    if args.len == 0 {
+                        continue;
+                    }
+                    body.push_str(in " struct {");
+                    for j in 0..args.len {
+                        let arg = self.db.get(args, j);
+                        self.field_decl(inout body, arg, j);
+                    }
+                    let index = self.num(i);
+                    self.db.lex.n.template(inout body, in "} c$;", index, 0, 0, 0);
+                }
+                body.push_str(in "} value;");
+            }
+        }
+        self.header.push_str(in "typedef struct { ");
+        self.header.push_str(in body.as_str());
+        self.db.lex.n.template(inout self.header, in " } $;\n", name, 0, 0, 0);
+        name
+    }
+
+    pub fn request(inout self.{db, functions, pending}, full: u64, vars: List) -> u64 {
+        guard let Option::Some(f) = self.db.funcs.get(full) else {
+            return self.fail(in "unknown function", full);
+        };
+        let mut types = ChunkSeq::new[u64]();
+        for i in 0..f.params.len {
+            let key = self.db.get(f.params, i);
+            let mut ty: u64 = 0;
+            for j in 0..vars.len {
+                let v = self.db.field(vars, j);
+                if v.name == key {
+                    ty = v.ty;
+                    break;
+                }
+            }
+            if unknown(in self.db, ty) {
+                let error = self.two(in "$ in $", key, full);
+                return self.fail(in "unresolved type parameter", error);
+            }
+            types.push(ty);
+        }
+        let ids = self.db.list(in types);
+        let key = self.db.apply(full, ids);
+        if let Option::Some(name) = self.functions.get(key) {
+            return name;
+        }
+        if self.pending.len() >= MAX_INSTANCES {
+            return self.fail(in "specialization limit exceeded", full);
+        }
+        let index = self.num(self.pending.len());
+        let symbol = self.one(in "v_fn$", index);
+        self.functions.insert(key, symbol);
+        self.pending.push(Instance { full, vars, symbol });
+        symbol
+    }
+
+    // A compilation unit ends only between functions. Every unit sees all
+    // prototypes, including the ones for later specializations.
+    pub fn start_body(inout self.{units, ends}) {
+        let start = self.ends.try_get(self.ends.len() -% 1).unwrap_or(0);
+        if self.units.len() == start {
+            self.units.push_str(in "#include \"program.h\"\n");
+        }
+    }
+
+    pub fn end_body(inout self.{ends, units}, last: bool) {
+        let start = self.ends.try_get(self.ends.len() -% 1).unwrap_or(0);
+        let end = self.units.len();
+        if end > start && (last || end -% start >= UNIT_BYTES) {
+            self.ends.push(end);
+        }
+    }
+}

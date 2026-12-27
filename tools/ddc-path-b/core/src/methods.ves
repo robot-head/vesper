@@ -1,0 +1,310 @@
+// Built-in methods for options, results, atomics and contiguous storage.
+// For mutable lookups the bounds check dominates every use of the place.
+use self::catalog::List;
+use @vesper-std/bytes::ascii::UNDERSCORE;
+use self::builtins::{PAIR, THIRD, TRIPLE, one, operand, option, two};
+use self::frame::{Frame, Val, indexed, length, reject, unit, val, view};
+use self::gen::Gen;
+use self::ops::compare;
+use self::text::{begins, find};
+use self::types::{array, element, result, scalar, sequence, text, width};
+
+const BYTE_BITS: u64 = 8;
+const READ: Str = "try_read_";
+const WRITE: Str = "try_write_";
+
+fn optional(inout g: Gen, inout f: Frame, v: Val, n: u64, args: List) -> Val {
+    let ok = g.flag(g.db.is(v.ty, in "Option"));
+    let boolean = g.lit(in "bool");
+    if g.eq(n, in "is_some") || g.eq(n, in "is_ok") {
+        let code = g.two(in "$.tag==$", v.c, ok);
+        return f.temp(inout g, boolean, code);
+    }
+    if g.eq(n, in "is_none") || g.eq(n, in "is_err") {
+        let code = g.two(in "$.tag!=$", v.c, ok);
+        return f.temp(inout g, boolean, code);
+    }
+    if g.eq(n, in "unwrap_or") {
+        let item = element(inout g.db, v.ty);
+        let fallback = one(inout g, inout f, args, item);
+        let other = f.value(inout g, fallback, item);
+        let some = g.two(in "$.value.c$.f0", v.c, ok);
+        let code = g.four(in "($.tag==$?$:$)", v.c, ok, some, other);
+        return f.temp(inout g, item, code);
+    }
+    reject(inout g, in "unsupported result method", n)
+}
+
+fn atomic(inout g: Gen, inout f: Frame, v: Val, n: u64, args: List) -> Val {
+    let item = element(inout g.db, v.ty);
+    let access = g.one(in "*$", v.c);
+    if g.eq(n, in "load") {
+        return f.temp(inout g, item, access);
+    }
+    if args.len == PAIR {
+        let value = operand(inout g, inout f, args, 0, item);
+        if g.eq(n, in "fetch_add") {
+            let old = f.temp(inout g, item, access);
+            f.line(g.two(in "$+=$;", access, value.c));
+            return old;
+        }
+        if g.eq(n, in "store") {
+            f.line(g.two(in "$=$;", access, value.c));
+            return unit(inout g);
+        }
+    }
+    reject(inout g, in "unsupported atomic method", n)
+}
+
+fn saved(inout g: Gen, inout f: Frame, v: Val, t: u64) -> Val {
+    let code = f.value(inout g, v, t);
+    f.temp(inout g, t, code)
+}
+
+fn byte_number(inout g: Gen, inout f: Frame, input: u64, name: u64, args: List, word: u64) -> Val {
+    let raw = g.db.lex.n.text(name);
+    let read = begins(in raw.as_str(), in READ);
+    let start = if read { READ.len() } else { WRITE.len() };
+    let sep = find(in raw.as_str(), start, UNDERSCORE);
+    if sep >= raw.len() {
+        return reject(inout g, in "missing endianness", name);
+    }
+    let num = g.lit(in raw[start..sep]);
+    let order = g.lit(in raw[(sep +% 1)..raw.len()]);
+    let bits = width(in g.db, num);
+    if bits == 0 || (!g.eq(order, in "le") && !g.eq(order, in "be")) {
+        return reject(inout g, in "invalid byte method", name);
+    }
+    let size = g.num(bits / BYTE_BITS);
+    let le = g.flag(g.eq(order, in "le"));
+    if read {
+        let pos = one(inout g, inout f, args, word);
+        let r = option(inout g, inout f, num);
+        let params = g.four(in "$,$,$,$", input, pos.c, size, le);
+        f.line(g.three(in "$.tag=v_read_num($,&$.value.c1.f0);", r.c, params, r.c));
+        return r;
+    }
+    let (pos, v) = two(inout g, inout f, args, word, num);
+    let tmp = saved(inout g, inout f, v, num);
+    let params = g.four(in "$,$,$,$", input, pos.c, size, le);
+    let code = g.two(in "v_write_num($,&$)", params, tmp.c);
+    let boolean = g.lit(in "bool");
+    f.temp(inout g, boolean, code)
+}
+
+fn search(inout g: Gen, inout f: Frame, input: u64, n: u64, args: List, word: u64) -> Val {
+    let byte = g.lit(in "u8");
+    let params = if g.eq(n, in "find_byte") {
+        one(inout g, inout f, args, byte).c
+    } else if g.eq(n, in "find_either") {
+        let (a, b) = two(inout g, inout f, args, byte, byte);
+        g.two(in "$,$", a.c, b.c)
+    } else {
+        if args.len != TRIPLE {
+            return reject(inout g, in "wrong argument count", n);
+        }
+        let boolean = g.lit(in "bool");
+        let a = operand(inout g, inout f, args, 0, word);
+        let b = operand(inout g, inout f, args, 1, word);
+        let c = operand(inout g, inout f, args, THIRD, boolean);
+        g.three(in "$,$,$", a.c, b.c, c.c)
+    };
+    let r = option(inout g, inout f, word);
+    let call = g.four(in "v_$($,$,&$.value.c1.f0)", n, input, params, r.c);
+    f.line(g.two(in "$.tag=$;", r.c, call));
+    r
+}
+
+fn storage(inout g: Gen, inout f: Frame, v: Val, n: u64, args: List, word: u64) -> Val {
+    let item = element(inout g.db, v.ty);
+    let ct = g.ctype(item);
+    let size = g.one(in "sizeof($)", ct);
+    let len = length(inout g, v);
+    let input = view(inout g, v);
+    let boolean = g.lit(in "bool");
+    if g.eq(n, in "len") {
+        return val(word, len);
+    }
+    if g.eq(n, in "is_empty") {
+        let code = g.one(in "$==0", len);
+        return f.temp(inout g, boolean, code);
+    }
+    if g.eq(n, in "capacity") {
+        return val(word, g.one(in "$.cap", v.c));
+    }
+    if g.eq(n, in "as_slice")
+        || g.eq(n, in "as_slice_mut")
+        || g.eq(n, in "as_mut_slice")
+        || g.eq(n, in "as_bytes")
+    {
+        return val(g.db.one(in "Slice", item), input);
+    }
+    if g.eq(n, in "as_str") {
+        return val(g.lit(in "Str"), input);
+    }
+    if g.eq(n, in "clear") {
+        f.line(g.one(in "$.len=0;", v.c));
+        return unit(inout g);
+    }
+    if g.eq(n, in "truncate") || g.eq(n, in "reserve") {
+        let a = one(inout g, inout f, args, word);
+        if g.eq(n, in "reserve") {
+            f.line(g.three(in "v_reserve(&$,$,$);", v.c, a.c, size));
+        } else {
+            f.line(g.four(in "if($<$)$.len=$;", a.c, len, v.c, a.c));
+        }
+        return unit(inout g);
+    }
+    if g.eq(n, in "push") || g.eq(n, in "push_char") {
+        if text(in g.db, v.ty) {
+            let ch = g.lit(in "u32");
+            let a = one(inout g, inout f, args, ch);
+            let code = g.two(in "v_push_char(&$,$)", v.c, a.c);
+            return f.temp(inout g, boolean, code);
+        }
+        let a = one(inout g, inout f, args, item);
+        let tmp = saved(inout g, inout f, a, item);
+        f.line(g.three(in "v_push(&$,&$,$);", v.c, tmp.c, size));
+        return unit(inout g);
+    }
+    if g.eq(n, in "extend") || g.eq(n, in "push_str") {
+        let t = if g.eq(n, in "extend") {
+            g.db.one(in "Slice", item)
+        } else {
+            g.lit(in "Str")
+        };
+        let value = one(inout g, inout f, args, t);
+        let src = view(inout g, value);
+        f.line(g.three(in "v_extend(&$,$,$);", v.c, src, size));
+        return unit(inout g);
+    }
+    if g.eq(n, in "resize") {
+        let (a, b) = two(inout g, inout f, args, word, item);
+        let tmp = saved(inout g, inout f, b, item);
+        f.line(g.four(in "v_resize(&$,$,&$,$);", v.c, a.c, tmp.c, size));
+        return unit(inout g);
+    }
+    if g.eq(n, in "pop") {
+        let r = option(inout g, inout f, item);
+        let last = indexed(inout g, v, len);
+        f.line(g.two(in "if($){--$;", len, len));
+        f.line(g.three(in "$.tag=1;$.value.c1.f0=$;}", r.c, r.c, last.c));
+        return r;
+    }
+    if g.eq(n, in "find_byte") || g.eq(n, in "find_either") || g.eq(n, in "find_not_in") {
+        return search(inout g, inout f, input, n, args, word);
+    }
+    if g.eq(n, in "try_fill") {
+        if args.len != TRIPLE {
+            return reject(inout g, in "wrong argument count", n);
+        }
+        let a = operand(inout g, inout f, args, 0, word);
+        let b = operand(inout g, inout f, args, 1, word);
+        let c = operand(inout g, inout f, args, THIRD, item);
+        let tmp = saved(inout g, inout f, c, item);
+        let range = g.two(in "$,$", a.c, b.c);
+        let code = g.four(in "v_fill($,$,&$,$)", input, range, tmp.c, size);
+        return f.temp(inout g, boolean, code);
+    }
+    if g.eq(n, in "is_char_boundary") {
+        let a = one(inout g, inout f, args, word);
+        let code = g.two(in "v_boundary($,$)", input, a.c);
+        return f.temp(inout g, boolean, code);
+    }
+    if g.eq(n, in "try_copy_from") {
+        let slice = g.db.one(in "Slice", item);
+        let (a, b) = two(inout g, inout f, args, word, slice);
+        let code = g.four(in "v_copy_into($,$,$,$)", input, a.c, b.c, size);
+        return f.temp(inout g, boolean, code);
+    }
+    if g.eq(n, in "try_get")
+        || g.eq(n, in "try_byte_at")
+        || g.eq(n, in "last")
+        || g.eq(n, in "first")
+        || g.eq(n, in "try_get_mut")
+    {
+        let index = if g.eq(n, in "last") {
+            g.one(in "$-1", len)
+        } else if g.eq(n, in "first") {
+            g.num(0)
+        } else {
+            one(inout g, inout f, args, word).c
+        };
+        let idx = f.temp(inout g, word, index);
+        let place = indexed(inout g, v, idx.c);
+        let mut r = option(inout g, inout f, item);
+        f.line(g.two(in "if($<$){", idx.c, len));
+        f.line(g.three(in "$.tag=1;$.value.c1.f0=$;}", r.c, r.c, place.c));
+        if g.eq(n, in "try_get_mut") {
+            r.view = place.c;
+        }
+        return r;
+    }
+    if g.eq(n, in "try_set") {
+        let (a, b) = two(inout g, inout f, args, word, item);
+        let target = indexed(inout g, v, a.c);
+        let code = g.two(in "$<$", a.c, len);
+        let ok = f.temp(inout g, boolean, code);
+        f.line(g.one(in "if($){", ok.c));
+        f.assign(inout g, target, b);
+        f.line(g.lit(in "}"));
+        return ok;
+    }
+    let raw = g.db.lex.n.text(n);
+    if g.eq(item, in "u8")
+        && (begins(in raw.as_str(), in READ) || begins(in raw.as_str(), in WRITE))
+    {
+        return byte_number(inout g, inout f, input, n, args, word);
+    }
+    reject(inout g, in "unsupported sequence method", n)
+}
+
+pub fn method(
+    inout g: Gen,
+    inout f: Frame,
+    v: Val,
+    n: u64,
+    _ts: List,
+    args: List,
+    _want: u64,
+) -> Val {
+    if result(in g.db, v.ty) {
+        return optional(inout g, inout f, v, n, args);
+    }
+    let word = g.lit(in "u64");
+    if g.eq(n, in "hash") && width(in g.db, v.ty) != 0 {
+        let code = g.one(in "v_hash($)", v.c);
+        return f.temp(inout g, word, code);
+    }
+    if g.db.is(v.ty, in "Atomic") {
+        return atomic(inout g, inout f, v, n, args);
+    }
+    if g.eq(n, in "cmp") && scalar(in g.db, v.ty) {
+        let other = one(inout g, inout f, args, v.ty);
+        let t = g.lit(in "Ordering");
+        let code = g.four(in "($<$?0:($==$?1:2))", v.c, other.c, v.c, other.c);
+        return f.temp(inout g, t, code);
+    }
+    if g.eq(n, in "cmp") && sequence(in g.db, v.ty) {
+        let other = one(inout g, inout f, args, v.ty);
+        let item = element(inout g.db, v.ty);
+        let ct = g.ctype(item);
+        let t = g.lit(in "i32");
+        let code = g.three(in "v_compare($,$,sizeof($))", v.c, other.c, ct);
+        return f.temp(inout g, t, code);
+    }
+    if g.eq(n, in "eq") || g.eq(n, in "ne") {
+        let other = one(inout g, inout f, args, v.ty);
+        let op = if g.eq(n, in "eq") {
+            g.lit(in "==")
+        } else {
+            g.lit(in "!=")
+        };
+        return compare(inout g, inout f, op, v, other, v.ty);
+    }
+    if sequence(in g.db, v.ty) || array(in g.db, v.ty) {
+        return storage(inout g, inout f, v, n, args, word);
+    }
+    let msg = g.two(in "$.$", v.ty, n);
+    reject(inout g, in "unknown method", msg)
+}

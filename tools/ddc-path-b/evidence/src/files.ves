@@ -1,0 +1,108 @@
+// Evidence is data. The replay path never invokes a tool supplied by the
+// bundle. Callers pass canonical root and work directories.
+use @vesper-std/fs::{
+    IoError,
+    canonicalize,
+    create_new,
+    invalid_input,
+    raise_kind,
+    read_nofollow_limit,
+};
+use @vesper/ddc-audit::copy_text;
+use @vesper/ddc-audit::proofs::ProofFiles;
+use @vesper/tool-kit::report_error;
+
+pub const MAX_BINARY: u64 = 134217728;
+pub const MAX_TEXT: u64 = 4194304;
+pub const EXAMPLE_COUNT: u64 = 4;
+pub const STAGE1_B: Str = "stage1_B";
+pub const STAGE2_A: Str = "stage2_A.wasm";
+pub const STAGE3_A: Str = "stage3_A.wasm";
+pub const STAGE2_B: Str = "stage2_B.wasm";
+pub const IMAGE: Str = "c/source.loom";
+pub const LOCK: Str = "stage3-test.lock";
+pub const POLICY: Str = "test-policy.json";
+pub const MANIFEST: Str = "signed-recipe.json";
+pub const SUMMARY: Str = "test-evidence.json";
+pub const CHAIN: Str = ".wasm.vrwc";
+
+pub fn example(i: u64) -> Str {
+    match i {
+        0 => "checked",
+        1 => "chain",
+        2 => "literal",
+        3 => "arena",
+        _ => ""
+    }
+}
+
+pub fn suffix(in name: Str, in tail: Str) -> String {
+    let mut path = copy_text(in name);
+    path.push_str(in tail);
+    path
+}
+
+pub fn join(in dir: Str, in name: Str) -> String {
+    let mut path = suffix(in dir, in "/");
+    path.push_str(in name);
+    path
+}
+
+pub fn as_text(in data: Slice[u8]) -> String eff [Fail[IoError]] {
+    match String::from_utf8(in data) {
+        Option::Some(s) => s,
+        Option::None => raise_kind[String](invalid_input()),
+    }
+}
+
+pub fn directory(in dir: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let raw = canonicalize(in dir);
+    as_text(in raw.as_slice())
+}
+
+pub fn load(in dir: Str, in name: Str, limit: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let path = join(in dir, in name);
+    let target = canonicalize(in path.as_str());
+    if !target.as_slice().eq(in path.as_bytes()) {
+        report_error(in path.as_bytes());
+        return raise_kind[ChunkSeq[u8]](invalid_input());
+    }
+    let input = read_nofollow_limit(in path.as_bytes(), limit +% 1);
+    if !input.id.regular || input.id.size > limit || input.bytes.len() != input.id.size {
+        report_error(in path.as_bytes());
+        return raise_kind[ChunkSeq[u8]](invalid_input());
+    }
+    input.bytes
+}
+
+pub fn persist(in work: Str, in name: Str, in bytes: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let path = join(in work, in name);
+    create_new(in path.as_str(), in bytes);
+}
+
+// Whether a fresh read of a published record matches what we computed.
+// The replay command never modifies a missing or inconsistent record.
+pub fn record(in work: Str, in name: Str, in expected: Slice[u8], create: bool) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if create {
+        persist(in work, in name, in expected);
+    }
+    let actual = load(in work, in name, expected.len());
+    if !actual.as_slice().eq(in expected) {
+        report_error(in name.as_bytes());
+        return false;
+    }
+    true
+}
+
+pub fn proofs(in root: Str, in work: Str, in name: Str) -> ProofFiles
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let module = suffix(in name, in ".lean");
+    let src = join(in "lean", in module.as_str());
+    let olean = suffix(in name, in ".olean");
+    let axioms = suffix(in name, in ".axioms");
+    let source = load(in root, in src.as_str(), MAX_TEXT);
+    let interface = load(in work, in olean.as_str(), MAX_BINARY);
+    let report = load(in work, in axioms.as_str(), MAX_TEXT);
+    ProofFiles { source, interface, report }
+}
