@@ -723,3 +723,114 @@ pub fn archive_validate(in bytes: Slice[u8], lim: ArchiveLimits) -> u64 eff [Fai
     }
     count
 }
+
+test {
+    const VBYTE_MAX_TEST_VALUES: u64 = 64;
+    const VBYTE_TEST_MAX_BYTES: u64 = 512;
+    const VBYTE_TEST_MAX_WORK: u64 = 10000;
+    const VBYTE_PAD_BYTES: u64 = 8;
+    const VBYTE_MAX_PER_VALUE: u64 = 5;
+    const RELPTR_OFFSET_MOD: u64 = 256;
+    const RELPTR_SIZE_MOD: u64 = 32;
+    const RELPTR_LEN_MOD: u64 = 300;
+    const RELPTR_ALIGN_MASK: u64 = 3;
+    const ARCHIVE_TEST_LIMIT: u64 = 4096;
+    const ARCHIVE_TEST_NODES: u64 = 32;
+    const ARCHIVE_TEST_WORK: u64 = 100000;
+
+    fn rem_or_zero(a: u64, b: u64) -> u64 {
+        if b == 0 { 0 } else { a % b }
+    }
+
+    @fuzz_prop
+    fn prop_vbyte_encode_decode_roundtrip(in values: ChunkSeq[u32]) -> bool {
+        let count = if values.len() < VBYTE_MAX_TEST_VALUES {
+            values.len()
+        } else {
+            VBYTE_MAX_TEST_VALUES
+        };
+        let mut trimmed = ChunkSeq::new[u32]();
+        for i in 0..count {
+            trimmed.push(values.try_get(i).unwrap_or(0));
+        }
+        let lim = VbyteLimits {
+            max_values: VBYTE_MAX_TEST_VALUES,
+            max_bytes: VBYTE_TEST_MAX_BYTES,
+            max_work: VBYTE_TEST_MAX_WORK,
+        };
+        let mut enc = ChunkSeq::new[u8]();
+        enc.resize((count *% VBYTE_MAX_PER_VALUE) +% VBYTE_PAD_BYTES, 0);
+        let mut dec = ChunkSeq::new[u32]();
+        dec.resize(count, 0);
+        handle Fail[BinError] in {
+            let sz = vbyte_size(in trimmed.as_slice(), lim);
+            let written = vbyte_encode(in trimmed.as_slice(), inout enc.as_slice_mut(), lim);
+            let n = vbyte_decode(
+                in enc.as_slice()[0..written],
+                count,
+                inout dec.as_slice_mut(),
+                lim,
+            );
+            if sz != written || n != count {
+                false
+            } else {
+                let mut ok = true;
+                for i in 0..count {
+                    if dec.try_get(i) != trimmed.try_get(i) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+        } with {
+            return v => v,
+            raise(_e, _) => false,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_relptr_between_resolve_roundtrip(
+        raw_field: u16,
+        raw_target: u16,
+        raw_size: u8,
+        raw_len: u16,
+        raw_align: u8,
+    ) -> bool {
+        let field_off = rem_or_zero(widen_u64(raw_field), RELPTR_OFFSET_MOD) & ALIGN_MASK;
+        let target_off = rem_or_zero(widen_u64(raw_target), RELPTR_OFFSET_MOD);
+        let size = rem_or_zero(widen_u64(raw_size), RELPTR_SIZE_MOD);
+        let archive_len = rem_or_zero(widen_u64(raw_len), RELPTR_LEN_MOD);
+        let align = bit_shl(1, widen_u64(raw_align) & RELPTR_ALIGN_MASK);
+        handle Fail[BinError] in {
+            let rel = relptr_between(field_off, target_off);
+            let sp = relptr_resolve(rel, field_off, size, align, archive_len);
+            sp.start == target_off && sp.end == (target_off +% size) && sp.end <= archive_len
+        } with {
+            return v => v,
+            raise(_e, _) => true,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_archive_validate_arbitrary_is_total(in bytes: ChunkSeq[u8]) -> bool {
+        let lim = ArchiveLimits {
+            max_archive_bytes: ARCHIVE_TEST_LIMIT,
+            max_nodes: ARCHIVE_TEST_NODES,
+            max_children_per_node: ARCHIVE_TEST_NODES,
+            max_edges: ARCHIVE_TEST_NODES,
+            max_depth: ARCHIVE_TEST_NODES,
+            max_label_bytes: ARCHIVE_TEST_LIMIT,
+            max_total_label_bytes: ARCHIVE_TEST_LIMIT,
+            max_validation_bytes: ARCHIVE_TEST_LIMIT,
+            max_work: ARCHIVE_TEST_WORK,
+        };
+        handle Fail[BinError] in {
+            let count = archive_validate(in bytes.as_slice(), lim);
+            count <= ARCHIVE_TEST_NODES
+        } with {
+            return v => v,
+            raise(_e, _) => true,
+        }
+    }
+}

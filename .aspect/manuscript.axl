@@ -8026,12 +8026,23 @@ def _session_text(control, api, codes, builder, emitter, body, native, check_uti
         "pub fn session_park_prep_v2(", "pub fn session_data_addr_v2(",
         "pub fn session_park_emit_v2(",
     ]])
-    # The zeroing loop of the sequence emitter counts in the standard library's
-    # word size, which the emitter body declares in a narrower type.
+    # The zeroing loop of the sequence emitter measures its accesses in the
+    # standard library's word size.
     _require(_WORD_BYTES_DECL in numbers, "Changed word size")
-    wrappers.append(_resume_part(seq_common, "pub fn zero(", "\n}") + "\n}")
-    zeroing = _resume_part(seq_common, "pub fn zero_bytes(", "\n}") + "\n}"
-    wrappers.append(zeroing.replace("off +% WORD_BYTES;", "off +% widen_u64(WORD_BYTES);"))
+    wrappers.extend([_resume_part(seq_common, "const " + name + ":", ";") + ";" for name in [
+        "HALF_WORD_BYTES", "PAIR_BYTES",
+    ]])
+    widths = _resume_part(seq_common, "fn access_bytes(", "\n}") + "\n}"
+    for narrow, wide in [
+        ("left >= WORD_BYTES", "left >= widen_u64(WORD_BYTES)"),
+        ("wrapping_u32(WORD_BYTES)", "WORD_BYTES"),
+    ]:
+        _require(widths.count(narrow) == 1, "Changed access width helper")
+        widths = widths.replace(narrow, wide)
+    wrappers.append(widths)
+    wrappers.extend([_resume_part(seq_common, header, "\n}") + "\n}" for header in [
+        "fn tag_type(", "pub fn zero_bytes(",
+    ]])
     raw = "\n\n".join(wrappers)
     _require(raw.count("NativeBuilder") == 1 and "SessionBuilder" not in raw, "Changed API builder aliases")
     return "\n\n".join([
@@ -8574,7 +8585,6 @@ _OPERAND_ENTRIES = {
     "SlotAddr": "Builder::stack_addr",
     "InsAddr": "ins_stack_addr",
     "Spill": "Body::spill",
-    "WordZero": "zero",
     "ZeroBytes": "zero_bytes",
     "LookupLocal": "Body::lookup",
     "LocalViews": "name_pre_views",
@@ -8624,10 +8634,9 @@ _OPERAND_REGIONS = [
     ("LookupLocal", "LookupLocal1", [
         ("LookupLocal0", "LookupLocal1"), ("LookupLocal", "LookupLocal0"),
     ]),
-    ("WordZero", "i", [("WordZero0", "i"), ("WordZero", "WordZero0")]),
-    ("ZeroBytes7", "ZeroBytes7 WordZero s", [
-        ("ZeroBytes8", ""), ("ZeroBytes9", "ZeroBytes8"), ("ZeroBytes11", "WordZero s ZeroBytes7"),
-        ("ZeroBytes10", "ZeroBytes11"), ("ZeroBytes7", "ZeroBytes9 ZeroBytes10"),
+    ("ZeroBytes7", "ZeroBytes7 i s", [
+        ("ZeroBytes8", ""), ("ZeroBytes9", "ZeroBytes8"), ("ZeroBytes12", "i s ZeroBytes7"),
+        ("ZeroBytes10", "ZeroBytes12"), ("ZeroBytes7", "ZeroBytes9 ZeroBytes10"),
     ]),
     ("ZeroBytes", "ZeroBytes7", [("ZeroBytes6", "ZeroBytes7"), ("ZeroBytes", "ZeroBytes6")]),
     ("Spill", "Use InsAddr ZeroBytes BodyCoerce s j", [
@@ -9058,7 +9067,6 @@ _RESUME_FUSED.update({_resume_label(tag + "0"): _OPERAND_ENTRIES[tag] for tag in
 _RESUME_FUSED[_resume_label("GraphPrefix0")] = _OPERAND_ENTRIES["GraphPrefix"]
 _RESUME_FUSED[_resume_label("InsJump0")] = _OPERAND_ENTRIES["InsJump"]
 _RESUME_FUSED[_resume_label("Placed0")] = _OPERAND_ENTRIES["Placed"]
-_RESUME_FUSED[_resume_label("WordZero0")] = _OPERAND_ENTRIES["WordZero"]
 _RESUME_FUSED.update({_resume_label("Reg" + str(i)): _OPERAND_ENTRIES["Reg"] for i in range(7)})
 _RESUME_FUSED.update({_resume_label(tag + "0"): _PLAN_ENTRIES[tag] for tag in _PLAN_WRAPPERS})
 _PRODUCER_TOTAL = ["const$PRODUCER_" + tag for tag in _PRODUCER_TAGS] + [
@@ -9070,7 +9078,7 @@ _RESUME_TOTAL = _OPTION_TOTAL + _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL
     "no_phi", "phi_join", "set_srcloc_marked", "const$OWNED_PARAM_SLOT", "const$SRCLOC_REALTIME", "const$SRCLOC_UNKNOWN",
     "Builder::declare_var", "const$EMPTY_KEY", "const$FIRST_TABLE", "const$HASH_MULTIPLIER", "const$HASH_SHIFT",
     "const$MAX_LOAD_PERCENT", "const$PERCENT", "key", "slot_of", "wrapping_shr_u64",
-    "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
+    "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64", "access_bytes", "tag_type",
     "cc_ne", "cc_of", "cc_sge", "cc_sgt", "cc_sle", "cc_slt", "cc_uge", "cc_ugt", "cc_ult", "single",
     "cc_eq", "cc_ule", "compare_op", "const$CC_EQ", "const$CC_LAST", "const$CC_ULE",
     "const$LANE_MASK", "const$LANE_SHIFT", "const$OP_COMPARE", "const$OP_COMPARE_BYTE",
@@ -9165,7 +9173,7 @@ def _resume_equations(executable):
 def _resume_module(report, executable, unit):
     proof = _resume_report(report, executable, unit)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Local5", "Local9", "Search1", "Search9", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphLocals4", "GraphLocals5", "GraphLocals6", "GraphLocals11", "GraphLocals35", "ZeroBytes11", "LocalViews10", "LookupLocal5", "GraphHomes2", "GraphHomes9", "GraphHomes12", "GraphBlocks2", "GraphBlocks0", "GraphPrefix0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11", "ParkRequest4", "ParkRequest5", "ParkRequest12", "Invoke8", "Invoke11", "Invoke14"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Local5", "Local9", "Search1", "Search9", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "NewFunc2", "NewFunc6", "NewSsa2", "NewBuilder0", "GraphLocals4", "GraphLocals5", "GraphLocals6", "GraphLocals11", "GraphLocals35", "ZeroBytes12", "LocalViews10", "LookupLocal5", "GraphHomes2", "GraphHomes9", "GraphHomes12", "GraphBlocks2", "GraphBlocks0", "GraphPrefix0", "InsJump0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11", "ParkRequest4", "ParkRequest5", "ParkRequest12", "Invoke8", "Invoke11", "Invoke14"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
@@ -16543,7 +16551,7 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "slot_create", _PLAN_EMISSION + "spillWidth", _TRANSFER + "narrow",
         _RESUME_EMITTED + "create_stack_slot", _RESUME_EMITTED + "ty_i128",
     ],
-    _PLAN_EMISSION + "zero_open": [_RESUME_OPEN + "WordZero"],
+    _PLAN_EMISSION + "whole_width": [_RESUME_EMITTED + "access_bytes"],
     _PLAN_EMISSION + "zero_start": [_RESUME_OPEN + "ZeroBytes"],
     _PLAN_EMISSION + "spill_start": [
         _RESUME_OPEN + "Spill",
@@ -16572,8 +16580,9 @@ _RESUME_DEPS = {
     _PLAN_EMISSION + "clear_step": [
         _PLAN_EMISSION + "clearWord",
         _PLAN_EMISSION + "before_end",
+        _PLAN_EMISSION + "whole_width",
         _RESUME_OPEN + "ZeroBytes7",
-        _RESUME_OPEN + "WordZero",
+        _RESUME_EMITTED + "tag_type",
         _RESUME_EMITTED + "ty_i64",
     ],
     _PLAN_EMISSION + "clear_report": [
@@ -16581,8 +16590,10 @@ _RESUME_DEPS = {
         _PLAN_EMISSION + "before_end",
         _RESUME_EMITTED + "$block_zero_bytes_7" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_zero_bytes_10" + _ARENA_FUEL,
-        _RESUME_EMITTED + "$block_zero_bytes_11" + _ARENA_FUEL,
-        _RESUME_EMITTED + "zero" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_zero_bytes_12" + _ARENA_FUEL,
+        _PLAN_EMISSION + "whole_width",
+        _RESUME_EMITTED + "tag_type",
+        _RESUME_EMITTED + "ins_iconst" + _ARENA_FUEL,
         _RESUME_EMITTED + "ins_store" + _ARENA_FUEL,
     ],
     _PLAN_EMISSION + "clear_stop": [
@@ -16604,10 +16615,7 @@ _RESUME_DEPS = {
         _RESUME_EMITTED + "zero_bytes" + _ARENA_FUEL,
         _RESUME_EMITTED + "$block_zero_bytes_6" + _ARENA_FUEL,
     ],
-    _PLAN_EMISSION + "spill_end": [
-        _RESUME_OPEN + "ZeroBytes7",
-        _RESUME_OPEN + "WordZero",
-    ],
+    _PLAN_EMISSION + "spill_end": [_RESUME_OPEN + "ZeroBytes7"],
     _PLAN_EMISSION + "spill_address_set": [_PLAN_EMISSION + "spillAddress"],
     _PLAN_EMISSION + "spill_writes": [
         _PLAN_EMISSION + "clear_slot",

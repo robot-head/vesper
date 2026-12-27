@@ -32,13 +32,16 @@ use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-diagnostics::{
     CheckedFields,
     InjectedModule,
+    REASON_FRONTEND,
     REASON_PUSH_GENERATOR,
     contract_free_module,
     empty_effect_row,
     has_source_contracts,
     module_above_garbage,
     option_try_module,
+    wire_view_merged,
 };
+use @vesper/check-diagnostics::builtin_prelude::CONSTRUCTOR_MARK;
 use @vesper/check-diagnostics::callbacks::callback_source;
 use @vesper/check-diagnostics::dyn_lower::native_fn_module;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
@@ -54,7 +57,7 @@ use @vesper/check-diagnostics::match_writes::{
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::profiles::drop_profile_bounds;
-use @vesper/check-diagnostics::source_contracts::contract_erased;
+use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
     RunLowering,
@@ -70,6 +73,7 @@ use @vesper/check-lower-input::{
     lean_lower_input_words_of,
     lean_lower_input_words_pact,
     loop_measure_words,
+    lower_package_contracts,
     optimizer_types,
     optimizer_types_lowered,
     optimizer_types_pact,
@@ -92,6 +96,7 @@ use @vesper/driver::{
     cmd_build,
     cmd_check,
     cmd_jit,
+    cmd_run,
     exclusive,
     native_output,
     parse,
@@ -118,15 +123,21 @@ use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper-std/arena::Arena;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
+    AdtNode,
     Ast,
     DYN_TYPE_NAME,
+    OPEN_ENUM_END_WORD,
+    OPEN_ENUM_START_WORD,
+    OPEN_ENUM_WORDS,
     StmtNode,
     TYPE_NAMED,
     ast_clone_in_heap,
     expr_at,
     find_local_trait_node,
+    lower_wire_fields,
     none,
     type_at,
 };
@@ -138,7 +149,9 @@ use @vesper/ast::contracts::{
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::ast_merge;
+use @vesper/ast::wire_views::{names_wire_view, wire_view_items};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
+use @vesper/check-data::util::copy_seq;
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/optimize::optimize_checked;
@@ -175,7 +188,7 @@ use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
-const NOT_YET: Str = "not yet supported by vesper";
+pub const NOT_YET: Str = "not yet supported by vesper";
 // With `DECLINE_WHY_VARIABLE` set (non-empty), `check` and the other passes print
 // why they declined after `NOT_YET`: the explanation of a decline for a survey,
 // not part of its answer.
@@ -569,6 +582,13 @@ fn refused_buffer(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
     PASS_FAILED
 }
 
+// `refused_buffer` for a failure whose text stands as it is.
+fn failed_with(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
+    text.clear();
+    text.extend(in why);
+    PASS_FAILED
+}
+
 // `not_yet` that says why when the session asked for it (`s.explain`).
 fn declined(inout s.{text, explain}: HostSession, in why: Str) -> i64 {
     declined_text(inout s.text, s.explain, in why)
@@ -691,7 +711,12 @@ fn check_frontend(inout s: HostSession) -> i64 {
             PASS_DONE
         },
         CheckedFields::Declined(reason) => {
-            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            // The typer also checks, as it checks a package, a generator
+            // beside `dyn` parameters.
+            let objects = reason_is(in reason.as_slice(), in REASON_FRONTEND)
+                && session_has_generator(in s)
+                && dh_writes_objects(in s);
+            s.typer_check = objects || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice())
         },
     }
@@ -979,6 +1004,29 @@ fn hir_ast_words(in ast: Ast) -> ChunkSeq[u64] {
 // The text the session's spans index. A package's offsets are relative
 // to its joined source, even though its names resolve in separate files.
 fn session_text(in s: HostSession) -> Option[String] {
+    let mut text = authored_text(in s)?;
+    // A wire projection's decoders follow the authored text, so their spans
+    // are in it.
+    if names_wire_view(in text.as_bytes()) {
+        let items = if s.packaged {
+            match s.merged.try_get(0) {
+                Option::Some(merged) =>
+                    wire_view_items(in text.as_bytes(), in merged, in CONSTRUCTOR_MARK),
+                Option::None => String::new(),
+            }
+        } else {
+            let parsed = lower_source(in text.as_str()).ast;
+            wire_view_items(in text.as_bytes(), in parsed, in "")
+        };
+        if !items.is_empty() {
+            text.push_str(in "\n");
+            text.push_str(in items.as_str());
+        }
+    }
+    Option::Some(text)
+}
+
+fn authored_text(in s: HostSession) -> Option[String] {
     if s.packaged {
         let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
         return String::from_utf8(in joined.as_slice());
@@ -1174,7 +1222,8 @@ fn session_ast_mode(in s: HostSession, in text: Str, project_runtime: bool) -> O
     if s.packaged {
         return match s.merged.try_get(0) {
             Option::Some(merged) => {
-                Option::Some(ast_clone_in_heap(in merged))
+                let merged = with_destinations_lowered(in merged);
+                Option::Some(wire_view_merged(in text, sink merged))
             },
             Option::None => Option::None,
         };
@@ -1205,6 +1254,16 @@ fn session_ast_mode(in s: HostSession, in text: Str, project_runtime: bool) -> O
             }
         },
         Option::None => Option::None,
+    }
+}
+
+// A package's merged module keeps its `out` arguments and the lets without a
+// value they initialize; lower them as a single file's are lowered. The check
+// has already refused every other use of a destination.
+fn with_destinations_lowered(in merged: Ast) -> Ast {
+    match destinations(in merged) {
+        Destinations::OutChecked(lowered) => lowered,
+        _ => ast_clone_in_heap(in merged),
     }
 }
 
@@ -1337,8 +1396,52 @@ fn lowering_early_try(
     project_runtime: bool,
 ) -> Lowering {
     match lowering_parse(in s, in text.as_str(), generators, project_runtime) {
-        Option::Some((original, _)) => match option_try_module(in text.as_str(), in original) {
-            Option::Some(rewritten) => Lowering::LowerModule(text, rewritten),
+        // The rewrite types the values the module lowers to.
+        Option::Some((original, lowered_generators)) =>
+            match value_module(in s, in original, lowered_generators)
+        {
+            Option::Some(values) => match option_try_module(in text.as_str(), in values) {
+                Option::Some(rewritten) => Lowering::LowerModule(text, rewritten),
+                Option::None => Lowering::LowerDeclined,
+            },
+            Option::None => Lowering::LowerDeclined,
+        },
+        Option::None => Lowering::LowerDeclined,
+    }
+}
+
+// A copy of `parsed` as the values it runs over, each `wire struct` and tensor
+// lowered as `lowering_module_of` does. None when this host does not.
+fn value_module(in s: HostSession, in parsed: Ast, lowered_generators: bool) -> Option[Ast] {
+    if s.packaged || lowered_generators {
+        let mut values = ast_clone_in_heap(in parsed);
+        lower_wire_fields(inout values);
+        return Option::Some(values);
+    }
+    match tensor_module_of(in parsed) {
+        TensorModule::NotTensor => Option::Some(ast_clone_in_heap(in parsed)),
+        TensorModule::TensorElaborated(lowered) => Option::Some(lowered),
+        _ => Option::None,
+    }
+}
+
+// Optimizing is optional. A package run whose rewrite the optimizer cannot
+// type, or which does not check again, executes as written, as with
+// `--no-ast-opt`.
+fn lowering_as_written(
+    in s: HostSession,
+    sink text: String,
+    generators: bool,
+    project_runtime: bool,
+) -> Lowering {
+    match lowering_parse(in s, in text.as_str(), generators, project_runtime) {
+        Option::Some((original, lowered_generators)) =>
+            match value_module(in s, in original, lowered_generators)
+        {
+            Option::Some(values) => match option_try_module(in text.as_str(), in values) {
+                Option::Some(rewritten) => Lowering::LowerModule(text, rewritten),
+                Option::None => Lowering::LowerModule(text, values),
+            },
             Option::None => Lowering::LowerDeclined,
         },
         Option::None => Lowering::LowerDeclined,
@@ -1418,11 +1521,17 @@ fn lowering_module_of(
                     _ => return lowering_early_try(in s, sink text, generators, project_runtime),
                 }
             },
+            Option::None if s.command == cmd_run() && s.packaged => {
+                return lowering_as_written(in s, sink text, generators, project_runtime);
+            },
             Option::None => return lowering_early_try(in s, sink text, generators, project_runtime),
         };
         if changed && s.packaged {
             match checked_package_fields(in text.as_str(), in optimized) {
                 Option::Some((count, _)) if count == 0 => {},
+                _ if s.command == cmd_run() => {
+                    return lowering_as_written(in s, sink text, generators, project_runtime);
+                },
                 _ => return Lowering::LowerDeclined,
             }
         }
@@ -1439,6 +1548,10 @@ fn lowering_module_of(
         parsed
     };
     if s.packaged || lowered_generators {
+        // No tensor lowering runs on this path, so a `wire struct` field takes
+        // the type of its value here.
+        let mut parsed = parsed;
+        lower_wire_fields(inout parsed);
         return Lowering::LowerModule(text, parsed);
     }
     match tensor_module_of(in parsed) {
@@ -1724,10 +1837,50 @@ fn public_names(in parsed: Ast) -> ChunkSeq[u8] {
     publics
 }
 
-const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
+pub const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     run_program_with(inout s, true, false, false)
+}
+
+// Whether `step_run` failed by declining a program with `dyn` objects. The CLI
+// runs it on the program the Stage 2 compiler lowers, which has the objects'
+// vtables.
+pub fn dh_declined_objects(in s: HostSession) -> bool {
+    !s.include_tests && is_declined(in s.text.as_slice()) && dh_writes_objects(in s)
+}
+
+// Whether a source file with a generator was declined: the Stage 2 compiler's
+// lowering may still run it.
+pub fn dh_declined_generator(in s: HostSession) -> bool {
+    !s.include_tests
+        && !s.packaged
+        && is_declined(in s.text.as_slice())
+        && session_has_generator(in s)
+}
+
+// Whether the session's text is a decline, not the program's own error.
+fn is_declined(in text: Slice[u8]) -> bool {
+    starts_with_prefix(in text, in NOT_YET.as_bytes())
+        || starts_with_prefix(in text, in RUN_DECLINED_PREFIX.as_bytes())
+}
+
+// Whether the session's package or source file writes a `dyn` object type.
+pub fn dh_writes_objects(in s: HostSession) -> bool {
+    if s.packaged {
+        return match s.merged.try_get(0) {
+            Option::Some(module) => has_dyn_type(in module),
+            Option::None => false,
+        };
+    }
+    let text = match session_text(in s) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    match session_ast(in s, in text.as_str()) {
+        Option::Some(module) => has_dyn_type(in module),
+        Option::None => false,
+    }
 }
 
 // The evaluator's answer of the session's entry, without printing it: `Done`
@@ -2208,6 +2361,12 @@ const GRAPH_FILE_ROW: u64 = 5;
 // A `.vsys` library of the `Graph` argument: its package, display and text.
 const GRAPH_VSYS_TEXTS: u64 = 3;
 const GRAPH_NAME_RANGE: u64 = 2;
+// The words of one `GraphText::PackageRanges` file, and the package of a file
+// no module names.
+const PACKAGE_RANGE_WORDS: u64 = 3;
+const PACKAGE_RANGE_START_WORD: u64 = 1;
+const PACKAGE_RANGE_END_WORD: u64 = 2;
+const NO_PACKAGE: u64 = 18446744073709551615;
 const GRAPH_PATH_SEPARATOR: u8 = 47;
 const GRAPH_BASE: u64 = 2;
 const GRAPH_TEXT_START: u64 = 3;
@@ -2707,6 +2866,9 @@ copy enum GraphText {
     CappedRanges,
     // One byte when the root package is one of them, else nothing.
     RootCapped,
+    // Per file of `JoinedSource`: its package index and its range, as three
+    // words.
+    PackageRanges,
 }
 
 // Stage 2 compiler input has no driver envelope. Keep module indices for
@@ -2744,6 +2906,62 @@ fn compiler_override(
         && byte_at(in path, end) == GRAPH_PATH_SEPARATOR
         && path[0..directory.len()].eq(in directory)
         && path[start..end].eq(in package_name)
+}
+
+// Narrows each `open enum` of `open` (`Ast::open_enums`, over `adts`) to the
+// files of its declaring package, outside which a match needs a wildcard arm.
+fn seal_open_enums(inout open: ChunkSeq[u32], in adts: Arena[AdtNode], in graph: Slice[u8]) {
+    if open.is_empty() {
+        return;
+    }
+    let bytes = graph_text(in graph, GraphText::PackageRanges);
+    let words = bytes.len() / WORD_BYTES;
+    let mut sealed = ChunkSeq::new[u32]();
+    let mut k: u64 = 0;
+    while k +% OPEN_ENUM_WORDS <= open.len() {
+        let id = open.try_get(k).unwrap_or(0);
+        let mut start: u64 = 0;
+        if let Option::Some(adt) = adts.at(widen_u64(id)) {
+            start = widen_u64(adt.start);
+        }
+        let mut home = NO_PACKAGE;
+        let mut file: u64 = 0;
+        while file +% PACKAGE_RANGE_WORDS <= words {
+            if start >= word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD)
+                && start < word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)
+            {
+                home = word_at(in bytes.as_slice(), file);
+                break;
+            }
+            file = file +% PACKAGE_RANGE_WORDS;
+        }
+        if home == NO_PACKAGE {
+            for word in 0..OPEN_ENUM_WORDS {
+                sealed.push(open.try_get(k +% word).unwrap_or(0));
+            }
+        }
+        file = 0;
+        while home != NO_PACKAGE && file +% PACKAGE_RANGE_WORDS <= words {
+            if word_at(in bytes.as_slice(), file) == home {
+                sealed.push(id);
+                sealed.push(
+                    wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD)),
+                );
+                sealed.push(
+                    wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)),
+                );
+            }
+            file = file +% PACKAGE_RANGE_WORDS;
+        }
+        k = k +% OPEN_ENUM_WORDS;
+    }
+    open = sealed;
+}
+
+// Word `index` of the little-endian words `bytes`.
+fn word_at(in bytes: Slice[u8], index: u64) -> u64 {
+    let mut at = index *% WORD_BYTES;
+    read_word(in bytes, inout at)
 }
 
 // The `capped` ranges `checked_all_for_graph` takes.
@@ -2823,6 +3041,10 @@ fn graph_text_for(
     let mut root_files = ChunkSeq::new[u64]();
     let mut roots: u64 = 0;
     let inspect_root = kind == GraphText::RootDeclarations || kind == GraphText::RootExpansion;
+    let mut file_package = ChunkSeq::new[u64]();
+    if kind == GraphText::PackageRanges {
+        file_package.resize(files, NO_PACKAGE);
+    }
     let lists_roots = kind == GraphText::RootModules
         || kind == GraphText::RootCapped
         || inspect_root;
@@ -2839,6 +3061,9 @@ fn graph_text_for(
             let _ = read_range(in input, inout at);
         }
         let module_file = read_word(in input, inout at);
+        if kind == GraphText::PackageRanges && module_file < files {
+            let _ = file_package.try_set(module_file, package);
+        }
         if lists_roots && package == 0 && module_file < files {
             let _ = root_files.try_set(roots, module_file);
             roots = roots +% 1;
@@ -3037,6 +3262,21 @@ fn graph_text_for(
                 put_u64(inout result, offset);
                 put_u64(inout result, next);
             }
+            offset = next +% 1;
+        }
+        return result;
+    }
+    if kind == GraphText::PackageRanges {
+        // `JoinedSource` holds each file's text and a line feed.
+        let mut offset: u64 = 0;
+        for f in 0..files {
+            let row = f *% GRAPH_FILE_ROW;
+            let start = table.try_get(row +% GRAPH_TEXT_START).unwrap_or(0);
+            let end = table.try_get(row +% GRAPH_TEXT_END).unwrap_or(0);
+            let next = offset +% (end -% start);
+            put_u64(inout result, file_package.try_get(f).unwrap_or(NO_PACKAGE));
+            put_u64(inout result, offset);
+            put_u64(inout result, next);
             offset = next +% 1;
         }
         return result;
@@ -3307,7 +3547,9 @@ pub fn dh_retry_package_check(in s: HostSession) -> bool {
     // The retry loads the package by its `path` dependencies.
     && !s.as_published
         && s.packaged
-        && (s.command == cmd_check() || s.command == cmd_jit())
+        && (s.command == cmd_check()
+            || s.command == cmd_jit()
+            || (s.command == cmd_run() && dh_writes_objects(in s)))
         && !s.include_tests
         && !s.exclusive
 }
@@ -3882,6 +4124,9 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     if let Option::Some(rewritten) = option_try_module(in source.as_str(), in copy) {
         copy = rewritten;
     }
+    // The Bridge types no source contract. Those the solver proves are erased,
+    // as `build` erases them; one it cannot prove stays, and the Bridge declines.
+    let _ = erase_contracts(inout copy);
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeRefused(_) => Option::None,
@@ -4013,10 +4258,18 @@ fn check_libraries(
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_VSYS_TEXT_NOT_UTF8),
     };
-    // The lowering's probe, first-pass copy and state are garbage once it
-    // answers: the module is copied above them and back down, as the Bridge
-    // probe does for its own.
+    // The contract proof's copy and the lowering's probe, first-pass copy and
+    // state are garbage once the lowering answers: the module is copied above
+    // them and back down, as the Bridge probe does for its own.
     let base = stage2_heap_mark();
+    // The Bridge types no source contract, so they are proved and erased
+    // first. An unproven one fails here: the Stage 2 front, which answers a
+    // declined package, never sees an imported obligation.
+    let mut copy = copy;
+    let mut unproven = ChunkSeq::new[u8]();
+    if !lower_package_contracts(inout copy, inout unproven) {
+        return failed_with(inout s.text, in unproven.as_slice());
+    }
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
         BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
@@ -4122,6 +4375,10 @@ fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: A
     let mut copy = ast_clone_in_heap(in module);
     if let Option::Some(rewritten) = option_try_module(in source, in copy) {
         copy = rewritten;
+    }
+    let mut unproven = ChunkSeq::new[u8]();
+    if !lower_package_contracts(inout copy, inout unproven) {
+        return failed_with(inout s.text, in unproven.as_slice());
     }
     let lowered = match bridge_lower(in texts, in source, sink copy) {
         BridgeLowered::BridgeModule(a) => a,
@@ -4362,6 +4619,7 @@ impl HostSession {
         // stream's layout with a place's pass numbered from 0 (`In`).
         let (regions, sugar) = assembled_sugar(inout r, in bytes);
         let mut merged = ast_merge(in asts);
+        seal_open_enums(inout merged.open_enums, in merged.adts, in graph);
         let public = r.word(in bytes);
         for _ in 0..public {
             let (start, end) = read_range(in bytes, inout r.pos);

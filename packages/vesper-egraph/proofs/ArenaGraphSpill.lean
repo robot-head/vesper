@@ -73,40 +73,47 @@ theorem before_end {offset bytes : UInt64} (more : offset < bytes) : ¬offset �
   intro past
   exact Nat.not_le_of_gt (UInt64.lt_iff_toNat_lt.mp more) (UInt64.le_iff_toNat_le.mp past)
 
-theorem zero_open (constant : SpillConst) (b : SessionBuilder) :
-    openWordZero constant b = ((constant b ty_i64 0).1, commitRaw b (constant b ty_i64 0).2) := rfl
+-- While a whole word remains, the access that the loop picks is a word.
+theorem whole_width (left : UInt64) (whole : zeroStep ≤ left) :
+    access_bytes left = spillWordBytes := by
+  have holds : left ≥ UInt64.ofInt (Int.ofNat (8 : UInt32).toNat) := whole
+  simp only [access_bytes,«$block_access_bytes_0»,decide_eq_true holds,ite_true]
+  rfl
 
 theorem zero_start (loop : ZeroLoop) (b : SessionBuilder) (ptr : Value) (offset size : UInt64) :
     openZeroBytes loop b ptr offset size = loop offset b ptr size := rfl
 
 theorem clear_step (loop : ZeroLoop) (constant : SpillConst) (store : SpillStore)
-    (b : SessionBuilder) (offset size : UInt64) (ptr : Value) (more : offset < size) :
-    openZeroBytes7 loop (openWordZero constant) store offset b ptr size =
+    (b : SessionBuilder) (offset size : UInt64) (ptr : Value) (more : offset < size)
+    (whole : zeroStep ≤ size - offset) :
+    openZeroBytes7 loop constant store offset b ptr size =
       loop (offset+zeroStep) (clearWord constant store b ptr offset) ptr size := by
   simp only [openZeroBytes7,decide_eq_false (before_end more),
-    Bool.false_eq_true,ite_false]
+    Bool.false_eq_true,ite_false,whole_width _ whole]
   rfl
 
 noncomputable def clearFuel (k : Nat) (b : SessionBuilder) (ptr : Value) (offset : UInt64) :
     Option SessionBuilder := do
-  let zero ← «zero$fuel» (m := Option) k b
+  let zero ← «ins_iconst$fuel» (m := Option) k b ty_i64 0
   let ready := commitRaw b zero.2
   let written ← «ins_store$fuel» (m := Option) k ready 0 zero.1 ptr
     (Int32.ofInt (Int.ofNat offset.toNat))
   pure (commitRaw ready written.2)
 
 theorem clear_report (k : Nat) (b : SessionBuilder) (offset size : UInt64)
-    (ptr : Value) (more : offset < size) :
+    (ptr : Value) (more : offset < size) (whole : zeroStep ≤ size - offset) :
     «$block_zero_bytes_7$fuel» (m := Option) (k+3) offset b ptr size =
       (clearFuel k b ptr offset).bind fun next =>
         «$block_zero_bytes_7$fuel» k (offset+zeroStep) next ptr size := by
   rw [«$block_zero_bytes_7$fuel»]
   dsimp only
   rw [decide_eq_false (before_end more),
-    ite_eq_right Bool.false_ne_true,«$block_zero_bytes_10$fuel»,«$block_zero_bytes_11$fuel»]
+    ite_eq_right Bool.false_ne_true,«$block_zero_bytes_10$fuel»,«$block_zero_bytes_12$fuel»]
+  have kind : tag_type spillWordBytes = ty_i64 := rfl
   unfold clearFuel commitRaw
   dsimp only
-  cases «zero$fuel» (m := Option) k b with
+  rw [whole_width _ whole,kind]
+  cases «ins_iconst$fuel» (m := Option) k b ty_i64 0 with
   | none => rfl
   | some zero =>
     obtain ⟨v,state⟩ := zero
@@ -152,7 +159,10 @@ theorem clear_exact (k : Nat) (b : SessionBuilder) (offset size : UInt64)
     have next : (offset+zeroStep).toNat + n * zeroStep.toNat = size.toNat := by
       rw [UInt64.toNat_add,Nat.mod_eq_of_lt (by have := size.toNat_lt; omega)]
       omega
-    rw [clearDepth,← Nat.add_assoc,clear_report _ _ _ _ _ more,clearWords]
+    have whole : zeroStep ≤ size - offset := by
+      rw [UInt64.le_iff_toNat_le,UInt64.toNat_sub_of_le _ _ (UInt64.le_of_lt more)]
+      omega
+    rw [clearDepth,← Nat.add_assoc,clear_report _ _ _ _ _ more whole,clearWords]
     cases clearFuel (k+clearDepth n) b ptr offset with
     | none => rfl
     | some ready => exact ih ready _ next
@@ -188,7 +198,7 @@ def finishSpill (coerce : SpillCoerce) (store : SpillStore) (define : SpillDefin
 
 theorem spill_end (loop : ZeroLoop) (constant : SpillConst) (store : SpillStore)
     (b : SessionBuilder) (offset size : UInt64) (ptr : Value) (done : offset ≥ size) :
-    openZeroBytes7 loop (openWordZero constant) store offset b ptr size = ((),b) := by
+    openZeroBytes7 loop constant store offset b ptr size = ((),b) := by
   unfold openZeroBytes7
   dsimp only
   rw [decide_eq_true done,ite_eq_left rfl]

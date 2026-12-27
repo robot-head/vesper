@@ -547,7 +547,10 @@ impl Program {
     }
 
     pub fn tag(in self, i: u64) -> u8 {
-        let kind = u8_at(in self.tags, i);
+        let mut kind: u8 = 0;
+        if let Option::Some(x) = self.tags.try_get(i) {
+            kind = x;
+        }
         if kind == Tag::SourceOffset {
             Tag::Raw
         } else {
@@ -565,7 +568,10 @@ impl Program {
     // Component `k` of path `i` (a name symbol).
     pub fn path_name(in self, i: u64, k: u64) -> u32 {
         let p = self.path(i);
-        u32_at(in self.path_syms, add(p.a, k))
+        if let Option::Some(x) = self.path_syms.try_get(add(p.a, k)) {
+            return x;
+        }
+        0
     }
 
     pub fn pool_row(in self, i: u64) -> PoolRow {
@@ -1487,8 +1493,13 @@ fn put_name_range(inout o: ChunkSeq[u64], in names: Names, from: u64) {
 }
 
 fn put_words(inout o: ChunkSeq[u64], in p: Program, a: u64, n: u64) {
-    for i in a..add(a, n) {
-        o.push(p.op(i));
+    let end = add(a, n);
+    if n != 0 && end >= a && end <= p.ops.len() {
+        o.extend(in p.ops[a..end]);
+    } else {
+        for i in a..end {
+            o.push(p.op(i));
+        }
     }
 }
 
@@ -1511,19 +1522,39 @@ const INSTRUCTION_HEADER_WORDS: u64 = 9;
 // The table counts the section opens with, and a word of slack.
 const SECTION_COUNT_WORDS: u64 = 4;
 
-// At least the words `put_program_section_ordered` writes, so that the output
-// is sized once: a program of hundreds of thousands of functions writes
-// hundreds of millions of bytes, and a buffer that doubles holds its dead
-// halves in Stage 2's heap. Every operand word of the tables is written at
-// most once.
-fn program_section_word_bound(in p: Program) -> u64 {
+// Exact words `put_program_section_ordered` writes for the live functions in
+// `order[0..count]`, avoiding over-reservation after passes leave dead rows.
+fn live_program_section_words(in p: Program, in order: Slice[u64], count: u64) -> u64 {
+    let blocks_s = p.blocks.as_slice();
+    let insts_s = p.insts.as_slice();
     let mut words = SECTION_COUNT_WORDS;
     words = add(words, p.pool.len() *% POOL_ROW_WORDS);
     words = add(words, add(p.paths.len() *% PATH_HEADER_WORDS, p.path_syms.len()));
-    words = add(words, p.fns.len() *% FUNCTION_HEADER_WORDS);
-    words = add(words, p.blocks.len() *% BLOCK_HEADER_WORDS);
-    words = add(words, p.insts.len() *% INSTRUCTION_HEADER_WORDS);
-    add(words, p.ops.len())
+    for at in 0..count {
+        let fi = match order.try_get(at) {
+            Option::Some(v) => v,
+            Option::None => at,
+        };
+        let f = p.function(fi);
+        words = add(words, add(FUNCTION_HEADER_WORDS, add(f.hn, f.tn)));
+        for bi in 0..f.bc {
+            if let Option::Some(bk) = blocks_s.try_get(add(f.b0, bi)) {
+                words = add(
+                    words,
+                    add(
+                        BLOCK_HEADER_WORDS,
+                        add(add(bk.hn, bk.tn), bk.ic *% INSTRUCTION_HEADER_WORDS),
+                    ),
+                );
+                for k in 0..bk.ic {
+                    if let Option::Some(inst) = insts_s.try_get(add(bk.i0, k)) {
+                        words = add(words, inst.n);
+                    }
+                }
+            }
+        }
+    }
+    words
 }
 
 // The program section alone, as `read_program` reads it after a context
@@ -1738,7 +1769,11 @@ fn list_word_end(in list: Slice[u8], from: u64) -> u64 {
         if end >= list.len() {
             break;
         }
-        if list.try_get(end).unwrap_or(0) == NAME_LIST_SEPARATOR {
+        let mut ch: u8 = 0;
+        if let Option::Some(v) = list.try_get(end) {
+            ch = v;
+        }
+        if ch == NAME_LIST_SEPARATOR {
             break;
         }
         end = inc(end);
@@ -1762,7 +1797,11 @@ fn word_spelled_at(
         return false;
     }
     for i in 0..width {
-        if names.byte(sym, add(at, i)) != list.try_get(add(from, i)).unwrap_or(0) {
+        let mut ch: u8 = 0;
+        if let Option::Some(v) = list.try_get(add(from, i)) {
+            ch = v;
+        }
+        if names.byte(sym, add(at, i)) != ch {
             return false;
         }
     }
@@ -1836,7 +1875,11 @@ fn mark_builtin_callees(
                     Option::Some(v) => v,
                     Option::None => continue,
                 };
-                if item.symbol == callee && !live.try_get(item.index).unwrap_or(true) {
+                let mut is_live = true;
+                if let Option::Some(v) = live.try_get(item.index) {
+                    is_live = v;
+                }
+                if item.symbol == callee && !is_live {
                     live.try_set(item.index, true);
                     queue.try_set(end, item.index);
                     end = inc(end);
@@ -1876,7 +1919,11 @@ pub fn kept_functions_by_name(in p: Program, in names: Names) -> ChunkSeq[u64] {
     queue.resize(n, 0);
     let mut end: u64 = 0;
     for fi in 0..n {
-        if live.try_get(fi).unwrap_or(false) {
+        let mut is_live = false;
+        if let Option::Some(v) = live.try_get(fi) {
+            is_live = v;
+        }
+        if is_live {
             queue.try_set(end, fi);
             end = inc(end);
         }
@@ -1897,7 +1944,11 @@ pub fn kept_functions_by_name(in p: Program, in names: Names) -> ChunkSeq[u64] {
     let mut kept: u64 = 0;
     for oi in 0..order.len() {
         let fi = u64_at(in order, oi);
-        if live.try_get(fi).unwrap_or(false) {
+        let mut is_live = false;
+        if let Option::Some(v) = live.try_get(fi) {
+            is_live = v;
+        }
+        if is_live {
             order.try_set(kept, fi);
             kept = inc(kept);
         }
@@ -1926,7 +1977,7 @@ fn put_program_section_ordered(
     count: u64,
     inout o: ChunkSeq[u64],
 ) {
-    o.reserve(add(o.len(), program_section_word_bound(in p)));
+    o.reserve(live_program_section_words(in p, in order, count));
     o.push(p.pool.len());
     for i in 0..p.pool.len() {
         let row = p.pool_row(i);
@@ -1943,7 +1994,11 @@ fn put_program_section_ordered(
     }
     o.push(count);
     for at in 0..count {
-        let f = p.function(order.try_get(at).unwrap_or(at));
+        let fi = match order.try_get(at) {
+            Option::Some(v) => v,
+            Option::None => at,
+        };
+        let f = p.function(fi);
         o.push(w(f.name));
         put_words(inout o, in p, f.ha, f.hn);
         o.push(f.bc);
@@ -2031,7 +2086,10 @@ pub fn plan_escrow_subframe(in slot_sizes: Slice[u64]) -> EscrowCellPlan {
     let mut slots = ChunkSeq::with_capacity[EscrowSlotPlan](slot_sizes.len());
     let mut cursor = ESCROW_LANDING_PAD_BYTES;
     for i in 0..slot_sizes.len() {
-        let raw_size = slot_sizes.try_get(i).unwrap_or(0);
+        let mut raw_size: u64 = 0;
+        if let Option::Some(v) = slot_sizes.try_get(i) {
+            raw_size = v;
+        }
         let aligned = align_up_word(raw_size);
         slots.push(EscrowSlotPlan {
             storage: StorageKind::EscrowSubFrame,
