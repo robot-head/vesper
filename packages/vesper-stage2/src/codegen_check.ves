@@ -1,0 +1,250 @@
+// A generated function can grow the heap without spelling an effect row.
+// Feed its exact source range to the ordinary package checker. The merged
+// AST matters here: allocation also propagates along resolved calls, across
+// generated modules and back into authored code.
+use @vesper/ast::Ast;
+use @vesper/ast::merge::{merge_modal_module, merger_new};
+use @vesper/check-data::input::next_word;
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::Types;
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-lower-input::checked_before_native;
+use @vesper/check-names-packages::{
+    AssembledModule,
+    Assembly,
+    GENERATED_MODULE_PACKAGE,
+    assembly_diagnostics_text,
+    assembly_has_diagnostics,
+    assembly_module_packages,
+    assembly_source,
+    assembly_source_size,
+};
+use @vesper/front::handles::{
+    APPEND_BUFFER_CELL_REFUSAL,
+    ATOMIC_BOX_CELL_REFUSAL,
+    RAW_SHARED_CAPABILITY,
+    names_append_buffer_cell,
+    names_atomic_box_cell,
+    names_shared_handoff,
+};
+use @vesper/loom-sources::manifest::HEAP_CAPABILITY;
+use self::codegen_policy::CodegenBounds;
+use self::sugar_policy::GeneratedPolicy;
+
+const INVALID_GRAPH: Str = "E0115: could not verify the generated package graph";
+const HEAP_DIAGNOSTIC: Str = "E0700";
+const RANGE_WORDS: u64 = 2;
+const GENERATED_GROWTH: Str = "E0700: generated heap growth requires Alloc in both emits_effects and capability_ceiling";
+const GENERATED_HANDOFF: Str = "E0825: generated Shared handoff requires SyncRaw in both emits_effects and capability_ceiling";
+
+fn grants(in names: Names, in types: Types, row: u32, in capability: Str) -> bool {
+    let effects = types.row(row);
+    for i in 0..widen_u64(effects.n) {
+        let effect = types.effect_at(widen_u64(effects.a) +% i);
+        if effect.label == 0
+            && effect.n == 0
+            && names.spells(effect.name, in capability.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn permitted(in names: Names, in types: Types, bounds: CodegenBounds, in capability: Str) -> bool {
+    grants(in names, in types, bounds.step, in capability)
+        && grants(in names, in types, bounds.ceiling, in capability)
+}
+
+// Private prelude cells and raw Shared handoffs are source restrictions,
+// independent of the callee's effect row. Inspect the expanded module.
+fn handle_problem(in source: Slice[u8], handoff: bool) -> Option[Str] {
+    if names_append_buffer_cell(in source) {
+        return Option::Some(APPEND_BUFFER_CELL_REFUSAL);
+    }
+    if names_atomic_box_cell(in source) {
+        return Option::Some(ATOMIC_BOX_CELL_REFUSAL);
+    }
+    if !handoff && names_shared_handoff(in source) {
+        return Option::Some(GENERATED_HANDOFF);
+    }
+    Option::None
+}
+
+// The first diagnostic in checked_before_native's length-prefixed stream.
+// Keep the source diagnostic for authored code. For generated code the
+// caller must check the step grant even when the package allows Alloc.
+fn report(in bytes: Slice[u8], in ranges: Slice[u64], inout err: ChunkSeq[u8]) {
+    let mut at: u64 = 0;
+    let count = next_word(inout at, in bytes);
+    let code_len = next_word(inout at, in bytes);
+    if count == 0 || at > bytes.len() || code_len > bytes.len() -% at {
+        err.extend(in INVALID_GRAPH.as_bytes());
+        return;
+    }
+    let code = bytes[at..at +% code_len];
+    at = at +% code_len;
+    let size = next_word(inout at, in bytes);
+    if at > bytes.len() || size > bytes.len() -% at {
+        err.extend(in INVALID_GRAPH.as_bytes());
+        return;
+    }
+    let message = bytes[at..at +% size];
+    at = at +% size;
+    let start = next_word(inout at, in bytes);
+    if code.eq(in HEAP_DIAGNOSTIC.as_bytes()) {
+        let mut i: u64 = 0;
+        while i < ranges.len() {
+            if start >= ranges.try_get(i).unwrap_or(0)
+                && start < ranges.try_get(i +% 1).unwrap_or(0)
+            {
+                err.extend(in GENERATED_GROWTH.as_bytes());
+                return;
+            }
+            i = i +% RANGE_WORDS;
+        }
+    }
+    err.extend(in code);
+    err.extend(in ": ".as_bytes());
+    err.extend(in message);
+}
+
+// The ordinary checker adds its own prelude and lowers contracts and
+// destination parameters itself. Give it the resolved source ASTs, before
+// the native pipeline rewrites them. Native-only prelude modules follow
+// the last schema module in the assembled graph.
+pub fn codegen_source(
+    in assembly: Assembly,
+    in modules: Slice[AssembledModule],
+    first: u64,
+    count: u64,
+    inout err: ChunkSeq[u8],
+) -> Option[Ast] {
+    if assembly_has_diagnostics(in assembly) {
+        let rows = assembly_diagnostics_text(in assembly);
+        err.extend(in rows.as_slice());
+        return Option::None;
+    }
+    if first > modules.len() || count > modules.len() -% first {
+        err.extend(in INVALID_GRAPH.as_bytes());
+        return Option::None;
+    }
+    let mut merged = merger_new();
+    for module in modules[0..first +% count] {
+        merge_modal_module(inout merged, in module.ast);
+    }
+    Option::Some(merged.ast)
+}
+
+struct HeapRanges {
+    capped: ChunkSeq[u64],
+    generated: ChunkSeq[u64],
+}
+
+fn heap_ranges(
+    in assembly: Assembly,
+    in modules: Slice[AssembledModule],
+    in names: Names,
+    in types: Types,
+    in policies: Slice[GeneratedPolicy],
+    in capped_packages: Slice[bool],
+    in source: Slice[u8],
+    inout err: ChunkSeq[u8],
+) -> Option[HeapRanges] {
+    let packages = assembly_module_packages(in assembly);
+    let mut capped = ChunkSeq::new[u64]();
+    let mut generated = ChunkSeq::new[u64]();
+    for i in 0..modules.len() {
+        let base = match modules.try_get(i) {
+            Option::Some(module) => module.base,
+            Option::None => return Option::None,
+        };
+        let owner = packages.try_get(i)?;
+        let package_capped = if owner == GENERATED_MODULE_PACKAGE {
+            false
+        } else {
+            capped_packages.try_get(widen_u64(owner))?
+        };
+        let end = base +% assembly_source_size(in assembly, i)?;
+        if end < base || end > source.len() {
+            return Option::None;
+        }
+        let mut step_capped = false;
+        for policy in policies {
+            if policy.module == i {
+                let handoff = permitted(
+                    in names,
+                    in types,
+                    policy.bounds,
+                    in RAW_SHARED_CAPABILITY,
+                );
+                if let Option::Some(problem) = handle_problem(in source[base..end], handoff) {
+                    err.extend(in problem.as_bytes());
+                    return Option::None;
+                }
+                step_capped = !permitted(in names, in types, policy.bounds, in HEAP_CAPABILITY);
+                break;
+            }
+        }
+        if step_capped || package_capped {
+            capped.push(base);
+            capped.push(end);
+            if step_capped {
+                generated.push(base);
+                generated.push(end);
+            }
+        }
+    }
+    Option::Some(HeapRanges { capped, generated })
+}
+
+pub fn check_codegen_graph(
+    in original: Ast,
+    in assembly: Assembly,
+    in encoded: Slice[u8],
+    in modules: Slice[AssembledModule],
+    in names: Names,
+    in types: Types,
+    in policies: Slice[GeneratedPolicy],
+    in capped_packages: Slice[bool],
+    inout err: ChunkSeq[u8],
+) -> bool {
+    let text = match assembly_source(in assembly, in encoded) {
+        Option::Some(value) => value,
+        Option::None => {
+            err.extend(in INVALID_GRAPH.as_bytes());
+            return false;
+        },
+    };
+    let ranges = match heap_ranges(
+        in assembly,
+        in modules,
+        in names,
+        in types,
+        in policies,
+        in capped_packages,
+        in text.as_bytes(),
+        inout err,
+    ) {
+        Option::Some(value) => value,
+        Option::None => {
+            if err.is_empty() {
+                err.extend(in INVALID_GRAPH.as_bytes());
+            }
+            return false;
+        },
+    };
+    match checked_before_native(in text.as_str(), in original, in ranges.capped.as_slice()) {
+        CheckedFields::Fields(0, _) => true,
+        CheckedFields::Fields(_, bytes) => {
+            report(in bytes.as_slice(), in ranges.generated.as_slice(), inout err);
+            false
+        },
+        CheckedFields::Declined(reason) => {
+            err.extend(in INVALID_GRAPH.as_bytes());
+            err.extend(in ": ".as_bytes());
+            err.extend(in reason.as_slice());
+            false
+        },
+    }
+}
