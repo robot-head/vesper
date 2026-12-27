@@ -1198,6 +1198,23 @@ fn promised(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], node: u64) ->
     true
 }
 
+fn append_default(
+    inout values: ChunkSeq[u8],
+    in ends: Slice[u64],
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+    row: bool,
+    first: u64,
+) -> bool {
+    let off = str_off(in w, id);
+    let len = str_len(in w, id);
+    off <= t.len()
+        && len <= t.len() -% off
+        && self::written::default_value(inout values, in t[off..off +% len], row, first, in ends)
+        && values.len() <= MAX_SOURCE
+}
+
 // Supply the unchanged prefix explicitly. After the first changed
 // default the caller has to omit every remaining argument, including
 // any whose default refers to one of the earlier choices.
@@ -1225,21 +1242,15 @@ fn omitted_arguments(
         let Option::Some(id) = prior else {
             return false;
         };
-        let off = str_off(in w, id);
-        let len = str_len(in w, id);
-        if off > t.len()
-            || len > t.len() -% off
-            || !self::written::default_value(
-                inout s.defaults,
-                in t[off..off +% len],
-                row,
-                s.omit,
-                in s.default_ends.as_slice(),
-            )
-        {
-            return false;
-        }
-        if s.defaults.len() > MAX_SOURCE {
+        if !append_default(
+            inout s.defaults,
+            in s.default_ends.as_slice(),
+            in w,
+            in t,
+            id,
+            row,
+            s.omit,
+        ) {
             return false;
         }
         s.default_ends.push(s.defaults.len());
@@ -1399,46 +1410,23 @@ fn call(
     true
 }
 
-// A default argument can be a type expression with positional binders.
-// Restrict the example to a concrete, identifier-only application.
-fn default_name(inout code: ChunkSeq[u8], in text: Slice[u8]) -> bool {
-    if text.is_empty() || text.len() > MAX_PATH {
-        return false;
-    }
-    let mut i = 0u64;
-    while i < text.len() {
-        let c = sb(in text, i);
-        i = i +% 1;
-        if c == b'$' {
-            if !digit(sb(in text, i)) {
-                return false;
-            }
-            while i < text.len() && digit(sb(in text, i)) {
-                i = i +% 1;
-            }
-            put(inout code, in "u64");
-        } else if letter(c) || digit(c) || c == b'[' || c == b']' || c == b',' || c == b' ' {
-            code.push(c);
-        } else {
-            return false;
-        }
-    }
-    true
-}
-
+// A data type's omitted arguments must expand to the very same
+// arguments as its explicit result. Seed the prefix with concrete
+// choices and resolve each omitted argument against that prefix and
+// the defaults already expanded, in declaration order.
 fn instance(
-    inout s.{code, imports, module}: Source,
+    inout s.{code, default_ends, defaults, imports, module}: Source,
     in w: ChunkSeq[u64],
     in t: Slice[u8],
     id: u64,
     generics: Option[u64],
     count: u64,
-    explicit: bool,
+    supplied: u64,
 ) -> bool {
     let Option::Some(branded) = type_name(inout s, in w, in t, id) else {
         return false;
     };
-    if count > TYPE_BOUND {
+    if supplied > count || count > TYPE_BOUND {
         return false;
     }
     if !branded {
@@ -1447,25 +1435,52 @@ fn instance(
         }
         s.code.push(b'[');
     }
+    s.defaults.truncate(0);
+    s.default_ends.truncate(0);
     for k in 0..count {
         if branded || k != 0 {
             put(inout s.code, in COMMA);
         }
-        if let Option::Some(gen) = generics {
-            if gen_kind(in w, gen, k) != GenKind::Type {
+        let row = match generics {
+            Option::Some(g) => gen_kind(in w, g, k) == GenKind::Row,
+            Option::None => false,
+        };
+        let start = s.defaults.len();
+        if k < supplied {
+            if !row {
+                put(inout s.defaults, in "u64");
+            }
+        } else {
+            let Option::Some(g) = generics else {
+                return false;
+            };
+            let Option::Some(symbol) = generic_default(in w, g, k) else {
+                return false;
+            };
+            if !append_default(
+                inout s.defaults,
+                in s.default_ends.as_slice(),
+                in w,
+                in t,
+                symbol,
+                row,
+                0,
+            ) {
                 return false;
             }
-            if explicit {
-                if let Option::Some(symbol) = generic_default(in w, gen, k) {
-                    let off = str_off(in w, symbol);
-                    if !default_name(inout s.code, in t[off..off +% str_len(in w, symbol)]) {
-                        return false;
-                    }
-                    continue;
-                }
-            }
         }
-        put(inout s.code, in "u64");
+        let end = s.defaults.len();
+        s.default_ends.push(end);
+        if row {
+            put(inout s.code, in "eff [");
+        }
+        s.code.extend(in s.defaults[start..end]);
+        if row {
+            s.code.push(b']');
+        }
+        if s.code.len() > MAX_SOURCE {
+            return false;
+        }
     }
     s.code.push(b']');
     true
@@ -1526,7 +1541,7 @@ fn nominal(
         && require_mode(inout s.code, before, after);
     put(inout s.code, in PROBE);
     put(inout s.code, in "(sink item: ");
-    if !instance(inout s, in w, in t, id, generics, omitted, false) {
+    if !instance(inout s, in w, in t, id, generics, omitted, omitted) {
         return false;
     }
     if consume {
@@ -1541,12 +1556,12 @@ fn nominal(
     if duplicate {
         s.code.push(b'(');
     }
-    if !instance(inout s, in w, in t, id, generics, count, omitted != count) {
+    if !instance(inout s, in w, in t, id, generics, count, omitted) {
         return false;
     }
     if duplicate {
         put(inout s.code, in COMMA);
-        if !instance(inout s, in w, in t, id, generics, count, false) {
+        if !instance(inout s, in w, in t, id, generics, count, omitted) {
             return false;
         }
         put(inout s.code, in ") {\n    let first = item;\n    (first, item)\n}");
@@ -2203,7 +2218,7 @@ fn render(
                 id,
                 Option::Some(g),
                 gen_count(in w, g),
-                false,
+                gen_count(in w, g),
             ) {
                 return false;
             }
