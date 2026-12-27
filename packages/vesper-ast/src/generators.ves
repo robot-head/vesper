@@ -93,6 +93,7 @@ use self::generator_types::{
 use self::lower::{
     GeneratorChild,
     L,
+    LET_ELSE_NEVER,
     ValueBinding,
     at_text,
     begin_inline_captures,
@@ -238,7 +239,7 @@ const PAYLOAD_FIELD: Str = "0";
 // The built-in box type, whose pattern `Box(v)` binds the boxed value.
 const BOX_TYPE: Str = "Box";
 // The type of an expression that does not complete.
-const NEVER_TYPE: Str = "Never";
+pub const NEVER_TYPE: Str = "Never";
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
@@ -899,6 +900,11 @@ fn lower_generator(
         let node = n32(i);
         let x = ex(in l, node);
         i = inc(i);
+        if x.kind == EX_BLOCK
+            && !generator_nested_closure_jump(in l, x, i, limit, in closures.as_slice())
+        {
+            generator_separate_let_else(inout l, x);
+        }
         if x.kind == EX_UNARY
             && x.a == borrowed
             && !generator_borrow_place(in l, x.b)
@@ -1226,6 +1232,86 @@ fn collect_generator_closures(in l: L, first: u64, limit: u64, inout closures: C
             closures.push(i);
         }
     }
+}
+
+// A `let ... else` binds a tuple of the names its pattern binds, declaring each
+// one once in that pattern and once in the `let`. A generator renames a
+// declaration and its reads by node, so the `let` gets nodes of its own, and
+// the tuple spans the names it reads, inside the arm that binds them.
+fn generator_separate_let_else(inout l: L, block: ExprNode) {
+    for i in 0..list_len(in l.ast, block.a) {
+        let id = list_at(in l.ast, block.a, i);
+        let statement = generator_statement(in l, id);
+        if statement.kind != STMT_LET {
+            continue;
+        }
+        let pattern = pat_at(in l.ast, statement.pat);
+        let matched = ex(in l, statement.value);
+        if pattern.kind != PAT_TUPLE
+            || matched.kind != EX_MATCH
+            || list_len(in l.ast, matched.b) != 2 *% GENERATOR_MATCH_ARM_WORDS
+            || !generator_let_else_path(
+                in l,
+                list_at(in l.ast, matched.b, inc(GENERATOR_MATCH_ARM_WORDS)),
+            )
+        {
+            continue;
+        }
+        let success = list_at(in l.ast, matched.b, 1);
+        let mut tuple = ex(in l, success);
+        if tuple.kind != EX_TUPLE {
+            continue;
+        }
+        for j in 0..list_len(in l.ast, tuple.a) {
+            let item = ex(in l, list_at(in l.ast, tuple.a, j));
+            if item.end > tuple.end {
+                tuple.end = item.end;
+            }
+        }
+        l.ast.exprs.set(idx_from_raw[ExprNode](success), tuple);
+        let names = mark(in l);
+        for j in 0..list_len(in l.ast, pattern.a) {
+            let child = list_at(in l.ast, pattern.a, j);
+            let binder = pat_at(in l.ast, child);
+            let again = mkp(
+                inout l,
+                binder.kind,
+                w(binder.start),
+                w(binder.end),
+                binder.a,
+                binder.b,
+                binder.c,
+            );
+            // The copy keeps the type the probe pass gave the name.
+            let ty = generator_binding_type(in l, child);
+            if ty != none() {
+                while l.generator_pattern_types.len() < w(again) {
+                    l.generator_pattern_types.push(none());
+                }
+                l.generator_pattern_types.push(ty);
+            }
+            push(inout l, again);
+        }
+        let names = list_from(inout l, names);
+        let own = mkp(inout l, PAT_TUPLE, w(pattern.start), w(pattern.end), names, none(), none());
+        let mut rebound = statement;
+        rebound.pat = own;
+        l.ast.stmts.set(idx_from_raw[StmtNode](id), rebound);
+    }
+}
+
+// Whether `id` is the other path of a `let ... else`.
+fn generator_let_else_path(in l: L, id: u32) -> bool {
+    let path = ex(in l, id);
+    if path.kind != EX_BLOCK || list_len(in l.ast, path.a) != 1 {
+        return false;
+    }
+    let statement = generator_statement(in l, list_at(in l.ast, path.a, 0));
+    if statement.kind != STMT_LET {
+        return false;
+    }
+    let pattern = pat_at(in l.ast, statement.pat);
+    pattern.kind == PAT_BIND && l.ast.names.symbol_eq(symbol_from_id(pattern.a), in LET_ELSE_NEVER)
 }
 
 fn generator_nested_closure_jump(
@@ -1849,7 +1935,7 @@ fn register_pattern_locals(
         && list_len(in l.ast, pat.b) == NAMED_PATTERN_FIELD_WORDS
         && generator_name_is(in l, list_at(in l.ast, pat.b, 0), PAYLOAD_FIELD)
     {
-        let payload = generator_payload_type(in l, kind, pat.a);
+        let payload = generator_payload_type(inout l, kind, pat.a);
         return payload != none()
             && register_pattern_locals(
                 inout l,
@@ -4183,7 +4269,7 @@ fn plan_generator_pattern(
         && list_len(in l.ast, pat.b) == NAMED_PATTERN_FIELD_WORDS
         && generator_name_is(in l, list_at(in l.ast, pat.b, 0), PAYLOAD_FIELD)
     {
-        let payload = generator_payload_type(in l, kind, pat.a);
+        let payload = generator_payload_type(inout l, kind, pat.a);
         let child = list_at(in l.ast, pat.b, 1);
         plan_generator_pattern(inout l, inout flow, child, payload, inout live);
     } else if pat.kind == PAT_CONSTRUCTOR
@@ -4356,7 +4442,7 @@ fn generator_record_field(in l: L, ty: TypeNode, field: u32) -> Option[(u32, u32
     Option::None
 }
 
-pub fn generator_payload_type(in l: L, ty: TypeNode, variant: u32) -> u32 {
+pub fn generator_payload_type(inout l: L, ty: TypeNode, variant: u32) -> u32 {
     let len = list_len(in l.ast, ty.b);
     if len == 1
         && generator_name_is(in l, ty.a, OPTION_TYPE)
@@ -4383,15 +4469,13 @@ pub fn generator_payload_type(in l: L, ty: TypeNode, variant: u32) -> u32 {
     {
         return list_at(in l.ast, ty.b, 0);
     }
-    if len == 0 {
-        return generator_enum_payload_type(in l, ty.a, variant);
-    }
-    none()
+    generator_enum_payload_type(inout l, ty, variant)
 }
 
 // The type of the single field that the variant written `variant` of the
-// nongeneric enum `name` carries, or none.
-fn generator_enum_payload_type(in l: L, name: u32, variant: u32) -> u32 {
+// declared enum `ty` carries, at `ty`'s type arguments, or none.
+fn generator_enum_payload_type(inout l: L, ty: TypeNode, variant: u32) -> u32 {
+    let name = ty.a;
     let mut written = String::new();
     let mut owner = String::new();
     if !l.ast.names.resolve_into(symbol_from_id(variant), inout written)
@@ -4406,7 +4490,7 @@ fn generator_enum_payload_type(in l: L, name: u32, variant: u32) -> u32 {
         if decl.name != name {
             continue;
         }
-        if !decl.is_enum || list_len(in l.ast, decl.generics) != 0 {
+        if !decl.is_enum || list_len(in l.ast, decl.generics) != list_len(in l.ast, ty.b) {
             return none();
         }
         for j in 0..list_len(in l.ast, decl.variants) {
@@ -4428,12 +4512,17 @@ fn generator_enum_payload_type(in l: L, name: u32, variant: u32) -> u32 {
             if list_len(in l.ast, candidate.fields) != 1 {
                 return none();
             }
-            return match l.ast.fields
+            let field = match l.ast.fields
                 .get(idx_from_raw[FieldNode](list_at(in l.ast, candidate.fields, 0)))
             {
                 Option::Some(member) => member.ty,
-                Option::None => none(),
+                Option::None => return none(),
             };
+            if decl.generics == 0 {
+                return field;
+            }
+            let variables = generator_named_type_parameters(inout l, decl.generics);
+            return generator_item_instance(inout l, field, variables, ty.b);
         }
     }
     none()

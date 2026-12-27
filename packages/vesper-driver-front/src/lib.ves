@@ -985,12 +985,13 @@ const BUILD_ENTRY: Str = "main";
 // The targets whose package builds do not run through this check: a bare-metal
 // image and eBPF are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
-// Why a package with `.vsys` libraries is built without a verdict (#9249).
-const UNCHECKED_LIBRARIES: Str = "vesper: warning: the check declined this package with system libraries; building it unchecked";
+// Why a package with `.vsys` libraries is built or run without a verdict (#9249).
+const UNCHECKED_BUILD: Str = "vesper: warning: the check declined this package with system libraries; building it unchecked";
+const UNCHECKED_RUN: Str = "vesper: warning: the check declined this package with system libraries; running it unchecked";
 
-// What the check before a package's build found.
+// What the check before a package's build or run found.
 pub enum BuildCheck {
-    // The build goes on: the package is clean, is not for this check, or is
+    // The command goes on: the package is clean, is not for this check, or is
     // one the check declines.
     BuildProceeds,
     // The check reported errors: the exit code.
@@ -1047,6 +1048,28 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
     found
 }
 
+// The same check before `vesper run` or `vesper jit` of a package with `.vsys`
+// imports, which the front hands to the evaluator as a whole without a `.vsys`
+// pass (`drive_front_with_jit`). The front checks every other run itself.
+pub fn check_package_run(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let p = parse(in args);
+    if p.status != parsed_ok() {
+        return BuildCheck::BuildProceeds;
+    }
+    let o = p.options;
+    if o.command != cmd_run() && o.command != cmd_jit() {
+        return BuildCheck::BuildProceeds;
+    }
+    let input = value(in o, slot_input());
+    if o.include_tests || exclusive(in o) || !is_package(in input.as_slice()) {
+        return BuildCheck::BuildProceeds;
+    }
+    let mark = stage2_heap_mark();
+    let found = package_check_code(in o);
+    stage2_heap_reset(mark);
+    found
+}
+
 // What a build's refusal of a changed registry source begins with.
 const CHANGED_SOURCE: Str = "E0115: dependency ";
 
@@ -1094,12 +1117,20 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
             if dh_build_needs_package_check(in s) {
                 found = BuildCheck::BuildNeedsStage2(why);
             } else {
-                // A declined package still builds; the warning says so.
-                warn_unchecked_build(in why.as_slice());
+                // A declined package still goes on; the warning says so.
+                warn_unchecked_package(
+                    o.command == cmd_run() || o.command == cmd_jit(),
+                    in why.as_slice(),
+                );
             }
         }
         dh_close(in s);
         return found;
+    }
+    // The front checks a run of a package without libraries.
+    if o.command != cmd_build() {
+        dh_close(in s);
+        return BuildCheck::BuildProceeds;
     }
     let r = check(inout s);
     if is_failure(r) {
@@ -1115,12 +1146,18 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
     found
 }
 
-// The warning for a package with libraries that no check answers, then the
-// decline, which says why when asked (`VESPER_DECLINE_WHY`).
-pub fn warn_unchecked_build(in why: Slice[u8]) eff [Ffi[StdFs]] {
+// The warning for a package with libraries that no check answers, before it is
+// built or (`running`) run, then the decline, which says why when asked
+// (`VESPER_DECLINE_WHY`).
+pub fn warn_unchecked_package(running: bool, in why: Slice[u8]) eff [Ffi[StdFs]] {
+    let warning = if running {
+        UNCHECKED_RUN
+    } else {
+        UNCHECKED_BUILD
+    };
     let line = fmt{
         new;
-        write_str(in UNCHECKED_LIBRARIES),
+        write_str(in warning),
         write_str(in "\nvesper: "),
         write_bytes(in why),
         write_str(in "\n")
