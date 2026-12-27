@@ -20,6 +20,7 @@ use self::codes::{
 };
 use self::func::{AbiParam, Cat, Dest, Func, InstData, LibCall, NONE, NameKind, n32, u32_at, w};
 use self::machine::{CC_SYSTEM_V, GP_RESULTS, integer_bits, sign_extend};
+use self::machine_ops::{RMW_ADD, RMW_SUB};
 use self::module::{LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_PLT_LIBCALL};
 use self::types::{
     TY_F32,
@@ -113,7 +114,6 @@ const RV_A1: u32 = RV_A0 + SECOND;
 const RV_A2: u32 = RV_A0 + THIRD;
 const RV_A3: u32 = 13;
 const RV_A4: u32 = 14;
-const ATOMIC_ADD: u32 = 1;
 
 enum Rv: _ {
     Addi = 0x13,
@@ -850,7 +850,13 @@ impl Emitter {
             self.push(Rv::Fence);
             self.push(rv_store(Rv::Sd, RV_A1, RV_A0, 0));
             self.push(Rv::Fence);
-        } else if row.cat == Cat::AtomicRmw && row.op == ATOMIC_ADD {
+        } else if row.cat == Cat::AtomicRmw && (row.op == RMW_ADD || row.op == RMW_SUB) {
+            // Releasing a shared input decrements its reference count.
+            // Negate the delta modulo XLEN and keep one ordered AMO,
+            // returning the previous count in a0 for the last-owner test.
+            if row.op == RMW_SUB {
+                self.push(rv_r(Rv::Sub, RV_A1, 0, RV_A1));
+            }
             self.push(rv_alu(Rv::AmoAddDaqrl, RV_A0, RV_A1));
         } else if row.cat == Cat::AtomicCas && self.read(in f, THIRD, f.arg(i, THIRD)) {
             self.push(rv_r(Rv::LrDaqrl, RV_A3, RV_A0, 0));
@@ -2939,6 +2945,28 @@ test {
         signed_offsets(BareTarget::Rv64Linux)
             && signed_offsets(BareTarget::Rv64)
             && signed_offsets(BareTarget::Arm64)
+    }
+
+    @test
+    fn test_rv64_linux_releases_shared_buffers() -> bool {
+        let mut b = unary_builder(TY_I64);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let count = b.block_param(entry, FIRST);
+        let one = b.iconst(TY_I64, 1);
+        let old = b.atomic_rmw(RMW_SUB, TY_I64, MemFlag::Notrap, count, one);
+        let code = emitted(sink b, old, BareTarget::Rv64Linux);
+        // neg a1,a1 followed by amoadd.d.aqrl a0,a1,(a0)
+        for i in 1..(code.len() / INSTRUCTION) {
+            let at = i *% INSTRUCTION;
+            if code.try_read_u32_le(at -% INSTRUCTION) == Option::Some(0x40b005b3)
+                && code.try_read_u32_le(at) == Option::Some(0x06b5352f)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     // Each kind of vector row lowers for the hosted RISC-V target.
