@@ -72,9 +72,16 @@ use @vesper/driver::triple::{
     vsys_target_abi,
     vsys_target_index,
 };
-use @vesper/front::Tokens;
+use @vesper/front::handles::RAW_SHARED_CAPABILITY;
+pub use @vesper/front::handles::{
+    APPEND_BUFFER_CELL_REFUSAL,
+    ATOMIC_BOX_CELL_REFUSAL,
+    names_append_buffer_cell,
+    names_atomic_box_cell,
+    names_shared_handoff,
+};
 use @vesper/front::diag::diags_new;
-use @vesper/front::kinds::{k_colon_colon, k_l_bracket, k_lower, k_r_bracket};
+use @vesper/front::kinds::k_lower;
 use @vesper/front::lex::{
     lex_sugar_with_limits,
     max_diagnostics,
@@ -84,7 +91,6 @@ use @vesper/front::lex::{
     token_end,
     token_kind,
     token_start,
-    trivia_kind,
 };
 use @vesper/vasm::{Lowered, check_wire, lower, module_files, wire_modules};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
@@ -158,6 +164,7 @@ use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/loom-sources::{Pinned, root_releases};
+use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, ceiling_lists, declares_codegen};
 use @vesper/loom-verify::locked_source;
 use @vesper/sugar::driver::{
     HelperAlias,
@@ -646,11 +653,7 @@ fn library_text(
         }
     }
     if !lowered.ok {
-        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        why.extend(in "line ".as_bytes());
-        put_line(inout why, lowered.line);
-        why.extend(in ": ".as_bytes());
-        why.extend(in lowered.message.as_slice());
+        let why = line_message(lowered.line, in lowered.message.as_slice());
         refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_slice());
         return false;
     }
@@ -658,11 +661,48 @@ fn library_text(
     true
 }
 
+fn line_message(line: u64, in detail: Slice[u8]) -> ChunkSeq[u8] {
+    let mut why = ChunkSeq::new[u8]();
+    why.extend(in "line ".as_bytes());
+    put_line(inout why, line);
+    why.extend(in ": ".as_bytes());
+    why.extend(in detail);
+    why
+}
+
 fn put_line(inout o: ChunkSeq[u8], value: u64) {
     if value >= DECIMAL_BASE {
         put_line(inout o, value / DECIMAL_BASE);
     }
     o.push(DIGIT_0 +% wrapping_u8(value % DECIMAL_BASE));
+}
+
+fn append_file_error(
+    inout stream: ChunkSeq[u8],
+    in file: Slice[u8],
+    in code: Slice[u8],
+    in message: Slice[u8],
+) {
+    put_stream_text(inout stream, in file);
+    put_stream_text(inout stream, in code);
+    put_stream_text(inout stream, in message);
+    // span start, span end, related count, has help
+    put(inout stream, 0);
+    put(inout stream, 0);
+    put(inout stream, 0);
+    put(inout stream, 0);
+}
+
+// One unlocated diagnostic, in the same format as a package load error.
+pub fn package_error_stream(
+    in file: Slice[u8],
+    in code: Slice[u8],
+    in message: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut stream = ChunkSeq::new[u8]();
+    put(inout stream, 1);
+    append_file_error(inout stream, in file, in code, in message);
+    stream
 }
 
 // Records the manifest error `message` of the file shown as `file`.
@@ -673,14 +713,7 @@ fn file_error(
     in message: Slice[u8],
 ) {
     l.manifest_errors = l.manifest_errors +% 1;
-    put_stream_text(inout l.manifest_json, in file);
-    put_stream_text(inout l.manifest_json, in code.as_bytes());
-    put_stream_text(inout l.manifest_json, in message);
-    // span start, span end, related count, has help
-    put(inout l.manifest_json, 0);
-    put(inout l.manifest_json, 0);
-    put(inout l.manifest_json, 0);
-    put(inout l.manifest_json, 0);
+    append_file_error(inout l.manifest_json, in file, in code.as_bytes(), in message);
     l.manifest_text.extend(in "error[".as_bytes());
     l.manifest_text.extend(in code.as_bytes());
     l.manifest_text.extend(in "]: ".as_bytes());
@@ -790,199 +823,9 @@ fn trusted_pins(in text: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
 // `RAW_SHARED_CAPABILITY` (`E0825`).
 pub const SHARED_HANDOFF_REFUSAL: Str = "E0825 `Shared::into_raw` and `Shared::from_raw` are restricted to `@vesper-std/sync` and packages whose Loom.toml `capability_ceiling` lists `SyncRaw`";
 const SHARED_HANDOFF_PACKAGE: Str = "@vesper-std/sync";
-const PACKAGE_TABLE: Str = "package";
-const CEILING_KEY_NAME: Str = "capability_ceiling";
-const RAW_SHARED_CAPABILITY: Str = "SyncRaw";
-// The heap effect. A package whose `capability_ceiling` omits it grows no
-// heap (`E0401`, reported by the check).
-const HEAP_CAPABILITY: Str = "Alloc";
-const SHARED_HEAD: Str = "Shared";
-const INTO_RAW_NAME: Str = "into_raw";
-const FROM_RAW_NAME: Str = "from_raw";
-
 fn shared_handoff_admitted(in name: Slice[u8], in manifest: Slice[u8]) -> bool {
     eq(in name, in SHARED_HANDOFF_PACKAGE.as_bytes())
         || ceiling_lists(in manifest, in RAW_SHARED_CAPABILITY) == Option::Some(true)
-}
-
-// Whether the manifest's `capability_ceiling` lists `capability`, or `None`
-// when the manifest declares no ceiling.
-fn ceiling_lists(in manifest: Slice[u8], in capability: Str) -> Option[bool] {
-    let doc = parse(in manifest);
-    let root = match doc.root_id() {
-        Option::Some(id) => id,
-        Option::None => return Option::None,
-    };
-    let package = match doc.field(root, in PACKAGE_TABLE) {
-        Option::Some(id) => id,
-        Option::None => return Option::None,
-    };
-    let ceiling = match doc.field(package, in CEILING_KEY_NAME) {
-        Option::Some(id) => id,
-        Option::None => return Option::None,
-    };
-    let entries = match doc.array_values(ceiling) {
-        Option::Some(ids) => ids,
-        Option::None => return Option::None,
-    };
-    for id in entries.as_slice() {
-        if let Option::Some(entry) = doc.string_bytes(id) {
-            if eq(in entry.as_slice(), in capability.as_bytes()) {
-                return Option::Some(true);
-            }
-        }
-    }
-    Option::Some(false)
-}
-
-// The first token at or after `i` that is not trivia.
-fn significant(in tokens: Tokens, i: u64) -> u64 {
-    let mut at = i;
-    while at < token_count(in tokens) && trivia_kind(token_kind(in tokens, at)) {
-        at = inc(at);
-    }
-    at
-}
-
-fn token_is(in text: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
-    i < token_count(in tokens)
-        && eq(in text[token_start(in tokens, i)..token_end(in tokens, i)], in word.as_bytes())
-}
-
-// The atomic box's cell (§14.4) holds a box's address, so only the prelude
-// builds, matches or converts one: user code names no `AtomicBox::raw_*`
-// operation and no `AtomicBox::AtomicBox` variant (`E0822`).
-pub const ATOMIC_BOX_CELL_REFUSAL: Str = "E0822 an `AtomicBox` cell is private; use `AtomicBox::new`, `empty`, `take`, `swap`, `is_some` or `into_inner`";
-const ATOMIC_BOX_HEAD: Str = "AtomicBox";
-const ATOMIC_BOX_RAW_PREFIX: Str = "raw_";
-
-// The append buffer's cell holds the sequence that handles append to, so only
-// the prelude reads it: user code names no `append_cell` field and no
-// `AppendBuffer::raw_*` operation (`E0822`).
-pub const APPEND_BUFFER_CELL_REFUSAL: Str = "E0822 an `AppendBuffer` cell is private; use `AppendBuffer::with_capacity`, `clone`, `len`, `get` or `try_push`";
-const APPEND_BUFFER_HEAD: Str = "AppendBuffer";
-const APPEND_BUFFER_FIELD: Str = "append_cell";
-
-// The tokens of `text`, or `None` for a text the lexer rejects, which does
-// not compile. Its callers look for the words they need first: most modules
-// have none, and need no lexer.
-fn handle_tokens(in text: Slice[u8]) -> Option[Tokens] {
-    let mut diags = diags_new();
-    let tokens = lex_sugar_with_limits(
-        in text,
-        inout diags,
-        max_source_bytes(),
-        max_tokens(),
-        max_diagnostics(),
-    );
-    if tokens.rejected {
-        Option::None
-    } else {
-        Option::Some(tokens)
-    }
-}
-
-// The member token of the path that starts with `head` at token `i`, with or
-// without type arguments on `head`, or the token count.
-fn member_of(in text: Slice[u8], in tokens: Tokens, i: u64, head: Str) -> u64 {
-    if !token_is(in text, in tokens, i, head) {
-        return token_count(in tokens);
-    }
-    let mut at = significant(in tokens, inc(i));
-    if token_kind(in tokens, at) == k_l_bracket() {
-        let mut depth: u64 = 0;
-        while at < token_count(in tokens) {
-            let kind = token_kind(in tokens, at);
-            if kind == k_l_bracket() {
-                depth = inc(depth);
-            } else if kind == k_r_bracket() {
-                depth = depth -% 1;
-            }
-            at = inc(at);
-            if depth == 0 {
-                break;
-            }
-        }
-        at = significant(in tokens, at);
-    }
-    if token_kind(in tokens, at) != k_colon_colon() {
-        return token_count(in tokens);
-    }
-    significant(in tokens, inc(at))
-}
-
-// Whether `text` names `Shared::into_raw` or `Shared::from_raw`.
-pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
-    if !contains(in text, in SHARED_HEAD.as_bytes()) {
-        return false;
-    }
-    let tokens = match handle_tokens(in text) {
-        Option::Some(t) => t,
-        Option::None => return false,
-    };
-    for i in 0..token_count(in tokens) {
-        let name = member_of(in text, in tokens, i, SHARED_HEAD);
-        if token_is(in text, in tokens, name, INTO_RAW_NAME)
-            || token_is(in text, in tokens, name, FROM_RAW_NAME)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether `text` names the private cell of an `AtomicBox`.
-pub fn names_atomic_box_cell(in text: Slice[u8]) -> bool {
-    if !contains(in text, in ATOMIC_BOX_HEAD.as_bytes()) {
-        return false;
-    }
-    let tokens = match handle_tokens(in text) {
-        Option::Some(t) => t,
-        Option::None => return false,
-    };
-    let prefix = ATOMIC_BOX_RAW_PREFIX.as_bytes();
-    for i in 0..token_count(in tokens) {
-        let name = member_of(in text, in tokens, i, ATOMIC_BOX_HEAD);
-        if name >= token_count(in tokens) {
-            continue;
-        }
-        if token_is(in text, in tokens, name, ATOMIC_BOX_HEAD) {
-            return true;
-        }
-        let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
-        if word.len() >= prefix.len() && eq(in word[0..prefix.len()], in prefix) {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether `text` names the private cell of an `AppendBuffer`.
-pub fn names_append_buffer_cell(in text: Slice[u8]) -> bool {
-    if !contains(in text, in APPEND_BUFFER_HEAD.as_bytes())
-        && !contains(in text, in APPEND_BUFFER_FIELD.as_bytes())
-    {
-        return false;
-    }
-    let tokens = match handle_tokens(in text) {
-        Option::Some(t) => t,
-        Option::None => return false,
-    };
-    let prefix = ATOMIC_BOX_RAW_PREFIX.as_bytes();
-    for i in 0..token_count(in tokens) {
-        if token_is(in text, in tokens, i, APPEND_BUFFER_FIELD) {
-            return true;
-        }
-        let name = member_of(in text, in tokens, i, APPEND_BUFFER_HEAD);
-        if name >= token_count(in tokens) {
-            continue;
-        }
-        let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
-        if word.len() >= prefix.len() && eq(in word[0..prefix.len()], in prefix) {
-            return true;
-        }
-    }
-    false
 }
 
 // `prepare_for_compilation` admitting the trusted axioms `pins` (the package's
@@ -1881,7 +1724,12 @@ fn library_taken(in l: Ld, in name: Slice[u8]) -> bool {
 
 // The library the functions of module `name` call, as one of the package's
 // `.vsys` libraries.
-fn add_sys_library(inout l: Ld, owner: SysOwner, in shown_file: Slice[u8], in library: Slice[u8]) {
+fn add_sys_library(
+    inout l.{t, vsys, vt}: Ld,
+    owner: SysOwner,
+    in shown_file: Slice[u8],
+    in library: Slice[u8],
+) {
     let (ds, de) = keep(inout l, in shown_file);
     let (ts, te) = keep(inout l, in library);
     l.vsys.push(owner.name_start);
@@ -2200,11 +2048,11 @@ pub fn has_standard_catalog(in root: Slice[u8], windows: bool) -> bool eff [Ffi[
 
 pub fn has_dev_catalog(in root: Slice[u8], windows: bool, in manifest: Slice[u8]) -> bool
     eff [Ffi[StdFs]] {
-    let overlay = test_overlay_path(in root, windows);
+    let overlay = package_test_overlay_path(in root, windows);
     contains(in manifest, in "dev-dependencies".as_bytes()) || is_file_path(in overlay.as_slice())
 }
 
-fn test_overlay_path(in root: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+fn package_test_overlay_path(in root: Slice[u8], windows: bool) -> ChunkSeq[u8] {
     let tests = join(in root, in "tests".as_bytes(), windows);
     join(in tests.as_slice(), in "Anvil.toml".as_bytes(), windows)
 }
@@ -2760,6 +2608,15 @@ fn package_with_buffers(
         message.extend(in ": ".as_bytes());
         message.extend(in toml_text.as_slice());
         manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+        return NO_PACKAGE;
+    }
+    if np != ROOT_PACKAGE && declares_codegen(in manifest_text.as_slice()) {
+        manifest_error(
+            inout l,
+            in shown,
+            INVALID_PACKAGE,
+            in "schema steps require the owning package's build context".as_bytes(),
+        );
         return NO_PACKAGE;
     }
     if l.standard_profile && !standard_manifest_admitted(in l, in lm) {
@@ -5345,7 +5202,7 @@ fn read_development_config(
         }
     }
     if !configured && inline_config {
-        let overlay = test_overlay_path(in root_dir, l.windows);
+        let overlay = package_test_overlay_path(in root_dir, l.windows);
         if is_file_path(in overlay.as_slice()) {
             return read_development_config(in l, in root_dir, in overlay.as_slice(), false);
         }
