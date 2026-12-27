@@ -16,8 +16,7 @@ def _bootstrap_vesper(ctx):
     hosts = pins["hosts"]
     if sorted(hosts) != sorted(_HOSTS.values()):
         fail("Expected one bootstrap archive for each supported host")
-    # Release 2 has a fixed, separately checked Windows provenance (bootstrap/README.md).
-    if version != "2" and len({pin["source"]: True for pin in hosts.values()}) != 1:
+    if len({pin["source"]: True for pin in hosts.values()}) != 1:
         fail("Build every bootstrap compiler from the same commit")
     prefix = "vesper-bootstrap-" + version
     for host, target in _HOSTS.items():
