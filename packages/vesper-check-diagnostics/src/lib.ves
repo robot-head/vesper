@@ -462,10 +462,12 @@ use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, push_env_arg, trait_scope};
 use self::unknown_types::{
     RowAsType,
+    UnknownEffect,
     profile_spelling,
     row_as_type_argument,
     slice_placement_sound,
     static_results_sound,
+    unknown_effects_written,
     unknown_names,
 };
 
@@ -8433,9 +8435,127 @@ fn checked_typed(
     }
 }
 
-// `checked_typed` from the typing run `ck` of `a` on. The caller owns `ck`:
-// each of the many returns here would otherwise hold the code that drops it.
+// `checked_typed` from the typing run `ck` of `a` on. A module that writes an
+// unknown effect is answered with its E0400 rows where the checks would
+// otherwise give up or pass it.
 fn typed_answer(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    scan_len: u64,
+    telemetry_injected: bool,
+    second: bool,
+    loops_after: u64,
+    input_types: u64,
+    inout ck: Ck,
+    inout d: Diags,
+) -> ChunkSeq[u8] {
+    let reason = typed_checks(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        scan_len,
+        telemetry_injected,
+        second,
+        loops_after,
+        input_types,
+        inout ck,
+        inout d,
+    );
+    // Pass 2's instances copy functions pass 1 already read.
+    if second {
+        return reason;
+    }
+    let unknown = unknown_effects_written(in a, in ck);
+    if unknown.is_empty() {
+        return reason;
+    }
+    if !reason.is_empty() {
+        // A declined or clean run leaves no finished report behind.
+        d.rows.clear();
+        d.rels.clear();
+        d.clean.clear();
+        d.world_pending.clear();
+        d.unported = false;
+        d.unhandled = false;
+    }
+    if report_unknown_effects(inout d, in a, in unknown.as_slice(), source.len()) {
+        ChunkSeq::new[u8]()
+    } else {
+        reason
+    }
+}
+
+// Appends the E0400 row of each site of `unknown` that `d` does not hold.
+// False when no site lies in the source, so nothing can be reported.
+fn report_unknown_effects(
+    inout d.{rels, rows, text}: Diags,
+    in a: Ast,
+    in unknown: Slice[UnknownEffect],
+    source_len: u64,
+) -> bool {
+    let mut reported = false;
+    for i in 0..unknown.len() {
+        let site = unknown.try_get(i).unwrap_or(UnknownEffect { name: 0, start: 0, end: 0 });
+        // The builtin prelude lies past the source.
+        if site.end > source_len {
+            continue;
+        }
+        reported = true;
+        let name = name_text(in a, site.name);
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "unknown effect '".as_bytes());
+        message.extend(in name.as_bytes());
+        message.extend(in "'".as_bytes());
+        if holds_row(in d.rows, in d.text, in message, site.start, site.end) {
+            continue;
+        }
+        let row = new_diag(
+            inout d,
+            in CODE_EFFECT.as_bytes(),
+            in message.as_slice(),
+            site.start,
+            site.end,
+        );
+        d.rows.push(row);
+    }
+    reported
+}
+
+// Whether a row of `rows` says `message` at `start..end`.
+fn holds_row(
+    in rows: ChunkSeq[Diag],
+    in text: ChunkSeq[u8],
+    in message: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+) -> bool {
+    for i in 0..rows.len() {
+        let row = diag_at(in rows.as_slice(), i);
+        if row.start != start || row.end != end || row.msg_b -% row.msg_a != message.len() {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..message.len() {
+            if u8_at(in text, row.msg_a +% k) != u8_at(in message, k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// The checks of `typed_answer`. The caller owns `ck`: each of the many returns
+// here would otherwise hold the code that drops it.
+fn typed_checks(
     in source: Str,
     in a: Ast,
     plain: bool,
