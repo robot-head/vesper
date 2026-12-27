@@ -1,0 +1,106 @@
+// The path part of a `file://` URI, percent encoded and decoded.
+
+pub const FILE_URI_PREFIX: Str = "file://";
+const URI_SEPARATOR: u8 = 47;
+const PERCENT: u8 = 37;
+const HEX_DIGITS: Str = "0123456789ABCDEF";
+const HEX_RADIX: u8 = 16;
+const HEX_TEN: u8 = 10;
+// `%XX`: the bytes one escape takes.
+const ESCAPE_BYTES: u64 = 3;
+
+// Whether a byte stands for itself in a URI's path.
+fn unreserved(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'-'
+        || byte == b'.'
+        || byte == b'_'
+        || byte == b'~'
+        || byte == b'@'
+        || byte == b'+'
+}
+
+// Append `/` and `segment`, percent encoded, to `uri`.
+pub fn put_segment(inout uri: ChunkSeq[u8], in segment: Slice[u8]) {
+    uri.push(URI_SEPARATOR);
+    for byte in segment {
+        if unreserved(byte) {
+            uri.push(byte);
+        } else {
+            let digits = HEX_DIGITS.as_bytes();
+            uri.push(PERCENT);
+            uri.push(digits.try_get(widen_u64(byte / HEX_RADIX)).unwrap_or(0));
+            uri.push(digits.try_get(widen_u64(byte % HEX_RADIX)).unwrap_or(0));
+        }
+    }
+}
+
+fn hex_digit(byte: u8) -> Option[u8] {
+    if byte >= b'0' && byte <= b'9' {
+        Option::Some(byte -% b'0')
+    } else if byte >= b'a' && byte <= b'f' {
+        Option::Some(byte -% b'a' +% HEX_TEN)
+    } else if byte >= b'A' && byte <= b'F' {
+        Option::Some(byte -% b'A' +% HEX_TEN)
+    } else {
+        Option::None
+    }
+}
+
+// The bytes `text` stands for, or None for a broken escape or an encoded NUL,
+// which no file path holds.
+pub fn percent_decoded(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut decoded = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        let Option::Some(byte) = text.try_get(at) else {
+            break;
+        };
+        if byte != PERCENT {
+            decoded.push(byte);
+            at = at +% 1;
+            continue;
+        }
+        let high = hex_digit(text.try_get(at +% 1)?)?;
+        let low = hex_digit(text.try_get(at +% 2)?)?;
+        let value = high *% HEX_RADIX +% low;
+        if value == 0 {
+            return Option::None;
+        }
+        decoded.push(value);
+        at = at +% ESCAPE_BYTES;
+    }
+    Option::Some(decoded)
+}
+
+test {
+    fn decodes_to(in text: Str, in want: Str) -> bool {
+        match percent_decoded(in text.as_bytes()) {
+            Option::Some(got) => got.as_slice().eq(in want.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn declines(in text: Str) -> bool {
+        match percent_decoded(in text.as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_percent_decoded() -> bool {
+        decodes_to(in "/a/b.ves", in "/a/b.ves")
+            && decodes_to(in "/a%20b/c%3a%3A.ves", in "/a b/c::.ves")
+            && declines(in "/a%2")
+            && declines(in "/a%zz")
+            && declines(in "/a%00b")
+    }
+
+    fn test_put_segment_escapes() -> bool {
+        let mut uri = ChunkSeq::new[u8]();
+        put_segment(inout uri, in "a b.proto".as_bytes());
+        uri.as_slice().eq(in "/a%20b.proto".as_bytes())
+    }
+}
