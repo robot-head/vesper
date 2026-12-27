@@ -104,6 +104,7 @@ use @vesper/ast::try_option::{
     is_distinct_name,
     push_element_fact,
 };
+use @vesper/ast::wire_views::wire_view_items;
 use @vesper/check-collect::{
     collected_of,
     name_is,
@@ -246,6 +247,7 @@ use self::atomics::atomics_sound;
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
     Builtins,
+    CONSTRUCTOR_MARK,
     DeriveErrors,
     Injection,
     ModuleBuiltins,
@@ -253,6 +255,7 @@ use self::builtin_prelude::{
     builtins_in_module,
     builtins_of,
     expanded_for_prelude,
+    injected_module,
     lowered_injection,
     request_free_items,
 };
@@ -340,6 +343,7 @@ use self::linear::{
     FINDING_ABORT_HANDLE,
     FINDING_BORROWED_MOVE,
     FINDING_BRANCH,
+    FINDING_CLAUSE_MOVE,
     FINDING_FROZEN,
     FINDING_KEPT,
     FINDING_KEPT_HANDLE,
@@ -496,6 +500,8 @@ const STREAM_PAYLOAD_WORD: u64 = 1;
 // Row tags of core typing's text (`D code start end message`, `L start
 // end label`, `N help`, `S start end`).
 const ROW_DIAGNOSTIC: u8 = 68;
+// `Q code start end message`: a diagnostic that follows from an earlier one.
+const ROW_FOLLOW_ON: u8 = 81;
 const ROW_RELATED: u8 = 76;
 const ROW_HELP: u8 = 78;
 const ROW_SKIPPED: u8 = 83;
@@ -581,6 +587,11 @@ const LOOP_MOVE_END: Str = "' is moved in a previous iteration of the loop";
 const LOOP_MOVE_BINDING: Str = "binding introduced here, outside the loop";
 const LOOP_MOVE_CAUSE: Str = "moved here on a path that repeats";
 const LOOP_MOVE_HELP: Str = "Move the value only on a path that leaves the loop with 'break' or 'return', or clone a copy value.";
+const CLAUSE_MOVE_RESUMES: Str = "' is moved by a handler clause that can run again";
+const CLAUSE_MOVE_SHARED: Str = "' is moved by a handler clause and used by a clause that resumes";
+const CLAUSE_MOVE_BINDING: Str = "binding introduced here, outside the handler";
+const CLAUSE_MOVE_USE: Str = "used here after a resume can return";
+const CLAUSE_MOVE_HELP: Str = "A clause that names its continuation can run once for each operation. Borrow the value there, and move it only in a clause that never resumes.";
 const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
 const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
 const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
@@ -650,7 +661,7 @@ const UNKNOWN_TRAIT_CODE: Str = "E0601";
 const UNKNOWN_BOUND_PARAMETER_CODE: Str = "E0607";
 
 // Why an input is declined: the first that applies.
-const REASON_FRONTEND: Str = "frontend";
+pub const REASON_FRONTEND: Str = "frontend";
 pub const REASON_CONTRACTS: Str = "source-contracts";
 const OUT_INCOMPLETE: Str = "UninitializedOutSlotAtReturn: '";
 const OUT_INCOMPLETE_END: Str = "' is not fully initialized";
@@ -792,6 +803,8 @@ copy struct Diag {
     has_help: bool,
     help_a: u64,
     help_b: u64,
+    // Follows from an earlier row (`ROW_FOLLOW_ON`): left out of the report.
+    follow_on: bool,
 }
 
 // A related label: its span and its text (`text[a..b]`).
@@ -897,6 +910,7 @@ fn no_diag() -> Diag {
         has_help: false,
         help_a: 0,
         help_b: 0,
+        follow_on: false,
     }
 }
 
@@ -1013,6 +1027,7 @@ fn finished_diag(
         has_help: false,
         help_a: 0,
         help_b: 0,
+        follow_on: false,
     }
 }
 
@@ -1057,13 +1072,30 @@ fn deduplicated(in d: Diags) -> ChunkSeq[Diag] {
     kept
 }
 
+// The rows that do not follow from an earlier one.
+fn without_follow_ons(in rows: Slice[Diag]) -> ChunkSeq[Diag] {
+    let mut told: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+    for i in 0..rows.len() {
+        let row = diag_at(in rows, i);
+        if !row.follow_on {
+            told.push(row);
+        }
+    }
+    told
+}
+
 // Whether every finding is a use of a moved place or a move through a
 // borrowed parameter (E0303, E0305).
 fn all_moved_uses(in unwinds: Slice[FailUnwind]) -> bool {
     for i in 0..unwinds.len() {
         match unwinds.try_get(i) {
             Option::Some(u) => {
-                if u.kind != FINDING_MOVED && u.kind != FINDING_BORROWED_MOVE {
+                // A write under an argument loan is reported as it is reached,
+                // like a moved use.
+                if u.kind != FINDING_MOVED
+                    && u.kind != FINDING_BORROWED_MOVE
+                    && u.kind != FINDING_NESTED_LOAN
+                {
                     return false;
                 }
             },
@@ -1448,7 +1480,7 @@ fn typing_rows(
             });
         } else if tag == ROW_UNHANDLED {
             d.unhandled = true;
-        } else if tag == ROW_DIAGNOSTIC {
+        } else if tag == ROW_DIAGNOSTIC || tag == ROW_FOLLOW_ON {
             if open {
                 d.rows.push(pending);
                 open = false;
@@ -1473,6 +1505,7 @@ fn typing_rows(
                 start,
                 end,
             );
+            pending.follow_on = tag == ROW_FOLLOW_ON;
             open = true;
         } else if tag == ROW_RELATED && open {
             let (start, past_start) = number_at(in text, body);
@@ -2956,11 +2989,24 @@ fn param_declared_inout(in ck: Ck, f: u32, i: u64) -> bool {
 }
 
 // A typed place may resolve to a mutable binding which happens to share a
-// name with an unrelated frozen binding. Unknown places retain the guard.
+// name with an unrelated frozen binding. Unknown places retain the guard,
+// except a name already reported as unknown.
 fn possibly_frozen(in ck: Ck, in binders: FrozenBinders, e: u32) -> bool {
     frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE
         && binders.names.try_get(widen_u64(place_root(in ck, e))).unwrap_or(false)
         && !bound_elsewhere(in ck, in binders, e)
+        && !unbound_root(in ck, e)
+}
+
+// Whether the place `e` is rooted at a name core typing reported and left
+// with no binding and no type.
+fn unbound_root(in ck: Ck, e: u32) -> bool {
+    let root = root_expr(in ck, e);
+    if ck.errors == 0 || root == NONE32 || ex_site(in ck, root) != NONE64 {
+        return false;
+    }
+    let ty = ex_type(in ck, root);
+    ty == NONE32 || ck.ctx.types.kind(ty) == TyKind::Infer
 }
 
 // Whether the place `e` is rooted at a binding core typing resolved to a
@@ -3551,6 +3597,38 @@ fn report_lent(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind)
         row.help_a = help_a;
         row.help_b = help_b;
     }
+    d.rows.push(row);
+}
+
+// A handler clause's move of a binding from outside its `handle` (E0312).
+fn report_clause_move(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in LOOP_MOVE_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    if unwind.use_end == 0 {
+        message.extend(in CLAUSE_MOVE_RESUMES.as_bytes());
+    } else {
+        message.extend(in CLAUSE_MOVE_SHARED.as_bytes());
+    }
+    let mut row = new_diag(
+        inout d,
+        in LOOP_MOVE_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    let (a, b) = add_text(inout d, in CLAUSE_MOVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+    row.rel_n = 1;
+    if unwind.use_end != 0 {
+        let (use_a, use_b) = add_text(inout d, in CLAUSE_MOVE_USE.as_bytes());
+        d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: use_a, b: use_b });
+        row.rel_n = 2;
+    }
+    let (help_a, help_b) = add_text(inout d, in CLAUSE_MOVE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
     d.rows.push(row);
 }
 
@@ -4297,6 +4375,10 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
         d.rows.push(row);
         return;
     }
+    if unwind.kind == FINDING_CLAUSE_MOVE {
+        report_clause_move(inout d, in ck, unwind);
+        return;
+    }
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
         report_flow(inout d, in ck, unwind);
         return;
@@ -4765,10 +4847,11 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
             );
             let mut a = built;
             adopt_generator_streams(inout a, injection.user_len);
-            let reason = checked_core(
+            // A module with `wire struct`s takes the tensor lowering first, as
+            // a merged one does.
+            let reason = checked_core_tensors(
                 in text,
                 in a,
-                true,
                 builtin_from,
                 injection.user_len,
                 inout d,
@@ -5014,13 +5097,17 @@ fn report_function_bound(
     inout d.{rels, rows, text}: Diags,
 ) {
     let mut message = ChunkSeq::new[u8]();
-    let (code, start, end) = match failure {
+    let code = match failure {
+        FunctionBoundFailure::UnknownTrait(_) => UNKNOWN_TRAIT_CODE,
+        FunctionBoundFailure::UnknownParameter(_, _) => UNKNOWN_BOUND_PARAMETER_CODE,
+    };
+    let (start, end) = match failure {
         FunctionBoundFailure::UnknownTrait(t) => {
             let name = name_text(in a, t.name);
             message.extend(in "unknown trait '".as_bytes());
             message.extend(in name.as_bytes());
             message.extend(in "'".as_bytes());
-            (UNKNOWN_TRAIT_CODE, t.start, t.end)
+            (t.start, t.end)
         },
         FunctionBoundFailure::UnknownParameter(bound, t) => {
             let param = name_text(in a, bound.param);
@@ -5037,7 +5124,7 @@ fn report_function_bound(
             message.extend(
                 in "'; where-clauses on functions constrain their own type parameters".as_bytes()
             );
-            (UNKNOWN_BOUND_PARAMETER_CODE, bound.start, bound.end)
+            (bound.start, bound.end)
         },
     };
     let row = new_diag(
@@ -6408,6 +6495,22 @@ fn report_mono_errors(
         d.rows.push(row);
     }
     true
+}
+
+// Whether a conformance of `a` has a `where` clause: its methods call the
+// bound's stubs, which pass 2 resolves to the instance's conformance.
+fn has_bounded_conformance(in a: Ast) -> bool {
+    for i in 0..a.confs.len() {
+        match a.confs.at(i) {
+            Option::Some(conf) => {
+                if list_len(in a, conf.wheres) > 0 {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
 }
 
 // Pass 2 for the module `first` that `ck` typed clean.
@@ -8453,8 +8556,14 @@ fn typed_answer(
         }
     }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check
-    // even where no function is bounded.
-    if resolving && !second && (!original.m_bounds.is_empty() || !ck.box_coercions.is_empty()) {
+    // even where no function is bounded, and a bounded conformance needs its
+    // instances.
+    if resolving
+        && !second
+        && (!original.m_bounds.is_empty()
+            || !ck.box_coercions.is_empty()
+            || has_bounded_conformance(in original))
+    {
         // The first pass's diagnostics are the module's (`fail` before pass
         // 2) when they are at the source; a clean first pass leaves pass 2.
         if d.rows.is_empty() {
@@ -8878,6 +8987,11 @@ fn finish_rows(
     }
     let kept = deduplicated(in d);
     d.rows = kept;
+    let told = without_follow_ons(in d.rows.as_slice());
+    // A report is never left empty by what it leaves out.
+    if !told.is_empty() {
+        d.rows = told;
+    }
     // `check::check`: `use` imports resolve only through the package
     // loader (after `finish_check`, so never dropped as duplicates).
     for i in 0..a.m_uses.len() {
@@ -9629,6 +9743,38 @@ fn merge_package_prelude(
     (merged, builtin_from)
 }
 
+// A package's merged module `a` with the error and the decoders of its wire
+// projections, which `text`, its joined sources, ends with
+// (`wire_view_items`).
+pub fn wire_view_merged(in text: Str, sink a: Ast) -> Ast {
+    let items = wire_view_items(in text.as_bytes(), in a, in CONSTRUCTOR_MARK);
+    if items.is_empty() || text.len() <= items.len() {
+        return a;
+    }
+    let own_end = text.len() -% items.len() -% 1;
+    let ModuleBuiltins::Injected(injection) = injected_module(
+        in text[0..own_end],
+        in items.as_str(),
+        sink ChunkSeq::new[u32](),
+        false,
+    ) else {
+        return a;
+    };
+    let ShellLowering::Lowered(lowered) = lowered_standalone_with_limit(
+        in injection.padded.as_str(),
+        injection.padded.len(),
+    ) else {
+        return a;
+    };
+    let (extra, _) = lowered_injection(sink lowered, in injection.spans, false);
+    let mut modules = ChunkSeq::new[Ast]();
+    modules.push(ast_clone_in_heap(in a));
+    modules.push(sink extra);
+    let mut merged = ast_merge(in modules);
+    ast_merge_public(inout merged, in a.names, in a.m_public);
+    merged
+}
+
 // Bridge needs argument types before it can rewrite slice parameters.
 // Keep the first pass's source alongside the AST so appended declarations
 // never shift any of the original expression spans.
@@ -10263,6 +10409,43 @@ test {
             )
             && !clean_through_ownership(
                 in "effect Op { fn op(x: u64) -> u64; } fn f(in a: Slice[u64]) -> u64 { handle Op state s = 1u64 in { Op::op(1) } with { return (r, s) => r, op(x, s, k) => k(a.len(), s) } }"
+            )
+    }
+
+    fn test_a_resuming_clause_does_not_move_a_capture() -> bool {
+        has_single_error(
+            in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::ask() } with { return x => x, ask(k) => k(eat(sink v)) } }",
+            in "E0312",
+        )
+            && has_single_error(
+                in "effect Ask { fn ask() -> u64; } fn f() -> u64 { let b = Box::new(1u64); handle Ask in { Ask::ask() } with { return x => x, ask(k) => k(match b { Box(x) => x }) } }",
+                in "E0312",
+            )
+            && has_single_error(
+                in "effect Ask { fn ask() -> u64; } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let w = v; k(w.len()) } } }",
+                in "E0312",
+            )
+    }
+
+    fn test_a_clause_does_not_move_what_a_resuming_clause_uses() -> bool {
+        has_single_error(
+            in "effect Ask { fn ask() -> u64; fn stop() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::stop() } with { return x => x, ask(k) => { let r = k(1u64); r +% v.len() }, stop(k) => eat(sink v) } }",
+            in "E0312",
+        )
+    }
+
+    fn test_a_clause_that_runs_once_may_move_a_capture() -> bool {
+        clean_through_ownership(
+            in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::ask() } with { return x => x, ask(k) => eat(sink v) } }"
+        )
+            && clean_through_ownership(
+                in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() } with { return x => x +% eat(sink v), ask(k) => k(1u64) } }"
+            )
+            && clean_through_ownership(
+                in "effect Ask { fn ask() -> u64; } fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() } fn f() -> u64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let w: ChunkSeq[u64] = ChunkSeq::new(); k(eat(sink w)) } } }"
+            )
+            && clean_through_ownership(
+                in "effect Ask { fn ask() -> u64; } fn f(sink v: ChunkSeq[u64]) -> u64 { handle Ask in { Ask::ask() +% Ask::ask() } with { return x => x, ask(k) => k(v.len()) } }"
             )
     }
 

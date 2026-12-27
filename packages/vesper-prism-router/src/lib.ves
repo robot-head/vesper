@@ -526,3 +526,248 @@ pub fn router_core_resolve(
         allowed: ChunkSeq::new[u64](),
     }
 }
+
+test {
+    use self::matching::allow_header;
+
+    const RT_MAX_ROUTES: u64 = 16;
+    const RT_MAX_SEGS: u64 = 4;
+    const RT_MAX_WORK: u64 = 512;
+    const RT_SEG_PARAM: u64 = 10;
+    const RT_SEG_UNUSED: u64 = 99;
+    const RT_METHOD_GET: u64 = 0;
+    const RT_METHOD_HEAD: u64 = 2;
+    const RT_METHOD_COUNT: u64 = 4;
+    const RT_SEG_VOCAB: u64 = 3;
+    const RT_KIND_FOUND: u64 = 0;
+    const RT_KIND_METHOD_NOT_ALLOWED: u64 = 1;
+    const RT_KIND_NOT_FOUND: u64 = 2;
+    const RT_SLASH: u8 = 47;
+    const RT_COLON: u8 = 58;
+    const RT_LOWER_P: u8 = 112;
+    const RT_DIGIT_ZERO: u8 = 48;
+    const RT_HIGH_BIT_SHIFT: u64 = 3;
+
+    @derive(Arbitrary)
+    copy struct RouteSpec {
+        method: u8,
+        seg0: u8,
+        seg1: u8,
+        seg_count: u8,
+        trailing: bool,
+    }
+
+    fn rem_or_zero(a: u64, b: u64) -> u64 {
+        if b == 0 { 0 } else { a % b }
+    }
+
+    fn rt_method(m: u64) -> Str {
+        if m == 0 {
+            "GET"
+        } else if m == 1 {
+            "POST"
+        } else if m == 2 {
+            "HEAD"
+        } else {
+            "PUT"
+        }
+    }
+
+    fn rt_seg(s: u64) -> Str {
+        if s == 0 {
+            "a"
+        } else if s == 1 {
+            "b"
+        } else {
+            "c"
+        }
+    }
+
+    fn ref_lookup(
+        in methods: ChunkSeq[u64],
+        in segs: ChunkSeq[u64],
+        in lens: ChunkSeq[u64],
+        in trails: ChunkSeq[bool],
+        in ids: ChunkSeq[u64],
+        qm: u64,
+        q0: u64,
+        q1: u64,
+        qlen: u64,
+        qtrail: bool,
+    ) -> (u64, u64, bool) {
+        let mut best: u64 = none();
+        let mut best_mask: u64 = 0;
+        for i in 0..ids.len() {
+            let plen = lens.try_get(i).unwrap_or(0);
+            if plen != qlen || trails.try_get(i).unwrap_or(false) != qtrail {
+                continue;
+            }
+            let mut ok = true;
+            let mut mask: u64 = 0;
+            for s in 0..plen {
+                let ps = segs.try_get((i *% 2) +% s).unwrap_or(RT_SEG_UNUSED);
+                let qs = if s == 0 { q0 } else { q1 };
+                if ps == RT_SEG_PARAM {} else if ps == qs {
+                    mask = mask | bit_shl(1, RT_HIGH_BIT_SHIFT -% s);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && (best == none() || mask > best_mask) {
+                best = i;
+                best_mask = mask;
+            }
+        }
+        if best == none() {
+            return (RT_KIND_NOT_FOUND, none(), false);
+        }
+        let b0 = segs.try_get(best *% 2).unwrap_or(RT_SEG_UNUSED);
+        let b1 = segs.try_get((best *% 2) +% 1).unwrap_or(RT_SEG_UNUSED);
+        for i in 0..ids.len() {
+            let same_pat = lens.try_get(i).unwrap_or(0) == qlen
+                && trails.try_get(i).unwrap_or(false) == qtrail
+                && segs.try_get(i *% 2).unwrap_or(RT_SEG_UNUSED) == b0
+                && segs.try_get((i *% 2) +% 1).unwrap_or(RT_SEG_UNUSED) == b1;
+            if same_pat && methods.try_get(i).unwrap_or(RT_SEG_UNUSED) == qm {
+                return (RT_KIND_FOUND, ids.try_get(i).unwrap_or(0), false);
+            }
+        }
+        if qm == RT_METHOD_HEAD {
+            for i in 0..ids.len() {
+                let same_pat = lens.try_get(i).unwrap_or(0) == qlen
+                    && trails.try_get(i).unwrap_or(false) == qtrail
+                    && segs.try_get(i *% 2).unwrap_or(RT_SEG_UNUSED) == b0
+                    && segs.try_get((i *% 2) +% 1).unwrap_or(RT_SEG_UNUSED) == b1;
+                if same_pat && methods.try_get(i).unwrap_or(RT_SEG_UNUSED) == RT_METHOD_GET {
+                    return (RT_KIND_FOUND, ids.try_get(i).unwrap_or(0), true);
+                }
+            }
+        }
+        (RT_KIND_METHOD_NOT_ALLOWED, none(), false)
+    }
+
+    @fuzz_prop
+    fn prop_router_matches_linear_reference(
+        in specs: ChunkSeq[RouteSpec],
+        query: RouteSpec,
+    ) -> bool {
+        let lim = RouterLimits {
+            max_routes: RT_MAX_ROUTES,
+            max_route_segments: RT_MAX_SEGS,
+            max_match_work: RT_MAX_WORK,
+        };
+        let mut router = match handle Fail[RouteFault] in {
+            Option::Some(router_core_new(lim))
+        } with {
+            return v => v,
+            raise(_e, _) => Option::None,
+        }
+        {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        let mut methods = ChunkSeq::new[u64]();
+        let mut segs = ChunkSeq::new[u64]();
+        let mut lens = ChunkSeq::new[u64]();
+        let mut trails = ChunkSeq::new[bool]();
+        let mut ids = ChunkSeq::new[u64]();
+        for i in 0..specs.len() {
+            if let Option::Some(sp) = specs.try_get(i) {
+                let mid = rem_or_zero(widen_u64(sp.method), RT_METHOD_COUNT);
+                let slen = rem_or_zero(widen_u64(sp.seg_count), 3);
+                let trail = if slen == 0 { false } else { sp.trailing };
+                let mut pat = ChunkSeq::new[u8]();
+                let s0 = if (sp.seg0 & 3) == 0 {
+                    RT_SEG_PARAM
+                } else {
+                    rem_or_zero(widen_u64(sp.seg0 >> 2), RT_SEG_VOCAB)
+                };
+                let s1 = if (sp.seg1 & 3) == 0 {
+                    RT_SEG_PARAM
+                } else {
+                    rem_or_zero(widen_u64(sp.seg1 >> 2), RT_SEG_VOCAB)
+                };
+                for s in 0..slen {
+                    pat.push(RT_SLASH);
+                    let code = if s == 0 { s0 } else { s1 };
+                    if code == RT_SEG_PARAM {
+                        pat.push(RT_COLON);
+                        pat.push(RT_LOWER_P);
+                        pat.push(RT_DIGIT_ZERO +% wrapping_u8(s));
+                    } else {
+                        pat.extend(in rt_seg(code).as_bytes());
+                    }
+                }
+                if slen == 0 || trail {
+                    pat.push(RT_SLASH);
+                }
+                if let Result::Ok(id) = router_core_insert(
+                    inout router,
+                    in rt_method(mid).as_bytes(),
+                    in pat.as_slice(),
+                ) {
+                    methods.push(mid);
+                    lens.push(slen);
+                    trails.push(trail);
+                    ids.push(id);
+                    segs.push(if slen > 0 { s0 } else { RT_SEG_UNUSED });
+                    segs.push(if slen > 1 { s1 } else { RT_SEG_UNUSED });
+                }
+            }
+        }
+        let qm = rem_or_zero(widen_u64(query.method), RT_METHOD_COUNT);
+        let qlen = rem_or_zero(widen_u64(query.seg_count), 3);
+        let qtrail = if qlen == 0 { false } else { query.trailing };
+        let q0 = rem_or_zero(widen_u64(query.seg0), RT_SEG_VOCAB);
+        let q1 = rem_or_zero(widen_u64(query.seg1), RT_SEG_VOCAB);
+        let mut qbytes = ChunkSeq::new[u8]();
+        let mut qends = ChunkSeq::new[u64]();
+        for s in 0..qlen {
+            let code = if s == 0 { q0 } else { q1 };
+            qbytes.extend(in rt_seg(code).as_bytes());
+            qends.push(qbytes.len());
+        }
+        let got = match handle Fail[RouteFault] in {
+            Option::Some(router_core_resolve(
+                in router,
+                in rt_method(qm).as_bytes(),
+                false,
+                in qbytes.as_slice(),
+                in qends.as_slice(),
+                qtrail,
+            ))
+        } with {
+            return v => v,
+            raise(_e, _) => Option::None,
+        }
+        {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        let (ek, eid, ehead) = ref_lookup(
+            in methods,
+            in segs,
+            in lens,
+            in trails,
+            in ids,
+            qm,
+            q0,
+            q1,
+            qlen,
+            qtrail,
+        );
+        if got.kind != ek || got.route != eid || got.head_fallback != ehead {
+            return false;
+        }
+        got.kind != RT_KIND_METHOD_NOT_ALLOWED || !allow_header(in router, in got).is_empty()
+    }
+
+    @fuzz_prop
+    fn prop_parse_pattern_arbitrary_is_total(in raw: ChunkSeq[u8]) -> bool {
+        match parse_pattern(in raw.as_slice(), RT_MAX_SEGS) {
+            Result::Ok(pat) => pat.pieces.len() <= RT_MAX_SEGS,
+            Result::Err(_) => true,
+        }
+    }
+}

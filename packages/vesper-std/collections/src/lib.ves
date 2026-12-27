@@ -13,3 +13,345 @@
 
 // The package version, for diagnostics.
 pub fn version() -> u64 { 1 }
+
+test {
+    use self::btree::btree_new;
+    use self::flat_table::flat_table_new;
+    use self::radix_seq::{radix_seq_new, snapshot_len};
+    use self::sets::{flat_set_new, ordered_set_new};
+
+    const FLAT_KEY_MOD: u64 = 24;
+    const BTREE_KEY_MOD: u64 = 40;
+    const MAX_RADIX_LEN: u64 = 96;
+
+    fn rem_or_zero(a: u64, b: u64) -> u64 {
+        if b == 0 { 0 } else { a % b }
+    }
+
+    @derive(Arbitrary)
+    copy enum RadixOp {
+        RadixPush(u16),
+        RadixPop,
+        RadixSet(u8, u16),
+        RadixFreeze,
+        RadixThaw,
+        RadixClear,
+    }
+
+    @derive(Arbitrary)
+    copy enum MapOp {
+        MapInsert(u8, u16),
+        MapRemove(u8),
+        MapGet(u8),
+        MapClear,
+    }
+
+    fn model_find(in keys: Slice[u64], k: u64) -> Option[u64] {
+        for i in 0..keys.len() {
+            if keys.try_get(i) == Option::Some(k) {
+                return Option::Some(i);
+            }
+        }
+        Option::None
+    }
+
+    fn model_insert(
+        inout keys: ChunkSeq[u64],
+        inout vals: ChunkSeq[u64],
+        k: u64,
+        v: u64,
+    ) -> Option[u64] {
+        match model_find(in keys.as_slice(), k) {
+            Option::Some(i) => {
+                let old = vals.try_get(i);
+                vals.try_set(i, v);
+                old
+            },
+            Option::None => {
+                keys.push(k);
+                vals.push(v);
+                Option::None
+            },
+        }
+    }
+
+    fn model_remove(inout keys: ChunkSeq[u64], inout vals: ChunkSeq[u64], k: u64) -> Option[u64] {
+        match model_find(in keys.as_slice(), k) {
+            Option::Some(i) => {
+                let old = vals.try_get(i);
+                let last = keys.len() -% 1;
+                if i != last {
+                    keys.try_set(i, keys.try_get(last).unwrap_or(0));
+                    vals.try_set(i, vals.try_get(last).unwrap_or(0));
+                }
+                keys.pop();
+                vals.pop();
+                old
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    fn sorted_find(in keys: Slice[u64], k: u64) -> (bool, u64) {
+        for i in 0..keys.len() {
+            let cur = keys.try_get(i).unwrap_or(0);
+            if cur == k {
+                return (true, i);
+            }
+            if cur > k {
+                return (false, i);
+            }
+        }
+        (false, keys.len())
+    }
+
+    fn sorted_insert(
+        inout keys: ChunkSeq[u64],
+        inout vals: ChunkSeq[u64],
+        k: u64,
+        v: u64,
+    ) -> Option[u64] {
+        let (found, pos) = sorted_find(in keys.as_slice(), k);
+        if found {
+            let old = vals.try_get(pos);
+            vals.try_set(pos, v);
+            return old;
+        }
+        let mut nk = ChunkSeq::new[u64]();
+        let mut nv = ChunkSeq::new[u64]();
+        for i in 0..pos {
+            nk.push(keys.try_get(i).unwrap_or(0));
+            nv.push(vals.try_get(i).unwrap_or(0));
+        }
+        nk.push(k);
+        nv.push(v);
+        for i in pos..keys.len() {
+            nk.push(keys.try_get(i).unwrap_or(0));
+            nv.push(vals.try_get(i).unwrap_or(0));
+        }
+        keys = nk;
+        vals = nv;
+        Option::None
+    }
+
+    fn sorted_remove(inout keys: ChunkSeq[u64], inout vals: ChunkSeq[u64], k: u64) -> Option[u64] {
+        let (found, pos) = sorted_find(in keys.as_slice(), k);
+        if !found {
+            return Option::None;
+        }
+        let old = vals.try_get(pos);
+        let mut nk = ChunkSeq::new[u64]();
+        let mut nv = ChunkSeq::new[u64]();
+        for i in 0..pos {
+            nk.push(keys.try_get(i).unwrap_or(0));
+            nv.push(vals.try_get(i).unwrap_or(0));
+        }
+        for i in (pos +% 1)..keys.len() {
+            nk.push(keys.try_get(i).unwrap_or(0));
+            nv.push(vals.try_get(i).unwrap_or(0));
+        }
+        keys = nk;
+        vals = nv;
+        old
+    }
+
+    @fuzz_prop
+    fn prop_radix_seq_matches_model_with_snapshots(in ops: ChunkSeq[RadixOp]) -> bool {
+        let mut seq = radix_seq_new[u64]();
+        let mut model = ChunkSeq::new[u64]();
+        let mut snap = seq.freeze();
+        let mut snap_model = ChunkSeq::new[u64]();
+        for i in 0..ops.len() {
+            if let Option::Some(op) = ops.try_get(i) {
+                match op {
+                    RadixOp::RadixPush(v) => {
+                        if model.len() < MAX_RADIX_LEN {
+                            let x = widen_u64(v);
+                            seq.push(x);
+                            model.push(x);
+                        }
+                    },
+                    RadixOp::RadixPop => {
+                        if seq.pop() != model.pop() {
+                            return false;
+                        }
+                    },
+                    RadixOp::RadixSet(idx_raw, v) => {
+                        let idx = rem_or_zero(widen_u64(idx_raw), model.len() +% 2);
+                        let x = widen_u64(v);
+                        if seq.set(idx, x) != model.try_set(idx, x) {
+                            return false;
+                        }
+                    },
+                    RadixOp::RadixFreeze => {
+                        snap = seq.freeze();
+                        snap_model.clear();
+                        snap_model.extend(in model.as_slice());
+                        if snapshot_len(snap) != snap_model.len() {
+                            return false;
+                        }
+                    },
+                    RadixOp::RadixThaw => {
+                        seq.thaw(snap);
+                        model.clear();
+                        model.extend(in snap_model.as_slice());
+                    },
+                    RadixOp::RadixClear => {
+                        seq.clear();
+                        model.clear();
+                    },
+                };
+            }
+            if seq.len() != model.len() || seq.is_empty() != model.is_empty() {
+                return false;
+            }
+        }
+        for i in 0..model.len() {
+            if seq.get(i) != model.try_get(i) {
+                return false;
+            }
+        }
+        if seq.get(model.len()) != Option::None || snapshot_len(snap) != snap_model.len() {
+            return false;
+        }
+        for i in 0..snap_model.len() {
+            if seq.snapshot_get(snap, i) != snap_model.try_get(i) {
+                return false;
+            }
+        }
+        seq.snapshot_get(snap, snap_model.len()) == Option::None
+    }
+
+    @fuzz_prop
+    fn prop_flat_table_and_set_match_model(in ops: ChunkSeq[MapOp]) -> bool {
+        let mut table = flat_table_new[u64, u64]();
+        let mut set = flat_set_new[u64]();
+        let mut keys = ChunkSeq::new[u64]();
+        let mut vals = ChunkSeq::new[u64]();
+        for i in 0..ops.len() {
+            if let Option::Some(op) = ops.try_get(i) {
+                match op {
+                    MapOp::MapInsert(k_raw, v_raw) => {
+                        let k = widen_u64(k_raw) % FLAT_KEY_MOD;
+                        let v = widen_u64(v_raw);
+                        let expected = model_insert(inout keys, inout vals, k, v);
+                        if table.insert(k, v) != expected || set.insert(k) != expected.is_none() {
+                            return false;
+                        }
+                    },
+                    MapOp::MapRemove(k_raw) => {
+                        let k = widen_u64(k_raw) % FLAT_KEY_MOD;
+                        let expected = model_remove(inout keys, inout vals, k);
+                        if table.remove(k) != expected || set.remove(k) != expected.is_some() {
+                            return false;
+                        }
+                    },
+                    MapOp::MapGet(k_raw) => {
+                        let k = widen_u64(k_raw) % FLAT_KEY_MOD;
+                        let expected = match model_find(in keys.as_slice(), k) {
+                            Option::Some(pos) => vals.try_get(pos),
+                            Option::None => Option::None,
+                        };
+                        if table.get(k) != expected
+                            || table.contains_key(k) != expected.is_some()
+                            || set.contains(k) != expected.is_some()
+                        {
+                            return false;
+                        }
+                    },
+                    MapOp::MapClear => {
+                        table.clear();
+                        set.clear();
+                        keys.clear();
+                        vals.clear();
+                    },
+                };
+            }
+        }
+        if !table.index_valid() || table.len() != keys.len() || set.len() != keys.len() {
+            return false;
+        }
+        for i in 0..keys.len() {
+            let ek = keys.try_get(i).unwrap_or(0);
+            let ev = vals.try_get(i).unwrap_or(0);
+            if table.entry_at(i) != Option::Some((ek, ev))
+                || set.element_at(i) != Option::Some(ek)
+            {
+                return false;
+            }
+        }
+        table.entry_at(keys.len()) == Option::None && set.element_at(keys.len()) == Option::None
+    }
+
+    @fuzz_prop
+    fn prop_btree_and_ordered_set_match_sorted_model(in ops: ChunkSeq[MapOp]) -> bool {
+        let mut tree = btree_new[u64, u64]();
+        let mut set = ordered_set_new[u64]();
+        let mut keys = ChunkSeq::new[u64]();
+        let mut vals = ChunkSeq::new[u64]();
+        for i in 0..ops.len() {
+            if let Option::Some(op) = ops.try_get(i) {
+                match op {
+                    MapOp::MapInsert(k_raw, v_raw) => {
+                        let k = widen_u64(k_raw) % BTREE_KEY_MOD;
+                        let v = widen_u64(v_raw);
+                        let expected = sorted_insert(inout keys, inout vals, k, v);
+                        if tree.insert(k, v) != expected || set.insert(k) != expected.is_none() {
+                            return false;
+                        }
+                    },
+                    MapOp::MapRemove(k_raw) => {
+                        let k = widen_u64(k_raw) % BTREE_KEY_MOD;
+                        let expected = sorted_remove(inout keys, inout vals, k);
+                        if tree.remove(k) != expected || set.remove(k) != expected.is_some() {
+                            return false;
+                        }
+                    },
+                    MapOp::MapGet(k_raw) => {
+                        let k = widen_u64(k_raw) % BTREE_KEY_MOD;
+                        let (found, pos) = sorted_find(in keys.as_slice(), k);
+                        let expected = if found {
+                            vals.try_get(pos)
+                        } else {
+                            Option::None
+                        };
+                        let expected_ceil = if pos < keys.len() {
+                            keys.try_get(pos)
+                        } else {
+                            Option::None
+                        };
+                        if tree.get(k) != expected
+                            || tree.contains_key(k) != found
+                            || set.contains(k) != found
+                            || set.ceiling(k) != expected_ceil
+                        {
+                            return false;
+                        }
+                    },
+                    MapOp::MapClear => {
+                        tree.clear();
+                        set.clear();
+                        keys.clear();
+                        vals.clear();
+                    },
+                };
+            }
+        }
+        if tree.len() != keys.len() || set.len() != keys.len() {
+            return false;
+        }
+        let mut cursor = tree.cursor_first();
+        for i in 0..keys.len() {
+            let ek = keys.try_get(i).unwrap_or(0);
+            let ev = vals.try_get(i).unwrap_or(0);
+            if tree.entry(cursor) != Option::Some((ek, ev))
+                || tree.nth(i) != Option::Some((ek, ev))
+                || set.nth(i) != Option::Some(ek)
+            {
+                return false;
+            }
+            cursor = tree.advance(cursor);
+        }
+        tree.entry(cursor) == Option::None && tree.nth(keys.len()) == Option::None
+    }
+}

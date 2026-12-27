@@ -514,20 +514,44 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
     }
     seen.push(node.name);
     let adt = world.adt(adt_index);
-    let vars = world.vars_of(in types, adt, ty);
     let mut result = false;
-    for vi in 0..w(adt.vn) {
-        let variant = world.variant(add(w(adt.va), vi));
-        for fi in 0..w(variant.fc) {
-            let field = world.field(add(w(variant.fa), fi));
-            let field_ty = substitute(inout types, field.ty, in vars);
-            // A struct's field that is a function holds a record's address,
-            // which is data; an enum's payload holds the value itself.
-            if !result
-                && (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
-                && contains_fn_in(inout types, in world, field_ty, inout seen)
-            {
-                result = true;
+    if adt.gn == 0 {
+        for vi in 0..w(adt.vn) {
+            let variant = world.variant(add(w(adt.va), vi));
+            for fi in 0..w(variant.fc) {
+                let field = world.field(add(w(variant.fa), fi));
+                let field_ty = field.ty;
+                // A struct's field that is a function holds a record's address,
+                // which is data; an enum's payload holds the value itself.
+                if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
+                    && contains_fn_in(inout types, in world, field_ty, inout seen)
+                {
+                    result = true;
+                    break;
+                }
+            }
+            if result {
+                break;
+            }
+        }
+    } else {
+        let vars = world.vars_of(in types, adt, ty);
+        for vi in 0..w(adt.vn) {
+            let variant = world.variant(add(w(adt.va), vi));
+            for fi in 0..w(variant.fc) {
+                let field = world.field(add(w(variant.fa), fi));
+                let field_ty = substitute(inout types, field.ty, in vars);
+                // A struct's field that is a function holds a record's address,
+                // which is data; an enum's payload holds the value itself.
+                if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
+                    && contains_fn_in(inout types, in world, field_ty, inout seen)
+                {
+                    result = true;
+                    break;
+                }
+            }
+            if result {
+                break;
             }
         }
     }
@@ -706,9 +730,14 @@ pub fn inline_function_param(
     returns_function || takes_function
 }
 
+// The effect a region capability names.
+const REGION_NAME: Str = "Region";
+
 // A helper with an ordinary lexical effect needs the caller's handler
-// stack, whatever erased capabilities its row also names. Only closed,
-// unlabelled operations share this calling convention.
+// stack, whatever erased capabilities its row also names. Only closed
+// operations share this calling convention. A label on one says which
+// handler its operations go to (`bind_labels`); a labelled capability of
+// another kind, a `Region` included, has no expansion here.
 // The scalar planner checks that every operation has a matching handler.
 // A foreign library's `Ffi[Lib]` beside them needs none: its operations are
 // direct calls wherever the body is expanded.
@@ -720,18 +749,14 @@ pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects:
     let mut handled = false;
     for i in 0..w(row.n) {
         let effect = types.effect_at(add(w(row.a), i));
-        if effect.label != 0 {
-            return false;
-        }
-        if (effect.name == syms.fail && effect.n == 1)
+        let passed = (effect.name == syms.fail && effect.n == 1)
             || (effect.n == 0 && is_foreign(in names, effect.name))
-        {
+            || (effect.n == 0 && syms.is_erased(effect.name));
+        if passed && effect.label == 0 {
             continue;
         }
-        if effect.n == 0 && syms.is_erased(effect.name) {
-            continue;
-        }
-        if effect.n != 0 || syms.is_capability(effect.name) {
+        let region = effect.label != 0 && names.spells(effect.name, in REGION_NAME.as_bytes());
+        if passed || region || effect.n != 0 || syms.is_capability(effect.name) {
             return false;
         }
         handled = true;
