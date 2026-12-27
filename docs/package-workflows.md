@@ -22,6 +22,14 @@ name, it includes the folded value. A change from `3` to `1 + 2` keeps
 the same value. A change to `4` can break an array length or a match
 and requires a major release.
 
+For a function with an input `n: u8`, the exporter writes
+`Fuel @ <= 2 * n + 1` as `"ceiling":[1,2]`. This fits a caller's old
+limit of 511 units. A limit of 510 fails at 255. The report includes a
+caller with the old limit, which you can check with `--caller`. A
+`Pulse` pair records work and span separately. With `Fuel @ exact`,
+a change to the inferred cost can require a major release even when
+the written signature stays the same.
+
 A public `wire struct` includes its byte layout in the source interface.
 The signature records the checked offsets, type and byte order of each
 field, explicit padding, nested layouts, size and alignment. A change to

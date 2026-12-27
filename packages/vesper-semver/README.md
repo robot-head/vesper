@@ -67,13 +67,22 @@ time with a verifier-only promise breaks that use. A generated caller
 for the latter returns the Boolean test. A caller for an ordinary
 refinement can require the test to produce `true`.
 
-An effect capability can have a constant `ceiling`. Lowering an upper bound
-is compatible and raising it is breaking. A bound on only one side of a
-retained upper-bound capability gives `unknown`. With
-`"grade_relation":"exact"`, the cost must stay equal. Removing the capability
-or replacing the exact grade with an upper bound is breaking. An exact grade
-without a value gives `unknown`. The checker does not prove inequalities
-between symbolic costs.
+A capability's `ceiling` can be a number, a vector of nonnegative
+coefficients or a pair of vectors for work and span. The first entry
+is the fixed charge. Each following entry is the coefficient of one
+parameter in declaration order. Omitted trailing entries are zero.
+For example, `[1,2]` means `2 * n + 1` for a first parameter `n: u8`.
+The maximum is 511. For a slice the same coefficient multiplies its
+length, which has no finite maximum in the grade model.
+
+The comparison tests the new upper bound at every input in the old
+parameter domains. A scalar limit covers both work and span. A pair
+must satisfy each limit separately. A bound on only one side of a
+retained capability gives `unknown`. With `"grade_relation":"exact"`,
+the cost must stay equal. The exporter infers the value of `@ exact`
+from the checked body. Removing an exact charge or replacing it with
+an upper bound is breaking. An exact grade without a value gives
+`unknown`.
 
 File and directory exports preserve checked resource grades and
 `heap_free` before lowering. A directory can also inherit a package

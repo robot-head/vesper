@@ -4333,7 +4333,11 @@ For the page reader, write `requires n >= 1`, `requires n <= 100` and `ensures r
   $g_n prec.curly.eq_g g_o$,
 )
 
-A caller that reserved 384 bytes can still cover a `Stack @<= 256` promise. An exact charge of 100 must stay exactly 100. Changing it to 99, switching to an upper bound, or removing that capability breaks the contract. A missing value on an exact grade makes the interface invalid for comparison. For a retained upper bound, a ceiling on only one side gives `unknown`. The checker does not prove inequalities between symbolic costs.
+A caller that reserved 384 bytes can still cover a `Stack @<= 256` promise. An exact charge of 100 must stay exactly 100. Changing it to 99, switching to an upper bound, or removing that capability breaks the contract. A missing value on an exact grade makes the interface invalid for comparison. For a retained upper bound, a ceiling on only one side gives `unknown`.
+
+A ceiling can depend on the inputs. For `n: u8`, a limit of 511 covers `Fuel @ <= 2 * n + 1` even at $n = 255$. A limit of 510 fails there. The interface writes `"ceiling":[1,2]`, with the constant first and the coefficients in parameter order. It omits trailing zeroes. For `Fuel @ exact` the exporter computes the charge from the checked body. Renaming a parameter preserves the charge. Adding an operation can change it.
+
+To compare two affine ceilings, maximize the new cost minus the old over the full domains of the immutable inputs. Set each unsigned input to its maximum if its coefficient rises and to zero otherwise. A slice or snapshot length has no finite maximum in the model, so a rise in its coefficient always breaks the bound. For `Pulse @ <= (5, 3)`, the interface records `[[5],[3]]`. The checker compares work and span independently. A single ceiling bounds both.
 
 #block(breakable: false)[
 *Which grades reach the interface?* Export this function under a package name.
@@ -4347,7 +4351,7 @@ pub fn answer() -> u64 eff [Fail[u32], Stack @<= 384] {
 The exporter records the `Stack` ceiling of 384 with `grade_relation` set to `upper_bound`. Raising it to 512 gives `major`. Lowering it to 256 gives `minor`. Both answers hold if we remove `Fail[u32]` from both rows. File and package exports retain the checked grade before the compiler erases it for execution. The same comparison applies to a region ceiling. For `Fuel @== 1`, changing the charge to two or dropping the meter gives `major`.
 ]
 
-#link(<ch-5-3>)[Section 5.3] explains how costs compose within a body. Suppose the actual cost satisfies the new contract. Then it satisfies the old one by transitivity of $<=$ for ceilings or by equality for exact grades. See `ResourceGrades.compatible_contract_preserves_callers` in #link(<app-a-1>)[Appendix A.1].
+#link(<ch-5-3>)[Section 5.3] explains how costs compose within a body. Suppose the actual cost satisfies the new contract. Then it satisfies the old one by transitivity of $<=$ for ceilings or by equality for exact grades. In #link(<app-a-1>)[Appendix A.1], `ResourceGrades.affine_compatible` proves the input test equivalent to pointwise comparison. `compatible_contract_preserves_callers` proves the consequence for callers.
 
 *Data and effect declarations.* Apply the same binder test as for functions. Compare each public type under the old generic bounds $Delta_o$. The client of an opaque type relies on its exported kind $k$, even though the client cannot name its fields.
 
@@ -4506,6 +4510,7 @@ For files, the command appends the same caller to a private copy of each library
 
 The second `SV-EffRow` issue reports a weaker resumption guarantee. Even a helper that declares `eff [Alloc, Fail[u32]]` gets `E0402` if it keeps a linear transaction live across the call. The helper has permission to fail, but failure could abandon the transaction.
 
+#block(breakable: false)[
 *Check the version.* Supply `--old-version` and `--new-version` together to apply release policy 1. Without these flags only `patch` and `minor` succeed. The candidate must increase in SemVer precedence. In `major.minor.patch` order, the first component that differs determines the bump. From 1.1.0 the smallest increases are 1.1.1 for `patch`, 1.2.0 for `minor` and 2.0.0 for `major`. Larger increases also qualify. Build metadata alone cannot raise precedence. A prerelease on either side fails this policy. The same rule applies before 1.0, so `0.4.0` to `0.5.0` cannot cover a breaking change. For `unknown`, the report gives `required_bump` as `unknown` and rejects any increase.
 
 ```text
@@ -4513,7 +4518,6 @@ vesper semver b.vhir c.vhir --old-version 1.1.0 --new-version 1.2.0 --json
 vesper semver b.vhir c.vhir --old-version 1.1.0 --new-version 2.0.0 --json
 ```
 
-#block(breakable: false)[
   #figure(
     table(
       columns: (30%, 22%, 18%, 30%),
@@ -12572,9 +12576,9 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [#_ord("check_iff_typed", "typed_prefix", "ordered_conservation", "closed_trace_exhausts", "out_of_order_release_rejected", "duplicate_active_guard_rejected")],
     [#link(<ch-3-3>)[3.3], #link(<ch-7-4>)[8.4]],
     [Decidable LIFO stack checking matches ordered guard typing, stays prefix-closed, conserves each guard ID across closed traces, and rejects out-of-order releases and duplicate active guards.],
-    [#_grade("stack_bound_sound", "exact_time_sound", "exact_time_noninterference", "sequential_frames_reuse_space", "nested_frames_add_space", "compatible_contract_preserves_callers", "countdown_stack_bound_sound")],
+    [#_grade("stack_bound_sound", "exact_time_sound", "exact_time_noninterference", "sequential_frames_reuse_space", "nested_frames_add_space", "compatible_contract_preserves_callers", "affine_compatible", "countdown_stack_bound_sound")],
     [#link(<ch-5-3>)[5.3], #link(<ch-7-4>)[8.4], #link(<ch-11-2>)[12.2]],
-    [Checked `max`-plus stack and exact constant-time grade contracts bound runtime peak frames and secret-independent cycle counts, reuse sequential frames while adding nested frames, and compose across compatible caller contracts.],
+    [The stack model reuses sequential frames and adds nested frames. Exact costs are independent of the secret input. The affine comparison succeeds exactly when every input satisfies the old limit. Compatible grades preserve the caller's contract.],
     [#_exhaust("container_exhaustion_model", "latent_effect_exhaustion_model", "compiled_program_theorem2_bridge")],
     [#link(<ch-5-5>)[5.5], #link(<ch-7-5>)[8.5]],
     [Indexed container extraction, latent closure/effect discharge, and PlaceIR-to-unified-trace bridges preserve exact single-release linear exhaustion under their stated correspondence hypotheses.],
