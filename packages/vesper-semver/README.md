@@ -54,6 +54,12 @@ For example, a caller of `as_option[T, U = T](in x: T) -> Option[U]` can
 supply only `T`. The generated caller binds the result in a local before
 returning it, so the return type cannot infer `U` in place of the default.
 
+The exporter expands aliases in defaults. Given `type Maybe[A] = Option[A];`,
+`U = Maybe[T]` and `U = Option[T]` give the same default. Changing the
+default to `U = T` removes one layer of `Option` from the result of
+`read[T, U = Maybe[T]]() -> Option[U]` when the caller supplies only `T`
+and leaves the result unannotated.
+
 Inputs are contravariant and results covariant. An `out` parameter promises
 its `ty` on return. An `inout` parameter accepts `ty` and promises
 `output_ty`, which defaults to `ty`. Projections may narrow except for
