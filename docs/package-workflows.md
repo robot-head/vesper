@@ -64,9 +64,9 @@ Packing fails on a symbolic link or special file that is not left out, on a path
 
 `@vesper/loom-vpkg` also reads archives. `decode` accepts only the canonical form, and `unpack_into` writes it into a directory that does not exist yet, leaving nothing behind on failure. Neither one checks the `source_id`: the caller compares it with the one it expects.
 
-## A test registry in a directory
+## A registry in a directory
 
-`@vesper/loom-local` keeps a registry in a directory and serves it to the same machine, so that `vesper fetch`, publishing and yanking can be tried against it. Its signing seeds are fixed and public, the seed of its test identity provider among them: anyone can sign what it signs and sign in as anyone, so it is for testing only.
+`@vesper/loom-local` keeps a registry in a directory and serves it on 127.0.0.1. Unless `init` is given a public URL it makes a test registry, so that `vesper fetch`, publishing and yanking can be tried on one machine. A test registry's signing seeds are fixed and public, the seed of its test identity provider among them: anyone can sign what it signs and sign in as anyone, so it is for testing only. [A public registry](#a-public-registry) trusts none of them.
 
 ```sh
 vesper build packages/vesper-loom-local -o loom-local --link-search <crypto> --link-search <warp-keys>
@@ -84,7 +84,7 @@ The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fe
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
-`init DIR --kms RING` makes a registry whose daily keys are in the Google Cloud KMS key ring `RING`, `projects/P/locations/L/keyRings/R`, in place of the test seeds. The ring holds a signing key for each of `loom-metadata`, `loom-package`, `loom-countersign` and `loom-log`, each used at version 1: an ECDSA P-256 key with SHA-256 for `loom-metadata`, and Ed25519 keys for the others. The tool reaches them through `gcloud`, the one `VESPER_GCLOUD` names or the one on `PATH`, signed in as an account that may sign with the keys and read their public halves. It keeps what Cloud KMS gives in `DIR/kms`, so rebuilding the registry from its journal asks for nothing again. Keep that directory with the registry: an ECDSA signature differs each time it is made, so without it a rebuild serves other bytes under the same metadata versions. The root and witness keys are still the test ones, so such a registry is for testing too.
+`init DIR --kms RING` makes a registry whose daily keys are in the Google Cloud KMS key ring `RING`, `projects/P/locations/L/keyRings/R`, in place of the test seeds. The ring holds a signing key for each of `loom-metadata`, `loom-package`, `loom-countersign` and `loom-log`, each used at version 1: an ECDSA P-256 key with SHA-256 for `loom-metadata`, and Ed25519 keys for the others. The tool reaches them through `gcloud`, the one `VESPER_GCLOUD` names or the one on `PATH`, signed in as an account that may sign with the keys and read their public halves. It keeps what Cloud KMS gives in `DIR/kms`, so rebuilding the registry from its journal asks for nothing again. Keep that directory with the registry: an ECDSA signature differs each time it is made, so without it a rebuild serves other bytes under the same metadata versions. Without `--public-url` the root and witness keys are still the test ones, so such a registry is for testing too.
 
 The commands above change the directory itself and ask for no token. The tool runs on Linux and macOS and takes one request or command at a time. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export.
 
@@ -105,7 +105,7 @@ loom-local yank http://127.0.0.1:8787 @scope/name 1.0.0 "a bad build"
 - `upload` packs a package directory and publishes it through the server, which holds it to the same checks as `publish`.
 - `yank` with a URL withdraws a release and keeps the reason beside the journal entry.
 
-Both `upload` and `yank` make a key for the one run. They exchange the identity token for a capability token that allows one action on one package for 15 minutes and is bound to the key ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) DPoP), and prove possession of the key on every request. A yank also carries its reason as a statement signed with the key. The clients speak only to `http://127.0.0.1`.
+Both `upload` and `yank` make a key for the one run. They exchange the identity token for a capability token that allows one action on one package for 15 minutes and is bound to the key ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) DPoP), and prove possession of the key on every request. A yank also carries its reason as a statement signed with the key. The clients speak to an `https` URL, verifying the server against the system's root certificates, or to a test registry at `http://127.0.0.1`.
 
 | Endpoint | Does |
 | --- | --- |
@@ -115,22 +115,47 @@ Both `upload` and `yank` make a key for the one run. They exchange the identity 
 | `POST /v1/publish/commit` | Publishes it: 201, 409 for a taken version, 422 for a refused release |
 | `POST /v1/packages/@scope/name/version/yank` | Yanks a release |
 
-The server remembers the proofs it has taken until it stops.
+The server refuses a proof it has taken before. It remembers each for as long as the proof could be taken, and forgets them when it stops.
 
 ### Signing in from GitHub Actions
 
-With `--github-keys` the server takes [GitHub Actions identity tokens](https://docs.github.com/en/actions/concepts/security/openid-connect) in place of the test provider's, which it then refuses:
+With `--github-keys`, and on a public registry always, the server takes [GitHub Actions identity tokens](https://docs.github.com/en/actions/concepts/security/openid-connect) in place of the test provider's, which it then refuses:
 
 ```sh
 loom-local grant /tmp/registry owner/repository @scope/name
 loom-local serve /tmp/registry --github-keys github-keys.json
 ```
 
-`github-keys.json` is the key set GitHub publishes at `https://token.actions.githubusercontent.com/.well-known/jwks`. The server reads it once at start and fetches nothing, so it needs a new copy when GitHub changes its keys. The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the audience `vesper-local-registry`, and passes it to `upload` or `yank` in `VESPER_ID_TOKEN`; both reach only a server on the same machine as the job.
+`--github-keys` names a file or a URL that holds GitHub's key set. A public registry reads the one GitHub publishes, at `https://token.actions.githubusercontent.com/.well-known/jwks`, unless the option names another. The server reads the set at start, and does not start without a usable key. It reads the set again after an hour, and when no key of it signed a token, at most once a minute. A set that no read has replaced for a day is not trusted: exchanges answer 503.
+
+The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the registry's audience, and passes it to `upload` or `yank` in `VESPER_ID_TOKEN`. The audience is a public registry's URL, such as `https://registry.example.org`, and `vesper-local-registry` on a test registry.
 
 A token is taken when its RS256 signature verifies under a key in the set, its issuer and audience match and it is within its lifetime.
 
 A grant is not enough on its own. A workflow may act on `@scope/name` only if the scope is its repository owner's GitHub name, ignoring case, so only workflows of GitHub's `acme` reach `@acme/...`. The first time it gives a capability token for a scope, the server writes the owner's numeric id to the `scopes` file in the directory, and from then on refuses an account of that name with another id. It also refuses a new scope that differs from a recorded one, or from `std`, only by case, `-`, `_` or the lookalikes `0 1 3 4 5 7` for `o l e a s t`. Names without a scope are refused. A GitHub name that starts with a digit has no scope it can use, because a scope starts with a letter.
+
+## A public registry
+
+A public registry is known by an `https` URL. Its daily keys are in a Cloud KMS key ring, its root key is kept on another machine, it has a witness key of its own, it takes GitHub Actions tokens alone, and it runs the compiler only confined. [`deploy/registry`](../deploy/registry/README.md) sets up a server for one.
+
+`@vesper/loom-root` builds `vesper-loom-root`, which holds the offline half. Make the root key once, on the machine that keeps it:
+
+```sh
+vesper build packages/vesper-loom-root -o vesper-loom-root --link-search <crypto> --link-search <warp-keys>
+vesper-loom-root key root.key
+```
+
+On the server, write what the root is signed over, carry that file to the machine with the key, sign, carry the root back, and make the registry:
+
+```sh
+loom-local root-request /var/lib/registry --kms RING              # server: writes root.request
+vesper-loom-root sign root.key root.request root.json 2036-01-01T00:00:00Z   # offline
+loom-local init /var/lib/registry --kms RING --root root.json --public-url https://registry.example.org
+```
+
+`root.request` is the public half of the `loom-metadata` key and `root.json` is served to every client, so neither is secret. `root.key` is: whoever holds it can replace every key of the registry, and a root cannot be rotated, so a lost key or an expired root means a new registry that clients pin anew. `init` refuses a root that its own root key did not sign, that has expired, that trusts the test root key, or that does not name the ring's `loom-metadata` key.
+
+`init` writes the witness key to `DIR/witness-key`, readable by its owner alone; keep it with the registry. `serve` listens on 127.0.0.1 and takes plain HTTP, so a web server that answers the public URL and ends TLS stands in front of it: it passes `POST` and `PUT` on and may serve `GET` from `DIR/public/` itself. A proof names the request under the public URL, so clients must use that URL. `publish`, `yank` and `grant` work on the directory as they do for a test registry.
 
 ## Running a program confined
 
