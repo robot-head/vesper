@@ -941,6 +941,18 @@ fn suspension_operand(k: u8) -> bool {
         || k == K_MATCH
 }
 
+fn bare_yield_start(before: u8) -> bool {
+    before == K_EOF
+        || before == K_L_BRACE
+        || before == K_R_BRACE
+        || before == K_SEMI
+        || before == K_FAT_ARROW
+}
+
+fn bare_yield_end(after: u8) -> bool {
+    after == K_SEMI || after == K_R_BRACE
+}
+
 fn generator_keyword(
     in src: Slice[u8],
     in t: Tokens,
@@ -961,11 +973,16 @@ fn generator_keyword(
             && (after == K_FN || after == K_ARROW || after == K_EFF || after == K_L_BRACE);
     }
     if w == W_YIELD {
-        return token_mode
-            && suspension_start(before)
+        let operand_form = suspension_start(before)
             && suspension_operand(after)
             && ((after != K_L_PAREN && after != K_L_BRACKET)
                 || e != w32(in t.start.as_slice(), w32(in sig.as_slice(), p +% 1)));
+        let bare_form = bare_yield_start(before) && bare_yield_end(after);
+        return token_mode
+            && before != K_LET
+            && before != K_DOT
+            && before != K_COLON_COLON
+            && (operand_form || bare_form);
     }
     if w == W_FROM && token_mode && p > 0 && (after == K_INOUT || suspension_operand(after)) {
         let i = w32(in sig.as_slice(), p -% 1);
@@ -4543,4 +4560,100 @@ pub fn facts_apply_linear_bindings(
         b = b +% 1;
     }
     true
+}
+
+test {
+    const TEST_SPAN_END_MASK: u64 = 4294967295;
+    const TEST_SPAN_CLASS_SHIFT: u64 = 32;
+    const TEST_SPAN_CLASS_MASK: u64 = 65535;
+    const TEST_CLASS_MISSING: u64 = 65535;
+
+    fn token_class_of(in src: Str, in target: Str, cst: bool) -> u64 {
+        let words = handle Fail[Refused] in {
+            if cst {
+                tier0(in src)
+            } else {
+                tier0_tokens(in src)
+            }
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[u64](),
+        };
+        let bytes = src.as_bytes();
+        let needle = target.as_bytes();
+        let mut start: u64 = 0;
+        for i in 0..words.len() {
+            let word = words.try_get(i).unwrap_or(0);
+            let end = word & TEST_SPAN_END_MASK;
+            let cls = (word >> TEST_SPAN_CLASS_SHIFT) & TEST_SPAN_CLASS_MASK;
+            if end >= start && end <= bytes.len() && bytes[start..end].eq(in needle) {
+                return cls;
+            }
+            start = end;
+        }
+        TEST_CLASS_MISSING
+    }
+
+    fn yield_class_at(in src: Str, after_byte: u64, cst: bool) -> u64 {
+        let words = handle Fail[Refused] in {
+            if cst {
+                tier0(in src)
+            } else {
+                tier0_tokens(in src)
+            }
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[u64](),
+        };
+        let bytes = src.as_bytes();
+        let needle = "yield".as_bytes();
+        let mut start: u64 = 0;
+        for i in 0..words.len() {
+            let word = words.try_get(i).unwrap_or(0);
+            let end = word & TEST_SPAN_END_MASK;
+            let cls = (word >> TEST_SPAN_CLASS_SHIFT) & TEST_SPAN_CLASS_MASK;
+            if start >= after_byte
+                && end >= start
+                && end <= bytes.len()
+                && bytes[start..end].eq(in needle)
+            {
+                return cls;
+            }
+            start = end;
+        }
+        TEST_CLASS_MISSING
+    }
+
+    fn test_bare_yield_highlighted_as_keyword_token_mode() -> bool {
+        let semi = "gen fn f() { yield; }";
+        let trailing = "gen { yield }";
+        let wrapped = "fn f() { gen { yield } }";
+        token_class_of(in semi, in "yield", false) == C_KEYWORD_CONTROL
+            && token_class_of(in trailing, in "yield", false) == C_KEYWORD_CONTROL
+            && token_class_of(in wrapped, in "yield", false) == C_KEYWORD_CONTROL
+    }
+
+    fn test_bare_yield_highlighted_as_keyword_cst_mode() -> bool {
+        let semi = "gen fn f() { yield; }";
+        let wrapped = "fn f() { gen { yield } }";
+        token_class_of(in semi, in "yield", true) == C_KEYWORD_CONTROL
+            && token_class_of(in wrapped, in "yield", true) == C_KEYWORD_CONTROL
+    }
+
+    fn test_yield_operand_and_from_highlighted_as_keyword() -> bool {
+        let val = "gen fn f() { yield 42; }";
+        let from_src = "gen fn f(in xs: ChunkSeq[i64]) { yield from xs; }";
+        token_class_of(in val, in "yield", false) == C_KEYWORD_CONTROL
+            && token_class_of(in val, in "yield", true) == C_KEYWORD_CONTROL
+            && token_class_of(in from_src, in "yield", false) == C_KEYWORD_CONTROL
+            && token_class_of(in from_src, in "from", false) == C_KEYWORD_CONTROL
+    }
+
+    fn test_yield_identifier_stays_identifier() -> bool {
+        let decl = "fn f() -> i64 { let yield = 1; let x = yield; x }";
+        yield_class_at(in decl, 0, false) == C_PASS_MODE_IN
+            && yield_class_at(in decl, 0, true) == C_PASS_MODE_IN
+            && yield_class_at(in decl, 30, false) == C_PASS_MODE_IN
+            && yield_class_at(in decl, 30, true) == C_PASS_MODE_IN
+    }
 }
