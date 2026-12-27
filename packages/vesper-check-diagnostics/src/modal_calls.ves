@@ -16,8 +16,10 @@ use @vesper/ast::{
     type_name,
 };
 use @vesper/check-collect::name_text;
+use @vesper/check-collect::signature::enclosing_impl;
 use @vesper/check-data::names::region_handle_operation;
 use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/front::parse::MODE_PINNED_BIT;
 use self::gate_diagnostic::GateReason;
 use self::ghost::{PAIR_WORDS, argument, erased, marked};
@@ -38,7 +40,9 @@ use self::modal_resolve::{
     bound_fn,
     callee_fn,
     check_arguments,
+    infer_arguments,
     is_self_name,
+    omitted_conflict,
     receiver_bounds,
     resolve,
 };
@@ -170,6 +174,7 @@ pub fn call(
     site: u32,
     e: ExprNode,
     ghost: bool,
+    expected: Option[u32],
 ) -> Value {
     let target = expr_at(in a, e.a);
     let name = if target.kind == EX_NAME {
@@ -238,7 +243,25 @@ pub fn call(
         leak(inout s, e);
     }
     let binders = CallBinders { outer, inner: f.generics };
-    check_arguments(in a, in g, inout s, e, f.name, binders);
+    let infer = check_arguments(in a, in g, inout s, e, f.name, binders) && id != none();
+    let mut actuals = if infer {
+        take_vector[u32](inout s.argument_types)
+    } else {
+        ChunkSeq::new[u32]()
+    };
+    if infer {
+        for i in 0..binders.len(in a) {
+            let ty = if i < list_len(in a, e.b) {
+                list_at(in a, e.b, i)
+            } else {
+                none()
+            };
+            actuals.push(ty);
+        }
+        if let Option::Some(ty) = expected {
+            infer_arguments(in a, binders, f.result, ty, inout actuals);
+        }
+    }
     let mut result = if f.result == none() {
         allocation(in a, in g, name, e)
     } else {
@@ -310,6 +333,15 @@ pub fn call(
         } else if open {
             result = plain(v.payload_bits);
             result.name = v.payload;
+        }
+        if !actuals.is_empty() {
+            let formal = if self_arg || is_self_name(in a, p.name) {
+                let (_, receiver_ty) = enclosing_impl(in a, id);
+                receiver_ty
+            } else {
+                p.ty
+            };
+            infer_arguments(in a, binders, formal, v.ty, inout actuals);
         }
         typed_contract(in a, in g, inout s, p.ty, v, expr_at(in a, arg.expr));
         if !call_compatible(in a, in g, p.ty, v.ty, binders, e.b) {
@@ -415,6 +447,23 @@ pub fn call(
             result = generic_signature(result, next, retain, signature, expected, none());
             selected = picked;
         }
+    }
+    if infer {
+        let owner = s.owner;
+        if omitted_conflict(
+            in a,
+            in g,
+            owner,
+            e,
+            f,
+            binders,
+            in actuals.as_slice(),
+            expected,
+            inout s.argument_modes,
+        ) {
+            fail(inout s, GateReason::ModeMismatch, e);
+        }
+        return_vector[u32](inout s.argument_types, sink actuals);
     }
     result
 }

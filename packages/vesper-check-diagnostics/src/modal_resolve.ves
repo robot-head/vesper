@@ -4,10 +4,15 @@ use @vesper/ast::{
     EX_NAME,
     ExprNode,
     FnNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
+    TYPE_TUPLE,
     expr_at,
+    generic_default_type,
     list_at,
     list_len,
     none,
+    type_at,
     type_name,
 };
 use @vesper/check-collect::name_text;
@@ -15,17 +20,18 @@ use @vesper/check-collect::signature::enclosing_impl;
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
 use self::gate_diagnostic::GateReason;
+use self::ghost::PAIR_WORDS;
 use self::index_binders::{CallBinders, generic_name, index_type};
 use self::index_terms::valid_index;
 use self::modal_flow::visit;
-use self::modal_graph::{facts, nominal};
+use self::modal_graph::{facts, instantiated_facts, nominal};
 use self::modal_patterns::field_type;
 use self::modal_projection::place;
 use self::modal_rows::method_row;
-use self::modal_state::{Flow, Value, fail, find_local, plain};
+use self::modal_state::{Flow, Value, fail, find_local, plain, scoped_facts};
 use self::modal_types::{abstract_bits, conflict, defaults, mentions};
-use self::modes_4axis::{bound, symbol};
-use self::unknown_types::fn_node;
+use self::modes_4axis::{base_type, bound, symbol};
+use self::unknown_types::{TYPE_INFER, fn_node};
 
 pub fn function_named(in a: Ast, name: u32) -> u32 {
     for i in 0..a.fns.len() {
@@ -230,6 +236,8 @@ pub fn resolve(
     (id, receiver, indirect)
 }
 
+// Check the written arguments. Return whether an omitted argument
+// carries a crossing requirement that needs inference.
 pub fn check_arguments(
     in a: Ast,
     in g: ChunkSeq[u64],
@@ -237,7 +245,8 @@ pub fn check_arguments(
     e: ExprNode,
     owner: u32,
     binders: CallBinders,
-) {
+) -> bool {
+    let mut omitted = false;
     let caller = bound_fn(in a, s.owner);
     let supplied = list_len(in a, e.b);
     for i in 0..binders.len(in a) {
@@ -257,15 +266,122 @@ pub fn check_arguments(
             if i >= supplied || (!local && !valid_index(in a, caller, t, type_name(in a, index))) {
                 fail(inout s, GateReason::GhostIndex, e);
             }
-        } else if i < supplied
-            && conflict(
-                facts(in a, in g, t) | abstract_bits(in a, caller, t),
-                bound(in a, owner, param),
-            )
-        {
+        } else if i >= supplied {
+            if (bound(in a, owner, param) & defaults(0)) != 0 {
+                omitted = true;
+            }
+        } else if conflict(
+            facts(in a, in g, t) | abstract_bits(in a, caller, t),
+            bound(in a, owner, param),
+        ) {
             fail(inout s, GateReason::ModeMismatch, e);
         }
     }
+    omitted
+}
+
+// Match the formal and actual type constructors. Explicit type arguments
+// have already filled the prefix, and result inference precedes inputs.
+pub fn infer_arguments(
+    in a: Ast,
+    binders: CallBinders,
+    formal: u32,
+    actual: u32,
+    inout args: ChunkSeq[u32],
+) {
+    if formal == none() || actual == none() || args.is_empty() {
+        return;
+    }
+    let left = type_at(in a, base_type(in a, formal));
+    let right = type_at(in a, base_type(in a, actual));
+    if left.kind == TYPE_NAMED {
+        for i in 0..args.len() {
+            if binders.name(in a, i) == left.a {
+                if args.try_get(i) == Option::Some(none()) && right.kind != TYPE_INFER {
+                    let _ = args.try_set(i, actual);
+                }
+                return;
+            }
+        }
+        if left.a != right.a {
+            return;
+        }
+    }
+    if left.kind != right.kind {
+        return;
+    }
+    if left.kind == TYPE_FUNCTION {
+        infer_arguments(in a, binders, left.b, right.b, inout args);
+    } else if left.kind != TYPE_NAMED && left.kind != TYPE_TUPLE {
+        return;
+    }
+    let xs = if left.kind == TYPE_NAMED {
+        left.b
+    } else {
+        left.a
+    };
+    let ys = if left.kind == TYPE_NAMED {
+        right.b
+    } else {
+        right.a
+    };
+    if list_len(in a, xs) != list_len(in a, ys) {
+        return;
+    }
+    for i in 0..list_len(in a, xs) {
+        // A callback parameter stores its passing mode before the type.
+        if left.kind == TYPE_FUNCTION && i % PAIR_WORDS == 0 {
+            continue;
+        }
+        infer_arguments(in a, binders, list_at(in a, xs, i), list_at(in a, ys, i), inout args);
+    }
+}
+
+// Use the caller's facts for inferred arguments. A remaining default
+// is evaluated in declaration order with the earlier choices in scope.
+pub fn omitted_conflict(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    caller_id: u32,
+    e: ExprNode,
+    f: FnNode,
+    binders: CallBinders,
+    in args: Slice[u32],
+    expected: Option[u32],
+    inout resolved: ChunkSeq[u64],
+) -> bool {
+    resolved.clear();
+    let caller = bound_fn(in a, caller_id);
+    let no_hint = match expected {
+        Option::Some(ty) => ty == none() || type_at(in a, ty).kind == TYPE_INFER,
+        Option::None => false,
+    };
+    for i in 0..args.len() {
+        let supplied = args.try_get(i).unwrap_or(none());
+        let param = binders.name(in a, i);
+        let mut bits: u64 = 0;
+        if supplied != none() {
+            bits = scoped_facts(in a, in g, supplied, caller.generics)
+                | abstract_bits(in a, caller, supplied);
+        } else if no_hint || !mentions(in a, f.result, param) {
+            let fallback = generic_default_type(in a, binders.id(in a, i));
+            if fallback != none() {
+                bits = instantiated_facts(
+                    in a,
+                    in g,
+                    fallback,
+                    binders,
+                    none(),
+                    in resolved.as_slice(),
+                );
+            }
+        }
+        resolved.push(bits);
+        if i >= list_len(in a, e.b) && conflict(bits, bound(in a, f.name, param)) {
+            return true;
+        }
+    }
+    false
 }
 
 test {

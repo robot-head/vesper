@@ -60,6 +60,10 @@ exports three parameters. The default for `U` refers to position zero
 and the default row refers to position one. Renaming either type
 parameter keeps these references. Requiring portability for `U`
 constrains the method argument even if `T` is already portable.
+If `pick` returns `Option[U]`, the unannotated `let x = item.pick()`
+uses `U = T` and must establish that `T` is portable. In
+`let x: Option[u64] = item.pick()`, the result fixes `U` to `u64`
+so the bound holds independently of the receiver’s type argument.
 
 The exporter expands aliases in defaults. Given `type Maybe[A] = Option[A];`,
 `U = Maybe[T]` and `U = Option[T]` give the same default. Changing the
