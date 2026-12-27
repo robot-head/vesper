@@ -44,6 +44,8 @@ For a breaking issue, look for `caller_source` next to `caller_witness`. The for
 
 For example, narrowing `where (n & 1) == 0` to `where (n & 3) == 0` on a `u64` produces a caller that passes 2. With `Fuel @ <= n` on the function, that caller reserves two units. To check an increase in cost on a variable input, the generated caller keeps the old `where` condition. A checked word counterexample uses the same input values in the diagnostic and in the generated Vesper. A standalone `ensures` promise marked `proof_only_post` can weaken while both versions still compile with the caller. The report distinguishes this contract change from a rejection by the type checker.
 
+A change to a default can break a call with no change to the function body. Suppose `count[r: eff = []]() -> u64 eff [r]` gets a default of `[Fail[u32]]`. A pure caller of `count()` gets `E0401`. A caller that writes `count[eff []]()` keeps its choice. When testing a type default, bind the result first with `let value = empty();`. An expected result type on the call itself can supply the argument by inference.
+
 For the receipt example you can also write your own `client.ves`.
 
 ```vesper

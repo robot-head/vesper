@@ -4263,6 +4263,8 @@ Omitting `eff` can allow #link(<ch-12>)[heap growth] even when the row names no 
 
 *Functions.* Match the binders and parameters of two declarations by position. Both lists must keep their respective lengths and binder kinds. Let $B_j$ be the set of type and row instantiations admitted by declaration $f_j$. A function may relax a type bound or lower the minimum resumption guarantee it requires of a row argument. In either case the resulting effect row still has to pass `[SV-EffRow]`. An old caller can omit a defaulted argument. The default must keep the same type or effect row, including the identities of its models.
 
+A call uses explicit arguments first and infers what it can from the inputs and expected result. It fills any remaining defaults in declaration order. For example, `empty[T = u64]() -> Option[T]` can infer `u32` from a result expected to have type `Option[u32]`. In `let page = empty();`, the call has no expected type. Here the default determines the type of `page`. A generated caller checks that choice by binding the result before returning it.
+
 For parameter $i$, group its passing mode and projection into a pair $s_i = (mu_i, pi_i)$. Keep the mode and borrow at most the old set of fields. An `out` destination has to initialize every promised field on normal return, so it must keep the entire selection.
 
 #_infer(

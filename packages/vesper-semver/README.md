@@ -43,6 +43,11 @@ A default type argument must still resolve to the same model for an old instanti
 A default effect row must keep the same capabilities. The exporter
 sorts those capabilities and names earlier binders by position, so
 reordering entries or renaming a binder preserves the default.
+A call uses explicit arguments and inference before filling the remaining
+defaults in declaration order. Later defaults can refer to earlier arguments.
+For example, a caller of `as_option[T, U = T](in x: T) -> Option[U]` can
+supply only `T`. The generated caller binds the result in a local before
+returning it, so the return type cannot infer `U` in place of the default.
 
 Inputs are contravariant and results covariant. An `out` parameter promises
 its `ty` on return. An `inout` parameter accepts `ty` and promises
