@@ -159,6 +159,30 @@ const CALLBACK_PINNED: Str = "pub fn read(in item: copy fn(u64 @ pinned) -> u64)
 const CALLBACK_PORTABLE: Str = "pub fn read(in item: copy fn(u64 @ portable) -> u64) -> u64 {0}\n";
 const TRAIT_CALLBACK_PINNED: Str = "pub trait Stage { fn read(in self, item: copy fn(u64 @ pinned) -> u64) -> u64; }\n";
 const TRAIT_CALLBACK_PORTABLE: Str = "pub trait Stage { fn read(in self, item: copy fn(u64 @ portable) -> u64) -> u64; }\n";
+const SLOT_PINNED: Str = "pub struct Slot[T] { prior: u64 @ pinned, next: T @ pinned }\n";
+const SLOT_PORTABLE: Str = "pub struct Slot[T] { prior: u64 @ pinned, next: T @ portable }\n";
+const SLOT_CALLBACK_PINNED: Str = "pub struct Slot { prior: u64, next: copy fn(u64 @ pinned) -> u64 }\n";
+const SLOT_CALLBACK_PORTABLE: Str = "pub struct Slot { prior: u64, next: copy fn(u64 @ portable) -> u64 }\n";
+const SLOT_ENUM_PINNED: Str = "pub enum Slot[T] { First(u64 @ pinned), Next(T @ pinned) }\n";
+const SLOT_ENUM_PORTABLE: Str = "pub enum Slot[T] { First(u64 @ pinned), Next(T @ portable) }\n";
+const READ_PROJECTION_PINNED: Str = "pub trait Read {type Item; fn read(in self) -> u64; } pub struct Slot {n: u64} impl Read for Slot { type Item = u64 @ pinned; fn read(in self) -> u64 { self.n } }\n";
+const READ_PROJECTION_PORTABLE: Str = "pub trait Read {type Item; fn read(in self) -> u64; } pub struct Slot {n: u64} impl Read for Slot { type Item = u64 @ portable; fn read(in self) -> u64 { self.n } }\n";
+const READ_IMPL_PINNED: Str = "pub trait Read { fn read(in self, n: u64) -> u64; } pub struct Slot { n: u64 } impl Read for Slot { fn read(in self, n: u64 @ pinned) -> u64 { self.n } }\n";
+const READ_IMPL_PORTABLE: Str = "pub trait Read { fn read(in self, n: u64) -> u64; } pub struct Slot { n: u64 } impl Read for Slot { fn read(in self, n: u64 @ portable) -> u64 { self.n } }\n";
+const ITEM_ONLY_PINNED: Str = "pub struct Slot { next: u64 @ pinned }\n";
+const ITEM_ONLY_PORTABLE: Str = "pub struct Slot { next: u64 @ portable }\n";
+const NESTED_SLOT_PINNED: Str = "pub struct Slot { prior: u64 @ pinned, next: Option[u64 @ pinned] }\n";
+const NESTED_SLOT_PORTABLE: Str = "pub struct Slot { prior: u64 @ pinned, next: Option[u64 @ portable] }\n";
+const SLOT_RENAMED: Str = "pub struct Slot[U] { next: U @ pinned, prior: u64 @ pinned }\n";
+const SLOT_CLIENT: Str = "use @test/package::Slot;\npinned struct Local { n: u64 }\nfn client(in item: Slot[Local]) {}\n";
+const INITIAL_PINNED: Str = "pub const INITIAL: u64 @ pinned = 42;\n";
+const INITIAL_PORTABLE: Str = "pub const INITIAL: u64 @ portable = 42;\n";
+const SLOT_DIFFERENT: Str = "pub struct Header[T = u64] { n: T }\npub struct Slot { prior: u64 @ pinned, next: Header[u32] }\npub trait Read { type Item; fn read(in self) -> u64; }\nimpl Read for Slot { type Item = Header[u32] @ pinned; fn read(in self) -> u64 { self.prior } }\n";
+const SLOT_DEFAULT: Str = "pub struct Header[T = u64] { n: T }\npub struct Slot { prior: u64 @ pinned, next: Header }\npub trait Read { type Item; fn read(in self) -> u64; }\nimpl Read for Slot { type Item = Header @ pinned; fn read(in self) -> u64 { self.prior } }\n";
+const SLOT_EXPLICIT: Str = "pub struct Header[T = u64] { n: T }\npub struct Slot { prior: u64 @ pinned, next: Header[u64] }\npub trait Read { type Item; fn read(in self) -> u64; }\nimpl Read for Slot { type Item = Header[u64] @ pinned; fn read(in self) -> u64 { self.prior } }\n";
+const SLOT_CONTENDED: Str = "pub struct Slot[T: mod contended] { next: T @ contended }\n";
+const SLOT_UNCONTENDED: Str = "pub struct Slot[T: mod contended] { next: T @ uncontended }\n";
+const FIELD_MODE_CONFLICT: Str = "E0105";
 const PINNED_STAGE: Str = "pub trait Stage[T: mod pinned] { fn read(in self) -> u64; }\n";
 const RENAMED_STAGE: Str = "pub trait Stage[U: mod pinned] { fn read(in self) -> u64; }\nfn read[U: mod portable](in value: U) {}\n";
 const PORTABLE_STAGE: Str = "pub trait Stage[T: mod portable] { fn read(in self) -> u64; }\n";
@@ -601,8 +625,6 @@ fn includes_rule(in doc: Doc, in rule: Str) -> bool {
     false
 }
 
-// Select each directory explicitly so the test covers non-host sources
-// regardless of the machine running it.
 // The client names a transitive dependency. It keeps that import when the
 // candidate drops its dependency, and sees any replacement the candidate uses.
 pub fn imports(in p: Project) -> bool
@@ -785,6 +807,8 @@ pub fn module_visibility(in p: Project) -> bool
         && replay(in p, in removed, 0, in CHECK_PACKAGE, in PRIVATE_MODULE)
 }
 
+// Select each directory explicitly so the test covers non-host sources
+// regardless of the machine running it.
 pub fn cross_target(in p: Project) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
@@ -1532,6 +1556,36 @@ fn signature_breaks(in p: Project, in old: Str, in new: Str) -> bool
     violation(in p, in new, in SIGNATURE, in "")
 }
 
+// Renaming a binder preserves both the export and a downstream client.
+// Tightening a mode must reject that client and the generated one.
+fn package_signature(
+    in p: Project,
+    in old: Str,
+    in renamed: Str,
+    in new: Str,
+    in client: Str,
+    in diagnostic: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
+    manifest_at(in p, in "after/Loom.toml", in "1.0.1", in "", in "");
+    put(in p, in "before/src/lib.ves", in old);
+    put(in p, in "after/src/lib.ves", in renamed);
+    put(in p, in CLIENT, in client);
+    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in new);
+    let Option::Some(changed) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    matches(in changed, root(in changed), in CLASS, in MAJOR)
+        && includes_rule(in changed, in SIGNATURE)
+        && rejected_caller(in p, in CHECK_PACKAGE, in diagnostic)
+        && replay(in p, in changed, 0, in CHECK_PACKAGE, in diagnostic)
+}
+
 // Trait signatures keep binder positions and method annotations through
 // projection. Check a real implementation against the two package versions.
 pub fn trait_bounds(in p: Project) -> bool
@@ -1550,24 +1604,48 @@ pub fn trait_bounds(in p: Project) -> bool
     {
         return false;
     }
-    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
-    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
-    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
-    manifest_at(in p, in "after/Loom.toml", in "1.0.1", in "", in "");
-    put(in p, in "before/src/lib.ves", in PINNED_STAGE);
-    put(in p, in "after/src/lib.ves", in RENAMED_STAGE);
-    put(in p, in CLIENT, in STAGE_CLIENT);
-    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+    package_signature(
+        in p,
+        in PINNED_STAGE,
+        in RENAMED_STAGE,
+        in PORTABLE_STAGE,
+        in STAGE_CLIENT,
+        in MODE_REQUIREMENT,
+    )
+}
+
+// Both versions keep a pinned aggregate. Each field must still accept
+// the values an old downstream constructor can supply at that position.
+pub fn field_modes(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in SLOT_DEFAULT);
+    if !change(in p, in SLOT_EXPLICIT, in PATCH, true)
+        || !violation(in p, in SLOT_DIFFERENT, in SIGNATURE, in "")
+    {
         return false;
     }
-    put(in p, in "after/src/lib.ves", in PORTABLE_STAGE);
-    let Option::Some(changed) = report(in p, in COMPARE_PACKAGE, false) else {
+    put(in p, in BASE, in SLOT_PINNED);
+    if !change(in p, in SLOT_RENAMED, in PATCH, true)
+        || !demonstrates(in p, in SLOT_PINNED, in SLOT_PORTABLE, in FIELD_MODE_CONFLICT)
+        || !demonstrates(in p, in ITEM_ONLY_PINNED, in ITEM_ONLY_PORTABLE, in FIELD_MODE_CONFLICT)
+        || !demonstrates(in p, in SLOT_ENUM_PINNED, in SLOT_ENUM_PORTABLE, in FIELD_MODE_CONFLICT)
+        || !demonstrates(in p, in SLOT_CONTENDED, in SLOT_UNCONTENDED, in FIELD_MODE_CONFLICT)
+        || !signature_breaks(in p, in SLOT_CALLBACK_PINNED, in SLOT_CALLBACK_PORTABLE)
+        || !signature_breaks(in p, in NESTED_SLOT_PINNED, in NESTED_SLOT_PORTABLE)
+        || !signature_breaks(in p, in READ_IMPL_PINNED, in READ_IMPL_PORTABLE)
+        || !signature_breaks(in p, in READ_PROJECTION_PINNED, in READ_PROJECTION_PORTABLE)
+        || !signature_breaks(in p, in INITIAL_PINNED, in INITIAL_PORTABLE)
+    {
         return false;
-    };
-    matches(in changed, root(in changed), in CLASS, in MAJOR)
-        && includes_rule(in changed, in SIGNATURE)
-        && rejected_caller(in p, in CHECK_PACKAGE, in MODE_REQUIREMENT)
-        && replay(in p, in changed, 0, in CHECK_PACKAGE, in MODE_REQUIREMENT)
+    }
+    package_signature(
+        in p,
+        in SLOT_PINNED,
+        in SLOT_RENAMED,
+        in SLOT_PORTABLE,
+        in SLOT_CLIENT,
+        in FIELD_MODE_CONFLICT,
+    )
 }
 
 // Compare complete written declarations. Local spelling and ordering are

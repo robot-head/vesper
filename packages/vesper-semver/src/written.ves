@@ -26,7 +26,8 @@ use self::witness::{
 
 const UPPER: Str = "[$effect_grade_bounded[";
 const EXACT: Str = "[$effect_grade_equality[";
-const GRADE_PLUS: Str = " + ";
+const PLUS: Str = " + ";
+const ANNOTATION: Str = " @ ";
 const GRADE_FACTOR: Str = " * x";
 const GRADE_LENGTH: Str = ".len()";
 const STOP_GRADE: Str = "]]";
@@ -53,6 +54,7 @@ pub const TRAIT_BODY: Str = " { ";
 pub const END_BODY: Str = " }";
 pub const NEXT_ITEM: Str = "; ";
 pub const ENUM: Str = " enum";
+const STRUCT: Str = " struct";
 pub const OPEN_ENUM: Str = "open ";
 const EXAMPLE: Str = "SemverClient";
 const SHAPE: Str = "[][";
@@ -190,9 +192,9 @@ fn cost(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
         return false;
     }
     let mut count = 0u64;
-    while take(in t, inout p, in GRADE_PLUS) {
+    while take(in t, inout p, in PLUS) {
         count = count +% 1;
-        put(inout o, in GRADE_PLUS);
+        put(inout o, in PLUS);
         if count > TYPE_BOUND
             || !digits(inout o, in t, inout p)
             || !take(in t, inout p, in GRADE_FACTOR)
@@ -262,6 +264,63 @@ pub fn qualified_end(in t: Slice[u8], start: u64) -> Option[u64] {
 }
 
 fn ty(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if !bare_type(inout o, in t, inout p, depth) {
+        return false;
+    }
+    annotation(inout o, in t, inout p).is_some()
+}
+
+enum Axis: _ {
+    Usage,
+    Portability,
+    Contention,
+    Order,
+}
+
+// Return the portability and contention axes a type argument can
+// still have at this occurrence. Multiple uses must all admit it.
+fn annotation(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> Option[u64] {
+    let mut allowed = DEFAULT_AXES;
+    if !take(in t, inout p, in ANNOTATION) {
+        return Option::Some(allowed);
+    }
+    // One token per axis, in the canonical order emitted by put_axes.
+    put(inout o, in ANNOTATION);
+    for axis in [Axis::Usage, Axis::Portability, Axis::Contention, Axis::Order] {
+        let start = p;
+        let matched = if axis == Axis::Usage {
+            take(in t, inout p, in "copy")
+                || take(in t, inout p, in "affine")
+                || take(in t, inout p, in "linear")
+        } else if axis == Axis::Portability {
+            if take(in t, inout p, in "portable") {
+                allowed = allowed & CONTENDED;
+                true
+            } else {
+                take(in t, inout p, in "pinned")
+            }
+        } else if axis == Axis::Contention {
+            if take(in t, inout p, in "uncontended") {
+                allowed = allowed & PINNED;
+                true
+            } else {
+                take(in t, inout p, in "contended")
+            }
+        } else {
+            take(in t, inout p, in "unordered") || take(in t, inout p, in "lifo")
+        };
+        if matched {
+            o.extend(in t[start..p]);
+            if !take(in t, inout p, in PLUS) {
+                return Option::Some(allowed);
+            }
+            put(inout o, in PLUS);
+        }
+    }
+    Option::None
+}
+
+fn bare_type(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
     if depth >= TYPE_BOUND || o.len() >= MAX_SOURCE {
         return false;
     }
@@ -834,12 +893,10 @@ fn function(
     true
 }
 
-// Parse the positional, type-only subset needed for a trait demand.
-// Bounds are sorted by the emitter, so each clause names its own binder.
-// Ignore the method body. None of its bytes enter the generated client.
-pub fn trait_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
-    let mut p = 0u64;
-    if t.len() > MAX_SOURCE || !take(in t, inout p, in TRAIT) || !take(in t, inout p, in "[") {
+// Read type-only positional binders and their modal constraints.
+// The emitter sorts the clauses, so each names its own binder.
+fn mode_parameters(in t: Slice[u8], inout p: u64) -> Option[ChunkSeq[u64]] {
+    if !take(in t, inout p, in "[") {
         return Option::None;
     }
     let mut modes = ChunkSeq::new[u64]();
@@ -867,13 +924,17 @@ pub fn trait_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
             return Option::None;
         }
     }
+    Option::Some(modes)
+}
+
+fn mode_constraints(inout modes: ChunkSeq[u64], in t: Slice[u8], inout p: u64) -> bool {
     if take(in t, inout p, in CONSTRAINT) {
         loop {
             let Option::Some(i) = position(in t, inout p, modes.len()) else {
-                return Option::None;
+                return false;
             };
             if !take(in t, inout p, in MODE_BOUND) {
-                return Option::None;
+                return false;
             }
             let value = modes.try_get(i).unwrap_or(0);
             let changed = if take(in t, inout p, in "portable") {
@@ -888,7 +949,7 @@ pub fn trait_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
             {
                 value
             } else {
-                return Option::None;
+                return false;
             };
             let _ = modes.try_set(i, changed);
             if !take(in t, inout p, in COMMA) {
@@ -896,10 +957,105 @@ pub fn trait_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
             }
         }
     }
-    if !take(in t, inout p, in TRAIT_BODY) {
+    true
+}
+
+// None of the method text enters the generated trait demand.
+pub fn trait_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    let mut p = 0u64;
+    if t.len() > MAX_SOURCE || !take(in t, inout p, in TRAIT) {
+        return Option::None;
+    }
+    let mut modes = mode_parameters(in t, inout p)?;
+    if !mode_constraints(inout modes, in t, inout p) || !take(in t, inout p, in TRAIT_BODY) {
         return Option::None;
     }
     Option::Some(modes)
+}
+
+// Rebuilding an enum from a match can hide a stricter variant field.
+// For enums and constrained records try an old concrete instantiation.
+// A plain record has a more direct example in construct_record below.
+fn field_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    if t.len() > MAX_SOURCE || abstract_arguments(in t) || contains(in t, in "fn(") {
+        return Option::None;
+    }
+    let mut p = 0u64;
+    let _ = take(in t, inout p, in OPEN_ENUM);
+    let mut scratch = ChunkSeq::new[u8]();
+    if !spell(inout scratch, in t, inout p)
+        || (!take(in t, inout p, in ENUM)
+            && !(take(in t, inout p, in STRUCT) && contains(in t, in CONSTRAINT)))
+    {
+        return Option::None;
+    }
+    let mut modes = mode_parameters(in t, inout p)?;
+    if !take(in t, inout p, in TRAIT_BODY) {
+        return Option::None;
+    }
+    while p < t.len() {
+        if take(in t, inout p, in END_BODY) {
+            if !mode_constraints(inout modes, in t, inout p) || p != t.len() {
+                return Option::None;
+            }
+            return Option::Some(modes);
+        }
+        if sb(in t, p) != b'$' {
+            p = p +% 1;
+            continue;
+        }
+        let i = position(in t, inout p, modes.len())?;
+        let allowed = annotation(inout scratch, in t, inout p)?;
+        let current = modes.try_get(i)?;
+        let _ = modes.try_set(i, current & allowed);
+    }
+    Option::None
+}
+
+pub fn field_demand(
+    inout o: ChunkSeq[u8],
+    in old: Slice[u8],
+    in new: Slice[u8],
+    in name: Slice[u8],
+) -> bool {
+    let Option::Some(before) = field_modes(in old) else {
+        return false;
+    };
+    let Option::Some(after) = field_modes(in new) else {
+        return false;
+    };
+    if before.len() != after.len() || !identifier(in name) {
+        return false;
+    }
+    for i in 0..before.len() {
+        let a = before.try_get(i).unwrap_or(0);
+        let b = after.try_get(i).unwrap_or(0);
+        let lost = a & (a ^ b) & DEFAULT_AXES;
+        if lost == 0 {
+            continue;
+        }
+        put(inout o, in PROBE);
+        put(inout o, in "(in item: ");
+        o.extend(in name);
+        o.push(b'[');
+        for k in 0..before.len() {
+            separate(inout o, k);
+            put(inout o, in "u64");
+            if i == k {
+                put(
+                    inout o,
+                    if (lost & PINNED) != 0 {
+                        " @ pinned"
+                    } else {
+                        " @ contended"
+                    },
+                );
+            }
+        }
+        put(inout o, in "]) {}");
+        return true;
+    }
+    false
 }
 
 // A bound keeps a use of the trait even when its associated types
@@ -1179,6 +1335,52 @@ fn alternatives(
     false
 }
 
+// A client can supply the old field types directly. Taking apart an
+// existing record would only test values the library already admits.
+fn construct_record(
+    inout o: ChunkSeq[u8],
+    inout a.{args, members}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    o.push(b'(');
+    for i in 0..TYPE_BOUND {
+        separate(inout o, i);
+        separate(inout a.members, i);
+        if !spell(inout a.members, in t, inout p) || !take(in t, inout p, in BINDING) {
+            return false;
+        }
+        put(inout a.members, in BINDING);
+        arg(inout a.members, i);
+        put(inout o, in "sink ");
+        arg(inout o, i);
+        put(inout o, in BINDING);
+        if !ty(inout o, in t, inout p, 0) {
+            return false;
+        }
+        if take(in t, inout p, in END_BODY) {
+            o.push(b')');
+            put(inout o, in ARROW);
+            o.extend(in name);
+            o.extend(in a.args.as_slice());
+            if !bounds(inout o, in t, inout p) {
+                return false;
+            }
+            put(inout o, in " {\n    ");
+            o.extend(in name);
+            put(inout o, in TRAIT_BODY);
+            o.extend(in a.members.as_slice());
+            put(inout o, in " }\n}");
+            return true;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return false;
+        }
+    }
+    false
+}
+
 fn nominal(
     inout o: ChunkSeq[u8],
     inout a: Parts,
@@ -1191,7 +1393,7 @@ fn nominal(
         return false;
     }
     let variants = take(in t, inout p, in ENUM);
-    if !variants && !take(in t, inout p, in " struct") {
+    if !variants && !take(in t, inout p, in STRUCT) {
         return false;
     }
     put(inout o, in PROBE);
@@ -1199,6 +1401,9 @@ fn nominal(
         || !take(in t, inout p, in TRAIT_BODY)
     {
         return false;
+    }
+    if !variants && contains(in t, in ANNOTATION) {
+        return construct_record(inout o, inout a, in t, inout p, in name);
     }
     put(inout o, in "(sink original: ");
     o.extend(in name);
@@ -1393,6 +1598,55 @@ pub fn render(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> boo
 }
 
 test {
+    fn test_instantiation_respects_all_occurrences_of_a_binder() -> bool {
+        let mut o = ChunkSeq::new[u8]();
+        let old = "affine enum[$0: linear, $1: linear] { One($0 @ pinned); Two($1 @ pinned + contended) }";
+        let new = "affine enum[$0: linear, $1: linear] { One($0 @ pinned); Two($1 @ portable + contended) }";
+        if !field_demand(inout o, in old.as_bytes(), in new.as_bytes(), in "Slot".as_bytes())
+            || !o.as_slice()
+                .eq(in "fn semver_witness(in item: Slot[u64, u64 @ pinned]) {}".as_bytes())
+        {
+            return false;
+        }
+        o.clear();
+        let limited = "affine enum[$0: linear] { One($0 @ portable); Two($0 @ pinned) }";
+        let both = "affine enum[$0: linear] { One($0 @ portable); Two($0 @ portable) }";
+        !field_demand(inout o, in limited.as_bytes(), in both.as_bytes(), in "Slot".as_bytes())
+            && !field_demand(inout o, in new.as_bytes(), in old.as_bytes(), in "Slot".as_bytes())
+            && o.is_empty()
+    }
+
+    fn test_record_constructor_preserves_field_modes() -> bool {
+        let mut o = ChunkSeq::new[u8]();
+        if !render(
+            inout o,
+            in "affine struct[$0: linear] { next: $0 @ pinned, prior: u64 @ pinned + contended }"
+                .as_bytes(),
+            in "Slot".as_bytes(),
+        )
+            || !o.as_slice()
+                .eq(
+                    in "fn semver_witness[T0: mod linear](sink x0: T0 @ pinned, sink x1: u64 @ pinned + contended) -> Slot[T0] {\n    Slot { next: x0, prior: x1 }\n}"
+                        .as_bytes()
+                )
+        {
+            return false;
+        }
+        for invalid in [
+            "affine struct { next: u64 @ other }",
+            "affine struct { next: u64 @ pinned + pinned }",
+            "affine struct { next: u64 @ portable + pinned }",
+            "affine struct { next: u64 @ affine + linear }",
+            "affine struct { next: u64 @ pinned) {} }",
+        ] {
+            o.clear();
+            if render(inout o, in invalid.as_bytes(), in "Slot".as_bytes()) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn rejects_trait_modes(in signature: Str) -> bool {
         match trait_modes(in signature.as_bytes()) {
             Option::None => true,

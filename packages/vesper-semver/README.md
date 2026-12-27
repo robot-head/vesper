@@ -188,6 +188,19 @@ The caller makes no portability promise for `T0`. Checking it against the
 second declaration produces `E1596`. Renaming a parameter or reordering
 its bounds preserves the signature.
 
+A field can change which type arguments a record accepts even when the
+record stays pinned. Consider this declaration.
+
+```vesper
+pub struct Slot[T] { prior: u64 @ pinned, next: T @ pinned }
+```
+
+Changing `next` to `T @ portable` rules out `Slot[Local]` for a pinned
+`Local`. The exporter keeps the modes on both fields. The comparison
+reports `major` under `SV-Signature`. Checking the generated constructor
+against the changed declaration produces `E0105`. Reordering the fields
+or renaming `T` preserves the signature.
+
 A generator exposes its parameters, yield type and effect row. The
 exporter resolves an omitted yield type before recording the signature.
 An inherent method numbers the enclosing impl's parameters before its
