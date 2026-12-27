@@ -126,7 +126,9 @@ loom-local serve /tmp/registry --github-keys github-keys.json
 
 `github-keys.json` is the key set GitHub publishes at `https://token.actions.githubusercontent.com/.well-known/jwks`. The server reads it once at start and fetches nothing, so it needs a new copy when GitHub changes its keys. The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the audience `vesper-local-registry`, and passes it to `upload` or `yank` in `VESPER_ID_TOKEN`; both reach only a server on the same machine as the job.
 
-A token is taken when its RS256 signature verifies under a key in the set, its issuer and audience match and it is within its lifetime. The account is the repository's name alone: a repository that takes over a deleted or renamed one's name gets its grants.
+A token is taken when its RS256 signature verifies under a key in the set, its issuer and audience match and it is within its lifetime.
+
+A grant is not enough on its own. A workflow may act on `@scope/name` only if the scope is its repository owner's GitHub name, ignoring case, so only workflows of GitHub's `acme` reach `@acme/...`. The first time it gives a capability token for a scope, the server writes the owner's numeric id to the `scopes` file in the directory, and from then on refuses an account of that name with another id. It also refuses a new scope that differs from a recorded one, or from `std`, only by case, `-`, `_` or the lookalikes `0 1 3 4 5 7` for `o l e a s t`. Names without a scope are refused. A GitHub name that starts with a digit has no scope it can use, because a scope starts with a letter.
 
 ## Running a program confined
 
