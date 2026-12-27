@@ -5,7 +5,7 @@
 use @vesper/ast::{expr_at, none};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{ALLOC_EFFECT, DIV_EFFECT, LAZY_BODY_PREFIX, Names};
-use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::types::{EffNode, FAIL_NAME, TyKind, Types, substitute_row};
 use @vesper/check-data::util::{n32, push_decimal, w};
 use @vesper/check-data::world::SOURCE_OFFSET_MASK;
 use @vesper/check-diagnostics::{empty_effect_row, zero_alloc_tests};
@@ -30,8 +30,17 @@ use @vesper/place-ir-lower::ast::{
     X_NAME,
     X_RETURN,
 };
+use @vesper/wasm-backend::ir::{CallRow, Pair};
 use self::box_types::{BOX_CONSTRUCTOR, BOX_IN_CALLER};
-use self::linear::is_constructor;
+use self::handler_rows::call_vars;
+use self::linear::{
+    ARITH_OVERFLOW_NAME,
+    RUNTIME_ERROR_NAME,
+    handled_failure,
+    is_constructor,
+    raises,
+    same_effect_args,
+};
 use self::typecheck::{call_arg_expr, find_eop, join_method_sym};
 
 const NONE32: u32 = 4294967295;
@@ -194,13 +203,88 @@ fn recursive_tail(in a: Ast, in c: Ctx, result: u32, body: u64, id: u64) -> bool
 
 // A handler outside the body could abandon a suspended cell's update.
 // A handler inside it finishes before the update, including on failure.
-fn locally_handled(in a: Ast, span: FnSpan, call: Ex, name: u32) -> bool {
+fn locally_handled(
+    in a: Ast,
+    in c: Ctx,
+    span: FnSpan,
+    call: Ex,
+    name: u32,
+    request: Option[EffNode],
+) -> bool {
     for i in span.first..span.past {
         let e = a.ex(i);
         if e.kind == X_HANDLE {
             let h = a.handler(e.a);
             let body = a.ex(h.body);
             if h.eff_name == name && body.s0 <= call.s0 && call.s1 <= body.s1 {
+                if let Option::Some(effect) = request {
+                    if !same_effect_args(in c, in a, h, effect) {
+                        continue;
+                    }
+                } else {
+                    // The argument to a direct raise can settle the
+                    // instance even when the call has no type arguments.
+                    if call.n == 1
+                        && h.arg_ty_count == 1
+                        && c.names.spells(name, in FAIL_NAME.as_bytes())
+                    {
+                        let value = a.ex(call_arg_expr(in a, call, 0));
+                        let ty = c.world.expr_type(value.s0, value.s1);
+                        if ty != NONE32
+                            && c.types.kind(ty) == TyKind::Named
+                            && w(ty) != a.x(h.arg_ty_start)
+                        {
+                            continue;
+                        }
+                    }
+                    if call.m == 0 {
+                        return true;
+                    }
+                    // record_effect_arguments gives a direct operation
+                    // its instantiated arguments at the call site.
+                    let mut matches = call.m == h.arg_ty_count;
+                    for j in 0..call.m {
+                        if !matches || a.x(call.c +% j) != a.x(h.arg_ty_start +% j) {
+                            matches = false;
+                            break;
+                        }
+                    }
+                    if !matches {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A helper can expose Fail to its caller, which must handle it before
+// the suspended body returns. Otherwise only an enclosing handler for
+// this particular error type can discharge a primitive failure.
+fn covers_failure(in a: Ast, in c: Ctx, span: FnSpan, effects: u32, e: Ex, in error: Str) -> bool {
+    let row = c.types.row(effects);
+    for i in 0..w(row.n) {
+        let effect = c.types.effect_at(w(row.a) +% i);
+        if effect.n == 1 && c.names.spells(effect.name, in FAIL_NAME.as_bytes()) {
+            let ty = c.types.effect_arg(effect, 0);
+            if c.types.kind(ty) == TyKind::Named
+                && c.names.spells(c.types.name(ty), in error.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    for i in span.first..span.past {
+        let site = a.ex(i);
+        if site.kind == X_HANDLE {
+            let h = a.handler(site.a);
+            let body = a.ex(h.body);
+            if body.s0 <= e.s0
+                && e.s1 <= body.s1
+                && handled_failure(in c, in a, h, in error) != NONE32
+            {
                 return true;
             }
         }
@@ -210,19 +294,31 @@ fn locally_handled(in a: Ast, span: FnSpan, call: Ex, name: u32) -> bool {
 
 fn lazy_effect(
     in a: Ast,
-    inout c.{names, types, world}: Ctx,
+    inout c: Ctx,
     span: FnSpan,
-    call: Ex,
+    site: u64,
     target: u64,
+    in rows: ChunkSeq[CallRow],
+    in pairs: ChunkSeq[Pair],
 ) -> bool {
+    let call = a.ex(site);
     let mut id = c.types.empty_row;
     if target != NONE64 {
-        id = a.function(target).effects;
+        let f = a.function(target);
+        id = f.effects;
+        if f.generic_count != 0 && id != c.types.empty_row {
+            let vars = call_vars(in rows.as_slice(), in pairs.as_slice(), call.s0, call.s1);
+            id = substitute_row(inout c.types, id, in vars);
+        }
     } else {
+        if raises(in c, in a, site) {
+            let fail = c.names.lookup(in FAIL_NAME.as_bytes());
+            return !locally_handled(in a, in c, span, call, fail, Option::None);
+        }
         let callee = a.ex(call.a);
         if callee.kind == X_NAME {
             if let Option::Some((ef, _)) = find_eop(in a, inout c.names, n32(callee.a)) {
-                return !locally_handled(in a, span, call, ef.name);
+                return !locally_handled(in a, in c, span, call, ef.name, Option::None);
             }
         }
         let ty = c.world.expr_type(callee.s0, callee.s1);
@@ -232,8 +328,9 @@ fn lazy_effect(
     }
     let row = c.types.row(id);
     for i in 0..w(row.n) {
-        let name = c.types.effect_at(w(row.a) +% i).name;
-        if locally_handled(in a, span, call, name) {
+        let effect = c.types.effect_at(w(row.a) +% i);
+        let name = effect.name;
+        if locally_handled(in a, in c, span, call, name, Option::Some(effect)) {
             continue;
         }
         if !c.names.spells(name, in DIV_EFFECT.as_bytes()) {
@@ -391,7 +488,13 @@ copy struct Visit {
 // Check the implicit budget of lazy bodies separately. A suspended
 // tail can be constructed there, but an explicitly allocation-free
 // caller must also pay for the tail if it forces this stream.
-pub fn check_allocations(in a: Ast, inout c: Ctx, inout err: ChunkSeq[u8]) -> bool {
+pub fn check_allocations(
+    in a: Ast,
+    inout c: Ctx,
+    in rows: ChunkSeq[CallRow],
+    in pairs: ChunkSeq[Pair],
+    inout err: ChunkSeq[u8],
+) -> bool {
     let alloc = ambient_alloc(in a, in c.names);
     let realtime = c.names.lookup(in REALTIME_EFFECT.as_bytes());
     let mut roots = ChunkSeq::new[Visit]();
@@ -412,8 +515,17 @@ pub fn check_allocations(in a: Ast, inout c: Ctx, inout err: ChunkSeq[u8]) -> bo
             lazy_bodies.push(root);
         }
     }
-    check_reachable(in a, inout c, alloc, sink roots, false, inout err)
-        && check_reachable(in a, inout c, alloc, sink lazy_bodies, true, inout err)
+    check_reachable(in a, inout c, alloc, sink roots, false, in rows, in pairs, inout err)
+        && check_reachable(
+            in a,
+            inout c,
+            alloc,
+            sink lazy_bodies,
+            true,
+            in rows,
+            in pairs,
+            inout err,
+        )
 }
 
 // Schedule each function on discovery, including roots. A call and
@@ -424,6 +536,8 @@ fn check_reachable(
     alloc: u32,
     sink roots: ChunkSeq[Visit],
     suspension: bool,
+    in rows: ChunkSeq[CallRow],
+    in pairs: ChunkSeq[Pair],
     inout err: ChunkSeq[u8],
 ) -> bool {
     let mut work = roots;
@@ -446,6 +560,20 @@ fn check_reachable(
         let lazy_body = c.names.has_prefix(f.name, in LAZY_BODY_PREFIX.as_bytes());
         for ei in span.first..span.past {
             let e = a.ex(ei);
+            // Failure facts include checked arithmetic and indexing, and
+            // omit operations proved total on the path to this expression.
+            if suspension
+                && ((c.world.is_partial(e.s0, e.s1)
+                    && !covers_failure(in a, in c, span, f.effects, e, in RUNTIME_ERROR_NAME))
+                    || (c.world.may_overflow(e.s0, e.s1)
+                        && !covers_failure(in a, in c, span, f.effects, e, in ARITH_OVERFLOW_NAME)))
+            {
+                err.extend(
+                    in "E0401 unhandled effect 'Fail' in a lazy variant body at byte ".as_bytes()
+                );
+                push_decimal(inout err, e.s0 & SOURCE_OFFSET_MASK);
+                return false;
+            }
             if e.kind != X_NAME && e.kind != X_CALL {
                 continue;
             }
@@ -478,7 +606,10 @@ fn check_reachable(
                 push_decimal(inout err, site & SOURCE_OFFSET_MASK);
                 return false;
             }
-            if lazy_body && e.kind == X_CALL && lazy_effect(in a, inout c, span, e, target) {
+            if lazy_body
+                && e.kind == X_CALL
+                && lazy_effect(in a, inout c, span, ei, target, in rows, in pairs)
+            {
                 err.extend(in "E0401 effect in a lazy variant body at byte ".as_bytes());
                 push_decimal(inout err, site & SOURCE_OFFSET_MASK);
                 return false;

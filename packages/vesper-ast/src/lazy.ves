@@ -10,8 +10,9 @@
 //
 // The self calls are tail calls. The driver walks down the spine when
 // a match on the marked child is the first observable operation. It
-// follows moves through local bindings and can repeat a total test of
-// scalar fields to keep an unselected child suspended.
+// follows moves through local bindings and tests scalar fields to keep
+// an unselected child suspended. A scalar prefix that can trap runs
+// before descent, in source order.
 // The incoming Box becomes the link back to the previous frame. Its
 // payload is exchanged a second time on the way up, so the body gets the
 // original Box containing the forced child. The body can refill that
@@ -108,13 +109,14 @@ use self::{
     none,
     param_at,
     pat_at,
+    stmt_at,
     type_at,
     variant_at,
 };
-use self::generators::{EX_LOOP, EX_MATCH, PAT_BIND, PAT_TUPLE, PAT_WILD};
+use self::generators::{EX_ASSIGN, EX_LOOP, EX_MATCH, PAT_BIND, PAT_TUPLE, PAT_WILD, STMT_LET};
 use self::lazy_append::{JOIN_FIELDS, concatenates};
-use self::lazy_demand::{SpineGuard, demands_match, parameter_index};
-pub use self::lazy_demand::first_force;
+use self::lazy_demand::{demands_match, first_force, parameter_index};
+use self::lazy_probe::scalar_demand;
 use self::lower::{
     FUNCTION_ITEM,
     L,
@@ -222,6 +224,12 @@ pub copy struct ForcedMatch {
     in_place: bool,
 }
 
+pub copy struct SpineGuard {
+    params: u32,
+    test: u32,
+    when_true: bool,
+}
+
 // One variant of such an enum, strict ones included.
 pub copy struct LazyRow {
     owner: u32,
@@ -296,18 +304,13 @@ fn with_result(inout l: L, body: u32, value: u32) -> u32 {
     result
 }
 
-// Record the position of the child forced on entry to this variant's body.
-pub fn describe_row(
-    inout l.{lazy_rows}: L,
-    owner: u32,
-    variant: u32,
-    spine: u64,
-    condition: Option[SpineGuard],
-) {
+// Record the marked child's position. Demand analysis runs once all
+// the functions referenced from the body have been parsed.
+pub fn describe_row(inout l.{lazy_rows}: L, owner: u32, variant: u32, spine: u64) {
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
             if row.owner == owner && row.variant == variant {
-                let _ = l.lazy_rows.try_set(i, LazyRow { spine, condition, ..row });
+                let _ = l.lazy_rows.try_set(i, LazyRow { spine, ..row });
             }
         }
     }
@@ -359,7 +362,7 @@ pub fn expand(inout l: L) {
     }
     for i in 0..l.lazy_enums.len() {
         if let Option::Some(item) = l.lazy_enums.try_get(i) {
-            if item.declared && has_spine(in l, item.name) && reuse_tails(inout l, item.name) {
+            if item.declared && has_spine(in l, item.name) && plan_spines(inout l, item.name) {
                 let _ = l.lazy_enums.try_set(i, LazyEnum { refills: true, ..item });
             }
         }
@@ -589,7 +592,7 @@ fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> b
     true
 }
 
-fn reuse_tails(inout l: L, owner: u32) -> bool {
+fn plan_spines(inout l: L, owner: u32) -> bool {
     let mut variants: u32 = 0;
     let mut used = false;
     for i in 0..l.ast.adts.len() {
@@ -601,13 +604,30 @@ fn reuse_tails(inout l: L, owner: u32) -> bool {
     }
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
-            if row.owner != owner || row.spine == NO_SPINE || row.condition.is_some() {
+            if row.owner != owner || row.spine == NO_SPINE {
                 continue;
             }
             let name = body_name(inout l, row.owner, row.variant);
             for j in 0..l.ast.fns.len() {
-                if fn_at(in l, n32(j)).name == name {
-                    used = reuse_tail(inout l, i, row, variants, n32(j)) || used;
+                let f = fn_at(in l, n32(j));
+                if f.name == name {
+                    let child = param_at(in l.ast, list_at(in l.ast, f.params, row.spine)).name;
+                    let (first, guard) = first_force(in l, f.body, f.params, child, row.spine);
+                    let condition = if first == NO_SPINE {
+                        scalar_demand(inout l, f.body, f.params, child)
+                    } else {
+                        guard
+                    };
+                    let spine = if condition.is_some() {
+                        row.spine
+                    } else {
+                        first
+                    };
+                    let planned = LazyRow { spine, condition, ..row };
+                    let _ = l.lazy_rows.try_set(i, planned);
+                    if spine != NO_SPINE && condition.is_none() {
+                        used = reuse_tail(inout l, i, planned, variants, n32(j)) || used;
+                    }
                     break;
                 }
             }
@@ -1207,24 +1227,64 @@ fn drive_call(
     mk(inout l, EX_CALL, at.start, take(inout at), callee, 0, args)
 }
 
-// The demand pass admits only bounded, total tests of scalar fields.
-// Give the driver its own expression nodes, spans and payload names.
+// The driver has its own expression nodes, spans and payload names.
+// Scalar locals and named helper functions keep their source names.
 fn guard_test(inout l: L, params: u32, id: u32, inout at.{start, end}: Spans) -> u32 {
     let node = expr_at(in l.ast, id);
     if node.kind == EX_NAME {
         let index = parameter_index(in l.ast, params, node.a);
-        let name = payload_name(inout l, index);
+        let name = if index == NO_SPINE {
+            node.a
+        } else {
+            payload_name(inout l, index)
+        };
         return read(inout l, name, inout at);
     }
+    if node.kind == EX_BLOCK {
+        let base = mark(in l);
+        for i in 0..list_len(in l.ast, node.a) {
+            let stmt = stmt_at(in l.ast, list_at(in l.ast, node.a, i));
+            let value = guard_test(inout l, params, stmt.value, inout at);
+            let new_stmt = if stmt.kind == STMT_LET {
+                let p = pat_at(in l.ast, stmt.pat);
+                let pat = mkp(inout l, p.kind, at.start, take(inout at), p.a, p.b, p.c);
+                let_stmt(inout l, pat, stmt.ty, value, stmt.mutable)
+            } else {
+                expr_stmt(inout l, value)
+            };
+            push(inout l, new_stmt);
+        }
+        let stmts = list_from(inout l, base);
+        let tail = guard_test(inout l, params, node.b, inout at);
+        return mk(inout l, EX_BLOCK, at.start, take(inout at), stmts, tail, none());
+    }
+    if node.kind == EX_CALL {
+        let callee = guard_test(inout l, params, node.a, inout at);
+        let base = mark(in l);
+        for i in 0..list_len(in l.ast, node.c) {
+            let arg = arg_at(in l.ast, list_at(in l.ast, node.c, i));
+            let expr = guard_test(inout l, params, arg.expr, inout at);
+            let fresh = l.ast.args.alloc(ArgNode { expr, ..arg });
+            push(inout l, fresh.raw());
+        }
+        let args = list_from(inout l, base);
+        return mk(inout l, EX_CALL, at.start, take(inout at), callee, node.b, args);
+    }
+    let head = if node.kind == EX_IF {
+        guard_test(inout l, params, node.a, inout at)
+    } else {
+        node.a
+    };
     let mut left = node.b;
     let mut right = node.c;
-    if node.kind == EX_BINARY || node.kind == EX_UNARY {
+    let pair = node.kind == EX_BINARY || node.kind == EX_ASSIGN || node.kind == EX_IF;
+    if pair || node.kind == EX_UNARY {
         left = guard_test(inout l, params, node.b, inout at);
     }
-    if node.kind == EX_BINARY {
+    if pair {
         right = guard_test(inout l, params, node.c, inout at);
     }
-    mk(inout l, node.kind, at.start, take(inout at), node.a, left, right)
+    mk(inout l, node.kind, at.start, take(inout at), head, left, right)
 }
 
 // Two arguments in declaration order, even when the second is marked.
