@@ -15,7 +15,8 @@ use @vesper/native-backend::x86_64::{BYTE_BITS, DWORD_BITS, QWORD_BITS, WORD_BIT
 use @vesper/place-ir-lower::ast::FnR;
 use @vesper/place-ir-lower::lower::L;
 use self::owned_box::box_payload;
-use self::region::{REGION_BOX_TYPE_ARGUMENTS, REGION_WATERMARK_TYPE_ARGUMENTS};
+use self::region::{REGION_BOX_TYPE_ARGUMENTS, REGION_WATERMARK_TYPE_ARGUMENTS, REGION_WORD_BYTES};
+use self::region_collections::SEQ_DESCRIPTOR_BYTES;
 use self::region_timeline::discardable_payload;
 use self::sequence_append::append_function;
 use self::sequence_drain::drain_function;
@@ -394,6 +395,14 @@ fn plain_owned_record(in low: L, ty: u32, adt: Adt) -> bool {
     for i in 0..w(variant.fc) {
         let declared = low.ctx.world.field(add(w(variant.fa), i)).ty;
         let field = low.ctx.types.node(instantiated_field_type(in low, ty, declared));
+        // A region owns its payload independently of the record. Only
+        // a sequence descriptor needs a home when the record is returned.
+        if field.kind == TyKind::Named
+            && field.n == REGION_BOX_TYPE_ARGUMENTS
+            && low.ctx.world.k.region_storage(field.name)
+        {
+            continue;
+        }
         if field.kind != TyKind::Named
             || field.n != 0
             || abi_width(primitive_kind(in low, field.name)) == 0
@@ -597,13 +606,17 @@ pub fn enum_field_cells(in low: L, ty: u32) -> u64 {
 }
 
 pub fn contains_string_layout(in low: L, ty: u32) -> bool {
-    let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
-    contains_string_field(in low, ty, MAX_PAYLOAD_NESTING, inout budget)
+    layout_contains(in low, ty, ScalarKind::LocalString)
 }
 
-fn contains_string_field(in low: L, ty: u32, depth: u64, inout budget: u64) -> bool {
+fn layout_contains(in low: L, ty: u32, wanted: u8) -> bool {
+    let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
+    contains_field_kind(in low, ty, wanted, MAX_PAYLOAD_NESTING, inout budget)
+}
+
+fn contains_field_kind(in low: L, ty: u32, wanted: u8, depth: u64, inout budget: u64) -> bool {
     let kind = scalar_kind(in low, ty);
-    if kind == ScalarKind::LocalString {
+    if kind == wanted {
         return true;
     }
     if kind != ScalarKind::Enum && kind != ScalarKind::Tuple && kind != ScalarKind::Struct {
@@ -621,16 +634,17 @@ fn contains_string_field(in low: L, ty: u32, depth: u64, inout budget: u64) -> b
             for j in 0..w(variant.fc) {
                 let field = low.ctx.world.field(add(w(variant.fa), j));
                 let child = instantiated_field_type(in low, ty, field.ty);
-                if contains_string_field(in low, child, next, inout budget) {
+                if contains_field_kind(in low, child, wanted, next, inout budget) {
                     return true;
                 }
             }
         }
     } else {
         for i in 0..product_count(in low, ty) {
-            if contains_string_field(
+            if contains_field_kind(
                 in low,
                 product_field_type(in low, ty, i),
+                wanted,
                 next,
                 inout budget,
             ) {
@@ -639,6 +653,51 @@ fn contains_string_field(in low: L, ty: u32, depth: u64, inout budget: u64) -> b
         }
     }
     false
+}
+
+// Return slots normally contain just the flattened product words. If
+// one word is a frame-local descriptor address, append the descriptor
+// itself and rebase the word to that copy. Each call needs a stable slot.
+pub fn sequence_result_bytes(in low: L, ty: u32) -> Option[u64] {
+    if !is_aggregate(scalar_kind(in low, ty))
+        || !layout_contains(in low, ty, ScalarKind::RegionSequence)
+    {
+        return Option::Some(0);
+    }
+    let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
+    result_bytes(in low, ty, MAX_PAYLOAD_NESTING, inout budget)
+}
+
+fn result_bytes(in low: L, ty: u32, depth: u64, inout budget: u64) -> Option[u64] {
+    if depth == 0 || budget == 0 {
+        return Option::None;
+    }
+    budget = budget -% 1;
+    let kind = scalar_kind(in low, ty);
+    if kind == ScalarKind::RegionSequence {
+        return Option::Some(add(REGION_WORD_BYTES, SEQ_DESCRIPTOR_BYTES));
+    }
+    if !is_aggregate(kind) {
+        return Option::Some(REGION_WORD_BYTES);
+    }
+    let count = product_count(in low, ty);
+    if kind == ScalarKind::Enum || is_wide(kind) {
+        // Raw tagged words do not identify the active owner's offset.
+        if kind == ScalarKind::Enum && layout_contains(in low, ty, ScalarKind::RegionSequence) {
+            return Option::None;
+        }
+        return Option::Some(count *% REGION_WORD_BYTES);
+    }
+    if count == 0 {
+        return Option::Some(REGION_WORD_BYTES);
+    }
+    let mut bytes: u64 = 0;
+    for i in 0..count {
+        let field = product_field_type(in low, ty, i);
+        let size = result_bytes(in low, field, depth -% 1, inout budget)?;
+        bytes = add(bytes, size);
+    }
+    Option::Some(bytes)
 }
 
 fn nested_field_cells(in low: L, ty: u32, depth: u64, inout budget: u64) -> u64 {

@@ -3,6 +3,7 @@ use @vesper-std/sugar::guard;
 use @vesper/check-data::names::{function_region_lookup, region_identity_lookup};
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/check-data::world::{region_label, region_source_name};
 use @vesper/native-backend::scalar::NO_VALUE;
 use @vesper/place-ir::{FnRow, InstRow, Op};
 use @vesper/place-ir-lower::ast::FnR;
@@ -141,33 +142,43 @@ fn brand_arg(in low: L, ty: u32) -> u32 {
 }
 
 pub fn box_brand(in low: L, ty: u32) -> u32 {
-    let brand = low.ctx.types.node(brand_arg(in low, ty));
-    if brand.kind != TyKind::Row || !region_only(in low, brand.r2) {
-        return 0;
-    }
-    let row = low.ctx.types.row(brand.r2);
-    low.ctx.types.effect_at(w(row.a)).label
+    region_label(in low.ctx.types, low.ctx.world.k, brand_arg(in low, ty))
 }
 
-// A declared signature can still carry a source region name, whereas the
-// corresponding function body uses its unique formal brand.
-fn formal_box_brand(in low: L, ty: u32, formal: u32, label: u32) -> bool {
-    let identity = box_brand(in low, ty);
-    if identity != 0 {
-        return identity == formal;
+// A region parameter of a user record uses the same substitution as
+// a built-in handle. The formal can still be a source name, or it can
+// already carry the function's unique brand.
+fn matching_brand(
+    in low: L,
+    actual: u32,
+    formal: u32,
+    in caller: RegionScope,
+    in requested: RegionScope,
+    opaque: bool,
+) -> bool {
+    let owner = region_label(in low.ctx.types, low.ctx.world.k, actual);
+    let identity = region_label(in low.ctx.types, low.ctx.world.k, formal);
+    let source = region_source_name(in low.ctx.types, formal);
+    if owner == 0 || (identity == 0 && source == 0) {
+        return false;
     }
-    let source = low.ctx.types.node(brand_arg(in low, ty));
-    if source.kind == TyKind::Named && source.n == 0 {
-        return n32(inc(w(source.name))) == label;
+    if opaque {
+        return true;
     }
-    if source.kind == TyKind::Row {
-        let row = low.ctx.types.row(source.r2);
-        return row.n == 0 && row.tail == label;
+    for i in 0..requested.loans.len() {
+        let binding = requested.loan(i);
+        if owner == caller.identity(binding.label)
+            && ((identity != 0 && identity == binding.brand)
+                || (source != 0 && source == binding.label))
+        {
+            return true;
+        }
     }
     false
 }
 
-// The actual branded boxes must belong to the frame passed to the callee.
+// Region arguments of handles and records must refer to the frames
+// passed to the callee, including when nested inside another product.
 fn branded_layout(
     in low: L,
     actual: u32,
@@ -182,6 +193,10 @@ fn branded_layout(
     }
     let left = low.ctx.types.node(actual);
     let right = low.ctx.types.node(formal);
+    if left.kind == TyKind::Row && region_only(in low, left.r2) {
+        return actual == formal
+            || matching_brand(in low, actual, formal, in caller, in requested, opaque);
+    }
     if left.kind != right.kind
         || left.name != right.name
         || left.n != right.n
@@ -193,22 +208,17 @@ fn branded_layout(
     let next = depth -% 1;
     let tiled = left.name == low.ctx.world.k.tiled_seq && left.n == REGION_BOX_TYPE_ARGUMENTS;
     if left.kind == TyKind::Named && (tiled || low.ctx.world.k.region_handle(left.name)) {
-        let owner = box_brand(in low, actual);
-        if !opaque {
-            let mut found = false;
-            for i in 0..requested.loans.len() {
-                let binding = requested.loan(i);
-                if owner != 0
-                    && owner == caller.identity(binding.label)
-                    && formal_box_brand(in low, formal, binding.brand, binding.label)
-                {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return false;
-            }
+        if !opaque
+            && !matching_brand(
+                in low,
+                brand_arg(in low, actual),
+                brand_arg(in low, formal),
+                in caller,
+                in requested,
+                false,
+            )
+        {
+            return false;
         }
         if tiled {
             return low.ctx.types.arg(actual, 0) == low.ctx.types.arg(formal, 0);

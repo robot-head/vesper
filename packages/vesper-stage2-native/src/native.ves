@@ -168,6 +168,7 @@ use self::abi::{
     product_count,
     product_field_type,
     scalar_kind,
+    sequence_result_bytes,
     struct_variant,
     sysv_shape,
 };
@@ -308,10 +309,12 @@ use self::lexical_exit::{
 };
 use self::literal_views::{LiteralViews, emit_payload, plan_literal_views};
 use self::memory::{
+    ProductStorage,
     enum_data_variant,
     load_product,
     product_cells,
     store_fields,
+    store_product_words,
     struct_member,
     supported_struct,
 };
@@ -637,8 +640,16 @@ impl Function {
         self.blocks.len() > 1 || self.forwards_call_result
     }
 
-    fn result_is_resident(in self, value: u64, resident: u64) -> bool {
-        resident != NO_VALUE && self.product_index(value) == resident
+    fn result_is_resident(in self, in low: L, value: u64, resident: u64) -> bool {
+        if resident == NO_VALUE || self.product_index(value) != resident {
+            return false;
+        }
+        // Forward only the shared scratch buffer. A product with its own
+        // descriptor slot passes the loaded fields like any other argument.
+        match self.products.try_get(resident) {
+            Option::Some(product) => sequence_result_bytes(in low, product.ty) == Option::Some(0),
+            Option::None => false,
+        }
     }
 
     pub fn store_cell(inout self, machine: u64, offset: u64, kind: u8) {
@@ -684,6 +695,24 @@ impl Function {
             0
         };
         add(self.result_home(), result_bytes)
+    }
+
+    // Ordinary products leave the scratch buffer once their fields
+    // have been loaded. Descriptor pointers keep their own slot live.
+    fn product_result_home(in self, in low: L, inst: InstRow) -> u64 {
+        let Option::Some(bytes) = sequence_result_bytes(in low, inst.ty) else {
+            return NO_VALUE;
+        };
+        if bytes == 0 {
+            return self.call_result_home();
+        }
+        let Option::Some(slot) = self.region.slot(inst) else {
+            return NO_VALUE;
+        };
+        if slot.bytes != bytes {
+            return NO_VALUE;
+        }
+        add(self.region_home, slot.offset)
     }
 
     fn call_argument_home(in self) -> u64 {
@@ -1562,6 +1591,11 @@ fn lower_local_store(
     }
     if inst.op == Op::Write {
         if member != NO_VALUE {
+            // A write through an outer record cannot install a pointer
+            // to a descriptor in the current frame.
+            if kind == ScalarKind::RegionSequence {
+                return false;
+            }
             let address = record_member_address(in low, f, name, member, kind, block, inout m);
             let rhs = m.read(add(m.arguments, source), block);
             if address == NO_VALUE || rhs == NO_VALUE {
@@ -1922,7 +1956,14 @@ fn lower_call(
         return NO_VALUE;
     }
     let mut arguments = CallArguments::new();
-    let buffer = m.call_result_home();
+    let buffer = if aggregate {
+        m.product_result_home(in low, inst)
+    } else {
+        NO_VALUE
+    };
+    if aggregate && buffer == NO_VALUE {
+        return NO_VALUE;
+    }
     let mut result_pointer = NO_VALUE;
     if result == ScalarKind::RegionSequence {
         if indirect || !ambient {
@@ -2119,12 +2160,14 @@ fn lower_call(
                 },
                 Option::None => return NO_VALUE,
             };
-            if m.result_is_resident(source, resident) {
+            if m.result_is_resident(in low, source, resident) {
                 // The callee snapshots its value parameters before writing a result.
-                if result_pointer == NO_VALUE {
-                    result_pointer = m.record(STACK_ADDRESS, HOME_SLOT, buffer, 0);
+                let scratch = m.call_result_home();
+                if buffer == scratch {
+                    result_pointer
+                } else {
+                    m.record(STACK_ADDRESS, HOME_SLOT, scratch, 0)
                 }
-                result_pointer
             } else {
                 let mut fields = take_vector[u64](inout m.work.words);
                 if !product_cells(in low, source, inout m, inout fields) {
@@ -2135,7 +2178,13 @@ fn lower_call(
                     return NO_VALUE;
                 }
                 let pointer = m.record(STACK_ADDRESS, HOME_SLOT, argument_buffer, 0);
-                if !store_fields(in fields, pointer, block, inout m) {
+                if !store_product_words(
+                    in fields,
+                    pointer,
+                    block,
+                    ProductStorage::Argument,
+                    inout m,
+                ) {
                     return NO_VALUE;
                 }
                 argument_buffer = end;
@@ -2652,7 +2701,7 @@ fn plan_call_arguments(in low: L, inst: InstRow, resident: u64, inout m: Functio
             continue;
         }
         let source = add(m.arguments, operand);
-        if m.result_is_resident(source, resident) {
+        if m.result_is_resident(in low, source, resident) {
             m.forwards_call_result = true;
             continue;
         }
@@ -4787,7 +4836,10 @@ pub fn emit_handler_call(
 ) -> u64 {
     let mut arguments = CallArguments::new();
     let destination = if is_aggregate(result) {
-        let offset = m.call_result_home();
+        let offset = m.product_result_home(in low, inst);
+        if offset == NO_VALUE {
+            return NO_VALUE;
+        }
         let address = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
         arguments.push(address, 0, inout m);
         address
@@ -4848,7 +4900,13 @@ pub fn emit_handler_call(
                     return NO_VALUE;
                 }
                 let address = m.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
-                if !store_fields(in fields, address, block, inout m) {
+                if !store_product_words(
+                    in fields,
+                    address,
+                    block,
+                    ProductStorage::Argument,
+                    inout m,
+                ) {
                     return NO_VALUE;
                 }
                 let result_value = address;
@@ -7284,7 +7342,12 @@ fn lower_function(
         || continuation_return != NO_VALUE
         || pure_arguments != 0
         || scoped_arguments != 0;
-    if result == ScalarKind::RegionSequence && (specialized_call || exported || scope.is_none()) {
+    let Option::Some(product_bytes) = sequence_result_bytes(in low, f.result) else {
+        return ChunkSeq::new[u8]();
+    };
+    if (result == ScalarKind::RegionSequence || product_bytes != 0)
+        && (specialized_call || exported || scope.is_none())
+    {
         return ChunkSeq::new[u8]();
     }
     if result == ScalarKind::TileSequence
@@ -7493,7 +7556,9 @@ fn lower_function(
             return ChunkSeq::new[u8]();
         }
         if (is_private_sequence(kind) && (exported || shared))
-            || (kind == ScalarKind::RegionSequence && exported)
+            || (exported
+                && (kind == ScalarKind::RegionSequence
+                    || sequence_result_bytes(in low, param.ty) != Option::Some(0)))
         {
             return ChunkSeq::new[u8]();
         }
