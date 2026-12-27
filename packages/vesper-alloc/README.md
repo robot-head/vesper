@@ -24,7 +24,17 @@ current length. Growth at the tip consumes just the additional bytes. Growth
 elsewhere charges a new buffer and retains the old range until reclamation.
 Use `try_reserve_exact` when the caller can handle exhaustion.
 
-Finish the scope of a live region sequence before taking a checkpoint.
+The call form `Region::scoped(24, |cap scratch| { … })` introduces the
+same lexical capability as `region scratch(24) { … }`. Its capacity is a
+literal byte count or a literal number of KiB, from 1 byte through 1 GiB.
+For example, the [log compaction test](../../tests/executable/region-table/src/main.ves)
+uses `256.kib()` for a table and its tiled rows. The result of the block
+must be independent of the capability.
+
+Consume or drop every sequence in a region before taking a checkpoint
+there. A move into a struct, an enum or another binding transfers
+ownership. A helper taking an `in` argument leaves the caller's sequence
+live. Use a nested region if the helper needs a temporary checkpoint.
 Rewind the newest outstanding mark first. Committing an older mark leaves
 younger marks valid. A handle uses both a slot and a serial, so reclaiming
 and reusing storage cannot revive a stale handle.
