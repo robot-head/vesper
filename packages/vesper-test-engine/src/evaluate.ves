@@ -14,9 +14,11 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/ast::lower::lower_source_tests;
+use @vesper/check-collect::has_generator;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
+use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::lent_adapters::lent_adapter_module;
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_subset};
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
@@ -25,10 +27,12 @@ use @vesper/check-lower-input::{
     checked_all_of,
     checked_complete_of,
     optimizer_types,
+    optimizer_types_lowered,
     post_checks_of,
     record_checked_effect_arguments,
     run_lower_input_package_of,
     run_lower_input_pass_two_of,
+    run_lowering_lowered_of,
     run_lowering_of,
     tensor_module_of,
 };
@@ -233,26 +237,45 @@ fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // The parse after the AST optimizer (`optimize::optimize`), or None when the
 // checker does not type the source in Vesper yet.
-fn optimized(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
-    let (typed, codes, inferred) = match optimizer_types(in text, sink ast) {
+fn optimized(in text: Str, sink ast: Ast, generators: bool) -> Option[(Ast, bool)] {
+    let checked = if generators {
+        optimizer_types_lowered(in text, sink ast)
+    } else {
+        optimizer_types(in text, sink ast)
+    };
+    let (typed, codes, inferred) = match checked {
         Option::Some(t) => (t.ast, t.codes, t.inferred),
         Option::None => return Option::None,
     };
     Option::Some(optimize_checked(sink typed, in codes, in inferred))
 }
 
+// `text` parsed without the items in `drop`, contracts and aliases removed,
+// with its generators written as frames and `next` bodies when `generators`,
+// as `vesper run` writes a single file's.
+fn run_parse(in text: Str, in drop: Slice[u64], generators: bool) -> Option[Ast] {
+    let parsed = plain_module(sink parse_without(in text, in drop, ITEM_NONE))?;
+    if !generators {
+        return Option::Some(parsed);
+    }
+    match lower_shells(in text, sink parsed) {
+        ShellLowering::Lowered(lowered) => Option::Some(lowered),
+        ShellLowering::Refused(_) => Option::None,
+    }
+}
+
 // The module `vesper run` lowers: the optimized parse when the optimizer
 // rewrote an expression, else the parse; a tensor module elaborated.
-fn lowered_module(in text: Str, in drop: Slice[u64]) -> Option[Ast] {
-    let parsed = plain_module(sink parse_without(in text, in drop, ITEM_NONE))?;
-    let (rewritten, changed) = match optimized(in text, sink parsed) {
+fn lowered_module(in text: Str, in drop: Slice[u64], generators: bool) -> Option[Ast] {
+    let parsed = run_parse(in text, in drop, generators)?;
+    let (rewritten, changed) = match optimized(in text, sink parsed, generators) {
         Option::Some(result) => result,
         Option::None => return Option::None,
     };
     let chosen = if changed {
         rewritten
     } else {
-        plain_module(sink parse_without(in text, in drop, ITEM_NONE))?
+        run_parse(in text, in drop, generators)?
     };
     match tensor_module_of(in chosen) {
         TensorModule::NotTensor => Option::Some(chosen),
@@ -322,16 +345,27 @@ pub fn lowered_program(in text: Str, in drop: Slice[u64]) -> Option[L] {
     if let Option::Some(objects) = executable_fn_module(in written, text.len()) {
         return lowered_program_of(in text, in objects.module);
     }
-    let parsed = lowered_module(in text, in drop)?;
-    lowered_program_of(in text, in parsed)
+    let generators = has_generator(in written);
+    let parsed = lowered_module(in text, in drop, generators)?;
+    program_of_module(in text, in parsed, generators)
 }
 
 // The lowered, optimized program of the module `parsed`, whose spans index
 // `text`.
 pub fn lowered_program_of(in text: Str, in parsed: Ast) -> Option[L] {
+    program_of_module(in text, in parsed, false)
+}
+
+// `lowered_program_of`, or of a module whose generators `run_parse` lowered
+// when `generators`.
+fn program_of_module(in text: Str, in parsed: Ast, generators: bool) -> Option[L] {
     // The lowering reads types without aliases or contracts, as for `vesper run`.
     let module = plain_module(sink ast_clone_in_heap(in parsed))?;
-    let run = run_lowering_of(in text, in module);
+    let run = if generators {
+        run_lowering_lowered_of(in text, in module)
+    } else {
+        run_lowering_of(in text, in module)
+    };
     lowered_from_words(in run.words, in run.calls, !mentions_dyn(in parsed))
 }
 

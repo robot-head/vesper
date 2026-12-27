@@ -210,6 +210,7 @@ const E0300_ARRAY_PLACE: Str = "E0300 array element write requires a mutable pla
 const E0300_ASSIGNMENT_PLACE: Str = "E0300 assignment requires a place";
 const E1540_HOLDS_FN: Str = "E1540 cannot write array elements that hold a function value";
 const MUTABLE_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: bind it with 'let', not 'let mut'";
+const SUNK_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: it cannot be passed by 'sink'";
 const E0403_ERASED_FIELD: Str = "E0403 this field would erase a handler's capability; a stored function takes the handlers around its call";
 // What a `break` or `continue` cannot leave (the loop checks'
 // `ControlFrame`): a closure or function body, a handled body or a
@@ -264,6 +265,8 @@ const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_allo
 const CEILING_ALLOCATION: Str = "E0700 heap growth in a package whose `capability_ceiling` omits `Alloc`; add \"Alloc\" to `capability_ceiling` in Loom.toml";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const ATOMIC_BOX_PRIVATE: Str = "E0822 an `AtomicBox` cell is private; use `take`, `swap`, `is_some` or `into_inner`";
+const SLICE_TYPE_ARGUMENT: Str = "E1520 Slice[T] is a second-class borrow and cannot be a type argument, which would store the view";
+const STR_TYPE_ARGUMENT: Str = "E1530 Str is a second-class borrow and cannot be a type argument, which would store the view";
 const CONST_DENORM_EFFECT: Str = "ConstDenorm";
 pub const ISA_EFFECT: Str = "Isa";
 // The label's field in `$latent:<origin>:<label>:<Eff>` (after two colons).
@@ -4465,32 +4468,82 @@ fn literal_fits(in ck: Ck, e: u32, target: u32) -> bool {
     }
 }
 
-// The unsuffixed integer literals of an array literal take the kind of its
-// first element that has one.
+// The unsuffixed integer literals of an array literal take the kind that the
+// same position, in the element or in a tuple inside it, has in the first
+// element that fixes one.
 fn share_element_kind(inout ck: Ck, ex: Ex, inout elem_types: ChunkSeq[u32]) {
-    let mut kind = NONE32;
+    let mut shape = NONE32;
     for i in 0..elem_types.len() {
         let ty = u32_at(in elem_types, i);
-        let node = ck.ctx.types.node(ty);
-        if node.kind == TyKind::Named && ck.ctx.world.k.is_integer(node.name) {
-            kind = ty;
-            break;
-        }
-    }
-    if kind == NONE32 {
-        return;
+        shape = if shape == NONE32 {
+            ty
+        } else {
+            fixed_kinds(inout ck, shape, ty)
+        };
     }
     for i in 0..elem_types.len() {
         let ty = u32_at(in elem_types, i);
-        if ck.ctx.types.kind(ty) != TyKind::Lit {
-            continue;
-        }
-        let element = ck.kid(add(w(ex.a), i));
-        let at = ck.ex(element);
-        expect_type(inout ck, kind, ty, at.start, at.end);
-        constrain_literals(inout ck, element, kind);
-        let set = elem_types.try_set(i, kind);
+        let shared = take_kinds(inout ck, ck.kid(add(w(ex.a), i)), ty, shape);
+        let set = elem_types.try_set(i, shared);
     }
+}
+
+// `ty` with each unsuffixed literal position that `other` gives an integer
+// kind.
+fn fixed_kinds(inout ck: Ck, ty: u32, other: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let from = ck.ctx.types.node(other);
+    if node.kind == TyKind::Lit
+        && from.kind == TyKind::Named
+        && ck.ctx.world.k.is_integer(from.name)
+    {
+        return other;
+    }
+    if node.kind != TyKind::Tuple || from.kind != TyKind::Tuple || node.n != from.n {
+        return ty;
+    }
+    let mut parts: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    for i in 0..w(node.n) {
+        let part = item(in ck.ctx.types, add(w(node.a), i));
+        let other_part = item(in ck.ctx.types, add(w(from.a), i));
+        parts.push(fixed_kinds(inout ck, part, other_part));
+    }
+    let joined = ck.ctx.types.tuple(in parts);
+    return_vector[u32](inout ck.work.ids, sink parts);
+    joined
+}
+
+// Gives the literals of the expression `element`, typed `ty`, the integer
+// kinds `shape` has at their positions, and answers the type that results.
+fn take_kinds(inout ck: Ck, element: u32, ty: u32, shape: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let goal = ck.ctx.types.node(shape);
+    let at = ck.ex(element);
+    if node.kind == TyKind::Lit
+        && goal.kind == TyKind::Named
+        && ck.ctx.world.k.is_integer(goal.name)
+    {
+        expect_type(inout ck, shape, ty, at.start, at.end);
+        constrain_literals(inout ck, element, shape);
+        return shape;
+    }
+    if at.kind != E_TUPLE
+        || node.kind != TyKind::Tuple
+        || goal.kind != TyKind::Tuple
+        || node.n != goal.n
+        || node.n != at.n
+    {
+        return ty;
+    }
+    let mut parts: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    for i in 0..w(node.n) {
+        let part = item(in ck.ctx.types, add(w(node.a), i));
+        let goal_part = item(in ck.ctx.types, add(w(goal.a), i));
+        parts.push(take_kinds(inout ck, ck.kid(add(w(at.a), i)), part, goal_part));
+    }
+    let taken = ck.ctx.types.tuple(in parts);
+    return_vector[u32](inout ck.work.ids, sink parts);
+    taken
 }
 
 fn generic_names(in ck: Ck, adt: Adt) -> ChunkSeq[u32] {
@@ -10648,6 +10701,10 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         // spelling is special) no longer applies.
         return value_call(inout ck, ex, expected);
     }
+    if callee.kind == E_INDEX && callee.y == 0 {
+        // A function value held in a tuple, array or sequence: `fs[i]()`.
+        return value_call(inout ck, ex, expected);
+    }
     if callee.kind == E_NAME && lookup(in ck, callee.x) == NONE32 && is_box_new(in ck, ex) {
         if ex.n == 1 && ex.m <= 1 && is_qualified(in ck, callee.x, BOX_NEW) {
             check_realtime_allocation(inout ck, ex);
@@ -11728,6 +11785,7 @@ fn apply_specialized(
     if ck.skip {
         return hole;
     }
+    refuse_view_generics(inout ck, sig, ex, in generics, in vars);
     set_request(inout ck, ex);
     // Record call edges so allocation propagation runs once after inference
     // converges instead of re-checking every function per hop. A callee whose
@@ -11800,6 +11858,140 @@ fn apply_specialized(
     return_vector[u32](inout ck.work.ids, sink to);
     return_vector[u32](inout ck.work.ids, sink args);
     checked_result
+}
+
+// A call of `sig` whose type parameter is bound to a view. The signature the
+// binding makes must still keep views second class: the parameter may type a
+// whole `in` parameter, and nothing that stores or returns it.
+fn refuse_view_generics(
+    inout ck: Ck,
+    sig: FnSig,
+    ex: Ex,
+    in generics: ChunkSeq[u32],
+    in vars: Vars,
+) {
+    for i in 0..generics.len() {
+        let name = u32_at(in generics, i);
+        let bound = vars.get(name);
+        if bound == NONE32 || ck.gen(add(w(sig.generic_start), i)).row {
+            continue;
+        }
+        let view = held_view(in ck, bound);
+        if view != NONE32 && keeps_parameter(in ck, sig, name, type_argument_view(in ck, bound)) {
+            view_argument_error(inout ck, view, ex.start, ex.end);
+            return;
+        }
+    }
+}
+
+// Whether `sig` stores, returns or raises its type parameter `name`. `nested`
+// is the view its binding holds as a type argument, which no parameter allows.
+fn keeps_parameter(in ck: Ck, sig: FnSig, name: u32, nested: u32) -> bool {
+    for i in 0..w(sig.param_count) {
+        let param = ck.param(add(w(sig.param_start), i));
+        let node = ck.ctx.types.node(param.ty);
+        let whole = node.kind == TyKind::Named && node.name == name && node.n == 0;
+        if whole && param.pass == P_IN && nested == NONE32 {
+            continue;
+        }
+        if holds_parameter(in ck, param.ty, name) {
+            return true;
+        }
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        for j in 0..w(inst.arg_count) {
+            if holds_parameter(in ck, u32_at(in ck.inst_args, add(w(inst.arg_start), j)), name) {
+                return true;
+            }
+        }
+    }
+    holds_parameter(in ck, sig.result, name)
+}
+
+// Whether a value of `ty` holds a value of the type parameter `name`. A
+// function type holds what its result does, not what it takes.
+fn holds_parameter(in ck: Ck, ty: u32, name: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named && node.name == name && node.n == 0 {
+        return true;
+    }
+    if node.kind == TyKind::Fn {
+        return holds_parameter(in ck, node.r, name);
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if holds_parameter(in ck, item(in ck.ctx.types, add(w(node.a), i)), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The `Slice` or `Str` view that `ty` is, or holds as a type argument, or
+// NONE32.
+fn held_view(in ck: Ck, ty: u32) -> u32 {
+    if is_slice(in ck, ty) || is_str(in ck, ty) {
+        return ty;
+    }
+    type_argument_view(in ck, ty)
+}
+
+// The view that a type argument or a component of `ty` holds, or NONE32. A
+// value of such a type stores the view. A function type's parameters are not
+// stored values, so it holds none.
+fn type_argument_view(in ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            let view = held_view(in ck, item(in ck.ctx.types, add(w(node.a), i)));
+            if view != NONE32 {
+                return view;
+            }
+        }
+    }
+    NONE32
+}
+
+fn view_argument_error(inout ck: Ck, view: u32, start: u64, end: u64) {
+    if is_slice(in ck, view) {
+        error(inout ck, SLICE_TYPE_ARGUMENT, start, end);
+    } else {
+        error(inout ck, STR_TYPE_ARGUMENT, start, end);
+    }
+}
+
+// A view is never stored: no value of the body may hold one as a type
+// argument (`ChunkSeq[Slice[u64]]`, `Some(s.as_str())`). Each is reported at
+// the innermost expression that has such a type. A name that reads a local
+// is skipped, as the local's value is reported. An array of string literals
+// (`for s in ["a", "b"]`) holds static bytes, which nothing frees.
+fn refuse_stored_views(inout ck: Ck, first: u32, body: u32) {
+    // The span last reported. Children come before their parent, so a parent
+    // of a reported expression finds it here.
+    let mut last_start = NONE64;
+    let mut last_end = NONE64;
+    for e in w(first)..inc(w(body)) {
+        let ty = u32_at(in ck.ex_types, e);
+        if ty == NONE32 || ex_site(in ck, n32(e)) != NONE64 {
+            continue;
+        }
+        let view = type_argument_view(in ck, ty);
+        if view == NONE32 {
+            continue;
+        }
+        let ex = ck.ex(n32(e));
+        if ex.kind == E_TUPLE && ex.n > 0 && static_text_items(in ck, ex) {
+            continue;
+        }
+        if ex.start <= last_start && last_end <= ex.end {
+            continue;
+        }
+        last_start = ex.start;
+        last_end = ex.end;
+        view_argument_error(inout ck, view, ex.start, ex.end);
+    }
 }
 
 // Whether `ty` holds a capability row type (a region argument).
@@ -11982,10 +12174,19 @@ fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
     }
     let nested = !ck.frames.is_empty() || handler_observing(in ck);
     let start = n32(ck.inst_args.len());
+    // A handler owns what its clauses are given, so an effect's type argument
+    // stores a view too (`Fail[Str]`).
+    let mut stored = NONE32;
     for i in 0..w(sig.generic_count) {
         let generic = ck.gen(add(w(sig.generic_start), i));
         let bound = vars.get(generic.name);
+        if stored == NONE32 && bound != NONE32 {
+            stored = held_view(in ck, bound);
+        }
         ck.inst_args.push(if bound == NONE32 { hole } else { bound });
+    }
+    if stored != NONE32 {
+        view_argument_error(inout ck, stored, ex.start, ex.end);
     }
     let request = Inst {
         name: sig.effect,
@@ -12451,9 +12652,13 @@ fn apply_args_loaned(
         if (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_INDEX {
             ck.lent_element = arg_ex.start;
         }
-        // Only an explicit borrow is a place position of the rewrite
-        // (`element_paths::children`): an implicit argument reads the field.
-        if arg.explicit && (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_FIELD {
+        // Only a method's receiver or an explicit borrow is a place position of
+        // the rewrite (`element_paths::children`): an implicit argument reads
+        // the field.
+        if (arg.explicit || (receiver != NONE32 && i == 0))
+            && (param.pass == P_IN || param.pass == P_INOUT)
+            && arg_ex.kind == E_FIELD
+        {
             ck.lent_field = arg_ex.start;
         }
         // A packed `Option` going in as a plain one is typed on its own: the parameter's
@@ -12510,6 +12715,10 @@ fn apply_args_loaned(
         } else {
             checked_arg
         };
+        // A generic `sink x: T` would take the view as its `T` and could keep it.
+        if param.pass == P_SINK && is_slice(in ck, checked) {
+            error(inout ck, SUNK_SLICE_VIEW, arg_ex.start, arg_ex.end);
+        }
         if !arg.explicit && param.pass != P_IN && !lent_value && (receiver == NONE32 || i != 0) {
             note_marker(
                 inout ck,
@@ -13049,6 +13258,10 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         put_u64(inout ck.r#out, end);
         ck.r#out.push(10);
         return;
+    }
+    // A body with an error is refused already, and its types may be guesses.
+    if ck.errors == 0 {
+        refuse_stored_views(inout ck, first, body);
     }
     ck.checked_functions.push(CheckedFunction { start, end, signature: sig_index, body });
     ck.checked_spans.push(start);
