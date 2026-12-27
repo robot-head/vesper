@@ -11,10 +11,11 @@ use @vesper/ast::{
     type_name,
 };
 use @vesper/check-collect::name_text;
+use @vesper/check-collect::signature::enclosing_impl;
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
 use self::gate_diagnostic::GateReason;
-use self::index_binders::{generic_name, index_type};
+use self::index_binders::{CallBinders, generic_name, index_type};
 use self::index_terms::valid_index;
 use self::modal_flow::visit;
 use self::modal_graph::{facts, nominal};
@@ -69,24 +70,26 @@ pub fn bound_fn(in a: Ast, id: u32) -> FnNode {
     f
 }
 
-// Function `id` as a call sees it. A method without its own parameters is
-// generic in its `impl`'s, under that `impl`'s bounds. Its own body reads
-// them as concrete, which `bound_fn` keeps.
-pub fn callee_fn(in a: Ast, id: u32) -> FnNode {
-    let mut f = bound_fn(in a, id);
-    if id == none() || list_len(in a, f.generics) != 0 {
-        return f;
+// A method without its own parameters adopts the impl's list. Otherwise
+// retain the prefix for indexing the call's explicit arguments.
+pub fn callee_fn(in a: Ast, id: u32) -> (FnNode, u32, bool) {
+    let mut f = fn_node(in a, id);
+    if id == none() {
+        return (f, none(), false);
     }
-    let (ty, generics) = enclosing_impl(in a, id);
-    if ty == none() || list_len(in a, generics) == 0 {
-        return f;
+    let (outer, ty) = enclosing_impl(in a, id);
+    if ty == none() || (list_len(in a, f.generics) == 0 && list_len(in a, outer) == 0) {
+        return (f, none(), false);
     }
-    f.generics = generics;
     let owner = type_name(in a, ty);
     if owner != none() {
         f.name = method_symbol(in a, owner, f.name);
     }
-    f
+    if list_len(in a, f.generics) == 0 {
+        f.generics = outer;
+        return (f, none(), true);
+    }
+    (f, outer, false)
 }
 
 // The symbol `Type::method`, or `method` where nothing is recorded under it.
@@ -113,7 +116,7 @@ pub fn is_self_name(in a: Ast, name: u32) -> bool {
 // `name`: the receiver is an instance of the `impl`'s type, so it meets the
 // bound of every parameter that type names, as an argument of that type would.
 pub fn receiver_bounds(in a: Ast, in g: ChunkSeq[u64], id: u32, name: u32) -> u64 {
-    let (ty, generics) = enclosing_impl(in a, id);
+    let (generics, ty) = enclosing_impl(in a, id);
     let mut need: u64 = 0;
     if ty == none() {
         return need;
@@ -163,33 +166,14 @@ fn associated(in a: Ast, name: u32) -> u32 {
     method(in a, owner, short)
 }
 
-// The type and parameters of the `impl` that declares function `id`.
-fn enclosing_impl(in a: Ast, id: u32) -> (u32, u32) {
-    for i in 0..a.impls.len() {
-        if let Option::Some(item) = a.impls.at(i) {
-            for j in 0..list_len(in a, item.methods) {
-                if list_at(in a, item.methods, j) == id {
-                    return (item.ty, item.generics);
-                }
-            }
-        }
-    }
-    (none(), 0)
-}
-
-// The type named by the `impl` that declares function `id`: an untyped
-// `self` receiver is an instance of it.
+// An untyped self receiver is an instance of the enclosing impl's type.
 fn impl_owner(in a: Ast, id: u32) -> u32 {
-    for i in 0..a.impls.len() {
-        if let Option::Some(item) = a.impls.at(i) {
-            for j in 0..list_len(in a, item.methods) {
-                if list_at(in a, item.methods, j) == id {
-                    return type_name(in a, item.ty);
-                }
-            }
-        }
+    let (_, ty) = enclosing_impl(in a, id);
+    if ty == none() {
+        none()
+    } else {
+        type_name(in a, ty)
     }
-    none()
 }
 
 // The type of a receiver rooted at an untyped `self`, following its fields.
@@ -246,27 +230,37 @@ pub fn resolve(
     (id, receiver, indirect)
 }
 
-pub fn check_arguments(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, f: FnNode) {
+pub fn check_arguments(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    e: ExprNode,
+    owner: u32,
+    binders: CallBinders,
+) {
     let caller = bound_fn(in a, s.owner);
-    for i in 0..list_len(in a, f.generics) {
-        let param = generic_name(in a, f.generics, i);
-        let index = index_type(in a, f.name, param);
-        let t = list_at(in a, e.b, i);
+    let supplied = list_len(in a, e.b);
+    for i in 0..binders.len(in a) {
+        let param = binders.name(in a, i);
+        let index = index_type(in a, owner, param);
+        let t = if i < supplied {
+            list_at(in a, e.b, i)
+        } else {
+            none()
+        };
         if index != none() {
             let bound_name = type_name(in a, t);
             let local = match s.locals.try_get(find_local(in s, bound_name)) {
                 Option::Some(l) => l.ghost && l.value.name == type_name(in a, index),
                 Option::None => false,
             };
-            if i >= list_len(in a, e.b)
-                || (!local && !valid_index(in a, caller, t, type_name(in a, index)))
-            {
+            if i >= supplied || (!local && !valid_index(in a, caller, t, type_name(in a, index))) {
                 fail(inout s, GateReason::GhostIndex, e);
             }
-        } else if i < list_len(in a, e.b)
+        } else if i < supplied
             && conflict(
                 facts(in a, in g, t) | abstract_bits(in a, caller, t),
-                bound(in a, f.name, param),
+                bound(in a, owner, param),
             )
         {
             fail(inout s, GateReason::ModeMismatch, e);

@@ -54,6 +54,13 @@ For example, a caller of `as_option[T, U = T](in x: T) -> Option[U]` can
 supply only `T`. The generated caller binds the result in a local before
 returning it, so the return type cannot infer `U` in place of the default.
 
+A method's parameters follow those of its enclosing `impl`. In
+`impl [T] Holder[T]`, the method `pick[U = T, r: eff = [Fail[U]]]`
+exports three parameters. The default for `U` refers to position zero
+and the default row refers to position one. Renaming either type
+parameter keeps these references. Requiring portability for `U`
+constrains the method argument even if `T` is already portable.
+
 The exporter expands aliases in defaults. Given `type Maybe[A] = Option[A];`,
 `U = Maybe[T]` and `U = Option[T]` give the same default. Changing the
 default to `U = T` removes one layer of `Option` from the result of

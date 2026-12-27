@@ -46,14 +46,14 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::{fold_integer_suffix_kind, integer_fold_bounds, lower_source};
 use @vesper/ast::resource_grades::{PublishedGrade, published_grade};
-use @vesper/check-collect::{exported_fn_name, name_is, name_text};
+use @vesper/check-collect::{exported_fn, name_is, name_text};
 use @vesper/check-collect::signature::{SIGNATURE_NAME_QUOTE, put_default};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-diagnostics::gate_diagnostic::GateDiagnostic;
 use @vesper/check-diagnostics::modal_graph::{facts, graph_of, nominal};
 use @vesper/check-diagnostics::modal_transfer::generic_restrictions;
-use @vesper/check-diagnostics::modal_types::{abstract_bits, modal_bits};
-use @vesper/check-diagnostics::modes_4axis::{annotation, base_type, bound, has_mode_spec};
+use @vesper/check-diagnostics::modal_types::{binder_bits, modal_bits};
+use @vesper/check-diagnostics::modes_4axis::{annotation, base_type, bound, has_mode_spec, symbol};
 use @vesper/check-diagnostics::source_contracts::{after, base, before};
 use @vesper/check-diagnostics::source_proof::resolve;
 use @vesper/check-tensor-types::wire_layouts;
@@ -258,6 +258,7 @@ fn binders(
     inout h.{bounds, defaults, explicit_modes, valid}: Header,
     in a: Ast,
     owner: u32,
+    outer: u32,
     generics: u32,
 ) {
     for index in 0..list_len(in a, generics) {
@@ -272,7 +273,7 @@ fn binders(
                 }
             );
             let mut identity = ChunkSeq::new[u8]();
-            if !put_default(inout identity, in a, generics, index) {
+            if !put_default(inout identity, in a, outer, generics, index) {
                 h.valid = false;
             }
             h.defaults.push(sink identity);
@@ -969,13 +970,18 @@ fn verified(
 
 fn function_header(
     in a: Ast,
+    index: u32,
     f: FnNode,
     in graph: ChunkSeq[u64],
     in original: Slice[u8],
     in checked: Slice[u8],
 ) -> Header {
     let mut h = empty_header();
-    binders(inout h, in a, f.name, f.generics);
+    let (name, outer) = exported_fn(in a, index);
+    let owner = symbol(in a, in name.as_str());
+    h.name = name;
+    binders(inout h, in a, owner, none(), outer);
+    binders(inout h, in a, owner, outer, f.generics);
     let result = if name_is(in a, type_name(in a, f.result), in ENSURES_TYPE_NAME) {
         let args = type_at(in a, f.result).b;
         let test = type_at(in a, list_at(in a, args, 1));
@@ -995,7 +1001,8 @@ fn function_header(
     };
     // A generic occurrence implies its declared bound. Only additional
     // restrictions need a separate entry in a written signature.
-    let implied = abstract_bits(in a, f, result);
+    let implied = binder_bits(in a, owner, outer, result)
+        | binder_bits(in a, owner, f.generics, result);
     let mut mask = implied;
     if !graph.is_empty() {
         mask = mask | facts(in a, in graph, result);
@@ -1104,7 +1111,7 @@ pub fn headers(
         if !graph.is_empty() {
             h.axes = restrictions(nominal(in a, in graph, adt.name));
         }
-        binders(inout h, in a, adt.name, adt.generics);
+        binders(inout h, in a, adt.name, none(), adt.generics);
         if relevant(in h) {
             h.name = name_text(in a, adt.name);
             result.push(sink h);
@@ -1113,7 +1120,7 @@ pub fn headers(
     for effect in a.effect_decls.items.as_slice() {
         let mut h = empty_header();
         h.kind = E_EFFECT;
-        binders(inout h, in a, effect.name, effect.generics);
+        binders(inout h, in a, effect.name, none(), effect.generics);
         if relevant(in h) {
             h.name = name_text(in a, effect.name);
             result.push(sink h);
@@ -1126,7 +1133,7 @@ pub fn headers(
         if f.body == none() {
             continue;
         }
-        let mut h = function_header(in a, f, in graph, in original, in checked);
+        let mut h = function_header(in a, wrapping_u32(i), f, in graph, in original, in checked);
         // Surface elaboration keeps function indices but can wrap an
         // unsigned parameter in a subset. Meter it as the checker does,
         // before the rewrite of a where clause changes its type.
@@ -1134,7 +1141,6 @@ pub fn headers(
             h.grades = graded_row(in written, source);
         }
         if relevant(in h) {
-            h.name = exported_fn_name(in a, wrapping_u32(i));
             result.push(sink h);
         }
     }
