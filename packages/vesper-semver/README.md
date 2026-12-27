@@ -81,6 +81,11 @@ diagnostic. Example generation is bounded and has no effect on the
 classification. A contract can weaken even if the two bodies behave
 identically on the example.
 
+For a short export path such as `api::f`, the example imports `f` from
+a sibling module with `use self::api::f;`. A package path such as
+`@test/lib::fn::f` gives `use @test/lib::f;`. A standalone file export
+includes the prelude and the example calls `f` in the same file.
+
 Use `vesper semver old.ves new.ves --caller client.ves --json` for a
 compiler-checked example. An `SV-Caller` issue needs a successful baseline
 and a candidate diagnostic in the unchanged caller. For package roots

@@ -7,6 +7,7 @@
 // tool's text and `serde_json::to_string_pretty` forms. It was the core of
 // the `vesper-semver` executable (#6800).
 use self::reader::{error_text as reader_error_text, new_reader};
+use @vesper/semver::Q;
 use @vesper/semver::util::Class as Change;
 use self::stream::decode_interface;
 
@@ -58,20 +59,74 @@ test {
         text
     }
 
-    fn classified(in old: String, in new: String, expected: u64) -> bool {
+    fn comparison(in old: Str, in new: Str) -> Option[Q] {
         let mut buffer = ChunkSeq::new[u8]();
         let mut e = new_enc();
         if !read_interface(in old.as_bytes(), inout e, inout buffer) {
-            return false;
+            return Option::None;
         }
         let left = e.result;
         if !read_interface(in new.as_bytes(), inout e, inout buffer) {
-            return false;
+            return Option::None;
         }
         let right = e.result;
         let words = finish(inout e, left, right, inout buffer);
-        let report = @vesper/semver::compare(in words.as_slice(), in buffer.as_slice());
+        Option::Some(@vesper/semver::compare(in words.as_slice(), in buffer.as_slice()))
+    }
+
+    fn classified(in old: String, in new: String, expected: u64) -> bool {
+        let Option::Some(report) = comparison(in old.as_str(), in new.as_str()) else {
+            return false;
+        };
         report.class == expected
+    }
+
+    fn removed_type(in path: Str, in expected: Str) -> bool {
+        let mut old = String::new();
+        old.push_str(in "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"");
+        old.push_str(in path);
+        old.push_str(
+            in "\":{\"declaration\":\"struct\",\"fields\":{\"visibility\":\"closed\"},\"generics\":[],\"mode\":\"copy\"}},\"external_types\":{}}"
+        );
+        let new = "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{}}";
+        first_example(in old.as_str(), in new, in expected)
+    }
+
+    fn first_example(in old: Str, in new: Str, in expected: Str) -> bool {
+        let Option::Some(report) = comparison(in old, in new) else {
+            return false;
+        };
+        let Option::Some(example) = report.examples.try_get(0) else {
+            return false;
+        };
+        report.class == Change::Major && example.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_short_paths_keep_the_module_and_reject_invalid_identifiers() -> bool {
+        let sibling = "use self::api::S;\n// [SV-Export] public declaration removed\nfn semver_witness(sink item: S) -> S {\n    item\n}";
+        let package = "use @test/lib::S;\n// [SV-Export] public declaration removed\nfn semver_witness(sink item: S) -> S {\n    item\n}";
+        removed_type(in "api::S", in sibling)
+            && removed_type(in "api::type::S", in sibling)
+            && removed_type(in "@test/lib::S", in package)
+            && removed_type(in "@test/lib::type::S", in package)
+            && removed_type(in "api;bad::S", in "")
+            && removed_type(in "api::S;bad", in "")
+    }
+
+    fn test_external_type_witness_uses_old_arity_and_permissions() -> bool {
+        let old = "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{\"ext::T\":{\"arity\":1,\"mode\":\"affine\"}}}";
+        let linear = "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{\"ext::T\":{\"arity\":1,\"mode\":\"linear\"}}}";
+        let binary = "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{},\"external_types\":{\"ext::T\":{\"arity\":2,\"mode\":\"affine\"}}}";
+        first_example(
+            in old,
+            in linear,
+            in "use self::ext::T;\n// [SV-Nominal] referenced external type contract became stricter\nfn semver_witness(sink item: T[u64]) {\n    let _ = item;\n}",
+        )
+            && first_example(
+                in old,
+                in binary,
+                in "use self::ext::T;\n// [SV-Nominal] referenced external type contract became stricter\nfn semver_witness(sink item: T[u64]) -> T[u64] {\n    item\n}",
+            )
     }
 
     // Shape has a named payload. Its signature binds the nominal type used by Box.

@@ -42,6 +42,7 @@ use self::check::{
     export_count,
     export_decl,
     export_name,
+    external_contract,
     find_export,
     fn_effects,
     fn_generics,
@@ -195,7 +196,8 @@ fn has_name(in names: Slice[u64], id: u64) -> bool {
     false
 }
 
-// Paths are package::kind::module::item. File exports include the prelude
+// The compiler writes package::kind::module::item. A short module::item
+// path names an item in a sibling module. File exports include the prelude
 // and share a module with the caller. Package callers import each used item.
 fn name(
     inout s.{code, imports, module, names}: Source,
@@ -218,7 +220,11 @@ fn name(
         return true;
     }
     let second = separator(in text, first +% SCOPE_SEPARATOR);
-    let start = second +% SCOPE_SEPARATOR;
+    let start = if second == len {
+        first +% SCOPE_SEPARATOR
+    } else {
+        second +% SCOPE_SEPARATOR
+    };
     if start >= len {
         return false;
     }
@@ -237,15 +243,20 @@ fn name(
         }
     }
     if s.module
-        && !text[first +% SCOPE_SEPARATOR..second].eq(in IMPL_KIND.as_bytes())
+        && (second == len || !text[first +% SCOPE_SEPARATOR..second].eq(in IMPL_KIND.as_bytes()))
         && !text[0..first].eq(in BUILTIN.as_bytes())
         && !has_name(in s.names.as_slice(), id)
     {
-        if !namespace(in text[0..first]) {
+        let local = identifier(in text[0..first]);
+        if !local && !namespace(in text[0..first]) {
             return false;
         }
         s.names.push(id);
-        put(inout s.imports, in "use ");
+        if local {
+            put(inout s.imports, in "use self::");
+        } else {
+            put(inout s.imports, in "use ");
+        }
         s.imports.extend(in text[0..first]);
         put(inout s.imports, in "::");
         s.imports.extend(in text[start..len]);
@@ -1092,7 +1103,7 @@ fn instance(
     in w: ChunkSeq[u64],
     in t: Slice[u8],
     id: u64,
-    gen: u64,
+    generics: Option[u64],
     count: u64,
     explicit: bool,
 ) -> bool {
@@ -1112,16 +1123,18 @@ fn instance(
         if branded || k != 0 {
             put(inout s.code, in COMMA);
         }
-        if gen_kind(in w, gen, k) != GenKind::Type {
-            return false;
-        }
-        if explicit {
-            if let Option::Some(symbol) = default_type(in w, gen, k) {
-                let off = str_off(in w, symbol);
-                if !default_name(inout s.code, in t[off..off +% str_len(in w, symbol)]) {
-                    return false;
+        if let Option::Some(gen) = generics {
+            if gen_kind(in w, gen, k) != GenKind::Type {
+                return false;
+            }
+            if explicit {
+                if let Option::Some(symbol) = default_type(in w, gen, k) {
+                    let off = str_off(in w, symbol);
+                    if !default_name(inout s.code, in t[off..off +% str_len(in w, symbol)]) {
+                        return false;
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         put(inout s.code, in "u64");
@@ -1130,24 +1143,46 @@ fn instance(
     true
 }
 
-fn nominal(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], id: u64, a: u64, b: u64) -> bool {
-    let ga = at(in w, a, Decl::Generics);
-    let gb = at(in w, b, Decl::Generics);
-    let count = gen_count(in w, ga);
+copy enum NominalChange {
+    Declared(u64, u64),
+    External(u64, u64, u64),
+}
+
+fn nominal(
+    inout s: Source,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    id: u64,
+    change: NominalChange,
+) -> bool {
+    let (generics, count, before, after) = match change {
+        NominalChange::Declared(a, b) => {
+            let ga = at(in w, a, Decl::Generics);
+            (
+                Option::Some(ga),
+                gen_count(in w, ga),
+                at(in w, a, Decl::Mode),
+                at(in w, b, Decl::Mode),
+            )
+        },
+        NominalChange::External(arity, prior, next) => (Option::None, arity, prior, next),
+    };
     if count > TYPE_BOUND {
         return false;
     }
     let mut omitted = count;
-    for i in 0..count {
-        if let Option::Some(symbol) = default_type(in w, ga, i) {
-            if i >= gen_count(in w, gb) || default_type(in w, gb, i) != Option::Some(symbol) {
-                omitted = i;
-                break;
+    if let NominalChange::Declared(a, b) = change {
+        let ga = at(in w, a, Decl::Generics);
+        let gb = at(in w, b, Decl::Generics);
+        for i in 0..count {
+            if let Option::Some(symbol) = default_type(in w, ga, i) {
+                if i >= gen_count(in w, gb) || default_type(in w, gb, i) != Option::Some(symbol) {
+                    omitted = i;
+                    break;
+                }
             }
         }
     }
-    let before = at(in w, a, Decl::Mode);
-    let after = at(in w, b, Decl::Mode);
     let consume = before % PINNED == Mode::Affine && after % PINNED == Mode::Linear;
     let duplicate = before % PINNED == Mode::Copy && after % PINNED != Mode::Copy;
     let check_mode = !duplicate
@@ -1156,7 +1191,7 @@ fn nominal(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], id: u64, a: u6
         && require_mode(inout s.code, before, after);
     put(inout s.code, in PROBE);
     put(inout s.code, in "(sink item: ");
-    if !instance(inout s, in w, in t, id, ga, omitted, false) {
+    if !instance(inout s, in w, in t, id, generics, omitted, false) {
         return false;
     }
     if consume {
@@ -1167,12 +1202,12 @@ fn nominal(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], id: u64, a: u6
     if duplicate {
         s.code.push(b'(');
     }
-    if !instance(inout s, in w, in t, id, ga, count, omitted != count) {
+    if !instance(inout s, in w, in t, id, generics, count, omitted != count) {
         return false;
     }
     if duplicate {
         put(inout s.code, in COMMA);
-        if !instance(inout s, in w, in t, id, ga, count, false) {
+        if !instance(inout s, in w, in t, id, generics, count, false) {
             return false;
         }
         put(inout s.code, in ") {\n    let first = item;\n    (first, item)\n}");
@@ -1182,6 +1217,10 @@ fn nominal(inout s: Source, in w: ChunkSeq[u64], in t: Slice[u8], id: u64, a: u6
     if check_mode {
         put(inout s.code, in "    semver_require(in item);\n");
     }
+    let NominalChange::Declared(a, b) = change else {
+        put(inout s.code, in "    item\n}");
+        return true;
+    };
     if a != b && at(in w, a, Decl::Tag) == DeclTag::Struct && omitted == count && !check_mode {
         let fields = at(in w, a, Decl::Fields);
         let n = at(in w, fields, FieldList::Count);
@@ -1532,6 +1571,24 @@ fn render(
     let Option::Some(root) = export_id(in q, offset) else {
         return false;
     };
+    // Both labels are fixed checker strings. Never paste interface text
+    // into a comment or use unchecked names as source.
+    let rule = found_word(in q, offset +% Found::Rule);
+    let start = found_word(in q, offset +% Found::Message);
+    let end = start +% found_word(in q, offset +% Found::MessageLength);
+    put(inout s.code, in "// [");
+    s.code.extend(in q.pool[rule..rule +% found_word(in q, offset +% Found::RuleLength)]);
+    put(inout s.code, in "] ");
+    s.code.extend(in q.pool[start..end]);
+    s.code.push(b'\n');
+    if let Option::Some(prior) = external_contract(in w, old, root) {
+        let Option::Some(candidate) = external_contract(in w, new, root) else {
+            return false;
+        };
+        let (arity, before) = prior;
+        let (_, after) = candidate;
+        return nominal(inout s, in w, in t, root, NominalChange::External(arity, before, after));
+    }
     let Option::Some(id) = client_item(in w, in t, old, root) else {
         return false;
     };
@@ -1545,16 +1602,6 @@ fn render(
     } else {
         a
     };
-    // Both labels are fixed checker strings. Never paste interface text
-    // into a comment or use unchecked names as source.
-    let rule = found_word(in q, offset +% Found::Rule);
-    let start = found_word(in q, offset +% Found::Message);
-    let end = start +% found_word(in q, offset +% Found::MessageLength);
-    put(inout s.code, in "// [");
-    s.code.extend(in q.pool[rule..rule +% found_word(in q, offset +% Found::RuleLength)]);
-    put(inout s.code, in "] ");
-    s.code.extend(in q.pool[start..end]);
-    s.code.push(b'\n');
     if tag == DeclTag::Effect {
         let Option::Some(node) = q.paths.try_get(found_word(in q, offset +% Found::Path)) else {
             return false;
@@ -1597,7 +1644,7 @@ fn render(
         return from_signature(inout s, in w, in t, old, id, at(in w, a, field));
     }
     if tag == DeclTag::Struct || tag == DeclTag::Enum {
-        return nominal(inout s, in w, in t, id, a, b);
+        return nominal(inout s, in w, in t, id, NominalChange::Declared(a, b));
     }
     false
 }
