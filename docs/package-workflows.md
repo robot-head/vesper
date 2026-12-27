@@ -41,7 +41,7 @@ To check an external schema, pass `--schema-baseline OLD` and `--schema-candidat
 
 For a breaking issue, look for `caller_source` next to `caller_witness`. The former is a generated Vesper client. It can keep a linear value live across a call, hold a field loan, install an old handler or supply a counterexample from a failed implication. A rejected `vesper publish` includes the examples in `details.release_report.comparison.issues`. Save one as `client.ves` to try the same source against both releases. Some obligations have only a description, including ones too large to print.
 
-For example, narrowing `where (n & 1) == 0` to `where (n & 3) == 0` on a `u64` produces a caller that passes 2. A checked word counterexample uses the same input values in the diagnostic and in the generated Vesper. A standalone `ensures` promise marked `proof_only_post` can weaken while both versions still compile with the caller. The report distinguishes this contract change from a rejection by the type checker.
+For example, narrowing `where (n & 1) == 0` to `where (n & 3) == 0` on a `u64` produces a caller that passes 2. With `Fuel @ <= n` on the function, that caller reserves two units. To check an increase in cost on a variable input, the generated caller keeps the old `where` condition. A checked word counterexample uses the same input values in the diagnostic and in the generated Vesper. A standalone `ensures` promise marked `proof_only_post` can weaken while both versions still compile with the caller. The report distinguishes this contract change from a rejection by the type checker.
 
 For the receipt example you can also write your own `client.ves`.
 

@@ -11,8 +11,16 @@ A mode is a usage name or an object with four ordered components.
 `portability` (`portable` or `pinned`), `contention` (`uncontended` or
 `contended`) and `order` (`unordered` or `lifo`). A usage name implies
 the first alternative on each of those axes. Compare the components
-independently, reversing the order for generic bounds. A default type
-argument must still resolve to the same model for an old instantiation.
+independently, reversing the order for generic bounds.
+
+The file prelude has three built-in declarations with implicit type
+bounds. On the binders of `std/core::type::Option`, `std/core::type::Result`
+and `std/core::effect::Fail` (including `raise`), the compact `"linear"`
+bound denotes `linear`, `pinned`, `contended` and `unordered`. An explicit
+four-axis bound keeps its given components. A user declaration follows
+the ordinary rule even when its last name is `Fail`.
+
+A default type argument must still resolve to the same model for an old instantiation.
 A default effect row must keep the same capabilities. The exporter
 sorts those capabilities and names earlier binders by position, so
 reordering entries or renaming a binder preserves the default.
@@ -119,7 +127,10 @@ Every breaking issue describes a use in `caller_witness`. When the
 baseline declaration and the obligation have a supported source form,
 `caller_source` gives a Vesper client for that issue. For a failed
 implication, its literals come from the same checked assignment as the
-diagnostic. Example generation is bounded and has no effect on the
+diagnostic. If a resource ceiling uses the same input, the caller uses
+the literal in its own ceiling too. To demonstrate an increased charge
+on a variable input, the caller keeps the baseline `where` condition.
+Example generation is bounded and has no effect on the
 classification. A contract can weaken even if the two bodies behave
 identically on the example.
 
