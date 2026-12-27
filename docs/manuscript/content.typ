@@ -7098,7 +7098,7 @@ Several rules also hold named checks for code that a form of the language writes
     [`L0103`],
     [`write_only_inout`],
     [A private function only writes an `inout` struct, so the parameter can be `out` and its callers need no placeholder value.],
-    [advice],
+    [`--fix`],
     [`L0103`],
     [`colorless_callback`],
     [A callback parameter with no effect row is only called, so the function can take a row variable `[e: eff]`.],
