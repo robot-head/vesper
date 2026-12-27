@@ -1,0 +1,485 @@
+// The checks of the paths that `[lints.settings]` lists: Clippy's
+// `disallowed_*` and `missing_enforced_import_renames`.
+use @vesper/ast::{Ast, EX_CALL, EX_FIELD, ExprNode, FnNode, expr_at, list_at, list_len, none};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{
+    k_colon_colon,
+    k_comma,
+    k_dot_dot,
+    k_fn,
+    k_l_brace,
+    k_l_paren,
+    k_lower,
+    k_r_brace,
+    k_semi,
+    k_upper,
+};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::policy::{Listed, lint_listed, lint_lists};
+use @vesper/lint::restriction::GroupRestriction;
+
+use self::check_syntax::{ESCAPED_UNDERSCORE_MARK, UNDERSCORE_BYTE, item_start};
+use self::idioms::{IdiomFinding, token_kind, tokens_start};
+use self::pedantic_util::{
+    NO_FUNCTION,
+    next_significant,
+    previous_significant,
+    report,
+    starts_at,
+    token_bytes_are,
+    type_of,
+};
+use self::restriction_text::{matching, owner};
+
+// Between the parts of a written path.
+const PATH: Str = "::";
+// Assembly's `__` and `_1` are each two bytes.
+const ASSEMBLY_PAIR_WIDTH: u64 = 2;
+const RENAMED: Str = " as ";
+// Stands in a prefix where a group opens; no path holds it.
+const GROUP_OPEN: Str = "{";
+const GROUP_MARK: u8 = 123;
+
+fn found(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, start: u64, end: u64) {
+    report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+}
+
+fn append_token(inout path: ChunkSeq[u8], in tokens: Tokens, in bytes: Slice[u8], at: u64) {
+    let (start, end) = (tokens_start(in tokens, at), token_end(in tokens, at));
+    if start < end && end <= bytes.len() {
+        path.extend(in bytes[start..end]);
+    }
+}
+
+fn word_token(in tokens: Tokens, at: u64) -> bool {
+    let kind = token_kind(in tokens, at);
+    kind == k_lower() || kind == k_upper()
+}
+
+// Whether any way of writing the end of the path that stops at token `at`,
+// from its last part alone to all of it, is listed.
+fn listed_path(
+    in levels: Slice[u64],
+    list: u64,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+) -> bool {
+    let mut path = ChunkSeq::new[u8]();
+    append_token(inout path, in tokens, in bytes, at);
+    let mut part = at;
+    loop {
+        if lint_listed(in levels, list, in path.as_slice()) {
+            return true;
+        }
+        if part == 0 {
+            break;
+        }
+        let colons = previous_significant(in tokens, part);
+        if token_kind(in tokens, colons) != k_colon_colon() || colons == 0 {
+            break;
+        }
+        part = previous_significant(in tokens, colons);
+        let mut longer = ChunkSeq::new[u8]();
+        append_token(inout longer, in tokens, in bytes, part);
+        longer.extend(in PATH.as_bytes());
+        longer.extend(in path.as_slice());
+        path = longer;
+    }
+    false
+}
+
+// Whether a segment of `path` starts at `at`.
+fn segment_start(in path: Slice[u8], at: u64) -> bool {
+    let width = PATH.as_bytes().len();
+    at == 0 || at >= width && starts_at(in path, at -% width, in PATH)
+}
+
+// Every ending of a `Type::member` path that still names the type.
+fn listed_member(in levels: Slice[u64], list: u64, in path: Slice[u8]) -> bool {
+    let mut typed = false;
+    let mut at = path.len();
+    while at > 0 {
+        at = at -% 1;
+        if !segment_start(in path, at) {
+            continue;
+        }
+        if typed && lint_listed(in levels, list, in path[at..path.len()]) {
+            return true;
+        }
+        // The first ending found is the member alone.
+        typed = true;
+    }
+    false
+}
+
+// Every ending of an imported path, against `list`.
+fn listed_import(in levels: Slice[u64], list: u64, in path: Slice[u8]) -> bool {
+    let mut at = path.len();
+    while at > 0 {
+        at = at -% 1;
+        if segment_start(in path, at) && lint_listed(in levels, list, in path[at..path.len()]) {
+            return true;
+        }
+    }
+    false
+}
+
+// The part of `path` that `[lints.settings]` renames, if it asks for another
+// name than `alias`.
+fn misnamed(in levels: Slice[u64], in path: Slice[u8], in alias: Slice[u8]) -> bool {
+    let mut at = path.len();
+    while at > 0 {
+        at = at -% 1;
+        if !segment_start(in path, at) {
+            continue;
+        }
+        let tail = path[at..path.len()];
+        if lint_listed(in levels, Listed::Renames, in tail) {
+            let mut wanted = ChunkSeq::new[u8]();
+            wanted.extend(in tail);
+            wanted.extend(in RENAMED.as_bytes());
+            wanted.extend(in alias);
+            return !lint_listed(in levels, Listed::Aliases, in wanted.as_slice());
+        }
+    }
+    false
+}
+
+// The imported name that ends at token `at`, under the group prefix `prefix`.
+// `alias` is the token of its `as` name, or `at` when it keeps its own.
+fn imported(
+    in levels: Slice[u64],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in prefix: Slice[u8],
+    at: u64,
+    alias: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut path = ChunkSeq::new[u8]();
+    for byte in prefix {
+        if byte != GROUP_MARK {
+            path.push(byte);
+        }
+    }
+    append_token(inout path, in tokens, in bytes, at);
+    let (start, end) = (tokens_start(in tokens, at), token_end(in tokens, at));
+    for list in [Listed::Methods, Listed::Types, Listed::Macros] {
+        if listed_import(in levels, list, in path.as_slice()) {
+            let slot = if list == Listed::Methods {
+                GroupRestriction::DisallowedMethods
+            } else if list == Listed::Types {
+                GroupRestriction::DisallowedTypes
+            } else {
+                GroupRestriction::DisallowedMacros
+            };
+            found(inout r#out, slot, NO_FUNCTION, start, end);
+        }
+    }
+    let mut name = ChunkSeq::new[u8]();
+    append_token(inout name, in tokens, in bytes, alias);
+    if misnamed(in levels, in path.as_slice(), in name.as_slice()) {
+        let slot = GroupRestriction::MissingEnforcedImportRenames;
+        found(inout r#out, slot, NO_FUNCTION, start, end);
+    }
+}
+
+// How much of the prefix stands before the innermost open group's mark, or 0.
+fn before_group(in prefix: Slice[u8]) -> u64 {
+    let mut at = prefix.len();
+    while at > 0 {
+        at = at -% 1;
+        if prefix.try_get(at) == Option::Some(GROUP_MARK) {
+            return at;
+        }
+    }
+    0
+}
+
+// One `use` item, from the token after `use`; answers its last token.
+fn use_item(
+    in levels: Slice[u64],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    from: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) -> u64 {
+    let count = tokens.start.len();
+    // The path so far, with a mark where each open group starts.
+    let mut prefix = ChunkSeq::new[u8]();
+    let mut at = from;
+    while at < count {
+        let kind = token_kind(in tokens, at);
+        if kind == k_semi() {
+            break;
+        }
+        let next = next_significant(in tokens, at +% 1);
+        if kind == k_l_brace() {
+            prefix.extend(in GROUP_OPEN.as_bytes());
+        } else if kind == k_r_brace() {
+            prefix.truncate(before_group(in prefix.as_slice()));
+        } else if kind == k_comma() {
+            let mark = before_group(in prefix.as_slice());
+            prefix.truncate(mark +% 1);
+        } else if next < count && token_kind(in tokens, next) == k_colon_colon() {
+            append_token(inout prefix, in tokens, in bytes, at);
+            prefix.extend(in PATH.as_bytes());
+            at = next;
+        } else if word_token(in tokens, at) {
+            let mut alias = at;
+            if next < count && token_bytes_are(in tokens, in bytes, next, "as") {
+                alias = next_significant(in tokens, next +% 1);
+            }
+            imported(in levels, in tokens, in bytes, in prefix.as_slice(), at, alias, inout r#out);
+            at = alias;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    at
+}
+
+// Whether `(` follows at token `next`, past any type arguments.
+fn calls_at(in tokens: Tokens, in bytes: Slice[u8], next: u64) -> bool {
+    let mut at = next;
+    if at < tokens.start.len() && token_bytes_are(in tokens, in bytes, at, "[") {
+        let mut depth: u64 = 0;
+        while at < tokens.start.len() {
+            if token_bytes_are(in tokens, in bytes, at, "[") {
+                depth = depth +% 1;
+            } else if token_bytes_are(in tokens, in bytes, at, "]") {
+                depth = depth -| 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            at = at +% 1;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    at < tokens.start.len() && token_kind(in tokens, at) == k_l_paren()
+}
+
+// The tokens that name a variant where an enum declares it, in order.
+fn variant_names(in tokens: Tokens, in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut names = ChunkSeq::new[u64]();
+    let count = tokens.start.len();
+    let mut at = next_significant(in tokens, 0);
+    while at < count {
+        if token_bytes_are(in tokens, in bytes, at, "enum") {
+            let mut open = at;
+            while open < count && token_kind(in tokens, open) != k_l_brace() {
+                open = open +% 1;
+            }
+            let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+            let mut depth: u64 = 0;
+            let mut starting = true;
+            let mut i = next_significant(in tokens, open +% 1);
+            while i < close {
+                let kind = token_kind(in tokens, i);
+                if starting && depth == 0 && word_token(in tokens, i) {
+                    names.push(i);
+                    starting = false;
+                }
+                if kind == k_l_brace()
+                    || kind == k_l_paren()
+                    || token_bytes_are(in tokens, in bytes, i, "[")
+                {
+                    depth = depth +% 1;
+                } else if kind == k_r_brace()
+                    || token_bytes_are(in tokens, in bytes, i, ")")
+                    || token_bytes_are(in tokens, in bytes, i, "]")
+                {
+                    depth = depth -| 1;
+                } else if kind == k_comma() && depth == 0 {
+                    starting = true;
+                }
+                // An attribute's name is not the variant's.
+                if token_bytes_are(in tokens, in bytes, i, "@") {
+                    i = next_significant(in tokens, i +% 1);
+                }
+                i = next_significant(in tokens, i +% 1);
+            }
+            at = close;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    names
+}
+
+// Whether the word at `at` follows `Type::`, so names a member of a type.
+fn member_name(in tokens: Tokens, at: u64) -> bool {
+    let colons = previous_significant(in tokens, at);
+    token_kind(in tokens, colons) == k_colon_colon()
+        && token_kind(in tokens, previous_significant(in tokens, colons)) == k_upper()
+}
+
+// A sugar rule's word opens a statement and is followed by what it binds.
+fn opens_sugar(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    if token_kind(in tokens, at) != k_lower() || at == 0 {
+        return false;
+    }
+    let before = token_kind(in tokens, previous_significant(in tokens, at));
+    if before != k_l_brace() && before != k_semi() && before != k_r_brace() {
+        return false;
+    }
+    let next = next_significant(in tokens, at +% 1);
+    if next >= tokens.start.len() {
+        return false;
+    }
+    let after = token_kind(in tokens, next);
+    after != k_l_paren()
+        && after != k_colon_colon()
+        && after != k_dot_dot()
+        && !token_bytes_are(in tokens, in bytes, next, "=")
+        && !token_bytes_are(in tokens, in bytes, next, ".")
+}
+
+/// The listed paths the source writes.
+pub fn listed_text(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !lint_lists(in levels) {
+        return;
+    }
+    let count = tokens.start.len();
+    let variants = variant_names(in tokens, in bytes);
+    let mut variant: u64 = 0;
+    let mut at = next_significant(in tokens, 0);
+    while at < count {
+        while variants.try_get(variant).unwrap_or(count) < at {
+            variant = variant +% 1;
+        }
+        if token_bytes_are(in tokens, in bytes, at, "use") {
+            at = use_item(
+                in levels,
+                in tokens,
+                in bytes,
+                next_significant(in tokens, at +% 1),
+                inout r#out,
+            );
+        } else if word_token(in tokens, at) {
+            let (start, end) = (tokens_start(in tokens, at), token_end(in tokens, at));
+            let before = previous_significant(in tokens, at);
+            let declared = at != 0
+                && (token_kind(in tokens, before) == k_fn()
+                    || token_bytes_are(in tokens, in bytes, before, "struct")
+                    || token_bytes_are(in tokens, in bytes, before, "enum"));
+            let next = next_significant(in tokens, at +% 1);
+            let called = calls_at(in tokens, in bytes, next);
+            let names_type = variants.try_get(variant) != Option::Some(at)
+                && !member_name(in tokens, at);
+            if !declared {
+                if called && listed_path(in levels, Listed::Methods, in tokens, in bytes, at) {
+                    let fi = owner(in ast, in sorted, start);
+                    found(inout r#out, GroupRestriction::DisallowedMethods, fi, start, end);
+                }
+                if names_type && listed_path(in levels, Listed::Types, in tokens, in bytes, at) {
+                    let fi = owner(in ast, in sorted, start);
+                    found(inout r#out, GroupRestriction::DisallowedTypes, fi, start, end);
+                }
+                if opens_sugar(in tokens, in bytes, at)
+                    && listed_path(in levels, Listed::Macros, in tokens, in bytes, at)
+                {
+                    let fi = owner(in ast, in sorted, start);
+                    found(inout r#out, GroupRestriction::DisallowedMacros, fi, start, end);
+                }
+            }
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+}
+
+// The path a checked name carries, written as source writes it: assembly
+// joins its parts with `__` and writes each `_` as `_1`.
+fn written_path(in name: Slice[u8], inout path: ChunkSeq[u8]) {
+    let carried = item_start(in name) != 0;
+    let mut i: u64 = 0;
+    while i < name.len() {
+        let byte = name.try_get(i).unwrap_or(0);
+        let next = name.try_get(i +% 1).unwrap_or(0);
+        if carried && byte == UNDERSCORE_BYTE && next == UNDERSCORE_BYTE {
+            path.extend(in PATH.as_bytes());
+            i = i +% ASSEMBLY_PAIR_WIDTH;
+        } else if carried && byte == UNDERSCORE_BYTE && next == ESCAPED_UNDERSCORE_MARK {
+            path.push(byte);
+            i = i +% ASSEMBLY_PAIR_WIDTH;
+        } else {
+            path.push(byte);
+            i = i +% 1;
+        }
+    }
+}
+
+// `Type::member`, when the checked type of `receiver` has a name.
+fn member_of(in ast: Ast, in world: LintWorld, receiver: u32, member: u32) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    let ty = type_of(in ast, in world, receiver);
+    if ty == none() {
+        return path;
+    }
+    let node = world.l.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return path;
+    }
+    let mut full = ChunkSeq::new[u8]();
+    world.l.ctx.names.write(node.name, inout full);
+    written_path(in full.as_slice(), inout path);
+    path.extend(in PATH.as_bytes());
+    let name = lint_name_bytes(in ast, member);
+    path.extend(in name[item_start(in name.as_slice())..name.len()]);
+    path
+}
+
+/// The listed methods and fields that a value's type names.
+pub fn listed_members(
+    in ast: Ast,
+    in world: LintWorld,
+    in sorted: Slice[u32],
+    in levels: Slice[u64],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !lint_lists(in levels) {
+        return;
+    }
+    let mut callees = ChunkSeq::new[u64]();
+    callees.resize(ast.exprs.len(), 0);
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, i as% u32);
+        if e.kind == EX_CALL && expr_at(in ast, e.a).kind == EX_FIELD {
+            let _ = callees.try_set(widen_u64(e.a), 1);
+        }
+    }
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, i as% u32);
+        if e.start >= e.end {
+            continue;
+        }
+        let (start, end) = (widen_u64(e.start), widen_u64(e.end));
+        if e.kind == EX_CALL {
+            let callee = expr_at(in ast, e.a);
+            if callee.kind != EX_FIELD {
+                continue;
+            }
+            let path = member_of(in ast, in world, callee.a, callee.b);
+            if listed_member(in levels, Listed::Methods, in path.as_slice()) {
+                let fi = owner(in ast, in sorted, start);
+                found(inout r#out, GroupRestriction::DisallowedMethods, fi, start, end);
+            }
+        } else if e.kind == EX_FIELD && callees.try_get(i) == Option::Some(0) {
+            let path = member_of(in ast, in world, e.a, e.b);
+            if listed_member(in levels, Listed::Fields, in path.as_slice()) {
+                let fi = owner(in ast, in sorted, start);
+                found(inout r#out, GroupRestriction::DisallowedFields, fi, start, end);
+            }
+        }
+    }
+}

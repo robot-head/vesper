@@ -4,7 +4,16 @@
 
 use @vesper-std/sort::unstable::sort;
 use self::LintFail;
-use self::checks::{check_code, check_name, check_named, check_opt_in, is_check};
+use self::checks::{
+    CheckedRule,
+    check_code,
+    check_id,
+    check_name,
+    check_named,
+    check_opt_in,
+    is_check,
+};
+use self::restriction::GroupRestriction;
 use self::util::{at, cadd, fail, inc, push_text, put, u32_at, word};
 
 const NONE: u32 = 4294967295;
@@ -130,6 +139,7 @@ const P_UNSUPPORTED: u64 = 38;
 const P_GROUPS_SHAPE: u64 = 39;
 const P_GROUP_COUNT: u64 = 40;
 const P_UNKNOWN_GROUP: u64 = 41;
+const P_SETTINGS: u64 = 42;
 
 pub fn policy_error_message(code: u64) -> Str {
     match code {
@@ -184,7 +194,7 @@ pub fn policy_error_kind(code: u64) -> Str {
         P_VALUE_DEPTH | P_TREE_OVERFLOW | P_NODE_LIMIT | P_KEY_BYTES | P_INPUT_BYTES => "Limit",
         P_TOKEN_LIMIT | P_ESTIMATE_OVERFLOW | P_LEXICAL_ESTIMATE | P_PREPARSE_DEPTH => "Limit",
         P_RULE_COUNT | P_POLICY_KEY | P_GROUP_COUNT => "Limit",
-        P_LINTS_SHAPE | P_VESPER_SHAPE | P_PLUGINS_SHAPE | P_GROUPS_SHAPE => "Shape",
+        P_LINTS_SHAPE | P_VESPER_SHAPE | P_PLUGINS_SHAPE | P_GROUPS_SHAPE | P_SETTINGS => "Shape",
         P_SEVERITY_STRING | P_SEVERITY => "Severity",
         P_UNKNOWN_RULE | P_UNKNOWN_GROUP => "UnknownRule",
         P_UNAVAILABLE_DENY => "UnavailableDeny",
@@ -1208,7 +1218,30 @@ fn number(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
     }
     t.pos = start;
     integer(in s, inout t);
-    scalar(inout t, N_INTEGER)
+    let id = scalar(inout t, N_INTEGER);
+    let mut n = node(in t, id);
+    n.first = decimal_of(in s, start, t.pos);
+    set_node(inout t, id, n);
+    id
+}
+
+// The value of the unsigned decimal at `from..to`, or `NO_INTEGER`.
+fn decimal_of(in s: Slice[u8], from: u64, to: u64) -> u32 {
+    let mut value: u64 = 0;
+    for i in from..to {
+        let c = at(in s, i);
+        if c == Ascii::Underscore || c == Ascii::Plus {
+            continue;
+        }
+        if !is_digit(c) {
+            return NO_INTEGER;
+        }
+        value = value *% DECIMAL_RADIX +% widen_u64(c -% Ascii::Zero);
+        if value >= widen_u64(NO_INTEGER) {
+            return NO_INTEGER;
+        }
+    }
+    wrapping_u32(value)
 }
 
 // Exactly `n` digits at the cursor (`unsigned_digits::<n, n>`), their
@@ -2026,6 +2059,32 @@ const KEY_BYTES_LIMIT: u64 = 128;
 /// The most checks one manifest may set.
 const CHECK_SETTINGS_LIMIT: u64 = 1024;
 const CHECK_PAIR_WORDS: u64 = 2;
+// Set in the first word of a listed path's pair; no check id reaches it.
+const LISTED_MARK: u64 = 4611686018427387904;
+const LISTED_LIMIT: u64 = 256;
+const RENAMED_AS: Str = " as ";
+
+/// The lists of `[lints.settings]`; `Aliases` pairs each rename with its path,
+/// and `IncludeLimit` holds `max-include-file-size`.
+pub enum Listed: _ {
+    Methods = 0,
+    Types = 1,
+    Fields = 2,
+    Macros = 3,
+    Renames = 4,
+    Aliases = 5,
+    IncludeLimit = 6,
+}
+
+// The lists that are keys of the table.
+const LISTED_KEYS: u64 = 5;
+const INCLUDE_LIMIT_KEY: Str = "max-include-file-size";
+// Clippy's default for that key.
+const DEFAULT_INCLUDE_LIMIT: u64 = 1000000;
+// The largest integer a node keeps; a longer one, or one not written in
+// decimal, has no value.
+const NO_INTEGER: u32 = 4294967295;
+const DECIMAL_RADIX: u64 = 10;
 
 enum Group: _ {
     Correctness = 0,
@@ -2527,6 +2586,184 @@ fn extract_rules(
     scratch.order.truncate(base);
 }
 
+// The paths one `[lints.settings]` key lists, as (mark, hash) pairs.
+fn extract_list(
+    in t: Toml,
+    table: u32,
+    list: u64,
+    inout b.{lim.work, work}: Budget,
+    inout listed: ChunkSeq[u64],
+) eff [Fail[LintFail]] {
+    let value = node(in t, table);
+    if value.kind != N_ARRAY || widen_u64(value.count) > LISTED_LIMIT {
+        fail(P_SETTINGS);
+    }
+    let mut at = value.first;
+    while at != NONE {
+        charge(inout b, 1);
+        let e = ent(in t, at);
+        at = e.next;
+        let element = node(in t, e.child);
+        let path = if element.kind == N_STRING && list != Listed::Renames {
+            element
+        } else if is_table(element.kind) {
+            string_member(in t, e.child, in "path")
+        } else {
+            fail(P_SETTINGS);
+            element
+        };
+        let start = widen_u64(path.first);
+        let len = widen_u64(path.count);
+        let hash = hash_more(FNV_OFFSET, in t.text.as_slice()[start..(start +% len)]);
+        listed.push(listed_mark(list));
+        listed.push(hash);
+        if list == Listed::Renames {
+            let alias = string_member(in t, e.child, in "rename");
+            let from = widen_u64(alias.first);
+            let to = from +% widen_u64(alias.count);
+            let joined = hash_more(hash, in RENAMED_AS.as_bytes());
+            listed.push(listed_mark(Listed::Aliases));
+            listed.push(hash_more(joined, in t.text.as_slice()[from..to]));
+        }
+    }
+}
+
+fn string_member(in t: Toml, table: u32, in key: Str) -> TNode eff [Fail[LintFail]] {
+    let found = get_key(in t, table, in key);
+    if found == NONE {
+        fail(P_SETTINGS);
+    }
+    let value = node(in t, ent(in t, found).child);
+    if value.kind != N_STRING {
+        fail(P_SETTINGS);
+    }
+    value
+}
+
+fn hash_more(start: u64, in bytes: Slice[u8]) -> u64 {
+    let mut hash = start;
+    for i in 0..bytes.len() {
+        hash = (hash ^ widen_u64(bytes.try_get(i).unwrap_or(0))) *% FNV_PRIME;
+    }
+    hash
+}
+
+fn listed_mark(list: u64) -> u64 {
+    LISTED_MARK | list
+}
+
+// The keys of `[lints.settings]`, spelled as Clippy's configuration spells them.
+fn settings_key(list: u64) -> Str {
+    match list {
+        Listed::Methods => "disallowed-methods",
+        Listed::Types => "disallowed-types",
+        Listed::Fields => "disallowed-fields",
+        Listed::Macros => "disallowed-macros",
+        Listed::Renames => "enforced-import-renames",
+        _ => ""
+    }
+}
+
+// The check a settings list turns on.
+fn settings_check(list: u64) -> u64 {
+    let slot = match list {
+        Listed::Methods => GroupRestriction::DisallowedMethods,
+        Listed::Types => GroupRestriction::DisallowedTypes,
+        Listed::Fields => GroupRestriction::DisallowedFields,
+        Listed::Macros => GroupRestriction::DisallowedMacros,
+        _ => GroupRestriction::MissingEnforcedImportRenames
+    };
+    check_id(CheckedRule::Restriction, slot)
+}
+
+fn extract_settings(
+    in t: Toml,
+    table: u32,
+    inout b.{lim.work, work}: Budget,
+    inout listed: ChunkSeq[u64],
+) eff [Fail[LintFail]] {
+    if !is_table(node(in t, table).kind) {
+        fail(P_SETTINGS);
+    }
+    let mut at = node(in t, table).first;
+    while at != NONE {
+        let e = ent(in t, at);
+        at = e.next;
+        if entry_is(in t, e, in INCLUDE_LIMIT_KEY) {
+            let value = node(in t, e.child);
+            if value.kind != N_INTEGER || value.first == NO_INTEGER {
+                fail(P_SETTINGS);
+            }
+            listed.push(listed_mark(Listed::IncludeLimit));
+            listed.push(widen_u64(value.first));
+            continue;
+        }
+        let mut list: u64 = 0;
+        while list < LISTED_KEYS && !entry_is(in t, e, in settings_key(list)) {
+            list = inc(list);
+        }
+        if list == LISTED_KEYS {
+            fail(P_SETTINGS);
+        }
+        extract_list(in t, e.child, list, inout b, inout listed);
+    }
+}
+
+// A list turns its check on unless the manifest sets the check itself.
+fn enable_listed(inout checks: ChunkSeq[u64]) {
+    for list in 0..LISTED_KEYS {
+        let mut used = false;
+        let mut at: u64 = 0;
+        while at < checks.len() {
+            used = used || word(in checks.as_slice(), at) == listed_mark(list);
+            at = at +% CHECK_PAIR_WORDS;
+        }
+        if used {
+            checks.push(settings_check(list));
+            checks.push(Severity::Warn);
+        }
+    }
+}
+
+/// Whether the manifest's `[lints.settings]` lists `text` under `list`.
+pub fn lint_listed(in levels: Slice[u64], list: u64, in text: Slice[u8]) -> bool {
+    let mark = listed_mark(list);
+    let hash = hash_more(FNV_OFFSET, in text);
+    let mut at = check_settings_offset();
+    while at < levels.len() {
+        if word(in levels, at) == mark && word(in levels, inc(at)) == hash {
+            return true;
+        }
+        at = at +% CHECK_PAIR_WORDS;
+    }
+    false
+}
+
+/// The size above which `large_include_file` reports an included file.
+pub fn lint_include_limit(in levels: Slice[u64]) -> u64 {
+    let mark = listed_mark(Listed::IncludeLimit);
+    let mut at = check_settings_offset();
+    while at < levels.len() {
+        if word(in levels, at) == mark {
+            return word(in levels, inc(at));
+        }
+        at = at +% CHECK_PAIR_WORDS;
+    }
+    DEFAULT_INCLUDE_LIMIT
+}
+
+/// Whether the manifest lists anything, so there is something to look for.
+pub fn lint_lists(in levels: Slice[u64]) -> bool {
+    let mut at = check_settings_offset();
+    while at < levels.len() {
+        if (word(in levels, at) & LISTED_MARK) != 0 {
+            return true;
+        }
+        at = at +% CHECK_PAIR_WORDS;
+    }
+    false
+}
+
 fn extract(
     in t: Toml,
     hierarchical: bool,
@@ -2566,10 +2803,14 @@ fn extract(
             if value.count != 0 {
                 fail(P_PLUGINS);
             }
+        } else if hierarchical && entry_is(in t, se, in "settings") {
+            extract_settings(in t, se.child, inout b, inout scratch.checks);
         } else {
             fail(P_UNKNOWN_SECTION);
         }
     }
+    // These follow every explicit setting, which the first match keeps.
+    enable_listed(inout scratch.checks);
 }
 
 // Keep `policy_parse`'s original Rust result layout and rule set.
@@ -2664,8 +2905,10 @@ pub fn denied_checks(in levels: Slice[u64]) -> ChunkSeq[u64] {
     let mut denied = ChunkSeq::new[u64]();
     let mut at = check_settings_offset();
     while at < levels.len() {
-        if word(in levels, inc(at)) == Severity::Deny {
-            denied.push(word(in levels, at));
+        // A `[lints.settings]` pair holds a value, not a severity.
+        let id = word(in levels, at);
+        if (id & LISTED_MARK) == 0 && word(in levels, inc(at)) == Severity::Deny {
+            denied.push(id);
         }
         at = at +% CHECK_PAIR_WORDS;
     }
