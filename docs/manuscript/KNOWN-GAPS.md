@@ -260,9 +260,9 @@ and emitted machine code remains open.
 extractor output—including defunctionalized `inout` callback lenses across
 abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
 for fuelled stream loops—to accepted source programs is open.
-Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
-unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
-open between the specification and the shipped self-hosted toolchain.
+General Simuliris/`blaze` replay lies outside the arithmetic and side-condition
+models in `lean/RewriteWitness.lean`. The unified multi-arity `Sek`
+representation of the built-in `ChunkSeq[T]` remains open.
 `@vesper-std/collections::sek` implements that tree as a library. Its
 snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
 beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
@@ -312,13 +312,14 @@ rewrites than before. The re-check follows the values a function owns and its
 function. It does not follow what a closure or handler body receives as
 `sink`, which may be a borrowed capture. `vesper run`, `jit` and `emit` only
 forward scalar reads and are not re-checked.
-The AST optimizer replays the integer rule steps of a rewrite as a `VRWC\x01`
-certificate chain with `@vesper/rewrite-cert` before it installs the rewrite.
-It leaves out a step that does not fit the format's term depth or size limits,
-and a guarded step that discards a term that can fail. No build keeps or writes
-a chain, no stage emits one for destination holes or handler refinements, and
-the bootstrap auditor refuses certificates (`RewriteCheckerNotWired`). The
-sequential extractor model is not
+`@vesper/optimize` serializes and checks arithmetic rewrites before installation.
+A single-source Wasm build can emit a version 2 `VRWC` chain for those
+rewrites and closed tail-arena specializations. `@vesper/rewrite-cert` replays
+both versions. Its version 2 reader also checks destination, region,
+handler and SIMD premises. The CLI does not emit a certificate for every
+optimization. The Lean proofs concern decoded steps. Relating the byte
+readers to the models and binding arbitrary step records to their program
+remain separate obligations. The sequential extractor model is not
 proved to match the emitted Lean text in general. The input proof starts from
 a parsed JSON tree; parsing the text, including duplicate keys, is outside
 it. Dominance of definitions over uses and constructor field typing are not
@@ -348,18 +349,24 @@ neither is the model's request accounting.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
-and the operating system is outside the proofs. For failing arithmetic rows on
-AArch64 and x86-64 the proof decodes the branch from the abstract inputs, not
-from executed flags. General correspondence with the compilers' emitted
-images is open. `CodegenComposition` and `CodegenControlFlow` do not prove
+and the operating system is outside the proofs. `CodegenHeapBounds` derives
+the RV64 heap index from a checked allocation and view. Proving allocation
+liveness across calls is open. `CodegenFailureEdges` models the relevant
+AArch64 and x86-64 flag updates before the failure branch. Its input registers
+and the link between a certified image and the loaded executable still need
+justification. `CodegenComposition` and `CodegenControlFlow` do not prove
 lowering, discharge the invariant for compiler output, or cover calls, frame
 layout, physical addresses, byte encodings or hardware semantics.
 
-**Bootstrap and DDC.** The Stage 2 fixed point is checked; a full
-Wheeler-style diverse double-compiling comparison is a design target. A Path B
-that consumes `PlaceIr` or Lean definitions extracted by Stage 0 still trusts
-the Stage 0 front end. Executable refinement for the actual compiler, and
-coverage of all release artifacts, are open.
+**Bootstrap and DDC.** The reference compiler in `tools/ddc-path-b` parses
+the Stage 2 source subset independently. The argument assumes a faithful
+translation to C11 and a trusted translator executable, runtime and host.
+A native Vesper compiler built from the same seed may introduce a common
+fault. The test uses public keys and simulated report data. The separate
+release verifier needs a trusted operator registry, platform pins, current
+collateral and an authenticated TDX quote or SEV-SNP report. Comparing the
+Stage 2 components leaves executable refinement and the other release
+artifacts to check separately.
 
 **Packages (Chapter 11).** The Loom closure and ceiling proofs cover the
 emitted worklist and table decisions. Not verified: system lookup

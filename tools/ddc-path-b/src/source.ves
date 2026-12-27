@@ -1,0 +1,274 @@
+// The only file reader on the reference path. Keep exactly the bytes parsed
+// for each guest file, sorted by its path under the source mount.
+use @vesper/ddc-core::SOURCE_IMAGE;
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/bytes::ascii::SLASH;
+use @vesper-std/fs::{
+    IoError,
+    canonicalize,
+    exists,
+    invalid_input,
+    kind_file,
+    kind_symlink,
+    raise_kind,
+    read_string,
+};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use @vesper/ddc-core::catalog::Catalog;
+use @vesper/ddc-core::items::read_module;
+use @vesper/ddc-core::manifest::{DEPENDENCY, EMBED, Link, SYSTEM, manifest, module_key};
+use @vesper/ddc-core::text::{Names, begins, char_at, ends};
+
+const MOUNT: Str = "/source/";
+const NATIVE_SOURCE: Str = "src";
+const WASI_SOURCE: Str = "src-wasip2";
+
+copy struct File {
+    path: u64,
+    data: u64,
+}
+
+copy struct Request {
+    expected: u64,
+    directory: u64,
+}
+
+pub struct Tree {
+    root: u64,
+    files: ChunkSeq[File],
+    seen: ChunkSeq[Request],
+}
+
+fn normalized(inout n: Names, key: u64) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let input = n.text(key);
+    let raw = canonicalize(in input.as_str());
+    match String::from_utf8(in raw.as_slice()) {
+        Option::Some(name) => n.sym(in name.as_str()),
+        Option::None => raise_kind[u64](invalid_input()),
+    }
+}
+
+pub fn tree(inout db.{lex.n}: Catalog, root: u64) -> Tree eff [Ffi[StdFs], Fail[IoError]] {
+    let canonical = normalized(inout db.lex.n, root);
+    Tree { root: canonical, files: ChunkSeq::new[File](), seen: ChunkSeq::new[Request]() }
+}
+
+fn within(inout db.{lex}: Catalog, root: u64, base: u64, relative: u64) -> u64
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let joined = db.lex.n.two(in "$/$", base, relative);
+    let key = normalized(inout db.lex.n, joined);
+    let s = db.lex.n.text(key);
+    let parent = db.lex.n.text(root);
+    if !begins(in s.as_str(), in parent.as_str()) || char_at(in s.as_str(), parent.len()) != SLASH {
+        db.fail(in "path outside the input tree", key);
+        return 0;
+    }
+    key
+}
+
+fn precedes(in n: Names, a: u64, b: u64) -> bool {
+    let x = n.text(a);
+    let y = n.text(b);
+    for i in 0..x.len() {
+        if i >= y.len() {
+            return false;
+        }
+        let l = char_at(in x.as_str(), i);
+        let r = char_at(in y.as_str(), i);
+        if l != r {
+            return l < r;
+        }
+    }
+    x.len() < y.len()
+}
+
+fn file_at(in t: Tree, at: u64) -> File {
+    t.files.try_get(at).unwrap_or(File { path: 0, data: 0 })
+}
+
+fn load(inout db.{lex}: Catalog, inout t: Tree, path: u64) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    if path == 0 || !db.lex.good() {
+        return 0;
+    }
+    let mut lo: u64 = 0;
+    let mut hi = t.files.len();
+    loop {
+        if lo == hi {
+            break;
+        }
+        let mid = lo +% ((hi -% lo) >> 1);
+        let f = file_at(in t, mid);
+        if path == f.path {
+            return f.data;
+        }
+        if precedes(in db.lex.n, f.path, path) {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let name = db.lex.n.text(path);
+    let source = read_string(in name.as_str());
+    let data = db.lex.n.sym(in source.as_str());
+    let mut end = t.files.len();
+    t.files.push(File { path, data });
+    loop {
+        if end == lo {
+            break;
+        }
+        let prev = file_at(in t, end -% 1);
+        t.files.try_set(end, prev);
+        end = end -% 1;
+    }
+    t.files.try_set(lo, File { path, data });
+    data
+}
+
+fn modules(inout db: Catalog, inout t: Tree, directory: u64, owner: u64, native: bool)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if !db.lex.good() {
+        return;
+    }
+    let path = db.lex.n.text(directory);
+    let entries = walk(in path.as_str());
+    for i in 0..entry_count(in entries) {
+        if !db.lex.good() {
+            break;
+        }
+        let kind = entry_kind(in entries, i);
+        if kind == kind_symlink() {
+            db.fail(in "symbolic link under", directory);
+            break;
+        }
+        if kind != kind_file() {
+            continue;
+        }
+        let rel = match entry_path(in entries, i) {
+            Option::Some(s) => s,
+            Option::None => raise_kind[String](invalid_input()),
+        };
+        let module = module_key(inout db.lex.n, owner, in rel.as_str());
+        if module == 0 {
+            continue;
+        }
+        let file = db.lex.n.sym(in rel.as_str());
+        let key = db.lex.n.two(in "$/$", directory, file);
+        let data = load(inout db, inout t, key);
+        if native {
+            let source = db.lex.n.text(data);
+            read_module(inout db, module, key, in source.as_str());
+        }
+    }
+}
+
+fn visited(inout db.{lex}: Catalog, in t: Tree, q: Request) -> bool {
+    for entry in t.seen.as_slice() {
+        if q.expected != 0 && entry.expected == q.expected && entry.directory != q.directory {
+            db.fail(in "ambiguous package", q.expected);
+            return true;
+        }
+        if entry.directory == q.directory {
+            if q.expected != 0 && q.expected != entry.expected {
+                db.fail(in "package name mismatch", q.expected);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read_package(inout db: Catalog, inout t: Tree, package: u64) -> u64
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let root = t.root;
+    let base = within(inout db, root, root, package);
+    let mut pending = ChunkSeq::new[Request]();
+    pending.push(Request { expected: 0, directory: base });
+    let mut entry: u64 = 0;
+    let manifest_name = db.lex.n.sym(in "Loom.toml");
+    let native = db.lex.n.sym(in NATIVE_SOURCE);
+    let wasi = db.lex.n.sym(in WASI_SOURCE);
+    loop {
+        if !db.lex.good() {
+            break;
+        }
+        let q = match pending.pop() {
+            Option::Some(v) => v,
+            Option::None => break
+        };
+        if visited(inout db, in t, q) {
+            continue;
+        }
+        let path = within(inout db, root, q.directory, manifest_name);
+        let data = load(inout db, inout t, path);
+        let text = db.lex.n.text(data);
+        let mut links = ChunkSeq::new[Link]();
+        let name = manifest(inout db, path, in text.as_str(), inout links);
+        if q.expected == 0 {
+            entry = name;
+        } else if name != q.expected {
+            db.fail(in "dependency name mismatch", q.expected);
+            break;
+        }
+        let current = Request { expected: name, directory: q.directory };
+        if visited(inout db, in t, current) {
+            continue;
+        }
+        t.seen.push(current);
+        for link in links.as_slice() {
+            if !db.lex.good() {
+                break;
+            }
+            let next = within(inout db, root, q.directory, link.path);
+            if link.kind == DEPENDENCY {
+                pending.push(Request { expected: link.key, directory: next });
+            } else {
+                let real = db.lex.n.text(next);
+                if (link.kind == SYSTEM && !ends(in real.as_str(), in ".vsys"))
+                    || (link.kind == EMBED && !ends(in real.as_str(), in ".ves"))
+                {
+                    db.fail(in "invalid embedded source", next);
+                    break;
+                }
+                let contents = load(inout db, inout t, next);
+                if link.kind == EMBED {
+                    let key = db.lex.n.two(in "$::embed::$", name, link.key);
+                    if db.embeds.contains_key(key) {
+                        db.fail(in "duplicate embedded source", key);
+                        break;
+                    }
+                    db.embeds.insert(key, contents);
+                }
+            }
+        }
+        if !db.lex.good() {
+            break;
+        }
+        let src = within(inout db, root, q.directory, native);
+        modules(inout db, inout t, src, name, true);
+        let raw = db.lex.n.two(in "$/$", q.directory, wasi);
+        let guest = db.lex.n.text(raw);
+        if db.lex.good() && exists(in guest.as_str()) {
+            let guest_dir = within(inout db, root, q.directory, wasi);
+            modules(inout db, inout t, guest_dir, name, false);
+        }
+    }
+    entry
+}
+
+pub fn image(in db: Catalog, in t: Tree) -> ChunkSeq[u8] {
+    let root = db.lex.n.text(t.root);
+    let start = root.len() +% 1;
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in SOURCE_IMAGE.as_bytes());
+    push_u64_le(inout result, t.files.len());
+    for file in t.files.as_slice() {
+        let path = db.lex.n.text(file.path);
+        let bytes = db.lex.n.text(file.data);
+        push_u64_le(inout result, MOUNT.len() +% (path.len() -% start));
+        result.extend(in MOUNT.as_bytes());
+        result.extend(in path.as_bytes()[start..path.len()]);
+        push_u64_le(inout result, bytes.len());
+        result.extend(in bytes.as_bytes());
+    }
+    result
+}

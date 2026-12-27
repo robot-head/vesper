@@ -453,21 +453,35 @@ private theorem decode_encode_str (h : (Inst.str t n imm).Wf) :
   change decode (0x3e4 * s22 + imm * s10 + n * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
+-- Prove the decoder cases on an arbitrary word. Rewriting the entire
+-- packed expression under every branch exceeds the replay depth limit.
+private theorem decode_movz_fields (w d hw imm : Nat)
+    (opcode : fld w 26 6 = 0x34) (format : fld w 23 3 = 5)
+    (destination : rd w = d) (halfword : fld w 21 2 = hw)
+    (immediate : fld w 5 16 = imm) : decode w = some (.movz d hw imm) := by
+  unfold decode
+  rw [opcode, format, destination, halfword, immediate]
+  rfl
+
 private theorem decode_encode_movz (h : (Inst.movz d hw imm).Wf) :
     encode (Inst.movz d hw imm) < 2 ^ 32 ∧ decode (encode (Inst.movz d hw imm)) = some (Inst.movz d hw imm) := by
   obtain ⟨h1, h2, h3⟩ := h
   obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : 0x1a5 < 512) h2 (by simpa using h3) h1
-  refine ⟨lt, ?_⟩
-  change decode (0x1a5 * s23 + hw * s21 + imm * s5 + d) = _
-  unfold decode; rw [e0, e1, e2, e3, e4]; rfl
+  exact ⟨lt, decode_movz_fields _ d hw imm e0 e1 e2 e3 e4⟩
+
+private theorem decode_movk_fields (w d hw imm : Nat)
+    (opcode : fld w 26 6 = 0x3c) (format : fld w 23 3 = 5)
+    (destination : rd w = d) (halfword : fld w 21 2 = hw)
+    (immediate : fld w 5 16 = imm) : decode w = some (.movk d hw imm) := by
+  unfold decode
+  rw [opcode, format, destination, halfword, immediate]
+  rfl
 
 private theorem decode_encode_movk (h : (Inst.movk d hw imm).Wf) :
     encode (Inst.movk d hw imm) < 2 ^ 32 ∧ decode (encode (Inst.movk d hw imm)) = some (Inst.movk d hw imm) := by
   obtain ⟨h1, h2, h3⟩ := h
   obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : 0x1e5 < 512) h2 (by simpa using h3) h1
-  refine ⟨lt, ?_⟩
-  change decode (0x1e5 * s23 + hw * s21 + imm * s5 + d) = _
-  unfold decode; rw [e0, e1, e2, e3, e4]; rfl
+  exact ⟨lt, decode_movk_fields _ d hw imm e0 e1 e2 e3 e4⟩
 
 private theorem decode_encode_bcond (h : (Inst.bcond c off).Wf) :
     encode (Inst.bcond c off) < 2 ^ 32 ∧ decode (encode (Inst.bcond c off)) = some (Inst.bcond c off) := by
@@ -547,14 +561,19 @@ private theorem decode_encode_dp2 (h : (Inst.dp2 op d n m).Wf) :
   unfold decode; rw [e0, e1, e2, e3, e4, e5]
   cases op <;> rfl
 
+private theorem decode_aimm_fields (w : Nat) (op : IOp) (d n imm sh : Nat)
+    (opcode : fld w 26 6 = op.code / 8) (format : fld w 23 3 = op.code % 8)
+    (destination : rd w = d) (source : rn w = n)
+    (immediate : fld w 10 12 = imm) (shift : fld w 22 1 = sh) :
+    decode w = some (.aimm op d n imm sh) := by
+  cases op <;> unfold decode <;>
+    rw [opcode, format, destination, source, immediate, shift] <;> rfl
+
 private theorem decode_encode_aimm (h : (Inst.aimm op d n imm sh).Wf) :
     encode (Inst.aimm op d n imm sh) < 2 ^ 32 ∧ decode (encode (Inst.aimm op d n imm sh)) = some (Inst.aimm op d n imm sh) := by
   obtain ⟨h1, h2, h3, h4⟩ := h
   obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_aimm op.code_lt h1 h2 h3 h4
-  refine ⟨lt, ?_⟩
-  change decode (op.code * s23 + sh * s22 + imm * s10 + n * s5 + d) = _
-  unfold decode; rw [e0, e1, e2, e3, e4, e5]
-  cases op <;> rfl
+  exact ⟨lt, decode_aimm_fields _ op d n imm sh e0 e1 e2 e3 e4 e5⟩
 
 private theorem decode_encode_fp (h : (Inst.fp op d n m).Wf) :
     encode (Inst.fp op d n m) < 2 ^ 32 ∧ decode (encode (Inst.fp op d n m)) = some (Inst.fp op d n m) := by

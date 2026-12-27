@@ -1,0 +1,123 @@
+// These public, deterministic seeds are unit test inputs. This package has
+// no option for a real key or an authenticated hardware report. The audit
+// library is independent of this test driver.
+use @vesper/crypto::{CryptoError, ed25519_public, ed25519_sign, zeros};
+use @vesper-std/fmt::text::push_u64;
+use @vesper/ddc-audit::{MIN_DDC_OPERATORS, copy_text};
+use @vesper/loom-admission::trust_json::{write_bundle, write_policy};
+use @vesper/loom-trust::{Builder, Bundle, Envelope, Identity, Policy, Statement, signing_bytes};
+use @vesper/tool-kit::hex_digit;
+use @vesper/tool-kit::json_out::json_out;
+
+const SCHEMA: u32 = 1;
+const SEED_BYTES: u64 = 32;
+const PUBLIC_BYTES: u64 = 32;
+const SIGNATURE_BYTES: u64 = 64;
+const NIBBLE: u32 = 4;
+const VALID_FROM: u64 = 100;
+const ISSUED: u64 = 150;
+pub const CLOCK: u64 = 200;
+pub const EXPIRES: u64 = 300;
+const VALID_UNTIL: u64 = 400;
+
+pub fn hex(in input: Slice[u8]) -> String {
+    let mut s = String::new();
+    for byte in input {
+        s.push_char(widen_u32(hex_digit(wrapping_shr_u8(byte, NIBBLE))));
+        s.push_char(widen_u32(hex_digit(byte)));
+    }
+    s
+}
+
+fn label(in prefix: Str, index: u64) -> String {
+    let mut label = copy_text(in prefix);
+    push_u64(inout label, index);
+    label
+}
+
+fn test_seed(index: u64) -> ChunkSeq[u8] {
+    let mut seed = ChunkSeq::new[u8]();
+    seed.resize(SEED_BYTES, wrapping_u8(index +% 1));
+    seed
+}
+
+pub fn registry(duplicate_operator: bool) -> Policy eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut builders = ChunkSeq::with_capacity[Builder](MIN_DDC_OPERATORS);
+    for i in 0..MIN_DDC_OPERATORS {
+        let seed = test_seed(i);
+        let mut public = zeros(PUBLIC_BYTES);
+        ed25519_public(in seed.as_slice(), inout public.as_slice_mut());
+        let group = if duplicate_operator && i == 1 { 0 } else { i };
+        builders.push(Builder {
+            key_id: label(in "test-key-", i),
+            operator_id: label(in "test-operator-", group),
+            public_key: hex(in public.as_slice()),
+            valid_from: VALID_FROM,
+            valid_until: VALID_UNTIL,
+            revoked: false,
+        });
+    }
+    Policy {
+        schema_version: SCHEMA,
+        minimum_operators: MIN_DDC_OPERATORS,
+        max_statement_ttl: EXPIRES -% ISSUED,
+        builders,
+    }
+}
+
+fn copy_identity(in id: Identity) -> Identity {
+    Identity {
+        package: copy_text(in id.package.as_str()),
+        version: copy_text(in id.version.as_str()),
+        source_tree: copy_text(in id.source_tree.as_str()),
+        derivation: copy_text(in id.derivation.as_str()),
+        target: copy_text(in id.target.as_str()),
+        builder_blake3: copy_text(in id.builder_blake3.as_str()),
+        sandbox_contract: copy_text(in id.sandbox_contract.as_str()),
+        output: copy_text(in id.output.as_str()),
+    }
+}
+
+pub fn sign_test(in identity: Identity) -> Option[Bundle] eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut attestations = ChunkSeq::with_capacity[Envelope](MIN_DDC_OPERATORS);
+    for i in 0..MIN_DDC_OPERATORS {
+        let statement = Statement {
+            schema_version: SCHEMA,
+            key_id: label(in "test-key-", i),
+            identity: copy_identity(in identity),
+            issued_at: ISSUED,
+            expires_at: EXPIRES,
+        };
+        let message = signing_bytes(in statement);
+        if !message.error.is_empty() || message.bytes.is_empty() {
+            return Option::None;
+        }
+        let mut sig = zeros(SIGNATURE_BYTES);
+        let seed = test_seed(i);
+        ed25519_sign(in seed.as_slice(), in message.bytes.as_slice(), inout sig.as_slice_mut());
+        attestations.push(Envelope { statement, signature: hex(in sig.as_slice()) });
+    }
+    Option::Some(Bundle { schema_version: SCHEMA, attestations })
+}
+
+fn ascending(n: u64) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..n {
+        order.push(i);
+    }
+    order
+}
+
+pub fn bundle_bytes(in b: Bundle) -> ChunkSeq[u8] {
+    let order = ascending(b.attestations.len());
+    let mut w = json_out(true);
+    write_bundle(inout w, in b, in order.as_slice());
+    w.bytes
+}
+
+pub fn policy_bytes(in registry: Policy) -> ChunkSeq[u8] {
+    let order = ascending(registry.builders.len());
+    let mut w = json_out(true);
+    write_policy(inout w, in registry, in order.as_slice());
+    w.bytes
+}
