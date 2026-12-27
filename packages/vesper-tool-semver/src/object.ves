@@ -8,8 +8,10 @@ use @vesper/disasm::object::{
     OBJECT_CODE_END,
     OBJECT_CODE_START,
     OBJECT_FIELDS,
+    ObjectFormat,
     Symbols,
     object_field,
+    object_format,
     object_symbols,
     symbol_named,
 };
@@ -25,25 +27,57 @@ use @vesper/json-doc::json::{
     parse,
     put_str_of,
     root,
+    str_is,
 };
 use self::native::{RUNTIME, TARGET};
 use self::native_layout::{CONSTANTS, FUNCTIONS, SYMBOL, TYPES, nonempty};
 
 const DROP: Str = "drop_symbol";
-const ARM: Str = "aarch64-";
-const X64: Str = "x86_64-";
+const X86_LINUX: Str = "x86_64-unknown-linux-gnu";
+const ARM_LINUX: Str = "aarch64-unknown-linux-gnu";
+const X86_DARWIN: Str = "x86_64-apple-darwin";
+const ARM_DARWIN: Str = "aarch64-apple-darwin";
+const X86_WINDOWS: Str = "x86_64-pc-windows-msvc";
 
-fn agrees(in d: Doc, arch: u64) -> bool {
-    let mut target = ChunkSeq::new[u8]();
-    put_str_of(inout target, in d, field(in d, root(in d), in TARGET));
-    let prefix = if arch == ARCH_X86_64 {
-        X64
-    } else if arch == ARCH_AARCH64 {
-        ARM
-    } else {
+fn agrees(in d: Doc, arch: u64, format: ObjectFormat) -> bool {
+    if arch != ARCH_X86_64 && arch != ARCH_AARCH64 {
         return false;
+    }
+    let target = match format {
+        ObjectFormat::Elf64 => if arch == ARCH_X86_64 {
+            X86_LINUX
+        } else {
+            ARM_LINUX
+        },
+        ObjectFormat::MachO64 => if arch == ARCH_X86_64 {
+            X86_DARWIN
+        } else {
+            ARM_DARWIN
+        },
+        ObjectFormat::Coff => {
+            if arch != ARCH_X86_64 {
+                return false;
+            }
+            X86_WINDOWS
+        },
+        ObjectFormat::Unrecognized => return false,
     };
-    target.len() > prefix.len() && target[0..prefix.len()].eq(in prefix.as_bytes())
+    str_is(in d, field(in d, root(in d), in TARGET), in target.as_bytes())
+}
+
+test {
+    fn test_record_matches_processor_and_object_format() -> bool {
+        let linux = parse(in "{\"target\":\"x86_64-unknown-linux-gnu\"}".as_bytes());
+        let mac = parse(in "{\"target\":\"aarch64-apple-darwin\"}".as_bytes());
+        let windows = parse(in "{\"target\":\"x86_64-pc-windows-msvc\"}".as_bytes());
+        agrees(in linux, ARCH_X86_64, ObjectFormat::Elf64)
+            && !agrees(in linux, ARCH_AARCH64, ObjectFormat::Elf64)
+            && !agrees(in linux, ARCH_X86_64, ObjectFormat::Coff)
+            && agrees(in mac, ARCH_AARCH64, ObjectFormat::MachO64)
+            && !agrees(in mac, ARCH_AARCH64, ObjectFormat::Elf64)
+            && agrees(in windows, ARCH_X86_64, ObjectFormat::Coff)
+            && !agrees(in windows, ARCH_X86_64, ObjectFormat::MachO64)
+    }
 }
 
 fn defined(in d: Doc, symbol: u64, in bytes: Slice[u8], in code: Slice[u64]) -> bool {
@@ -116,7 +150,7 @@ pub fn embedded(in object: Slice[u8]) -> Option[Contracts] {
     let note = recover(in object, start, end)?;
     let d = parse(in note.native.as_slice());
     if failed(in d)
-        || !agrees(in d, object_field(in rows, pos, OBJECT_ARCH))
+        || !agrees(in d, object_field(in rows, pos, OBJECT_ARCH), object_format(in object))
         || !covers(in object, in d)
     {
         return Option::None;

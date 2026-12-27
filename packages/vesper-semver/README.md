@@ -35,6 +35,12 @@ definedness of checked offsets. A failed implication supplies an
 assignment. Unsupported predicates or exhausted case splits give
 `unknown`.
 
+The input check uses only incoming values. A candidate that returns
+`never` still has to accept every old input, even though no successful
+return can violate the old postcondition. When the checker cannot
+match the domains needed by an implication, the comparison gives
+`unknown`.
+
 A word clause such as `{"word":"$2 1 & 0 =="}` tests whether the first
 input is even. Tokens are separated by one space. Operators follow their
 operands. A column token `$k` takes its width and signedness from the
@@ -90,6 +96,8 @@ Use `vesper semver old.ves new.ves --caller client.ves --json` for a
 compiler-checked example. An `SV-Caller` issue needs a successful baseline
 and a candidate diagnostic in the unchanged caller. For package roots
 the client imports the package as a downstream dependency.
+For target-specific sources, `--target` selects the same package
+directories for interface export, caller checks and native builds.
 
 `vesper semver --abi old.o new.o --json` checks the source contracts and
 native layouts in objects built with `vesper build --lib --embed-abi`.

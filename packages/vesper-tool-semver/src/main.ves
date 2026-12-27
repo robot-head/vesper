@@ -286,10 +286,8 @@ fn parse_arguments(
     if !p.sources.native.baseline.is_empty() {
         p.sources.native.enabled = true;
     }
-    if !p.sources.native.enabled
-        && (!p.sources.native.name.is_empty() || !p.sources.native.target.is_empty())
-    {
-        reject(inout p, in "--target and --lib-name require --abi");
+    if !p.sources.native.enabled && !p.sources.native.name.is_empty() {
+        reject(inout p, in "--lib-name requires --abi");
         return;
     }
     if p.have_old != p.have_new {
@@ -735,13 +733,14 @@ fn run_release(in q: Q, json: bool, in old: Slice[u8], in new: Slice[u8]) -> u64
 
 fn read_artifact(
     in path: Slice[u8],
+    object: bool,
     inout data: ChunkSeq[u8],
     inout binding: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     match read_bytes(in path, inout data) {
         Option::None => {
-            if object_path(in path) {
+            if object {
                 let Option::Some(note) = embedded(in data.as_slice()) else {
                     message.extend(
                         in "E0720 missing or invalid embedded ABI or export symbol in ".as_bytes()
@@ -771,11 +770,11 @@ fn read_artifact(
 // the same release. With only the objects, compare the bound interfaces.
 fn load_bound(
     in path: Slice[u8],
+    saved: bool,
     in binding: Slice[u8],
     inout e: Enc,
     inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
-    let saved = !object_path(in path);
     if saved && !load(in path, inout e, inout message) {
         return false;
     }
@@ -803,15 +802,17 @@ fn comparison(
     let mut e = new_enc();
     let mut report = evidence(in request);
     let paired = !request.native.baseline.is_empty();
-    let objects = object_path(in old) || object_path(in new);
-    let pinned_objects = object_path(in request.native.baseline.as_slice());
-    if pinned_objects != object_path(in request.native.candidate.as_slice()) {
+    let old_object = object_path(in old, request.native.enabled);
+    let new_object = object_path(in new, request.native.enabled);
+    let objects = old_object || new_object;
+    let pinned_objects = object_path(in request.native.baseline.as_slice(), true);
+    if pinned_objects != object_path(in request.native.candidate.as_slice(), true) {
         message.extend(in "E0720 use two objects or two native manifests".as_bytes());
         return Option::None;
     }
     if objects
-        && (!object_path(in old)
-            || !object_path(in new)
+        && (!old_object
+            || !new_object
             || !request.native.enabled
             || (request.baseline.is_empty()
                 && (!request.package.is_empty() || !request.caller.is_empty()))
@@ -837,8 +838,7 @@ fn comparison(
     let compile = !request.baseline.is_empty()
         || !request.caller.is_empty()
         || !request.package.is_empty()
-        || source_path(in old)
-        || source_path(in new)
+        || (!objects && (source_path(in old) || source_path(in new)))
         || is_dir_path(in old)
         || is_dir_path(in new);
     let mut q = if compile {
@@ -871,8 +871,21 @@ fn comparison(
             } else {
                 new[0..new.len()]
             };
-            if !read_artifact(in before, inout report.old_abi, inout bound_old, inout message)
-                || !read_artifact(in after, inout report.new_abi, inout bound_new, inout message)
+            let binary = objects || pinned_objects;
+            if !read_artifact(
+                in before,
+                binary,
+                inout report.old_abi,
+                inout bound_old,
+                inout message,
+            )
+                || !read_artifact(
+                    in after,
+                    binary,
+                    inout report.new_abi,
+                    inout bound_new,
+                    inout message,
+                )
             {
                 return Option::None;
             }
@@ -891,11 +904,11 @@ fn comparison(
             }
             new_q()
         } else {
-            if !load_bound(in old, in bound_old.as_slice(), inout e, inout message) {
+            if !load_bound(in old, !objects, in bound_old.as_slice(), inout e, inout message) {
                 return Option::None;
             }
             let first = e.result;
-            if !load_bound(in new, in bound_new.as_slice(), inout e, inout message) {
+            if !load_bound(in new, !objects, in bound_new.as_slice(), inout e, inout message) {
                 return Option::None;
             }
             message.clear();

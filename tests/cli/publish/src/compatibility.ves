@@ -29,12 +29,21 @@ const PINNED: Str = "semver\0old.vhir\0old.vhir\0--caller\0client.ves\0--package
 const BUILD: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0old.ves\0-o\0old.o\0";
 const EMBED_OLD: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0old.ves\0-o\0old.o\0";
 const EMBED_NEW: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0new.ves\0-o\0new.o\0";
-const NAMED: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0--package\0@test/lib\0old.ves\0-o\0named.o\0";
-const BOUND: Str = "semver\0old.vhir\0old.vhir\0--abi-baseline\0named.o\0--abi-candidate\0named.o\0--json\0";
+const NAMED: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0--package\0@test/lib\0old.ves\0-o\0named.lib\0";
+const BOUND: Str = "semver\0old.vhir\0old.vhir\0--abi-baseline\0named.lib\0--abi-candidate\0named.lib\0--json\0";
 const OBJECTS: Str = "semver\0old.o\0new.o\0--abi\0--json\0";
+const LIBRARY: Str = "libreceipts.a";
+const BARE: Str = "receipts";
+const LIBRARIES: Str = "semver\0libreceipts.a\0receipts\0--abi\0--json\0";
+const PIN_LIBRARIES: Str = "semver\0libreceipts.a\0receipts\0--abi\0--lib-name\0receipts\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0--json\0";
 const NEW_OBJECT: Str = "new.o";
 const COMPARE_PACKAGE: Str = "semver\0before\0after\0--json\0";
 const CHECK_PACKAGE: Str = "semver\0before\0after\0--caller\0client.ves\0--json\0";
+const TARGET_LINUX: Str = "semver\0before\0after\0--abi\0--target\0x86_64-unknown-linux-gnu\0--caller\0client.ves\0--json\0";
+const TARGET_WINDOWS: Str = "semver\0before\0after\0--abi\0--target\0x86_64-pc-windows-msvc\0--caller\0client.ves\0--json\0";
+const TARGET_SOURCE: Str = "semver\0before\0after\0--target\0x86_64-pc-windows-msvc\0--caller\0client.ves\0--json\0";
+const TARGET_INTEL_MAC: Str = "semver\0before\0after\0--target\0x86_64-apple-darwin\0--caller\0client.ves\0--json\0";
+const INVALID_TARGET: Str = "semver\0before\0after\0--target\0mistyped-system\0--json\0";
 const IMPORTING: Str = "use @test/package::receipt;\nfn main() -> u64 { receipt(42) }\n";
 const REBUILD: Str = "semver\0old.o\0old.o\0--abi\0--lib-name\0receipts\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0--json\0";
 const CLASS: Str = "classification";
@@ -44,6 +53,8 @@ const MAJOR: Str = "major";
 const YIELDS_U64: Str = "pub gen fn one() -> u64 { yield 1; }\n";
 const YIELDS_U32: Str = "pub gen fn one() -> u32 { yield 1; }\n";
 const RECEIPT: Str = "pub fn receipt(id: u64) -> u64 { id }\n";
+const RENAMED: Str = "pub fn receipt(value: u64) -> u64 { value }\n";
+const NARROWED: Str = "pub fn receipt(value: u32) -> u64 { 42 }\n";
 const FALLIBLE: Str = "pub fn receipt(id: u64) -> u64 eff [Fail[u32]] { id }\n";
 const CALL: Str = "fn main() -> u64 { receipt(42) }\n";
 const UNBOUND: Str = "fn main() -> u64 { missing(42) }\n";
@@ -274,6 +285,47 @@ pub fn caller(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProces
     replay(in p, in generator, 0, in CHECK_PACKAGE, in RESULT_TYPE)
 }
 
+fn includes_rule(in doc: Doc, in rule: Str) -> bool {
+    let issues = unique_field(in doc, root(in doc), in ISSUES);
+    for i in 0..items(in doc, issues) {
+        if matches(in doc, item(in doc, issues, i), in RULE, in rule) {
+            return true;
+        }
+    }
+    false
+}
+
+// Select each directory explicitly so the test covers non-host sources
+// regardless of the machine running it.
+pub fn cross_target(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src-windows").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src-macos").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "\"Fail\"", in "");
+    manifest_at(in p, in "after/Loom.toml", in "2.0.0", in "\"Fail\"", in "");
+    put(in p, in "before/src/lib.ves", in RECEIPT);
+    put(in p, in "after/src/lib.ves", in RENAMED);
+    put(in p, in "after/src-windows/lib.ves", in FALLIBLE);
+    put(in p, in "after/src-macos/lib.ves", in FALLIBLE);
+    put(in p, in CLIENT, in IMPORTING);
+    let Option::Some(windows) = report(in p, in TARGET_WINDOWS, false) else {
+        return false;
+    };
+    let caller = unique_field(in windows, root(in windows), in CALLER_CHECK);
+    matches(in windows, root(in windows), in CLASS, in MAJOR)
+        && includes_rule(in windows, in EFFECT_ROW)
+        && includes_rule(in windows, in ABI_BREAK)
+        && matches(in windows, caller, in CODE, in EFFECT)
+        && is_true(in windows, unique_field(in windows, caller, in BASELINE_ACCEPTED))
+        && !is_true(in windows, unique_field(in windows, caller, in CANDIDATE_ACCEPTED))
+        && classified(in p, in TARGET_SOURCE, in MAJOR, false)
+        && classified(in p, in TARGET_INTEL_MAC, in MAJOR, false)
+        && complains(in p, in INVALID_TARGET, in "unsupported source target")
+        && classified(in p, in TARGET_LINUX, in PATCH, true)
+}
+
 fn demonstrates(in p: Project, in old: Str, in new: Str, in expected: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     put(in p, in BASE, in old);
@@ -334,18 +386,42 @@ fn object_pair(in p: Project) -> bool
     if !matches(in same, root(in same), in CLASS, in PATCH) || !evidence(in same, in EMBEDDED) {
         return false;
     }
+    let original = read(in join(in p.work.as_str(), in NEW_OBJECT).as_str());
+    write(in join(in p.work.as_str(), in LIBRARY).as_str(), in original.as_slice());
+    write(in join(in p.work.as_str(), in BARE).as_str(), in original.as_slice());
+    if !classified(in p, in LIBRARIES, in PATCH, true)
+        || !classified(in p, in PIN_LIBRARIES, in PATCH, true)
+    {
+        return false;
+    }
     put(in p, in NEXT, in SWAPPED);
     if !passes(in p, in EMBED_NEW) || !classified(in p, in OBJECTS, in MAJOR, false) {
         return false;
     }
     let path = join(in p.work.as_str(), in NEW_OBJECT);
     let mut bytes = read(in path.as_str());
+    write(in join(in p.work.as_str(), in BARE).as_str(), in bytes.as_slice());
+    if !classified(in p, in LIBRARIES, in MAJOR, false) {
+        return false;
+    }
     bytes.push(0);
     write(in path.as_str(), in bytes.as_slice());
     complains(in p, in OBJECTS, in "E0720 missing or invalid embedded ABI")
 }
 
 pub fn native(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in RECEIPT);
+    put(in p, in NEXT, in RENAMED);
+    if !classified(in p, in COMPARE_ABI, in PATCH, true) {
+        return false;
+    }
+    put(in p, in NEXT, in NARROWED);
+    let Option::Some(narrow) = report(in p, in COMPARE_ABI, false) else {
+        return false;
+    };
+    if !includes_rule(in narrow, in ABI_BREAK) {
+        return false;
+    }
     put(in p, in BASE, in ORIGINAL);
     put(in p, in NEXT, in ORIGINAL);
     if !passes(in p, in BUILD) {

@@ -50,6 +50,13 @@ positional inputs and supply `--source-baseline OLD --source-candidate NEW`.
 Use the same `--package` as in the original file exports. A mismatch
 between either export and its sources stops the command.
 
+For a package with a target-specific source directory, pass the same
+`--target` to `vesper emit --emit interface` and `vesper semver`. For example,
+`vesper semver before after --target x86_64-pc-windows-msvc --caller client.ves`
+uses `src-windows` where present and `src` otherwise, even on a Linux host.
+The compiler selects the same source tree for the downstream check and
+for a native build requested with `--abi`.
+
 ### Check a native library
 
 Use the same library name and target for both releases.
@@ -60,10 +67,16 @@ vesper build --lib --lib-name receipts --embed-abi new.ves -o new.o
 vesper semver --abi old.o new.o --json
 ```
 
+Each library output is one relocatable object, even if you name it
+`libreceipts.a` or leave off the extension. The command reads ELF, Mach-O
+and COFF objects. Extract individual members before comparing archives.
+
 The private record binds a source interface and native ABI to the object
-bytes. The command verifies the digest, target and symbols, then checks
-the source promises, exported signatures and ordered layouts. Swapping
-two fields can yield `E0720` even for identical source interfaces.
+bytes. The command verifies the digest and symbols and checks the recorded
+target against the processor and object format. It then compares source
+promises, exported signatures and ordered layouts. Parameter names do
+not affect a positional call. Swapping two fields can yield `E0720` even
+for identical source interfaces.
 `abi_check.evidence` identifies what the command checked.
 
 | Evidence | Inputs |
