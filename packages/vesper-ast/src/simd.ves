@@ -1,0 +1,537 @@
+// Direct calls for the lexical SIMD dispatcher. The only dynamic choice
+// is the supported-profile test. Each arm is checked and instantiated as a
+// normal call, including the call's argument modes and any other effects.
+use @vesper-std/arena::idx_from_raw;
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::vector_methods::{FIXED_MASK, FIXED_VECTOR};
+use @vesper/check-data::world::{
+    AVX2_PROFILE,
+    AVX512_PROFILE,
+    BASELINE_BITS,
+    BASELINE_PROFILE,
+    BITS_PER_BYTE,
+    HALFWORD_BITS,
+    RVV_PROFILE,
+    SINGLE_BITS,
+    SVE_PROFILE,
+    WORD_BITS,
+};
+use self::{
+    ARRAY_TYPE,
+    Ast,
+    EX_BLOCK,
+    EX_CALL,
+    EX_IF,
+    EX_NAME,
+    FnNode,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    TypeNode,
+    arg_at,
+    effect_node_at,
+    effects_at,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    symbol_eq,
+    type_at,
+    type_name,
+};
+use self::generators::PAT_BIND;
+use self::lower::{
+    L,
+    has_nominal_or_alias_decl,
+    let_stmt,
+    list_from,
+    mark,
+    mk,
+    mk5,
+    mkp,
+    named,
+    push,
+    value_binding_before,
+};
+
+const DISPATCH: Str = "Isa::dispatch";
+const DISPATCH_OR: Str = "Isa::dispatch_or";
+const DISPATCH_SIMD: Str = "dispatch_simd";
+const DISPATCH_RESULT: Str = "$dispatch_result";
+pub const SUPPORTED: Str = "Isa::supported";
+pub const CAPABILITY: Str = "IsaCap";
+pub const ISA: Str = "Isa";
+const KERNEL_ARGS: u64 = 1;
+const FALLBACK_ARGS: u64 = 2;
+// Only the compiler can set this field of an if expression. It grants
+// the portable baseline to the final call, including on scalar RISC-V.
+pub const PORTABLE_ELSE: u32 = 1;
+pub const DISPATCH_ROOT: u32 = 2;
+
+pub const REGISTER_VECTOR: Str = "VVec";
+pub const REGISTER_MASK: Str = "VMask";
+
+// The AST checks run before the type table has interned the scalar names.
+pub fn vector_lane_bits(in a: Ast, sym: u32) -> u64 {
+    if sym == none() {
+        0
+    } else if symbol_eq(in a, sym, in "u8") || symbol_eq(in a, sym, in "i8") {
+        widen_u64(BITS_PER_BYTE)
+    } else if symbol_eq(in a, sym, in "u16") || symbol_eq(in a, sym, in "i16") {
+        widen_u64(HALFWORD_BITS)
+    } else if symbol_eq(in a, sym, in "u32")
+        || symbol_eq(in a, sym, in "i32")
+        || symbol_eq(in a, sym, in "f32")
+    {
+        widen_u64(SINGLE_BITS)
+    } else if symbol_eq(in a, sym, in "u64")
+        || symbol_eq(in a, sym, in "i64")
+        || symbol_eq(in a, sym, in "f64")
+    {
+        widen_u64(WORD_BITS)
+    } else {
+        0
+    }
+}
+
+pub const SHAPE_ARITY: u64 = 2;
+pub const ELEMENT: u64 = 0;
+pub const LANES: u64 = 1;
+
+fn fixed(in a: Ast, name: u32) -> bool {
+    symbol_eq(in a, name, in FIXED_VECTOR) || symbol_eq(in a, name, in FIXED_MASK)
+}
+
+// The other argument of a fixed shape containing the parameter in the
+// indicated position. Only the second argument of Vec or Mask is a count.
+fn partner(in a: Ast, ty: u32, name: u32, position: u64) -> u32 {
+    if ty == none() {
+        return none();
+    }
+    let t = type_at(in a, ty);
+    let children = if t.kind == TYPE_NAMED {
+        if fixed(in a, t.a) && list_len(in a, t.b) == SHAPE_ARITY {
+            if type_name(in a, list_at(in a, t.b, position)) == name {
+                let other = if position == LANES { ELEMENT } else { LANES };
+                return type_name(in a, list_at(in a, t.b, other));
+            }
+            return none();
+        }
+        t.b
+    } else if t.kind == TYPE_TUPLE {
+        t.a
+    } else {
+        return none();
+    };
+    for i in 0..list_len(in a, children) {
+        let found = partner(in a, list_at(in a, children, i), name, position);
+        if found != none() {
+            return found;
+        }
+    }
+    none()
+}
+
+pub fn signature_partner(in a: Ast, f: FnNode, name: u32, position: u64) -> u32 {
+    let mut best = partner(in a, f.result, name, position);
+    for i in 0..list_len(in a, f.params) {
+        let formal = param_at(in a, list_at(in a, f.params, i));
+        let found = partner(in a, formal.ty, name, position);
+        if found != none()
+            && (best == none() || valid_count(in a, found) || vector_lane_bits(in a, found) != 0)
+        {
+            best = found;
+        }
+    }
+    best
+}
+
+pub fn count_parameter(in a: Ast, f: FnNode, name: u32) -> bool {
+    signature_partner(in a, f, name, LANES) != none()
+}
+
+// The lane counts realizable at 128, 256 or 512 bits.
+pub fn lane_count(in a: Ast, name: u32) -> u32 {
+    if name == none() {
+        return 0;
+    }
+    if symbol_eq(in a, name, in "2") {
+        2
+    } else if symbol_eq(in a, name, in "4") {
+        4
+    } else if symbol_eq(in a, name, in "8") {
+        8
+    } else if symbol_eq(in a, name, in "16") {
+        16
+    } else if symbol_eq(in a, name, in "32") {
+        32
+    } else if symbol_eq(in a, name, in "64") {
+        64
+    } else {
+        0
+    }
+}
+
+pub fn valid_count(in a: Ast, name: u32) -> bool {
+    lane_count(in a, name) != 0
+}
+
+// The smallest supported element width for this lane count.
+pub fn element_bits(in a: Ast, count: u32) -> u64 {
+    let n = lane_count(in a, count);
+    if n == 0 {
+        return 0;
+    }
+    let width = BASELINE_BITS / n;
+    if width < BITS_PER_BYTE {
+        widen_u64(BITS_PER_BYTE)
+    } else {
+        widen_u64(width)
+    }
+}
+
+// A register value can be a local or parameter. Walking through tuples
+// and type arguments catches, for example, Box[(u64, VMask[P, T])]. A
+// function that takes a vector does not itself contain a vector.
+pub fn register_type(in ast: Ast, ty: u32) -> bool {
+    contains_register(in ast, ty, ast.type_aliases.len())
+}
+
+fn contains_register(in ast: Ast, ty: u32, aliases: u64) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let node = type_at(in ast, ty);
+    let args = if node.kind == TYPE_NAMED {
+        if symbol_eq(in ast, node.a, in REGISTER_VECTOR)
+            || symbol_eq(in ast, node.a, in REGISTER_MASK)
+        {
+            return true;
+        }
+        // Generators are lowered before the checker expands transparent
+        // aliases. Bound the search even in a malformed alias cycle.
+        if aliases != 0 {
+            for i in 0..ast.type_aliases.len() {
+                if let Option::Some(alias) = ast.type_aliases.at(i) {
+                    if alias.name == node.a && contains_register(in ast, alias.ty, aliases -% 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        node.b
+    } else if node.kind == TYPE_TUPLE {
+        node.a
+    } else {
+        return false;
+    };
+    for i in 0..list_len(in ast, args) {
+        if contains_register(in ast, list_at(in ast, args, i), aliases) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn stored_register(in ast: Ast, ty: u32) -> bool {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_TUPLE {
+        if node.b == ARRAY_TYPE {
+            return register_type(in ast, ty);
+        }
+        // A tuple may forward registers between local bindings. It may
+        // not hide a box or other storage site in one of its elements.
+        for i in 0..list_len(in ast, node.a) {
+            if stored_register(in ast, list_at(in ast, node.a, i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    node.kind == TYPE_NAMED
+        && !symbol_eq(in ast, node.a, in REGISTER_VECTOR)
+        && !symbol_eq(in ast, node.a, in REGISTER_MASK)
+        && register_type(in ast, ty)
+}
+
+const BYTE_VIEW: Str = "ByteSlice";
+const ALIGNED_VIEW: Str = "AlignedSlice";
+const VIEW_ALIGNMENT: Str = "64";
+const SLICE: Str = "Slice";
+const BYTE: Str = "u8";
+
+fn builtin_view(in ast: Ast, in spelling: Str) -> u32 {
+    let name = match ast.names.lookup(in spelling) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => return none(),
+    };
+    if has_nominal_or_alias_decl(in ast, name) {
+        return none();
+    }
+    for i in 0..ast.use_names.len() {
+        if let Option::Some(item) = ast.use_names.at(i) {
+            if item.alias == name || (item.alias == none() && item.name == name) {
+                return none();
+            }
+        }
+    }
+    for i in 0..ast.generics.len() {
+        if let Option::Some(param) = ast.generics.at(i) {
+            if param.name == name {
+                return none();
+            }
+        }
+    }
+    name
+}
+
+fn erase_type(inout l.{ast.types}: L, id: u32) {
+    let unit = TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 };
+    let _ = l.ast.types.set(idx_from_raw[TypeNode](id), unit);
+}
+
+// Both spellings use the borrowed Slice representation. Keep its length,
+// element type, and place restrictions. Treat the alignment as a hint:
+// the checked implementation never assumes alignment of a caller's bytes.
+pub fn lower_simd_views(inout l: L) {
+    let bytes = builtin_view(in l.ast, in BYTE_VIEW);
+    let aligned = builtin_view(in l.ast, in ALIGNED_VIEW);
+    if bytes == none() && aligned == none() {
+        return;
+    }
+    let count = l.ast.types.len();
+    for i in 0..count {
+        let id = wrapping_u32(i);
+        let mut ty = type_at(in l.ast, id);
+        if ty.kind != TYPE_NAMED {
+            continue;
+        }
+        let lane = if bytes != none() && ty.a == bytes && list_len(in l.ast, ty.b) == 0 {
+            let byte = l.ast.names.intern(in BYTE).id();
+            named(inout l, byte, 0)
+        } else if aligned != none() && ty.a == aligned && list_len(in l.ast, ty.b) == 2 {
+            let alignment_id = list_at(in l.ast, ty.b, 1);
+            let alignment = type_at(in l.ast, alignment_id);
+            if alignment.kind != TYPE_NAMED
+                || list_len(in l.ast, alignment.b) != 0
+                || !symbol_eq(in l.ast, alignment.a, in VIEW_ALIGNMENT)
+            {
+                continue;
+            }
+            // The numeric-type pass visits detached type nodes too.
+            erase_type(inout l, alignment_id);
+            list_at(in l.ast, ty.b, 0)
+        } else {
+            continue;
+        };
+        let first = mark(in l);
+        push(inout l, lane);
+        ty.b = list_from(inout l, first);
+        ty.a = l.ast.names.intern(in SLICE).id();
+        let _ = l.ast.types.set(idx_from_raw[TypeNode](id), ty);
+    }
+}
+
+fn argument_name(in a: Ast, args: u32, index: u64) -> u32 {
+    if index >= list_len(in a, args) {
+        return none();
+    }
+    let arg = arg_at(in a, list_at(in a, args, index));
+    let kernel = expr_at(in a, arg.expr);
+    if kernel.kind == EX_NAME && !arg.explicit {
+        kernel.a
+    } else {
+        none()
+    }
+}
+
+fn specialized_types(inout l: L, in profile: Str, extra: u32) -> u32 {
+    let sym = l.ast.names.intern(in profile).id();
+    let ty = named(inout l, sym, 0);
+    let start = mark(in l);
+    push(inout l, ty);
+    for i in 0..list_len(in l.ast, extra) {
+        let t = list_at(in l.ast, extra, i);
+        push(inout l, t);
+    }
+    list_from(inout l, start)
+}
+
+fn call(inout l: L, name: u32, types: u32, args: u32, start: u64, end: u64) -> u32 {
+    let callee = mk(inout l, EX_NAME, start, start +% 1, name, none(), none());
+    mk(inout l, EX_CALL, start, end, callee, types, args)
+}
+
+// Isa::dispatch(kernel, ...), or Isa::dispatch_or(kernel, scalar, ...).
+// Keep separate callee nodes and source spans for the instantiator. The
+// forwarded argument expressions are evaluated only in the selected arm.
+pub fn lower_dispatch(inout l: L, name: u32, start: u64, end: u64, types: u32, args: u32) -> u32 {
+    let fallback = symbol_eq(in l.ast, name, in DISPATCH_OR);
+    let generic = symbol_eq(in l.ast, name, in DISPATCH_SIMD);
+    if !fallback && !generic && !symbol_eq(in l.ast, name, in DISPATCH) {
+        return none();
+    }
+    // dispatch_simd[R] names the result of the dispatch. Isa::dispatch
+    // passes any additional type and effect arguments to the kernel.
+    if generic && list_len(in l.ast, types) > 1 {
+        return none();
+    }
+    let result = if generic && list_len(in l.ast, types) == 1 {
+        list_at(in l.ast, types, 0)
+    } else {
+        none()
+    };
+    let types = if generic { 0 } else { types };
+    let kernel = argument_name(in l.ast, args, 0);
+    let scalar = if fallback {
+        argument_name(in l.ast, args, 1)
+    } else {
+        none()
+    };
+    if kernel == none() || (fallback && scalar == none()) {
+        return none();
+    }
+    let first = if fallback { FALLBACK_ARGS } else { KERNEL_ARGS };
+    let m = mark(in l);
+    for i in first..list_len(in l.ast, args) {
+        let arg = list_at(in l.ast, args, i);
+        push(inout l, arg);
+    }
+    let forwarded = list_from(inout l, m);
+    let probe = l.ast.names.intern(in SUPPORTED).id();
+    let mut otherwise = if fallback {
+        call(inout l, scalar, types, forwarded, start, end -% 1)
+    } else {
+        none()
+    };
+    // Type and instance tables use (start, end) as their key. Keep
+    // every synthetic condition, call and branch on its own span within
+    // the dispatcher, even when the same kernel appears in every arm.
+    let mut at = start +% 1;
+    // Construct the ladder inside out. A false cross-architecture test
+    // folds to a constant. x86 reads all feature bits with one cached probe.
+    for profile in [BASELINE_PROFILE, AVX2_PROFILE, AVX512_PROFILE, RVV_PROFILE, SVE_PROFILE] {
+        let specialization = specialized_types(inout l, in profile, types);
+        let selected = call(inout l, kernel, specialization, forwarded, at, end -% 1);
+        if otherwise == none() {
+            otherwise = selected;
+        } else {
+            let queried = specialized_types(inout l, in profile, 0);
+            let condition = call(inout l, probe, queried, 0, at, at +% 2);
+            let marker = if profile == SVE_PROFILE {
+                DISPATCH_ROOT
+            } else if !fallback && profile == AVX2_PROFILE {
+                PORTABLE_ELSE
+            } else {
+                none()
+            };
+            otherwise = mk5(
+                inout l,
+                EX_IF,
+                if profile == SVE_PROFILE { start } else { at },
+                end,
+                condition,
+                selected,
+                otherwise,
+                marker,
+                none(),
+            );
+        }
+        at = at +% 1;
+    }
+    if result == none() {
+        return otherwise;
+    }
+    // Check the result once with a typed local. The binding lives in
+    // this block alone and is invisible to the forwarded arguments.
+    let name = l.ast.names.intern(in DISPATCH_RESULT).id();
+    let binder = mkp(inout l, PAT_BIND, start, start, name, none(), none());
+    let bind = let_stmt(inout l, binder, result, otherwise, false);
+    let m = mark(in l);
+    push(inout l, bind);
+    let statements = list_from(inout l, m);
+    let tail = mk(inout l, EX_NAME, end, end, name, none(), none());
+    mk(inout l, EX_BLOCK, start, end, statements, tail, none())
+}
+
+// At a direct call such as inner[P](in cap, x), erase only the leading
+// shared witness for that same profile. Looking up the current binding
+// protects a shadowing local named cap. The call still needs its effect.
+pub fn forward_isa_cap(inout l: L, types: u32, args: u32) -> u32 {
+    if list_len(in l.ast, types) == 0 || list_len(in l.ast, args) == 0 {
+        return args;
+    }
+    let first = arg_at(in l.ast, list_at(in l.ast, args, 0));
+    if !first.explicit || first.pass != TyPass::In || first.projections != 0 {
+        return args;
+    }
+    let expr = expr_at(in l.ast, first.expr);
+    if expr.kind != EX_NAME {
+        return args;
+    }
+    let Option::Some((_, binding)) = value_binding_before(in l, expr.a, l.vals_trail.len()) else {
+        return args;
+    };
+    if !binding.borrowed || binding.ty == none() {
+        return args;
+    }
+    let ty = type_at(in l.ast, binding.ty);
+    if ty.kind != TYPE_NAMED
+        || !symbol_eq(in l.ast, ty.a, in CAPABILITY)
+        || list_len(in l.ast, ty.b) != 1
+        || type_name(in l.ast, list_at(in l.ast, ty.b, 0))
+            != type_name(in l.ast, list_at(in l.ast, types, 0))
+    {
+        return args;
+    }
+    let start = mark(in l);
+    for i in 1..list_len(in l.ast, args) {
+        let arg = list_at(in l.ast, args, i);
+        push(inout l, arg);
+    }
+    list_from(inout l, start)
+}
+
+// An explicit leading `in cap: IsaCap[P]` witnesses the same lexical
+// capability as `eff [Isa[P]]`. It never adds an ABI parameter. Without
+// the matching row the type stays unresolved and cannot grant authority.
+pub fn erase_isa_cap(inout l: L, params: u32, row: u32) -> u32 {
+    if list_len(in l.ast, params) == 0 {
+        return params;
+    }
+    let first = param_at(in l.ast, list_at(in l.ast, params, 0));
+    let ty = type_at(in l.ast, first.ty);
+    if first.pass != TyPass::In
+        || ty.kind != TYPE_NAMED
+        || !symbol_eq(in l.ast, ty.a, in CAPABILITY)
+        || list_len(in l.ast, ty.b) != 1
+    {
+        return params;
+    }
+    let profile_id = list_at(in l.ast, ty.b, 0);
+    let profile = type_name(in l.ast, profile_id);
+    if profile == none() || list_len(in l.ast, type_at(in l.ast, profile_id).b) != 0 {
+        return params;
+    }
+    let effects = effects_at(in l.ast, row);
+    for i in 0..list_len(in l.ast, effects.instances) {
+        let effect = effect_node_at(in l.ast, list_at(in l.ast, effects.instances, i));
+        if symbol_eq(in l.ast, effect.name, in ISA)
+            && list_len(in l.ast, effect.args) >= 1
+            && type_name(in l.ast, list_at(in l.ast, effect.args, 0)) == profile
+        {
+            // Type nodes are allocated per occurrence. The unknown-type
+            // pass also visits detached nodes, so erase these occurrences
+            // of IsaCap and its parameter along with the parameter itself.
+            erase_type(inout l, first.ty);
+            erase_type(inout l, profile_id);
+            let m = mark(in l);
+            for j in 1..list_len(in l.ast, params) {
+                let arg = list_at(in l.ast, params, j);
+                push(inout l, arg);
+            }
+            return list_from(inout l, m);
+        }
+    }
+    params
+}

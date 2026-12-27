@@ -243,6 +243,8 @@ use self::{
     ABSENT_CHILD,
     ALIAS_PLAIN,
     ARRAY_LITERAL,
+    ARRAY_REPEAT,
+    ARRAY_TYPE,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
     ArgNode,
@@ -403,6 +405,7 @@ use self::lazy::{
 use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::refined_values::packed_alias;
 use self::region_calls::specialize_regions;
+use self::simd::{erase_isa_cap, forward_isa_cap, lower_dispatch, lower_simd_views};
 use self::text::{decode_string, float_literal};
 use self::wire_consts::WIRE_CONST;
 use self::wire_views::{WIRE_VIEW_CHECKED_METHOD, WIRE_VIEW_METHOD};
@@ -1010,7 +1013,7 @@ pub fn begin_inline_captures(inout l: L) {
     l.capture_scope = Option::Some(vals_mark(in l));
 }
 
-fn value_binding_before(in l: L, sym: u32, before: u64) -> Option[(u64, ValueBinding)] {
+pub fn value_binding_before(in l: L, sym: u32, before: u64) -> Option[(u64, ValueBinding)] {
     let mut i = before;
     while i != 0 {
         i = i -% 1;
@@ -3740,6 +3743,11 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     };
     l.inline_generics = previous;
     l.labels.truncate(outer_labels);
+    let ps = if l.p.surface {
+        ps
+    } else {
+        erase_isa_cap(inout l, ps, effs)
+    };
     vals_restore(inout l, old_values);
     let end = l.last;
     let f = l.ast.fns.alloc(FnNode {
@@ -5811,7 +5819,7 @@ fn value_enum(inout l: L, name: u32, enum_start: u64) -> u32 {
     first
 }
 
-fn has_nominal_or_alias_decl(in ast: Ast, name: u32) -> bool {
+pub fn has_nominal_or_alias_decl(in ast: Ast, name: u32) -> bool {
     for i in 0..ast.adts.len() {
         if let Option::Some(adt) = ast.adts.at(i) {
             if adt.name == name {
@@ -6442,7 +6450,7 @@ fn lower_array_type(inout l: L, element: u32) -> u32 {
         push(inout l, element);
     }
     let args = list_from(inout l, m);
-    mkt(inout l, TYPE_TUPLE, args, 0, 0, 0)
+    mkt(inout l, TYPE_TUPLE, args, ARRAY_TYPE, 0, 0)
 }
 
 fn has_symbolic_array(in a: Ast, t: u32, marker: u32) -> bool {
@@ -8560,6 +8568,17 @@ fn mk_call_or_scoped_region(
     call_args: u32,
 ) -> u32 {
     let target = ex(in l, callee);
+    if target.kind == EX_NAME && !l.p.surface {
+        let expanded = lower_dispatch(inout l, target.a, start, end, types, call_args);
+        if expanded != none() {
+            return expanded;
+        }
+    }
+    let call_args = if target.kind == EX_NAME && !l.p.surface {
+        forward_isa_cap(inout l, types, call_args)
+    } else {
+        call_args
+    };
     if target.kind == EX_NAME
         && l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE)
     {
@@ -9503,7 +9522,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
             push(inout l, value);
         }
         let values = list_from(inout l, m);
-        return mk(inout l, 3, start, end, values, none(), none());
+        return mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
     }
     let vs = espan_start(in l, value);
     let ve = espan_end(in l, value);
@@ -9520,7 +9539,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
         push(inout l, name);
     }
     let values = list_from(inout l, m);
-    let tail = mk(inout l, 3, start, end, values, none(), none());
+    let tail = mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
     mk(inout l, 5, start, end, stmts, tail, none())
 }
 
@@ -11063,6 +11082,7 @@ fn run(inout l: L) {
         }
     }
     if !l.p.surface {
+        lower_simd_views(inout l);
         expand(inout l);
         // Package resolution binds a value enum's name itself (`bind_group`):
         // an alias of that name would answer `E::Missing` as an unknown name.
@@ -11397,7 +11417,7 @@ fn expand_constant_array_types(inout l: L) {
             l.ast.pool.push(element);
         }
         let list = l.ast.lists.alloc(ListRef { first, len: n32(length) }).raw();
-        let expanded = TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 };
+        let expanded = TypeNode { kind: TYPE_TUPLE, a: list, b: ARRAY_TYPE, c: 0, d: 0 };
         l.ast.types.set(idx_from_raw[TypeNode](n32(id)), expanded);
     }
 }

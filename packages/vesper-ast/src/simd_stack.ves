@@ -1,0 +1,423 @@
+// The grade on Isa[P] is the target's max_vlen in bits. It is erased
+// with the other resource annotations and never becomes a second profile
+// parameter. Fixed profiles already determine their own vector length.
+use @vesper-std/intern::symbol_from_id;
+use @vesper/check-data::util::w;
+use @vesper/check-data::vector_methods::{FIXED_MASK, FIXED_VECTOR, receiver_path};
+use @vesper/check-data::world::{
+    AVX2_BITS,
+    AVX2_PROFILE,
+    AVX512_BITS,
+    AVX512_PROFILE,
+    BASELINE_BITS,
+    BASELINE_PROFILE,
+    BITS_PER_BYTE,
+    RVV_PROFILE,
+    SCALABLE_SLOT_BITS,
+};
+use self::{
+    Ast,
+    BOUNDED_EFFECT_GRADE_NAME,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    EffectNode,
+    FnNode,
+    TYPE_NAMED,
+    TypeNode,
+    arg_at,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    type_at,
+    type_name,
+};
+use self::contracts::spells;
+use self::grade_terms::{MAX_DEPTH, Proof, proof, term};
+use self::resource_grades::{annotation, bound_expr, ends, starts};
+use self::simd::{
+    ELEMENT,
+    ISA,
+    LANES,
+    REGISTER_MASK,
+    REGISTER_VECTOR,
+    SHAPE_ARITY,
+    SUPPORTED,
+    lane_count,
+    register_type,
+    vector_lane_bits,
+};
+
+const PROFILE_AND_BOUND: u64 = 2;
+const VECTOR: Str = "VVec::";
+const MASK: Str = "VMask::";
+const VECTOR_PATH: Str = "Vec::";
+const MASK_PATH: Str = "Mask::";
+const COMPARISON: Str = "simd_";
+const ACTIVE: Str = "::active_mask";
+const LANES_OP: Str = "::lanes";
+const SPILL_FRAME_BYTES: u64 = 32;
+
+pub copy struct Profile {
+    bits: u32,
+    bounded: bool,
+    params: u32,
+    first_binding: u64,
+}
+
+pub fn valid_bound(in a: Ast, entry: EffectNode, t: TypeNode) -> bool {
+    if !spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME)
+        || list_len(in a, entry.args) != PROFILE_AND_BOUND
+    {
+        return false;
+    }
+    let Option::Some(expr) = bound_expr(in a, t) else {
+        return false;
+    };
+    // Accept either an integer expression or a named module constant.
+    // A value parameter cannot describe a build profile.
+    let e = expr_at(in a, expr);
+    let mut id = expr;
+    if e.kind == EX_NAME {
+        for i in 0..a.constants.len() {
+            if let Option::Some(c) = a.constants.try_get(i) {
+                if c.name == e.a {
+                    id = c.initializer;
+                    break;
+                }
+            }
+        }
+    }
+    if id == none() {
+        return false;
+    }
+    let mut p = proof();
+    let Option::Some(size) = term(in a, inout p, 0, id, 0) else {
+        return false;
+    };
+    let n = size.base;
+    if size.len != 0
+        || n < w(BASELINE_BITS)
+        || n > w(SCALABLE_SLOT_BITS)
+        || (n & (w(BASELINE_BITS) -% 1)) != 0
+    {
+        return false;
+    }
+    let name = type_name(in a, list_at(in a, entry.args, 0));
+    !spells(in a, name, in RVV_PROFILE) || (n & (n -% 1)) == 0
+}
+
+fn fixed_bits(in a: Ast, name: u32) -> u32 {
+    if spells(in a, name, in BASELINE_PROFILE) {
+        BASELINE_BITS
+    } else if spells(in a, name, in AVX2_PROFILE) {
+        AVX2_BITS
+    } else if spells(in a, name, in AVX512_PROFILE) {
+        AVX512_BITS
+    } else {
+        0
+    }
+}
+
+pub fn stack_profile(in a: Ast, f: FnNode, enabled: bool, first_binding: u64) -> Profile {
+    let mut profile = Profile { bits: 0, bounded: true, params: f.params, first_binding };
+    if !enabled {
+        return profile;
+    }
+    let Option::Some(row) = a.effects.at(w(f.effects)) else {
+        return profile;
+    };
+    for i in 0..list_len(in a, row.instances) {
+        let Option::Some(effect) = a.effect_nodes.at(w(list_at(in a, row.instances, i))) else {
+            continue;
+        };
+        if !spells(in a, effect.name, in ISA) || list_len(in a, effect.args) == 0 {
+            continue;
+        }
+        let name = type_name(in a, list_at(in a, effect.args, 0));
+        let bits = fixed_bits(in a, name);
+        if bits == 0 {
+            // A generic profile may specialize to either scalable ISA.
+            // Even a more restrictive target uses the backend's padded
+            // slot, including lanes beyond the CPU's register.
+            profile.bits = SCALABLE_SLOT_BITS;
+            if annotation(in a, effect).is_none() {
+                profile.bounded = false;
+            }
+        } else if bits > profile.bits {
+            profile.bits = bits;
+        }
+    }
+    profile
+}
+
+fn width(in a: Ast, profile: Profile, types: u32, fixed: bool) -> u32 {
+    if list_len(in a, types) == SHAPE_ARITY {
+        let first = type_name(in a, list_at(in a, types, ELEMENT));
+        if fixed {
+            let lanes = lane_count(in a, type_name(in a, list_at(in a, types, LANES)));
+            let bits = wrapping_u32(vector_lane_bits(in a, first)) *% lanes;
+            if bits != 0 {
+                return bits;
+            }
+        } else {
+            let bits = fixed_bits(in a, first);
+            if bits != 0 {
+                return bits;
+            }
+        }
+    }
+    if fixed && profile.bits > AVX512_BITS {
+        AVX512_BITS
+    } else {
+        profile.bits
+    }
+}
+
+fn parameter_bits(in a: Ast, profile: Profile, ty: u32) -> u32 {
+    if ty == none() {
+        return 0;
+    }
+    let node = type_at(in a, ty);
+    if node.kind == TYPE_NAMED {
+        if spells(in a, node.a, in FIXED_VECTOR) || spells(in a, node.a, in FIXED_MASK) {
+            return width(in a, profile, node.b, true);
+        }
+        if spells(in a, node.a, in REGISTER_VECTOR) || spells(in a, node.a, in REGISTER_MASK) {
+            return width(in a, profile, node.b, false);
+        }
+    }
+    if register_type(in a, ty) {
+        profile.bits
+    } else {
+        0
+    }
+}
+
+fn slot_bytes(bits: u32, mask: bool) -> u64 {
+    let bytes = bits / BITS_PER_BYTE;
+    if mask && bits == SCALABLE_SLOT_BITS {
+        w(bytes / BITS_PER_BYTE)
+    } else {
+        w(bytes)
+    }
+}
+
+// A supported-profile test introduces its capability in the true arm.
+// A runtime test alone never supplies a compile-time max_vlen.
+pub fn guarded_profile(in a: Ast, profile: Profile, condition: u32) -> Profile {
+    let call = expr_at(in a, condition);
+    if call.kind != EX_CALL || list_len(in a, call.b) != 1 {
+        return profile;
+    }
+    let head = expr_at(in a, call.a);
+    if head.kind != EX_NAME || !spells(in a, head.a, in SUPPORTED) {
+        return profile;
+    }
+    let name = type_name(in a, list_at(in a, call.b, 0));
+    let mut branch = profile;
+    let bits = fixed_bits(in a, name);
+    if bits == 0 && profile.bits != SCALABLE_SLOT_BITS {
+        branch.bits = SCALABLE_SLOT_BITS;
+        branch.bounded = false;
+    } else if bits > profile.bits {
+        branch.bits = bits;
+    }
+    branch
+}
+
+fn first_arg(in a: Ast, args: u32) -> u32 {
+    if list_len(in a, args) == 0 {
+        none()
+    } else {
+        arg_at(in a, list_at(in a, args, 0)).expr
+    }
+}
+
+// Follow the operand of a short method through lexical let bindings and
+// parameters. In particular, a fixed Vec keeps its width under Isa[Sve2].
+pub fn value_bits(in a: Ast, in p: Proof, profile: Profile, id: u32, depth: u64) -> u32 {
+    if id == none() || depth >= MAX_DEPTH {
+        return 0;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_NAME {
+        let mut i = p.bindings.len();
+        while i > profile.first_binding {
+            i = i -% 1;
+            if let Option::Some(local) = p.bindings.try_get(i) {
+                if local.name == e.a {
+                    return local.vector_bits;
+                }
+            }
+        }
+        for j in 0..list_len(in a, profile.params) {
+            let param = param_at(in a, list_at(in a, profile.params, j));
+            if param.name == e.a {
+                return parameter_bits(in a, profile, param.ty);
+            }
+        }
+    } else if e.kind == EX_CALL {
+        let head = expr_at(in a, e.a);
+        if head.kind != EX_NAME && head.kind != EX_FIELD {
+            return 0;
+        }
+        let receiver = head.kind == EX_FIELD;
+        let sym = if receiver { head.b } else { head.a };
+        let mut path = String::new();
+        let _ = a.names.resolve_into(symbol_from_id(sym), inout path);
+        let name = path.as_str();
+        if scalar_result(in name) || !register_path(in name, receiver) {
+            return 0;
+        }
+        let operand = if receiver {
+            head.a
+        } else {
+            first_arg(in a, e.c)
+        };
+        return operation_bits(in a, in p, profile, in name, e.b, operand, depth +% 1);
+    }
+    0
+}
+
+fn operation_bits(
+    in a: Ast,
+    in p: Proof,
+    profile: Profile,
+    in name: Str,
+    types: u32,
+    operand: u32,
+    depth: u64,
+) -> u32 {
+    let fixed = starts(in name, in VECTOR_PATH) || starts(in name, in MASK_PATH);
+    if list_len(in a, types) == SHAPE_ARITY {
+        return width(in a, profile, types, fixed);
+    }
+    if ends(in name, in ACTIVE) || ends(in name, in LANES_OP) {
+        if starts(in name, in BASELINE_PROFILE) {
+            return BASELINE_BITS;
+        }
+        if starts(in name, in AVX2_PROFILE) {
+            return AVX2_BITS;
+        }
+        if starts(in name, in AVX512_PROFILE) {
+            return AVX512_BITS;
+        }
+    }
+    let bits = value_bits(in a, in p, profile, operand, depth);
+    if bits == 0 {
+        return width(in a, profile, types, fixed);
+    }
+    if bits != SCALABLE_SLOT_BITS {
+        if ends(in name, in "widen_f64") || ends(in name, in "widen_u16") {
+            return bits +% bits;
+        }
+        if ends(in name, in "nearest_f32") || ends(in name, in "sum_quads") {
+            return bits / 2;
+        }
+    }
+    bits
+}
+
+pub fn stack_parameters(
+    in a: Ast,
+    f: FnNode,
+    profile: Profile,
+    inout p.{missing_vlen, spills}: Proof,
+) {
+    if profile.bits == 0 {
+        return;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let param = param_at(in a, list_at(in a, f.params, i));
+        let bits = parameter_bits(in a, profile, param.ty);
+        if bits != 0 {
+            let mask = spells(in a, type_name(in a, param.ty), in REGISTER_MASK);
+            p.missing_vlen = p.missing_vlen || (bits == SCALABLE_SLOT_BITS && !profile.bounded);
+            p.spills = p.spills +% slot_bytes(bits, mask);
+        }
+    }
+}
+
+// Short names are considered only after resolving user-defined methods.
+fn method(in name: Str) -> bool {
+    for mask in [false, true] {
+        let path = receiver_path(in name.as_bytes(), mask);
+        if !path.as_bytes().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn scalar_result(in name: Str) -> bool {
+    for op in [
+        "reduce_xor", "reduce_add", "reduce_or", "reduce_and", "reduce_min", "reduce_max",
+        "extract", "count_ones", "count", "bitmask", "to_bitmask64", "any", "all", "store", "lanes",
+    ] {
+        if ends(in name, in op) {
+            return true;
+        }
+    }
+    false
+}
+
+fn register_path(in name: Str, receiver: bool) -> bool {
+    if receiver {
+        return method(in name);
+    }
+    starts(in name, in VECTOR_PATH)
+        || starts(in name, in MASK_PATH)
+        || starts(in name, in VECTOR)
+        || starts(in name, in MASK)
+        || ends(in name, in ACTIVE)
+        || ends(in name, in LANES_OP)
+}
+
+pub fn register_op(
+    in a: Ast,
+    inout p: Proof,
+    profile: Profile,
+    in name: Str,
+    types: u32,
+    args: u32,
+    receiver: u32,
+) -> bool {
+    if profile.bits == 0 || !register_path(in name, receiver != none()) {
+        return false;
+    }
+    let operand = if receiver == none() {
+        first_arg(in a, args)
+    } else {
+        receiver
+    };
+    let bits = operation_bits(in a, in p, profile, in name, types, operand, 0);
+    if bits == SCALABLE_SLOT_BITS && !profile.bounded {
+        p.missing_vlen = true;
+    }
+    if scalar_result(in name) {
+        return true;
+    }
+    let predicate = starts(in name, in MASK)
+        || ends(in name, in ACTIVE)
+        || starts(in name, in COMPARISON);
+    if !ends(in name, in "store_masked") {
+        p.spills = p.spills +% slot_bytes(bits, predicate);
+    }
+    if ends(in name, in "load_masked") || ends(in name, in "store_masked") {
+        p.spills = p.spills +% slot_bytes(bits, true);
+    }
+    true
+}
+
+// Ordinary grades count source frames. A register kernel additionally
+// accounts for the saved frame and the storage reserved for its spills.
+pub fn frame_cost(spills: u64) -> u64 {
+    if spills == 0 {
+        1
+    } else {
+        SPILL_FRAME_BYTES +% spills
+    }
+}

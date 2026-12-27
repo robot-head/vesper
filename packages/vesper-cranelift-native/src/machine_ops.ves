@@ -2712,6 +2712,42 @@ fn x86_dword_shuffle(
     m.append(OP_VECTOR_SHUFFLE_DWORDS, both, both, place)
 }
 
+// SSE2 has PEXTRW and PINSRW. Preserve word pairs when possible and
+// split only the destination words whose two bytes come from different
+// words. This also covers two-register shuffles without SSSE3.
+fn x86_shuffle_words(
+    inout m.{arity, words}: Machine,
+    in mask: Slice[u8],
+    left: u64,
+    right: u64,
+) -> u64 {
+    let mut result = m.append(OP_VECTOR_CONSTANT, 0, 0, 0);
+    for i in 0..(SIMD_BYTES / SHUFFLE_PAIR) {
+        let at = i *% SHUFFLE_PAIR;
+        let lo = widen_u64(mask.try_get(at).unwrap_or(0));
+        let hi = widen_u64(mask.try_get(at +% 1).unwrap_or(0));
+        if lo % SHUFFLE_PAIR == 0 && hi == lo +% 1 {
+            let source = if lo < SIMD_BYTES { left } else { right };
+            let from = (lo % SIMD_BYTES) / SHUFFLE_PAIR;
+            let width = BYTE_BITS *% SHUFFLE_PAIR;
+            let value = m.append(OP_VECTOR_EXTRACT, source, from, width);
+            let mode = wrapping_shl_u64(i, SIMD_LANE_INDEX_SHIFT) | width;
+            result = m.append(OP_VECTOR_INSERT, result, value, mode);
+        } else {
+            for j in 0..SHUFFLE_PAIR {
+                let index = if j == 0 { lo } else { hi };
+                let source = if index < SIMD_BYTES { left } else { right };
+                let value = m.append(OP_VECTOR_EXTRACT, source, index % SIMD_BYTES, BYTE_BITS);
+                let mode = wrapping_shl_u64(at +% j, SIMD_LANE_INDEX_SHIFT) | BYTE_BITS;
+                result = m.append(OP_VECTOR_INSERT, result, value, mode);
+            }
+        }
+    }
+    result
+}
+
+const SHUFFLE_PAIR: u64 = 2;
+
 fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -> u64 {
     let lanes = SIMD_BYTES;
     if mask.len() != lanes {
@@ -2760,6 +2796,9 @@ fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -
         }
     }
     let x86_shuffle = m.has_x86_shuffle();
+    if m.t.x86 && !x86_shuffle {
+        return x86_shuffle_words(inout m, in mask, left, right);
+    }
     if !m.t.aarch64 && !x86_shuffle {
         return ABSENT;
     }

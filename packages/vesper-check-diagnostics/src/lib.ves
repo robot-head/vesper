@@ -47,6 +47,7 @@ use @vesper/ast::{
     EX_BLOCK,
     EX_CALL,
     EX_FIELD,
+    EX_IF,
     EX_LITERAL,
     EX_NAME,
     EX_UNARY,
@@ -82,7 +83,12 @@ use @vesper/ast::contracts::{
     problem_code,
     problem_message,
 };
-use @vesper/ast::generators::{generator_shells, has_push_shells, push_shells_viewable};
+use @vesper/ast::generators::{
+    GENERATOR_BORROW_CODE,
+    generator_shells,
+    has_push_shells,
+    push_shells_viewable,
+};
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
     RegionError,
@@ -92,6 +98,7 @@ use @vesper/ast::region_calls::{
     region_source_shift,
     specialize_regions,
 };
+use @vesper/ast::simd::DISPATCH_ROOT;
 use @vesper/ast::try_option::{
     FACT_ELEMENT,
     FACT_INTERVAL,
@@ -304,6 +311,7 @@ use self::generators::{
     BorrowedCapture,
     ConstructorRefusal,
     ShellLowering,
+    ShellRefusal,
     constructor_refusal,
     drain_key_surplus,
     lower_package_shells,
@@ -446,6 +454,8 @@ use self::pact_mono::{
     mono_plan_traced,
 };
 use self::profiles::{
+    FAULT_ELEMENT,
+    FAULT_LANES,
     MASK_TYPE,
     ProfileStage,
     authored_text,
@@ -681,7 +691,6 @@ const REASON_PROFILE: Str = "isa-profile";
 // A generator constructor captures a shared borrow of a non-copy parameter
 // (the reference checker's E0320).
 const REASON_GENERATOR_BORROW: Str = "generator-borrow";
-const GENERATOR_BORROW_CODE: Str = "E0320";
 const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borrow of a non-copy parameter";
 // A generator constructor drops a non-copy owned parameter (the reference checker's E0302).
 const REASON_GENERATOR_DROP: Str = "generator-drop";
@@ -748,7 +757,7 @@ const CODE_VECTOR_SHAPE: Str = "E1401";
 const CODE_ISA_ENTRY: Str = "E1404";
 const ISA_ENTRY_MESSAGE: Str = "'Isa' takes one ISA profile argument, found [";
 const HELP_ISA_ENTRY: Str = "use Isa[Baseline128], Isa[Avx2], Isa[Avx512], Isa[Sve2] or Isa[Rvv1]";
-const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64, found ";
+const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, i8, u16, i16, u32, i32, u64, i64, f32 or f64, found ";
 const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
 const PROFILE_SHAPE_MESSAGE: Str = " requires a supported profile and lane type";
 const CODE_REGION: Str = "E0797";
@@ -4633,6 +4642,23 @@ pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8
     Option::None
 }
 
+// A deferred generator may acquire a register slot only once its
+// operand types are known. Report that violation at the original span.
+fn shell_failure(in refusal: ShellRefusal, inout d.{rels, rows, text}: Diags) -> ChunkSeq[u8] {
+    if let ShellRefusal::Borrow(start, end, message) = refusal {
+        let row = new_diag(
+            inout d,
+            in GENERATOR_BORROW_CODE.as_bytes(),
+            in message.as_slice(),
+            widen_u64(start),
+            widen_u64(end),
+        );
+        d.rows.push(row);
+        return ChunkSeq::new[u8]();
+    }
+    reason_text(in refusal.reason())
+}
+
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
@@ -4656,7 +4682,7 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     }
     match lower_shells(in source, sink parsed) {
         ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -4884,7 +4910,7 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
             }
             reason
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -5461,9 +5487,14 @@ fn checked_core(
             for i in 0..faults.len() {
                 if let Option::Some(fault) = faults.try_get(i) {
                     let message = fault_message(in a, fault);
+                    let code = if fault.kind == FAULT_ELEMENT || fault.kind == FAULT_LANES {
+                        CODE_VECTOR_SHAPE
+                    } else {
+                        CODE_ISA_ENTRY
+                    };
                     let row = new_diag(
                         inout d,
-                        in CODE_ISA_ENTRY.as_bytes(),
+                        in code.as_bytes(),
                         in message.as_bytes(),
                         widen_u64(fault.start),
                         widen_u64(fault.end),
@@ -5497,6 +5528,7 @@ fn checked_core(
                 inout d,
             );
             uninstance_rows(inout d, in lowered.copies);
+            dispatch_spans(in a, inout d);
             unname_copies(inout d);
             let kept = deduplicated(in d);
             d.rows = kept;
@@ -6147,6 +6179,33 @@ fn uninstance_rows(inout d: Diags, in copies: ChunkSeq[u64]) {
         rel.start = original_position(in copies, rel.start);
         rel.end = original_position(in copies, rel.end);
         let ok = d.rels.try_set(i, rel);
+    }
+}
+
+// The synthetic calls and choices need distinct spans in the type tables.
+// Report them at the one written dispatch, so the normal diagnostic key
+// merges equal faults. Arguments have their own spans outside this prefix.
+fn dispatch_spans(in a: Ast, inout d.{rows}: Diags) {
+    if d.rows.is_empty() {
+        return;
+    }
+    for i in 0..a.exprs.len() {
+        let root = expr_at(in a, wrapping_u32(i));
+        if root.kind != EX_IF || root.d != DISPATCH_ROOT {
+            continue;
+        }
+        let last = expr_at(in a, root.b);
+        for j in 0..d.rows.len() {
+            let mut row = diag_at(in d.rows.as_slice(), j);
+            if row.start >= widen_u64(root.start)
+                && row.start <= widen_u64(last.start)
+                && (row.end == widen_u64(root.end) || row.end == widen_u64(last.end))
+            {
+                row.start = widen_u64(root.start);
+                row.end = widen_u64(root.end);
+                let _ = d.rows.try_set(j, row);
+            }
+        }
     }
 }
 
@@ -7972,7 +8031,38 @@ fn scout_element_paths(
     }
 }
 
-// `a` with the method calls of profile vectors and masks that a typing run
+// Lower the very same concrete instances that checked_core typed. Keep
+// their relocated source spans for the type and operand tables of run,
+// emit-ir and the WebAssembly back end. A method rewrite can expose
+// another vector receiver, as in v.simd_eq(w).and(mask).
+pub fn vector_lowering_module(sink source: String, sink a: Ast) -> Option[(String, Ast, bool)] {
+    let (text, parsed, specialized) = match specialize_profiles(in a, source.len(), NO_BUILTINS) {
+        ProfileStage::ProfileNone => (source, a, false),
+        ProfileStage::ProfileLowered(lowered) => {
+            let text = instanced_source(in source.as_str(), in lowered.copies)?;
+            (text, lowered.module, true)
+        },
+        _ => return Option::None,
+    };
+    let mut module = parsed;
+    let mut changed = specialized;
+    while may_call_vector_methods(in module) {
+        let Option::Some(rewritten) = vector_method_scout(
+            in text.as_str(),
+            in module,
+            false,
+            in module,
+            false,
+        ) else {
+            break;
+        };
+        module = rewritten;
+        changed = true;
+    }
+    Option::Some((text, module, changed))
+}
+
+// `a` with the method calls of vectors and masks that a typing run
 // settles written as path calls, or None when there is none.
 fn vector_method_scout(
     in source: Str,
@@ -8030,11 +8120,17 @@ fn vector_method_sites(in ck: Ck) -> ChunkSeq[u64] {
             continue;
         }
         let node = ck.ctx.types.node(ty);
-        if node.kind == TyKind::Named && profile_vector(in ck.ctx.names, node.name) {
+        let profile = profile_vector(in ck.ctx.names, node.name);
+        let known = ck.ctx.world.k;
+        if node.kind == TyKind::Named
+            && (profile || node.name == known.vec || node.name == known.mask)
+        {
             sites.push(widen_u64(ex.start));
             sites.push(widen_u64(ex.end));
-            let mask = ck.ctx.names.spells(node.name, in MASK_TYPE.as_bytes());
+            let mask = node.name == known.mask
+                || ck.ctx.names.spells(node.name, in MASK_TYPE.as_bytes());
             sites.push(if mask { 1 } else { 0 });
+            sites.push(if profile { 1 } else { 0 });
         }
     }
     sites
@@ -9741,7 +9837,7 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         }
         let reason = match lower_package_shells(in source, sink module) {
             ShellLowering::Lowered(lowered) => checked_package(in source, in lowered, inout d),
-            ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+            ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
         };
         // The view of a push-style generator leaves some of its rules to the
         // Stage 2 typer (`view_push_shells`), so with nothing found, decline
@@ -9955,7 +10051,7 @@ fn checked_package_injected(
             }
             reason
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -10050,7 +10146,7 @@ pub fn pact_pass2_diagnostics(in source: Str) -> ChunkSeq[u64] {
             },
             Option::None => reason_text(in REASON_MONOMORPHIZE),
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     };
     diagnostics_answer(in reason, in d)
 }

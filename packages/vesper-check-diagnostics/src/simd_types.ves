@@ -1,0 +1,160 @@
+// A SIMD kernel is instantiated at the concrete profile, scalar types
+// and lane counts it uses. Other generics (notably its effect row) remain
+// available to the ordinary function instantiator.
+use @vesper/ast::{
+    Ast,
+    EX_CALL,
+    EX_NAME,
+    FnNode,
+    TYPE_NAMED,
+    arg_at,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    pat_at,
+    stmt_at,
+    symbol_eq,
+    type_at,
+};
+use @vesper/ast::generators::{PAT_BIND, STMT_LET};
+use @vesper/ast::simd::{
+    ELEMENT,
+    LANES,
+    REGISTER_VECTOR,
+    SHAPE_ARITY,
+    element_bits,
+    signature_partner,
+    vector_lane_bits,
+};
+use @vesper/check-data::vector_methods::{FIXED_MASK, FIXED_VECTOR};
+use @vesper/check-data::world::{BITS_PER_BYTE, HALFWORD_BITS, WORD_BITS};
+use self::fn_instances::{inferred_arguments, unify};
+
+pub enum Axis: _ {
+    Profile = 0,
+    Element = 1,
+    Count = 2,
+}
+
+pub copy struct Parameter {
+    kernel: u64,
+    position: u64,
+    name: u32,
+    axis: u8,
+}
+
+// Check an uncalled kernel at a representative shape. Choose 128 bits
+// when possible, respecting concrete arguments elsewhere in the signature.
+pub fn default_argument(in a: Ast, f: FnNode, p: Parameter) -> Str {
+    let element = p.axis == Axis::Element;
+    let other = signature_partner(in a, f, p.name, if element { ELEMENT } else { LANES });
+    let mut bits = if element {
+        element_bits(in a, other)
+    } else {
+        vector_lane_bits(in a, other)
+    };
+    if bits == 0 && other != none() {
+        bits = if element {
+            vector_lane_bits(in a, signature_partner(in a, f, other, LANES))
+        } else {
+            element_bits(in a, signature_partner(in a, f, other, ELEMENT))
+        };
+    }
+    if bits == widen_u64(BITS_PER_BYTE) {
+        if element { "u8" } else { "16" }
+    } else if bits == widen_u64(HALFWORD_BITS) {
+        if element { "u16" } else { "8" }
+    } else if bits == widen_u64(WORD_BITS) {
+        if element { "u64" } else { "2" }
+    } else {
+        if element { "u32" } else { "4" }
+    }
+}
+
+// A constructor writes the two shape arguments even when an ordinary
+// let binding infers its type. Look for the nearest binding before the use.
+fn initializer(in a: Ast, value: u32) -> u32 {
+    let node = expr_at(in a, value);
+    if node.kind != EX_NAME {
+        return value;
+    }
+    let mut first: u32 = 0;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.start <= node.start && node.start < f.end && f.start > first {
+                first = f.start;
+            }
+        }
+    }
+    let mut found = none();
+    for i in 0..a.stmts.len() {
+        let s = stmt_at(in a, wrapping_u32(i));
+        if s.kind == STMT_LET {
+            let binding = pat_at(in a, s.pat);
+            if binding.kind == PAT_BIND
+                && binding.a == node.a
+                && first <= binding.start
+                && binding.start < node.start
+            {
+                first = binding.start;
+                found = s.value;
+            }
+        }
+    }
+    found
+}
+
+fn vector_constructor(in a: Ast, target: u32, callee: u32) -> bool {
+    if symbol_eq(in a, target, in FIXED_VECTOR) {
+        for path in ["Vec::splat", "Vec::from", "Vec::load", "Vec::load_masked"] {
+            if symbol_eq(in a, callee, in path) {
+                return true;
+            }
+        }
+    } else if symbol_eq(in a, target, in FIXED_MASK) {
+        return symbol_eq(in a, callee, in "Mask::active")
+            || symbol_eq(in a, callee, in "Mask::in_bounds");
+    } else if symbol_eq(in a, target, in REGISTER_VECTOR) {
+        return symbol_eq(in a, callee, in "VVec::splat")
+            || symbol_eq(in a, callee, in "VVec::from");
+    }
+    false
+}
+
+pub fn inferred_shape(inout a: Ast, f: FnNode, id: u32) -> ChunkSeq[u32] {
+    let mut args = inferred_arguments(inout a, f, id);
+    let call = expr_at(in a, id);
+    for i in 0..list_len(in a, f.params) {
+        if i >= list_len(in a, call.c) {
+            break;
+        }
+        let formal = type_at(in a, param_at(in a, list_at(in a, f.params, i)).ty);
+        if formal.kind != TYPE_NAMED || list_len(in a, formal.b) != SHAPE_ARITY {
+            continue;
+        }
+        let value = arg_at(in a, list_at(in a, call.c, i)).expr;
+        let init = initializer(in a, value);
+        if init == none() {
+            continue;
+        }
+        let constructor = expr_at(in a, init);
+        if constructor.kind != EX_CALL || list_len(in a, constructor.b) != SHAPE_ARITY {
+            continue;
+        }
+        let callee = expr_at(in a, constructor.a);
+        if callee.kind == EX_NAME && vector_constructor(in a, formal.a, callee.a) {
+            for j in 0..SHAPE_ARITY {
+                unify(
+                    in a,
+                    f.generics,
+                    list_at(in a, formal.b, j),
+                    list_at(in a, constructor.b, j),
+                    inout args,
+                );
+            }
+        }
+    }
+    args
+}
