@@ -35,7 +35,11 @@ reordering entries or renaming a binder preserves the default.
 Inputs are contravariant and results covariant. An `out` parameter promises
 its `ty` on return. An `inout` parameter accepts `ty` and promises
 `output_ty`, which defaults to `ty`. Projections may narrow except for
-`out`, which must initialize the same selection.
+`out`, which must initialize the same selection. A whole-place argument
+uses the parameter's selection. An explicit tree at the call site has
+to match the parameter exactly. Use `--caller` to check a client that
+spells out its tree. It can lose that spelling even when a narrower
+borrow preserves disjointness.
 
 An inclusive range such as `{"kind":"i64_range","min":0,"max":10}` or its
 `u64_range` counterpart compares by endpoints within the same integer type.
