@@ -23,6 +23,8 @@ pub const ROLE_ROOT: Str = "root";
 pub const ROLE_TARGETS: Str = "targets";
 pub const ROLE_SNAPSHOT: Str = "snapshot";
 pub const ROLE_TIMESTAMP: Str = "timestamp";
+const ED25519_PUBLIC_KEY_BYTES: u64 = 32;
+const LINE_FEED: u8 = 10;
 // The metadata file name's suffix.
 pub const JSON_SUFFIX: Str = ".json";
 
@@ -33,12 +35,34 @@ pub fn sha256_hex(in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
 
 // The `keys` entry of the key `public`.
 fn key_object(in public_key: Slice[u8]) -> ChunkSeq[u8] {
-    let public = hex(in public_key);
     let mut r#out = ChunkSeq::new[u8]();
-    put(inout r#out, "{\"keytype\":\"ed25519\",\"keyval\":{\"public\":");
-    quoted(inout r#out, in public.as_slice());
-    put(inout r#out, "},\"scheme\":\"ed25519\"}");
+    if public_key.len() == ED25519_PUBLIC_KEY_BYTES {
+        let public = hex(in public_key);
+        put(inout r#out, "{\"keytype\":\"ed25519\",\"keyval\":{\"public\":");
+        quoted(inout r#out, in public.as_slice());
+        put(inout r#out, "},\"scheme\":\"ed25519\"}");
+    } else {
+        // The PEM of an ECDSA key, in canonical form: its line feeds stand as
+        // they are.
+        put(inout r#out, "{\"keytype\":\"ecdsa\",\"keyval\":{\"public\":\"");
+        r#out.extend(in public_key);
+        put(inout r#out, "\"},\"scheme\":\"ecdsa-sha2-nistp256\"}");
+    }
     r#out
+}
+
+// `canonical` as a JSON file or document writes it. The canonical form keeps
+// the line feeds of a PEM as they are, which JSON writes as escapes.
+fn put_json(inout r#out: ChunkSeq[u8], in canonical: Slice[u8]) {
+    for i in 0..canonical.len() {
+        if let Option::Some(byte) = canonical.try_get(i) {
+            if byte == LINE_FEED {
+                put(inout r#out, "\\n");
+            } else {
+                r#out.push(byte);
+            }
+        }
+    }
 }
 
 // A key's identifier is the digest of its canonical entry.
@@ -53,7 +77,7 @@ fn key_member(inout r#out: ChunkSeq[u8], in public: Slice[u8]) eff [Ffi[Crypto]]
     let entry = key_object(in public);
     quoted(inout r#out, in id.as_slice());
     put(inout r#out, ":");
-    r#out.extend(in entry.as_slice());
+    put_json(inout r#out, in entry.as_slice());
 }
 
 // `{"keyids":["<keyid>"],"threshold":1` without the closing brace.
@@ -106,7 +130,7 @@ fn envelope(
     put(inout r#out, ",\"sig\":");
     quoted(inout r#out, in sig.as_slice());
     put(inout r#out, "}],\"signed\":");
-    r#out.extend(in canonical);
+    put_json(inout r#out, in canonical);
     put(inout r#out, "}");
     r#out
 }
@@ -121,7 +145,8 @@ fn signed(sink document: ChunkSeq[u8], in seeds: Seeds, which: DailyKey) -> Chun
 }
 
 // Root version 1, signed with the root seed `root`: it alone may change the
-// root, and `online` signs the other top-level roles.
+// root, and `online` signs the other top-level roles. `online` is a public key
+// as `daily_public` answers it.
 pub fn root_file(in root: Slice[u8], in online: Slice[u8], in expires: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[PublishError]] {
     let public = public_of(in root);

@@ -1,13 +1,21 @@
 // The daily keys held in Google Cloud KMS, for `daily_public` and
 // `daily_signature`. A key ring, `projects/P/locations/L/keyRings/R`, holds one
-// Ed25519 signing key for each daily key: `loom-metadata`, `loom-package`,
-// `loom-countersign` and `loom-log`, each used at version 1.
+// signing key for each daily key, each used at version 1: an ECDSA P-256 key
+// with SHA-256 for `loom-metadata`, and Ed25519 keys for `loom-package`,
+// `loom-countersign` and `loom-log`.
+//
+// Cloud KMS takes what an Ed25519 key signs whole, at most 64 KiB of it, and a
+// digest of what an ECDSA key signs. `loom-metadata` signs the documents that
+// grow with the registry, the targets and the snapshot, so it is the ECDSA one.
+// The other keys sign documents of bounded size.
 //
 // Every request goes through `gcloud`, the one `VESPER_GCLOUD` names or the one
 // on PATH, which signs in as its own configuration says. Public keys and
-// signatures are kept in a directory, made for its owner alone. Ed25519
-// signs a message the same way every time, so a registry rebuilt from what it
-// published asks Cloud KMS for nothing it has asked before.
+// signatures are kept in a directory, made for its owner alone, so a registry
+// rebuilt from what it published asks Cloud KMS for nothing it has asked
+// before. The directory belongs with the registry: an ECDSA signature differs
+// each time it is made, so without it a rebuild serves other bytes under the
+// same versions.
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{
     IoError,
@@ -22,7 +30,7 @@ use @vesper-std/fs::{
 };
 use @vesper-std/process::{arg_bytes, command_path, output, success};
 use @vesper-std/sugar::ensure;
-use @vesper/crypto::ed25519_verify;
+use @vesper/crypto::{EcdsaAlg, ecdsa_verify, ed25519_verify};
 use @vesper/loom-tlog::base64::base64_decode;
 use @vesper/loom-tuf::tuf_sha256_hex;
 use @vesper/tool-kit::{push_decimal, report_error, same};
@@ -44,11 +52,22 @@ const PEM_END: Str = "-----END PUBLIC KEY-----";
 const ED25519_DER_BASE64: Str = "MCowBQYDK2VwAyEA";
 const ED25519_DER_BYTES: u64 = 44;
 const ED25519_DER_PREFIX_BYTES: u64 = 12;
+// The same for an ECDSA P-256 public key: its DER opens with 26 bytes and ends
+// with the uncompressed point, whose first byte the base64 here holds too.
+const P256_DER_BASE64: Str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE";
+const P256_DER_BYTES: u64 = 91;
+const P256_DER_PREFIX_BYTES: u64 = 26;
+// An ECDSA P-256 signature in DER is at most this long, and no shorter than two
+// one-byte integers.
+const P256_SIGNATURE_MOST_BYTES: u64 = 72;
+const P256_SIGNATURE_LEAST_BYTES: u64 = 8;
+const DIGEST_FLAG: Str = "--digest-algorithm";
+const DIGEST: Str = "sha256";
 const PUBLIC_SUFFIX: Str = ".pub";
 const SIGNATURE_SUFFIX: Str = ".sig";
 const MESSAGE_SUFFIX: Str = ".message";
 const STAGING_SUFFIX: Str = ".partial";
-const SIGNATURE_BYTES: u64 = 64;
+const ED25519_SIGNATURE_BYTES: u64 = 64;
 // The permissions of the directory: its owner's alone.
 const DIRECTORY_MODE: u32 = 0o700;
 const LINE_FEED: u8 = 10;
@@ -69,6 +88,14 @@ fn key_name(which: DailyKey) -> ChunkSeq[u8] {
         DailyKey::DailyPackage => text(in PACKAGE_KEY),
         DailyKey::DailyCountersign => text(in COUNTERSIGN_KEY),
         DailyKey::DailyLog => text(in LOG_KEY),
+    }
+}
+
+// Whether `which` is an ECDSA key, which signs a digest.
+fn signs_digest(which: DailyKey) -> bool {
+    match which {
+        DailyKey::DailyMetadata => true,
+        _ => false,
     }
 }
 
@@ -197,39 +224,65 @@ fn gcloud(in arguments: Slice[ChunkSeq[u8]]) -> bool
     }
 }
 
-// The 32-byte key in the PEM `pem` of an Ed25519 public key; empty when it is
-// not one.
-fn key_in(in pem: Slice[u8]) -> ChunkSeq[u8] {
+// `pem` without its carriage returns.
+fn unix_lines(in pem: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..pem.len() {
+        if let Option::Some(byte) = pem.try_get(i) {
+            if byte != CARRIAGE_RETURN {
+                r#out.push(byte);
+            }
+        }
+    }
+    r#out
+}
+
+// The base64 of the key in the PEM `pem`: its lines but the first and last.
+fn pem_body(in pem: Slice[u8]) -> ChunkSeq[u8] {
     let mut body = ChunkSeq::new[u8]();
     let mut start: u64 = 0;
     for i in 0..pem.len() +% 1 {
         if i == pem.len() || pem.try_get(i) == Option::Some(LINE_FEED) {
-            let mut end = i;
-            if end > start && pem.try_get(end -% 1) == Option::Some(CARRIAGE_RETURN) {
-                end = end -% 1;
-            }
-            let line = pem[start..end];
+            let line = pem[start..i];
             if !same(in line, in PEM_BEGIN.as_bytes()) && !same(in line, in PEM_END.as_bytes()) {
                 body.extend(in line);
             }
             start = i +% 1;
         }
     }
-    let prefix = ED25519_DER_BASE64.as_bytes();
+    body
+}
+
+// The bytes after the first `skip` of the DER in `pem`, when it opens with the
+// base64 `prefix` and is `length` bytes long; empty otherwise.
+fn key_after(in pem: Slice[u8], in prefix: Str, length: u64, skip: u64) -> ChunkSeq[u8] {
+    let body = pem_body(in pem);
+    let opening = prefix.as_bytes();
     let mut der = ChunkSeq::new[u8]();
     let mut key = ChunkSeq::new[u8]();
-    if body.len() >= prefix.len()
-        && same(in body.as_slice()[0..prefix.len()], in prefix)
+    if body.len() >= opening.len()
+        && same(in body.as_slice()[0..opening.len()], in opening)
         && base64_decode(in body.as_slice(), inout der)
-        && der.len() == ED25519_DER_BYTES
+        && der.len() == length
     {
-        key.extend(in der.as_slice()[(ED25519_DER_PREFIX_BYTES)..ED25519_DER_BYTES]);
+        key.extend(in der.as_slice()[skip..length]);
     }
     key
 }
 
-// The public key of `which`, from `directory` or from Cloud KMS.
-pub fn kms_public(in key_ring: Slice[u8], in directory: Slice[u8], which: DailyKey) -> ChunkSeq[u8]
+// The key that signatures of `which` are checked with, from its PEM: the 32
+// bytes of an Ed25519 key or the point of an ECDSA one; empty when `pem` is not
+// such a key.
+fn checking_key(in pem: Slice[u8], which: DailyKey) -> ChunkSeq[u8] {
+    if signs_digest(which) {
+        key_after(in pem, in P256_DER_BASE64, P256_DER_BYTES, P256_DER_PREFIX_BYTES)
+    } else {
+        key_after(in pem, in ED25519_DER_BASE64, ED25519_DER_BYTES, ED25519_DER_PREFIX_BYTES)
+    }
+}
+
+// The PEM of the public key of `which`, from `directory` or from Cloud KMS.
+fn public_pem(in key_ring: Slice[u8], in directory: Slice[u8], which: DailyKey) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let ready = private_directory(in directory);
     ensure ready else PublishError::SigningKeyUnusable;
@@ -253,18 +306,46 @@ pub fn kms_public(in key_ring: Slice[u8], in directory: Slice[u8], which: DailyK
             && moved(in staging.as_slice(), in path.as_slice());
         ensure fetched else PublishError::SigningKeyUnusable;
     }
-    let pem = contents(in path.as_slice());
-    let key = key_in(in pem.as_slice());
+    let held = contents(in path.as_slice());
+    let pem = unix_lines(in held.as_slice());
+    let key = checking_key(in pem.as_slice(), which);
     let usable = !key.is_empty();
     ensure usable else PublishError::SigningKeyUnusable;
-    key
+    pem
 }
 
-// Whether `signature` is `public`'s over `message`.
-fn verifies(in public: ChunkSeq[u8], in message: ChunkSeq[u8], in signature: ChunkSeq[u8]) -> bool
-    eff [Ffi[Crypto]] {
-    signature.len() == SIGNATURE_BYTES
-        && ed25519_verify(in public.as_slice(), in message.as_slice(), in signature.as_slice())
+// The public key of `which` as the registry's documents name it: the 32 bytes
+// of an Ed25519 key, or the PEM of an ECDSA one.
+pub fn kms_public(in key_ring: Slice[u8], in directory: Slice[u8], which: DailyKey) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let pem = public_pem(in key_ring, in directory, which);
+    if signs_digest(which) {
+        pem
+    } else {
+        checking_key(in pem.as_slice(), which)
+    }
+}
+
+// Whether `signature` is over `message` by the key `which`, checked with `key`.
+fn verifies(
+    which: DailyKey,
+    in key: ChunkSeq[u8],
+    in message: ChunkSeq[u8],
+    in signature: ChunkSeq[u8],
+) -> bool eff [Ffi[Crypto]] {
+    if signs_digest(which) {
+        signature.len() >= P256_SIGNATURE_LEAST_BYTES
+            && signature.len() <= P256_SIGNATURE_MOST_BYTES
+            && ecdsa_verify(
+                EcdsaAlg::P256Sha256Asn1,
+                in key.as_slice(),
+                in message.as_slice(),
+                in signature.as_slice(),
+            )
+    } else {
+        signature.len() == ED25519_SIGNATURE_BYTES
+            && ed25519_verify(in key.as_slice(), in message.as_slice(), in signature.as_slice())
+    }
 }
 
 // Asks for the signature of `message` by `which` and leaves it at `path` if
@@ -301,13 +382,17 @@ fn signs(
     let mut wanted = ChunkSeq::new[u8]();
     wanted.extend(in staging.as_slice());
     arguments.push(sink wanted);
+    if signs_digest(which) {
+        arguments.push(text(in DIGEST_FLAG));
+        arguments.push(text(in DIGEST));
+    }
     let answered = gcloud(in arguments.as_slice());
     discarded(in input.as_slice());
     if !answered {
         return false;
     }
     let signature = contents(in staging.as_slice());
-    verifies(in public, in message, in signature) && moved(in staging.as_slice(), in path)
+    verifies(which, in public, in message, in signature) && moved(in staging.as_slice(), in path)
 }
 
 // The signature of `message` by `which` of the key ring `key_ring`, from
@@ -318,14 +403,15 @@ pub fn kms_signature(
     in directory: Slice[u8],
     in message: ChunkSeq[u8],
 ) -> ChunkSeq[u8] eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
-    let public = kms_public(in key_ring, in directory, which);
+    let pem = public_pem(in key_ring, in directory, which);
+    let public = checking_key(in pem.as_slice(), which);
     let mut path = kept(in key_ring, in directory, which);
     path.push(DASH);
     let digest = digest_of(in message.as_slice());
     path.extend(in digest.as_slice());
     path.extend(in SIGNATURE_SUFFIX.as_bytes());
     let held = contents(in path.as_slice());
-    if verifies(in public, in message, in held) {
+    if verifies(which, in public, in message, in held) {
         return held;
     }
     let signed = signs(in key_ring, which, in public, in message, in path.as_slice());
