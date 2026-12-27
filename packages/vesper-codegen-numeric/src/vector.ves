@@ -29,6 +29,7 @@ use @vesper/cranelift-native::api::{
     emit,
     has_x86_fma_lowering,
     has_x86_popcnt_lowering,
+    has_zmm_byte_shuffle,
     import_data,
     import_function,
     ins_binary,
@@ -150,6 +151,7 @@ use self::shapes::{
     shape_chunks,
     shape_valid,
 };
+use self::swizzle::packed_swizzle;
 use self::x86::{Kernel, register_kernel};
 // The `numeric` family's vectors: `Codegen::vector_op`, emitted through
 // the lent Cranelift builder. @vesper/codegen-scalar-emit's body
@@ -1756,16 +1758,35 @@ fn vx_emit(
         return vx_store_chunks(inout builder, in module, elem, lanes, in chunks.as_slice());
     }
     if family == I_SHUFFLE {
-        let chunks = vx_load_chunks(inout builder, vx_operand(in call, 0), elem, lanes, false);
-        if n_chunks == 1 {
-            // One `shuffle` of the chunk's bytes.
-            let width = widen_u64(elem_bits(elem) >> 3);
+        let size = shape_bytes(elem, lanes);
+        let wide = wide_x86(in module, size);
+        if n_chunks == 1 || wide {
+            let width = widen_u64(shape_bytes(elem, 1));
             for lane_index in 0..widen_u64(lanes) {
                 let source = widen_u64(vx_constant(in call, lane_index));
                 for j in 0..width {
-                    mask.push(wrapping_u8(((source *% width) +% j)));
+                    mask.push(wrapping_u8(source *% width +% j));
                 }
             }
+        }
+        let input = vx_operand(in call, 0);
+        if wide {
+            let zmm = size == ZMM_BYTES;
+            let op = packed_swizzle(inout mask, zmm, has_zmm_byte_shuffle(in module));
+            let data = intern_readonly_data(inout module, in mask.as_slice(), widen_u64(size));
+            let global = import_data(inout builder, in module, data);
+            let table = ins_global_value(inout builder, vx_i64(), global);
+            let slot = vx_alloc(inout builder, in module, size, false);
+            // VPSHUFB reads indices from memory. VPERM reads data
+            // from memory with the indices in its vector register.
+            let data_first = op == WideOp::Vpshufb || (!zmm && op == WideOp::ShuffleBytes);
+            let first = if data_first { input } else { table };
+            let second = if data_first { table } else { input };
+            ins_packed_pair(inout builder, in module, op, zmm, first, second, slot);
+            return slot;
+        }
+        let chunks = vx_load_chunks(inout builder, input, elem, lanes, false);
+        if n_chunks == 1 {
             let bytes_in = vx_bitcast(
                 inout builder,
                 chunk_ty(E_U8),

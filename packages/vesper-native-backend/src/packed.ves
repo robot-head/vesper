@@ -42,6 +42,11 @@ pub enum WideOp: _ {
     Mask32 = 37,
     Mask64 = 38,
     Count8 = 39,
+    Vpermd = 40,
+    Vpshufb = 41,
+    Vpermw = 42,
+    Vpermb = 43,
+    ShuffleBytes = 44,
 }
 
 // A machine record in this range names a packed store. Each operand is
@@ -61,12 +66,14 @@ pub fn pair_code(op: u32, zmm: bool) -> u32 {
 }
 
 pub fn is_pair(code: u64) -> bool {
-    if code < widen_u64(FIRST_PAIR) || code > widen_u64(pair_code(WideOp::Vmovups, true)) {
+    if code < widen_u64(FIRST_PAIR) || code > widen_u64(pair_code(WideOp::ShuffleBytes, true)) {
         return false;
     }
     let tag = wrapping_u32(code);
     let op = tag & KIND_MASK;
-    op <= WideOp::Vmovups && (op != WideOp::Vpmullq || (tag & ZMM) != 0)
+    let store = op <= WideOp::Vmovups || (op >= WideOp::Vpermd && op <= WideOp::ShuffleBytes);
+    let zmm_only = op == WideOp::Vpmullq || op == WideOp::Vpermw || op == WideOp::Vpermb;
+    store && (!zmm_only || (tag & ZMM) != 0)
 }
 
 // A read of one mask address with an integer result.
@@ -81,7 +88,8 @@ pub fn is_mask_bits(code: u64) -> bool {
 }
 
 // (VEX.256, EVEX.512), using ymm14 or zmm14 and [r10]. VPMULLQ
-// requires AVX-512DQ. The validator excludes it from the AVX2 set.
+// requires AVX-512DQ, VPERMW requires BW and VPERMB requires VBMI.
+// The validator excludes all three from the AVX2 set.
 fn encodings(op: u32) -> (u64, u64) {
     match op {
         WideOp::Vpaddb => (0xc4410dfc32, 0x62510d48fc32),
@@ -118,6 +126,10 @@ fn encodings(op: u32) -> (u64, u64) {
         WideOp::Vmulpd => (0xc4410d5932, 0x62518d485932),
         WideOp::Vdivps => (0xc4410c5e32, 0x62510c485e32),
         WideOp::Vdivpd => (0xc4410d5e32, 0x62518d485e32),
+        WideOp::Vpermd => (0xc4420d3632, 0x62520d483632),
+        WideOp::Vpshufb => (0xc4420d0032, 0x62520d480032),
+        WideOp::Vpermw => (0, ZMM_PERMUTE_WORDS),
+        WideOp::Vpermb => (0, 0x62520d488d32),
         _ => (0, 0),
     }
 }
@@ -165,6 +177,52 @@ fn instruction(inout bytes: ChunkSeq[u8], code: u64, windows_mask: u64, windows:
     }
 }
 
+// A cross-lane AVX2 byte permutation has two VPSHUFB tables. Pick
+// bytes from the same 128-bit half and from the opposite half, then
+// combine the disjoint results. The unused selector has bit 7 set.
+const YMM_LOCAL_BYTES: u64 = 0xc4420d003a;
+const YMM_SWAP_HALVES: u64 = 0xc443fd00f64e;
+const YMM_OTHER_BYTES: u64 = 0xc4420d007220;
+const YMM_OR_BYTES: u64 = 0xc4410debf7;
+const WIN_YMM_OTHER_BYTES: u64 = 0x8050001000;
+
+fn shuffle_ymm(inout bytes: ChunkSeq[u8], windows: bool) {
+    instruction(inout bytes, YMM_LOCAL_BYTES, WIN_YMM_BINARY, windows);
+    instruction(inout bytes, YMM_SWAP_HALVES, WIN_VEX_PERMUTE, windows);
+    instruction(inout bytes, YMM_OTHER_BYTES, WIN_YMM_OTHER_BYTES, windows);
+    instruction(inout bytes, YMM_OR_BYTES, WIN_VEX_REGISTERS, windows);
+}
+
+// Without VBMI, VPERMW selects source words for the even and odd
+// output bytes separately. It ignores each index's sign bit, so that
+// bit can tell VPSRLW which bytes came from the high half of a word.
+const ZMM_WORD_SIGNS: u64 = 0x62d2fe4829ce;
+const ZMM_PERMUTE_WORDS: u64 = 0x62528d488d32;
+const ZMM_LOW_SELECT: u64 = 0x62d10d4971d608;
+const ZMM_LOW_SHIFT_LEFT: u64 = 0x62d10d4871f608;
+const ZMM_LOW_SHIFT_RIGHT: u64 = 0x62d10d4871d608;
+const ZMM_HIGH_TABLE: u64 = 0x62717c48107801;
+const ZMM_HIGH_SIGNS: u64 = 0x62d2fe4829cf;
+const ZMM_HIGH_PICK: u64 = 0x625285488d3a;
+const ZMM_HIGH_SELECT: u64 = 0x62d1054971d708;
+const ZMM_HIGH_SHIFT_LEFT: u64 = 0x62d1054871f708;
+const ZMM_OR_BYTES: u64 = 0x62510d48ebf7;
+const WIN_ZMM_SHIFT: u64 = 0x205000000200;
+
+fn shuffle_zmm(inout bytes: ChunkSeq[u8], windows: bool) {
+    instruction(inout bytes, ZMM_WORD_SIGNS, WIN_PMOV_TO_K, windows);
+    instruction(inout bytes, ZMM_PERMUTE_WORDS, WIN_ZMM_BINARY, windows);
+    instruction(inout bytes, ZMM_LOW_SELECT, WIN_ZMM_SHIFT, windows);
+    instruction(inout bytes, ZMM_LOW_SHIFT_LEFT, WIN_ZMM_SHIFT, windows);
+    instruction(inout bytes, ZMM_LOW_SHIFT_RIGHT, WIN_ZMM_SHIFT, windows);
+    instruction(inout bytes, ZMM_HIGH_TABLE, WIN_INDEXED_ZMM, windows);
+    instruction(inout bytes, ZMM_HIGH_SIGNS, WIN_PMOV_TO_K, windows);
+    instruction(inout bytes, ZMM_HIGH_PICK, WIN_ZMM_BINARY, windows);
+    instruction(inout bytes, ZMM_HIGH_SELECT, WIN_ZMM_SHIFT, windows);
+    instruction(inout bytes, ZMM_HIGH_SHIFT_LEFT, WIN_ZMM_SHIFT, windows);
+    instruction(inout bytes, ZMM_OR_BYTES, WIN_ZMM_REGISTERS, windows);
+}
+
 pub fn emit_pair(inout bytes: ChunkSeq[u8], code: u64, windows: bool) {
     let tag = wrapping_u32(code);
     let op = tag & KIND_MASK;
@@ -174,7 +232,11 @@ pub fn emit_pair(inout bytes: ChunkSeq[u8], code: u64, windows: bool) {
             instruction(inout bytes, INDEXED_YMM14, WIN_INDEXED_YMM, windows);
         } else {
             instruction(inout bytes, LOAD_YMM14, WIN_LOAD_YMM, windows);
-            instruction(inout bytes, ymm, WIN_YMM_BINARY, windows);
+            if op == WideOp::ShuffleBytes {
+                shuffle_ymm(inout bytes, windows);
+            } else {
+                instruction(inout bytes, ymm, WIN_YMM_BINARY, windows);
+            }
         }
         instruction(inout bytes, STORE_YMM14, WIN_STORE_YMM, windows);
     } else if op == WideOp::Vmovups {
@@ -191,7 +253,9 @@ pub fn emit_pair(inout bytes: ChunkSeq[u8], code: u64, windows: bool) {
             WideOp::Vpcmpeqq => PMOVM2Q,
             _ => 0,
         };
-        if expand == 0 {
+        if op == WideOp::ShuffleBytes {
+            shuffle_zmm(inout bytes, windows);
+        } else if expand == 0 {
             instruction(inout bytes, zmm, WIN_ZMM_BINARY, windows);
         } else {
             instruction(inout bytes, zmm, WIN_ZMM_COMPARE, windows);
@@ -276,7 +340,7 @@ pub fn emit_mask_bits(inout bytes: ChunkSeq[u8], code: u64, windows: bool) {
         instruction(inout bytes, LOAD_ZMM14, WIN_EVEX_REGISTER, windows);
         let to_k = match op {
             WideOp::Mask8 => 0x62d27e4829ce,
-            WideOp::Mask16 => 0x62d2fe4829ce,
+            WideOp::Mask16 => ZMM_WORD_SIGNS,
             WideOp::Mask32 => 0x62d27e4839ce,
             _ => 0x62d2fe4839ce,
         };
@@ -302,6 +366,42 @@ test {
             && !is_pair(count)
             && is_mask_bits(count)
             && !is_mask_bits(count +% 1)
+    }
+
+    @test
+    fn packed_shuffles_require_their_register_width() -> bool {
+        for op in [WideOp::Vpermw, WideOp::Vpermb] {
+            if is_pair(widen_u64(pair_code(op, false)))
+                || !is_pair(widen_u64(pair_code(op, true)))
+            {
+                return false;
+            }
+        }
+        for op in [WideOp::Vpermd, WideOp::Vpshufb, WideOp::ShuffleBytes] {
+            for wide in [false, true] {
+                let code = widen_u64(pair_code(op, wide));
+                if !is_pair(code) || is_mask_bits(code) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    @test
+    fn win64_cross_lane_shuffle_uses_volatile_registers() -> bool {
+        let mut expected = ChunkSeq::new[u8]();
+        for byte in [
+            0xc5, 0xfc, 0x10, 0x20, 0xc4, 0xc2, 0x5d, 0x00, 0x2a, 0xc4, 0xe3, 0xfd, 0x00, 0xe4,
+            0x4e, 0xc4, 0xc2, 0x5d, 0x00, 0x62, 0x20, 0xc5, 0xdd, 0xeb, 0xe5, 0xc4, 0xc1, 0x7c,
+            0x11, 0x23, 0xc5, 0xf8, 0x77,
+        ] {
+            expected.push(byte);
+        }
+        let op = widen_u64(pair_code(WideOp::ShuffleBytes, false));
+        let mut bytes = ChunkSeq::new[u8]();
+        emit_pair(inout bytes, op, true);
+        bytes.as_slice().eq(in expected.as_slice())
     }
 
     // VMOVUPS, VPACKSSWB, VPERMQ, VPMOVMSKB, VZEROUPPER. The shuffle
