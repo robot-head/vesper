@@ -8,7 +8,7 @@
 // itself for a scalar. Every error here has no position (serde's
 // `Error::custom`); the caller positions it where serde_json does.
 use @vesper/tool-kit::{take_vector, return_vector};
-use @vesper/semver::check::GenKind;
+use @vesper/semver::check::{GenKind, Mode};
 use @vesper/semver::contract::{
     CONTENDED,
     CostForm,
@@ -57,6 +57,7 @@ const SINGLE_KEY_MAP: Str = "map with a single key";
 pub const VARIANT_IDENTIFIER: Str = "variant identifier";
 pub const U32_MAX: u64 = 4294967295;
 const I64_MAX: u64 = 9223372036854775807;
+const IMPLICIT_PRELUDE_AXES: u64 = PINNED | CONTENDED;
 
 // The record types: structs and the struct variants of the tagged enums.
 pub enum Rec: _ {
@@ -130,6 +131,7 @@ const PROOF_FLAG: u64 = 8;
 // The types of fields.
 enum Ft: _ {
     Mode,
+    TypeBound,
     Resumption,
     Pass,
     Primitive,
@@ -338,7 +340,7 @@ fn rec_ftype(rec: u64, i: u64) -> u64 {
         return if i == GENERIC_DEFAULT {
             Ft::DefaultName
         } else if rec == Rec::GenType {
-            Ft::Mode
+            Ft::TypeBound
         } else {
             Ft::Resumption
         };
@@ -1260,7 +1262,12 @@ fn tagged_class(t: u64) -> u64 {
 
 // A `Type`: its node.
 pub fn dec_type(inout r: Reader, inout e: Enc, n: u64) -> bool {
-    dec_tagged(inout r, inout e, n, Tagged::Type)
+    // A nested callback's own binders never belong to the prelude.
+    let arity = e.prelude_arity;
+    e.prelude_arity = 0;
+    let ok = dec_tagged(inout r, inout e, n, Tagged::Type);
+    e.prelude_arity = arity;
+    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,11 +1285,20 @@ fn set_slot(inout slots: ChunkSeq[u64], fi: u64, a: u64, b: u64) {
 
 // Decode the value of a field of type `ft` into slot words `a` and `b`.
 fn dec_field(inout r: Reader, inout e: Enc, n: u64, ft: u64, inout a: u64, inout b: u64) -> bool {
-    if ft == Ft::Mode {
+    if ft == Ft::Mode || ft == Ft::TypeBound {
         if !dec_mode(inout r, inout e, n) {
             return false;
         }
         a = e.result;
+        // A compact "linear" on an implicit prelude binder stands for
+        // the unannotated bound. Preserve every explicit four-axis mode.
+        if ft == Ft::TypeBound
+            && e.prelude_arity != 0
+            && kind_of(in r, n) == Kind::Text
+            && a == Mode::Linear
+        {
+            a = a | IMPLICIT_PRELUDE_AXES;
+        }
     } else if ft == Ft::Resumption {
         if !dec_unit_enum(inout r, inout e, n, Unit::Resumption) {
             return false;
@@ -1432,11 +1448,16 @@ fn dec_generics_with_buffers(
         return invalid_type(inout r, n, in A_SEQUENCE);
     }
     let len = seq_len(in r, n);
+    let arity = e.prelude_arity;
+    if len != arity {
+        e.prelude_arity = 0;
+    }
     for i in 0..len {
         if !dec_tagged_generic(inout r, inout e, seq_item(in r, n, i), inout pairs) {
             return false;
         }
     }
+    e.prelude_arity = arity;
     let m = begin(in e);
     w(inout e, len);
     for i in 0..pairs.len() {
