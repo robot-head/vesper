@@ -7,21 +7,27 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
+    ALIAS_PLAIN,
     AdtNode,
     AssocBindNode,
     AssocDeclNode,
     Ast,
     BoundNode,
     ConfNode,
+    ConstantDecl,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
     FieldNode,
     FnNode,
     GenericNode,
+    LIT_BOOL,
+    LIT_INT,
+    LIT_WIDE_INT,
     ParamNode,
     TraitNode,
     TraitRefNode,
+    TypeAliasNode,
     TypeNode,
     VariantNode,
     WhereNode,
@@ -29,10 +35,12 @@ use @vesper/ast::{
     generic_default_type,
     list_at,
     list_len,
+    lit_at,
     none,
     type_at,
 };
 use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::push_u128_decimal;
 use super::{grade_name, literal_grade, name_text};
 use super::codes::NO_MODALITY;
 
@@ -154,10 +162,11 @@ copy struct Scope {
     outer: u32,
     list: u32,
     visible: u64,
+    symbols: bool,
 }
 
 fn binders(in a: Ast, outer: u32, list: u32) -> Scope {
-    Scope { outer, list, visible: list_len(in a, list) }
+    Scope { outer, list, visible: list_len(in a, list), symbols: false }
 }
 
 fn position(in a: Ast, in scope: Scope, sym: u32) -> Option[u64] {
@@ -168,7 +177,12 @@ fn position(in a: Ast, in scope: Scope, sym: u32) -> Option[u64] {
         }
     }
     for i in 0..scope.visible {
-        if generic_at(in a, scope.list, i).name == sym {
+        let name = if scope.symbols {
+            list_at(in a, scope.list, i)
+        } else {
+            generic_at(in a, scope.list, i).name
+        };
+        if name == sym {
             return Option::Some(outer +% i);
         }
     }
@@ -290,6 +304,73 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
     }
 }
 
+// A type alias binds a list of bare symbols. Its parameters follow the
+// same positional convention as type parameters on functions.
+pub fn put_alias(inout o: ChunkSeq[u8], in a: Ast, alias: TypeAliasNode) -> bool {
+    if alias.ty == none() {
+        return false;
+    }
+    let count = list_len(in a, alias.params);
+    let scope = Scope { outer: none(), list: alias.params, visible: count, symbols: true };
+    put(inout o, in "type");
+    if count != 0 {
+        o.push(b'[');
+        for index in 0..count {
+            if index != 0 {
+                put(inout o, in LIST_SEPARATOR);
+            }
+            o.push(GENERIC_MARK);
+            put_number(inout o, index);
+        }
+        o.push(b']');
+    }
+    put(inout o, in " = ");
+    if !put_type(inout o, in a, in scope, alias.ty) {
+        return false;
+    }
+    if alias.niche != ALIAS_PLAIN {
+        put(inout o, in " sentinel ");
+        put_number(inout o, alias.witness);
+    }
+    true
+}
+
+// The parser and loader fold integer and Boolean constants that a
+// caller can use in a pattern or an array length. Retain exactly that
+// fact, even if the initializer refers to a private constant. Other
+// initializers supply a value at the declared type.
+pub fn put_constant(inout o: ChunkSeq[u8], in a: Ast, decl: ConstantDecl) -> bool {
+    put(inout o, in "const ");
+    if decl.untyped {
+        o.push(b'_');
+    } else if decl.ty == none()
+        || !put_type(inout o, in a, in binders(in a, none(), none()), decl.ty)
+    {
+        return false;
+    }
+    if decl.literal == none() {
+        return true;
+    }
+    let value = lit_at(in a, decl.literal);
+    if value.kind == LIT_BOOL {
+        put(
+            inout o,
+            if value.bits == 0 {
+                " = false"
+            } else {
+                " = true"
+            },
+        );
+    } else if value.kind == LIT_INT || value.kind == LIT_WIDE_INT {
+        put(inout o, in " = ");
+        if value.neg {
+            o.push(b'-');
+        }
+        push_u128_decimal(inout o, value.hi, value.bits);
+    }
+    true
+}
+
 // ` eff [..]`, its effects sorted, or ` eff ?` for a function that writes none.
 fn put_effects(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32) -> bool {
     o.push(b' ');
@@ -353,7 +434,7 @@ fn put_argument(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, id: u32) -> b
 }
 
 pub fn put_default(inout o: ChunkSeq[u8], in a: Ast, list: u32, index: u64) -> bool {
-    let earlier = Scope { outer: none(), list, visible: index };
+    let earlier = Scope { outer: none(), list, visible: index, symbols: false };
     put_argument(inout o, in a, in earlier, list_at(in a, list, index))
 }
 
@@ -383,7 +464,12 @@ fn put_generics(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope) -> bool {
         let id = list_at(in a, scope.list, i);
         if has_default(in a, id) {
             put(inout o, in " = ");
-            let earlier = Scope { outer: scope.outer, list: scope.list, visible: i };
+            let earlier = Scope {
+                outer: scope.outer,
+                list: scope.list,
+                visible: i,
+                symbols: false,
+            };
             if !put_argument(inout o, in a, in earlier, id) {
                 return false;
             }

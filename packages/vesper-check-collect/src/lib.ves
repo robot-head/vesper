@@ -162,7 +162,9 @@ use self::signature::{
     has_default,
     marked_heap_free,
     put_adt_signature,
+    put_alias,
     put_conformance,
+    put_constant,
     put_effect_signature,
     put_fn,
     put_generator,
@@ -2727,6 +2729,7 @@ pub const BLANKET_SUBJECT: Str = "_";
 const TRAIT_REASON: Str = "this trait's signature is not representable in this interface schema";
 const CONFORMANCE_REASON: Str = "this conformance is not representable in this interface schema";
 const FN_KIND: Str = "fn::";
+const CONSTANT_KIND: Str = "const::";
 const TYPE_KIND: Str = "type::";
 const EFFECT_KIND: Str = "effect::";
 const TRAIT_KIND: Str = "trait::";
@@ -3067,9 +3070,31 @@ fn put_deferred_generators(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice
     }
 }
 
+// The alias expander calls this after resolving each target, while
+// its binders are still in scope. Visibility comes from the module's
+// public name table, just as it does for a root re-export.
+pub fn alias_exports(in a: Ast) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let mut public = ChunkSeq::new[bool]();
+    public.resize(a.names.len(), false);
+    for name in a.m_public {
+        public.try_set(widen_u64(name), true);
+    }
+    for alias in a.type_aliases.items.as_slice() {
+        if !public.try_get(widen_u64(alias.name)).unwrap_or(false) {
+            continue;
+        }
+        let name = name_text(in a, alias.name);
+        let record = begin_record(inout o, EXPORT_ADDED_SIGNATURE, in TYPE_KIND, in name.as_str());
+        let written = put_alias(inout o, in a, alias);
+        end_record(inout o, record, written, in BOUND_REASON);
+    }
+    o
+}
+
 // The exports of `a` that are compared by their written signature: generators,
 // and functions, types and effects with a trait bound, replace their
-// declaration, and traits and conformances are added. A signature that cannot
+// declaration, and public constants, traits and conformances are added. One that cannot
 // be written is unrepresented. Every other function, type and effect has its
 // signature recorded to fall back on. `bounded` marks, by id, the
 // functions whose header or package forbids heap growth.
@@ -3090,7 +3115,23 @@ pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8]
     for i in 0..a.m_items.len() {
         let id = word32(in a.m_items, i);
         let it = item_node(in a, id);
-        if it.kind == I_TRAIT {
+        if it.kind == ITEM_CONSTANT {
+            let Option::Some(decl) = a.constants.try_get(widen_u64(it.node)) else {
+                continue;
+            };
+            if !decl.public && !decl.exported {
+                continue;
+            }
+            let name = name_text(in a, decl.name);
+            let record = begin_record(
+                inout o,
+                EXPORT_ADDED_SIGNATURE,
+                in CONSTANT_KIND,
+                in name.as_str(),
+            );
+            let written = put_constant(inout o, in a, decl);
+            end_record(inout o, record, written, in BOUND_REASON);
+        } else if it.kind == I_TRAIT {
             let node = trait_node(in a, it.node);
             let name = name_text(in a, node.name);
             let record = begin_record(

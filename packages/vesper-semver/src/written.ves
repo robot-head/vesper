@@ -7,18 +7,21 @@ use self::witness::{
     COMMA,
     MAX_SOURCE,
     PROBE,
+    SCOPE_SEPARATOR,
     TYPE_BOUND,
     arg,
     digit,
     identifier,
     letter,
     separate,
+    separator,
 };
 
 const UPPER: Str = "[$effect_grade_bounded[";
 const EXACT: Str = "[$effect_grade_exact[";
 const STOP_GRADE: Str = "]]";
 const BINDING: Str = ": ";
+const DEFINITION: Str = " = ";
 const CONSTRAINT: Str = " where ";
 const YIELDS: Str = " yields ";
 const ARROW: Str = " -> ";
@@ -697,16 +700,113 @@ fn nominal(
     true
 }
 
+// A client can substitute a transparent alias for its expanded type.
+// Positional binders are already in the type syntax read by `ty`.
+fn alias_use(
+    inout o: ChunkSeq[u8],
+    inout args: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    if take(in t, inout p, in "[") {
+        args.push(b'[');
+        if !list(inout args, in t, inout p, 0, in "]") {
+            return false;
+        }
+    }
+    if !take(in t, inout p, in DEFINITION) {
+        return false;
+    }
+    put(inout o, in PROBE);
+    o.extend(in args.as_slice());
+    put(inout o, in "(sink original: ");
+    o.extend(in name);
+    o.extend(in args.as_slice());
+    put(inout o, in ") -> ");
+    if !ty(inout o, in t, inout p, 0) {
+        return false;
+    }
+    put(inout o, in " { original }");
+    true
+}
+
+// A folded value supports a stronger use than reading its type. The
+// two Boolean arms cover the domain only with the old constant. For an
+// integer, ask the checker to prove the same literal equality at the use.
+fn constant_use(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, in name: Slice[u8]) -> bool {
+    let end = separator(in name, 0);
+    if !identifier(in name[0..end])
+        || (end < name.len() && !identifier(in name[end +% SCOPE_SEPARATOR..name.len()]))
+    {
+        return false;
+    }
+    let mut result = ChunkSeq::new[u8]();
+    let untyped = take(in t, inout p, in "_");
+    if !untyped && !ty(inout result, in t, inout p, 0) {
+        return false;
+    }
+    put(inout o, in PROBE);
+    if p == t.len() && !untyped {
+        put(inout o, in "() -> ");
+        o.extend(in result.as_slice());
+    } else {
+        if !take(in t, inout p, in DEFINITION) {
+            return false;
+        }
+        if result.as_slice().eq(in "bool".as_bytes()) {
+            let yes = take(in t, inout p, in "true");
+            if !yes && !take(in t, inout p, in "false") {
+                return false;
+            }
+            put(inout o, in "(x: bool) -> bool { match x { ");
+            o.extend(in name);
+            put(inout o, in " => true, ");
+            put(inout o, if yes { "false" } else { "true" });
+            put(inout o, in " => false, } }");
+            return true;
+        }
+        let negative = take(in t, inout p, in "-");
+        if untyped {
+            put(inout result, if negative { "i64" } else { "u64" });
+        }
+        put(inout o, in "() -> { value: ");
+        o.extend(in result.as_slice());
+        put(inout o, in " | value == ");
+        if negative {
+            o.push(b'-');
+        }
+        if !digits(inout o, in t, inout p) {
+            return false;
+        }
+        put(inout o, in " }");
+    }
+    put(inout o, in " { ");
+    o.extend(in name);
+    put(inout o, in " }");
+    true
+}
+
 pub fn render(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> bool {
-    if t.is_empty() || t.len() > MAX_SOURCE || !identifier(in name) {
+    if t.is_empty() || t.len() > MAX_SOURCE {
         return false;
     }
     let mut p = 0u64;
+    if take(in t, inout p, in "const ") {
+        return constant_use(inout o, in t, inout p, in name)
+            && p == t.len()
+            && o.len() <= MAX_SOURCE;
+    }
+    if !identifier(in name) {
+        return false;
+    }
     let mut a = parts();
     if take(in t, inout p, in "impl ") {
         return conforms(inout o, in t, inout p);
     }
-    let ok = if take(in t, inout p, in "fn") {
+    let ok = if take(in t, inout p, in "type") {
+        alias_use(inout o, inout a.args, in t, inout p, in name)
+    } else if take(in t, inout p, in "fn") {
         function(inout o, inout a, in t, inout p, in name, false)
     } else if take(in t, inout p, in "gen ") {
         let _ = take(in t, inout p, in "linear ");
@@ -738,6 +838,29 @@ test {
                 in "fn() -> u64 eff [Fuel[$effect_grade_bounded[1;]]]".as_bytes(),
                 in "load".as_bytes(),
             )
+    }
+
+    fn test_constants_and_aliases_read_complete_declarations() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        if !render(inout code, in "type[$0] = ($0, $0)".as_bytes(), in "Pair".as_bytes())
+            || !code.as_slice()
+                .eq(
+                    in "fn semver_witness[T0](sink original: Pair[T0]) -> (T0, T0) { original }"
+                        .as_bytes()
+                )
+        {
+            return false;
+        }
+        code.clear();
+        render(inout code, in "const u8 = 2".as_bytes(), in "State::Done".as_bytes())
+            && code.as_slice()
+                .eq(
+                    in "fn semver_witness() -> { value: u8 | value == 2 } { State::Done }"
+                        .as_bytes()
+                )
+            && !render(inout code, in "const u8 = 2;".as_bytes(), in "END".as_bytes())
+            && !render(inout code, in "const u8 = 2".as_bytes(), in "State::Done()".as_bytes())
+            && !render(inout code, in "type = u64 {}".as_bytes(), in "Id".as_bytes())
     }
 
     fn test_projection_and_shape_tokens_are_checked() -> bool {

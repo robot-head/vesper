@@ -16,6 +16,12 @@ Export runs after checking and before optimization. A single file uses the names
 
 The experimental `.vhir` JSON describes source contracts. A declaration can have a structured form or a normalized written signature, including for an effectful function argument or an enum with named payloads. An `unsupported` entry makes even a comparison with the same file `unknown`. Binary layout and calling conventions require separate evidence.
 
+The interface records a public alias's expanded type and a public
+constant's declared type. For integers and Booleans that a pattern can
+name, it includes the folded value. A change from `3` to `1 + 2` keeps
+the same value. A change to `4` can break an array length or a match
+and requires a major release.
+
 A public `wire struct` includes its byte layout in the source interface.
 The signature records the checked offsets, type and byte order of each
 field, explicit padding, nested layouts, size and alignment. A change to
@@ -128,7 +134,29 @@ vesper publish path/to/package --initial
 vesper publish path/to/package --baseline old-package.vhir --old-version 1.0.0
 ```
 
-The interface holds the public items of the package's own modules and what its root module re-exports, not its dependencies' items. It names each item `<package>::<kind>::<name>`, with the module path in `<name>` as in `@scope/name::fn::module::item`, and a dependency's type under the dependency's package. The receipt adds `interface_id`, `interface_mif` and `semver_gate`, and `--store` also keeps the interface blob. The next release takes this release's `vesper emit --emit interface` output as its `--baseline`. A public trait, a conformance, a generator function, a declaration with a trait bound and any declaration the structured form cannot describe are listed with their written signature (`"declaration": "signature"`). Changing one needs a major release; adding one needs a minor release, except that a new conformance for every type to an existing trait needs a major release. The interface also marks each function that does not grow the heap, whether it writes `eff []` or the package's `capability_ceiling` omits `Alloc`, and letting one grow the heap needs a major release. A declaration whose signature holds a constant expression is listed as `unsupported`: the package can publish with `--initial`, and a later release with `--baseline` is rejected, because an unsupported entry cannot be compared. Private ones leave the interface as it is. With `--solution <Loom.lock>`, a directory's snapshot is checked against its `Loom.toml` and the receipt holds its CycloneDX SBOM in `gates.sbom`. `--advisories` with `--audit-policy` audits that snapshot, refuses a release with findings and puts the report in `gates.audit`. `--olean-root` with `--olean-module` and `--theorem` replays those theorems in the Lean kernel and puts the report in `gates.proof_audit`. `--expected` with `--policy` and `--bundle` checks the builder quorum and puts the report in `gates.attestation`. The expected identity's `source_tree` is the id that `vesper cas put-tree --domain source` gives the unpacked archive. A directory reads its own `Loom.toml` and refuses `--manifest`.
+The interface holds the public items of the package's own modules and
+its root re-exports. It names each item `<package>::<kind>::<name>`,
+with the module path in `<name>`, as in `@scope/name::fn::module::item`.
+A dependency's type keeps its defining package. The receipt adds
+`interface_id`, `interface_mif` and `semver_gate`. With `--store` it also
+keeps the interface blob. The next release takes this release's
+`vesper emit --emit interface` output as its `--baseline`.
+
+The exporter uses a written signature (`"declaration": "signature"`)
+for traits, conformances, generators, aliases, constants and items with
+trait bounds. Changing a signature requires a major release. Adding one
+requires a minor release, except that a new conformance for every type
+to an existing trait requires a major release. The interface marks
+functions that cannot grow the heap, whether they write `eff []` or the
+package's `capability_ceiling` omits `Alloc`. Losing that guarantee also
+requires a major release.
+
+When the exporter cannot represent a public contract, it records an
+`unsupported` entry. A package with such an entry can publish with
+`--initial`. A subsequent release with `--baseline` fails because the
+comparison is unknown.
+
+With `--solution <Loom.lock>`, a directory's snapshot is checked against its `Loom.toml` and the receipt holds its CycloneDX SBOM in `gates.sbom`. `--advisories` with `--audit-policy` audits that snapshot, refuses a release with findings and puts the report in `gates.audit`. `--olean-root` with `--olean-module` and `--theorem` replays those theorems in the Lean kernel and puts the report in `gates.proof_audit`. `--expected` with `--policy` and `--bundle` checks the builder quorum and puts the report in `gates.attestation`. The expected identity's `source_tree` is the id that `vesper cas put-tree --domain source` gives the unpacked archive. A directory reads its own `Loom.toml` and refuses `--manifest`.
 
 `--as-published` makes `vesper check` and `vesper emit --emit interface` read a package directory as a registry release, as whoever depends on it reads it: its `path` dependencies are not followed, `@vesper-std/` dependencies come from the compiler's catalog, and every other dependency is the release that `Loom.lock` selects under `.vesper/sources/`. A test registry uses it to export a release's interface from the uploaded archive.
 

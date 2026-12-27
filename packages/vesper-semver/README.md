@@ -90,6 +90,15 @@ access to a different field. Reordering the branches while leaving
 `inout` on `work` preserves the signature. A local `use model` inside
 the function body leaves the declared model identity alone.
 
+A public type alias records the expanded target with positional type
+parameters. A public constant records its declared type and any integer
+or Boolean value that the compiler folds for use in patterns. A caller
+can also use a nonnegative integer as an array length. Both
+`pub const SIZE: u64 = 3;` and `pub const SIZE: u64 = 1 + 2;` give the
+signature `const u64 = 3`. Value enum members have their own paths,
+such as `@test/lib::const::State::Ready`. For other initializers, the
+interface promises the declared type.
+
 A `wire struct` keeps the layout checked by `@vesper/check-tensor-types`.
 The signature records each field at its byte offset, including explicit
 padding and the layouts of nested records. Reordering two four-byte

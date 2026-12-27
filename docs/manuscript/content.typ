@@ -4391,6 +4391,8 @@ The source exporter writes `"sealed": false` for structured effects. An open eff
 
 This comparison covers public traits, conformances, generator functions and declarations with trait bounds. It also covers forms such as an effectful function argument or an enum with named payloads when the exporter can write their signatures. Adding a required trait method changes the signature because every implementer must supply the method. No structural relaxation applies inside this form.
 
+A public type alias records its expanded target. A public constant records its type and, for an integer or Boolean available in a pattern, its folded value. Suppose a caller passes `[u8; SIZE]` to a function expecting three bytes. Changing `SIZE` from 3 to `1 + 2` preserves the call. Changing it to 4 breaks the call even if every function signature stays the same. Value enum members follow the constant rule.
+
 A mixed borrow keeps the mode of each field. Reordering `budget.{inout work, cap}` as `budget.{cap, inout work}` preserves the signature. Moving `inout` to `cap` gives the function write access to a field the caller can lend elsewhere. The written form also retains tensor dimensions and effect defaults.
 
 Adding a trait, conformance or generator usually leaves old callers alone. A blanket conformance for every type can clash with one a caller already supplies for an existing trait, including a dependency's trait. The checker allows a new blanket conformance when the same release introduces the trait. A conformance to a private trait stays outside the public interface. See #link(<ch-6-3>)[Section 7.3] for coherence and model identities.

@@ -58,7 +58,11 @@ use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::profiles::drop_profile_bounds;
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
-use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
+use @vesper/check-diagnostics::type_alias::{
+    AliasExpansion,
+    expand_interface_aliases,
+    expand_type_aliases,
+};
 use @vesper/check-lower-input::{
     RunLowering,
     TYPING_DETAIL_BASE,
@@ -1112,12 +1116,26 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
     // Saturate applications before deciding which nominal declarations
     // they reference. Explicit and omitted canonical brands must agree.
     let slots = destination_slots(in parsed);
-    let mut parsed = projected_ast(sink parsed, in text.as_str(), true)?;
+    let mut marks = ChunkSeq::new[u8]();
+    let parsed = if parsed.type_aliases.len() == 0 {
+        parsed
+    } else {
+        match expand_interface_aliases(in parsed, inout marks) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    };
+    let mut parsed = project_resolved(sink parsed, in text.as_str(), true)?;
     restore_destinations(inout parsed, in slots.as_slice());
     elaborate_model_brands(inout parsed);
     let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
     let bounded = heap_bounded(in text.as_str(), in parsed, capped);
-    let marks = unrepresented_exports(in parsed, in bounded.as_slice());
+    let written = unrepresented_exports(in parsed, in bounded.as_slice());
+    if marks.is_empty() {
+        marks = written;
+    } else {
+        marks.extend(in written.as_slice());
+    }
     let d = match interface_declarations_of(in text.as_str(), sink parsed) {
         Option::Some(d) => d,
         Option::None => return Option::None,
@@ -1286,6 +1304,10 @@ fn projected_ast(sink ast: Ast, in text: Str, project_runtime: bool) -> Option[A
     } else {
         ast
     };
+    project_resolved(sink ast, in text, project_runtime)
+}
+
+fn project_resolved(sink ast: Ast, in text: Str, project_runtime: bool) -> Option[Ast] {
     let erased = match destinations(in ast) {
         Destinations::OutAbsent => contract_erased(sink ast),
         Destinations::OutChecked(lowered) => contract_erased(sink lowered),
