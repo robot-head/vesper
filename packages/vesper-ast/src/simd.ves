@@ -267,8 +267,12 @@ pub fn stored_register(in ast: Ast, ty: u32) -> bool {
         && register_type(in ast, ty)
 }
 
-const BYTE_VIEW: Str = "ByteSlice";
-const ALIGNED_VIEW: Str = "AlignedSlice";
+// The checker diagnoses a malformed built-in view before the generic
+// type walk encounters its numeric argument. User-defined views retain
+// their own name, even when it has the same spelling.
+pub const INVALID_VIEW: Str = "$invalid_simd_view";
+pub const BYTE_VIEW: Str = "ByteSlice";
+pub const ALIGNED_VIEW: Str = "AlignedSlice";
 const VIEW_ALIGNMENT: Str = "64";
 const ALIGNED_VIEW_ARGS: u64 = 2;
 const SLICE: Str = "Slice";
@@ -293,14 +297,45 @@ fn builtin_view(in ast: Ast, in spelling: Str) -> u32 {
     if has_nominal_or_alias_decl(in ast, name) || imported(in ast, name) {
         return none();
     }
-    for i in 0..ast.generics.len() {
-        if let Option::Some(param) = ast.generics.at(i) {
-            if param.name == name {
-                return none();
+    name
+}
+
+// Resolve builtin views after collecting all imports and nominal types.
+// A type parameter shadows a builtin only for type nodes in its scope,
+// which can be a single method within a larger declaration.
+pub copy struct ViewScope {
+    name: u32,
+    first: u32,
+    end: u32,
+}
+
+pub fn open_view_parameter(inout l: L, name: u32) {
+    if !l.p.surface
+        && (symbol_eq(in l.ast, name, in BYTE_VIEW) || symbol_eq(in l.ast, name, in ALIGNED_VIEW))
+    {
+        l.view_scopes.push(ViewScope { name, first: wrapping_u32(l.ast.types.len()), end: none() });
+    }
+}
+
+pub fn close_view_parameters(inout l.{ast.types, view_scopes}: L, first: u64) {
+    for i in first..l.view_scopes.len() {
+        if let Option::Some(scope) = l.view_scopes.try_get(i) {
+            if scope.end == none() {
+                let mut closed = scope;
+                closed.end = wrapping_u32(l.ast.types.len());
+                let _ = l.view_scopes.try_set(i, closed);
             }
         }
     }
-    name
+}
+
+fn hidden_view(in scopes: Slice[ViewScope], id: u32, name: u32) -> bool {
+    for scope in scopes {
+        if scope.name == name && id >= scope.first && id < scope.end {
+            return true;
+        }
+    }
+    false
 }
 
 fn erase_type(inout l.{ast.types}: L, id: u32) {
@@ -321,34 +356,41 @@ pub fn lower_simd_views(inout l: L) {
     for i in 0..count {
         let id = wrapping_u32(i);
         let mut ty = type_at(in l.ast, id);
-        if ty.kind != TYPE_NAMED {
+        if ty.kind != TYPE_NAMED
+            || ty.a == none()
+            || (ty.a != bytes && ty.a != aligned)
+            || hidden_view(in l.view_scopes.as_slice(), id, ty.a)
+        {
             continue;
         }
-        let lane = if bytes != none() && ty.a == bytes && list_len(in l.ast, ty.b) == 0 {
+        let n = list_len(in l.ast, ty.b);
+        let lane = if ty.a == bytes && n == 0 {
             let byte = l.ast.names.intern(in BYTE).id();
             named(inout l, byte, 0)
-        } else if aligned != none()
-            && ty.a == aligned
-            && list_len(in l.ast, ty.b) == ALIGNED_VIEW_ARGS
-        {
+        } else if ty.a == aligned && n == ALIGNED_VIEW_ARGS {
             let alignment_id = list_at(in l.ast, ty.b, 1);
             let alignment = type_at(in l.ast, alignment_id);
-            if alignment.kind != TYPE_NAMED
-                || list_len(in l.ast, alignment.b) != 0
-                || !symbol_eq(in l.ast, alignment.a, in VIEW_ALIGNMENT)
+            if alignment.kind == TYPE_NAMED
+                && list_len(in l.ast, alignment.b) == 0
+                && symbol_eq(in l.ast, alignment.a, in VIEW_ALIGNMENT)
             {
-                continue;
+                // The numeric-type pass visits detached type nodes too.
+                erase_type(inout l, alignment_id);
+                list_at(in l.ast, ty.b, 0)
+            } else {
+                none()
             }
-            // The numeric-type pass visits detached type nodes too.
-            erase_type(inout l, alignment_id);
-            list_at(in l.ast, ty.b, 0)
         } else {
-            continue;
+            none()
         };
-        let first = mark(in l);
-        push(inout l, lane);
-        ty.b = list_from(inout l, first);
-        ty.a = l.ast.names.intern(in SLICE).id();
+        if lane == none() {
+            ty.a = l.ast.names.intern(in INVALID_VIEW).id();
+        } else {
+            let first = mark(in l);
+            push(inout l, lane);
+            ty.b = list_from(inout l, first);
+            ty.a = l.ast.names.intern(in SLICE).id();
+        }
         let _ = l.ast.types.set(idx_from_raw[TypeNode](id), ty);
     }
 }

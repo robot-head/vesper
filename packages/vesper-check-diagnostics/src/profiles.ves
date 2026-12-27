@@ -42,6 +42,7 @@ use @vesper/ast::simd::{
     CAPABILITY,
     DISPATCH_ROOT,
     FORWARDED_CAP,
+    INVALID_VIEW,
     ISA,
     REGISTER_MASK,
     REGISTER_VECTOR,
@@ -102,6 +103,7 @@ const FAULT_DISPATCH_TARGET: u8 = 4;
 pub const FAULT_ELEMENT: u8 = 5;
 pub const FAULT_LANES: u8 = 6;
 const FAULT_CAP_FORWARD: u8 = 7;
+pub const FAULT_VIEW: u8 = 8;
 pub copy struct ProfileFault {
     kind: u8,
     // The function, for `FAULT_PROFILE_REQUIRED`.
@@ -259,6 +261,7 @@ pub fn uses_vector_syntax(in a: Ast) -> bool {
         || a.names.lookup(in REGISTER_VECTOR).is_some()
         || a.names.lookup(in REGISTER_MASK).is_some()
         || a.names.lookup(in CAPABILITY).is_some()
+        || a.names.lookup(in INVALID_VIEW).is_some()
     {
         for i in 0..a.adts.len() {
             let name = adt_at(in a, wrapping_u32(i)).name;
@@ -268,7 +271,9 @@ pub fn uses_vector_syntax(in a: Ast) -> bool {
         }
         for i in 0..a.types.len() {
             let t = type_at(in a, wrapping_u32(i));
-            if t.kind == TYPE_NAMED && vector_builtin(in a, t.a) {
+            if t.kind == TYPE_NAMED
+                && (vector_builtin(in a, t.a) || symbol_eq(in a, t.a, in INVALID_VIEW))
+            {
                 return true;
             }
         }
@@ -884,32 +889,47 @@ pub fn drop_profile_bounds(inout a: Ast) {
     a.m_bounds.truncate(kept);
 }
 
-// The parser erases a well-formed leading witness. Any other use of
-// IsaCap as a type would materialize a capability as an ordinary value.
-fn witness_errors(in a: Ast, inout faults: ChunkSeq[ProfileFault]) {
-    let name = match a.names.lookup(in CAPABILITY) {
-        Option::Some(cap) => cap.id(),
-        Option::None => return,
+// Valid views and leading capability witnesses have their ordinary
+// lowered representation here. Report errors at the source type site
+// before specialization can duplicate it across several profiles.
+fn erased_type_errors(in a: Ast, inout faults: ChunkSeq[ProfileFault]) {
+    let cap = match a.names.lookup(in CAPABILITY) {
+        Option::Some(name) => name.id(),
+        Option::None => none(),
     };
-    for i in 0..a.adts.len() {
-        let adt = adt_at(in a, wrapping_u32(i));
-        if adt.name == name {
-            faults.push(ProfileFault {
-                kind: FAULT_CAP_PARAMETER,
-                name,
-                start: adt.start,
-                end: adt.end,
-            });
+    let view = match a.names.lookup(in INVALID_VIEW) {
+        Option::Some(name) => name.id(),
+        Option::None => none(),
+    };
+    if cap == none() && view == none() {
+        return;
+    }
+    if cap != none() {
+        for i in 0..a.adts.len() {
+            let adt = adt_at(in a, wrapping_u32(i));
+            if adt.name == cap {
+                faults.push(ProfileFault {
+                    kind: FAULT_CAP_PARAMETER,
+                    name: cap,
+                    start: adt.start,
+                    end: adt.end,
+                });
+            }
         }
     }
     for i in 0..a.types.len() {
         let ty = wrapping_u32(i);
-        if type_name(in a, ty) != name {
+        let name = type_name(in a, ty);
+        if name == none() || (name != cap && name != view) {
             continue;
         }
         let (start, end) = storage_site(in a, ty);
         faults.push(ProfileFault {
-            kind: FAULT_CAP_PARAMETER,
+            kind: if name == cap {
+                FAULT_CAP_PARAMETER
+            } else {
+                FAULT_VIEW
+            },
             name,
             start: wrapping_u32(start),
             end: wrapping_u32(end),
@@ -998,7 +1018,7 @@ fn dispatch_errors(in a: Ast, inout faults: ChunkSeq[ProfileFault]) {
 // builtin prelude.
 pub fn specialize_profiles(in a: Ast, source_len: u64, boundary: u64) -> ProfileStage {
     let mut faults = ChunkSeq::new[ProfileFault]();
-    witness_errors(in a, inout faults);
+    erased_type_errors(in a, inout faults);
     dispatch_errors(in a, inout faults);
     if !faults.is_empty() {
         return ProfileStage::ProfileRejected(faults);
@@ -1099,7 +1119,7 @@ pub fn authored_text(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
     }
 }
 
-// The text of a fault's E1404 row.
+// The text of a shape or profile diagnostic.
 pub fn fault_message(in a: Ast, fault: ProfileFault) -> String {
     let mut text = String::new();
     if fault.kind == FAULT_NOT_A_PARAMETER {
@@ -1110,6 +1130,8 @@ pub fn fault_message(in a: Ast, fault: ProfileFault) -> String {
         text.push_str(in "SimdElem requires a concrete integer or floating-point SIMD lane type");
     } else if fault.kind == FAULT_LANES {
         text.push_str(in "a fixed SIMD shape requires a concrete lane count");
+    } else if fault.kind == FAULT_VIEW {
+        text.push_str(in "a SIMD view is ByteSlice without arguments or AlignedSlice[T, 64]");
     } else if fault.kind == FAULT_CAP_FORWARD {
         text.push_str(in "a forwarded IsaCap[P] requires a callee with eff [Isa[P]]");
     } else if fault.kind == FAULT_CAP_PARAMETER {
