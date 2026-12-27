@@ -1985,6 +1985,13 @@ fn optimize_library_front_with(
     };
     append_foreign_drops(inout mods, in foreign);
     let declarations = if shared && !has_package_modes(in mods) {
+        // Reassembly reads the written grades again. Collecting before
+        // the checked projection would give the native functions an
+        // extra runtime capability and lose their exported entry keys.
+        let mut detail = ChunkSeq::new[u8]();
+        if !check_contracts(inout mods, inout detail) {
+            return (Option::None, detail);
+        }
         Option::Some(collect_program(in mods))
     } else {
         Option::None
@@ -2039,7 +2046,9 @@ fn has_declarations(in front: LibraryFront) -> bool {
     }
 }
 
-fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
+// Both ABI planning and lowering collect from the checked projection.
+// Elaboration marks a module so a shared front checks each grade once.
+pub fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
     if !check_package_fields(inout mods, inout err) {
         return false;
     }
@@ -4131,32 +4140,28 @@ fn compile_package(
     let mut world_wit = ChunkSeq::new[u8]();
     let mut imports_wit = ChunkSeq::new[u8]();
     let mut interface = ChunkSeq::new[u8]();
-    let mut functions = ChunkSeq::new[u8]();
-    if world
-        && !read_world(
+    let exported = if world {
+        let Option::Some(functions) = read_world(
             in world_path,
             in imports_path,
             inout world_wit,
             inout imports_wit,
             inout interface,
-            inout functions,
-        )
-    {
-        stage_log.clear();
-        stage_log.extend(in "cannot read the world's WIT or its imports' WIT".as_bytes());
-        write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
-        return (6, 0);
-    }
-    let names = match String::from_utf8(in functions.as_slice()) {
-        Option::Some(names) => names,
-        Option::None => String::new(),
-    };
-    let mut exported = String::new();
-    if world {
-        exported.push_str(in names.as_str());
+        ) else {
+            stage_log.clear();
+            stage_log.extend(in "cannot read the world's WIT or its imports' WIT".as_bytes());
+            write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
+            return (6, 0);
+        };
+        match String::from_utf8(in functions.as_slice()) {
+            Option::Some(names) => names,
+            Option::None => String::new(),
+        }
     } else {
-        exported.push_str(in entry_name);
-    }
+        let mut name = String::new();
+        name.push_str(in entry_name);
+        name
+    };
     let mut entry_sym: u32 = 0;
     let mut call_rows = ChunkSeq::new[CallRow]();
     let mut call_pairs = ChunkSeq::new[Pair]();
@@ -4497,7 +4502,7 @@ fn read_wit(in path: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
 }
 
 // The WIT of a world and of its imports, and the exports the world names
-// (`world_export_names`). False when either file is missing or the world is
+// (`world_export_names`). None when either file is missing or the world is
 // not a single-export world.
 fn read_world(
     in world_path: Str,
@@ -4505,17 +4510,14 @@ fn read_world(
     inout world: ChunkSeq[u8],
     inout imports: ChunkSeq[u8],
     inout interface: ChunkSeq[u8],
-    inout functions: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
-    world = match read_wit(in world_path) {
-        Option::Some(source) => source,
-        Option::None => return false,
-    };
-    imports = match read_wit(in imports_path) {
-        Option::Some(source) => source,
-        Option::None => return false,
-    };
-    world_export_names(in world.as_slice(), inout interface, inout functions)
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    world = read_wit(in world_path)?;
+    imports = read_wit(in imports_path)?;
+    let mut functions = ChunkSeq::new[u8]();
+    if !world_export_names(in world.as_slice(), inout interface, inout functions) {
+        return Option::None;
+    }
+    Option::Some(functions)
 }
 
 fn write_sandbox_component(

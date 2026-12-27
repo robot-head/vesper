@@ -25,13 +25,14 @@ use @vesper/ast::{
     TypeNode,
     VariantNode,
     WhereNode,
+    generic_default_type,
     list_at,
     list_len,
     none,
     type_at,
 };
 use @vesper/check-data::types::TyPass;
-use super::name_text;
+use super::{grade_name, literal_grade, name_text};
 use super::codes::NO_MODALITY;
 
 pub const SIGNATURE_NAME_QUOTE: u8 = b'`';
@@ -72,7 +73,7 @@ fn pieces_new() -> Pieces {
     Pieces { text: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
 }
 
-fn close_piece(inout p: Pieces) {
+fn close_piece(inout p.{ends, text}: Pieces) {
     let end = p.text.len();
     p.ends.push(end);
 }
@@ -88,7 +89,7 @@ fn put_number(inout o: ChunkSeq[u8], v: u64) {
     o.push(b'0' +% wrapping_u8(v % DECIMAL_RADIX));
 }
 
-fn byte_of(in s: ChunkSeq[u8], i: u64) -> u8 {
+fn byte_of(in s: Slice[u8], i: u64) -> u8 {
     s.try_get(i).unwrap_or(0)
 }
 
@@ -96,8 +97,8 @@ fn byte_of(in s: ChunkSeq[u8], i: u64) -> u8 {
 fn sorts_before(in s: ChunkSeq[u8], a: u64, ae: u64, b: u64, be: u64) -> bool {
     let mut i: u64 = 0;
     while a +% i < ae && b +% i < be {
-        let x = byte_of(in s, a +% i);
-        let y = byte_of(in s, b +% i);
+        let x = byte_of(in s.as_slice(), a +% i);
+        let y = byte_of(in s.as_slice(), b +% i);
         if x != y {
             return x < y;
         }
@@ -141,16 +142,33 @@ fn put_sorted(inout o: ChunkSeq[u8], in p: Pieces, in separator: Str) {
             put(inout o, in separator);
         }
         for i in piece_start(in p, best)..p.ends.try_get(best).unwrap_or(0) {
-            o.push(byte_of(in p.text, i));
+            o.push(byte_of(in p.text.as_slice(), i));
         }
     }
 }
 
-// The position of `sym` among the generic parameters in scope.
-fn position(in scope: ChunkSeq[u32], sym: u32) -> Option[u64] {
-    for i in 0..scope.len() {
-        if scope.try_get(i).unwrap_or(0) == sym {
+// A method can see the binders of its enclosing declaration and its own.
+// Both are lists in the checked AST. A default sees only earlier binders.
+copy struct Scope {
+    outer: u32,
+    list: u32,
+    visible: u64,
+}
+
+fn binders(in a: Ast, outer: u32, list: u32) -> Scope {
+    Scope { outer, list, visible: list_len(in a, list) }
+}
+
+fn position(in a: Ast, in scope: Scope, sym: u32) -> Option[u64] {
+    let outer = list_len(in a, scope.outer);
+    for i in 0..outer {
+        if generic_at(in a, scope.outer, i).name == sym {
             return Option::Some(i);
+        }
+    }
+    for i in 0..scope.visible {
+        if generic_at(in a, scope.list, i).name == sym {
+            return Option::Some(outer +% i);
         }
     }
     Option::None
@@ -162,8 +180,8 @@ fn put_member(inout o: ChunkSeq[u8], in a: Ast, sym: u32) {
 }
 
 // A generic parameter by position, or else the name of an item.
-fn put_name(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], sym: u32) {
-    match position(in scope, sym) {
+fn put_name(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, sym: u32) {
+    match position(in a, in scope, sym) {
         Option::Some(i) => {
             o.push(GENERIC_MARK);
             put_number(inout o, i);
@@ -198,7 +216,7 @@ fn put_pass(inout o: ChunkSeq[u8], pass: u8) {
     }
 }
 
-fn put_types(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], list: u32) -> bool {
+fn put_types(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> bool {
     for i in 0..list_len(in a, list) {
         if i > 0 {
             put(inout o, in LIST_SEPARATOR);
@@ -210,7 +228,7 @@ fn put_types(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], list: u3
     true
 }
 
-fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -> bool {
+fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
     if t == none() {
         put(inout o, in "()");
         return true;
@@ -218,9 +236,15 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -
     let node: TypeNode = type_at(in a, t);
     if node.kind == TYPE_NAMED {
         put_name(inout o, in a, in scope, node.a);
-        if list_len(in a, node.b) > 0 {
+        let count = list_len(in a, node.b);
+        if count > 0 {
             o.push(b'[');
-            if !put_types(inout o, in a, in scope, node.b) {
+            if count == 1 && grade_name(in a, node.a) {
+                let Option::Some(value) = literal_grade(in a, list_at(in a, node.b, 0)) else {
+                    return false;
+                };
+                put_number(inout o, value);
+            } else if !put_types(inout o, in a, in scope, node.b) {
                 return false;
             }
             o.push(b']');
@@ -264,7 +288,7 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -
 }
 
 // ` eff [..]`, its effects sorted, or ` eff ?` for a function that writes none.
-fn put_effects(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], e: u32) -> bool {
+fn put_effects(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32) -> bool {
     put(inout o, in " eff ");
     if e == none() {
         put(inout o, in NO_EFFECT_CLAUSE);
@@ -309,31 +333,50 @@ fn generic_at(in a: Ast, list: u32, i: u64) -> GenericNode {
     )
 }
 
-// Adds the parameters of `list` to `scope` and writes `[$0: mode, ..]`.
-fn put_generics(inout o: ChunkSeq[u8], in a: Ast, inout scope: ChunkSeq[u32], list: u32) {
-    let count = list_len(in a, list);
-    if count == 0 {
-        return;
+// A type default may refer to earlier binders. Its nominal components
+// receive exactly the same package qualification as a written signature.
+pub fn put_default(inout o: ChunkSeq[u8], in a: Ast, list: u32, index: u64) -> bool {
+    let ty = generic_default_type(in a, list_at(in a, list, index));
+    if ty == none() {
+        return true;
+    }
+    let scope = Scope { outer: none(), list, visible: index };
+    put_type(inout o, in a, in scope, ty)
+}
+
+// Write the binders in declaration order, including canonical defaults.
+fn put_generics(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope) -> bool {
+    if scope.visible == 0 {
+        return true;
     }
     o.push(b'[');
-    for i in 0..count {
-        let g = generic_at(in a, list, i);
+    let outer = list_len(in a, scope.outer);
+    for i in 0..scope.visible {
+        let g = generic_at(in a, scope.list, i);
         if i > 0 {
             put(inout o, in LIST_SEPARATOR);
         }
         o.push(GENERIC_MARK);
-        put_number(inout o, scope.len());
-        scope.push(g.name);
+        put_number(inout o, outer +% i);
         put(inout o, in ": ");
         if g.row {
             put(inout o, in "row ");
         }
         put_mode(inout o, g.bound);
+        let ty = generic_default_type(in a, list_at(in a, scope.list, i));
+        if ty != none() {
+            put(inout o, in " = ");
+            let earlier = Scope { outer: scope.outer, list: scope.list, visible: i };
+            if !put_type(inout o, in a, in earlier, ty) {
+                return false;
+            }
+        }
     }
     o.push(b']');
+    true
 }
 
-fn put_trait_ref(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -> bool {
+fn put_trait_ref(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
     let r = a.trait_refs.get_or(
         idx_from_raw[TraitRefNode](t),
         TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
@@ -350,7 +393,7 @@ fn put_trait_ref(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u
 }
 
 // ` where ..`: the trait bounds `owner` declares, sorted.
-fn put_bounds(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], in owner: String) -> bool {
+fn put_bounds(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, in owner: Str) -> bool {
     let mut bounds = pieces_new();
     for i in 0..a.m_bounds.len() {
         let id = a.m_bounds.try_get(i).unwrap_or(0);
@@ -358,9 +401,7 @@ fn put_bounds(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], in owne
             idx_from_raw[BoundNode](id),
             BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
         );
-        if bound.owner == none()
-            || !same_text(in name_text(in a, bound.owner).as_str(), in owner.as_str())
-        {
+        if bound.owner == none() || !same_text(in name_text(in a, bound.owner).as_str(), in owner) {
             continue;
         }
         put_name(inout bounds.text, in a, in scope, bound.param);
@@ -407,7 +448,7 @@ fn param_of(in a: Ast, p: u32) -> ParamNode {
 }
 
 // `(pass name[.{paths}]: type, ..)`, where only `self` keeps its name.
-fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], list: u32) -> bool {
+fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> bool {
     o.push(b'(');
     for i in 0..list_len(in a, list) {
         let p = param_of(in a, list_at(in a, list, i));
@@ -469,12 +510,14 @@ fn fn_of(in a: Ast, f: u32) -> FnNode {
 }
 
 // The generics and parameters of function `f`.
-fn put_fn_head(inout o: ChunkSeq[u8], in a: Ast, inout scope: ChunkSeq[u32], f: u32) -> bool {
+fn put_fn_head(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, f: u32) -> bool {
     let node = fn_of(in a, f);
     if node.fip {
         put(inout o, in "fip ");
     }
-    put_generics(inout o, in a, inout scope, node.generics);
+    if !put_generics(inout o, in a, in scope) {
+        return false;
+    }
     put_params(inout o, in a, in scope, node.params)
 }
 
@@ -483,9 +526,9 @@ fn put_fn_head(inout o: ChunkSeq[u8], in a: Ast, inout scope: ChunkSeq[u32], f: 
 fn put_fn_tail(
     inout o: ChunkSeq[u8],
     in a: Ast,
-    in scope: ChunkSeq[u32],
+    in scope: Scope,
     f: u32,
-    in owner: String,
+    in owner: Str,
     heap_free: bool,
 ) -> bool {
     let node = fn_of(in a, f);
@@ -508,16 +551,13 @@ pub fn marked_heap_free(in heap_free: Slice[bool], f: u32) -> bool {
 pub fn put_fn(
     inout o: ChunkSeq[u8],
     in a: Ast,
-    in outer: ChunkSeq[u32],
+    outer: u32,
     f: u32,
-    in owner: String,
+    in owner: Str,
     in heap_free: Slice[bool],
 ) -> bool {
-    let mut scope = ChunkSeq::new[u32]();
-    for i in 0..outer.len() {
-        scope.push(outer.try_get(i).unwrap_or(0));
-    }
-    if !put_fn_head(inout o, in a, inout scope, f) {
+    let scope = binders(in a, outer, fn_of(in a, f).generics);
+    if !put_fn_head(inout o, in a, in scope, f) {
         return false;
     }
     put(inout o, in " -> ");
@@ -536,15 +576,15 @@ pub fn put_generator(
     f: u32,
     step: u32,
     item: u32,
-    in owner: String,
+    in owner: Str,
     in heap_free: Slice[bool],
 ) -> bool {
     put(inout o, in "gen ");
     if linear {
         put(inout o, in "linear ");
     }
-    let mut scope = ChunkSeq::new[u32]();
-    if !put_fn_head(inout o, in a, inout scope, f) {
+    let scope = binders(in a, none(), fn_of(in a, f).generics);
+    if !put_fn_head(inout o, in a, in scope, f) {
         return false;
     }
     put(inout o, in " yields ");
@@ -558,14 +598,14 @@ pub fn put_generator(
 fn put_methods(
     inout o: ChunkSeq[u8],
     in a: Ast,
-    in scope: ChunkSeq[u32],
+    in scope: Scope,
     in clauses: Pieces,
     methods: u32,
     in heap_free: Slice[bool],
 ) -> bool {
     let mut all = pieces_new();
     for i in 0..clauses.text.len() {
-        all.text.push(byte_of(in clauses.text, i));
+        all.text.push(byte_of(in clauses.text.as_slice(), i));
     }
     for i in 0..clauses.ends.len() {
         all.ends.push(clauses.ends.try_get(i).unwrap_or(0));
@@ -575,7 +615,7 @@ fn put_methods(
         let name = name_text(in a, fn_of(in a, f).name);
         put(inout all.text, in "fn ");
         put(inout all.text, in name.as_str());
-        if !put_fn(inout all.text, in a, in scope, f, in name, in heap_free) {
+        if !put_fn(inout all.text, in a, scope.list, f, in name.as_str(), in heap_free) {
             return false;
         }
         close_piece(inout all);
@@ -592,11 +632,13 @@ pub fn put_trait(
     node: TraitNode,
     in heap_free: Slice[bool],
 ) -> bool {
-    let mut scope = ChunkSeq::new[u32]();
+    let scope = binders(in a, none(), node.generics);
     put(inout o, in "trait");
-    put_generics(inout o, in a, inout scope, node.generics);
+    if !put_generics(inout o, in a, in scope) {
+        return false;
+    }
     let owner = name_text(in a, node.name);
-    if !put_bounds(inout o, in a, in scope, in owner) {
+    if !put_bounds(inout o, in a, in scope, in owner.as_str()) {
         return false;
     }
     let mut types = pieces_new();
@@ -634,9 +676,11 @@ pub fn put_conformance(
     node: ConfNode,
     in heap_free: Slice[bool],
 ) -> bool {
-    let mut scope = ChunkSeq::new[u32]();
+    let scope = binders(in a, none(), node.generics);
     put(inout o, in "impl");
-    put_generics(inout o, in a, inout scope, node.generics);
+    if !put_generics(inout o, in a, in scope) {
+        return false;
+    }
     put(inout o, in " ");
     if !put_trait_ref(inout o, in a, in scope, node.trait_ref) {
         return false;
@@ -687,7 +731,7 @@ pub fn put_conformance(
 fn put_fields(
     inout o: ChunkSeq[u8],
     in a: Ast,
-    in scope: ChunkSeq[u32],
+    in scope: Scope,
     variant: VariantNode,
     named: bool,
 ) -> bool {
@@ -726,7 +770,7 @@ fn put_fields(
         }
         let end = fields.ends.try_get(i).unwrap_or(from);
         for at in from..end {
-            o.push(byte_of(in fields.text, at));
+            o.push(byte_of(in fields.text.as_slice(), at));
         }
         from = end;
     }
@@ -742,13 +786,8 @@ fn variant_of(in a: Ast, id: u32) -> VariantNode {
 
 // `struct` or `enum` with its mode, generics, members and the bounds `owner`
 // declares. Fields and variants are found by name, so they are sorted.
-pub fn put_adt_signature(
-    inout o: ChunkSeq[u8],
-    in a: Ast,
-    node: AdtNode,
-    in owner: String,
-) -> bool {
-    let mut scope = ChunkSeq::new[u32]();
+pub fn put_adt_signature(inout o: ChunkSeq[u8], in a: Ast, node: AdtNode, in owner: Str) -> bool {
+    let scope = binders(in a, none(), node.generics);
     if node.wire {
         put(inout o, in "wire ");
     }
@@ -758,7 +797,9 @@ pub fn put_adt_signature(
     } else {
         put(inout o, in " struct");
     }
-    put_generics(inout o, in a, inout scope, node.generics);
+    if !put_generics(inout o, in a, in scope) {
+        return false;
+    }
     if node.tiled {
         put(inout o, in " tiled ");
         put_number(inout o, widen_u64(node.tile_width));
@@ -791,15 +832,17 @@ pub fn put_effect_signature(
     inout o: ChunkSeq[u8],
     in a: Ast,
     node: EffectDeclNode,
-    in owner: String,
+    in owner: Str,
     in heap_free: Slice[bool],
 ) -> bool {
-    let mut scope = ChunkSeq::new[u32]();
+    let scope = binders(in a, none(), node.generics);
     if node.linear {
         put(inout o, in "linear ");
     }
     put(inout o, in "effect");
-    put_generics(inout o, in a, inout scope, node.generics);
+    if !put_generics(inout o, in a, in scope) {
+        return false;
+    }
     if !put_methods(inout o, in a, in scope, in pieces_new(), node.ops, in heap_free) {
         return false;
     }

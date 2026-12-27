@@ -66,6 +66,7 @@ use @vesper/stage2::{
     ForeignSource,
     assemble_library_front,
     assemble_tensor_library_front,
+    check_contracts,
     discover_graph_compact,
     foreign_source,
     library_declarations_shared,
@@ -2684,7 +2685,7 @@ fn plan_library(
     in called: Slice[ChunkSeq[u8]],
     provides: bool,
     inout matched: ChunkSeq[bool],
-    inout links: LinkTable,
+    inout links.{names, statics}: LinkTable,
 ) -> bool {
     guard let Option::Some(d) = scan_descriptor(in filled) else {
         return false;
@@ -2745,6 +2746,7 @@ fn link_plan(
     let mut links = LinkTable {
         names: ChunkSeq::new[ChunkSeq[u8]](),
         statics: ChunkSeq::new[bool](),
+        archives: ChunkSeq::new[u8](),
     };
     let mut used = ChunkSeq::new[bool]();
     let mut matched = ChunkSeq::new[bool]();
@@ -2781,7 +2783,6 @@ fn link_plan(
     // unless the module's `workspace_archive` says the workspace builds it.
     let modules = mounted_links(in graph);
     let mut bundled = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut archives = ChunkSeq::new[u8]();
     for mi in 0..modules.len() {
         if let Option::Some(module) = modules.try_get(mi) {
             let mut text = ChunkSeq::new[u8]();
@@ -2807,7 +2808,7 @@ fn link_plan(
                     let ok = used.try_set(module.pkg, true);
                 }
             } else if module.link == SysLinkKind::YlStatic && !module.workspace_archive {
-                put_archive_line(inout archives, in filled, in called.as_slice(), in module);
+                put_archive_line(inout links.archives, in filled, in called.as_slice(), in module);
             }
         }
     }
@@ -2824,7 +2825,7 @@ fn link_plan(
         }
         plan.push(PLAN_NEWLINE);
     }
-    plan.extend(in archives.as_slice());
+    plan.extend(in links.archives.as_slice());
     for i in 0..bundled.len() {
         if !put_object_line(inout plan, in token(in bundled.as_slice(), i), in target) {
             return plan;
@@ -3154,6 +3155,14 @@ fn export_plan_input_discovered(
     if assembly_has_diagnostics(in front.assembly) {
         let mut why = declined(DECLINE_DIAGNOSTICS);
         why.bytes = assembly_diagnostics_text(in front.assembly);
+        return why;
+    }
+    // Validate grades before collecting runtime effects. A proved resource
+    // meter belongs in the source contract and needs no foreign handler.
+    let mut contract_error = ChunkSeq::new[u8]();
+    if !check_contracts(inout front.modules, inout contract_error) {
+        let mut why = declined(DECLINE_DIAGNOSTICS);
+        why.bytes = contract_error;
         return why;
     }
     share = share && !assembly_has_sugar_policy(in front.assembly);
@@ -3758,4 +3767,6 @@ test {
 struct LinkTable {
     names: ChunkSeq[ChunkSeq[u8]],
     statics: ChunkSeq[bool],
+    // Prebuilt archives follow the sorted library entries in the plan.
+    archives: ChunkSeq[u8],
 }

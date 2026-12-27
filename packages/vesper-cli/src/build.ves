@@ -144,8 +144,10 @@ use @vesper/driver::{
     windows_linker_flavor,
     with_extension,
 };
+use @vesper/driver-front::{interface_name, load_package};
 use @vesper/driver-front::check::report_text;
 use @vesper/driver-front::front::{report_function_failure, source_has_pub_fn};
+use @vesper/driver-front::host::{HostSession, host_session_new, package_interface};
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
 use @vesper/exe-builder::object::{
@@ -196,7 +198,7 @@ use @vesper/port-builder::steps::{
     object_step_with_origin,
     parked_interface,
     parked_refusal,
-    request_step_shared,
+    request_step_shared_interface,
     request_step_tensor,
 };
 use @vesper/stage2-native::{entry_object, hosted_target};
@@ -625,6 +627,7 @@ const LIB_DECLINED_END: Str = ")";
 // The answer to a library without a `pub fn`
 // to export.
 const LIB_NO_EXPORTS: Str = "library has no `pub fn` to export";
+pub const CONTRACT_FAILED: Str = "cannot derive the source interface for --embed-abi";
 const LIB_NO_INTERFACE: Str = "the parked interface did not read back";
 // `vesper build --lib`'s summary: `built <object> (<n> exported
 // function(s), <abi>)`.
@@ -811,13 +814,13 @@ fn archive_words(in line: Slice[u8]) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8
 
 // Every archive that `plan` names must be in a `--link-search` directory, where
 // the linker takes it from, with the digest that Loom.lock records for it.
-fn verify_archives(
+fn archive_error(
     in plan: Slice[u8],
     in o: Options,
     in input: Slice[u8],
     in triple: Slice[u8],
-    inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut message = ChunkSeq::new[u8]();
     let mut rows: ChunkSeq[VsysArtifact] = ChunkSeq::new[VsysArtifact]();
     let mut loaded = false;
     let mut at: u64 = 0;
@@ -830,7 +833,7 @@ fn verify_archives(
         }
         if !loaded {
             if !lock_rows(in input, inout rows, inout message) {
-                return false;
+                return Option::Some(message);
             }
             loaded = true;
         }
@@ -841,14 +844,14 @@ fn verify_archives(
             Option::None => {
                 message.extend(in ARCHIVE_NOT_FOUND.as_bytes());
                 message.extend(in archive.as_slice());
-                return false;
+                return Option::Some(message);
             },
         };
         let (read, bytes) = read_whole(in path.as_slice());
         if !read {
             message.extend(in path.as_slice());
             message.extend(in ARCHIVE_UNREADABLE.as_bytes());
-            return false;
+            return Option::Some(message);
         }
         if !check_vsys_artifact(
             in rows.as_slice(),
@@ -860,10 +863,10 @@ fn verify_archives(
             in bytes.as_slice(),
             inout message,
         ) {
-            return false;
+            return Option::Some(message);
         }
     }
-    true
+    Option::None
 }
 
 // Whether `input` is a package: a directory with a `Loom.toml`.
@@ -2507,14 +2510,12 @@ fn build_executable(
     }
     let plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
-    let mut refused: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let input = value(in o, slot_input());
-    if !verify_archives(
+    if let Option::Some(refused) = archive_error(
         in plan.as_slice(),
         in o,
         in input.as_slice(),
         in triple.as_slice(),
-        inout refused,
     ) {
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());
@@ -2745,6 +2746,28 @@ fn reset_heap(scratch: u64) {
     }
 }
 
+// Retain only the flat interface across the reset between the request
+// and the object. As in native-lib's keep_group, a high copy ensures
+// the low copy cannot overwrite its own input on the Stage 2 heap.
+fn copy_interface(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut kept = ChunkSeq::with_capacity[u8](bytes.len());
+    kept.extend(in bytes);
+    kept
+}
+
+fn retain_interface(sink bytes: ChunkSeq[u8], mark: u64) -> ChunkSeq[u8] {
+    if mark == NO_HEAP_MARK {
+        return bytes;
+    }
+    let top = stage2_heap_mark();
+    let high = copy_interface(in bytes.as_slice());
+    if top < mark || stage2_heap_mark() -% top > top -% mark {
+        return high;
+    }
+    reset_heap(mark);
+    copy_interface(in high.as_slice())
+}
+
 // Remove what a failed `build --lib` wrote: the object's path and, when
 // asked for, the interface and the binding (none of them is kept when
 // the library does not compile).
@@ -2777,6 +2800,43 @@ fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
     Option::None
 }
 
+// The source contract and native manifest travel together. A standalone
+// build already has its checked session. A directory build uses the same
+// target-specific package loader and public names as interface emission.
+pub fn source_contract(in s: HostSession, in o: Options, package: bool) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let (named, name) = interface_name(
+        in o,
+        package,
+        in @vesper/codegen-export::record::DEFAULT_PACKAGE,
+    );
+    if !named {
+        return Option::None;
+    }
+    package_interface(in s, in name.as_slice())
+}
+
+fn directory_contract(in o: Options, in input: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mark = stage2_heap_mark();
+    let mut s = host_session_new();
+    let target = value(in o, slot_target());
+    let mut failure = ChunkSeq::new[u8]();
+    let status = load_package(
+        inout s,
+        in input,
+        has(in o, slot_target()),
+        in target.as_slice(),
+        o.json,
+        false,
+        inout failure,
+    );
+    if status != 0 || !failure.is_empty() {
+        return Option::None;
+    }
+    let bytes = source_contract(in s, in o, true)?;
+    Option::Some(retain_interface(sink bytes, mark))
+}
+
 // `vesper build --lib` with the parsed options `o`. The exit status.
 fn build_lib(in o: Options, inout ui: BuildUi) -> u64
     eff [Ffi[StdFs], NativeTerminal, Ffi[CodegenProgress], Fail[IoError]] {
@@ -2794,8 +2854,17 @@ fn build_lib(in o: Options, inout ui: BuildUi) -> u64
     if !is_package(in input.as_slice()) {
         return not_yet_str(in NOT_YET_LIB_FILE);
     }
+    let contract = if o.embed_abi {
+        match directory_contract(in o, in input.as_slice()) {
+            Option::Some(bytes) => bytes,
+            Option::None => return lib_error(in CONTRACT_FAILED.as_bytes()),
+        }
+    } else {
+        ChunkSeq::new[u8]()
+    };
     build_lib_at(
         in o,
+        in contract.as_slice(),
         in input.as_slice(),
         in input.as_slice(),
         in NO_TENSOR_SOURCE.as_bytes(),
@@ -2818,6 +2887,7 @@ pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // optimizer setting is not built.
 pub fn lib_tensor(
     in o: Options,
+    in contract: Slice[u8],
     in text: Str,
     in input: Slice[u8],
     instances: bool,
@@ -2830,7 +2900,15 @@ pub fn lib_tensor(
     let parsed = lower_source(in text).ast;
     if !o.optimize {
         // `--no-opt`: no optimizer runs, so there is no recheck either.
-        return lib_tensor_unoptimized(in o, in text, instances, in scratch, in parsed, inout ui);
+        return lib_tensor_unoptimized(
+            in o,
+            in contract,
+            in text,
+            instances,
+            in scratch,
+            in parsed,
+            inout ui,
+        );
     }
     let typed = match optimizer_types(in text, sink parsed) {
         Option::Some(t) => t,
@@ -2868,7 +2946,14 @@ pub fn lib_tensor(
         TensorModule::TensorInvalid(_) => return lib_tensor_declined(),
         TensorModule::NotTensor => return lib_tensor_declined(),
     }
-    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes(), inout ui)
+    build_lib_single_with(
+        in o,
+        in contract,
+        in text.as_bytes(),
+        in scratch,
+        in text.as_bytes(),
+        inout ui,
+    )
 }
 
 // `lib_tensor` of `--no-opt`: the module is checked once and compiled
@@ -2876,6 +2961,7 @@ pub fn lib_tensor(
 // is built from the lowering when the lowering is clean.
 fn lib_tensor_unoptimized(
     in o: Options,
+    in contract: Slice[u8],
     in text: Str,
     instances: bool,
     in scratch: Slice[u8],
@@ -2894,7 +2980,14 @@ fn lib_tensor_unoptimized(
         }
         return lib_no_exports();
     }
-    build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes(), inout ui)
+    build_lib_single_with(
+        in o,
+        in contract,
+        in text.as_bytes(),
+        in scratch,
+        in text.as_bytes(),
+        inout ui,
+    )
 }
 
 // `vesper build --lib` of a source that declares no `pub fn`.
@@ -2907,11 +3000,19 @@ pub fn lib_no_exports() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // default name is the file's, as for any source file.
 pub fn build_lib_single(
     in o: Options,
+    in contract: Slice[u8],
     in source: Slice[u8],
     in scratch: Slice[u8],
     inout ui: BuildUi,
 ) -> u64 eff [Ffi[StdFs], NativeTerminal, Ffi[CodegenProgress], Fail[IoError]] {
-    build_lib_single_with(in o, in source, in scratch, in NO_TENSOR_SOURCE.as_bytes(), inout ui)
+    build_lib_single_with(
+        in o,
+        in contract,
+        in source,
+        in scratch,
+        in NO_TENSOR_SOURCE.as_bytes(),
+        inout ui,
+    )
 }
 
 // No tensor source: the library's root module is parsed.
@@ -2921,6 +3022,7 @@ const NO_TENSOR_SOURCE: Str = "";
 // `tensor_source` when that is not empty.
 fn build_lib_single_with(
     in o: Options,
+    in contract: Slice[u8],
     in source: Slice[u8],
     in scratch: Slice[u8],
     in tensor_source: Slice[u8],
@@ -2936,6 +3038,7 @@ fn build_lib_single_with(
     let input = value(in o, slot_input());
     let status = build_lib_at(
         in o,
+        in contract,
         in root.as_slice(),
         in input.as_slice(),
         in tensor_source,
@@ -2950,6 +3053,7 @@ fn build_lib_single_with(
 // comes from). The exit status.
 fn build_lib_at(
     in o: Options,
+    in contract: Slice[u8],
     in input: Slice[u8],
     in named: Slice[u8],
     in tensor_source: Slice[u8],
@@ -3030,10 +3134,10 @@ fn build_lib_at(
     }
     // The summary's words, read from the parked interface before the
     // request step overwrites it.
-    let (functions, abi) = match parked_interface(in object.as_slice()) {
+    let (functions, abi, unshared) = match parked_interface(in object.as_slice()) {
         Option::Some(parked) => {
             let i = read_iface(in parked.as_slice());
-            (i.fns.len(), abi_version(in i))
+            (i.fns.len(), abi_version(in i), parked)
         },
         Option::None => {
             remove_lib_outputs(in o);
@@ -3042,18 +3146,19 @@ fn build_lib_at(
     };
     build_metric(inout ui, Event::BuildVizExport, functions, in "exported functions");
     // Step 2: native-lib's request, parked at the object's path.
-    let requested = if retained {
+    let (requested, native) = if retained {
         match reuse.front {
-            Option::Some(front) => request_step_shared(
+            Option::Some(front) => request_step_shared_interface(
                 sink front,
                 in triple.as_slice(),
                 in object.as_slice(),
                 optimized,
+                o.embed_abi,
             ),
-            Option::None => OBJECT_NO_CALLS,
+            Option::None => (OBJECT_NO_CALLS, ChunkSeq::new[u8]()),
         }
     } else {
-        request_step_tensor(
+        let status = request_step_tensor(
             in input,
             in triple.as_slice(),
             in object.as_slice(),
@@ -3062,9 +3167,27 @@ fn build_lib_at(
             in tensor_source,
             sink discovery,
             optimized,
-        )
+        );
+        (status, unshared)
     };
-    reset_heap(graph_mark);
+    let record = if o.embed_abi && requested == OBJECT_BUILT {
+        let kept = retain_interface(sink native, graph_mark);
+        let i = read_iface(in kept.as_slice());
+        let manifest = @vesper/codegen-export::json::interface_json(in i);
+        let bytes = @vesper/codegen-export::record::prepare(
+            in triple.as_slice(),
+            in manifest.as_slice(),
+            in contract,
+        );
+        if bytes.is_empty() {
+            remove_lib_outputs(in o);
+            return lib_error(in LIB_NO_INTERFACE.as_bytes());
+        }
+        bytes
+    } else {
+        reset_heap(graph_mark);
+        ChunkSeq::new[u8]()
+    };
     if requested != OBJECT_BUILT {
         // The object's path holds why no calls input was made.
         let text = parked_text(in object.as_slice());
@@ -3089,6 +3212,7 @@ fn build_lib_at(
     // Step 3: the object, over the request.
     build_progress(inout ui, Event::BuildVizCodegen);
     let mut stats = build_stats();
+    stats.abi_record = record;
     let progress = begin_codegen_progress(inout ui);
     stats.reporting = progress;
     let (built, origin) = object_step_with_origin(in object.as_slice(), inout stats);

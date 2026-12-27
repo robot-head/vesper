@@ -115,6 +115,7 @@ use @vesper/stage2::loader::PackageGraph;
 use super::bpf::build_bpf;
 use super::build::{
     BuildUi,
+    CONTRACT_FAILED,
     apply_target_features,
     build_diagnostic_palette,
     build_enabled,
@@ -128,6 +129,7 @@ use super::build::{
     lib_no_exports,
     lib_tensor,
     park_build_frame,
+    source_contract,
 };
 use super::single::{package_new, package_remove, scratch_directory};
 use super::verified::build_verified;
@@ -497,14 +499,27 @@ fn lib_checked(inout s: HostSession, in o: Options, inout ui: BuildUi) -> i64
     eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[CodegenProgress]] {
     let input = value(in o, slot_input());
     let scratch = scratch_directory();
+    let contract = if o.embed_abi {
+        match source_contract(in s, in o, false) {
+            Option::Some(bytes) => bytes,
+            Option::None => return error(in CONTRACT_FAILED.as_bytes()),
+        }
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let status = handle Fail[IoError] in {
-        let source = read_path(in input.as_slice());
+        let source = if o.embed_abi {
+            s.original_source()
+        } else {
+            read_path(in input.as_slice())
+        };
         // A source that is not UTF-8 goes to the build, which reports it.
         match String::from_utf8(in source.as_slice()) {
             Option::Some(text) => {
                 if source_names_tensor(in text.as_str()) {
                     lib_tensor(
                         in o,
+                        in contract.as_slice(),
                         in text.as_str(),
                         in input.as_slice(),
                         lib_has_instances(in o),
@@ -512,13 +527,24 @@ fn lib_checked(inout s: HostSession, in o: Options, inout ui: BuildUi) -> i64
                         inout ui,
                     )
                 } else if lib_has_instances(in o) || source_has_pub_fn(in text.as_str()) {
-                    build_lib_single(in o, in source.as_slice(), in scratch.as_slice(), inout ui)
+                    build_lib_single(
+                        in o,
+                        in contract.as_slice(),
+                        in source.as_slice(),
+                        in scratch.as_slice(),
+                        inout ui,
+                    )
                 } else {
                     lib_no_exports()
                 }
             },
-            Option::None =>
-                build_lib_single(in o, in source.as_slice(), in scratch.as_slice(), inout ui),
+            Option::None => build_lib_single(
+                in o,
+                in contract.as_slice(),
+                in source.as_slice(),
+                in scratch.as_slice(),
+                inout ui,
+            ),
         }
     } with {
         return v => v,
@@ -1076,12 +1102,12 @@ pub fn front_command() -> u64
                         inout ui,
                     )
                 },
-                FrontEnd::FrontTypedInterface(source, package, held) => {
+                FrontEnd::FrontTypedInterface(package) => {
                     let typed = typed_input(in s, in o);
                     if typed != 0 {
                         typed
                     } else {
-                        emit_interface(inout s, in o, in source.as_slice(), package, held)
+                        emit_interface(inout s, in o, package)
                     }
                 },
                 FrontEnd::FrontTyped(source, held) =>

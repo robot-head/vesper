@@ -135,6 +135,7 @@ use @vesper/ast::{
     StmtNode,
     TYPE_NAMED,
     ast_clone_in_heap,
+    elaborate_model_brands,
     expr_at,
     find_local_trait_node,
     lower_wire_fields,
@@ -184,6 +185,7 @@ use super::{
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::{interface_projections, marked_interface};
+use super::interface_contract::headers;
 use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
@@ -939,10 +941,11 @@ fn hir_input(inout s: HostSession) -> i64 {
     // bodies, which is the module the other stages read. A package's are not
     // lowered here.
     let lowered = has_generator(in parsed);
+    if lowered && s.packaged {
+        return declined(inout s, WHY_HIR_GENERATORS);
+    }
     let parsed = if !lowered {
         parsed
-    } else if s.packaged {
-        return declined(inout s, WHY_HIR_GENERATORS);
     } else {
         match lower_shells(in text.as_str(), sink parsed) {
             ShellLowering::Lowered(module) => module,
@@ -1059,8 +1062,7 @@ pub fn dh_packaged(in s: HostSession) -> bool {
     s.packaged
 }
 
-// The interface of the loaded package's own modules under the name `package`,
-// left as the session's text.
+// The interface of the checked file or package under the name `package`.
 pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 {
     match package_interface(in s, in package) {
         Option::Some(json) => {
@@ -1071,7 +1073,7 @@ pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 
     }
 }
 
-fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSeq[u8]] {
+pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSeq[u8]] {
     // A package with `.vsys` libraries exports the module they lower to, as
     // the check reads it.
     let (text, parsed) = if s.vsys {
@@ -1084,12 +1086,33 @@ fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSe
             Option::Some(t) => t,
             Option::None => return Option::None,
         };
-        let parsed = match session_ast(in s, in text.as_str()) {
-            Option::Some(a) => a,
-            Option::None => return Option::None,
+        let parsed = if s.packaged {
+            session_ast(in s, in text.as_str())?
+        } else {
+            lower_source(in text.as_str()).ast
         };
         (text, parsed)
     };
+    // Project only the executable copy. The verifier and alias resolver
+    // have checked the source whose declarations supply the refinements.
+    let written = if s.packaged {
+        graph_text(in s.graph.as_slice(), GraphText::InterfaceSource)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let original = if s.packaged {
+        written.as_slice()
+    } else {
+        s.original.as_slice()
+    };
+    let contracts = match @vesper/check-diagnostics::refine_surface::refine_surface(in parsed) {
+        Option::Some(surface) => headers(in surface, in original, in text.as_bytes()),
+        Option::None => headers(in parsed, in original, in text.as_bytes()),
+    };
+    // Saturate applications before deciding which nominal declarations
+    // they reference. Explicit and omitted canonical brands must agree.
+    let mut parsed = projected_ast(sink parsed, in text.as_str(), true)?;
+    elaborate_model_brands(inout parsed);
     let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
     let bounded = heap_bounded(in text.as_str(), in parsed, capped);
     let marks = unrepresented_exports(in parsed, in bounded.as_slice());
@@ -1103,6 +1126,8 @@ fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSe
         in input.as_slice(),
         in s.root_public.as_slice(),
         in marks.as_slice(),
+        s.packaged,
+        sink contracts,
     );
     Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
 }
@@ -1244,9 +1269,12 @@ fn session_ast_mode(in s: HostSession, in text: Str, project_runtime: bool) -> O
             Option::None => Option::None,
         };
     }
-    // The optimizer and interpreter must see the same write-only
-    // destination lowering that the checker accepted.
-    let ast = lower_source(in text).ast;
+    projected_ast(lower_source(in text).ast, in text, project_runtime)
+}
+
+// The optimizer, interpreter and interface share the destination and
+// alias lowering that the checker accepted.
+fn projected_ast(sink ast: Ast, in text: Str, project_runtime: bool) -> Option[Ast] {
     // Destinations name their storage by type: aliases are resolved first.
     let ast = if ast.type_aliases.len() != 0 {
         match expand_type_aliases(in ast) {
@@ -2306,8 +2334,14 @@ pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] {
 
 // The parse the driver ran itself, over the source it read.
 impl HostSession {
-    // Keeps the single file as written, for the Lean extraction's loop
-    // measures; verification erases them from the text that is lowered.
+    // A single-file object and its interface use the same source snapshot.
+    pub fn original_source(in self) -> ChunkSeq[u8] {
+        let mut copy = ChunkSeq::with_capacity[u8](self.original.len());
+        copy.extend(in self.original.as_slice());
+        copy
+    }
+
+    // Preserve clauses and loop measures that verification erases.
     pub fn keep_original(inout self.{original}, in source: Slice[u8]) {
         self.original.clear();
         self.original.extend(in source);
@@ -2536,6 +2570,19 @@ fn assembled_sugar(inout r: WordReader, in bytes: Slice[u8]) -> (u64, ChunkSeq[u
         }
     }
     (regions, sugar)
+}
+
+// The root package's own names, in the NUL-delimited format retained
+// across the assembly heap reset.
+fn assembled_root_exports(inout r: WordReader, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let count = r.word(in bytes);
+    let mut names = ChunkSeq::new[u8]();
+    for _ in 0..count {
+        let (start, end) = read_range(in bytes, inout r.pos);
+        names.extend(in bytes[start..end]);
+        names.push(0);
+    }
+    names
 }
 
 fn assembled_text(inout r: WordReader, in b: Slice[u8]) -> ChunkSeq[u8] {
@@ -2869,6 +2916,8 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 copy enum GraphText {
     DiagnosticFiles,
     JoinedSource,
+    // Joined source with verified clauses at their original spans.
+    InterfaceSource,
     ExpandedFiles,
     RootDeclarations,
     RootExpansion,
@@ -3309,7 +3358,23 @@ fn graph_text_for(
         }
         return result;
     }
-    let joined = kind == GraphText::JoinedSource;
+    if kind == GraphText::InterfaceSource && tail < graph.len() {
+        let capped = read_word(in graph, inout tail);
+        for _ in 0..capped {
+            let _ = read_word(in graph, inout tail);
+        }
+        if tail == graph.len() {
+            return result;
+        }
+        while tail < graph.len() {
+            let file = read_word(in graph, inout tail);
+            let (start, end) = read_range(in graph, inout tail);
+            let row = file *% GRAPH_FILE_ROW;
+            let _ = table.try_set(row +% GRAPH_TEXT_START, start);
+            let _ = table.try_set(row +% GRAPH_TEXT_END, end);
+        }
+    }
+    let joined = kind == GraphText::JoinedSource || kind == GraphText::InterfaceSource;
     if !joined {
         put_u64(inout result, files);
     }
@@ -4382,7 +4447,11 @@ fn standalone_vsys_texts(in s.{inline_vsys}: HostSession) -> ChunkSeq[ChunkSeq[u
 
 // `check_libraries` for a standalone file: the Bridge lowering of its one
 // module against the libraries its directives declare.
-fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: Ast) -> i64 {
+fn check_standalone_libraries(
+    inout s.{count, explain, fields, source, text, expansion, inline_vsys}: HostSession,
+    in source: Str,
+    in module: Ast,
+) -> i64 {
     let texts = standalone_vsys_texts(in s);
     let bridge_reason = bridge_declined(in texts);
     if bridge_reason != 0 {
@@ -4419,7 +4488,24 @@ fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: A
 }
 
 // `check_libraries` for `vesper build`.
-pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_check_libraries(
+    inout s.{
+        retry_package_check,
+        typer_check,
+        explain,
+        text,
+        count,
+        diagnostic_dawn,
+        fields,
+        graph,
+        inline_vsys,
+        json,
+        merged,
+        quiet,
+        vsys_target,
+        pairs
+    }: HostSession
+) -> i64 eff [Ffi[StdFs]] {
     check_libraries(inout s, false)
 }
 
@@ -4646,13 +4732,7 @@ impl HostSession {
             let id = merged.names.intern(in name.as_str()).id();
             merged.m_public.push(id);
         }
-        let mut own: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let own_count = r.word(in bytes);
-        for _ in 0..own_count {
-            let (start, end) = read_range(in bytes, inout r.pos);
-            own.extend(in bytes[start..end]);
-            own.push(0);
-        }
+        let own = assembled_root_exports(inout r, in bytes);
         // The qualified pairs: each mangled name's text, then its shown text.
         let mut pairs: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
