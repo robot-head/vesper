@@ -15,8 +15,11 @@
 //   an unreachable block, so an unreachable block "dominates" another
 //   unreachable one and no reachable block dominates an unreachable one.
 
-use @vesper/clif::{Func, u32_at, w};
+use @vesper/clif::Func;
 use @vesper/clif::codes::NONE;
+
+const BLOCKS_PER_WORD: u64 = 64;
+const EDGES_PER_BLOCK: u64 = 2;
 
 pub struct Graph {
     // per block: its successors, succ[succ_start .. succ_start + succ_count]
@@ -63,17 +66,41 @@ fn put(inout s: ChunkSeq[u32], i: u64, x: u32) {
     let ok = s.try_set(i, x);
 }
 
-fn u64_at(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(value) => value,
-        Option::None => 0,
+fn insert_sorted_u32(inout s: ChunkSeq[u32], x: u32) {
+    let mut lo: u64 = 0;
+    let mut hi = s.len();
+    while lo < hi {
+        let mid = (lo +% hi) >> 1;
+        let mut v = NONE;
+        if let Option::Some(item) = s.try_get(mid) {
+            v = item;
+        }
+        if v == x {
+            return;
+        }
+        if v < x {
+            lo = inc(mid);
+        } else {
+            hi = mid;
+        }
     }
+    s.push(0);
+    let mut i = s.len() -% 1;
+    while i > lo {
+        let mut prev = NONE;
+        if let Option::Some(item) = s.try_get(i -% 1) {
+            prev = item;
+        }
+        let _ = s.try_set(i, prev);
+        i = i -% 1;
+    }
+    let _ = s.try_set(lo, x);
 }
 
 // Whether the DFS has numbered `b` (true past the table, so the walk never
 // enters a block it cannot mark).
 fn visited_at(in visited: Slice[u8], b: u32) -> bool {
-    match visited.try_get(w(b)) {
+    match visited.try_get(widen_u64(b)) {
         Option::Some(v) => v != 0,
         Option::None => true,
     }
@@ -81,79 +108,405 @@ fn visited_at(in visited: Slice[u8], b: u32) -> bool {
 
 impl Graph {
     pub fn nsuccs(in self, b: u32) -> u64 {
-        w(u32_at(in self.succ_count, w(b)))
+        if let Option::Some(v) = self.succ_count.try_get(widen_u64(b)) {
+            return widen_u64(v);
+        }
+        0
     }
 
     pub fn succ_at(in self, b: u32, k: u64) -> u32 {
-        u32_at(in self.succ, w(u32_at(in self.succ_start, w(b))) +% k)
+        let mut start: u64 = 0;
+        if let Option::Some(s) = self.succ_start.try_get(widen_u64(b)) {
+            start = widen_u64(s);
+        }
+        if let Option::Some(v) = self.succ.try_get(start +% k) {
+            return v;
+        }
+        NONE
     }
 
     pub fn has_succ(in self, b: u32, s: u32) -> bool {
-        for k in 0..self.nsuccs(b) {
-            if self.succ_at(b, k) == s {
+        let idx = widen_u64(b);
+        let mut start: u64 = 0;
+        if let Option::Some(v) = self.succ_start.try_get(idx) {
+            start = widen_u64(v);
+        }
+        let mut count: u64 = 0;
+        if let Option::Some(v) = self.succ_count.try_get(idx) {
+            count = widen_u64(v);
+        }
+        let succ_s = self.succ.as_slice();
+        for k in 0..count {
+            let mut target = NONE;
+            if let Option::Some(v) = succ_s.try_get(start +% k) {
+                target = v;
+            }
+            if target == s {
                 return true;
             }
         }
         false
     }
 
+    pub fn close_region_blocks(
+        in self,
+        root: u32,
+        block_count: u64,
+        max_shared: u64,
+        inout owned: ChunkSeq[u32],
+        inout shared: ChunkSeq[u32],
+    ) -> bool {
+        owned.clear();
+        shared.clear();
+        if root == NONE {
+            return false;
+        }
+        let rpo_num_s = self.rpo_num.as_slice();
+        let mut root_rpo: u32 = 0;
+        if let Option::Some(v) = rpo_num_s.try_get(widen_u64(root)) {
+            root_rpo = v;
+        }
+        if root_rpo == 0 || root_rpo == NONE {
+            return false;
+        }
+        let succ_start_s = self.succ_start.as_slice();
+        let succ_count_s = self.succ_count.as_slice();
+        let succ_s = self.succ.as_slice();
+        let pred_start_s = self.pred_start.as_slice();
+        let pred_count_s = self.pred_count.as_slice();
+        let pred_blocks_s = self.pred_blocks.as_slice();
+        let dom_pre_s = self.dom_pre.as_slice();
+        let dom_size_s = self.dom_size.as_slice();
+        let loop_of_s = self.loop_of.as_slice();
+        let loop_header_s = self.loop_header.as_slice();
+        let loop_parent_s = self.loop_parent.as_slice();
+        let mut pre_root = NONE;
+        if let Option::Some(v) = dom_pre_s.try_get(widen_u64(root)) {
+            pre_root = v;
+        }
+        let mut size_root: u32 = 0;
+        if let Option::Some(v) = dom_size_s.try_get(widen_u64(root)) {
+            size_root = v;
+        }
+        let dom_end = pre_root +% size_root;
+        let mut rlp = NONE;
+        if let Option::Some(v) = loop_of_s.try_get(widen_u64(root)) {
+            rlp = v;
+        }
+        while rlp != NONE {
+            let mut hdr = NONE;
+            if let Option::Some(v) = loop_header_s.try_get(widen_u64(rlp)) {
+                hdr = v;
+            }
+            let mut h_rpo: u32 = 0;
+            if hdr != NONE {
+                if let Option::Some(v) = rpo_num_s.try_get(widen_u64(hdr)) {
+                    h_rpo = v;
+                }
+            }
+            if h_rpo == 0 || h_rpo == NONE {
+                return false;
+            }
+            let mut h_pre = NONE;
+            if let Option::Some(v) = dom_pre_s.try_get(widen_u64(hdr)) {
+                h_pre = v;
+            }
+            if h_pre < pre_root || h_pre >= dom_end {
+                return false;
+            }
+            let mut next_lp = NONE;
+            if let Option::Some(v) = loop_parent_s.try_get(widen_u64(rlp)) {
+                next_lp = v;
+            }
+            rlp = next_lp;
+        }
+        let words = (block_count +% (BLOCKS_PER_WORD -% 1)) / BLOCKS_PER_WORD;
+        let mut seen = ChunkSeq::with_capacity[u64](words);
+        seen.resize(words, 0);
+        let mut queue = ChunkSeq::new[u32]();
+        let start_idx = widen_u64(root) / BLOCKS_PER_WORD;
+        let start_bit = wrapping_shl_u64(1, wrapping_u32(widen_u64(root) % BLOCKS_PER_WORD));
+        let _ = seen.try_set(start_idx, start_bit);
+        let mut min_word = start_idx;
+        let mut max_word = start_idx;
+        queue.push(root);
+        let mut at: u64 = 0;
+        while at < queue.len() {
+            let mut b = NONE;
+            if let Option::Some(v) = queue.try_get(at) {
+                b = v;
+            }
+            at = inc(at);
+            let bidx = widen_u64(b);
+            let mut b_owned = b == root;
+            if !b_owned {
+                let mut b_pre = NONE;
+                if let Option::Some(v) = dom_pre_s.try_get(bidx) {
+                    b_pre = v;
+                }
+                b_owned = pre_root <= b_pre && b_pre < dom_end;
+            }
+            let mut s0: u64 = 0;
+            if let Option::Some(v) = succ_start_s.try_get(bidx) {
+                s0 = widen_u64(v);
+            }
+            let mut sn: u64 = 0;
+            if let Option::Some(v) = succ_count_s.try_get(bidx) {
+                sn = widen_u64(v);
+            }
+            for k in 0..sn {
+                let mut s = NONE;
+                if let Option::Some(v) = succ_s.try_get(s0 +% k) {
+                    s = v;
+                }
+                if b != root && s == root {
+                    return false;
+                }
+                let s_u = widen_u64(s);
+                let mut s_pre = NONE;
+                if let Option::Some(v) = dom_pre_s.try_get(s_u) {
+                    s_pre = v;
+                }
+                let s_owned = pre_root <= s_pre && s_pre < dom_end;
+                if !b_owned && s_owned {
+                    return false;
+                }
+                let sidx = s_u / BLOCKS_PER_WORD;
+                let sbit = wrapping_shl_u64(1, wrapping_u32(s_u % BLOCKS_PER_WORD));
+                let mut old: u64 = 0;
+                if let Option::Some(v) = seen.try_get(sidx) {
+                    old = v;
+                }
+                if (old & sbit) != 0 {
+                    continue;
+                }
+                let _ = seen.try_set(sidx, old | sbit);
+                if sidx < min_word {
+                    min_word = sidx;
+                }
+                if sidx > max_word {
+                    max_word = sidx;
+                }
+                if !s_owned {
+                    let mut slp = NONE;
+                    if let Option::Some(v) = loop_of_s.try_get(s_u) {
+                        slp = v;
+                    }
+                    if slp != NONE || shared.len() >= max_shared {
+                        return false;
+                    }
+                    insert_sorted_u32(inout shared, s);
+                } else {
+                    let mut slp = NONE;
+                    if let Option::Some(v) = loop_of_s.try_get(s_u) {
+                        slp = v;
+                    }
+                    while slp != NONE {
+                        let mut hdr = NONE;
+                        if let Option::Some(v) = loop_header_s.try_get(widen_u64(slp)) {
+                            hdr = v;
+                        }
+                        let mut h_rpo: u32 = 0;
+                        if hdr != NONE {
+                            if let Option::Some(v) = rpo_num_s.try_get(widen_u64(hdr)) {
+                                h_rpo = v;
+                            }
+                        }
+                        if h_rpo == 0 || h_rpo == NONE {
+                            return false;
+                        }
+                        let mut h_pre = NONE;
+                        if let Option::Some(v) = dom_pre_s.try_get(widen_u64(hdr)) {
+                            h_pre = v;
+                        }
+                        if h_pre < pre_root || h_pre >= dom_end {
+                            return false;
+                        }
+                        let mut next_lp = NONE;
+                        if let Option::Some(v) = loop_parent_s.try_get(widen_u64(slp)) {
+                            next_lp = v;
+                        }
+                        slp = next_lp;
+                    }
+                    let mut p0: u64 = 0;
+                    if let Option::Some(v) = pred_start_s.try_get(s_u) {
+                        p0 = widen_u64(v);
+                    }
+                    let mut pn: u64 = 0;
+                    if let Option::Some(v) = pred_count_s.try_get(s_u) {
+                        pn = widen_u64(v);
+                    }
+                    for pk in 0..pn {
+                        let mut p = NONE;
+                        if let Option::Some(v) = pred_blocks_s.try_get(p0 +% pk) {
+                            p = v;
+                        }
+                        let mut p_rpo: u32 = 0;
+                        if p != NONE {
+                            if let Option::Some(v) = rpo_num_s.try_get(widen_u64(p)) {
+                                p_rpo = v;
+                            }
+                        }
+                        if p_rpo == 0 || p_rpo == NONE {
+                            return false;
+                        }
+                        let mut p_pre = NONE;
+                        if let Option::Some(v) = dom_pre_s.try_get(widen_u64(p)) {
+                            p_pre = v;
+                        }
+                        if p_pre < pre_root || p_pre >= dom_end {
+                            return false;
+                        }
+                    }
+                }
+                queue.push(s);
+            }
+        }
+        if words > 0 {
+            let end_word = max_word +% 1;
+            for index in min_word..end_word {
+                let mut bits: u64 = 0;
+                if let Option::Some(v) = seen.try_get(index) {
+                    bits = v;
+                }
+                let base = wrapping_u32(index *% BLOCKS_PER_WORD);
+                while bits != 0 {
+                    let blk = base | trailing_zeros_u64(bits);
+                    bits = bits & (bits -% 1);
+                    let mut blk_pre = NONE;
+                    if let Option::Some(v) = dom_pre_s.try_get(widen_u64(blk)) {
+                        blk_pre = v;
+                    }
+                    if pre_root <= blk_pre && blk_pre < dom_end {
+                        owned.push(blk);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn npreds(in self, b: u32) -> u64 {
-        w(u32_at(in self.pred_count, w(b)))
+        if let Option::Some(v) = self.pred_count.try_get(widen_u64(b)) {
+            return widen_u64(v);
+        }
+        0
     }
 
     pub fn pred_block(in self, b: u32, k: u64) -> u32 {
-        u32_at(in self.pred_blocks, w(u32_at(in self.pred_start, w(b))) +% k)
+        let mut start: u64 = 0;
+        if let Option::Some(s) = self.pred_start.try_get(widen_u64(b)) {
+            start = widen_u64(s);
+        }
+        if let Option::Some(v) = self.pred_blocks.try_get(start +% k) {
+            return v;
+        }
+        NONE
     }
 
     pub fn reachable(in self, b: u32) -> bool {
-        b != NONE && u32_at(in self.rpo_num, w(b)) != 0 && u32_at(in self.rpo_num, w(b)) != NONE
+        if b == NONE {
+            return false;
+        }
+        if let Option::Some(r) = self.rpo_num.try_get(widen_u64(b)) {
+            return r != 0 && r != NONE;
+        }
+        false
     }
 
     // `domtree.dominates(a, b)` for blocks.
     pub fn dominates(in self, a: u32, b: u32) -> bool {
-        let a_reachable = self.reachable(a);
-        let b_reachable = self.reachable(b);
-        if !a_reachable || !b_reachable {
-            return !a_reachable && !b_reachable;
+        let mut a_reach = false;
+        if a != NONE {
+            if let Option::Some(r) = self.rpo_num.try_get(widen_u64(a)) {
+                a_reach = r != 0 && r != NONE;
+            }
         }
-        let pre_a = u32_at(in self.dom_pre, w(a));
-        let pre_b = u32_at(in self.dom_pre, w(b));
-        pre_a <= pre_b && pre_b < (pre_a +% u32_at(in self.dom_size, w(a)))
+        let mut b_reach = false;
+        if b != NONE {
+            if let Option::Some(r) = self.rpo_num.try_get(widen_u64(b)) {
+                b_reach = r != 0 && r != NONE;
+            }
+        }
+        if !a_reach || !b_reach {
+            return !a_reach && !b_reach;
+        }
+        let mut pre_a = NONE;
+        if let Option::Some(v) = self.dom_pre.try_get(widen_u64(a)) {
+            pre_a = v;
+        }
+        let mut pre_b = NONE;
+        if let Option::Some(v) = self.dom_pre.try_get(widen_u64(b)) {
+            pre_b = v;
+        }
+        let mut size_a = NONE;
+        if let Option::Some(v) = self.dom_size.try_get(widen_u64(a)) {
+            size_a = v;
+        }
+        pre_a <= pre_b && pre_b < (pre_a +% size_a)
     }
 
     pub fn innermost(in self, b: u32) -> u32 {
-        u32_at(in self.loop_of, w(b))
+        if let Option::Some(v) = self.loop_of.try_get(widen_u64(b)) {
+            return v;
+        }
+        NONE
     }
 
     pub fn header(in self, lp: u32) -> u32 {
-        u32_at(in self.loop_header, w(lp))
+        if let Option::Some(v) = self.loop_header.try_get(widen_u64(lp)) {
+            return v;
+        }
+        NONE
     }
 
     pub fn parent(in self, lp: u32) -> u32 {
-        u32_at(in self.loop_parent, w(lp))
+        if let Option::Some(v) = self.loop_parent.try_get(widen_u64(lp)) {
+            return v;
+        }
+        NONE
     }
 
     // The `q`-th block in reverse post-order.
     fn rpo_block(in self, q: u64) -> u32 {
-        u32_at(in self.post, (self.post.len() -% 1) -% q)
+        if let Option::Some(v) = self.post.try_get((self.post.len() -% 1) -% q) {
+            return v;
+        }
+        NONE
     }
 }
 
 // The common dominator of `a` and `b` in the idoms so far (by reverse
 // post-order numbers).
 fn intersect(in g: Graph, a: u32, b: u32) -> u32 {
+    let rpo_s = g.rpo_num.as_slice();
+    let idom_s = g.idom.as_slice();
     let mut finger_a = a;
     let mut finger_b = b;
     loop {
         if finger_a == finger_b {
             return finger_a;
         }
-        let rpo_a = u32_at(in g.rpo_num, w(finger_a));
-        let rpo_b = u32_at(in g.rpo_num, w(finger_b));
+        let mut rpo_a = NONE;
+        if let Option::Some(v) = rpo_s.try_get(widen_u64(finger_a)) {
+            rpo_a = v;
+        }
+        let mut rpo_b = NONE;
+        if let Option::Some(v) = rpo_s.try_get(widen_u64(finger_b)) {
+            rpo_b = v;
+        }
         if rpo_a > rpo_b {
-            finger_a = u32_at(in g.idom, w(finger_a));
+            let mut next = NONE;
+            if let Option::Some(v) = idom_s.try_get(widen_u64(finger_a)) {
+                next = v;
+            }
+            finger_a = next;
         } else {
-            finger_b = u32_at(in g.idom, w(finger_b));
+            let mut next = NONE;
+            if let Option::Some(v) = idom_s.try_get(widen_u64(finger_b)) {
+                next = v;
+            }
+            finger_b = next;
         }
     }
 }
@@ -162,20 +515,20 @@ fn intersect(in g: Graph, a: u32, b: u32) -> u32 {
 pub fn graph(in f: Func) -> Graph {
     let block_count = f.nblocks();
     let mut g = Graph {
-        succ_start: ChunkSeq::new[u32](),
-        succ_count: ChunkSeq::new[u32](),
-        succ: ChunkSeq::new[u32](),
-        pred_start: ChunkSeq::new[u32](),
-        pred_count: ChunkSeq::new[u32](),
+        succ_start: ChunkSeq::with_capacity[u32](block_count),
+        succ_count: ChunkSeq::with_capacity[u32](block_count),
+        succ: ChunkSeq::with_capacity[u32](block_count *% EDGES_PER_BLOCK),
+        pred_start: ChunkSeq::with_capacity[u32](block_count),
+        pred_count: ChunkSeq::with_capacity[u32](block_count),
         pred_blocks: ChunkSeq::new[u32](),
         pred_insts: ChunkSeq::new[u32](),
         entry: f.first_block(),
-        post: ChunkSeq::new[u32](),
-        rpo_num: ChunkSeq::new[u32](),
-        idom: ChunkSeq::new[u32](),
-        dom_pre: ChunkSeq::new[u32](),
-        dom_size: ChunkSeq::new[u32](),
-        loop_of: ChunkSeq::new[u32](),
+        post: ChunkSeq::with_capacity[u32](block_count),
+        rpo_num: ChunkSeq::with_capacity[u32](block_count),
+        idom: ChunkSeq::with_capacity[u32](block_count),
+        dom_pre: ChunkSeq::with_capacity[u32](block_count),
+        dom_size: ChunkSeq::with_capacity[u32](block_count),
+        loop_of: ChunkSeq::with_capacity[u32](block_count),
         loop_header: ChunkSeq::new[u32](),
         loop_parent: ChunkSeq::new[u32](),
     };
@@ -191,10 +544,21 @@ pub fn graph(in f: Func) -> Graph {
     if g.entry == NONE {
         return g;
     }
-    post_order(inout g, block_count);
-    for q in 0..g.post.len() {
-        let blk = g.rpo_block(q);
-        put(inout g.rpo_num, w(blk), wrapping_u32(inc(q)));
+    post_order(
+        g.entry,
+        in g.succ.as_slice(),
+        in g.succ_start.as_slice(),
+        in g.succ_count.as_slice(),
+        inout g.post,
+        block_count,
+    );
+    let post_len = g.post.len();
+    for q in 0..post_len {
+        let mut blk = NONE;
+        if let Option::Some(v) = g.post.try_get((post_len -% 1) -% q) {
+            blk = v;
+        }
+        put(inout g.rpo_num, widen_u64(blk), wrapping_u32(inc(q)));
     }
     dominators(inout g);
     dominator_intervals(inout g, block_count);
@@ -205,38 +569,56 @@ pub fn graph(in f: Func) -> Graph {
 
 // Each block's successors, and the edges its branches add.
 fn successors(inout g.{succ, succ_count, succ_start}: Graph, in f: Func) -> Edges {
+    let est = f.nblocks() *% EDGES_PER_BLOCK;
     let mut edges = Edges {
-        block: ChunkSeq::new[u32](),
-        inst: ChunkSeq::new[u32](),
-        target: ChunkSeq::new[u32](),
+        block: ChunkSeq::with_capacity[u32](est),
+        inst: ChunkSeq::with_capacity[u32](est),
+        target: ChunkSeq::with_capacity[u32](est),
     };
-    let mut b = f.first_block();
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    let mut b = f.lfirst;
     loop {
         if b == NONE {
             break;
         }
-        put(inout g.succ_start, w(b), wrapping_u32(g.succ.len()));
-        let last = f.last_inst(b);
+        let blk = match blks_s.try_get(widen_u64(b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        put(inout g.succ_start, widen_u64(b), wrapping_u32(g.succ.len()));
+        let last = blk.last;
         if last != NONE {
-            let dest_count = f.ndests(last);
-            put(inout g.succ_count, w(b), wrapping_u32(dest_count));
-            for k in 0..dest_count {
-                let dest = f.dest_block(last, k);
-                g.succ.push(dest);
-                let mut repeated = false;
-                for q in 0..k {
-                    if f.dest_block(last, q) == dest {
-                        repeated = true;
+            if let Option::Some(row) = insts_s.try_get(widen_u64(last)) {
+                let d0 = widen_u64(row.d0);
+                let dest_count = widen_u64(row.dn);
+                put(inout g.succ_count, widen_u64(b), row.dn);
+                for k in 0..dest_count {
+                    let mut dest = NONE;
+                    if let Option::Some(d) = dests_s.try_get(d0 +% k) {
+                        dest = d.block;
                     }
-                }
-                if !repeated {
-                    edges.block.push(b);
-                    edges.inst.push(last);
-                    edges.target.push(dest);
+                    g.succ.push(dest);
+                    let mut repeated = false;
+                    for q in 0..k {
+                        let mut prev = NONE;
+                        if let Option::Some(d) = dests_s.try_get(d0 +% q) {
+                            prev = d.block;
+                        }
+                        if prev == dest {
+                            repeated = true;
+                        }
+                    }
+                    if !repeated {
+                        edges.block.push(b);
+                        edges.inst.push(last);
+                        edges.target.push(dest);
+                    }
                 }
             }
         }
-        b = f.next_block(b);
+        b = blk.next;
     }
     edges
 }
@@ -248,38 +630,100 @@ fn predecessors(
     in edges: Edges,
     block_count: u64,
 ) {
-    let mut order = ChunkSeq::new[u64]();
-    order.resize(edges.block.len(), 0);
-    for k in 0..edges.block.len() {
-        let _ = order.try_set(k, k);
+    let ne = edges.block.len();
+    let mut sorted = true;
+    let mut prev_inst: u32 = 0;
+    let edge_insts = edges.inst.as_slice();
+    let edge_targets = edges.target.as_slice();
+    let edge_blocks = edges.block.as_slice();
+    for k in 0..ne {
+        let mut cur = NONE;
+        if let Option::Some(v) = edge_insts.try_get(k) {
+            cur = v;
+        }
+        if k != 0 && cur < prev_inst {
+            sorted = false;
+            break;
+        }
+        prev_inst = cur;
     }
-    sort_by_inst(inout order, in edges.inst);
-    let mut counts = ChunkSeq::new[u32]();
+    let mut order = ChunkSeq::new[u64]();
+    if !sorted {
+        order = ChunkSeq::with_capacity[u64](ne);
+        for k in 0..ne {
+            order.push(k);
+        }
+        sort_by_inst(inout order, in edge_insts);
+    }
+    let mut counts = ChunkSeq::with_capacity[u32](block_count);
     counts.resize(block_count, 0);
-    for k in 0..edges.target.len() {
-        let target = w(u32_at(in edges.target, k));
-        put(inout counts, target, u32_at(in counts, target) +% 1);
+    for k in 0..ne {
+        let mut t = NONE;
+        if let Option::Some(v) = edge_targets.try_get(k) {
+            t = v;
+        }
+        let target = widen_u64(t);
+        let mut c: u32 = 0;
+        if let Option::Some(v) = counts.try_get(target) {
+            c = v;
+        }
+        put(inout counts, target, c +% 1);
     }
     let mut start: u32 = 0;
     for b in 0..block_count {
         put(inout g.pred_start, b, start);
-        start = start +% u32_at(in counts, b);
+        let mut c: u32 = 0;
+        if let Option::Some(v) = counts.try_get(b) {
+            c = v;
+        }
+        start = start +% c;
     }
-    g.pred_blocks.resize(edges.target.len(), NONE);
-    g.pred_insts.resize(edges.target.len(), NONE);
+    g.pred_blocks = ChunkSeq::with_capacity[u32](ne);
+    g.pred_blocks.resize(ne, NONE);
+    g.pred_insts = ChunkSeq::with_capacity[u32](ne);
+    g.pred_insts.resize(ne, NONE);
     let mut placed = counts;
     placed.clear();
     placed.resize(block_count, 0);
-    for q in 0..order.len() {
-        let k = u64_at(in order.as_slice(), q);
-        let target = w(u32_at(in edges.target, k));
-        let slot = w(u32_at(in g.pred_start, target)) +% w(u32_at(in placed, target));
-        put(inout g.pred_blocks, slot, u32_at(in edges.block, k));
-        put(inout g.pred_insts, slot, u32_at(in edges.inst, k));
-        put(inout placed, target, u32_at(in placed, target) +% 1);
+    for q in 0..ne {
+        let mut k = q;
+        if !sorted {
+            if let Option::Some(v) = order.try_get(q) {
+                k = v;
+            }
+        }
+        let mut t = NONE;
+        if let Option::Some(v) = edge_targets.try_get(k) {
+            t = v;
+        }
+        let target = widen_u64(t);
+        let mut ps: u32 = 0;
+        if let Option::Some(v) = g.pred_start.try_get(target) {
+            ps = v;
+        }
+        let mut pl: u32 = 0;
+        if let Option::Some(v) = placed.try_get(target) {
+            pl = v;
+        }
+        let slot = widen_u64(ps) +% widen_u64(pl);
+        let mut eb = NONE;
+        if let Option::Some(v) = edge_blocks.try_get(k) {
+            eb = v;
+        }
+        let mut ei = NONE;
+        if let Option::Some(v) = edge_insts.try_get(k) {
+            ei = v;
+        }
+        put(inout g.pred_blocks, slot, eb);
+        put(inout g.pred_insts, slot, ei);
+        put(inout placed, target, pl +% 1);
     }
     for b in 0..block_count {
-        put(inout g.pred_count, b, u32_at(in placed, b));
+        let mut pl: u32 = 0;
+        if let Option::Some(v) = placed.try_get(b) {
+            pl = v;
+        }
+        put(inout g.pred_count, b, pl);
     }
 }
 
@@ -291,44 +735,68 @@ struct PostorderWalk {
 
 // The spanning-tree DFS from the entry, as a stack of (enter?, block)
 // events: a block is numbered when its exit event pops.
-fn post_order(inout g: Graph, block_count: u64) {
+fn post_order(
+    entry: u32,
+    in succ_s: Slice[u32],
+    in succ_start_s: Slice[u32],
+    in succ_count_s: Slice[u32],
+    inout post: ChunkSeq[u32],
+    block_count: u64,
+) {
     let mut walk = PostorderWalk {
-        visited: ChunkSeq::new[u8](),
+        visited: ChunkSeq::with_capacity[u8](block_count),
         ev_enter: ChunkSeq::with_capacity[u8](block_count),
         ev_block: ChunkSeq::with_capacity[u32](block_count),
     };
     walk.visited.resize(block_count, 0);
 
     walk.ev_enter.push(1);
-    walk.ev_block.push(g.entry);
+    walk.ev_block.push(entry);
     loop {
         let depth = walk.ev_block.len();
         if depth == 0 {
             break;
         }
         let top = depth -% 1;
-        let enter = walk.ev_enter.try_get(top).unwrap_or(0);
-        let blk = u32_at(in walk.ev_block, top);
+        let mut enter: u8 = 0;
+        if let Option::Some(v) = walk.ev_enter.try_get(top) {
+            enter = v;
+        }
+        let mut blk = NONE;
+        if let Option::Some(v) = walk.ev_block.try_get(top) {
+            blk = v;
+        }
         walk.ev_enter.truncate(top);
         walk.ev_block.truncate(top);
         if enter == 0 {
-            g.post.push(blk);
+            post.push(blk);
             continue;
         }
         if visited_at(in walk.visited.as_slice(), blk) {
             continue;
         }
-        let ok = walk.visited.try_set(w(blk), 1);
+        let ok = walk.visited.try_set(widen_u64(blk), 1);
         walk.ev_enter.push(0);
         walk.ev_block.push(blk);
         // Successors go on in reverse, so the first is entered first.
-        let mut k = g.nsuccs(blk);
+        let bidx = widen_u64(blk);
+        let mut s0: u64 = 0;
+        if let Option::Some(v) = succ_start_s.try_get(bidx) {
+            s0 = widen_u64(v);
+        }
+        let mut k: u64 = 0;
+        if let Option::Some(v) = succ_count_s.try_get(bidx) {
+            k = widen_u64(v);
+        }
         loop {
             if k == 0 {
                 break;
             }
             k = k -% 1;
-            let succ = g.succ_at(blk, k);
+            let mut succ = NONE;
+            if let Option::Some(v) = succ_s.try_get(s0 +% k) {
+                succ = v;
+            }
             if !visited_at(in walk.visited.as_slice(), succ) {
                 walk.ev_enter.push(1);
                 walk.ev_block.push(succ);
@@ -340,19 +808,28 @@ fn post_order(inout g: Graph, block_count: u64) {
 // Immediate dominators (Cooper, Harvey and Kennedy; the tree is unique, so
 // it is Semi-NCA's).
 fn dominators(inout g: Graph) {
-    put(inout g.idom, w(g.entry), g.entry);
+    put(inout g.idom, widen_u64(g.entry), g.entry);
     let mut changed = true;
+    let post_len = g.post.len();
     loop {
         if !changed {
             break;
         }
         changed = false;
-        for q in 1..g.post.len() {
+        for q in 1..post_len {
             let blk = g.rpo_block(q);
             let mut new_idom = NONE;
-            for k in 0..g.npreds(blk) {
+            let np = g.npreds(blk);
+            for k in 0..np {
                 let pred = g.pred_block(blk, k);
-                if !g.reachable(pred) || u32_at(in g.idom, w(pred)) == NONE {
+                if !g.reachable(pred) {
+                    continue;
+                }
+                let mut pidom = NONE;
+                if let Option::Some(v) = g.idom.try_get(widen_u64(pred)) {
+                    pidom = v;
+                }
+                if pidom == NONE {
                     continue;
                 }
                 if new_idom == NONE {
@@ -361,8 +838,12 @@ fn dominators(inout g: Graph) {
                     new_idom = intersect(in g, pred, new_idom);
                 }
             }
-            if new_idom != u32_at(in g.idom, w(blk)) {
-                put(inout g.idom, w(blk), new_idom);
+            let mut cur_idom = NONE;
+            if let Option::Some(v) = g.idom.try_get(widen_u64(blk)) {
+                cur_idom = v;
+            }
+            if new_idom != cur_idom {
+                put(inout g.idom, widen_u64(blk), new_idom);
                 changed = true;
             }
         }
@@ -377,29 +858,48 @@ fn dominators(inout g: Graph) {
 fn dominator_intervals(inout g: Graph, block_count: u64) {
     g.dom_pre.resize(block_count, 0);
     g.dom_size.resize(block_count, 0);
-    let mut next_free = ChunkSeq::new[u32]();
+    let mut next_free = ChunkSeq::with_capacity[u32](block_count);
     next_free.resize(block_count, 0);
     let count = g.post.len();
     for q in 0..count {
-        put(inout g.dom_size, w(g.rpo_block(q)), 1);
+        put(inout g.dom_size, widen_u64(g.rpo_block(q)), 1);
     }
     for k in 1..count {
-        let blk = g.rpo_block(count -% k);
-        let parent = w(u32_at(in g.idom, w(blk)));
-        put(
-            inout g.dom_size,
-            parent,
-            u32_at(in g.dom_size, parent) +% u32_at(in g.dom_size, w(blk)),
-        );
+        let blk = widen_u64(g.rpo_block(count -% k));
+        let mut parent_raw = NONE;
+        if let Option::Some(v) = g.idom.try_get(blk) {
+            parent_raw = v;
+        }
+        let parent = widen_u64(parent_raw);
+        let mut psize: u32 = 0;
+        if let Option::Some(v) = g.dom_size.try_get(parent) {
+            psize = v;
+        }
+        let mut bsize: u32 = 0;
+        if let Option::Some(v) = g.dom_size.try_get(blk) {
+            bsize = v;
+        }
+        put(inout g.dom_size, parent, psize +% bsize);
     }
-    put(inout next_free, w(g.entry), 1);
+    put(inout next_free, widen_u64(g.entry), 1);
     for q in 1..count {
-        let blk = w(g.rpo_block(q));
-        let parent = w(u32_at(in g.idom, blk));
-        let pre = u32_at(in next_free, parent);
+        let blk = widen_u64(g.rpo_block(q));
+        let mut parent_raw = NONE;
+        if let Option::Some(v) = g.idom.try_get(blk) {
+            parent_raw = v;
+        }
+        let parent = widen_u64(parent_raw);
+        let mut pre: u32 = 0;
+        if let Option::Some(v) = next_free.try_get(parent) {
+            pre = v;
+        }
+        let mut bsize: u32 = 0;
+        if let Option::Some(v) = g.dom_size.try_get(blk) {
+            bsize = v;
+        }
         put(inout g.dom_pre, blk, pre);
         put(inout next_free, blk, pre +% 1);
-        put(inout next_free, parent, pre +% u32_at(in g.dom_size, blk));
+        put(inout next_free, parent, pre +% bsize);
     }
 }
 
@@ -417,7 +917,7 @@ fn loop_headers(inout g: Graph) {
             let lp = wrapping_u32(g.loop_header.len());
             g.loop_header.push(blk);
             g.loop_parent.push(NONE);
-            put(inout g.loop_of, w(blk), lp);
+            put(inout g.loop_of, widen_u64(blk), lp);
         }
     }
 }
@@ -446,13 +946,16 @@ fn loop_blocks(inout g: Graph) {
             if depth == 0 {
                 break;
             }
-            let node = u32_at(in stack, depth -% 1);
+            let mut node = NONE;
+            if let Option::Some(v) = stack.try_get(depth -% 1) {
+                node = v;
+            }
             stack.truncate(depth -% 1);
             // The block whose predecessors the walk continues from.
             let mut continue_from = NONE;
             let inner = g.innermost(node);
             if inner == NONE {
-                put(inout g.loop_of, w(node), lp);
+                put(inout g.loop_of, widen_u64(node), lp);
                 continue_from = node;
             } else {
                 let mut outer = inner;
@@ -468,7 +971,7 @@ fn loop_blocks(inout g: Graph) {
                     outer_parent = g.parent(outer);
                 }
                 if outer_parent == NONE && outer != lp {
-                    put(inout g.loop_parent, w(outer), lp);
+                    put(inout g.loop_parent, widen_u64(outer), lp);
                     continue_from = g.header(outer);
                 }
             }
@@ -483,17 +986,30 @@ fn loop_blocks(inout g: Graph) {
 
 // Sorts the edge indices `order` by their branch number (stable insertion
 // sort).
-fn sort_by_inst(inout order: ChunkSeq[u64], in inst: ChunkSeq[u32]) {
+fn sort_by_inst(inout order: ChunkSeq[u64], in inst: Slice[u32]) {
     for i in 1..order.len() {
-        let edge = u64_at(in order.as_slice(), i);
-        let key = u32_at(in inst, edge);
+        let mut edge: u64 = 0;
+        if let Option::Some(v) = order.try_get(i) {
+            edge = v;
+        }
+        let mut key = NONE;
+        if let Option::Some(v) = inst.try_get(edge) {
+            key = v;
+        }
         let mut hole = i;
         loop {
             if hole == 0 {
                 break;
             }
-            let before = u64_at(in order.as_slice(), hole -% 1);
-            if u32_at(in inst, before) <= key {
+            let mut before: u64 = 0;
+            if let Option::Some(v) = order.try_get(hole -% 1) {
+                before = v;
+            }
+            let mut bkey = NONE;
+            if let Option::Some(v) = inst.try_get(before) {
+                bkey = v;
+            }
+            if bkey <= key {
                 break;
             }
             let ok = order.try_set(hole, before);

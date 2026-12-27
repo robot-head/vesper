@@ -1,37 +1,108 @@
-// The local path of a `file:` URI, and the URI of a local path, as the
-// server names documents. Paths use `/` on every host.
-pub const LOCAL_URI: Str = "file:///";
+// `file:` URIs: the path part, percent encoded and decoded, and the URI of a
+// local path as the server names documents. Paths use `/` on every host.
+
+pub const FILE_URI_PREFIX: Str = "file://";
+// A URI of an absolute local path, up to the path's first part.
+const LOCAL_URI: Str = "file:///";
+const URI_SEPARATOR: u8 = 47;
 const PERCENT: u8 = 37;
 const QUERY: u8 = 63;
 const FRAGMENT: u8 = 35;
 const COLON: u8 = 58;
-const SLASH: u8 = 47;
 const BACKSLASH: u8 = 92;
-const DOT: u8 = 46;
-const HYPHEN: u8 = 45;
-const UNDERSCORE: u8 = 95;
-const TILDE: u8 = 126;
-const LOWER_A: u8 = 97;
-const LOWER_Z: u8 = 122;
-const UPPER_A: u8 = 65;
-const UPPER_Z: u8 = 90;
-const ZERO: u8 = 48;
-const NINE: u8 = 57;
+const HEX_DIGITS: Str = "0123456789ABCDEF";
 const HEX_RADIX: u8 = 16;
-// The digits of a percent escape in a URI this server writes.
-const HEX_UPPER: Str = "0123456789ABCDEF";
-// The longest URI read as a path.
-pub const MAX_URI_BYTES: u64 = 1048576;
+const HEX_TEN: u8 = 10;
+// `%XX`: the bytes one escape takes.
+const ESCAPE_BYTES: u64 = 3;
+// The longest URI read as a local path.
+const MAX_LOCAL_URI_BYTES: u64 = 1048576;
 
-fn uri_hex(c: u8) -> Option[u8] {
-    let digits = "0123456789abcdef".as_bytes();
-    let upper = HEX_UPPER.as_bytes();
-    for i in 0..digits.len() {
-        if digits.try_get(i) == Option::Some(c) || upper.try_get(i) == Option::Some(c) {
-            return Option::Some(wrapping_u8(i));
+// Whether RFC 3986 lets a byte stand for itself anywhere in a URI.
+fn unreserved(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'-'
+        || byte == b'.'
+        || byte == b'_'
+        || byte == b'~'
+}
+
+// Append `%XX` for `byte` to `uri`.
+fn put_escape(inout uri: ChunkSeq[u8], byte: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    uri.push(PERCENT);
+    uri.push(digits.try_get(widen_u64(byte / HEX_RADIX)).unwrap_or(0));
+    uri.push(digits.try_get(widen_u64(byte % HEX_RADIX)).unwrap_or(0));
+}
+
+// Append `/` and `segment`, percent encoded, to `uri`.
+pub fn put_segment(inout uri: ChunkSeq[u8], in segment: Slice[u8]) {
+    uri.push(URI_SEPARATOR);
+    for byte in segment {
+        if unreserved(byte) || byte == b'@' || byte == b'+' {
+            uri.push(byte);
+        } else {
+            put_escape(inout uri, byte);
         }
     }
-    Option::None
+}
+
+// Appends the `file:` URI of the absolute local path `path`.
+pub fn push_local_uri(inout r#out: ChunkSeq[u8], in path: Slice[u8]) {
+    r#out.extend(in LOCAL_URI.as_bytes());
+    let skip: u64 = if path.try_get(0) == Option::Some(URI_SEPARATOR) {
+        1
+    } else {
+        0
+    };
+    for i in skip..path.len() {
+        let byte = path.try_get(i).unwrap_or(0);
+        if unreserved(byte) || byte == URI_SEPARATOR || byte == COLON {
+            r#out.push(byte);
+        } else {
+            put_escape(inout r#out, byte);
+        }
+    }
+}
+
+fn hex_digit(byte: u8) -> Option[u8] {
+    if byte >= b'0' && byte <= b'9' {
+        Option::Some(byte -% b'0')
+    } else if byte >= b'a' && byte <= b'f' {
+        Option::Some(byte -% b'a' +% HEX_TEN)
+    } else if byte >= b'A' && byte <= b'F' {
+        Option::Some(byte -% b'A' +% HEX_TEN)
+    } else {
+        Option::None
+    }
+}
+
+// The bytes `text` stands for, or None for a broken escape or an encoded NUL,
+// which no file path holds.
+pub fn percent_decoded(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut decoded = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        let Option::Some(byte) = text.try_get(at) else {
+            break;
+        };
+        if byte != PERCENT {
+            decoded.push(byte);
+            at = at +% 1;
+            continue;
+        }
+        let high = hex_digit(text.try_get(at +% 1)?)?;
+        let low = hex_digit(text.try_get(at +% 2)?)?;
+        let value = high *% HEX_RADIX +% low;
+        if value == 0 {
+            return Option::None;
+        }
+        decoded.push(value);
+        at = at +% ESCAPE_BYTES;
+    }
+    Option::Some(decoded)
 }
 
 // The path of the local file `uri` names, or `None` for any other URI and
@@ -40,7 +111,7 @@ fn uri_hex(c: u8) -> Option[u8] {
 pub fn local_uri_path(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let prefix = LOCAL_URI.as_bytes();
     if uri.len() <= prefix.len()
-        || uri.len() > MAX_URI_BYTES
+        || uri.len() > MAX_LOCAL_URI_BYTES
         || !uri[0..prefix.len()].eq(in prefix)
     {
         return Option::None;
@@ -57,16 +128,20 @@ pub fn local_uri_path(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
             return Option::None;
         }
         if c == PERCENT {
-            let hi = uri_hex(uri.try_get(i)?)?;
+            let hi = hex_digit(uri.try_get(i)?)?;
             i = i +% 1;
-            let lo = uri_hex(uri.try_get(i)?)?;
+            let lo = hex_digit(uri.try_get(i)?)?;
             i = i +% 1;
             c = (hi *% HEX_RADIX) +% lo;
-            if c == SLASH || c == BACKSLASH {
+            if c == URI_SEPARATOR || c == BACKSLASH {
                 return Option::None;
             }
         }
-        if c == 0 || (c == SLASH && path.len() == 1 && path.try_get(0) == Option::Some(SLASH)) {
+        if c == 0
+            || (c == URI_SEPARATOR
+                && path.len() == 1
+                && path.try_get(0) == Option::Some(URI_SEPARATOR))
+        {
             return Option::None;
         }
         path.push(c);
@@ -74,41 +149,21 @@ pub fn local_uri_path(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
     Option::Some(path)
 }
 
-// Whether a URI path carries `c` unescaped.
-fn plain_uri_byte(c: u8) -> bool {
-    (c >= LOWER_A && c <= LOWER_Z)
-        || (c >= UPPER_A && c <= UPPER_Z)
-        || (c >= ZERO && c <= NINE)
-        || c == SLASH
-        || c == HYPHEN
-        || c == DOT
-        || c == UNDERSCORE
-        || c == TILDE
-        || c == COLON
-}
-
-// Appends the `file:` URI of the absolute local path `path`.
-pub fn push_local_uri(inout r#out: ChunkSeq[u8], in path: Slice[u8]) {
-    r#out.extend(in LOCAL_URI.as_bytes());
-    let digits = HEX_UPPER.as_bytes();
-    let skip: u64 = if path.try_get(0) == Option::Some(SLASH) {
-        1
-    } else {
-        0
-    };
-    for i in skip..path.len() {
-        let c = path.try_get(i).unwrap_or(0);
-        if plain_uri_byte(c) {
-            r#out.push(c);
-        } else {
-            r#out.push(PERCENT);
-            r#out.push(digits.try_get(widen_u64(c / HEX_RADIX)).unwrap_or(0));
-            r#out.push(digits.try_get(widen_u64(c % HEX_RADIX)).unwrap_or(0));
+test {
+    fn decodes_to(in text: Str, in want: Str) -> bool {
+        match percent_decoded(in text.as_bytes()) {
+            Option::Some(got) => got.as_slice().eq(in want.as_bytes()),
+            Option::None => false,
         }
     }
-}
 
-test {
+    fn declines(in text: Str) -> bool {
+        match percent_decoded(in text.as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
     fn reads_as(in uri: Str, in path: Str) -> bool {
         match local_uri_path(in uri.as_bytes()) {
             Option::Some(found) => found.as_slice().eq(in path.as_bytes()),
@@ -129,6 +184,20 @@ test {
         r#out.as_slice().eq(in uri.as_bytes())
     }
 
+    fn test_percent_decoded() -> bool {
+        decodes_to(in "/a/b.ves", in "/a/b.ves")
+            && decodes_to(in "/a%20b/c%3a%3A.ves", in "/a b/c::.ves")
+            && declines(in "/a%2")
+            && declines(in "/a%zz")
+            && declines(in "/a%00b")
+    }
+
+    fn test_put_segment_escapes() -> bool {
+        let mut uri = ChunkSeq::new[u8]();
+        put_segment(inout uri, in "a b@c+d:.proto".as_bytes());
+        uri.as_slice().eq(in "/a%20b@c+d%3A.proto".as_bytes())
+    }
+
     fn test_local_uri_paths() -> bool {
         reads_as(in "file:///a/b%20c.ves", in "/a/b c.ves")
             && reads_as(in "file:///C:/a.ves", in "C:/a.ves")
@@ -139,7 +208,7 @@ test {
     }
 
     fn test_local_uris_escape_and_read_back() -> bool {
-        written_as(in "/a/b c#%.ves", in "file:///a/b%20c%23%25.ves")
-            && reads_as(in "file:///a/b%20c%23%25.ves", in "/a/b c#%.ves")
+        written_as(in "/a/b c#%@:.ves", in "file:///a/b%20c%23%25%40:.ves")
+            && reads_as(in "file:///a/b%20c%23%25%40:.ves", in "/a/b c#%@:.ves")
     }
 }

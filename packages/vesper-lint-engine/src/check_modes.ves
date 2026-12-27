@@ -23,6 +23,7 @@ use @vesper/ast::{
     none,
     pat_at,
 };
+use @vesper/check-data::types::TyPass;
 use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
 use @vesper/check-lower-input::lint_input::lint_checked_parameter_type;
 use @vesper/front::Tokens;
@@ -43,6 +44,7 @@ use self::check_support::{
     advise,
     argument,
     balanced,
+    cannot_fail,
     exits,
     has_comment,
     is_binary,
@@ -293,6 +295,7 @@ fn arm_in_place(
     body: u32,
     in indent: ChunkSeq[u8],
     inout o: ChunkSeq[u8],
+    inout repairable: bool,
 ) -> bool {
     let p = pat_at(in ast, pattern);
     let value_id = sole_value(in ast, body);
@@ -331,7 +334,7 @@ fn arm_in_place(
         let name = names.try_get(i).unwrap_or(none());
         let passed = argument(in ast, value, i);
         let given = expr_at(in ast, passed.expr);
-        if passed.pass != 0 {
+        if passed.pass != TyPass::In {
             return false;
         }
         if given.kind == EX_NAME && given.a == name {
@@ -350,6 +353,11 @@ fn arm_in_place(
             || !is_scalar(in world, type_of(in world, given))
         {
             return false;
+        }
+        // A failure here would keep the fields already updated, where the
+        // rebuilt value would not have replaced any.
+        if !lines.is_empty() && !cannot_fail(in ast, in world, in tokens, in bytes, passed.expr) {
+            repairable = false;
         }
         let bound = lint_name_bytes(in ast, name);
         lines.extend(in indent.as_slice());
@@ -441,6 +449,7 @@ fn rebuild_match(
     put(inout text, in " {\n");
     let arms = list_len(in ast, matched.b) / PAIR_WORDS;
     let mut rebuilt: u64 = 0;
+    let mut repairable = true;
     for i in 0..arms {
         let pattern = list_at(in ast, matched.b, i *% PAIR_WORDS);
         let body = list_at(in ast, matched.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
@@ -459,6 +468,7 @@ fn rebuild_match(
             body,
             in indent,
             inout text,
+            inout repairable,
         ) {
             return;
         }
@@ -472,7 +482,7 @@ fn rebuild_match(
     }
     text.extend(in indent.as_slice());
     put(inout text, in "}");
-    if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
+    if !repairable || has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
         advise(
             inout checks.found,
             check_id(CheckedRule::Fip, FipCheck::RebuiltVariant),
