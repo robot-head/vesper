@@ -24,21 +24,42 @@ use @vesper/ast::{
     TYPE_NAMED,
     TraitRefNode,
     TypeNode,
+    adt_at,
     ast_clone_in_heap,
+    effect_decl_at,
+    effect_node_at,
     expr_at,
     list_at,
     list_len,
     none,
     param_at,
     symbol_eq,
+    symbol_has_prefix,
     type_at,
     type_name,
 };
 use @vesper/ast::resource_grades::has_stack_grade;
-use @vesper/ast::simd::{CAPABILITY, DISPATCH_ROOT, count_parameter, valid_count, vector_lane_bits};
+use @vesper/ast::simd::{
+    CAPABILITY,
+    DISPATCH_ROOT,
+    ISA,
+    REGISTER_MASK,
+    REGISTER_VECTOR,
+    SUPPORTED,
+    count_parameter,
+    valid_count,
+    vector_lane_bits,
+};
 use @vesper/check-collect::name_text;
 use @vesper/check-data::types::TyPass;
-use @vesper/check-data::vector_methods::{FIXED_MASK, FIXED_VECTOR, REGISTER_PREFIX, receiver_path};
+use @vesper/check-data::vector_methods::{
+    FIXED_MASK,
+    FIXED_VECTOR,
+    MASK_PREFIX,
+    REGISTER_PREFIX,
+    VECTOR_PREFIX,
+    receiver_path,
+};
 use @vesper/check-data::world::{
     AVX2_PROFILE,
     AVX512_PROFILE,
@@ -64,8 +85,11 @@ const INSTANCE_SEPARATOR: Str = "$isa$";
 const PATH_SEPARATOR: Str = "::";
 const ACTIVE_MASK_OPERATION: Str = "active_mask";
 const LANES_OPERATION: Str = "lanes";
-pub const VECTOR_TYPE: Str = "VVec";
-pub const MASK_TYPE: Str = "VMask";
+pub const VECTOR_TYPE: Str = REGISTER_VECTOR;
+pub const MASK_TYPE: Str = REGISTER_MASK;
+const REGISTER_PATH: Str = "VVec::";
+const PREDICATE_PATH: Str = "VMask::";
+const TILE_LOAD: Str = "TiledSeq::load_tile_vec";
 
 pub const FAULT_NOT_A_PARAMETER: u8 = 0;
 pub const FAULT_BOUND_SHAPE: u8 = 1;
@@ -189,6 +213,81 @@ fn may_have_kernel(in a: Ast) -> bool {
     }
     for i in 0..a.m_bounds.len() {
         if is_simd_bound(in a, bound_at(in a, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// The package builders also consume source directly. Only real syntax
+// selects the additional ISA walk. Quoted examples and enum variants
+// named after CPU profiles occur throughout the compiler itself.
+pub fn uses_vector_syntax(in a: Ast) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if is_simd_bound(in a, bound_at(in a, i)) {
+            return true;
+        }
+    }
+    if a.names.lookup(in ISA).is_some() {
+        for i in 0..a.effect_decls.len() {
+            if symbol_eq(in a, effect_decl_at(in a, wrapping_u32(i)).name, in ISA) {
+                return true;
+            }
+        }
+        for i in 0..a.effect_nodes.len() {
+            let effect = effect_node_at(in a, wrapping_u32(i));
+            if symbol_eq(in a, effect.name, in ISA) {
+                return true;
+            }
+        }
+    }
+    if a.names.lookup(in FIXED_VECTOR).is_some()
+        || a.names.lookup(in FIXED_MASK).is_some()
+        || a.names.lookup(in REGISTER_VECTOR).is_some()
+        || a.names.lookup(in REGISTER_MASK).is_some()
+        || a.names.lookup(in CAPABILITY).is_some()
+    {
+        for i in 0..a.adts.len() {
+            let name = adt_at(in a, wrapping_u32(i)).name;
+            if symbol_eq(in a, name, in FIXED_VECTOR) || symbol_eq(in a, name, in FIXED_MASK) {
+                return true;
+            }
+        }
+        for i in 0..a.types.len() {
+            let t = type_at(in a, wrapping_u32(i));
+            if t.kind == TYPE_NAMED
+                && (symbol_eq(in a, t.a, in FIXED_VECTOR)
+                    || symbol_eq(in a, t.a, in FIXED_MASK)
+                    || symbol_eq(in a, t.a, in CAPABILITY)
+                    || symbol_eq(in a, t.a, in REGISTER_VECTOR)
+                    || symbol_eq(in a, t.a, in REGISTER_MASK))
+            {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_IF && e.d == DISPATCH_ROOT {
+            return true;
+        }
+        if e.kind == EX_NAME
+            && (symbol_has_prefix(in a, e.a, in VECTOR_PREFIX)
+                || symbol_has_prefix(in a, e.a, in MASK_PREFIX)
+                || symbol_has_prefix(in a, e.a, in REGISTER_PATH)
+                || symbol_has_prefix(in a, e.a, in PREDICATE_PATH)
+                || symbol_eq(in a, e.a, in SUPPORTED)
+                || symbol_eq(in a, e.a, in TILE_LOAD))
+        {
+            return true;
+        }
+    }
+    for index in 0..PROFILE_COUNT {
+        let active = path_of(in profile_name(index), in ACTIVE_MASK_OPERATION);
+        let lanes = path_of(in profile_name(index), in LANES_OPERATION);
+        if a.names.lookup(in active.as_str()).is_some()
+            || a.names.lookup(in lanes.as_str()).is_some()
+        {
             return true;
         }
     }
@@ -1005,8 +1104,8 @@ fn names_vector(in a: Ast) -> bool {
         let bytes = text.as_bytes();
         if starts_with(in bytes, in VECTOR_TYPE)
             || starts_with(in bytes, in MASK_TYPE)
-            || starts_with(in bytes, in "Vec::")
-            || starts_with(in bytes, in "Mask::")
+            || starts_with(in bytes, in VECTOR_PREFIX)
+            || starts_with(in bytes, in MASK_PREFIX)
         {
             return true;
         }

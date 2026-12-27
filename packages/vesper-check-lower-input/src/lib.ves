@@ -158,6 +158,7 @@ use @vesper/check-diagnostics::{
     telemetry_injected_module,
     typed_answers,
     use_spans,
+    vector_graph_fields,
     view_args_first_module,
     view_args_lowering_module,
     with_module,
@@ -223,7 +224,7 @@ use @vesper/check-effects::check_effects_bytes;
 use @vesper/check-fip::check_fip_bytes;
 use @vesper/check-loops-atomics::{AtomicsSplit, check_atomics_bytes, check_atomics_split_bytes};
 use @vesper/check-regions-seqs::{PostWorld, post_world_bytes, regions_seqs_world_bytes};
-use @vesper/check-regions-seqs::isa::isa_text_of;
+use @vesper/check-regions-seqs::isa::isa_text_for_target;
 use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::Elaborated;
@@ -317,7 +318,7 @@ pub use self::lint_surface::{
     lint_surface_verdict,
 };
 use self::markers::{markers_text, with_marker_rows};
-use self::post::{mentions_any, post_new};
+use self::post::{Post, mentions_any, post_new};
 use self::regions::{
     regions_adt_mismatch,
     regions_as_written,
@@ -2983,6 +2984,48 @@ pub fn mentions_vector(in source: Str) -> bool {
 }
 
 test {
+    fn package_isa(in source: Str, chunked: bool, in expected: Str) -> bool {
+        let parsed = lower_source(in source);
+        match checked_isa_for_graph(in source, in parsed.ast, chunked) {
+            CheckedFields::Declined(_) => false,
+            CheckedFields::Fields(count, rows) => {
+                // Count, length, then the first diagnostic's code.
+                let first_code = WORD_BYTES +% WORD_BYTES;
+                if expected.as_bytes().is_empty() {
+                    count == 0
+                } else {
+                    count != 0
+                        && starts_with_at(in rows.as_slice(), first_code, in expected.as_bytes())
+                }
+            },
+        }
+    }
+
+    fn test_package_checks_unused_and_live_register_operations() -> bool {
+        let uncalled = "fn bad() -> u64 { Sve2::active_mask[u8](0, 4).count_ones() } fn main() -> u64 { 0 }";
+        let live = "fn main() -> u8 { VVec::splat[Rvv1, u8](2).reduce_xor() }";
+        let guarded = "fn main() -> u64 { if Isa::supported[Sve2]() { Sve2::active_mask[u8](0, 4).count_ones() } else { 0 } }";
+        package_isa(in uncalled, false, in "E1403")
+            && package_isa(in live, false, in "E1403")
+            && package_isa(in live, true, in "E1403")
+            && package_isa(in guarded, false, in "")
+    }
+
+    fn test_package_storage_check_sees_aliases_before_elimination() -> bool {
+        let stored = "type Predicate = VMask[Sve2, i16]; struct Bad { saved: Predicate } fn main() -> u64 { 0 }";
+        package_isa(in stored, false, in "E1405") && package_isa(in stored, true, in "E1405")
+    }
+
+    fn test_component_chunks_only_dispatched_fixed_operations() -> bool {
+        let idle = "fn wide() -> u64 eff [Isa[Baseline128]] { Vec::splat[u64, 4](1).reduce_add() }";
+        let called = "fn wide() -> u64 eff [Isa[Baseline128]] { Vec::splat[u64, 4](1).reduce_add() } fn main() -> u64 { if Isa::supported[Baseline128]() { wide() } else { 0 } }";
+        let other = "fn main() -> u64 { if Isa::supported[Baseline128]() { VVec::splat[Avx2, u64](1).reduce_add() } else { 0 } }";
+        package_isa(in idle, true, in "E1403")
+            && package_isa(in called, true, in "")
+            && package_isa(in called, false, in "E1403")
+            && package_isa(in other, true, in "E1403")
+    }
+
     fn test_isa_detection_matches_whole_identifiers_only() -> bool {
         !mentions_vector(in "fn f() -> Str { \"Vec\" } // Isa Mask Baseline128")
             && !mentions_vector(in "struct Vector { x: u64 }")
@@ -3323,6 +3366,53 @@ fn post_checks_typed(
     post_checks_graph(in source, in a, in original, sink typed, injected, inout retry)
 }
 
+// The two package builders check the original declarations and calls
+// before optimization. Share the typed ISA walk with check and emit-ir,
+// without running unrelated region and IR passes a second time.
+pub fn checked_isa_for_graph(in source: Str, in a: Ast, chunked_fixed: bool) -> CheckedFields {
+    let mut m = match vector_graph_fields(in source, in a) {
+        DeferredFields::Complete(fields) => return fields,
+        DeferredFields::WorldPending(count, bytes, why) => {
+            if count == 0 && !why.is_empty() {
+                return CheckedFields::Declined(why);
+            }
+            return CheckedFields::Fields(count, bytes);
+        },
+        DeferredFields::CleanModule(module) => module,
+    };
+    let _ = without_generated_bodies(inout m.module);
+    let mut code = PRODUCED;
+    let mut t = match typed_injected(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return post_declined_code(code),
+    };
+    let mut post = post_new();
+    if let Option::Some(reason) = check_typed_isa(inout t, chunked_fixed, inout post) {
+        return reason;
+    }
+    let (count, bytes) = post.fields();
+    CheckedFields::Fields(count, bytes)
+}
+
+fn check_typed_isa(inout t: Typed, chunked_fixed: bool, inout post: Post) -> Option[CheckedFields] {
+    let mut body_ids = take_vector[u32](inout t.ck.work.ids);
+    let walk = match isa_input(inout t.ck.ctx, in t.w, inout body_ids) {
+        Option::Some(input) => input,
+        Option::None => {
+            return_vector[u32](inout t.ck.work.ids, sink body_ids);
+            return Option::Some(post_declined(REASON_VECTOR_ADTS));
+        },
+    };
+    let mut tree = ast_clone_in_heap(in t.w.s.module);
+    let text = isa_text_for_target(in walk.as_slice(), inout tree, in body_ids, chunked_fixed);
+    return_vector[u32](inout t.ck.work.ids, sink body_ids);
+    if isa_lacks_body(in text.as_slice()) {
+        return Option::Some(post_declined(REASON_VECTOR));
+    }
+    post.add_isa_lines(in text.as_slice());
+    Option::None
+}
+
 fn post_checks_graph(
     in source: Str,
     in a: Ast,
@@ -3342,21 +3432,9 @@ fn post_checks_graph(
     let effects_bytes = packed_bytes(in effects, 1);
     post.add_bin(in effects_bytes.as_slice());
     if mentions_vector(in source) {
-        let mut body_ids = take_vector[u32](inout t.ck.work.ids);
-        let walk = match isa_input(inout t.ck.ctx, in t.w, inout body_ids) {
-            Option::Some(input) => input,
-            Option::None => {
-                return_vector[u32](inout t.ck.work.ids, sink body_ids);
-                return post_declined(REASON_VECTOR_ADTS);
-            },
-        };
-        let mut tree = ast_clone_in_heap(in t.w.s.module);
-        let text = isa_text_of(in walk.as_slice(), inout tree, in body_ids);
-        return_vector[u32](inout t.ck.work.ids, sink body_ids);
-        if isa_lacks_body(in text.as_slice()) {
-            return post_declined(REASON_VECTOR);
+        if let Option::Some(reason) = check_typed_isa(inout t, false, inout post) {
+            return reason;
         }
-        post.add_isa_lines(in text.as_slice());
     }
     let results = str_results(in t.ck);
     let bodies = str_bodies(in t.ck, in results);

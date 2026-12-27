@@ -50,6 +50,7 @@ use @vesper/ast::simd::{
     vector_lane_bits,
 };
 use @vesper/check-data::util::{WorkVectors, push_decimal, return_vector, take_vector, work_vectors};
+use @vesper/check-data::vector_methods::{MASK_PREFIX, VECTOR_PREFIX};
 
 const NONE: u32 = 4294967295;
 const NO_TY: u32 = 4294967295;
@@ -98,6 +99,7 @@ const P_RVV: u8 = 5;
 const SHAPE_SVE: u64 = 4;
 const SHAPE_RVV: u64 = 5;
 const VECTOR_SHAPE_ARGS: u64 = 2;
+const SPAN_WORDS: u64 = 2;
 
 // Intrinsic classes the walk distinguishes (`Intrinsic`), 0 = not one.
 const I_OTHER: u8 = 1;
@@ -248,6 +250,9 @@ copy struct RegisterInstance {
 // The walk's state.
 pub struct I {
     work: WorkVectors,
+    chunked_fixed: bool,
+    scheduled: ChunkSeq[bool],
+    visit: ChunkSeq[u64],
     // types: kind, name symbol, items ty_items[ty_item_start..+ty_item_count]
     // (a Function's range indexes its effect row in effect_name/effect_arg)
     ty_kind: ChunkSeq[u8],
@@ -297,6 +302,9 @@ pub struct I {
 fn i_new(inout ast.{names}: Ast) -> I {
     let mut walk = I {
         work: work_vectors(),
+        chunked_fixed: false,
+        scheduled: ChunkSeq::new[bool](),
+        visit: ChunkSeq::new[u64](),
         ty_kind: ChunkSeq::new[u8](),
         ty_name: ChunkSeq::new[u32](),
         ty_item_start: ChunkSeq::new[u64](),
@@ -1301,7 +1309,7 @@ fn require(
 
 // `IsaWalker::vector_width`.
 fn vector_width(
-    inout walk.{r#out, work.bytes}: I,
+    inout walk.{r#out, work.bytes, chunked_fixed}: I,
     bits: u64,
     in available: ChunkSeq[u8],
     in name: ChunkSeq[u8],
@@ -1325,7 +1333,7 @@ fn vector_width(
 }
 
 fn vector_width_with_buffers(
-    inout walk.{r#out}: I,
+    inout walk.{r#out, chunked_fixed}: I,
     bits: u64,
     in available: ChunkSeq[u8],
     in name: ChunkSeq[u8],
@@ -1344,7 +1352,15 @@ fn vector_width_with_buffers(
         return;
     }
     for i in 0..available.len() {
-        if fixed_bits(u8_at(in available.as_slice(), i)) >= bits {
+        let profile = u8_at(in available.as_slice(), i);
+        // SIMD128 dispatch can split a fixed Vec/Mask operation into
+        // chunks. Register profiles and declared calls keep their ISA.
+        if fixed_bits(profile) >= bits
+            || (walk.chunked_fixed
+                && profile == P_BASE
+                && (range_is(in name.as_slice(), 0, VECTOR_PREFIX.len(), in VECTOR_PREFIX)
+                    || range_is(in name.as_slice(), 0, MASK_PREFIX.len(), in MASK_PREFIX)))
+        {
             return;
         }
     }
@@ -1367,6 +1383,26 @@ fn require_profiles(
 ) {
     for i in 0..profiles.len() {
         require(inout walk, u8_at(in profiles.as_slice(), i), in available, in what, start, end);
+    }
+}
+
+// The component's Baseline128 probe proves that the running target
+// supports SIMD128 chunks. Follow that grant through direct calls. Only
+// functions that declare Baseline128 await such a dispatch. No caller
+// can confer a profile absent from a callee's own row.
+fn schedule_dispatched(
+    inout walk.{chunked_fixed, scheduled, visit}: I,
+    function: u64,
+    in available: ChunkSeq[u8],
+) {
+    if walk.chunked_fixed && walk.scheduled.try_get(function) == Option::Some(false) {
+        for profile in available.as_slice() {
+            if profile == P_BASE {
+                let _ = walk.scheduled.try_set(function, true);
+                walk.visit.push(function);
+                return;
+            }
+        }
     }
 }
 
@@ -1553,6 +1589,7 @@ fn expr_with_buffers(
                 load_tile_vec(in ast, inout walk, profile, node, in available);
             } else if func != 0 {
                 register_call(in ast, inout walk, callee_name, node);
+                schedule_dispatched(inout walk, func -% 1, in available);
                 profiles.clear();
                 fn_profiles(in walk, func -% 1, inout profiles);
                 let what = calling(in ast, callee_name);
@@ -1602,6 +1639,7 @@ fn expr_with_buffers(
                     let method_sym = intern_seq(inout ast, in name);
                     let func = walk.function(method_sym);
                     if func != 0 {
+                        schedule_dispatched(inout walk, func -% 1, in available);
                         profiles.clear();
                         fn_profiles(in walk, func -% 1, inout profiles);
                         let what = calling(in ast, method_sym);
@@ -1658,7 +1696,10 @@ fn expr_with_buffers(
         let outer = walk.capture_boundary;
         walk.capture_boundary = scope;
         bind_params(in ast, inout walk, node.a);
+        let outer_chunks = walk.chunked_fixed;
+        walk.chunked_fixed = false;
         expr(inout ast, inout walk, node.e, in own);
+        walk.chunked_fixed = outer_chunks;
         walk.capture_boundary = outer;
         walk.locals.truncate(scope);
     } else if kind == E_HANDLE {
@@ -1838,7 +1879,17 @@ pub fn isa_text_of(
     inout ast: Ast,
     in body_ids: ChunkSeq[u32],
 ) -> ChunkSeq[u8] {
+    isa_text_for_target(in bytes, inout ast, in body_ids, false)
+}
+
+pub fn isa_text_for_target(
+    in bytes: Slice[u8],
+    inout ast: Ast,
+    in body_ids: ChunkSeq[u32],
+    chunked_fixed: bool,
+) -> ChunkSeq[u8] {
     let mut walk = i_new(inout ast);
+    walk.chunked_fixed = chunked_fixed;
     let mut reader = Rd { pos: 0 };
     // ADTs.
     let adt_count = reader.word(in bytes);
@@ -1881,6 +1932,7 @@ pub fn isa_text_of(
         walk.fn_profile_start.push(walk.profiles.len());
         let effect_count = reader.word(in bytes);
         let mut profile_count: u64 = 0;
+        let mut baseline = false;
         for j in 0..effect_count {
             let effect_name = reader.text(inout ast, in bytes);
             let arg_count = reader.word(in bytes);
@@ -1894,10 +1946,17 @@ pub fn isa_text_of(
             let profile = effect_profile(in ast, in walk, effect_name, only_arg);
             if profile != 0 {
                 walk.profiles.push(profile);
+                baseline = baseline || profile == P_BASE;
                 profile_count = profile_count +% 1;
             }
         }
         walk.fn_profile_count.push(profile_count);
+        if chunked_fixed {
+            walk.scheduled.push(!baseline);
+            if !baseline {
+                walk.visit.push(i);
+            }
+        }
         let has_body = reader.word(in bytes);
         let start = reader.word(in bytes);
         let end = reader.word(in bytes);
@@ -1916,24 +1975,22 @@ pub fn isa_text_of(
     }
     for i in 0..adt_count {
         let adt_name = u32_at(in walk.adt_name.as_slice(), i);
+        let at = i *% SPAN_WORDS;
+        let start = wrapping_u32(u64_at(in spans.as_slice(), at));
+        let end = wrapping_u32(u64_at(in spans.as_slice(), at +% 1));
         let first = u64_at(in walk.adt_field_start.as_slice(), i);
         for j in 0..u64_at(in walk.adt_field_count.as_slice(), i) {
             let ty = u32_at(in walk.field_tys.as_slice(), first +% j);
             if register_in(in ast, in walk, ty) {
-                let start = wrapping_u32(u64_at(in spans.as_slice(), i *% 2));
-                let end = wrapping_u32(u64_at(in spans.as_slice(), (i *% 2) +% 1));
                 storage_error(inout walk, start, end);
                 break;
             }
         }
         if (adt_name == walk.vec_name
             || adt_name == walk.mask_name
-            || sym_is(in ast, adt_name, in "VVec")
-            || sym_is(in ast, adt_name, in "VMask"))
-            && u64_at(in walk.adt_generic_count.as_slice(), i) == 2
+            || register_name(in ast, adt_name))
+            && u64_at(in walk.adt_generic_count.as_slice(), i) == VECTOR_SHAPE_ARGS
         {
-            let start = wrapping_u32(u64_at(in spans.as_slice(), i *% 2));
-            let end = wrapping_u32(u64_at(in spans.as_slice(), (i *% 2) +% 1));
             diag_head(inout walk, in "E1401", start, end);
             walk.r#out.push(39);
             sym_text(in ast, adt_name, inout walk.r#out);
@@ -1941,7 +1998,22 @@ pub fn isa_text_of(
         }
     }
     let owners = owners_of_bodies(in ast);
-    for i in 0..fn_count {
+    for position in 0..fn_count {
+        if chunked_fixed && position == walk.visit.len() {
+            // Validate uncalled and nondispatched kernels at their full
+            // source widths, even when dead-code elimination removes them.
+            walk.chunked_fixed = false;
+            for j in 0..fn_count {
+                if walk.scheduled.try_get(j) == Option::Some(false) {
+                    walk.visit.push(j);
+                }
+            }
+        }
+        let i = if chunked_fixed {
+            u64_at(in walk.visit.as_slice(), position)
+        } else {
+            position
+        };
         if u64_at(in bodies.as_slice(), i *% 3) == 0 {
             continue;
         }
@@ -1981,6 +2053,7 @@ pub fn isa_text_of(
         expr(inout ast, inout walk, body, in available);
         return_vector[u8](inout walk.work.bytes, sink available);
     }
+    walk.chunked_fixed = false;
     let mut next: u64 = 0;
     while next < walk.instances.len() {
         let Option::Some(instance) = walk.instances.try_get(next) else {

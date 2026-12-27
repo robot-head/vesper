@@ -8036,6 +8036,46 @@ fn scout_element_paths(
 // emit-ir and the WebAssembly back end. A method rewrite can expose
 // another vector receiver, as in v.simd_eq(w).and(mask).
 pub fn vector_lowering_module(sink source: String, sink a: Ast) -> Option[(String, Ast, bool)] {
+    lower_vector_calls(sink source, sink a, false)
+}
+
+// The executable loader supplies foreign types and elaborates conformances
+// outside the merged source tree. When the general checker needs that
+// environment, retain the vector instantiations and concrete receiver
+// calls for the ISA walk. The builder still checks the original graph.
+fn vector_package_module(in source: Str, in a: Ast, in why: Slice[u8]) -> Option[InjectedModule] {
+    if !why.eq(in REASON_UNRESOLVED_TYPES.as_bytes()) && !why.eq(in REASON_FRONTEND.as_bytes()) {
+        return Option::None;
+    }
+    let module = if a.type_aliases.is_empty() {
+        ast_clone_in_heap(in a)
+    } else {
+        match expand_type_aliases(in a) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    };
+    let mut input = String::new();
+    input.push_str(in source);
+    let (text, module, _) = lower_vector_calls(sink input, sink module, true)?;
+    Option::Some(InjectedModule {
+        text,
+        module,
+        original: ast_new(),
+        plain: true,
+        resolving: false,
+        injected: false,
+        second: false,
+        tensor: false,
+        answered: Option::None,
+    })
+}
+
+fn lower_vector_calls(
+    sink source: String,
+    sink a: Ast,
+    plain: bool,
+) -> Option[(String, Ast, bool)] {
     let (text, parsed, specialized) = match specialize_profiles(in a, source.len(), NO_BUILTINS) {
         ProfileStage::ProfileNone => (source, a, false),
         ProfileStage::ProfileLowered(lowered) => {
@@ -8050,7 +8090,7 @@ pub fn vector_lowering_module(sink source: String, sink a: Ast) -> Option[(Strin
         let Option::Some(rewritten) = vector_method_scout(
             in text.as_str(),
             in module,
-            false,
+            plain,
             in module,
             false,
         ) else {
@@ -9413,6 +9453,23 @@ pub fn checked_fields_deferred(in source: Str) -> DeferredFields {
     let mut d = diags_new();
     d.defer_world = true;
     let reason = checked(in source, inout d);
+    deferred_of(sink reason, sink d)
+}
+
+// A raw package build has no CLI checker to retry. Preserve diagnostics
+// found before a source-only pass asks for the build's foreign environment.
+pub fn vector_graph_fields(in source: Str, in a: Ast) -> DeferredFields {
+    let mut d = diags_new();
+    d.defer_world = true;
+    let reason = checked_package(in source, in a, inout d);
+    if !reason.is_empty() && !is_clean_decline(in reason.as_slice()) {
+        if !d.rows.is_empty() {
+            return DeferredFields::Complete(fields_of(sink ChunkSeq::new[u8](), in d));
+        }
+        if let Option::Some(module) = vector_package_module(in source, in a, in reason.as_slice()) {
+            return DeferredFields::CleanModule(module);
+        }
+    }
     deferred_of(sink reason, sink d)
 }
 
