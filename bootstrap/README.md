@@ -9,20 +9,21 @@ corpus objects and Path B transcript for a measured Rust compiler.
 build pins live in [MODULE.bazel](../MODULE.bazel) and [lean-toolchain](../lean-toolchain).
 
 Run `cargo +1.101.0 test --locked -p vesper-codegen-verified` on main to
-validate the records and their link. To make a fresh measurement, use the
-Rust compiler source at `rust-compiler-final` in a separate worktree. On
-Linux x86-64 with GCC, Aspect, Rust 1.101.0 and Lean 4.35.0 on the path, run
+validate the records and their link. A fresh measurement builds the Rust
+compiler at `rust-compiler-final` in a separate, clean worktree. The current
+checkout supplies the corpus, Lean reference and lock recorder. On Linux
+x86-64 with GCC, Aspect, Rust 1.101.0 and Lean 4.35.0 on the path, run
 
 ```sh
 git worktree add --detach ../vesper-seed 19b46099cfda0c8fb224b86762ede6fd60a0fa28
-cd ../vesper-seed
-OUT="$PWD/target/stage0.fresh.lock" RUSTUP_TOOLCHAIN=1.101.0 aspect bootstrap run
+VESPER_RUST_SEED_ROOT=../vesper-seed RUSTUP_TOOLCHAIN=1.101.0 aspect bootstrap run
 ```
 
 The command builds the seed twice from clean targets and compares the
-corpus results with the Lean reference. The fresh lock records the tools
-and source in that checkout. A change to the committed root requires a
-matching Stage 1 measurement and review of the full chain.
+corpus results with the Lean reference. It writes the source revision,
+tools and measurements to `../vesper-seed/target/bootstrap/stage0.fresh.lock`.
+Set `OUT` to choose a different output file. A change to the committed
+root requires a matching Stage 1 measurement and review of the full chain.
 
 ## Host compilers
 

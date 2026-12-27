@@ -306,9 +306,9 @@ fn path_b_reference_compiled_by_gcc_matches_expected_statuses() {
 }
 
 /// The two clean Stage 0 builds require the Rust compiler source, Lean and
-/// gcc. Run this test in a rust-compiler-final checkout (bootstrap/README.md).
+/// gcc. Set VESPER_RUST_SEED_ROOT to the checkout in bootstrap/README.md.
 #[test]
-#[ignore = "requires the Rust compiler at rust-compiler-final (see bootstrap/README.md)"]
+#[ignore = "requires VESPER_RUST_SEED_ROOT at rust-compiler-final (see bootstrap/README.md)"]
 fn two_seed_builds_compile_the_corpus_bit_identically() {
     let dir = temp_dir("run");
     let _cleanup = Cleanup(dir.clone());
