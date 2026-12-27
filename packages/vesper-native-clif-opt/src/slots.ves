@@ -35,10 +35,11 @@ use @vesper/clif::codes::{
     TY_I64X2,
     TY_I8,
     TY_I8X16,
+    V_ALIAS,
 };
 use self::seqloads::is_load_format;
 use super::{layout_blocks, layout_insts, params_of, type_bits};
-use super::branches::{Dom, block_insts, cfg_of, dom_of, values_of};
+use super::branches::{Dom, block_insts_into, cfg_of, dom_of, g64_at, resolve_in, values_into};
 
 // `split_join_slots` stops after this many splits.
 const MAX_SPLIT_ROUNDS: u64 = 8;
@@ -282,14 +283,18 @@ const JOIN_MIN_JUMPS: u64 = 2;
 // parameter of: two or more jumps reach it, no other branch does, and it
 // has a parameter. Every block it splits at passes this, so a function
 // with none leaves the pass nothing to do.
-fn has_join_candidate(in f: Func, in all: ChunkSeq[u32]) -> bool {
+fn has_join_candidate(in f: Func) -> bool {
     let nb = f.nblocks();
     let mut jumps = ChunkSeq::new[u64]();
     jumps.resize(nb, 0);
     let mut other = ChunkSeq::new[u8]();
     other.resize(nb, 0);
-    for q in 0..all.len() {
-        let inst = u32_at(in all, q);
+    let blocks = layout_blocks(in f);
+    for q in 0..blocks.len() {
+        let inst = f.last_inst(u32_at(in blocks, q));
+        if inst == NONE {
+            continue;
+        }
         let nd = f.ndests(inst);
         if nd == 0 {
             continue;
@@ -316,10 +321,10 @@ fn has_join_candidate(in f: Func, in all: ChunkSeq[u32]) -> bool {
 }
 
 fn split_one_join_slot(inout f: Func, inout merged: ChunkSeq[u8]) -> bool {
-    let all = layout_insts(in f);
-    if !has_join_candidate(in f, in all) {
+    if !has_join_candidate(in f) {
         return false;
     }
+    let all = layout_insts(in f);
     let nv = f.nvalues();
     let mut slot_addr = addrs_new(nv);
     for q in 0..all.len() {
@@ -353,21 +358,22 @@ fn split_one_join_slot(inout f: Func, inout merged: ChunkSeq[u8]) -> bool {
     edge_next.resize(f.ninsts(), NONE);
     let mut bad_target = ChunkSeq::new[u8]();
     bad_target.resize(nb, 0);
+    let mut vals = ChunkSeq::new[u32]();
     for q in 0..all.len() {
         let inst = u32_at(in all, q);
-        let block = f.inst(w(inst)).block;
         let row = f.inst(w(inst));
+        let block = row.block;
         if (row.eff & F_STACK_SLOT) != 0 {
             use_slot(inout used_first, inout used_many, n32(row.imm), block);
         }
-        let vals = values_of(in f, inst);
+        values_into(in f, inst, inout vals);
         for k in 0..vals.len() {
             let s = addr_slot(in slot_addr, u32_at(in vals, k));
             if s != NONE {
                 use_slot(inout used_first, inout used_many, s, block);
             }
         }
-        let jump = f.op(inst) == OP_JUMP;
+        let jump = row.op == OP_JUMP;
         for d in 0..f.ndests(inst) {
             for a in 0..f.dest_nargs(inst, d) {
                 let v = f.dest_arg(inst, d, a);
@@ -508,7 +514,7 @@ fn split_one_join_slot(inout f: Func, inout merged: ChunkSeq[u8]) -> bool {
             let mut reads = Reads { off: ChunkSeq::new[u64](), ty: ChunkSeq::new[u64]() };
             for q in 0..all.len() {
                 let inst = u32_at(in all, q);
-                let vals = values_of(in f, inst);
+                values_into(in f, inst, inout vals);
                 let mut touches = false;
                 for k in 0..vals.len() {
                     if addr_slot(in through, u32_at(in vals, k)) != NONE {
@@ -574,14 +580,16 @@ fn split_one_join_slot(inout f: Func, inout merged: ChunkSeq[u8]) -> bool {
             }
             // Each source block stores before it reads its slot (earlier
             // split slots have every read offset stored at their edges).
+            let mut body = ChunkSeq::new[u32]();
+            let mut stored = ChunkSeq::new[u64]();
             for k in 0..src_inst.len() {
                 let slot = u32_at(in src_slot, k);
                 if is_merged(in merged, slot) {
                     continue;
                 }
                 let block = f.inst(w(u32_at(in src_inst, k))).block;
-                let body = block_insts(in f, block);
-                let mut stored = ChunkSeq::new[u64]();
+                block_insts_into(in f, block, inout body);
+                stored.clear();
                 for x in 0..body.len() {
                     let b_inst = u32_at(in body, x);
                     let op = f.op(b_inst);
@@ -855,6 +863,263 @@ struct PlacementWork {
     work: ChunkSeq[u64],
 }
 
+// The values that hold a stack slot's address, and the slots a stack-slot
+// instruction lets escape.
+fn find_slot_addresses(
+    in f: Func,
+    in all: ChunkSeq[u32],
+    inout addr: Addrs,
+    inout escaped: ChunkSeq[u8],
+) {
+    let all_s = all.as_slice();
+    let insts_s = f.insts.as_slice();
+    let args_s = f.args.as_slice();
+    let vals_s = f.vals.as_slice();
+    let results_s = f.results.as_slice();
+    let mut iadd_insts = ChunkSeq::new[u32]();
+    for q in 0..all_s.len() {
+        let mut inst = NONE;
+        if let Option::Some(x) = all_s.try_get(q) {
+            inst = x;
+        }
+        let row = match insts_s.try_get(w(inst)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let op = row.op;
+        if op == OP_STACK_ADDR {
+            if row.rn != 0 {
+                if let Option::Some(res) = results_s.try_get(w(row.r0)) {
+                    addr_put(inout addr, res, n32(row.imm), row.off);
+                }
+            }
+        } else if (row.eff & F_STACK_SLOT) != 0 {
+            s8(inout escaped, row.imm, 1);
+        } else if op == OP_IADD_IMM && row.an != 0 && row.rn != 0 {
+            let mut arg = NONE;
+            if let Option::Some(a) = args_s.try_get(w(row.a0)) {
+                arg = a;
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    arg = resolve_in(in vals_s, arg);
+                }
+            }
+            let slot = addr_slot(in addr, arg);
+            if slot != NONE {
+                if let Option::Some(res) = results_s.try_get(w(row.r0)) {
+                    let off = addr_off(in addr, arg) +% row.imm;
+                    addr_put(inout addr, res, slot, off);
+                }
+            } else {
+                iadd_insts.push(inst);
+            }
+        }
+    }
+    if !iadd_insts.is_empty() && addr.n != 0 {
+        loop {
+            let before = addr.n;
+            let mut kept: u64 = 0;
+            for q in 0..iadd_insts.len() {
+                let mut inst = NONE;
+                if let Option::Some(x) = iadd_insts.try_get(q) {
+                    inst = x;
+                }
+                let row = match insts_s.try_get(w(inst)) {
+                    Option::Some(r) => r,
+                    Option::None => continue,
+                };
+                let mut arg = NONE;
+                if let Option::Some(a) = args_s.try_get(w(row.a0)) {
+                    arg = a;
+                }
+                if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                    if vd.kind == V_ALIAS && vd.a != NONE {
+                        arg = resolve_in(in vals_s, arg);
+                    }
+                }
+                let slot = addr_slot(in addr, arg);
+                if slot != NONE {
+                    if let Option::Some(res) = results_s.try_get(w(row.r0)) {
+                        let off = addr_off(in addr, arg) +% row.imm;
+                        addr_put(inout addr, res, slot, off);
+                    }
+                } else {
+                    let _ = iadd_insts.try_set(kept, inst);
+                    kept = kept +% 1;
+                }
+            }
+            iadd_insts.truncate(kept);
+            if addr.n == before || kept == 0 {
+                break;
+            }
+        }
+    }
+}
+
+// Records each load and store of a slot, and marks the slots whose address
+// any other instruction uses.
+fn find_slot_accesses(
+    in f: Func,
+    in all: ChunkSeq[u32],
+    in addr: Addrs,
+    inout escaped: ChunkSeq[u8],
+    inout acc_kind: ChunkSeq[u8],
+    inout acc_slot: ChunkSeq[u32],
+    inout acc_off: ChunkSeq[u64],
+    inout acc_ty: ChunkSeq[u64],
+    inout acc_value: ChunkSeq[u32],
+    inout acc_list: ChunkSeq[u32],
+) {
+    let all_s = all.as_slice();
+    let insts_s = f.insts.as_slice();
+    let args_s = f.args.as_slice();
+    let vals_s = f.vals.as_slice();
+    let dests_s = f.dests.as_slice();
+    let results_s = f.results.as_slice();
+    for q in 0..all_s.len() {
+        let mut inst = NONE;
+        if let Option::Some(x) = all_s.try_get(q) {
+            inst = x;
+        }
+        let row = match insts_s.try_get(w(inst)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let op = row.op;
+        if op == OP_STACK_ADDR {
+            continue;
+        }
+        if op == OP_IADD_IMM && row.an != 0 {
+            let mut arg = NONE;
+            if let Option::Some(a) = args_s.try_get(w(row.a0)) {
+                arg = a;
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    arg = resolve_in(in vals_s, arg);
+                }
+            }
+            if addr_slot(in addr, arg) != NONE {
+                continue;
+            }
+        }
+        if op == OP_LOAD {
+            let mut arg = NONE;
+            if row.an != 0 {
+                if let Option::Some(a) = args_s.try_get(w(row.a0)) {
+                    arg = a;
+                }
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    arg = resolve_in(in vals_s, arg);
+                }
+            }
+            let slot = addr_slot(in addr, arg);
+            if slot != NONE {
+                let mut ty: u64 = 0;
+                if row.rn != 0 {
+                    if let Option::Some(res) = results_s.try_get(w(row.r0)) {
+                        if let Option::Some(vd) = vals_s.try_get(w(res)) {
+                            ty = vd.ty;
+                        }
+                    }
+                }
+                s8(inout acc_kind, w(inst), ACC_LOAD);
+                s32(inout acc_slot, w(inst), slot);
+                s64(inout acc_off, w(inst), addr_off(in addr, arg) +% row.off);
+                s64(inout acc_ty, w(inst), ty);
+                acc_list.push(inst);
+            }
+            continue;
+        }
+        if op == OP_STORE {
+            let mut value = NONE;
+            let mut base = NONE;
+            if w(row.an) > STORE_ADDR_ARG {
+                if let Option::Some(v) = args_s.try_get(w(row.a0) +% STORE_VALUE_ARG) {
+                    value = v;
+                }
+                if let Option::Some(b) = args_s.try_get(w(row.a0) +% STORE_ADDR_ARG) {
+                    base = b;
+                }
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(value)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    value = resolve_in(in vals_s, value);
+                }
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(base)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    base = resolve_in(in vals_s, base);
+                }
+            }
+            let vs = addr_slot(in addr, value);
+            if vs != NONE {
+                s8(inout escaped, w(vs), 1);
+            }
+            let slot = addr_slot(in addr, base);
+            if slot != NONE {
+                let mut ty: u64 = 0;
+                if let Option::Some(vd) = vals_s.try_get(w(value)) {
+                    ty = vd.ty;
+                }
+                s8(inout acc_kind, w(inst), ACC_STORE);
+                s32(inout acc_slot, w(inst), slot);
+                s64(inout acc_off, w(inst), addr_off(in addr, base) +% row.off);
+                s64(inout acc_ty, w(inst), ty);
+                s32(inout acc_value, w(inst), value);
+                acc_list.push(inst);
+            }
+            continue;
+        }
+        let a0 = w(row.a0);
+        for k in 0..w(row.an) {
+            let mut arg = NONE;
+            if let Option::Some(a) = args_s.try_get(a0 +% k) {
+                arg = a;
+            }
+            if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    arg = resolve_in(in vals_s, arg);
+                }
+            }
+            let s = addr_slot(in addr, arg);
+            if s != NONE {
+                s8(inout escaped, w(s), 1);
+            }
+        }
+        if row.dn != 0 {
+            let d0 = w(row.d0);
+            for d in 0..w(row.dn) {
+                let dst = match dests_s.try_get(d0 +% d) {
+                    Option::Some(x) => x,
+                    Option::None => continue,
+                };
+                let da0 = w(dst.a0);
+                for a in 0..w(dst.an) {
+                    let mut arg = NONE;
+                    if let Option::Some(x) = args_s.try_get(da0 +% a) {
+                        arg = x;
+                    }
+                    if arg != NONE {
+                        if let Option::Some(vd) = vals_s.try_get(w(arg)) {
+                            if vd.kind == V_ALIAS && vd.a != NONE {
+                                arg = resolve_in(in vals_s, arg);
+                            }
+                        }
+                        let s = addr_slot(in addr, arg);
+                        if s != NONE {
+                            s8(inout escaped, w(s), 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn promote_slots(inout f: Func) {
     let ns = f.nslots();
     if ns == 0 {
@@ -862,104 +1127,47 @@ pub fn promote_slots(inout f: Func) {
     }
     let all = layout_insts(in f);
     let mut addr = addrs_new(f.nvalues());
-    let mut escaped = ChunkSeq::new[u8]();
+    let mut escaped = ChunkSeq::with_capacity[u8](ns);
     escaped.resize(ns, 0);
-    loop {
-        let before = addr.n;
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
-            let op = f.op(inst);
-            let row = f.inst(w(inst));
-            if op == OP_STACK_ADDR {
-                addr_put(inout addr, f.result(inst, 0), n32(row.imm), row.off);
-            } else if (row.eff & F_STACK_SLOT) != 0 {
-                s8(inout escaped, row.imm, 1);
-            } else if op == OP_IADD_IMM {
-                let arg = f.resolve(f.arg(inst, 0));
-                let slot = addr_slot(in addr, arg);
-                if slot != NONE {
-                    let off = addr_off(in addr, arg) +% row.imm;
-                    addr_put(inout addr, f.result(inst, 0), slot, off);
-                }
-            }
-        }
-        if addr.n == before {
-            break;
-        }
-    }
+    find_slot_addresses(in f, in all, inout addr, inout escaped);
     if addr.n == 0 {
         return;
     }
     let ni = f.ninsts();
-    let mut acc_kind = ChunkSeq::new[u8]();
+    let mut acc_kind = ChunkSeq::with_capacity[u8](ni);
     acc_kind.resize(ni, ACC_NONE);
-    let mut acc_slot = ChunkSeq::new[u32]();
+    let mut acc_slot = ChunkSeq::with_capacity[u32](ni);
     acc_slot.resize(ni, NONE);
-    let mut acc_cell = ChunkSeq::new[u32]();
+    let mut acc_cell = ChunkSeq::with_capacity[u32](ni);
     acc_cell.resize(ni, NONE);
-    let mut acc_value = ChunkSeq::new[u32]();
+    let mut acc_value = ChunkSeq::with_capacity[u32](ni);
     acc_value.resize(ni, NONE);
+    let mut cells_first = ChunkSeq::with_capacity[u32](ns);
+    cells_first.resize(ns, NONE);
     let mut cells = Cells {
-        first: ChunkSeq::new[u32](),
+        first: cells_first,
         next: ChunkSeq::new[u32](),
         off: ChunkSeq::new[u64](),
         ty: ChunkSeq::new[u64](),
         id: ChunkSeq::new[u32](),
     };
-    cells.first.resize(ns, NONE);
     let mut acc_list = ChunkSeq::new[u32]();
-    let mut acc_off = ChunkSeq::new[u64]();
+    let mut acc_off = ChunkSeq::with_capacity[u64](ni);
     acc_off.resize(ni, 0);
-    let mut acc_ty = ChunkSeq::new[u64]();
+    let mut acc_ty = ChunkSeq::with_capacity[u64](ni);
     acc_ty.resize(ni, 0);
-    for q in 0..all.len() {
-        let inst = u32_at(in all, q);
-        let op = f.op(inst);
-        let row = f.inst(w(inst));
-        if op == OP_STACK_ADDR {
-            continue;
-        }
-        if op == OP_IADD_IMM && addr_slot(in addr, f.resolve(f.arg(inst, 0))) != NONE {
-            continue;
-        }
-        if op == OP_LOAD {
-            let arg = f.resolve(f.arg(inst, 0));
-            let slot = addr_slot(in addr, arg);
-            if slot != NONE {
-                s8(inout acc_kind, w(inst), ACC_LOAD);
-                s32(inout acc_slot, w(inst), slot);
-                s64(inout acc_off, w(inst), addr_off(in addr, arg) +% row.off);
-                s64(inout acc_ty, w(inst), f.value_type(f.result(inst, 0)));
-                acc_list.push(inst);
-            }
-            continue;
-        }
-        if op == OP_STORE {
-            let value = f.resolve(f.arg(inst, STORE_VALUE_ARG));
-            let base = f.resolve(f.arg(inst, STORE_ADDR_ARG));
-            let vs = addr_slot(in addr, value);
-            if vs != NONE {
-                s8(inout escaped, w(vs), 1);
-            }
-            let slot = addr_slot(in addr, base);
-            if slot != NONE {
-                s8(inout acc_kind, w(inst), ACC_STORE);
-                s32(inout acc_slot, w(inst), slot);
-                s64(inout acc_off, w(inst), addr_off(in addr, base) +% row.off);
-                s64(inout acc_ty, w(inst), f.value_type(value));
-                s32(inout acc_value, w(inst), value);
-                acc_list.push(inst);
-            }
-            continue;
-        }
-        let vals = values_of(in f, inst);
-        for k in 0..vals.len() {
-            let s = addr_slot(in addr, u32_at(in vals, k));
-            if s != NONE {
-                s8(inout escaped, w(s), 1);
-            }
-        }
-    }
+    find_slot_accesses(
+        in f,
+        in all,
+        in addr,
+        inout escaped,
+        inout acc_kind,
+        inout acc_slot,
+        inout acc_off,
+        inout acc_ty,
+        inout acc_value,
+        inout acc_list,
+    );
     // Cells: one type per offset, no overlap, inside the slot.
     for k in 0..acc_list.len() {
         let inst = u32_at(in acc_list, k);
@@ -1036,8 +1244,9 @@ pub fn promote_slots(inout f: Func) {
     defs.resize(nbl *% words, 0);
     let mut upward = ChunkSeq::new[u64]();
     upward.resize(nbl *% words, 0);
+    let mut body = ChunkSeq::new[u32]();
     for bi in 0..nbl {
-        let body = block_insts(in f, u32_at(in blocks, bi));
+        block_insts_into(in f, u32_at(in blocks, bi), inout body);
         for k in 0..body.len() {
             let inst = u32_at(in body, k);
             let c = access_cell(in acc_kind, in acc_cell, in cells, inst);
@@ -1090,8 +1299,8 @@ pub fn promote_slots(inout f: Func) {
     let mut frontier = lists_new(nbl);
     for bi in 0..nbl {
         let block = u32_at(in blocks, bi);
-        let lo = cfg.at.try_get(w(block)).unwrap_or(0);
-        let hi = cfg.at.try_get(inc(w(block))).unwrap_or(0);
+        let lo = g64_at(in cfg.at.as_slice(), w(block), 0);
+        let hi = g64_at(in cfg.at.as_slice(), inc(w(block)), 0);
         if (hi -% lo) < 2 {
             continue;
         }
@@ -1146,27 +1355,29 @@ pub fn promote_slots(inout f: Func) {
     };
 
     for c in 0..n {
-        let storing = list_of(in def_blocks, c);
-        if storing.is_empty() {
+        let mut de = g32(in def_blocks.first.as_slice(), c);
+        if de == NONE {
             continue;
         }
         // The blocks whose flags this cell set, to clear them after.
         placement.touched.clear();
         placement.work.clear();
-        for k in 0..storing.len() {
-            let b = g64(in def_blocks.val.as_slice(), w(u32_at(in storing, k)));
+        while de != NONE {
+            let b = g64(in def_blocks.val.as_slice(), w(de));
             placement.work.push(b);
             placement.touched.push(b);
             s8(inout queued, b, 1);
+            de = g32(in def_blocks.next.as_slice(), w(de));
         }
         loop {
             let b = match placement.work.pop() {
                 Option::Some(x) => x,
                 Option::None => break,
             };
-            let fr = list_of(in frontier, b);
-            for k in 0..fr.len() {
-                let fb = g64(in frontier.val.as_slice(), w(u32_at(in fr, k)));
+            let mut fe = g32(in frontier.first.as_slice(), b);
+            while fe != NONE {
+                let fb = g64(in frontier.val.as_slice(), w(fe));
+                fe = g32(in frontier.next.as_slice(), w(fe));
                 if g8(in placed.as_slice(), fb) != 0 || !has_bit(in live_in, words, fb, c) {
                     continue;
                 }
@@ -1188,12 +1399,13 @@ pub fn promote_slots(inout f: Func) {
     let mut phi_param = ChunkSeq::new[u32]();
     phi_param.resize(phis.val.len(), NONE);
     for bi in 0..nbl {
-        let es = list_of(in phis, bi);
-        for k in 0..es.len() {
-            let e = w(u32_at(in es, k));
+        let mut pe = g32(in phis.first.as_slice(), bi);
+        while pe != NONE {
+            let e = w(pe);
             let c = g64(in phis.val.as_slice(), e);
             let p = f.append_param(u32_at(in blocks, bi), u64_at(in cell_types, c));
             s32(inout phi_param, e, p);
+            pe = g32(in phis.next.as_slice(), e);
         }
     }
     // Initial values: zero, defined at the top of the entry block.
@@ -1227,6 +1439,7 @@ pub fn promote_slots(inout f: Func) {
     }
     let mut undo_c = placement.touched;
     undo_c.clear();
+    let mut ch = ChunkSeq::new[u32]();
     let mut rename = RenameWork {
         undo_v: ChunkSeq::with_capacity[u32](n),
         stack: ChunkSeq::with_capacity[Step](nbl),
@@ -1258,15 +1471,16 @@ pub fn promote_slots(inout f: Func) {
         let bi = step.bi;
         let block = u32_at(in blocks, bi);
         let mark = undo_c.len();
-        let es = list_of(in phis, bi);
-        for k in 0..es.len() {
-            let e = w(u32_at(in es, k));
+        let mut pe = g32(in phis.first.as_slice(), bi);
+        while pe != NONE {
+            let e = w(pe);
             let c = g64(in phis.val.as_slice(), e);
             undo_c.push(c);
             rename.undo_v.push(u32_at(in current, c));
             s32(inout current, c, g32(in phi_param.as_slice(), e));
+            pe = g32(in phis.next.as_slice(), e);
         }
-        let body = block_insts(in f, block);
+        block_insts_into(in f, block, inout body);
         for k in 0..body.len() {
             let inst = u32_at(in body, k);
             let cell = access_cell(in acc_kind, in acc_cell, in cells, inst);
@@ -1291,16 +1505,22 @@ pub fn promote_slots(inout f: Func) {
                     if ti == NONE_INDEX {
                         continue;
                     }
-                    let ts = list_of(in phis, ti);
-                    for x in 0..ts.len() {
-                        let c = g64(in phis.val.as_slice(), w(u32_at(in ts, x)));
+                    let mut te = g32(in phis.first.as_slice(), ti);
+                    while te != NONE {
+                        let c = g64(in phis.val.as_slice(), w(te));
                         f.append_dest_arg(inst, d, u32_at(in current, c));
+                        te = g32(in phis.next.as_slice(), w(te));
                     }
                 }
             }
         }
         rename.stack.push(Step { enter: false, bi, mark });
-        let ch = list_of(in kids, bi);
+        ch.clear();
+        let mut ke = g32(in kids.first.as_slice(), bi);
+        while ke != NONE {
+            ch.push(ke);
+            ke = g32(in kids.next.as_slice(), w(ke));
+        }
         let mut k = ch.len();
         loop {
             if k == 0 {

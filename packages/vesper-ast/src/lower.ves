@@ -339,7 +339,7 @@ use self::{
     WHERE_PREDICATE_NAME,
     WhereNode,
     ast_clone_in_heap,
-    ast_with_name_capacity,
+    ast_with_parse_capacity,
     expr_at,
     list_at,
     list_len,
@@ -404,6 +404,8 @@ use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::refined_values::packed_alias;
 use self::region_calls::specialize_regions;
 use self::text::{decode_string, float_literal};
+use self::wire_consts::WIRE_CONST;
+use self::wire_views::{WIRE_VIEW_CHECKED_METHOD, WIRE_VIEW_METHOD};
 
 // Symbols the lowering writes itself.
 pub copy struct Syms {
@@ -635,6 +637,8 @@ fn tend(in l: L, i: u64) -> u64 {
     token_end(in l.p.t, i)
 }
 
+const SYM_WORD_SHIFT: u32 = 24;
+
 // `Parser::index`.
 fn idx(in l: L, n: u64) -> u64 {
     token_index(in l.p, l.pos, n)
@@ -645,16 +649,76 @@ pub fn kind(in l: L) -> u8 {
 }
 
 fn nth(in l: L, n: u64) -> u8 {
-    tk(in l, idx(in l, n))
+    let mut r: u32 = 0;
+    if let Option::Some(v) = l.p.rank.try_get(l.pos) {
+        r = v;
+    }
+    let j = widen_u64(r) +% n;
+    let i = if j < l.p.sig.len() {
+        let mut s: u32 = 0;
+        if let Option::Some(v) = l.p.sig.try_get(j) {
+            s = v;
+        }
+        widen_u64(s)
+    } else {
+        l.p.ntok -% 1
+    };
+    let mut k = k_eof();
+    if let Option::Some(v) = l.p.t.kind.try_get(i) {
+        k = v;
+    }
+    k
 }
 
 fn at(in l: L, k: u8) -> bool {
-    kind(in l) == k
+    let mut r: u32 = 0;
+    if let Option::Some(v) = l.p.rank.try_get(l.pos) {
+        r = v;
+    }
+    let j = widen_u64(r);
+    let i = if j < l.p.sig.len() {
+        let mut s: u32 = 0;
+        if let Option::Some(v) = l.p.sig.try_get(j) {
+            s = v;
+        }
+        widen_u64(s)
+    } else {
+        l.p.ntok -% 1
+    };
+    let mut cur = k_eof();
+    if let Option::Some(v) = l.p.t.kind.try_get(i) {
+        cur = v;
+    }
+    cur == k
 }
 
 fn at_word(in l: L, n: u64, word: u8) -> bool {
-    let i = idx(in l, n);
-    tk(in l, i) == k_lower() && tword(in l, i) == word
+    let mut r: u32 = 0;
+    if let Option::Some(v) = l.p.rank.try_get(l.pos) {
+        r = v;
+    }
+    let j = widen_u64(r) +% n;
+    let i = if j < l.p.sig.len() {
+        let mut s: u32 = 0;
+        if let Option::Some(v) = l.p.sig.try_get(j) {
+            s = v;
+        }
+        widen_u64(s)
+    } else {
+        l.p.ntok -% 1
+    };
+    let mut cur = k_eof();
+    if let Option::Some(v) = l.p.t.kind.try_get(i) {
+        cur = v;
+    }
+    if cur != k_lower() {
+        return false;
+    }
+    let mut sym_word: u32 = 0;
+    if let Option::Some(v) = l.p.t.sym.try_get(i) {
+        sym_word = v;
+    }
+    wrapping_u8(sym_word >> SYM_WORD_SHIFT) == word
 }
 
 pub fn cur_start(in l: L) -> u64 {
@@ -698,12 +762,39 @@ pub fn bump(inout l: L) -> u64 {
 }
 
 pub fn eat(inout l: L, k: u8) -> bool {
-    if at(in l, k) {
-        bump(inout l);
-        true
-    } else {
-        false
+    let mut r: u32 = 0;
+    if let Option::Some(v) = l.p.rank.try_get(l.pos) {
+        r = v;
     }
+    let j = widen_u64(r);
+    let i = if j < l.p.sig.len() {
+        let mut s: u32 = 0;
+        if let Option::Some(v) = l.p.sig.try_get(j) {
+            s = v;
+        }
+        widen_u64(s)
+    } else {
+        l.p.ntok -% 1
+    };
+    let mut cur = k_eof();
+    if let Option::Some(v) = l.p.t.kind.try_get(i) {
+        cur = v;
+    }
+    if cur != k {
+        return false;
+    }
+    if cur != k_eof() {
+        sync(inout l, i);
+        l.pos = inc(i);
+        if let Option::Some(v) = l.p.t.start.try_get(inc(i)) {
+            l.last = widen_u64(v);
+        } else if let Option::Some(v) = l.p.t.start.try_get(i) {
+            l.last = widen_u64(v);
+        } else {
+            l.last = 0;
+        }
+    }
+    true
 }
 
 // `Parser::expect`: its diagnostic is the front end's.
@@ -1006,7 +1097,7 @@ fn inline_capture_type(inout l: L, index: u64, binding: ValueBinding) -> u32 {
     }
 }
 
-const STRUCT_FIELD_PAIR_WORDS: u64 = 2;
+pub const STRUCT_FIELD_PAIR_WORDS: u64 = 2;
 
 fn unwrap_receiver_marker(in l: L, id: u32) -> u32 {
     let node = ex(in l, id);
@@ -1515,6 +1606,9 @@ fn u32_value(in l: L, i: u64) -> (bool, u64) {
     (true, v)
 }
 
+// The bytes of the `b"` that opens a byte string.
+const BYTE_STRING_PREFIX: u64 = 2;
+
 // `Parser::literal`: a Lit index, or NONE.
 fn literal(inout l: L) -> u32 {
     let k = kind(in l);
@@ -1573,7 +1667,7 @@ fn literal(inout l: L) -> u32 {
         lit(inout l, 3, false, 0)
     } else if k == k_byte_string() {
         let i = bump(inout l);
-        let mut at = tstart(in l, i) +% 2;
+        let mut at = tstart(in l, i) +% BYTE_STRING_PREFIX;
         let end = tend(in l, i) -% 1;
         l.buf.clear();
         loop {
@@ -2149,7 +2243,7 @@ fn generic_params(inout l: L, regions: bool, keep_regions: bool) -> u32 {
     list_from(inout l, m)
 }
 
-fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
+fn fields(inout l: L, cli: bool, owner: u32, generics: u32, wire: bool) -> u32 {
     let m = mark(in l);
     expect(inout l, k_l_brace());
     loop {
@@ -2166,9 +2260,17 @@ fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
                 || ((at_word(in l, 1, w_hot()) || at_word(in l, 1, w_cold()))
                     && ((nth(in l, 2) == k_lower() && nth(in l, 3) == k_colon())
                         || is_mode_kind(nth(in l, 2))))
-                || is_mode_kind(nth(in l, 1)))
+                || is_mode_kind(nth(in l, 1))
+                || (wire && const_field_ahead(in l, 1)))
         {
             bump(inout l);
+        }
+        if wire && const_field_ahead(in l, 0) {
+            const_field(inout l);
+            if !eat(inout l, k_comma()) {
+                break;
+            }
+            continue;
         }
         let ghost = ghost_type_modifier(inout l);
         let mut temperature: u8 = 0;
@@ -2214,6 +2316,79 @@ fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
     }
     expect(inout l, k_r_brace());
     list_from(inout l, m)
+}
+
+fn const_field_ahead(in l: L, offset: u64) -> bool {
+    at_word(in l, offset, w_const()) && nth(in l, inc(offset)) == k_lower()
+}
+
+// `const name: W = K` of a `wire struct` (`wire_consts.ves`).
+fn const_field(inout l: L) {
+    bump(inout l);
+    let name = lower(inout l);
+    expect(inout l, k_colon());
+    let carrier = ty(inout l);
+    expect(inout l, k_eq());
+    let value = const_field_value(inout l);
+    let m = mark(in l);
+    push(inout l, carrier);
+    if value != none() {
+        push(inout l, value);
+    }
+    let args = list_from(inout l, m);
+    let marker = l.ast.names.intern(in WIRE_CONST).id();
+    let t = mkt(inout l, TYPE_NAMED, marker, args, 0, 0);
+    let f = l.ast.fields.alloc(FieldNode { name, ty: t, modality: MODALITY_NONE, temperature: 0 });
+    push(inout l, f.raw());
+}
+
+// The type that holds the value of a const field: an integer literal, a tuple
+// of the bytes of `*b"..."`, or none for `ZeroPad::ZERO`.
+fn const_field_value(inout l: L) -> u32 {
+    if eat(inout l, k_star()) {
+        if !at(in l, k_byte_string()) {
+            return none();
+        }
+        let i = bump(inout l);
+        let mut at = tstart(in l, i) +% BYTE_STRING_PREFIX;
+        let end = tend(in l, i) -% 1;
+        let m = mark(in l);
+        loop {
+            if at >= end {
+                break;
+            }
+            match byte_string_byte(in l.p.src.as_slice(), at, end) {
+                Option::Some((byte, next)) => {
+                    let literal = lit(inout l, LIT_INT, false, widen_u64(byte));
+                    let element = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
+                    push(inout l, element);
+                    at = next;
+                },
+                Option::None => break,
+            }
+        }
+        let elements = list_from(inout l, m);
+        return mkt(inout l, TYPE_TUPLE, elements, 0, 0, 0);
+    }
+    let negative = eat(inout l, k_minus());
+    if !at(in l, k_int()) {
+        // `ZeroPad::ZERO`.
+        if at(in l, k_upper()) {
+            bump(inout l);
+            expect(inout l, k_colon_colon());
+            upper(inout l);
+        }
+        return none();
+    }
+    let i = bump(inout l);
+    let (fits, magnitude) = int_value(in l, i);
+    // A value past `u64` keeps a high word, so the range check refuses it.
+    let literal = if fits {
+        lit(inout l, LIT_INT, negative, magnitude)
+    } else {
+        lit_wide(inout l, LIT_INT, negative, 0, 1)
+    };
+    mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0)
 }
 
 fn ghost_field_ahead(in l: L, offset: u64) -> bool {
@@ -2383,6 +2558,7 @@ fn pub_item_follows(in l: L) -> bool {
         || (at_word(in l, 1, w_type()) && nth(in l, 2) == k_upper())
         || (at_word(in l, 1, w_capability()) && nth(in l, 2) == k_upper())
         || at_word(in l, 1, w_model())
+        || (at_word(in l, 1, w_wire()) && nth(in l, 2) == k_struct())
         || nth(in l, 1) == k_fn()
         || is_type_decl_kind(nth(in l, 1))
         || (is_mode_kind(nth(in l, 1)) && is_type_decl_kind(nth(in l, 2)))
@@ -2786,7 +2962,7 @@ fn declaration(inout l: L) -> u32 {
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
         let gs = adt_generics(inout l);
         own_type_bounds(inout l, name);
-        let fs = fields(inout l, cli, name, gs);
+        let fs = fields(inout l, cli, name, gs, wire);
         let v = l.ast.variants.alloc(VariantNode { name, fields: fs, named: true });
         let m = mark(in l);
         push(inout l, v.raw());
@@ -2842,7 +3018,7 @@ fn declaration(inout l: L) -> u32 {
             let vname = upper(inout l);
             let named = at(in l, k_l_brace());
             let fs = if named {
-                fields(inout l, false, none(), 0)
+                fields(inout l, false, none(), 0, false)
             } else if eat(inout l, k_l_paren()) {
                 let fm = mark(in l);
                 let mut n: u64 = 0;
@@ -7248,6 +7424,9 @@ pub fn let_stmt(
     node.raw()
 }
 
+// The name a `let ... else` gives its other path, which never completes.
+pub const LET_ELSE_NEVER: Str = "$let_else_never";
+
 fn let_else_binders(inout l: L, pat: u32) {
     let p = pat_at(in l.ast, pat);
     if p.kind == 2 {
@@ -7311,7 +7490,7 @@ fn lower_let_else(
     let never_name = l.ast.names.intern(in "Never").id();
     let never = named(inout l, never_name, 0);
     let end = espan_end(in l, failure);
-    let name = l.ast.names.intern(in "$let_else_never").id();
+    let name = l.ast.names.intern(in LET_ELSE_NEVER).id();
     let binder = mkp(inout l, 2, end, end, name, none(), none());
     let ensure_never = let_stmt(inout l, binder, never, failure, false);
     let failure_mark = mark(in l);
@@ -8378,7 +8557,43 @@ fn mk_call_or_scoped_region(
             }
         }
     }
+    if let Option::Some(receiver) = wire_view_receiver(inout l, callee, target, types, call_args) {
+        return unary_arg_call(inout l, callee, receiver, start, end);
+    }
     mk(inout l, EX_CALL, start, end, callee, types, call_args)
+}
+
+// `bytes.view_wire[H]()` is `H::view_wire(in bytes)`, and `view_wire_checked`
+// is read the same way (`wire_views.ves`):
+// writes the path over the callee and gives the receiver, the argument.
+fn wire_view_receiver(
+    inout l: L,
+    callee: u32,
+    target: ExprNode,
+    types: u32,
+    call_args: u32,
+) -> Option[u32] {
+    if target.kind != EX_FIELD
+        || list_len(in l.ast, types) != 1
+        || list_len(in l.ast, call_args) != 0
+        || !(l.ast.names.symbol_eq(symbol_from_id(target.b), in WIRE_VIEW_METHOD)
+            || l.ast.names.symbol_eq(symbol_from_id(target.b), in WIRE_VIEW_CHECKED_METHOD))
+    {
+        return Option::None;
+    }
+    let owner = type_at(in l.ast, list_at(in l.ast, types, 0));
+    if owner.kind != TYPE_NAMED || list_len(in l.ast, owner.b) != 0 {
+        return Option::None;
+    }
+    let receiver = unwrap_receiver_marker(in l, target.a);
+    // In place: an expression left unreferenced is still read.
+    let mut path = target;
+    path.kind = EX_NAME;
+    path.a = join_names(inout l, owner.a, in "::", target.b);
+    path.b = none();
+    path.c = none();
+    let _ = l.ast.exprs.set(idx_from_raw[ExprNode](callee), path);
+    Option::Some(receiver)
 }
 
 fn region(inout l: L) -> u32 {
@@ -10560,12 +10775,11 @@ pub fn lower_surface_parsed(in source: Str, sink p: P, include_tests: bool) -> L
 }
 
 fn ast_for_parse(in p: P) -> Ast {
-    let count = if p.halted || p.t.limited || p.t.rejected {
-        0
+    if p.halted || p.t.limited || p.t.rejected {
+        ast_with_parse_capacity(0, 0)
     } else {
-        p.t.sym_start.len()
-    };
-    ast_with_name_capacity(count)
+        ast_with_parse_capacity(p.t.sym_start.len(), p.sig.len())
+    }
 }
 
 fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {

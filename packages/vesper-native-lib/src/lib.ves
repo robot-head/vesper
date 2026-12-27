@@ -1,6 +1,6 @@
 use @vesper-std/sugar::guard;
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, view_tail_words};
-use @vesper/check-data::input::{Reader as IrReader, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/check-data::util::{
     heap_profile_text,
     le_word_at,
@@ -12,16 +12,17 @@ use @vesper/check-data::util::{
 };
 use @vesper/cli-progress::report_codegen;
 use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
-use @vesper/codegen-calls::data::calls_input_round_trip;
+use @vesper/codegen-calls::data::{Calls, calls_input_round_trip, read_calls};
 use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar-emit::HANDLED;
 use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
 use @vesper/codegen-scalar::box_drops::has_box_schedule;
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
-use @vesper/codegen-scalar::views::graph_views;
+use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
 use @vesper/codegen-seq-emit::runtime_args;
 use @vesper/cranelift-native::api::{
     Builder,
+    ClifFunc,
     FuncId,
     Module,
     Packets,
@@ -31,19 +32,27 @@ use @vesper/cranelift-native::api::{
     arch_aarch64,
     arch_x86_64,
     block_param,
+    builder_can_outline,
     builder_finalize,
     builder_finished_copy,
     builder_free,
+    builder_has_one_param_block,
+    builder_needs_tail_segment,
     builder_new,
+    builder_reserve_hint,
     compact_module,
     create_block,
     create_stack_slot,
     declare_var,
     def_var,
+    edit_end,
+    empty_tables,
     encode_ahead,
+    fill_tables_shapes,
     fork_scopes,
     function_ready,
     function_tables,
+    function_tables_into,
     function_words_len,
     has_fork_marks,
     ins_load,
@@ -62,6 +71,7 @@ use @vesper/cranelift-native::api::{
     new_error_text,
     object_bytes,
     outline_cold,
+    reset_tables,
     seal_all_blocks,
     set_srcloc,
     switch_to_block,
@@ -71,7 +81,7 @@ use @vesper/cranelift-native::api::{
     words_simd,
 };
 use @vesper/cranelift-native::module::Encoder;
-use @vesper/lanes::map as lanes_map;
+use @vesper/lanes::{map as lanes_map, map_with as lanes_map_with};
 use @vesper/library-ir::{
     Status as IrStatus,
     Walk,
@@ -96,9 +106,12 @@ use @vesper/native-clif-opt::{
 };
 use @vesper/native-cold-outline::outline_func;
 use @vesper/native-vectorize::vectorize_func;
-use @vesper/native-walk::native_walk_call_words_nested_bytes;
+use @vesper/native-walk::{
+    native_walk_call_words_nested_bytes,
+    native_walk_call_words_nested_parsed,
+};
 use @vesper/native-walk::frame::graph_plain;
-use @vesper/place-ir::read_program_sized;
+use @vesper/place-ir::{Program, read_program_sized};
 use self::assembly::{clear_macho_flags, define_library_routines};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
 use self::coverage::{Plan, emit_definition, start_coverage};
@@ -132,6 +145,7 @@ use self::generic::{
     graph_rows_by_name,
     instance_batch,
     instance_plans,
+    instance_plans_parsed,
     main_file,
     main_plan_index,
     main_plan_word,
@@ -417,6 +431,13 @@ fn unplanned(index: u64, in d: Declared, in plans: Plans, in calls: CallWords) -
     err
 }
 
+const HINT_MIN_PLAN_WORDS: u64 = 128;
+const HINT_WORDS_PER_BLOCK: u64 = 40;
+const HINT_BASE_BLOCKS: u64 = 8;
+const HINT_WORDS_PER_INST: u64 = 8;
+const HINT_WORDS_PER_VAL: u64 = 8;
+const ARGS_BASE_WORDS: u64 = 64;
+
 fn define_one(
     inout m: Module,
     index: u64,
@@ -453,6 +474,7 @@ fn define_one(
     let at = at64(in plans.at, index);
     let parked = (at & PARKED_PLAN) != 0;
     let at = at & ~PARKED_PLAN;
+    let plan_words = plan_word(in plans.words, in main, parked, (at -% 1));
     let sig_id = SigId { id: wrapping_u32(sig) };
     let mut b = match builder_new(in m, sig_id) {
         Option::Some(b) => b,
@@ -461,6 +483,14 @@ fn define_one(
             return err;
         }
     };
+    if stage2_heap_mark() == NO_HEAP_MARK && plan_words > HINT_MIN_PLAN_WORDS {
+        builder_reserve_hint(
+            inout b,
+            (plan_words / HINT_WORDS_PER_BLOCK) +% HINT_BASE_BLOCKS,
+            plan_words / HINT_WORDS_PER_INST,
+            plan_words / HINT_WORDS_PER_VAL,
+        );
+    }
     let entry = create_block(inout b);
     let np = append_block_params_for_function_params(inout b, entry);
     switch_to_block(inout b, entry);
@@ -476,13 +506,20 @@ fn define_one(
     // and builder are opaque component handles created before this mark.
     let mut why: u64 = 0;
 
-    let homes = plans.homes_of(index, optimize == SET);
-    let has_pointer = kind == RESULT_SRET || kind == RESULT_BUFFER;
-    let home_status = if homes.is_empty() {
-        HOMES_UNPLANNED
+    let mut home_status: u64 = HOMES_UNPLANNED;
+    let mut home_start: u64 = 0;
+    let mut home_end: u64 = 0;
+    if optimize != SET {
+        home_status = HOMES_LISTED;
     } else {
-        at64(in homes, 0)
-    };
+        let hat = at64(in plans.home_at, index);
+        if hat != NO_PLAN && (hat +% HOME_HEADER_WORDS) <= plans.homes.len() {
+            home_status = at64(in plans.homes, hat);
+            home_start = hat +% 1;
+            home_end = (hat +% HOME_HEADER_WORDS) +% at64(in plans.homes, hat +% 1);
+        }
+    }
+    let has_pointer = kind == RESULT_SRET || kind == RESULT_BUFFER;
     // A graph with no plan lists no homes. One that also builds a value
     // inside a write's destination or a placed field (`HOMES_ELSEWHERE`)
     // lists the values it builds in the result beside them: the planner
@@ -502,7 +539,13 @@ fn define_one(
     } else if kind == RESULT_WORDS {
         result = NO_POINTER | wrapping_shl_u64(words, RESULT_WORDS_SHIFT);
     }
-    let mut args: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let est_args = plan_words
+        +% call_count(nc)
+        +% runtime.len()
+        +% (home_end -% home_start)
+        +% (widen_u64(np) *% 2)
+        +% ARGS_BASE_WORDS;
+    let mut args: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](est_args);
     args.push(optimize);
     args.push(status);
     args.push(locations);
@@ -516,7 +559,10 @@ fn define_one(
     for k in first..np {
         let v = block_param(inout b, entry, k);
         let at = (loads_from +% (widen_u64(k -% first)));
-        let word = d.loads.try_get(at).unwrap_or(PARAM_VALUE);
+        let mut word = PARAM_VALUE;
+        if let Option::Some(w_val) = d.loads.try_get(at) {
+            word = w_val;
+        }
         let loaded = word != PARAM_VALUE && at < source_end(in d, index);
         if loaded {
             let value = ins_load(inout b, param_load_ty(word), PLAIN_LOAD, v, 0);
@@ -550,8 +596,11 @@ fn define_one(
                 c
             } else {
                 let callee = c & CALLEE_INDEX_MASK;
-                d.projections.try_get(callee).unwrap_or(at64(in d.ids, callee))
-                    | (c & ~CALLEE_INDEX_MASK)
+                let mut target = at64(in d.ids, callee);
+                if let Option::Some(proj) = d.projections.try_get(callee) {
+                    target = proj;
+                }
+                target | (c & ~CALLEE_INDEX_MASK)
             }
         );
     }
@@ -559,8 +608,8 @@ fn define_one(
     // With no result pointer (a small enum returned as words) the
     // walk builds a value homed in the result in fresh storage, as if it
     // had no home, and lists none.
-    if listed && has_pointer {
-        args.extend(in homes[1..homes.len()]);
+    if listed && has_pointer && home_end > home_start {
+        args.extend(in plans.homes[home_start..home_end]);
     } else {
         args.push(0);
     }
@@ -601,9 +650,8 @@ fn define_one(
         in main,
         parked,
         at,
-        (at +% (plan_word(in plans.words, in main, parked, at -% 1))),
+        (at +% plan_words),
     );
-    let plan_words = plan_word(in plans.words, in main, parked, (at -% 1));
     let answer = emit_body_words_why(sink args, inout b, inout m, inout why);
 
     if answer != HANDLED {
@@ -949,7 +997,33 @@ fn remove_pass_through_params(inout b: Builder) -> bool {
 // instruction shapes must describe the function as it is), then
 // `native_vectorize::run` on a target with SIMD. Empty on success, else
 // the error.
-fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 {
+fn is_empty_script(in edits: ChunkSeq[u64]) -> bool {
+    edits.len() == 1 && at64(in edits, 0) == edit_end()
+}
+
+fn is_empty_vec_script(in answer: ChunkSeq[u64]) -> bool {
+    answer.len() == 2 && at64(in answer, 0) == 0 && at64(in answer, 1) == edit_end()
+}
+
+fn optimize_and_outline(
+    inout b: Builder,
+    arch: u32,
+    outlined: bool,
+    in loops: Atomic[u64],
+) -> (u64, Option[ChunkSeq[u64]]) {
+    let mut reusable = empty_tables();
+    optimize_and_outline_with(inout b, arch, outlined, in loops, inout reusable)
+}
+
+fn optimize_and_outline_with(
+    inout b: Builder,
+    arch: u32,
+    outlined: bool,
+    in loops: Atomic[u64],
+    inout reusable: ClifFunc,
+) -> (u64, Option[ChunkSeq[u64]]) {
+    let native = stage2_heap_mark() == NO_HEAP_MARK;
+    let mut valid = false;
     let steps = object_pass_steps();
     let mut k: u64 = 0;
     loop {
@@ -963,7 +1037,7 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
             }
             let step = at64(in steps, k);
             if !is_ported(step) {
-                return OPTIMIZE_STEP_NOT_PORTED;
+                return (OPTIMIZE_STEP_NOT_PORTED, Option::None);
             }
             if step == STEP_MERGE_TAILS && k > segment_start {
                 break;
@@ -976,48 +1050,142 @@ fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 
         } else {
             0
         };
-        // The function's words and the pass tables are garbage once the
-        // script is applied (as in `define_deferred`).
-
         let pass_from = stage2_heap_mark();
-        if !function_ready(inout b) {
-            return OPTIMIZE_PASS_FAILED;
-        }
-        let mut tables = function_tables(in b, flags, NO_POINTER_TYPE);
-        if !function_ready(inout b) {
-            return OPTIMIZE_PASS_FAILED;
-        }
-        let edits = run_steps_on(inout tables, in steps[segment_start..k], pass_from);
-        let script = keep_pass_edits(sink edits, pass_from);
-        let applied = apply_edits(inout b, in script.as_slice());
-
-        if !applied {
-            return OPTIMIZE_PASS_FAILED;
+        if native {
+            if flags == words_shapes() && !builder_needs_tail_segment(in b) {
+                continue;
+            }
+            if valid {
+                if flags == words_shapes() {
+                    fill_tables_shapes(in b, inout reusable);
+                }
+                reset_tables(inout reusable, false, NO_POINTER_TYPE);
+            } else {
+                if !function_ready(inout b) {
+                    return (OPTIMIZE_PASS_FAILED, Option::None);
+                }
+                function_tables_into(in b, flags, NO_POINTER_TYPE, inout reusable);
+                if !function_ready(inout b) {
+                    return (OPTIMIZE_PASS_FAILED, Option::None);
+                }
+            }
+            let edits = run_steps_on(inout reusable, in steps[segment_start..k], pass_from);
+            if is_empty_script(in edits) {
+                valid = true;
+            } else {
+                let applied = apply_edits(inout b, in edits.as_slice());
+                if !applied {
+                    return (OPTIMIZE_PASS_FAILED, Option::None);
+                }
+                valid = false;
+            }
+        } else {
+            if !function_ready(inout b) {
+                return (OPTIMIZE_PASS_FAILED, Option::None);
+            }
+            let mut tables = function_tables(in b, flags, NO_POINTER_TYPE);
+            if !function_ready(inout b) {
+                return (OPTIMIZE_PASS_FAILED, Option::None);
+            }
+            let edits = run_steps_on(inout tables, in steps[segment_start..k], pass_from);
+            let script = keep_pass_edits(sink edits, pass_from);
+            let applied = apply_edits(inout b, in script.as_slice());
+            if !applied {
+                return (OPTIMIZE_PASS_FAILED, Option::None);
+            }
         }
     }
     if arch == arch_x86_64() || arch == arch_aarch64() {
         let pass_from = stage2_heap_mark();
-        if !function_ready(inout b) {
-            return OPTIMIZE_PASS_FAILED;
+        if native {
+            if builder_has_one_param_block(in b) {
+                if valid {
+                    reset_tables(inout reusable, true, NO_POINTER_TYPE);
+                } else {
+                    if !function_ready(inout b) {
+                        return (OPTIMIZE_PASS_FAILED, Option::None);
+                    }
+                    function_tables_into(in b, words_simd(), NO_POINTER_TYPE, inout reusable);
+                    if !function_ready(inout b) {
+                        return (OPTIMIZE_PASS_FAILED, Option::None);
+                    }
+                }
+                let answer = vectorize_func(inout reusable);
+                if is_empty_vec_script(in answer) {
+                    valid = true;
+                } else {
+                    let end = answer.len();
+                    let start = if end == 0 { 0 } else { 1 };
+                    let mut vectorized: u64 = 0;
+                    if let Option::Some(v) = answer.try_get(0) {
+                        vectorized = v;
+                    }
+                    let applied = apply_edits(inout b, in answer[start..end]);
+                    if !applied {
+                        return (OPTIMIZE_PASS_FAILED, Option::None);
+                    }
+                    loops.fetch_add(vectorized, MemoryOrder::Relaxed);
+                    valid = false;
+                }
+            }
+        } else {
+            if !function_ready(inout b) {
+                return (OPTIMIZE_PASS_FAILED, Option::None);
+            }
+            let mut tables = function_tables(in b, words_simd(), NO_POINTER_TYPE);
+            if !function_ready(inout b) {
+                return (OPTIMIZE_PASS_FAILED, Option::None);
+            }
+            let edits = vectorize_func(inout tables);
+            let answer = keep_pass_edits(sink edits, pass_from);
+            let end = answer.len();
+            let start = if end == 0 { 0 } else { 1 };
+            let mut vectorized: u64 = 0;
+            if let Option::Some(v) = answer.try_get(0) {
+                vectorized = v;
+            }
+            let applied = apply_edits(inout b, in answer[start..end]);
+            if !applied {
+                return (OPTIMIZE_PASS_FAILED, Option::None);
+            }
+            loops.fetch_add(vectorized, MemoryOrder::Relaxed);
         }
-        let mut tables = function_tables(in b, words_simd(), NO_POINTER_TYPE);
-        if !function_ready(inout b) {
-            return OPTIMIZE_PASS_FAILED;
-        }
-        let edits = vectorize_func(inout tables);
-        let answer = keep_pass_edits(sink edits, pass_from);
-        // The answer is the number of loops vectorized, then the script.
-        let end = answer.len();
-        let start = if end == 0 { 0 } else { 1 };
-        let vectorized = answer.try_get(0).unwrap_or(0);
-        let applied = apply_edits(inout b, in answer[start..end]);
-
-        if !applied {
-            return OPTIMIZE_PASS_FAILED;
-        }
-        loops.fetch_add(vectorized, MemoryOrder::Relaxed);
     }
-    OPTIMIZED
+    let mut cold: Option[ChunkSeq[u64]] = Option::None;
+    if outlined {
+        // The outliner's tables are garbage once its script is made.
+        let pass_from = stage2_heap_mark();
+        if native {
+            if !builder_can_outline(in b) {
+                let mut done = ChunkSeq::with_capacity[u64](1);
+                done.push(edit_end());
+                cold = Option::Some(done);
+            } else {
+                if valid {
+                    reset_tables(inout reusable, false, ty_i64().code);
+                } else {
+                    if !function_ready(inout b) {
+                        return (OPTIMIZE_PASS_FAILED, Option::None);
+                    }
+                    function_tables_into(in b, 0, ty_i64().code, inout reusable);
+                }
+                cold = Option::Some(outline_func(inout reusable));
+            }
+        } else {
+            if !function_ready(inout b) {
+                return (OPTIMIZE_PASS_FAILED, Option::None);
+            }
+            let mut tables = function_tables(in b, 0, ty_i64().code);
+            let edits = outline_func(inout tables);
+            cold = Option::Some(keep_pass_edits(sink edits, pass_from));
+        }
+    }
+    (OPTIMIZED, cold)
+}
+
+fn optimize_function(inout b: Builder, arch: u32, in loops: Atomic[u64]) -> u64 {
+    let (code, _cold) = optimize_and_outline(inout b, arch, false, in loops);
+    code
 }
 
 // The builders of finished optimized definitions wait in a batch of this
@@ -1098,13 +1266,16 @@ fn keep_pass_edits(sink edits: ChunkSeq[u64], from: u64) -> ChunkSeq[u64] {
 
 // The declaration pass reads the entire program. Its replayable rows
 // and the module's own symbol/signature tables must move together before
-// releasing that read. NO_HEAP_MARK requests a deep copy without a reset.
-fn keep_declarations(in m: Module, in d: Declared, from: u64) -> (Module, Declared) {
+// releasing that read. NO_HEAP_MARK returns the owned values directly.
+fn keep_declarations(sink m: Module, sink d: Declared, from: u64) -> (Module, Declared) {
+    if from == NO_HEAP_MARK {
+        return (m, d);
+    }
     let top = stage2_heap_mark();
     let high = compact_module(in m, NO_HEAP_MARK);
     let rows = copy_declared(in d);
     let size = (stage2_heap_mark() -% top);
-    if from == NO_HEAP_MARK || top < from || size > ((top -% from)) {
+    if top < from || size > ((top -% from)) {
         return (high, rows);
     }
     stage2_heap_reset(from);
@@ -1191,43 +1362,46 @@ struct Optimized {
     cold: Option[ChunkSeq[u64]],
 }
 
-fn optimize_job(in jobs: OptimizeJobs, i: u64) -> Optimized {
+// `reusable` holds one lane's pass tables from each definition to the next.
+fn optimize_job(in jobs: OptimizeJobs, inout reusable: ClifFunc, i: u64) -> Optimized {
     let copy = match jobs.builders.try_get(i) {
         Option::Some(b) => builder_finished_copy(in b),
         Option::None => Option::None,
     };
+    let mut outlined = false;
+    if let Option::Some(v) = jobs.outlined.try_get(i) {
+        outlined = v;
+    }
     match copy {
-        Option::Some(own) =>
-            optimized(sink own, jobs.arch, jobs.outlined.try_get(i).unwrap_or(false)),
+        Option::Some(own) => optimized_with(sink own, jobs.arch, outlined, inout reusable),
         Option::None => refused_passes(OPTIMIZE_PASS_FAILED, 0),
     }
 }
 
 fn optimize_jobs(in jobs: OptimizeJobs, count: u64) -> ChunkSeq[Optimized] {
-    lanes_map[OptimizeJobs, Optimized](in jobs, count, optimize_job)
+    lanes_map_with[OptimizeJobs, ClifFunc, Optimized](in jobs, count, empty_tables, optimize_job)
 }
 
 fn refused_passes(code: u64, loops: u64) -> Optimized {
     Optimized { code, loops, builder: Option::None, cold: Option::None }
 }
 
-fn optimized(sink b: Builder, arch: u32, outlined: bool) -> Optimized {
+fn optimized_with(
+    sink b: Builder,
+    arch: u32,
+    outlined: bool,
+    inout reusable: ClifFunc,
+) -> Optimized {
     let mut own = b;
     let vectorized: Atomic[u64] = Atomic::new(0);
-    let mut code = optimize_function(inout own, arch, in vectorized);
+    let (code, cold) = optimize_and_outline_with(
+        inout own,
+        arch,
+        outlined,
+        in vectorized,
+        inout reusable,
+    );
     let loops = vectorized.load(MemoryOrder::SeqCst);
-    let mut cold: Option[ChunkSeq[u64]] = Option::None;
-    if code == OPTIMIZED && outlined {
-        // The outliner's tables are garbage once its script is made.
-        let pass_from = stage2_heap_mark();
-        if function_ready(inout own) {
-            let mut tables = function_tables(in own, 0, ty_i64().code);
-            let edits = outline_func(inout tables);
-            cold = Option::Some(keep_pass_edits(sink edits, pass_from));
-        } else {
-            code = OPTIMIZE_PASS_FAILED;
-        }
-    }
     if code != OPTIMIZED {
         builder_free(sink own);
         return refused_passes(code, loops);
@@ -1474,10 +1648,7 @@ fn first_caller(in calls: CallWords, index: u64) -> u64 {
     NO_PLAN
 }
 
-// @vesper/native-walk's call words of the walk's program, each instance's
-// handlers' nested calls after its own (`nested`, `Plans::nested`).
-fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallWords {
-    let words = native_walk_call_words_nested_bytes(in walk, in nested);
+fn call_words_from_raw(sink words: ChunkSeq[u64], count: u64) -> CallWords {
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     at.resize(count, NO_PLAN);
     let n = at64(in words, 0);
@@ -1497,6 +1668,24 @@ fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallW
     CallWords { words, at }
 }
 
+// @vesper/native-walk's call words of the walk's program, each instance's
+// handlers' nested calls after its own (`nested`, `Plans::nested`).
+fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallWords {
+    let words = native_walk_call_words_nested_bytes(in walk, in nested);
+    call_words_from_raw(sink words, count)
+}
+
+fn call_words_of_parsed(
+    inout c.{names, tmap, types, world}: Ctx,
+    in p: Program,
+    in calls: Calls,
+    in nested: Slice[u64],
+    count: u64,
+) -> CallWords {
+    let words = native_walk_call_words_nested_parsed(inout c, in p, in calls, in nested);
+    call_words_from_raw(sink words, count)
+}
+
 // The body plans of the walk's `program`, with the foreign-call facts
 // `foreign` (empty for none).
 copy struct PlanOffsets {
@@ -1504,42 +1693,15 @@ copy struct PlanOffsets {
     home: u64,
 }
 
-fn plans_of(
+fn plans_from_prepared(
+    inout c: Ctx,
+    in p: Program,
+    sink prepared: InstancePlans,
     in program: Slice[u8],
     in foreign: Slice[u8],
     in d: Declared,
-    executable: bool,
     in main: Slice[u8],
-    in batches: Slice[u8],
-) -> Option[Plans] {
-    // A generic instance takes the plan of its own substituted graph
-    // (generic.ves), never its generic graph's. On the optimize path every
-    // graph is planned with the small-enum facts (facts.ves).
-    let from = stage2_heap_mark();
-    // A main file (`executable_main`) gives the optimize path's planning;
-    // none (one run) plans here.
-    let mode = if main.is_empty() {
-        INSTANCE_ALL
-    } else {
-        INSTANCE_GIVEN
-    };
-    let prepared = if batches.is_empty() {
-        let all = instance_plans(
-            in program,
-            in foreign,
-            d.name_at.len(),
-            d.optimize,
-            executable,
-            mode,
-        );
-        keep_instance_plans(in all, from)
-    } else {
-        let (ok, all) = read_instance_batches(in batches, d.name_at.len(), d.optimize);
-        if !ok {
-            return Option::None;
-        }
-        all
-    };
+) -> Plans {
     // The instance planner's own read of the walk is dead here (GiBs on a
     // compiler-sized program).
     let InstancePlans {
@@ -1570,9 +1732,6 @@ fn plans_of(
         words.len()
     };
     // per program function: the start of its plan words
-    let mut r = IrReader { pos: 0 };
-    let mut c = read_ctx(inout r, in program);
-    let p = read_program_sized(inout r, in program, in c);
     let rows_by_name = graph_rows_by_name(in p, c.names.len());
     let mut by_row = ChunkSeq::new[PlanOffsets]();
     by_row.resize(p.fn_count(), PlanOffsets { plan: NO_PLAN, home: 0 });
@@ -1642,14 +1801,18 @@ fn plans_of(
         let _ = by_row.try_set(row, value);
         home_pos = ((home_pos +% HOME_HEADER_WORDS) +% (at64(in main_homes, home_pos +% 1)));
     }
-    let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut graph: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut home_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut view_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut why: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let count = d.name_at.len();
+    let mut at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut graph: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut home_at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut view_at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut why: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut vcache = view_cache_new(in c);
+    if stage2_heap_mark() == NO_HEAP_MARK {
+        vcache.prepare(in c, in p);
+    }
     for i in 0..count {
         let start = at64(in d.name_at, i);
         let end = if ((i +% 1)) < count {
@@ -1688,7 +1851,7 @@ fn plans_of(
                 && at64(in instance_view_at, i) != NO_INSTANCE_PLAN;
             if d.optimize && plan != NO_PLAN && !own_views {
                 view = views.len();
-                let hoist = graph_views(inout c, in p, j, inout views);
+                let hoist = graph_views_cached(inout c, in p, inout vcache, j, inout views);
                 if hoist != HOIST_NONE {
                     plan = NO_PLAN;
                     view = NO_PLAN;
@@ -1739,7 +1902,142 @@ fn plans_of(
         why.push(reason);
     }
     words.extend(in instance_words.as_slice());
-    Option::Some(Plans { words, at, graph, home_at, homes, view_at, views, nested, why })
+    Plans { words, at, graph, home_at, homes, view_at, views, nested, why }
+}
+
+fn plans_of(
+    in program: Slice[u8],
+    in foreign: Slice[u8],
+    in d: Declared,
+    executable: bool,
+    in main: Slice[u8],
+    in batches: Slice[u8],
+) -> Option[Plans] {
+    // A generic instance takes the plan of its own substituted graph
+    // (generic.ves), never its generic graph's. On the optimize path every
+    // graph is planned with the small-enum facts (facts.ves).
+    let from = stage2_heap_mark();
+    // A main file (`executable_main`) gives the optimize path's planning;
+    // none (one run) plans here.
+    let mode = if main.is_empty() {
+        INSTANCE_ALL
+    } else {
+        INSTANCE_GIVEN
+    };
+    let prepared = if batches.is_empty() {
+        let all = instance_plans(
+            in program,
+            in foreign,
+            d.name_at.len(),
+            d.optimize,
+            executable,
+            mode,
+        );
+        keep_instance_plans(sink all, from)
+    } else {
+        let (ok, all) = read_instance_batches(in batches, d.name_at.len(), d.optimize);
+        if !ok {
+            return Option::None;
+        }
+        all
+    };
+    let mut r = IrReader { pos: 0 };
+    let mut c = read_ctx(inout r, in program);
+    let p = read_program_sized(inout r, in program, in c);
+    Option::Some(plans_from_prepared(
+        inout c,
+        in p,
+        sink prepared,
+        in program,
+        in foreign,
+        in d,
+        in main,
+    ))
+}
+
+fn plans_of_parsed(
+    inout c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    in program: Slice[u8],
+    program_end: u64,
+    in foreign: Slice[u8],
+    in d: Declared,
+    executable: bool,
+    in main: Slice[u8],
+    in batches: Slice[u8],
+) -> Option[Plans] {
+    let mode = if main.is_empty() {
+        INSTANCE_ALL
+    } else {
+        INSTANCE_GIVEN
+    };
+    let prepared = if batches.is_empty() {
+        instance_plans_parsed(
+            inout c,
+            in p,
+            in calls,
+            in program[0..program_end],
+            in foreign,
+            d.name_at.len(),
+            d.optimize,
+            executable,
+            mode,
+            0,
+        )
+    } else {
+        let (ok, all) = read_instance_batches(in batches, d.name_at.len(), d.optimize);
+        if !ok {
+            return Option::None;
+        }
+        all
+    };
+    Option::Some(plans_from_prepared(
+        inout c,
+        in p,
+        sink prepared,
+        in program,
+        in foreign,
+        in d,
+        in main,
+    ))
+}
+
+fn plans_and_callees_native(
+    in walk: Slice[u8],
+    in foreign: Slice[u8],
+    in d: Declared,
+    executable: bool,
+    in main: Slice[u8],
+    in batches: Slice[u8],
+) -> Option[(Plans, CallWords)] {
+    let mut wr = IrReader { pos: 0 };
+    let mut wc = read_ctx(inout wr, in walk);
+    let wp = read_program_sized(inout wr, in walk, in wc);
+    let walk_program_end = wr.pos;
+    let wcalls = read_calls(inout wr, in walk, in wc);
+    guard let Option::Some(plans) = plans_of_parsed(
+        inout wc,
+        in wp,
+        in wcalls,
+        in walk,
+        walk_program_end,
+        in foreign,
+        in d,
+        executable,
+        in main,
+        in batches,
+    ) else {
+        return Option::None;
+    };
+    let callees = call_words_of_parsed(
+        inout wc,
+        in wp,
+        in wcalls,
+        in plans.nested.as_slice(),
+        d.ids.len(),
+    );
+    Option::Some((plans, callees))
 }
 
 // Copies the result homes entry at `at` of `from` (`status, n, n
@@ -2572,15 +2870,14 @@ fn keep_declared(sink d: Declared, from: u64) -> Declared {
     copy_declared(in d_t)
 }
 
-// `g`, with the heap after `from` freed as `keep_declared` frees it. `g`
-// comes in as an `in` value and the copy goes out: Stage 2 makes an
-// `inout` argument's cell at the call, past `from`.
-fn keep_instance_plans(in g: InstancePlans, from: u64) -> InstancePlans {
+// `g`, with the heap after `from` freed as `keep_declared` frees it.
+// NO_HEAP_MARK returns the owned value directly.
+fn keep_instance_plans(sink g: InstancePlans, from: u64) -> InstancePlans {
+    if from == NO_HEAP_MARK {
+        return g;
+    }
     let top = stage2_heap_mark();
     let high = copy_instance_plans(in g);
-    if from == NO_HEAP_MARK {
-        return high;
-    }
     let need = (stage2_heap_mark() -% top);
     if top < from || need > ((top -% from)) {
         return high;
@@ -2590,12 +2887,12 @@ fn keep_instance_plans(in g: InstancePlans, from: u64) -> InstancePlans {
 }
 
 // `keep_instance_plans` for `Plans`.
-fn keep_plans(in g: Plans, from: u64) -> Plans {
+fn keep_plans(sink g: Plans, from: u64) -> Plans {
+    if from == NO_HEAP_MARK {
+        return g;
+    }
     let top = stage2_heap_mark();
     let high = copy_plans(in g);
-    if from == NO_HEAP_MARK {
-        return high;
-    }
     let need = (stage2_heap_mark() -% top);
     if top < from || need > ((top -% from)) {
         return high;
@@ -2619,12 +2916,12 @@ fn copy_plans(in g: Plans) -> Plans {
 }
 
 // `keep_instance_plans` for `CallWords`.
-fn keep_call_words(in g: CallWords, from: u64) -> CallWords {
+fn keep_call_words(sink g: CallWords, from: u64) -> CallWords {
+    if from == NO_HEAP_MARK {
+        return g;
+    }
     let top = stage2_heap_mark();
     let high = CallWords { words: dup_words(in g.words), at: dup_words(in g.at) };
-    if from == NO_HEAP_MARK {
-        return high;
-    }
     let need = (stage2_heap_mark() -% top);
     if top < from || need > ((top -% from)) {
         return high;
@@ -2805,7 +3102,7 @@ fn object_of_measured(
     }
     // The declarations' own read of the program is dead here, and a
     // compiler-sized program's is more than a GiB.
-    let (kept_module, d) = keep_declarations(in m, in d, declare_from);
+    let (kept_module, d) = keep_declarations(sink m, sink d, declare_from);
     m = kept_module;
     if d.is_session && !self::session::is_supported_session_target(in triple.as_slice()) {
         module_free(sink m);
@@ -3120,11 +3417,11 @@ fn refused_definitions(
             return message;
         },
     };
-    let plans = keep_plans(in all_plans, plans_from);
+    let plans = keep_plans(sink all_plans, plans_from);
     let count = d.ids.len();
     let callees_from = stage2_heap_mark();
     let all_callees = call_words_of(in walk, in plans.nested.as_slice(), count);
-    let callees = keep_call_words(in all_callees, callees_from);
+    let callees = keep_call_words(sink all_callees, callees_from);
     let mut errors: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut refused: u64 = 0;
     for index in 0..count {
@@ -3174,10 +3471,10 @@ fn plans_probe(
     ) else {
         return malformed_batches();
     };
-    let plans = keep_plans(in all_plans, plans_from);
+    let plans = keep_plans(sink all_plans, plans_from);
     let callees_from = stage2_heap_mark();
     let all_callees = call_words_of(in walk, in plans.nested.as_slice(), d.ids.len());
-    let callees = keep_call_words(in all_callees, callees_from);
+    let callees = keep_call_words(sink all_callees, callees_from);
     let _ = callees;
     heap_profile_text()
 }
@@ -3353,24 +3650,39 @@ pub fn define_into(
         }
         return (true, ChunkSeq::new[u8](), ChunkSeq::new[u8]());
     }
-    // Each step reads the walk's program again and leaves that read
-    // behind: only its answer is kept.
-    let plans_from = stage2_heap_mark();
-    guard let Option::Some(all_plans) = plans_of(
-        in walk,
-        in calls[from..calls.len()],
-        in d,
-        executable,
-        in main,
-        in batches,
-    ) else {
-        return failure(malformed_batches());
-    };
-    let plans = keep_plans(in all_plans, plans_from);
+    let native = stage2_heap_mark() == NO_HEAP_MARK;
     let count = d.ids.len();
-    let callees_from = stage2_heap_mark();
-    let all_callees = call_words_of(in walk, in plans.nested.as_slice(), count);
-    let callees = keep_call_words(in all_callees, callees_from);
+    // On native builds, parse the walk's program and calls once for both plans
+    // and call words. On Stage 2, each step drops its read via heap marks.
+    let (plans, callees) = if native {
+        guard let Option::Some(both) = plans_and_callees_native(
+            in walk,
+            in calls[from..calls.len()],
+            in d,
+            executable,
+            in main,
+            in batches,
+        ) else {
+            return failure(malformed_batches());
+        };
+        both
+    } else {
+        let plans_from = stage2_heap_mark();
+        guard let Option::Some(all_plans) = plans_of(
+            in walk,
+            in calls[from..calls.len()],
+            in d,
+            executable,
+            in main,
+            in batches,
+        ) else {
+            return failure(malformed_batches());
+        };
+        let kept_plans = keep_plans(sink all_plans, plans_from);
+        let callees_from = stage2_heap_mark();
+        let all_callees = call_words_of(in walk, in kept_plans.nested.as_slice(), count);
+        (kept_plans, keep_call_words(sink all_callees, callees_from))
+    };
     let runtime = runtime_words(in triple);
     if !executable {
         let err = self::exports::prime_counters(inout m, in req, in r);
@@ -3383,7 +3695,6 @@ pub fn define_into(
     let mut batch: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
     let mut batch_at = take_vector[u64](inout m.raw.work.words);
     // One position per definition at most. Keep its backing store below the group checkpoint.
-    let native = stage2_heap_mark() == NO_HEAP_MARK;
     batch_at.reserve(NATIVE_GROUP);
     let mut batch_big: u64 = 0;
     let arch = isa_triple_arch(in m);
