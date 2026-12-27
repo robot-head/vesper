@@ -4399,9 +4399,9 @@ The source exporter writes `"sealed": false` for structured effects. An open eff
   $D_n prec.curly.eq_(upright("pub")) D_o$,
 )
 
-This comparison covers public traits, conformances, generator functions and declarations with trait bounds. It also covers effectful function arguments and explicit field modes. Adding a required trait method changes the signature because every implementer must supply the method. No structural relaxation applies inside this form.
+The signature covers public traits, conformances, generators, trait bounds, effectful function arguments and explicit field modes. Adding a required trait method changes it because every implementer must supply the method. A generator exposes its yield type, even when inferred. A different private frame leaves the signature intact. No structural relaxation applies inside this form.
 
-For a written baseline, $upright("sig")$ can also recover the complete spelling from a structured candidate. For example, `fn(in _: Str) -> u64 eff []` requires one shared argument of type `Str`, a `u64` result and the stated row. The checker accepts this correspondence for simple functions and public records only when every part agrees. A structured baseline can promise more, such as a result refinement. A written candidate cannot replace it.
+For a written baseline, $upright("sig")$ can also recover the complete spelling from a structured candidate. For example, `fn(in _: Str) -> u64 eff []` requires one shared argument of type `Str`, a `u64` result and the stated row. The checker accepts this correspondence for simple functions, public records and enums only when every part agrees. A structured baseline can promise more, such as a result refinement. A written candidate cannot replace it.
 
 A public type alias records its expanded target. A public constant records its type and, for an integer or Boolean available in a pattern, its folded value. Suppose a caller passes `[u8; SIZE]` to a function expecting three bytes. Changing `SIZE` from 3 to `1 + 2` preserves the call. Changing it to 4 breaks the call even if every function signature stays the same. Value enum members follow the constant rule.
 

@@ -133,9 +133,17 @@ access to a different field. Reordering the branches while leaving
 `inout` on `work` preserves the signature. A local `use model` inside
 the function body leaves the declared model identity alone.
 
-A generator exposes its parameters, yield type and effect row. Its
-private frame and the methods the compiler creates for that frame stay
-out of the comparison, including when a saved interface lists them.
+A generator exposes its parameters, yield type and effect row. The
+exporter resolves an omitted yield type before recording the signature.
+An inherent method numbers the enclosing impl's parameters before its
+own, so renaming either binder preserves the contract. A saved signature
+with `yields _` or an unbound receiver argument gives `unknown`. Export
+the source again to recover the missing type information.
+
+Private frames, their continuation enums and compiler-generated methods
+stay out of the comparison, including when a saved interface lists them.
+The checker identifies frames by their reserved state field and follows
+that field to the continuation. A similar public name stays visible.
 
 A saved written baseline can match a structured candidate by its
 complete spelling. The checker recognizes public records, enums and functions
@@ -180,6 +188,12 @@ a sibling module with `use self::api::f;`. A package path such as
 includes the prelude and the example calls `f` in the same file.
 For a method such as `Reader::size`, the example imports `Reader`
 and qualifies the call with the type name.
+
+A reaper runs implicitly. When the library exports a constructor for
+the ticket and its escrow places, the example obtains a ticket and
+uses `?` before returning it. The error path needs the reaper and its
+resource budget. Removing the reaper can leave a linear ticket live,
+and raising the cost can exceed the old caller's budget.
 
 Use `vesper semver old.ves new.ves --caller client.ves --json` for a
 compiler-checked example. An `SV-Caller` issue needs a successful baseline
