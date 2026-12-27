@@ -304,6 +304,10 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
   (their package rows match), four with generators (the lowered constructors
   are named and numbered differently) and one with repeated region parameters
   (the Vesper AST holds the specialised function); issue 8769.
+- One source is a struct with a region parameter, `struct Cell[r: Region]`,
+  which the Rust parser refused and `@vesper/front` accepts. Its
+  `parse_tables` row in `syntax-1` and its `ast_dump` row in `syntax-4` hold
+  the digest of the Vesper answer.
 - Not replayed: what a test asserted about the sharing of green nodes between
   two syntax trees.
 - The unit tests of the pieces around the parser are `test` blocks of the
