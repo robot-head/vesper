@@ -49,7 +49,7 @@ use @vesper/check-core-typing::regions::region_declared;
 use @vesper/check-core-typing::str_results::str_results_except;
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{n32, u32_at};
-use @vesper/check-data::world::constructor;
+use @vesper/check-data::world::{REGION_GENERIC_BOUND, constructor};
 use self::callbacks::printable_type;
 use self::effects::{
     ISA_EFFECT,
@@ -637,10 +637,12 @@ pub fn type_names(
         }
         let adt = ck.ctx.world.lookup(known);
         if adt != NO_ADT {
-            if widen_u64(ck.ctx.world.adt(adt).gn) != args {
+            if widen_u64(ck.ctx.world.adt(adt).gn) != args
+                || !region_arguments(in a, in ck, adt, n.b, generics)
+            {
                 return false;
             }
-            return type_args(in a, in ck, n.b, generics, inout found);
+            return instance_args(in a, in ck, adt, n.b, generics, inout found);
         }
         if k.is_scalar(known) || known == k.string || known == k.str_ {
             if args != 0 {
@@ -652,6 +654,10 @@ pub fn type_names(
     if declares(in a, generics, n.a, false, true) {
         if args != 0 {
             return false;
+        }
+        // A region parameter is no type: it goes only where a region does.
+        if is_own_region(in a, n, generics) {
+            found.push(TypeFinding { kind: FINDING_UNKNOWN, name: n.a, other: none(), count: 0 });
         }
         return true;
     }
@@ -688,22 +694,86 @@ fn handle_names(
         });
     } else {
         let label = type_at(in a, list_at(in a, n.b, HANDLE_LABEL));
-        if label.kind != TYPE_ROW {
-            return false;
+        if !is_own_region(in a, label, generics) {
+            if label.kind != TYPE_ROW {
+                return false;
+            }
+            let row = effects_at(in a, label.a);
+            if row.tail == none() || list_len(in a, row.instances) != 0 {
+                return false;
+            }
+            found.push(TypeFinding {
+                kind: FINDING_REGION_LABEL,
+                name: n.a,
+                other: row.tail,
+                count: 0,
+            });
         }
-        let row = effects_at(in a, label.a);
-        if row.tail == none() || list_len(in a, row.instances) != 0 {
-            return false;
-        }
-        found.push(TypeFinding {
-            kind: FINDING_REGION_LABEL,
-            name: n.a,
-            other: row.tail,
-            count: 0,
-        });
     }
     for i in HANDLE_PAYLOAD..args {
         if !type_names(in a, in ck, list_at(in a, n.b, i), generics, inout found) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `ty` is the region parameter of the struct or enum that declares
+// `generics`, which `vesper-ast` writes as a type.
+fn is_own_region(in a: Ast, ty: TypeNode, generics: u32) -> bool {
+    if ty.kind != TYPE_NAMED || list_len(in a, ty.b) != 0 {
+        return false;
+    }
+    for i in 0..list_len(in a, generics) {
+        let g = generic_at(in a, list_at(in a, generics, i));
+        if g.name == ty.a && g.bound == REGION_GENERIC_BOUND {
+            return true;
+        }
+    }
+    false
+}
+
+// Each argument for a region parameter of `adt` names a region: a label,
+// which the parser reads as a row of only a tail, or the declaration's own
+// region parameter.
+fn region_arguments(in a: Ast, in ck: Ck, adt: u32, list: u32, generics: u32) -> bool {
+    let decl = ck.ctx.world.adt(adt);
+    for i in 0..list_len(in a, list) {
+        if ck.ctx.world.generic(widen_u64(decl.ga) +% i).bound != REGION_GENERIC_BOUND {
+            continue;
+        }
+        let arg = type_at(in a, list_at(in a, list, i));
+        if arg.kind == TYPE_ROW {
+            let row = effects_at(in a, arg.a);
+            if row.tail == none() || list_len(in a, row.instances) != 0 {
+                return false;
+            }
+        } else if !is_own_region(in a, arg, generics) {
+            return false;
+        }
+    }
+    true
+}
+
+// `type_args` of an instance of `adt`, leaving out the declaration's own
+// region parameter where it names the region of one of `adt`.
+fn instance_args(
+    in a: Ast,
+    in ck: Ck,
+    adt: u32,
+    list: u32,
+    generics: u32,
+    inout found: ChunkSeq[TypeFinding],
+) -> bool {
+    let decl = ck.ctx.world.adt(adt);
+    for i in 0..list_len(in a, list) {
+        let arg = list_at(in a, list, i);
+        if ck.ctx.world.generic(widen_u64(decl.ga) +% i).bound == REGION_GENERIC_BOUND
+            && is_own_region(in a, type_at(in a, arg), generics)
+        {
+            continue;
+        }
+        if !type_names(in a, in ck, arg, generics, inout found) {
             return false;
         }
     }
@@ -1374,7 +1444,8 @@ fn row_in_type(in a: Ast, in ck: Ck, t: u32) -> u32 {
                 continue;
             }
             let decl = ck.ctx.world.adt(adt);
-            if widen_u64(decl.gn) != args || ck.ctx.world.generic(widen_u64(decl.ga) +% i).row {
+            let generic = ck.ctx.world.generic(widen_u64(decl.ga) +% i);
+            if widen_u64(decl.gn) != args || generic.row || generic.bound == REGION_GENERIC_BOUND {
                 continue;
             }
             let found = undeclared_row(in a, in ck, arg);
