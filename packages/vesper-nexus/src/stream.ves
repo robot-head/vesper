@@ -1,0 +1,385 @@
+// A broker compiles a filter once for one tenant. An invocation takes
+// the prepared storage until destruction and lends two disjoint views.
+// Memory 0 is the input prefix (read-only). Memory 1 is the caller's
+// writable DMA image. Its final GRANT_BYTES hold the grant, so the first
+// record in both views is at offset zero. No reference survives the call.
+use self::{
+    BOUNDS,
+    CONFIG,
+    FILTER_CONTRACT,
+    FINISHED,
+    GRANT_BYTES,
+    LINK_ERROR,
+    MAX_SLOTS,
+    OUT_OF_FUEL,
+    PAGE_BYTES,
+    PRIVATE_PAGES,
+    PluginGrant,
+    TENANT_BUSY,
+    TableToken,
+    U32_MAX_U32,
+    U32_MAX_U64,
+    WitTable,
+    wasm_core_text,
+    wit_table,
+    wit_table_begin,
+    wit_table_discard,
+    wit_table_insert,
+    wit_table_lookup,
+};
+use self::binary::Cursor;
+use self::machine::{Arena, arena, drain, reset_transform, transform};
+use self::module::{BATCH_MEMORY, Link, Module, read_module};
+use self::ring::{
+    APPLY_TENANT_FLAGS,
+    RECORD_BYTES,
+    UNALIGNED_INPUT,
+    filter_export,
+    store_grant,
+    written_fits,
+};
+use self::validate::{Program, validate};
+
+pub const STREAM_SCHEMA: u32 = 0x0201;
+pub const UDF_BUDGET: u64 = 100000;
+const FIRST_INSTANCE: u64 = 1;
+
+pub trait WitWorld {
+    fn accepts_schema(in self, schema: u32) -> bool;
+}
+
+pub copy struct StreamFilterWorld {}
+
+impl WitWorld for StreamFilterWorld {
+    fn accepts_schema(in self, schema: u32) -> bool {
+        schema == STREAM_SCHEMA
+    }
+}
+
+pub copy enum PluginError {
+    FuelExhausted,
+    Init(u64),
+    InvalidGrant(u64),
+    Guest(u64),
+    ResourceFailure(u32),
+}
+
+pub copy enum FilterError {
+    InitFailed(PluginError),
+    GuestTrapped(PluginError),
+}
+
+pub copy struct TenantUdfMetrics {
+    pub udf_invocations: u64,
+    pub udf_traps: u64,
+    pub fuel_consumed: u64,
+}
+
+pub fn tenant_udf_metrics() -> TenantUdfMetrics {
+    TenantUdfMetrics { udf_invocations: 0, udf_traps: 0, fuel_consumed: 0 }
+}
+
+struct Executable[W] {
+    world: W,
+    tenant: u64,
+    module: Module,
+    program: Program,
+    pool: Arena,
+    resources: WitTable,
+}
+
+pub struct CompiledComponent[W] {
+    next: u64,
+    ready: Option[Executable[W]],
+}
+
+pub linear struct PluginInstance[W] {
+    instance_id: u64,
+    remaining_fuel: u64,
+    finished: bool,
+    guest: Executable[W],
+}
+
+pub fn remaining_fuel[W](in instance: PluginInstance[W]) -> u64 {
+    instance.remaining_fuel
+}
+
+pub fn instance_id[W](in instance: PluginInstance[W]) -> u64 {
+    instance.instance_id
+}
+
+fn compile_binary(in bytes: Slice[u8], image_bytes: u64) -> (Module, Program) eff [Fail[u64]] {
+    if image_bytes == 0 || image_bytes % PAGE_BYTES != 0 || image_bytes > U32_MAX_U64 {
+        return Fail::raise(CONFIG);
+    }
+    let range = Cursor { pos: 0, end: bytes.len() };
+    let empty = Cursor { pos: 0, end: 0 };
+    let links = ChunkSeq::new[Link]();
+    let mut module = read_module(in bytes, range, image_bytes, empty, in links.as_slice());
+    // The only imported capabilities are the two views. An active data
+    // initializer would mutate a view before the broker publishes it.
+    if !module.imported_memory
+        || module.storage_exports.images.len() != BATCH_MEMORY +% 1
+        || !module.imports.is_empty()
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    let Option::Some(first) = module.storage_exports.images.try_get(0) else {
+        return Fail::raise(LINK_ERROR);
+    };
+    if first.base.is_none() {
+        return Fail::raise(LINK_ERROR);
+    }
+    for segment in module.segments.as_slice() {
+        if !segment.passive {
+            return Fail::raise(LINK_ERROR);
+        }
+    }
+    module.entry = filter_export(in bytes, in module);
+    let program = validate(in bytes, in module);
+    (module, program)
+}
+
+pub fn compile_stream_filter(
+    tenant: u64,
+    in bytes: Slice[u8],
+    image_bytes: u64,
+    capacity: u64,
+) -> Result[CompiledComponent[StreamFilterWorld], PluginError] {
+    if capacity > MAX_SLOTS {
+        return Result::Err(PluginError::Init(CONFIG));
+    }
+    let compiled: Result[(Module, Program), u64] = handle Fail[u64] in {
+        if bytes.try_get(0).unwrap_or(0) == 0 {
+            compile_binary(in bytes, image_bytes)
+        } else {
+            let binary = wasm_core_text(in bytes);
+            compile_binary(in binary.as_slice(), image_bytes)
+        }
+    } with {
+        return code => Result::Ok(code),
+        raise(status, _) => Result::Err(status),
+    };
+    let (module, program) = match compiled {
+        Result::Ok(code) => code,
+        Result::Err(status) => return Result::Err(PluginError::Init(status)),
+    };
+    let mut pool = arena();
+    // No backing allocation for the private page. The machine resolves
+    // every access through the current read-only loan.
+    pool.storage.bank.images.extend(in module.storage_exports.images.as_slice());
+    handle Fail[u32] in {
+        wit_table(tenant, capacity, U32_MAX_U32)
+    } with {
+        return resources => {
+            let guest = Executable {
+                world: StreamFilterWorld {},
+                tenant,
+                module,
+                program,
+                pool,
+                resources,
+            };
+            Result::Ok(CompiledComponent { next: FIRST_INSTANCE, ready: Option::Some(guest) })
+        },
+        raise(status, _) => Result::Err(PluginError::ResourceFailure(status)),
+    }
+}
+
+// Taking the slot prevents concurrent reuse. Destruction returns the
+// compiled code and its empty storage for the next invocation.
+pub fn instantiate_with_fuel[W: WitWorld](
+    inout compiled.{next, ready}: CompiledComponent[W],
+    fuel_budget: u64,
+) -> Result[PluginInstance[W], PluginError] {
+    if compiled.next == 0 {
+        return Result::Err(PluginError::Init(CONFIG));
+    }
+    match replace(inout compiled.ready, sink Option::None) {
+        Option::Some(guest) => Result::Ok(PluginInstance {
+            instance_id: compiled.next,
+            remaining_fuel: fuel_budget,
+            finished: false,
+            guest,
+        }),
+        Option::None => Result::Err(PluginError::Init(TENANT_BUSY)),
+    }
+}
+
+// A guest only sees the index and generation. Both the issuer and the
+// instance that owns the resource come from the host.
+pub fn grant_resource[W](
+    inout instance: PluginInstance[W],
+    representation: u64,
+) -> Result[u64, PluginError] {
+    if instance.finished {
+        return Result::Err(PluginError::Guest(FINISHED));
+    }
+    handle Fail[u32] in {
+        wit_table_insert(inout instance.guest.resources, instance.instance_id, representation)
+    } with {
+        return token => Result::Ok(token.raw),
+        raise(status, _) => Result::Err(PluginError::ResourceFailure(status)),
+    }
+}
+
+pub fn borrow_resource[W](inout instance: PluginInstance[W], raw: u64) -> Result[u64, PluginError] {
+    if instance.finished {
+        return Result::Err(PluginError::Guest(FINISHED));
+    }
+    let token = TableToken { issuer: instance.guest.tenant, raw };
+    let id = instance.instance_id;
+    handle Fail[u32] in {
+        wit_table_begin(inout instance.guest.resources, id, token);
+        wit_table_lookup(in instance.guest.resources, id, token)
+    } with {
+        return value => Result::Ok(value),
+        raise(status, _) => Result::Err(PluginError::ResourceFailure(status)),
+    }
+}
+
+fn invoke[W](
+    inout guest.{module, program, pool}: Executable[W],
+    grant: PluginGrant,
+    in input: Slice[u8],
+    inout output: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+) -> u64 eff [Fail[u64]] {
+    let at = output.len() -% GRANT_BYTES;
+    store_grant(
+        inout output,
+        at,
+        widen_u64(grant.ring_offset),
+        widen_u64(grant.byte_len),
+        widen_u64(grant.schema_id),
+        widen_u64(grant.tenant_flags),
+        grant.record_timestamp_ns,
+    );
+    let args = [at];
+    transform(
+        in guest.module,
+        in guest.program,
+        in args[0..args.len()],
+        in input,
+        inout output,
+        budget,
+        inout consumed,
+        inout guest.pool,
+    )
+}
+
+pub fn call_transform_zc[W: WitWorld](
+    inout instance: PluginInstance[W],
+    in grant: PluginGrant,
+    in payload_ro: Slice[u8],
+    inout payload_out: Slice[u8],
+) -> Result[u32, PluginError] {
+    if instance.finished {
+        return Result::Err(PluginError::Guest(FINISHED));
+    }
+    let length = payload_ro.len();
+    if !instance.guest.world.accepts_schema(grant.schema_id)
+        || widen_u64(grant.tenant_flags) != APPLY_TENANT_FLAGS
+    {
+        return Result::Err(PluginError::InvalidGrant(CONFIG));
+    }
+    if grant.ring_offset != 0
+        || widen_u64(grant.byte_len) != length
+        || payload_out.len() != instance.guest.module.storage_exports.initial
+        || length > PRIVATE_PAGES *% PAGE_BYTES
+        || length > payload_out.len() -% GRANT_BYTES
+    {
+        return Result::Err(PluginError::InvalidGrant(BOUNDS));
+    }
+    if length % RECORD_BYTES != 0 {
+        return Result::Err(PluginError::InvalidGrant(UNALIGNED_INPUT));
+    }
+    instance.finished = true;
+    let budget = instance.remaining_fuel;
+    let mut consumed: u64 = 0;
+    let outcome: Result[u64, u64] = handle Fail[u64] in {
+        invoke(
+            inout instance.guest,
+            grant,
+            in payload_ro,
+            inout payload_out,
+            budget,
+            inout consumed,
+        )
+    } with {
+        return count => Result::Ok(count),
+        raise(status, _) => Result::Err(status),
+    };
+    instance.remaining_fuel = budget -% consumed;
+    match outcome {
+        Result::Ok(written) => {
+            if !written_fits(written, length) {
+                return Result::Err(PluginError::Guest(FILTER_CONTRACT));
+            }
+            Result::Ok(wrapping_u32(written))
+        },
+        Result::Err(OUT_OF_FUEL) => Result::Err(PluginError::FuelExhausted),
+        Result::Err(status) => Result::Err(PluginError::Guest(status)),
+    }
+}
+
+fn release_guest[W](inout guest.{pool, resources}: Executable[W], instance_id: u64) -> u64 {
+    drain(inout guest.pool);
+    let swept = discard_resources(inout guest.resources, instance_id);
+    // A failed invariant or exhausted id space retires the slot.
+    let next = if swept { instance_id +% 1 } else { 0 };
+    reset_transform(inout guest.pool);
+    next
+}
+
+fn discard_resources(inout resources: WitTable, instance_id: u64) -> bool {
+    handle Fail[u32] in {
+        let _ = wit_table_discard(inout resources, instance_id);
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+pub fn destroy_instance[W](sink instance: PluginInstance[W]) -> CompiledComponent[W] {
+    let PluginInstance { instance_id, remaining_fuel: _, finished: _, guest: owned } = instance;
+    let mut guest = owned;
+    let next = release_guest(inout guest, instance_id);
+    CompiledComponent { next, ready: Option::Some(guest) }
+}
+
+pub fn apply_tenant_wasm_udf(
+    inout compiled: CompiledComponent[StreamFilterWorld],
+    in batch_in: Slice[u8],
+    inout batch_out: Slice[u8],
+    timestamp_ns: u64,
+    inout metrics: TenantUdfMetrics,
+) -> Result[u32, FilterError] {
+    let mut instance = match instantiate_with_fuel(inout compiled, UDF_BUDGET) {
+        Result::Ok(item) => item,
+        Result::Err(error) => return Result::Err(FilterError::InitFailed(error)),
+    };
+    let grant = PluginGrant {
+        ring_offset: 0,
+        byte_len: wrapping_u32(batch_in.len()),
+        schema_id: STREAM_SCHEMA,
+        tenant_flags: wrapping_u32(APPLY_TENANT_FLAGS),
+        record_timestamp_ns: timestamp_ns,
+    };
+    let result = call_transform_zc(inout instance, in grant, in batch_in, inout batch_out);
+    let used = UDF_BUDGET -% instance.remaining_fuel;
+    compiled = destroy_instance(sink instance);
+    match result {
+        Result::Ok(written) => {
+            metrics.udf_invocations = metrics.udf_invocations +% 1;
+            metrics.fuel_consumed = metrics.fuel_consumed +% used;
+            Result::Ok(written)
+        },
+        Result::Err(error) => {
+            metrics.udf_traps = metrics.udf_traps +% 1;
+            Result::Err(FilterError::GuestTrapped(error))
+        },
+    }
+}
