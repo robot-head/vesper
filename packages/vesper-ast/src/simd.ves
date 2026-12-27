@@ -76,6 +76,28 @@ pub const FORWARDED_CAP: u32 = 3;
 pub const REGISTER_VECTOR: Str = "VVec";
 pub const REGISTER_MASK: Str = "VMask";
 
+// The order in which lower_dispatch builds the branches, from the
+// portable fallback outwards. The last arm marks the dispatch root.
+pub enum DispatchArm: u64 {
+    Baseline = 0,
+    Avx2 = 1,
+    Avx512 = 2,
+    Rvv1 = 3,
+    Sve2 = 4,
+}
+
+pub const PROFILE_COUNT: u64 = 5;
+
+pub fn profile_name(arm: u64) -> Str {
+    match arm {
+        DispatchArm::Baseline => BASELINE_PROFILE,
+        DispatchArm::Avx2 => AVX2_PROFILE,
+        DispatchArm::Avx512 => AVX512_PROFILE,
+        DispatchArm::Rvv1 => RVV_PROFILE,
+        _ => SVE_PROFILE,
+    }
+}
+
 // The AST checks run before the type table has interned the scalar names.
 pub fn vector_lane_bits(in a: Ast, sym: u32) -> u64 {
     if sym == none() {
@@ -301,7 +323,7 @@ fn builtin_view(in ast: Ast, in spelling: Str) -> u32 {
     name
 }
 
-pub fn open_view_parameter(inout l: L, name: u32) {
+pub fn open_view_parameter(inout l.{ast, p.surface, view_scopes}: L, name: u32) {
     if !l.p.surface
         && (symbol_eq(in l.ast, name, in BYTE_VIEW) || symbol_eq(in l.ast, name, in ALIGNED_VIEW))
     {
@@ -469,7 +491,8 @@ pub fn lower_dispatch(inout l: L, name: u32, start: u64, end: u64, types: u32, a
     let mut at = start +% 1;
     // Construct the ladder inside out. A false cross-architecture test
     // folds to a constant. x86 reads all feature bits with one cached probe.
-    for profile in [BASELINE_PROFILE, AVX2_PROFILE, AVX512_PROFILE, RVV_PROFILE, SVE_PROFILE] {
+    for arm in 0..PROFILE_COUNT {
+        let profile = profile_name(arm);
         let specialization = specialized_types(inout l, in profile, types);
         let selected = call(inout l, kernel, specialization, forwarded, at, end -% 1);
         if otherwise == none() {
@@ -477,9 +500,9 @@ pub fn lower_dispatch(inout l: L, name: u32, start: u64, end: u64, types: u32, a
         } else {
             let queried = specialized_types(inout l, in profile, 0);
             let condition = call(inout l, probe, queried, 0, at, at +% PROBE_SPAN);
-            let marker = if profile == SVE_PROFILE {
+            let marker = if arm == DispatchArm::Sve2 {
                 DISPATCH_ROOT
-            } else if !fallback && profile == AVX2_PROFILE {
+            } else if !fallback && arm == DispatchArm::Avx2 {
                 PORTABLE_ELSE
             } else {
                 none()
@@ -487,7 +510,7 @@ pub fn lower_dispatch(inout l: L, name: u32, start: u64, end: u64, types: u32, a
             otherwise = mk5(
                 inout l,
                 EX_IF,
-                if profile == SVE_PROFILE { start } else { at },
+                if arm == DispatchArm::Sve2 { start } else { at },
                 end,
                 condition,
                 selected,

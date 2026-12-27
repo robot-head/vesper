@@ -4,33 +4,35 @@
 use @vesper/ast::{
     Ast,
     EX_CALL,
+    EX_FIELD,
     EX_NAME,
     FnNode,
     TYPE_NAMED,
     arg_at,
+    ast_types_equal,
     expr_at,
+    fn_node_at,
     list_at,
     list_len,
     none,
     param_at,
-    pat_at,
-    stmt_at,
-    symbol_eq,
     type_at,
 };
-use @vesper/ast::generators::{PAT_BIND, STMT_LET};
+use @vesper/ast::resource_grades::{ends, starts};
 use @vesper/ast::simd::{
     ELEMENT,
     LANES,
-    REGISTER_VECTOR,
     SHAPE_ARITY,
     element_bits,
     signature_partner,
+    vector_builtin,
     vector_lane_bits,
 };
-use @vesper/check-data::vector_methods::{FIXED_MASK, FIXED_VECTOR};
+use @vesper/ast::simd_stack::scalar_result;
+use @vesper/check-collect::name_text;
+use @vesper/check-data::vector_methods::{MASK_PREFIX, VECTOR_PREFIX, receiver_path};
 use @vesper/check-data::world::{BITS_PER_BYTE, HALFWORD_BITS, WORD_BITS};
-use self::fn_instances::{inferred_arguments, unify};
+use self::fn_instances::{enclosing_fn, inferred_arguments, unify, visible_let};
 
 pub enum Axis: _ {
     Profile = 0,
@@ -73,54 +75,120 @@ pub fn default_argument(in a: Ast, f: FnNode, p: Parameter) -> Str {
     }
 }
 
-// A constructor writes the two shape arguments even when an ordinary
-// let binding infers its type. Look for the nearest binding before the use.
-fn initializer(in a: Ast, value: u32) -> u32 {
-    let node = expr_at(in a, value);
-    if node.kind != EX_NAME {
-        return value;
-    }
-    let mut first: u32 = 0;
-    for i in 0..a.fns.len() {
-        if let Option::Some(f) = a.fns.at(i) {
-            if f.start <= node.start && node.start < f.end && f.start > first {
-                first = f.start;
-            }
+// A vector and its predicate carry the same shape arguments. An explicit
+// type fixes them even when the initializer is an opaque call.
+fn written_shape(in a: Ast, ty: u32) -> u32 {
+    if ty != none() {
+        let t = type_at(in a, ty);
+        if t.kind == TYPE_NAMED && vector_builtin(in a, t.a) && list_len(in a, t.b) == SHAPE_ARITY {
+            return t.b;
         }
     }
-    let mut found = none();
-    for i in 0..a.stmts.len() {
-        let s = stmt_at(in a, wrapping_u32(i));
-        if s.kind == STMT_LET {
-            let binding = pat_at(in a, s.pat);
-            if binding.kind == PAT_BIND
-                && binding.a == node.a
-                && first <= binding.start
-                && binding.start < node.start
-            {
-                first = binding.start;
-                found = s.value;
-            }
-        }
-    }
-    found
+    0
 }
 
-fn vector_constructor(in a: Ast, target: u32, callee: u32) -> bool {
-    if symbol_eq(in a, target, in FIXED_VECTOR) {
-        for path in ["Vec::splat", "Vec::from", "Vec::load", "Vec::load_masked"] {
-            if symbol_eq(in a, callee, in path) {
-                return true;
+// Comparisons preserve the lane type and count in their result mask.
+// Conversions, dot products and scalar results need their own result type.
+fn preserves_shape(in name: Str) -> bool {
+    if scalar_result(in name) {
+        return false;
+    }
+    for op in [
+        "to_bits", "from_bits", "widen_f64", "nearest_f32", "widen_u16", "sum_quads", "dot",
+    ] {
+        if ends(in name, in op) {
+            return false;
+        }
+    }
+    true
+}
+
+// A call returning the type of an argument, e.g. twice(twice(x)), carries
+// its shape through both calls even before the first copy is specialized.
+fn result_operand(in a: Ast, name: u32, args: u32) -> u32 {
+    for i in 0..a.fns.len() {
+        let f = fn_node_at(in a, wrapping_u32(i));
+        if f.name != name || f.result == none() {
+            continue;
+        }
+        for j in 0..list_len(in a, f.params) {
+            if j >= list_len(in a, args) {
+                break;
+            }
+            let param = param_at(in a, list_at(in a, f.params, j));
+            if ast_types_equal(in a, f.result, param.ty) {
+                return arg_at(in a, list_at(in a, args, j)).expr;
             }
         }
-    } else if symbol_eq(in a, target, in FIXED_MASK) {
-        return symbol_eq(in a, callee, in "Mask::active")
-            || symbol_eq(in a, callee, in "Mask::in_bounds");
-    } else if symbol_eq(in a, target, in REGISTER_VECTOR) {
-        return symbol_eq(in a, callee, in "VVec::splat")
-            || symbol_eq(in a, callee, in "VVec::from");
+        break;
     }
-    false
+    none()
+}
+
+// Follow aliases and shape-preserving expressions to a constructor or
+// annotation. This only supplies missing generic arguments. The ordinary
+// checker still validates every operation and every operand type.
+fn shape_arguments(in a: Ast, value: u32) -> u32 {
+    let mut id = value;
+    while id != none() {
+        let node = expr_at(in a, id);
+        if node.kind == EX_NAME {
+            if let Option::Some(stmt) = visible_let(in a, node, 0, a.stmts.len()) {
+                let shape = written_shape(in a, stmt.ty);
+                if shape != 0 {
+                    return shape;
+                }
+                id = stmt.value;
+                continue;
+            }
+            let caller = enclosing_fn(in a, node.start);
+            if caller != none() {
+                let f = fn_node_at(in a, caller);
+                for i in 0..list_len(in a, f.params) {
+                    let param = param_at(in a, list_at(in a, f.params, i));
+                    if param.name == node.a {
+                        return written_shape(in a, param.ty);
+                    }
+                }
+            }
+            break;
+        }
+        if node.kind != EX_CALL {
+            break;
+        }
+        let callee = expr_at(in a, node.a);
+        if callee.kind == EX_FIELD {
+            let name = name_text(in a, callee.b);
+            if !preserves_shape(in name.as_str())
+                || (receiver_path(in name.as_bytes(), false).is_empty()
+                    && receiver_path(in name.as_bytes(), true).is_empty())
+            {
+                break;
+            }
+            id = callee.a;
+        } else if callee.kind == EX_NAME {
+            let text = name_text(in a, callee.a);
+            let path = text.as_str();
+            if starts(in path, in VECTOR_PREFIX)
+                || starts(in path, in MASK_PREFIX)
+                || starts(in path, in "VVec::")
+                || starts(in path, in "VMask::")
+            {
+                if list_len(in a, node.b) == SHAPE_ARITY {
+                    return node.b;
+                }
+                if !preserves_shape(in path) || list_len(in a, node.c) == 0 {
+                    break;
+                }
+                id = arg_at(in a, list_at(in a, node.c, 0)).expr;
+            } else {
+                id = result_operand(in a, callee.a, node.c);
+            }
+        } else {
+            break;
+        }
+    }
+    0
 }
 
 pub fn inferred_shape(inout a: Ast, f: FnNode, id: u32) -> ChunkSeq[u32] {
@@ -130,27 +198,19 @@ pub fn inferred_shape(inout a: Ast, f: FnNode, id: u32) -> ChunkSeq[u32] {
         if i >= list_len(in a, call.c) {
             break;
         }
-        let formal = type_at(in a, param_at(in a, list_at(in a, f.params, i)).ty);
-        if formal.kind != TYPE_NAMED || list_len(in a, formal.b) != SHAPE_ARITY {
+        let formal = written_shape(in a, param_at(in a, list_at(in a, f.params, i)).ty);
+        if formal == 0 {
             continue;
         }
         let value = arg_at(in a, list_at(in a, call.c, i)).expr;
-        let init = initializer(in a, value);
-        if init == none() {
-            continue;
-        }
-        let constructor = expr_at(in a, init);
-        if constructor.kind != EX_CALL || list_len(in a, constructor.b) != SHAPE_ARITY {
-            continue;
-        }
-        let callee = expr_at(in a, constructor.a);
-        if callee.kind == EX_NAME && vector_constructor(in a, formal.a, callee.a) {
+        let actual = shape_arguments(in a, value);
+        if actual != 0 {
             for j in 0..SHAPE_ARITY {
                 unify(
                     in a,
                     f.generics,
-                    list_at(in a, formal.b, j),
-                    list_at(in a, constructor.b, j),
+                    list_at(in a, formal, j),
+                    list_at(in a, actual, j),
                     inout args,
                 );
             }
