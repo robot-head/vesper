@@ -68,6 +68,7 @@ use self::generators::{
     INFERRED_TYPE,
     LINEAR_AST_MODE,
     NAMED_PATTERN_FIELD_WORDS,
+    NEVER_TYPE,
     OPTION_ABSENT,
     PAT_BIND,
     PAT_TUPLE,
@@ -83,6 +84,7 @@ use self::generators::{
     generator_call_result,
     generator_capture_edges,
     generator_exact_match,
+    generator_expr_type,
     generator_field,
     generator_field_result,
     generator_indexed_item,
@@ -127,6 +129,7 @@ use self::lower::{
     unit,
     w,
 };
+use self::try_option::VIEW_METHOD;
 
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
 const GENERATOR_OPERAND_PREFIX: Str = "$generator_operand_";
@@ -919,6 +922,8 @@ fn plan_branch_indexed_loop(
     in controls: ChunkSeq[u32],
     inout steps: ChunkSeq[GeneratorStep],
 ) -> Option[u64] {
+    let mut node = node;
+    node.b = branch_viewed_sequence(inout l, node.b, context);
     let source = ex(in l, node.b);
     let mut source_type = branch_initializer_type(inout l, node.b, context);
     if source_type == none() && source.kind == EX_NAME {
@@ -1403,7 +1408,14 @@ fn plan_branch_match(
 ) -> Option[u64] {
     let at = w(node.start);
     // Keep the source arm list for the slot planner. Emission uses only the targets.
-    if branch_control(in l, node.a, Option::None, in controls) {
+    // A call result the arms move out of is bound to a slot first: they bind out
+    // of its storage, and the slot planner reads its type from that binding.
+    let mut held = branch_control(in l, node.a, Option::None, in controls);
+    if !held && ex(in l, node.a).kind == EX_CALL {
+        let ty = branch_initializer_type(inout l, node.a, context);
+        held = ty != none() && !generator_copy_capture(in l.ast, context.generics, ty);
+    }
+    if held {
         let ty = branch_initializer_type(inout l, node.a, context);
         if ty == none() {
             return Option::None;
@@ -1542,6 +1554,36 @@ fn plan_branch_initializer(
         );
     }
     let at = w(value.start);
+    if value.kind == EX_BLOCK && branch_arm_jumps(in l, statement.value) {
+        // The block leaves by a jump, so nothing is bound to its value: the
+        // tail a `let ... else` writes after its other path is never reached.
+        let after = if value.b != none() && branch_arm_jumps(in l, value.b) {
+            plan_generator_branches(
+                inout l,
+                value.b,
+                next,
+                context,
+                targets,
+                in controls,
+                inout steps,
+            )?
+        } else {
+            next
+        };
+        let mut pending = take_vector[u32](inout l.scratch.ids);
+        let planned = plan_branch_statements(
+            inout l,
+            value.a,
+            after,
+            context,
+            targets,
+            in controls,
+            inout pending,
+            inout steps,
+        );
+        return_vector[u32](inout l.scratch.ids, sink pending);
+        return planned;
+    }
     if value.kind == EX_BLOCK {
         let mut tail = statement;
         tail.value = if value.b == none() {
@@ -2136,6 +2178,29 @@ fn plan_branch_index(
     plan_branch_initializer(inout l, saved_base, after, context, targets, in controls, inout steps)
 }
 
+// `for x in v.as_slice()` over a sequence local `v` reads `v`'s own elements,
+// so the loop iterates `v` and saves no view across a suspension.
+fn branch_viewed_sequence(inout l: L, id: u32, context: BranchContext) -> u32 {
+    let node = ex(in l, id);
+    if node.kind != EX_CALL || list_len(in l.ast, node.b) != 0 || list_len(in l.ast, node.c) != 0 {
+        return id;
+    }
+    let callee = ex(in l, node.a);
+    if callee.kind != EX_FIELD || !l.ast.names.symbol_eq(symbol_from_id(callee.b), in VIEW_METHOD) {
+        return id;
+    }
+    let base = ex(in l, callee.a);
+    if base.kind != EX_NAME || branch_visible_declaration(in l, base, context).is_none() {
+        return id;
+    }
+    let ty = branch_initializer_type(inout l, callee.a, context);
+    if generator_sequence_type(in l.ast, ty) {
+        callee.a
+    } else {
+        id
+    }
+}
+
 fn branch_array_source(in l: L, base: ExprNode, context: BranchContext) -> bool {
     if base.kind == EX_NAME {
         if let Option::Some((declaration, _)) = branch_visible_declaration(in l, base, context) {
@@ -2215,6 +2280,17 @@ fn append_branch_assignment(
 }
 
 fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
+    let declared = branch_declared_type(inout l, id, context);
+    // No signature here gives the type of a built-in call, or of a generic one
+    // over a value that moves: a deferred shell takes the probe pass's.
+    if declared == none() && id != none() && ex(in l, id).kind == EX_CALL {
+        return generator_expr_type(in l, id);
+    }
+    declared
+}
+
+// The type the source gives `id` by its own declarations and bindings.
+fn branch_declared_type(inout l: L, id: u32, context: BranchContext) -> u32 {
     let value = ex(in l, id);
     if id == none() || (value.kind == EX_UNARY && value.a == context.yield_symbol) {
         return unit(inout l);
@@ -2253,8 +2329,25 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
     if value.kind == EX_NAME {
         return branch_visible_type(inout l, value, context);
     }
+    if value.kind == EX_MATCH {
+        return branch_match_result_type(inout l, value, context);
+    }
     if value.kind == EX_CALL {
         let callee = ex(in l, value.a);
+        if callee.kind == EX_FIELD {
+            let receiver = branch_initializer_type(
+                inout l,
+                branch_receiver(in l, callee.a),
+                context,
+            );
+            let mut method = String::new();
+            if receiver == none()
+                || !l.ast.names.resolve_into(symbol_from_id(callee.b), inout method)
+            {
+                return none();
+            }
+            return generator_method_result(inout l, receiver, in method.as_str());
+        }
         if callee.kind == EX_NAME
             && !branch_pattern_binds(in l, callee.a, context)
             && branch_parameter(in l, callee.a, context).is_none()
@@ -2367,6 +2460,130 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
         }
     }
     capture_literal_type(inout l, id, value)
+}
+
+// The type of a `match`: the one its first arm that completes has. An arm that
+// jumps out, as the other path of a `let ... else` does, has none.
+fn branch_match_result_type(inout l: L, node: ExprNode, context: BranchContext) -> u32 {
+    for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+        let at = i *% GENERATOR_MATCH_ARM_WORDS;
+        let value = list_at(in l.ast, node.b, inc(at));
+        if branch_arm_jumps(in l, value) {
+            continue;
+        }
+        let pattern = list_at(in l.ast, node.b, at);
+        return branch_arm_result_type(inout l, node.a, pattern, value, context);
+    }
+    none()
+}
+
+// The type of one arm's value, which may name what the arm's pattern binds.
+fn branch_arm_result_type(
+    inout l: L,
+    subject: u32,
+    pattern: u32,
+    id: u32,
+    context: BranchContext,
+) -> u32 {
+    let value = ex(in l, id);
+    if value.kind == EX_NAME && branch_pattern_names(in l, pattern, value.a) {
+        let scrutinee = branch_initializer_type(inout l, subject, context);
+        return branch_arm_binding_type(inout l, pattern, scrutinee, value.a);
+    }
+    if value.kind == EX_TUPLE {
+        let mut types = take_vector[u32](inout l.scratch.ids);
+        for i in 0..list_len(in l.ast, value.a) {
+            let item = list_at(in l.ast, value.a, i);
+            types.push(branch_arm_result_type(inout l, subject, pattern, item, context));
+        }
+        let mut known = true;
+        for i in 0..types.len() {
+            known = known && u32_at(in types, i) != none();
+        }
+        let start = mark(in l);
+        for i in 0..types.len() {
+            push(inout l, u32_at(in types, i));
+        }
+        return_vector[u32](inout l.scratch.ids, sink types);
+        let list = list_from(inout l, start);
+        return if known {
+            mkt(inout l, TYPE_TUPLE, list, 0, 0, 0)
+        } else {
+            none()
+        };
+    }
+    branch_initializer_type(inout l, id, context)
+}
+
+fn branch_pattern_names(in l: L, pattern: u32, name: u32) -> bool {
+    let pat = pat_at(in l.ast, pattern);
+    if pat.kind == PAT_BIND {
+        return pat.a == name;
+    }
+    if pat.kind == PAT_CONSTRUCTOR && list_len(in l.ast, pat.b) == 2 {
+        return branch_pattern_names(in l, list_at(in l.ast, pat.b, 1), name);
+    }
+    if pat.kind == PAT_TUPLE {
+        for i in 0..list_len(in l.ast, pat.a) {
+            if branch_pattern_names(in l, list_at(in l.ast, pat.a, i), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The type `pattern` gives `name` when it matches a value of type `ty`.
+fn branch_arm_binding_type(inout l: L, pattern: u32, ty: u32, name: u32) -> u32 {
+    let pat = pat_at(in l.ast, pattern);
+    if pat.kind == PAT_BIND {
+        return if pat.a == name { ty } else { none() };
+    }
+    if ty == none() {
+        return none();
+    }
+    let node = type_at(in l.ast, ty);
+    if pat.kind == PAT_CONSTRUCTOR && list_len(in l.ast, pat.b) == 2 && node.kind == TYPE_NAMED {
+        let payload = generator_payload_type(inout l, node, pat.a);
+        let child = list_at(in l.ast, pat.b, 1);
+        return branch_arm_binding_type(inout l, child, payload, name);
+    }
+    if pat.kind == PAT_TUPLE && node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in l.ast, pat.a) {
+            let child = list_at(in l.ast, pat.a, i);
+            let child_ty = list_at(in l.ast, node.a, i);
+            let found = branch_arm_binding_type(inout l, child, child_ty, name);
+            if found != none() {
+                return found;
+            }
+        }
+    }
+    none()
+}
+
+// Whether an arm's value leaves the arm by `break`, `continue` or `return`.
+fn branch_arm_jumps(in l: L, id: u32) -> bool {
+    let value = ex(in l, id);
+    if value.kind == EX_BREAK || value.kind == EX_CONTINUE || value.kind == EX_RETURN {
+        return true;
+    }
+    if value.kind != EX_BLOCK {
+        return false;
+    }
+    if value.b != none() && branch_arm_jumps(in l, value.b) {
+        return true;
+    }
+    let count = list_len(in l.ast, value.a);
+    if count == 0 {
+        return false;
+    }
+    let last = generator_statement(in l, list_at(in l.ast, value.a, count -% 1));
+    if last.kind == STMT_LET {
+        // The other path of a `let ... else` is bound at type `Never`.
+        let ty = type_at(in l.ast, last.ty);
+        return ty.kind == TYPE_NAMED && l.ast.names.symbol_eq(symbol_from_id(ty.a), in NEVER_TYPE);
+    }
+    value.b == none() && last.kind == STMT_EXPR && branch_arm_jumps(in l, last.value)
 }
 
 fn branch_try_result(in l: L, operand: u32) -> u32 {
@@ -2752,10 +2969,14 @@ pub fn plan_branch_locals(
                 } else {
                     stmt.ty
                 };
-                let ty = if (pattern.kind == PAT_TUPLE || value.kind == EX_CALL)
-                    && type_at(in l.ast, ty).kind == INFERRED_TYPE
-                {
-                    branch_initializer_type(inout l, stmt.value, context)
+                let ty = if type_at(in l.ast, ty).kind == INFERRED_TYPE {
+                    let inferred = branch_initializer_type(inout l, stmt.value, context);
+                    // A call or a destructured value has no type to fall back on.
+                    if inferred != none() || pattern.kind == PAT_TUPLE || value.kind == EX_CALL {
+                        inferred
+                    } else {
+                        ty
+                    }
                 } else {
                     ty
                 };
@@ -3328,7 +3549,7 @@ fn collect_branch_arm_locals(
         };
         let parent = type_at(in l.ast, ty);
         if parent.kind == TYPE_NAMED {
-            let payload = generator_payload_type(in l, parent, pat.a);
+            let payload = generator_payload_type(inout l, parent, pat.a);
             return add_branch_typed_arm_locals(in l, child, payload, arm, inout locals);
         }
     }
@@ -3425,6 +3646,17 @@ fn add_branch_arm_local(
     true
 }
 
+// The place a method call's receiver `id` names, under an `inout` marker.
+fn branch_receiver(in l: L, id: u32) -> u32 {
+    let receiver = ex(in l, id);
+    let marker = receiver_marker(EXPLICIT_PASS_BASE +% TyPass::Inout);
+    if receiver.kind == EX_UNARY && l.ast.names.symbol_eq(symbol_from_id(receiver.a), in marker) {
+        receiver.b
+    } else {
+        id
+    }
+}
+
 fn branch_match_type(
     inout l: L,
     params: u32,
@@ -3439,15 +3671,7 @@ fn branch_match_type(
     if value.kind == EX_CALL {
         let callee = ex(in l, value.a);
         if callee.kind == EX_FIELD {
-            let receiver = ex(in l, callee.a);
-            let marker = receiver_marker(EXPLICIT_PASS_BASE +% TyPass::Inout);
-            let place = if receiver.kind == EX_UNARY
-                && l.ast.names.symbol_eq(symbol_from_id(receiver.a), in marker)
-            {
-                receiver.b
-            } else {
-                callee.a
-            };
+            let place = branch_receiver(in l, callee.a);
             let ty = branch_match_type(inout l, params, place, in locals);
             let mut method = String::new();
             if l.ast.names.resolve_into(symbol_from_id(callee.b), inout method) {
@@ -3542,8 +3766,13 @@ fn resolve_branch_shadow_scopes(
             }
             for slot in 0..list_len(in l.ast, node.a) {
                 let source = list_at(in l.ast, node.a, slot);
+                // A tuple pattern declares the names inside it.
                 if source == local.statement_id
-                    || generator_statement(in l, source).pat == local.pat
+                    || branch_pattern_contains(
+                        in l,
+                        generator_statement(in l, source).pat,
+                        local.pat,
+                    )
                 {
                     end = node.end;
                     break;
@@ -3616,6 +3845,12 @@ fn branch_scoped_reads(
     true
 }
 
+// Whether `pattern` binds `name` again, so the reads under it are of the new
+// binding.
+fn branch_rebinds(in l: L, pattern: u32, name: u32) -> bool {
+    name != none() && binding_matches(in l.ast, pattern, name, true)
+}
+
 fn branch_local_reads(
     in l: L,
     id: u32,
@@ -3631,7 +3866,11 @@ fn branch_local_reads(
         EX_RETURN => node.a == none(),
         EX_BREAK => node.a == none(),
         EX_CONTINUE | EX_LITERAL => true,
-        EX_LOOP => node.d != none() && branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_LOOP => branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_FOR =>
+            branch_local_reads(in l, node.b, name, allowed, inout uses)
+                && (branch_rebinds(in l, node.a, name)
+                    || branch_local_reads(in l, node.c, name, allowed, inout uses)),
         EX_NAME => {
             if name == none() || node.a != name {
                 return true;
@@ -3666,10 +3905,16 @@ fn branch_local_reads(
                 let pattern = pat_at(in l.ast, statement.pat);
                 let poll = statement.kind == STMT_LET
                     && branch_binding_order(in l, pattern.a) == BranchBindingOrder::ArrayPoll;
-                if (statement.kind != STMT_EXPR && !poll)
+                if (statement.kind != STMT_EXPR && statement.kind != STMT_LET)
                     || !branch_local_reads(in l, statement.value, name, allowed, inout uses)
                 {
                     return false;
+                }
+                if statement.kind == STMT_LET
+                    && !poll
+                    && branch_rebinds(in l, statement.pat, name)
+                {
+                    return true;
                 }
             }
             branch_local_reads(in l, node.b, name, allowed, inout uses)
@@ -3689,7 +3934,7 @@ fn branch_local_reads(
             true
         },
         EX_FIELD | EX_TRY => branch_local_reads(in l, node.a, name, allowed, inout uses),
-        EX_INDEX =>
+        EX_INDEX | EX_RANGE =>
             branch_local_reads(in l, node.a, name, allowed, inout uses)
                 && branch_local_reads(in l, node.b, name, allowed, inout uses),
         EX_MATCH => {
@@ -3698,9 +3943,8 @@ fn branch_local_reads(
             }
             for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
                 let at = i *% GENERATOR_MATCH_ARM_WORDS;
-                if (node.d == none()
-                    && binding_matches(in l.ast, list_at(in l.ast, node.b, at), none(), false))
-                    || !branch_local_reads(
+                if !(node.d == none() && branch_rebinds(in l, list_at(in l.ast, node.b, at), name))
+                    && !branch_local_reads(
                         in l,
                         list_at(in l.ast, node.b, inc(at)),
                         name,

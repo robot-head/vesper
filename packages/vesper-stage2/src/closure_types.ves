@@ -1,6 +1,7 @@
 //! Inference for the types of closures that no context types.
-use @vesper/check-data::types::{EffNode, RESULT_NAME, TyKind, TyMode, TyPass, Types};
+use @vesper/place-ir-lower::ast::X_INDEX;
 use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
+use @vesper/check-data::types::{EffNode, RESULT_NAME, TyKind, TyMode, TyPass, Types};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u64_at, w};
 use @vesper/check-data::world::mode_of;
 use @vesper/place-ir-lower::ast::{Ast, Ex, STRUCT_FIELD_WORDS, X_CALL, X_FIELD};
@@ -23,6 +24,7 @@ use self::typecheck::{
     X_BINARY,
     X_BLOCK,
     X_BREAK,
+    X_CLOSURE,
     X_CONTINUE,
     X_FOR,
     X_IF,
@@ -481,8 +483,23 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
     if e.kind == X_NAME || e.kind == X_LITERAL {
         return true;
     }
+    // Writing a closure performs nothing; a call of it is judged by its type.
+    if e.kind == X_CLOSURE {
+        return !typed || total_function(in tc, e);
+    }
     if e.kind == X_FIELD {
         return total_body(inout tc, in a, closure, e.a, typed, next);
+    }
+    if e.kind == X_INDEX {
+        // An element of a captured fixed array, a tuple, at a literal within
+        // it cannot fail.
+        let base = a.ex(e.a);
+        let index = a.ex(e.b);
+        if base.kind != X_NAME || index.kind != X_LITERAL || index.a != Lit::Int {
+            return false;
+        }
+        let ty = closure_local(in tc, in a, closure, n32(base.a));
+        return ty != NONE32 && tc.types.kind(ty) == TyKind::Tuple && index.b < tc.types.arity(ty);
     }
     if e.kind == X_TUPLE {
         for i in 0..e.n {
@@ -570,12 +587,28 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
     let callee = a.ex(e.a);
     if callee.kind == X_NAME {
         let symbol = n32(callee.a);
-        return closure_local(in tc, in a, closure, symbol) == NONE32
-            && pure_callee(in tc, in a, symbol, e.n, true);
+        // A function value the closure captures, takes or binds: its type says
+        // whether the call can perform, once the body is typed.
+        if closure_local(in tc, in a, closure, symbol) != NONE32
+            || declares(in a, closure, symbol)
+        {
+            return !typed || total_function(in tc, callee);
+        }
+        return pure_callee(in tc, in a, symbol, e.n, true);
     }
     callee.kind == X_FIELD
         && total_body(inout tc, in a, closure, callee.a, typed, next)
         && (!typed || total_method(inout tc, in a, callee.a, n32(callee.b), e.n))
+}
+
+// Whether the typed `value` is a function whose row is empty.
+fn total_function(in tc: Tc, value: Ex) -> bool {
+    let ty = span_ty(in tc, value.s0, value.s1);
+    if ty == NONE32 || tc.types.kind(ty) != TyKind::Fn {
+        return false;
+    }
+    let row = tc.types.row(tc.types.node(ty).r2);
+    row.n == 0 && row.tail == 0
 }
 
 // Whether the method `method` of the typed `receiver`, taking `count`

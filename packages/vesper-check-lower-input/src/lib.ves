@@ -542,6 +542,17 @@ pub fn emit_ir_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     emit_ir_words_of(lower_input_of(in source, in a))
 }
 
+// `emit_ir_input_words` of a module the Pact front end ends with
+// (`pact_lowering_module`).
+pub fn emit_ir_input_words_pact(in m: InjectedModule) -> ChunkSeq[u64] {
+    let mut code = PRODUCED;
+    let mut t = match typed_injected(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    emit_ir_words_of(lower_typed(inout t))
+}
+
 // `emit_ir_input_words_of` for a module whose generators `lower_shells` lowered.
 pub fn emit_ir_input_words_lowered_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     emit_ir_words_of(lower_input_kind(in source, in a, true))
@@ -962,6 +973,23 @@ pub fn optimizer_types_pact(in m: InjectedModule) -> Option[OptimizerTypes] {
     optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
 }
 
+// The optimizer's types of `parsed`, a module of `source_len` bytes of
+// source, typed as the module `m` the Pact front end ends with, whose text
+// starts with that source.
+pub fn optimizer_types_parsed(
+    in m: InjectedModule,
+    in parsed: Ast,
+    source_len: u64,
+) -> Option[OptimizerTypes] {
+    let mut code = PRODUCED;
+    let mut t = match typed_pact_lowering(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let ast = ast_clone_in_heap(in parsed);
+    optimizer_rows(inout t.ck.ctx, sink ast, 0, source_len)
+}
+
 // A handled operation can lack an ordinary call-result span. A monomorphic
 // operation has a single declared result, even across suspension. Generic
 // calls still need the instantiated type from the expression table.
@@ -1196,6 +1224,16 @@ fn typed_for_lowering(
     )
 }
 
+// Core typing reads local storage without a value (`let x: T;`) and `out`
+// parameters through the destination rewrite, which keeps every expression id
+// and span, so a lint world typed from it still describes the written module.
+fn storage_rewrite(in a: Ast) -> Option[Ast] {
+    match destinations(in a) {
+        Destinations::OutChecked(lowered) => Option::Some(lowered),
+        _ => Option::None,
+    }
+}
+
 // The lowered world of `source` (the module `a` the caller parsed) with the
 // call instantiations core typing recorded: `vesper lint`'s facts start
 // (lint_input.ves), or None with the decline code in `code`.
@@ -1276,7 +1314,10 @@ fn lint_world_kind(
     order_only: bool,
     inout code: u64,
 ) -> Option[(LintWorld, Ast)] {
-    let mut t = typed_of_kind(in source, in a, generators, inout code)?;
+    let mut t = match storage_rewrite(in a) {
+        Option::Some(rewritten) => typed_of_kind(in source, in rewritten, generators, inout code)?,
+        Option::None => typed_of_kind(in source, in a, generators, inout code)?,
+    };
     let after = if order_only {
         0
     } else {
@@ -1294,7 +1335,10 @@ pub fn lint_world_with_target(
     native_regions: bool,
     inout code: u64,
 ) -> Option[LintWorld] {
-    let mut typed = typed_of(in source, in a, inout code)?;
+    let mut typed = match storage_rewrite(in a) {
+        Option::Some(rewritten) => typed_of(in source, in rewritten, inout code)?,
+        Option::None => typed_of(in source, in a, inout code)?,
+    };
     lint_world_from_typed(inout typed, native_regions, 0, inout code)
 }
 
@@ -1307,7 +1351,11 @@ pub fn lint_replay_world_with_target(
     native_regions: bool,
     inout code: u64,
 ) -> Option[LintWorld] {
-    let mut typed = match typed_of(in source, in a, inout code) {
+    let first = match storage_rewrite(in a) {
+        Option::Some(rewritten) => typed_of(in source, in rewritten, inout code),
+        Option::None => typed_of(in source, in a, inout code),
+    };
+    let mut typed = match first {
         Option::Some(typed) => typed,
         Option::None => {
             if code != DECLINED_WORLD {
@@ -1843,7 +1891,7 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
             return Option::None;
         }
         let verification_regions = false;
-        let mut ck = run_core_typing(
+        let mut ck = run_lowering_typing(
             in typing,
             false,
             verification_regions,
@@ -1851,7 +1899,7 @@ fn typed_expanded(in source: Str, in a: Ast, generators: bool, inout code: u64) 
             in answer_texts,
         );
         if let Option::Some(resolved) = generator_step_answers(in ck, in a) {
-            ck = run_core_typing(
+            ck = run_lowering_typing(
                 in typing,
                 false,
                 verification_regions,
@@ -1979,6 +2027,7 @@ fn run_core_typing(
     verification_regions: bool,
     in answers: ChunkSeq[u64],
     in answer_texts: ChunkSeq[u8],
+    element_paths: bool,
 ) -> Ck {
     let buf = le_bytes(in typing, 1);
     let bytes = buf.as_slice();
@@ -1993,8 +2042,43 @@ fn run_core_typing(
     ck.verification_scalar_handlers = verification;
     ck.verification_region_returns = verification_regions;
     ck.check_rewind_moves = true;
+    ck.element_scout = element_paths;
     check_exprs_from(inout reader, in bytes, inout ck, base);
     free_typing_garbage(base, sink ck)
+}
+
+// `run_core_typing` for a lowering. A module that typing is not clean for is
+// typed again with paths through sequence elements (`xs[i].f = v`,
+// `f(inout xs[i].f)`) typed in place: the lowering takes them from the module
+// as written.
+fn run_lowering_typing(
+    in typing: ChunkSeq[u64],
+    verification: bool,
+    verification_regions: bool,
+    in answers: ChunkSeq[u64],
+    in answer_texts: ChunkSeq[u8],
+) -> Ck {
+    let ck = run_core_typing(
+        in typing,
+        verification,
+        verification_regions,
+        in answers,
+        in answer_texts,
+        false,
+    );
+    let text = copy_seq(in ck.r#out);
+    let rows = read_rows(in ck.ctx, in text);
+    if rows.skipped == 0 && rows.diagnostics == 0 {
+        return ck;
+    }
+    run_core_typing(
+        in typing,
+        verification,
+        verification_regions,
+        in answers,
+        in answer_texts,
+        true,
+    )
 }
 
 fn finish_typed_from_ck(
@@ -2051,13 +2135,25 @@ fn typed_from_in(
         return Option::None;
     }
     let verification_regions = verification_regions && lexical_regions_only(in w);
-    let ck = run_core_typing(
-        in typing,
-        verification,
-        verification_regions,
-        in answers,
-        in answer_texts,
-    );
+    // A caller that takes skipped functions reads what that one run found.
+    let ck = if with_skipped {
+        run_core_typing(
+            in typing,
+            verification,
+            verification_regions,
+            in answers,
+            in answer_texts,
+            false,
+        )
+    } else {
+        run_lowering_typing(
+            in typing,
+            verification,
+            verification_regions,
+            in answers,
+            in answer_texts,
+        )
+    };
     finish_typed_from_ck(sink w, sink ck, with_errors, with_skipped, inout code)
 }
 
@@ -3670,13 +3766,7 @@ pub fn checked_all(in source: Str) -> CheckedFields {
 
 // `checked_all` of a source whose holes are declared.
 fn checked_all_expanded(in source: Str) -> CheckedFields {
-    let (deferred, found) = checked_markers_deferred(in source);
-    // A generator's lowered glue is generated code: its calls need no marker.
-    let markers = if !found.is_empty() && has_generator(in lower_source(in source).ast) {
-        ChunkSeq::new[u64]()
-    } else {
-        found
-    };
+    let (deferred, markers) = checked_markers_deferred(in source);
     let fields = match deferred {
         DeferredFields::Complete(CheckedFields::Declined(reason)) => {
             if probe_output(in source, in reason) {
@@ -3746,11 +3836,7 @@ fn graph_before_markers(
     inout retry: bool,
 ) -> CheckedFields {
     let (deferred, found) = checked_markers_for_graph(in source, in a, in capped, inout retry);
-    markers = if !found.is_empty() && has_generator(in a) {
-        ChunkSeq::new[u64]()
-    } else {
-        found
-    };
+    markers = found;
     let fields = match deferred {
         DeferredFields::Complete(CheckedFields::Declined(reason)) => {
             if probe_output(in source, in reason) {
