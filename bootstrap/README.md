@@ -25,6 +25,30 @@ tools and measurements to `../vesper-seed/target/bootstrap/stage0.fresh.lock`.
 Set `OUT` to choose a different output file. A change to the committed
 root requires a matching Stage 1 measurement and review of the full chain.
 
+## Stage 1 evidence
+
+Set `VESPER` to the Linux x86-64 Stage 2 compiler built from this checkout.
+With the committed Stage 0 lock in place, verify that two builds agree with
+each other and with the committed results across both backends.
+
+```sh
+aspect bootstrap run -- stage1 --reproduce --outcome --require-cross-backend
+```
+
+For a Stage 0 refresh, keep that measurement in
+`target/bootstrap-stage1/stage1.fresh.lock`. Review the new Stage 0 evidence,
+then copy it to `bootstrap/stage0_seed.lock`. Measure again with the same
+compiler in a separate directory.
+
+```sh
+WORK=target/reparent OUT=target/reparent/stage1.lock aspect bootstrap run -- stage1 --reproduce --record --require-cross-backend
+diff -u target/bootstrap-stage1/stage1.fresh.lock target/reparent/stage1.lock
+```
+
+Only `parent_seed_lock` should differ. Copy the new record to
+`bootstrap/stage1.lock`, run the verification crate's tests and commit
+both locks together.
+
 ## Host compilers
 
 [compiler.json](compiler.json) pins the source commit and archive SHA-256
