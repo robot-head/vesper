@@ -33,6 +33,7 @@ use self::wit::{
     LPAREN,
     RPAREN,
     ALIAS,
+    RESOURCE,
     check_output,
     full_name,
     NORMAL,
@@ -62,10 +63,8 @@ use self::wit_types::{
     exports_resource,
     has_id,
     names,
-    new_export_handle,
     raw,
     resource_member,
-    resource_order,
     snake,
     spelling_claim,
     text,
@@ -360,7 +359,11 @@ fn resources(
     in members: Slice[u64],
     inout p.{claims, modes, output, imports, active, resources}: Plan,
 ) eff [Fail[u64]] {
-    p.resources = resource_order(in b, in doc, in members, in p.imports.as_slice());
+    for i in members {
+        if item(in doc, i).kind == RESOURCE {
+            p.resources.push(i);
+        }
+    }
     for i in p.resources.as_slice() {
         let m = resource_member(in doc, i);
         p.active = i;
@@ -623,9 +626,6 @@ fn block(
             || (!guest && m.kind == IMPORT_FUNC)
         {
             p.active = i;
-            if guest && new_export_handle(in b, in doc, m, in p.resources.as_slice()) {
-                return Fail::raise(UNSUPPORTED);
-            }
             operation(in b, in doc, m, s, guest, inout p, inout scratch);
         }
     }
@@ -753,4 +753,42 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
     check_claims(inout p.claims, in p.block_names.as_slice());
     check_claims(inout p.claims, in p.operation_names.as_slice());
     check_output(p.output.len(), 0);
+}
+
+test {
+    // Crossing a module boundary counts as another alias. Both the explicit
+    // handle spellings and a bare resource must still name the same type.
+    fn aliases(depth: u64) -> ChunkSeq[u8] {
+        let mut source = ChunkSeq::new[u8]();
+        text(inout source, in "package broker:test; interface host { resource cursor; ");
+        let mut name = ChunkSeq::new[u8]();
+        text(inout name, in "cursor");
+        for i in 0..depth {
+            text(inout source, in "type ");
+            source.extend(in name.as_slice());
+            text(inout source, in "x = ");
+            source.extend(in name.as_slice());
+            text(inout source, in "; ");
+            text(inout name, in "x");
+        }
+        text(inout source, in "inspect: func(c: borrow<");
+        source.extend(in name.as_slice());
+        text(inout source, in ">); } world plugin { import host; use host.{");
+        source.extend(in name.as_slice());
+        text(inout source, in " as token}; export swap: func(c: token) -> own<token>; }");
+        source
+    }
+
+    fn test_resource_aliases_preserve_one_owner_and_destructor() -> bool {
+        handle Fail[u64] in {
+            let short = aliases(0);
+            let deep = aliases(80);
+            let expected = generate(in short.as_slice(), in "");
+            let actual = generate(in deep.as_slice(), in "");
+            expected.as_slice().eq(in actual.as_slice())
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
 }
