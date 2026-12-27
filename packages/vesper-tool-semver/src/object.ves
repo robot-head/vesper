@@ -1,0 +1,125 @@
+// Recover the compiler's local record and check the exported entry points
+// against the relocatable object's actual symbol table. Constant exports
+// are zero-argument getters. Runtime and destructor symbols are callable too.
+use @vesper/codegen-export::record::{Contracts, RECORD_SYMBOL, recover};
+use @vesper/disasm::listing::{ARCH_AARCH64, ARCH_X86_64};
+use @vesper/disasm::object::{
+    OBJECT_ARCH,
+    OBJECT_CODE_END,
+    OBJECT_CODE_START,
+    OBJECT_FIELDS,
+    Symbols,
+    object_field,
+    object_symbols,
+    symbol_named,
+};
+use @vesper/json-doc::json::{
+    Doc,
+    NONE,
+    entries,
+    entry_value,
+    failed,
+    field,
+    item,
+    items,
+    parse,
+    put_str_of,
+    root,
+};
+use self::native::{RUNTIME, TARGET};
+use self::native_layout::{CONSTANTS, FUNCTIONS, SYMBOL, TYPES, nonempty};
+
+const DROP: Str = "drop_symbol";
+const ARM: Str = "aarch64-";
+const X64: Str = "x86_64-";
+
+fn agrees(in d: Doc, arch: u64) -> bool {
+    let mut target = ChunkSeq::new[u8]();
+    put_str_of(inout target, in d, field(in d, root(in d), in TARGET));
+    let prefix = if arch == ARCH_X86_64 {
+        X64
+    } else if arch == ARCH_AARCH64 {
+        ARM
+    } else {
+        return false;
+    };
+    target.len() > prefix.len() && target[0..prefix.len()].eq(in prefix.as_bytes())
+}
+
+fn defined(in d: Doc, symbol: u64, in bytes: Slice[u8], in code: Slice[u64]) -> bool {
+    if !nonempty(in d, symbol) {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in d, symbol);
+    let mut count: u64 = 0;
+    for i in 0..(code.len() / OBJECT_FIELDS) {
+        if symbol_named(in bytes, in code, i, in text.as_slice())
+            && object_field(in code, i, OBJECT_CODE_START)
+                < object_field(in code, i, OBJECT_CODE_END)
+        {
+            count = count +% 1;
+        }
+    }
+    count == 1
+}
+
+fn complete(in d: Doc, in table: Str, in bytes: Slice[u8], in code: Slice[u64]) -> bool {
+    let list = field(in d, root(in d), in table);
+    for i in 0..items(in d, list) {
+        if !defined(in d, field(in d, item(in d, list, i), in SYMBOL), in bytes, in code) {
+            return false;
+        }
+    }
+    true
+}
+
+fn covers(in bytes: Slice[u8], in d: Doc) -> bool {
+    let rows = object_symbols(in bytes, Symbols::ObjectExportedCode);
+    let code = rows.as_slice();
+    if !complete(in d, in FUNCTIONS, in bytes, in code)
+        || !complete(in d, in CONSTANTS, in bytes, in code)
+    {
+        return false;
+    }
+    let runtime = field(in d, root(in d), in RUNTIME);
+    for i in 0..entries(in d, runtime) {
+        if !defined(in d, entry_value(in d, runtime, i), in bytes, in code) {
+            return false;
+        }
+    }
+    let types = field(in d, root(in d), in TYPES);
+    for i in 0..entries(in d, types) {
+        let drop = field(in d, entry_value(in d, types, i), in DROP);
+        if drop != NONE && !defined(in d, drop, in bytes, in code) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn embedded(in object: Slice[u8]) -> Option[Contracts] {
+    let symbols = object_symbols(in object, Symbols::ObjectLocalData);
+    let rows = symbols.as_slice();
+    let mut index: Option[u64] = Option::None;
+    for i in 0..(rows.len() / OBJECT_FIELDS) {
+        if symbol_named(in object, in rows, i, in RECORD_SYMBOL.as_bytes()) {
+            if index.is_some() {
+                return Option::None;
+            }
+            index = Option::Some(i);
+        }
+    }
+    let pos = index?;
+    let start = object_field(in rows, pos, OBJECT_CODE_START);
+    let end = object_field(in rows, pos, OBJECT_CODE_END);
+    let note = recover(in object, start, end)?;
+    let d = parse(in note.native.as_slice());
+    if failed(in d)
+        || !agrees(in d, object_field(in rows, pos, OBJECT_ARCH))
+        || !covers(in object, in d)
+    {
+        return Option::None;
+    }
+    Option::Some(sink note)
+}

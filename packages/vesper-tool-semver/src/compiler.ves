@@ -1,0 +1,96 @@
+// Each check owns one fresh directory. Use the compiler that launched this
+// companion and pass paths as process arguments. Only check and emit run.
+use @vesper-std/fs::{
+    IoError,
+    already_exists,
+    create_dir_mode,
+    error_text,
+    process_id,
+    remove_dir_all,
+};
+use @vesper-std/process::{Output, ProcCommand, command_path, output};
+use @vesper/tool-compiler::{locate, temp_directory};
+use @vesper/tool-kit::push_decimal;
+
+const PRIVATE_DIRECTORY: u32 = 448;
+const DIRECTORY_ATTEMPTS: u64 = 64;
+const PREFIX: Str = "/vesper-semver-";
+const SEPARATOR: Str = "/";
+const ATTEMPT: u8 = b'-';
+
+pub struct Compiler {
+    pub binary: ChunkSeq[u8],
+    pub root: String,
+}
+
+pub fn child(in root: Str, in name: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in root);
+    path.push_str(in SEPARATOR);
+    path.push_str(in name);
+    path
+}
+
+pub fn workspace(inout message: ChunkSeq[u8]) -> Option[Compiler] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut binary = ChunkSeq::new[u8]();
+    if !locate(inout binary) {
+        message.extend(in "cannot locate vesper for the compatibility check".as_bytes());
+        return Option::None;
+    }
+    let mut path = temp_directory();
+    path.extend(in PREFIX.as_bytes());
+    push_decimal(inout path, widen_u64(process_id()));
+    path.push(ATTEMPT);
+    let base = path.len();
+    for attempt in 0..DIRECTORY_ATTEMPTS {
+        path.truncate(base);
+        push_decimal(inout path, attempt);
+        let Option::Some(root) = String::from_utf8(in path.as_slice()) else {
+            break;
+        };
+        let result: Option[IoError] = handle Fail[IoError] in {
+            create_dir_mode(in root.as_str(), PRIVATE_DIRECTORY);
+            let ok: Option[IoError] = Option::None;
+            ok
+        } with {
+            return v => v,
+            raise(e, _) => Option::Some(e),
+        };
+        match result {
+            Option::None => return Option::Some(Compiler { binary, root }),
+            Option::Some(e) => if e.kind != already_exists() {
+                message.extend(in error_text(e).as_slice());
+                return Option::None;
+            },
+        }
+    }
+    message.extend(in "cannot create a private compiler workspace".as_bytes());
+    Option::None
+}
+
+pub fn cleanup(in compiler: Compiler, inout message: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let error: Option[IoError] = handle Fail[IoError] in {
+        remove_dir_all(in compiler.root.as_str());
+        let ok: Option[IoError] = Option::None;
+        ok
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    match error {
+        Option::None => true,
+        Option::Some(e) => {
+            message.extend(in "failed to remove compiler workspace: ".as_bytes());
+            message.extend(in error_text(e).as_slice());
+            false
+        },
+    }
+}
+
+pub fn invocation(in compiler: Compiler) -> ProcCommand {
+    command_path(in compiler.binary.as_slice())
+}
+
+pub fn ask(sink command: ProcCommand) -> Output eff [Ffi[StdProcess], Fail[IoError]] {
+    output(sink command)
+}

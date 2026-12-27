@@ -1,0 +1,517 @@
+// Exercise the shipped compiler, companion and version gate in a fresh
+// workspace. No caller or compiled library needs to run.
+use @vesper-std/fs::{IoError, create_dir_all, read, write};
+use @vesper/json-doc::json::{
+    Doc,
+    STRING,
+    is_true,
+    item,
+    items,
+    kind,
+    put_str_of,
+    root,
+    u64_value,
+    unique_field,
+};
+use self::package::{BLANKET, GROWN, ONCE};
+use self::project::{Project, complains, exited, join, manifest_at, matches, put, report, run};
+
+const BASE: Str = "old.ves";
+const NEXT: Str = "new.ves";
+const CLIENT: Str = "client.ves";
+const COMPARE: Str = "semver\0old.ves\0new.ves\0--json\0";
+const COMPARE_ABI: Str = "semver\0old.ves\0new.ves\0--abi\0--json\0";
+const CHECK: Str = "semver\0old.ves\0new.ves\0--caller\0client.ves\0--json\0";
+const RELEASE: Str = "semver\0old.ves\0new.ves\0--caller\0client.ves\0--json\0--old-version\01.1.0\0--new-version\02.0.0\0";
+const EMIT: Str = "emit\0old.ves\0--emit\0interface\0--package\0@test/lib\0-o\0old.vhir\0";
+const UNPINNED: Str = "semver\0old.vhir\0old.vhir\0--caller\0client.ves\0";
+const PINNED: Str = "semver\0old.vhir\0old.vhir\0--caller\0client.ves\0--package\0@test/lib\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0";
+const BUILD: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0old.ves\0-o\0old.o\0";
+const EMBED_OLD: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0old.ves\0-o\0old.o\0";
+const EMBED_NEW: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0new.ves\0-o\0new.o\0";
+const NAMED: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0--package\0@test/lib\0old.ves\0-o\0named.o\0";
+const BOUND: Str = "semver\0old.vhir\0old.vhir\0--abi-baseline\0named.o\0--abi-candidate\0named.o\0--json\0";
+const OBJECTS: Str = "semver\0old.o\0new.o\0--abi\0--json\0";
+const NEW_OBJECT: Str = "new.o";
+const COMPARE_PACKAGE: Str = "semver\0before\0after\0--json\0";
+const CHECK_PACKAGE: Str = "semver\0before\0after\0--caller\0client.ves\0--json\0";
+const IMPORTING: Str = "use @test/package::receipt;\nfn main() -> u64 { receipt(42) }\n";
+const REBUILD: Str = "semver\0old.o\0old.o\0--abi\0--lib-name\0receipts\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0--json\0";
+const CLASS: Str = "classification";
+const PATCH: Str = "patch";
+const MINOR: Str = "minor";
+const MAJOR: Str = "major";
+const YIELDS_U64: Str = "pub gen fn one() -> u64 { yield 1; }\n";
+const YIELDS_U32: Str = "pub gen fn one() -> u32 { yield 1; }\n";
+const RECEIPT: Str = "pub fn receipt(id: u64) -> u64 { id }\n";
+const FALLIBLE: Str = "pub fn receipt(id: u64) -> u64 eff [Fail[u32]] { id }\n";
+const CALL: Str = "fn main() -> u64 { receipt(42) }\n";
+const UNBOUND: Str = "fn main() -> u64 { missing(42) }\n";
+const CALLER_CHECK: Str = "caller_check";
+const CALLER_SOURCE: Str = "caller_source";
+const ABORT: Str = "E0402";
+const BASELINE_ACCEPTED: Str = "baseline_accepted";
+const CANDIDATE_ACCEPTED: Str = "candidate_accepted";
+const CODE: Str = "code";
+const EFFECT: Str = "E0401";
+const START: Str = "start";
+const END: Str = "end";
+const COMPARISON: Str = "comparison";
+const ACCEPTED: Str = "accepted";
+const ORIGINAL: Str = "copy struct Receipt { id: u64, total: u64 }\npub fn receipt_id(in r: Receipt) -> u64 { r.id }\n";
+const SWAPPED: Str = "copy struct Receipt { total: u64, id: u64 }\npub fn receipt_id(in r: Receipt) -> u64 { r.id }\n";
+const ADDED: Str = "copy struct Receipt { id: u64, total: u64 }\npub fn receipt_id(in r: Receipt) -> u64 { r.id }\npub fn amount(in r: Receipt) -> u64 { r.total }\n";
+const ISSUES: Str = "issues";
+const RULE: Str = "rule";
+const PATH: Str = "path";
+const ABI_BREAK: Str = "E0720";
+const ABI_TYPE: Str = "abi::Receipt";
+const ABI_CHECK: Str = "abi_check";
+const EVIDENCE: Str = "evidence";
+const EMBEDDED: Str = "embedded";
+const REPRODUCED: Str = "objects";
+const REBUILT: Str = "rebuilt";
+const BEFORE: Str = "baseline_symbols";
+const AFTER: Str = "candidate_symbols";
+const PRE: Str = "SV-Refine-Pre";
+const POST: Str = "SV-Refine-Post";
+const GRADE: Str = "SV-Grade";
+const FUNCTION: Str = "SV-Fn";
+const REJECT_TEN: Str = "Pass 10: u64; the old parameter admits this value but the new parameter rejects it.";
+const SIGNATURE: Str = "SV-Signature";
+const BOUNDED_TRAIT: Str = "pub trait Named { fn id(in self) -> u64; }\npub fn named[T: Named](x: T, n: u64) -> u64 eff [Fuel @ <= 5] { n +% 1 }\n";
+const RAISED_TRAIT: Str = "pub trait Named { fn id(in self) -> u64; }\npub fn named[T: Named](x: T, n: u64) -> u64 eff [Fuel @ <= 6] { n +% 1 }\n";
+const EFFECT_ROW: Str = "SV-EffRow";
+const MODEL_BRAND: Str = "SV-ModelBrand";
+const WITNESS: Str = "caller_witness";
+const CEILING: Str = "pub fn answer() -> u64 eff [Stack @<= 384] {\n    42\n}\n";
+const RAISED: Str = "pub fn answer() -> u64 eff [Stack @<= 512] {\n    42\n}\n";
+const REDUCED: Str = "pub fn answer() -> u64 eff [Stack @<= 256] {\n    42\n}\n";
+const TOO_SMALL: Str = "pub fn answer() -> u64 eff [Stack @<= 1] {\n    42\n}\n";
+const REGION: Str = "pub fn answer() -> u64 eff [Region @ <= 384] { 42 }\n";
+const BIGGER_REGION: Str = "pub fn answer() -> u64 eff [Region @ <= 512] { 42 }\n";
+const TICK: Str = "pub fn bill(n: u64) -> u64 eff [ConstTime @ == 1] { n +% 1 }\n";
+const TWO_TICKS: Str = "pub fn bill(n: u64) -> u64 eff [ConstTime @ == 2] { (n +% 1) +% 1 }\n";
+const METERED: Str = "pub fn bill(n: u64) -> u64 eff [Fuel @ == 1] { n +% 1 }\n";
+const BOUNDED: Str = "pub fn bill(n: u64) -> u64 eff [Fuel @ <= 1] { n +% 1 }\n";
+const NO_METER: Str = "pub fn bill(n: u64) -> u64 eff [] { n +% 1 }\n";
+const CANONICAL: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn receipt(id: u64) -> u64 { id }\n";
+const REBRANDED: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = ReverseOrd] {\n    key: K,\n    val: V,\n}\n\npub fn receipt(id: u64) -> u64 { id }\n";
+const PURE: Str = "pub fn answer() -> u64 eff [] {\n    42\n}\n";
+const IMPLICIT: Str = "pub fn answer() -> u64 {\n    42\n}\n";
+const PAGE: Str = "pub fn page(n: u64) -> u64\n    requires n >= 1\n    requires n <= 100\n    ensures result <= n\n{\n    n\n}\n";
+const RESTRICT: Str = "pub fn page(n: u64) -> u64\n    requires n >= 10\n    requires n <= 100\n    ensures result <= n\n{\n    n\n}\n";
+const RELAX: Str = "pub fn page(n: u64) -> u64\n    requires n <= 100\n    ensures result <= n\n{\n    n\n}\n";
+const CAP: Str = "pub fn page(n: u64) -> u64\n    requires n >= 1\n    requires n <= 100\n    ensures result <= 80\n{ 1 }\n";
+const POSITIVE: Str = "pub fn choose(n: u64) -> u64\n    requires n >= 1\n    ensures result <= n\n{ 1 }\n";
+const OR_ZERO: Str = "pub fn choose(n: u64) -> u64\n    ensures result <= n || n == 0\n{ 1 }\n";
+const LE_TEN: Str = "pub fn choose(n: u64) -> u64 where n <= 10 { n }\n";
+const OFFSET: Str = "pub fn choose(n: u64) -> u64 where n + 1 <= 10 { n }\n";
+const GUARDED: Str = "pub fn choose(n: u64) -> u64 where n == 0 || n - 1 <= 10 { n }\n";
+const EVEN: Str = "pub fn choose(n: u64) -> u64 where (n & 1) == 0 { n }\n";
+const DIVISIBLE_BY_FOUR: Str = "pub fn choose(n: u64) -> u64 where (n & 3) == 0 { n }\n";
+const REMAINDER: Str = "pub fn choose(n: u64) -> u64 where n % 2 == 0 { n }\n";
+const EVEN_RESULT: Str = "pub fn choose(n: u64) -> {v: u64 | (v & 1) == 0} { n & 0 }\n";
+const ANY_RESULT: Str = "pub fn choose(n: u64) -> u64 { n }\n";
+const EVEN_UPDATE: Str = "pub fn write(inout x: {n:u64 | (n & 1) == 0} ~> {n:u64 | (n & 1) == 0}) { x = 2; }\n";
+const ANY_UPDATE: Str = "pub fn write(inout x: {n:u64 | (n & 1) == 0} ~> u64) { x = 3; }\n";
+const MULTIPLY: Str = "pub fn choose(n: u64) -> u64 where 2 * n <= 20 { n }\n";
+const WRAPPING: Str = "pub fn choose(n: u8) -> u8 where n +% 1 < 10 { n }\n";
+const BELOW_NINE: Str = "pub fn choose(n: u8) -> u8 where n < 9 { n }\n";
+const UPDATE: Str = "pub fn write(inout x: { n: u64 | n <= 40 } ~> { n: u64 | n <= 50 }) { x = 42; }\n";
+const SAFE_UPDATE: Str = "pub fn write(inout x: { n: u64 | n <= 50 } ~> { n: u64 | n <= 45 }) { x = 42; }\n";
+const LOSE_UPDATE: Str = "pub fn write(inout x: { n: u64 | n <= 50 } ~> { n: u64 | n <= 60 }) { x = 42; }\n";
+const OUT: Str = "pub fn write(out x: u64) { x = 42; }\n";
+const TIGHT_OUT: Str = "pub fn write(out x: { n: u64 | n <= 40 }) { x = 35; }\n";
+const PORTABLE: Str = "pub copy struct Payload { id: u64 }\npub fn make() -> Payload { Payload { id: 0 } }\n";
+const PINNED_MODE: Str = "pub copy + pinned struct Payload { id: u64 }\npub fn make() -> Payload { Payload { id: 0 } }\n";
+const MODEL: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64]) -> u64 {\n    t.val\n}\n";
+const EXPLICIT: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64, Canonical[Ord, u64]]) -> u64 {\n    t.val\n}\n";
+const REVERSE: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64, ReverseOrd]) -> u64 {\n    t.val\n}\n";
+const NEW_DEFAULT: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = ReverseOrd] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64]) -> u64 {\n    t.val\n}\n";
+
+const QUESTION: Str = "pub effect Ask { fn ask() -> u64; }\n";
+const RESUME_ONCE: Str = "pub linear effect Ask { fn ask() -> u64; }\n";
+const MORE_OPS: Str = "pub effect Ask { fn ask() -> u64; fn next(x: u64) -> i64; }\n";
+const WIDE_RESULT: Str = "pub effect Ask { fn ask() -> i64; }\n";
+const CHOICE: Str = "pub enum Color { Red, Green(u64) }\n";
+const MORE_CHOICES: Str = "pub enum Color { Red, Green(u64), Blue }\n";
+const CONSUME: Str = "pub linear struct Job { id: u64 }\npub fn done(sink value: Job) -> u64 { let Job { id } = value; id }\n";
+const BORROW: Str = "pub linear struct Job { id: u64 }\npub fn done(in value: Job) -> u64 { value.id }\n";
+const ANY_BOUND: Str = "pub fn keep[T: mod linear](sink value: T) -> T { value }\n";
+const COPY_BOUND: Str = "pub fn keep[T: mod copy](sink value: T) -> T { value }\n";
+const ONE_FIELD: Str = "pub struct State { n: u64, m: u64 }\npub fn update(inout s.n: State) { s.n = 2; }\n";
+const BOTH_FIELDS: Str = "pub struct State { n: u64, m: u64 }\npub fn update(inout s.{n, m}: State) { s.n = 2; }\n";
+const CALLBACK: Str = "pub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+const OWN_CALLBACK: Str = "pub fn apply(sink f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+const OPEN_ROW: Str = "pub fn run[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() }\n";
+const CLOSED_ROW: Str = "pub fn run(sink f: fn() -> i64 eff []) -> i64 eff [] { f() }\n";
+const ROW_BOUND: Str = "pub fn run[T: mod affine, r: eff](sink f: fn() -> T eff [r]) -> T eff [r] { f() }\n";
+const ROW_COPY: Str = "pub fn run[T: mod copy, r: eff](sink f: fn() -> T eff [r]) -> T eff [r] { f() }\n";
+const LINEAR: Str = "E0302";
+const CLAUSES: Str = "E0405";
+const RESULT_TYPE: Str = "E0200";
+const EXHAUSTIVE: Str = "E0212";
+const GENERIC: Str = "E0205";
+const ARGUMENT: Str = "E0308";
+const GRADE_ERROR: Str = "E1594";
+const COLLISION: Str = "E0605";
+const DESTRUCTURE: Str = "E0210";
+const PROJECTION: Str = "E0410";
+const REFINEMENT: Str = "E1599";
+
+fn passes(in p: Project, in command: Str) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match run(in p, in command) {
+        Option::Some(output) => exited(in output, true),
+        Option::None => false,
+    }
+}
+
+fn classified(in p: Project, in command: Str, in expected: Str, ok: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match report(in p, in command, ok) {
+        Option::Some(doc) => matches(in doc, root(in doc), in CLASS, in expected),
+        Option::None => false,
+    }
+}
+
+fn rejected_at_call(in doc: Doc, top: u64) -> bool {
+    let check = unique_field(in doc, top, in CALLER_CHECK);
+    matches(in doc, top, in CLASS, in MAJOR)
+        && is_true(in doc, unique_field(in doc, check, in BASELINE_ACCEPTED))
+        && !is_true(in doc, unique_field(in doc, check, in CANDIDATE_ACCEPTED))
+        && matches(in doc, check, in CODE, in EFFECT)
+        && u64_value(in doc, unique_field(in doc, check, in START)) == Option::Some(19)
+        && u64_value(in doc, unique_field(in doc, check, in END)) == Option::Some(30)
+}
+
+// Check the generated source verbatim. It must be accepted by the old
+// library and rejected at the call by the candidate.
+fn replay(in p: Project, in doc: Doc, index: u64, in command: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let issues = unique_field(in doc, root(in doc), in ISSUES);
+    let source = unique_field(in doc, item(in doc, issues, index), in CALLER_SOURCE);
+    if kind(in doc, source) != STRING {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, source);
+    let path = join(in p.work.as_str(), in CLIENT);
+    write(in path.as_str(), in text.as_slice());
+    let Option::Some(result) = report(in p, in command, false) else {
+        return false;
+    };
+    let check = unique_field(in result, root(in result), in CALLER_CHECK);
+    is_true(in result, unique_field(in result, check, in BASELINE_ACCEPTED))
+        && !is_true(in result, unique_field(in result, check, in CANDIDATE_ACCEPTED))
+        && matches(in result, check, in CODE, in expected)
+}
+
+pub fn caller(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in RECEIPT);
+    put(in p, in NEXT, in RECEIPT);
+    put(in p, in CLIENT, in CALL);
+    let Option::Some(kept) = report(in p, in CHECK, true) else {
+        return false;
+    };
+    let check = unique_field(in kept, root(in kept), in CALLER_CHECK);
+    if !is_true(in kept, unique_field(in kept, check, in CANDIDATE_ACCEPTED)) {
+        return false;
+    }
+    put(in p, in NEXT, in FALLIBLE);
+    let Option::Some(broken) = report(in p, in CHECK, false) else {
+        return false;
+    };
+    let Option::Some(release) = report(in p, in RELEASE, true) else {
+        return false;
+    };
+    if !rejected_at_call(in broken, root(in broken))
+        || !rejected_at_call(in release, unique_field(in release, root(in release), in COMPARISON))
+        || !is_true(in release, unique_field(in release, root(in release), in ACCEPTED))
+        || !passes(in p, in EMIT)
+        || !complains(in p, in UNPINNED, in "requires --source-baseline and --source-candidate")
+        || !complains(in p, in PINNED, in "source does not match the supplied interface")
+    {
+        return false;
+    }
+    if !replay(in p, in broken, 0, in CHECK, in EFFECT)
+        || !replay(in p, in broken, 1, in CHECK, in ABORT)
+    {
+        return false;
+    }
+    put(in p, in CLIENT, in UNBOUND);
+    if !complains(in p, in CHECK, in "caller does not check against the baseline") {
+        return false;
+    }
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "\"Fail\"", in "");
+    manifest_at(in p, in "after/Loom.toml", in "2.0.0", in "\"Fail\"", in "");
+    put(in p, in "before/src/lib.ves", in RECEIPT);
+    put(in p, in "after/src/lib.ves", in RECEIPT);
+    put(in p, in CLIENT, in IMPORTING);
+    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in FALLIBLE);
+    let Option::Some(rejected) = report(in p, in CHECK_PACKAGE, false) else {
+        return false;
+    };
+    let call = unique_field(in rejected, root(in rejected), in CALLER_CHECK);
+    if !(matches(in rejected, root(in rejected), in CLASS, in MAJOR)
+        && matches(in rejected, call, in CODE, in EFFECT)
+        && is_true(in rejected, unique_field(in rejected, call, in BASELINE_ACCEPTED))
+        && !is_true(in rejected, unique_field(in rejected, call, in CANDIDATE_ACCEPTED))
+        && replay(in p, in rejected, 0, in CHECK_PACKAGE, in EFFECT))
+    {
+        return false;
+    }
+    put(in p, in "before/src/lib.ves", in YIELDS_U64);
+    put(in p, in "after/src/lib.ves", in YIELDS_U32);
+    let Option::Some(generator) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    replay(in p, in generator, 0, in CHECK_PACKAGE, in RESULT_TYPE)
+}
+
+fn demonstrates(in p: Project, in old: Str, in new: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in old);
+    put(in p, in NEXT, in new);
+    let Option::Some(broken) = report(in p, in COMPARE, false) else {
+        return false;
+    };
+    matches(in broken, root(in broken), in CLASS, in MAJOR)
+        && replay(in p, in broken, 0, in CHECK, in expected)
+}
+
+pub fn examples(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in BOTH_FIELDS);
+    change(in p, in ONE_FIELD, in MINOR, true)
+        && demonstrates(in p, in ONE_FIELD, in BOTH_FIELDS, in PROJECTION)
+        && demonstrates(in p, in QUESTION, in RESUME_ONCE, in LINEAR)
+        && demonstrates(in p, in RESUME_ONCE, in QUESTION, in ABORT)
+        && demonstrates(in p, in QUESTION, in MORE_OPS, in CLAUSES)
+        && demonstrates(in p, in QUESTION, in WIDE_RESULT, in RESULT_TYPE)
+        && demonstrates(in p, in CHOICE, in MORE_CHOICES, in EXHAUSTIVE)
+        && demonstrates(in p, in ANY_BOUND, in COPY_BOUND, in GENERIC)
+        && demonstrates(in p, in CALLBACK, in OWN_CALLBACK, in ARGUMENT)
+        && demonstrates(in p, in OPEN_ROW, in CLOSED_ROW, in GENERIC)
+        && demonstrates(in p, in ROW_BOUND, in ROW_COPY, in GENERIC)
+        && demonstrates(in p, in CONSUME, in BORROW, in ARGUMENT)
+        && demonstrates(in p, in LE_TEN, in OFFSET, in REFINEMENT)
+        && demonstrates(in p, in EVEN, in DIVISIBLE_BY_FOUR, in REFINEMENT)
+        && demonstrates(in p, in EVEN_RESULT, in ANY_RESULT, in REFINEMENT)
+        && demonstrates(in p, in EVEN_UPDATE, in ANY_UPDATE, in REFINEMENT)
+        && demonstrates(in p, in WRAPPING, in BELOW_NINE, in REFINEMENT)
+        && demonstrates(in p, in UPDATE, in LOSE_UPDATE, in REFINEMENT)
+        && demonstrates(in p, in MODEL, in NEW_DEFAULT, in RESULT_TYPE)
+        && demonstrates(in p, in BOUNDED_TRAIT, in RAISED_TRAIT, in GRADE_ERROR)
+        && demonstrates(in p, in ONCE, in BLANKET, in COLLISION)
+        && demonstrates(in p, in ONCE, in GROWN, in DESTRUCTURE)
+}
+
+fn evidence(in doc: Doc, in kind: Str) -> bool {
+    let check = unique_field(in doc, root(in doc), in ABI_CHECK);
+    matches(in doc, check, in EVIDENCE, in kind)
+        && u64_value(in doc, unique_field(in doc, check, in BEFORE)) == Option::Some(1)
+        && u64_value(in doc, unique_field(in doc, check, in AFTER)) == Option::Some(1)
+}
+
+fn object_pair(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !passes(in p, in EMBED_NEW)
+        || !complains(in p, in OBJECTS, in "E0720 missing or invalid embedded ABI")
+        || !passes(in p, in EMBED_OLD)
+        || !classified(in p, in REBUILD, in PATCH, true)
+    {
+        return false;
+    }
+    let Option::Some(same) = report(in p, in OBJECTS, true) else {
+        return false;
+    };
+    if !matches(in same, root(in same), in CLASS, in PATCH) || !evidence(in same, in EMBEDDED) {
+        return false;
+    }
+    put(in p, in NEXT, in SWAPPED);
+    if !passes(in p, in EMBED_NEW) || !classified(in p, in OBJECTS, in MAJOR, false) {
+        return false;
+    }
+    let path = join(in p.work.as_str(), in NEW_OBJECT);
+    let mut bytes = read(in path.as_str());
+    bytes.push(0);
+    write(in path.as_str(), in bytes.as_slice());
+    complains(in p, in OBJECTS, in "E0720 missing or invalid embedded ABI")
+}
+
+pub fn native(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in ORIGINAL);
+    put(in p, in NEXT, in ORIGINAL);
+    if !passes(in p, in BUILD) {
+        return false;
+    }
+    let Option::Some(pinned) = report(in p, in REBUILD, true) else {
+        return false;
+    };
+    if !matches(in pinned, root(in pinned), in CLASS, in PATCH)
+        || !evidence(in pinned, in REPRODUCED)
+        || !object_pair(in p)
+    {
+        return false;
+    }
+    put(in p, in NEXT, in SWAPPED);
+    if !classified(in p, in COMPARE, in PATCH, true)
+        || !complains(in p, in REBUILD, in "E0720 native build does not reproduce")
+    {
+        return false;
+    }
+    let Option::Some(result) = report(in p, in COMPARE_ABI, false) else {
+        return false;
+    };
+    let issues = unique_field(in result, root(in result), in ISSUES);
+    if !matches(in result, root(in result), in CLASS, in MAJOR)
+        || !evidence(in result, in REBUILT)
+        || items(in result, issues) != 1
+    {
+        return false;
+    }
+    let change = item(in result, issues, 0);
+    put(in p, in NEXT, in ADDED);
+    matches(in result, change, in RULE, in ABI_BREAK)
+        && matches(in result, change, in PATH, in ABI_TYPE)
+        && classified(in p, in COMPARE_ABI, in MINOR, true)
+}
+
+fn change(in p: Project, in candidate: Str, in expected: Str, ok: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in NEXT, in candidate);
+    classified(in p, in COMPARE, in expected, ok)
+}
+
+fn violation(in p: Project, in candidate: Str, in rule: Str, in witness: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in NEXT, in candidate);
+    let Option::Some(result) = report(in p, in COMPARE, false) else {
+        return false;
+    };
+    if !matches(in result, root(in result), in CLASS, in MAJOR) {
+        return false;
+    }
+    let issues = unique_field(in result, root(in result), in ISSUES);
+    for i in 0..items(in result, issues) {
+        let issue = item(in result, issues, i);
+        if matches(in result, issue, in RULE, in rule)
+            && (witness.is_empty() || matches(in result, issue, in WITNESS, in witness))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn graded_change(in p: Project, in old: Str, in new: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in old);
+    violation(in p, in new, in GRADE, in "")
+        && passes(in p, in EMBED_OLD)
+        && passes(in p, in EMBED_NEW)
+        && classified(in p, in OBJECTS, in MAJOR, false)
+}
+
+pub fn resources(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in BOUNDED_TRAIT);
+    if !violation(in p, in RAISED_TRAIT, in SIGNATURE, in "")
+        || !graded_change(in p, in REGION, in BIGGER_REGION)
+        || !graded_change(in p, in TICK, in TWO_TICKS)
+        || !graded_change(in p, in METERED, in BOUNDED)
+        || !graded_change(in p, in METERED, in NO_METER)
+    {
+        return false;
+    }
+    put(in p, in BASE, in CEILING);
+    if !violation(in p, in RAISED, in GRADE, in "") || !change(in p, in REDUCED, in MINOR, true) {
+        return false;
+    }
+    if !passes(in p, in EMBED_OLD)
+        || !passes(in p, in EMBED_NEW)
+        || !classified(in p, in OBJECTS, in MINOR, true)
+        || !passes(in p, in NAMED)
+        || !passes(in p, in EMIT)
+        || !classified(in p, in BOUND, in PATCH, true)
+    {
+        return false;
+    }
+    put(in p, in NEXT, in RAISED);
+    if !passes(in p, in EMBED_NEW) || !classified(in p, in OBJECTS, in MAJOR, false) {
+        return false;
+    }
+    put(in p, in NEXT, in TOO_SMALL);
+    if !complains(in p, in EMBED_NEW, in "source verification failed") {
+        return false;
+    }
+    put(in p, in BASE, in PURE);
+    violation(in p, in IMPLICIT, in EFFECT_ROW, in "")
+        && passes(in p, in EMIT)
+        && complains(in p, in BOUND, in "E0720 embedded source contract does not match")
+        && passes(in p, in EMBED_OLD)
+        && passes(in p, in EMBED_NEW)
+        && classified(in p, in OBJECTS, in MAJOR, false)
+}
+
+pub fn refinements(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in PAGE);
+    if !violation(in p, in RESTRICT, in PRE, in "input[0] = 1")
+        || !violation(in p, in CAP, in POST, in "result = 2, input[0] = 1")
+        || !change(in p, in RELAX, in MINOR, true)
+    {
+        return false;
+    }
+    put(in p, in BASE, in POSITIVE);
+    if !change(in p, in OR_ZERO, in MINOR, true) {
+        return false;
+    }
+    put(in p, in BASE, in LE_TEN);
+    if !violation(in p, in OFFSET, in FUNCTION, in REJECT_TEN)
+        || !change(in p, in GUARDED, in MINOR, true)
+        || !change(in p, in MULTIPLY, in MINOR, true)
+    {
+        return false;
+    }
+    put(in p, in BASE, in EVEN);
+    if !violation(in p, in DIVISIBLE_BY_FOUR, in PRE, in "input[0] = 2")
+        || !change(in p, in REMAINDER, in MINOR, true)
+    {
+        return false;
+    }
+    put(in p, in BASE, in UPDATE);
+    if !change(in p, in SAFE_UPDATE, in MINOR, true)
+        || !change(in p, in LOSE_UPDATE, in MAJOR, false)
+    {
+        return false;
+    }
+    put(in p, in BASE, in OUT);
+    change(in p, in TIGHT_OUT, in MINOR, true) && change(in p, in UPDATE, in MAJOR, false)
+}
+
+pub fn identities(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in PORTABLE);
+    if !change(in p, in PINNED_MODE, in MAJOR, false) {
+        return false;
+    }
+    put(in p, in BASE, in CANONICAL);
+    put(in p, in NEXT, in REBRANDED);
+    if !passes(in p, in EMBED_OLD)
+        || !passes(in p, in EMBED_NEW)
+        || !classified(in p, in OBJECTS, in MAJOR, false)
+    {
+        return false;
+    }
+    put(in p, in BASE, in MODEL);
+    change(in p, in EXPLICIT, in PATCH, true)
+        && change(in p, in REVERSE, in MAJOR, false)
+        && violation(in p, in NEW_DEFAULT, in MODEL_BRAND, in "")
+}
