@@ -1215,7 +1215,7 @@ fn generic_params(inout p: P, regions: bool) -> bool {
     any
 }
 
-fn fields(inout p: P, cli: bool, allow_reap: bool) {
+fn fields(inout p: P, cli: bool, allow_reap: bool, wire: bool) {
     expect(inout p, k_l_brace());
     loop {
         if at(in p, k_r_brace()) || at(in p, k_eof()) {
@@ -1246,9 +1246,17 @@ fn fields(inout p: P, cli: bool, allow_reap: bool) {
                 || ((at_word(in p, 1, w_hot()) || at_word(in p, 1, w_cold()))
                     && ((nth(in p, 2) == k_lower() && nth(in p, 3) == k_colon())
                         || is_mode_kind(nth(in p, 2))))
-                || is_mode_kind(nth(in p, 1)))
+                || is_mode_kind(nth(in p, 1))
+                || (wire && const_field_ahead(in p, 1)))
         {
             bump(inout p);
+        }
+        if wire && const_field_ahead(in p, 0) {
+            const_field(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+            continue;
         }
         if ghost_field_ahead(in p, 0) {
             ghost_type_modifier(inout p);
@@ -1294,6 +1302,40 @@ fn fields(inout p: P, cli: bool, allow_reap: bool) {
         }
     }
     expect(inout p, k_r_brace());
+}
+
+fn const_field_ahead(in p: P, offset: u64) -> bool {
+    at_word(in p, offset, w_const()) && nth(in p, inc(offset)) == k_lower()
+}
+
+// The padding type, and the name of its one value, in a `const` wire field.
+fn zero_pad_word() -> String { "ZeroPad" }
+
+fn zero_word() -> String { "ZERO" }
+
+// `const name: W = K` of a `wire struct`.
+fn const_field(inout p: P) {
+    bump(inout p);
+    lower(inout p);
+    expect(inout p, k_colon());
+    ty(inout p);
+    expect(inout p, k_eq());
+    if eat(inout p, k_star()) {
+        expect(inout p, k_byte_string());
+    } else if at(in p, k_upper()) && at_text(in p, 0, in zero_pad_word()) {
+        bump(inout p);
+        expect(inout p, k_colon_colon());
+        if at_text(in p, 0, in zero_word()) {
+            bump(inout p);
+        } else {
+            err(inout p, in "a const ZeroPad field is ZeroPad::ZERO");
+        }
+    } else {
+        eat(inout p, k_minus());
+        if !eat(inout p, k_int()) {
+            err(inout p, in "a const wire field is an integer, *b\"...\" or ZeroPad::ZERO");
+        }
+    }
 }
 
 fn ghost_field_ahead(in p: P, offset: u64) -> bool {
@@ -1579,7 +1621,9 @@ fn derive_attr(inout p: P, seen: u8) -> u8 {
 // An enum declaration, after an optional mode: what `@derive(Arbitrary)` alone
 // may annotate besides a struct.
 fn at_enum_decl(in p: P) -> bool {
-    at(in p, k_enum()) || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_enum())
+    at(in p, k_enum())
+        || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_enum())
+        || at_open_enum(in p, 0)
 }
 
 fn is_mode_kind(k: u8) -> bool {
@@ -1607,11 +1651,13 @@ fn pub_item_follows(in p: P) -> bool {
         || at_ghost_decl(in p, 1)
         || at_ghost_fn(in p, 1)
         || at_decl_mode_spec(in p, 1)
+        || at_open_enum(in p, 1)
         || at_generator_item(in p, 1)
         || (at_word(in p, 1, w_const()) && nth(in p, 2) == k_upper())
         || (at_word(in p, 1, w_type()) && nth(in p, 2) == k_upper())
         || (at_word(in p, 1, w_capability()) && nth(in p, 2) == k_upper())
         || at_word(in p, 1, w_model())
+        || (at_word(in p, 1, w_wire()) && nth(in p, 2) == k_struct())
         || nth(in p, 1) == k_fn()
         || is_type_decl_kind(nth(in p, 1))
         || (is_mode_kind(nth(in p, 1)) && is_type_decl_kind(nth(in p, 2)))
@@ -1729,6 +1775,7 @@ fn declaration(inout p: P) -> bool {
         && !at_ghost_measure(in p)
         && !at_ghost_fn(in p, 0)
         && !at_decl_mode_spec(in p, 0)
+        && !at_open_enum(in p, 0)
     {
         sugar_phrase(inout p, NodeKind::SugarItem);
         return false;
@@ -1934,6 +1981,9 @@ fn declaration(inout p: P) -> bool {
         bump_ghost(inout p);
         finish_node(inout p);
     }
+    if at_open_enum(in p, 0) {
+        bump(inout p);
+    }
     let mut tiled = false;
     if at_word(in p, 0, w_tiled()) && nth(in p, 1) == k_l_paren() {
         bump(inout p);
@@ -1949,12 +1999,13 @@ fn declaration(inout p: P) -> bool {
         expect(inout p, k_r_paren());
         tiled = true;
     }
+    let wire = at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct();
     if at_decl_mode_spec(in p, 0) {
         trivia(inout p);
         start_node(inout p, NodeKind::DeclModeSpec);
         mode_axes(inout p);
         finish_node(inout p);
-    } else if at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct() {
+    } else if wire {
         bump(inout p);
     } else {
         mode(inout p);
@@ -1967,20 +2018,20 @@ fn declaration(inout p: P) -> bool {
         bump(inout p);
         upper(inout p);
         let mark = p.binds.len();
-        let generic = generics(inout p);
+        let generic = generic_params(inout p, true);
         if cli && generic {
             err(inout p, in "@cli must precede a non-generic struct");
         }
         p.binds.truncate(mark);
         p.pending.clear();
-        fields(inout p, cli, true);
+        fields(inout p, cli, true, wire);
         true
     } else if k == k_enum() {
         bump(inout p);
         upper(inout p);
         let mark = p.binds.len();
         let bracket = at(in p, k_l_bracket());
-        generics(inout p);
+        generic_params(inout p, true);
         p.binds.truncate(mark);
         p.pending.clear();
         if eat(inout p, k_colon()) {
@@ -2035,7 +2086,7 @@ fn declaration(inout p: P) -> bool {
             }
             upper(inout p);
             if at(in p, k_l_brace()) {
-                fields(inout p, false, false);
+                fields(inout p, false, false, false);
             } else if eat(inout p, k_l_paren()) {
                 loop {
                     if at(in p, k_r_paren()) || at(in p, k_eof()) {
@@ -2162,7 +2213,8 @@ fn at_ghost_decl(in p: P, start: u64) -> bool {
     let after = nth(in p, offset +% 2);
     let decl = nth(in p, mode_prefix_end(in p, inc(offset)));
     (zero || at_lower(in p, offset, in "ghost"))
-        && (next == k_struct()
+        && (at_open_enum(in p, inc(offset))
+            || next == k_struct()
             || next == k_enum()
             || ((is_mode_kind(next) || at_word(in p, inc(offset), w_wire()))
                 && (after == k_struct() || after == k_enum()))
@@ -2186,6 +2238,11 @@ fn at_decl_mode_spec(in p: P, start: u64) -> bool {
     end > start
         && (!is_mode_kind(nth(in p, start)) || end > inc(start))
         && is_type_decl_kind(nth(in p, end))
+}
+
+// `open enum`: the word `open` ahead of an enum's optional mode.
+fn at_open_enum(in p: P, start: u64) -> bool {
+    at_lower(in p, start, in "open") && nth(in p, mode_prefix_end(in p, inc(start))) == k_enum()
 }
 
 fn at_quotient(in p: P, start: u64) -> bool {
@@ -2697,6 +2754,11 @@ fn header_note(inout p: P, start: u64, clean: bool, nongeneric: bool) {
 }
 
 // `Parser::params`. Pushes each parameter's name symbol on `binds`.
+// `cap name` in closure parameters: the name binds a capability.
+fn at_capability_binder(in p: P) -> bool {
+    at_lower(in p, 0, in "cap") && (nth(in p, 1) == k_lower() || contextual_name(nth(in p, 1)))
+}
+
 fn params(inout p: P, end: u8) {
     let header = end == k_r_paren();
     if header {
@@ -2706,6 +2768,9 @@ fn params(inout p: P, end: u8) {
     loop {
         if at(in p, end) || at(in p, k_eof()) {
             return;
+        }
+        if end == k_pipe() && at_capability_binder(in p) {
+            bump(inout p);
         }
         let start = cur_start(in p);
         let uses = p.aliases.len();
@@ -3435,7 +3500,7 @@ fn trait_decl(inout p: P) {
     bump(inout p);
     upper(inout p);
     let mark = p.binds.len();
-    generics(inout p);
+    generic_params(inout p, true);
     let mut b: u64 = 0;
     loop {
         if inc(b) >= p.pending.len() {

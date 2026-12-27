@@ -1,0 +1,122 @@
+// The checks of punctuation that a function's source holds and can drop.
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{
+    k_arrow,
+    k_comma,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+};
+use @vesper/lint::checks::{CheckedRule, FlowCheck, check_id};
+
+use self::idioms::{IdiomFinding, add_finding, token_at, token_kind, tokens_start, trivia};
+
+const NO_TOKEN: u64 = 0;
+
+/// Doubled parentheses in the function body spanning `start` to `end`, and a
+/// written `-> ()` before it.
+pub fn punctuation_checks(
+    in tokens: Tokens,
+    start: u64,
+    end: u64,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let first = token_at(in tokens, start);
+    unused_unit(in tokens, first, fi, inout r#out);
+    let mut at = first;
+    while at < tokens.start.len() && tokens_start(in tokens, at) < end {
+        if token_kind(in tokens, at) == k_l_paren() {
+            if let Option::Some(close) = doubled(in tokens, at) {
+                let code = check_id(CheckedRule::RedundantFlow, FlowCheck::DoubleParens);
+                let from = tokens_start(in tokens, at);
+                let to = tokens_start(in tokens, close) +% 1;
+                add_finding(inout r#out, code, fi, from, to, 0);
+            }
+        }
+        at = at +% 1;
+    }
+}
+
+// The next token that is not a space or comment.
+pub fn after(in tokens: Tokens, at: u64) -> u64 {
+    let mut next = at +% 1;
+    while next < tokens.start.len() && trivia(token_kind(in tokens, next)) {
+        next = next +% 1;
+    }
+    next
+}
+
+// The token before `at` that is not a space or comment, or NO_TOKEN at the
+// start of the file.
+pub fn before(in tokens: Tokens, at: u64) -> u64 {
+    let mut i = at;
+    while i > NO_TOKEN {
+        i = i -% 1;
+        if !trivia(token_kind(in tokens, i)) {
+            return i;
+        }
+    }
+    NO_TOKEN
+}
+
+fn opens(k: u8) -> bool {
+    k == k_l_paren() || k == k_l_bracket() || k == k_l_brace()
+}
+
+fn closes(k: u8) -> bool {
+    k == k_r_paren() || k == k_r_bracket() || k == k_r_brace()
+}
+
+// `((x))`: where the outer pair ends. An inner pair that is empty or holds a
+// list is the unit or tuple the outer pair passes.
+fn doubled(in tokens: Tokens, outer: u64) -> Option[u64] {
+    let inner = after(in tokens, outer);
+    if token_kind(in tokens, inner) != k_l_paren() {
+        return Option::None;
+    }
+    if token_kind(in tokens, after(in tokens, inner)) == k_r_paren() {
+        return Option::None;
+    }
+    let mut depth: u64 = 0;
+    let mut at = inner;
+    while at < tokens.start.len() {
+        let k = token_kind(in tokens, at);
+        if opens(k) {
+            depth = depth +% 1;
+        } else if closes(k) {
+            depth = depth -% 1;
+            if depth == 0 {
+                let close = after(in tokens, at);
+                return if token_kind(in tokens, close) == k_r_paren() {
+                    Option::Some(close)
+                } else {
+                    Option::None
+                };
+            }
+        } else if k == k_comma() && depth == 1 {
+            return Option::None;
+        }
+        at = at +% 1;
+    }
+    Option::None
+}
+
+// `fn f() -> () {`
+fn unused_unit(in tokens: Tokens, body: u64, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let close = before(in tokens, body);
+    let open = before(in tokens, close);
+    let arrow = before(in tokens, open);
+    if token_kind(in tokens, close) == k_r_paren()
+        && token_kind(in tokens, open) == k_l_paren()
+        && token_kind(in tokens, arrow) == k_arrow()
+    {
+        let code = check_id(CheckedRule::RedundantFlow, FlowCheck::UnusedUnit);
+        let from = tokens_start(in tokens, arrow);
+        let to = tokens_start(in tokens, close) +% 1;
+        add_finding(inout r#out, code, fi, from, to, 0);
+    }
+}
