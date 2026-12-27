@@ -28,6 +28,7 @@ use self::lower::push_decimal;
 // The method a projection calls, and the one that gives the bytes it reads.
 pub const WIRE_VIEW_METHOD: Str = "view_wire";
 const SIZE_METHOD: Str = "view_wire_size";
+const READ_METHOD: Str = "view_wire_read";
 const METHOD_SEPARATOR: Str = "::";
 
 // The error a projection returns, and its declaration.
@@ -250,19 +251,15 @@ pub fn wire_view_decoders(in a: Ast, in mark: Str) -> String {
         let Option::Some(adt) = a.adts.at(k) else {
             continue;
         };
-        if adt.wire
-            && !adt.is_enum
-            && list_len(in a, adt.generics) == 0
-            && !has_own_view(in a, adt)
-        {
+        if adt.wire && !adt.is_enum && list_len(in a, adt.generics) == 0 {
             push_decoder(inout text, in a, adt, in mark);
         }
     }
     text
 }
 
-// Whether an `impl` of `adt` already writes a projection.
-fn has_own_view(in a: Ast, adt: AdtNode) -> bool {
+// Whether an `impl` of `adt` already writes `method`.
+fn has_method(in a: Ast, adt: AdtNode, in method: Str) -> bool {
     for k in 0..a.impls.len() {
         let Option::Some(block) = a.impls.at(k) else {
             continue;
@@ -273,8 +270,8 @@ fn has_own_view(in a: Ast, adt: AdtNode) -> bool {
         }
         for i in 0..list_len(in a, block.methods) {
             let at = idx_from_raw[FnNode](list_at(in a, block.methods, i));
-            if let Option::Some(method) = a.fns.get(at) {
-                if names_method(in a, method.name, WIRE_VIEW_METHOD) {
+            if let Option::Some(written) = a.fns.get(at) {
+                if names_method(in a, written.name, in method) {
                     return true;
                 }
             }
@@ -325,10 +322,12 @@ fn push_offset(inout text: String, in at: Offset, more: u64) {
     text.push_str(in at.nested.as_str());
 }
 
-// Appends `impl` of the struct's methods, or nothing when a field has no
-// decoder: the layout check reports that declaration. The decoder reads at an
-// offset and every access of it is total, so a projection checks the length
-// once and raises no failure.
+// Appends `impl` of the decoder methods the struct does not write itself, or
+// nothing when a field has no decoder: the layout check reports that
+// declaration. A struct with its own projection still gets the size and the
+// read that a struct around it calls. The decoder reads at an offset and every
+// access of it is total, so a projection checks the length once and raises no
+// failure.
 fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
     let mut at = Offset { fixed: 0, nested: String::new() };
     let mut fields = String::new();
@@ -354,33 +353,51 @@ fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
     }
     let mut name = String::new();
     push_name(inout name, in a, adt.name);
+    let mut constructed = String::new();
+    if !starts_upper(in name.as_str()) {
+        constructed.push_str(in mark);
+    }
+    constructed.push_str(in name.as_str());
+    let mut methods = String::new();
+    if !has_method(in a, adt, SIZE_METHOD) {
+        methods.push_str(in "\n    pub fn view_wire_size() -> u64 {\n        ");
+        push_offset(inout methods, in at, 0);
+        methods.push_str(in "\n    }\n");
+    }
+    if !has_method(in a, adt, READ_METHOD) {
+        methods.push_str(in "    pub fn view_wire_read(in bytes: Slice[u8], at: u64) -> ");
+        methods.push_str(in name.as_str());
+        methods.push_str(in " {\n        ");
+        methods.push_str(in constructed.as_str());
+        methods.push_str(in " { ");
+        methods.push_str(in fields.as_str());
+        methods.push_str(in "}\n    }\n");
+    }
+    if !has_method(in a, adt, WIRE_VIEW_METHOD) {
+        push_projection(inout methods, in name.as_str(), in constructed.as_str());
+    }
+    if methods.is_empty() {
+        return;
+    }
     text.push_str(in "impl ");
     text.push_str(in name.as_str());
-    text.push_str(in " {\n    pub fn view_wire_size() -> u64 {\n        ");
-    push_offset(inout text, in at, 0);
-    text.push_str(in "\n    }\n    pub fn view_wire_read(in bytes: Slice[u8], at: u64) -> ");
-    text.push_str(in name.as_str());
-    text.push_str(in " {\n        ");
-    if !starts_upper(in name.as_str()) {
-        text.push_str(in mark);
-    }
-    text.push_str(in name.as_str());
-    text.push_str(in " { ");
-    text.push_str(in fields.as_str());
-    text.push_str(in "}\n    }\n    pub fn view_wire(in bytes: Slice[u8]) -> Result[");
-    if !starts_upper(in name.as_str()) {
-        text.push_str(in mark);
-    }
-    text.push_str(in name.as_str());
+    text.push_str(in " {");
+    text.push_str(in methods.as_str());
+    text.push_str(in "}\n");
+}
+
+fn push_projection(inout text: String, in name: Str, in constructed: Str) {
+    text.push_str(in "    pub fn view_wire(in bytes: Slice[u8]) -> Result[");
+    text.push_str(in constructed);
     text.push_str(in ", WireLayoutError] {\n        let needed = ");
-    text.push_str(in name.as_str());
+    text.push_str(in name);
     text.push_str(in "::view_wire_size();\n        if bytes.len() < needed {\n");
     text.push_str(
         in "            return Result::Err(WireLayoutError::ShortBuffer { needed: needed, actual: bytes.len() });\n",
     );
     text.push_str(in "        }\n        Result::Ok(");
-    text.push_str(in name.as_str());
-    text.push_str(in "::view_wire_read(in bytes, 0))\n    }\n}\n");
+    text.push_str(in name);
+    text.push_str(in "::view_wire_read(in bytes, 0))\n    }\n");
 }
 
 fn starts_upper(in name: Str) -> bool {
