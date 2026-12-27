@@ -88,8 +88,6 @@ use @vesper/ffi-lowering::{
     slice_length,
     unported_check,
 };
-use @vesper/vsys::parse_and_encode;
-use @vesper/vsys::lexer::VsysError;
 use @vesper/vsys::module_memory::{
     CARRIER_INTO,
     CARRIER_RAW,
@@ -2202,17 +2200,138 @@ test {
 }
 
 test {
-    const WORKER_ABI: Str = "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn run(nocapture entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; }";
-    const ATOMIC_ABI: Str = "sys library Atomic ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"atomic\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { fn load(addr: u64, order: i32) -> ForeignVal[u32]; }";
+    use @vesper/vsys::{
+        Library,
+        LibraryAccess,
+        LibraryResult,
+        add_callback_parameter,
+        add_function,
+        add_handle,
+        add_handle_parameter,
+        add_struct_parameter,
+        add_value_parameter,
+        add_wire_integer,
+        add_wire_struct,
+        encode_or_refuse,
+        end_function,
+        new_library,
+        with_target,
+    };
+    use @vesper/vsys::lexer::VsysError;
+
+    // The descriptor built by `library`, for x86-64 Linux.
+    fn descriptor(sink library: Library) -> ChunkSeq[u8] {
+        let mut why = ChunkSeq::new[u8]();
+        let bytes = encode_or_refuse(sink library, inout why);
+        with_target(
+            in bytes.as_slice(),
+            in "x86_64-unknown-linux-gnu".as_bytes(),
+            in "sysv64".as_bytes(),
+        )
+    }
+
+    fn word(in text: Str) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        r#out.extend(in text.as_bytes());
+        r#out
+    }
+
+    fn returns(inout library: Library, in result: Str, errno: bool) eff [Fail[VsysError]] {
+        end_function(inout library, in LibraryResult::LrWord(word(in result)), errno);
+    }
+
+    fn add_callbacks(inout library: Library) eff [Fail[VsysError]] {
+        add_function(inout library, in "Job".as_bytes(), in "".as_bytes(), true);
+        add_value_parameter(inout library, in "ctx".as_bytes(), in "u64".as_bytes());
+        returns(inout library, in "u64", false);
+        add_function(inout library, in "Signal".as_bytes(), in "".as_bytes(), true);
+        add_value_parameter(inout library, in "sig".as_bytes(), in "i32".as_bytes());
+        returns(inout library, in "Unit", false);
+    }
+
+    // A function that takes the callback type `callback` and returns `i32`.
+    fn add_entry(inout library: Library, in name: Str, retain: bool, in callback: Str)
+        eff [Fail[VsysError]] {
+        add_function(inout library, in name.as_bytes(), in "".as_bytes(), false);
+        add_callback_parameter(
+            inout library,
+            in "entry".as_bytes(),
+            retain,
+            in callback.as_bytes(),
+        );
+        returns(inout library, in "i32", false);
+    }
+
+    // The `Host` library's wire struct, callbacks and functions; `runs` adds
+    // `run`, and `probes` an affine handle with its drop import.
+    fn fill_worker(inout library: Library, runs: bool, probes: bool) eff [Fail[VsysError]] {
+        add_wire_struct(inout library, in "PollFd".as_bytes());
+        add_wire_integer(inout library, in "fd".as_bytes(), in "i32".as_bytes());
+        add_wire_integer(inout library, in "events".as_bytes(), in "u16".as_bytes());
+        add_wire_integer(inout library, in "revents".as_bytes(), in "u16".as_bytes());
+        add_callbacks(inout library);
+        add_entry(inout library, in "start", true, in "Job");
+        if runs {
+            add_entry(inout library, in "run", false, in "Job");
+        }
+        add_entry(inout library, in "on_signal", true, in "Signal");
+        add_function(inout library, in "poll".as_bytes(), in "".as_bytes(), false);
+        add_struct_parameter(inout library, in "item".as_bytes(), true, in "PollFd".as_bytes());
+        add_value_parameter(inout library, in "n".as_bytes(), in "u64".as_bytes());
+        add_value_parameter(inout library, in "wait".as_bytes(), in "i32".as_bytes());
+        returns(inout library, in "i32", true);
+        add_function(inout library, in "copy".as_bytes(), in "".as_bytes(), false);
+        end_function(inout library, in LibraryResult::LrOptionCStr, false);
+        if probes {
+            add_handle(inout library, in "Probe".as_bytes(), false, in "release".as_bytes());
+            add_function(inout library, in "release".as_bytes(), in "".as_bytes(), false);
+            add_handle_parameter(
+                inout library,
+                in "p".as_bytes(),
+                LibraryAccess::LaSink,
+                in "Probe".as_bytes(),
+            );
+            returns(inout library, in "Unit", false);
+        }
+    }
+
+    fn host_library(runs: bool, probes: bool) -> ChunkSeq[u8] {
+        let mut library = new_library(in "Host".as_bytes(), true, in "vesper_host".as_bytes());
+        handle Fail[VsysError] in {
+            fill_worker(inout library, runs, probes);
+        } with {
+            return v => v,
+            raise(_error, _) => (),
+        };
+        descriptor(sink library)
+    }
+
+    fn worker_abi() -> ChunkSeq[u8] {
+        host_library(true, false)
+    }
+
+    fn atomic_abi() -> ChunkSeq[u8] {
+        let mut library = new_library(in "Atomic".as_bytes(), false, in "atomic".as_bytes());
+        handle Fail[VsysError] in {
+            add_function(inout library, in "load".as_bytes(), in "".as_bytes(), false);
+            add_value_parameter(inout library, in "addr".as_bytes(), in "u64".as_bytes());
+            add_value_parameter(inout library, in "order".as_bytes(), in "i32".as_bytes());
+            returns(inout library, in "u32", false);
+        } with {
+            return v => v,
+            raise(_error, _) => (),
+        };
+        descriptor(sink library)
+    }
 
     // What `worker_reason` answers for a refusal, which is no decline code.
     const WORKER_REFUSED: u64 = DECLINE_BUFFER_TYPES + 1;
 
-    fn worker_reason(in source: Str, in descriptor: Str) -> u64 {
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in descriptor.as_bytes());
+    fn worker_reason(in source: Str, in library: Slice[u8]) -> u64 {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in library);
         let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
-        texts.push(sink text);
+        texts.push(sink bytes);
         let lowered = lower_source(in source);
         match bridge_lower(in texts, in source, sink lowered.ast) {
             BridgeLowered::BridgeModule(_) => DECLINE_NONE,
@@ -2226,7 +2345,7 @@ test {
     fn test_bridge_worker_wire_loop() -> bool {
         worker_reason(
             in "enum Field: _ { Offset = 8 } fn poll(n: u64) -> i32 eff [Ffi[Host]] { let mut fd = PollFd { fd: 1, events: 1, revents: 0 }; loop { let (ready, err) = Host::poll(inout fd, n, 0); if err == 4 { continue; } return ready; } } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let mut at: u64 = 0; for _ in 0..ctx { if poll(ctx +% Field::Offset) != 0 { at = at +% 1; } } at } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2234,7 +2353,7 @@ test {
     fn test_bridge_atomic_library_keeps_the_builtin_constructor() -> bool {
         worker_reason(
             in "pub fn main() -> u32 eff [Ffi[Atomic]] { let cell: Atomic[u64] = Atomic::new(0); Atomic::load(0, 0) }",
-            in ATOMIC_ABI,
+            in atomic_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2242,7 +2361,7 @@ test {
     fn test_bridge_worker_unit_result() -> bool {
         worker_reason(
             in "fn worker(sig: i32) { } pub fn main() -> i32 eff [Ffi[Host]] { Host::on_signal(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2250,7 +2369,7 @@ test {
     fn test_bridge_worker_recursion() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } helper(ctx -% 1) } fn helper(ctx: u64) -> u64 { worker(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2260,7 +2379,7 @@ test {
     fn test_bridge_forwarded_callback() -> bool {
         worker_reason(
             in "fn handler(sig: i32) { } fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } fn outer(f: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { listen(f) } pub fn main() -> i32 eff [Ffi[Host]] { outer(handler) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2268,7 +2387,7 @@ test {
     fn test_bridge_forwarded_callback_needs_a_named_function() -> bool {
         worker_reason(
             in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } fn outer(f: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { listen(f) } pub fn main() -> i32 eff [Ffi[Host]] { outer(|sig| ()) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_REWRITE
     }
@@ -2276,7 +2395,7 @@ test {
     fn test_bridge_forwarder_is_not_a_value() -> bool {
         worker_reason(
             in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { let g = listen; 0 }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_REWRITE
     }
@@ -2284,12 +2403,12 @@ test {
     fn test_bridge_bare_ffi_row_is_the_callback_row() -> bool {
         worker_reason(
             in "fn handler(sig: i32) { } fn listen(h: fn(i32) eff [Ffi]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { listen(handler) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
             && worker_reason(
                 in "fn listen(h: fn(i32) eff [Ffi, Realtime]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { 0 }",
-                in WORKER_ABI,
+                in worker_abi().as_slice(),
             )
                 == DECLINE_REWRITE
     }
@@ -2297,7 +2416,7 @@ test {
     fn test_bridge_forwarder_is_not_generic() -> bool {
         worker_reason(
             in "fn handler(sig: i32) { } fn listen[T](h: fn(i32) eff [Ffi[Host]], x: T) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { listen(handler, 1) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_REWRITE
     }
@@ -2305,12 +2424,12 @@ test {
     fn test_bridge_worker_restricts_only_retained_bodies() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::run(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
             && worker_reason(
                 in "pub fn main() -> i32 eff [Ffi[Host]] { Host::run(|ctx| ctx) }",
-                in WORKER_ABI,
+                in worker_abi().as_slice(),
             )
                 == DECLINE_REWRITE
     }
@@ -2318,7 +2437,7 @@ test {
     fn test_bridge_worker_rejects_tiled() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2326,7 +2445,7 @@ test {
     fn test_bridge_worker_rejects_tiled_in_helper() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { helper(ctx) } fn helper(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2334,7 +2453,7 @@ test {
     fn test_bridge_worker_rejects_generic_entry() -> bool {
         worker_reason(
             in "fn worker[T](ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_REWRITE
     }
@@ -2342,7 +2461,7 @@ test {
     fn test_bridge_worker_rejects_shadowed_entry() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { let worker = |ctx| ctx; Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_REWRITE
     }
@@ -2350,7 +2469,7 @@ test {
     fn test_bridge_worker_rejects_closure_entry() -> bool {
         worker_reason(
             in "pub fn main() -> i32 eff [Ffi[Host]] { Host::start(|ctx| ctx) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_REWRITE
     }
@@ -2358,7 +2477,7 @@ test {
     fn test_bridge_worker_rejects_shadowed_helper() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let helper = bad; helper(ctx) } fn bad(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } fn helper(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2366,7 +2485,7 @@ test {
     fn test_bridge_worker_rejects_closure_in_body() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2374,7 +2493,7 @@ test {
     fn test_bridge_worker_rejects_copied_string() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2382,7 +2501,7 @@ test {
     fn test_bridge_worker_rejects_unresolved_call() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2390,7 +2509,7 @@ test {
     fn test_bridge_worker_ignores_unreachable_tiled() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { ctx } fn unused(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2398,7 +2517,7 @@ test {
     fn test_bridge_worker_checks_else_branch() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } else { let _ = TiledSeq::new[u64](); } ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2406,7 +2525,7 @@ test {
     fn test_bridge_worker_checks_discarded_tuple() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let _ = (ctx, TiledSeq::new[u64]()); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2414,7 +2533,7 @@ test {
     fn test_bridge_worker_rejects_unproven_generic_call() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2423,7 +2542,7 @@ test {
     fn test_bridge_worker_admits_any_body_without_thread_storage() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let f = |x| x; let b = ChunkSeq::new[u64](); f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2431,7 +2550,7 @@ test {
     fn test_bridge_worker_rejects_non_scalar_annotation() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b: TiledSeq[u64] = unknown; ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2439,7 +2558,7 @@ test {
     fn test_bridge_worker_checks_tuple_bindings() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let (a,b) = (TiledSeq::new[u64](), ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_CALLBACK
     }
@@ -2447,7 +2566,7 @@ test {
     fn test_bridge_worker_admits_boxed_values() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b = Box::new(ctx); let s = Shared::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2455,17 +2574,13 @@ test {
     fn test_bridge_worker_admits_word_entry() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let w: usize = helper(wrapping_usize(ctx)); ctx } fn helper(w: usize) -> usize { w } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
 
     fn test_bridge_worker_answers_drop_handles() -> bool {
-        worker_reason(
-            in "fn main() {}",
-            in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }",
-        )
-            == DECLINE_NONE
+        worker_reason(in "fn main() {}", in host_library(false, true).as_slice()) == DECLINE_NONE
     }
 }
 
@@ -2496,28 +2611,18 @@ pub fn decline_name(decline: u64) -> Str {
 // A slice site's argument: span start and end, element type, nullable, in place.
 const SITE_ARG_WORDS: u64 = 5;
 
-// The encoded library of one `.vsys` text, or `None` when it does not parse.
-fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
-    handle Fail[VsysError] in {
-        Option::Some(parse_and_encode(in text.as_slice()))
-    } with {
-        return v => v,
-        raise(_e, _) => Option::None,
-    }
-}
-
 // The state of the libraries of `texts`, or why this rewrite cannot check
 // a package that imports them.
 fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
     let mut state = s_new();
     for i in 0..texts.len() {
-        let encoded = match texts.try_get(i) {
-            Option::Some(t) => encode_library(in t),
-            Option::None => Option::None,
-        };
-        match encoded {
-            Option::Some(bytes) =>
-                read_library(in bytes.as_slice(), 0, bytes.len(), H_DIRECT, inout state),
+        match texts.try_get(i) {
+            Option::Some(bytes) => {
+                if bytes.is_empty() {
+                    return (state, DECLINE_PARSE);
+                }
+                read_library(in bytes.as_slice(), 0, bytes.len(), H_DIRECT, inout state);
+            },
             Option::None => return (state, DECLINE_PARSE),
         }
     }
@@ -2827,7 +2932,7 @@ fn slice_lengths(
 }
 
 // The module the checker gets for a package that imports the libraries of
-// `texts` (each a `.vsys` source with its target filled in), or the reason
+// `texts` (each a canonical descriptor for the target), or the reason
 // the rewrite cannot give it: a library that does not parse, a
 // collision, a rewrite error, a slice the lengths reject, a callback outside
 // the supported subset, or a storage feature with unrun checks.

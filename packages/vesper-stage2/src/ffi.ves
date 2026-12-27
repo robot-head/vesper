@@ -5,7 +5,7 @@
 // rewriting of `Lib::f(..)` calls to that effect's operations.
 //
 // The type mapping is @vesper/ffi-lowering's port of src/ffi_lowering/types.rs
-// over each descriptor's canonical bytes (@vesper/vsys `parse_and_encode`).
+// over each descriptor's canonical bytes (@vesper/vsys).
 // Rust checks twice: pass 1 with slice parameters open (`$open`) to read
 // each slice argument's type, pass 2 with one operation per slice-length
 // vector used. Stage 2 checks once against the open operations
@@ -60,8 +60,6 @@ use @vesper/ffi-lowering::{
 use @vesper/place-ir::Program;
 use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, Pm};
 use @vesper/place-ir::codes::{Lit, Op};
-use @vesper/vsys::parse_and_encode;
-use @vesper/vsys::lexer::VsysError;
 use @vesper/vsys::module_library::carrier_none_value;
 use @vesper/vsys::module_memory::{LINK_PAIR, LINK_WRAP};
 use self::collect::{CollectedProgram, EffDeclInfo, EffOpInfo, FnInfo, ParamInfo};
@@ -141,18 +139,18 @@ pub struct Foreign {
     order: ChunkSeq[u64],
 }
 
-// One imported descriptor: its text (placeholders replaced) and handler
+// One imported descriptor: its canonical bytes for the target and handler
 // tier (0 direct, 1 isolated(mpk)).
 pub struct ForeignSource {
     handler: u64,
-    text: ChunkSeq[u8],
+    descriptor: ChunkSeq[u8],
 }
 
-// A descriptor `text` imported with handler tier `handler`.
-pub fn foreign_source(handler: u64, in text: ChunkSeq[u8]) -> ForeignSource {
-    let mut t = ChunkSeq::new[u8]();
-    t.extend(in text.as_slice());
-    ForeignSource { handler, text: t }
+// The canonical `descriptor` imported with handler tier `handler`.
+pub fn foreign_source(handler: u64, in descriptor: ChunkSeq[u8]) -> ForeignSource {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in descriptor.as_slice());
+    ForeignSource { handler, descriptor: bytes }
 }
 
 // A descriptor can change an ABI, handler tier or generated declaration
@@ -167,7 +165,9 @@ pub fn same_foreign_sources(
     for i in 0..before.len() {
         if let Option::Some(a) = before.try_get(i) {
             if let Option::Some(b) = after.try_get(i) {
-                if a.handler == b.handler && a.text.as_slice().eq(in b.text.as_slice()) {
+                if a.handler == b.handler
+                    && a.descriptor.as_slice().eq(in b.descriptor.as_slice())
+                {
                     continue;
                 }
             }
@@ -180,7 +180,7 @@ pub fn same_foreign_sources(
 test {
     fn test_foreign_replay_tracks_handler_and_bytes() -> bool {
         let mut body = ChunkSeq::new[u8]();
-        body.extend(in "sys library A".as_bytes());
+        body.extend(in "descriptor A".as_bytes());
         let mut before = ChunkSeq::new[ForeignSource]();
         let mut after = ChunkSeq::new[ForeignSource]();
         before.push(foreign_source(0, in body));
@@ -258,15 +258,6 @@ pub fn insert_foreign_drops(
     }
 }
 
-fn encode(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
-    handle Fail[VsysError] in {
-        Option::Some(parse_and_encode(in text))
-    } with {
-        return v => v,
-        raise(_e, _k) => Option::None,
-    }
-}
-
 // The imports `sources` declare, or None when one does not parse or the
 // generated declarations collide (`types::Generated::new`).
 pub fn foreign_read(in sources: ChunkSeq[ForeignSource]) -> Option[Foreign] {
@@ -274,10 +265,11 @@ pub fn foreign_read(in sources: ChunkSeq[ForeignSource]) -> Option[Foreign] {
     for i in 0..sources.len() {
         match sources.try_get(i) {
             Option::Some(s) => {
-                let Option::Some(bytes) = encode(in s.text.as_slice()) else {
+                let length = s.descriptor.len();
+                if length == 0 {
                     return Option::None;
-                };
-                read_library(in bytes.as_slice(), 0, bytes.len(), s.handler, inout st);
+                }
+                read_library(in s.descriptor.as_slice(), 0, length, s.handler, inout st);
             },
             Option::None => {},
         }
@@ -1547,35 +1539,58 @@ fn mark_host_symbol(inout used: ChunkSeq[bool], libraries: u64, symbol: u32) {
 }
 
 test {
-    fn jit_test_library(in name: Str, in functions: Str) -> ForeignSource {
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in "sys library ".as_bytes());
-        text.extend(in name.as_bytes());
-        text.extend(
-            in " (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \""
-                .as_bytes()
+    use @vesper/vsys::{
+        Library,
+        LibraryResult,
+        add_function,
+        encode_or_refuse,
+        end_function,
+        new_library,
+        with_target,
+    };
+    use @vesper/vsys::lexer::VsysError;
+
+    // A dynamic library `name` of the functions `first` and, unless it is empty,
+    // `second`, each returning `u64`; `first` links to `first_link`, when that is
+    // not empty.
+    fn jit_test_library(
+        in name: Str,
+        in first: Str,
+        in second: Str,
+        in first_link: Str,
+    ) -> ForeignSource {
+        let mut library = new_library(in name.as_bytes(), false, in name.as_bytes());
+        handle Fail[VsysError] in {
+            add_jit_function(inout library, in first, in first_link);
+            if second.as_bytes().len() != 0 {
+                add_jit_function(inout library, in second, in "");
+            }
+        } with {
+            return v => v,
+            raise(_error, _) => (),
+        };
+        let mut why = ChunkSeq::new[u8]();
+        let bytes = encode_or_refuse(sink library, inout why);
+        let filled = with_target(
+            in bytes.as_slice(),
+            in "x86_64-unknown-linux-gnu".as_bytes(),
+            in "sysv64".as_bytes(),
         );
-        text.extend(in name.as_bytes());
-        text.extend(
-            in "\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { "
-                .as_bytes()
-        );
-        text.extend(in functions.as_bytes());
-        text.extend(in " }".as_bytes());
-        foreign_source(H_DIRECT, in text)
+        foreign_source(H_DIRECT, in filled)
+    }
+
+    fn add_jit_function(inout library: Library, in name: Str, in link: Str) eff [Fail[VsysError]] {
+        add_function(inout library, in name.as_bytes(), in link.as_bytes(), false);
+        let mut word = ChunkSeq::new[u8]();
+        word.extend(in "u64".as_bytes());
+        end_function(inout library, in LibraryResult::LrWord(sink word), false);
     }
 
     fn test_jit_library_selection_uses_direct_link_names_without_transitive_expansion() -> bool {
         let mut sources = ChunkSeq::new[ForeignSource]();
-        sources.push(jit_test_library(
-            in "Timer",
-            in "@link_name(\"now\") fn tick() -> ForeignVal[u64];",
-        ));
-        sources.push(jit_test_library(
-            in "Clock",
-            in "fn now() -> ForeignVal[u64]; fn later() -> ForeignVal[u64];",
-        ));
-        sources.push(jit_test_library(in "Idle", in "fn later() -> ForeignVal[u64];"));
+        sources.push(jit_test_library(in "Timer", in "tick", in "", in "now"));
+        sources.push(jit_test_library(in "Clock", in "now", in "later", in ""));
+        sources.push(jit_test_library(in "Idle", in "later", in "", in ""));
         let Option::Some(f) = foreign_read(in sources) else {
             return false;
         };
@@ -1651,10 +1666,9 @@ pub fn jit_imports(
                 if source.handler != lib.handler {
                     return false;
                 }
-                match encode(in source.text.as_slice()) {
-                    Option::Some(data) => data,
-                    Option::None => return false,
-                }
+                let mut data = ChunkSeq::new[u8]();
+                data.extend(in source.descriptor.as_slice());
+                data
             },
             Option::None => return false,
         };

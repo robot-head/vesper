@@ -103,6 +103,36 @@
 // and the library declares `...` before them. An `errno` contract with
 // `zero_first` writes 0 to `errno` before the call, through two imports of the
 // C library.
+use self::{
+    CMP_EQ,
+    CMP_GE,
+    CMP_GT,
+    CMP_LE,
+    CMP_LT,
+    CMP_NE,
+    Library,
+    LibraryAccess,
+    LibraryResult,
+    Refinement,
+    add_callback_parameter,
+    add_cstr_list_parameter,
+    add_enum,
+    add_function,
+    add_handle,
+    add_handle_parameter,
+    add_pointer_parameter,
+    add_slice_parameter,
+    add_struct_parameter,
+    add_u32_constant,
+    add_value_parameter,
+    add_variant,
+    begin_variadic,
+    end_enum,
+    end_function,
+    for_lp64d,
+    new_library,
+};
+use self::lexer::VsysError;
 use self::module_check::reads_result;
 use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_eval::divide;
@@ -142,10 +172,11 @@ use self::module_ir::{
 };
 use self::module_mapping::{
     MAPPING_OPTION_PREFIX,
-    put_mapping_carrier,
+    add_mapping_carrier,
+    add_mapping_imports,
+    add_view_imports,
+    put_address_domain,
     put_mapping_declaration,
-    put_mapping_imports,
-    put_view_imports,
 };
 use self::module_memory::{
     CARRIER_INTO,
@@ -160,7 +191,7 @@ use self::module_memory::{
     LINK_RAW,
     LINK_WRAP,
 };
-use self::module_target::{SysOs, SysTarget, scalar_name};
+use self::module_target::{SysArch, SysOs, SysTarget, scalar_name};
 use self::module_wasm::{
     SysImport,
     WIT_BOOL,
@@ -176,10 +207,10 @@ use self::module_wasm::{
     wit_type_name,
 };
 use self::module_wire::{
+    add_wire_declaration,
     put_byte_literal,
     put_byte_stores,
     put_module_literal,
-    put_wire_declaration,
     put_wire_literal,
     put_wire_name,
     wire_mountable,
@@ -188,16 +219,6 @@ use self::module_wire::{
 const STD_HOST_INTERFACE: Str = "vesper:std/host@0.1.0";
 const RUN_FOREIGN_INTERFACE: Str = "vesper:run/foreign@0.1.0";
 const RAW_IDENTIFIER: Str = "r#";
-// The zero digest of a library the system provides.
-const UNPINNED_ARTIFACT: Str = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
-
-// The marks a loader replaces with the selected target's triple and ABI.
-// The quoted `link` values of a library header.
-const STATIC_WORD: Str = "\"static\"";
-const DYNAMIC_WORD: Str = "\"dynamic\"";
-const TARGET_MARK: Str = "@TARGET@";
-const ABI_MARK: Str = "@ABI@";
-
 // The names a predicate gives the C result and the OS error code.
 const RESULT_NAME: Str = "ret";
 const ERRNO_NAME: Str = "errno";
@@ -488,44 +509,6 @@ fn library_scalar(scalar: SysScalar) -> SysScalar {
         SysScalar::YcIsize => SysScalar::YcI64,
         other => other,
     }
-}
-
-// The library's `enum` of the declaration at `item`. It carries unsigned
-// integers only, so a negative value is written as the same bits.
-fn put_wire_enum_declaration(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    item: u64,
-    in module: Slice[u8],
-) {
-    let declaration = enum_at(in ir, item);
-    let bytes = element_bytes(library_scalar(carrier(in ir, item)));
-    put(inout text_out, "    enum ");
-    put_wire_enum(inout text_out, in ir, item, in module);
-    put(inout text_out, ": u");
-    put_number(inout text_out, bytes *% BYTE_BITS);
-    put(inout text_out, " {");
-    for i in 0..declaration.variants.count {
-        let variant = variant_at(in ir, declaration.variants.start +% i);
-        if i != 0 {
-            put(inout text_out, ",");
-        }
-        put(inout text_out, " ");
-        put_name(inout text_out, in ir, variant.name);
-        put(inout text_out, " = ");
-        let value = variant.value;
-        if !value.negative {
-            put_number(inout text_out, value.magnitude);
-        } else if bytes == WIDEST_BYTES {
-            put_number(inout text_out, 0 -% value.magnitude);
-        } else {
-            put_number(
-                inout text_out,
-                wrapping_shl_u64(1, wrapping_u32(bytes *% BYTE_BITS)) -% value.magnitude,
-            );
-        }
-    }
-    put(inout text_out, " }\n");
 }
 
 // The type the wrapper spells a value of `ty` as.
@@ -1908,36 +1891,6 @@ fn put_callback_name(
     text_out.extend(in module);
 }
 
-fn put_callback_declaration(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    item: u64,
-    in module: Slice[u8],
-) {
-    let signature = signature_at(in ir, item);
-    put(inout text_out, "    callback ");
-    put_callback_name(inout text_out, in ir, item, in module);
-    put(inout text_out, "(");
-    let context = context_parameter(in ir, signature);
-    for i in signature.params.start..signature.params.start +% signature.params.count {
-        let param = param_at(in ir, i);
-        if i != signature.params.start {
-            put(inout text_out, ", ");
-        }
-        if i == context {
-            put(inout text_out, USERDATA_NAME);
-            put(inout text_out, ": usize");
-        } else {
-            put_name(inout text_out, in ir, param.name);
-            put(inout text_out, ": ");
-            put_spelled(inout text_out, library_type(in ir, param.ty));
-        }
-    }
-    put(inout text_out, ") -> ForeignVal[");
-    put_spelled(inout text_out, library_type(in ir, signature.result));
-    put(inout text_out, "];\n");
-}
-
 // The Vesper type of a function a wrapper passes to C as the callback at
 // `item`.
 fn put_callback_type(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64) {
@@ -1973,109 +1926,6 @@ fn context_callback_mode(param: SysParameter) -> Str {
     }
 }
 
-fn put_library_parameter(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    fun: SysFun,
-    index: u64,
-    in module: Slice[u8],
-) {
-    let param = param_at(in ir, index);
-    let kind = passing(in ir, fun, index);
-    let pointer = match kind {
-        Passing::PsSlice
-        | Passing::PsStructSlice
-        | Passing::PsPinnedSlice
-        | Passing::PsPinnedPointer
-        | Passing::PsCStr
-        | Passing::PsCWStr
-        | Passing::PsCStrArray
-        | Passing::PsPointer
-        | Passing::PsNullablePointer
-        | Passing::PsResourcePointer
-        | Passing::PsResourceSlice
-        | Passing::PsStruct
-        | Passing::PsOptionStruct
-        | Passing::PsOptionSlice => true,
-        _ => false,
-    };
-    if pointer {
-        put(inout text_out, "nocapture ");
-        put(inout text_out, lend(param));
-    }
-    match kind {
-        Passing::PsHandle => put(inout text_out, handle_mode(param)),
-        Passing::PsFnptr => put(inout text_out, "in "),
-        _ => (),
-    }
-    if let Passing::PsCallback = kind {
-        // Unless it says `nocapture`, C may keep the function.
-        put(
-            inout text_out,
-            if param.mode == SysMode::YmNocapture {
-                "nocapture "
-            } else {
-                "retain "
-            },
-        );
-    }
-    if let Passing::PsContext = kind {
-        // The callback's name says which context this is.
-        put(inout text_out, USERDATA_NAME);
-        put_name(inout text_out, in ir, param_at(in ir, context_owner(in ir, fun, index)).name);
-    } else if let Passing::PsDestroy = kind {
-        put(inout text_out, DESTROY_NAME);
-        put_name(inout text_out, in ir, param_at(in ir, destroy_owner(in ir, fun, index)).name);
-    } else {
-        put_name(inout text_out, in ir, param.name);
-    }
-    put(inout text_out, ": ");
-    match kind {
-        Passing::PsContext | Passing::PsDestroy => put(inout text_out, "usize"),
-        Passing::PsSlice
-        | Passing::PsOptionSlice
-        | Passing::PsResourceSlice
-        | Passing::PsPinnedSlice
-        | Passing::PsPinnedPointer => {
-            put(
-                inout text_out,
-                if lends_slice(in ir, fun, index) {
-                    "CSlice["
-                } else {
-                    "CData["
-                },
-            );
-            put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
-            put(inout text_out, "]");
-        },
-        Passing::PsStruct | Passing::PsOptionStruct =>
-            put_wire_name(inout text_out, in ir, struct_item(in ir, param.ty), in module),
-        // The wrapper lays the structs out in bytes.
-        Passing::PsStructSlice => put(inout text_out, "CData[u8]"),
-        Passing::PsHandle =>
-            put_handle_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
-        Passing::PsValue => put_spelled(
-            inout text_out,
-            argument_type(in ir, fun, index, carrier_type(in ir, param.ty)),
-        ),
-        Passing::PsCallback | Passing::PsFnptr =>
-            put_callback_name(inout text_out, in ir, type_at(in ir, param.ty).item, in module),
-        Passing::PsCStr => put(inout text_out, "CData[u8]"),
-        Passing::PsCWStr => put(inout text_out, "CData[u16]"),
-        // The strings, each ended by its NUL, in one buffer.
-        Passing::PsCStrArray => put(inout text_out, "CStrList"),
-        Passing::PsPointer | Passing::PsResourcePointer =>
-            put(inout text_out, scalar_name(target_scalar(in ir, param.ty))),
-        Passing::PsNullablePointer => {
-            put(inout text_out, "Option[");
-            put(inout text_out, scalar_name(target_scalar(in ir, param.ty)));
-            put(inout text_out, "]");
-        },
-        Passing::PsMapping => put(inout text_out, "u64"),
-        _ => put_spelled(inout text_out, argument_type(in ir, fun, index, param.ty)),
-    }
-}
-
 // The library's name for `fun`: its own, or for one called through a pointer
 // the `callback` type of the pointer. Library types are global, so that holds
 // the module's name.
@@ -2096,22 +1946,6 @@ pub fn put_callee_name(
     }
 }
 
-// The import that makes an address a pointer to the `dynload` member `fun`.
-fn put_address_import(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    fun: SysFun,
-    in module: Slice[u8],
-) {
-    put(inout text_out, "    @link_name(\"");
-    put(inout text_out, ADDRESS_IDENTITY);
-    put(inout text_out, "\") fn ");
-    put_address_name(inout text_out, in ir, fun, in module);
-    put(inout text_out, "(address: usize, byte: i32, size: u64) -> ForeignVal[Option[");
-    put_callee_name(inout text_out, in ir, fun, in module);
-    put(inout text_out, "]];\n");
-}
-
 pub fn put_address_name(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
@@ -2124,94 +1958,6 @@ pub fn put_address_name(
     put(inout text_out, ADDRESS_SUFFIX);
     put(inout text_out, "__");
     text_out.extend(in module);
-}
-
-fn put_library_function(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    fun: SysFun,
-    in module: Slice[u8],
-    link: SysLinkKind,
-    // The optional pointer parameters this declaration passes `NULL` for.
-    nulls: u64,
-) {
-    put(inout text_out, "    ");
-    // A `link wasm_import` function has no C symbol: its `@link_name` is the
-    // name in the imported interface, which the library parser does not take.
-    if !indirect(fun)
-        && link != SysLinkKind::YlWasmImport
-        && (fun.link_name.start != fun.link_name.end || nulls != 0)
-    {
-        put(inout text_out, "@link_name(");
-        put_quoted(
-            inout text_out,
-            in ir,
-            if fun.link_name.start != fun.link_name.end {
-                fun.link_name
-            } else {
-                fun.name
-            },
-        );
-        put(inout text_out, ") ");
-    }
-    put(inout text_out, if indirect(fun) { "callback " } else { "fn " });
-    put_callee_name(inout text_out, in ir, fun, in module);
-    put_nulls_suffix(inout text_out, nulls);
-    put(inout text_out, "(");
-    for i in fun.params.start..fun.params.start +% fun.params.count {
-        if carried_length(in ir, fun, i) {
-            continue;
-        }
-        let param = param_at(in ir, i);
-        if i != fun.params.start {
-            put(inout text_out, ", ");
-        }
-        if i -% fun.params.start == fun.variadic_from {
-            put(inout text_out, "..., ");
-        }
-        if is_null(in ir, fun, i, nulls) {
-            put(inout text_out, "nocapture in ");
-            put_name(inout text_out, in ir, param.name);
-            put(inout text_out, ": Option[u8]");
-        } else {
-            put_library_parameter(inout text_out, in ir, fun, i, in module);
-        }
-    }
-    put(inout text_out, ") -> ForeignVal[");
-    match library_result(in ir, fun) {
-        Spelled::SpValidEnum(item) => put_wire_enum(inout text_out, in ir, item, in module),
-        Spelled::SpValidHandle(item) => put_handle_name(inout text_out, in ir, item, in module),
-        Spelled::SpOptionHandle(item) => {
-            put(inout text_out, "Option[");
-            put_handle_name(inout text_out, in ir, item, in module);
-            put(inout text_out, "]");
-        },
-        Spelled::SpAssumedHandle(item) => {
-            put(inout text_out, "NonNull[");
-            put_handle_name(inout text_out, in ir, item, in module);
-            put(inout text_out, "]");
-        },
-        Spelled::SpOptionFnptr(item) => {
-            put(inout text_out, "Option[");
-            put_callback_name(inout text_out, in ir, item, in module);
-            put(inout text_out, "]");
-        },
-        Spelled::SpAssumedFnptr(item) => {
-            put(inout text_out, "NonNull[");
-            put_callback_name(inout text_out, in ir, item, in module);
-            put(inout text_out, "]");
-        },
-        // `contract_mountable` refuses a predicate this cannot write.
-        Spelled::SpValidRefined(ty) => {
-            let _ = put_refinement(inout text_out, in ir, ty);
-        },
-        spelled => put_spelled(inout text_out, spelled),
-    }
-    put(inout text_out, "]");
-    if reads_errno(fun.contract) && !reads_errno_after(in ir, fun) {
-        put(inout text_out, " errno");
-    }
-    put(inout text_out, ";\n");
 }
 
 // The C library's function that answers the address of `errno`, or no name
@@ -2241,39 +1987,6 @@ fn reads_errno_itself(in ir: SysModuleIr) -> bool {
         }
     }
     false
-}
-
-// The imports a wrapper writes 0 to `errno` with, for `zero_first`, and reads
-// it with, beside a C string.
-fn put_errno_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, target: SysTarget)
-    eff [Fail[ModuleError]] {
-    let clears = clears_errno(in ir);
-    let reads = reads_errno_itself(in ir);
-    if !clears && !reads {
-        return;
-    }
-    let symbol = errno_symbol(target);
-    if symbol.is_empty() {
-        return refuse(SysRefusal::YrUnsupportedLink, no_span());
-    }
-    put(inout text_out, "    @link_name(\"");
-    put(inout text_out, symbol);
-    put(inout text_out, "\") fn ");
-    put(inout text_out, ERRNO_ADDRESS);
-    put(inout text_out, "() -> ForeignVal[u64];\n");
-    if clears {
-        put(inout text_out, "    @link_name(\"memset\") fn ");
-        put(inout text_out, ERRNO_FILL);
-        put(inout text_out, "(address: u64, byte: i32, size: u64) -> ForeignVal[u64];\n");
-    }
-    if reads {
-        put(inout text_out, "    @link_name(\"memcpy\") fn ");
-        put(inout text_out, ERRNO_READ);
-        put(
-            inout text_out,
-            "(nocapture inout word: u64, address: u64, size: u64) -> ForeignVal[u64];\n",
-        );
-    }
 }
 
 // Reads `errno` into the low half of the word the split reads its code from.
@@ -2938,6 +2651,28 @@ fn put_domain_directive(
     put(inout text_out, "\n");
 }
 
+// The `DOMAIN_DIRECTIVE` lines of the module's handles and mappings.
+pub fn library_domains(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
+    eff [Fail[ModuleError]] {
+    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !has_callables(in ir) {
+        return text_out;
+    }
+    for item in 0..ir.resources.len() {
+        if (handle_resource(in ir, item) || carried_resource(in ir, item))
+            && uses_resource(in ir, item)
+        {
+            put_domain_directive(inout text_out, in ir, item, in module);
+        }
+    }
+    for item in 0..ir.resources.len() {
+        if resource_at(in ir, item).mapping && uses_resource(in ir, item) {
+            put_address_domain(inout text_out, in ir, item, in module);
+        }
+    }
+    text_out
+}
+
 // The word of the first invalid value of the resource at `item`, which no
 // handle of it holds: the first value `invalid` lists, or the one below its
 // bound, extended as the wrapper extends a carrier. None when the bound
@@ -3282,89 +3017,6 @@ fn uses_a_mapping(in ir: SysModuleIr) -> bool {
     false
 }
 
-// `extern type H__module`, with its `drop` import and the imports that make a
-// handle from its carrier and read the carrier back. The backends put a copy
-// of the word in place of a call to those.
-fn put_handle_declaration(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    item: u64,
-    in module: Slice[u8],
-) {
-    let resource = resource_at(in ir, item);
-    put(
-        inout text_out,
-        if resource.modality.linear {
-            "    linear "
-        } else {
-            "    affine "
-        },
-    );
-    put(inout text_out, "extern type ");
-    put_handle_name(inout text_out, in ir, item, in module);
-    if resource.drop_fn != SYS_NONE {
-        put(inout text_out, " drop ");
-        put_carrier_import_name(inout text_out, in ir, item, in CARRIER_DROP);
-    }
-    put(inout text_out, ";\n");
-    put_domain_directive(inout text_out, in ir, item, in module);
-    if resource.drop_fn != SYS_NONE {
-        put_drop_import(inout text_out, in ir, item, in module);
-    }
-    put_carrier_import(inout text_out, in LINK_WRAP);
-    put_carrier_import_name(inout text_out, in ir, item, in CARRIER_WRAP);
-    put(inout text_out, "(");
-    if let Option::Some(word) = none_word(in ir, item) {
-        put(inout text_out, CARRIER_NONE_PREFIX);
-        put_number(inout text_out, word);
-    } else {
-        put(inout text_out, CARRIER_LOCAL);
-    }
-    put(inout text_out, ": u64) -> ForeignVal[NonNull[");
-    put_handle_name(inout text_out, in ir, item, in module);
-    put(inout text_out, "]];\n");
-    put_carrier_import(inout text_out, in LINK_RAW);
-    put_carrier_import_name(inout text_out, in ir, item, in CARRIER_RAW);
-    put(inout text_out, "(in h: ");
-    put_handle_name(inout text_out, in ir, item, in module);
-    put(inout text_out, ") -> ForeignVal[u64];\n");
-    put_carrier_import(inout text_out, in LINK_INTO);
-    put_carrier_import_name(inout text_out, in ir, item, in CARRIER_INTO);
-    put(inout text_out, "(sink h: ");
-    put_handle_name(inout text_out, in ir, item, in module);
-    put(inout text_out, ") -> ForeignVal[u64];\n");
-}
-
-fn put_carrier_import(inout text_out: ChunkSeq[u8], in link: Str) {
-    put(inout text_out, "    @link_name(\"");
-    put(inout text_out, link);
-    put(inout text_out, "\") fn ");
-}
-
-// The drop import of the resource at `item`: the C function its `drop` names,
-// which takes the handle's word.
-fn put_drop_import(
-    inout text_out: ChunkSeq[u8],
-    in ir: SysModuleIr,
-    item: u64,
-    in module: Slice[u8],
-) {
-    let fun = fun_at(in ir, resource_at(in ir, item).drop_fn);
-    put(inout text_out, "    @link_name(");
-    if fun.link_name.start != fun.link_name.end {
-        put_quoted(inout text_out, in ir, fun.link_name);
-    } else {
-        put(inout text_out, "\"");
-        put_name(inout text_out, in ir, fun.name);
-        put(inout text_out, "\"");
-    }
-    put(inout text_out, ") fn ");
-    put_carrier_import_name(inout text_out, in ir, item, in CARRIER_DROP);
-    put(inout text_out, "(sink h: ");
-    put_handle_name(inout text_out, in ir, item, in module);
-    put(inout text_out, ") -> ForeignVal[Unit];\n");
-}
-
 // The predicate of an `Option` result's error contract beside `ret.is_none()`:
 // `SYS_NONE` when it is the whole predicate. `Option::None` when the predicate
 // does not start with it, or reads the result again.
@@ -3437,85 +3089,527 @@ fn has_callables(in ir: SysModuleIr) -> bool {
     false
 }
 
-// The library of the module `module`: empty when it declares no function.
-pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> ChunkSeq[u8]
+// The bytes of the name `put_*` writes for the item at `item`.
+fn handle_word(in ir: SysModuleIr, item: u64, in module: Slice[u8]) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    put_handle_name(inout word, in ir, item, in module);
+    word
+}
+
+fn callback_word(in ir: SysModuleIr, item: u64, in module: Slice[u8]) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    put_callback_name(inout word, in ir, item, in module);
+    word
+}
+
+fn wire_word(in ir: SysModuleIr, item: u64, in module: Slice[u8]) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    put_wire_name(inout word, in ir, item, in module);
+    word
+}
+
+fn spelled_word(spelled: Spelled) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    put_spelled(inout word, spelled);
+    word
+}
+
+fn text_word(in text: Str) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    put(inout word, text);
+    word
+}
+
+fn joined_word(in prefix: Str, in ir: SysModuleIr, name: SysName) -> ChunkSeq[u8] {
+    let mut word = text_word(in prefix);
+    put_name(inout word, in ir, name);
+    word
+}
+
+// The library's `enum` of the declaration at `item` (`put_wire_enum_declaration`).
+fn add_wire_enum(inout library: Library, in ir: SysModuleIr, item: u64, in module: Slice[u8]) {
+    let declaration = enum_at(in ir, item);
+    let bytes = element_bytes(library_scalar(carrier(in ir, item)));
+    let mut name = ChunkSeq::new[u8]();
+    put_wire_enum(inout name, in ir, item, in module);
+    let mut scalar = text_word(in "u");
+    put_number(inout scalar, bytes *% BYTE_BITS);
+    add_enum(inout library, in name.as_slice(), in scalar.as_slice());
+    for i in 0..declaration.variants.count {
+        let variant = variant_at(in ir, declaration.variants.start +% i);
+        let value = variant.value;
+        let word = if !value.negative {
+            value.magnitude
+        } else if bytes == WIDEST_BYTES {
+            0 -% value.magnitude
+        } else {
+            wrapping_shl_u64(1, wrapping_u32(bytes *% BYTE_BITS)) -% value.magnitude
+        };
+        add_variant(inout library, in ir.arena[variant.name.start..variant.name.end], word);
+    }
+    end_enum(inout library);
+}
+
+// A function of the library with no `errno` contract and a result named by one
+// word.
+fn end_plain(inout library: Library, in word: Str) eff [Fail[VsysError]] {
+    end_function(inout library, in LibraryResult::LrWord(text_word(in word)), false);
+}
+
+// The `extern type` of the resource at `item` and its carrier imports
+// (`put_handle_declaration`).
+fn add_resource_handle(inout library: Library, in ir: SysModuleIr, item: u64, in module: Slice[u8])
+    eff [Fail[VsysError]] {
+    let resource = resource_at(in ir, item);
+    let handle = handle_word(in ir, item, in module);
+    let drop = if resource.drop_fn != SYS_NONE {
+        joined_word(in CARRIER_DROP, in ir, resource.name)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    add_handle(inout library, in handle.as_slice(), resource.modality.linear, in drop.as_slice());
+    if resource.drop_fn != SYS_NONE {
+        let fun = fun_at(in ir, resource.drop_fn);
+        let symbol = if fun.link_name.start != fun.link_name.end {
+            fun.link_name
+        } else {
+            fun.name
+        };
+        add_function(
+            inout library,
+            in drop.as_slice(),
+            in ir.arena[symbol.start..symbol.end],
+            false,
+        );
+        add_handle_parameter(
+            inout library,
+            in "h".as_bytes(),
+            LibraryAccess::LaSink,
+            in handle.as_slice(),
+        );
+        end_plain(inout library, in "Unit");
+    }
+    let wrap = joined_word(in CARRIER_WRAP, in ir, resource.name);
+    add_function(inout library, in wrap.as_slice(), in LINK_WRAP.as_bytes(), false);
+    let parameter = if let Option::Some(word) = none_word(in ir, item) {
+        let mut name = text_word(in CARRIER_NONE_PREFIX);
+        put_number(inout name, word);
+        name
+    } else {
+        text_word(in CARRIER_LOCAL)
+    };
+    add_value_parameter(inout library, in parameter.as_slice(), in "u64".as_bytes());
+    end_function(
+        inout library,
+        in LibraryResult::LrNonNullHandle(handle_word(in ir, item, in module)),
+        false,
+    );
+    let raw = joined_word(in CARRIER_RAW, in ir, resource.name);
+    add_function(inout library, in raw.as_slice(), in LINK_RAW.as_bytes(), false);
+    add_handle_parameter(
+        inout library,
+        in "h".as_bytes(),
+        LibraryAccess::LaIn,
+        in handle.as_slice(),
+    );
+    end_plain(inout library, in "u64");
+    let into = joined_word(in CARRIER_INTO, in ir, resource.name);
+    add_function(inout library, in into.as_slice(), in LINK_INTO.as_bytes(), false);
+    add_handle_parameter(
+        inout library,
+        in "h".as_bytes(),
+        LibraryAccess::LaSink,
+        in handle.as_slice(),
+    );
+    end_plain(inout library, in "u64");
+}
+
+// The `callback` type of the signature at `item` (`put_callback_declaration`).
+fn add_callback_type(inout library: Library, in ir: SysModuleIr, item: u64, in module: Slice[u8])
+    eff [Fail[VsysError]] {
+    let signature = signature_at(in ir, item);
+    let name = callback_word(in ir, item, in module);
+    add_function(inout library, in name.as_slice(), in "".as_bytes(), true);
+    let context = context_parameter(in ir, signature);
+    for i in signature.params.start..signature.params.start +% signature.params.count {
+        let param = param_at(in ir, i);
+        if i == context {
+            add_value_parameter(inout library, in USERDATA_NAME.as_bytes(), in "usize".as_bytes());
+        } else {
+            let word = spelled_word(library_type(in ir, param.ty));
+            add_value_parameter(
+                inout library,
+                in ir.arena[param.name.start..param.name.end],
+                in word.as_slice(),
+            );
+        }
+    }
+    let result = spelled_word(library_type(in ir, signature.result));
+    end_function(inout library, in LibraryResult::LrWord(result), false);
+}
+
+// The comparisons of the refinement `expr` of `binder`, else false for a
+// predicate the library cannot hold.
+fn collect_comparisons(
+    in ir: SysModuleIr,
+    binder: SysName,
+    expr: u64,
+    inout refinement: Refinement,
+) -> bool {
+    let node = expr_at(in ir, expr);
+    if node.kind == SysExprKind::YxAnd {
+        return collect_comparisons(in ir, binder, node.lhs, inout refinement)
+            && collect_comparisons(in ir, binder, node.rhs, inout refinement);
+    }
+    let operator = match node.kind {
+        SysExprKind::YxEq => CMP_EQ,
+        SysExprKind::YxNe => CMP_NE,
+        SysExprKind::YxLt => CMP_LT,
+        SysExprKind::YxLe => CMP_LE,
+        SysExprKind::YxGt => CMP_GT,
+        SysExprKind::YxGe => CMP_GE,
+        _ => return false,
+    };
+    let subject = expr_at(in ir, node.lhs);
+    if subject.kind != SysExprKind::YxIdent
+        || !ir.arena[subject.name.start..subject.name.end].eq(in ir.arena[binder.start..binder.end])
+    {
+        return false;
+    }
+    let mut bound = expr_at(in ir, node.rhs);
+    let negated = bound.kind == SysExprKind::YxNegate;
+    if negated {
+        bound = expr_at(in ir, bound.lhs);
+    }
+    let (negative, magnitude) = match bound.kind {
+        SysExprKind::YxLiteral => (false, bound.value),
+        SysExprKind::YxIdent => match find_constant(in ir, bound.name) {
+            Option::Some(value) => (value.negative, value.magnitude),
+            Option::None => return false,
+        },
+        _ => return false,
+    };
+    if negated && negative {
+        return false;
+    }
+    refinement.operators.push(operator);
+    refinement.negatives.push(negated || negative);
+    refinement.magnitudes.push(magnitude);
+    true
+}
+
+// The result of `fun` as the library declares it.
+fn library_function_result(in ir: SysModuleIr, fun: SysFun, in module: Slice[u8]) -> LibraryResult
     eff [Fail[ModuleError]] {
-    let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match library_result(in ir, fun) {
+        Spelled::SpValidEnum(item) => {
+            let mut name = ChunkSeq::new[u8]();
+            put_wire_enum(inout name, in ir, item, in module);
+            LibraryResult::LrWord(name)
+        },
+        Spelled::SpValidHandle(item) => LibraryResult::LrWord(handle_word(in ir, item, in module)),
+        Spelled::SpOptionHandle(item) =>
+            LibraryResult::LrOptionHandle(handle_word(in ir, item, in module)),
+        Spelled::SpAssumedHandle(item) =>
+            LibraryResult::LrNonNullHandle(handle_word(in ir, item, in module)),
+        Spelled::SpOptionFnptr(item) =>
+            LibraryResult::LrOptionHandle(callback_word(in ir, item, in module)),
+        Spelled::SpAssumedFnptr(item) =>
+            LibraryResult::LrNonNullHandle(callback_word(in ir, item, in module)),
+        Spelled::SpOptionCStr => LibraryResult::LrOptionCStr,
+        Spelled::SpOptionCWStr => LibraryResult::LrOptionCWStr,
+        // `contract_mountable` refuses a predicate this cannot write.
+        Spelled::SpValidRefined(ty) => {
+            let node = type_at(in ir, ty);
+            let mut refinement = Refinement {
+                operators: ChunkSeq::new[u8](),
+                negatives: ChunkSeq::new[bool](),
+                magnitudes: ChunkSeq::new[u64](),
+            };
+            if !collect_comparisons(in ir, node.name, node.value, inout refinement) {
+                return refuse_name(SysRefusal::YrUnsupportedFunction, fun.span, fun.name);
+            }
+            let scalar = spelled_word(library_type(in ir, node.inner));
+            LibraryResult::LrRefined(scalar, refinement)
+        },
+        spelled => LibraryResult::LrWord(spelled_word(spelled)),
+    }
+}
+
+// Parameter `index` as the library declares it (`put_library_parameter`).
+fn add_library_parameter(
+    inout library: Library,
+    in ir: SysModuleIr,
+    fun: SysFun,
+    index: u64,
+    in module: Slice[u8],
+) {
+    let param = param_at(in ir, index);
+    let kind = passing(in ir, fun, index);
+    let write = param.mode != SysMode::YmIn;
+    let mut name = ChunkSeq::new[u8]();
+    match kind {
+        Passing::PsContext => {
+            // The callback's name says which context this is.
+            put(inout name, USERDATA_NAME);
+            put_name(inout name, in ir, param_at(in ir, context_owner(in ir, fun, index)).name);
+        },
+        Passing::PsDestroy => {
+            put(inout name, DESTROY_NAME);
+            put_name(inout name, in ir, param_at(in ir, destroy_owner(in ir, fun, index)).name);
+        },
+        _ => put_name(inout name, in ir, param.name),
+    }
+    let name = name.as_slice();
+    match kind {
+        Passing::PsContext | Passing::PsDestroy =>
+            add_value_parameter(inout library, in name, in "usize".as_bytes()),
+        Passing::PsSlice
+        | Passing::PsOptionSlice
+        | Passing::PsResourceSlice
+        | Passing::PsPinnedSlice
+        | Passing::PsPinnedPointer =>
+            add_slice_parameter(
+                inout library,
+                in name,
+                write,
+                scalar_name(target_scalar(in ir, param.ty)),
+                !lends_slice(in ir, fun, index),
+            ),
+        Passing::PsStruct | Passing::PsOptionStruct => {
+            let wire = wire_word(in ir, struct_item(in ir, param.ty), in module);
+            add_struct_parameter(inout library, in name, write, in wire.as_slice());
+        },
+        // The wrapper lays the structs out in bytes.
+        Passing::PsStructSlice => add_slice_parameter(inout library, in name, write, "u8", true),
+        Passing::PsHandle => {
+            let access = if param.mode == SysMode::YmSink {
+                LibraryAccess::LaSink
+            } else if write {
+                LibraryAccess::LaInout
+            } else {
+                LibraryAccess::LaIn
+            };
+            let handle = handle_word(in ir, type_at(in ir, param.ty).item, in module);
+            add_handle_parameter(inout library, in name, access, in handle.as_slice());
+        },
+        Passing::PsValue => {
+            let word = spelled_word(argument_type(
+                in ir,
+                fun,
+                index,
+                carrier_type(in ir, param.ty),
+            ));
+            add_value_parameter(inout library, in name, in word.as_slice());
+        },
+        Passing::PsCallback => {
+            let callback = callback_word(in ir, type_at(in ir, param.ty).item, in module);
+            // Unless it says `nocapture`, C may keep the function.
+            add_callback_parameter(
+                inout library,
+                in name,
+                param.mode != SysMode::YmNocapture,
+                in callback.as_slice(),
+            );
+        },
+        Passing::PsFnptr => {
+            let callback = callback_word(in ir, type_at(in ir, param.ty).item, in module);
+            add_handle_parameter(
+                inout library,
+                in name,
+                LibraryAccess::LaIn,
+                in callback.as_slice(),
+            );
+        },
+        Passing::PsCStr => add_slice_parameter(inout library, in name, write, "u8", true),
+        Passing::PsCWStr => add_slice_parameter(inout library, in name, write, "u16", true),
+        // The strings, each ended by its NUL, in one buffer.
+        Passing::PsCStrArray => add_cstr_list_parameter(inout library, in name),
+        Passing::PsPointer | Passing::PsResourcePointer => add_pointer_parameter(
+            inout library,
+            in name,
+            write,
+            scalar_name(target_scalar(in ir, param.ty)),
+            false,
+        ),
+        Passing::PsNullablePointer => add_pointer_parameter(
+            inout library,
+            in name,
+            write,
+            scalar_name(target_scalar(in ir, param.ty)),
+            true,
+        ),
+        Passing::PsMapping => add_value_parameter(inout library, in name, in "u64".as_bytes()),
+        _ => {
+            let word = spelled_word(argument_type(in ir, fun, index, param.ty));
+            add_value_parameter(inout library, in name, in word.as_slice());
+        },
+    }
+}
+
+// The declaration of `fun` that passes `NULL` for the optional pointers
+// `nulls` (`put_library_function`).
+fn add_library_function(
+    inout library: Library,
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+    link: SysLinkKind,
+    nulls: u64,
+) eff [Fail[ModuleError], Fail[VsysError]] {
+    let mut name = ChunkSeq::new[u8]();
+    put_callee_name(inout name, in ir, fun, in module);
+    put_nulls_suffix(inout name, nulls);
+    // A `link wasm_import` function has no C symbol: its `@link_name` is the
+    // name in the imported interface, which the library does not take.
+    let linked = !indirect(fun)
+        && link != SysLinkKind::YlWasmImport
+        && (fun.link_name.start != fun.link_name.end || nulls != 0);
+    let symbol = if !linked {
+        SysName { start: 0, end: 0 }
+    } else if fun.link_name.start != fun.link_name.end {
+        fun.link_name
+    } else {
+        fun.name
+    };
+    add_function(
+        inout library,
+        in name.as_slice(),
+        in ir.arena[symbol.start..symbol.end],
+        indirect(fun),
+    );
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        if carried_length(in ir, fun, i) {
+            continue;
+        }
+        if i -% fun.params.start == fun.variadic_from {
+            begin_variadic(inout library);
+        }
+        if is_null(in ir, fun, i, nulls) {
+            let param = param_at(in ir, i);
+            add_pointer_parameter(
+                inout library,
+                in ir.arena[param.name.start..param.name.end],
+                false,
+                "u8",
+                true,
+            );
+        } else {
+            add_library_parameter(inout library, in ir, fun, i, in module);
+        }
+    }
+    let result = library_function_result(in ir, fun, in module);
+    let errno = reads_errno(fun.contract) && !reads_errno_after(in ir, fun);
+    end_function(inout library, in result, errno);
+}
+
+// The import that makes an address a pointer to the `dynload` member `fun`
+// (`put_address_import`).
+fn add_address_import(inout library: Library, in ir: SysModuleIr, fun: SysFun, in module: Slice[u8])
+    eff [Fail[VsysError]] {
+    let mut name = ChunkSeq::new[u8]();
+    put_address_name(inout name, in ir, fun, in module);
+    add_function(inout library, in name.as_slice(), in ADDRESS_IDENTITY.as_bytes(), false);
+    add_value_parameter(inout library, in "address".as_bytes(), in "usize".as_bytes());
+    add_value_parameter(inout library, in "byte".as_bytes(), in "i32".as_bytes());
+    add_value_parameter(inout library, in "size".as_bytes(), in "u64".as_bytes());
+    let mut callee = ChunkSeq::new[u8]();
+    put_callee_name(inout callee, in ir, fun, in module);
+    end_function(inout library, in LibraryResult::LrOptionHandle(callee), false);
+}
+
+// The imports that read and clear `errno` (`put_errno_imports`).
+fn add_errno_imports(inout library: Library, in ir: SysModuleIr, target: SysTarget)
+    eff [Fail[ModuleError], Fail[VsysError]] {
+    let clears = clears_errno(in ir);
+    let reads = reads_errno_itself(in ir);
+    if !clears && !reads {
+        return;
+    }
+    let symbol = errno_symbol(target);
+    if symbol.is_empty() {
+        return refuse(SysRefusal::YrUnsupportedLink, no_span());
+    }
+    add_function(inout library, in ERRNO_ADDRESS.as_bytes(), in symbol.as_bytes(), false);
+    end_plain(inout library, in "u64");
+    if clears {
+        add_function(inout library, in ERRNO_FILL.as_bytes(), in "memset".as_bytes(), false);
+        add_value_parameter(inout library, in "address".as_bytes(), in "u64".as_bytes());
+        add_value_parameter(inout library, in "byte".as_bytes(), in "i32".as_bytes());
+        add_value_parameter(inout library, in "size".as_bytes(), in "u64".as_bytes());
+        end_plain(inout library, in "u64");
+    }
+    if reads {
+        add_function(inout library, in ERRNO_READ.as_bytes(), in "memcpy".as_bytes(), false);
+        add_pointer_parameter(inout library, in "word".as_bytes(), true, "u64", false);
+        add_value_parameter(inout library, in "address".as_bytes(), in "u64".as_bytes());
+        add_value_parameter(inout library, in "size".as_bytes(), in "u64".as_bytes());
+        end_plain(inout library, in "u64");
+    }
+}
+
+// The library of the module `module`: none when it declares no function and no
+// capability.
+pub fn library_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> Option[Library]
+    eff [Fail[ModuleError], Fail[VsysError]] {
     if !has_callables(in ir) {
         // A module that names a capability declares it, although it has no
         // functions on this target: a library that nothing links. A library
         // declares at least one item.
-        if ir.capability.start != ir.capability.end {
-            put_library_head(inout text_out, in module);
-            put(inout text_out, "\",\n    link = ");
-            put(inout text_out, DYNAMIC_WORD);
-            put(inout text_out, ", name = \"");
-            put(inout text_out, c_library(target));
-            put(inout text_out, "\"");
-            put_library_artifact(inout text_out);
-            put(inout text_out, CAPABILITY_ONLY_ITEM);
-            put(inout text_out, "}\n");
+        if ir.capability.start == ir.capability.end {
+            return Option::None;
         }
-        return text_out;
+        let mut library = new_library(in module, false, in c_library(target).as_bytes());
+        add_u32_constant(inout library, in CAPABILITY_ONLY_NAME.as_bytes(), 0);
+        return Option::Some(library);
     }
     let link = library_link(in ir);
-    put_library_head(inout text_out, in module);
     // A bundled library is its module's own C sources, so it takes the module's
     // name and links as those of a package's objects do.
     let statically = link.kind == SysLinkKind::YlStatic || link.kind == SysLinkKind::YlBundled;
-    put(inout text_out, "\",\n    link = ");
-    put(
-        inout text_out,
-        if statically {
-            STATIC_WORD
-        } else {
-            DYNAMIC_WORD
-        },
-    );
-    put(inout text_out, ", name = ");
+    let mut link_name = ChunkSeq::new[u8]();
     // A wasm_import module links nothing, so its library has no linker name of
     // its own either.
     if link.kind == SysLinkKind::YlBundled || link.kind == SysLinkKind::YlWasmImport {
-        put(inout text_out, "\"");
-        text_out.extend(in module);
-        put(inout text_out, "\"");
+        link_name.extend(in module);
     } else if link.name.start != link.name.end {
-        put_quoted(inout text_out, in ir, link.name);
+        put_name(inout link_name, in ir, link.name);
     } else {
-        put(inout text_out, "\"");
-        put(inout text_out, c_library(target));
-        put(inout text_out, "\"");
+        put(inout link_name, c_library(target));
     }
-    put_library_artifact(inout text_out);
+    let mut library = new_library(in module, statically, in link_name.as_slice());
+    if target.arch == SysArch::YaRiscv64 {
+        for_lp64d(inout library);
+    }
     for item in 0..ir.enums.len() {
         if validates_enum(in ir, item) {
-            put_wire_enum_declaration(inout text_out, in ir, item, in module);
+            add_wire_enum(inout library, in ir, item, in module);
         }
     }
     for item in 0..ir.resources.len() {
         if (handle_resource(in ir, item) || carried_resource(in ir, item))
             && uses_resource(in ir, item)
         {
-            put_handle_declaration(inout text_out, in ir, item, in module);
+            add_resource_handle(inout library, in ir, item, in module);
         }
     }
     if uses_a_mapping(in ir) {
-        put_mapping_imports(inout text_out);
+        add_mapping_imports(inout library);
     }
     for item in 0..ir.resources.len() {
         if resource_at(in ir, item).mapping && uses_resource(in ir, item) {
-            put_mapping_carrier(inout text_out, in ir, item, in module);
-            put_view_imports(inout text_out, in ir, item, in module);
+            add_mapping_carrier(inout library, in ir, item, in module);
+            add_view_imports(inout library, in ir, item, in module);
         }
     }
     for item in 0..ir.structs.len() {
         if takes_struct(in ir, item) {
-            put_wire_declaration(inout text_out, in ir, item, in module);
+            add_wire_declaration(inout library, in ir, item, in module);
         }
     }
     for item in 0..ir.signatures.len() {
         if takes_callback(in ir, item) {
-            put_callback_declaration(inout text_out, in ir, item, in module);
+            add_callback_type(inout library, in ir, item, in module);
         }
     }
     // The pointer types first, which the other functions may name.
@@ -3534,7 +3628,7 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
             if links_component(in ir) {
                 return refuse_name(SysRefusal::YrWasmImportFunction, fun.span, fun.name);
             }
-            put_library_function(inout text_out, in ir, fun, in module, link.kind, 0);
+            add_library_function(inout library, in ir, fun, in module, link.kind, 0);
         }
     }
     for i in 0..ir.funs.len() {
@@ -3547,39 +3641,20 @@ pub fn library_source(in ir: SysModuleIr, in module: Slice[u8], target: SysTarge
             }
         }
         if grouped(fun) {
-            put_address_import(inout text_out, in ir, fun, in module);
+            add_address_import(inout library, in ir, fun, in module);
         } else {
             // One declaration for each set of `NULL`s the wrapper passes.
             let variants = wrapping_shl_u64(1, wrapping_u32(optional_pointers(in ir, fun)));
             for nulls in 0..variants {
-                put_library_function(inout text_out, in ir, fun, in module, link.kind, nulls);
+                add_library_function(inout library, in ir, fun, in module, link.kind, nulls);
             }
         }
     }
-    put_errno_imports(inout text_out, in ir, target);
-    put(inout text_out, "}\n");
-    text_out
+    add_errno_imports(inout library, in ir, target);
+    Option::Some(library)
 }
 
-// The one item of the library of a module with no functions.
-const CAPABILITY_ONLY_ITEM: Str = "    const VSYS_CAPABILITY_ONLY: u32 = 0;\n";
-
-// A library's header up to the end of its `abi` value.
-fn put_library_head(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
-    put(inout text_out, "sys library ");
-    text_out.extend(in module);
-    put(inout text_out, " (\n    target = \"");
-    put(inout text_out, TARGET_MARK);
-    put(inout text_out, "\", abi = \"");
-    put(inout text_out, ABI_MARK);
-}
-
-// A library's `artifact` value and the start of its body.
-fn put_library_artifact(inout text_out: ChunkSeq[u8]) {
-    put(inout text_out, ",\n    artifact = \"");
-    put(inout text_out, UNPINNED_ARTIFACT);
-    put(inout text_out, "\"\n) {\n");
-}
+const CAPABILITY_ONLY_NAME: Str = "VSYS_CAPABILITY_ONLY";
 
 // The C library of `target`.
 fn c_library(target: SysTarget) -> Str {
