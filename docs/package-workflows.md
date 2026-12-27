@@ -154,6 +154,127 @@ loom-local publish /tmp/registry path/to/package
 
 It needs Linux and [`runsc`](https://gvisor.dev/docs/user_guide/install/), found through `VESPER_RUNSC` or in `/usr/local/bin` or `/usr/bin`. It runs `runsc` rootless with the `systrap` platform, so it needs no virtualisation; an unprivileged user needs user namespaces and `XDG_RUNTIME_DIR`. `loom-local` uses it for the compiler when `VESPER_CONFINE` names it.
 
+## Generating protocol modules
+
+`vesper check DIR` and a native `vesper build DIR -o PROGRAM` run the root package's
+`[[codegen]]` steps before resolving imports of the generated modules. The package
+declares which generator it needs. The build host supplies the locked version and
+the admitted component. Packages without steps need no build context.
+
+### Declare the inputs and the generated module
+
+For the [ledger schema](../tests/fixtures/loom-protocol-codegen/schemas/ledger.proto)
+in `schemas/ledger.proto`, add the following tables to the application's `Loom.toml`.
+Set `capability_ceiling = ["Alloc"]` under `[package]` and include
+`@vesper-codegen/core` from `packages/vesper-schema-codegen` in the ordinary
+`[dependencies]`. The generated codecs use its wire helpers. The generator itself
+belongs only to the build graph.
+
+```toml
+[build-dependencies]
+"@vesper-codegen/protobuf" = { version = "^0.1", wasm_step = true }
+
+[[codegen]]
+name = "rpc"
+plugin = "@vesper-codegen/protobuf"
+entry = "compile-proto"
+mount_module = "gen::rpc"
+inputs = [{ host = "schemas", guest = "/in/schema" }]
+sources = ["/in/schema/ledger.proto"]
+fuel_limit = 50000000
+max_output_bytes = 65536
+emits_effects = ["Alloc"]
+options = { profile = "explicit-presence/1", emit = "types,chorus-client" }
+```
+
+The application can distinguish an explicitly supplied `false` from a missing
+field. This `src/lib.ves` returns 42.
+
+```vesper
+use self::gen::rpc::Proto_ptest_prpc_pRequest;
+
+pub fn main() -> u64 {
+    let request = Proto_ptest_prpc_pRequest { field_value: Option::Some(false) };
+    if request.field_value == Option::Some(false) { 42 } else { 0 }
+}
+```
+
+The compiler mounts the guest's `mod.ves` in memory, validates any `mod.ves.map`
+and rejects a conflict with an authored module or another step. It leaves
+`src/` untouched.
+
+### Supply the build context
+
+Set `VESPER_LOOM_BUILD_CONTEXT` in the build environment to the absolute path of
+a host-controlled TOML file. This file selects an executable and a writable
+cache, so keep it outside the project and trust its author. Paths use absolute
+POSIX syntax. Keep the cache separate from all input mounts. The runner links
+the Wasmtime C API and needs its shared library on the loader's search path.
+Build the runner from the repository root with the library directory for
+your installation.
+
+```sh
+vesper build packages/vesper-loom-step --link-search /opt/wasmtime/lib -o /opt/build/bin/vesper-loom-step
+```
+
+For the ledger example, the context contains one release.
+
+```toml
+build_lock = "/opt/build/generators.lock"
+runner = "/opt/build/bin/vesper-loom-step"
+cache = "/var/cache/loom/service"
+
+[[release]]
+name = "@vesper-codegen/protobuf"
+version = "0.1.0"
+component = "/opt/build/components/protobuf.wasm"
+artifact = "<full artifact blob ID>"
+```
+
+Use the full ID printed by
+`vesper cas put-blob /opt/build/components/protobuf.wasm --domain artifact --store /var/cache/loom/service`
+for `artifact`. The ID checks the exact component bytes. The host is responsible
+for deciding which releases to admit. The separate build lock is a Loom
+[solution](#offline-resolution) whose roots include each generator's name and
+requirement. A minimal lock for this example contains one selected package.
+
+```json
+{
+  "schema_version": 1,
+  "roots": [{"name": "@vesper-codegen/protobuf", "version": "^0.1"}],
+  "packages": [{"manifest": {"package": {
+    "name": "@vesper-codegen/protobuf", "version": "0.1.0", "edition": "2026"
+  }}}]
+}
+```
+
+The scheduler verifies every request before starting the first guest. It invokes
+`vesper-loom-step run --cache DIR --request FILE --out DIR` in a private workspace.
+The runner snapshots each mounted directory twice and requires matching source
+trees. On a cache miss the guest reads private copies with networking denied.
+The cache key covers the component, invocation, guest mount names, source trees,
+options, determinism settings, sandbox limits, and the runner and library bytes.
+On Linux, Loom reads the executable mappings from `/proc/self/maps`. If the host
+cannot measure the mapped files, the runner executes the step without reading
+or publishing a cached result. On a hit the runner verifies the stored tree
+and rechecks output limits.
+
+### Check the result
+
+The compiler checks every generated declaration on both fresh runs and cache
+hits. Each step's `emits_effects` must fit the package ceiling. Heap growth needs
+`Alloc` in both lists, even for a function with no written effect row or one
+that calls a handwritten helper. An explicit `eff []` still forbids allocation.
+Foreign effects, script headers, unsafe foreign blocks and private prelude
+cells remain prohibited. Raw `Shared` handoffs need `SyncRaw` in both lists.
+
+Run `aspect acceptance test-loom-protocol-codegen` for a complete build with
+Protobuf, OpenAPI and AsyncAPI. The [acceptance task](../.aspect/loom-protocol-acceptance.axl)
+builds the components, prepares their lock and context, checks the package,
+and runs the [application](../tests/fixtures/loom-protocol-codegen/consumer.ves).
+It expects exit status 42. It also tests rejected grants, changed inputs,
+invalid locks and outputs that collide with authored modules.
+
 ## Offline resolution
 
 ```sh

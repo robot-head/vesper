@@ -2,12 +2,16 @@
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/loom-step.axl", "build_loom_step")
-load("./lib/process.axl", "check", "command", "root_path", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
 
 _WASMTIME = "@wasmtime//:wasmtime"
 _FIXTURE = "/tests/fixtures/loom-protocol-codegen"
 _SANDBOX_WIT = "/crates/vesper-loom-sandbox/wit/sandbox.wit"
+_CONTEXT = "VESPER_LOOM_BUILD_CONTEXT"
+_SCHEMA_ERROR = "E0115"
+_AUTHORITY_ERROR = "E0700"
+_SERVICE_RESULT = 42
 _GUEST_MOUNT = "/in/schema"
 _SOURCE = "mod.ves"
 _MAP = "mod.ves.map"
@@ -21,6 +25,7 @@ _CASES = [
         module = "rpc",
         entry = "compile-proto",
         filename = "ledger.proto",
+        options = 'profile = "explicit-presence/1", emit = "types,chorus-client"',
         args = ["explicit-presence/1", "types,chorus-client"],
         bad_filename = "api.json",
         bad_args = ["explicit-presence/1", "types,chorus-client"],
@@ -32,6 +37,7 @@ _CASES = [
         module = "rest",
         entry = "compile-oas31",
         filename = "api.json",
+        options = 'emit = "types,prism-server", operation = "#/paths/~1items/post", record = "Store", problem_details = "rfc9457"',
         args = ["#/paths/~1items/post", "Store"],
         bad_filename = "api.json",
         bad_args = ["#/paths/~1items/get", "Store"],
@@ -43,6 +49,7 @@ _CASES = [
         module = "events",
         entry = "compile-asyncapi30",
         filename = "events.json",
+        options = 'emit = "types,consumer", operation = "#/operations/subscribe", record = "Event", delivery = "linear-lease"',
         args = ["#/operations/subscribe", "Event"],
         bad_filename = "events.json",
         bad_args = ["#/operations/missing", "Event"],
@@ -82,11 +89,7 @@ def _runner(ctx: TaskContext, root: str, scratch: str, compiler: str):
     _require(ctx, built != None, "the step runner did not build")
     return built
 
-def _case(ctx: TaskContext, root: str, scratch: str, runner, wasmtime: str, seed: str, case):
-    work = scratch + "/" + case.package
-    wasm = work + "/guest.wasm"
-    package = root + "/packages/vesper-schema-" + case.package
-    ctx.std.fs.create_dir_all(work)
+def _compile(ctx: TaskContext, root: str, scratch: str, wasmtime: str, seed: str, package: str, wasm: str):
     check(ctx, wasmtime, [
         "run",
         "--dir", root,
@@ -95,7 +98,14 @@ def _case(ctx: TaskContext, root: str, scratch: str, runner, wasmtime: str, seed
         seed, package, wasm, "loom_step",
     ], root)
     diagnostics = ctx.std.fs.try_read_to_string(wasm + ".err.txt")
-    _require(ctx, ctx.std.fs.exists(wasm) and not diagnostics, case.package + ": Stage 2 did not emit the guest\n" + (diagnostics or ""))
+    _require(ctx, ctx.std.fs.exists(wasm) and not diagnostics, package + ": Stage 2 did not emit the guest\n" + (diagnostics or ""))
+
+def _case(ctx: TaskContext, root: str, scratch: str, runner, wasmtime: str, seed: str, case):
+    work = scratch + "/" + case.package
+    wasm = work + "/guest.wasm"
+    package = root + "/packages/vesper-schema-" + case.package
+    ctx.std.fs.create_dir_all(work)
+    _compile(ctx, root, scratch, wasmtime, seed, package, wasm)
 
     # The runner executes every request, so the repeat run checks that the
     # step is deterministic instead of replaying a cached result.
@@ -116,8 +126,325 @@ def _case(ctx: TaskContext, root: str, scratch: str, runner, wasmtime: str, seed
     _require(ctx, not status.status.success and _GUEST_REJECTION in status.stderr, case.package + ": expected guest rejection\n" + status.stderr)
     for name in [_SOURCE, _MAP]:
         _require(ctx, not ctx.std.fs.exists(bad + "/" + name), case.package + ": rejected request published " + name)
-    ctx.std.fs.copy(first + "/" + _SOURCE, scratch + "/consumer/src/gen/" + case.module + ".ves")
     ctx.std.io.stdout.write(case.package + " guest passed determinism and rejection checks\n")
+
+def _request_checks(ctx: TaskContext, root: str, scratch: str, runner):
+    case = _CASES[0]
+    work = scratch + "/" + case.package
+    cache = work + "/cache"
+    request = work + "/request.json"
+    dest = work + "/scheduled"
+    fs = ctx.std.fs
+    fs.copy(work + "/guest.wasm", work + "/component.wasm")
+    schemas = work + "/schemas"
+    fs.create_dir_all(schemas)
+    fs.copy(root + _FIXTURE + "/schemas/" + case.filename, schemas + "/" + case.filename)
+    host_path = capture(ctx, "realpath", [schemas], root).strip()
+    document = json.encode({
+        "version": 1,
+        "component": "component.wasm",
+        "entry": case.entry,
+        "args": [_GUEST_MOUNT + "/" + case.filename] + case.args,
+        "inputs": [{"host_path": host_path, "guest_path": _GUEST_MOUNT}],
+        "options": {"emit": case.args[1], "profile": case.args[0]},
+        "limits": {"fuel": _FUEL, "max_output_bytes": _MAX_OUTPUT_BYTES},
+        "network": "denied",
+    })
+    args = ["run", "--cache", cache, "--request", request, "--out"]
+    for invalid in [
+        document.replace('"denied"', '"allowed"'),
+        document.replace('"component.wasm"', '"../component.wasm"'),
+        document.replace('"version":1', '"version":2'),
+        document.replace('"profile":', '"profile":"extra","profile":'),
+        document.replace('"network":', '"network":"denied","network":'),
+    ]:
+        fs.write(request, invalid)
+        result = command(ctx, runner.program, args + [dest], root, runner.environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+        _require(ctx, not result.status.success and "invalid schema build request" in result.stderr, "expected request rejection\n" + result.stderr)
+        _require(ctx, not fs.exists(dest) and not fs.exists(dest + ".staging") and not fs.exists(cache), "invalid request left output or opened the cache")
+
+    fs.write(request, document)
+    nested = host_path + "/nested"
+    bad_cache = ["run", "--cache", nested + "/cache", "--request", request, "--out", dest]
+    result = command(ctx, runner.program, bad_cache, root, runner.environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(ctx, not result.status.success and "overlaps the cache" in result.stderr and not fs.exists(nested), "cache wrote into schema inputs\n" + result.stderr)
+    check(ctx, runner.program, args + [dest], root, runner.environment)
+    check(ctx, "cmp", [work + "/first/" + _SOURCE, dest + "/" + _SOURCE], root)
+    # A corrupt hit must fail closed. Reordering the options and changing
+    # the destination still select the same derivation.
+    records = []
+    directory = cache + "/derivations/v1"
+    for shard in fs.read_dir(directory):
+        path = directory + "/" + shard.path
+        records.extend([path + "/" + entry.path for entry in fs.read_dir(path)])
+    if ctx.std.env.os() != "linux":
+        _require(ctx, not records, "published a derivation without measuring the host libraries")
+        return
+    _require(ctx, len(records) == 1, "expected one schema derivation")
+    fs.write(records[0], "invalid record")
+    options = '"emit":"%s","profile":"%s"' % (case.args[1], case.args[0])
+    reordered = '"profile":"%s","emit":"%s"' % (case.args[0], case.args[1])
+    _require(ctx, options in document, "unexpected protocol request encoding")
+    fs.write(request, document.replace(options, reordered))
+    hit = work + "/replay"
+    result = command(ctx, runner.program, args + [hit], root, runner.environment).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(ctx, not result.status.success and "corrupt derivation" in result.stderr, "corrupt cache hit was not refused\n" + result.stderr)
+    _require(ctx, not fs.exists(hit) and not fs.exists(hit + ".staging"), "corrupt hit published an output")
+    ctx.std.io.stdout.write("scheduled request validation and cache integrity checks passed\n")
+
+def _plugin(case) -> str:
+    return "@vesper-codegen/" + case.package
+
+def _manifest(root: str, cases = _CASES) -> str:
+    manifest = """[package]
+name = "@verify/loom-protocols"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Alloc"]
+"""
+    if len(cases) > 1:
+        manifest += """
+[dependencies]
+"@vesper-codegen/core" = { version = "^0.1", path = %s }
+"@vesper-codegen/schema-json" = { version = "^0.1", path = %s }
+""" % (json.encode(root + "/packages/vesper-schema-codegen"), json.encode(root + "/packages/vesper-schema-json"))
+    manifest += "\n[build-dependencies]\n"
+    for case in cases:
+        manifest += '"%s" = { version = "^0.1", wasm_step = true }\n' % _plugin(case)
+    for case in cases:
+        manifest += """
+[[codegen]]
+name = "%s"
+plugin = "%s"
+entry = "%s"
+mount_module = "gen::%s"
+inputs = [{ host = "schemas", guest = "%s" }]
+sources = ["%s/%s"]
+fuel_limit = %d
+max_output_bytes = %d
+emits_effects = ["Alloc"]
+options = { %s }
+""" % (case.module, _plugin(case), case.entry, case.module, _GUEST_MOUNT, _GUEST_MOUNT, case.filename, _FUEL, _MAX_OUTPUT_BYTES, case.options)
+    return manifest
+
+def _build_context(ctx: TaskContext, root: str, scratch: str, runner, compiler: str, cases = _CASES):
+    lock_path = scratch + "/build.lock"
+    cache = scratch + "/cache"
+    context = """build_lock = %s
+runner = %s
+cache = %s
+""" % (json.encode(lock_path), json.encode(runner.program), json.encode(cache))
+    lock = {"schema_version": 1, "roots": [], "packages": []}
+    for case in cases:
+        name = _plugin(case)
+        lock["roots"].append({"name": name, "version": "^0.1"})
+        package = {"name": name, "edition": "2026", "version": "0.1.0"}
+        lock["packages"].append({"manifest": {"package": package}})
+        wasm = scratch + "/" + case.package + "/guest.wasm"
+        artifact = capture(ctx, compiler, ["cas", "put-blob", wasm, "--domain", "artifact", "--store", scratch + "/admission"], root).strip()
+        context += """
+[[release]]
+name = "%s"
+version = "0.1.0"
+component = %s
+artifact = %s
+""" % (name, json.encode(wasm), json.encode(artifact))
+    path = scratch + "/context.toml"
+    ctx.std.fs.write(path, context)
+    env = dict(runner.environment)
+    env[_CONTEXT] = path
+    return struct(env = env, lock = lock, lock_path = lock_path, cache = cache)
+
+def _reject(ctx: TaskContext, compiler: str, root: str, consumer: str, env, diagnostic: str, code: str = _SCHEMA_ERROR):
+    result = command(ctx, compiler, ["check", consumer, "--json"], root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    detail = result.stderr + result.stdout
+    _require(ctx, not result.status.success and diagnostic in result.stdout, "expected " + diagnostic + " in check diagnostics\n" + detail)
+    _require(ctx, json.decode(result.stdout)[0]["code"] == code, "wrong schema diagnostic\n" + detail)
+    _require(ctx, not ctx.std.fs.exists(consumer + "/src/gen"), "check wrote into src/gen")
+
+def _integration(ctx: TaskContext, root: str, scratch: str, runner, compiler: str):
+    consumer = scratch + "/consumer"
+    manifest = _manifest(root)
+    path = consumer + "/Loom.toml"
+    fs = ctx.std.fs
+    fs.create_dir_all(consumer + "/src")
+    fs.create_dir_all(consumer + "/schemas")
+    fs.copy(root + _FIXTURE + "/consumer.ves", consumer + "/src/lib.ves")
+    for case in _CASES:
+        schema = "/schemas/" + case.filename
+        fs.copy(root + _FIXTURE + schema, consumer + schema)
+    fs.write(path, manifest)
+    host = _build_context(ctx, root, scratch, runner, compiler)
+    env = host.env
+    # All requests are locked before any runner starts, even when the
+    # missing release belongs to the last step.
+    lock = json.encode(host.lock)
+    fs.write(host.lock_path, lock.replace(_plugin(_CASES[-1]), "@verify/unrelated"))
+    _reject(ctx, compiler, root, consumer, env, "unpinned generator")
+    fs.write(host.lock_path, lock)
+    source = consumer + "/src/lib.ves"
+    original = fs.read_to_string(source)
+    fs.write(source, "use self::gen::rpc::value;\npub fn main() -> i64 { let x = ; value() }\n")
+    _reject(ctx, compiler, root, consumer, env, "expected expression", "E0002")
+    fs.write(source, original)
+    relative = dict(env)
+    relative[_CONTEXT] = "context.toml"
+    _reject(ctx, compiler, root, consumer, relative, "trusted Loom build context")
+    context = fs.read_to_string(env[_CONTEXT])
+    fs.write(env[_CONTEXT], context.replace("/protobuf/guest.wasm", "/openapi/guest.wasm"))
+    _reject(ctx, compiler, root, consumer, env, "verify its components")
+    fs.write(env[_CONTEXT], context)
+    fs.write(path, manifest.replace('capability_ceiling = ["Alloc"]', "capability_ceiling = []"))
+    _reject(ctx, compiler, root, consumer, env, "invalid schema plan")
+    _require(ctx, not fs.exists(host.cache), "invalid plan or lock started a guest")
+
+    fs.write(path, manifest)
+    report = capture(ctx, compiler, ["check", consumer, "--json"], root, env)
+    _require(ctx, json.decode(report) == [], "unexpected diagnostics " + report)
+    _require(ctx, fs.exists(host.cache + "/derivations"), "check did not cache the generated trees")
+    executable_path = scratch + "/service"
+    check(ctx, compiler, ["build", consumer, "-o", executable_path], root, env)
+    result = command(ctx, executable_path, [], root).status()
+    _require(ctx, result.code == _SERVICE_RESULT, "mixed protocol application returned " + str(result.code))
+    _require(ctx, not fs.exists(consumer + "/src/gen"), "generation wrote into authored source")
+
+    # The exact same trees have to pass the new grants on cache hits.
+    fs.write(path, manifest.replace('emits_effects = ["Alloc"]', "emits_effects = []", 1))
+    _reject(ctx, compiler, root, consumer, env, "generated heap growth", _AUTHORITY_ERROR)
+    refused = scratch + "/refused"
+    build = command(ctx, compiler, ["build", consumer, "-o", refused], root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(ctx, not build.status.success and "E0700" in build.stderr and not fs.exists(refused), "build ignored the step grant\n" + build.stderr)
+    # Resource changes and edited inputs must each invalidate a warm hit.
+    fs.write(path, manifest.replace("fuel_limit = %d" % _FUEL, "fuel_limit = 10", 1))
+    _reject(ctx, compiler, root, consumer, env, "runner failed at step 1")
+    fs.write(path, manifest.replace("max_output_bytes = %d" % _MAX_OUTPUT_BYTES, "max_output_bytes = 1", 1))
+    _reject(ctx, compiler, root, consumer, env, "runner failed at step 1")
+    fs.write(path, manifest)
+    fs.write(consumer + "/schemas/" + _CASES[0].filename, "invalid protocol")
+    _reject(ctx, compiler, root, consumer, env, "runner failed at step 1")
+    ctx.std.io.stdout.write("mixed protocol check, native build, cache invalidation and authority checks passed\n")
+
+def _policy_checks(ctx: TaskContext, root: str, scratch: str, runner, compiler: str, wasmtime: str, seed: str):
+    # A controlled guest uses the Protobuf command ABI. It emits the supplied
+    # text verbatim, so a passing check must depend on the text and the grants.
+    work = scratch + "/policy"
+    case = _CASES[0]
+    fs = ctx.std.fs
+    consumer = work + "/service"
+    fs.create_dir_all(work + "/" + case.package)
+    fs.create_dir_all(consumer + "/schemas")
+    fs.create_dir_all(consumer + "/src")
+    wasm = work + "/" + case.package + "/guest.wasm"
+    _compile(ctx, root, scratch, wasmtime, seed, root + "/tests/wasmtime/schema-policy-guest", wasm)
+    host = _build_context(ctx, root, work, runner, compiler, [case])
+    fs.write(host.lock_path, json.encode(host.lock))
+    path = consumer + "/Loom.toml"
+    schema = consumer + "/schemas/" + case.filename
+    module = consumer + "/src/lib.ves"
+    manifest = _manifest(root, [case])
+    restricted = manifest.replace('emits_effects = ["Alloc"]', "emits_effects = []")
+    pure = restricted.replace('capability_ceiling = ["Alloc"]', "capability_ceiling = []")
+    main = "use self::gen::rpc::value;\npub fn main() -> i64 { value() }\n"
+    free = "pub fn value() -> i64 { 7 }\n"
+    growth = """pub fn value() -> i64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(7);
+    if bytes.len() == 1 { 7 } else { 0 }
+}
+"""
+    fs.write(module, main)
+    fs.write(path, pure)
+    fs.write(schema, free)
+    check(ctx, compiler, ["check", consumer], root, host.env)
+    # Including a generated module preserves the ceilings on all authored
+    # modules, even an unused function in an ordinary dependency.
+    helper = growth.replace("value()", "extra()")
+    fs.write(module, main + helper)
+    _reject(ctx, compiler, root, consumer, host.env, "capability_ceiling", _AUTHORITY_ERROR)
+    fs.write(module, main)
+    fs.create_dir_all(work + "/model/src")
+    fs.write(work + "/model/Loom.toml", """[package]
+name = "@verify/model"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = []
+""")
+    fs.write(work + "/model/src/lib.ves", helper)
+    fs.write(path, restricted + """
+[dependencies]
+"@verify/model" = { version = "^0.1", path = "../model" }
+""")
+    _reject(ctx, compiler, root, consumer, host.env, "capability_ceiling", _AUTHORITY_ERROR)
+    fs.write(path, pure)
+    fs.write(schema, growth)
+    _reject(ctx, compiler, root, consumer, host.env, "generated heap growth", _AUTHORITY_ERROR)
+    fs.write(path, manifest)
+    check(ctx, compiler, ["check", consumer], root, host.env)
+    fs.write(schema, growth.replace("i64 {", "i64 eff [] {"))
+    _reject(ctx, compiler, root, consumer, host.env, "Alloc", "E0401")
+
+    # Transitive growth must cross a call back to a handwritten function,
+    # even though that function is allowed to allocate.
+    fs.write(path, restricted)
+    fs.write(module, main + growth.replace("value()", "helper()"))
+    fs.write(schema, "use self::helper;\npub fn value() -> i64 { helper() }\n")
+    _reject(ctx, compiler, root, consumer, host.env, "generated heap growth", _AUTHORITY_ERROR)
+    fs.write(module, main)
+    fs.write(schema, "pub fn value() -> i64 eff [Alloc] { 7 }\n")
+    _reject(ctx, compiler, root, consumer, host.env, "authority bounds", _AUTHORITY_ERROR)
+    fs.write(schema, free + "pub fn dead(in cb: fn() -> u64 eff [Alloc]) {}\n")
+    _reject(ctx, compiler, root, consumer, host.env, "authority bounds", _AUTHORITY_ERROR)
+    fs.write(schema, "pub fn value() -> i64 { let x = Shared::into_raw; 7 }\n")
+    _reject(ctx, compiler, root, consumer, host.env, "SyncRaw", "E0825")
+    fs.write(schema, "//! script\n" + free)
+    _reject(ctx, compiler, root, consumer, host.env, "invalid generated module")
+    fs.write(schema, "pub fn value() -> i64 { let append_cell = 7; append_cell }\n")
+    _reject(ctx, compiler, root, consumer, host.env, "AppendBuffer", "E0822")
+
+    fs.write(schema, "unsafe ffi {}\n" + free)
+    _reject(ctx, compiler, root, consumer, host.env, "invalid generated module")
+    fs.write(schema, "// append_cell Shared::into_raw unsafe ffi\n" + free)
+    check(ctx, compiler, ["check", consumer], root, host.env)
+
+    # Both grants can permit an ordinary effect. A handled call still needs
+    # permission in the generated declaration, even through a function value.
+    fs.write(module, main + """
+pub effect Log { fn write(x: i64) -> Unit; }
+pub fn tell() -> i64 eff [Log] { 9 }
+""")
+    fs.write(schema, """use self::Log;
+use self::tell;
+pub fn value() -> i64 { 7 }
+pub fn indirect() -> i64 {
+    handle Log in {
+        let call = tell;
+        call()
+    } with {
+        return x => x,
+        write(_, k) => k(()),
+    }
+}
+""")
+    fs.write(path, restricted.replace('"Alloc"', '"Log"'))
+    _reject(ctx, compiler, root, consumer, host.env, "authority bounds", _AUTHORITY_ERROR)
+    fs.write(path, manifest.replace('"Alloc"', '"Log"'))
+    check(ctx, compiler, ["check", consumer], root, host.env)
+
+    # No manifest grant can authorize a generated foreign effect.
+    fs.write(module, main)
+    fs.write(path, manifest.replace('"Alloc"', '"Ffi[StdFs]"'))
+    fs.write(schema, "pub fn value() -> i64 eff [Ffi[StdFs]] { 7 }\n")
+    _reject(ctx, compiler, root, consumer, host.env, "authority bounds", _AUTHORITY_ERROR)
+    fs.write(path, restricted)
+
+    # A handwritten module must never be overwritten, even on a cache hit.
+    fs.write(schema, free)
+    fs.create_dir_all(consumer + "/src/gen")
+    authored = consumer + "/src/gen/rpc.ves"
+    fs.write(authored, free)
+    result = command(ctx, compiler, ["check", consumer], root, host.env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(ctx, not result.status.success and "conflicting mount" in result.stderr and fs.read_to_string(authored) == free, "generated module collision was not refused\n" + result.stderr)
+    ctx.std.io.stdout.write("generated module capability and collision checks passed\n")
 
 def _acceptance(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -129,23 +456,11 @@ def _acceptance(ctx: TaskContext) -> int:
     compiler = _tool(ctx, root, "VESPER_LOOM_ACCEPTANCE_COMPILER", VESPER)
     scratch = scratch_dir(ctx, "vesper-loom-protocols-")
     runner = _runner(ctx, root, scratch, compiler)
-    consumer = scratch + "/consumer"
-    ctx.std.fs.create_dir_all(consumer + "/src/gen")
     for case in _CASES:
         _case(ctx, root, scratch, runner, wasmtime, seed, case)
-    ctx.std.fs.copy(root + _FIXTURE + "/consumer.ves", consumer + "/src/lib.ves")
-    manifest = """[package]
-name = "@verify/loom-protocols"
-version = "0.1.0"
-edition = "2026"
-capability_ceiling = ["Alloc"]
-
-[dependencies]
-"@vesper-codegen/core" = { version = "^0.1", path = %s }
-"@vesper-codegen/schema-json" = { version = "^0.1", path = %s }
-""" % (json.encode(root + "/packages/vesper-schema-codegen"), json.encode(root + "/packages/vesper-schema-json"))
-    ctx.std.fs.write(consumer + "/Loom.toml", manifest)
-    check(ctx, compiler, ["check", consumer], root)
+    _request_checks(ctx, root, scratch, runner)
+    _integration(ctx, root, scratch, runner, compiler)
+    _policy_checks(ctx, root, scratch, runner, compiler, wasmtime, seed)
     return 0
 
 test_loom_protocol_codegen = task(
