@@ -25,7 +25,7 @@ use self::func::{
     u32_at,
     w,
 };
-use self::ssa::{Ssa, new_ssa};
+use self::ssa::{Ssa, empty_ssa, new_ssa};
 use self::types::{
     TY_F32,
     TY_F64,
@@ -116,6 +116,10 @@ pub const BATCH_RESULT: u64 = 9223372036854775808;
 const LOW_32: u64 = 4294967295;
 const SIGN_32: u64 = 2147483648;
 const HIGH_32: u64 = 18446744069414584320;
+
+const SEAL_INST_SHARE: u64 = 8;
+const SEAL_UNDEF_INST_MULT: u64 = 1;
+const SEAL_UNDEF_VAL_MULT: u64 = 2;
 
 pub struct Builder {
     f: Func,
@@ -777,9 +781,7 @@ impl Builder {
         // select(c, x, y) and the like take the type of the second operand;
         // fma all three.
         let ty = self.ty_of(y);
-        let mut args = pair(x, y);
-        args.push(z);
-        self.one(row(Cat::Ternary, op, ty), in args.as_slice(), ty)
+        self.one3(row(Cat::Ternary, op, ty), x, y, z, ty)
     }
 
     // The value result; `inst_result(1)` reads the flag.
@@ -793,8 +795,7 @@ impl Builder {
         }
         let ty = self.ty_of(x);
         let mut r = row(Cat::Overflow, op, ty);
-        let args = pair(x, y);
-        r.a0 = self.f.push_args(in args.as_slice());
+        r.a0 = self.f.push_arg2(x, y);
         r.an = 2;
         let mut types = take_vector[u32](inout self.f.work.ids);
         types.push(ty);
@@ -854,8 +855,7 @@ impl Builder {
         let tx = self.ty_of(x);
         let mut r = row(Cat::Fcmp, 0, tx);
         r.flags = cc;
-        let args = pair(x, y);
-        self.one(r, in args.as_slice(), truthy(tx))
+        self.one2(r, x, y, truthy(tx))
     }
 
     pub fn load(inout self, op: u32, ty: u32, flags: u32, addr: u32, offset: u64) -> u32 {
@@ -899,16 +899,14 @@ impl Builder {
         let mut r = row(Cat::StackLoad, 0, ty);
         r.ent = slot;
         r.offset = offset;
-        let args = ChunkSeq::new[u32]();
-        self.one(r, in args.as_slice(), ty)
+        self.one0(r, ty)
     }
 
     pub fn stack_store(inout self, x: u32, slot: u32, offset: u64) {
         let mut r = row(Cat::StackStore, 0, 0);
         r.ent = slot;
         r.offset = offset;
-        let args = single(x);
-        let i = self.none(r, in args.as_slice());
+        let i = self.none1(r, x);
     }
 
     pub fn extractlane(inout self, x: u32, lane_index: u32) -> u32 {
@@ -918,8 +916,7 @@ impl Builder {
         let ty = lane(self.ty_of(x));
         let mut r = row(Cat::Extractlane, 0, self.ty_of(x));
         r.imm = w(lane_index);
-        let args = single(x);
-        self.one(r, in args.as_slice(), ty)
+        self.one1(r, x, ty)
     }
 
     pub fn insertlane(inout self, x: u32, y: u32, lane_index: u32) -> u32 {
@@ -929,8 +926,7 @@ impl Builder {
         let ty = self.ty_of(x);
         let mut r = row(Cat::Insertlane, 0, ty);
         r.imm = w(lane_index);
-        let args = pair(x, y);
-        self.one(r, in args.as_slice(), ty)
+        self.one2(r, x, y, ty)
     }
 
     pub fn vconst(inout self, ty: u32, in data: Slice[u8]) -> u32 {
@@ -940,8 +936,7 @@ impl Builder {
         let c = self.f.insert_constant(in data);
         let mut r = row(Cat::Vconst, 0, ty);
         r.ent = c;
-        let args = ChunkSeq::new[u32]();
-        self.one(r, in args.as_slice(), ty)
+        self.one0(r, ty)
     }
 
     pub fn shuffle(inout self, x: u32, y: u32, in mask_bytes: Slice[u8]) -> u32 {
@@ -956,8 +951,7 @@ impl Builder {
         let ty = vector(TY_I8, I8X16_LOG2);
         let mut r = row(Cat::Shuffle, 0, ty);
         r.ent = imm;
-        let args = pair(x, y);
-        self.one(r, in args.as_slice(), ty)
+        self.one2(r, x, y, ty)
     }
 
     pub fn atomic_rmw(inout self, op: u32, ty: u32, flags: u32, addr: u32, x: u32) -> u32 {
@@ -967,22 +961,19 @@ impl Builder {
         }
         let mut r = row(Cat::AtomicRmw, op, ty);
         r.flags = flags;
-        let args = pair(addr, x);
-        self.one(r, in args.as_slice(), ty)
+        self.one2(r, addr, x, ty)
     }
 
     pub fn atomic_load(inout self, ty: u32, flags: u32, addr: u32) -> u32 {
         let mut r = row(Cat::AtomicLoad, 0, ty);
         r.flags = flags;
-        let args = single(addr);
-        self.one(r, in args.as_slice(), ty)
+        self.one1(r, addr, ty)
     }
 
     pub fn atomic_store(inout self, flags: u32, x: u32, addr: u32) {
         let mut r = row(Cat::AtomicStore, 0, 0);
         r.flags = flags;
-        let args = pair(x, addr);
-        let i = self.none(r, in args.as_slice());
+        let i = self.none2(r, x, addr);
     }
 
     pub fn atomic_cas(inout self, flags: u32, addr: u32, expected: u32, replacement: u32) -> u32 {
@@ -992,9 +983,7 @@ impl Builder {
         let ty = self.ty_of(replacement);
         let mut r = row(Cat::AtomicCas, 0, ty);
         r.flags = flags;
-        let mut args = pair(addr, expected);
-        args.push(replacement);
-        self.one(r, in args.as_slice(), ty)
+        self.one3(r, addr, expected, replacement, ty)
     }
 
     // The low half; `inst_result(1)` reads the high one.
@@ -1005,8 +994,7 @@ impl Builder {
         let ty = self.ty_of(x);
         let h = half(ty);
         let mut r = row(Cat::Isplit, 0, ty);
-        let args = single(x);
-        r.a0 = self.f.push_args(in args.as_slice());
+        r.a0 = self.f.push_arg1(x);
         r.an = 1;
         let mut types = take_vector[u32](inout self.f.work.ids);
         types.push(h);
@@ -1031,27 +1019,23 @@ impl Builder {
     pub fn func_addr(inout self, ty: u32, fref: u32) -> u32 {
         let mut r = row(Cat::FuncAddr, 0, ty);
         r.ent = fref;
-        let args = ChunkSeq::new[u32]();
-        self.one(r, in args.as_slice(), ty)
+        self.one0(r, ty)
     }
 
     pub fn symbol_value(inout self, ty: u32, gv: u32) -> u32 {
         let mut r = row(Cat::SymbolValue, 0, ty);
         r.ent = gv;
-        let args = ChunkSeq::new[u32]();
-        self.one(r, in args.as_slice(), ty)
+        self.one0(r, ty)
     }
 
     pub fn global_value(inout self, ty: u32, gv: u32) -> u32 {
         let mut r = row(Cat::GlobalValue, 0, ty);
         r.ent = gv;
-        let args = ChunkSeq::new[u32]();
-        self.one(r, in args.as_slice(), ty)
+        self.one0(r, ty)
     }
 
     pub fn get_stack_pointer(inout self, ty: u32) -> u32 {
-        let args = ChunkSeq::new[u32]();
-        self.one(row(Cat::GetStackPointer, 0, ty), in args.as_slice(), ty)
+        self.one0(row(Cat::GetStackPointer, 0, ty), ty)
     }
 
     // A call's results are its signature's returns; returns how many.
@@ -1100,7 +1084,11 @@ impl Builder {
         }
         let mut all = single(callee);
         for k in 0..args.len() {
-            all.push(args.try_get(k).unwrap_or(NONE));
+            let arg = match args.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => NONE,
+            };
+            all.push(arg);
         }
         let mut r = row(Cat::CallIndirect, 0, 0);
         r.ent = sigref;
@@ -1602,6 +1590,162 @@ impl Builder {
         }
         self.br_table(discr, table);
     }
+
+    pub fn copied_for_seal(in self) -> Builder {
+        let undef = self.ssa.undef_pool_len();
+        let extra_insts = (self.f.insts.len() / SEAL_INST_SHARE) +% (undef *% SEAL_UNDEF_INST_MULT);
+        let extra_vals = (self.f.vals.len() / SEAL_INST_SHARE) +% (undef *% SEAL_UNDEF_VAL_MULT);
+        let extra_params = (self.f.params.len() / SEAL_INST_SHARE)
+            +% (undef *% SEAL_UNDEF_INST_MULT);
+        let extra_args = (self.f.args.len() / SEAL_INST_SHARE) +% (undef *% SEAL_UNDEF_VAL_MULT);
+        Builder {
+            f: self.f.copied_for_seal(extra_insts, extra_vals, extra_params, extra_args),
+            ssa: self.ssa.copied(),
+            status: copy_seq[u32](in self.status),
+            var_types: copy_seq[u32](in self.var_types),
+            position: self.position,
+            srcloc: self.srcloc,
+            last: self.last,
+            error: copy_seq[u8](in self.error),
+            finalized: self.finalized,
+        }
+    }
+
+    pub fn reserve_hint(
+        inout self.{
+            f.args,
+            f.blocks,
+            f.dests,
+            f.insts,
+            f.params,
+            f.results,
+            f.vals,
+            ssa.defs,
+            ssa.keys,
+            ssa.pred_pool,
+            ssa.preds,
+            ssa.sealed,
+            ssa.single,
+            ssa.stamp,
+            ssa.undef,
+            ssa.undef_pool,
+            ssa.used,
+            status,
+        },
+        blocks: u64,
+        insts: u64,
+        vals: u64,
+    ) {
+        self.f.reserve_hint(blocks, insts, vals);
+        self.ssa.reserve_hint(blocks, vals);
+        self.status.reserve(blocks);
+    }
+
+    fn one_row(inout self, row: InstData, ty: u32) -> u32 {
+        if row.cat >= Cat::ReturnCall && row.cat <= Cat::Trap {
+            let mut types = take_vector[u32](inout self.f.work.ids);
+            types.push(ty);
+            let i = self.build(row, in types.as_slice());
+            return_vector(inout self.f.work.ids, sink types);
+            if i == NONE {
+                return NONE;
+            }
+            return self.f.result(i, 0);
+        }
+        let b = self.position;
+        let mut st = EMPTY;
+        if b != NONE {
+            if let Option::Some(s) = self.status.try_get(widen_u64(b)) {
+                st = s;
+            }
+        }
+        if st != PARTIAL && !self.ensure_inserted_block() {
+            return NONE;
+        }
+        let (inst, val) = self.f.append_one_result(row, self.position, ty, self.srcloc);
+        self.last = inst;
+        val
+    }
+
+    fn one0(inout self, data: InstData, ty: u32) -> u32 {
+        if !self.error.is_empty() || self.finalized {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = n32(self.f.args.len());
+        row.an = 0;
+        self.one_row(row, ty)
+    }
+
+    fn one1(inout self, data: InstData, v0: u32, ty: u32) -> u32 {
+        if !self.error.is_empty() || self.finalized || !self.valid(v0) {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = self.f.push_arg1(v0);
+        row.an = 1;
+        self.one_row(row, ty)
+    }
+
+    fn one2(inout self, data: InstData, v0: u32, v1: u32, ty: u32) -> u32 {
+        if !self.error.is_empty() || self.finalized || !self.valid(v0) || !self.valid(v1) {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = self.f.push_arg2(v0, v1);
+        row.an = 2;
+        self.one_row(row, ty)
+    }
+
+    fn one3(inout self, data: InstData, v0: u32, v1: u32, v2: u32, ty: u32) -> u32 {
+        if !self.ok() || !self.valid(v0) || !self.valid(v1) || !self.valid(v2) {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = self.f.push_arg3(v0, v1, v2);
+        row.an = 3;
+        self.one_row(row, ty)
+    }
+
+    fn none_row(inout self, row: InstData) -> u32 {
+        if row.cat >= Cat::ReturnCall && row.cat <= Cat::Trap {
+            let types = ChunkSeq::new[u32]();
+            return self.build(row, in types.as_slice());
+        }
+        let b = self.position;
+        let mut st = EMPTY;
+        if b != NONE {
+            if let Option::Some(s) = self.status.try_get(widen_u64(b)) {
+                st = s;
+            }
+        }
+        if st != PARTIAL && !self.ensure_inserted_block() {
+            return NONE;
+        }
+        let inst = self.f.append_no_result(row, self.position, self.srcloc);
+        self.last = inst;
+        inst
+    }
+
+    fn none1(inout self, data: InstData, v0: u32) -> u32 {
+        if !self.ok() || !self.valid(v0) {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = self.f.push_arg1(v0);
+        row.an = 1;
+        self.none_row(row)
+    }
+
+    fn none2(inout self, data: InstData, v0: u32, v1: u32) -> u32 {
+        if !self.ok() || !self.valid(v0) || !self.valid(v1) {
+            return NONE;
+        }
+        let mut row = data;
+        row.a0 = self.f.push_arg2(v0, v1);
+        row.an = 2;
+        self.none_row(row)
+    }
 }
 
 // A type's bits (`Type::bits`: every lane).
@@ -1642,5 +1786,19 @@ pub fn sign_extend_32(word: u64) -> u64 {
         low | HIGH_32
     } else {
         low
+    }
+}
+
+pub fn new_finalized_builder(sink f: Func) -> Builder {
+    Builder {
+        f,
+        ssa: empty_ssa(),
+        status: ChunkSeq::new[u32](),
+        var_types: ChunkSeq::new[u32](),
+        position: NONE,
+        srcloc: NONE,
+        last: NONE,
+        error: ChunkSeq::new[u8](),
+        finalized: true,
     }
 }

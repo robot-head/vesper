@@ -130,6 +130,7 @@ use self::cfg::{
     call_capability,
     checked_arithmetic_overflow,
     checked_narrowing,
+    checked_write_overflow,
     checked_zero_divisor,
     conversion_opcode,
     fun,
@@ -2206,6 +2207,84 @@ fn array_instruction(
     count
 }
 
+// The element of the tuple `base` of `arity` values at `index`.
+fn select_element(inout builder: B, base: T, index: T, arity: u64) -> T {
+    let mut body = tuple_get(inout builder, base, arity -% 1, arity);
+    let mut i = arity -% 1;
+    while i > 0 {
+        i = i -% 1;
+        let position = term_nat(inout builder, i);
+        let here = binary(inout builder, OP_BOOL_EQ, index, position);
+        let element = tuple_get(inout builder, base, i, arity);
+        body = ite(inout builder, here, element, body);
+    }
+    body
+}
+
+// `if !(left op right fits) then raise ArithOverflow`, before a compound
+// assignment to a target of type `ty`. The words since `scratch` hold the two
+// operands.
+fn compound_guard(
+    inout builder: B,
+    in types: Types,
+    in world: World,
+    ty: u32,
+    op: u32,
+    left: T,
+    right: T,
+    scratch: u64,
+) {
+    let mut check: Option[T] = Option::None;
+    if ty != NONE32 && machine_integer(in types, in world, ty) {
+        let kind = int_kind(in builder, in types, ty);
+        check = overflow_check(inout builder, op, false, kind, left, right);
+    }
+    match check {
+        Option::Some(statement) => keep_term(inout builder, scratch, statement),
+        Option::None => {
+            builder.words.truncate(scratch);
+            builder.fail(in "missing Lean range check for a compound assignment");
+        },
+    }
+}
+
+// The range test of `x op= v` on the name or field at `path` below `root`.
+// `v` has the type of the target.
+fn name_guard(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    in emitter: S,
+    root: u32,
+    in path: ChunkSeq[u32],
+    op: u32,
+    value_id: u64,
+) {
+    let mut operator: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..(builder.names.size(op) -% 1) {
+        operator.push(builder.names.byte(op, i));
+    }
+    let stripped = builder.names.intern(in operator.as_slice());
+    let local = builder.local_symbol(emitter.monadic, root);
+    let scratch = builder.at();
+    let left_mark = builder.at();
+    project_ref(inout builder, in types, local, in path, emitter.func.local_ty(root));
+    let left = builder.since(left_mark);
+    let right_mark = builder.at();
+    value(inout builder, value_id);
+    let right = builder.since(right_mark);
+    compound_guard(
+        inout builder,
+        in types,
+        in env.world,
+        emitter.func.value_ty(value_id),
+        stripped,
+        left,
+        right,
+        scratch,
+    );
+}
+
 // `$value{dest} := a[i]` on a fixed array, whose index the checker has proved
 // to be in range: a chain over the positions.
 fn element_read(
@@ -2229,15 +2308,7 @@ fn element_read(
     let index_mark = builder.at();
     value(inout builder, env.program.op(inc(inst.a)));
     let index = builder.since(index_mark);
-    let mut body = tuple_get(inout builder, base, arity -% 1, arity);
-    let mut i = arity -% 1;
-    while i > 0 {
-        i = i -% 1;
-        let position = term_nat(inout builder, i);
-        let here = binary(inout builder, OP_BOOL_EQ, index, position);
-        let element = tuple_get(inout builder, base, i, arity);
-        body = ite(inout builder, here, element, body);
-    }
+    let body = select_element(inout builder, base, index, arity);
     keep_term(inout builder, scratch, body);
     let_dest_end(inout builder, in types, in env, inst);
     1
@@ -2273,8 +2344,8 @@ fn element_value(inout builder: B, op: u32, signed: bool, old: T, stored: T) -> 
 
 // `a[i] = v` or `a[i] op= v` on a fixed array at `path` below `root`: the
 // tuple is rebuilt with the position the index names replaced. `pair_id` is
-// the `(i, v)` pair. The checker records a fallible write, which the gate
-// refuses, so the index is in range and the operator cannot abort.
+// the `(i, v)` pair. The gate refuses an index that may be out of range, and
+// an operator that may abort unless it is `guarded` by a range test.
 fn element_write(
     inout builder: B,
     inout types: Types,
@@ -2285,6 +2356,7 @@ fn element_write(
     in path: ChunkSeq[u32],
     op: u32,
     pair_id: u64,
+    guarded: bool,
 ) -> u64 {
     let root_ty = emitter.func.local_ty(root);
     let mut array_ty = root_ty;
@@ -2303,6 +2375,34 @@ fn element_write(
     let local = builder.local_symbol(emitter.monadic, root);
     let signed = signed_kind(in builder, in types, types.arg(array_ty, 0));
     let stripped = indexed_suffix(inout builder, op);
+    if guarded {
+        let guard_scratch = builder.at();
+        let pair_mark = builder.at();
+        value(inout builder, pair_id);
+        let pair = builder.since(pair_mark);
+        let index = tuple_get(inout builder, pair, 0, ARRAY_WRITE_PAIR);
+        let stored = tuple_get(inout builder, pair, 1, ARRAY_WRITE_PAIR);
+        let array = place_term(
+            inout builder,
+            inout types,
+            in env,
+            local,
+            root_ty,
+            in path,
+            path.len(),
+        );
+        let old = select_element(inout builder, array, index, arity);
+        compound_guard(
+            inout builder,
+            in types,
+            in env.world,
+            types.arg(array_ty, 0),
+            stripped,
+            old,
+            stored,
+            guard_scratch,
+        );
+    }
     let scratch = builder.at();
     let pair_mark = builder.at();
     value(inout builder, pair_id);
@@ -2328,7 +2428,7 @@ fn element_write(
     let_dest(inout builder, in types, in env, inst);
     unit_tuple(inout builder);
     let_dest_end(inout builder, in types, in env, inst);
-    2
+    if guarded { 3 } else { 2 }
 }
 
 // The operator after the `[]` of an indexed assignment's `op`, without its
@@ -2394,6 +2494,20 @@ fn instruction(
         let root = split_place(inout builder, n32(env.program.op(operand_at)), inout path);
         let op_sym = n32(env.program.op(inc(operand_at)));
         let value_id = env.program.op(add(operand_at, 2));
+        // As before any abort, a handler sees the writes made so far.
+        let guarded = checked_write_overflow(
+            in env.program,
+            in builder.names,
+            in types,
+            in env.world,
+            in emitter.func,
+            inst,
+        );
+        let published = if guarded {
+            sync_frame(inout builder, in emitter)
+        } else {
+            0
+        };
         if indexed_operator(in builder, op_sym) {
             let statements = element_write(
                 inout builder,
@@ -2405,9 +2519,22 @@ fn instruction(
                 in path,
                 op_sym,
                 value_id,
+                guarded,
             );
             return_vector[u32](inout builder.work.ids, sink path);
-            return statements;
+            return add(published, statements);
+        }
+        if guarded {
+            name_guard(
+                inout builder,
+                in types,
+                in env,
+                in emitter,
+                root,
+                in path,
+                op_sym,
+                value_id,
+            );
         }
         let mark = builder.slice_len();
         if spells(in builder, op_sym, in "=") {
@@ -2445,7 +2572,7 @@ fn instruction(
         let_dest(inout builder, in types, in env, inst);
         unit_tuple(inout builder);
         let_dest_end(inout builder, in types, in env, inst);
-        let checked_result = 2;
+        let checked_result = add(published, if guarded { 3 } else { 2 });
         return_vector[u32](inout builder.work.ids, sink path);
         return checked_result;
     }
