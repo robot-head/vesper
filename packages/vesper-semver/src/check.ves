@@ -46,6 +46,7 @@ use self::contract::{
     HAS_OUTPUT,
     HAS_PREDICATES,
     PARAM_MODE,
+    PINNED,
     PROOF_ONLY_POST,
     RESULT,
     WORD_CLAUSE,
@@ -2014,11 +2015,27 @@ pub fn entry_value(in w: ChunkSeq[u64], d: u64, k: u64) -> u64 {
     at(in w, d, (Decl::FirstEntry + 1) +% k *% ENTRY_WORDS)
 }
 
-fn find_entry(in w: ChunkSeq[u64], d: u64, id: u64) -> Option[u64] {
+pub fn find_entry(in w: ChunkSeq[u64], d: u64, id: u64) -> Option[u64] {
     match find_sorted(in w, (d +% Decl::FirstEntry), entry_count(in w, d), ENTRY_WORDS, id) {
         Option::Some(entry) => Option::Some(entry_value(in w, d, entry)),
         Option::None => Option::None,
     }
+}
+
+// A new variant must fit the old kind for every instantiation an old
+// caller could have used. The same join selects the caller's lost use.
+pub fn payload_mode(
+    in w: ChunkSeq[u64],
+    new_i: u64,
+    payload: u64,
+    old_generics: u64,
+) -> Option[u64] {
+    let mut widest = Mode::Copy;
+    for x in 0..word(in w.as_slice(), payload) {
+        let field = at(in w, payload, List::First +% x);
+        widest = join(widest, type_mode(in w, new_i, field, old_generics, 0)?);
+    }
+    Option::Some(widest)
 }
 
 fn declaration(
@@ -2152,16 +2169,7 @@ fn declaration(
                     );
                 }
                 let payload = entry_value(in w, b, k);
-                let mut widest: Option[u64] = Option::Some(Mode::Copy);
-                for x in 0..word(in w.as_slice(), payload) {
-                    let added = type_mode(in w, new_i, at(in w, payload, List::First +% x), ag, 0);
-                    let (Option::Some(n), Option::Some(m)) = (added, widest) else {
-                        widest = Option::None;
-                        break;
-                    };
-                    widest = Option::Some(join(m, n));
-                }
-                match widest {
+                match payload_mode(in w, new_i, payload, ag) {
                     Option::None => unsupported(
                         inout q,
                         path,
@@ -2174,7 +2182,13 @@ fn declaration(
                             vpath,
                             "SV-Enum-Open",
                             "added payload exceeds the old enum kind",
-                            "An old wildcard arm discards an unknown variant containing a linear obligation.",
+                            if am % PINNED == Mode::Copy && m % PINNED != Mode::Copy {
+                                "An old caller can make a second copy of the enum, including an unfamiliar variant."
+                            } else if am % PINNED == Mode::Affine && m % PINNED == Mode::Linear {
+                                "An old wildcard arm discards an unknown variant containing a linear obligation."
+                            } else {
+                                "An old caller relies on the enum's portability, contention or release order."
+                            },
                         );
                     },
                 }

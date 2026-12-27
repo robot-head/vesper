@@ -43,6 +43,7 @@ use self::check::{
     export_decl,
     export_name,
     external_contract,
+    find_entry,
     find_export,
     fn_effects,
     fn_generics,
@@ -60,6 +61,7 @@ use self::check::{
     is_trait_of,
     passing,
     path_starts_with,
+    payload_mode,
     proof_only_post,
     row_at,
     row_count,
@@ -1145,6 +1147,7 @@ fn instance(
 
 copy enum NominalChange {
     Declared(u64, u64),
+    AddedPayload(u64, u64),
     External(u64, u64, u64),
 }
 
@@ -1164,6 +1167,10 @@ fn nominal(
                 at(in w, a, Decl::Mode),
                 at(in w, b, Decl::Mode),
             )
+        },
+        NominalChange::AddedPayload(a, mode) => {
+            let ga = at(in w, a, Decl::Generics);
+            (Option::Some(ga), gen_count(in w, ga), at(in w, a, Decl::Mode), mode)
         },
         NominalChange::External(arity, prior, next) => (Option::None, arity, prior, next),
     };
@@ -1195,7 +1202,11 @@ fn nominal(
         return false;
     }
     if consume {
-        put(inout s.code, in ") {\n    let _ = item;\n}");
+        if let NominalChange::AddedPayload(_, _) = change {
+            put(inout s.code, in ") {\n    match item {\n        _ => (),\n    }\n}");
+        } else {
+            put(inout s.code, in ") {\n    let _ = item;\n}");
+        }
         return true;
     }
     put(inout s.code, in ") -> ");
@@ -1246,7 +1257,8 @@ fn nominal(
     }
     if a != b && at(in w, a, Decl::Tag) == DeclTag::Enum && omitted == count && !check_mode {
         let n = entry_count(in w, a);
-        if n == 0 || n > TYPE_BOUND {
+        let extensible = at(in w, a, Decl::Open) != 0;
+        if (n == 0 && !extensible) || n > TYPE_BOUND {
             return false;
         }
         put(inout s.code, in "    match item {\n");
@@ -1278,6 +1290,9 @@ fn nominal(
                 }
             }
             put(inout s.code, in ",\n");
+        }
+        if extensible {
+            put(inout s.code, in "        other => other,\n");
         }
         put(inout s.code, in "    }\n}");
         return true;
@@ -1642,6 +1657,21 @@ fn render(
             Decl::NominalText
         };
         return from_signature(inout s, in w, in t, old, id, at(in w, a, field));
+    }
+    if tag == DeclTag::Enum && at(in w, a, Decl::Open) != 0 {
+        let Option::Some(node) = q.paths.try_get(found_word(in q, offset +% Found::Path)) else {
+            return false;
+        };
+        if node.kind == PathKind::Field {
+            let Option::Some(payload) = find_entry(in w, b, node.value) else {
+                return false;
+            };
+            let gen = at(in w, a, Decl::Generics);
+            let Option::Some(mode) = payload_mode(in w, new, payload, gen) else {
+                return false;
+            };
+            return nominal(inout s, in w, in t, id, NominalChange::AddedPayload(a, mode));
+        }
     }
     if tag == DeclTag::Struct || tag == DeclTag::Enum {
         return nominal(inout s, in w, in t, id, NominalChange::Declared(a, b));
