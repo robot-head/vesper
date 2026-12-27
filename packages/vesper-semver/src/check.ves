@@ -1073,7 +1073,7 @@ fn validate_function(
         return;
     }
     let g = fn_generics(in w, f);
-    if proof_only_post(in w, f) && !post_clauses(in w, f) {
+    if proof_only_post(in w, f) && !has_clauses(in w, f, true) {
         unsupported(inout q, path, "proof_only_post requires an explicit postcondition");
     }
     if refined(in w, f) && !predicates(in w, in t, f).valid {
@@ -1373,13 +1373,20 @@ fn refined(in w: ChunkSeq[u64], f: u64) -> bool {
     (at(in w, f, Func::Mode) & HAS_PREDICATES) != 0
 }
 
-fn post_clauses(in w: ChunkSeq[u64], f: u64) -> bool {
+fn has_clauses(in w: ChunkSeq[u64], f: u64, post: bool) -> bool {
     if !refined(in w, f) {
         return false;
     }
     let pre = f +% Func::FirstParam +% fn_param_count(in w, f);
-    let post = pre +% List::First +% word(in w.as_slice(), pre);
-    word(in w.as_slice(), post) != 0
+    let count = word(in w.as_slice(), pre);
+    if !post {
+        return count != 0;
+    }
+    word(in w.as_slice(), pre +% List::First +% count) != 0
+}
+
+fn bottom(in w: ChunkSeq[u64], ty: u64) -> bool {
+    at(in w, ty, Ty::Tag) == TypeTag::Primitive && at(in w, ty, Ty::Name) == Prim::Never
 }
 
 fn direct_range(in w: ChunkSeq[u64], ty: u64) -> bool {
@@ -1391,7 +1398,7 @@ fn visible_post(in w: ChunkSeq[u64], f: u64) -> bool {
     if proof_only_post(in w, f) {
         return false;
     }
-    if post_clauses(in w, f) || direct_range(in w, fn_result(in w, f)) {
+    if has_clauses(in w, f, true) || direct_range(in w, fn_result(in w, f)) {
         return true;
     }
     for i in 0..fn_param_count(in w, f) {
@@ -1617,14 +1624,30 @@ fn function(
             "Use the previous result or updated place at its declared refined type.",
         );
     }
-    let mut dependent = false;
+    let mut input_query = false;
+    let mut output_query = false;
     if a != b && na == nb && (refined(in w, a) || refined(in w, b)) {
         let old = predicates(in w, in t, a);
         let new = predicates(in w, in t, b);
-        dependent = same_columns(in old, in new);
-        if dependent {
+        input_query = same_columns(in old, in new, false);
+        if input_query {
             implication(inout q, path, in old, in new, false);
-            implication(inout q, path, in old, in new, true);
+        } else if has_clauses(in w, b, false) {
+            unsupported(inout q, path, "cannot align the input domains for the new precondition");
+        }
+        // A function returning never has no normal return at which an
+        // old result or post-state obligation could be falsified.
+        if !bottom(in w, fn_result(in w, b)) {
+            output_query = same_columns(in old, in new, true);
+            if output_query {
+                implication(inout q, path, in old, in new, true);
+            } else if has_clauses(in w, a, true) {
+                unsupported(
+                    inout q,
+                    path,
+                    "cannot align the value domains for the old postcondition",
+                );
+            }
         }
     }
     for index in 0..na {
@@ -1710,12 +1733,12 @@ fn function(
         // A destination only produces a value. An update accepts the old
         // input and must establish the old post-state on normal return.
         let accepts = old_pass == Pass::Out
-            || (dependent && same_integer(in w, old_ty, new_ty))
+            || (input_query && same_integer(in w, old_ty, new_ty))
             || subtype(inout q, in w, in t, old_ty, new_ty, xpath, depth +% 1);
         let writes = old_pass == Pass::Inout || old_pass == Pass::Out;
         let ok = accepts
             && (!writes
-                || (dependent
+                || (output_query
                     && same_integer(in w, updated_type(in w, new), updated_type(in w, old)))
                 || subtype(
                     inout q,
@@ -1785,7 +1808,7 @@ fn function(
     let rpath = path_node(inout q, Option::Some(path), PathKind::Result, 0);
     let br = fn_result(in w, b);
     let ar = fn_result(in w, a);
-    if !(dependent && same_integer(in w, br, ar))
+    if !(output_query && same_integer(in w, br, ar))
         && !subtype(inout q, in w, in t, br, ar, rpath, depth +% 1)
     {
         let wo = q.pool.len();
@@ -1944,7 +1967,7 @@ fn subtype(
     }
     let a = at(in w, sub, Ty::Tag);
     let b = at(in w, sup, Ty::Tag);
-    if a == TypeTag::Primitive && at(in w, sub, Ty::Name) == Prim::Never {
+    if bottom(in w, sub) {
         return true;
     }
     if a == TypeTag::Unsupported || b == TypeTag::Unsupported {
