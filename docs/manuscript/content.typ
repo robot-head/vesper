@@ -6155,7 +6155,7 @@ Rust's `cargo clippy` runs on HIR and MIR without modal kinds, disjoint field-tr
 Vesper Lint (`@vesper/lint`) ships inside the static `vesper` binary and queries `CheckedProgram` (resolved `FieldTree` read/write footprints, PCG loans, residual `eff` rows, and escape sets) across six diagnostic families (`L01xx`--`L06xx`, cataloged with formal soundness rules in #link(<ch-18-6>)[Sections 19.6] and #link(<ch-18-7>)[19.7]):
 
 + *Substructural & Pass-Mode Minimization (`L0101`--`L0105`):* Narrows overbroad `inout` field footprints under a single binder (`inout shard: WorkerShard` -> `inout shard.{metrics, config}: WorkerShard`, preserving function arity while freeing unreferenced fields for caller `[T-CallProj]` borrows), contracts unused capabilities from `eff [...]` (`L0102`), and demotes read-only `inout` or `copy` `sink` parameters to `in` (`L0103`).
-+ *Arena Demotion & `@fip` Reuse (`L0204`--`L0205`):* Flags non-escaping `Alloc` collections eligible for bounded `Region` storage (requiring a verified capacity bound and matching failure semantics before removing `Alloc`) and identifies `@fip` constructor-reuse opportunities (#link(<ch-12-4>)[Section 13.4]).
++ *Arena Demotion & `@fip` Reuse (`L0204`--`L0205`):* Flags non-escaping `Alloc` collections eligible for bounded `Region` storage (requiring a verified capacity bound and matching failure semantics before removing `Alloc`) and identifies `@fip` constructor-reuse opportunities (#link(<ch-12-4>)[Section 13.4]). The rule reports a box or a sequence with a stated capacity; the opt-in `unsized_region_demotion` check reports a sequence that grows without one.
 + *Loan Hazards, Canonicalization, Package Authority & Sugar Folding (`L03xx`--`L06xx`):* Detects checked arithmetic inside active loan hazards (`L0301`), algebraic/SIMD simplifications (`L0302`), unused `Loom.toml` `capability_ceiling` grants (`L0401`), compile-graph `sugar` folding (`L0501`--`L0503`), and curated correctness/performance idioms (`L0601`--`L0633`).
 
 Every `--fix` candidate verifies `ScopeSet` hygiene, interior comment preservation (suppressing automatic sugar folding when a replaced span contains non-trivial interior comments), optional `--semver-safe` public-interface stability, and full `check(parse(S'))` + idempotent `stylus::format(S')` replay before writing edits.
@@ -7102,6 +7102,10 @@ Several rules also hold named checks for code that a form of the language writes
     [`L0103`],
     [`colorless_callback`],
     [A callback parameter with no effect row is only called, so the function can take a row variable `[e: eff]`.],
+    [advice],
+    [`L0204`],
+    [`unsized_region_demotion`],
+    [A sequence with no stated capacity grows and stays local. The rule itself reports allocations whose size is stated.],
     [advice],
     [`L0205`],
     [`rebuilt_variant`],
