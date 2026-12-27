@@ -2,31 +2,35 @@
 // runs the doctest sandbox
 // over @vesper/test-runner (preflight, extract, guard, wrappers, generate,
 // verdict), the Vesper checker (@vesper/check-lower-input) and the Vesper
-// evaluator (@vesper/run-input).
+// evaluator (@vesper/run-input) inside a record/replay SimPulse task.
 
 use @vesper-std/sugar::guard;
 use @vesper/ast::lower::lower_source;
+use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-diagnostics::{CheckedFields, skip_diag_tail};
 use @vesper/check-lower-input::checked_all;
 use @vesper/cli-commands::json_string;
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/forge-engine::chroma::{checked_expansion, expand_sugar_snippet};
 use @vesper/lsp-features::nav::put_name;
-use @vesper/run::{RUN_DECLINED, RUN_OK};
-use @vesper/run-input::run_checked;
+use @vesper/run-input::checked_ir_bytes;
+use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-engine::evaluate::lowered_program;
 use @vesper/test-runner::{
     VERDICT_COUNT,
     doctest_extract_words,
     doctest_generate_words,
-    doctest_guard_words,
     doctest_preflight_words,
     doctest_verdict_words,
     doctest_wrappers_words,
 };
+use @vesper/test-runner::guard::shot_guard;
 use @vesper/test-runner::words::{put_flag, put_text, put_word};
+use self::shot_sandbox::{EXAMPLE_SEED, all_devices, device_op, op_mask, put_devices, verify_entry};
 
 // `ItemNode::kind` for Function (`packages/vesper-ast/src/lib.ves`).
 const ITEM_FN: u8 = 2;
+const SIM_WORDS: u64 = 3;
 
 // The doctest sandbox's limits (`DocTestLimits::default()`).
 const MAX_SOURCE_BYTES: u64 = 131072;
@@ -39,7 +43,6 @@ const MAX_SEGMENT_TOKENS: u64 = 128;
 const MAX_DECLARATIONS: u64 = 128;
 const MAX_EXAMPLES: u64 = 64;
 const MAX_NOMINAL_EXPANSION: u64 = 8192;
-const RUNS_PER_EXAMPLE: u64 = 2;
 const EVAL_FUEL: u64 = 1000000;
 
 // Word-stream constants.
@@ -54,16 +57,17 @@ const ERR_SOURCE_BYTES: Str = "doctest source byte limit";
 const ERR_TOTAL_CHECK_BYTES: Str = "doctest total check-byte limit";
 const ERR_NO_EXAMPLES: Str = "no Vesper documentation examples found";
 const ERR_MERGED_BYTES: Str = "doctest merged source byte limit";
-const ERR_REPEATED_DIFFER: Str = "repeated results differ";
+const ERR_EXPANSION: Str = "expanded example did not pass the sugar policy and type checks";
 const ERR_MERGED_CHECK_PREFIX: Str = "merged positive module check/provenance failed: ";
 const ERR_EVAL_PREFIX: Str = "evaluator execution failed: ";
+const ERR_NO_PROGRAM: Str = "could not build the checked doctest entry";
 
 pub enum DoctestOutcome {
     // `{"doctest_error": "<message>"}`.
     DoctestError(ChunkSeq[u8]),
     // `(passed, "{\"passed\":...,\"reasons\":[...]}")`.
     DoctestVerdict(bool, ChunkSeq[u8]),
-    // Not answered by this build (e.g. `sim(...)` fences or evaluator decline).
+    // No checked entry can be built for this source.
     DoctestDeclined,
 }
 
@@ -114,30 +118,27 @@ fn skip_word_text(in words: Slice[u64], inout pos: u64) {
     pos = pos +% word_count;
 }
 
+copy struct Entry {
+    name_start: u64,
+    name_end: u64,
+    frag_start: u64,
+    frag_end: u64,
+    seed: u64,
+    devices: u64,
+}
+
 struct DoctestBuffers {
     reasons: ChunkSeq[u8],
     rcount: u64,
     names: ChunkSeq[u8],
     merged: ChunkSeq[u8],
-    run_meta: ChunkSeq[u64],
+    entries: ChunkSeq[Entry],
 }
 
 fn str_bytes(in text: Str) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in text.as_bytes());
     r#out
-}
-
-fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    true
 }
 
 fn append_reason(inout reasons: ChunkSeq[u8], inout count: u64, in text: Slice[u8]) {
@@ -177,10 +178,12 @@ fn make_verdict_json(passed: bool, in reasons: Slice[u8]) -> ChunkSeq[u8] {
 
 // ------------------------------------------------------------------ checking
 
-fn check_source(in source: Slice[u8], inout checked_bytes: u64) -> SourceCheck {
+// Both ordinary and expanded examples must pass preflight before any
+// type inference, including the analysis of a sugar's effect ceiling.
+fn admitted_text(in source: Slice[u8], inout checked_bytes: u64) -> Result[String, SourceCheck] {
     let next = checked_bytes +% source.len();
     if next < checked_bytes || next > MAX_TOTAL_CHECK_BYTES {
-        return SourceCheck::CheckError(str_bytes(in ERR_TOTAL_CHECK_BYTES));
+        return Result::Err(SourceCheck::CheckError(str_bytes(in ERR_TOTAL_CHECK_BYTES)));
     }
     checked_bytes = next;
     // Preflight token/nesting/segment/declaration limits.
@@ -193,25 +196,36 @@ fn check_source(in source: Slice[u8], inout checked_bytes: u64) -> SourceCheck {
     let pre_out = doctest_preflight_words(in pre_in.as_slice());
     if u64_at(in pre_out.as_slice(), 0) != STATUS_OK {
         let mut p: u64 = 1;
-        return SourceCheck::CheckError(read_word_text(in pre_out.as_slice(), inout p));
+        return Result::Err(SourceCheck::CheckError(read_word_text(in pre_out.as_slice(), inout p)));
     }
     guard let Option::Some(text) = String::from_utf8(in source) else {
-        return SourceCheck::CheckDeclined;
+        return Result::Err(SourceCheck::CheckDeclined);
     };
     let parsed = parse_for(in text.as_str(), false);
     if diagnostic_count(in parsed) != 0 {
-        return SourceCheck::CheckErrors(syntax_fields(in parsed));
+        return Result::Err(SourceCheck::CheckErrors(syntax_fields(in parsed)));
     }
     // Fail-closed AST guard.
     let mut guard_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_text(inout guard_in, in source);
     put_word(inout guard_in, MAX_DECLARATIONS);
     put_word(inout guard_in, MAX_NOMINAL_EXPANSION);
-    let guard_out = doctest_guard_words(in guard_in.as_slice());
+    let guard_out = shot_guard(in guard_in.as_slice());
     if u64_at(in guard_out.as_slice(), 0) != STATUS_OK {
         let mut p: u64 = 1;
-        return SourceCheck::CheckError(read_word_text(in guard_out.as_slice(), inout p));
+        return Result::Err(SourceCheck::CheckError(read_word_text(
+            in guard_out.as_slice(),
+            inout p,
+        )));
     }
+    Result::Ok(text)
+}
+
+fn check_source(in source: Slice[u8], inout checked_bytes: u64) -> SourceCheck {
+    let text = match admitted_text(in source, inout checked_bytes) {
+        Result::Ok(t) => t,
+        Result::Err(problem) => return problem,
+    };
     match checked_all(in text.as_str()) {
         CheckedFields::Declined(_) => SourceCheck::CheckDeclined,
         CheckedFields::Fields(count, fields) => if count == 0 {
@@ -220,6 +234,42 @@ fn check_source(in source: Slice[u8], inout checked_bytes: u64) -> SourceCheck {
             SourceCheck::CheckErrors(fields)
         },
     }
+}
+
+// Check the expanded fragment on its own before appending it to the
+// surrounding Codex source. No generated code is run in this step.
+fn expand_positive(
+    inout generated: ChunkSeq[u8],
+    snippet_start: u64,
+    inout checked_bytes: u64,
+) -> Result[(), ChunkSeq[u8]] {
+    let mut fragment = ChunkSeq::new[u8]();
+    fragment.extend(in generated[snippet_start..generated.len()]);
+    let expansion = expand_sugar_snippet(in fragment)?;
+    guard let Option::Some(expanded) = expansion else {
+        return Result::Ok(());
+    };
+    if expanded.text.len() > MAX_SNIPPET_BYTES
+        || snippet_start +% expanded.text.len() > MAX_COMBINED_BYTES
+    {
+        return Result::Err(str_bytes(in ERR_MERGED_BYTES));
+    }
+    let admitted = match admitted_text(in expanded.text.as_slice(), inout checked_bytes) {
+        Result::Ok(t) => t,
+        Result::Err(SourceCheck::CheckError(message)) => return Result::Err(message),
+        _ => return Result::Err(str_bytes(in ERR_EXPANSION)),
+    };
+    guard let Option::Some(module) = checked_expansion(
+        in fragment.as_slice(),
+        sink admitted,
+        sink expanded.map,
+        in expanded.regions,
+    ) else {
+        return Result::Err(str_bytes(in ERR_EXPANSION));
+    };
+    generated.truncate(snippet_start);
+    generated.extend(in module.text.as_bytes());
+    Result::Ok(())
 }
 
 // Whether `source` defines a top-level function named `entry` whose span lies
@@ -262,14 +312,12 @@ fn has_fn_in_range(
 
 // ------------------------------------------------------------------ evaluator
 
-// Lower `merged` once and run each runnable entry `RUNS_PER_EXAMPLE` times,
-// appending any failure messages to `reasons`. Returns `false` if lowering or
-// evaluation was declined by this build.
+// Lower the checked module once. Build each entry once, with no
+// ambient bindings, then record and replay a fresh SimPulse task.
 fn run_merged_entries(
     in merged: Slice[u8],
     in run_names: Slice[u8],
-    in run_meta: Slice[u64],
-    run_count: u64,
+    in entries: Slice[Entry],
     inout all_passed: bool,
     inout reasons: ChunkSeq[u8],
     inout rcount: u64,
@@ -277,47 +325,69 @@ fn run_merged_entries(
     guard let Option::Some(text) = String::from_utf8(in merged) else {
         return false;
     };
-    let no_drop: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let no_drop = ChunkSeq::new[u64]();
     let mut l = match lowered_program(in text.as_str(), in no_drop.as_slice()) {
         Option::Some(lowered) => lowered,
         Option::None => return false,
     };
-    for r in 0..run_count {
-        let base = r *% 4;
-        let ns = u64_at(in run_meta, base);
-        let ne = u64_at(in run_meta, base +% 1);
-        // `run_checked` takes the entry as a `Str`; a slice view is not one,
-        // so the name is copied into a `String` (a slice passed as a `Str`
-        // reads the view's header as the text and faults).
-        guard let Option::Some(entry_text) = String::from_utf8(in run_names[ns..ne]) else {
+    // SimPulse's device ABI is u64 arguments and a u64 result. Validate
+    // the checked declarations before supplying any values to the machine.
+    // A different signature can still be handled locally by the example.
+    let mut signatures: u64 = 0;
+    let word = l.ctx.world.k.u64_;
+    for i in 0..l.ast.effs.len() {
+        let decl = l.ast.effect_decl(i);
+        if !decl.linear || decl.generic_count != 0 {
+            continue;
+        }
+        for j in 0..decl.op_count {
+            let op = l.ast.eop(decl.op_start +% j);
+            let (kind, arity) = match device_op(in l.ctx.names, decl.name, op.name) {
+                Option::Some(signature) => signature,
+                Option::None => continue,
+            };
+            let result = l.ctx.types.node(op.result);
+            if result.kind != TyKind::Named || result.name != word || op.param_count != arity {
+                continue;
+            }
+            let mut valid = true;
+            for p in 0..arity {
+                let arg = l.ast.param(op.param_start +% p);
+                let ty = l.ctx.types.node(arg.ty);
+                if arg.pass != TyPass::In || ty.kind != TyKind::Named || ty.name != word {
+                    valid = false;
+                }
+            }
+            if valid {
+                signatures = signatures | op_mask(kind);
+            }
+        }
+    }
+    let bindings = empty_bindings();
+    for entry in entries {
+        let name = run_names[entry.name_start..entry.name_end];
+        guard let Option::Some(entry_text) = String::from_utf8(in name) else {
             return false;
         };
-        let mut first: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let mut has_first = false;
-        for _ in 0..RUNS_PER_EXAMPLE {
-            let answer = run_checked(in text.as_str(), inout l, in entry_text.as_str(), EVAL_FUEL);
-            if answer.status == RUN_DECLINED {
-                return false;
-            }
-            if answer.status != RUN_OK {
-                let mut msg = str_bytes(in ERR_EVAL_PREFIX);
-                msg.extend(in answer.message.as_slice());
-                all_passed = false;
-                append_reason(inout reasons, inout rcount, in msg.as_slice());
-                break;
-            }
-            if has_first {
-                if !bytes_eq(in first.as_slice(), in answer.message.as_slice()) {
-                    let mut msg = str_bytes(in ERR_EVAL_PREFIX);
-                    msg.extend(in ERR_REPEATED_DIFFER.as_bytes());
-                    all_passed = false;
-                    append_reason(inout reasons, inout rcount, in msg.as_slice());
-                    break;
-                }
-            } else {
-                first = answer.message;
-                has_first = true;
-            }
+        let program = match checked_ir_bytes(
+            inout l,
+            in entry_text.as_str(),
+            EVAL_FUEL,
+            in bindings,
+        ) {
+            Result::Ok(bytes) => bytes,
+            Result::Err(_) => return false,
+        };
+        if let Result::Err(reason) = verify_entry(
+            in program.as_slice(),
+            entry.seed,
+            entry.devices,
+            signatures,
+        ) {
+            let mut msg = str_bytes(in ERR_EVAL_PREFIX);
+            msg.extend(in reason.as_slice());
+            all_passed = false;
+            append_reason(inout reasons, inout rcount, in msg.as_slice());
         }
     }
     true
@@ -336,7 +406,7 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
         rcount: 0,
         names: ChunkSeq::new[u8](),
         merged: ChunkSeq::new[u8](),
-        run_meta: ChunkSeq::new[u64](),
+        entries: ChunkSeq::new[Entry](),
     };
     let mut checked_bytes: u64 = 0;
     match check_source(in source, inout checked_bytes) {
@@ -420,7 +490,7 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
         }
     }
     put_word(inout wrap_in, example_count);
-    // First pass over `ext_out` to feed `wrappers` and check for `sim(...)`.
+    // First pass supplies the wrapper names. The second reads device settings.
     let mut ep: u64 = 2;
     for ex in 0..example_count {
         let _offset = u64_at(in ext_out.as_slice(), ep);
@@ -431,13 +501,8 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
         let has_entry = u64_at(in ext_out.as_slice(), ep);
         ep = ep +% 1;
         let entry_bytes = read_word_text(in ext_out.as_slice(), inout ep);
-        let has_sim = u64_at(in ext_out.as_slice(), ep);
-        ep = ep +% 1;
-        if has_sim != 0 {
-            return DoctestOutcome::DoctestDeclined;
-        }
-        // Skip seed and devices.
-        ep = ep +% 2;
+        // has_sim, seed and device mask
+        ep = ep +% SIM_WORDS;
         put_flag(inout wrap_in, has_entry != 0);
         if has_entry != 0 {
             put_text(inout wrap_in, in entry_bytes.as_slice());
@@ -460,9 +525,8 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
     // Second pass: generate, check, verdict, and collect runnable examples.
     let mut all_passed = true;
     work.merged.extend(in source);
-    // Runnable entries: packed entry names + (entry_start, entry_end, frag_start, frag_end).
+    // Each runnable entry carries its fragment range and device settings.
     work.names.clear();
-    let mut run_count: u64 = 0;
     let mut ep2: u64 = 2;
     let mut wp: u64 = 2;
     for ex in 0..example_count {
@@ -474,8 +538,20 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
         let has_entry = u64_at(in ext_out.as_slice(), ep2) != 0;
         ep2 = ep2 +% 1;
         let entry_bytes = read_word_text(in ext_out.as_slice(), inout ep2);
-        // Skip has_sim, seed, devices.
-        ep2 = ep2 +% 3;
+        let has_sim = u64_at(in ext_out.as_slice(), ep2) != 0;
+        ep2 = ep2 +% 1;
+        let seed = if has_sim {
+            u64_at(in ext_out.as_slice(), ep2)
+        } else {
+            EXAMPLE_SEED
+        };
+        ep2 = ep2 +% 1;
+        let devices = if has_sim {
+            u64_at(in ext_out.as_slice(), ep2)
+        } else {
+            all_devices()
+        };
+        ep2 = ep2 +% 1;
         let line_count = u64_at(in ext_out.as_slice(), ep2);
         ep2 = ep2 +% 1;
         let lines_pos = ep2;
@@ -496,14 +572,17 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
             put_text(inout gen_in, in entry_bytes.as_slice());
         }
         put_flag(inout gen_in, has_expected);
-        put_flag(inout gen_in, false);
+        put_flag(inout gen_in, has_sim);
+        if has_sim {
+            put_devices(inout gen_in, devices);
+        }
         let gen_out = doctest_generate_words(in gen_in.as_slice());
         if u64_at(in gen_out.as_slice(), 0) != STATUS_OK {
             let mut p: u64 = 1;
             return DoctestOutcome::DoctestError(read_word_text(in gen_out.as_slice(), inout p));
         }
         let mut gp: u64 = 1;
-        let gen_src = read_word_text(in gen_out.as_slice(), inout gp);
+        let mut gen_src = read_word_text(in gen_out.as_slice(), inout gp);
         let snippet_start = u64_at(in gen_out.as_slice(), gp);
         gp = gp +% 1;
         let code_start = u64_at(in gen_out.as_slice(), gp);
@@ -521,6 +600,19 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
         };
         if gen_src.len() > MAX_COMBINED_BYTES {
             return DoctestOutcome::DoctestError(str_bytes(in ERR_MERGED_BYTES));
+        }
+        // A positive shot is a standalone example. Expand its declarations
+        // under the compiler's sugar policy before checking the generated
+        // module. Keep the base and the entry provenance boundary intact.
+        // Negative examples need the original diagnostic locations.
+        if !has_expected && snippet_start <= gen_src.len() {
+            if let Result::Err(message) = expand_positive(
+                inout gen_src,
+                snippet_start,
+                inout checked_bytes,
+            ) {
+                return DoctestOutcome::DoctestError(message);
+            }
         }
         // Check generated module.
         let mut err_fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -633,15 +725,11 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
             let name_start = work.names.len();
             work.names.extend(in gen_entry.as_slice());
             let name_end = work.names.len();
-            work.run_meta.push(name_start);
-            work.run_meta.push(name_end);
-            work.run_meta.push(frag_start);
-            work.run_meta.push(frag_end);
-            run_count = run_count +% 1;
+            work.entries.push(Entry { name_start, name_end, frag_start, frag_end, seed, devices });
         }
     }
     // Execute runnable positive examples in the merged module.
-    if run_count != 0 {
+    if !work.entries.is_empty() {
         let mut merged_codes: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut merged_ok = true;
         match check_source(in work.merged.as_slice(), inout checked_bytes) {
@@ -669,17 +757,12 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
             SourceCheck::CheckClean => (),
         }
         if merged_ok {
-            for r in 0..run_count {
-                let base = r *% 4;
-                let ns = u64_at(in work.run_meta.as_slice(), base);
-                let ne = u64_at(in work.run_meta.as_slice(), base +% 1);
-                let fs = u64_at(in work.run_meta.as_slice(), base +% 2);
-                let fe = u64_at(in work.run_meta.as_slice(), base +% 3);
+            for entry in work.entries.as_slice() {
                 if !has_fn_in_range(
                     in work.merged.as_slice(),
-                    in work.names.as_slice()[ns..ne],
-                    fs,
-                    fe,
+                    in work.names.as_slice()[entry.name_start..entry.name_end],
+                    entry.frag_start,
+                    entry.frag_end,
                 ) {
                     merged_ok = false;
                 }
@@ -689,22 +772,21 @@ pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
             all_passed = false;
             let mut msg = str_bytes(in ERR_MERGED_CHECK_PREFIX);
             msg.extend(in merged_codes.as_slice());
-            for r in 0..run_count {
+            for _ in 0..work.entries.len() {
                 append_reason(inout work.reasons, inout work.rcount, in msg.as_slice());
             }
         } else if !run_merged_entries(
             in work.merged.as_slice(),
             in work.names.as_slice(),
-            in work.run_meta.as_slice(),
-            run_count,
+            in work.entries.as_slice(),
             inout all_passed,
             inout work.reasons,
             inout work.rcount,
         ) {
-            return DoctestOutcome::DoctestDeclined;
+            return DoctestOutcome::DoctestError(str_bytes(in ERR_NO_PROGRAM));
         }
     }
-    let final_passed = all_passed && example_count == 1;
+    let final_passed = all_passed;
     DoctestOutcome::DoctestVerdict(
         final_passed,
         make_verdict_json(final_passed, in work.reasons.as_slice()),
