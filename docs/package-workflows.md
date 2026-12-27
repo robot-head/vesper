@@ -79,10 +79,12 @@ loom-local serve /tmp/registry --port 8787
 
 The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
 
-- `init` makes an empty registry.
+- `init` makes an empty registry and signs its TUF root into `root.json`. The root names a key of its own for the targets, snapshot and timestamp metadata, and only `init` reads the root key's seed: the registry runs on the daily keys and the signed root, as it would with the root key kept offline.
 - `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead.
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
+
+`init DIR --kms RING` makes a registry whose daily keys are in the Google Cloud KMS key ring `RING`, `projects/P/locations/L/keyRings/R`, in place of the test seeds. The ring holds a signing key for each of `loom-metadata`, `loom-package`, `loom-countersign` and `loom-log`, each used at version 1: an ECDSA P-256 key with SHA-256 for `loom-metadata`, and Ed25519 keys for the others. The tool reaches them through `gcloud`, the one `VESPER_GCLOUD` names or the one on `PATH`, signed in as an account that may sign with the keys and read their public halves. It keeps what Cloud KMS gives in `DIR/kms`, so rebuilding the registry from its journal asks for nothing again. Keep that directory with the registry: an ECDSA signature differs each time it is made, so without it a rebuild serves other bytes under the same metadata versions. The root and witness keys are still the test ones, so such a registry is for testing too.
 
 The commands above change the directory itself and ask for no token. The tool runs on Linux and macOS and takes one request or command at a time. Only Linux can confine the compiler, so publishing elsewhere needs `--unconfined`. It refuses a release whose interface the compiler cannot export.
 
@@ -115,6 +117,21 @@ Both `upload` and `yank` make a key for the one run. They exchange the identity 
 
 The server remembers the proofs it has taken until it stops.
 
+### Signing in from GitHub Actions
+
+With `--github-keys` the server takes [GitHub Actions identity tokens](https://docs.github.com/en/actions/concepts/security/openid-connect) in place of the test provider's, which it then refuses:
+
+```sh
+loom-local grant /tmp/registry owner/repository @scope/name
+loom-local serve /tmp/registry --github-keys github-keys.json
+```
+
+`github-keys.json` is the key set GitHub publishes at `https://token.actions.githubusercontent.com/.well-known/jwks`. The server reads it once at start and fetches nothing, so it needs a new copy when GitHub changes its keys. The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the audience `vesper-local-registry`, and passes it to `upload` or `yank` in `VESPER_ID_TOKEN`; both reach only a server on the same machine as the job.
+
+A token is taken when its RS256 signature verifies under a key in the set, its issuer and audience match and it is within its lifetime.
+
+A grant is not enough on its own. A workflow may act on `@scope/name` only if the scope is its repository owner's GitHub name, ignoring case, so only workflows of GitHub's `acme` reach `@acme/...`. The first time it gives a capability token for a scope, the server writes the owner's numeric id to the `scopes` file in the directory, and from then on refuses an account of that name with another id. It also refuses a new scope that differs from a recorded one, or from `std`, only by case, `-`, `_` or the lookalikes `0 1 3 4 5 7` for `o l e a s t`. Names without a scope are refused. A GitHub name that starts with a digit has no scope it can use, because a scope starts with a letter.
+
 ## Running a program confined
 
 ```sh
@@ -124,6 +141,18 @@ vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS
 `vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
 
 It needs Linux with Landlock on x86-64 or AArch64. It does not bound memory or the number of processes, the program shares the host's kernel, and signals stay inside the confinement only on Linux 6.12 and later.
+
+### Under gVisor
+
+`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
+
+```sh
+vesper build packages/vesper-tool-gvisor -o vesper-gvisor
+export VESPER_RUNSC=/path/to/runsc VESPER_CONFINE="$PWD/vesper-gvisor"
+loom-local publish /tmp/registry path/to/package
+```
+
+It needs Linux and [`runsc`](https://gvisor.dev/docs/user_guide/install/), found through `VESPER_RUNSC` or in `/usr/local/bin` or `/usr/bin`. It runs `runsc` rootless with the `systrap` platform, so it needs no virtualisation; an unprivileged user needs user namespaces and `XDG_RUNTIME_DIR`. `loom-local` uses it for the compiler when `VESPER_CONFINE` names it.
 
 ## Offline resolution
 
