@@ -1,13 +1,16 @@
 # The daily signing keys. The root key is not here: it stays offline.
 
 locals {
-  # The names `loom-local init --kms` asks the ring for.
-  daily_keys = [
-    "loom-countersign",
-    "loom-log",
-    "loom-metadata",
-    "loom-package",
-  ]
+  # The names `loom-local init --kms` asks the ring for, and what each signs
+  # with. The metadata key signs documents that list every package, and Cloud
+  # KMS signs at most 64 KiB with an Ed25519 key, so that one is ECDSA, which
+  # signs a digest.
+  daily_keys = {
+    "loom-countersign" = "EC_SIGN_ED25519"
+    "loom-log"         = "EC_SIGN_ED25519"
+    "loom-metadata"    = "EC_SIGN_P256_SHA256"
+    "loom-package"     = "EC_SIGN_ED25519"
+  }
 }
 
 # Google Cloud keeps a key ring and its keys for the life of the project.
@@ -19,14 +22,14 @@ resource "google_kms_key_ring" "registry" {
 }
 
 resource "google_kms_crypto_key" "daily" {
-  for_each = toset(local.daily_keys)
+  for_each = local.daily_keys
 
-  name     = each.value
+  name     = each.key
   key_ring = google_kms_key_ring.registry.id
   purpose  = "ASYMMETRIC_SIGN"
 
   version_template {
-    algorithm        = "EC_SIGN_ED25519"
+    algorithm        = each.value
     protection_level = "SOFTWARE"
   }
 

@@ -9,9 +9,10 @@ It creates:
 - an `e2-small` Ubuntu machine with a fixed public address, gVisor's `runsc`
   installed and a separate disk, mounted at `/var/lib/loom` and snapshotted
   daily, for the registry's files;
-- the four daily signing keys (`loom-metadata`, `loom-package`,
-  `loom-countersign`, `loom-log`) as Ed25519 keys in Cloud KMS, which the
-  machine's service account may sign with and read the public half of;
+- the four daily signing keys in Cloud KMS, which the machine's service
+  account may sign with and read the public half of: `loom-metadata` as an
+  ECDSA P-256 key, and `loom-package`, `loom-countersign` and `loom-log` as
+  Ed25519 keys;
 - a network that admits HTTP and HTTPS from anywhere, and SSH only through
   Identity-Aware Proxy;
 - the `A` record for the name, in the Cloudflare zone `vesper-lang.org`.
