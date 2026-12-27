@@ -1,0 +1,135 @@
+// A module constant with a one-word value is evaluated at its first use. A
+// pair of globals keeps the value for the later uses, as `vesper run` keeps
+// it, so a constant built from two uses of the one before it is linear in the
+// length of the chain.
+
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::u32_at;
+use self::err::WErr;
+use self::lower::L;
+use self::module::Builder;
+use self::plan::{Cx, Plan};
+
+// What a name starts with when the lowering generates the constant: a value
+// enum's member.
+const CONST_NAME_MARK: Str = "const$";
+// The separators before a name's last segment: `::`, and the `__` after a
+// package prefix.
+const PATH_COLON: u8 = 58;
+const PACKAGE_UNDERSCORE: u8 = 95;
+// A module constant's name starts with an upper-case letter.
+const UPPER_FIRST: u8 = 65;
+const UPPER_LAST: u8 = 90;
+// Consts do not cross modules: src/lower.ves and src/plan.ves.
+const NONE32: u32 = 4294967295;
+const OP_ELSE: u8 = 5;
+const OP_I64_NE: u8 = 82;
+const OP_IF: u8 = 4;
+const OP_END: u8 = 11;
+const SH_SCALAR: u8 = 0;
+
+// A memo is three words of `L::const_memos`: the constant's instance key, the
+// global that is nonzero once its value is kept, and the global that keeps it.
+const MEMO_WORDS: u64 = 3;
+
+// Whether the last segment of `sym` names a constant.
+fn constant_name(in names: Names, sym: u32) -> bool {
+    let n = names.size(sym);
+    let mark = CONST_NAME_MARK.as_bytes();
+    if n >= mark.len() {
+        let mut marked = true;
+        for i in 0..mark.len() {
+            if Option::Some(names.byte(sym, i)) != mark.try_get(i) {
+                marked = false;
+                break;
+            }
+        }
+        if marked {
+            return true;
+        }
+    }
+    let mut start: u64 = 0;
+    for i in 1..n {
+        let prev = names.byte(sym, i -% 1);
+        let here = names.byte(sym, i);
+        if (prev == PATH_COLON && here == PATH_COLON)
+            || (prev == PACKAGE_UNDERSCORE && here == PACKAGE_UNDERSCORE)
+        {
+            start = i +% 1;
+        }
+    }
+    if start >= n {
+        return false;
+    }
+    let first = names.byte(sym, start);
+    first >= UPPER_FIRST && first <= UPPER_LAST
+}
+
+impl Builder {
+    // The memos of the plan's constants: its functions with a constant's name
+    // and no generics, parameters or effects.
+    pub fn const_memos(inout self.{globals}, in ctx: Cx, in plan: Plan) -> ChunkSeq[u32] {
+        let mut memos = ChunkSeq::new[u32]();
+        for i in 0..plan.insts.len() {
+            let inst = plan.inst(i);
+            if inst.key != inst.base || !constant_name(in ctx.names, inst.base) {
+                continue;
+            }
+            let sig_ref = ctx.fn_sig(inst.base);
+            if sig_ref == 0 {
+                continue;
+            }
+            let sig = ctx.facts.sig(sig_ref -% 1);
+            if sig.gen_count != 0 || sig.pn != 0 || sig.eff_count != 0 || sig.tail != NONE32 {
+                continue;
+            }
+            memos.push(inst.key);
+            memos.push(self.global(0));
+            memos.push(self.global(0));
+        }
+        memos
+    }
+}
+
+impl L {
+    // The position in `const_memos` of the constant instance `key`, else the
+    // table's length.
+    pub fn const_memo(in self, key: u32) -> u64 {
+        let end = self.const_memos.len();
+        let mut at: u64 = 0;
+        while at < end {
+            if u32_at(in self.const_memos, at) == key {
+                return at;
+            }
+            at = at +% MEMO_WORDS;
+        }
+        end
+    }
+
+    // Call the constant of the memo at `at`, of type `ty`. A one-word value is
+    // kept by the first call and read by the later ones.
+    pub fn memo_call(inout self, at: u64, ty: u32, dest_val: u64, args_at: u64) eff [Fail[WErr]] {
+        let key = u32_at(in self.const_memos, at);
+        let result = self.subst(ty);
+        if self.ctx.shape(result).kind != SH_SCALAR {
+            self.direct_call(dest_val, key, args_at);
+            return;
+        }
+        let ready = u32_at(in self.const_memos, at +% 1);
+        let value = u32_at(in self.const_memos, at +% 2);
+        let dest = self.dest(dest_val);
+        self.cur_fn.code.global_get(ready);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.global_get(value);
+        self.cur_fn.code.set(dest);
+        self.cur_fn.code.op(OP_ELSE);
+        self.direct_call(dest_val, key, args_at);
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.global_set(value);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.global_set(ready);
+        self.cur_fn.code.op(OP_END);
+    }
+}

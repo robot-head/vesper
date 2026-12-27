@@ -630,6 +630,9 @@ impl L {
                 return;
             }
             let block = self.simd_mul_add_f32(op.lanes, in args);
+            if self.det_float {
+                self.simd_det_lanes(elem, block, bytes);
+            }
             self.set_value(dest_val, block);
             return;
         }
@@ -710,13 +713,31 @@ impl L {
                 self.simd_at(block);
                 self.simd_lanewise(family, sub, elem, in args, offset);
                 self.cur_fn.code.simd_mem(V128_STORE, offset);
-                if family == BINARY && floats && (sub == OP_MIN || sub == OP_MAX) {
+                if floats && self.simd_nan_result(family, sub) {
                     self.simd_canonical_nan(elem, block, offset);
                 }
             }
             block
         };
         self.set_value(dest_val, result);
+    }
+
+    // Whether the NaN lanes of a float `family` `op` must be made canonical:
+    // those of a min or max always, and in a `DetFloat` module those of
+    // every arithmetic operation.
+    fn simd_nan_result(in self, family: u64, op: u64) -> bool {
+        if family == BINARY {
+            return op == OP_MIN || op == OP_MAX || (self.det_float && op <= OP_MAX);
+        }
+        self.det_float && family == UNARY && op == UNARY_SQRT
+    }
+
+    // `simd_canonical_nan` of the `bytes` bytes of float lanes at `block`, as a
+    // `DetFloat` module requires.
+    fn simd_det_lanes(inout self.{cur_fn.code}, elem: u64, block: u32, bytes: u64) {
+        for chunk in 0..(bytes / CHUNK_BYTES) {
+            self.simd_canonical_nan(elem, block, chunk *% CHUNK_BYTES);
+        }
     }
 
     // Whether `simd_lanewise` lowers `family`'s `op` on `elem` lanes with
@@ -1102,6 +1123,9 @@ impl L {
                 self.cur_fn.code.simd_mem_lane(V128_STORE64_LANE, pair *% half, 0);
             }
         }
+        if self.det_float {
+            self.simd_det_lanes(if widen { ELEM_F64 } else { ELEM_F32 }, block, out_bytes);
+        }
         self.set_value(dest_val, block);
     }
 
@@ -1159,7 +1183,7 @@ impl L {
                 self.simd_refuse(E_VECTOR_SHAPE);
                 return;
             }
-            self.simd_reduce_float(op, elem, lanes, source, dest_val);
+            self.simd_reduce_float(self.det_float, op, elem, lanes, source, dest_val);
             return;
         }
         if op > REDUCE_MAX {
@@ -1214,6 +1238,7 @@ impl L {
 
     fn simd_reduce_float(
         inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count, cur_fn.values},
+        det_float: bool,
         op: u64,
         elem: u64,
         lanes: u64,
@@ -1247,7 +1272,7 @@ impl L {
             self.cur_fn.code.op(OP_I64_REINTERPRET_F64);
         }
         self.cur_fn.code.set(dest);
-        if op == REDUCE_ADD {
+        if op == REDUCE_ADD && !det_float {
             return;
         }
         // As `simd_canonical_nan`, on the scalar's bits.

@@ -37,6 +37,9 @@ const E_FIELD: u8 = 10;
 
 // Row tags.
 const ROW_DIAGNOSTIC: Str = "D ";
+// A diagnostic that follows from an earlier one. Every decision counts it as
+// the error it is, and the report leaves it out.
+const ROW_FOLLOW_ON: Str = "Q ";
 const ROW_RELATED: Str = "L ";
 const ROW_HELP: Str = "N ";
 // `A start end`: a `let` with a written annotation is typed here; its value
@@ -322,14 +325,24 @@ fn render(
     true
 }
 
-// A `D` row: the key's code, the span and, when it renders, the message.
-fn row(inout ck: Ck, in bytes: Slice[u8], a: u64, b: u64, c: u64, start: u64, end: u64) {
+// A `D` or `F` row (`tag`): the key's code, the span and, when it renders, the
+// message.
+fn row(
+    inout ck: Ck,
+    in tag: Str,
+    in bytes: Slice[u8],
+    a: u64,
+    b: u64,
+    c: u64,
+    start: u64,
+    end: u64,
+) {
     ck.errors = ck.errors +% 1;
     let code = code_end(in bytes);
     let mut message = take_vector[u8](inout ck.work.bytes);
     let rendered = code < bytes.len()
         && render(in ck, in bytes[(code +% 1)..bytes.len()], a, b, c, inout message);
-    put(inout ck.r#out, ROW_DIAGNOSTIC);
+    put(inout ck.r#out, tag);
     ck.r#out.extend(in bytes[0..code]);
     ck.r#out.push(SPACE);
     put_decimal(inout ck.r#out, start);
@@ -355,12 +368,45 @@ pub fn reported(inout ck.{errors, r#out}: Ck, in text: Slice[u8]) {
 // `Checker::error` with a fixed message (`key` is `"CODE message"`, or
 // the code alone for a message not ported yet).
 pub fn error(inout ck: Ck, in key: Str, start: u64, end: u64) {
-    row(inout ck, in key.as_bytes(), 0, 0, 0, start, end);
+    row(inout ck, in ROW_DIAGNOSTIC, in key.as_bytes(), 0, 0, 0, start, end);
 }
 
 // `Checker::error` with a message template and its arguments.
 pub fn fail(inout ck: Ck, in key: Str, a: u64, b: u64, c: u64, start: u64, end: u64) {
-    row(inout ck, in key.as_bytes(), a, b, c, start, end);
+    row(inout ck, in ROW_DIAGNOSTIC, in key.as_bytes(), a, b, c, start, end);
+}
+
+// Whether `ty` is the type of a value an error already reported left with
+// none.
+pub fn untyped(in ck: Ck, ty: u32) -> bool {
+    ck.errors > 0 && ck.ctx.types.kind(ty) == TyKind::Infer
+}
+
+fn tag_of(follows: bool) -> Str {
+    if follows {
+        ROW_FOLLOW_ON
+    } else {
+        ROW_DIAGNOSTIC
+    }
+}
+
+// `error`, left out of the report when it `follows` from an earlier one.
+pub fn error_if(inout ck: Ck, follows: bool, in key: Str, start: u64, end: u64) {
+    row(inout ck, in tag_of(follows), in key.as_bytes(), 0, 0, 0, start, end);
+}
+
+// `fail`, left out of the report when it `follows` from an earlier one.
+pub fn fail_if(
+    inout ck: Ck,
+    follows: bool,
+    in key: Str,
+    a: u64,
+    b: u64,
+    c: u64,
+    start: u64,
+    end: u64,
+) {
+    row(inout ck, in tag_of(follows), in key.as_bytes(), a, b, c, start, end);
 }
 
 // The sites an annotation is checked at: the value of a `let`, or a
@@ -381,7 +427,7 @@ pub fn float_conversion_error(inout ck: Ck, name: u32, from: u32, to: u32, start
     put(inout message, " (checked) or saturating_");
     ck.ctx.names.write(to, inout message);
     put(inout message, " (clamping)");
-    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
 }
 
 // The place where an annotation of `site` is checked (`ROW_ANNOTATION`).
@@ -446,7 +492,7 @@ pub fn mismatch(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u64) 
                 if cross {
                     put(inout message, CROSS_REGION_SUFFIX);
                 }
-                row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+                row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
                 return;
             }
         }
@@ -501,6 +547,7 @@ pub fn widening_error(inout ck: Ck, name: u32, from: u32, to: u32, start: u64, e
     put(inout message, " (modular)");
     row(
         inout ck,
+        in ROW_DIAGNOSTIC,
         in message.as_slice(),
         widen_u64(name),
         widen_u64(from),
@@ -533,6 +580,7 @@ pub fn bound_error(inout ck: Ck, generic: Generic, ty: u32, start: u64, end: u64
     ck.ctx.names.write(generic.name, inout message);
     row(
         inout ck,
+        in ROW_DIAGNOSTIC,
         in message.as_slice(),
         widen_u64(ty),
         widen_u64(ty_mode),
@@ -641,7 +689,7 @@ pub fn box_owner_error(inout ck: Ck, label: u32, op: u32, start: u64, end: u64) 
     put(inout message, ", not to the region whose capability performs '");
     ck.ctx.names.write(op, inout message);
     put(inout message, "'");
-    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
     help(inout ck, "access a box through the capability of the region that allocated it");
 }
 
@@ -654,7 +702,7 @@ pub fn watermark_owner_error(inout ck: Ck, label: u32, op: u32, start: u64, end:
     put(inout message, ", not to the region performing '");
     ck.ctx.names.write(op, inout message);
     put(inout message, "'");
-    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
 }
 
 // E0798: a region operation's operand is not a `RegionBox` (or `Watermark`,
@@ -669,7 +717,7 @@ pub fn region_operand_error(inout ck: Ck, watermark: bool, op: u32, ty: u32, sta
         put(inout message, "' expects region storage, found ");
     }
     if region_display(in ck, ty, inout message) {
-        row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+        row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
     } else {
         error(inout ck, "E0798", start, end);
     }
@@ -706,7 +754,7 @@ pub fn region_arity_error(
         );
         put_decimal(inout message, count);
     }
-    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
     help(
         inout ck,
         "region operations: box, get, set, take, checkpoint, rewind, commit, used, ref, slice, slots, at, len, key, lookup, remove, insert",
@@ -743,7 +791,7 @@ pub fn region_payload_error(
     } else {
         put(inout message, " is Linear");
     }
-    row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+    row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
     if take {
         help(inout ck, "read a copy payload with get");
     } else {
@@ -763,7 +811,7 @@ pub fn escape_error(inout ck: Ck, label: u32, ty: u32, start: u64, end: u64) {
     }
     put(inout message, "' escapes its block as ");
     if region_display(in ck, ty, inout message) {
-        row(inout ck, in message.as_slice(), 0, 0, 0, start, end);
+        row(inout ck, in ROW_DIAGNOSTIC, in message.as_slice(), 0, 0, 0, start, end);
         help(
             inout ck,
             "[T-RegionScope] requires r not to occur in the block's result type; copy the payload out with get or take",

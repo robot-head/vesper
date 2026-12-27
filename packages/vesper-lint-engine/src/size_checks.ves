@@ -1,0 +1,463 @@
+// The checks that need the size of a type, and those on a file's declarations.
+// Sizes are estimates from the declared types; a type this cannot size stops
+// the check, so a generic or imported type is never guessed at.
+use @vesper-std/sugar::guard;
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    EX_BLOCK,
+    FieldNode,
+    FnNode,
+    PAT_CONSTRUCTOR,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    VariantNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    stmt_at,
+    type_at,
+};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_l_brace, k_l_bracket, k_l_paren, k_r_brace, k_r_bracket, k_r_paren};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::restriction::GroupRestriction;
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::idioms::{IdiomFinding, expression_walk, token_kind, tokens_start};
+use self::pedantic_util::{
+    NO_FUNCTION,
+    blank_byte,
+    byte_at,
+    find_text,
+    next_significant,
+    report,
+    token_bytes_are,
+    type_of,
+};
+
+// Clippy's `enum-variant-size-threshold`: how many bytes the largest variant
+// may have over the next.
+const VARIANT_GAP: u64 = 200;
+// Clippy's `large-error-threshold`.
+const LARGE_ERROR: u64 = 128;
+// Clippy's `stack-size-threshold`.
+const LARGE_FRAME: u64 = 512000;
+// How deep a declared type is followed.
+const SIZE_DEPTH: u64 = 8;
+const RESULT_ARGUMENTS: u64 = 2;
+const STMT_LET: u8 = 1;
+const COLON: u8 = 58;
+// The bytes of `::`.
+const PATH_SEPARATOR_WIDTH: u64 = 2;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+
+const BYTE_SIZED: u64 = 1;
+const HALF_SIZED: u64 = 2;
+const WORD_SIZED: u64 = 4;
+const LONG_SIZED: u64 = 8;
+const PAIR_SIZED: u64 = 16;
+
+// The size of a primitive or handle type, by its name.
+fn primitive_size(in name: Slice[u8]) -> Option[u64] {
+    if name.eq(in "u8".as_bytes()) || name.eq(in "i8".as_bytes()) || name.eq(in "bool".as_bytes()) {
+        Option::Some(BYTE_SIZED)
+    } else if name.eq(in "u16".as_bytes()) || name.eq(in "i16".as_bytes()) {
+        Option::Some(HALF_SIZED)
+    } else if name.eq(in "u32".as_bytes())
+        || name.eq(in "i32".as_bytes())
+        || name.eq(in "f32".as_bytes())
+    {
+        Option::Some(WORD_SIZED)
+    } else if name.eq(in "u64".as_bytes())
+        || name.eq(in "i64".as_bytes())
+        || name.eq(in "f64".as_bytes())
+        || name.eq(in "ChunkSeq".as_bytes())
+        || name.eq(in "String".as_bytes())
+        || name.eq(in "Box".as_bytes())
+        || name.eq(in "Shared".as_bytes())
+    {
+        Option::Some(LONG_SIZED)
+    } else if name.eq(in "u128".as_bytes())
+        || name.eq(in "Slice".as_bytes())
+        || name.eq(in "Str".as_bytes())
+    {
+        Option::Some(PAIR_SIZED)
+    } else {
+        Option::None
+    }
+}
+
+fn declared_adt(in ast: Ast, in adts: ChunkSeq[AdtNode], in name: Slice[u8]) -> Option[AdtNode] {
+    for adt in adts.as_slice() {
+        if lint_name_bytes(in ast, adt.name).as_slice().eq(in name) {
+            return Option::Some(adt);
+        }
+    }
+    Option::None
+}
+
+fn variant_of(in ast: Ast, adt: AdtNode, i: u64) -> Option[VariantNode] {
+    ast.variants.get(idx_from_raw[VariantNode](list_at(in ast, adt.variants, i)))
+}
+
+fn variant_size(in ast: Ast, in adts: ChunkSeq[AdtNode], fields: u32, depth: u64) -> Option[u64] {
+    let mut total: u64 = 0;
+    for i in 0..list_len(in ast, fields) {
+        let id = idx_from_raw[FieldNode](list_at(in ast, fields, i));
+        guard let Option::Some(field) = ast.fields.get(id) else {
+            return Option::None;
+        };
+        total = total +% type_size(in ast, in adts, field.ty, depth)?;
+    }
+    Option::Some(total)
+}
+
+// The size of a written type, or none when a part of it is unknown.
+fn type_size(in ast: Ast, in adts: ChunkSeq[AdtNode], id: u32, depth: u64) -> Option[u64] {
+    if id == none() || depth == 0 {
+        return Option::None;
+    }
+    let written = type_at(in ast, id);
+    if written.kind == TYPE_TUPLE {
+        let mut total: u64 = 0;
+        for i in 0..list_len(in ast, written.a) {
+            total = total +% type_size(in ast, in adts, list_at(in ast, written.a, i), depth -% 1)?;
+        }
+        return Option::Some(total);
+    }
+    if written.kind != TYPE_NAMED {
+        return Option::None;
+    }
+    let name = lint_name_bytes(in ast, written.a);
+    if let Option::Some(size) = primitive_size(in name.as_slice()) {
+        return Option::Some(size);
+    }
+    let adt = declared_adt(in ast, in adts, in name.as_slice())?;
+    let variants = list_len(in ast, adt.variants);
+    let mut largest: u64 = 0;
+    for i in 0..variants {
+        let variant = variant_of(in ast, adt, i)?;
+        let size = variant_size(in ast, in adts, variant.fields, depth -% 1)?;
+        largest = if size > largest { size } else { largest };
+    }
+    // An enum of several variants carries a tag.
+    Option::Some(if variants > 1 { largest +% 1 } else { largest })
+}
+
+// The size of a checked type, or none when a part of it is not primitive.
+fn checked_size(in world: LintWorld, ty: u32, depth: u64) -> Option[u64] {
+    if ty == none() || depth == 0 {
+        return Option::None;
+    }
+    let node = world.l.ctx.types.node(ty);
+    if node.kind == TyKind::Tuple {
+        let count = widen_u64(node.n);
+        if count == 0 {
+            return Option::Some(0);
+        }
+        // The elements of an array share one type, so size it once.
+        let first = world.l.ctx.types.arg(ty, 0);
+        let each = checked_size(in world, first, depth -% 1)?;
+        let mut total = each;
+        for i in 1..count {
+            let element = world.l.ctx.types.arg(ty, i);
+            total = total +% if element == first {
+                each
+            } else {
+                checked_size(in world, element, depth -% 1)?
+            };
+        }
+        return Option::Some(total);
+    }
+    if node.kind != TyKind::Named {
+        return Option::None;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    world.l.ctx.names.write(node.name, inout name);
+    primitive_size(in name.as_slice())
+}
+
+/// Whether the arrays a function binds take more of the stack than Clippy
+/// allows.
+pub fn stack_frame(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(f.body);
+    let mut total: u64 = 0;
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, e.a) {
+            let stmt = stmt_at(in ast, list_at(in ast, e.a, i));
+            if stmt.kind != STMT_LET || stmt.value == none() {
+                continue;
+            }
+            let ty = type_of(in ast, in world, stmt.value);
+            if ty == none() || world.l.ctx.types.node(ty).kind != TyKind::Tuple {
+                continue;
+            }
+            if let Option::Some(size) = checked_size(in world, ty, SIZE_DEPTH) {
+                total = total +% size;
+            }
+        }
+    }
+    if total > LARGE_FRAME {
+        let start = widen_u64(f.start);
+        let end = find_text(in bytes, start, widen_u64(f.end), "(");
+        let slot = GroupRestriction::LargeUnoptStackFrames;
+        report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+    }
+}
+
+fn error_sizes(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in bytes: Slice[u8],
+    in adts: ChunkSeq[AdtNode],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for fi in 0..sorted.len() {
+        let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
+        if f.result == none() || f.start >= f.end {
+            continue;
+        }
+        let written = type_at(in ast, f.result);
+        if written.kind != TYPE_NAMED
+            || list_len(in ast, written.b) != RESULT_ARGUMENTS
+            || !lint_name_bytes(in ast, written.a).as_slice().eq(in "Result".as_bytes())
+        {
+            continue;
+        }
+        let error = list_at(in ast, written.b, 1);
+        if let Option::Some(size) = type_size(in ast, in adts, error, SIZE_DEPTH) {
+            if size > LARGE_ERROR {
+                let start = widen_u64(f.start);
+                let end = find_text(in bytes, start, widen_u64(f.end), "(");
+                let slot = GroupRestriction::ResultLargeErr;
+                report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+            }
+        }
+    }
+}
+
+fn variant_gaps(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    in adts: ChunkSeq[AdtNode],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for adt in adts.as_slice() {
+        let variants = list_len(in ast, adt.variants);
+        if !adt.is_enum || variants < 2 {
+            continue;
+        }
+        let mut largest: u64 = 0;
+        let mut second: u64 = 0;
+        let mut known = true;
+        for i in 0..variants {
+            let size = match variant_of(in ast, adt, i) {
+                Option::Some(variant) => variant_size(in ast, in adts, variant.fields, SIZE_DEPTH),
+                Option::None => Option::None,
+            };
+            match size {
+                Option::Some(size) => {
+                    if size > largest {
+                        second = largest;
+                        largest = size;
+                    } else if size > second {
+                        second = size;
+                    }
+                },
+                Option::None => {
+                    known = false;
+                },
+            }
+        }
+        if known && largest -% second > VARIANT_GAP {
+            let start = widen_u64(adt.start);
+            let end = find_text(in bytes, start, widen_u64(adt.end), "{");
+            let slot = GroupRestriction::LargeEnumVariant;
+            report(inout r#out, CheckedRule::Restriction, slot, NO_FUNCTION, start, end);
+        }
+    }
+}
+
+// Whether the pattern written at `start..end` ends in an empty `()` or `{}`.
+fn empty_brackets(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let mut at = end;
+    while at > start && blank_byte(byte_at(in bytes, at -% 1)) {
+        at = at -% 1;
+    }
+    if at <= start {
+        return false;
+    }
+    at = at -% 1;
+    let close = byte_at(in bytes, at);
+    while at > start && blank_byte(byte_at(in bytes, at -% 1)) {
+        at = at -% 1;
+    }
+    if at <= start {
+        return false;
+    }
+    let open = byte_at(in bytes, at -% 1);
+    (open == OPEN_PAREN && close == CLOSE_PAREN) || (open == OPEN_BRACE && close == CLOSE_BRACE)
+}
+
+// Whether `Enum::Variant` names a variant without fields.
+fn unit_variant(in ast: Ast, in adts: ChunkSeq[AdtNode], in path: Slice[u8]) -> bool {
+    if path.eq(in "Option::None".as_bytes()) {
+        return true;
+    }
+    let mut split: u64 = 0;
+    for i in 1..path.len() {
+        if byte_at(in path, i) == COLON && byte_at(in path, i -% 1) == COLON {
+            split = i +% 1;
+        }
+    }
+    if split < PATH_SEPARATOR_WIDTH {
+        return false;
+    }
+    guard let Option::Some(adt) = declared_adt(
+        in ast,
+        in adts,
+        in path[0..(split -% PATH_SEPARATOR_WIDTH)],
+    ) else {
+        return false;
+    };
+    if !adt.is_enum {
+        return false;
+    }
+    for i in 0..list_len(in ast, adt.variants) {
+        if let Option::Some(variant) = variant_of(in ast, adt, i) {
+            let name = lint_name_bytes(in ast, variant.name);
+            if name.as_slice().eq(in path[split..path.len()]) {
+                return list_len(in ast, variant.fields) == 0;
+            }
+        }
+    }
+    false
+}
+
+fn unit_patterns(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    in adts: ChunkSeq[AdtNode],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    // Expansion can copy a pattern, so each start reports once.
+    let mut last: u64 = 0;
+    for i in 0..ast.pats.len() {
+        guard let Option::Some(pattern) = ast.pats.at(i) else {
+            continue;
+        };
+        let (start, end) = (widen_u64(pattern.start), widen_u64(pattern.end));
+        if pattern.kind == PAT_CONSTRUCTOR
+            && start < end
+            && start != last
+            && end <= bytes.len()
+            && list_len(in ast, pattern.b) == 0
+            && empty_brackets(in bytes, start, end)
+            && unit_variant(in ast, in adts, in lint_name_bytes(in ast, pattern.a).as_slice())
+        {
+            last = start;
+            let slot = GroupRestriction::UnneededStructPattern;
+            report(inout r#out, CheckedRule::Restriction, slot, NO_FUNCTION, start, end);
+        }
+    }
+}
+
+const ITEM_WORDS: u64 = 10;
+
+// The words that start an item.
+fn item_word(i: u64) -> Str {
+    match i {
+        0 => "fn",
+        1 => "struct",
+        2 => "enum",
+        3 => "const",
+        4 => "impl",
+        5 => "trait",
+        6 => "pub",
+        7 => "copy",
+        8 => "linear",
+        _ => "affine",
+    }
+}
+
+fn starts_item(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    for i in 0..ITEM_WORDS {
+        if token_bytes_are(in tokens, in bytes, at, item_word(i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// The first item written after a `test { .. }` block.
+fn after_tests(in tokens: Tokens, in bytes: Slice[u8], inout r#out: ChunkSeq[IdiomFinding]) {
+    let count = tokens.start.len();
+    let mut at: u64 = 0;
+    let mut depth: u64 = 0;
+    // Whether the braces open at depth 0 belong to a `test` block.
+    let mut testing = false;
+    let mut tested = false;
+    while at < count {
+        let kind = token_kind(in tokens, at);
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            depth = depth +% 1;
+        } else if kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket() {
+            depth = depth -% 1;
+            if depth == 0 && testing {
+                testing = false;
+                tested = true;
+            }
+        } else if depth == 0 {
+            let next = next_significant(in tokens, at +% 1);
+            if next < count
+                && token_kind(in tokens, next) == k_l_brace()
+                && token_bytes_are(in tokens, in bytes, at, "test")
+            {
+                testing = true;
+            } else if tested && starts_item(in tokens, in bytes, at) {
+                let start = tokens_start(in tokens, at);
+                let end = token_end(in tokens, at);
+                let slot = GroupRestriction::ItemsAfterTestModule;
+                report(inout r#out, CheckedRule::Restriction, slot, NO_FUNCTION, start, end);
+                return;
+            }
+        }
+        at = at +% 1;
+    }
+}
+
+/// The checks on a file's declarations.
+pub fn size_checks(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in adts: ChunkSeq[AdtNode],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    variant_gaps(in ast, in bytes, in adts, inout r#out);
+    error_sizes(in ast, in sorted, in bytes, in adts, inout r#out);
+    unit_patterns(in ast, in bytes, in adts, inout r#out);
+    after_tests(in tokens, in bytes, inout r#out);
+}
