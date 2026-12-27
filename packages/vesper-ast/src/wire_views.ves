@@ -39,6 +39,7 @@ pub const WIRE_VIEW_CHECKED_METHOD: Str = "view_wire_checked";
 const SIZE_METHOD: Str = "view_wire_size";
 // The method that finds the first `const` field whose bytes differ.
 const MISMATCH_METHOD: Str = "view_wire_mismatch";
+const READ_METHOD: Str = "view_wire_read";
 const METHOD_SEPARATOR: Str = "::";
 
 // The error a projection returns, and its declaration.
@@ -274,13 +275,7 @@ pub fn wire_view_decoders(in a: Ast, in mark: Str) -> String {
             continue;
         };
         if adt.wire && !adt.is_enum && list_len(in a, adt.generics) == 0 {
-            // A struct with its own projection keeps it, and is given only
-            // the check of its `const` fields that a struct around it calls.
-            if !has_method(in a, adt, WIRE_VIEW_METHOD) {
-                push_decoder(inout text, in a, adt, in mark, false);
-            } else if !has_method(in a, adt, MISMATCH_METHOD) {
-                push_decoder(inout text, in a, adt, in mark, true);
-            }
+            push_decoder(inout text, in a, adt, in mark);
         }
     }
     text
@@ -360,11 +355,13 @@ struct Decoder {
     checks: String,
 }
 
-// Appends `impl` of the struct's methods, or nothing when a field has no
-// decoder: the layout check reports that declaration. The decoder reads at an
-// offset and every access of it is total, so a projection checks the length
-// once and raises no failure.
-fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str, only_check: bool) {
+// Appends `impl` of the decoder methods the struct does not write itself, or
+// nothing when a field has no decoder: the layout check reports that
+// declaration. A struct with its own projection still gets the size, the read
+// and the check of its `const` fields that a struct around it calls. The
+// decoder reads at an offset and every access of it is total, so a projection
+// checks the length once and raises no failure.
+fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
     let mut at = Offset { fixed: 0, nested: String::new() };
     let mut body = Decoder { fields: String::new(), consts: String::new(), checks: String::new() };
     for v in 0..list_len(in a, adt.variants) {
@@ -389,16 +386,25 @@ fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str, only_
     }
     let mut name = String::new();
     push_name(inout name, in a, adt.name);
-    if only_check {
-        text.push_str(in "impl ");
-        text.push_str(in name.as_str());
-        text.push_str(in " {");
-        push_mismatch(inout text, in body);
-        text.push_str(in "}\n");
+    let constructed = marked(in name.as_str(), in mark);
+    let mut methods = String::new();
+    push_methods(
+        inout methods,
+        in a,
+        adt,
+        in name.as_str(),
+        in constructed.as_str(),
+        in at,
+        in body,
+    );
+    if methods.is_empty() {
         return;
     }
-    let constructed = marked(in name.as_str(), in mark);
-    push_methods(inout text, in name.as_str(), in constructed.as_str(), in at, in body);
+    text.push_str(in "impl ");
+    text.push_str(in name.as_str());
+    text.push_str(in " {");
+    text.push_str(in methods.as_str());
+    text.push_str(in "}\n");
 }
 
 fn marked(in name: Str, in mark: Str) -> String {
@@ -410,18 +416,39 @@ fn marked(in name: Str, in mark: Str) -> String {
     text
 }
 
+// The methods of the decoder that `adt` does not write. `view_wire_checked`
+// comes with `view_wire`, as it reads the same value.
 fn push_methods(
     inout text: String,
+    in a: Ast,
+    adt: AdtNode,
     in name: Str,
     in constructed: Str,
     in at: Offset,
     in body: Decoder,
 ) {
-    text.push_str(in "impl ");
-    text.push_str(in name);
-    text.push_str(in " {\n    pub fn view_wire_size() -> u64 {\n        ");
-    push_offset(inout text, in at, 0);
-    text.push_str(in "\n    }\n    pub fn view_wire_read(in bytes: Slice[u8], at: u64) -> ");
+    if !has_method(in a, adt, SIZE_METHOD) {
+        text.push_str(in "\n    pub fn view_wire_size() -> u64 {\n        ");
+        push_offset(inout text, in at, 0);
+        text.push_str(in "\n    }");
+    }
+    if !has_method(in a, adt, READ_METHOD) {
+        push_read(inout text, in name, in constructed, in body);
+    }
+    if !has_method(in a, adt, MISMATCH_METHOD) {
+        push_mismatch(inout text, in body);
+    }
+    if !has_method(in a, adt, WIRE_VIEW_METHOD) {
+        text.push_str(in "\n");
+        push_projection(inout text, in name, in constructed, false);
+        if !has_method(in a, adt, WIRE_VIEW_CHECKED_METHOD) {
+            push_projection(inout text, in name, in constructed, true);
+        }
+    }
+}
+
+fn push_read(inout text: String, in name: Str, in constructed: Str, in body: Decoder) {
+    text.push_str(in "\n    pub fn view_wire_read(in bytes: Slice[u8], at: u64) -> ");
     text.push_str(in name);
     text.push_str(in " {\n        ");
     let assigns = !body.consts.is_empty();
@@ -441,10 +468,6 @@ fn push_methods(
         text.push_str(in READ_VALUE);
     }
     text.push_str(in "\n    }");
-    push_mismatch(inout text, in body);
-    push_projection(inout text, in name, in constructed, false);
-    push_projection(inout text, in name, in constructed, true);
-    text.push_str(in "}\n");
 }
 
 fn push_mismatch(inout text: String, in body: Decoder) {
