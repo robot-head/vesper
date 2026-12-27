@@ -5,6 +5,7 @@
 // Forms outside the structural schema use their written signature.
 use @vesper-std/fmt::{write_u64};
 use @vesper-std/verify::decimal_bytes;
+use @vesper/ast::generators::INLINE_GENERATOR_PREFIX;
 use @vesper/ast::resource_grades::{MODULE_PULSE, PublishedGrade};
 use @vesper/semver::contract::{
     CONTENDED,
@@ -27,7 +28,7 @@ use @vesper/check-collect::{
     EXPORT_REPLACED_SIGNATURE,
 };
 // The world's declaration stream and its readers (world.ves, #2024).
-use @vesper/check-data::names::ALLOC_EFFECT;
+use @vesper/check-data::names::{ALLOC_EFFECT, GENERATOR_STATE_FIELD};
 use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM};
 use self::world::{
     byte_at,
@@ -2570,6 +2571,29 @@ fn add_marked(
     }
 }
 
+// A generator exports its declared parameters, item and row. Its state
+// machine is private. The reserved state field identifies its owner even
+// when an ordinary user type has a similar name. Inline constructors
+// additionally carry a source offset, which changes with whitespace.
+fn generator_detail(in b: Slice[u8], in frames: Slice[u64], s: u64, l: u64) -> bool {
+    let prefix = INLINE_GENERATOR_PREFIX.len();
+    if l >= prefix && b[s..s +% prefix].eq(in INLINE_GENERATOR_PREFIX.as_bytes()) {
+        return true;
+    }
+    for pos in frames {
+        let mut cursor = pos;
+        let (owner, size) = text(in b, inout cursor);
+        let end = s +% size;
+        if size +% PATH_LENGTH < l
+            && b[s..end].eq(in b[owner..owner +% size])
+            && b[end..end +% PATH_LENGTH].eq(in "::".as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn export_keys(
     in b: Slice[u8],
     in x: X,
@@ -2584,25 +2608,38 @@ fn export_keys(
     let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut aux: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut frames = ChunkSeq::new[u64]();
+    frames.resize(adts, 0);
+    let mut hidden = 0u64;
     for a in 0..adts {
-        at.push(p);
+        let q = p;
         let (s, l) = text(in b, inout p);
-        starts.push(pool.len());
-        put_id(inout pool, in b, in x, "type", s, l);
-        kinds.push(E_ADT);
-        aux.push(a);
         skip_generics(in b, inout p);
         num(in b, inout p);
         let n = num(in b, inout p);
+        let mut frame = false;
         for _ in 0..n {
             text(in b, inout p);
             num(in b, inout p);
             let fields = num(in b, inout p);
             for _ in 0..fields {
-                text(in b, inout p);
+                let (field, size) = text(in b, inout p);
+                if b[field..field +% size].eq(in GENERATOR_STATE_FIELD.as_bytes()) {
+                    frame = true;
+                }
                 skip_ty(in b, inout p);
             }
         }
+        if frame {
+            let _ = frames.try_set(hidden, q);
+            hidden = hidden +% 1;
+            continue;
+        }
+        at.push(q);
+        starts.push(pool.len());
+        put_id(inout pool, in b, in x, "type", s, l);
+        kinds.push(E_ADT);
+        aux.push(a);
         lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
     }
     for _ in 0..effs {
@@ -2661,7 +2698,7 @@ fn export_keys(
         let q = p;
         let (s, l) = text(in b, inout p);
         let generated = num(in b, inout p) == 1;
-        if !generated {
+        if !generated && !generator_detail(in b, in frames[0..hidden], s, l) {
             at.push(q);
             starts.push(pool.len());
             put_id(inout pool, in b, in x, "fn", s, l);

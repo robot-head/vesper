@@ -3,7 +3,9 @@
 // it (its frames decide where an error without a position gets one); the
 // internally tagged enums below it are buffered into content and decoded by
 // module decode.
+use @vesper/semver::check::{Decl, FIELD_WORDS, FieldList, Fields};
 use @vesper/semver::contract::{DeclTag, PRELUDE_FAIL, PRELUDE_OPTION, PRELUDE_RESULT};
+use @vesper/semver::witness::{FUNCTION_PATH, STEP, separator};
 use @vesper/tool-kit::{byte_at, return_vector, take_vector};
 use self::content::{
     de_any,
@@ -574,6 +576,100 @@ fn stream_map(
     result
 }
 
+// Saved file interfaces can include the compiler's private generator
+// state alongside the source signature. Only discard a frame with the
+// reserved state field. A similar source name by itself proves nothing.
+const FRAME_TYPE: Str = "::type::_generator_";
+const INLINE_CONSTRUCTOR: Str = "::fn::$inline_generator_";
+const STATE: Str = "$generator_state";
+const DRAIN: Str = "::drain";
+const EXHAUST: Str = "::$generator_exhaust";
+const TYPE_PATH: Str = "::type::";
+
+fn has_state(in e: Enc, decl: u64) -> bool {
+    if word_at(in e.words, decl +% Decl::Tag) != DeclTag::Struct {
+        return false;
+    }
+    let fields = word_at(in e.words, decl +% Decl::Fields);
+    if word_at(in e.words, fields +% FieldList::Kind) != Fields::Public {
+        return false;
+    }
+    for j in 0..word_at(in e.words, fields +% FieldList::Count) {
+        let symbol = word_at(in e.words, fields +% FieldList::FirstName +% j *% FIELD_WORDS);
+        let start = word_at(in e.s_off, symbol);
+        let size = word_at(in e.s_len, symbol);
+        if e.pool[start..start +% size].eq(in STATE.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn private_method(inout e: Enc, inout hidden: Ids, in owner: Slice[u8], in suffix: Str) {
+    let mut method = ChunkSeq::new[u8]();
+    method.extend(in owner);
+    method.extend(in suffix.as_bytes());
+    let _ = ids_insert(inout hidden, intern(inout e, in method.as_slice()));
+}
+
+fn source_exports(inout e: Enc, inout entries: ChunkSeq[u64]) {
+    let mut hidden = ids_new();
+    let mut any = false;
+    let count = wrapping_div_words(entries.len(), EXPORT_WORDS);
+    for i in 0..count {
+        let at = i *% EXPORT_WORDS;
+        let id = word_at(in entries, at);
+        let start = word_at(in e.s_off, id);
+        let len = word_at(in e.s_len, id);
+        let end = start +% len;
+        let split = start +% separator(in e.pool[start..end], 0);
+        let after = split +% INLINE_CONSTRUCTOR.len();
+        if after < end && e.pool[split..after].eq(in INLINE_CONSTRUCTOR.as_bytes()) {
+            let mut digits = true;
+            for j in after..end {
+                if !is_digit(widen_u64(byte_at(in e.pool.as_slice(), j))) {
+                    digits = false;
+                    break;
+                }
+            }
+            if digits {
+                let _ = ids_insert(inout hidden, id);
+                any = true;
+            }
+        } else if split +% FRAME_TYPE.len() < end
+            && e.pool[split..split +% FRAME_TYPE.len()].eq(in FRAME_TYPE.as_bytes())
+            && has_state(in e, word_at(in entries, at +% 1))
+        {
+            let _ = ids_insert(inout hidden, id);
+            any = true;
+            let mut owner = ChunkSeq::new[u8]();
+            owner.extend(in e.pool[start..split]);
+            owner.extend(in FUNCTION_PATH.as_bytes());
+            owner.extend(in e.pool[split +% TYPE_PATH.len()..end]);
+            private_method(inout e, inout hidden, in owner.as_slice(), in STEP);
+            private_method(inout e, inout hidden, in owner.as_slice(), in DRAIN);
+            private_method(inout e, inout hidden, in owner.as_slice(), in EXHAUST);
+        }
+    }
+    if !any {
+        return;
+    }
+    // map_entries has already rejected duplicate keys, so insertion
+    // fails exactly for a compiler-only name.
+    let mut kept = 0u64;
+    for i in 0..count {
+        let at = i *% EXPORT_WORDS;
+        let id = word_at(in entries, at);
+        if ids_insert(inout hidden, id) {
+            let decl = word_at(in entries, at +% 1);
+            let _ = entries.try_set(kept, id);
+            let _ = entries.try_set(kept +% 1, decl);
+            kept = kept +% EXPORT_WORDS;
+        }
+    }
+    entries.truncate(kept);
+}
+
 fn stream_map_with_buffers(
     inout r: Reader,
     inout e: Enc,
@@ -598,6 +694,7 @@ fn stream_map_with_buffers(
         return false;
     }
     let stride = if kind == Entries::Declarations {
+        source_exports(inout e, inout entries);
         EXPORT_WORDS
     } else {
         EXTERNAL_WORDS
