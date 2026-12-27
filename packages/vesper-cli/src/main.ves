@@ -41,13 +41,13 @@ use @vesper/cli-engine-commands::forge::run_forge;
 use @vesper/cli-engine-commands::lint::run_lint;
 use @vesper/cli-engine-commands::test::run_test;
 use @vesper/cli-platform::native_effect;
-use @vesper/driver-front::{BuildCheck, check_package_build};
+use @vesper/driver-front::{BuildCheck, check_package_build, check_package_run};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 use @vesper/sim-driver::sim_command;
 use self::build::{is_front_build, run_build};
 use self::ebpf::run_ebpf;
-use self::front::{check_build_with_stage2, front_command};
+use self::front::{check_package_with_stage2, front_command};
 use self::integration::integration;
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
 use self::script::{Launched, launch};
@@ -407,18 +407,20 @@ fn route() -> u64
             return front_command();
         }
         // A package is checked before it is built.
-        match check_package_build(in args) {
-            BuildCheck::BuildProceeds => (),
-            BuildCheck::BuildFails(code) => return wrapping_u64(code),
-            BuildCheck::BuildNeedsStage2(why) =>
-                if let Option::Some(code) = check_build_with_stage2(in args, in why.as_slice())
-            {
-                return wrapping_u64(code);
-            },
+        if let Option::Some(code) = refused_package(in args, check_package_build(in args)) {
+            return code;
         }
         return run_build(in args);
     }
-    if eq(in name, in CHECK) || eq(in name, in EMIT) || eq(in name, in RUN) || eq(in name, in JIT) {
+    if eq(in name, in RUN) || eq(in name, in JIT) {
+        // A package with system libraries is checked before it runs too.
+        let args = command_args();
+        if let Option::Some(code) = refused_package(in args, check_package_run(in args)) {
+            return code;
+        }
+        return front_command();
+    }
+    if eq(in name, in CHECK) || eq(in name, in EMIT) {
         return front_command();
     }
     if eq(in name, in MIGRATE) {
@@ -474,6 +476,22 @@ fn route() -> u64
         return tool_command(in name);
     }
     not_yet(in name)
+}
+
+// The exit status when the check before a command on a package (`found`)
+// refuses it, running the Stage 2 front where the check asks for it; None when
+// the command goes on.
+fn refused_package(in args: Args, sink found: BuildCheck) -> Option[u64] eff [Ffi[StdFs]] {
+    match found {
+        BuildCheck::BuildProceeds => Option::None,
+        BuildCheck::BuildFails(code) => Option::Some(wrapping_u64(code)),
+        BuildCheck::BuildNeedsStage2(why) =>
+            match check_package_with_stage2(in args, in why.as_slice())
+        {
+            Option::Some(code) => Option::Some(wrapping_u64(code)),
+            Option::None => Option::None,
+        },
+    }
 }
 
 pub fn main() -> u64
