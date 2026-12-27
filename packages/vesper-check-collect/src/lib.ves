@@ -49,6 +49,7 @@ use @vesper/ast::{
     LIT_BYTE_STRING,
     LIT_INT,
     LIT_STRING,
+    MODE_SPEC_TYPE_NAME,
     OPEN_ENUM_WORDS,
     ParamNode,
     TYPE_PART_I_EXPR,
@@ -171,6 +172,7 @@ use self::signature::{
     put_fn,
     put_generator,
     put_trait,
+    signature_modes,
 };
 pub use self::scalar_traits::{named_scalar_kinds, scalar_trait_items};
 pub use self::signature::SIGNATURE_NAME_QUOTE;
@@ -2726,7 +2728,7 @@ fn from_prelude(e: Entry) -> bool {
 // written, before specializing calls or injecting implementation preludes.
 // A local model choice or a stream operation in a body has no bearing on
 // the signature. Tensor shapes, dyn types and projections survive in the
-// canonical signatures from `unrepresented_exports`. Only untyped members
+// canonical signatures from the export records. Only untyped members
 // need a separate check because collection removes their declarations.
 pub fn interface_input(
     sink probe: Ast,
@@ -2746,7 +2748,7 @@ pub fn interface_declarations_of(in _source: Str, sink probe: Ast) -> Option[Chu
     Option::Some(decls)
 }
 
-// A record of `unrepresented_exports` is a mark, the export's `kind::name` and
+// An export record is a mark, the export's `kind::name` and
 // its signature, or else the reason it has none, each of the last two ended by
 // NUL.
 pub const EXPORT_ADDED: u8 = b'+';
@@ -2904,6 +2906,12 @@ fn has_bounds(in a: Ast, in owner: Str) -> bool {
     for i in 0..a.m_bounds.len() {
         if let Option::Some(bound) = a.bounds.at(widen_u64(word32(in a.m_bounds, i))) {
             if bound.owner != none() {
+                // The structural schema already carries modal binders.
+                if let Option::Some(r) = a.trait_refs.at(widen_u64(bound.trait_ref)) {
+                    if name_is(in a, r.name, in MODE_SPEC_TYPE_NAME) {
+                        continue;
+                    }
+                }
                 let name = name_text(in a, bound.owner);
                 if same_text(in name.as_bytes(), in owner.as_bytes()) {
                     return true;
@@ -2967,14 +2975,26 @@ fn mixed_projection(in a: Ast, f: u32) -> bool {
 }
 
 // Keep the written signature when the world would omit part of it.
-fn put_fn_record(inout o: ChunkSeq[u8], in a: Ast, f: u32, in heap_free: Slice[bool]) {
+fn put_fn_record(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    f: u32,
+    in heap_free: Slice[bool],
+    source: bool,
+) {
+    if source && !signature_modes(in a, f, false) {
+        return;
+    }
     // A deferred generator is recorded as one.
     if generator_shell(in a, f).is_some() {
         return;
     }
     let (name, _) = exported_fn(in a, f);
     let generator = answers_frame(in a, f);
-    let replace = generator || mixed_projection(in a, f) || has_bounds(in a, in name.as_str());
+    let replace = source
+        || generator
+        || mixed_projection(in a, f)
+        || has_bounds(in a, in name.as_str());
     if !replace && marked_heap_free(in heap_free, f) {
         let _ = begin_record(inout o, EXPORT_HEAP_FREE, in FN_KIND, in name.as_str());
         o.push(0);
@@ -2995,16 +3015,17 @@ fn put_fn_record(inout o: ChunkSeq[u8], in a: Ast, f: u32, in heap_free: Slice[b
     }
 }
 
-// Records every generator and every function with a trait bound.
-fn put_fn_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+// Source records retain nested modes. Projected records cover generators,
+// functions with trait bounds and structural fallbacks.
+fn put_fn_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool], source: bool) {
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
         if it.kind == I_FN {
-            put_fn_record(inout o, in a, it.node, in heap_free);
+            put_fn_record(inout o, in a, it.node, in heap_free, source);
         } else if it.kind == I_IMPL {
             let block = impl_node(in a, it.node);
             for j in 0..list_len(in a, block.methods) {
-                put_fn_record(inout o, in a, list_at(in a, block.methods, j), in heap_free);
+                put_fn_record(inout o, in a, list_at(in a, block.methods, j), in heap_free, source);
             }
         }
     }
@@ -3060,8 +3081,8 @@ fn detailed_fields(in a: Ast, node: AdtNode) -> bool {
     false
 }
 
-// Records every struct, enum and effect.
-fn put_type_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+// Records every struct and enum.
+fn put_adt_records(inout o: ChunkSeq[u8], in a: Ast) {
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
         if it.kind == I_ADT {
@@ -3077,25 +3098,6 @@ fn put_type_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool])
                 o.extend(in "open ".as_bytes());
             }
             let written = put_adt_signature(inout o, in a, node, in name.as_str());
-            end_record(inout o, record, written, in BOUND_REASON);
-        } else if it.kind == I_EFFECT {
-            let node = effect_decl_node(in a, it.node);
-            let name = name_text(in a, node.name);
-            let mut mark = type_mark(in a, in name.as_str());
-            // The effect world carries the operation types but erases
-            // omitted arguments. Keep defaults in its written declaration.
-            for k in 0..list_len(in a, node.generics) {
-                if has_default(in a, list_at(in a, node.generics, k)) {
-                    mark = EXPORT_REPLACED_SIGNATURE;
-                }
-            }
-            for k in 0..list_len(in a, node.ops) {
-                if mixed_projection(in a, list_at(in a, node.ops, k)) {
-                    mark = EXPORT_REPLACED_SIGNATURE;
-                }
-            }
-            let record = begin_record(inout o, mark, in EFFECT_KIND, in name.as_str());
-            let written = put_effect_signature(inout o, in a, node, in name.as_str(), in heap_free);
             end_record(inout o, record, written, in BOUND_REASON);
         }
     }
@@ -3151,17 +3153,73 @@ pub fn alias_exports(in a: Ast) -> ChunkSeq[u8] {
     o
 }
 
-// The exports of `a` that are compared by their written signature: generators,
-// and functions, types and effects with a trait bound, replace their
-// declaration, and public constants, traits and conformances are added. One that cannot
-// be written is unrepresented. Every other function, type and effect has its
-// signature recorded to fall back on. `bounded` marks, by id, the
-// functions whose header or package forbids heap growth.
+// For callers with a single module, collect both sets of records together.
 pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8] {
-    let mut o = ChunkSeq::new[u8]();
+    let mut records = ChunkSeq::new[u8]();
+    source_exports(inout records, in a, in bounded);
+    projected_exports(inout records, in a, in bounded);
+    records
+}
+
+// Record signatures that need the source AST before projection erases
+// modal bounds and annotations. The package's public name table selects
+// which records are exported.
+pub fn source_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[bool]) {
     let heap_free = heap_free_fns(in a, in bounded);
-    put_type_records(inout o, in a, in heap_free.as_slice());
-    put_fn_records(inout o, in a, in heap_free.as_slice());
+    let modal = a.names.lookup(in MODE_SPEC_TYPE_NAME).is_some();
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == I_TRAIT {
+            let node = trait_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let record = begin_record(
+                inout o,
+                EXPORT_ADDED_SIGNATURE,
+                in TRAIT_KIND,
+                in name.as_str(),
+            );
+            let written = put_trait(inout o, in a, node, in heap_free.as_slice());
+            end_record(inout o, record, written, in TRAIT_REASON);
+        } else if it.kind == I_EFFECT {
+            let node = effect_decl_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let mut mark = type_mark(in a, in name.as_str());
+            // The effect world carries the operation types but erases
+            // omitted arguments. Keep defaults in its written declaration.
+            for k in 0..list_len(in a, node.generics) {
+                if has_default(in a, list_at(in a, node.generics, k)) {
+                    mark = EXPORT_REPLACED_SIGNATURE;
+                }
+            }
+            for k in 0..list_len(in a, node.ops) {
+                let op = list_at(in a, node.ops, k);
+                if mixed_projection(in a, op) || (modal && signature_modes(in a, op, true)) {
+                    mark = EXPORT_REPLACED_SIGNATURE;
+                }
+            }
+            let record = begin_record(inout o, mark, in EFFECT_KIND, in name.as_str());
+            let written = put_effect_signature(
+                inout o,
+                in a,
+                node,
+                in name.as_str(),
+                in heap_free.as_slice(),
+            );
+            end_record(inout o, record, written, in BOUND_REASON);
+        }
+    }
+    if modal {
+        put_fn_records(inout o, in a, in heap_free.as_slice(), true);
+    }
+}
+
+// Append the records that depend on the projected module. A source
+// replacement takes precedence over a runtime fallback for the same item.
+// `bounded` marks functions whose header or package forbids heap growth.
+pub fn projected_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[bool]) {
+    let heap_free = heap_free_fns(in a, in bounded);
+    put_adt_records(inout o, in a);
+    put_fn_records(inout o, in a, in heap_free.as_slice(), false);
     put_deferred_generators(inout o, in a, in heap_free.as_slice());
     for i in 0..a.m_items.len() {
         let id = word32(in a.m_items, i);
@@ -3182,17 +3240,6 @@ pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8]
             );
             let written = put_constant(inout o, in a, decl);
             end_record(inout o, record, written, in BOUND_REASON);
-        } else if it.kind == I_TRAIT {
-            let node = trait_node(in a, it.node);
-            let name = name_text(in a, node.name);
-            let record = begin_record(
-                inout o,
-                EXPORT_ADDED_SIGNATURE,
-                in TRAIT_KIND,
-                in name.as_str(),
-            );
-            let written = put_trait(inout o, in a, node, in heap_free.as_slice());
-            end_record(inout o, record, written, in TRAIT_REASON);
         } else if it.kind == I_CONFORMANCE && !generator_stream_conformance(in a, it.node) {
             let conf = conf_node(in a, it.node);
             // Nothing outside the package sees a private trait's conformances.
@@ -3232,7 +3279,6 @@ pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8]
             );
         }
     }
-    o
 }
 
 // The symbols that are a string literal's value. The name table holds them

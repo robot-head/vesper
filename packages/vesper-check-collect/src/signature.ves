@@ -26,13 +26,17 @@ use @vesper/ast::{
     LIT_BOOL,
     LIT_INT,
     LIT_WIDE_INT,
+    MODE_SPEC_TYPE_NAME,
     ParamNode,
+    TYPE_INT_LITERAL,
     TraitNode,
     TraitRefNode,
     TypeAliasNode,
     TypeNode,
     VariantNode,
     WhereNode,
+    effect_node_at,
+    effects_at,
     generic_default_effects,
     generic_default_type,
     list_at,
@@ -45,7 +49,19 @@ use @vesper/ast::grade_terms::has_length;
 use @vesper/ast::resource_grades::{PublishedGrade, published_grade};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::push_u128_decimal;
-use super::{constant_grade, grade_name, name_text};
+use @vesper/check-data::world::REGION_GENERIC_BOUND;
+use @vesper/front::parse::{
+    MODE_AFFINE_BIT,
+    MODE_CONTENDED_BIT,
+    MODE_COPY_BIT,
+    MODE_LIFO_BIT,
+    MODE_LINEAR_BIT,
+    MODE_PINNED_BIT,
+    MODE_PORTABLE_BIT,
+    MODE_UNCONTENDED_BIT,
+    MODE_UNORDERED_BIT,
+};
+use super::{constant_grade, grade_name, name_is, name_text};
 use super::codes::NO_MODALITY;
 
 pub const SIGNATURE_NAME_QUOTE: u8 = b'`';
@@ -60,6 +76,9 @@ const TYPE_TUPLE: u8 = 2;
 const TYPE_FUNCTION: u8 = 3;
 const TYPE_ROW: u8 = 4;
 const TYPE_PLACEHOLDER: u8 = 5;
+const MODE_SPEC_ARITY: u64 = 2;
+// Passing mode followed by parameter type.
+const FUNCTION_PARAM_WORDS: u64 = 2;
 
 const MODE_COPY: u8 = 0;
 const MODE_AFFINE: u8 = 1;
@@ -249,6 +268,106 @@ fn put_types(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> bo
     true
 }
 
+fn put_axis(inout o: ChunkSeq[u8], start: u64, inout bits: u64, bit: u64, in name: Str) {
+    if (bits & bit) != 0 {
+        if o.len() != start {
+            put(inout o, in " + ");
+        }
+        put(inout o, in name);
+        bits = bits ^ bit;
+    }
+}
+
+// The AST encodes mode annotations and generic axes as literal arguments
+// to the same marker. Keep their spellings independent of the bit layout.
+fn put_axes(inout o: ChunkSeq[u8], in a: Ast, flags: u32) -> bool {
+    let t = type_at(in a, flags);
+    if t.kind != TYPE_INT_LITERAL {
+        return false;
+    }
+    let value = lit_at(in a, t.a);
+    if value.kind != LIT_INT || value.neg || value.hi != 0 || value.bits == 0 {
+        return false;
+    }
+    let start = o.len();
+    let mut bits = value.bits;
+    put_axis(inout o, start, inout bits, MODE_COPY_BIT, in "copy");
+    put_axis(inout o, start, inout bits, MODE_AFFINE_BIT, in "affine");
+    put_axis(inout o, start, inout bits, MODE_LINEAR_BIT, in "linear");
+    put_axis(inout o, start, inout bits, MODE_PORTABLE_BIT, in "portable");
+    put_axis(inout o, start, inout bits, MODE_PINNED_BIT, in "pinned");
+    put_axis(inout o, start, inout bits, MODE_UNCONTENDED_BIT, in "uncontended");
+    put_axis(inout o, start, inout bits, MODE_CONTENDED_BIT, in "contended");
+    put_axis(inout o, start, inout bits, MODE_UNORDERED_BIT, in "unordered");
+    put_axis(inout o, start, inout bits, MODE_LIFO_BIT, in "lifo");
+    bits == 0
+}
+
+// A structured function carries the modes of its own parameters and
+// result. Nested function types and operation signatures have no such
+// source slots, so retain their complete annotation in the written form.
+fn row_modes(in a: Ast, id: u32) -> bool {
+    let row = effects_at(in a, id);
+    for i in 0..list_len(in a, row.instances) {
+        let index = list_at(in a, row.instances, i);
+        let effect = effect_node_at(in a, index);
+        if argument_modes(in a, effect.args) {
+            return true;
+        }
+    }
+    false
+}
+
+fn argument_modes(in a: Ast, list: u32) -> bool {
+    for i in 0..list_len(in a, list) {
+        if type_modes(in a, list_at(in a, list, i), true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn type_modes(in a: Ast, id: u32, include_outer: bool) -> bool {
+    if id == none() {
+        return false;
+    }
+    let t = type_at(in a, id);
+    if t.kind == TYPE_NAMED {
+        if name_is(in a, t.a, in MODE_SPEC_TYPE_NAME) {
+            return include_outer || type_modes(in a, list_at(in a, t.b, 0), false);
+        }
+        return argument_modes(in a, t.b);
+    }
+    if t.kind == TYPE_TUPLE {
+        return argument_modes(in a, t.a);
+    }
+    if t.kind == TYPE_ROW {
+        return row_modes(in a, t.a);
+    }
+    if t.kind != TYPE_FUNCTION {
+        return false;
+    }
+    let mut i = 1u64;
+    while i < list_len(in a, t.a) {
+        if type_modes(in a, list_at(in a, t.a, i), true) {
+            return true;
+        }
+        i = i +% FUNCTION_PARAM_WORDS;
+    }
+    type_modes(in a, t.b, true) || row_modes(in a, t.c)
+}
+
+pub fn signature_modes(in a: Ast, f: u32, include_outer: bool) -> bool {
+    let node = fn_of(in a, f);
+    for i in 0..list_len(in a, node.params) {
+        let param = param_of(in a, list_at(in a, node.params, i));
+        if type_modes(in a, param.ty, include_outer) {
+            return true;
+        }
+    }
+    type_modes(in a, node.result, include_outer) || row_modes(in a, node.effects)
+}
+
 fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
     if t == none() {
         put(inout o, in "()");
@@ -256,8 +375,17 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
     }
     let node: TypeNode = type_at(in a, t);
     if node.kind == TYPE_NAMED {
-        put_name(inout o, in a, in scope, node.a);
         let count = list_len(in a, node.b);
+        if name_is(in a, node.a, in MODE_SPEC_TYPE_NAME) {
+            if count != MODE_SPEC_ARITY
+                || !put_type(inout o, in a, in scope, list_at(in a, node.b, 0))
+            {
+                return false;
+            }
+            put(inout o, in " @ ");
+            return put_axes(inout o, in a, list_at(in a, node.b, 1));
+        }
+        put_name(inout o, in a, in scope, node.a);
         if count == 0 && grade_name(in a, node.a) {
             return false;
         }
@@ -285,12 +413,13 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
         put(inout o, in "fn ");
         put_mode(inout o, wrapping_u8(node.d));
         o.push(b'(');
-        for i in 0..(list_len(in a, node.a) >> 1) {
+        for i in 0..(list_len(in a, node.a) / FUNCTION_PARAM_WORDS) {
             if i > 0 {
                 put(inout o, in LIST_SEPARATOR);
             }
-            put_pass(inout o, wrapping_u8(list_at(in a, node.a, i *% 2)));
-            if !put_type(inout o, in a, in scope, list_at(in a, node.a, (i *% 2) +% 1)) {
+            let start = i *% FUNCTION_PARAM_WORDS;
+            put_pass(inout o, wrapping_u8(list_at(in a, node.a, start)));
+            if !put_type(inout o, in a, in scope, list_at(in a, node.a, start +% 1)) {
                 return false;
             }
         }
@@ -552,7 +681,11 @@ fn put_binders(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, include_outer:
         if g.row {
             put(inout o, in "row ");
         }
-        put_mode(inout o, g.bound);
+        if g.bound == REGION_GENERIC_BOUND {
+            put(inout o, in "Region");
+        } else {
+            put_mode(inout o, g.bound);
+        }
         let id = list_at(in a, list, i);
         if has_default(in a, id) {
             put(inout o, in " = ");
@@ -570,6 +703,10 @@ fn put_trait_ref(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> b
         idx_from_raw[TraitRefNode](t),
         TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
     );
+    if name_is(in a, r.name, in MODE_SPEC_TYPE_NAME) {
+        put(inout o, in "mod ");
+        return list_len(in a, r.args) == 1 && put_axes(inout o, in a, list_at(in a, r.args, 0));
+    }
     put_name(inout o, in a, in scope, r.name);
     if list_len(in a, r.args) > 0 {
         o.push(b'[');
@@ -863,7 +1000,14 @@ fn put_methods(
         let name = name_text(in a, fn_of(in a, f).name);
         put(inout all.text, in "fn ");
         put(inout all.text, in name.as_str());
-        if !put_fn(inout all.text, in a, scope.list, f, in name.as_str(), in heap_free) {
+        // A method without local binders cannot inherit the bounds of
+        // an unrelated free function with the same unqualified name.
+        let owner = if list_len(in a, fn_of(in a, f).generics) == 0 {
+            ""
+        } else {
+            name.as_str()
+        };
+        if !put_fn(inout all.text, in a, scope.list, f, in owner, in heap_free) {
             return false;
         }
         close_piece(inout all);
