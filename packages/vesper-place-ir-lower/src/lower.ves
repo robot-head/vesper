@@ -32,7 +32,7 @@ use @vesper/check-data::names::{
     SCOPE_FORK_MID,
     SEQUENCE_IS_EMPTY,
     function_region_name,
-    region_identity_lookup,
+    region_identity,
 };
 use @vesper/check-data::types::{
     EffNode,
@@ -269,6 +269,7 @@ const JUMP_ARGUMENT: u64 = 2;
 
 // Nested function kinds (`nested_name`).
 pub const NK_CLOSURE: u8 = 0;
+const CLOSURE_PREFIX: Str = "$closure_";
 pub const NK_BODY: u8 = 1;
 pub const NK_CLAUSE: u8 = 2;
 
@@ -6151,7 +6152,7 @@ pub fn nested_name(inout l.{ctx.names}: L, kind: u8, s0: u64, s1: u64) -> u32 {
 pub fn nested_spelling(kind: u8, s0: u64, s1: u64) -> ChunkSeq[u8] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if kind == NK_CLOSURE {
-        bytes.extend(in "$closure_".as_bytes());
+        bytes.extend(in CLOSURE_PREFIX.as_bytes());
     } else if kind == NK_BODY {
         bytes.extend(in "$handler_body_".as_bytes());
     } else {
@@ -6170,6 +6171,15 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
     let body_ex = l.ast.ex(body);
     let name = nested_name(inout l, kind, body_ex.s0, body_ex.s1);
     let param_start = l.ast.pms.len();
+    let cap_start = l.ast.caps.len();
+    // The closure environment precedes the explicit arguments. Each
+    // hidden word has the same name as its binding in the outer graph.
+    let native_closure = kind == NK_CLOSURE && l.native_word_regions;
+    let captured = if native_closure {
+        capture_region_records(inout l, body_ex)
+    } else {
+        0
+    };
     for i in 0..params.len() {
         let param_index = l.ast.add_param(pm_at(in params.as_slice(), i));
     }
@@ -6189,12 +6199,11 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
         }
         ext_count = names.len();
     }
-    let cap_start = l.ast.caps.len();
-    let mut cap_count: u64 = 0;
+    let mut cap_count: u64 = captured;
     for i in 0..l.cap_labels.len() {
         let label = u32_at(in l.cap_labels, i);
         let eff = cap_of(in l, label);
-        if eff != NONE32 {
+        if eff != NONE32 && !(native_closure && eff == l.ctx.world.k.region) {
             l.ast.add_cap(label, eff);
             cap_count = inc(cap_count);
         }
@@ -6208,7 +6217,7 @@ fn add_nested(inout l: L, kind: u8, body: u64, in params: ChunkSeq[Pm], result: 
         fip: false,
         body,
         param_start,
-        param_count: params.len(),
+        param_count: params.len() +% captured,
         result,
         effects,
         generic_start: l.fn_generic_start,
@@ -6871,11 +6880,6 @@ fn put_moves(inout l: L, moves_start: u64, move_count: u64, in initialized: Chun
 }
 
 fn closure(inout l: L, ex: Ex) -> u32 {
-    // A closure is a function of its own, where a box slot would not outlive
-    // the call.
-    if !l.word_regions.is_empty() {
-        l.skip = true;
-    }
     prepare_closure(inout l, ex);
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let ops_start = l.operands.len();
@@ -9533,7 +9537,7 @@ fn lower_word_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     l.tail = Tail { name: NONE32, header: 0 };
     let depth = l.word_regions.len();
     let record = open_runtime_region(inout l, ex, h.label, marker);
-    let identity = region_identity_lookup(in l.ctx.names, ex.s0) +% 1;
+    let identity = region_identity(inout l.ctx.names, ex.s0) +% 1;
     l.word_regions
         .push(WordRegion { label: h.label, identity, loops: l.loops.len(), boxes: 0, record });
     let value = expr(inout l, h.body);
@@ -9573,6 +9577,9 @@ fn needs_region_record(in l: L, block: Ex, label: u32, capacity: u64) -> bool {
         }
         if call.kind == X_LOOP || call.kind == X_FOR {
             repeated = true;
+        }
+        if call.kind == X_CLOSURE {
+            return true;
         }
         if call.kind != X_CALL {
             continue;
@@ -9738,10 +9745,85 @@ fn prepare_region_parameters(inout l: L) {
     }
 }
 
-fn borrow_region_records(inout l: L, f: FnR) {
+// An explicit method uses a lexical label. A dereference can also
+// reach a shadowed region by the brand on the handle. Include uses in
+// nested callbacks so their environments have a record to borrow.
+fn closure_uses_region(in l: L, body: Ex, row: WordRegion) -> bool {
+    let visible = region_record(in l, row.label) == row.record;
+    for i in 0..l.ast.exs.len() {
+        let node = l.ast.ex(i);
+        if node.s0 < body.s0 || node.s1 > body.s1 {
+            continue;
+        }
+        if node.kind == X_UNARY && l.ctx.names.spells(n32(node.a), in "*".as_bytes()) {
+            let source = l.ast.ex(node.b);
+            let ty = span_type(in l, source.s0, source.s1);
+            if box_label(in l.ctx.types, l.ctx.world.k, ty) == row.identity {
+                return true;
+            }
+        }
+        if visible && node.kind == X_NAME && n32(node.a) +% 1 == row.label {
+            return true;
+        }
+        if visible && node.kind == X_CALL {
+            let callee = l.ast.ex(node.a);
+            if callee.kind == X_NAME && lends_region(in l, n32(callee.a), row.label) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn capture_region_records(inout l: L, body: Ex) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..l.word_regions.len() {
+        let Some(row) = l.word_regions.try_get(i) else {
+            continue;
+        };
+        if !closure_uses_region(in l, body, row) {
+            continue;
+        }
+        if row.record == NONE32 {
+            l.skip = true;
+            continue;
+        }
+        let name = row.identity -% 1;
+        let word = l.ctx.types.named0(l.ctx.world.k.u64_);
+        if !has_alias(in l, name) {
+            set_alias(inout l, name, name);
+            set_local(inout l, name, word);
+            let unit = l.ctx.types.named0(l.ctx.world.k.unit);
+            bind_slot(inout l, name, row.record, body.s0, body.s0, unit);
+        }
+        l.ast.pms.push(Pm {
+            name,
+            pass: TyPass::In,
+            proj_start: 0,
+            proj_count: 0,
+            ty: word,
+            s0: body.s0,
+            s1: body.s0,
+        });
+        l.ast.add_cap(row.label -% 1, l.ctx.world.k.region);
+        count = inc(count);
+    }
+    count
+}
+
+fn borrow_region_records(inout l: L, f: FnR, closure: bool) {
     for i in 0..f.cap_count {
+        let effect = l.ast.cap(f.cap_start +% i *% CAPABILITY_WORDS +% CAPABILITY_EFFECT_OFFSET);
+        if effect != l.ctx.world.k.region {
+            continue;
+        }
         let label = record_label(in l, f, i);
-        let param = l.ast.param(f.param_start +% f.param_count -% f.cap_count +% i);
+        let first = if closure {
+            f.param_start
+        } else {
+            f.param_start +% f.param_count -% f.cap_count
+        };
+        let param = l.ast.param(first +% i);
         let record = read(inout l, param.name, 0, TyPass::In, 0, 0, param.s0, param.s0);
         l.word_regions
             .push(WordRegion { label, identity: param.name +% 1, loops: 0, boxes: 0, record });
@@ -9984,8 +10066,11 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         l.cap_labels.push(label);
     }
     let entry_block = new_block(inout l);
-    if l.native_word_regions && carries_regions_only(in l, func) {
-        borrow_region_records(inout l, func);
+    if l.native_word_regions && func.cap_count != 0 {
+        let closure = l.ctx.names.has_prefix(func.name, in CLOSURE_PREFIX.as_bytes());
+        if closure || carries_regions_only(in l, func) {
+            borrow_region_records(inout l, func, closure);
+        }
     }
     l.tail = Tail { name: NONE32, header: 0 };
     if !l.keep_self_calls && loops_on_self(in l, func.name) {
