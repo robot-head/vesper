@@ -1,0 +1,192 @@
+// This component leaves an own and a host lend outstanding on both
+// paths. The nonzero scenario loops until Wasmtime traps it.
+use @vesper/nexus::{
+    CAPABILITY_DENIED,
+    CAP_CREATE,
+    CAP_LEND,
+    OUT_OF_FUEL,
+    PREEMPTED,
+    TENANT_BUSY,
+    wasm_host_with_grants,
+    wasm_register_component,
+};
+use @vesper/nexus-wasmtime::pulse::{
+    PulseWorkerShard,
+    TenantInvocation,
+    close_worker,
+    pulse_admit,
+    pulse_cancel,
+    pulse_dispatch,
+    pulse_ready,
+    pulse_register,
+    pulse_result,
+    pulse_tick,
+    pulse_worker_with_grants,
+};
+use @vesper/nexus::stream::PluginError;
+use @vesper/wasmtime::wat_to_wasm;
+
+const GUEST: Str = "(component (import \"vesper:nexus/host@0.1.0\" (instance $host (export \"blob\" (type $blob (sub resource))) (export \"[constructor]blob\" (func (param \"tag\" u32) (result (own $blob)))) (export \"[method]blob.lend\" (func (param \"self\" (borrow $blob)) (result u64))))) (alias export $host \"blob\" (type $blob)) (core func $ctor (canon lower (func $host \"[constructor]blob\"))) (core func $lend (canon lower (func $host \"[method]blob.lend\"))) (core module $m (import \"h\" \"ctor\" (func $ctor (param i32) (result i32))) (import \"h\" \"lend\" (func $lend (param i32) (result i64))) (func (export \"run\") (param i32 i64) (result i64) (drop (call $lend (call $ctor (local.get 0)))) (if (local.get 0) (then (loop $l (br $l)))) (local.get 1))) (core instance $hi (export \"ctor\" (func $ctor)) (export \"lend\" (func $lend))) (core instance $i (instantiate $m (with \"h\" (instance $hi)))) (func (export \"run\") (param \"scenario\" u32) (param \"arg\" u64) (result s64) (canon lift (core func $i \"run\"))))";
+// Only the imported type requests raw access. No code calls it.
+const UNUSED: Str = "(component (import \"vesper:nexus/host@0.1.0\" (instance $host (export \"blob\" (type $blob (sub resource))) (export \"[method]blob.raw\" (func (param \"self\" (borrow $blob)) (result u64))) (export \"[constructor]blob\" (func (param \"tag\" u32) (result (own $blob)))) (export \"[method]blob.lend\" (func (param \"self\" (borrow $blob)) (result u64))))) (alias export $host \"blob\" (type $blob)) (core func $ctor (canon lower (func $host \"[constructor]blob\"))) (core func $lend (canon lower (func $host \"[method]blob.lend\"))) (core module $m (import \"h\" \"ctor\" (func $ctor (param i32) (result i32))) (import \"h\" \"lend\" (func $lend (param i32) (result i64))) (func (export \"run\") (param i32 i64) (result i64) (drop (call $lend (call $ctor (local.get 0)))) (if (local.get 0) (then (loop $l (br $l)))) (local.get 1))) (core instance $hi (export \"ctor\" (func $ctor)) (export \"lend\" (func $lend))) (core instance $i (instantiate $m (with \"h\" (instance $hi)))) (func (export \"run\") (param \"scenario\" u32) (param \"arg\" u64) (result s64) (canon lift (core func $i \"run\"))))";
+const GRANTS: u64 = CAP_CREATE | CAP_LEND;
+const CAPACITY: u64 = 2;
+const TICKS: u64 = 1;
+const SPINNER: u64 = 18;
+const SIBLING: u64 = 27;
+const BUDGET: u64 = 300;
+const NO_DEADLINE: u64 = 18446744073709551615;
+const LIMIT: u64 = 1000;
+const RESULT: u64 = 71;
+
+fn invocation(component: u64, tenant: u64, scenario: u32) -> TenantInvocation {
+    TenantInvocation {
+        component,
+        tenant,
+        fuel: BUDGET,
+        // Only an epoch can preempt before the hard fuel trap.
+        quantum: BUDGET +% 1,
+        deadline: NO_DEADLINE,
+        scenario,
+        arg: RESULT,
+    }
+}
+
+fn denied(inout worker: PulseWorkerShard, in bytes: Slice[u8]) -> bool
+    eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    handle Fail[u64] in {
+        let _ = pulse_register(inout worker, in bytes);
+        false
+    } with {
+        return ok => ok,
+        raise(status, _) => status == CAPABILITY_DENIED,
+    }
+}
+
+fn imports(inout worker: PulseWorkerShard) -> bool
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let Result::Ok(extra) = wat_to_wasm(in UNUSED.as_bytes()) else {
+        return false;
+    };
+    let Result::Ok(allowed) = wat_to_wasm(in GUEST.as_bytes()) else {
+        return false;
+    };
+    let mut port = wasm_host_with_grants(in allowed.as_slice(), CAPACITY, GRANTS);
+    let later = handle Fail[u64] in {
+        let _ = wasm_register_component(inout port, in extra.as_slice());
+        false
+    } with {
+        return ok => ok,
+        raise(status, _) => status == CAPABILITY_DENIED,
+    };
+    let missing = handle Fail[u64] in {
+        let _ = wasm_host_with_grants(in allowed.as_slice(), CAPACITY, CAP_CREATE);
+        false
+    } with {
+        return ok => ok,
+        raise(status, _) => status == CAPABILITY_DENIED,
+    };
+    later
+        && missing
+        && denied(inout worker, in extra.as_slice())
+        && denied(inout worker, in UNUSED.as_bytes())
+}
+
+fn exercise(inout worker: PulseWorkerShard) -> bool
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if !imports(inout worker) {
+        return false;
+    }
+    let component = pulse_register(inout worker, in GUEST.as_bytes());
+    if component != 0 {
+        return false;
+    }
+    let spins = invocation(component, SPINNER, 1);
+    let finite = invocation(component, SIBLING, 0);
+    let duplicate = [spins, spins];
+    let rejected = handle Fail[u64] in {
+        let _ = pulse_admit(inout worker, in duplicate[0..duplicate.len()]);
+        false
+    } with {
+        return ok => ok,
+        raise(status, _) => status == TENANT_BUSY,
+    };
+    if !rejected || pulse_ready(in worker) != 0 {
+        return false;
+    }
+    let calls = [finite, spins];
+    let accepted = pulse_admit(inout worker, in calls[0..calls.len()]);
+    pulse_tick(in worker);
+    let first = pulse_dispatch(inout worker);
+    if first.event.status != PREEMPTED
+        || first.event.tenant != SIBLING
+        || first.destroyed.is_some()
+        || pulse_ready(in worker) != accepted
+    {
+        return false;
+    }
+    let mut finished = false;
+    let mut trapped = false;
+    let mut polls: u64 = 0;
+    while pulse_ready(in worker) != 0 {
+        let step = pulse_dispatch(inout worker);
+        polls = polls +% 1;
+        if polls > LIMIT {
+            return false;
+        }
+        if let Option::Some(state) = step.destroyed {
+            if state.resources != 1 || state.lends != 1 || state.tenant != step.event.tenant {
+                return false;
+            }
+            match pulse_result(in step) {
+                Result::Ok(Option::Some(value)) => {
+                    finished = state.tenant == SIBLING && value == RESULT && !state.poisoned;
+                },
+                Result::Err(PluginError::FuelExhausted) => {
+                    trapped = state.tenant == SPINNER
+                        && state.poisoned
+                        && state.remaining == 0
+                        && step.event.status == OUT_OF_FUEL;
+                },
+                _ => return false,
+            };
+        } else if step.event.status != PREEMPTED {
+            return false;
+        }
+    }
+    if !finished || !trapped {
+        return false;
+    }
+    // Force both stores to be recreated, then cancel with a stack parked.
+    let _ = pulse_admit(inout worker, in calls[0..calls.len()]);
+    pulse_tick(in worker);
+    let parked = pulse_dispatch(inout worker);
+    let stopped = pulse_cancel(inout worker);
+    if parked.destroyed.is_some() || stopped != accepted || pulse_ready(in worker) != 0 {
+        return false;
+    }
+    let _ = pulse_admit(inout worker, in calls[0..calls.len()]);
+    // Closing also has to cancel a live batch and release both stores.
+    true
+}
+
+pub fn worker_checks() -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let opened: Result[PulseWorkerShard, u64] = handle Fail[u64] in {
+        pulse_worker_with_grants(CAPACITY, TICKS, GRANTS)
+    } with {
+        return worker => Result::Ok(worker),
+        raise(status, _) => Result::Err(status),
+    };
+    let mut worker = match opened {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    let checked = handle Fail[u64] in {
+        exercise(inout worker)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    close_worker(sink worker);
+    checked
+}

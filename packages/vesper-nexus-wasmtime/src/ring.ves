@@ -9,6 +9,7 @@ use @vesper/nexus::{
     APPLY_TENANT_FLAGS,
     BOUNDS,
     CONFIG,
+    CheckedFilter,
     FILTER_CONTRACT,
     FILTER_EXPORT,
     FilterMetrics,
@@ -18,13 +19,17 @@ use @vesper/nexus::{
     LINK_ERROR,
     MAX_JOBS,
     PAGE_BYTES,
+    PRIVATE_MEMORY,
+    PRIVATE_PAGES,
     PluginGrant,
+    RING_MEMORY,
+    RING_MODULE,
     RESOURCE,
     RingLease,
     TENANT_BUSY,
     UNKNOWN_TENANT,
     WasmRun,
-    wasm_filter_check,
+    wasm_filter_layout,
     wasm_filter_ring,
     wasm_lease_slot,
     wasm_release_slot,
@@ -41,6 +46,7 @@ use @vesper/nexus::{
 use @vesper/wasmtime::{
     EngineSettings,
     StoreLimits,
+    byte_at,
     call_function,
     compile_module,
     define_extern,
@@ -49,30 +55,39 @@ use @vesper/wasmtime::{
     function_of,
     i32_of,
     instantiate_module,
+    memory_address,
     new_engine,
     new_memory,
     new_store,
     new_values,
-    read_memory,
     release,
     set_fuel,
     set_i32,
     wasm_engine_delete,
+    wasmtime_error_delete,
     wasmtime_linker_delete,
     wasmtime_linker_new,
     wasmtime_module_delete,
     wasmtime_store_context,
     wasmtime_store_delete,
+    word_at,
     write_memory,
 };
 use self::kind_status;
 
-const IMPORT_MODULE: Str = "nexus";
-const IMPORT_MEMORY: Str = "ring";
 // Wasmtime's own default for a guest's stack.
 const FILTER_STACK_BYTES: u64 = 524288;
 // A negative limit leaves Wasmtime's default in place.
 const UNLIMITED: i64 = -1;
+const HOST_PAGE_BYTES: u64 = 4096;
+const WORD_BYTES: u64 = 8;
+
+// The store owns these pages. new_memory fixes the minimum and maximum
+// to the same size, so growth cannot invalidate the base between calls.
+struct DmaSlab {
+    base: u64,
+    bytes: u64,
+}
 
 copy struct RingFilter {
     tenant: u64,
@@ -89,6 +104,7 @@ struct Image {
     context: u64,
     linker: u64,
     memory: u64,
+    slab: DmaSlab,
     book: FilterRing,
     filters: ChunkSeq[RingFilter],
 }
@@ -161,10 +177,16 @@ fn open_image(engine: u64, sink book: FilterRing) -> Image
         Result::Ok(item) => item,
         Result::Err(_) => 0,
     };
-    let defined = if memory == 0 {
+    let bytes = wasm_ring_image_size(in book);
+    let base = if memory == 0 {
+        0
+    } else {
+        memory_address(context, memory, 0, bytes).unwrap_or(0)
+    };
+    let defined = if base == 0 || base % HOST_PAGE_BYTES != 0 {
         false
     } else {
-        match define_extern(linker, context, IMPORT_MODULE, IMPORT_MEMORY, memory) {
+        match define_extern(linker, context, RING_MODULE, RING_MEMORY, memory) {
             Option::Some(_) => false,
             Option::None => true,
         }
@@ -177,7 +199,8 @@ fn open_image(engine: u64, sink book: FilterRing) -> Image
         }
         return Fail::raise(CONFIG);
     }
-    Image { store, context, linker, memory, book, filters: ChunkSeq::new[RingFilter]() }
+    let slab = DmaSlab { base, bytes };
+    Image { store, context, linker, memory, slab, book, filters: ChunkSeq::new[RingFilter]() }
 }
 
 fn close_image(inout image.{filters, linker, memory, store}: Image)
@@ -199,7 +222,11 @@ fn no_metrics() -> FilterMetrics {
 // spends, and answers its filter.
 fn link_filter(in image: Image, module: u64, tenant: u64, budget: u64) -> Result[RingFilter, u64]
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let _ = set_fuel(image.context, budget);
+    let error = set_fuel(image.context, budget);
+    if error != 0 {
+        wasmtime_error_delete(error);
+        return Result::Err(CONFIG);
+    }
     let instance = match instantiate_module(image.linker, image.context, module) {
         Result::Ok(found) => found,
         Result::Err(failure) => return Result::Err(kind_status(in failure.trap, LINK_ERROR)),
@@ -215,13 +242,24 @@ fn link_filter(in image: Image, module: u64, tenant: u64, budget: u64) -> Result
     }
 }
 
-// The binary of a filter the ring accepts, or the status that refuses it.
-fn checked(in bytes: Slice[u8], image_size: u64) -> Result[ChunkSeq[u8], u64] {
+// Only a tenant-private store can provide the two-memory profile. The
+// linker retains the definition after we release the C extern wrapper.
+fn define_scratch(in image: Image) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let memory = match new_memory(image.context, PRIVATE_PAGES) {
+        Result::Ok(item) => item,
+        Result::Err(_) => return false,
+    };
+    let error = define_extern(image.linker, image.context, RING_MODULE, PRIVATE_MEMORY, memory);
+    release(memory);
+    error.is_none()
+}
+
+fn checked(in bytes: Slice[u8], image_size: u64) -> Result[CheckedFilter, u64] {
     handle Fail[u64] in {
-        Result::Ok[ChunkSeq[u8], u64](wasm_filter_check(in bytes, image_size))
+        wasm_filter_layout(in bytes, image_size)
     } with {
-        return v => v,
-        raise(status, _) => Result::Err[ChunkSeq[u8], u64](status),
+        return filter => Result::Ok(filter),
+        raise(status, _) => Result::Err(status),
     }
 }
 
@@ -230,15 +268,19 @@ fn checked(in bytes: Slice[u8], image_size: u64) -> Result[ChunkSeq[u8], u64] {
 fn add_filter(
     engine: u64,
     inout image: Image,
+    private: bool,
     tenant: u64,
     in bytes: Slice[u8],
     budget: u64,
 ) -> u64 eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let binary = match checked(in bytes, wasm_ring_image_size(in image.book)) {
+    let filter = match checked(in bytes, wasm_ring_image_size(in image.book)) {
         Result::Ok(found) => found,
         Result::Err(status) => return status,
     };
-    let module = match compile_module(engine, in binary.as_slice()) {
+    if filter.secondary && (!private || !define_scratch(in image)) {
+        return LINK_ERROR;
+    }
+    let module = match compile_module(engine, in filter.binary.as_slice()) {
         Result::Ok(found) => found,
         Result::Err(_) => return INVALID,
     };
@@ -279,23 +321,25 @@ fn write_slot(in image: Image, tenant: u64, lease: RingLease, in bytes: Slice[u8
 }
 
 fn read_slot(in image: Image, tenant: u64, lease: RingLease, grant: bool, inout bytes: Slice[u8])
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    eff [Fail[u64], Ffi[WasmtimeMemory]] {
     let at = slot_offset(in image, tenant, lease, grant, bytes.len());
-    let found = match read_memory(image.context, image.memory, at, bytes.len()) {
-        Option::Some(copied) => copied,
-        Option::None => return Fail::raise(BOUNDS),
-    };
-    for i in 0..bytes.len() {
-        bytes.try_set(i, found.try_get(i).unwrap_or(0));
+    let base = range_start(in image.slab, at, bytes.len());
+    let mut i: u64 = 0;
+    while bytes.len() -% i >= WORD_BYTES {
+        bytes.try_write_u64_le(i, word_at(base +% i));
+        i = i +% WORD_BYTES;
+    }
+    while i < bytes.len() {
+        bytes.try_set(i, byte_at(base +% i));
+        i = i +% 1;
     }
 }
 
-fn zeros(count: u64) -> ChunkSeq[u8] {
-    let mut bytes = ChunkSeq::with_capacity[u8](count);
-    for i in 0..count {
-        bytes.push(0);
+fn range_start(in slab: DmaSlab, at: u64, bytes: u64) -> u64 eff [Fail[u64]] {
+    if at > slab.bytes || bytes > slab.bytes -% at {
+        return Fail::raise(BOUNDS);
     }
-    bytes
+    slab.base +% at
 }
 
 fn publish_slot(
@@ -307,7 +351,8 @@ fn publish_slot(
     flags: u32,
     timestamp: u64,
 ) -> PluginGrant eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let mut bytes = zeros(GRANT_BYTES);
+    // Fixed arrays require a literal length. GRANT_BYTES bounds the encoded view.
+    let mut bytes = [0u8; 24];
     let grant = wasm_ring_encode_grant(
         in image.book,
         tenant,
@@ -316,13 +361,13 @@ fn publish_slot(
         schema,
         flags,
         timestamp,
-        inout bytes.as_slice_mut(),
+        inout bytes[0..GRANT_BYTES],
     );
     if !write_memory(
         image.context,
         image.memory,
         lease.payload -% GRANT_BYTES,
-        in bytes.as_slice(),
+        in bytes[0..GRANT_BYTES],
     ) {
         return Fail::raise(BOUNDS);
     }
@@ -332,12 +377,10 @@ fn publish_slot(
 // Only the lease locates the grant. A filter may have overwritten any field
 // of it, its offset and length included, since publication.
 fn grant_of(in image: Image, tenant: u64, lease: RingLease) -> PluginGrant
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    wasm_ring_verify(in image.book, tenant, lease);
-    match read_memory(image.context, image.memory, lease.payload -% GRANT_BYTES, GRANT_BYTES) {
-        Option::Some(bytes) => wasm_ring_decode_grant(in bytes.as_slice()),
-        Option::None => Fail::raise(BOUNDS),
-    }
+    eff [Fail[u64], Ffi[WasmtimeMemory]] {
+    let mut bytes = [0u8; 24];
+    read_slot(in image, tenant, lease, true, inout bytes[0..GRANT_BYTES]);
+    wasm_ring_decode_grant(in bytes[0..GRANT_BYTES])
 }
 
 // One filter call over `length` published bytes, and what it cost.
@@ -349,7 +392,11 @@ fn call_filter(
     at: u64,
     length: u64,
 ) -> WasmRun eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    let _ = set_fuel(context, filter.budget);
+    let error = set_fuel(context, filter.budget);
+    if error != 0 {
+        wasmtime_error_delete(error);
+        return WasmRun { status: CONFIG, value: 0, consumed: 0 };
+    }
     set_i32(args, wrapping_u32(at));
     let failed = call_function(context, function_of(filter.export), args, 1, results, 1);
     let left = fuel_left(context);
@@ -451,7 +498,7 @@ pub fn nexus_ring_add(
     if h.image.filters.len() >= MAX_JOBS {
         return Fail::raise(CONFIG);
     }
-    let status = add_filter(h.engine, inout h.image, tenant, in bytes, budget);
+    let status = add_filter(h.engine, inout h.image, false, tenant, in bytes, budget);
     if status != 0 {
         return Fail::raise(status);
     }
@@ -482,7 +529,7 @@ pub fn nexus_ring_read(
     lease: RingLease,
     grant: bool,
     inout bytes: Slice[u8],
-) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+) eff [Fail[u64], Ffi[WasmtimeMemory]] {
     read_slot(in h.image, tenant, lease, grant, inout bytes);
 }
 
@@ -499,7 +546,7 @@ pub fn nexus_ring_publish(
 }
 
 pub fn nexus_ring_grant(in h: NexusRing, tenant: u64, lease: RingLease) -> PluginGrant
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    eff [Fail[u64], Ffi[WasmtimeMemory]] {
     grant_of(in h.image, tenant, lease)
 }
 
@@ -585,7 +632,7 @@ pub fn nexus_tenant_add(
         return Fail::raise(CONFIG);
     }
     let mut image = open_image(h.engine, sink book);
-    let status = add_filter(h.engine, inout image, tenant, in bytes, budget);
+    let status = add_filter(h.engine, inout image, true, tenant, in bytes, budget);
     if status != 0 {
         close_image(inout image);
         return Fail::raise(status);
@@ -645,7 +692,7 @@ pub fn nexus_tenant_read(
     lease: RingLease,
     grant: bool,
     inout bytes: Slice[u8],
-) eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+) eff [Fail[u64], Ffi[WasmtimeMemory]] {
     match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
         Option::Some(entry) => read_slot(in entry.image, tenant, lease, grant, inout bytes),
         Option::None => Fail::raise(UNKNOWN_TENANT),
@@ -653,7 +700,7 @@ pub fn nexus_tenant_read(
 }
 
 pub fn nexus_tenant_grant(in h: NexusTenantRings, tenant: u64, lease: RingLease) -> PluginGrant
-    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    eff [Fail[u64], Ffi[WasmtimeMemory]] {
     match h.images.try_get(tenant_index(in h.images.as_slice(), tenant)) {
         Option::Some(entry) => grant_of(in entry.image, tenant, lease),
         Option::None => Fail::raise(UNKNOWN_TENANT),
