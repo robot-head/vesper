@@ -72,6 +72,7 @@ use @vesper/check-lower-input::{
     lean_lower_input_words_of,
     lean_lower_input_words_pact,
     loop_measure_words,
+    lower_package_contracts,
     optimizer_types,
     optimizer_types_lowered,
     optimizer_types_pact,
@@ -576,6 +577,13 @@ const DROP_REFUSED: Str = "ForeignDrop: ";
 fn refused_buffer(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
     text.clear();
     text.extend(in BUFFER_MISUSE.as_bytes());
+    text.extend(in why);
+    PASS_FAILED
+}
+
+// `refused_buffer` for a failure whose text stands as it is.
+fn failed_with(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
+    text.clear();
     text.extend(in why);
     PASS_FAILED
 }
@@ -4192,10 +4200,18 @@ fn check_libraries(
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_VSYS_TEXT_NOT_UTF8),
     };
-    // The lowering's probe, first-pass copy and state are garbage once it
-    // answers: the module is copied above them and back down, as the Bridge
-    // probe does for its own.
+    // The contract proof's copy and the lowering's probe, first-pass copy and
+    // state are garbage once the lowering answers: the module is copied above
+    // them and back down, as the Bridge probe does for its own.
     let base = stage2_heap_mark();
+    // The Bridge types no source contract, so they are proved and erased
+    // first. An unproven one fails here: the Stage 2 front, which answers a
+    // declined package, never sees an imported obligation.
+    let mut copy = copy;
+    let mut unproven = ChunkSeq::new[u8]();
+    if !lower_package_contracts(inout copy, inout unproven) {
+        return failed_with(inout s.text, in unproven.as_slice());
+    }
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
         BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
@@ -4301,6 +4317,10 @@ fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: A
     let mut copy = ast_clone_in_heap(in module);
     if let Option::Some(rewritten) = option_try_module(in source, in copy) {
         copy = rewritten;
+    }
+    let mut unproven = ChunkSeq::new[u8]();
+    if !lower_package_contracts(inout copy, inout unproven) {
+        return failed_with(inout s.text, in unproven.as_slice());
     }
     let lowered = match bridge_lower(in texts, in source, sink copy) {
         BridgeLowered::BridgeModule(a) => a,
