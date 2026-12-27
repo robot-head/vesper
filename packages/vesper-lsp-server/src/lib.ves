@@ -103,8 +103,10 @@ use @vesper/vsys::module_parse::reads_as_sys_module;
 use self::mirrors::{book_next, mirror_forget, mirror_pack, mirror_ready, mirror_set};
 use self::package_check::{
     PackageChecks,
+    PackageNotes,
     advance,
     package_checks,
+    package_notes,
     route_change,
     route_close,
     stop,
@@ -296,8 +298,8 @@ struct Server {
     // Standalone diagnostics stay authoritative unless the live provider
     // proves the exact open integration suite clean in its package.
     pending_publish: ChunkSeq[u8],
-    // The checks of the packages that hold open documents (package_check.ves).
-    packages: PackageChecks,
+    // Notifications for the live loop's package checks (package_check.ves).
+    packages: PackageNotes,
     // The proof ledger's records, which `vesper.proofAudit` commands added
     // (the session's `record`s back to back), and how many there are.
     proof_ledger: ChunkSeq[u8],
@@ -1673,7 +1675,7 @@ fn serve_stream(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
-        packages: package_checks(),
+        packages: package_notes(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -1723,15 +1725,8 @@ copy enum Fill {
 
 // Wait for more client bytes, at most until the engine's next timer.
 fn fill(
-    inout s.{
-        client.native,
-        client.ticked,
-        error,
-        client.chunk,
-        client.input,
-        client.ticks,
-        packages
-    }: Server,
+    inout s.{client.native, client.ticked, error, client.chunk, client.input, client.ticks}: Server,
+    in checks: PackageChecks,
     inout pending: ChunkSeq[u8],
 ) -> Fill eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
     if s.client.ticks && !s.client.ticked {
@@ -1742,7 +1737,7 @@ fn fill(
     let deadline = if s.client.ticks {
         0
     } else if s.client.native {
-        wait_millis(in s.packages)
+        wait_millis(in checks)
     } else {
         lsp_engine_deadline()
     };
@@ -1830,7 +1825,7 @@ fn serve_live_with_views(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
-        packages: package_checks(),
+        packages: package_notes(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -1841,6 +1836,7 @@ fn serve_live_with_views(
         client,
     };
     s.packages.enabled = client.checks_packages;
+    let mut checks = package_checks();
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
     let mut start: u64 = 0;
     let mut ended = false;
@@ -1848,9 +1844,9 @@ fn serve_live_with_views(
     let mut ok = true;
     loop {
         if s.packages.enabled {
-            s.packages.flags = s.publication;
+            checks.flags = s.publication;
             let mut outbox = ChunkSeq::new[u8]();
-            advance(inout s.packages, in s.snapshots, inout outbox);
+            advance(inout checks, in s.snapshots, inout outbox);
             match send_outbox(inout s, limits, in outbox.as_slice()) {
                 Next::NextGo => {}
                 _ => {
@@ -1874,7 +1870,7 @@ fn serve_live_with_views(
             },
         };
         if partial && !ended {
-            match fill(inout s, inout pending) {
+            match fill(inout s, in checks, inout pending) {
                 Fill::FillMore => {}
                 Fill::FillEnd => ended = true,
                 Fill::FillTick => match tick(inout s) {
@@ -1940,7 +1936,7 @@ fn serve_live_with_views(
             next = finish_benchmark(inout s, limits);
         }
         if !s.packages.noted_uri.is_empty() || !s.packages.closed_uri.is_empty() {
-            let routed = route_packages(inout s, limits);
+            let routed = route_packages(inout s, inout checks, limits);
             match routed {
                 Next::NextGo => {}
                 _ => next = routed,
@@ -1998,7 +1994,7 @@ fn serve_live_with_views(
             start = 0;
         }
     }
-    stop(inout s.packages);
+    stop(sink checks);
     let _flushed = flush(inout s);
     error.extend(in s.error[0..s.error.len()]);
     ok
@@ -2007,28 +2003,22 @@ fn serve_live_with_views(
 // The notification the frame noted, for the package checks. A document a
 // package holds is published by them; any other keeps the one-file answer.
 fn route_packages(
-    inout s.{
-        error,
-        r#out,
-        pending_publish,
-        snapshots,
-        packages.closed_uri,
-        packages.declined,
-        packages.due,
-        packages.noted_params,
-        packages.noted_uri,
-        packages.queue,
-        packages.reported,
-        packages.running,
-        packages.running_input,
-        packages.running_root,
-        packages.shown,
-        packages.unparsed
-    }: Server,
+    inout s.{error, r#out, pending_publish, snapshots, packages}: Server,
+    inout checks.{
+        declined,
+        due,
+        queue,
+        reported,
+        running,
+        running_input,
+        running_root,
+        shown,
+        unparsed
+    }: PackageChecks,
     limits: Plimits,
 ) -> Next eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut outbox = ChunkSeq::new[u8]();
-    route_close(inout s.packages, in s.snapshots, inout outbox);
+    route_close(inout checks, inout s.packages, in s.snapshots, inout outbox);
     let waits = !s.pending_publish.is_empty();
     if waits {
         s.packages.noted_params.clear();
@@ -2036,7 +2026,14 @@ fn route_packages(
     }
     let parse_failed = ends_with(in s.packages.noted_params.as_slice(), in PARSE_PARAMS_END);
     let passed = ends_with(in s.packages.noted_params.as_slice(), in CHECKED_PARAMS_END);
-    let held = route_change(inout s.packages, in s.snapshots, parse_failed, passed, inout outbox);
+    let held = route_change(
+        inout checks,
+        in s.packages,
+        in s.snapshots,
+        parse_failed,
+        passed,
+        inout outbox,
+    );
     if held {
         s.pending_publish.clear();
     } else if !waits && !s.packages.noted_params.is_empty() {
