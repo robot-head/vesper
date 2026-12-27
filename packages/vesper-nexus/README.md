@@ -193,7 +193,7 @@ Each source token consumes at least one byte. Tables for packages, scopes, alias
 
 Guest and host text grow in managed byte sequences as declarations are emitted. The generator checks combined fragment lengths against the native ABI slice size before appending. Both complete texts must fit in memory. The type traversal budget bounds repeated expansion of shared aliases independently of the size of the generated file. An ambiguous world diagnostic lists every qualified world name in source order.
 
-Resource validation follows the entire alias chain. Binding generation follows the public generator's 64-link resource alias limit, counting both `use` and `type` aliases. A longer chain can produce an additional resource handle and destructor for an intermediate alias. [The resource alias issue](https://github.com/robot-head/vesper/issues/8774) tracks this behavior.
+Resource validation and binding generation follow the entire alias chain. A name reached through `use` or `type` aliases, however long the chain, refers to the declared resource, so each declaration has one handle type and one destructor.
 
 The reader reports distinct statuses for limits, parse errors, world selection, unsupported constructs and name collisions. 
 
