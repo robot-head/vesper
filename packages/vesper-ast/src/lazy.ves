@@ -112,6 +112,7 @@ use self::{
     variant_at,
 };
 use self::generators::{EX_LOOP, EX_MATCH, PAT_BIND, PAT_TUPLE, PAT_WILD};
+use self::lazy_append::{JOIN_FIELDS, concatenates};
 use self::lazy_demand::{SpineGuard, demands_match, parameter_index};
 pub use self::lazy_demand::first_force;
 use self::lower::{
@@ -148,7 +149,7 @@ const REPLACE_NAME: Str = "replace";
 // `LazyEnum.mode`, as `lower.ves` numbers declaration modes.
 pub const MODE_COPY: u8 = 0;
 pub const MODE_AFFINE: u8 = 1;
-const BOX_NAME: Str = "Box";
+pub const BOX_NAME: Str = "Box";
 const BOX_NEW: Str = "Box::new";
 const LINK_NAME: Str = "$lazy_link";
 const VALUE_NAME: Str = "$lazy_value";
@@ -157,6 +158,8 @@ const PAYLOAD_PREFIX: Str = "$lazy_field";
 const PENDING_NAME: Str = "$lazy_pending";
 const CHILD_NAME: Str = "$lazy_child";
 const REST_NAME: Str = "$lazy_rest";
+const SPLIT_LEFT: Str = "$lazy_split_left";
+const SPLIT_RIGHT: Str = "$lazy_split_right";
 // A lazy variant with no `!` child to force first.
 pub const NO_SPINE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const BODY_SEPARATOR: Str = "$";
@@ -232,6 +235,8 @@ pub copy struct LazyRow {
     spine: u64,
     // A scalar test selecting a conditional first force.
     condition: Option[SpineGuard],
+    // The body implements the two equations of lazy concatenation.
+    split: bool,
 }
 
 // The body function's name for the lazy variant `owner::variant`.
@@ -401,7 +406,7 @@ pub fn expand(inout l: L) {
 // marker. A branch that does not rebuild a tail drops the empty cell.
 // Making the swap explicit here lets the allocation checker see that forcing
 // a chain of appends needs no heap, even through a generic function.
-fn tail_field(in l: L, owner: u32, variants: u32, box_ty: u32, body: ExprNode) -> u64 {
+pub fn tail_field(in l: L, owner: u32, variants: u32, box_ty: u32, body: ExprNode) -> u64 {
     if body.kind != EX_CALL {
         return NO_SPINE;
     }
@@ -505,7 +510,7 @@ fn discard_cell(inout l: L, link: u32, release: u32, start: u64, original: u32) 
     mk(inout l, EX_BLOCK, start, w(branch.end), stmts, original, none())
 }
 
-fn reuse_tail(inout l: L, row: LazyRow, variants: u32, id: u32) -> bool {
+fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> bool {
     let f = fn_at(in l, id);
     let node = result_expr(in l, f.body);
     if node.kind != EX_MATCH || row.spine >= list_len(in l.ast, f.params) {
@@ -542,6 +547,9 @@ fn reuse_tail(inout l: L, row: LazyRow, variants: u32, id: u32) -> bool {
     }
     if !refill {
         return false;
+    }
+    if concatenates(in l, row, variants, f, node) {
+        let _ = l.lazy_rows.try_set(index, LazyRow { split: true, ..row });
     }
     let mut at = spans(w(node.start));
     let link = l.ast.names.intern(in LINK_NAME).id();
@@ -599,7 +607,7 @@ fn reuse_tails(inout l: L, owner: u32) -> bool {
             let name = body_name(inout l, row.owner, row.variant);
             for j in 0..l.ast.fns.len() {
                 if fn_at(in l, n32(j)).name == name {
-                    used = reuse_tail(inout l, row, variants, n32(j)) || used;
+                    used = reuse_tail(inout l, i, row, variants, n32(j)) || used;
                     break;
                 }
             }
@@ -773,6 +781,7 @@ fn marker_pattern(inout l: L, owner: u32, boxed: bool, inout at.{start, end}: Sp
         delayed: false,
         spine: NO_SPINE,
         condition: Option::None,
+        split: false,
     };
     unreachable_pattern(inout l, forcing, boxed, inout at)
 }
@@ -1218,6 +1227,75 @@ fn guard_test(inout l: L, params: u32, id: u32, inout at.{start, end}: Spans) ->
     mk(inout l, node.kind, at.start, take(inout at), node.a, left, right)
 }
 
+// Two arguments in declaration order, even when the second is marked.
+fn join_cell(inout l: L, row: LazyRow, left: u32, right: u32, inout at.{start, end}: Spans) -> u32 {
+    let a = read(inout l, left, inout at);
+    let b = read(inout l, right, inout at);
+    if row.spine == 0 {
+        drive_call(inout l, row.path, a, b, inout at)
+    } else {
+        drive_call(inout l, row.path, b, a, inout at)
+    }
+}
+
+// Split a left-associated concatenation along the way down. At this
+// point link holds the older pending frames. For Join(Join(a,b),c),
+// use that same cell for Join(b,c), restoring the pending chain:
+//
+//     match child {
+//         Join(a,b) => {
+//             let older = turn(inout link, Join(b,c));
+//             drive(Join(a,link), older)
+//         },
+//         rest => drive(rest, Join(link,c))
+//     }
+//
+// Each rotation removes one left edge. Returning a head therefore
+// leaves the rest of that spine on the right, outside the next walk.
+fn split_link(
+    inout l: L,
+    drive: u32,
+    row: LazyRow,
+    turn: u32,
+    link: u32,
+    detached: u32,
+    built: u32,
+    inout at.{start, end}: Spans,
+) -> u32 {
+    let left = l.ast.names.intern(in SPLIT_LEFT).id();
+    let right = l.ast.names.intern(in SPLIT_RIGHT).id();
+    let rest = l.ast.names.intern(in REST_NAME).id();
+    let other = payload_name(inout l, 1 -% row.spine);
+    let fields = mark(in l);
+    for i in 0..JOIN_FIELDS {
+        let field = decimal_name(inout l, i);
+        let name = if i == row.spine { left } else { right };
+        let binding = bind(inout l, name, inout at);
+        push(inout l, field);
+        push(inout l, binding);
+    }
+    let parts = list_from(inout l, fields);
+    let pair = mkp(inout l, PAT_CONSTRUCTOR, at.start, take(inout at), row.path, parts, 0);
+    let stmts = mark(in l);
+    let tail = join_cell(inout l, row, right, other, inout at);
+    let older = turn_cell(inout l, turn, link, tail, inout at);
+    local_binding(inout l, rest, older, false, inout at);
+    let statements = list_from(inout l, stmts);
+    let joined = join_cell(inout l, row, left, link, inout at);
+    let pending = read(inout l, rest, inout at);
+    let next = drive_call(inout l, drive, joined, pending, inout at);
+    let rotate = mk(inout l, EX_BLOCK, at.start, take(inout at), statements, next, none());
+    let leaf = bind(inout l, rest, inout at);
+    let value = read(inout l, rest, inout at);
+    let descend = drive_call(inout l, drive, value, built, inout at);
+    let arms = mark(in l);
+    push(inout l, pair);
+    push(inout l, rotate);
+    push(inout l, leaf);
+    push(inout l, descend);
+    matching(inout l, detached, arms, none(), inout at)
+}
+
 // Descending stores the pending chain in the spine box. Resuming
 // restores that box with the forced child and passes it to the body.
 fn spine_arm(
@@ -1264,6 +1342,8 @@ fn spine_arm(
     let detached = read(inout l, child, inout at);
     let tail = if resume {
         drive_call(inout l, drive, built, detached, inout at)
+    } else if row.split {
+        split_link(inout l, drive, row, turn, link, detached, built, inout at)
     } else {
         drive_call(inout l, drive, detached, built, inout at)
     };

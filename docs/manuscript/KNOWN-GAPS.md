@@ -136,7 +136,9 @@ rejects heap growth in the body and its callees, with one exception. A
 `Box::new` of the same enum can form a field of the returned constructor.
 When a body matches its marked child directly, an arm can reuse the
 child's cell for one field of the same type. The manuscript's `Append`
-uses this form and can be forced in `eff []`. Callers that force a
+uses this form and can be forced in `eff []`. For this form of concatenation
+the driver rotates nested left links to the right in the same cells. Reading
+the whole chain takes linear time. Callers that force a
 stream pay for any fresh cell. Section 13.4 admits only an empty or
 `Div` row.
 [Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
