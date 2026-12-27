@@ -446,8 +446,9 @@ It checks work and span separately. It also decides bounded integer
 differences and fixed-width word predicates. Nonlinear costs and general
 program predicates lie outside these decision procedures. A checked caller
 witnesses one use. The client theorem covers every finite prefix under
-the stated ABI, model, precondition and postcondition assumptions. An embedded interface binds a compiler record to object
-bytes. Establishing the provenance of those bytes and proving that their
+the stated ABI, model, precondition and postcondition assumptions.
+An embedded interface binds a compiler record to object bytes.
+Establishing the provenance of those bytes and proving that their
 instructions implement every recorded contract remain separate obligations.
 An object with no record needs a reproducible source build.
 

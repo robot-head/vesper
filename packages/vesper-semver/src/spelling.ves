@@ -9,6 +9,7 @@ use self::check::{
     FIELD_WORDS,
     FieldList,
     Fields,
+    List,
     Grade,
     Mode,
     Param,
@@ -26,6 +27,9 @@ use self::check::{
     cap_has_ceiling,
     cap_identity,
     cap_resumption,
+    entry_count,
+    entry_name,
+    entry_value,
     fn_effects,
     fn_generics,
     fn_mode,
@@ -35,6 +39,8 @@ use self::check::{
     fn_result_mode,
     gen_count,
     heap_free,
+    named_payload,
+    payload_field,
     passing,
     proof_only_post,
     refined,
@@ -57,7 +63,19 @@ use self::witness::{
     primitive,
     separator,
 };
-use self::written::{ARROW, BINDING, EFFECTS, END_BODY, NO_ALLOC, TRAIT_BODY, take, take_bytes};
+use self::written::{
+    ARROW,
+    BINDING,
+    EFFECTS,
+    END_BODY,
+    ENUM,
+    NEXT_ITEM,
+    NO_ALLOC,
+    OPEN_ENUM,
+    TRAIT_BODY,
+    take,
+    take_bytes,
+};
 
 const TYPE: Str = "::type::";
 const FFI: Str = "std/core::effect::Ffi[";
@@ -354,6 +372,66 @@ fn same_struct(
     take(in text, inout p, in END_BODY) && p == text.len()
 }
 
+// A written enum without an open marker carries the closed contract.
+// Match all variants and all field names before accepting that spelling.
+fn same_enum(
+    in text: Slice[u8],
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    in owner: Slice[u8],
+    d: u64,
+) -> bool {
+    let usage = at(in w, d, Decl::Mode);
+    let mut p: u64 = 0;
+    if gen_count(in w, at(in w, d, Decl::Generics)) != 0
+        || usage > Mode::Linear
+        || take(in text, inout p, in OPEN_ENUM) != (at(in w, d, Decl::Open) != 0)
+        || !take(in text, inout p, in mode(usage))
+        || !take(in text, inout p, in ENUM)
+        || !take(in text, inout p, in TRAIT_BODY)
+    {
+        return false;
+    }
+    for i in 0..entry_count(in w, d) {
+        let name = entry_name(in w, d, i);
+        let offset = str_off(in w, name);
+        let member = t[offset..offset +% str_len(in w, name)];
+        let payload = entry_value(in w, d, i);
+        let named = named_payload(in w, payload);
+        if !identifier(in member)
+            || (i > 0 && !take(in text, inout p, in NEXT_ITEM))
+            || !take_bytes(in text, inout p, in member)
+            || !take(in text, inout p, if named { "{" } else { "(" })
+        {
+            return false;
+        }
+        for j in 0..at(in w, payload, List::Count) {
+            if j > 0 && !take(in text, inout p, in COMMA) {
+                return false;
+            }
+            if named {
+                let id = payload_field(in w, payload, j);
+                let start = str_off(in w, id);
+                let field = t[start..start +% str_len(in w, id)];
+                if !identifier(in field)
+                    || !take_bytes(in text, inout p, in field)
+                    || !take(in text, inout p, in BINDING)
+                {
+                    return false;
+                }
+            }
+            let ty = at(in w, payload, List::First +% j);
+            if !pop_type(in text, inout p, in w, in t, in owner, ty, 0) {
+                return false;
+            }
+        }
+        if !take(in text, inout p, if named { "}" } else { ")" }) {
+            return false;
+        }
+    }
+    take(in text, inout p, in END_BODY) && p == text.len()
+}
+
 pub fn preserves_spelling(
     in w: ChunkSeq[u64],
     in t: Slice[u8],
@@ -369,6 +447,8 @@ pub fn preserves_spelling(
     let kind = at(in w, d, Decl::Tag);
     if kind == DeclTag::Function {
         same_function(in text, in w, in t, in owner, candidate, at(in w, d, Decl::Function))
+    } else if kind == DeclTag::Enum {
+        same_enum(in text, in w, in t, in owner, d)
     } else {
         kind == DeclTag::Struct && same_struct(in text, in w, in t, in owner, d)
     }

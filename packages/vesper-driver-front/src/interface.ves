@@ -1602,7 +1602,7 @@ fn written_function(inout j.{depth, open, r#out, pretty}: J, in t: Slice[u8], in
 const UNSUPPORTED_CONTRACT: Str = "source contract is outside the supported predicate or resource fragment";
 
 // A written type still binds a name in structured signatures. Keep the
-// metadata needed to check each use even when its fields use named payloads.
+// metadata needed to check each use when a bound needs a written form.
 fn written_declaration(
     inout j.{depth, open, partial, r#out, pretty}: J,
     in b: Slice[u8],
@@ -1671,11 +1671,6 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64, in h: Header) {
     let declaration = num(in b, inout q);
     let is_enum = declaration == DECL_ENUM || declaration == DECL_OPEN_ENUM;
     let n = num(in b, inout q);
-    let (vs, vl, vat, fs, fl, fat, named) = variant_fields(in b, inout q, n);
-    if is_enum && named {
-        unsupported(inout j, "named enum payloads require field-name contracts");
-        return;
-    }
     begin_object(inout j);
     if is_enum {
         member(inout j, "declaration", "enum");
@@ -1694,14 +1689,59 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64, in h: Header) {
         };
         j.r#out.extend(in open.as_bytes());
         key(inout j, "variants");
+        variants(inout j, in b, in x, q, gp, n);
+    } else {
+        key(inout j, "fields");
         begin_object(inout j);
-        let order = map_order(in b, in vs, in vl);
-        for k in 0..order.len() {
-            let v = word(in order.as_slice(), k);
-            key_bytes(inout j, in b, word(in vs.as_slice(), v), word(in vl.as_slice(), v));
+        member(inout j, "visibility", "public");
+        key(inout j, "fields");
+        // A struct has a single field list, stored as a variant in the world.
+        if n == 1 {
+            text(in b, inout q);
+            num(in b, inout q);
+            let fields = num(in b, inout q);
+            named_fields(inout j, in b, in x, q, gp, fields);
+        } else {
+            unsupported(inout j, "invalid struct field list");
+        }
+        end_object(inout j);
+    }
+    end_object(inout j);
+}
+
+// Positional variants carry an array. A named payload carries a field map,
+// including the empty map, so a field rename changes the public contract.
+fn variants(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u64) {
+    let mut vs = ChunkSeq::new[u64]();
+    let mut vl = ChunkSeq::new[u64]();
+    let mut vat = ChunkSeq::new[u64]();
+    vs.resize(count, 0);
+    vl.resize(count, 0);
+    vat.resize(count, 0);
+    for i in 0..count {
+        let (s, l) = text(in b, inout q);
+        let _ = vs.try_set(i, s);
+        let _ = vl.try_set(i, l);
+        let _ = vat.try_set(i, q);
+        num(in b, inout q);
+        let fields = num(in b, inout q);
+        for _ in 0..fields {
+            text(in b, inout q);
+            skip_ty(in b, inout q);
+        }
+    }
+    begin_object(inout j);
+    let order = map_order(in b, in vs, in vl);
+    for k in 0..order.len() {
+        let v = word(in order.as_slice(), k);
+        key_bytes(inout j, in b, word(in vs.as_slice(), v), word(in vl.as_slice(), v));
+        let mut r = word(in vat.as_slice(), v);
+        let named = num(in b, inout r) != 0;
+        let fields = num(in b, inout r);
+        if named {
+            named_fields(inout j, in b, in x, r, gp, fields);
+        } else {
             begin_array(inout j);
-            let mut r = word(in vat.as_slice(), v);
-            let fields = num(in b, inout r);
             for _ in 0..fields {
                 text(in b, inout r);
                 elem(inout j);
@@ -1709,65 +1749,33 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64, in h: Header) {
             }
             end_array(inout j);
         }
-        end_object(inout j);
-    } else {
-        key(inout j, "fields");
-        begin_object(inout j);
-        member(inout j, "visibility", "public");
-        key(inout j, "fields");
-        begin_object(inout j);
-        let order = map_order(in b, in fs, in fl);
-        for k in 0..order.len() {
-            let f = word(in order.as_slice(), k);
-            key_bytes(inout j, in b, word(in fs.as_slice(), f), word(in fl.as_slice(), f));
-            let mut r = word(in fat.as_slice(), f);
-            ty(inout j, in b, in x, inout r, gp);
-        }
-        end_object(inout j);
-        end_object(inout j);
     }
     end_object(inout j);
 }
 
-fn variant_fields(
-    in b: Slice[u8],
-    inout q: u64,
-    n: u64,
-) -> (
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    bool,
-) {
-    // Names, `named` flags and field lists of the variants; the fields.
-    let mut vs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vl: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vat: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fl: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fat: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut named = false;
-    for _ in 0..n {
+fn named_fields(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u64) {
+    let mut fs = ChunkSeq::new[u64]();
+    let mut fl = ChunkSeq::new[u64]();
+    let mut fat = ChunkSeq::new[u64]();
+    fs.resize(count, 0);
+    fl.resize(count, 0);
+    fat.resize(count, 0);
+    for i in 0..count {
         let (s, l) = text(in b, inout q);
-        vs.push(s);
-        vl.push(l);
-        if num(in b, inout q) == 1 {
-            named = true;
-        }
-        vat.push(q);
-        let fields = num(in b, inout q);
-        for _ in 0..fields {
-            let (s, l) = text(in b, inout q);
-            fs.push(s);
-            fl.push(l);
-            fat.push(q);
-            skip_ty(in b, inout q);
-        }
+        let _ = fs.try_set(i, s);
+        let _ = fl.try_set(i, l);
+        let _ = fat.try_set(i, q);
+        skip_ty(in b, inout q);
     }
-    (vs, vl, vat, fs, fl, fat, named)
+    begin_object(inout j);
+    let order = map_order(in b, in fs, in fl);
+    for k in 0..order.len() {
+        let f = word(in order.as_slice(), k);
+        key_bytes(inout j, in b, word(in fs.as_slice(), f), word(in fl.as_slice(), f));
+        let mut r = word(in fat.as_slice(), f);
+        ty(inout j, in b, in x, inout r, gp);
+    }
+    end_object(inout j);
 }
 
 // `Exporter::effect` of the effect declaration at `p`.

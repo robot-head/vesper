@@ -20,7 +20,7 @@
 //               (name, function) * m], Unsupported [4, description],
 //               Signature [5, text], NominalSignature [6, generics, mode, text]
 //   fields     Closed [0], Public [1, m, (name, type) * m]
-//   payload    [m, type * m]
+//   payload    [m, type * m, named, (name * m if named)]
 //   generics   [m, (kind, value) * m]
 //   function   [generics, mode, result, result mode, effects, m,
 //               parameter * m, optional pre and post lists of clauses]
@@ -903,6 +903,21 @@ fn nominal_export(in w: ChunkSeq[u64], found: Option[u64]) -> Option[u64] {
 
 // `type_mode`: the modal kind of a type, or none.
 pub fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option[u64] {
+    component_mode(in w, i, ty, g, depth, false)
+}
+
+// An instantiation of an enum already joins in every type argument.
+// When checking a new payload, remove that common join on both sides.
+// The least argument is copyable, portable, uncontended and unordered.
+// Every concrete restriction of the payload still has to fit the old mode.
+fn component_mode(
+    in w: ChunkSeq[u64],
+    i: u64,
+    ty: u64,
+    g: u64,
+    depth: u64,
+    covered: bool,
+) -> Option[u64] {
     if depth > MAX_DEPTH {
         return Option::None;
     }
@@ -918,7 +933,13 @@ pub fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Op
     } else if tag == TypeTag::Parameter {
         let index = at(in w, ty, Ty::Index);
         if index < gen_count(in w, g) && gen_kind(in w, g, index) == GenKind::Type {
-            Option::Some(gen_value(in w, g, index))
+            Option::Some(
+                if covered {
+                    Mode::Copy
+                } else {
+                    gen_value(in w, g, index)
+                }
+            )
         } else {
             Option::None
         }
@@ -927,7 +948,14 @@ pub fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Op
     } else if tag == TypeTag::Tuple {
         let mut m: u64 = Mode::Copy;
         for k in 0..at(in w, ty, Ty::ElementCount) {
-            match type_mode(in w, i, at(in w, ty, Ty::FirstElement +% k), g, (depth +% 1)) {
+            match component_mode(
+                in w,
+                i,
+                at(in w, ty, Ty::FirstElement +% k),
+                g,
+                depth +% 1,
+                covered,
+            ) {
                 Option::Some(n) => m = join(m, n),
                 Option::None => return Option::None,
             }
@@ -949,7 +977,7 @@ pub fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Op
             },
         }
         for k in 0..at(in w, ty, Ty::ArgCount) {
-            match type_mode(in w, i, at(in w, ty, Ty::FirstArg +% k), g, (depth +% 1)) {
+            match component_mode(in w, i, at(in w, ty, Ty::FirstArg +% k), g, depth +% 1, covered) {
                 Option::Some(n) => m = join(m, n),
                 Option::None => return Option::None,
             }
@@ -2129,6 +2157,18 @@ pub fn find_entry(in w: ChunkSeq[u64], d: u64, id: u64) -> Option[u64] {
     }
 }
 
+// The payload's name tag follows its types. Empty braces still differ
+// from a unit constructor. Only a named payload carries field names.
+pub fn named_payload(in w: ChunkSeq[u64], payload: u64) -> bool {
+    let count = at(in w, payload, List::Count);
+    at(in w, payload, List::First +% count) != 0
+}
+
+pub fn payload_field(in w: ChunkSeq[u64], payload: u64, index: u64) -> u64 {
+    let count = at(in w, payload, List::Count);
+    at(in w, payload, List::First +% count +% 1 +% index)
+}
+
 // A new variant must fit the old kind for every instantiation an old
 // caller could have used. The same join selects the caller's lost use.
 pub fn payload_mode(
@@ -2140,7 +2180,7 @@ pub fn payload_mode(
     let mut widest = Mode::Copy;
     for x in 0..word(in w.as_slice(), payload) {
         let field = at(in w, payload, List::First +% x);
-        widest = join(widest, type_mode(in w, new_i, field, old_generics, 0)?);
+        widest = join(widest, component_mode(in w, new_i, field, old_generics, 0, true)?);
     }
     Option::Some(widest)
 }
@@ -2225,8 +2265,17 @@ fn declaration(
         return;
     }
     if ta != tb {
-        if ta == DeclTag::Signature
-            && preserves_spelling(in w, in t, new_i, name, at(in w, a, Decl::Description), b)
+        let nominal = ta == DeclTag::NominalSignature
+            && (tb == DeclTag::Enum || tb == DeclTag::Struct)
+            && at(in w, a, Decl::Mode) == at(in w, b, Decl::Mode)
+            && at(in w, a, Decl::Generics) == at(in w, b, Decl::Generics);
+        let field = if nominal {
+            Decl::NominalText
+        } else {
+            Decl::Description
+        };
+        if (ta == DeclTag::Signature || nominal)
+            && preserves_spelling(in w, in t, new_i, name, at(in w, a, field), b)
         {
             return;
         }

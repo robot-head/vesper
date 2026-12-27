@@ -4367,7 +4367,7 @@ The exporter records the `Stack` ceiling of 384 with `grade_relation` set to `up
 
 A private representation must satisfy this exported bound. The source exporter lists the fields of a structured record as public. Keep field visibility, names and types unchanged. Even adding a field can break an old struct literal that initializes every field it knows about.
 
-For an enum, let $V$ contain the variant names paired with their payload types. Keep the openness flag and the old variants, including their payloads. A closed enum requires $V_n = V_o$, since an old exhaustive match has no branch for a new case.
+For an enum, let $V$ pair each variant with its payload. Positional fields keep their order. Named fields keep their names and types. Preserve the openness flag and every old pair. A closed enum requires $V_n = V_o$, since an old exhaustive match has no branch for a new case.
 
 #_infer(
   "[SV-Enum-Open]",
@@ -4376,7 +4376,7 @@ For an enum, let $V$ contain the variant names paired with their payload types. 
   $T_n prec.curly.eq_(upright("pub")) T_o$,
 )
 
-The open rule relies on downstream matches handling an unfamiliar variant. An old wildcard arm may discard a value of an affine enum. Adding a variant with a linear payload would strand that obligation. The comparator selects the open rule only for an exported `"open": true`. The source exporter writes `"open": false` for structured enums. They receive the closed check even if the wire schema allows new values.
+The exporter marks an `open enum` with `"open": true`. A `match` in another package must handle one more, unfamiliar variant with a wildcard arm. Omitting it gives `E0212`. The declaring package can name every variant. An old wildcard arm may discard an affine value. A new linear payload would strand that obligation. For a generic enum, check each old instantiation. A second field of type `T` adds no restrictions beyond those already imposed by `T`.
 
 Some clients perform an effect's operations and others supply their handlers. Write $S$ for the sealed flag and $O$ for the map of operations to their complete signatures. Both must stay fixed. A sealed declaration can strengthen its resumption guarantee because the defining package controls the handlers.
 
@@ -4399,7 +4399,7 @@ The source exporter writes `"sealed": false` for structured effects. An open eff
   $D_n prec.curly.eq_(upright("pub")) D_o$,
 )
 
-This comparison covers public traits, conformances, generator functions and declarations with trait bounds. It also covers forms such as an effectful function argument or an enum with named payloads when the exporter can write their signatures. Adding a required trait method changes the signature because every implementer must supply the method. No structural relaxation applies inside this form.
+This comparison covers public traits, conformances, generator functions and declarations with trait bounds. It also covers effectful function arguments and explicit field modes. Adding a required trait method changes the signature because every implementer must supply the method. No structural relaxation applies inside this form.
 
 For a written baseline, $upright("sig")$ can also recover the complete spelling from a structured candidate. For example, `fn(in _: Str) -> u64 eff []` requires one shared argument of type `Str`, a `u64` result and the stated row. The checker accepts this correspondence for simple functions and public records only when every part agrees. A structured baseline can promise more, such as a result refinement. A written candidate cannot replace it.
 
@@ -4565,7 +4565,7 @@ vesper semver b.vhir b.vhir --schema-baseline id2.proto --schema-candidate id5.p
 
 The interface alone gives `patch`. With these flags the CLI checks the schemas first. A peer looking for field 2 will miss an `id` sent as field 5. The schema check stops the command even with a major bump. Supply a pair of the same format, either OpenAPI 3.1 JSON in the scalar profile, Protobuf source or Protobuf descriptor sets. #link(<ch-10-10>)[Section 11.10] describes the wire obligations.
 
-A #link(<ch-15-2>)[`wire struct`] makes byte offsets part of the declaration. If `kind` and `id` are consecutive `u32be` fields, `id` starts at byte 4. Swapping them moves it to byte 0. The written signature records offsets, byte order, explicit padding, nested layouts, size and alignment. Changing the layout gives `E0720` and `major` even when no C function takes the record.
+A #link(<ch-15-2>)[`wire struct`] makes byte offsets part of the declaration. If `kind` and `id` are consecutive `u32be` fields, `id` starts at byte 4. Swapping them moves it to byte 0. The signature records offsets, byte order, constant values, padding, nested layouts, size and alignment. Changing the layout gives `E0720` and `major` even when no C function takes the record.
 
 #block(breakable: false)[
 *Binary compatibility.* Consider a second receipt type in a file that exports a function to C.

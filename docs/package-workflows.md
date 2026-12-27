@@ -32,10 +32,11 @@ the written signature stays the same.
 
 A public `wire struct` includes its byte layout in the source interface.
 The signature records the checked offsets, type and byte order of each
-field, explicit padding, nested layouts, size and alignment. A change to
-the layout reports `E0720` even if no C function takes the record.
+field, explicit padding, constant values, nested layouts, size and alignment.
+Changing the magic bytes from `*b"VES"` to `*b"VEN"` reports `E0720`
+even though both fields occupy three bytes.
 
-To check an external schema, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Supply two OpenAPI 3.1 JSON schemas in the scalar profile, two Protobuf source files or two Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
+To check an external schema, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Use a pair of OpenAPI 3.1 scalar contracts, AsyncAPI Kafka channel descriptions, Protobuf source files or Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
 
 ### Check an actual caller
 
@@ -118,6 +119,31 @@ foreign libraries must occur in the manifest. Functions, constant
 getters, runtime services and destructors share one set of link names.
 A duplicate symbol, an invalid parameter passing mode or an inconsistent
 layout gives `E0720` before the release policy can accept a version.
+
+A producer can also describe an export in JSON.
+
+```json
+{
+  "exports": [{
+    "name": "total",
+    "signature": "x86_64-linux/C/total(u64)->u64",
+    "fields": "id,total",
+    "model": "ReceiptV1",
+    "size": 16,
+    "alignment": 8,
+    "offsets": [0, 8],
+    "bound": 10,
+    "exact": false
+  }]
+}
+```
+
+With two such lists, `vesper semver --abi old.json new.json --json`
+checks every old name. Reducing the bound to 9 is compatible here.
+Changing the offsets to `[8, 0]` gives `E0720`. The report contains
+`compatible` and `diagnostics`. The producer supplies the identities
+and layout. These lists cannot establish the source-level version bump,
+so omit both version flags. Use the same format on both sides.
 
 For objects without records, add `--source-baseline old.ves`,
 `--source-candidate new.ves` and `--lib-name receipts`. For a cross-build,

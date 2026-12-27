@@ -103,10 +103,25 @@ from the checked body. Removing an exact charge or replacing it with
 an upper bound is breaking. An exact grade without a value gives
 `unknown`.
 
+A named constant in an affine bound contributes its folded value.
 File and directory exports preserve checked resource grades and
 `heap_free` before lowering. A directory can also inherit a package
 ceiling. For a release, compare two directory exports under the same
 package identity.
+
+## Enums
+
+The `variants` map stores each positional payload as an array and each
+named payload as a field map. Field order in a map is immaterial. Renaming
+a field or changing a named field to a positional one breaks callers.
+A closed enum keeps its variant set. An `open enum` permits additional
+variants if the old wildcard can handle their payloads. A downstream
+match needs a wildcard even if it names all the current variants.
+
+A generic enum already takes on the restrictions of its type arguments.
+Adding another field of type `T` leaves that contribution unchanged at
+every old instantiation. A new linear field independent of `T` can still
+take away the right to discard a value.
 
 ## Written declarations
 
@@ -119,7 +134,7 @@ access to a different field. Reordering the branches while leaving
 the function body leaves the declared model identity alone.
 
 A saved written baseline can match a structured candidate by its
-complete spelling. The checker recognizes public records and functions
+complete spelling. The checker recognizes public records, enums and functions
 without binders. It compares primitive, tuple and qualified named types,
 ordinary parameters and empty or foreign-library rows including
 `!Alloc`. A separate result restriction, predicate, projection, grade
@@ -177,7 +192,7 @@ A record covers the object bytes and identifies the target. The command
 checks the external symbols and the private record before comparing
 the declarations. A build's provenance is a separate assumption.
 See [package workflows](../../docs/package-workflows.md) for reproducible
-builds and comparisons against saved interfaces.
+builds, producer-supplied export lists and comparisons against saved interfaces.
 
 ## Release numbers
 
