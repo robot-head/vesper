@@ -192,6 +192,8 @@ pub const SEQ_NEW: Str = "ChunkSeq::new";
 pub const SEQ_WITH_CAPACITY: Str = "ChunkSeq::with_capacity";
 // The place primitives: they move values between places and never abort.
 pub const PLACE_REPLACE: Str = "replace";
+// The argument of `replace` that moves into the place.
+const REPLACE_VALUE_ARG: u64 = 1;
 pub const PLACE_SWAP: Str = "swap";
 const TILED_WITH_REGION: Str = "TiledSeq::with_region";
 
@@ -2803,6 +2805,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let mut first: u64 = 0;
     let mut effectful = true;
     let mut is_op = false;
+    let mut replaces = false;
     // A trait call answered with a diagnostic: core typing never checked its
     // operands, so none is consumed.
     let reported = answered_diagnostic(in ck, ex.start, ex.end);
@@ -2935,6 +2938,8 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             effectful = false;
         }
     } else if callee.kind == E_NAME {
+        // `replace(inout place, value)`: the value moves into the place.
+        replaces = name_is(in ck, callee.x, PLACE_REPLACE);
         let local = if callee.y == 0 {
             find(in st, callee.x)
         } else {
@@ -3044,6 +3049,14 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             if node.kind == TyKind::Fn && i < widen_u64(node.n) {
                 pass = ck.ctx.types.param_pass(fn_ty, i);
             }
+        }
+        if pass == NONE8
+            && replaces
+            && f == NONE32
+            && i == REPLACE_VALUE_ARG
+            && lin_of(in ck, st.scope, ex_type(in ck, arg.expr)) == LIN_YES
+        {
+            pass = P_SINK;
         }
         // A direct function name evaluates no receiver. Its first argument
         // has no earlier loan or temporary, so a jump there unwinds exactly
@@ -3626,8 +3639,12 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
             if linear == LIN_UNKNOWN {
                 st.ok = false;
             } else if linear == LIN_YES && watermark_label(in ck, ty) == 0 {
+                // Core typing reports a discarded value of a linear mode
+                // (E0302); one that only holds a linear value is left open.
                 let value = ck.ex(s.value);
-                if !region_call_at(in ck, value.start, value.end) {
+                if !region_call_at(in ck, value.start, value.end)
+                    && mode_at(in ck, ty, value.start) != TyMode::Linear
+                {
                     st.ok = false;
                 }
             }
@@ -4062,6 +4079,18 @@ fn stream_element(in ck: Ck, start: u64) -> u32 {
         }
     }
     NONE32
+}
+
+// Whether the jump starting at `start` is one core typing refused for crossing
+// an `inout` argument loan. The program is already rejected, so the walk goes
+// on and leaves that diagnostic as the answer.
+fn crossed_jump(in ck: Ck, start: u64) -> bool {
+    for i in 0..ck.crossed_jumps.len() {
+        if ck.crossed_jumps.try_get(i).unwrap_or(NONE64) == start {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the iterable starting at `start` is a linear stream core typing
@@ -4873,7 +4902,8 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         exhaust_jump(in ck, inout st, 0, ex.start, ex.end);
     } else if k == E_BREAK || k == E_CONTINUE {
-        if st.args != st.loop_args || st.loop_barred || st.loop_floor == NONE64 {
+        let leaves_args = st.args != st.loop_args && !crossed_jump(in ck, ex.start);
+        if leaves_args || st.loop_barred || st.loop_floor == NONE64 {
             st.ok = false;
             return;
         }

@@ -134,10 +134,16 @@ const EFFECT_ROW_MASK: u64 = 2147483647;
 // What stands on the handler stack for a handler a closure does not see: no
 // effect, and no type has this name.
 const MASKED_ENTRY: u64 = 4294967295;
+// The words `bindings` keeps for each: the handler stack's depth when it was
+// made, the effect's name and the depth of the handler it names.
+const BINDING_WORDS: u64 = 3;
+const BINDING_TARGET: u64 = 2;
 
 // The words `closure_scopes` keeps for a literal: its instruction, the handler
-// stack's depth where it is made, and `scope_fn` and `scope_base` there.
-const CLOSURE_SCOPE_WORDS: u64 = 4;
+// stack's depth where it is made, `scope_fn` and `scope_base` there and the
+// length of `bindings` there.
+const CLOSURE_SCOPE_WORDS: u64 = 5;
+const CLOSURE_SCOPE_BINDINGS: u64 = 4;
 
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
@@ -1102,16 +1108,106 @@ impl Gen {
     }
 
     pub fn note_closure_scope(
-        inout self.{closure_scopes},
+        inout self.{bindings, closure_scopes},
         x: u64,
         depth: u64,
         scope: u64,
         base: u64,
     ) {
+        let bound = self.bindings.len();
         self.closure_scopes.push(x);
         self.closure_scopes.push(depth);
         self.closure_scopes.push(scope);
         self.closure_scopes.push(base);
+        self.closure_scopes.push(bound);
+    }
+
+    // The depth of the innermost handler of `effect` with the label `label`,
+    // NONE64 for none.
+    fn labelled_handler(in self, effect: u32, label: u64) -> u64 {
+        let mut k = self.hstack.len();
+        while k != 0 {
+            k = k -% 1;
+            let entry = u64_at(in self.hstack, k);
+            if (entry & EFFECT_ENTRY) == 0 {
+                continue;
+            }
+            let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if r.effect == effect && widen_u64(r.label) == label {
+                return k;
+            }
+        }
+        NONE64
+    }
+
+    // Binds each effect the row `effects` names with a label to the handler
+    // with that label while the row's function is expanded: an operation
+    // that names no label goes to it, from that function and the ones it
+    // calls, unless a handler installed since is nearer. A row that names an
+    // effect with two labels binds the first.
+    pub fn bind_labels(inout self, effects: u32) {
+        let row = self.ctx.types.row(effects);
+        let mut k = widen_u64(row.n);
+        // The last pushed is found first.
+        while k != 0 {
+            k = k -% 1;
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            if eff.label == 0 {
+                continue;
+            }
+            let target = self.labelled_handler(eff.name, widen_u64(eff.label));
+            if target != NONE64 {
+                let base = self.hstack.len();
+                self.bindings.push(base);
+                self.bindings.push(widen_u64(eff.name));
+                self.bindings.push(target);
+            }
+        }
+    }
+
+    // The depth a binding gives an unlabelled operation of `effect` whose
+    // nearest handler is at depth `nearest`, NONE64 for none.
+    fn bound_handler(in self, effect: u32, nearest: u64) -> u64 {
+        let mut at = self.bindings.len();
+        while at != 0 {
+            at = at -% BINDING_WORDS;
+            let base = u64_at(in self.bindings, at);
+            if base > self.hstack.len() || u64_at(in self.bindings, inc(at)) != widen_u64(effect) {
+                continue;
+            }
+            return if base > nearest {
+                u64_at(in self.bindings, add(at, BINDING_TARGET))
+            } else {
+                NONE64
+            };
+        }
+        NONE64
+    }
+
+    // Takes away the bindings made since the closure literal at `x` was
+    // planned, which its body does not see; `restore_bindings` puts them
+    // back.
+    pub fn hide_bindings(inout self.{bindings, closure_scopes}, x: u64) -> ChunkSeq[u64] {
+        let mut hidden = ChunkSeq::new[u64]();
+        let mut at = self.closure_scopes.len();
+        while at != 0 {
+            at = at -% CLOSURE_SCOPE_WORDS;
+            if u64_at(in self.closure_scopes, at) == x {
+                let bound = u64_at(in self.closure_scopes, add(at, CLOSURE_SCOPE_BINDINGS));
+                for k in bound..self.bindings.len() {
+                    hidden.push(u64_at(in self.bindings, k));
+                }
+                if bound < self.bindings.len() {
+                    self.bindings.truncate(bound);
+                }
+                break;
+            }
+        }
+        hidden
+    }
+
+    pub fn restore_bindings(inout self.{bindings}, in hidden: ChunkSeq[u64]) {
+        self.bindings.extend(in hidden.as_slice());
     }
 
     // Whether the handler stack entries `a` and `b` handle the same effect, or
@@ -1713,29 +1809,8 @@ impl Gen {
         true
     }
 
-    // The native dispatch table keys operations by effect. A label is
-    // immaterial only if there is no dispatch in the handled computation.
-    // Specializing a checked allocation leaves just the returned address.
-    fn constant_handler_body(in self, fi: u64) -> bool {
-        let f = self.program.function(fi);
-        if f.bc != 1 {
-            return false;
-        }
-        let block = self.program.block(f.b0);
-        if block.term != Term::Return || block.ic == 0 {
-            return false;
-        }
-        for k in 0..block.ic {
-            let op = self.program.inst(add(block.i0, k)).op;
-            if op != Op::Const && op != Op::Unary {
-                return false;
-            }
-        }
-        true
-    }
-
     // Whether a handler of an effect other than `Fail` is one the plan
-    // takes: at most one type argument, no region or dispatch by label;
+    // takes: at most one type argument, no region;
     // a `return` pattern that binds a name or nothing, or for a state the
     // pair `(value, state)`; each clause's patterns names or wildcards.
     fn effect_handler_shape(in self, r: HandlerRow) -> bool {
@@ -1745,7 +1820,6 @@ impl Gen {
             || (r.nargs == 1 && r.arg == 0)
             || r.region
             || r.body == NO_GRAPH
-            || (r.label != 0 && !self.constant_handler_body(r.body))
             || r.ret_graph == NO_GRAPH
             || r.op_n == 0
         {
@@ -1871,7 +1945,11 @@ impl Gen {
             if !ok {
                 return self.handle_refused(HANDLE_RAISE_GRAPH);
             }
-            if again && self.resumes_saved(cont_name, saved_mark) {
+            let early = self.resumes_saved(cont_name, saved_mark);
+            if early {
+                self.early_clauses.push(add(r.op_a, j));
+            }
+            if again && early {
                 // An enclosing handler could leave past the waiting frames.
                 if !self.hstack.is_empty() || !self.clause_fits_frame(op.graph, in h) {
                     return self.handle_refused(HANDLE_NESTED_BLOCKS);
@@ -2050,8 +2128,9 @@ impl Gen {
                     }
                     let nested = self.handler(at);
                     // A nested handler of the same effect takes the calls
-                    // its body makes.
-                    if (nested.effect != r.effect
+                    // its body makes, unless `r` has a label a call can
+                    // name it by past that handler.
+                    if ((nested.effect != r.effect || r.label != 0)
                         && self.operates_in_loop(nested.body, r, in ops, looped, depth, in env))
                         || self.operates_in_loop(nested.ret_graph, r, in ops, looped, depth, in env)
                     {
@@ -2185,7 +2264,9 @@ impl Gen {
 
     // A helper that moves every argument straight into an operation and
     // returns its result can perform at the caller's handler. Require the
-    // entire graph to consist of the ordered reads, call and return.
+    // entire graph to consist of the ordered reads, call and return, and a
+    // row without a label: a labelled one chooses the handler, so it is
+    // expanded (`bind_labels`).
     fn forwarded_operation(in self, callee: u32) -> u32 {
         let fi = inline_callee_in(in self.fn_by_name, callee);
         if fi == NONE64 {
@@ -2194,6 +2275,12 @@ impl Gen {
         let f = self.program.function(fi);
         if f.bc != 1 || !graph_generic_free(in self.program, f) {
             return callee;
+        }
+        let effects = self.ctx.types.row(function_effects(in self.program, in self.ctx, f));
+        for k in 0..widen_u64(effects.n) {
+            if self.ctx.types.effect_at(add(widen_u64(effects.a), k)).label != 0 {
+                return callee;
+            }
         }
         let row = self.program.block(f.b0);
         let count = self.program.op(f.ha);
@@ -2235,15 +2322,21 @@ impl Gen {
     // The handler of an effect other than `Fail` that takes a call of
     // `callee` (`perform_values`: the innermost handler of the call's
     // effect, which must hold a clause for the operation; for a call with
-    // the type argument named `arg`, of that instance): its depth on the
-    // handler stack, the operation's index in its clauses and whether the
-    // call forwards through a helper. Both indices are NONE64 without a handler.
-    pub fn effect_site(in self, callee: u32, arg: u32) -> (u64, u64, bool) {
+    // the type argument named `arg`, of that instance). A call with a
+    // capability `label` takes the innermost such handler with the label, and
+    // the innermost of all where none has it, as a function's labelled row
+    // does under a handler of another name. Gives its depth on the handler
+    // stack, the operation's index in its clauses and whether the call
+    // forwards through a helper. Both indices are NONE64 without a handler.
+    pub fn effect_site(in self, callee: u32, arg: u32, label: u64) -> (u64, u64, bool) {
         let mut k = self.hstack.len();
         if k == 0 {
             return (NONE64, NONE64, false);
         }
         let operation = self.forwarded_operation(callee);
+        // The innermost handler of the call's effect, where none has the label.
+        let mut nearest = NONE64;
+        let mut nearest_op = NONE64;
         loop {
             if k == 0 {
                 break;
@@ -2259,11 +2352,31 @@ impl Gen {
             }
             for j in 0..r.op_n {
                 if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
-                    return (k, j, operation != callee);
+                    if label == 0 {
+                        let bound = self.bound_handler(r.effect, k);
+                        if bound != NONE64 {
+                            let entry = u64_at(in self.hstack, bound);
+                            let b = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+                            for m in 0..b.op_n {
+                                let op = self.handler_op(add(b.op_a, m));
+                                if self.callee_is_op(operation, b.effect, op.name) {
+                                    return (bound, m, operation != callee);
+                                }
+                            }
+                        }
+                        return (k, j, operation != callee);
+                    }
+                    if widen_u64(r.label) == label {
+                        return (k, j, operation != callee);
+                    }
+                    if nearest == NONE64 {
+                        nearest = k;
+                        nearest_op = j;
+                    }
                 }
             }
         }
-        (NONE64, NONE64, false)
+        (nearest, nearest_op, nearest != NONE64 && operation != callee)
     }
 
     // The name of the one type argument the call `i` is written with: 0 for
@@ -2314,8 +2427,17 @@ impl Gen {
 
     // The depth `effect_site` finds, NONE64 for none.
     pub fn effect_depth(in self, callee: u32) -> u64 {
-        let (depth, index, forwarded) = self.effect_site(callee, 0);
+        let (depth, index, forwarded) = self.effect_site(callee, 0, 0);
         depth
+    }
+
+    // The label the call `i` names its operation by, as `HandlerRow::label`;
+    // 0 for none.
+    pub fn call_capability(in self, i: InstRow) -> u64 {
+        let nargs = self.program.op(inc(i.a));
+        let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
+        let ntypes = self.program.op(after);
+        self.program.op(add(inc(after), ntypes))
     }
 
     // The words of a perform of the operation at `depth` and `index`
@@ -2336,13 +2458,12 @@ impl Gen {
         let nargs = self.program.op(inc(i.a));
         let after = add(add(i.a, CALL_ARGS), nargs *% CALL_ARG_WORDS);
         let ntypes = self.program.op(after);
-        let cap = self.program.op(add(inc(after), ntypes));
         let entry = u64_at(in self.hstack, depth);
         let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
         // A type argument names an instance of a generic effect
         // (`effect_site` matched it); a generic operation has no plan.
-        if cap != 0
-            || (ntypes != 0 && (ntypes != 1 || r.nargs != 1))
+        // `effect_site` has taken the capability's label into account.
+        if (ntypes != 0 && (ntypes != 1 || r.nargs != 1))
             || (ntypes == 0 && self.instances_differ(r))
         {
             return false;
@@ -2361,7 +2482,14 @@ impl Gen {
                 return false;
             }
             let ty = n32(u64_at(in h.vty, u64_at(in ops, k)));
-            if !effect_word(self.body_lane(ty)) || (pass == PASS_IN && !self.body_inline_type(ty)) {
+            // A borrowed argument is a value that needs no drop, or a
+            // `String`, which the clause reads where the caller keeps it.
+            // The clause must then end at its `resume`, since the resumed
+            // computation can free the `String`.
+            let lent_string = self.body_string_type(ty) && !self.resumes_early(add(r.op_a, index));
+            if !effect_word(self.body_lane(ty))
+                || (pass == PASS_IN && !self.body_inline_type(ty) && !lent_string)
+            {
                 return false;
             }
         }
@@ -2370,6 +2498,17 @@ impl Gen {
         extra.push(index);
         extra.push(self.body_lane(i.ty));
         true
+    }
+
+    // Whether the clause of the operation `op` (a `handler_op` index) resumes
+    // before its tail.
+    fn resumes_early(in self, op: u64) -> bool {
+        for k in 0..self.early_clauses.len() {
+            if u64_at(in self.early_clauses, k) == op {
+                return true;
+            }
+        }
+        false
     }
 
     // Whether the handler row `row` (the `Handle` instruction's, 0 for none)

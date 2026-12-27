@@ -521,6 +521,26 @@ fn unary(op: u64, elem: u64, a: u64) -> u64 {
     to_bits_f64(-from_bits_f64(a))
 }
 
+// The float lane `bits` as a `DetFloat` program keeps an operation's result:
+// a NaN is the canonical one. Integer lanes are kept as they are.
+fn det_lane(canonical: bool, elem: u64, bits: u64) -> u64 {
+    if !canonical {
+        return bits;
+    }
+    if elem == VE_F32 {
+        let x = f32_bits_val(bits);
+        if x != x {
+            return F32_CANONICAL_NAN;
+        }
+    } else if elem == VE_F64 {
+        let x = from_bits_f64(bits);
+        if x != x {
+            return F64_CANONICAL_NAN;
+        }
+    }
+    bits
+}
+
 // `a * b + c` rounded once.
 fn mul_add(elem: u64, a: u64, b: u64, c: u64) -> u64 {
     if elem == VE_F32 {
@@ -579,6 +599,7 @@ pub fn vector_op(inout machine: M, at: u64) -> Val {
         return bool_val(sub != 0);
     }
     let kid_start = machine.kids.len();
+    let canonical = machine.canonical_nans;
     if code == VI_SPLAT {
         let lane = raw(inout machine, elem, arg0);
         for i in 0..n {
@@ -600,7 +621,8 @@ pub fn vector_op(inout machine: M, at: u64) -> Val {
             let x = at_lane(in a.as_slice(), i);
             let y = at_lane(in b.as_slice(), i);
             if code == VI_BINARY {
-                push_lane(inout machine, elem, binary(sub, elem, x, y));
+                let bits = det_lane(canonical, elem, binary(sub, elem, x, y));
+                push_lane(inout machine, elem, bits);
             } else {
                 push_kid(inout machine, 0, bool_val(compare(sub, elem, x, y)));
             }
@@ -611,12 +633,15 @@ pub fn vector_op(inout machine: M, at: u64) -> Val {
         let a = lanes_of(inout machine, elem, n, arg0);
         for i in 0..n {
             let lane = at_lane(in a.as_slice(), i);
+            // `sqrt` and a conversion between `f32` and `f64` canonicalise;
+            // `abs`, `-x` and a bit reinterpretation keep the payload.
             let bits = if code == VI_UNARY {
-                unary(sub, elem, lane)
+                det_lane(canonical && sub == VU_SQRT, elem, unary(sub, elem, lane))
             } else if code == VI_NOT {
                 lane ^ elem_mask(elem)
             } else {
-                convert(sub, lane)
+                let between = sub != VCV_TO_BITS && sub != VCV_FROM_BITS;
+                det_lane(canonical && between, out_elem, convert(sub, lane))
             };
             push_lane(inout machine, out_elem, bits);
         }
@@ -711,7 +736,7 @@ pub fn vector_op(inout machine: M, at: u64) -> Val {
         for i in 1..n {
             acc = binary(sub, elem, acc, at_lane(in a.as_slice(), i));
         }
-        return lane_val(elem, acc);
+        return lane_val(elem, det_lane(canonical, elem, acc));
     }
     if code == VI_EXTRACT || code == VI_REPLACE {
         let a = lanes_of(inout machine, elem, n, arg0);

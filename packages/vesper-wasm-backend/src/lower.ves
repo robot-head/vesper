@@ -46,7 +46,7 @@ use self::err::{
     werr_scalar,
     werr_syms,
 };
-use self::floats::f32_eq_code;
+use self::floats::{det_float, f32_eq_code};
 use self::fmod::fmod_code;
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::host::{
@@ -338,6 +338,12 @@ const TRY_MAKE_LOWER_LABEL: Str = "MakeAsciiLowercase { total: true }";
 const EXTEND_WITHIN_LABEL: Str = "ExtendFromWithin { total: false }";
 const TRY_EXTEND_WITHIN_LABEL: Str = "ExtendFromWithin { total: true }";
 const SWAP_ELEMENTS_LABEL: Str = "SwapElements";
+// The entries of one binding in `bind_row_labels`' work list.
+const BINDING_WIDTH: u64 = 3;
+// Where an entry holds its guard local, after its global and value local.
+const BINDING_GUARD: u64 = 2;
+// What the labels the compiler makes up start with (`$cap`, `$fncap:`).
+const COMPILER_LABEL_PREFIX: Str = "$";
 const RESERVE_EXACT_LABEL: Str = "ReserveExact";
 const TRY_RESERVE_EXACT_LABEL: Str = "TryReserveExact";
 const SQ_WIDE: u64 = 64;
@@ -845,13 +851,26 @@ copy struct Pending {
     ty: u32,
 }
 
+fn bool_at(in flags: Slice[bool], i: u64) -> bool {
+    match flags.try_get(i) {
+        Option::Some(flag) => flag,
+        Option::None => false,
+    }
+}
+
 // `row_label_bindings`: labels[i], sources[i], targets[t0[i]..t0[i]+tn[i]].
+// An entry that is optional[i] binds only when a handler of its label is
+// installed (sources[i] holds one). Without one, the targets that name a label
+// (by_label) take the handler `fallbacks[i]` holds, and the rest keep theirs.
 struct LabelBindings {
     labels: ChunkSeq[u32],
     sources: ChunkSeq[u32],
+    optional: ChunkSeq[bool],
+    fallbacks: ChunkSeq[u32],
     t0: ChunkSeq[u64],
     tn: ChunkSeq[u64],
     targets: ChunkSeq[u32],
+    by_label: ChunkSeq[bool],
 }
 
 pub copy struct PackedSlice {
@@ -970,6 +989,10 @@ pub struct L {
     // type display -> `$release` function + 1
     release_fns: ChunkSeq[u32],
     cur_fn: Em,
+    // Some effect row names `DetFloat`: float results are canonical.
+    det_float: bool,
+    // The module constants kept in globals once evaluated (const_memo.ves).
+    const_memos: ChunkSeq[u32],
 }
 
 pub fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
@@ -1346,6 +1369,8 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     if ctx.facts.threads != 0 {
         threads_import(inout builder);
     }
+    let memos = builder.const_memos(in ctx, in plan);
+    let canonical = det_float(in ctx);
     let alloc = builder.declare(in i64s(1), in i64s(1));
     if ctx.facts.threads != 0 {
         threads_declare(inout builder);
@@ -1424,6 +1449,8 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         module_counts: false,
         release_fns: ChunkSeq::new[u32](),
         cur_fn,
+        det_float: canonical,
+        const_memos: memos,
     }
 }
 
@@ -1487,6 +1514,8 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         module_counts: src.module_counts,
         release_fns: copy_seq[u32](in src.release_fns),
         cur_fn: em_new(plan_inst0(), info0(), false),
+        det_float: src.det_float,
+        const_memos: copy_seq[u32](in src.const_memos),
     }
 }
 
@@ -1978,19 +2007,44 @@ impl L {
             code.op(OP_END);
         }
         code.op(OP_END);
+        // label_values: what each label key takes; installed: the label's own
+        // handler, zero when none is.
         let label_values = saved +% wrapping_u32(nkeys);
+        let installed = label_values +% wrapping_u32(n_labels);
         for n in 0..n_labels {
             let source = u32_at(in bindings.sources, n);
             if source == NONE32 {
                 Fail::raise(werr(K_INVALID, 0, 112));
             }
+            let found = installed +% wrapping_u32(n);
             code.global_get(source);
+            code.tee(found);
+            let fallback = u32_at(in bindings.fallbacks, n);
+            if fallback != NONE32 {
+                code.global_get(fallback);
+                code.get(found);
+                code.op(OP_I64_EQZ);
+                code.op(OP_I32_EQZ);
+                code.op(OP_SELECT);
+            }
             code.set(label_values +% wrapping_u32(n));
         }
         for n in 0..n_labels {
+            let optional = bool_at(in bindings.optional.as_slice(), n);
             for k in 0..u64_at(in bindings.tn, n) {
+                let at = add(u64_at(in bindings.t0, n), k);
+                let guarded = optional && !bool_at(in bindings.by_label.as_slice(), at);
+                if guarded {
+                    code.get(installed +% wrapping_u32(n));
+                    code.op(OP_I64_EQZ);
+                    code.op(OP_I32_EQZ);
+                    code.open(OP_IF);
+                }
                 code.get(label_values +% wrapping_u32(n));
-                code.global_set(u32_at(in bindings.targets, add(u64_at(in bindings.t0, n), k)));
+                code.global_set(u32_at(in bindings.targets, at));
+                if guarded {
+                    code.op(OP_END);
+                }
             }
         }
         tramp_operands(inout code, ncaps, arity, caps);
@@ -2006,7 +2060,7 @@ impl L {
         }
         code.get(env_tmp);
         code.op(OP_END);
-        let locals = add(add(3, nkeys), n_labels);
+        let locals = add(add(3, nkeys), add(n_labels, n_labels));
         self.builder.define(func, in body_n(locals, in code));
         let slot = self.builder.table_slot(func);
         set32(inout self.trampolines, function, inc32(slot));
@@ -3001,6 +3055,27 @@ impl L {
         }
         let fi = self.ctx.field_index(shape, 0, u32_at(in segs, last));
         fi != NONE64 && self.ctx.declares_fn_field(shape, 0, fi)
+    }
+
+    // A function value written to a variable takes the handlers the
+    // variable's type labels (`let mut f = || ..; f = named_fn;` keeps the
+    // handler the first closure was made under).
+    fn specialized_write(
+        inout self,
+        root: u32,
+        in segs: ChunkSeq[u32],
+        value: u32,
+        value_ty: u32,
+    ) -> u32 eff [Fail[WErr]] {
+        if self.env_globals.is_empty() {
+            return value;
+        }
+        let ty = self.ctx.default_ty(value_ty);
+        if self.ctx.types.kind(ty) != TyKind::Fn {
+            return value;
+        }
+        let (_, place_ty) = self.read_place(root, in segs);
+        self.bind_evidence(value, place_ty, false)
     }
 
     // A call through a struct field takes the handlers around the call, so a
@@ -5119,7 +5194,15 @@ impl L {
                     };
                     let none = ChunkSeq::new[u32]();
                     let nothing = ChunkSeq::new[bool]();
-                    let block = self.callable(slot, root, in nothing, false, in none);
+                    let unlabelled = ChunkSeq::new[u32]();
+                    let block = self.callable(
+                        slot,
+                        root,
+                        in nothing,
+                        in unlabelled,
+                        false,
+                        in none,
+                    );
                     self.set_value(dest_val, block);
                     return;
                 }
@@ -5180,7 +5263,7 @@ impl L {
                 if self.writes_fn_field(root, in segs) {
                     self.without_evidence(rhs)
                 } else {
-                    rhs
+                    self.specialized_write(root, in segs, rhs, rhs_ty)
                 }
             } else {
                 let base = self.strip_eq(op_sym, 0);
@@ -5614,7 +5697,8 @@ impl L {
                 values.push(self.read_name(alias));
             }
             let visible = self.lexical_evidence();
-            let block = self.callable(slot, function, in visible, true, in values);
+            let labelled = self.labelled_evidence(ty);
+            let block = self.callable(slot, function, in visible, in labelled, true, in values);
             recycle(inout self.cur_fn.work.ids, sink values);
             self.set_value(dest_val, block);
         } else if op == Op::Vector {
@@ -5910,6 +5994,8 @@ impl L {
         slot: u32,
         function: u32,
         in visible: ChunkSeq[bool],
+        // per evidence key, the label global that replaces it, or NONE32
+        in labelled: ChunkSeq[u32],
         has_caps: bool,
         in values: ChunkSeq[u32],
     ) -> u32 {
@@ -5937,6 +6023,19 @@ impl L {
                     self.cur_fn.code.i64_const(0);
                 }
                 self.cur_fn.code.set(scratch);
+                if let Option::Some(label) = labelled.try_get(n) {
+                    if label != NONE32 {
+                        // A label with no handler installed leaves the
+                        // lexical entry.
+                        self.cur_fn.code.global_get(label);
+                        self.cur_fn.code.op(OP_I64_EQZ);
+                        self.cur_fn.code.op(OP_I32_EQZ);
+                        self.cur_fn.code.open(OP_IF);
+                        self.cur_fn.code.global_get(label);
+                        self.cur_fn.code.set(scratch);
+                        self.cur_fn.code.op(OP_END);
+                    }
+                }
                 self.store(evidence, 8 *% n, scratch);
             }
             evidence
@@ -5963,8 +6062,61 @@ impl L {
         block
     }
 
+    // For a closure of function type `ty`: per evidence key, the global of the
+    // label its row binds that key's effect to (`eff [l: E]` performs `E` to
+    // `l`'s handler, not to the innermost one), or NONE32. Of two labels for
+    // one effect the first takes the unqualified operations.
+    fn labelled_evidence(inout self, ty: u32) -> ChunkSeq[u32] {
+        let mut sources = ChunkSeq::new[u32]();
+        let fn_ty = self.ctx.default_ty(ty);
+        let node = self.ctx.types.node(fn_ty);
+        if node.kind != TyKind::Fn {
+            return sources;
+        }
+        let row = self.ctx.types.row(node.r2);
+        let nkeys = self.env_globals.len();
+        for i in 0..w(row.n) {
+            let eff_row = self.ctx.types.effect_at(add(w(row.a), i));
+            if eff_row.label == 0 {
+                continue;
+            }
+            let label = eff_row.label -% 1;
+            if self.has_prefix(label, "$latent:") {
+                continue;
+            }
+            let label_key = prefixed_key(inout self.ctx, true, label);
+            let global = self.env_global(label_key);
+            if global == NONE32 {
+                continue;
+            }
+            let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
+            let mut args = checkout(inout self.cur_fn.work.ids);
+            for k in 0..w(eff_row.n) {
+                let arg = u32_at(in self.ctx.types.items, add(w(eff_row.a), k));
+                args.push(self.subst(arg));
+            }
+            let exact = instance_key(inout self.ctx, eff_row.name, in args);
+            recycle(inout self.cur_fn.work.ids, sink args);
+            for n in 0..nkeys {
+                if sources.len() <= n {
+                    sources.push(NONE32);
+                }
+                let key = u32_at(in self.env_keys, n);
+                if (key == eff_key || (exact != NONE32 && key == exact))
+                    && u32_at(in sources, n) == NONE32
+                {
+                    let ok = sources.try_set(n, global);
+                }
+            }
+        }
+        sources
+    }
+
     // `bind_evidence` with no evidence keys installed: the callable as is.
-    fn bind_evidence(inout self, callee_val: u32, ty: u32) -> u32 {
+    // `ambient` also takes the handlers in scope for the row's unlabelled
+    // effects, as a value passed to a call does; a value written to a
+    // variable takes only those its type labels.
+    fn bind_evidence(inout self, callee_val: u32, ty: u32, ambient: bool) -> u32 {
         let fn_ty = self.ctx.default_ty(ty);
         let node = self.ctx.types.node(fn_ty);
         if node.kind != TyKind::Fn {
@@ -5976,16 +6128,19 @@ impl L {
         let mut first = checkout(inout self.cur_fn.work.ids);
         let mut fallback = checkout(inout self.cur_fn.work.ids);
         let mut has = checkout(inout self.cur_fn.work.flags);
+        // claimed[n]: an earlier labelled instance binds the key.
+        let mut claimed = checkout(inout self.cur_fn.work.flags);
         for n in 0..nkeys {
             first.push(NONE32);
             fallback.push(NONE32);
             has.push(false);
+            claimed.push(false);
         }
         let row = self.ctx.types.row(node.r2);
         // The value takes only the handlers in scope where it is passed on:
         // one that is only on the call stack is left to the call.
         let visible = self.lexical_evidence();
-        if row.tail != 0 {
+        if ambient && row.tail != 0 {
             for n in 0..nkeys {
                 if let Option::Some(false) = visible.try_get(n) {
                     continue;
@@ -6021,6 +6176,13 @@ impl L {
             };
             let exact = instance_key(inout self.ctx, eff_row.name, in args);
             recycle(inout self.cur_fn.work.ids, sink args);
+            if !ambient && label == NONE32 {
+                continue;
+            }
+            // A label the program writes may name a handler installed after
+            // the value is bound: each call of the value binds it, so the value
+            // records nothing under the effect.
+            let deferred = self.written_label(eff_row.label);
             let (src_exact, src_fallback) = if label != NONE32 {
                 let label_key = prefixed_key(inout self.ctx, true, label);
                 (self.env_global(label_key), NONE32)
@@ -6028,7 +6190,7 @@ impl L {
                 let name_key = prefixed_key(inout self.ctx, false, eff_row.name);
                 (self.env_global(exact), self.env_global(name_key))
             };
-            if src_exact == NONE32 && src_fallback == NONE32 {
+            if !deferred && src_exact == NONE32 && src_fallback == NONE32 {
                 continue;
             }
             let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
@@ -6041,6 +6203,9 @@ impl L {
                 if let Option::Some(false) = visible.try_get(n) {
                     continue;
                 }
+                if let Option::Some(true) = claimed.try_get(n) {
+                    continue;
+                }
                 let key = u32_at(in self.env_keys, n);
                 if key == eff_key
                     || (exact != NONE32 && key == exact)
@@ -6048,7 +6213,8 @@ impl L {
                 {
                     let ok1 = first.try_set(n, src_exact);
                     let ok2 = fallback.try_set(n, src_fallback);
-                    let ok3 = has.try_set(n, true);
+                    let ok3 = has.try_set(n, !deferred);
+                    let ok4 = claimed.try_set(n, label != NONE32);
                 }
             }
         }
@@ -6064,6 +6230,7 @@ impl L {
             }
         }
         if !any {
+            recycle(inout self.cur_fn.work.flags, sink claimed);
             recycle(inout self.cur_fn.work.flags, sink has);
             recycle(inout self.cur_fn.work.ids, sink fallback);
             recycle(inout self.cur_fn.work.ids, sink first);
@@ -6116,6 +6283,7 @@ impl L {
             }
             self.store(evidence, 8 *% n, scratch);
         }
+        recycle(inout self.cur_fn.work.flags, sink claimed);
         recycle(inout self.cur_fn.work.flags, sink has);
         recycle(inout self.cur_fn.work.ids, sink fallback);
         recycle(inout self.cur_fn.work.ids, sink first);
@@ -6286,7 +6454,7 @@ impl L {
                     } else {
                         arg_val
                     };
-                    r#out.push(self.bind_evidence(val, param_ty));
+                    r#out.push(self.bind_evidence(val, param_ty, true));
                 } else {
                     r#out.push(arg_val);
                 }
@@ -6485,7 +6653,12 @@ impl L {
             if key == NONE32 {
                 Fail::raise(werr_syms(K_INVALID, 0, 220, self.cur_fn.inst.base, callee));
             }
-            self.direct_call(dest_val, key, inc(operands));
+            let memo = self.const_memo(key);
+            if memo < self.const_memos.len() {
+                self.memo_call(memo, instr.ty, dest_val, inc(operands));
+            } else {
+                self.direct_call(dest_val, key, inc(operands));
+            }
             return;
         }
         if self.host.i_clock != NONE32
@@ -6927,7 +7100,7 @@ impl L {
         (NONE32, NONE32)
     }
 
-    fn direct_call(inout self, dest_val: u64, callee: u32, args_at: u64) eff [Fail[WErr]] {
+    pub fn direct_call(inout self, dest_val: u64, callee: u32, args_at: u64) eff [Fail[WErr]] {
         let (passes, tys) = self.params_of(callee);
         let mut cells = ChunkSeq::new[Cell]();
         let vals = self.call_args(args_at, in passes, in tys, inout cells);
@@ -6981,9 +7154,12 @@ impl L {
         let mut r#out = LabelBindings {
             labels: ChunkSeq::new[u32](),
             sources: ChunkSeq::new[u32](),
+            optional: ChunkSeq::new[bool](),
+            fallbacks: ChunkSeq::new[u32](),
             t0: ChunkSeq::new[u64](),
             tn: ChunkSeq::new[u64](),
             targets: ChunkSeq::new[u32](),
+            by_label: ChunkSeq::new[bool](),
         };
         let base = self.base_of(callee);
         let sig_ref = self.ctx.fn_sig(base);
@@ -7039,21 +7215,39 @@ impl L {
                     eff_global
                 }
             );
+            // A region is made by the handler its label names; any other
+            // labelled effect is served without one.
+            let optional = labelled
+                && !(self.ctx.facts.builtin_region && eff_row.name == self.ctx.known.region);
+            r#out.optional.push(optional);
+            r#out.fallbacks.push(
+                if !optional {
+                    NONE32
+                } else if inst_global != NONE32 {
+                    inst_global
+                } else {
+                    eff_global
+                }
+            );
             r#out.t0.push(r#out.targets.len());
             if eff_global != NONE32 {
                 r#out.targets.push(eff_global);
+                r#out.by_label.push(false);
             }
             if label_global != NONE32 {
                 r#out.targets.push(label_global);
+                r#out.by_label.push(true);
             }
             if inst_global != NONE32 {
                 r#out.targets.push(inst_global);
+                r#out.by_label.push(false);
             }
             if identity != NONE32 {
                 let key = prefixed_key(inout self.ctx, true, identity);
                 let region_global = self.env_global(key);
                 if region_global != NONE32 {
                     r#out.targets.push(region_global);
+                    r#out.by_label.push(true);
                 }
             }
             let alias = self.plan.slots.alias(in self.ctx, sig, i);
@@ -7062,6 +7256,7 @@ impl L {
                 let global = self.env_global(key);
                 if global != NONE32 {
                     r#out.targets.push(global);
+                    r#out.by_label.push(true);
                 }
             }
             r#out.tn.push(r#out.targets.len() -% u64_at(in r#out.t0, r#out.t0.len() -% 1));
@@ -7071,13 +7266,17 @@ impl L {
 
     // `bind_row_labels`: rebinds the keys of the callee's labelled row
     // instances to the caller's handlers for the call; returns the saved
-    // (global, local) pairs to restore after it.
+    // (global, local) pairs to restore after it. A key two rows bind takes
+    // the handler of the first labelled one, as in `vesper run`.
     fn bind_row_labels(inout self, callee: u32) -> ChunkSeq[u32] eff [Fail[WErr]] {
         let bindings = self.row_label_bindings(callee, true);
+        // sets: (global, value local, guard local or NONE32), BINDING_WIDTH each
         let mut sets = checkout(inout self.cur_fn.work.ids);
+        let mut unlabelled = checkout(inout self.cur_fn.work.ids);
         for i in 0..bindings.labels.len() {
             let label = u32_at(in bindings.labels, i);
-            if label != NONE32 && !self.plan.has_label(self.cur_fn.inst, label) {
+            let optional = bool_at(in bindings.optional.as_slice(), i);
+            if label != NONE32 && !optional && !self.plan.has_label(self.cur_fn.inst, label) {
                 Fail::raise(werr(K_UNSUPPORTED, U_LABELLED_EFFECT_ROW, 230));
             }
             let source = u32_at(in bindings.sources, i);
@@ -7085,21 +7284,47 @@ impl L {
                 Fail::raise(werr_syms(K_INVALID, 0, 231, callee, label));
             }
             let val_local = self.local();
+            let found = if optional { self.local() } else { NONE32 };
             self.cur_fn.code.global_get(source);
+            if optional {
+                self.cur_fn.code.tee(found);
+                let fallback = u32_at(in bindings.fallbacks, i);
+                if fallback != NONE32 {
+                    self.cur_fn.code.global_get(fallback);
+                    self.cur_fn.code.get(found);
+                    self.cur_fn.code.op(OP_I64_EQZ);
+                    self.cur_fn.code.op(OP_I32_EQZ);
+                    self.cur_fn.code.op(OP_SELECT);
+                }
+            }
             self.cur_fn.code.set(val_local);
             for k in 0..u64_at(in bindings.tn, i) {
-                sets.push(u32_at(in bindings.targets, add(u64_at(in bindings.t0, i), k)));
-                sets.push(val_local);
+                let at = add(u64_at(in bindings.t0, i), k);
+                let target = u32_at(in bindings.targets, at);
+                let guard = if optional && !bool_at(in bindings.by_label.as_slice(), at) {
+                    found
+                } else {
+                    NONE32
+                };
+                if label != NONE32 {
+                    sets.push(target);
+                    sets.push(val_local);
+                    sets.push(guard);
+                } else {
+                    unlabelled.push(target);
+                    unlabelled.push(val_local);
+                    unlabelled.push(guard);
+                }
             }
         }
+        for i in 0..unlabelled.len() {
+            sets.push(u32_at(in unlabelled, i));
+        }
+        recycle(inout self.cur_fn.work.ids, sink unlabelled);
         let mut saved = ChunkSeq::new[u32]();
         let mut k: u64 = 0;
-        loop {
-            if inc(k) >= sets.len() {
-                break;
-            }
+        while k < sets.len() {
             let global = u32_at(in sets, k);
-            let val_local = u32_at(in sets, inc(k));
             let mut have = false;
             let mut j: u64 = 0;
             loop {
@@ -7118,12 +7343,119 @@ impl L {
                 saved.push(global);
                 saved.push(old);
             }
-            self.cur_fn.code.get(val_local);
-            self.cur_fn.code.global_set(global);
-            k = add(k, 2);
+            k = add(k, BINDING_WIDTH);
+        }
+        // Applied from last to first, so the first binding of a key wins.
+        let mut at = sets.len();
+        while at >= BINDING_WIDTH {
+            at = at -% BINDING_WIDTH;
+            let guard = u32_at(in sets, add(at, BINDING_GUARD));
+            if guard != NONE32 {
+                self.cur_fn.code.get(guard);
+                self.cur_fn.code.op(OP_I64_EQZ);
+                self.cur_fn.code.op(OP_I32_EQZ);
+                self.cur_fn.code.open(OP_IF);
+            }
+            self.cur_fn.code.get(u32_at(in sets, inc(at)));
+            self.cur_fn.code.global_set(u32_at(in sets, at));
+            if guard != NONE32 {
+                self.cur_fn.code.op(OP_END);
+            }
         }
         recycle(inout self.cur_fn.work.ids, sink sets);
         saved
+    }
+
+    // Before a call of a function value of type `ty`: each effect its row
+    // labels with a written `l` takes the handler `l` names now, the last such
+    // label of an effect winning, as in `vesper run`. A value's captured
+    // handlers still come first (its trampoline installs them). Returns the
+    // (global, local) pairs to restore after the call.
+    fn bind_written_labels(inout self, ty: u32) -> ChunkSeq[u32] {
+        let mut replaced = ChunkSeq::new[u32]();
+        let fn_ty = self.ctx.default_ty(ty);
+        let node = self.ctx.types.node(fn_ty);
+        if node.kind != TyKind::Fn || self.env_globals.is_empty() {
+            return replaced;
+        }
+        let row = self.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            let eff_row = self.ctx.types.effect_at(add(w(row.a), i));
+            if !self.written_label(eff_row.label) {
+                continue;
+            }
+            let mut later = false;
+            for k in inc(i)..w(row.n) {
+                let other = self.ctx.types.effect_at(add(w(row.a), k));
+                if other.name == eff_row.name && self.written_label(other.label) {
+                    later = true;
+                }
+            }
+            if later {
+                continue;
+            }
+            let label_key = prefixed_key(inout self.ctx, true, eff_row.label -% 1);
+            let source = self.env_global(label_key);
+            if source == NONE32 {
+                continue;
+            }
+            let mut args = checkout(inout self.cur_fn.work.ids);
+            for k in 0..w(eff_row.n) {
+                args.push(u32_at(in self.ctx.types.items, add(w(eff_row.a), k)));
+            }
+            let exact = instance_key(inout self.ctx, eff_row.name, in args);
+            recycle(inout self.cur_fn.work.ids, sink args);
+            let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
+            let by_name = self.env_global(eff_key);
+            let by_instance = self.env_global(exact);
+            if by_name != NONE32 {
+                self.rebind_global(by_name, source, inout replaced);
+            }
+            if by_instance != NONE32 && by_instance != by_name {
+                self.rebind_global(by_instance, source, inout replaced);
+            }
+        }
+        replaced
+    }
+
+    // Whether the type label `label` (a symbol plus one, or zero) is one the
+    // program writes.
+    fn written_label(in self, label: u32) -> bool {
+        label != 0 && !self.has_prefix(label -% 1, COMPILER_LABEL_PREFIX)
+    }
+
+    // Give `target` the value of `source` when that holds a handler, saving
+    // what `target` held.
+    fn rebind_global(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count},
+        target: u32,
+        source: u32,
+        inout replaced: ChunkSeq[u32],
+    ) {
+        let old = self.local();
+        self.cur_fn.code.global_get(target);
+        self.cur_fn.code.set(old);
+        replaced.push(target);
+        replaced.push(old);
+        self.cur_fn.code.global_get(source);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.op(OP_I32_EQZ);
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.global_get(source);
+        self.cur_fn.code.global_set(target);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn restore_globals(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count},
+        in replaced: ChunkSeq[u32],
+    ) {
+        let mut at: u64 = 0;
+        while inc(at) < replaced.len() {
+            self.cur_fn.code.get(u32_at(in replaced, inc(at)));
+            self.cur_fn.code.global_set(u32_at(in replaced, at));
+            at = add(at, 2);
+        }
     }
 
     fn indirect(inout self, at: u64) eff [Fail[WErr]] {
@@ -7151,6 +7483,8 @@ impl L {
         } else {
             0
         };
+        let callee_ty = self.subst(raw_ty);
+        let replaced = self.bind_written_labels(callee_ty);
         self.cur_fn.code.get(callee);
         for k in 0..vals.len() {
             self.cur_fn.code.get(u32_at(in vals, k));
@@ -7168,6 +7502,7 @@ impl L {
         }
         self.cur_fn.code.call_indirect(ty);
         self.cur_fn.code.set(dest);
+        self.restore_globals(in replaced);
         self.writeback(in cells);
         self.abort_check();
     }

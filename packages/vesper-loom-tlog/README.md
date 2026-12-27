@@ -14,7 +14,7 @@ Every refusal raises `Fail[TlogError]`.
 
 ## Appending
 
-`MemoryLog` holds a log in memory for a test registry: `append` adds an entry of at most 65,535 bytes, `log_tile` and `log_entry_bundle` give the bytes of `tile/<L>/<N>` and `tile/entries/<N>`, `sign_checkpoint` writes a signed checkpoint and `cosign_checkpoint` adds a witness's cosignature. `seed_vkey` gives the verifier key of a 32-byte seed.
+`MemoryLog` holds a log in memory for a test registry: `append` adds an entry of at most 65,535 bytes, `log_tile` and `log_entry_bundle` give the bytes of `tile/<L>/<N>` and `tile/entries/<N>`, `sign_checkpoint` writes a signed checkpoint and `cosign_checkpoint` adds a witness's cosignature. For a log key held elsewhere, `checkpoint_text` gives what to sign and `signed_note` makes the checkpoint from the signature. `seed_vkey` gives the verifier key of a 32-byte seed.
 
 ## Limits
 
