@@ -40,7 +40,6 @@ use self::module::{
     FUNCTION_IMPORT,
     GLOBALS,
     IMPORTS,
-    MAX_MEMORIES,
     MAX_SEGMENTS,
     MAX_TYPES,
     MEMORY as MEMORY_SECTION,
@@ -98,7 +97,7 @@ use self::ops::{
     WRAP,
     alignment,
 };
-use self::validate::{MEMORY_INDEX_FLAG, ON_LABEL};
+use self::validate::ON_LABEL;
 use self::wit::{
     COMMENT_PAIR,
     CR,
@@ -533,24 +532,7 @@ fn scalar_op(in b: Slice[u8], name: Cursor) -> u8 eff [Fail[u64]] {
     Fail::raise(UNSUPPORTED_WAT)
 }
 
-// A memory use is optional. A folded operand begins with '(' and flat
-// instructions start with an opcode, neither of which is an index.
-fn memory_index(in b: Slice[u8], inout c: Cursor, in space: Symbols) -> u64 eff [Fail[u64]] {
-    let start = at(in b, c.pos);
-    if start == NAME || decimal_digit(start) {
-        return resolve(in b, take(in b, inout c), in space.memories.as_slice(), false);
-    }
-    0
-}
-
-fn memarg(
-    in b: Slice[u8],
-    inout c: Cursor,
-    in space: Symbols,
-    natural: u64,
-    inout dst: ChunkSeq[u8],
-) eff [Fail[u64]] {
-    let index = memory_index(in b, inout c, in space);
+fn memarg(in b: Slice[u8], inout c: Cursor, natural: u64, inout dst: ChunkSeq[u8]) eff [Fail[u64]] {
     let mut offset: u64 = 0;
     let mut align = natural;
     if prefix(in b, c, in OFFSET) {
@@ -568,12 +550,7 @@ fn memarg(
         }
         require(wrapping_shl_u64(1, wrapping_u32(align)) == n);
     }
-    if index == 0 {
-        leb(inout dst, align, false);
-    } else {
-        leb(inout dst, align | MEMORY_INDEX_FLAG, false);
-        leb(inout dst, index, false);
-    }
+    leb(inout dst, align, false);
     leb(inout dst, offset, false);
 }
 
@@ -595,7 +572,6 @@ const WAT_END: Str = "end";
 struct Symbols {
     ring: bool,
     functions: ChunkSeq[Cursor],
-    memories: ChunkSeq[Cursor],
     globals: ChunkSeq[Cursor],
     types: ChunkSeq[Cursor],
     tags: ChunkSeq[Cursor],
@@ -607,7 +583,6 @@ fn symbols(in b: Slice[u8], source: Cursor, ring: bool) -> Symbols eff [Fail[u64
     let mut s = Symbols {
         ring,
         functions: ChunkSeq::new[Cursor](),
-        memories: ChunkSeq::new[Cursor](),
         globals: ChunkSeq::new[Cursor](),
         types: ChunkSeq::new[Cursor](),
         tags: ChunkSeq::new[Cursor](),
@@ -616,19 +591,15 @@ fn symbols(in b: Slice[u8], source: Cursor, ring: bool) -> Symbols eff [Fail[u64
     while at(in b, c.pos) != RPAREN {
         expect(in b, inout c, in WAT_OPEN);
         let kind = take(in b, inout c);
-        if named(in b, kind, in WAT_IMPORT) {
+        if !ring && named(in b, kind, in WAT_IMPORT) {
             // Inspect the imported descriptor without changing the
             // balanced scan that skips the complete import field.
             let mut descriptor = c;
             let _ = take(in b, inout descriptor);
             let _ = take(in b, inout descriptor);
-            if !ring && head(in b, inout descriptor, in WAT_FUNC) {
+            if head(in b, inout descriptor, in WAT_FUNC) {
                 bind(in b, identifier(in b, inout descriptor), inout s.functions);
-            } else if head(in b, inout descriptor, in WAT_MEMORY) {
-                bind(in b, identifier(in b, inout descriptor), inout s.memories);
             }
-        } else if named(in b, kind, in WAT_MEMORY) {
-            bind(in b, identifier(in b, inout c), inout s.memories);
         } else if named(in b, kind, in WAT_FUNC) {
             bind(in b, identifier(in b, inout c), inout s.functions);
         } else if named(in b, kind, in WAT_GLOBAL) {
@@ -782,7 +753,7 @@ fn typed_instruction(
 ) -> bool eff [Fail[u64]] {
     if named(in b, name, in WAT_MEMORY_GROW) {
         dst.push(MEM_GROW);
-        leb(inout dst, memory_index(in b, inout c, in s), false);
+        dst.push(0);
         return true;
     }
     if named(in b, name, in WAT_REF_NULL) {
@@ -871,14 +842,14 @@ fn immediate(
     let op = group(in b, name, in MEMORY, LOAD32);
     if op != NO_OP {
         dst.push(op);
-        memarg(in b, inout c, in space, alignment(op), inout dst);
+        memarg(in b, inout c, alignment(op), inout dst);
         return;
     }
     let load = named(in b, name, in WAT_V128_LOAD);
     if load || named(in b, name, in WAT_V128_STORE) {
         dst.push(SIMD);
         leb(inout dst, if load { V128_LOAD } else { V128_STORE }, false);
-        memarg(in b, inout c, in space, LOG2_VECTOR, inout dst);
+        memarg(in b, inout c, LOG2_VECTOR, inout dst);
         return;
     }
     if named(in b, name, in WAT_V128_CONST) {
@@ -907,7 +878,7 @@ fn immediate(
         };
         leb(inout dst, number(in b, take(in b, inout c), bits, true), true);
     } else if code == MEM_SIZE {
-        leb(inout dst, memory_index(in b, inout c, in space), false);
+        dst.push(0);
     } else if code == BR || code == BR_IF {
         let index = resolve(in b, take(in b, inout c), in labels, true);
         leb(inout dst, index, false);
@@ -1049,7 +1020,7 @@ fn instruction(
 struct Sections {
     imports: ChunkSeq[u8],
     imported: u64,
-    memory_imports: u64,
+    memory_imported: bool,
     memory: ChunkSeq[u8],
     memory_count: u64,
     table: ChunkSeq[u8],
@@ -1128,7 +1099,7 @@ fn import_field(
     in b: Slice[u8],
     inout c: Cursor,
     in space: Symbols,
-    inout s.{imports, imported, memory_imports, types}: Sections,
+    inout s.{imports, imported, memory_imported, types}: Sections,
 ) eff [Fail[u64]] {
     string(in b, inout c, inout s.imports);
     string(in b, inout c, inout s.imports);
@@ -1140,8 +1111,8 @@ fn import_field(
         leb(inout s.imports, sig, false);
         s.imported = s.imported +% 1;
     } else if head(in b, inout c, in WAT_MEMORY) {
-        require(s.memory_imports < MAX_MEMORIES);
-        s.memory_imports = s.memory_imports +% 1;
+        require(!s.memory_imported);
+        s.memory_imported = true;
         let _ = identifier(in b, inout c);
         s.imports.push(MEMORY_IMPORT);
         limits(in b, inout c, inout s.imports, false);
@@ -1171,9 +1142,9 @@ fn limits(in b: Slice[u8], inout c: Cursor, inout dst: ChunkSeq[u8], table: bool
 fn defined_memory(
     in b: Slice[u8],
     inout c: Cursor,
-    inout s.{memory, memory_count, memory_imports, exports, exported}: Sections,
+    inout s.{memory, memory_count, memory_imported, exports, exported}: Sections,
 ) eff [Fail[u64]] {
-    require(s.memory_imports == 0 && s.memory_count == 0);
+    require(!s.memory_imported && s.memory_count == 0);
     s.memory_count = 1;
     let _ = identifier(in b, inout c);
     while head(in b, inout c, in WAT_EXPORT) {
@@ -1336,7 +1307,7 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
     let mut s = Sections {
         imports: ChunkSeq::new[u8](),
         imported: 0,
-        memory_imports: 0,
+        memory_imported: false,
         memory: ChunkSeq::new[u8](),
         memory_count: 0,
         table: ChunkSeq::new[u8](),
@@ -1414,7 +1385,7 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
         }
         expect(in b, inout c, in WAT_CLOSE);
     }
-    if ring && s.memory_imports == 0 {
+    if ring && !s.memory_imported {
         return Fail::raise(LINK_ERROR);
     }
     let mut dst = ChunkSeq::new[u8]();
@@ -1422,7 +1393,7 @@ pub fn module_body(in b: Slice[u8], inout c: Cursor, ring: bool) -> ChunkSeq[u8]
     fixed(inout dst, CORE, MAGIC_BYTES);
     section(inout dst, TYPES, s.types.ranges.len(), in s.types.bytes.as_slice());
     if s.imports.len() > 0 {
-        let count = s.imported +% s.memory_imports;
+        let count = s.imported +% (if s.memory_imported { 1 } else { 0 });
         section(inout dst, IMPORTS, count, in s.imports.as_slice());
     }
     section(inout dst, FUNCTIONS, s.functions, in s.function_types.as_slice());
