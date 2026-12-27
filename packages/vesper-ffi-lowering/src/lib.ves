@@ -12,7 +12,7 @@
 // - `generate`: `types::Generated::new`: the generated wire structs, enums,
 //   extern-type handles and each function's source shape, or the first
 //   duplicate-declaration error.
-// - `check_collisions`, `put_op_name`, `slice_length`.
+// - `check_collisions`: a generated name against the module's own items.
 // - `target_support`, `body_call` and `body_signature`: what the native
 //   lowering reads.
 // - cpu.ves: the machine code of the `vstd_cpu_` functions
@@ -51,14 +51,13 @@ pub const S_OPTION: u32 = 10;
 pub const S_RESULT: u32 = 11;
 pub const S_INVALID: u32 = 12;
 pub const S_SLICE: u32 = 13;
-pub const S_OPEN: u32 = 14;
-pub const S_RAW: u32 = 15;
-pub const S_FFI: u32 = 16;
-pub const S_EMPTY: u32 = 17;
-pub const S_PINNED: u32 = 18;
-pub const S_CHUNK_SEQ: u32 = 19;
-pub const S_DATA: u32 = 20;
-pub const S_T: u32 = 21;
+pub const S_RAW: u32 = 14;
+pub const S_FFI: u32 = 15;
+pub const S_EMPTY: u32 = 16;
+pub const S_PINNED: u32 = 17;
+pub const S_CHUNK_SEQ: u32 = 18;
+pub const S_DATA: u32 = 19;
+pub const S_T: u32 = 20;
 
 // `ValueType` tags.
 pub const VT_UNIT: u8 = 0;
@@ -132,7 +131,6 @@ pub const TK_CLOSURE: u8 = 3;
 // `FfiErrorKind`s this module raises.
 const K_DUPLICATE: u8 = 0;
 const K_COLLISION: u8 = 1;
-const K_SLICE: u8 = 2;
 const K_TARGET: u8 = 3;
 const K_ISOLATION: u8 = 4;
 
@@ -140,8 +138,6 @@ const K_ISOLATION: u8 = 4;
 pub const H_DIRECT: u64 = 0;
 pub const H_MPK: u64 = 1;
 
-// `MAX_SLICE_ELEMENTS`.
-const MAX_SLICE: u64 = 4096;
 const MAX_WIRE_STRUCT_DEPTH: u64 = 512;
 // The length of `riscv64`, the architecture word a RISC-V triple starts with.
 const RISCV64_PREFIX_LEN: u64 = 7;
@@ -152,7 +148,6 @@ enum Ascii: u8 {
     LineFeed = 10,
     Space = 32,
     Quote = 34,
-    Dollar = 36,
     OpenParen = 40,
     CloseParen = 41,
     Hyphen = 45,
@@ -339,8 +334,6 @@ pub copy struct Sp {
     pass: u8,
     slice: bool,
     ty: u32,
-    nullable: bool,
-    in_place: bool,
 }
 
 // A typed error: kind, message symbol, optional span.
@@ -478,7 +471,6 @@ pub fn s_new() -> S {
     let results = state.intern(in "Result".as_bytes());
     let invalids = state.intern(in "ForeignInvalid".as_bytes());
     let slices = state.intern(in "Slice".as_bytes());
-    let opens = state.intern(in "$open".as_bytes());
     let raws = state.intern(in "raw".as_bytes());
     let ffis = state.intern(in "Ffi".as_bytes());
     let empties = state.intern(in "".as_bytes());
@@ -734,14 +726,7 @@ impl S {
     pub fn sp(in self, i: u64) -> Sp {
         match self.shape_params.try_get(i) {
             Option::Some(x) => x,
-            Option::None => Sp {
-                name: NONE,
-                pass: PASS_IN,
-                slice: false,
-                ty: NONE,
-                nullable: false,
-                in_place: false,
-            },
+            Option::None => Sp { name: NONE, pass: PASS_IN, slice: false, ty: NONE },
         }
     }
 
@@ -1811,14 +1796,7 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
     let mut params = ChunkSeq::new[Sp]();
     for j in 0..func.param_count {
         let param = state.par(add(func.param_start, j));
-        let mut shape_param = Sp {
-            name: param.name,
-            pass: PASS_IN,
-            slice: false,
-            ty: NONE,
-            nullable: false,
-            in_place: false,
-        };
+        let mut shape_param = Sp { name: param.name, pass: PASS_IN, slice: false, ty: NONE };
         if param.tag == P_VALUE {
             let value_ty = param.value_ty;
             if value_ty.tag == VT_SCALAR {
@@ -1874,9 +1852,12 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             }
             shape_param.slice = true;
             shape_param.ty = elem_ty;
-            shape_param.nullable = param.nullable;
-            // An address is taken in place whatever the integer element.
-            shape_param.in_place = param.tag == P_SLICE_DATA || in_place_element(param);
+            // A slice is lent as it is. An address is taken in place
+            // whatever the integer element; a length counts only these.
+            if param.nullable || (param.tag == P_SLICE && !in_place_element(param)) {
+                state.put(in "a slice with a length is of u8, u32, u64, i64 or usize");
+                return shape_err(inout state, mark);
+            }
         } else if param.tag == P_HANDLE {
             shape_param.pass = handle_pass(param.access);
             shape_param.ty = state.ty_name(param.type_name);
@@ -1988,16 +1969,6 @@ fn takes_cstr(in state: S, fi: u64) -> bool {
     false
 }
 
-pub fn slice_count(in state: S, shape: Sh) -> u64 {
-    let mut n: u64 = 0;
-    for j in 0..shape.param_count {
-        if state.sp(add(shape.param_start, j)).slice {
-            n = inc(n);
-        }
-    }
-    n
-}
-
 // ----- names in byte order ----------------------------------------------------
 
 // Sorts `xs` (indices whose names `key` gives) by name: insertion sort,
@@ -2053,16 +2024,6 @@ pub fn sorted_handle_names(in state: S) -> ChunkSeq[u32] {
     names
 }
 
-// ----- operation names ---------------------------------------------------------
-
-// One slice-length vector of an instance: lens[a..a+n].
-pub copy struct Inst {
-    lib: u32,
-    sym: u32,
-    a: u64,
-    n: u64,
-}
-
 // Function rows sorted by symbol.
 pub fn sort_funs(in state: S, inout xs: ChunkSeq[u32]) {
     let n = xs.len();
@@ -2084,32 +2045,6 @@ pub fn sort_funs(in state: S, inout xs: ChunkSeq[u32]) {
     }
 }
 
-// `types::op_name` of `sym` and `lens[len_start..][..len_count]`, written to `out`.
-pub fn put_op_name(
-    inout state: S,
-    sym: u32,
-    in lens: ChunkSeq[u64],
-    len_start: u64,
-    len_count: u64,
-) {
-    state.put_name(sym);
-    if len_count == 0 {
-        return;
-    }
-    state.put(in "$");
-    for i in 0..len_count {
-        if i > 0 {
-            state.put(in "_");
-        }
-        let len = u64_at(in lens.as_slice(), add(len_start, i));
-        if len == NONE64 {
-            state.put(in "s");
-        } else {
-            state.put_u64(len);
-        }
-    }
-}
-
 // ----- errors -----------------------------------------------------------------
 
 fn err_at(kind: u8, msg: u32, has_span: bool, start: u64, end: u64) -> Err {
@@ -2117,18 +2052,6 @@ fn err_at(kind: u8, msg: u32, has_span: bool, start: u64, end: u64) -> Err {
 }
 
 // ----- imports whose checks are not run ---------------------------------------
-
-// Whether an import has a slice parameter (`Generated::has_slice_parameters`):
-// the slice lengths of its calls come from a checker pass over the first
-// rewrite.
-pub fn has_slice_parameters(in state: S) -> bool {
-    for i in 0.. state.funs.len() {
-        if slice_count(in state, state.sh(i)) != 0 {
-            return true;
-        }
-    }
-    false
-}
 
 // The checks this lowering of `check_module` does not run, by what an
 // import needs them for (`unported_check`).
@@ -2266,109 +2189,6 @@ pub fn check_collisions(inout state: S, in items: ChunkSeq[Item]) -> Err {
         }
     }
     no_err()
-}
-
-// ----- `slice_length` ---------------------------------------------------------
-
-// `slice_length` of an argument type `ty` (NONE: unknown) for a slice of
-// `element`; returns the length (NONE64 for an in-place `Slice`) or writes
-// the error into `err`.
-pub fn slice_length(
-    inout state: S,
-    ty: u32,
-    element: u32,
-    nullable: bool,
-    in_place: bool,
-    start: u64,
-    end: u64,
-    inout err: Err,
-) -> u64 {
-    if ty != NONE {
-        let node = state.tn(ty);
-        if node.kind == TK_NAMED && node.name == S_SLICE {
-            if in_place && !nullable && node.n == 1 && state.ty_eq(state.targ(node.a), element) {
-                return NONE64;
-            }
-            let mark = state.r#out.len();
-            state.put(in "a CSlice[");
-            state.put_display(element);
-            state.put(in "] argument may be a Slice[");
-            state.put_display(element);
-            state.put(in "] only when it is not nullable and ");
-            state.put_display(element);
-            state.put(in " is u8, u32, u64, i64 or usize; found ");
-            state.put_display(ty);
-            err = err_at(K_SLICE, state.intern_tail(mark), true, start, end);
-            return 0;
-        }
-    }
-    let mut cur = ty;
-    if ty != NONE && nullable {
-        let node = state.tn(ty);
-        if node.kind == TK_NAMED && node.name == S_OPTION && node.n == 1 {
-            cur = state.targ(node.a);
-        } else {
-            slice_error(inout state, element, nullable, ty, start, end, inout err);
-            return 0;
-        }
-    }
-    if cur == NONE {
-        slice_error(inout state, element, nullable, NONE, start, end, inout err);
-        return 0;
-    }
-    let node = state.tn(cur);
-    let n = if node.kind == TK_TUPLE {
-        node.n
-    } else if node.kind == TK_NAMED && node.name == unit_sym(inout state) {
-        0
-    } else {
-        slice_error(inout state, element, nullable, cur, start, end, inout err);
-        return 0;
-    };
-    if n > MAX_SLICE {
-        let mark = state.r#out.len();
-        state.put(in "slice of ");
-        state.put_u64(n);
-        state.put(in " elements exceeds the 4096-element bound");
-        err = err_at(K_SLICE, state.intern_tail(mark), true, start, end);
-        return 0;
-    }
-    n
-}
-
-fn unit_sym(inout state: S) -> u32 {
-    state.intern(in "Unit".as_bytes())
-}
-
-fn slice_error(
-    inout state: S,
-    element: u32,
-    nullable: bool,
-    found: u32,
-    start: u64,
-    end: u64,
-    inout err: Err,
-) {
-    let mark = state.r#out.len();
-    state.put(in "a CSlice[");
-    state.put_display(element);
-    state.put(in "] argument must be a tuple ");
-    if nullable {
-        state.put(in "Option[(");
-        state.put_display(element);
-        state.put(in ", ...)]");
-    } else {
-        state.put(in "(");
-        state.put_display(element);
-        state.put(in ", ...)");
-    }
-    state.put(in "; found ");
-    if found == NONE {
-        state.put(in "an expression of unknown type");
-    } else {
-        state.put_display(found);
-    }
-    err = err_at(K_SLICE, state.intern_tail(mark), true, start, end);
 }
 
 // ----- targets, plans and ABI signatures --------------------------------------
@@ -3101,18 +2921,7 @@ pub fn body_call(
     if lib == NONE64 {
         return NONE;
     }
-    let op_start = state.start(op);
-    let mut cut = state.end(op);
-    for i in op_start.. state.end(op) {
-        if u8_at(in state.text.as_slice(), i) == Ascii::Dollar && cut == state.end(op) {
-            cut = i;
-        }
-    }
-    let mut sym_bytes = ChunkSeq::new[u8]();
-    for i in op_start..cut {
-        sym_bytes.push(u8_at(in state.text.as_slice(), i));
-    }
-    let symbol = state.intern(in sym_bytes[0..sym_bytes.len()]);
+    let symbol = op;
     let lib_row = state.lib(lib);
     let mut fi = NONE64;
     for i in 0..lib_row.fun_count {

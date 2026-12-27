@@ -6,12 +6,10 @@
 //
 // The type mapping is @vesper/ffi-lowering's port of src/ffi_lowering/types.rs
 // over each descriptor's canonical bytes (@vesper/vsys).
-// Rust checks twice: pass 1 with slice parameters open (`$open`) to read
-// each slice argument's type, pass 2 with one operation per slice-length
-// vector used. Stage 2 checks once against the open operations
-// (`add_foreign_decls`, typecheck.ves `check_foreign_call`), then reads the
-// slice arguments' types from the checked spans and closes the effects to
-// the operations the calls use (`close_foreign_ops`).
+// A slice parameter is a `Slice` of its element. A library's effect declares
+// an operation for each function (`add_foreign_decls`, typecheck.ves
+// `check_foreign_call`), and `close_foreign_ops` keeps those the program
+// calls.
 //
 // A handle with a drop import gets its drop functions in the package's last
 // module (`append_foreign_drops`), and `insert_foreign_drops` calls them in
@@ -37,8 +35,6 @@ use @vesper/ffi-lowering::{
     BODY_CALL_SHARED,
     H_DIRECT,
     S,
-    Sh,
-    Sp,
     body_apple,
     body_call,
     body_os_error,
@@ -50,7 +46,6 @@ use @vesper/ffi-lowering::{
     generate,
     read_library,
     s_new,
-    slice_count,
     sort_funs,
     sorted_enum_names,
     sorted_handle_names,
@@ -58,7 +53,7 @@ use @vesper/ffi-lowering::{
     target_refusal,
 };
 use @vesper/place-ir::Program;
-use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, Pm};
+use @vesper/place-ir-lower::ast::{Ast, Eop, Ex};
 use @vesper/place-ir::codes::{Lit, Op};
 use @vesper/vsys::module_library::carrier_none_value;
 use @vesper/vsys::module_memory::{LINK_PAIR, LINK_WRAP};
@@ -92,9 +87,6 @@ const FIELD_INHERITS_MODE: u8 = 0;
 // `ffi_lowering::EFFECT_PREFIX`: a library's effect is `Ffi$Lib`, which no
 // source identifier can spell.
 pub const EFFECT_PREFIX: Str = "Ffi$";
-// A slice parameter of a pass-1 operation (`types::OPEN`): nothing is
-// compatible with it, so the checker records each argument's own type.
-pub const OPEN_TYPE: Str = "$open";
 // The type of a handle's word and of `ForeignInvalid.raw`.
 const HANDLE_WORD: Str = "u64";
 // The error of a validated foreign result (`ffi_lowering::INVALID_TYPE`)
@@ -120,18 +112,7 @@ const RECEIVER_PASS_UNWRITTEN: u64 = 0;
 // A collected function without a source body (`ast_none()`).
 const NO_BODY: u32 = 4294967295;
 const SLICE_TYPE: Str = "Slice";
-const OPTION_TYPE: Str = "Option";
 const PATH_SEPARATOR: u8 = 58;
-// The separators of an operation's slice lengths (`types::op_name`):
-// `f$2_s` is `f` with a 2-element tuple and a lent source slice.
-const OP_LENGTHS: u8 = 36;
-const OP_LENGTH_SEPARATOR: u8 = 95;
-const OP_SOURCE_SLICE: u8 = 115;
-const DIGIT_ZERO: u8 = 48;
-const DECIMAL: u64 = 10;
-// `ffi_lowering::MAX_SLICE_ELEMENTS`.
-const MAX_SLICE_ELEMENTS: u64 = 4096;
-
 // The imported libraries of one build, after the type mapping.
 pub struct Foreign {
     st: S,
@@ -578,7 +559,6 @@ pub fn add_foreign_decls(
         draft_field(inout d, raw, word);
         push_adt(inout cp.world, name, MODE_COPY, false, in d);
     }
-    let open = cp.types.named0(cp.names.intern(in OPEN_TYPE.as_bytes()));
     for k in 0..f.order.len() {
         let lib = f.st.lib(u64_at(in f.order, k));
         let ename = effect_sym(in f.st, lib.name, inout cp.names);
@@ -602,11 +582,11 @@ pub fn add_foreign_decls(
             let mut ok = true;
             for j in 0..sh.param_count {
                 let p = f.st.sp(sh.param_start +% j);
-                let ty = if p.slice {
-                    open
-                } else {
-                    ty_of(in f.st, p.ty, inout cp.names, inout cp.types)
-                };
+                let mut ty = ty_of(in f.st, p.ty, inout cp.names, inout cp.types);
+                if p.slice && ty != NONE32 {
+                    let slice = cp.names.intern(in SLICE_TYPE.as_bytes());
+                    ty = cp.types.named1(slice, ty);
+                }
                 if ty == NONE32 {
                     ok = false;
                 }
@@ -1110,128 +1090,14 @@ fn join_path(inout names: Names, left: u32, right: u32) -> u32 {
 }
 
 // One operation a call uses: (function row, slice lengths).
-struct Use {
-    fi: u64,
-    lens: ChunkSeq[u64],
-}
-
-fn copy_lens(in x: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let mut o = ChunkSeq::new[u64]();
-    for i in 0..x.len() {
-        o.push(u64_at(in x, i));
-    }
-    o
-}
-
-fn lens_before(in x: ChunkSeq[u64], in y: ChunkSeq[u64]) -> bool {
-    for i in 0..x.len() {
-        if i >= y.len() {
-            return false;
-        }
-        let a = u64_at(in x, i);
-        let b = u64_at(in y, i);
-        if a != b {
-            return a < b;
-        }
-    }
-    x.len() < y.len()
-}
-
-fn lens_eq(in x: ChunkSeq[u64], in y: ChunkSeq[u64]) -> bool {
-    !lens_before(in x, in y) && !lens_before(in y, in x)
-}
-
-// `slice_length`: a slice argument's length from its checked type: a lent
-// `Slice[T]` (in place only), a tuple's arity, `Unit` 0; inside `Option`
-// when nullable. None when it has no length.
-fn slice_length(
-    in types: Types,
-    in names: Names,
-    ty: u32,
-    nullable: bool,
-    in_place: bool,
-) -> Option[u64] {
-    if ty == NONE32 {
-        return Option::None;
-    }
-    let mut t = ty;
-    if types.kind(t) == TyKind::Named
-        && names_eq(in names, types.name(t), in SLICE_TYPE.as_bytes())
-        && types.arity(t) == 1
-    {
-        return if in_place && !nullable {
-            Option::Some(NONE64)
-        } else {
-            Option::None
-        };
-    }
-    if nullable {
-        if types.kind(t) == TyKind::Named
-            && names_eq(in names, types.name(t), in OPTION_TYPE.as_bytes())
-            && types.arity(t) == 1
-        {
-            t = types.arg(t, 0);
-        } else {
-            return Option::None;
-        }
-    }
-    if types.kind(t) == TyKind::Tuple {
-        let n = types.arity(t);
-        return if n > MAX_SLICE_ELEMENTS {
-            Option::None
-        } else {
-            Option::Some(n)
-        };
-    }
-    Option::None
-}
-
-// `types::op_name`.
-fn op_name(inout names: Names, base: u32, in lens: ChunkSeq[u64]) -> u32 {
-    if lens.is_empty() {
-        return base;
-    }
-    let mut b = ChunkSeq::new[u8]();
-    for i in 0..names.size(base) {
-        b.push(names.byte(base, i));
-    }
-    b.push(OP_LENGTHS);
-    for i in 0..lens.len() {
-        if i > 0 {
-            b.push(OP_LENGTH_SEPARATOR);
-        }
-        let n = u64_at(in lens, i);
-        if n == NONE64 {
-            b.push(OP_SOURCE_SLICE);
-        } else {
-            push_decimal(inout b, n);
-        }
-    }
-    names.intern(in b.as_slice())
-}
-
-fn push_decimal(inout b: ChunkSeq[u8], n: u64) {
-    if n >= DECIMAL {
-        push_decimal(inout b, n / DECIMAL);
-    }
-    b.push(DIGIT_ZERO +% wrapping_u8(n % DECIMAL));
-}
-
-// Pass 2 (src/ffi_lowering.rs `check_module`): each call's slice lengths
-// from its slice arguments' checked types, the call renamed to its
-// operation `Ffi$Lib::f$<lengths>`, and each library's effect closed to
-// the operations its calls use, by function name then lengths.
-pub fn close_foreign_ops(
-    inout a: Ast,
-    inout names: Names,
-    inout types: Types,
-    in world: World,
-    in f: Foreign,
-) {
+// Closes each library's effect to the operations the program calls, in the
+// order they are declared.
+pub fn close_foreign_ops(inout a: Ast, inout names: Names, in f: Foreign) {
     if f.order.is_empty() {
         return;
     }
-    let mut uses = ChunkSeq::new[Use]();
+    let mut called = ChunkSeq::new[bool]();
+    called.resize(a.eops.len(), false);
     for i in 0..a.exs.len() {
         let e = a.ex(i);
         if e.kind != X_CALL {
@@ -1245,61 +1111,19 @@ pub fn close_foreign_ops(
             Option::Some(p) => p,
             Option::None => continue,
         };
-        let Option::Some(li) = lib_of_effect(in f, inout names, eff) else {
-            continue;
-        };
-        let Option::Some(fi) = fun_named(in f, in names, li, fn_sym) else {
-            continue;
-        };
-        let sh = f.st.sh(fi);
-        if !sh.ok {
+        let ei = a.effect_index(eff);
+        if ei == NONE64 {
             continue;
         }
-        let mut lens = ChunkSeq::new[u64]();
-        let mut complete = e.n == sh.param_count;
-        if complete {
-            for j in 0..sh.param_count {
-                let p = f.st.sp(sh.param_start +% j);
-                if !p.slice {
-                    continue;
-                }
-                let av = a.ex(u64_at(in a.xs, e.b +% ((j *% 2) +% 1)));
-                let ty = world.expr_type(av.s0, av.s1);
-                match slice_length(in types, in names, ty, p.nullable, p.in_place) {
-                    Option::Some(n) => lens.push(n),
-                    Option::None => complete = false,
-                }
+        let decl = a.effect_decl(ei);
+        for j in 0..decl.op_count {
+            if a.eop(decl.op_start +% j).name == fn_sym {
+                let _ = called.try_set(decl.op_start +% j, true);
             }
-        }
-        if !complete {
-            // An arity mismatch is reported against the base operation.
-            lens = ChunkSeq::new[u64]();
-        }
-        if lens.len() == slice_count(in f.st, sh) && lens.len() > 0 {
-            let op = op_name(inout names, fn_sym, in lens);
-            let mut ce2 = ce;
-            ce2.a = w(join_path(inout names, eff, op));
-            a.exs.try_set(e.a, ce2);
-        }
-        let mut seen = false;
-        for u in 0..uses.len() {
-            match uses.try_get(u) {
-                Option::Some(x) => {
-                    if x.fi == fi && lens_eq(in x.lens, in lens) {
-                        seen = true;
-                    }
-                },
-                Option::None => {},
-            }
-        }
-        if !seen {
-            uses.push(Use { fi, lens });
         }
     }
-    let open = names.intern(in OPEN_TYPE.as_bytes());
     for k in 0..f.order.len() {
-        let li = u64_at(in f.order, k);
-        let lib = f.st.lib(li);
+        let lib = f.st.lib(u64_at(in f.order, k));
         let ename = effect_sym(in f.st, lib.name, inout names);
         // The collector may also have a bootstrap declaration for StdFs
         // or StdEnv. Close the generated descriptor selected by typing
@@ -1308,167 +1132,18 @@ pub fn close_foreign_ops(
         if ei == NONE64 {
             continue;
         }
-        let mut syms = take_vector[u32](inout types.work.ids);
-        for i in 0..lib.fun_count {
-            syms.push(n32(lib.fun_start +% i));
+        let mut decl = a.effect_decl(ei);
+        let kept = a.eops.len();
+        for j in 0..decl.op_count {
+            let at = decl.op_start +% j;
+            if called.try_get(at).unwrap_or(false) {
+                let op = a.eop(at);
+                a.eops.push(op);
+            }
         }
-        sort_funs(in f.st, inout syms);
-        let old = a.effs.try_get(ei)
-            .unwrap_or(Ef {
-                name: ename,
-                linear: true,
-                generic_start: 0,
-                generic_count: 0,
-                op_start: 0,
-                op_count: 0,
-            });
-        let oa = a.eops.len();
-        for i in 0..syms.len() {
-            let fi = w(syms.try_get(i).unwrap_or(0));
-            let sym = intern_sym(in f.st, f.st.fun(fi).sym, inout names);
-            // The pass-1 operation: its parameter types, `$open` per slice.
-            let mut base = NONE64;
-            for oi in 0..old.op_count {
-                match a.eops.try_get(old.op_start +% oi) {
-                    Option::Some(o) => {
-                        if o.name == sym {
-                            base = old.op_start +% oi;
-                        }
-                    },
-                    Option::None => {},
-                }
-            }
-            if base == NONE64 {
-                continue;
-            }
-            let base_op = a.eops.try_get(base)
-                .unwrap_or(Eop { name: sym, param_start: 0, param_count: 0, result: 0 });
-            let sh = f.st.sh(fi);
-            let mut mine = take_vector[u64](inout types.work.words);
-            for u in 0..uses.len() {
-                match uses.try_get(u) {
-                    Option::Some(x) => {
-                        if x.fi == fi {
-                            mine.push(u);
-                        }
-                    },
-                    Option::None => {},
-                }
-            }
-            sort_uses(in uses.as_slice(), inout mine);
-            for m in 0..mine.len() {
-                let lens = match uses.try_get(u64_at(in mine, m)) {
-                    Option::Some(x) => copy_lens(in x.lens),
-                    Option::None => continue,
-                };
-                let fixed = lens.len() == slice_count(in f.st, sh) && lens.len() > 0;
-                let pa = a.pms.len();
-                let mut slice_at: u64 = 0;
-                for j in 0..base_op.param_count {
-                    let mut pm = a.pms.try_get(base_op.param_start +% j)
-                        .unwrap_or(Pm {
-                            name: 0,
-                            pass: 0,
-                            proj_start: 0,
-                            proj_count: 0,
-                            ty: 0,
-                            s0: 0,
-                            s1: 0,
-                        });
-                    let is_open = types.kind(pm.ty) == TyKind::Named && types.name(pm.ty) == open;
-                    if is_open && fixed {
-                        let p = slice_param(in f.st, sh, slice_at);
-                        let n = u64_at(in lens, slice_at);
-                        slice_at = slice_at +% 1;
-                        let elem = ty_of(in f.st, p.ty, inout names, inout types);
-                        let mut t = if n == NONE64 {
-                            let mut args = take_vector[u32](inout types.work.ids);
-                            args.push(elem);
-                            let resolved = types.named(
-                                names.intern(in SLICE_TYPE.as_bytes()),
-                                in args,
-                            );
-                            return_vector[u32](inout types.work.ids, sink args);
-                            resolved
-                        } else {
-                            let mut args = take_vector[u32](inout types.work.ids);
-                            for _r in 0..n {
-                                args.push(elem);
-                            }
-                            let resolved = types.tuple(in args);
-                            return_vector[u32](inout types.work.ids, sink args);
-                            resolved
-                        };
-                        if p.nullable {
-                            let mut args = take_vector[u32](inout types.work.ids);
-                            args.push(t);
-                            t = types.named(names.intern(in OPTION_TYPE.as_bytes()), in args);
-                            return_vector[u32](inout types.work.ids, sink args);
-                        }
-                        pm.ty = t;
-                    }
-                    a.pms.push(pm);
-                }
-                let name = if fixed {
-                    op_name(inout names, sym, in lens)
-                } else {
-                    sym
-                };
-                a.eops.push(Eop {
-                    name,
-                    param_start: pa,
-                    param_count: base_op.param_count,
-                    result: base_op.result,
-                });
-            }
-            return_vector[u64](inout types.work.words, sink mine);
-        }
-        return_vector[u32](inout types.work.ids, sink syms);
-        let mut ef = old;
-        ef.op_start = oa;
-        ef.op_count = a.eops.len() -% oa;
-        a.effs.try_set(ei, ef);
-    }
-}
-
-// The `k`-th slice parameter of a shape.
-fn slice_param(in st: S, sh: Sh, k: u64) -> Sp {
-    let mut seen: u64 = 0;
-    for j in 0..sh.param_count {
-        let p = st.sp(sh.param_start +% j);
-        if p.slice {
-            if seen == k {
-                return p;
-            }
-            seen = seen +% 1;
-        }
-    }
-    st.sp(sh.param_start)
-}
-
-fn sort_uses(in uses: Slice[Use], inout xs: ChunkSeq[u64]) {
-    for i in 1..xs.len() {
-        let key = u64_at(in xs, i);
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = u64_at(in xs, j -% 1);
-            let before = match uses.try_get(key) {
-                Option::Some(k) => match uses.try_get(prev) {
-                    Option::Some(p) => lens_before(in k.lens, in p.lens),
-                    Option::None => false,
-                },
-                Option::None => false,
-            };
-            if !before {
-                break;
-            }
-            xs.try_set(j, prev);
-            j = j -% 1;
-        }
-        xs.try_set(j, key);
+        decl.op_start = kept;
+        decl.op_count = a.eops.len() -% kept;
+        a.effs.try_set(ei, decl);
     }
 }
 
@@ -1495,19 +1170,6 @@ fn direct_symbol(in f: Foreign, fi: u64) -> Option[u32] {
     } else {
         Option::Some(fun.link)
     }
-}
-
-fn operation_base(inout names: Names, op: u32) -> u32 {
-    for i in 0..names.size(op) {
-        if names.byte(op, i) == OP_LENGTHS {
-            let mut base = ChunkSeq::new[u8]();
-            for j in 0..i {
-                base.push(names.byte(op, j));
-            }
-            return names.intern(in base.as_slice());
-        }
-    }
-    op
 }
 
 fn host_libraries(in f: Foreign, in used: Slice[bool], inout selected: ChunkSeq[ChunkSeq[u8]]) {
@@ -1595,9 +1257,8 @@ test {
             return false;
         };
         let mut names = @vesper/check-data::names::names_new();
-        let op = names.intern(in "tick$2_s".as_bytes());
-        let base = operation_base(inout names, op);
-        let Option::Some(fi) = fun_named(in f, in names, 0, base) else {
+        let op = names.intern(in "tick".as_bytes());
+        let Option::Some(fi) = fun_named(in f, in names, 0, op) else {
             return false;
         };
         let mut used = ChunkSeq::new[bool]();
@@ -1710,8 +1371,7 @@ pub fn jit_calls_checked(
         let Option::Some(li) = lib_of_effect(in f, inout names, effect) else {
             return false;
         };
-        let base = operation_base(inout names, op);
-        let Option::Some(fi) = fun_named(in f, in names, li, base) else {
+        let Option::Some(fi) = fun_named(in f, in names, li, op) else {
             return false;
         };
         let _ = used.try_set(li, true);
@@ -1784,8 +1444,6 @@ fn jit_arguments_checked(
             let value = a.ex(u64_at(in a.xs, at +% ARGUMENT_EXPRESSION));
             if pm.ty == NONE32
                 || pm.ty == types.infer
-                || (types.kind(pm.ty) == TyKind::Named
-                    && names.spells(types.name(pm.ty), in OPEN_TYPE.as_bytes()))
                 || world.expr_type(value.s0, value.s1) != pm.ty
             {
                 return false;
@@ -1809,8 +1467,6 @@ pub const FOREIGN_FACTS: u64 = 6002813733352656710;
 const BYTE_BITS: u32 = 8;
 const WORD_BITS: u32 = 64;
 const PATH_SEP: Str = "::";
-// What follows it in an operation's name is not part of its C symbol.
-const SYMBOL_SUFFIX_MARK: u8 = 36;
 
 // Name `a` sorts before name `b` (byte order, as a Rust `BTreeSet`).
 pub fn name_before(in names: Names, a: u32, b: u32) -> bool {
@@ -2086,14 +1742,7 @@ fn cpu_calls(
         };
         bytes.clear();
         names.write(callee, inout bytes);
-        let op_start = sep +% PATH_SEP.len();
-        let mut op_end = bytes.len();
-        for k in op_start..bytes.len() {
-            if bytes.try_get(k).unwrap_or(0) == SYMBOL_SUFFIX_MARK && op_end == bytes.len() {
-                op_end = k;
-            }
-        }
-        let refusal = cpu_refusal(in bytes[op_start..op_end], in triple);
+        let refusal = cpu_refusal(in bytes[(sep +% PATH_SEP.len())..bytes.len()], in triple);
         if !refusal.is_empty() {
             return refusal;
         }
