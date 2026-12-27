@@ -159,6 +159,7 @@ use self::regions::{builtin_region, needs_region, signature_uses_region};
 use self::secret::secret_source;
 use self::signature::{
     blanket,
+    has_default,
     marked_heap_free,
     put_adt_signature,
     put_conformance,
@@ -2689,21 +2690,14 @@ pub fn has_generator(in a: Ast) -> bool {
 
 // ------------------------------------------------- interface declarations
 
-// The `WorldDecls` stream an interface export reads. It takes a module with
-// traits, conformances, trait bounds and generators, none of which the world
-// holds: `unrepresented_exports` lists what the export marks as outside its
-// schema. A conformance to `Telemetrable`, which `@vesper-std/sugar` has, is
-// one of them, so the trait's prelude is not asked for.
-pub fn interface_declarations_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
-    // A checked wire record with ordinary field types has a complete
-    // nominal declaration. The native exporter separately retains field
-    // order and offsets. Tensor expressions still need their own lowering.
-    let wire_only = declares_wire_struct(in probe) && !mentions_tensor_names(in probe);
-    if probe.m_model_uses.len() > 0
-        || other_frontend(in source, in probe, true, true, wire_only, true, true)
-        || wants_stream_prelude(in probe)
-        || passes_region_argument(in probe)
-    {
+// The checker has already validated the module. Keep declarations as
+// written, before specializing calls or injecting implementation preludes.
+// A local model choice or a stream operation in a body has no bearing on
+// the signature. Tensor shapes, dyn types and projections survive in the
+// canonical signatures from `unrepresented_exports`. Only untyped members
+// need a separate check because collection removes their declarations.
+pub fn interface_declarations_of(in _source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
+    if literal_member_names(in probe).is_none() {
         return Option::None;
     }
     Option::Some(checked_declarations(sink probe))
@@ -2726,7 +2720,7 @@ pub const EXPORT_FALLBACK_SIGNATURE: u8 = b'?';
 const REALTIME_ROW_ENTRY: Str = "Realtime";
 const HEAP_ROW_ENTRY: Str = "Alloc";
 const GENERATOR_REASON: Str = "this generator's signature is not representable in this interface schema";
-const BOUND_REASON: Str = "trait bounds on this declaration are not representable in this interface schema";
+const BOUND_REASON: Str = "the full declaration is not representable in this interface schema";
 // Stands for the subject of a conformance for every type, in its export's
 // name. No type is named so.
 pub const BLANKET_SUBJECT: Str = "_";
@@ -2922,8 +2916,20 @@ fn heap_free_fns(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[bool] {
     marked
 }
 
-// Records the function `f` when it is a generator or has trait bounds, and
-// otherwise whether it does not grow the heap.
+// The world records one pass per parameter. A mixed borrow also needs
+// the individual access mode for each projected path.
+fn mixed_projection(in a: Ast, f: u32) -> bool {
+    let params = fn_node(in a, f).params;
+    for k in 0..list_len(in a, params) {
+        let p = param_node(in a, list_at(in a, params, k));
+        if list_len(in a, p.projection_passes) > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Keep the written signature when the world would omit part of it.
 fn put_fn_record(inout o: ChunkSeq[u8], in a: Ast, f: u32, in heap_free: Slice[bool]) {
     // A deferred generator is recorded as one.
     if generator_shell(in a, f).is_some() {
@@ -2931,7 +2937,7 @@ fn put_fn_record(inout o: ChunkSeq[u8], in a: Ast, f: u32, in heap_free: Slice[b
     }
     let name = exported_fn_name(in a, f);
     let generator = answers_frame(in a, f);
-    let replace = generator || has_bounds(in a, in name.as_str());
+    let replace = generator || mixed_projection(in a, f) || has_bounds(in a, in name.as_str());
     if !replace && marked_heap_free(in heap_free, f) {
         let _ = begin_record(inout o, EXPORT_HEAP_FREE, in FN_KIND, in name.as_str());
         o.push(0);
@@ -3013,7 +3019,19 @@ fn put_type_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool])
         } else if it.kind == I_EFFECT {
             let node = effect_decl_node(in a, it.node);
             let name = name_text(in a, node.name);
-            let mark = type_mark(in a, in name.as_str());
+            let mut mark = type_mark(in a, in name.as_str());
+            // The effect world carries the operation types but erases
+            // omitted arguments. Keep defaults in its written declaration.
+            for k in 0..list_len(in a, node.generics) {
+                if has_default(in a, list_at(in a, node.generics, k)) {
+                    mark = EXPORT_REPLACED_SIGNATURE;
+                }
+            }
+            for k in 0..list_len(in a, node.ops) {
+                if mixed_projection(in a, list_at(in a, node.ops, k)) {
+                    mark = EXPORT_REPLACED_SIGNATURE;
+                }
+            }
             let record = begin_record(inout o, mark, in EFFECT_KIND, in name.as_str());
             let written = put_effect_signature(inout o, in a, node, in name.as_str(), in heap_free);
             end_record(inout o, record, written, in BOUND_REASON);
@@ -3740,21 +3758,21 @@ pub fn uses_tensor_types(in a: Ast) -> bool {
 
 // Elaborations a declaration-only Pact check cannot do from the supplied AST.
 pub fn needs_other_frontend(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, false, false, false, false, false)
+    other_frontend(in source, in a, false, false, false, false)
 }
 
 // `needs_other_frontend` for a module whose associated type projections the
 // first pass normalizes itself (`pact_ast::pact_pass1_ast`), which declines the
 // projections it cannot resolve.
 pub fn needs_other_frontend_with_projections(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, false, true, false, false, false)
+    other_frontend(in source, in a, false, true, false, false)
 }
 
 // `needs_other_frontend` for a module that already holds the builtin
 // `Eq`/`Ord`/`Hash` prelude (`builtin_traits::prelude`'s items): the
 // builtin names are the module's own declarations, not a request for them.
 pub fn needs_other_frontend_with_builtins(in source: Str, in a: Ast) -> bool {
-    other_frontend(in source, in a, true, true, false, false, false)
+    other_frontend(in source, in a, true, true, false, false)
 }
 
 // `needs_other_frontend_with_builtins` for a module the caller lowers through
@@ -3768,7 +3786,7 @@ pub fn needs_other_frontend_with_builtins_and_tensors(
     in a: Ast,
     inject_telemetrable: bool,
 ) -> bool {
-    other_frontend(in source, in a, true, true, true, inject_telemetrable, false)
+    other_frontend(in source, in a, true, true, true, inject_telemetrable)
 }
 
 // The prefix of the hidden type parameter `dyn_trait::lower` makes of a `dyn`
@@ -3880,7 +3898,6 @@ fn other_frontend(
     projections_resolved: bool,
     tensors_lowered: bool,
     inject_telemetrable: bool,
-    interface_only: bool,
 ) -> bool {
     match literal_member_names(in a) {
         Option::None => {
@@ -3896,9 +3913,7 @@ fn other_frontend(
     for t in 0..a.types.len() {
         let n = type_at(in a, wrapping_u32(t));
         if n.kind == T_NAMED {
-            // Interface collection can retain a checked dyn type in the
-            // normalized written signature. Execution still needs lowering.
-            if (!interface_only && name_is(in a, n.a, "dyn") && !dyn_params_lowered(in a))
+            if (name_is(in a, n.a, "dyn") && !dyn_params_lowered(in a))
                 || (!projections_resolved && name_is(in a, n.a, "$projection"))
             {
                 return true;
@@ -4738,8 +4753,8 @@ pub fn decls_bytes_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
 }
 
 // A build can read the entry signature of a checked module before generating
-// the private frame declarations. The full world and interface projections
-// still require decls_bytes_of's elaboration checks.
+// the private frame declarations. The full execution world still requires
+// decls_bytes_of's elaboration checks.
 pub fn checked_declarations(sink probe: Ast) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     let w = collected_ast(sink probe, true);

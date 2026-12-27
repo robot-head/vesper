@@ -4257,7 +4257,7 @@ Omitting `eff` can allow #link(<ch-12>)[heap growth] even when the row names no 
 === 12.2 Declaration, Refinement, and Resource-Grade Compatibility Rules
 <ch-11-2>
 
-*Functions.* Match the binders and parameters of two declarations by position. Both lists must keep their respective lengths and binder kinds. Let $B_j$ be the set of type and row instantiations admitted by declaration $f_j$. A function may relax a type bound or lower the minimum resumption guarantee it requires of a row argument. In either case the resulting effect row still has to pass `[SV-EffRow]`.
+*Functions.* Match the binders and parameters of two declarations by position. Both lists must keep their respective lengths and binder kinds. Let $B_j$ be the set of type and row instantiations admitted by declaration $f_j$. A function may relax a type bound or lower the minimum resumption guarantee it requires of a row argument. In either case the resulting effect row still has to pass `[SV-EffRow]`. An old caller can omit a defaulted argument. The default must keep the same type or effect row, including the identities of its models.
 
 For parameter $i$, group its passing mode and projection into a pair $s_i = (mu_i, pi_i)$. Keep the mode and borrow at most the old set of fields. An `out` destination has to initialize every promised field on normal return, so it must keep the entire selection.
 
@@ -4391,6 +4391,8 @@ The source exporter writes `"sealed": false` for structured effects. An open eff
 
 This comparison covers public traits, conformances, generator functions and declarations with trait bounds. It also covers forms such as an effectful function argument or an enum with named payloads when the exporter can write their signatures. Adding a required trait method changes the signature because every implementer must supply the method. No structural relaxation applies inside this form.
 
+A mixed borrow keeps the mode of each field. Reordering `budget.{inout work, cap}` as `budget.{cap, inout work}` preserves the signature. Moving `inout` to `cap` gives the function write access to a field the caller can lend elsewhere. The written form also retains tensor dimensions and effect defaults.
+
 Adding a trait, conformance or generator usually leaves old callers alone. A blanket conformance for every type can clash with one a caller already supplies for an existing trait, including a dependency's trait. The checker allows a new blanket conformance when the same release introduces the trait. A conformance to a private trait stays outside the public interface. See #link(<ch-6-3>)[Section 7.3] for coherence and model identities.
 
 === 12.3 Interface Classification, Caller Witnesses, and Release Policy
@@ -4436,7 +4438,7 @@ The checker records individual issues before choosing one classification for the
   )
 ]
 
-When the exporter cannot write a signature, for example because of a constant expression or mixed passing modes in a projection, it can mark the declaration `unsupported`. Comparing that file with itself gives `unknown`. A file that cannot be read or decoded is an input error and produces no classification.
+The exporter can mark a declaration `unsupported` when its signature contains a constant expression it cannot represent. Comparing that file with itself gives `unknown`. A file that cannot be read or decoded is an input error and produces no classification.
 
 The following pairs isolate one change at a time in a supported interface. The middle column gives a `minor` change from the baseline. The right column gives a `major` change from that same baseline.
 

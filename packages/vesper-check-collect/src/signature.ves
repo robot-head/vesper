@@ -25,6 +25,7 @@ use @vesper/ast::{
     TypeNode,
     VariantNode,
     WhereNode,
+    generic_default_effects,
     generic_default_type,
     list_at,
     list_len,
@@ -211,6 +212,8 @@ fn put_pass(inout o: ChunkSeq[u8], pass: u8) {
         put(inout o, in "inout ");
     } else if pass == TyPass::Out {
         put(inout o, in "out ");
+    } else if pass == TyPass::Escrow {
+        put(inout o, in "escrow ");
     } else {
         put(inout o, in "sink ");
     }
@@ -289,7 +292,12 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, t: u32) -> bool {
 
 // ` eff [..]`, its effects sorted, or ` eff ?` for a function that writes none.
 fn put_effects(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32) -> bool {
-    put(inout o, in " eff ");
+    o.push(b' ');
+    put_row(inout o, in a, in scope, e)
+}
+
+fn put_row(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, e: u32) -> bool {
+    put(inout o, in "eff ");
     if e == none() {
         put(inout o, in NO_EFFECT_CLAUSE);
         return true;
@@ -333,15 +341,24 @@ fn generic_at(in a: Ast, list: u32, i: u64) -> GenericNode {
     )
 }
 
-// A type default may refer to earlier binders. Its nominal components
-// receive exactly the same package qualification as a written signature.
-pub fn put_default(inout o: ChunkSeq[u8], in a: Ast, list: u32, index: u64) -> bool {
-    let ty = generic_default_type(in a, list_at(in a, list, index));
-    if ty == none() {
-        return true;
+// Defaults can refer to earlier binders. Qualify their names exactly as
+// in a written signature, and sort the capabilities in a default row.
+fn put_argument(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, id: u32) -> bool {
+    let row = generic_default_effects(in a, id);
+    if row != none() {
+        return put_row(inout o, in a, in scope, row);
     }
-    let scope = Scope { outer: none(), list, visible: index };
-    put_type(inout o, in a, in scope, ty)
+    let ty = generic_default_type(in a, id);
+    ty == none() || put_type(inout o, in a, in scope, ty)
+}
+
+pub fn put_default(inout o: ChunkSeq[u8], in a: Ast, list: u32, index: u64) -> bool {
+    let earlier = Scope { outer: none(), list, visible: index };
+    put_argument(inout o, in a, in earlier, list_at(in a, list, index))
+}
+
+pub fn has_default(in a: Ast, id: u32) -> bool {
+    generic_default_type(in a, id) != none() || generic_default_effects(in a, id) != none()
 }
 
 // Write the binders in declaration order, including canonical defaults.
@@ -363,11 +380,11 @@ fn put_generics(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope) -> bool {
             put(inout o, in "row ");
         }
         put_mode(inout o, g.bound);
-        let ty = generic_default_type(in a, list_at(in a, scope.list, i));
-        if ty != none() {
+        let id = list_at(in a, scope.list, i);
+        if has_default(in a, id) {
             put(inout o, in " = ");
             let earlier = Scope { outer: scope.outer, list: scope.list, visible: i };
-            if !put_type(inout o, in a, in earlier, ty) {
+            if !put_argument(inout o, in a, in earlier, id) {
                 return false;
             }
         }
@@ -464,10 +481,17 @@ fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> b
         }
         let count = list_len(in a, p.projections);
         if count > 0 {
-            // A path with its own passing mode keeps its place in the list.
+            // Sort each path together with its own passing mode.
+            let modes = list_len(in a, p.projection_passes);
+            if modes != 0 && modes != count {
+                return false;
+            }
             let mut paths = pieces_new();
             for k in 0..count {
                 let path = list_at(in a, p.projections, k);
+                if modes != 0 {
+                    put_pass(inout paths.text, wrapping_u8(list_at(in a, p.projection_passes, k)));
+                }
                 for j in 0..list_len(in a, path) {
                     if j > 0 {
                         paths.text.push(b'.');
@@ -479,9 +503,6 @@ fn put_params(inout o: ChunkSeq[u8], in a: Ast, in scope: Scope, list: u32) -> b
             put(inout o, in ".{");
             put_sorted(inout o, in paths, in LIST_SEPARATOR);
             o.push(b'}');
-            if p.projection_passes != 0 && list_len(in a, p.projection_passes) > 0 {
-                return false;
-            }
         }
         put(inout o, in ": ");
         if !put_type(inout o, in a, in scope, p.ty) {

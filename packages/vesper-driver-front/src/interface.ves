@@ -311,10 +311,10 @@ fn contract_range(inout j.{depth, open, r#out, pretty}: J, in h: Header, column:
     false
 }
 
-fn predicates(inout j.{depth, open, r#out, pretty}: J, in h: Header, post: bool) {
+fn predicates(inout j.{depth, open, r#out, pretty}: J, in h: Header, post: bool, folded: bool) {
     let mut opened = false;
     for group in h.predicates {
-        if group.post != post || in_range(in h, in group) {
+        if group.post != post || (folded && in_range(in h, in group)) {
             continue;
         }
         if !opened {
@@ -1153,12 +1153,11 @@ fn generics(inout j.{depth, open, r#out, pretty}: J, in b: Slice[u8], gp: u64, i
         } else {
             member(inout j, "kind", "type");
             mode_member(inout j, "bound", bound | h.bounds.try_get(index).unwrap_or(0));
-            match h.defaults.try_get(index) {
-                Option::Some(identity) => if !identity.is_empty() {
-                    key(inout j, "default");
-                    bytes_value(inout j, in identity.as_slice(), 0, identity.len());
-                },
-                Option::None => {},
+        }
+        if let Option::Some(identity) = h.defaults.try_get(index) {
+            if !identity.is_empty() {
+                key(inout j, "default");
+                bytes_value(inout j, in identity.as_slice(), 0, identity.len());
             }
         }
         end_object(inout j);
@@ -1497,13 +1496,17 @@ fn function(
     mode_member(inout j, in "result_mode", ty_mode_at(in b, in x, result, gp) | h.axes);
     key(inout j, "effects");
     effects(inout j, in b, in x, inout p, gp, heap_free, h.meter);
-    predicates(inout j, in h, false);
-    predicates(inout j, in h, true);
+    clauses(inout j, in h, true);
+    end_object(inout j);
+}
+
+fn clauses(inout j.{depth, open, r#out, pretty}: J, in h: Header, folded: bool) {
+    predicates(inout j, in h, false, folded);
+    predicates(inout j, in h, true, folded);
     if h.proof_only_post {
         key(inout j, in @vesper/semver::contract::PROOF_ONLY_KEY);
         j.r#out.extend(in "true".as_bytes());
     }
-    end_object(inout j);
 }
 
 // ---------------------------------------------------------- declarations
@@ -1516,10 +1519,53 @@ fn signature_bytes(inout j.{depth, open, r#out, pretty}: J, in t: Slice[u8]) {
     end_object(inout j);
 }
 
+// Runtime lowering can erase predicates, meter ceilings and mode
+// restrictions even when a bound or a higher-order type requires an
+// exact signature comparison. Append those facts in the same canonical
+// format as the structured declaration. No interval is folded into a
+// type here, so every predicate belongs in the signature.
+fn written_function(inout j.{depth, open, r#out, pretty}: J, in t: Slice[u8], in h: Header) {
+    if !h.explicit_modes && h.predicates.is_empty() && h.meter.is_none() {
+        signature_bytes(inout j, in t);
+        return;
+    }
+    let mut extra = writer(false);
+    extra.r#out.extend(in t);
+    extra.r#out.extend(in " contract ".as_bytes());
+    begin_object(inout extra);
+    if h.explicit_modes {
+        key(inout extra, in "result_axes");
+        write_u64(inout extra.r#out, h.axes);
+        key(inout extra, in "bound_axes");
+        begin_array(inout extra);
+        for b in h.bounds {
+            elem(inout extra);
+            write_u64(inout extra.r#out, b);
+        }
+        end_array(inout extra);
+        key(inout extra, in "parameter_axes");
+        begin_array(inout extra);
+        for p in h.places {
+            elem(inout extra);
+            write_u64(inout extra.r#out, p.axes);
+        }
+        end_array(inout extra);
+    }
+    if let Option::Some(meter) = h.meter {
+        key(inout extra, in meter_key(meter));
+        write_u64(inout extra.r#out, meter.limit);
+    }
+    clauses(inout extra, in h, false);
+    end_object(inout extra);
+    signature_bytes(inout j, in extra.r#out.as_slice());
+}
+
+const UNSUPPORTED_CONTRACT: Str = "source contract is outside the supported predicate or resource fragment";
+
 // A written type still binds a name in structured signatures. Keep the
 // metadata needed to check each use even when its fields use named payloads.
 fn written_declaration(
-    inout j.{depth, open, r#out, pretty}: J,
+    inout j.{depth, open, partial, r#out, pretty}: J,
     in b: Slice[u8],
     in x: X,
     kind: u64,
@@ -1527,13 +1573,27 @@ fn written_declaration(
     aux: u64,
     in t: Slice[u8],
 ) {
-    if kind != E_ADT {
+    if kind != E_ADT && kind != E_FUNCTION {
         signature_bytes(inout j, in t);
         return;
     }
     let mut at = q;
     let (s, l) = text(in b, inout at);
-    let index = header_index(in x, in b[s..s +% l], true);
+    let index = header_index(in x, in b[s..s +% l], kind == E_ADT);
+    if let Option::Some(h) = x.headers.try_get(index) {
+        if !h.valid {
+            unsupported(inout j, in UNSUPPORTED_CONTRACT);
+            return;
+        }
+        if kind == E_FUNCTION {
+            written_function(inout j, in t, in h);
+            return;
+        }
+    }
+    if kind == E_FUNCTION {
+        signature_bytes(inout j, in t);
+        return;
+    }
     begin_object(inout j);
     member(inout j, "declaration", "signature");
     key(inout j, "signature");
@@ -1916,10 +1976,7 @@ fn put_declaration(
         match x.headers.try_get(index) {
             Option::Some(h) => {
                 if !h.valid {
-                    unsupported(
-                        inout j,
-                        "source contract is outside the supported predicate or resource fragment",
-                    );
+                    unsupported(inout j, in UNSUPPORTED_CONTRACT);
                     // Falling back to a runtime signature would forget the contract.
                     j.partial = false;
                 } else if kind == E_ADT {

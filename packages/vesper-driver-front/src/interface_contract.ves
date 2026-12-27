@@ -1,31 +1,7 @@
 // Source facts the runtime world intentionally erases. Resolve names in the
 // checked AST, and use the verifier's retained input only at matching spans.
 // The interface carries binder positions, never local variable spellings.
-use @vesper/ast::{
-    Ast,
-    FnNode,
-    EX_BINARY,
-    EX_BLOCK,
-    EX_CALL,
-    EX_LITERAL,
-    EX_NAME,
-    EX_UNARY,
-    LIT_BOOL,
-    LIT_INT,
-    SUBSET_BINDER_INDEX,
-    SUBSET_PRED_INDEX,
-    TYPE_PART_I_EXPR,
-    ENSURES_TYPE_NAME,
-    arg_at,
-    expr_at,
-    list_at,
-    list_len,
-    lit_at,
-    none,
-    param_at,
-    type_at,
-    type_name,
-};
+use @vesper-std/arena::idx_from_raw;
 use @vesper-std/fmt::write_u64;
 use @vesper-std/verify::{
     Int,
@@ -37,6 +13,33 @@ use @vesper-std/verify::{
     from_u64,
     subtract,
     zero,
+};
+use @vesper/ast::{
+    Ast,
+    ENSURES_TYPE_NAME,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    FnNode,
+    LIT_BOOL,
+    LIT_INT,
+    PARAM_INDEX_SELECTOR_NAME,
+    ParamNode,
+    SUBSET_BINDER_INDEX,
+    SUBSET_PRED_INDEX,
+    TYPE_PART_I_EXPR,
+    arg_at,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    param_at,
+    type_at,
+    type_name,
 };
 use @vesper/ast::lower::{fold_integer_suffix_kind, integer_fold_bounds, lower_source};
 use @vesper/check-collect::{exported_fn_name, name_is, name_text};
@@ -114,6 +117,46 @@ pub struct Difference {
     pub bound: Int,
 }
 
+// The checked destination pass uses inout storage at runtime. The
+// projection keeps parameter ids, so the interface can restore out for
+// ordinary declarations, methods and nested written signatures alike.
+pub copy struct Destination {
+    id: u32,
+    selector: u32,
+}
+
+pub fn destination_slots(in a: Ast) -> ChunkSeq[Destination] {
+    let mut slots = ChunkSeq::new[Destination]();
+    for i in 0..a.params.len() {
+        if let Option::Some(p) = a.params.at(i) {
+            if p.pass == TyPass::Out {
+                let selector = if name_is(
+                    in a,
+                    type_name(in a, p.ty),
+                    in PARAM_INDEX_SELECTOR_NAME,
+                ) {
+                    p.ty
+                } else {
+                    none()
+                };
+                slots.push(Destination { id: wrapping_u32(i), selector });
+            }
+        }
+    }
+    slots
+}
+
+pub fn restore_destinations(inout a: Ast, in slots: Slice[Destination]) {
+    for slot in slots {
+        let mut p = param_at(in a, slot.id);
+        p.pass = TyPass::Out;
+        if slot.selector != none() {
+            p.ty = slot.selector;
+        }
+        a.params.set(idx_from_raw[ParamNode](slot.id), p);
+    }
+}
+
 pub copy struct Place {
     pub destination: bool,
     pub mutable: bool,
@@ -131,6 +174,7 @@ pub struct Header {
     pub name: String,
     pub nominal: bool,
     pub valid: bool,
+    pub explicit_modes: bool,
     pub axes: u64,
     pub bounds: ChunkSeq[u64],
     pub defaults: ChunkSeq[ChunkSeq[u8]],
@@ -146,6 +190,7 @@ pub fn empty_header() -> Header {
         name: String::new(),
         nominal: false,
         valid: true,
+        explicit_modes: false,
         axes: 0,
         bounds: ChunkSeq::new[u64](),
         defaults: ChunkSeq::new[ChunkSeq[u8]](),
@@ -171,11 +216,23 @@ fn restrictions(mask: u64) -> u64 {
     bits
 }
 
-fn binders(inout h.{bounds, defaults, valid}: Header, in a: Ast, owner: u32, generics: u32) {
+fn binders(
+    inout h.{bounds, defaults, explicit_modes, valid}: Header,
+    in a: Ast,
+    owner: u32,
+    generics: u32,
+) {
     for index in 0..list_len(in a, generics) {
         if let Option::Some(g) = a.generics.at(widen_u64(list_at(in a, generics, index))) {
             let mask = bound(in a, owner, g.name);
-            h.bounds.push(restrictions(generic_restrictions(mask, modal_bits())));
+            h.explicit_modes = h.explicit_modes || mask != 0;
+            h.bounds.push(
+                if g.row {
+                    0
+                } else {
+                    restrictions(generic_restrictions(mask, modal_bits()))
+                }
+            );
             let mut identity = ChunkSeq::new[u8]();
             if !put_default(inout identity, in a, generics, index) {
                 h.valid = false;
@@ -898,11 +955,15 @@ fn function_header(
     } else {
         f.result
     };
-    let mut mask = abstract_bits(in a, f, result);
+    // A generic occurrence implies its declared bound. Only additional
+    // restrictions need a separate entry in a written signature.
+    let implied = abstract_bits(in a, f, result);
+    let mut mask = implied;
     if !graph.is_empty() {
         mask = mask | facts(in a, in graph, result);
     }
     h.axes = restrictions(mask);
+    h.explicit_modes = h.explicit_modes || h.axes != restrictions(implied);
     let first_verified = h.predicates.len();
     if !verified(inout h, in a, f, in original, in checked) {
         h.valid = false;
@@ -928,6 +989,7 @@ fn function_header(
             h.valid = false;
         }
         let axes = restrictions(annotation(in a, input));
+        h.explicit_modes = h.explicit_modes || axes != 0;
         h.places.push(Place { destination, mutable, axes });
     }
     if !h.predicates.is_empty() {
@@ -948,7 +1010,12 @@ fn function_header(
 }
 
 fn relevant(in h: Header) -> bool {
-    if !h.valid || h.axes != 0 || h.meter.is_some() || !h.predicates.is_empty() {
+    if !h.valid
+        || h.explicit_modes
+        || h.axes != 0
+        || h.meter.is_some()
+        || !h.predicates.is_empty()
+    {
         return true;
     }
     for identity in h.defaults {

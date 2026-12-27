@@ -13,6 +13,9 @@ A mode is a usage name or an object with four ordered components.
 the first alternative on each of those axes. Compare the components
 independently, reversing the order for generic bounds. A default type
 argument must still resolve to the same model for an old instantiation.
+A default effect row must keep the same capabilities. The exporter
+sorts those capabilities and names earlier binders by position, so
+reordering entries or renaming a binder preserves the default.
 
 Inputs are contravariant and results covariant. An `out` parameter promises
 its `ty` on return. An `inout` parameter accepts `ty` and promises
@@ -76,6 +79,16 @@ File and directory exports preserve checked resource grades and
 `heap_free` before lowering. A directory can also inherit a package
 ceiling. For a release, compare two directory exports under the same
 package identity.
+
+## Written declarations
+
+A `signature` declaration compares by equality. Its normalized text
+retains trait bounds, mixed access modes on projected fields, tensor
+dimensions and default arguments. For example, changing
+`budget.{inout work, cap}` to `budget.{work, inout cap}` transfers write
+access to a different field. Reordering the branches while leaving
+`inout` on `work` preserves the signature. A local `use model` inside
+the function body leaves the declared model identity alone.
 
 ## Evidence
 

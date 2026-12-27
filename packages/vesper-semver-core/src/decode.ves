@@ -8,10 +8,11 @@
 // itself for a scalar. Every error here has no position (serde's
 // `Error::custom`); the caller positions it where serde_json does.
 use @vesper/tool-kit::{take_vector, return_vector};
+use @vesper/semver::check::GenKind;
 use @vesper/semver::contract::{
     CONTENDED,
-    DEFAULT_TYPE,
     DeclTag,
+    HAS_DEFAULT,
     HAS_OUTPUT,
     HAS_PREDICATES,
     LIFO,
@@ -223,7 +224,7 @@ pub fn rec_names(rec: u64) -> Str {
         Rec::TyFunction => "signature",
         Rec::TyUnsupported => "description",
         Rec::GenType => "bound|default",
-        Rec::GenRow => "minimum_resumption",
+        Rec::GenRow => "minimum_resumption|default",
         Rec::ProjPaths => "paths",
         Rec::FieldsPublic => "fields",
         Rec::DeclFunction => "signature",
@@ -329,15 +330,14 @@ fn rec_ftype(rec: u64, i: u64) -> u64 {
     if rec == Rec::TyUnsupported || rec == Rec::DeclUnsupported {
         return Ft::Text;
     }
-    if rec == Rec::GenType {
+    if rec == Rec::GenType || rec == Rec::GenRow {
         return if i == GENERIC_DEFAULT {
             Ft::DefaultName
-        } else {
+        } else if rec == Rec::GenType {
             Ft::Mode
+        } else {
+            Ft::Resumption
         };
-    }
-    if rec == Rec::GenRow {
-        return Ft::Resumption;
     }
     if rec == Rec::ProjPaths {
         return Ft::SetPaths;
@@ -383,7 +383,7 @@ fn rec_defaulted(rec: u64, i: u64) -> bool {
         || (rec == Rec::Effects && i == 2)
         || (rec == Rec::Parameter && i >= OUTPUT_TYPE)
         || (rec == Rec::DeclSignature && i >= SIGNATURE_GENERICS)
-        || (rec == Rec::GenType && i == GENERIC_DEFAULT)
+        || ((rec == Rec::GenType || rec == Rec::GenRow) && i == GENERIC_DEFAULT)
         || (rec == Rec::Function && i >= PRECONDITIONS)
 }
 
@@ -1288,7 +1288,7 @@ fn dec_field(inout r: Reader, inout e: Enc, n: u64, ft: u64, inout a: u64, inout
         a = e.result;
         if ft == Ft::DefaultName {
             if word_at(in r.tape, n +% Node::TextLength) == 0 {
-                return custom(inout r, in "expected a nonempty default type identity".as_bytes());
+                return custom(inout r, in "expected a nonempty generic default".as_bytes());
             }
             b = 1;
         }
@@ -1654,15 +1654,20 @@ fn build(inout e: Enc, rec: u64, in slots: ChunkSeq[u64]) -> bool {
     } else if rec == Rec::GenType || rec == Rec::GenRow {
         // A generic is not a node: its kind and value words go to the end of
         // `e.lists` for `dec_tagged_generic`.
-        if rec == Rec::GenType && slot(in slots, GENERIC_DEFAULT, 1) != 0 {
+        let binder = if rec == Rec::GenType {
+            GenKind::Type
+        } else {
+            GenKind::Row
+        };
+        if slot(in slots, GENERIC_DEFAULT, 1) != 0 {
             w(inout e, slot(in slots, 0, 0));
             s(inout e, slot(in slots, GENERIC_DEFAULT, 0));
-            let node = end(inout e, Class::DefaultType, m);
-            e.lists.push(DEFAULT_TYPE);
+            let node = end(inout e, Class::DefaultArgument, m);
+            e.lists.push(binder | HAS_DEFAULT);
             e.lists.push(node);
         } else {
             abandon(inout e, m);
-            e.lists.push(if rec == Rec::GenType { 0 } else { 1 });
+            e.lists.push(binder);
             e.lists.push(slot(in slots, 0, 0));
         }
     } else if rec == Rec::ProjPaths {
