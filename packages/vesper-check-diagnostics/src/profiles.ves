@@ -133,12 +133,20 @@ struct Kernels {
     params: ChunkSeq[Parameter],
 }
 
+// The plan owns a single buffer of argument symbols. Reading a row
+// borrows its range, including when several calls share one instance.
+copy struct ArgumentRow {
+    start: u64,
+    end: u64,
+}
+
 struct Plan {
     kernels: Kernels,
     // The argument row holds one symbol for each specialized parameter.
     // Ordinary generics retain a none() entry and their original position.
     of_kernel: ChunkSeq[u64],
-    arguments: ChunkSeq[ChunkSeq[u32]],
+    rows: ChunkSeq[ArgumentRow],
+    arguments: ChunkSeq[u32],
     functions: ChunkSeq[u32],
     names: ChunkSeq[u32],
     // Per instance: the expressions its copy added, none for a first one.
@@ -466,16 +474,18 @@ fn has_instance(in plan: Plan, kernel: u64) -> bool {
 }
 
 fn add_instance(
-    inout plan.{of_kernel, arguments, functions, names, expr_low, expr_high}: Plan,
+    inout plan.{of_kernel, rows, arguments, functions, names, expr_low, expr_high}: Plan,
     kernel: u64,
-    sink args: ChunkSeq[u32],
+    in args: Slice[u32],
     function: u32,
     name: u32,
     low: u64,
     high: u64,
 ) -> u64 {
     plan.of_kernel.push(kernel);
-    plan.arguments.push(sink args);
+    let start = plan.arguments.len();
+    plan.arguments.extend(in args);
+    plan.rows.push(ArgumentRow { start, end: plan.arguments.len() });
     plan.functions.push(function);
     plan.names.push(name);
     plan.expr_low.push(low);
@@ -487,8 +497,11 @@ fn add_instance(
 fn request(inout a: Ast, inout plan: Plan, kernel: u64, sink args: ChunkSeq[u32]) -> u64 {
     for i in 0..plan.functions.len() {
         if word(in plan.of_kernel.as_slice(), i) == kernel {
-            if let Option::Some(row) = plan.arguments.try_get(i) {
-                if same_arguments(in row.as_slice(), in args.as_slice()) {
+            if let Option::Some(row) = plan.rows.try_get(i) {
+                if same_arguments(
+                    in plan.arguments.as_slice()[row.start..row.end],
+                    in args.as_slice(),
+                ) {
                     return i;
                 }
             }
@@ -497,7 +510,7 @@ fn request(inout a: Ast, inout plan: Plan, kernel: u64, sink args: ChunkSeq[u32]
     let node = half(in plan.kernels.nodes.as_slice(), kernel);
     let f = fn_at(in a, node);
     if !has_instance(in plan, kernel) {
-        return add_instance(inout plan, kernel, sink args, node, f.name, 0, 0);
+        return add_instance(inout plan, kernel, in args.as_slice(), node, f.name, 0, 0);
     }
     let generics = remaining(inout a, f.generics, in args.as_slice());
     let mut cl = substitutions(inout a, f, in args.as_slice());
@@ -537,7 +550,7 @@ fn request(inout a: Ast, inout plan: Plan, kernel: u64, sink args: ChunkSeq[u32]
             .raw();
         a.m_bounds.push(copied);
     }
-    add_instance(inout plan, kernel, sink args, cloned, name, low, a.exprs.len())
+    add_instance(inout plan, kernel, in args.as_slice(), cloned, name, low, a.exprs.len())
 }
 
 // Arguments of a nested call may name one of the enclosing kernel's
@@ -545,10 +558,10 @@ fn request(inout a: Ast, inout plan: Plan, kernel: u64, sink args: ChunkSeq[u32]
 fn actual_symbol(in plan: Plan, caller: u64, name: u32) -> u32 {
     if caller != NO_INDEX && name != none() {
         let kernel = word(in plan.of_kernel.as_slice(), caller);
-        if let Option::Some(row) = plan.arguments.try_get(caller) {
+        if let Option::Some(row) = plan.rows.try_get(caller) {
             for p in plan.kernels.params.as_slice() {
                 if p.kernel == kernel && p.name == name {
-                    return half(in row.as_slice(), p.position);
+                    return half(in plan.arguments.as_slice()[row.start..row.end], p.position);
                 }
             }
         }
@@ -634,10 +647,10 @@ fn called_instance(inout a: Ast, inout plan: Plan, id: u32, caller: u64) -> u64 
 // arguments are still checked by the usual generic call rules.
 fn retarget(inout a: Ast, in plan: Plan, id: u32, instance: u64) {
     let call = expr_at(in a, id);
-    let Option::Some(row) = plan.arguments.try_get(instance) else {
+    let Option::Some(row) = plan.rows.try_get(instance) else {
         return;
     };
-    let types = remaining(inout a, call.b, in row.as_slice());
+    let types = remaining(inout a, call.b, in plan.arguments.as_slice()[row.start..row.end]);
     let mut renamed = expr_at(in a, call.a);
     renamed.a = half(in plan.names.as_slice(), instance);
     let _ = a.exprs.set(idx_from_raw[ExprNode](call.a), renamed);
@@ -789,7 +802,7 @@ fn substitute_firsts(inout a: Ast, inout plan: Plan, authored: u64) {
         }
         let kernel = word(in plan.of_kernel.as_slice(), n);
         let (param, profile) = profile_binding(in plan, kernel, n);
-        let Option::Some(args) = plan.arguments.try_get(n) else {
+        let Option::Some(row) = plan.rows.try_get(n) else {
             plan.unsupported = true;
             return;
         };
@@ -805,14 +818,18 @@ fn substitute_firsts(inout a: Ast, inout plan: Plan, authored: u64) {
         // parameter uses. Drop the temporary templates as well, especially
         // numeric lane counts which have no meaning outside a shape.
         let types = a.types.len();
-        let mut cl = substitutions(inout a, f, in args.as_slice());
+        let mut cl = substitutions(inout a, f, in plan.arguments.as_slice()[row.start..row.end]);
         substitute_in_place(inout a, inout cl, node);
         a.types.truncate(types);
         if cl.refused() {
             plan.unsupported = true;
         }
         let mut plain = f;
-        plain.generics = remaining(inout a, f.generics, in args.as_slice());
+        plain.generics = remaining(
+            inout a,
+            f.generics,
+            in plan.arguments.as_slice()[row.start..row.end],
+        );
         let _ = a.fns.set(idx_from_raw[FnNode](node), plain);
     }
 }
@@ -995,7 +1012,8 @@ pub fn specialize_profiles(in a: Ast, source_len: u64, boundary: u64) -> Profile
             params: ChunkSeq::new[Parameter](),
         },
         of_kernel: ChunkSeq::new[u64](),
-        arguments: ChunkSeq::new[ChunkSeq[u32]](),
+        rows: ChunkSeq::new[ArgumentRow](),
+        arguments: ChunkSeq::new[u32](),
         functions: ChunkSeq::new[u32](),
         names: ChunkSeq::new[u32](),
         expr_low: ChunkSeq::new[u64](),
