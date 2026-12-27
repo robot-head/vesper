@@ -130,6 +130,7 @@ use self::ast::{
     lent_function_type,
     lowered_pass,
 };
+use self::handler_copies::qualified;
 use self::handler_heads::distribute_handler_clauses;
 use self::lower_parts::{LoopNames, empty_loops};
 use self::ops::{
@@ -171,6 +172,7 @@ use self::tiled_native::{
     TiledColumn,
     TiledLayout,
     TiledNativeOp,
+    enum_row,
     struct_fields,
     tiled_layout,
     tiled_native_op,
@@ -4086,9 +4088,224 @@ fn tiled_project(inout l: L, ex: Ex, value: u32, field: u32, ty: u32) -> u32 {
     emit_at(inout l, Op::Project, ops_start, ex.s0, ex.s1, ty)
 }
 
+// The pattern of the constructor `ctor` with the fields `fields`, binding
+// each to the slot of `binds` at its place, or to nothing when `binds` is empty.
+fn variant_pattern(
+    inout l.{operand_tags, operands}: L,
+    ex: Ex,
+    ctor: u32,
+    braced: bool,
+    in fields: ChunkSeq[u32],
+    in binds: ChunkSeq[u32],
+) {
+    put(inout l, w(Pat::Constructor), Tag::Raw);
+    put(inout l, ex.s0, Tag::SourceOffset);
+    put(inout l, ex.s1, Tag::SourceOffset);
+    put(inout l, w(ctor), Tag::Name);
+    put(inout l, if braced { 1 } else { 0 }, Tag::Raw);
+    put(inout l, fields.len(), Tag::Raw);
+    for i in 0..fields.len() {
+        put(inout l, w(u32_at(in fields, i)), Tag::Name);
+        put(
+            inout l,
+            w(
+                if binds.is_empty() {
+                    Pat::Wild
+                } else {
+                    Pat::Bind
+                }
+            ),
+            Tag::Raw,
+        );
+        put(inout l, ex.s0, Tag::SourceOffset);
+        put(inout l, ex.s1, Tag::SourceOffset);
+        if !binds.is_empty() {
+            put(inout l, w(u32_at(in binds, i)), Tag::Name);
+        }
+    }
+}
+
+// The names of the fields of the variant at world row `variant`.
+fn variant_field_names(in l: L, variant: u64) -> ChunkSeq[u32] {
+    let row = l.ctx.world.variant(variant);
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..w(row.fc) {
+        names.push(l.ctx.world.field(add(w(row.fa), i)).name);
+    }
+    names
+}
+
+// The types of those fields in the enum instance that `vars` describes.
+fn variant_field_types(
+    inout l.{ctx.types, ctx.world}: L,
+    variant: u64,
+    in vars: Vars,
+) -> ChunkSeq[u32] {
+    let row = l.ctx.world.variant(variant);
+    let mut types = ChunkSeq::new[u32]();
+    for i in 0..w(row.fc) {
+        let declared = l.ctx.world.field(add(w(row.fa), i)).ty;
+        types.push(substitute(inout l.ctx.types, declared, in vars));
+    }
+    types
+}
+
+// A cold enum is its variant's number, then that variant's fields.
+fn tiled_store_enum(
+    inout l: L,
+    ex: Ex,
+    seq: u32,
+    row: u32,
+    offset: u64,
+    value: u32,
+    index: u32,
+    ty: u32,
+) {
+    let adt = l.ctx.world.adt(index);
+    let vars = l.ctx.world.vars_of(in l.ctx.types, adt, ty);
+    let count = w(adt.vn);
+    let join = new_block(inout l);
+    // The arms' blocks are numbered in a row, one a variant.
+    let first_arm = l.blocks.len();
+    for v in 0..count {
+        let _arm = new_block(inout l);
+    }
+    let ops_start = l.operands.len();
+    put(inout l, w(value), Tag::Value);
+    put(inout l, count, Tag::Raw);
+    for v in 0..count {
+        let variant = add(w(adt.va), v);
+        let fields = variant_field_names(in l, variant);
+        let shape = l.ctx.world.variant(variant);
+        let ctor = qualified(inout l, adt.name, shape.name);
+        let unbound = ChunkSeq::new[u32]();
+        variant_pattern(inout l, ex, ctor, shape.named, in fields, in unbound);
+        put(inout l, add(first_arm, v), Tag::Block);
+    }
+    set_term(inout l, l.cur_block, Term::Match, ops_start);
+    for v in 0..count {
+        let variant = add(w(adt.va), v);
+        let fields = variant_field_names(in l, variant);
+        let types = variant_field_types(inout l, variant, in vars);
+        let shape = l.ctx.world.variant(variant);
+        let ctor = qualified(inout l, adt.name, shape.name);
+        l.cur_block = add(first_arm, v);
+        let mut tag = tiled_operands(inout l, seq);
+        tag.push(row);
+        tag.push(tiled_word(inout l, ex, offset));
+        tag.push(tiled_word(inout l, ex, v));
+        let unit_ty = l.ctx.types.unit;
+        let _stored = tiled_runtime(inout l, ex, TILED_RT_COLD_STORE, sink tag, unit_ty);
+        let mut slots = take_vector[u32](inout l.ctx.types.work.ids);
+        for i in 0..fields.len() {
+            let number = fresh(inout l);
+            let slot = slot_name(inout l, "$slot", number, NONE32, "");
+            set_local(inout l, slot, u32_at(in types, i));
+            slots.push(slot);
+        }
+        let bind_at = l.operands.len();
+        put(inout l, w(value), Tag::Value);
+        variant_pattern(inout l, ex, ctor, shape.named, in fields, in slots);
+        let _bound = emit_at(inout l, Op::Bind, bind_at, ex.s0, ex.s1, l.ctx.types.unit);
+        let mut at = inc(offset);
+        for i in 0..fields.len() {
+            let field_ty = u32_at(in types, i);
+            let projections = ChunkSeq::new[u64]();
+            let read_at = l.operands.len();
+            put_read(inout l, u32_at(in slots, i), 0, TyPass::Sink, in projections);
+            let part = emit_at(inout l, Op::Read, read_at, ex.s0, ex.s1, field_ty);
+            tiled_store_words(inout l, ex, seq, row, at, part, field_ty);
+            at = add(at, value_words(inout l.ctx, field_ty));
+        }
+        return_vector[u32](inout l.ctx.types.work.ids, sink slots);
+        jump(inout l, l.cur_block, join, NONE32);
+    }
+    l.cur_block = join;
+}
+
+fn tiled_load_variant(
+    inout l: L,
+    ex: Ex,
+    seq: u32,
+    row: u32,
+    offset: u64,
+    index: u32,
+    number: u64,
+    ty: u32,
+) -> u32 {
+    let adt = l.ctx.world.adt(index);
+    let vars = l.ctx.world.vars_of(in l.ctx.types, adt, ty);
+    let variant = add(w(adt.va), number);
+    let fields = variant_field_names(in l, variant);
+    let types = variant_field_types(inout l, variant, in vars);
+    let mut values = take_vector[u32](inout l.ctx.types.work.ids);
+    let mut at = inc(offset);
+    for i in 0..fields.len() {
+        let field_ty = u32_at(in types, i);
+        values.push(tiled_load_words(inout l, ex, seq, row, at, field_ty));
+        at = add(at, value_words(inout l.ctx, field_ty));
+    }
+    let ctor = qualified(inout l, adt.name, l.ctx.world.variant(variant).name);
+    let ops_start = l.operands.len();
+    put(inout l, w(ctor), Tag::Name);
+    put(inout l, values.len(), Tag::Raw);
+    for i in 0..values.len() {
+        put(inout l, w(u32_at(in fields, i)), Tag::Name);
+        put(inout l, w(u32_at(in values, i)), Tag::Value);
+    }
+    return_vector[u32](inout l.ctx.types.work.ids, sink values);
+    emit_at(inout l, Op::Data, ops_start, ex.s0, ex.s1, ty)
+}
+
+// Branches on the stored variant number and builds that variant.
+fn tiled_load_enum(
+    inout l: L,
+    ex: Ex,
+    seq: u32,
+    row: u32,
+    offset: u64,
+    index: u32,
+    ty: u32,
+) -> u32 {
+    let mut read = tiled_operands(inout l, seq);
+    read.push(row);
+    read.push(tiled_word(inout l, ex, offset));
+    let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    let tag = tiled_runtime(inout l, ex, TILED_RT_COLD_LOAD, sink read, u64_ty);
+    let join = new_block(inout l);
+    let joined = fresh(inout l);
+    set_val(inout l, joined, ty);
+    set_param(inout l, join, joined);
+    let count = w(l.ctx.world.adt(index).vn);
+    for v in 0..count {
+        let mut rest = NONE64;
+        if inc(v) < count {
+            let matching = new_block(inout l);
+            rest = new_block(inout l);
+            let number = tiled_word(inout l, ex, v);
+            let eq = intern(inout l.ctx, "==");
+            let bool_ty = bool_type(inout l);
+            let found = binary_at(inout l, eq, tag, number, ex.s0, bool_ty);
+            branch(inout l, l.cur_block, found, matching, rest);
+            l.cur_block = matching;
+        }
+        let value = tiled_load_variant(inout l, ex, seq, row, offset, index, v, ty);
+        jump(inout l, l.cur_block, join, value);
+        if rest != NONE64 {
+            l.cur_block = rest;
+        }
+    }
+    l.cur_block = join;
+    joined
+}
+
 // The cold value of type `ty` at word `offset` of row `row`.
 fn tiled_load_words(inout l: L, ex: Ex, seq: u32, row: u32, offset: u64, ty: u32) -> u32 {
     let name = l.ctx.types.name(ty);
+    match enum_row(in l.ctx.world, name) {
+        Option::Some(index) => return tiled_load_enum(inout l, ex, seq, row, offset, index, ty),
+        Option::None => {},
+    }
     match struct_fields(in l.ctx.world, name) {
         Option::Some(found) => {
             let (start, count) = found;
@@ -4117,6 +4334,13 @@ fn tiled_load_words(inout l: L, ex: Ex, seq: u32, row: u32, offset: u64, ty: u32
 
 fn tiled_store_words(inout l: L, ex: Ex, seq: u32, row: u32, offset: u64, value: u32, ty: u32) {
     let name = l.ctx.types.name(ty);
+    match enum_row(in l.ctx.world, name) {
+        Option::Some(index) => {
+            tiled_store_enum(inout l, ex, seq, row, offset, value, index, ty);
+            return;
+        },
+        Option::None => {},
+    }
     match struct_fields(in l.ctx.world, name) {
         Option::Some(found) => {
             let (start, count) = found;
