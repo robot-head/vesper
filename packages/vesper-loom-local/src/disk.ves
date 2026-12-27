@@ -2,11 +2,12 @@
 // order, and the registry is rebuilt from it by publishing and yanking the
 // same things at the same times again, which signs the same bytes. `public/`
 // holds the files it serves.
-use self::keys::{local_seeds, local_settings, root_expires, root_seed};
+use self::keys::{local_settings, ring_seeds, root_expires, root_seed};
 use @vesper-std/fs::{IoError, create_dir, create_dir_all_path, exists, read_path, write_path};
 use @vesper/loom-publish::{
     DailyKey,
     PublishError,
+    Seeds,
     TestRegistry,
     create,
     daily_public,
@@ -21,6 +22,10 @@ use @vesper/tool-kit::{atomic_write, push_decimal, same};
 const JOURNAL: Str = "/journal";
 const PUBLIC: Str = "/public/";
 const CREATED: Str = "/created";
+// The Cloud KMS key ring that holds the daily keys, empty for the test ones,
+// and the directory, not served, of what Cloud KMS has given.
+const RING: Str = "/kms-ring";
+const CACHE: Str = "/kms";
 // The root metadata, signed once by `init`.
 const ROOT: Str = "/root.json";
 const ARCHIVE_SUFFIX: Str = ".vpkg";
@@ -108,6 +113,19 @@ fn made(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     there
 }
 
+// What the registry in `directory` signs with day to day. A ring file that
+// cannot be read leaves the test keys, which the root of a registry on Cloud
+// KMS keys does not name.
+fn seeds_of(in directory: Slice[u8]) -> Seeds eff [Ffi[StdFs]] {
+    let path = joined(in directory, in RING);
+    let mut ring = ChunkSeq::new[u8]();
+    if !reads(in path.as_slice(), inout ring) {
+        ring = ChunkSeq::new[u8]();
+    }
+    let cache = joined(in directory, in CACHE);
+    ring_seeds(sink ring, sink cache)
+}
+
 // Writes what `registry` serves, the timestamp after all it names.
 pub fn write_public(
     in directory: Slice[u8],
@@ -149,7 +167,7 @@ pub fn withdraw(
     in name: Slice[u8],
     in version: Slice[u8],
     time: u64,
-) -> Option[PublishError] eff [Ffi[Crypto]] {
+) -> Option[PublishError] eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     handle Fail[PublishError] in {
         yank(inout registry, in name, in version, time);
         let none: Option[PublishError] = Option::None;
@@ -168,7 +186,7 @@ fn republishes(
     inout registry: TestRegistry,
     in archive: Slice[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
     let interface_path = entry(in directory, number, in INTERFACE_SUFFIX);
     let time_path = entry(in directory, number, in TIME_SUFFIX);
     let mut interface = ChunkSeq::new[u8]();
@@ -200,7 +218,7 @@ fn yanks_again(
     inout registry: TestRegistry,
     in named: Slice[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[Crypto]] {
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[StdProcess], Ffi[StdEnv]] {
     let time_path = entry(in directory, number, in TIME_SUFFIX);
     let mut at = ChunkSeq::new[u8]();
     if !reads(in time_path.as_slice(), inout at) {
@@ -236,7 +254,7 @@ pub fn load(
     inout held: ChunkSeq[TestRegistry],
     inout count: u64,
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
     let created = joined(in directory, in "/journal/created");
     let mut time = ChunkSeq::new[u8]();
     if !reads(in created.as_slice(), inout time) {
@@ -253,7 +271,7 @@ pub fn load(
         held.push(
             create(
                 in root.as_slice(),
-                local_seeds(),
+                seeds_of(in directory),
                 local_settings(),
                 number_of(in time.as_slice()),
             ),
@@ -305,11 +323,12 @@ pub fn load(
 
 // The offline step: signs a root naming the daily key and writes it to
 // `directory`. False when it cannot.
-fn signs_root(in directory: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Crypto]] {
+fn signs_root(in directory: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Crypto], Ffi[StdProcess], Ffi[StdEnv]] {
     let path = joined(in directory, in ROOT);
     let mut root = ChunkSeq::new[u8]();
     let signed = handle Fail[PublishError] in {
-        let seeds = local_seeds();
+        let seeds = seeds_of(in directory);
         let online = daily_public(in seeds, DailyKey::DailyMetadata);
         let secret = root_seed();
         let expires = root_expires();
@@ -322,9 +341,14 @@ fn signs_root(in directory: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Crypto]] {
     signed && writes(in path.as_slice(), in root.as_slice())
 }
 
-// Makes an empty registry in `directory`, created at `time`.
-pub fn initialize(in directory: Slice[u8], time: u64, inout message: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3]] {
+// Makes an empty registry in `directory`, created at `time`, whose daily keys
+// are those of the Cloud KMS key ring `ring`, or the test ones when it is empty.
+pub fn initialize(
+    in directory: Slice[u8],
+    time: u64,
+    in ring: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
     let journal = joined(in directory, in JOURNAL);
     let created = joined(in journal.as_slice(), in CREATED);
     let mut text = ChunkSeq::new[u8]();
@@ -334,7 +358,9 @@ pub fn initialize(in directory: Slice[u8], time: u64, inout message: ChunkSeq[u8
         say(inout message, in "there is a registry here already");
         return false;
     }
+    let ring_path = joined(in directory, in RING);
     if !made(in journal.as_slice())
+        || !writes(in ring_path.as_slice(), in ring)
         || !signs_root(in directory)
         || !writes(in created.as_slice(), in text.as_slice())
     {

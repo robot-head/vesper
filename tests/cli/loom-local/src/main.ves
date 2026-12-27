@@ -6,7 +6,8 @@
 // Actions tokens signed with the test key in tests/fixtures/github-oidc. With
 // `VESPER_RUNSC` naming gVisor's `runsc`, `vesper-gvisor` is built and tried
 // too: what it must refuse, a publication under it and a client inside it,
-// which cannot reach the server.
+// which cannot reach the server. A registry on Cloud KMS keys is tried against
+// the stand-in for `gcloud` in tests/fixtures/fake-gcloud.
 use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{
     IoError,
@@ -135,6 +136,24 @@ const DUPLICATE: Str = "already published";
 const INDEX: Str = "/registry/public/index/@acme/str/records.ndjson";
 const FIRST_VERSION: Str = "\"vers\":\"1.0.0\"";
 const SECOND_VERSION: Str = "\"vers\":\"1.1.0\"";
+// The registry on Cloud KMS keys, its ring, and what the stand-in for `gcloud`
+// reads and writes down.
+const FAKE_GCLOUD_PACKAGE: Str = "/tests/fixtures/fake-gcloud";
+const GCLOUD_VARIABLE: Str = "VESPER_GCLOUD";
+const FAKE_LOG_VARIABLE: Str = "VESPER_FAKE_KMS_LOG";
+const FAKE_WRONG_VARIABLE: Str = "VESPER_FAKE_KMS_WRONG";
+const FAKE_WRONG: Str = "1";
+const KMS_FLAG: Str = "--kms";
+const KMS_RING: Str = "projects/test/locations/global/keyRings/loom";
+const KMS_REGISTRY: Str = "/kms-registry";
+const KMS_LOG: Str = "/kms.log";
+const KMS_INDEX: Str = "/kms-registry/public/index/@acme/str/records.ndjson";
+const SIGNED_METADATA: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-metadata/cryptoKeyVersions/1";
+const SIGNED_PACKAGE: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-package/cryptoKeyVersions/1";
+const SIGNED_COUNTERSIGN: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-countersign/cryptoKeyVersions/1";
+const SIGNED_LOG: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-log/cryptoKeyVersions/1";
+const NO_SIGNATURE: Str = "a daily key's signature cannot be had";
+const BAD_ARGUMENTS: Str = "bad arguments";
 const FIRST_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n";
 const SECOND_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
 
@@ -992,6 +1011,123 @@ fn sandboxed(
     expect(published, in "gVisor: a publication", in said.as_slice(), inout all);
 }
 
+fn line_count(in data: Slice[u8]) -> u64 {
+    let mut lines: u64 = 0;
+    for i in 0..data.len() {
+        if data.try_get(i) == Option::Some(LINE_FEED) {
+            lines = lines +% 1;
+        }
+    }
+    lines
+}
+
+// Where the registry on Cloud KMS keys is, and what runs it.
+struct Kms {
+    tool: ChunkSeq[u8],
+    compiler: ChunkSeq[u8],
+    confine: ChunkSeq[u8],
+    gcloud: ChunkSeq[u8],
+    registry: ChunkSeq[u8],
+    log: ChunkSeq[u8],
+}
+
+// The registry's tool with the stand-in for `gcloud` in its environment, about
+// to run `command` on the registry.
+fn kms_command(in kms: Kms, in command: Str) -> ProcCommand {
+    let mut c = command_path(in kms.tool.as_slice());
+    arg_bytes(inout c, in command.as_bytes());
+    arg_bytes(inout c, in kms.registry.as_slice());
+    env_bytes(inout c, in TOOL_COMPILER, in kms.compiler.as_slice());
+    env_bytes(inout c, in TOOL_CONFINE, in kms.confine.as_slice());
+    env_bytes(inout c, in GCLOUD_VARIABLE, in kms.gcloud.as_slice());
+    env_bytes(inout c, in FAKE_LOG_VARIABLE, in kms.log.as_slice());
+    c
+}
+
+// Publishes `package` into the registry on Cloud KMS keys, with the stand-in
+// signing with the wrong key when `wrong`.
+fn kms_publishes(in kms: Kms, in package: Slice[u8], wrong: bool, inout said: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = kms_command(in kms, in PUBLISH);
+    arg_bytes(inout c, in package);
+    if kms.confine.is_empty() {
+        arg_bytes(inout c, in UNCONFINED_FLAG.as_bytes());
+    }
+    if wrong {
+        env_bytes(inout c, in FAKE_WRONG_VARIABLE, in FAKE_WRONG.as_bytes());
+    }
+    success(finish(sink c, inout said))
+}
+
+// A registry whose daily keys are in a Cloud KMS key ring: every daily key is
+// asked to sign, a replay asks nothing again, and a wrong signature publishes
+// nothing and is not kept.
+fn kms_cases(
+    in kms: Kms,
+    in index: Slice[u8],
+    in first: Slice[u8],
+    in second: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = kms_command(in kms, in INIT);
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    let refused = !success(finish(sink c, inout said));
+    expect(
+        refused && holds(in said.as_slice(), in BAD_ARGUMENTS),
+        in "KMS: a ring that is not named as one",
+        in said.as_slice(),
+        inout all,
+    );
+    let mut c = kms_command(in kms, in INIT);
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    arg_bytes(inout c, in KMS_RING.as_bytes());
+    let made = success(finish(sink c, inout said));
+    expect(made, in "KMS: init", in said.as_slice(), inout all);
+    if !made {
+        return;
+    }
+    let published = kms_publishes(in kms, in first, false, inout said);
+    expect(published, in "KMS: a release", in said.as_slice(), inout all);
+    let asked = read_path(in kms.log.as_slice());
+    expect(
+        holds(in asked.as_slice(), in SIGNED_METADATA)
+            && holds(in asked.as_slice(), in SIGNED_PACKAGE)
+            && holds(in asked.as_slice(), in SIGNED_COUNTERSIGN)
+            && holds(in asked.as_slice(), in SIGNED_LOG),
+        in "KMS: each daily key signs",
+        in asked.as_slice(),
+        inout all,
+    );
+    let again = kms_publishes(in kms, in first, false, inout said);
+    let after = read_path(in kms.log.as_slice());
+    expect(
+        !again && holds(in said.as_slice(), in DUPLICATE) && after.len() == asked.len(),
+        in "KMS: a replay asks for no signature again",
+        in after.as_slice(),
+        inout all,
+    );
+    let wrong = kms_publishes(in kms, in second, true, inout said);
+    let records = read_path(in index);
+    expect(
+        !wrong
+            && holds(in said.as_slice(), in NO_SIGNATURE)
+            && line_count(in records.as_slice()) == 1,
+        in "KMS: a wrong signature publishes nothing",
+        in said.as_slice(),
+        inout all,
+    );
+    let next = kms_publishes(in kms, in second, false, inout said);
+    let records = read_path(in index);
+    expect(
+        next && line_count(in records.as_slice()) == 2,
+        in "KMS: the release after a wrong signature",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
 fn cases(
     in compiler: Slice[u8],
     in repository: Slice[u8],
@@ -1049,6 +1185,19 @@ fn cases(
         if !built {
             return false;
         }
+    }
+    let fake = under(in work, in "/fake-gcloud");
+    let built = builds(
+        in compiler,
+        in repository,
+        in FAKE_GCLOUD_PACKAGE,
+        in libraries,
+        in fake.as_slice(),
+        inout said,
+    );
+    expect(built, in "the stand-in for gcloud builds", in said.as_slice(), inout all);
+    if !built {
+        return false;
     }
     let first = under(in work, in "/first");
     write_package(in first.as_slice(), in "1.0.0", in FIRST_SOURCE);
@@ -1138,6 +1287,22 @@ fn cases(
         lines == 3 && holds(in records.as_slice(), in YANKED),
         in "the index logs the yank as a new record",
         in records.as_slice(),
+        inout all,
+    );
+    let kms = Kms {
+        tool: under(in tool.as_slice(), in ""),
+        compiler: under(in compiler, in ""),
+        confine: under(in confine.as_slice(), in ""),
+        gcloud: fake,
+        registry: under(in work, in KMS_REGISTRY),
+        log: under(in work, in KMS_LOG),
+    };
+    let kms_index = under(in work, in KMS_INDEX);
+    kms_cases(
+        in kms,
+        in kms_index.as_slice(),
+        in first.as_slice(),
+        in second.as_slice(),
         inout all,
     );
     serving(
