@@ -173,6 +173,7 @@ use self::signature::{
     put_generator,
     put_trait,
     signature_modes,
+    type_modes,
 };
 pub use self::scalar_traits::{named_scalar_kinds, scalar_trait_items};
 pub use self::signature::SIGNATURE_NAME_QUOTE;
@@ -3081,14 +3082,33 @@ fn detailed_fields(in a: Ast, node: AdtNode) -> bool {
     false
 }
 
-// Records every struct and enum.
-fn put_adt_records(inout o: ChunkSeq[u8], in a: Ast) {
+// The aggregate mode is a join. It cannot say which fields require a
+// portable value, or which generic arguments those fields constrain.
+fn annotated_fields(in a: Ast, node: AdtNode) -> bool {
+    for i in 0..list_len(in a, node.variants) {
+        let variant = variant_node(in a, list_at(in a, node.variants, i));
+        for j in 0..list_len(in a, variant.fields) {
+            let f = field_node(in a, list_at(in a, variant.fields, j));
+            if type_modes(in a, f.ty, true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Record annotated fields before erasure. Wire types use the checked
+// layout in the header, including byte offsets and explicit padding.
+fn put_adt_records(inout o: ChunkSeq[u8], in a: Ast, source: bool) {
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
         if it.kind == I_ADT {
             let node = adt_node(in a, it.node);
+            if source && (node.wire || !annotated_fields(in a, node)) {
+                continue;
+            }
             let name = name_text(in a, node.name);
-            let mark = if detailed_fields(in a, node) {
+            let mark = if source || detailed_fields(in a, node) {
                 EXPORT_REPLACED_SIGNATURE
             } else {
                 type_mark(in a, in name.as_str())
@@ -3206,25 +3226,7 @@ pub fn source_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[bool])
                 in heap_free.as_slice(),
             );
             end_record(inout o, record, written, in BOUND_REASON);
-        }
-    }
-    if modal {
-        put_fn_records(inout o, in a, in heap_free.as_slice(), true);
-    }
-}
-
-// Append the records that depend on the projected module. A source
-// replacement takes precedence over a runtime fallback for the same item.
-// `bounded` marks functions whose header or package forbids heap growth.
-pub fn projected_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[bool]) {
-    let heap_free = heap_free_fns(in a, in bounded);
-    put_adt_records(inout o, in a);
-    put_fn_records(inout o, in a, in heap_free.as_slice(), false);
-    put_deferred_generators(inout o, in a, in heap_free.as_slice());
-    for i in 0..a.m_items.len() {
-        let id = word32(in a.m_items, i);
-        let it = item_node(in a, id);
-        if it.kind == ITEM_CONSTANT {
+        } else if it.kind == ITEM_CONSTANT {
             let Option::Some(decl) = a.constants.try_get(widen_u64(it.node)) else {
                 continue;
             };
@@ -3279,6 +3281,20 @@ pub fn projected_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[boo
             );
         }
     }
+    if modal {
+        put_adt_records(inout o, in a, true);
+        put_fn_records(inout o, in a, in heap_free.as_slice(), true);
+    }
+}
+
+// Append the records that depend on the projected module. A source
+// replacement takes precedence over a runtime fallback for the same item.
+// `bounded` marks functions whose header or package forbids heap growth.
+pub fn projected_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[bool]) {
+    let heap_free = heap_free_fns(in a, in bounded);
+    put_adt_records(inout o, in a, false);
+    put_fn_records(inout o, in a, in heap_free.as_slice(), false);
+    put_deferred_generators(inout o, in a, in heap_free.as_slice());
 }
 
 // The symbols that are a string literal's value. The name table holds them
