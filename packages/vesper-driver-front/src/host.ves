@@ -187,7 +187,7 @@ use super::{
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::{interface_projections, marked_interface};
-use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
+use super::ir::{IrStatus, emit_checked_ir_json, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
@@ -322,6 +322,9 @@ pub struct HostSession {
     as_published: bool,
     ast_optimize: bool,
     ir_optimize: bool,
+    // The lowering stream omits the source functions' @fip annotations.
+    // Keep the answer alongside the stream for the IR optimizer.
+    ir_needs_reuse: bool,
     entry: ChunkSeq[u8],
     fuel: u64,
     // The loaded package carries `.vsys` libraries.
@@ -378,6 +381,7 @@ pub fn host_session_new() -> HostSession {
         as_published: false,
         ast_optimize: true,
         ir_optimize: true,
+        ir_needs_reuse: true,
         entry: ChunkSeq::new[u8](),
         fuel: 0,
         vsys: false,
@@ -1628,6 +1632,19 @@ fn lowering_failed(inout s.{text}: HostSession, in message: ChunkSeq[u8]) -> i64
     PASS_FAILED
 }
 
+// Shared collections pull in the Box prelude, including in packages
+// importing the SIMD scanners. Only @fip functions consume reuse facts.
+fn needs_reuse(in a: Ast) -> bool {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.fip {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn emit_ir_input(inout s: HostSession) -> i64 {
     let why = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => {
@@ -1637,6 +1654,7 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
                 emit_ir_input_words_of(in text.as_str(), in parsed)
             };
             if words.try_get(0).unwrap_or(0) == INPUT_PRODUCED {
+                s.ir_needs_reuse = needs_reuse(in parsed);
                 return emit_ir_answer(inout s, in words);
             }
             // Keep the kernel copies and their source spans when another
@@ -1679,7 +1697,12 @@ fn pact_ir_of(in m: InjectedModule, optimize: bool, source_len: u64) -> Option[C
     }
     let mut input = ChunkSeq::new[u8]();
     push_word_bytes(inout input, in words.as_slice(), 1);
-    let (status, json) = emit_ir_json_of_source(in input.as_slice(), optimize, source_len);
+    let (status, json) = emit_checked_ir_json(
+        in input.as_slice(),
+        optimize,
+        source_len,
+        needs_reuse(in m.module),
+    );
     if status != IrStatus::Ok {
         return Option::None;
     }
@@ -4608,6 +4631,17 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
 test {
     use @vesper/check-lower-input::lower_input_words;
     use @vesper/ir-opt::simd::optimize_vectors;
+
+    @test
+    fn test_shared_buffer_needs_no_fip_reuse() -> bool {
+        let shared = lower_source(
+            in "fn n(in s: Shared[ChunkSeq[u8]]) -> u64 { match s { Shared(b) => b.len(), } }",
+        );
+        let reuse = lower_source(
+            in "fn n() -> u64 { 1 } @fip fn keep(sink b: Box[u64]) -> Box[u64] { b }",
+        );
+        !needs_reuse(in shared.ast) && needs_reuse(in reuse.ast)
+    }
 
     // Count actual register rewrites in the lowered body, then check
     // that a second pass has no fusion or permutation left to perform.
