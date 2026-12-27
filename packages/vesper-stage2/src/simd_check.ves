@@ -7,7 +7,7 @@ use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-data::util::{push_decimal, stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-diagnostics::CheckedFields;
 use @vesper/check-diagnostics::builtin_prelude::request_free_items;
-use @vesper/check-diagnostics::ghost_scope::ghost_scope_new;
+use @vesper/check-diagnostics::ghost_scope::{GhostScope, ghost_scope_new};
 use @vesper/check-diagnostics::profiles::uses_vector_syntax;
 use @vesper/check-lower-input::checked_isa_for_graph;
 use @vesper/check-names-packages::{
@@ -41,14 +41,30 @@ fn copy_field(in fields: Slice[u8], inout at: u64, inout detail: ChunkSeq[u8]) {
     at = at +% count;
 }
 
-fn check_sources(
+// Most packages need no ISA pass. Allocate a selection table only when
+// the first vector operation, type or declaration occurs.
+fn vector_modules(in a: Assembly, in mods: Slice[AssembledModule]) -> ChunkSeq[bool] {
+    let mut selected = ChunkSeq::new[bool]();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if !assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE)
+                && uses_vector_syntax(in m.ast)
+            {
+                if selected.is_empty() {
+                    selected.resize(mods.len(), false);
+                }
+                let _ = selected.try_set(i, true);
+            }
+        }
+    }
+    selected
+}
+
+fn signature_scope(
     in a: Assembly,
-    in encoded: Slice[u8],
-    in mods: ChunkSeq[AssembledModule],
-    inout selected: ChunkSeq[bool],
-    chunked_fixed: bool,
-    inout detail: ChunkSeq[u8],
-) -> bool {
+    in mods: Slice[AssembledModule],
+    in selected: Slice[bool],
+) -> (GhostScope, ChunkSeq[bool]) {
     let root = widen_u64(a.loader.root_mod);
     let root_package = a.loader.mod_pkg.try_get(root);
     let mut root_uses = false;
@@ -75,6 +91,18 @@ fn check_sources(
             exposed.push(outward);
         }
     }
+    (scope, exposed)
+}
+
+fn check_sources(
+    in a: Assembly,
+    in encoded: Slice[u8],
+    in mods: Slice[AssembledModule],
+    inout selected: ChunkSeq[bool],
+    chunked_fixed: bool,
+    inout detail: ChunkSeq[u8],
+) -> bool {
+    let (scope, exposed) = signature_scope(in a, in mods, in selected.as_slice());
     scope.include_signature_users(inout selected, in exposed.as_slice());
     let mut merged = merger_new();
     for i in 0..mods.len() {
@@ -136,7 +164,7 @@ fn check_sources(
 pub fn check_package_vectors(
     in a: Assembly,
     in encoded: Slice[u8],
-    in mods: ChunkSeq[AssembledModule],
+    in mods: Slice[AssembledModule],
     chunked_fixed: bool,
     inout detail: ChunkSeq[u8],
 ) -> bool {
@@ -144,17 +172,8 @@ pub fn check_package_vectors(
         return true;
     }
     let scratch = stage2_heap_mark();
-    let mut selected = ChunkSeq::with_capacity[bool](mods.len());
-    let mut any = false;
-    for i in 0..mods.len() {
-        if let Option::Some(m) = mods.try_get(i) {
-            let uses = !assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE)
-                && uses_vector_syntax(in m.ast);
-            selected.push(uses);
-            any = any || uses;
-        }
-    }
-    if any
+    let mut selected = vector_modules(in a, in mods);
+    if !selected.is_empty()
         && !check_sources(in a, in encoded, in mods, inout selected, chunked_fixed, inout detail)
     {
         return false;
