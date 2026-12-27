@@ -27,6 +27,10 @@ defined by the library on `Option` belongs to that library. A public
 signature using a prelude type such as `Box` records its `std/core`
 identity, arity and mode in `external_types`.
 
+A package may use a private `sys` module in a public function body.
+Changing a constant there preserves the interface. With `visibility = "pub"` in
+the module’s manifest entry, a caller can name the constant directly. Its type and folded value then belong to the interface.
+
 Check a generic result at the old type arguments. Relaxing the bound on
 `T` from `copy` to `linear` in a function returning `T` still gives every
 old caller a copyable result. A retained row variable likewise denotes
