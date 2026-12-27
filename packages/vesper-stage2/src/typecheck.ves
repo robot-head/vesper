@@ -5243,6 +5243,31 @@ fn share_element_kind(inout tc: Tc, in a: Ast, e: Ex, inout elems: ChunkSeq[u32]
     }
 }
 
+// A boxed literal takes the payload type of the box its context settled, and
+// the `Box::new` call `e` with it.
+fn constrain_box_literals(inout tc: Tc, in a: Ast, e: Ex, target: u32) {
+    let dt = default_type(inout tc.types, target);
+    if tc.types.kind(dt) != TyKind::Named
+        || tc.types.name(dt) != tc.world.k.box_
+        || tc.types.arity(dt) != 1
+    {
+        return;
+    }
+    let payload = tc.types.arg(dt, 0);
+    let arg = call_arg_expr(in a, e, 0);
+    constrain_literals(inout tc, in a, arg, payload);
+    if tc.lit_probe || tc.types.kind(payload) != TyKind::Tuple {
+        return;
+    }
+    if let Option::Some(value) = a.exs.try_get(arg) {
+        if span_ty(in tc, value.s0, value.s1) == payload {
+            let ce = a.ex(e.a);
+            retype_span(inout tc, ce.s0, ce.s1, dt);
+            retype_span(inout tc, e.s0, e.s1, dt);
+        }
+    }
+}
+
 // Rust's `constrain_literals`: the integer literals of `eid` (through
 // tuples) take their kinds from `target`, the type their context settled.
 pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
@@ -5329,7 +5354,9 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
     } else {
         NONE32
     };
-    if cname != NONE32 {
+    if cname != NONE32 && e.n == 1 && is_op(in tc, cname, in BOX_CONSTRUCTOR) {
+        constrain_box_literals(inout tc, in a, e, target);
+    } else if cname != NONE32 {
         // A constructor's arguments take its fields' types, its generics
         // bound by `target`.
         let dt = default_type(inout tc.types, target);
@@ -6590,14 +6617,28 @@ fn check_complement(inout tc: Tc, in a: Ast, e: Ex, expected: u32, require_bool:
 
 // Records the element types of the integer literals a tuple or array literal
 // of `eid` holds, where its context settled a tuple type: its packed layout
-// follows them.
-fn settle_tuple_literals(inout tc: Tc, in a: Ast, eid: u64, expected: u32) {
-    if !tc.lit_probe
-        && expected != NONE32
-        && tc.types.kind(expected) == TyKind::Tuple
-        && tc.types.arity(expected) != 0
+// follows them. Answers the type the expression `e` then has, `ty` before.
+fn settle_tuple_literals(
+    inout tc: Tc,
+    in a: Ast,
+    eid: u64,
+    e: Ex,
+    ty: u32,
+    expected: u32,
+) -> u32 {
+    if tc.lit_probe
+        || expected == NONE32
+        || tc.types.kind(expected) != TyKind::Tuple
+        || tc.types.arity(expected) == 0
     {
-        constrain_literals(inout tc, in a, eid, expected);
+        return ty;
+    }
+    constrain_literals(inout tc, in a, eid, expected);
+    let settled = span_ty(in tc, e.s0, e.s1);
+    if settled != NONE32 && tc.types.kind(settled) == TyKind::Tuple {
+        settled
+    } else {
+        ty
     }
 }
 
@@ -6611,8 +6652,7 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
     };
     if e.kind != X_CALL {
         let ty = check_expr_value(inout tc, in a, eid, e, expected);
-        settle_tuple_literals(inout tc, in a, eid, expected);
-        return ty;
+        return settle_tuple_literals(inout tc, in a, eid, e, ty, expected);
     }
     let mut projected: u64 = 0;
     if !a.projs.is_empty() {
@@ -6644,8 +6684,7 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             note_callable_fault(inout tc, e);
         }
     }
-    settle_tuple_literals(inout tc, in a, eid, expected);
-    ty
+    settle_tuple_literals(inout tc, in a, eid, e, ty, expected)
 }
 
 fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> u32 {
