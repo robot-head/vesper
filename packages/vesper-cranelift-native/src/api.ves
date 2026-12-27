@@ -79,7 +79,10 @@ use self::isa::{Config, config, missing_binary_format};
 use self::machine::{PACKED_NAMESPACE, PACKED_PARAMETERS};
 pub use self::machine_ops::{F32_CANONICAL_NAN, F64_CANONICAL_NAN};
 use self::machine_cfg::{
+    TARGET_AVX10,
+    TARGET_AVX512VNNI,
     TARGET_CANONICALIZE_NANS,
+    TARGET_DOTPROD,
     TARGET_FMA,
     TARGET_POPCNT,
     TARGET_PSHUFB,
@@ -662,6 +665,16 @@ pub fn canonicalizes_nans(in m: Module) -> bool {
 
 pub fn has_x86_popcnt_lowering(in m: Module) -> bool {
     (m.config.bits & TARGET_POPCNT) != 0
+}
+
+// UDOT is optional in NEON. The x86 kernel uses EVEX.128 VPBROADCASTB
+// and VPDPBUSD, including on AVX10 targets limited to 256 bits.
+pub fn has_byte_dot_lowering(in m: Module) -> bool {
+    (m.config.bits & (TARGET_DOTPROD | TARGET_AVX10)) != 0
+        || ((m.config.bits & TARGET_AVX512VNNI) != 0
+            && m.config.avx512f
+            && m.config.avx512bw
+            && m.config.avx512vl)
 }
 
 pub fn has_x86_fma_lowering(in m: Module) -> bool {
@@ -2560,6 +2573,32 @@ test {
                 Profile::Rvv1,
                 true,
             )
+    }
+
+    fn dot_matches(in target: Str, in flags: Str, enabled: bool) -> bool {
+        guard let Option::Some(m) = module_new(
+            in target.as_bytes(),
+            in flags.as_bytes(),
+            in "dot".as_bytes(),
+        ) else {
+            return false;
+        };
+        let matches = has_byte_dot_lowering(in m) == enabled;
+        module_free(sink m);
+        matches
+    }
+
+    fn test_dot_instruction_requirements() -> bool {
+        let arm = "aarch64-apple-darwin";
+        let missing_bw = "has_avx512f=true;has_avx512vl=true;has_avx512vnni=true";
+        let missing_vl = "has_avx512f=true;has_avx512bw=true;has_avx512vnni=true";
+        let vnni = "has_avx512f=true;has_avx512vl=true;has_avx512bw=true;has_avx512vnni=true";
+        dot_matches(in arm, in "", false)
+            && dot_matches(in arm, in "has_dotprod=true", true)
+            && dot_matches(in TEST_TARGET, in "has_avx10_256=true", true)
+            && dot_matches(in TEST_TARGET, in missing_bw, false)
+            && dot_matches(in TEST_TARGET, in missing_vl, false)
+            && dot_matches(in TEST_TARGET, in vnni, true)
     }
 
     fn sample_module() -> Option[Module] {
