@@ -98,6 +98,7 @@ const SIGNED_BYTE_TYPE: Str = "i8";
 const SIGNED_HALF_TYPE: Str = "i16";
 const SIGNED_SINGLE_TYPE: Str = "i32";
 const SIGNED_DOUBLE_TYPE: Str = "i64";
+const SIZE_TYPE: Str = "usize";
 const MAX_DEPTH: u64 = 32;
 pub const MAX_SOURCE_GATES: u64 = 32768;
 const MAX_WORD_INPUT_BITS: u64 = 256;
@@ -327,14 +328,27 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
     let mut signed = false;
     let mut zero_arg_result = missing;
     let mut has_contract = false;
+    // The signature returns nothing: no arrow, or `-> Unit`.
+    let mut unit = true;
     let mut i = p.pos;
     while i < p.tokens.kind.len() {
         let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
         if k == k_l_brace() {
-            return if width == 0 && has_contract {
-                zero_arg_result
-            } else {
+            // Without parameters, the result of a contract or a loop
+            // invariant sets the width, and so does a loop's own state in a
+            // function that returns nothing.
+            return if width != 0 {
                 WordType { width, signed }
+            } else if has_contract {
+                zero_arg_result
+            } else if !self::boolean_contract::body_has_invariant(in p.tokens, in src, i) {
+                missing
+            } else if zero_arg_result.width != 0 {
+                zero_arg_result
+            } else if unit {
+                state_word(in p.tokens, in src, i)
+            } else {
+                missing
             };
         }
         // A logical view denotes an unbounded integer, even for a word receiver.
@@ -342,6 +356,15 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             return missing;
         }
         if !trivia_kind(k) {
+            if k == k_arrow() {
+                let ty = following(in p.tokens, i);
+                unit = self::boolean_contract::token_spells(
+                    in p.tokens,
+                    ty,
+                    in src,
+                    in self::boolean_contract::UNIT_TYPE,
+                );
+            }
             if k == k_arrow() && width == 0 {
                 let close = preceding(in p.tokens, i);
                 if close < i
@@ -381,6 +404,39 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
         i = i +% 1;
     }
     missing
+}
+
+// The word type of the first annotated `let mut` in the body opening at token
+// `open`, a full word when none is annotated. A loop over another type has no
+// word width.
+fn state_word(in tokens: @vesper/front::Tokens, in src: Slice[u8], open: u64) -> WordType {
+    let mut i = following(in tokens, open);
+    while i < tokens.kind.len() {
+        if tokens.kind.try_get(i) == Option::Some(@vesper/front::kinds::k_let()) {
+            let binding = following(in tokens, i);
+            let name = following(in tokens, binding);
+            let colon = following(in tokens, name);
+            if self::boolean_contract::token_spells(in tokens, binding, in src, in "mut")
+                && tokens.kind.try_get(colon) == Option::Some(k_colon())
+            {
+                let ty = following(in tokens, colon);
+                if ty >= tokens.kind.len() {
+                    break;
+                }
+                let spelling = src[w32(in tokens.start, ty)..token_end(in tokens, ty)];
+                // A `usize` state is a full word, as under a `u64` result.
+                if spelling.eq(in SIZE_TYPE.as_bytes()) {
+                    break;
+                }
+                return WordType {
+                    width: word_width(in spelling),
+                    signed: word_signed(in spelling),
+                };
+            }
+        }
+        i = following(in tokens, i);
+    }
+    WordType { width: DOUBLE_BITS, signed: false }
 }
 
 pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
@@ -702,7 +758,11 @@ fn expression(
             advance(inout p);
             a.extend(in w.result_bits.as_slice());
             a.truncate(w.width);
-        } else if w.allow_result && !p.option_result && take_word(inout p, in src, in RESULT_NAME) {
+        } else if w.allow_result
+            && !p.option_result
+            && !p.unit_result
+            && take_word(inout p, in src, in RESULT_NAME)
+        {
             if p.mixed_word_result {
                 return Option::None;
             }
@@ -1546,7 +1606,9 @@ fn verify_with_joins(
     let Option::Some(name) = typed_signature(inout p, in src, proof, false, width, signed) else {
         return (String::new(), invalid);
     };
-    let result_width = if p.word_result_width == 0 {
+    let result_width = if p.unit_result {
+        0
+    } else if p.word_result_width == 0 {
         width
     } else {
         p.word_result_width
@@ -1559,6 +1621,7 @@ fn verify_with_joins(
         }
     }
     if result_width != width
+        && !p.unit_result
         && (slice_params != 0 || self::boolean_contract::spells(in p, in src, in EFFECT_ROW))
     {
         return (name, invalid);
@@ -1843,6 +1906,7 @@ fn verify_with_joins(
         if (capture == Capture::Requested || has_loop)
             && !signed
             && !p.option_result
+            && !p.unit_result
             && replayable_slices
             && w.g.inputs == (if w.bound_index == 0 { 1 } else { w.bound_index })
             && bits <= MAX_REPLAY_INPUT_BITS
