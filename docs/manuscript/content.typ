@@ -78,7 +78,7 @@ Read Chapters 1–5 for the core notation, then follow the chapter links for ind
     [PL foundations, proposed LL(2) grammar, $lambda_(upright("Vesper"))$ 4-axis `ModeVec` lattice, `@0` ghost linearity, `in`/`inout`/`out`/`sink` field & slice projections, liquid refinements, one-shot lexical & pomonoid-graded effects, guarded clocks, quotients, *Pact* traits (`@vesper/pact`, self-hosted), and *Forge* `sugar` enforestation and WASI macros (`packages/vesper-forge`, `packages/vesper-sugar`, Wasmtime C API via `.vsys`).],
     [*Part II: Compiler, Proofs & Governance*],
     [#link(<part-2>)[Chapters 8--12]],
-    [5-stage self-hosted compiler (`packages/vesper-front`, `vesper-ast`, `vesper-check-*`, `vesper-place-ir`, `vesper-egraph`, `vesper-codegen-*`, `vesper-cranelift-native`, and `vesper-native-backend`), *Lean 4 Proof Extractor* (`packages/vesper-lean-extract`), *Verified Bootstrap & DDC* (Wasm seed, `packages/vesper-verified-codegen`, independent Rust auditor `vesper-codegen-verified`, and `crates/vesper-oracles`), *Vesper Loom* (`vesper-loom-*` packages and `.vsys` Wasmtime sandbox), and *SemVer Variance* (`@vesper/semver`).],
+    [5-stage self-hosted compiler (`packages/vesper-front`, `vesper-ast`, `vesper-check-*`, `vesper-place-ir`, `vesper-egraph`, `vesper-codegen-*`, `vesper-cranelift-native`, and `vesper-native-backend`), *Lean 4 Proof Extractor* (`packages/vesper-lean-extract`), *Verified Bootstrap & DDC* (Wasm seed, `tools/ddc-path-b`, `@vesper/verified-codegen`, `@vesper/rewrite-cert`, and `@vesper/ddc-audit`), *Vesper Loom* (`vesper-loom-*` packages and `.vsys` Wasmtime sandbox), and *SemVer Variance* (`@vesper/semver`).],
     [*Part III: Core Runtime Substrates*],
     [#link(<part-3>)[Chapters 13--17]],
     [*Strata* regions, slabs & `tiled(N)` AoSoA (`@vesper/alloc`), *Vector* portable & scalable SIMD (`@vesper/simd`), *Pulse* fiber runtime & `SimPulse` (`.vsys` `io_uring`/epoll/kqueue/IOCP + Vesper scheduler, `@vesper/simpulse`), *Bridge* `wire struct`, `.vsys` & MPK FFI (`@vesper/bridge`, `@vesper/vsys`), and *Nexus* WasmFX & linear WIT plugins (`.vsys` Wasmtime C API, `@vesper/nexus`).],
@@ -2675,7 +2675,7 @@ Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-ch
     table.header([*Chapter*], [*Title*], [*Subsystems and Self-Hosted Packages*]),
     [#link(<ch-7>)[Chapter 8]], [Compiler Pipeline and Self-Hosted Workspace], [`packages/vesper-front`, `vesper-ast`, `vesper-sugar`, `vesper-check-*`, `vesper-place-ir`, `vesper-egraph`, `vesper-codegen-*`, `vesper-cranelift-native`, `vesper-native-backend`, `@vesper/cli`],
     [#link(<ch-8>)[Chapter 9]], [Prophecy-Free Lean 4 Proof Extractor], [`PlaceIr` to `EffM` state lenses, `Types`/`Funs`/`Specs`/`Proofs.lean`, `.olean` zero-`sorryAx` gate (`packages/vesper-lean-extract`)],
-    [#link(<ch-9>)[Chapter 10]], [Verified Bootstrap and Diverse Double-Compiling], [`packages/vesper-stage2`, `bootstrap/stage2-seed/stage2.wasm` under Wasmtime, `@vesper/cranelift-native`, `@vesper/verified-codegen`, diverse Rust DDC auditor (`vesper-codegen-verified`) and `crates/vesper-oracles`],
+    [#link(<ch-9>)[Chapter 10]], [Verified Bootstrap and Diverse Double-Compiling], [`packages/vesper-stage2`, the Wasmtime seed build, `tools/ddc-path-b`, `@vesper/verified-codegen`, `@vesper/rewrite-cert`, `@vesper/ddc-audit` and `@vesper/ddc-release`],
     [#link(<ch-10>)[Chapter 11]], [Hermetic Package Management, Scripting, and Schema Codegen (Vesper Loom)], [`Loom.toml`, `Loom.lock`, `[[codegen]]` Protobuf/OpenAPI/AsyncAPI WASI steps, `//!` script headers, `capability_ceiling`, `@vesper/loom-*`, Wasmtime `.vsys`, `vesper-crypto-sys`, `@vesper-std/{fs,env,process}`],
     [#link(<ch-11>)[Chapter 12]], [Mathematical SemVer and Interface Subtyping], [`mif:blake3`, `[SV-Fn]`, `[SV-Refine-Pre/Post]`, `[SV-Grade]`, broken-caller witness synthesis (`packages/vesper-semver`)],
   ),
@@ -2698,9 +2698,9 @@ Compilation lowers `.ves` modules through five deterministic stages targeting na
 + *Stage 3: Place Capability Graph, LIFO, and Refinement VC Solver (`packages/vesper-place-ir`, `packages/vesper-check-*`, `packages/vesper-verify-source`).* Checked HIR runs bounded AST integer simplifications (`packages/vesper-optimize`, 18 algebraic rules) and lowers into basic-block `PlaceIr`. A Place Capability Graph solver checks field trees and slice intervals, while the bounded interval engine and `QF_UFBV` bit-vector / Coma proof solvers discharge two invariants:
   - Alias-XOR-mutability: no active `inout` or `out` projection overlaps a sibling `in`, `inout`, `out`, or `sink` projection (`[T-CallProj]`, `[T-CallSliceProj]`, `E0301`).
   - Linear, `out`, and LIFO exhaustion: every `linear` binding is consumed once across all normal and `Fail` unwind edges (`[T-Let]`, `[T-Match]`, `E0302`/`E0402`), every `out` destination is initialized before an `Ok` return, and every `lifo` guard releases in strict stack order (`E0315`).
-+ *Stage 4: IR Optimization and Equality Saturation (`packages/vesper-egraph`, `packages/vesper-ir-opt`, `packages/vesper-ir-inline`, `packages/vesper-bounds-hoist`).* Before backend lowering destroys source-level place structure, Stage 5B Lean extraction forks off validated `PlaceIr` (for pure functions) and CPS-translated HIR (`HandlerCPS`, for effectful handlers). On the code-emission path, Vesper's e-graph and IR optimization passes (`packages/vesper-egraph`, `vesper-ir-inline`, `vesper-ir-opt`, `vesper-bounds-hoist`) fuse tail-resumptive handlers, hoist proven loop bounds checks, inline across modules, and emit checkable integer rewrite witnesses (#link(<ch-9>)[Chapter 10]).
++ *Stage 4: IR Optimization and Equality Saturation (`packages/vesper-egraph`, `packages/vesper-ir-opt`, `packages/vesper-ir-inline`, `packages/vesper-bounds-hoist`).* Before backend lowering destroys source-level place structure, Stage 5B Lean extraction forks off validated `PlaceIr` (for pure functions) and CPS-translated HIR (`HandlerCPS`, for effectful handlers). On the code-emission path, Vesper's e-graph and IR optimization passes (`packages/vesper-egraph`, `vesper-ir-inline`, `vesper-ir-opt`, `vesper-bounds-hoist`) fuse tail-resumptive handlers, hoist proven loop bounds checks, and inline across modules. For integer expressions, `@vesper/optimize` checks an in-memory witness before installing an arithmetic rewrite (#link(<ch-9-5>)[Section 10.5]).
 + *Stage 5: Dual Native and Verification Backends (`packages/vesper-codegen-*`, `packages/vesper-cranelift-native`, `packages/vesper-native-backend`, `packages/vesper-verified-codegen`, `packages/vesper-lean-extract`).*
-  - *Stage 5A (Native, Wasm, eBPF, and JIT Codegen):* Erases `@0` ghost bindings, clocks, and refinement predicates. The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli` and the `vesper-<tool>` toolchain binaries built through `@vesper/exe-builder`) lowers through `packages/vesper-codegen-*` and uses the pure-Vesper instruction selector and register allocator in `packages/vesper-cranelift-native` and `packages/vesper-native-backend` to emit ELF, Mach-O, and COFF objects for `x86_64` and `AArch64` directly without linking `vesper-cranelift-sys` (`packages/vesper-wasm-backend`, `packages/vesper-wit-component`, and `packages/vesper-ebpf-backend` cover `wasm32-wasip2` and Linux `eBPF`). Direct certified codegen for `x86_64`, `AArch64`, and `RV64` lives in `packages/vesper-verified-codegen`, audited independently by the Rust crates `crates/vesper-codegen-verified` and `tools/cranelift-oracles/native-machine`.
+  - *Stage 5A (Native, Wasm, eBPF, and JIT Codegen):* Erases `@0` ghost bindings, clocks, and refinement predicates. The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli` and the `vesper-<tool>` toolchain binaries built through `@vesper/exe-builder`) lowers through `packages/vesper-codegen-*` and uses the pure-Vesper instruction selector and register allocator in `packages/vesper-cranelift-native` and `packages/vesper-native-backend` to emit ELF, Mach-O, and COFF objects for `x86_64` and `AArch64` directly without linking `vesper-cranelift-sys` (`packages/vesper-wasm-backend`, `packages/vesper-wit-component`, and `packages/vesper-ebpf-backend` cover `wasm32-wasip2` and Linux `eBPF`). For `x86_64`, `AArch64`, and `RV64`, `packages/vesper-verified-codegen` also emits machine code directly. #link(<ch-9-4>)[Section 10.4] shows how to check its output against the Lean machine models.
   - *Stage 5B (Prophecy-Free Lean 4 Extraction):* `packages/vesper-lean-extract` translates pure `PlaceIr` functions and `HandlerCPS` effectful functions, keeping `@0` ghost witnesses and surface refinements intact, into pure state-passing Lean 4 definitions and kernel-audited `.olean` certificates (#link(<ch-8>)[Chapter 9]).
 
 === 8.2 Self-Hosted Workspace and Rust-Exit Boundaries
@@ -2723,7 +2723,7 @@ A Vesper replacement for Rust code in a crate becomes the default, and the Rust 
 Two kinds of Rust remain by design:
 
 + *Thin C-ABI shims over vetted Rust libraries where C replacements are not used:* `vesper-cranelift-sys` (isolated in the manual oracle workspace `tools/cranelift-oracles/cranelift-sys` as a C-ABI shim over Cranelift; the shipped compiler links without it) and `vesper-crypto-sys` (`@vesper/warp-tls` implements TLS 1.3 in Vesper, with `tools/warp-oracles/vesper-warp-tls` isolated as an independent `rustls` differential oracle).
-+ *Intentionally diverse Rust implementations kept for independence:* `vesper-codegen-verified`, the independent Diverse Double-Compiling fixed-point and quorum auditor (#link(<ch-9-5>)[Section 10.5]); `vesper-native-machine` (`tools/cranelift-oracles/native-machine`), the independent native machine-semantics reference oracle; and `crates/vesper-oracles`, which hosts the `*42` differential test oracles for arithmetic, resources, Lean, and lexing.
++ *Intentionally diverse Rust implementations kept for independence:* `vesper-codegen-verified`, a separate fixed-point and quorum auditor that refuses rewrite certificates (for the Vesper auditor that checks them, see #link(<ch-9-5>)[Section 10.5]); `vesper-native-machine` (`tools/cranelift-oracles/native-machine`), the independent native machine-semantics reference oracle; and `crates/vesper-oracles`, which hosts the `*42` differential test oracles for arithmetic, resources, Lean, and lexing.
 
 Elsewhere under `crates/`, Rust holds boundary glue and public Rust types, OS and hardware bindings, and test harnesses that compare Vesper code against a Rust or external reference. Each crate's README says which of its parts are Vesper.
 
@@ -2950,94 +2950,164 @@ vesper verify program.ves --extract --proofs proofs.lean \
 
 Both commands require the pinned Lean 4.35.0 toolchain and real input files. Pass `--allow-axiom` only for assumptions a theorem is meant to depend on. Neither a zero exit status nor a textual zero-`sorryAx` count admits a proof: the checker validates the structured audit output and requested theorem inventory, rejects failed or panicking checker runs, and enforces the transitive axiom policy. The toolchain and artifact parser remain trusted, and because Lean source elaboration can execute proof scripts, disabled initializers during artifact replay do not turn source compilation into an OS sandbox.
 
-== 10. Verified Bootstrap, Rewrite Witnesses, and Diverse Double-Compiling
+== 10. Verified Bootstrap and Diverse Double-Compiling
 <ch-9>
-#chapter-deck[Self-Hosting, WebAssembly Seed Bootstrap, Optimization Witnesses, and Build-Chain Trust]
+#chapter-deck[What self-builds, rewrite witnesses and an independent compiler can establish]
 
-Vesper aims to validate both user programs and the compiler that builds them. This chapter covers self-hosting, the committed WebAssembly bootstrap seed, optimization witnesses, direct code generation, and diverse double-compiling. Current Lean artifacts and examples do not yet establish end-to-end compiler correctness or remove build-chain trust. Assessing the trusted computing base (TCB) still requires auditing the compiler, runtime, proof checker, system libraries, and hardware.
+Suppose a compiler replaces `(x + 1) * 0` with `0` for every `u8` input. At `x = 255` the addition must raise `Fail[ArithOverflow]` before the multiplication runs. The replacement returns zero. A compiler with this mistake can build a byte-for-byte copy of itself. Even two independent builds can agree if the mistake is in the compiler source.
 
-=== 10.1 Five Pillars of Toolchain Verification
+Does the executable correspond to the source we inspected? Does the translation described by that source preserve the behavior of the program? We can follow the first question through the bootstrap and the second through the failing addition.
+
+=== 10.1 Evidence for a Compiler Build
 <ch-9-1>
 
-These five mechanisms are design targets. #link(<appendix-a>)[Appendix A] identifies the implemented proofs and the assumptions they require.
+The independent Lean evaluator in `lean/BootstrapDdc/Reference.lean` parses a scalar subset of Vesper and reports the result of `main` modulo 256. A return value of 256 gives the same exit status as zero. A full-word comparison distinguishes them. The Rust oracles in `crates/vesper-oracles` and the executable Lean models in #link(<appendix-a>)[Appendix A] give test harnesses independent ways to compute expected results.
 
-+ *Executable Lean 4 Reference Oracle and Diverse Rust Oracles:* #link(<appendix-a>)[Appendix A] describes the finite Lean 4 reference checker and evaluator checked by the Lean kernel, while the sealed Logos checker independently replays exported declarations. For differential testing, `crates/vesper-oracles` is written in Rust on purpose as an independent suite of `*42` differential oracles (arithmetic, resource, Lean, and lexer) used by *Vesper Crucible* (#link(<ch-21>)[Chapter 22]). Keeping those oracles in a separate language prevents shared compiler bugs from masking each other.
-+ *Proof-Producing Equality Saturation (`EgglogRewriteWitness`):* The witness format records rule IDs, substitutions, and congruence steps for linear-time replay before code emission. `lean/RewriteWitness.lean` proves rewrites for bounded integer expressions with overflow failure; `@fip` constructor-reuse and TMC destination-passing rewrites model uninitialized hole ownership $(ell + i) mapsto bot$ via Simuliris relational separation logic (#link("https://doi.org/10.1145/3704915")[Allain et al.]), and tail-resumptive handler-fusion witnesses follow parameterized relational handler refinement (`blaze`, #link("https://iris-project.org/pdfs/2026-popl-blaze.pdf")[de Vilhena et al.]) so discarded continuations cannot silently leak owned state; SIMD (#link(<ch-13>)[Chapter 14]), `@fip` constructor reuse (#link(<ch-12-4>)[Section 13.4]), graded bump-check elision, and handler fusion need separate refinement proofs in the production certificate replay gate. `lean/FunctionalBehavior.lean` proves properties of small models of the usage-grade, constructor-hole, chunk-density, capability-scope, case-of-case and `$sync` extraction rules, apart from the compiler, and `@vesper/rewrite-cert` (`packages/vesper-rewrite-cert`) replays serialized `VRWC\x01` certificate chains of bounded integer identities, `@fip` destination-hole traces and handler refinements. The AST optimizer replays a rewrite's integer rule steps as such a chain before it installs the rewrite; no build keeps a chain, and no stage emits one for destination holes or handler refinements.
-+ *Dual-Tier Backend Soundness (Pure-Vesper Native + `@vesper/verified-codegen`):*
-  - *Pure-Vesper Native and Oracle-Shim Tiers:* The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli`) lowers through `packages/vesper-codegen-*`, `packages/vesper-cranelift-native`, and `packages/vesper-native-backend` with SSA constant-time taint checks (#link(<ch-27-5>)[Section 30.5]) to emit `x86_64` and `AArch64` ELF, Mach-O, and COFF objects directly without linking `vesper-cranelift-sys` (which lives only in the manual oracle workspace `tools/cranelift-oracles/cranelift-sys`). Physical timing behavior requires separate hardware measurement.
-  - *Direct Verified Backend:* `@vesper/verified-codegen` (`packages/vesper-verified-codegen`) emits `x86_64`, `AArch64`, and `RV64` machine code accompanied by range and flow certificates by default, cross-checked against `tools/cranelift-oracles/native-machine`. #link(<appendix-a>)[Appendix A] distinguishes the checked slot-IR simulation from the modeled machine instructions. General correspondence from `PlaceIr` to emitted binaries remains open.
-+ *Hermetic Self-Hosting and Self-Verification (`packages/vesper-stage2`, `packages/vesper-cli`):* Pure checking and lowering passes run under restricted `Loom.toml` capability ceilings (`["Fail", "Alloc"]`), isolating host filesystem and process authority to the outer CLI driver. Proving that the production type checker and place solver refine `HasType`, `CallProjValid`, `FrameSafe`, and *Theorem 2* remains a separate correspondence obligation.
-+ *Diverse Double-Compiling (DDC):* A full Wheeler DDC check compiles the compiler source with an independent reference compiler to produce `stage1_B`, runs `stage1_B` on the same source to produce `stage2_B`, and compares `stage2_B` against the self-compiled `stage2_A` under documented determinism assumptions. Note the exact TCB boundary: any pipeline where Path B consumes `PlaceIr` or Lean definitions extracted by `Stage 0` still trusts the Stage 0 front end unless Path B independently parses `.ves` source; moreover, Lean-generated C depends on Lean's runtime, so CompCert compilation of Path B remains an open design target. The fixed-point and quorum gate (`crates/vesper-codegen-verified`) is written in Rust so the auditor remains independent of the Vesper compiler it checks.
+Before choosing a check, decide what must agree. For the opening example we must distinguish a returned zero from an overflow. For a reproducible build we want every byte of the component to match.
 
-=== 10.2 Reproducible Multi-Stage Bootstrap Topology (Zig-Style WebAssembly Seed)
+#table(
+  columns: (25%, 37%, 38%),
+  align: (left, left, left),
+  table.header([*Check*], [*What is compared*], [*What agreement establishes*]),
+  [Differential test], [A compiler result and a separately computed reference result.], [Agreement on the observations and inputs the test covers.],
+  [Rewrite witness], [A typed expression, a candidate replacement, and a derivation relating them.], [The step satisfies the rule and its checked premises.],
+  [Backend simulation], [An intermediate program and the instructions selected for it, starting in related states.], [For the modeled rows, both executions give related results or the same failure under the operand and memory assumptions.],
+  [Self-build], [A compiler component and the component it builds from its own sources.], [This build reproduces the component with the chosen inputs.],
+  [Diverse double-compiling (DDC)], [The candidate compiler and the result of a second build through an independent compiler.], [Under the independence and correctness assumptions in #link(<ch-9-2>)[Section 10.2], the candidate corresponds to the specified source.],
+)
+
+=== 10.2 The Stage 2 Fixed Point and Diverse Double-Compiling
 <ch-9-2>
 
-The repository boots from a committed WebAssembly compiler seed. No Rust compiler takes part in the self-build chain:
+The seed in `bootstrap/stage2-seed/stage2.wasm` is itself a build of `@vesper/stage2`, packaged as a WASI 0.2 component. Wasmtime runs it to build the same package from the working tree. Here *Stage 2* names the compiler. The letters A, B, and C name successive builds of that compiler. They are separate from the pipeline stages in #link(<ch-7-1>)[Section 8.1].
 
-- *`Stage 0` (`bootstrap/stage2-seed/stage2.wasm` on Wasmtime):* The committed seed is the Stage 2 compiler (`@vesper/stage2`, `packages/vesper-stage2`) as a WASI 0.2 component, executed deterministically under the pinned Wasmtime CLI (in-process or precompiled `.cwasm`). The C11 core-Wasm interpreter `bootstrap/seed/runner/vwasm.c` is an independent second runner in C11.
-- *`Stage 1` (`@vesper-lang/compiler`):* The Stage 1 front end in `packages/vesper-compiler` is built from source. `bootstrap/stage1.lock` pins its results on the bootstrap corpus, and `vwasm` must reproduce every one.
-- *`Stage 2` fixed point (`aspect acceptance test-stage2-fixed-point`):* The seed builds generation A of `@vesper/stage2` from the current sources. If A equals the seed, the seed rebuilds itself. Otherwise A builds B and B builds C; B and C must be byte-identical, and every compiler package built by A and by B must match. The resulting compiler builds the shipped `vesper` executable.
-- *DDC comparison (proposed):* Form `stage1_B = compileRef(compilerSrc)` and `stage2_B = exec(stage1_B, compilerSrc)`, then compare `stage2_B` with `stage2_A`. Neither a fixed point alone nor a one-stage reference comparison establishes DDC. The lockfile below is illustrative and records no actual attestation:
+Fix a source tree $S$ and a recipe for producing a WebAssembly component. Write $F(K)$ for the component that compiler $K$ builds from $S$ with that recipe. Starting from the committed seed $K_0$, the full chain is
 
-```toml
-# bootstrap/stage2.lock — Hermetic Fixed-Point & Diverse Double-Compile Anchor
-[bootstrap]
-compiler_package     = "@vesper-lang/compiler"
-version              = "1.0.0"
-seed_wasm_path       = "bootstrap/stage2-seed/stage2.wasm"
-source_merkle_blake3 = "blake3:7a19e4c0f82b31d69a04e581c3b72f109e84d2a16c5b30f9e1d2a4c8b7f60123"
-lean_spec_mif        = "mif:blake3:3c8e91a204f7b5d1e6c28094a7b3d5f18290e4c6b1a3f5d790e2c4a6b8d0f1e2"
-allowed_lean_axioms  = ["propext", "Quot.sound", "Classical.choice"]
+$ A = F(K_0), quad B = F(A), quad C = F(B). $
 
-[fixed_point_quorum]
-path_a_stage2_blake3      = "blake3:e9f01b4c8d2a76543210fedcba9876543210fedcba9876543210fedcba987654"
-path_a_stage3_blake3      = "blake3:e9f01b4c8d2a76543210fedcba9876543210fedcba9876543210fedcba987654"
-path_b_lean_compcert_ddc  = "blake3:e9f01b4c8d2a76543210fedcba9876543210fedcba9876543210fedcba987654"
-lila_builder_signatures   = 3
-aegis_tdx_snp_attested    = true
-```
+A fixed point is a component $K$ for which $F(K) = K$. The equality is over the bytes of the WebAssembly component. Wasmtime can precompile a component to a host-specific `.cwasm` file to run it faster. The comparison uses the original `.wasm` files.
 
-=== 10.3 Self-Hosted Hermetic Compiler Driver (`packages/vesper-stage2`)
++ If A matches the seed, the acceptance test rebuilds A with itself and compares the result with A.
++ If A differs from the seed, the test builds B and C and requires B and C to match. A seed can therefore be out of date and still serve as a starting point.
++ The test also builds the CLI with the final compiler and checks that the front end releases its assembly storage. When it has both A and B, it compares their results on the compiler-package probes. The probes record either the emitted bytes or a refusal. Two identical refusals show agreement, even though neither build produced a component.
+
+*An independent path.* In #link("https://dwheeler.com/trusting-trust/")[Wheeler's diverse double-compiling procedure], a trusted, diverse compiler builds the source of the compiler's parent. That result builds the compiler under examination. For a self-parenting compiler the two source trees are the same. Write $R(S)$ for the native compiler built by the independent toolchain. The following table names the artifacts used in the comparison.
+
+#table(
+  columns: (28%, 34%, 38%),
+  align: (left, left, left),
+  table.header([*Starting compiler*], [*First build*], [*Second build*]),
+  [Path A, seed $K_0$], [`stage1_A` is $A = F(K_0)$.], [`stage2_A` is $B = F(A)$.],
+  [Path B, reference $R$], [`stage1_B` is $R(S)$.], [`stage2_B` is $F(R(S))$.],
+)
+
+On *Path A*, generation B is the second build. *Path B* starts with the reference compiler in `tools/ddc-path-b`. Written in Vesper, it reads local Loom manifests and parses the Stage 2 source with its own lexer and parser. It resolves calls, instantiates generic functions and emits unoptimized C11. CompCert compiles the result and its runtime into `stage1_B`. The two first builds even have different formats. `stage1_A` is a WebAssembly component and `stage1_B` is a native executable.
+
+Run both first builds on $S$ with the WebAssembly recipe. Both should make the instruction choices described by the source. Compare `stage2_A` with `stage2_B`. Once the additional self-build `stage3_A` agrees with `stage2_A`, comparing `stage3_A` with `stage2_B` gives the same test.
+
+*Where does independence enter the argument?* Taking `PlaceIr` from the seed would carry any mistake in its parser into both builds. The reference compiler starts from source bytes. Its parser and translation cover the subset used by Stage 2. The argument assumes that translation is faithful. CompCert's correctness theorem for supported C programs begins at the C boundary.
+
+The native Vesper compiler used to build the translator is also a trusted input. If that compiler descends from the seed, both paths can inherit a fault from their common ancestor. In that case a match still tests two implementations of the translation. A claim that rules out a compromised seed also needs an independent reason to trust the translator executable, its runtime, the toolchain and the hosts.
+
+=== 10.3 Controlling the Inputs to the Self-Hosted Driver
 <ch-9-3>
 
-```vesper
-// Illustrative self-hosted single-unit verified driver sketch (capability_ceiling = ["Fail"] in Loom.toml)
-// Illustrative only: rule ID and target index alone cannot justify a rewrite.
-// A production witness must include substitutions, congruence paths, and
-// certificates for any arithmetic or ownership side conditions.
-copy struct RewriteStepWire {
-    rule_id: u16,
-    target_node_idx: u32,
-    subst_arity: u16,
-}
+To reproduce the self-build, run these commands at the repository root with Git LFS, Aspect, and Wasmtime 51.0.1 available.
 
-pub fn compile_unit_verified[P: IsaProfile](
-    in src_bytes: ByteSlice,
-    in ceiling: CapabilityCeiling,
-    inout out_elf: ByteSliceMut,
-) -> Result[UnitArtifactDigests, CompileDiag] eff [Isa[P], Fail[CompileDiag]] {
-    Region::scoped(16_777_216, |cap pass_arena| {
-        let cst = Syntax::parse_lossless_ll2[P](in pass_arena, in src_bytes)?;
-        let typed_hir = HirChecker::infer_and_constrain(in pass_arena, in cst, in ceiling)?;
-        let place_ir = PcgSolver::lower_and_verify_exhaustion(in pass_arena, in typed_hir)?;
-
-        let (opt_ir, witness_steps) = EgglogOpt::saturate_with_witness(in pass_arena, in place_ir);
-        WitnessChecker::verify_equational_chain(in place_ir, in opt_ir, in witness_steps)?;
-
-        let code_len = VerifiedCodegen::emit_elf_deterministic(
-            in pass_arena,
-            in opt_ir,
-            inout out_elf,
-        )?;
-        Ok(UnitArtifactDigests::compute_blake3[P](in place_ir, in out_elf.prefix(code_len)))
-    })
-}
+```sh
+git lfs pull --include=bootstrap/stage2-seed/stage2.wasm
+aspect bootstrap stage2 -- which
+aspect acceptance test-stage2-fixed-point
 ```
 
-=== 10.4 Lean 4 Forward Simulation and DDC Fixed-Point Proofs
+`which` checks the Wasmtime version and prints the executable path. The test runs the seed with `packages/vesper-stage2` as the package, `main` as the entry, and a separate output path for each generation. It sets `VESPER_STAGE2_HEAP_PAGES` to 262144 for the compiler it builds. The heap setting is part of the output. Changing it between generations changes the program being compared.
+
+The driver in `packages/vesper-stage2/src/lib.ves` reads its arguments and environment, loads the package graph, checks the assembled modules, lowers the entry and emits WebAssembly. By default it wraps the core module as a component. Setting `VESPER_STAGE2_CORE` requests the core module alone. Two files can therefore contain the same function bodies and still differ because only one has the component wrapper. Check the output form, source and dependency trees, entry, target, tool versions, and environment before interpreting a mismatch.
+
+The driver's `main` declares `Ffi[StdEnv]` and `Ffi[StdFs]`. The host chooses which directories the guest can open. Bazel stages the declared package inputs inside the directory it makes available to Wasmtime. The local acceptance test makes the repository available. Within the compiler, `@vesper/optimize` declares a `["Fail", "Alloc"]` capability ceiling. That ceiling governs the optimizer. It cannot tell a reviewer which files the driver read. #link(<ch-10-5>)[Section 11.5] describes host confinement.
+
+*Which output is covered?* Bazel uses generation B to build the executable builder, the port builder, and the CLI component. The executable builder produces the native CLI object, which the host toolchain links. The fixed-point test on Path A runs through the WebAssembly seed and its descendants. The reference translator and the audit tools are separate native Vesper packages.
+
+- `aspect manuscript release-builders` compares fresh A and B components with Bazel's and checks the CLI core and both builders against builds made by A and C.
+- `aspect manuscript bootstrap-evidence` compares the uncomposed CLI core byte for byte, composes the receipt checker and foreign-call stub, and compares the Lean extractions from the two CLIs. It also checks the executable WebAssembly for the write-ahead log in #link(<ch-1-4>)[Section 1.4] across generations. Agreement on these files leaves the native linker and the other release artifacts to check separately.
+
+*Running the independent build.* On Linux the native adapter for `stage1_B` applies the path and resource checks from `@vesper/loom-sandbox`. It closes inherited descriptors above standard error and installs a system-call filter before reading the input image. The guest reads an in-memory tree under `/source`, including embedded preludes and WASI source variants. It can write one component at `/out/stage2.wasm`. It cannot open host files, connect to the network or start another process. Exceeding the fuel, memory or time budget fails the build. The translator, CompCert and linker run outside this sandbox.
+
+*Stage 1* in `bootstrap/stage1.lock` is a separate front-end measurement on x86-64 Linux. `@vesper/stage1-runner` uses a Stage 2-built CLI to compare the evaluator and the native and verified backends on syntax-tree digests and a lexer probe. Neither build path starts from this lock.
+
+=== 10.4 From a Rewrite to the Selected Instructions
 <ch-9-4>
 
-The composition schema below assumes both witness soundness and backend simulation. It proves only their composition; it supplies neither premise, nor machine semantics, operational simulation, or a DDC result.
+A rewrite must preserve the possibility of failure. In `lean/RewriteWitness.lean` an expression of integer kind `k` maps an environment to `Option (Value k)`. A successful evaluation returns `some v`. Checked overflow returns `none`. The predicate `Total x` means that `x` produces a value in every environment.
+
+Adding zero on the right leaves the evaluation of the left operand intact. If `x` fails, so does `x + 0`. Replacing `x * 0` by a constant removes the evaluation of `x`. The proof needs the extra premise `hx`.
+
+#block(breakable: false)[
+```lean
+-- lean/RewriteWitness.lean
+theorem r06_mul_zero {k : Kind} (x : Sem k) (hx : Total x) :
+    checked .mul x (zero k) = zero k := by
+  funext env
+  obtain ⟨v, hv⟩ := hx env
+  simp only [checked, zero, const, hv]
+  exact cMulZero v
+```
+]
+
+Take `x` in the theorem to stand for the entire addition in the opening example. The environment assigning 255 to the input refutes `Total x`. If the addition wraps instead, `255 +% 1` is zero and the addition is total for every byte. The wrapping version can discard the sum.
+
+*The backend has a separate obligation.* The ordinary native compiler and the direct backend selected by `vesper build --codegen verified` take different paths. In the direct backend, `@vesper/verified-input` requires a certificate for the lowered program. `@vesper/verified-codegen` tracks the ranges of values in frame slots. A write replaces the facts about its destination. At a branch the facts reaching each successor must justify the operands read there. If ordinary range analysis fails on a program with branches, the generator can retry with facts guarded by the branch conditions. The validator checks the range facts before emission.
+
+A range certificate can justify a program that overflows. Both inputs to the byte addition are in range. What must follow is the overflow exit. In this example the instruction after the addition is a deliberate fault. Reaching it would give the wrong failure.
+
+#block(breakable: false)[
+```lean
+-- lean/CodegenComposition.lean
+def overflowExample : List Lir :=
+  [.const 0 255, .const 1 1, .arith .add .u8 2 0 1, .trap .fault]
+
+/-- The final fault is unreachable because checked addition aborts first. -/
+theorem overflow_example (s : Store) :
+    Admissible overflowExample s ∧ execute overflowExample s = .abort .overflow := by
+  simp [overflowExample, Admissible, DataRow, Typed, lirStep, execute,
+    checkedArith, fits, InRange, Kind.lo, Kind.hi, upd, Res.bind]
+
+theorem compiled_overflow_example (s : Store) (m : Mach) (related : Rel s m) :
+    run (compile overflowExample) m = .abort .overflow := by
+  simpa using (abort_skips_suffix overflowExample [] s m
+    (overflow_example s).1 related .overflow (overflow_example s).2).2
+```
+]
+
+Here `Rel` says that the machine words encode the corresponding slot values. Only reachable rows need admissible operands. Since the addition aborts, the final trap has no effect. This proves a fact about instruction selection. To follow the failure in the emitted code we need to know which branch the machine takes.
+
+*Following the failure branch.* Consider subtraction of one from zero in a 64-bit word. Both processors set every bit of the result to one. The unsigned operation needs a borrow. The signed operation produces $-1$, which fits. The same result bits therefore lead to different decisions.
+
+#table(
+  columns: (22%, 26%, 26%, 26%),
+  align: (left, left, left, left),
+  table.header([*Instruction*], [*Updated flags*], [*Unsigned branch*], [*Signed branch*]),
+  [AArch64 `SUBS`], [`N=1 Z=0 C=0 V=0`], [`B.LO` takes the edge.], [`B.VS` falls through.],
+  [x86-64 `SUB`], [`CF=1 OF=0 ZF=0`], [`JB` takes the edge.], [`JO` falls through.],
+)
+
+AArch64 sets carry when there is *no* borrow. On x86-64 carry records a borrow. In `lean/CodegenFailureEdges.lean`, `sub_flags` proves that these bits are complementary and that the two overflow flags agree. `add_branches` and `sub_branches` relate each decision to the range of the mathematical result. Signed multiplication compares the upper half of the product with the sign extension of the lower half. For $-1$, both are all ones. Unsigned multiplication traps for any nonzero upper half. The proof of `checked_failure` computes the decision from the selected instructions, decodes the branch in the accepted image and checks where it transfers control.
+
+An address needs a different argument. Suppose an allocation occupies words 20 through 24. A view starting two words into it and spanning three words admits offsets 0, 1 and 2. Offset 3 names word 25, outside the allocation even if there is more heap. In `lean/CodegenHeapBounds.lean`, the allocation check and the view check together imply the word-index bound used by the RV64 load and store simulation. #link(<appendix-a>)[Appendix A] states the memory and frame assumptions.
+
+#block(breakable: false)[
+*Checking the emitted bytes.* Given a self-hosted CLI component named `vesper.wasm`, run the following checks.
+
+```sh
+aspect ci test-verified-encodings --compiler ./vesper.wasm
+aspect ci test-verified-images --compiler ./vesper.wasm
+```
+
+The first command compares individual encodings, including large RV64 heap offsets, with the Lean models. The second builds `frame_image.ves` with and without optimization for AArch64, x86-64 and RV64. Lean reads the complete function body from each executable and checks it against 89 rows. It then changes one bit in each nonempty row in turn and requires rejection. On Linux with the corresponding processors or emulators, the task also runs the images and two further programs that exercise arithmetic and region bounds. All three programs must return 42.
+]
+
+#block(breakable: false)[
+*Composition.* Fix an input and choose an `Outcome` that distinguishes all observations of interest, including overflow. For the following theorem, `h_witness_sound` must cover every rewrite the checker accepts, and `h_backend_sim` must cover every successful emission.
 
 ```lean
 -- lean/BootstrapDdc.lean
@@ -3047,150 +3117,111 @@ theorem end_to_end_verified_codegen_simulation
     (evalMach : Mach -> Outcome)
     (verifyWitness : Ir -> Ir -> Bool)
     (emitMach      : Ir -> Option Mach)
-    (h_witness_sound : forall ir1 ir2, verifyWitness ir1 ir2 = true -> evalIr ir2 = evalIr ir1)
+    (h_witness_sound : forall ir1 ir2,
+      verifyWitness ir1 ir2 = true -> evalIr ir2 = evalIr ir1)
     (h_backend_sim   : forall opt m, emitMach opt = some m -> evalMach m = evalIr opt)
     (srcIr optIr : Ir) (machBin : Mach)
     (hw : verifyWitness srcIr optIr = true)
     (hc : emitMach optIr = some machBin) :
     evalMach machBin = evalIr srcIr := by
   rw [h_backend_sim optIr machBin hc, h_witness_sound srcIr optIr hw]
-
 ```
+]
 
-=== 10.5 Rewrite-Witness Validator and DDC Gate (`crates/vesper-codegen-verified`, Intentionally Rust)
+Read the last line from left to right. The backend premise replaces the machine result with the result of the optimized program. The witness premise replaces that result with the original one. An `Outcome` containing only a return word could lose the very distinction we need. For a stateful handler, the observations may also have to include the final state, the order of effects, and the resources left live. The theorem composes the two premises for the chosen observations. Each concrete checker and backend still has to meet its premise.
+
+=== 10.5 Replaying a Witness and Auditing a Build
 <ch-9-5>
 
-While the production verified code generator itself lives in Vesper (`packages/vesper-verified-codegen`), `crates/vesper-codegen-verified` is written in Rust on purpose. Auditing a self-hosted compiler's bootstrap fixed point and rewrite certificates with a tool compiled by that same compiler would collapse the independence DDC requires. Keeping the auditor in Rust, alongside the `*42` differential oracles in `crates/vesper-oracles`, preserves a separate implementation and toolchain across the audit boundary:
+*The optimizer's witness.* For a typed integer expression, `@vesper/optimize` uses `@vesper/egraph` to search for an equivalent expression. The search produces a candidate and an in-memory `Cert`. The checker in `witness.ves` binds the source variables and their types, checks the term table, and compares the input term with the source. A proof row gives the endpoints of an equality. It can apply a rule with a substitution, use reflexivity, reverse or compose earlier equalities, or lift equalities through the same operator. This last step, congruence, preserves the distinction between checked and wrapping arithmetic.
 
-#_compact-listing[
-```rust
-// crates/vesper-codegen-verified/src/{lib,audit}.rs (intentionally diverse Rust DDC auditor)
-#![forbid(unsafe_code)]
-use std::collections::BTreeSet;
+For example, consider a checked byte expression with input `x`. The following two rows suffice to justify replacing `(x + 0) * 0` by zero.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TeeEvidence {
-    None,
-    /// First 32 bytes of verified TDX / SEV-SNP report data must bind the fixed-point digest.
-    VerifiedReportData([u8; 64]),
+#table(
+  columns: (13%, 32%, 55%),
+  align: (left, left, left),
+  table.header([*Row*], [*Equality*], [*Justification*]),
+  [1], [`x + 0 = x`], [Rule 1 removes the right zero. The result is an input variable, which is total.],
+  [2], [`(x + 0) * 0 = 0`], [Rule 6 binds its discarded operand to `x + 0`. Row 1 equates this operand with a total leaf and supplies the guard.],
+)
+
+The conclusion must connect the certificate's input to its output. The checker then compares that output with the actual candidate. If we change the source to `(x + 1) * 0`, the original input term fails to match. Changing the term as well leaves row 1 without a valid rule. In Lean, `Dag.guarded_example` constructs both rows. `Dag.replay_sound` proves that each row preserves evaluation if it refers only to earlier checked rows and satisfies its rule. `Dag.overflow_cannot_replay` uses the input 255 to rule out *any* such proof of the unsafe replacement.
+
+The optimizer shares a work and storage budget between search and replay. A failed check or exhausted budget leaves the candidate replacement uninstalled.
+
+*From a site to bytes.* Before installing an arithmetic rewrite, the optimizer encodes its step, decodes it, and checks the decoded proof against both expressions. A successful installation adds the same bytes to the module's chain. A version 2 chain begins with the four bytes `VRWC`, a version byte and a little-endian `u16` step count. Each step has a tag and a source site. The checker accepts 1 through 4,096 steps in at most 1 MiB. An unknown tag, a truncated record or trailing bytes cause rejection.
+
+An integer step stores terms and equalities in two tables. Entries refer back to earlier entries so several proofs can share a subexpression. Suppose a step changes the left child of a multiplication. A congruence row cites the proof for the left child and a reflexive proof for the unchanged right child. The checker reconstructs both parents with the same operator, width and overflow behavior. Changing checked multiplication to wrapping multiplication at that point fails replay.
+
+The Vesper library `@vesper/rewrite-cert` defines `RewriteStepWire`. Alongside integer equalities it encodes and replays four kinds of side condition. For each, `lean/RewriteWitness.lean` states the assumptions that connect the record to the operation.
+
+- *Destination passing* (`@fip`). A trace records when a block opens, the sort of each hole, and the depth at which a value is available (#link(<ch-4-4>)[Section 4.4]). Filling a constructor consumes its hole and opens fresh holes for its fields. A successful block must fill them exactly once. An inner value cannot escape by filling an older hole. A failing block can explicitly abandon holes.
+- *Region allocation* (`Region @ <= B`). Each request charges the space needed to reach the next aligned address as well as the requested bytes. At address 5, a four-byte request aligned to four uses seven bytes of the grade. The final charge bounds every prefix because the cursor never moves backwards.
+- *Handlers.* Tail fusion requires one linear resumption in tail position. The two evaluations return the same result and final state. A step that discards frames instead needs a count of zero live linear resources in those frames.
+- *SIMD.* A wrapping pointwise operation can fill a 128-bit vector when enough elements remain. The operation and both source indices for each lane must agree with the scalar loop. Four `u32` lanes fit. Three remaining elements require separate treatment.
+
+The function `allocate_once` in `tests/fixtures/lean_extract/arena/` starts at 8 and requests four bytes. Its return clause computes `100 * address + cursor`. With a limit of 12 the result is 812. The optimizer reads the installed address and cursor back from the tree and records two steps at the same site, a tail resumption with one word of state and a region charge of four bytes. Lower the limit to 11. The request takes the exhaustion branch, the cursor stays at 8 and the function returns 808. The original certificate still passes in isolation. Only a check against the changed source can detect the mismatch.
+
+*Replaying a compiler output.* Save this program as `checked.ves`.
+
+#block(breakable: false)[
+```vesper
+fn simplify(x: i64) -> i64 eff [Fail[ArithOverflow]] {
+    x + 0
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RewriteEvidence {
-    None,
-    Certificates(Vec<u8>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuditReport {
-    pub fixed_point: blake3::Hash,
-    pub verified_keys: BTreeSet<String>,
-    pub verified_operators: BTreeSet<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BootstrapVerifyError {
-    LockNotAtFixedPoint,
-    SourceMerkleMismatch { locked: blake3::Hash, actual: blake3::Hash },
-    LeanSpecMismatch { locked: blake3::Hash, actual: blake3::Hash },
-    DisallowedLeanAxiom { axiom: String },
-    TamperedDigest { field: &'static str, locked: blake3::Hash, actual: blake3::Hash },
-    StageFixedPointDivergence { stage2: blake3::Hash, stage3: blake3::Hash },
-    DdcCrossCompilerMismatch { stage3_path_a: blake3::Hash, stage3_path_b_ddc: blake3::Hash },
-    InsufficientLilaBuilderQuorum { actual: usize, min_required: usize },
-    BuilderSignatureRejected { codes: Vec<String> },
-    MissingTeeAttestation,
-    TeeReportDataMismatch,
-    RewriteCheckerNotWired,
-}
-
-/// Placeholder hook: equational rewrite certificates are checked in `@vesper/optimize` / Lean,
-/// so supplying unverified certificate bytes to this standalone crate fails closed.
-pub fn verify_rewrite_certificate_chain(_certificates: &[u8]) -> Result<(), BootstrapVerifyError> {
-    Err(BootstrapVerifyError::RewriteCheckerNotWired)
-}
-
-/// Checks source Merkle root, Lean spec & axiom allowlist, Stage 2 == Stage 3 fixed point,
-/// Path A == Path B DDC equality, locked digests, deduplicated operator quorum, and TEE binding.
-pub fn audit_ddc_bootstrap_quorum(
-    lock: &BootstrapLock,
-    evidence: &BootstrapEvidence<'_>,
-) -> Result<AuditReport, BootstrapVerifyError> {
-    lock.validate()?;
-    let source_root = crate::source_merkle(evidence.source_files)?;
-    if source_root != lock.bootstrap.source_merkle {
-        return Err(BootstrapVerifyError::SourceMerkleMismatch {
-            locked: lock.bootstrap.source_merkle,
-            actual: source_root,
-        });
+pub fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+        simplify(7)
+    } with {
+        return x => x,
+        raise(_e, _) => 1,
     }
-    let spec = blake3::hash(evidence.lean_spec);
-    if spec != lock.bootstrap.lean_spec {
-        return Err(BootstrapVerifyError::LeanSpecMismatch {
-            locked: lock.bootstrap.lean_spec,
-            actual: spec,
-        });
-    }
-    if let Some(axiom) = evidence
-        .lean_axioms_used
-        .iter()
-        .find(|a| !lock.bootstrap.allowed_lean_axioms.iter().any(|b| b == *a))
-    {
-        return Err(BootstrapVerifyError::DisallowedLeanAxiom { axiom: (*axiom).to_owned() });
-    }
-    let stage2 = blake3::hash(evidence.stage2);
-    let stage3 = blake3::hash(evidence.stage3);
-    if stage2 != stage3 {
-        return Err(BootstrapVerifyError::StageFixedPointDivergence { stage2, stage3 });
-    }
-    let path_b = blake3::hash(evidence.path_b_ddc);
-    if stage3 != path_b {
-        return Err(BootstrapVerifyError::DdcCrossCompilerMismatch {
-            stage3_path_a: stage3,
-            stage3_path_b_ddc: path_b,
-        });
-    }
-    if stage3 != lock.fixed_point_quorum.path_a_stage3 {
-        return Err(BootstrapVerifyError::TamperedDigest {
-            field: "path_a_stage3_blake3",
-            locked: lock.fixed_point_quorum.path_a_stage3,
-            actual: stage3,
-        });
-    }
-    let verified = verify_attestations(
-        evidence.builders.bundle,
-        evidence.builders.policy,
-        &expected_build_identity(lock, source_root, stage2, evidence.stage3, &evidence.builders)?,
-        evidence.builders.now,
-    )
-    .map_err(|codes| BootstrapVerifyError::BuilderSignatureRejected { codes })?;
-    // Distinct operators (`BTreeSet`), matching `distinctOperators` in `lean/BootstrapDdc.lean`:
-    if verified.operators.len() < lock.fixed_point_quorum.lila_builder_signatures {
-        return Err(BootstrapVerifyError::InsufficientLilaBuilderQuorum {
-            actual: verified.operators.len(),
-            min_required: lock.fixed_point_quorum.lila_builder_signatures,
-        });
-    }
-    if lock.fixed_point_quorum.aegis_tdx_snp_attested {
-        match evidence.tee {
-            TeeEvidence::None => return Err(BootstrapVerifyError::MissingTeeAttestation),
-            TeeEvidence::VerifiedReportData(report) if report[..32] != *stage3.as_bytes() => {
-                return Err(BootstrapVerifyError::TeeReportDataMismatch);
-            }
-            TeeEvidence::VerifiedReportData(_) => {}
-        }
-    }
-    if let RewriteEvidence::Certificates(bytes) = &evidence.rewrite {
-        verify_rewrite_certificate_chain(bytes)?;
-    }
-    Ok(AuditReport {
-        fixed_point: stage3,
-        verified_keys: verified.keys,
-        verified_operators: verified.operators,
-    })
 }
 ```
 ]
+
+From the repository root, use the native self-hosted CLI to build the program and a separate Vesper reader. The program returns 7. The reader prints the site, the term indices and the rule that justifies the replacement.
+
+```sh
+VESPER_WASM_REWRITE_CERT=1 vesper build --target wasm32-wasip2 checked.ves -o checked.wasm
+wasmtime run --invoke 'main()' checked.wasm
+vesper build tools/ddc-path-b/replay -o replay
+./replay checked.wasm.vrwc
+```
+
+For `checked.ves` the line `2 = 0 rule 1 0` says that term 2 equals term 0 by rule 1 with term 0 substituted for its variable. Here, 0 is the index of `x`. The literal zero has its own entry, term 1.
+
+A single-source Wasm build can record arithmetic rewrites and the closed allocator specialization. The driver refuses a package build or an empty chain when evidence is requested. The library can also construct and check destination and SIMD steps directly. Its `verify_certificates` entry accepts both the version 1 prefix format and version 2. The audit uses `verify_rewrite_certificate_chain`, which requires version 2. A standalone reader can check the facts in a record. It needs the original program to check a claim such as linearity at a particular site. The Lean proofs start from decoded steps and assume faithful decoding.
+
+*The bootstrap audit.* Anyone can write the same digest in three fields of a lock. To check a lock against the build, `@vesper/ddc-audit` first measures the inputs and the compiler artifacts. Its `audit_ddc_bootstrap_quorum` then checks the binding for each program and platform.
+
++ *Source and specification.* The reader requires a strictly ordered list of paths under `/source`. It hashes each relative path and its contents with their lengths, then hashes the count and the ordered leaf digests. To detect an omitted file, the test reader uses `@vesper-std/toml` to follow the Stage 2 dependencies from the checkout. It requires the image to contain exactly those files and compares their bytes. The auditor hashes the Lean interfaces for `BootstrapDdc` and `RewriteWitness` and checks the theorem names and axiom lists in their reports. Only `propext` and `Quot.sound` are permitted. A report records the result of a proof check. Section 9.4 describes how to replay the proof.
++ *Compiler artifacts.* The auditor computes BLAKE3 digests and compares the bytes of `stage2_A` with `stage3_A`, then `stage3_A` with `stage2_B`. It reconstructs the canonical lock from the measurements and checks it byte for byte. Provenance still matters. Copying one file to three paths would pass the comparisons.
++ *Builder signatures.* A Lila statement binds the package, version, source tree, derivation, target, builder, sandbox contract and output. The verifier checks signatures, key validity and statement times. It requires at least three distinct operators and honors any higher minimum in the registry. If one operator holds two of three keys, only two operators have vouched for the build.
++ *Report data.* The first 32 bytes contain the fixed-point digest. The second 32 commit to the lock, build recipe, native compiler, proof inputs, platform and exact certificate. This commitment also identifies the signed derivation. Changing the platform or even one step changes the expected statement.
+
+*Hardware verification.* `audit_ddc_release` in `@vesper/ddc-release` asks Aegis to authenticate an Intel TDX quote or an AMD SEV-SNP report and its collateral. It checks the platform's security version, rejects debug mode and compares the measurements with the relying party's pins. Only then does it check the report data and builder quorum. The relying party supplies the release lock, pins, registry and time independently. A test build uses a different derivation, so its signatures cannot authorize a release.
+
+*Running the audit with test evidence.* On Linux, install the tools listed in `tools/ddc-path-b/README.md` and choose a fresh output directory. Run these commands from the repository root.
+
+```sh
+aspect bootstrap test-ddc --work target/ddc-test
+cmp target/ddc-test/stage3_A.wasm target/ddc-test/stage2_B.wasm
+aspect bootstrap replay-ddc --work target/ddc-test
+```
+
+The task compares the three compiler components and uses each path to compile the transaction example from Section 1.4. The CLI built by `stage3_A` compiles the examples. The audit binds four of their certificates to the build. Two come from `checked.ves` and the allocator. The other two illustrate the difference between a name and a literal. In `chain.ves`, the optimizer treats `SCALE` as an input. It can simplify `(x + 0) * SCALE` to `x * SCALE`. In `literal.ves`, the test substitutes the value zero for `SCALE` before compilation. Rule 6 applies. Both programs still have to report overflow for `(x + 1) * 0` at 255.
+
+*Checking every input.* The separate test `all-bytes.ves` evaluates `(x + 0) * SCALE` and `(x + 1) * SCALE` for every byte. The task runs it with and without optimization, then repeats both runs with the literal zero in place of `SCALE`. For 0 through 254 both products return zero. At 255 the first returns zero and the second must raise. The test returns the number of inputs that pass. Read the full return word, 256. A process exit status would give zero for both a complete success and a failure on the first input.
+
+*Reading an audit result.* In `test-evidence.json` compare the three compiler digests. The self-build requests no AST rewrites. Look for eight bindings, one for each of the four examples on each of the two platforms. Each binding needs three distinct operators. The task uses public test keys and simulated report data. `replay-ddc` builds a fresh reader from the checkout and checks the saved evidence without running the supplied executables or signing new statements.
+
+If the two Path A digests differ, the auditor reports `StageFixedPointDivergence`. If they agree but Path B differs, it reports `DdcCrossCompilerMismatch`. Additional signatures cannot resolve either disagreement.
+
+In `lean/BootstrapDdc.lean`, `gate_accepts_only_fixed_point` establishes equality of the recorded and computed digests and a quorum of distinct operators in the model. `gate_accepts_identical_artifacts` needs an explicit injectivity assumption to infer artifact equality from digest equality. `two_build_bytes` takes the two byte equalities directly. That is the form of evidence available when the three files are in hand.
+
+The theorem `two_build_ddc` separates the two executions on Path B. It lets the reference compiler's output have a different type from the final artifact. Given the stated provenance of the builds, faithful reference compilation on this source, and the digest assumption, the accepted compiler and its self-build both equal the specified compiler. A bug in the specified translation survives this comparison. Return to the opening example. Every build might produce a program that always returns zero. The input 255 tells us that the program must raise an overflow, and the witness checker tells us exactly which premise the change lacks.
 
 == 11. Vesper Loom: Hermetic Package Governance and Supply-Chain Confinement
 <ch-10>
@@ -12143,7 +12174,9 @@ The first three developments compute aggregate kinds by joining effective field 
 
 `lean/CodegenValidation.lean` provides an executable conservative range validator for finite data-row streams. It propagates kinds through constants, arithmetic, comparisons, and copies between frame areas, replacing stale destination facts on every write. Its `validation_sound` theorem establishes the straight-line simulation's semantic operand obligations for every initial store satisfying the supplied facts without executing a concrete store. `validated_closed_program` removes input-range assumptions for accepted programs starting with no facts. Checked examples cover overflow, aliased destinations, frame copies, stale-fact rejection, and unrepresentable Boolean operands. Successful remainder results retain a proved range, including the signed minimum divided by minus one; control rows and calls are rejected by this straight-line validator. The production backend uses the separate flow validator described below.
 
-`lean/CodegenFlowValidation.lean` checks range and guarded certificates across branches and back edges. Its framed checker validates call entry and return summaries, including non-returning calls. `CodegenFailScope.ScopedVariants.checked_scoped_guarded_entry_prefixes` proves finite-prefix simulation from a certified entry through caught failures. `CodegenCallEncoding` checks selected call, jump, and zero-branch encodings for AArch64, RV64, and x86-64 under their displacement bounds, and its row-order layout relates both successors of a zero branch to physical offsets. The self-hosted code generator retries failed range checks with guarded analysis for branched programs, including the mixed enum and implicit `Fail` fixtures. Signed and unsigned reads of heap words and selected failure payloads establish full-width range facts while preserving the selected machine word. Verified builds require a certificate by default. The RV64 heap-row simulation assumes that the word index lies in the allocated heap; heap-bound verification and full compiler correspondence remain open.
+`lean/CodegenFlowValidation.lean` checks range and guarded certificates across branches and back edges. Its framed checker validates call entry and return summaries, including non-returning calls. `CodegenFailScope.ScopedVariants.checked_scoped_guarded_entry_prefixes` proves finite-prefix simulation from a certified entry through caught failures. `CodegenCallEncoding` checks selected call, jump, and zero-branch encodings for AArch64, RV64, and x86-64 under their displacement bounds, and its row-order layout relates both successors of a zero branch to physical offsets. The self-hosted code generator retries failed range checks with guarded analysis for branched programs, including the mixed enum and implicit `Fail` fixtures. Signed and unsigned reads of heap words and selected failure payloads establish full-width range facts while preserving the selected machine word. Verified builds require a certificate by default.
+
+For RV64, `lean/CodegenHeapBounds.lean` derives the heap-row premise from a checked allocation and a view of that allocation. The allocator reserves seven global words. The remaining capacity bounds the sum of its cursor and the requested word count. The view check relates the pointer in the source slot to the allocation start plus a skip, bounds the view by the allocation and checks the offset against the view. Under frame correspondence, the effective word is in the heap and its address is aligned, does not wrap and lies outside the frame. The caller must establish that this allocation is live and that the view describes the actual access.
 
 For finite balanced calls, `FrameBytes.checked_scoped_frame_bytes` in `lean/CodegenCallEncoding.lean` checks the AArch64 and x86-64 stack effects of encoded calls, frame entry, selected stores, and returns, while the separate call-entry proof covers non-returning summaries. These results assume the compacted row layout without extra abort stubs, reachable targets, frames smaller than $2^24$ bytes, and an accessible stack with nonwrapping addresses separate from the heap. This stack model takes ordinary control edges and result values from the source execution. In `lean/CodegenFrameImage.lean`, `FrameImage.checked_scoped_image` derives the same stack effects from checked function-body bytes. For RV64, `Rv64CompactedBodyTrace.simulates_image` executes balanced traces with nested calls and caught failures from checked function-body bytes under the frame and memory correspondence, the reload invariant, and the trace’s bounds and scratch-state premises.
 
@@ -12151,7 +12184,7 @@ For each target, fixing the checker inputs determines at most one accepted byte 
 
 In `lean/CodegenImageExit.lean`, the image checks imply that linked calls are in range. For RV64, the image must have an aligned base and fit without address wraparound. A relational postcondition lets the callee’s result and return site depend on its initial scratch state, while still requiring a source trace for each such state. Nested calls can reach an uncaught data failure: on AArch64 and x86-64, the proof follows stack changes and explicit trap branches, and uncaught exits stop at supplied external addresses before the stub or operating system runs.
 
-For a failing data row, `lean/CodegenFailureEdges.lean` locates the first failing operation after reload elimination and shows that its prefix preserves memory. On AArch64 and x86-64 it decodes the actual branch and computes the handler or external exit address from the abstract operation inputs, leaving the preceding native arithmetic and flag updates outside the proof.
+For a failing data row, `lean/CodegenFailureEdges.lean` locates the first failing operation after reload elimination and shows that the prefix leading to it preserves memory. The model computes AArch64 NZCV and the relevant x86-64 overflow, carry and zero flags from the selected instruction prefix. It checks the taken condition and decodes the branch in the accepted image to recover the handler or external exit address. Register tests read the indicated words directly. These results start from related input registers and cover the emitted instruction patterns in the model.
 
 The matrix below describes local properties of the listed models, not proofs of the corresponding full implementation. In particular, capsule admission assumes the supplied graph evidence, slice coverage does not imply initialized memory, and ghost list filtering is not operational erasure equivalence (Section A.4 identifies the separate operational model). Refinement snapshots connect directly to the effect-place encoding: `RefinementPlaces.heap_post_is_lens_post` identifies the heap assignment predicate with the lens contract, and `heap_patch_preserves_refinements` proves it for patching through any resolved heap-field lens. The additional `lean/TypedPlaceRefinements.lean` bridge uses the values, field writes, frames, and resolved borrow slots of `MetatheoryPlaces`. Its `stack_snapshot_and_borrow_soundness` combines an exact snapshot postcondition with the borrow invariant and per-identity resource balance; initialized roots and same-typed replacement values justify its lens laws. Exchanging a linear payload must return or consume the old owner, because a logical snapshot alone does not make overwriting it safe. The proof rejects assignment over a live linear root and shows why an uninitialized path cannot use the same lens laws. For simultaneous updates, `RefinementPlaces.together_lawful` requires independent getters and commuting setters, which two aliased names do not satisfy. `TypedPlaceRefinements.swap_refinement_and_ownership` snapshots both fields together and preserves identity counts and freshness. `frame_swap_matches_lens` and `own_swap_operational_step` identify that update with the mutable-place machine's swap step, including a worked exchange of two linear handles. Allocation and a source dependent-type checker remain open.
 
@@ -14276,8 +14309,45 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The effect checker's extracted call test passes exactly when the callee carries every capability of the caller, so accepted calls keep the first function's capabilities down a call chain of any length. It does not cover the effect-graph model or how the checker reads a row.],
   [#_evidence("ReleaseContract", "passing_mode_by_value_or_pointer", "emitted_abi_chain_tables")],
   [Compatible upgrades keep by-value and by-pointer passing modes, and required symbol-table lookups carry across two consecutive upgrades.],
-  [#_evidence("BootstrapDdc", "end_to_end_verified_codegen_simulation", "ddc_eliminates_seed_trojan_on_compiler", "gate_accepts_only_fixed_point", "gate_eliminates_seed_trojan")],
-  [In the bootstrap and DDC model, an accepted quorum gate implies a Stage 2 and Stage 3 fixed point and, under reference-compiler agreement, rules out seed divergence. Verified witnesses compose with backend simulation.],
+)
+
+*Evidence for #link(<ch-9>)[Chapter 10].* The left column gives the file under `lean/`, the namespace and the theorem names. For example, after importing `RewriteWitness`, use `#check Vesper.RewriteWitness.Dag.replay_sound` to inspect the hypotheses of the replay theorem.
+
+#let _build-evidence(module, ns, ..names) = [
+  #text(weight: "bold", size: 8pt, module + ".lean")
+  #linebreak()
+  #text(style: "italic", size: 8pt, "Vesper." + ns)
+  #linebreak()
+  #_matrix-citations("", module, "Vesper." + ns, chapter: 10, ..names.pos())
+]
+
+#table(
+  columns: (46%, 54%),
+  align: (left, left),
+  inset: (x: 7pt, y: 5pt),
+  table.header([*Chapter 10 theorems*], [*Guarantees and assumptions*]),
+  [#_build-evidence("BootstrapDdc", "BootstrapDdc", "gate_accepts_only_fixed_point", "gate_accepts_identical_artifacts", "attested_obligations", "two_build_bytes", "two_build_ddc")],
+  [Agreement of the digests, a quorum of distinct operators and the modeled evidence checks. Compiler correspondence assumes provenance and a faithful independent build. Direct comparison supplies the equality that the digest proof derives from injectivity.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness", "congr_checked", "congr_wrapping", "guarded_mul_zero_at", "r06_mul_zero")],
+  [Equalities lift through the same typed operator. Removing the discarded operand of a checked multiplication requires a proof that the operand always returns.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Dag", "replay_sound", "conclusion_sound", "guarded_example", "overflow_cannot_replay")],
+  [Each decoded row preserves evaluation under every substitution permitted by the rule. A proof can justify the product with a total operand. It cannot erase the overflowing addition.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Destination", "write_once", "no_age_escape", "filled_on_return", "closed_on_exit")],
+  [The hole trace respects single filling and the depth of values. Each hole in a returning block is filled. A failed block may also close a hole by abandoning it.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Region", "bump_elision", "accepted_bumps", "word_gap_exact", "word_gap_aligned", "wire_bumps", "installed_byte_bump")],
+  [For power-of-two alignments the word mask computes the least padding. The grade covers padding and data at every step, and the address fits a word.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Handler", "tail_fusion", "abort_preserves_live")],
+  [Tail fusion preserves the answer and threaded state. Discarding frames with no live linear values preserves the total live count.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Simd", "map_refines_scalar")],
+  [A full vector of matching lanes reads in bounds and returns the scalar results in order.],
+  [#_build-evidence("CodegenFailureEdges", "CodegenCallEncoding.FailureEdges", "add_flags", "sub_flags", "add_branches", "sub_branches", "mul_branches", "unsigned_mul_branches", "neg_branches", "division_branches", "narrow_branches", "zero_branches")],
+  [The instruction prefixes compute the branch conditions on related input words. The arithmetic tests characterize both the overflow and the in-range cases.],
+  [#_build-evidence("CodegenFailureEdges", "CodegenCallEncoding.FailureEdges", "high_signed_word", "checked_failure", "checked_caught_edge", "checked_uncaught_edge")],
+  [Starting from the related input words, the modeled instruction prefix sets the flags for a failing row and the decoded branch reaches the linked target.],
+  [#_build-evidence("CodegenHeapBounds", "VerifiedCodegen.Rv64.Sem.HeapBounds", "heap_alloc", "physical_word", "allocation_success", "allocated_row_sim", "checked_compacted_prefix")],
+  [The allocation checks and pointer origins establish heap bounds through a compacted RV64 trace. A valid frame supplies the aligned, disjoint physical layout.],
+  [#_build-evidence("BootstrapDdc", "BootstrapDdc", "end_to_end_verified_codegen_simulation", "ddc_eliminates_seed_trojan_on_compiler", "gate_eliminates_seed_trojan")],
+  [The abstract simulations compose when their observations agree. The bootstrap results assume a faithful reference computation.],
 )
 
 === A.2 Core Substructural Calculus and PCG Disjointness (`lean/MetatheoryAppendix.lean`)

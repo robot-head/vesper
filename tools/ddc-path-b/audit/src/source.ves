@@ -1,0 +1,220 @@
+// Independently parse the exact source bytes mounted for the reference run.
+// Hash relative paths, without the guest-only /source/ prefix. The shell
+// of the audit (or the caller of this library) compares each member with
+// its Path A input. Neither a host directory nor its order is trusted here.
+use @vesper-std/sugar::guard;
+use @vesper-std/bytes::push_u64_le;
+use @vesper-std/bytes::ascii::SLASH;
+use @vesper-std/bytes::views::{ends_with, starts_with};
+use @vesper-std/hash::blake3::{Digest, blake3_new, digest_bytes};
+use @vesper/ddc-guest::{MAX_FILES, MAX_IMAGE_BYTES, MAX_PATH, SOURCE_IMAGE};
+use @vesper/loom-sandbox::{PATH_OK, policy_validate_guest_path};
+
+const MOUNT: Str = "/source/";
+const COMPILER: Str = "packages/vesper-stage2/src/lib.ves";
+const MANIFEST: Str = "packages/vesper-stage2/Loom.toml";
+const LEAF_DOMAIN: Str = "vesper.bootstrap.source-leaf.v1\0";
+const ROOT_DOMAIN: Str = "vesper.bootstrap.source-root.v1\0";
+const WORD_BYTES: u64 = 8;
+
+pub copy struct File {
+    pub start: u64,
+    pub end: u64,
+    pub body: u64,
+    pub limit: u64,
+}
+
+pub struct Sources {
+    pub members: ChunkSeq[File],
+    pub root: Digest,
+}
+
+fn number(in image: Slice[u8], inout at: u64) -> Option[u64] {
+    let n = image.try_read_u64_le(at)?;
+    at = at +% WORD_BYTES;
+    Option::Some(n)
+}
+
+fn part(in image: Slice[u8], inout at: u64, max: u64) -> Option[u64] {
+    let size = number(in image, inout at)?;
+    if size > max || size > image.len() -% at {
+        return Option::None;
+    }
+    let start = at;
+    at = at +% size;
+    Option::Some(start)
+}
+
+fn permitted(in relative: Slice[u8]) -> bool {
+    ends_with(in relative, in ".ves".as_bytes())
+        || ends_with(in relative, in ".vsys".as_bytes())
+        || ends_with(in relative, in "/Loom.toml".as_bytes())
+}
+
+// With bytewise ordering every proper prefix, if present as a file,
+// already occurs in members. A sibling can sort between the two paths.
+fn is_file(in image: Slice[u8], in members: Slice[File], in prefix: Slice[u8]) -> bool {
+    let mut left: u64 = 0;
+    let mut right = members.len();
+    while left < right {
+        let index = left +% ((right -% left) >> 1);
+        guard let Option::Some(f) = members.try_get(index) else {
+            return true;
+        };
+        let order = image[f.start..f.end].cmp(in prefix);
+        if order == 0 {
+            return true;
+        }
+        if order < 0 {
+            left = index +% 1;
+        } else {
+            right = index;
+        }
+    }
+    false
+}
+
+pub fn source_leaf(in path: Slice[u8], in body: Slice[u8]) -> Digest {
+    let mut leaf = blake3_new();
+    let mut lengths = ChunkSeq::new[u8]();
+    push_u64_le(inout lengths, path.len());
+    push_u64_le(inout lengths, body.len());
+    leaf.update(in LEAF_DOMAIN.as_bytes());
+    leaf.update(in lengths[0..WORD_BYTES]);
+    leaf.update(in path);
+    leaf.update(in lengths[(WORD_BYTES)..lengths.len()]);
+    leaf.update(in body);
+    leaf.finalize()
+}
+
+pub fn source_merkle(in image: Slice[u8]) -> Option[Sources] {
+    if image.len() > MAX_IMAGE_BYTES || !starts_with(in image, in SOURCE_IMAGE.as_bytes()) {
+        return Option::None;
+    }
+    let mut at = SOURCE_IMAGE.len();
+    let count = number(in image, inout at)?;
+    if count == 0 || count > MAX_FILES {
+        return Option::None;
+    }
+    let mut tree = blake3_new();
+    let mut leaves = ChunkSeq::new[u8]();
+    push_u64_le(inout leaves, count);
+    let mut members = ChunkSeq::new[File]();
+    let mut compiler = false;
+    let mut manifest = false;
+    for i in 0..count {
+        let path = part(in image, inout at, MAX_PATH)?;
+        let end = at;
+        let full = String::from_utf8(in image[path..end])?;
+        if policy_validate_guest_path(in full.as_str()) != PATH_OK
+            || !starts_with(in full.as_bytes(), in MOUNT.as_bytes())
+        {
+            return Option::None;
+        }
+        let start = path +% MOUNT.len();
+        if start >= end || !permitted(in image[start..end]) {
+            return Option::None;
+        }
+        if i > 0 {
+            let prev = members.try_get(i -% 1)?;
+            if image[prev.start..prev.end].cmp(in image[start..end]) >= 0 {
+                return Option::None;
+            }
+        }
+        for j in start..end {
+            if image.try_get(j)? == SLASH
+                && is_file(in image, in members.as_slice(), in image[start..j])
+            {
+                return Option::None;
+            }
+        }
+        let body = part(in image, inout at, MAX_IMAGE_BYTES)?;
+        if image[start..end].eq(in COMPILER.as_bytes()) {
+            compiler = at > body;
+        }
+        if image[start..end].eq(in MANIFEST.as_bytes()) {
+            manifest = at > body;
+        }
+        let hash = source_leaf(in image[start..end], in image[body..at]);
+        digest_bytes(hash, inout leaves);
+        members.push(File { start, end, body, limit: at });
+    }
+    if at != image.len() || !manifest || !compiler {
+        return Option::None;
+    }
+    tree.update(in ROOT_DOMAIN.as_bytes());
+    tree.update(in leaves.as_slice());
+    Option::Some(Sources { members, root: tree.finalize() })
+}
+
+test {
+    fn refused(in bytes: Slice[u8]) -> bool {
+        match source_merkle(in bytes) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn header(count: u64) -> ChunkSeq[u8] {
+        let mut data = ChunkSeq::new[u8]();
+        data.extend(in SOURCE_IMAGE.as_bytes());
+        push_u64_le(inout data, count);
+        data
+    }
+
+    fn append(inout data: ChunkSeq[u8], in path: Str, in value: Str) {
+        push_u64_le(inout data, MOUNT.len() +% path.len());
+        data.extend(in MOUNT.as_bytes());
+        data.extend(in path.as_bytes());
+        push_u64_le(inout data, value.len());
+        data.extend(in value.as_bytes());
+    }
+
+    fn pair(in path: Str, in value: Str) -> ChunkSeq[u8] {
+        let mut data = header(2);
+        append(inout data, in MANIFEST, in "manifest");
+        append(inout data, in path, in value);
+        data
+    }
+
+    fn test_source_members_and_lengths_are_bound() -> bool {
+        let mut data = pair(in COMPILER, in "source");
+        guard let Option::Some(one) = source_merkle(in data.as_slice()) else {
+            return false;
+        };
+        let changed = pair(in COMPILER, in "Source");
+        guard let Option::Some(other) = source_merkle(in changed.as_slice()) else {
+            return false;
+        };
+        let end = data.len();
+        data.push(0);
+        one.members.len() == 2
+            && one.root != other.root
+            && refused(in data[0..(end -% 1)])
+            && refused(in data.as_slice())
+    }
+
+    fn test_empty_or_noncanonical_members_are_refused() -> bool {
+        let duplicate = pair(in MANIFEST, in "again");
+        let missing = pair(in COMPILER, in "");
+        let mut conflict = header(4);
+        append(inout conflict, in MANIFEST, in "manifest");
+        append(inout conflict, in "packages/vesper-stage2/Loom.toml.ves", in "sibling");
+        append(inout conflict, in "packages/vesper-stage2/Loom.toml/x.ves", in "child");
+        append(inout conflict, in COMPILER, in "source");
+        refused(in duplicate.as_slice())
+            && refused(in missing.as_slice())
+            && refused(in conflict.as_slice())
+    }
+
+    fn test_no_traversal_or_unsorted_entries() -> bool {
+        let mut traversal = header(3);
+        append(inout traversal, in "packages/../outside.ves", in "x");
+        append(inout traversal, in MANIFEST, in "manifest");
+        append(inout traversal, in COMPILER, in "source");
+        let mut reverse = header(2);
+        append(inout reverse, in COMPILER, in "source");
+        append(inout reverse, in MANIFEST, in "manifest");
+        refused(in traversal.as_slice()) && refused(in reverse.as_slice())
+    }
+}

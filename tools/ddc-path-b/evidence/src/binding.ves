@@ -1,0 +1,261 @@
+// One compiler example and one platform per signed identity. Certificate
+// sites are module-local and cannot be concatenated across source files.
+use @vesper-std/sugar::guard;
+use @vesper-std/fs::IoError;
+use @vesper-std/hash::blake3::blake3;
+use @vesper/crypto::CryptoError;
+use @vesper/ddc-audit::{
+    AuditError,
+    Comparison,
+    MIN_DDC_OPERATORS,
+    Platform,
+    Profile,
+    REPORT_BYTES,
+    audit_ddc_bootstrap_quorum,
+    canonical_lock,
+    ddc_binding,
+    platform_name,
+    reason_text,
+};
+use @vesper/loom-admission::trust_json::{MAX_JSON_BYTES, parse_bundle};
+use @vesper/loom-trust::{Bundle, Policy};
+use @vesper/rewrite-cert::{MAX_CERT_BYTES, rewrite_reader};
+use @vesper/tool-kit::report_error;
+use @vesper/tool-kit::json_out::{JsonOut, begin_object, end_object, item};
+use self::files::{CHAIN, load, persist, suffix};
+use self::fixture::{CLOCK, EXPIRES, bundle_bytes, hex, registry, sign_test};
+use self::recipe::{count_field, digest_field, text_field};
+
+fn stem(platform: Platform, in name: Str) -> String {
+    let prefix = match platform {
+        Platform::Tdx => "test-tdx-",
+        Platform::SevSnp => "test-sev-snp-"
+    };
+    suffix(in prefix, in name)
+}
+
+fn negative_cases(
+    in c: Comparison,
+    in lock: Slice[u8],
+    in cert: Slice[u8],
+    platform: Platform,
+    in data: Slice[u8],
+    in signatures: Bundle,
+    in policy: Policy,
+) -> bool eff [Ffi[Crypto], Fail[CryptoError]] {
+    let test = Profile::TestEvidence;
+    let other = match platform {
+        Platform::Tdx => Platform::SevSnp,
+        Platform::SevSnp => Platform::Tdx
+    };
+    // Keep the failure causes distinct. In particular the hardware lock
+    // and derivation each reject their simulated counterparts.
+    match audit_ddc_bootstrap_quorum(
+        in c,
+        in lock,
+        in cert,
+        other,
+        test,
+        in data,
+        in signatures,
+        in policy,
+        CLOCK,
+    ) {
+        Result::Err(AuditError::WrongReportData) => {},
+        _ => return false,
+    }
+    // The same well-formed lock cannot authorize an incomplete proof.
+    match ddc_binding(in c, in lock, in cert[0..(cert.len() -% 1)], platform, test) {
+        Result::Err(AuditError::RejectedRewrite(_)) => {},
+        _ => return false,
+    }
+    match ddc_binding(in c, in lock, in cert, platform, Profile::Hardware) {
+        Result::Err(AuditError::InvalidLock) => {},
+        _ => return false,
+    }
+    let hardware = canonical_lock(in c, Profile::Hardware);
+    match audit_ddc_bootstrap_quorum(
+        in c,
+        in hardware.as_bytes(),
+        in cert,
+        platform,
+        Profile::Hardware,
+        in data,
+        in signatures,
+        in policy,
+        CLOCK,
+    ) {
+        Result::Err(AuditError::WrongReportData) => {},
+        _ => return false,
+    }
+    match audit_ddc_bootstrap_quorum(
+        in c,
+        in lock,
+        in cert,
+        platform,
+        test,
+        in data,
+        in signatures,
+        in policy,
+        EXPIRES,
+    ) {
+        Result::Err(AuditError::InvalidSignatures) => {},
+        _ => return false,
+    }
+    // The DDC minimum is a floor. A registry can require more operators.
+    let mut stricter = registry(false);
+    stricter.minimum_operators = MIN_DDC_OPERATORS +% 1;
+    match audit_ddc_bootstrap_quorum(
+        in c,
+        in lock,
+        in cert,
+        platform,
+        test,
+        in data,
+        in signatures,
+        in stricter,
+        CLOCK,
+    ) {
+        Result::Err(AuditError::InvalidSignatures) => {},
+        _ => return false,
+    }
+    let mut shared = registry(true);
+    // Let the trust library accept two operators. The DDC profile must
+    // still enforce its own floor for three different keys in two hands.
+    shared.minimum_operators = MIN_DDC_OPERATORS -% 1;
+    match audit_ddc_bootstrap_quorum(
+        in c,
+        in lock,
+        in cert,
+        platform,
+        test,
+        in data,
+        in signatures,
+        in shared,
+        CLOCK,
+    ) {
+        Result::Err(AuditError::InsufficientOperators) => {},
+        _ => return false,
+    }
+    let real = match ddc_binding(
+        in c,
+        in hardware.as_bytes(),
+        in cert,
+        platform,
+        Profile::Hardware,
+    ) {
+        Result::Ok(b) => b,
+        Result::Err(_) => return false,
+    };
+    // Substituting the expected hardware bytes for the simulated report
+    // still leaves signatures from a different derivation.
+    match audit_ddc_bootstrap_quorum(
+        in c,
+        in hardware.as_bytes(),
+        in cert,
+        platform,
+        Profile::Hardware,
+        in real.report_data.as_slice(),
+        in signatures,
+        in policy,
+        CLOCK,
+    ) {
+        Result::Err(AuditError::InvalidSignatures) => true,
+        _ => false,
+    }
+}
+
+pub fn check_binding(
+    inout w: JsonOut,
+    in work: Str,
+    in c: Comparison,
+    in lock: Slice[u8],
+    in policy: Policy,
+    in name: Str,
+    platform: Platform,
+    create: bool,
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Fail[IoError], Fail[CryptoError]] {
+    let chain = suffix(in name, in CHAIN);
+    let cert = load(in work, in chain.as_str(), MAX_CERT_BYTES);
+    let base = stem(platform, in name);
+    let attestation = suffix(in base.as_str(), in ".json");
+    let report = suffix(in base.as_str(), in ".bin");
+    let profile = Profile::TestEvidence;
+    let binding = match ddc_binding(in c, in lock, in cert.as_slice(), platform, profile) {
+        Result::Ok(b) => b,
+        Result::Err(e) => {
+            report_error(in reason_text(e).as_bytes());
+            return false;
+        },
+    };
+    if create {
+        guard let Option::Some(signed) = sign_test(in binding.identity) else {
+            return false;
+        };
+        let bytes = bundle_bytes(in signed);
+        persist(in work, in attestation.as_str(), in bytes.as_slice());
+        persist(in work, in report.as_str(), in binding.report_data.as_slice());
+    }
+    let data = load(in work, in report.as_str(), REPORT_BYTES);
+    let raw = load(in work, in attestation.as_str(), MAX_JSON_BYTES);
+    let mut error = ChunkSeq::new[u8]();
+    let bundle = match parse_bundle(in raw.as_slice(), inout error) {
+        Option::Some(b) => b,
+        Option::None => {
+            report_error(in error.as_slice());
+            return false;
+        },
+    };
+    let canonical = bundle_bytes(in bundle);
+    if !raw.as_slice().eq(in canonical.as_slice()) {
+        return false;
+    }
+    let audit = match audit_ddc_bootstrap_quorum(
+        in c,
+        in lock,
+        in cert.as_slice(),
+        platform,
+        profile,
+        in data.as_slice(),
+        in bundle,
+        in policy,
+        CLOCK,
+    ) {
+        Result::Ok(r) => r,
+        Result::Err(e) => {
+            report_error(in reason_text(e).as_bytes());
+            return false;
+        },
+    };
+    if !negative_cases(
+        in c,
+        in lock,
+        in cert.as_slice(),
+        platform,
+        in data.as_slice(),
+        in bundle,
+        in policy,
+    ) {
+        report_error(in "unexpected result in a test-only negative control".as_bytes());
+        return false;
+    }
+    let reader = match rewrite_reader(in cert.as_slice()) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return false,
+    };
+    let report_hex = hex(in data.as_slice());
+    item(inout w);
+    begin_object(inout w);
+    text_field(inout w, in "program", in name);
+    text_field(inout w, in "platform", in platform_name(platform));
+    text_field(inout w, in "certificate", in chain.as_str());
+    count_field(inout w, in "checked_steps", reader.len());
+    digest_field(inout w, in "certificate_blake3", blake3(in cert.as_slice()));
+    text_field(inout w, in "derivation", in binding.identity.derivation.as_str());
+    text_field(inout w, in "simulated_report_data", in report_hex.as_str());
+    text_field(inout w, in "test_attestations", in attestation.as_str());
+    count_field(inout w, in "verified_keys", audit.keys);
+    count_field(inout w, in "verified_operators", audit.operators);
+    end_object(inout w);
+    true
+}

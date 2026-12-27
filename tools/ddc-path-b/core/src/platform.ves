@@ -1,0 +1,177 @@
+// Linux C11 calling convention for a single, confined process. All path
+// operations call the translated Vesper mount code. Its only external
+// byte channels are stdin, stdout and stderr. Install the filter before
+// receiving any bytes and fail closed if a limit cannot be installed.
+use self::gen::Gen;
+use self::abi::{Binding, define, delegate, hook, line, open_fn, primitive};
+use self::filter::filter;
+use self::types::element;
+
+fn cap(inout g.{runtime}: Gen, in resource: Str, in value: Str) {
+    g.runtime.push_str(in "{struct rlimit cap={");
+    g.runtime.push_str(in value);
+    g.runtime.push_str(in ",");
+    g.runtime.push_str(in value);
+    g.runtime.push_str(in "};if(setrlimit(");
+    g.runtime.push_str(in resource);
+    line(inout g, in ",&cap))v_panic(\"setrlimit\");}");
+}
+
+fn confine(inout g.{db.constants, db.lex, header, runtime}: Gen) {
+    define(inout g, in "V_FUEL", in "FUEL");
+    define(inout g, in "V_MAX_IMAGE", in "MAX_IMAGE_BYTES");
+    define(inout g, in "V_OUTPUT_BYTES", in "OUTPUT_BYTES");
+    define(inout g, in "V_MEMORY_BYTES", in "MEMORY_BYTES");
+    define(inout g, in "V_STACK_BYTES", in "STACK_BYTES");
+    define(inout g, in "V_CPU_SECONDS", in "CPU_SECONDS");
+    define(inout g, in "V_WALL_SECONDS", in "WALL_SECONDS");
+    line(inout g, in "#include <limits.h>");
+    line(inout g, in "#include <linux/filter.h>");
+    line(inout g, in "#include <linux/seccomp.h>");
+    line(inout g, in "#include <sys/prctl.h>");
+    line(inout g, in "#include <sys/resource.h>");
+    line(inout g, in "#include <sys/syscall.h>");
+    line(inout g, in "#include <unistd.h>");
+    if !filter(inout g.runtime) {
+        g.fail(in "invalid guest filter", 0);
+        return;
+    }
+    line(inout g, in "static v_u64 fuel=V_FUEL;");
+    primitive(
+        inout g,
+        in "void guest_tick(void)",
+        in "if(!fuel)v_panic(\"guest exhausted fuel\");--fuel;",
+    );
+    line(inout g, in "static void confine(void){");
+    line(inout g, in "struct sock_fprog prog={sizeof(rules)/sizeof(*rules),rules};");
+    cap(inout g, in "RLIMIT_CORE", in "0");
+    cap(inout g, in "RLIMIT_CPU", in "V_CPU_SECONDS");
+    cap(inout g, in "RLIMIT_STACK", in "V_STACK_BYTES");
+    cap(inout g, in "RLIMIT_AS", in "V_MEMORY_BYTES");
+    cap(inout g, in "RLIMIT_FSIZE", in "V_OUTPUT_BYTES");
+    line(inout g, in "alarm(V_WALL_SECONDS);");
+    line(
+        inout g,
+        in "if(syscall(SYS_close_range,STDERR_FILENO+1,UINT_MAX,0))v_panic(\"close descriptors\");",
+    );
+    line(
+        inout g,
+        in "if(prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)||prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&prog,0,0))",
+    );
+    line(inout g, in "v_panic(\"cannot install Loom filter\");");
+    line(inout g, in "if(syscall(SYS_getpid)!=-1||errno!=EPERM)v_panic(\"filter inactive\");}");
+}
+
+fn environment(inout g.{header, runtime}: Gen) {
+    line(inout g, in "static v_seq text_of(const char *s){return v_view(s,strlen(s));}");
+    primitive(
+        inout g,
+        in "v_u8 v_arg(v_u64 i,v_seq *dst)",
+        in "return i<v_argc&&v_string(text_of(v_argv[i]),dst);",
+    );
+    open_fn(inout g, in "v_u8 v_var(v_seq key,v_seq *dst)");
+    line(inout g, in "if(!key.len||memchr(key.data,0,key.len))return 0;");
+    line(inout g, in "char *s=allocate(key.len+1,1);memcpy(s,key.data,key.len);s[key.len]=0;");
+    line(inout g, in "const char *v=getenv(s);return v&&v_string(text_of(v),dst);}");
+}
+
+fn start(inout g: Gen, mount: Binding) {
+    let policy = hook(inout g, in "mount::policy");
+    let ty = element(inout g.db, mount.ty);
+    let state = g.ctype(ty);
+    g.db.lex.n.template(inout g.runtime, in "static $ fs;\n", state, 0, 0, 0);
+    line(inout g, in "extern void GC_init(void);extern void GC_set_no_dls(int);");
+    open_fn(inout g, in "void guest_start(int argc,char **argv)");
+    line(inout g, in "v_u64 one=1;");
+    line(
+        inout g,
+        in "if(sizeof(v_u64)!=8||sizeof(v_u32)!=4||*(v_u8*)&one!=1)v_panic(\"expected little-endian LP64\");",
+    );
+    line(inout g, in "v_argc=argc;v_argv=argv;GC_set_no_dls(1);GC_init();confine();");
+    g.db.lex.n.template(
+        inout g.runtime,
+        in "if(argc<=2||!$(0,argc,text_of(argv[2])))",
+        policy.call,
+        0,
+        0,
+        0,
+    );
+    line(inout g, in "v_panic(\"invalid guest invocation\");");
+    line(inout g, in "enum {READ_BLOCK=65536};v_u8 block[READ_BLOCK];v_seq input={0};");
+    line(inout g, in "for(;;){size_t n=fread(block,1,READ_BLOCK,stdin);");
+    line(inout g, in "if(ferror(stdin)||n>V_MAX_IMAGE-input.len)v_panic(\"source image read\");");
+    line(inout g, in "v_extend(&input,v_view(block,n),1);if(feof(stdin))break;}");
+    g.db.lex.n
+        .template(inout g.runtime, in "$ mounted=$(0,input);\n", mount.result, mount.call, 0, 0);
+    line(
+        inout g,
+        in "if(!mounted.tag||v_fault)v_panic(\"invalid source image\");fs=mounted.value.c1.f0;}",
+    );
+}
+
+fn filesystem(inout g: Gen) {
+    define(inout g, in "V_MISSING", in "mount::MISSING");
+    define(inout g, in "V_INVALID", in "mount::INVALID");
+    define(inout g, in "V_OTHER", in "mount::OTHER");
+    define(inout g, in "V_ARTIFACT", in "mount::ARTIFACT");
+    define(inout g, in "V_DIAGNOSTIC", in "mount::DIAGNOSTIC");
+    define(inout g, in "V_SYMBOLS", in "mount::SYMBOLS");
+    line(inout g, in "static void io_error(v_u32 kind){v_fault=V_IO;v_io_kind=kind;");
+    line(inout g, in "v_io_os=kind==V_MISSING?ENOENT:kind==V_INVALID?EINVAL:EIO;}");
+    primitive(inout g, in "v_seq v_error(v_u32 os)", in "return text_of(strerror(os));");
+    let read = hook(inout g, in "mount::read");
+    open_fn(inout g, in "v_seq v_read(v_seq path,v_u64 limit)");
+    g.db.lex.n.template(
+        inout g.runtime,
+        in "v_seq x={0};v_u32 err=$(0,&fs,path,limit,&x);\n",
+        read.call,
+        0,
+        0,
+        0,
+    );
+    line(inout g, in "if(err)io_error(err);return x;}");
+    let canon = hook(inout g, in "mount::canonical");
+    open_fn(inout g, in "v_seq v_canonical(v_seq path)");
+    g.db.lex.n.template(inout g.runtime, in "$ x=$(0,&fs,path);\n", canon.result, canon.call, 0, 0);
+    line(inout g, in "if(!x.tag){io_error(V_MISSING);return text_of(\"\");}return x.value.c1.f0;}");
+    delegate(inout g, in "v_u8 v_is_dir(v_seq path)", in "mount::is_dir", in "&fs,path");
+    let list = hook(inout g, in "mount::list");
+    open_fn(inout g, in "void v_list(v_seq path,v_seq *names,v_seq *ends,v_seq *kinds)");
+    g.db.lex.n.template(
+        inout g.runtime,
+        in "if(!$(0,&fs,path,names,ends,kinds))io_error(V_MISSING);}\n",
+        list.call,
+        0,
+        0,
+        0,
+    );
+    primitive(
+        inout g,
+        in "v_unit v_stderr(v_seq data)",
+        in "if(data.len&&fwrite(data.data,1,data.len,stderr)!=data.len)io_error(V_OTHER);return 0;",
+    );
+    let select = hook(inout g, in "mount::select_output");
+    open_fn(inout g, in "v_unit v_write(v_seq path,v_seq data)");
+    g.db.lex.n.template(
+        inout g.runtime,
+        in "v_u32 dest=$(0,&fs,path,data.len);\n",
+        select.call,
+        0,
+        0,
+        0,
+    );
+    line(inout g, in "if(dest==V_DIAGNOSTIC)return v_stderr(data);if(dest==V_SYMBOLS)return 0;");
+    line(inout g, in "if(dest!=V_ARTIFACT)v_panic(\"write outside guest output\");");
+    line(
+        inout g,
+        in "if(fwrite(data.data,1,data.len,stdout)!=data.len||fflush(stdout))v_panic(\"output write\");return 0;}",
+    );
+}
+
+pub fn platform(inout g: Gen) {
+    confine(inout g);
+    environment(inout g);
+    let mount = hook(inout g, in "mount::mount");
+    start(inout g, mount);
+    filesystem(inout g);
+}

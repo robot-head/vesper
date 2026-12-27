@@ -1,0 +1,178 @@
+// Scalar boundaries and byte operations of the source subset. A failed
+// scalar append, read or write leaves the destination unchanged.
+const ASCII_END: u32 = 0x80;
+const TWO_END: u32 = 0x800;
+const THREE_END: u32 = 0x10000;
+const UNICODE_END: u32 = 0x110000;
+const SURROGATE_START: u32 = 0xd800;
+const SURROGATE_END: u32 = 0xe000;
+const CONTINUATION: u32 = 0x80;
+const CONTINUATION_BITS: u32 = 6;
+const PAYLOAD: u32 = 0x3f;
+const TWO: u32 = 0xc0;
+const TWO_MIN: u32 = 0xc2;
+const THREE: u32 = 0xe0;
+const FOUR: u32 = 0xf0;
+const LEAD_END: u32 = 0xf5;
+const EXTRA_THREE: u32 = 2;
+const EXTRA_FOUR: u32 = 3;
+const HALF: u64 = 64;
+const ASCII_COUNT: u64 = 128;
+
+// Zero signals an impossible growth. The ABI reserves only when the
+// requested count is greater than the remaining capacity.
+pub fn grow(length: u64, capacity: u64, extra: u64) -> u64 {
+    let need = length +% extra;
+    if length > capacity || need < length {
+        return 0;
+    }
+    let doubled = capacity +% capacity;
+    if doubled >= capacity && need < doubled {
+        doubled
+    } else {
+        need
+    }
+}
+
+fn scalar(c: u32) -> bool {
+    c < UNICODE_END && (c < SURROGATE_START || c >= SURROGATE_END)
+}
+
+pub fn append_char(inout bytes: ChunkSeq[u8], c: u32) -> bool {
+    if !scalar(c) {
+        return false;
+    }
+    if c < ASCII_END {
+        bytes.push(wrapping_u8(c));
+        return true;
+    }
+    let prefix = if c < TWO_END {
+        TWO
+    } else if c < THREE_END {
+        THREE
+    } else {
+        FOUR
+    };
+    let extra: u32 = if c < TWO_END {
+        1
+    } else if c < THREE_END {
+        EXTRA_THREE
+    } else {
+        EXTRA_FOUR
+    };
+    let mut shift = extra *% CONTINUATION_BITS;
+    bytes.push(wrapping_u8(prefix | wrapping_shr_u32(c, shift)));
+    loop {
+        if shift == 0 {
+            break;
+        }
+        shift = shift -% CONTINUATION_BITS;
+        let b = CONTINUATION | (wrapping_shr_u32(c, shift) & PAYLOAD);
+        bytes.push(wrapping_u8(b));
+    }
+    true
+}
+
+pub fn valid(in bytes: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i == bytes.len() {
+            return true;
+        }
+        let b = widen_u32(bytes.try_get(i).unwrap_or(0));
+        i = i +% 1;
+        if b < ASCII_END {
+            continue;
+        }
+        if b < TWO_MIN || b >= LEAD_END {
+            return false;
+        }
+        let mut more: u32 = if b < THREE {
+            1
+        } else if b < FOUR {
+            EXTRA_THREE
+        } else {
+            EXTRA_FOUR
+        };
+        let minimum = if b < THREE {
+            ASCII_END
+        } else if b < FOUR {
+            TWO_END
+        } else {
+            THREE_END
+        };
+        let mut c = b & wrapping_shr_u32(PAYLOAD, more);
+        loop {
+            if more == 0 {
+                break;
+            }
+            let next = widen_u32(bytes.try_get(i).unwrap_or(0));
+            if (next & TWO) != CONTINUATION {
+                return false;
+            }
+            c = wrapping_shl_u32(c, CONTINUATION_BITS) | (next & PAYLOAD);
+            i = i +% 1;
+            more = more -% 1;
+        }
+        if c < minimum || !scalar(c) {
+            return false;
+        }
+    }
+}
+
+pub fn boundary(in bytes: Slice[u8], i: u64) -> bool {
+    i == bytes.len()
+        || (i < bytes.len() && (widen_u32(bytes.try_get(i).unwrap_or(0)) & TWO) != CONTINUATION)
+}
+
+pub fn find_either(in bytes: Slice[u8], a: u8, b: u8, inout at: u64) -> bool {
+    for i in 0..bytes.len() {
+        let c = bytes.try_get(i).unwrap_or(0);
+        if c == a || c == b {
+            at = i;
+            return true;
+        }
+    }
+    false
+}
+
+pub fn find_not_in(in bytes: Slice[u8], lo: u64, hi: u64, high: bool, inout at: u64) -> bool {
+    for i in 0..bytes.len() {
+        let c = widen_u64(bytes.try_get(i).unwrap_or(0));
+        let word = if c < HALF { lo } else { hi };
+        let present = if c >= ASCII_COUNT {
+            high
+        } else {
+            (wrapping_shr_u64(word, wrapping_u32(c & (HALF -% 1))) & 1) != 0
+        };
+        if !present {
+            at = i;
+            return true;
+        }
+    }
+    false
+}
+
+pub fn read_num(in src: Slice[u8], at: u64, le: bool, inout dst: Slice[u8]) -> bool {
+    let n = dst.len();
+    if at > src.len() || n > src.len() -% at {
+        return false;
+    }
+    for i in 0..n {
+        let j = if le { i } else { n -% 1 -% i };
+        dst.try_set(i, src.try_get(at +% j).unwrap_or(0));
+    }
+    true
+}
+
+pub fn write_num(inout dst: Slice[u8], at: u64, le: bool, in src: Slice[u8]) -> bool {
+    let n = src.len();
+    if at > dst.len() || n > dst.len() -% at {
+        return false;
+    }
+    for i in 0..n {
+        let j = if le { i } else { n -% 1 -% i };
+        dst.try_set(at +% j, src.try_get(i).unwrap_or(0));
+    }
+    true
+}

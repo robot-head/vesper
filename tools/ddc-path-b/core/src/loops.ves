@@ -1,0 +1,140 @@
+// Ranges evaluate their end points once. A loop with a value establishes
+// the type of its destination at the first break that carries a value.
+use self::catalog::TUPLE;
+use self::branch::{capture, mark, play};
+use self::expr::expr;
+use self::frame::{Frame, Val, absent, indexed, length, never, reject, unit, val};
+use self::gen::Gen;
+use self::pattern::pattern;
+use self::tree::{ALL, BINARY, Node};
+use self::types::unknown;
+
+pub fn each(inout g: Gen, inout f: Frame, x: Node) -> Val {
+    let pos = f.locals.len();
+    let index = f.fresh(inout g);
+    let all = x.kind == ALL;
+    let word = g.lit(in "u64");
+    let result_place = if all {
+        let boolean = g.lit(in "bool");
+        let yes = g.lit(in "1");
+        f.temp(inout g, boolean, yes)
+    } else {
+        unit(inout g)
+    };
+    let iter = g.t.node(x.b);
+    let mut first = g.lit(in "0");
+    let mut end: u64 = 0;
+    let mut item = absent();
+    if iter.kind == BINARY && (g.eq(iter.key, in "..") || g.eq(iter.key, in "..=")) {
+        let a = expr(inout g, inout f, iter.a, word);
+        first = f.temp(inout g, word, a.c).c;
+        let b = expr(inout g, inout f, iter.b, word);
+        end = f.temp(inout g, word, b.c).c;
+        if g.eq(iter.key, in "..=") {
+            f.line(
+                g.two(in "if($==V_NO_LIMIT)v_panic(\"inclusive range overflows\");++$;", end, end)
+            );
+        }
+        item = val(a.ty, index);
+    } else {
+        let v = expr(inout g, inout f, x.b, 0);
+        let saved = f.temp(inout g, v.ty, v.c);
+        end = length(inout g, saved);
+        item = indexed(inout g, saved, index);
+    }
+    let condition = g.two(in "$<$", index, end);
+    f.line(g.four(in "for(v_u64 $=$;$;++$){", index, first, condition, index));
+    pattern(inout g, inout f, x.a, item, true);
+    f.tick(inout g);
+    f.loops.push(unit(inout g));
+    let v = expr(inout g, inout f, x.c, result_place.ty);
+    f.loops.pop();
+    if all {
+        f.line(g.two(in "if(!($)){$=0;break;}", v.c, result_place.c));
+    }
+    f.line(g.lit(in "}"));
+    f.leave(pos);
+    result_place
+}
+
+pub fn repeat(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    let mut target = absent();
+    if x.a == 0 && !unknown(in g.db, want) && !g.eq(want, in TUPLE) {
+        target = f.zero(inout g, want);
+    }
+    f.loops.push(target);
+    let start = mark(in f);
+    f.line(g.lit(in "for(;;){"));
+    f.tick(inout g);
+    if x.a != 0 {
+        let test = g.t.node(x.a);
+        let v = expr(inout g, inout f, test.b, 0);
+        let check = if test.a != 0 {
+            pattern(inout g, inout f, test.a, v, false)
+        } else {
+            v.c
+        };
+        f.line(g.one(in "if(!($))break;", check));
+        if test.a != 0 {
+            pattern(inout g, inout f, test.a, v, true);
+        }
+    }
+    let unit_type = g.lit(in TUPLE);
+    let v = expr(inout g, inout f, x.b, unit_type);
+    f.line(g.lit(in "}"));
+    let body = capture(inout g, inout f, start, v, false);
+    let result = f.loops.pop().unwrap_or(absent());
+    if result.ty != 0 && result.ty != unit_type && unknown(in g.db, want) {
+        let ct = g.ctype(result.ty);
+        f.line(g.two(in "$ $={0};", ct, result.c));
+    }
+    play(in g, inout f, body.code);
+    if result.ty != 0 {
+        result
+    } else if x.a != 0 {
+        unit(inout g)
+    } else {
+        never(inout g)
+    }
+}
+
+pub fn transfer(inout g: Gen, inout f: Frame, x: Node) -> Val {
+    if g.eq(x.key, in "return") {
+        let ret = f.ret;
+        let v = if x.a == 0 {
+            unit(inout g)
+        } else {
+            expr(inout g, inout f, x.a, ret)
+        };
+        let code = f.value(inout g, v, ret);
+        f.line(g.one(in "return $;", code));
+    } else if g.eq(x.key, in "break") {
+        let n = f.loops.len();
+        if n == 0 {
+            return reject(inout g, in "break outside loop", 0);
+        }
+        let i = n -% 1;
+        let old = f.loops.try_get(i).unwrap_or(absent());
+        if x.a != 0 {
+            let v = expr(inout g, inout f, x.a, old.ty);
+            let result = if old.ty == 0 {
+                val(v.ty, f.fresh(inout g))
+            } else {
+                old
+            };
+            f.assign(inout g, result, v);
+            f.loops.try_set(i, result);
+        } else {
+            f.loops.try_set(i, unit(inout g));
+        }
+        f.line(g.lit(in "break;"));
+    } else if g.eq(x.key, in "continue") {
+        if f.loops.is_empty() {
+            return reject(inout g, in "continue outside loop", 0);
+        }
+        f.line(g.lit(in "continue;"));
+    } else {
+        return reject(inout g, in "unknown control transfer", x.key);
+    }
+    never(inout g)
+}

@@ -1,0 +1,301 @@
+// The guest has one read-only tree and a single-use output. There are
+// no host file handles. Relative paths are resolved under SOURCE, and a
+// parent component can remove only a segment added below that root.
+use self::{
+    SOURCE,
+    OUTPUT,
+    SOURCE_IMAGE,
+    MAX_FILES,
+    MAX_IMAGE_BYTES,
+    MAX_PATH,
+    FUEL,
+    MEMORY_BYTES,
+    WALL_SECONDS,
+    OUTPUT_BYTES,
+};
+use @vesper/loom-sandbox::{
+    LIMIT_OK,
+    PATH_OK,
+    policy_growth,
+    policy_is_prefix,
+    policy_validate_guest_path,
+    policy_validate_limits,
+};
+
+const WORD_BYTES: u64 = 8;
+const SLASH: u8 = 47;
+const SINGLE_INSTANCE: u64 = 1;
+const FILE: u32 = 1;
+const DIRECTORY: u32 = 2;
+const ARGUMENT_COUNT: u64 = 4;
+pub const MISSING: u32 = 1;
+pub const INVALID: u32 = 7;
+pub const OTHER: u32 = 13;
+pub const REJECT: u32 = 0;
+pub const ARTIFACT: u32 = 1;
+pub const DIAGNOSTIC: u32 = 2;
+pub const SYMBOLS: u32 = 3;
+const ERROR_PATH: Str = "/out/stage2.wasm.err.txt";
+const STAGE_PATH: Str = "/out/stage2.wasm.stage";
+const SYMBOL_PATH: Str = "/out/stage2.wasm.syms";
+
+copy struct Range {
+    start: u64,
+    end: u64,
+}
+
+copy struct File {
+    path: Range,
+    data: Range,
+}
+
+pub struct Mount {
+    image: ChunkSeq[u8],
+    files: ChunkSeq[File],
+    written: bool,
+}
+
+pub fn policy(argc: u64, in output: Slice[u8]) -> bool {
+    argc == ARGUMENT_COUNT
+        && output.eq(in OUTPUT.as_bytes())
+        && policy_validate_limits(FUEL, MEMORY_BYTES, SINGLE_INSTANCE, WALL_SECONDS == 0)
+            == LIMIT_OK
+        && policy_validate_guest_path(in SOURCE) == PATH_OK
+        && policy_validate_guest_path(in OUTPUT) == PATH_OK
+        && !policy_is_prefix(in SOURCE, in OUTPUT)
+}
+
+fn word(in raw: Slice[u8], inout at: u64) -> Option[u64] {
+    let value = raw.try_read_u64_le(at)?;
+    at = at +% WORD_BYTES;
+    Option::Some(value)
+}
+
+fn blob(in raw: Slice[u8], inout at: u64, limit: u64) -> Option[Range] {
+    let n = word(in raw, inout at)?;
+    let (fits, end) = policy_growth(at, 0, n, raw.len());
+    if !fits || n > limit {
+        return Option::None;
+    }
+    let start = at;
+    at = end;
+    Option::Some(Range { start, end })
+}
+
+fn lookup(in image: Slice[u8], in files: Slice[File], in key: Slice[u8]) -> Option[File] {
+    let mut lo: u64 = 0;
+    let mut hi = files.len();
+    loop {
+        if lo == hi {
+            return Option::None;
+        }
+        let mid = lo +% wrapping_shr_u64(hi -% lo, 1);
+        let file = files.try_get(mid)?;
+        let p = file.path;
+        let order = image[p.start..p.end].cmp(in key);
+        if order == 0 {
+            return Option::Some(file);
+        }
+        if order < 0 {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+// The order in the image is canonical. Disallow duplicate paths and
+// file/directory conflicts, even when a sibling sorts between the two.
+pub fn mount(sink image: ChunkSeq[u8]) -> Option[Mount] {
+    let mut at = SOURCE_IMAGE.len();
+    if image.len() > MAX_IMAGE_BYTES
+        || image.len() < at
+        || !image[0..at].eq(in SOURCE_IMAGE.as_bytes())
+    {
+        return Option::None;
+    }
+    let count = word(in image.as_slice(), inout at)?;
+    if count == 0 || count > MAX_FILES {
+        return Option::None;
+    }
+    let mut files = ChunkSeq::with_capacity[File](count);
+    for i in 0..count {
+        let path = blob(in image.as_slice(), inout at, MAX_PATH)?;
+        let data = blob(in image.as_slice(), inout at, MAX_IMAGE_BYTES)?;
+        let text = String::from_utf8(in image[path.start..path.end])?;
+        if text.len() <= SOURCE.len()
+            || policy_validate_guest_path(in text.as_str()) != PATH_OK
+            || !policy_is_prefix(in SOURCE, in text.as_str())
+        {
+            return Option::None;
+        }
+        if i != 0 {
+            let prev = files.try_get(i -% 1)?;
+            let p = prev.path;
+            if image[p.start..p.end].cmp(in text.as_bytes()) >= 0 {
+                return Option::None;
+            }
+        }
+        for j in (SOURCE.len() +% 1)..text.len() {
+            if text.as_bytes().try_get(j).unwrap_or(0) == SLASH
+                && lookup(in image.as_slice(), in files.as_slice(), in text.as_bytes()[0..j])
+                    .is_some()
+            {
+                return Option::None;
+            }
+        }
+        files.push(File { path, data });
+    }
+    if at != image.len() {
+        return Option::None;
+    }
+    Option::Some(Mount { image, files, written: false })
+}
+
+pub fn resolve(in path: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if path.is_empty() || path.len() > MAX_PATH {
+        return Option::None;
+    }
+    let input = String::from_utf8(in path)?;
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in SOURCE.as_bytes());
+    let root = name.len();
+    let mut i: u64 = 0;
+    if path.try_get(0).unwrap_or(0) == SLASH {
+        if !policy_is_prefix(in SOURCE, in input.as_str()) {
+            return Option::None;
+        }
+        i = root;
+    }
+    loop {
+        if i >= path.len() {
+            break;
+        }
+        if path.try_get(i).unwrap_or(0) == SLASH {
+            i = i +% 1;
+            continue;
+        }
+        let start = i;
+        loop {
+            if i == path.len() || path.try_get(i).unwrap_or(0) == SLASH {
+                break;
+            }
+            i = i +% 1;
+        }
+        if path[start..i].eq(in "..".as_bytes()) {
+            if name.len() == root {
+                return Option::None;
+            }
+            loop {
+                if name.pop()? == SLASH {
+                    break;
+                }
+            }
+        } else if !path[start..i].eq(in ".".as_bytes()) {
+            name.push(SLASH);
+            name.extend(in path[start..i]);
+        }
+    }
+    let text = String::from_utf8(in name.as_slice())?;
+    if name.len() > MAX_PATH || policy_validate_guest_path(in text.as_str()) != PATH_OK {
+        return Option::None;
+    }
+    Option::Some(name)
+}
+
+fn child(in image: Slice[u8], p: Range, in name: Slice[u8]) -> bool {
+    let end = p.start +% name.len();
+    end < p.end && image.try_get(end).unwrap_or(0) == SLASH && image[p.start..end].eq(in name)
+}
+
+fn directory(in fs: Mount, in name: Slice[u8]) -> bool {
+    for f in fs.files.as_slice() {
+        if child(in fs.image.as_slice(), f.path, in name) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_dir(in fs: Mount, in path: Slice[u8]) -> bool {
+    match resolve(in path) {
+        Option::Some(name) => directory(in fs, in name.as_slice()),
+        Option::None => false,
+    }
+}
+
+pub fn canonical(in fs: Mount, in path: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let name = resolve(in path)?;
+    if lookup(in fs.image.as_slice(), in fs.files.as_slice(), in name.as_slice()).is_some()
+        || directory(in fs, in name.as_slice())
+    {
+        return Option::Some(name);
+    }
+    Option::None
+}
+
+pub fn read(in fs: Mount, in path: Slice[u8], limit: u64, inout bytes: ChunkSeq[u8]) -> u32 {
+    let name = match resolve(in path) {
+        Option::Some(n) => n,
+        Option::None => return MISSING
+    };
+    let p = match lookup(in fs.image.as_slice(), in fs.files.as_slice(), in name.as_slice()) {
+        Option::Some(entry) => entry.data,
+        Option::None => return MISSING,
+    };
+    if p.end -% p.start > limit {
+        return INVALID;
+    }
+    bytes.extend(in fs.image[p.start..p.end]);
+    0
+}
+
+pub fn list(
+    in fs: Mount,
+    in path: Slice[u8],
+    inout names: ChunkSeq[u8],
+    inout ends: ChunkSeq[u64],
+    inout kinds: ChunkSeq[u32],
+) -> bool {
+    let name = match resolve(in path) {
+        Option::Some(n) => n,
+        Option::None => return false
+    };
+    let mut previous = Range { start: 0, end: 0 };
+    for f in fs.files.as_slice() {
+        let p = f.path;
+        if !child(in fs.image.as_slice(), p, in name.as_slice()) {
+            continue;
+        }
+        let start = p.start +% name.len() +% 1;
+        let mut end = start;
+        loop {
+            if end == p.end || fs.image.try_get(end).unwrap_or(0) == SLASH {
+                break;
+            }
+            end = end +% 1;
+        }
+        if fs.image[start..end].eq(in fs.image[previous.start..previous.end]) {
+            continue;
+        }
+        names.extend(in fs.image[start..end]);
+        ends.push(names.len());
+        kinds.push(if end == p.end { FILE } else { DIRECTORY });
+        previous = Range { start, end };
+    }
+    !ends.is_empty()
+}
+
+pub fn select_output(inout fs.{written}: Mount, in path: Slice[u8], bytes: u64) -> u32 {
+    if path.eq(in ERROR_PATH.as_bytes()) || path.eq(in STAGE_PATH.as_bytes()) {
+        return DIAGNOSTIC;
+    }
+    if path.eq(in SYMBOL_PATH.as_bytes()) {
+        return SYMBOLS;
+    }
+    if !path.eq(in OUTPUT.as_bytes()) || fs.written || bytes == 0 || bytes > OUTPUT_BYTES {
+        return REJECT;
+    }
+    fs.written = true;
+    ARTIFACT
+}
