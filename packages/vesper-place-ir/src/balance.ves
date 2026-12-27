@@ -9,10 +9,11 @@
 // is a linear `Hole[T]` value, so its tokens are these too.
 //
 // Tracked are the values and locals whose type is linear and that the
-// function owns: not an `in` or `inout` parameter, nor a parameter of a
-// synthetic body, which may only borrow its captures. A read that does not
-// move a tracked place, or an element a shared sequence still holds, is
-// borrowed, and so is every name bound from it. A closure value and a
+// function owns (`sink` and `out`) or borrows (`in` and `inout`, which enter
+// live and must remain live at every return), except for parameters of a
+// synthetic body, which may receive borrowed captures as `sink`. A read that
+// does not move a tracked place, or an element a shared sequence still holds,
+// is borrowed, and so is every name bound from it. A closure value and a
 // constructor without fields own nothing. Paths that end in a `Never`
 // instruction are not checked.
 
@@ -426,11 +427,8 @@ fn number(
             continue;
         }
         let mut slot = t.named.try_get(name).unwrap_or(NONE);
-        let borrowed = pass == widen_u64(TyPass::In)
-            || pass == widen_u64(TyPass::Inout)
-            || (synthetic && pass == widen_u64(TyPass::Sink));
-        if borrowed {
-            // Ownership stays with the caller.
+        if synthetic && pass == widen_u64(TyPass::Sink) {
+            // Synthetic closure/handler bodies may receive borrowed captures as `sink`.
             let _ = t.named.try_set(name, NONE);
             continue;
         }
@@ -439,7 +437,10 @@ fn number(
             let _ = t.named.try_set(name, slot);
             b.slots = b.slots +% 1;
         }
-        if pass == widen_u64(TyPass::Out) {
+        if pass == widen_u64(TyPass::In) || pass == widen_u64(TyPass::Inout) {
+            b.entry.push(slot);
+            b.exit.push(slot);
+        } else if pass == widen_u64(TyPass::Out) {
             b.exit.push(slot);
         } else {
             b.entry.push(slot);
@@ -996,5 +997,108 @@ test {
             LinearIrCheck::LinIrUseWithoutLive(bi, s) => bi == 0 && s == slot,
             _ => false,
         }
+    }
+
+    fn test_borrowed_in_and_inout_linear_params() -> bool {
+        let mut borrowed_slot = ChunkSeq::new[u32]();
+        borrowed_slot.push(0);
+        let succs = ChunkSeq::new[u64]();
+        let mut blocks = ChunkSeq::new[LinearCfgBlock]();
+        let mut ops = ChunkSeq::new[SemLinearOp]();
+        // 1. Borrow stays live at return -> balanced.
+        ops.push(SemLinearOp::SemBorrowLinear(0));
+        blocks.push(LinearCfgBlock {
+            op_start: 0,
+            op_count: 1,
+            succ_start: 0,
+            succ_count: 0,
+            returns: true,
+        });
+        let borrow_ok = match verify_semantic_linear_cfg(
+            in blocks.as_slice(),
+            in succs.as_slice(),
+            in ops.as_slice(),
+            1,
+            in borrowed_slot.as_slice(),
+            in borrowed_slot.as_slice(),
+        ) {
+            LinearIrCheck::LinIrBalanced => true,
+            _ => false,
+        };
+        // 2. Move out and write back before return -> balanced.
+        ops.clear();
+        ops.push(SemLinearOp::SemUseLinear(0));
+        ops.push(SemLinearOp::SemKillLinear(0));
+        ops.push(SemLinearOp::SemBindLinear(0));
+        let _ = blocks.try_set(
+            0,
+            LinearCfgBlock {
+                op_start: 0,
+                op_count: 3,
+                succ_start: 0,
+                succ_count: 0,
+                returns: true,
+            },
+        );
+        let rebound_ok = match verify_semantic_linear_cfg(
+            in blocks.as_slice(),
+            in succs.as_slice(),
+            in ops.as_slice(),
+            1,
+            in borrowed_slot.as_slice(),
+            in borrowed_slot.as_slice(),
+        ) {
+            LinearIrCheck::LinIrBalanced => true,
+            _ => false,
+        };
+        // 3. Consumed without write-back -> unbalanced at return.
+        let _ = blocks.try_set(
+            0,
+            LinearCfgBlock {
+                op_start: 0,
+                op_count: 2,
+                succ_start: 0,
+                succ_count: 0,
+                returns: true,
+            },
+        );
+        let dropped_caught = match verify_semantic_linear_cfg(
+            in blocks.as_slice(),
+            in succs.as_slice(),
+            in ops.as_slice(),
+            1,
+            in borrowed_slot.as_slice(),
+            in borrowed_slot.as_slice(),
+        ) {
+            LinearIrCheck::LinIrUnbalancedAtReturn(bi) => bi == 0,
+            _ => false,
+        };
+        // 4. Consumed and then borrowed -> use without live.
+        ops.clear();
+        ops.push(SemLinearOp::SemUseLinear(0));
+        ops.push(SemLinearOp::SemKillLinear(0));
+        ops.push(SemLinearOp::SemBorrowLinear(0));
+        let _ = blocks.try_set(
+            0,
+            LinearCfgBlock {
+                op_start: 0,
+                op_count: 3,
+                succ_start: 0,
+                succ_count: 0,
+                returns: true,
+            },
+        );
+        let borrow_after_move_caught = match verify_semantic_linear_cfg(
+            in blocks.as_slice(),
+            in succs.as_slice(),
+            in ops.as_slice(),
+            1,
+            in borrowed_slot.as_slice(),
+            in borrowed_slot.as_slice(),
+        ) {
+            LinearIrCheck::LinIrUseWithoutLive(bi, s) => bi == 0 && s == 0,
+            _ => false,
+        };
+        borrow_ok && rebound_ok && dropped_caught && borrow_after_move_caught
     }
 }

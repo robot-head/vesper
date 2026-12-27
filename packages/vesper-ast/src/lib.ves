@@ -28,6 +28,7 @@ use self::lower::{
     lower_surface_source,
     lower_template_source,
 };
+use self::wire_consts::{WIRE_CONST_CARRIER, stamp_wire_consts, wire_const_type};
 use self::words::{words_count, words_dump};
 
 // An absent child, name or optional value.
@@ -521,7 +522,19 @@ pub struct Ast {
     generic_defaults: ChunkSeq[u32],
     // `(generic_id, type_id)` pairs for type/brand parameters declaring `= Type` (§7.3).
     generic_type_defaults: ChunkSeq[u32],
+    // `(adt_id, start, end)` triples for the `open enum` declarations: a match
+    // whose span starts in `start..end` belongs to the declaring package and
+    // may name every variant without a wildcard arm.
+    open_enums: ChunkSeq[u32],
 }
+
+// The words of one `Ast::open_enums` triple.
+pub const OPEN_ENUM_WORDS: u64 = 3;
+// The words of a triple that hold its range, after the ADT id.
+pub const OPEN_ENUM_START_WORD: u64 = 1;
+pub const OPEN_ENUM_END_WORD: u64 = 2;
+// The end of a range that holds every span, for a module on its own.
+pub const OPEN_ENUM_EVERYWHERE: u32 = 4294967295;
 
 pub fn ast_new() -> Ast { ast_with_name_capacity(0) }
 
@@ -573,6 +586,77 @@ pub fn ast_with_name_capacity(count: u64) -> Ast {
         shadowed: ChunkSeq::new[u32](),
         generic_defaults: ChunkSeq::new[u32](),
         generic_type_defaults: ChunkSeq::new[u32](),
+        open_enums: ChunkSeq::new[u32](),
+    }
+}
+
+const AST_PRESIZE_MIN_SIG: u64 = 256;
+const SIG_PER_EXPR: u64 = 2;
+const SIG_PER_EXPR_EXTRA: u64 = 8;
+const SIG_PER_ARG: u64 = 3;
+const SIG_PER_LIST: u64 = 3;
+const SIG_PER_STMT: u64 = 12;
+const SIG_PER_TYPE: u64 = 16;
+const SIG_PER_PAT: u64 = 24;
+const SIG_PER_LIT: u64 = 12;
+const SIG_PER_PARAM: u64 = 32;
+const SIG_PER_FN: u64 = 128;
+const SIG_PER_ITEM: u64 = 128;
+
+pub fn ast_with_parse_capacity(name_count: u64, sig_count: u64) -> Ast {
+    if sig_count < AST_PRESIZE_MIN_SIG {
+        return ast_with_name_capacity(name_count);
+    }
+    let mut lists = arena_with_capacity[ListRef](sig_count / SIG_PER_LIST);
+    // List 0 is the empty list.
+    lists.alloc(ListRef { first: 0, len: 0 });
+    Ast {
+        names: interner_with_capacity(name_count),
+        lits: arena_with_capacity[Lit](sig_count / SIG_PER_LIT),
+        exprs: arena_with_capacity[ExprNode](
+            (sig_count / SIG_PER_EXPR) +% (sig_count / SIG_PER_EXPR_EXTRA)
+        ),
+        pats: arena_with_capacity[PatNode](sig_count / SIG_PER_PAT),
+        types: arena_with_capacity[TypeNode](sig_count / SIG_PER_TYPE),
+        type_aliases: arena_new[TypeAliasNode](),
+        constants: ChunkSeq::new[ConstantDecl](),
+        stmts: arena_with_capacity[StmtNode](sig_count / SIG_PER_STMT),
+        args: arena_with_capacity[ArgNode](sig_count / SIG_PER_ARG),
+        clauses: arena_new[ClauseNode](),
+        params: arena_with_capacity[ParamNode](sig_count / SIG_PER_PARAM),
+        effects: arena_new[EffectsNode](),
+        effect_nodes: arena_new[EffectNode](),
+        generics: arena_new[GenericNode](),
+        fields: arena_new[FieldNode](),
+        variants: arena_new[VariantNode](),
+        adts: arena_new[AdtNode](),
+        fns: arena_with_capacity[FnNode](sig_count / SIG_PER_FN),
+        effect_decls: arena_new[EffectDeclNode](),
+        impls: arena_new[ImplNode](),
+        traits: arena_new[TraitNode](),
+        assoc_decls: arena_new[AssocDeclNode](),
+        trait_refs: arena_new[TraitRefNode](),
+        wheres: arena_new[WhereNode](),
+        assoc_binds: arena_new[AssocBindNode](),
+        confs: arena_new[ConfNode](),
+        items: arena_with_capacity[ItemNode](sig_count / SIG_PER_ITEM),
+        model_uses: arena_new[ModelUseNode](),
+        bounds: arena_new[BoundNode](),
+        uses: arena_new[UseNode](),
+        use_names: arena_new[UseNameNode](),
+        lists,
+        pool: ChunkSeq::with_capacity[u32](sig_count),
+        brand_work: work_vectors(),
+        list_spare: ChunkSeq::new[u32](),
+        m_items: ChunkSeq::new[u32](),
+        m_model_uses: ChunkSeq::new[u32](),
+        m_bounds: ChunkSeq::new[u32](),
+        m_uses: ChunkSeq::new[u32](),
+        m_public: ChunkSeq::new[u32](),
+        shadowed: ChunkSeq::new[u32](),
+        generic_defaults: ChunkSeq::new[u32](),
+        generic_type_defaults: ChunkSeq::new[u32](),
+        open_enums: ChunkSeq::new[u32](),
     }
 }
 
@@ -1134,6 +1218,7 @@ pub fn ast_clone_in_heap(in a: Ast) -> Ast {
         shadowed: copy_seq[u32](in a.shadowed),
         generic_defaults: copy_seq[u32](in a.generic_defaults),
         generic_type_defaults: copy_seq[u32](in a.generic_type_defaults),
+        open_enums: copy_seq[u32](in a.open_enums),
     }
 }
 
@@ -2724,8 +2809,8 @@ pub fn ast_rows(in source: Str) -> ChunkSeq[u64] {
 
 // The field types only a `wire struct` writes: the byte arrays, and the
 // explicit-endian integers.
-const WIRE_BYTE_ARRAY: Str = "ByteArray";
-const WIRE_ZERO_PAD: Str = "ZeroPad";
+pub const WIRE_BYTE_ARRAY: Str = "ByteArray";
+pub const WIRE_ZERO_PAD: Str = "ZeroPad";
 const WIRE_U16LE: Str = "u16le";
 const WIRE_U16BE: Str = "u16be";
 const WIRE_U32LE: Str = "u32le";
@@ -2769,6 +2854,7 @@ pub fn is_wire_bytes(in a: Ast, sym: u32) -> bool {
 // having the type of its value, for a compiler stage that reads the module
 // without the tensor lowering.
 pub fn lower_wire_fields(inout a: Ast) {
+    stamp_wire_consts(inout a);
     for k in 0..a.adts.len() {
         let Option::Some(adt) = a.adts.at(k) else {
             continue;
@@ -2798,7 +2884,19 @@ fn lower_wire_field(inout a: Ast, id: u32) {
     let Option::Some(field) = a.fields.get(at) else {
         return;
     };
-    let ty = type_at(in a, field.ty);
+    let Option::Some(constant) = wire_const_type(in a, field.ty) else {
+        lower_wire_type(inout a, field.ty);
+        return;
+    };
+    let carrier = list_at(in a, constant.b, WIRE_CONST_CARRIER);
+    lower_wire_type(inout a, carrier);
+    let value = type_at(in a, carrier);
+    let _ = a.types.set(idx_from_raw[TypeNode](field.ty), value);
+}
+
+// Makes the wire type `t` the type of its values.
+fn lower_wire_type(inout a: Ast, t: u32) {
+    let ty = type_at(in a, t);
     if ty.kind != TYPE_NAMED {
         return;
     }
@@ -2813,7 +2911,7 @@ fn lower_wire_field(inout a: Ast, id: u32) {
         TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }
     };
     // In place: the checker reads every type node, referenced or not.
-    let _ = a.types.set(idx_from_raw[TypeNode](field.ty), value);
+    let _ = a.types.set(idx_from_raw[TypeNode](t), value);
 }
 
 test {

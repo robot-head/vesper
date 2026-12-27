@@ -823,6 +823,7 @@ fn handled(in m: Slice[u8]) -> bool {
         || method_is(in m, "textDocument/completion")
         || method_is(in m, "textDocument/inlayHint")
         || method_is(in m, "textDocument/codeLens")
+        || method_is(in m, "textDocument/semanticTokens/full")
 }
 
 // `Value::get`: member `name` of the value at `i` when it is an object.
@@ -942,8 +943,14 @@ fn put_flag(inout o: ChunkSeq[u8], v: bool) {
     }
 }
 
-// `initialize_result` as serde_json writes it: keys sorted, no spaces.
-fn put_initialize_result(inout o: ChunkSeq[u8], n: Negotiated, in version: Slice[u8]) {
+// `initialize_result` as serde_json writes it: keys sorted, no spaces. An
+// empty `token_legend` advertises no `semanticTokensProvider`.
+fn put_initialize_result(
+    inout o: ChunkSeq[u8],
+    n: Negotiated,
+    in version: Slice[u8],
+    in token_legend: Slice[u8],
+) {
     put(inout o, in "{\"capabilities\":{\"codeActionProvider\":");
     if n.code_actions {
         put(
@@ -966,7 +973,16 @@ fn put_initialize_result(inout o: ChunkSeq[u8], n: Negotiated, in version: Slice
     }
     put(
         inout o,
-        in ",\"completion\":\"obligation_ranked_members\",\"poisonedRecovery\":\"VESPER_POISONED_RECOVERY\",\"proofLenses\":[\"lean_extraction_axiom_free\",\"lean_model_arith_fault_free\"],\"version\":1},\"vesperMacroPreview\":{\"scope\":\"expanded_source_only\",\"tier\":1,\"version\":1},\"vesperRecoveryStatus\":{\"scope\":\"syntax_only\",\"version\":1}},\"hoverProvider\":true,\"inlayHintProvider\":true,\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"change\":2,\"openClose\":true},\"workspaceSymbolProvider\":true},\"serverInfo\":{\"name\":\"vesper\",\"version\":\"",
+        in ",\"completion\":\"obligation_ranked_members\",\"poisonedRecovery\":\"VESPER_POISONED_RECOVERY\",\"proofLenses\":[\"lean_extraction_axiom_free\",\"lean_model_arith_fault_free\"],\"version\":1},\"vesperMacroPreview\":{\"scope\":\"expanded_source_only\",\"tier\":1,\"version\":1},\"vesperRecoveryStatus\":{\"scope\":\"syntax_only\",\"version\":1}},\"hoverProvider\":true,\"inlayHintProvider\":true,\"positionEncoding\":\"utf-16\"",
+    );
+    if !token_legend.is_empty() {
+        put(inout o, in ",\"semanticTokensProvider\":{\"full\":true,\"legend\":");
+        o.extend(in token_legend);
+        put(inout o, in "}");
+    }
+    put(
+        inout o,
+        in ",\"textDocumentSync\":{\"change\":2,\"openClose\":true},\"workspaceSymbolProvider\":true},\"serverInfo\":{\"name\":\"vesper\",\"version\":\"",
     );
     // A Cargo version needs no JSON escapes.
     o.extend(in version);
@@ -1007,7 +1023,7 @@ fn request_row(
             put(inout o, in "-");
         }
         o.push(B_SPACE);
-        put_initialize_result(inout o, n, in version);
+        put_initialize_result(inout o, n, in version, in "".as_bytes());
         return Refusal::RfNone;
     }
     if state == STATE_UNINITIALIZED {
@@ -1473,6 +1489,7 @@ pub fn initialize_result(
     in body: Slice[u8],
     params: u64,
     in version: Slice[u8],
+    in token_legend: Slice[u8],
     inout o: ChunkSeq[u8],
 ) -> bool {
     if !kind_is(in doc, params, Kind::Object) {
@@ -1488,7 +1505,18 @@ pub fn initialize_result(
         return false;
     }
     let n = negotiate(in doc, in body, params, NO_LENS_CONFIG);
-    put_initialize_result(inout o, n, in version);
+    let text_document = get(
+        in doc,
+        in body,
+        field(in doc, in body, params, "capabilities"),
+        "textDocument",
+    );
+    // The legend goes to a client that says it reads semantic tokens.
+    if kind_is(in doc, get(in doc, in body, text_document, "semanticTokens"), Kind::Object) {
+        put_initialize_result(inout o, n, in version, in token_legend);
+    } else {
+        put_initialize_result(inout o, n, in version, in "".as_bytes());
+    }
     true
 }
 
@@ -1809,4 +1837,45 @@ pub fn command_checks(in b: Slice[u8]) -> ChunkSeq[u8] {
         r#out.push(B_NEWLINE);
     }
     r#out
+}
+
+test {
+    fn holds(in text: Slice[u8], in needle: Slice[u8]) -> bool {
+        if text.len() < needle.len() {
+            return false;
+        }
+        for i in 0..(text.len() -% needle.len() +% 1) {
+            if text[i..(i +% needle.len())].eq(in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn advertises_tokens(in params: Str) -> bool {
+        let mut doc = new_doc();
+        if !parse(inout doc, in params.as_bytes()) {
+            return false;
+        }
+        let mut reply = ChunkSeq::new[u8]();
+        if !initialize_result(
+            in doc,
+            in params.as_bytes(),
+            0,
+            in "0".as_bytes(),
+            in "[]".as_bytes(),
+            inout reply,
+        ) {
+            return false;
+        }
+        holds(in reply.as_slice(), in "semanticTokensProvider".as_bytes())
+    }
+
+    fn test_initialize_advertises_tokens_to_clients_that_ask() -> bool {
+        advertises_tokens(in "{\"capabilities\":{\"textDocument\":{\"semanticTokens\":{}}}}")
+        // json-literal-allow: initialize parameters
+        && !advertises_tokens(
+            in "{\"capabilities\":{\"textDocument\":{}}}"
+        ) // json-literal-allow: initialize parameters
+    }
 }

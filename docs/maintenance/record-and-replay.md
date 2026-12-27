@@ -267,7 +267,7 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
   a depth outside `1..=128` is the Configuration limit that Rust returns.
 - `tests/replay/syntax-3` replays the incremental parse and the sugar
   expansion. `incremental_update <old> <new>` and `incremental_open <source>`
-  are answered by `recovery_mirror` of `@vesper/lsp-session`; the digest is the
+  are answered by `recovery_mirror` of `@vesper/recovery-mirror`; the digest is the
   fold of the bytes it writes (the tag of an opened, unchanged, body reparse or
   full reparse, or an unavailable document and its reason). Only documents with
   the default limits are recorded. `sugar_expand <input> n<include_tests>` is
