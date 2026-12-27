@@ -5,7 +5,7 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/front::diag::diags_new;
-use @vesper/front::kinds::{k_block_comment, k_comment, k_enum, k_whitespace};
+use @vesper/front::kinds::{k_block_comment, k_comment, k_enum, k_struct, k_whitespace};
 use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
 use self::{
     AdtNode,
@@ -33,6 +33,10 @@ const METHOD_SEPARATOR: Str = "::";
 // The error a projection returns, and its declaration.
 const ERROR_NAME: Str = "WireLayoutError";
 pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n}\n";
+
+// The words, besides `struct` and `enum`, that declare a type.
+const ALIAS_WORD: Str = "type";
+const TRAIT_WORD: Str = "trait";
 
 // The prefix that lets a field be spelled like a keyword.
 const RAW_PREFIX: Str = "r#";
@@ -162,35 +166,38 @@ fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
-// Whether `source` declares the error itself: the program keeps its own type,
-// and has no projections. Tokens are read, so a comment or a string that spells
-// the declaration is not one.
+// Whether `source` declares a type of the error's name itself: the program
+// keeps its own, and has no projections. Tokens are read, so a comment or a
+// string that spells the declaration is not one.
 pub fn declares_wire_view_error(in source: Slice[u8]) -> bool {
     if !contains(in source, in ERROR_NAME.as_bytes()) {
         return false;
     }
     let mut diagnostics = diags_new();
     let tokens = lex_raw(in source, inout diagnostics);
-    let mut after_enum = false;
+    let mut after_keyword = false;
     for i in 0..token_count(in tokens) {
         let kind = token_kind(in tokens, i);
         if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
             continue;
         }
-        if after_enum
-            && is_error_name(in source, token_start(in tokens, i), token_end(in tokens, i))
-        {
+        let start = token_start(in tokens, i);
+        let end = token_end(in tokens, i);
+        if after_keyword && spells(in source, start, end, in ERROR_NAME) {
             return true;
         }
-        after_enum = kind == k_enum();
+        // `type` and `trait` are not reserved words.
+        after_keyword = kind == k_enum()
+            || kind == k_struct()
+            || spells(in source, start, end, in ALIAS_WORD)
+            || spells(in source, start, end, in TRAIT_WORD);
     }
     false
 }
 
-// Whether the token `source[start..end]` is the error's name.
-fn is_error_name(in source: Slice[u8], start: u64, end: u64) -> bool {
-    end -% start == ERROR_NAME.as_bytes().len()
-        && spelled_at(in source, start, in ERROR_NAME.as_bytes())
+// Whether the token `source[start..end]` is `word`.
+fn spells(in source: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
+    end -% start == word.as_bytes().len() && spelled_at(in source, start, in word.as_bytes())
 }
 
 // Whether `word` is spelled at `at`.
@@ -209,7 +216,10 @@ fn spelled_at(in source: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
 // error's name.
 pub fn wire_view_items(in source: Slice[u8], in a: Ast, in mark: Str) -> String {
     let mut items = String::new();
-    if !names_wire_view(in source) || declares_type(in a, ERROR_NAME) {
+    if !names_wire_view(in source)
+        || declares_type(in a, ERROR_NAME)
+        || declares_wire_view_error(in source)
+    {
         return items;
     }
     items.push_str(in WIRE_VIEW_ERROR_DECL);
