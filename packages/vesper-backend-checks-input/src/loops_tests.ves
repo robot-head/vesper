@@ -1,0 +1,292 @@
+// The trip counts @vesper/backend-checks::loops derives from emitted loops,
+// over CLIF built here.
+
+test {
+    use @vesper/backend-checks::loops::{loop_bound};
+    use @vesper/cranelift-native::builder::{Builder, new_builder};
+    use @vesper/cranelift-native::codes::{Bin, BinImm, Cv};
+    use @vesper/cranelift-native::func::{AbiParam, Func, SigData};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_X86, target_flags};
+    use @vesper/cranelift-native::types::{TY_I8, TY_I32, TY_I64};
+    use self::build::{Emitted, begin, emit};
+
+    // Cranelift's `IntCC` codes.
+    const EQ: u32 = 0;
+    const NE: u32 = 1;
+    const SLT: u32 = 2;
+    const ULT: u32 = 6;
+    const UGT: u32 = 8;
+    const ULE: u32 = 9;
+
+    // What `loop_bound` answers for a function none of whose loops has a bound.
+    const UNBOUNDED: u64 = 18446744073709551615;
+    const MAX: u64 = 18446744073709551615;
+
+    // The blocks of one counted loop: `header(counter)`, its body and the
+    // exit, and the function's one parameter.
+    copy struct Shape {
+        header: u32,
+        body: u32,
+        exit: u32,
+        counter: u32,
+        input: u32,
+    }
+
+    fn start() -> Builder {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 0 };
+        new_builder(sig, in abi.as_slice())
+    }
+
+    fn one(v: u32) -> ChunkSeq[u32] {
+        let mut seq = ChunkSeq::new[u32]();
+        seq.push(v);
+        seq
+    }
+
+    fn none() -> ChunkSeq[u32] {
+        ChunkSeq::new[u32]()
+    }
+
+    // Enters `header(init)` from the entry block and switches to the header.
+    fn open(inout b: Builder, ty: u32, init: u64) -> Shape {
+        let entry = b.create_block();
+        let input = b.append_block_param(entry, TY_I64);
+        let header = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        let counter = b.append_block_param(header, ty);
+        b.switch_to_block(entry);
+        let first = b.iconst(ty, init);
+        let args = one(first);
+        b.jump(header, in args.as_slice());
+        b.switch_to_block(header);
+        Shape { header, body, exit, counter, input }
+    }
+
+    // The body's back edge passing `next`, and the exit.
+    fn close(inout b: Builder, shape: Shape, next: u32) {
+        let args = one(next);
+        b.jump(shape.header, in args.as_slice());
+        b.switch_to_block(shape.exit);
+        let empty = none();
+        b.return_(in empty.as_slice());
+    }
+
+    fn test_header(inout b: Builder, shape: Shape, cond: u32) {
+        let empty = none();
+        b.brif(cond, shape.body, in empty.as_slice(), shape.exit, in empty.as_slice());
+        b.switch_to_block(shape.body);
+    }
+
+    // The iterations `loop_bound` derives for `b`, or UNBOUNDED.
+    fn bound_of(sink b: Builder) -> u64 {
+        let mut b = b;
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return 0;
+        }
+        let f = b.into_func();
+        let target = target_flags(TARGET_X86);
+        let mut ctx = begin(target, "fixture.ves", "", 0, false);
+        let key = wrapping_u64(ctx.names.intern(in "looping".as_bytes()));
+        let meta = Emitted {
+            key: key,
+            source: key,
+            symbol: key,
+            id: 0,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: ChunkSeq::new[u64](),
+        };
+        let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
+        if !emit(inout ctx, in meta, in f, target, in decls) {
+            return 0;
+        }
+        let mut marked = ChunkSeq::new[u64]();
+        for blk in 0..f.nblocks() {
+            marked.push(1);
+        }
+        let found = loop_bound(inout ctx, 0, in marked);
+        if found.bounded {
+            found.iterations
+        } else {
+            UNBOUNDED
+        }
+    }
+
+    // `for i in init..limit` stepping by `step` under `cc`.
+    fn counted(ty: u32, init: u64, limit: u64, step: u64, cc: u32) -> u64 {
+        let mut b = start();
+        let shape = open(inout b, ty, init);
+        let cond = b.icmp_imm(cc, shape.counter, limit);
+        test_header(inout b, shape, cond);
+        let next = b.binary_imm(BinImm::IaddImm, shape.counter, step);
+        close(inout b, shape, next);
+        bound_of(sink b)
+    }
+
+    fn test_a_counter_below_a_constant_is_bounded() -> bool {
+        counted(TY_I64, 0, 4, 1, ULT) == 4
+            && counted(TY_I64, 1, 6, 1, ULE) == 6
+            && counted(TY_I64, 0, 10, 3, ULT) == 4
+            && counted(TY_I64, 4, 4, 1, ULT) == 0
+            && counted(TY_I64, 0, 8, 2, NE) == 4
+            && counted(TY_I32, 4294967294, 3, 1, SLT) == 5
+    }
+
+    fn test_a_counter_that_can_wrap_is_unbounded() -> bool {
+        // Never false, steps over its limit, or wraps past it.
+        counted(TY_I64, 0, MAX, 1, ULE) == UNBOUNDED
+            && counted(TY_I64, 0, 7, 2, NE) == UNBOUNDED
+            && counted(TY_I8, 0, 250, 10, ULT) == UNBOUNDED
+            && counted(TY_I64, 0, 4, 0, ULT) == UNBOUNDED
+            && counted(TY_I64, 5, 8, MAX, ULT) == UNBOUNDED
+            && counted(TY_I8, 0, 246, 10, ULT) == 25
+    }
+
+    fn test_a_counter_down_to_a_constant_is_bounded() -> bool {
+        counted(TY_I64, 8, 0, MAX, UGT) == 8 && counted(TY_I64, 8, 0, MAX, NE) == 8
+    }
+
+    fn test_a_variable_limit_is_unbounded() -> bool {
+        let mut b = start();
+        let shape = open(inout b, TY_I64, 0);
+        let cond = b.icmp(ULT, shape.counter, shape.input);
+        test_header(inout b, shape, cond);
+        let next = b.binary_imm(BinImm::IaddImm, shape.counter, 1);
+        close(inout b, shape, next);
+        bound_of(sink b) == UNBOUNDED
+    }
+
+    // A 32-bit counter carried in 64 bits, as `for i in -2i32..3i32` lowers.
+    fn test_a_narrow_counter_carried_wide_is_bounded() -> bool {
+        let mut b = start();
+        let shape = open(inout b, TY_I64, MAX -% 1);
+        let narrow = b.convert(Cv::Ireduce, TY_I32, shape.counter);
+        let wide = b.convert(Cv::Sextend, TY_I64, narrow);
+        let cond = b.icmp_imm(SLT, wide, 3);
+        test_header(inout b, shape, cond);
+        let stepped = b.binary_imm(BinImm::IaddImm, narrow, 1);
+        let next = b.convert(Cv::Sextend, TY_I64, stepped);
+        close(inout b, shape, next);
+        bound_of(sink b) == 5
+    }
+
+    // A loop left only by `break`: `i == 10` below a header that always
+    // goes on, and the same test on only one path.
+    fn leaves_in_body(on_every_path: bool) -> u64 {
+        let mut b = start();
+        let shape = open(inout b, TY_I64, 0);
+        let test = b.create_block();
+        let latch = b.create_block();
+        let empty = none();
+        let choose = b.icmp_imm(ULT, shape.input, 1);
+        if on_every_path {
+            b.jump(shape.body, in empty.as_slice());
+        } else {
+            b.brif(choose, shape.body, in empty.as_slice(), latch, in empty.as_slice());
+        }
+        b.switch_to_block(shape.body);
+        let done = b.icmp_imm(EQ, shape.counter, 10);
+        b.brif(done, shape.exit, in empty.as_slice(), latch, in empty.as_slice());
+        b.switch_to_block(latch);
+        let next = b.binary_imm(BinImm::IaddImm, shape.counter, 1);
+        close(inout b, shape, next);
+        bound_of(sink b)
+    }
+
+    fn test_a_test_on_every_cycle_bounds_the_loop() -> bool {
+        leaves_in_body(true) == 11 && leaves_in_body(false) == UNBOUNDED
+    }
+
+    // Two back edges with different steps.
+    fn two_latches(other: u64) -> u64 {
+        let mut b = start();
+        let shape = open(inout b, TY_I64, 0);
+        let cond = b.icmp_imm(ULT, shape.counter, 12);
+        test_header(inout b, shape, cond);
+        let left = b.create_block();
+        let right = b.create_block();
+        let empty = none();
+        let choose = b.icmp_imm(ULT, shape.input, 1);
+        b.brif(choose, left, in empty.as_slice(), right, in empty.as_slice());
+        b.switch_to_block(left);
+        let short = b.binary_imm(BinImm::IaddImm, shape.counter, 2);
+        let args = one(short);
+        b.jump(shape.header, in args.as_slice());
+        b.switch_to_block(right);
+        let next = b.binary_imm(BinImm::IaddImm, shape.counter, other);
+        close(inout b, shape, next);
+        bound_of(sink b)
+    }
+
+    fn test_every_back_edge_moves_the_counter() -> bool {
+        two_latches(3) == 6 && two_latches(0) == UNBOUNDED && two_latches(MAX) == UNBOUNDED
+    }
+
+    // `for i in 0..4 { for j in 0..limit {} }`.
+    fn nested(bounded_inner: bool) -> u64 {
+        let mut b = start();
+        let shape = open(inout b, TY_I64, 0);
+        let cond = b.icmp_imm(ULT, shape.counter, 4);
+        test_header(inout b, shape, cond);
+        let inner = b.create_block();
+        let body = b.create_block();
+        let latch = b.create_block();
+        let j = b.append_block_param(inner, TY_I64);
+        let zero = b.iconst(TY_I64, 0);
+        let first = one(zero);
+        b.jump(inner, in first.as_slice());
+        b.switch_to_block(inner);
+        let limit = b.iconst(TY_I64, 3);
+        let more = if bounded_inner {
+            b.icmp(ULT, j, limit)
+        } else {
+            b.icmp(ULT, j, shape.input)
+        };
+        let empty = none();
+        b.brif(more, body, in empty.as_slice(), latch, in empty.as_slice());
+        b.switch_to_block(body);
+        let step = b.iconst(TY_I64, 1);
+        let again = b.binary(Bin::Iadd, j, step);
+        let back = one(again);
+        b.jump(inner, in back.as_slice());
+        b.switch_to_block(latch);
+        let next = b.binary_imm(BinImm::IaddImm, shape.counter, 1);
+        close(inout b, shape, next);
+        bound_of(sink b)
+    }
+
+    fn test_nested_loops_multiply() -> bool {
+        nested(true) == 12 && nested(false) == UNBOUNDED
+    }
+
+    // A cycle entered in two places.
+    fn test_an_irreducible_cycle_is_unbounded() -> bool {
+        let mut b = start();
+        let entry = b.create_block();
+        let input = b.append_block_param(entry, TY_I64);
+        let first = b.create_block();
+        let second = b.create_block();
+        let exit = b.create_block();
+        b.switch_to_block(entry);
+        let choose = b.icmp_imm(ULT, input, 1);
+        let empty = none();
+        b.brif(choose, first, in empty.as_slice(), second, in empty.as_slice());
+        b.switch_to_block(first);
+        b.jump(second, in empty.as_slice());
+        b.switch_to_block(second);
+        b.brif(choose, first, in empty.as_slice(), exit, in empty.as_slice());
+        b.switch_to_block(exit);
+        b.return_(in empty.as_slice());
+        bound_of(sink b) == UNBOUNDED
+    }
+}
