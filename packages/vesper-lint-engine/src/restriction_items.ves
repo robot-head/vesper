@@ -1,0 +1,536 @@
+// The checks of Clippy's `restriction` group on declarations and patterns.
+use @vesper-std/sugar::guard;
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    ConfNode,
+    EX_NAME,
+    FieldNode,
+    FnNode,
+    ImplNode,
+    ItemNode,
+    PAT_CONSTRUCTOR,
+    ParamNode,
+    PatNode,
+    TYPE_NAMED,
+    TraitNode,
+    TraitRefNode,
+    VariantNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    type_at,
+};
+use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_colon, k_comma, k_dot_dot, k_l_brace, k_l_paren, k_r_brace};
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::CheckedRule;
+use @vesper/lint::restriction::GroupRestriction;
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::check_syntax::item_start;
+use self::idioms::{IdiomFinding, token_at, token_kind, tokens_start};
+use self::pedantic_items::{Method, declarations};
+use self::pedantic_util::{
+    NO_FUNCTION,
+    byte_at,
+    find_text,
+    next_significant,
+    previous_significant,
+    report,
+    same_name,
+    token_bytes_are,
+};
+use self::restriction_text::{empty_variants, matching, owner};
+
+const ITEM_FUNCTION: u8 = 2;
+const ITEM_IMPL: u8 = 4;
+const ITEM_TRAIT: u8 = 5;
+const ITEM_CONFORMANCE: u8 = 6;
+const UNDERSCORE: u8 = 95;
+const COLON: u8 = 58;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const CASE_STEP: u8 = 32;
+const ONE_CALL: u64 = 1;
+
+fn found(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, start: u64, end: u64) {
+    report(inout r#out, CheckedRule::Restriction, slot, fi, start, end);
+}
+
+fn item_at(in ast: Ast, i: u64) -> ItemNode {
+    ast.items.get_or(
+        idx_from_raw[ItemNode](ast.m_items.try_get(i).unwrap_or(none())),
+        ItemNode { kind: 0, node: none() },
+    )
+}
+
+// A declared name without the module path an assembled program gives it.
+fn base(in ast: Ast, symbol: u32) -> ChunkSeq[u8] {
+    let text = lint_name_bytes(in ast, symbol);
+    let mut name = ChunkSeq::new[u8]();
+    for i in item_start(in text.as_slice())..text.len() {
+        name.push(text.try_get(i).unwrap_or(0));
+    }
+    name
+}
+
+fn before_in_order(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let (x, y) = (byte_at(in a, i), byte_at(in b, i));
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+// Whether a name of the list sorts before the one ahead of it.
+fn unordered(in ast: Ast, in names: Slice[u32]) -> bool {
+    for i in 1..names.len() {
+        let previous = base(in ast, names.try_get(i -% 1).unwrap_or(none()));
+        let next = base(in ast, names.try_get(i).unwrap_or(none()));
+        if before_in_order(in next.as_slice(), in previous.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Where a declaration's header ends: at its `{` or `(`.
+fn header_end(in bytes: Slice[u8], start: u64, end: u64, in open: Str) -> u64 {
+    find_text(in bytes, start, end, open)
+}
+
+fn field_name(in ast: Ast, id: u32) -> u32 {
+    match ast.fields.get(idx_from_raw[FieldNode](id)) {
+        Option::Some(field) => field.name,
+        Option::None => none(),
+    }
+}
+
+fn declared_names(in ast: Ast, adt: AdtNode) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..list_len(in ast, adt.variants) {
+        let id = idx_from_raw[VariantNode](list_at(in ast, adt.variants, i));
+        if let Option::Some(variant) = ast.variants.get(id) {
+            if adt.is_enum {
+                names.push(variant.name);
+            } else {
+                for j in 0..list_len(in ast, variant.fields) {
+                    names.push(field_name(in ast, list_at(in ast, variant.fields, j)));
+                }
+            }
+        }
+    }
+    names
+}
+
+// Whether the `{` at `open` holds entries that start with `pub` and entries
+// that do not.
+fn mixed_visibility(in tokens: Tokens, in bytes: Slice[u8], open: u64, close: u64) -> bool {
+    let mut public = false;
+    let mut private = false;
+    let mut depth: u64 = 0;
+    let mut starting = true;
+    let mut at = next_significant(in tokens, open +% 1);
+    while at < close {
+        let kind = token_kind(in tokens, at);
+        if starting && depth == 0 {
+            if token_bytes_are(in tokens, in bytes, at, "pub") {
+                public = true;
+            } else {
+                private = true;
+            }
+        }
+        starting = depth == 0 && kind == k_comma();
+        if kind == k_l_brace()
+            || kind == k_l_paren()
+            || token_bytes_are(in tokens, in bytes, at, "[")
+        {
+            depth = depth +% 1;
+        } else if kind == k_r_brace()
+            || token_bytes_are(in tokens, in bytes, at, ")")
+            || token_bytes_are(in tokens, in bytes, at, "]")
+        {
+            depth = depth -| 1;
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    public && private
+}
+
+// The module that names a qualified symbol, in CamelCase, or empty.
+fn module_name(in ast: Ast, symbol: u32) -> ChunkSeq[u8] {
+    let text = lint_name_bytes(in ast, symbol);
+    let mut end = item_start(in text.as_slice());
+    let mut word = ChunkSeq::new[u8]();
+    while end > 0 {
+        let last = byte_at(in text.as_slice(), end -% 1);
+        if last != UNDERSCORE && last != COLON {
+            break;
+        }
+        end = end -% 1;
+    }
+    if end == 0 {
+        return word;
+    }
+    let start = item_start(in text.as_slice()[0..end]);
+    let mut capital = true;
+    for i in start..end {
+        let b = byte_at(in text.as_slice(), i);
+        if b == UNDERSCORE {
+            // `_1` spells an underscore of the source name.
+            capital = true;
+        } else if !(capital && b >= DIGIT_0 && b <= DIGIT_9) {
+            let upper = capital && b >= LOWER_A && b <= LOWER_Z;
+            word.push(if upper { b -% CASE_STEP } else { b });
+            capital = false;
+        }
+    }
+    word
+}
+
+fn repeats_module(in ast: Ast, symbol: u32) -> bool {
+    let module = module_name(in ast, symbol);
+    let name = base(in ast, symbol);
+    let (size, length) = (module.len(), name.len());
+    size != 0
+        && length > size
+        && !module.as_slice().eq(in "Lib".as_bytes())
+        && (name.as_slice()[0..size].eq(in module.as_slice())
+            || name.as_slice()[(length -% size)..length].eq(in module.as_slice()))
+}
+
+fn public_name(in ast: Ast, name: u32) -> bool {
+    for i in 0..ast.m_public.len() {
+        if ast.m_public.try_get(i) == Option::Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn adt_checks(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    adt: AdtNode,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let (start, end) = (widen_u64(adt.start), widen_u64(adt.end));
+    let head = header_end(in bytes, start, end, "{");
+    let names = declared_names(in ast, adt);
+    if unordered(in ast, in names.as_slice()) {
+        let slot = GroupRestriction::ArbitrarySourceItemOrdering;
+        found(inout r#out, slot, NO_FUNCTION, start, head);
+    }
+    if public_name(in ast, adt.name) && repeats_module(in ast, adt.name) {
+        let slot = GroupRestriction::ModuleNameRepetitions;
+        found(inout r#out, slot, NO_FUNCTION, start, head);
+    }
+    let open = token_at(in tokens, head);
+    if token_kind(in tokens, open) != k_l_brace() {
+        return;
+    }
+    let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+    if adt.is_enum {
+        empty_variants(in ast, in sorted, in tokens, open, close, inout r#out);
+    } else if mixed_visibility(in tokens, in bytes, open, close) {
+        let slot = GroupRestriction::PartialPubFields;
+        found(inout r#out, slot, NO_FUNCTION, start, head);
+    }
+}
+
+fn method_names(in ast: Ast, list: u32) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..list_len(in ast, list) {
+        names.push(lint_fn_node(in ast, list_at(in ast, list, i)).name);
+    }
+    names
+}
+
+fn written_here(in bytes: Slice[u8], f: FnNode) -> bool {
+    f.start < f.end && widen_u64(f.end) <= bytes.len()
+}
+
+fn method_order(in ast: Ast, in bytes: Slice[u8], list: u32, inout r#out: ChunkSeq[IdiomFinding]) {
+    let names = method_names(in ast, list);
+    if !unordered(in ast, in names.as_slice()) {
+        return;
+    }
+    let first = lint_fn_node(in ast, list_at(in ast, list, 0));
+    if written_here(in bytes, first) {
+        let start = widen_u64(first.start);
+        let end = header_end(in bytes, start, widen_u64(first.end), "(");
+        let slot = GroupRestriction::ArbitrarySourceItemOrdering;
+        found(inout r#out, slot, NO_FUNCTION, start, end);
+    }
+}
+
+fn param_at(in ast: Ast, f: FnNode, i: u64) -> Option[ParamNode] {
+    ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+}
+
+// The parameters an implementation names differently from the trait.
+fn renamed(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    wanted: FnNode,
+    own: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if list_len(in ast, wanted.params) != list_len(in ast, own.params) {
+        return;
+    }
+    for i in 0..list_len(in ast, own.params) {
+        if let Option::Some(left) = param_at(in ast, wanted, i) {
+            if let Option::Some(right) = param_at(in ast, own, i) {
+                let (start, end) = (widen_u64(right.start), widen_u64(right.end));
+                if !same_name(in ast, left.name, right.name) && start < end && end <= bytes.len() {
+                    let slot = GroupRestriction::RenamedFunctionParams;
+                    found(inout r#out, slot, fi, start, end);
+                }
+            }
+        }
+    }
+}
+
+// The trait an implementation names, when this text declares it.
+fn implemented(in ast: Ast, c: ConfNode) -> Option[TraitNode] {
+    guard let Option::Some(named) = ast.trait_refs
+        .get(idx_from_raw[TraitRefNode](c.trait_ref)) else {
+        return Option::None;
+    };
+    let wanted = base(in ast, named.name);
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind == ITEM_TRAIT {
+            if let Option::Some(decl) = ast.traits.get(idx_from_raw[TraitNode](item.node)) {
+                if base(in ast, decl.name).as_slice().eq(in wanted.as_slice()) {
+                    return Option::Some(decl);
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn conformance(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in bytes: Slice[u8],
+    c: ConfNode,
+    in methods: Slice[Method],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    method_order(in ast, in bytes, c.methods, inout r#out);
+    let decl = implemented(in ast, c);
+    let target = type_at(in ast, c.self_ty);
+    for i in 0..list_len(in ast, c.methods) {
+        let own = lint_fn_node(in ast, list_at(in ast, c.methods, i));
+        if !written_here(in bytes, own) {
+            continue;
+        }
+        let name = base(in ast, own.name);
+        let start = widen_u64(own.start);
+        if let Option::Some(decl) = decl {
+            for j in 0..list_len(in ast, decl.methods) {
+                let wanted = lint_fn_node(in ast, list_at(in ast, decl.methods, j));
+                if base(in ast, wanted.name).as_slice().eq(in name.as_slice()) {
+                    let fi = owner(in ast, in sorted, start);
+                    renamed(in ast, in bytes, wanted, own, fi, inout r#out);
+                }
+            }
+        }
+        if target.kind != TYPE_NAMED {
+            continue;
+        }
+        for method in methods {
+            let other = lint_fn_node(in ast, method.id);
+            if same_name(in ast, method.owner, target.a)
+                && base(in ast, other.name).as_slice().eq(in name.as_slice())
+            {
+                let end = header_end(in bytes, start, widen_u64(own.end), "(");
+                let fi = owner(in ast, in sorted, start);
+                found(inout r#out, GroupRestriction::SameNameMethod, fi, start, end);
+            }
+        }
+    }
+}
+
+// The distinct places that name `name`, up to two.
+fn uses_of(in ast: Ast, name: u32) -> u64 {
+    let mut count: u64 = 0;
+    let mut seen: u64 = 0;
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, i as% u32);
+        if e.kind == EX_NAME && same_name(in ast, e.a, name) && e.start < e.end {
+            let start = widen_u64(e.start);
+            if count == 0 || seen != start {
+                count = count +% 1;
+                seen = start;
+            }
+            if count > ONE_CALL {
+                break;
+            }
+        }
+    }
+    count
+}
+
+fn single_call(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in bytes: Slice[u8],
+    id: u32,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let f = lint_fn_node(in ast, id);
+    if !written_here(in bytes, f) || f.body == none() || public_name(in ast, f.name) {
+        return;
+    }
+    let name = base(in ast, f.name);
+    if name.as_slice().eq(in "main".as_bytes()) || uses_of(in ast, f.name) != ONE_CALL {
+        return;
+    }
+    let start = widen_u64(f.start);
+    let end = header_end(in bytes, start, widen_u64(f.end), "(");
+    let fi = owner(in ast, in sorted, start);
+    found(inout r#out, GroupRestriction::SingleCallFn, fi, start, end);
+}
+
+// The fields a struct of this text declares, or none.
+fn field_count(in ast: Ast, in adts: Slice[AdtNode], name: u32) -> Option[u64] {
+    let wanted = base(in ast, name);
+    for adt in adts {
+        if !adt.is_enum && base(in ast, adt.name).as_slice().eq(in wanted.as_slice()) {
+            return Option::Some(declared_names(in ast, adt).len());
+        }
+    }
+    Option::None
+}
+
+// `name: _` entries, and a `..` that hides fields or none.
+fn field_pattern(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in adts: Slice[AdtNode],
+    pattern: PatNode,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let (start, end) = (widen_u64(pattern.start), widen_u64(pattern.end));
+    let brace = find_text(in bytes, start, end, "{");
+    if brace >= end {
+        return;
+    }
+    let open = token_at(in tokens, brace);
+    let close = matching(in tokens, open, k_l_brace(), k_r_brace());
+    let fi = owner(in ast, in sorted, start);
+    let mut entries: u64 = 0;
+    let mut rest = false;
+    let mut depth: u64 = 0;
+    let mut at = next_significant(in tokens, open +% 1);
+    let mut starting = true;
+    while at < close {
+        let kind = token_kind(in tokens, at);
+        if starting && depth == 0 {
+            if kind == k_dot_dot() {
+                rest = true;
+            } else {
+                entries = entries +% 1;
+            }
+        }
+        starting = depth == 0 && kind == k_comma();
+        if kind == k_l_brace() || kind == k_l_paren() {
+            depth = depth +% 1;
+        } else if kind == k_r_brace() || token_bytes_are(in tokens, in bytes, at, ")") {
+            depth = depth -| 1;
+        } else if depth == 0
+            && token_bytes_are(in tokens, in bytes, at, "_")
+            && token_kind(in tokens, previous_significant(in tokens, at)) == k_colon()
+        {
+            let from = tokens_start(in tokens, at);
+            let slot = GroupRestriction::UnneededFieldPattern;
+            found(inout r#out, slot, fi, from, token_end(in tokens, at));
+        }
+        at = next_significant(in tokens, at +% 1);
+    }
+    if !rest {
+        return;
+    }
+    if let Option::Some(total) = field_count(in ast, in adts, pattern.a) {
+        let slot = if entries == total {
+            GroupRestriction::UnnecessaryRestPattern
+        } else {
+            GroupRestriction::RestPatternAccessibleField
+        };
+        found(inout r#out, slot, fi, start, end);
+    }
+}
+
+/// The checks of the declarations and patterns this text writes.
+pub fn restriction_items(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in methods: ChunkSeq[Method],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let adts = declarations(in ast, in bytes);
+    for adt in adts.as_slice() {
+        adt_checks(in ast, in sorted, in tokens, in bytes, adt, inout r#out);
+    }
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind == ITEM_FUNCTION {
+            single_call(in ast, in sorted, in bytes, item.node, inout r#out);
+        } else if item.kind == ITEM_IMPL {
+            if let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+                method_order(in ast, in bytes, block.methods, inout r#out);
+            }
+        } else if item.kind == ITEM_TRAIT {
+            if let Option::Some(decl) = ast.traits.get(idx_from_raw[TraitNode](item.node)) {
+                method_order(in ast, in bytes, decl.methods, inout r#out);
+            }
+        } else if item.kind == ITEM_CONFORMANCE {
+            if let Option::Some(c) = ast.confs.get(idx_from_raw[ConfNode](item.node)) {
+                conformance(in ast, in sorted, in bytes, c, in methods.as_slice(), inout r#out);
+            }
+        }
+    }
+    // Expansion can copy a pattern, so each start reports once.
+    let mut last: u64 = 0;
+    for i in 0..ast.pats.len() {
+        if let Option::Some(pattern) = ast.pats.at(i) {
+            let start = widen_u64(pattern.start);
+            if pattern.kind == PAT_CONSTRUCTOR
+                && pattern.start < pattern.end
+                && start != last
+                && widen_u64(pattern.end) <= bytes.len()
+            {
+                last = start;
+                field_pattern(
+                    in ast,
+                    in sorted,
+                    in tokens,
+                    in bytes,
+                    in adts.as_slice(),
+                    pattern,
+                    inout r#out,
+                );
+            }
+        }
+    }
+}
