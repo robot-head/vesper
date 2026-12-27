@@ -361,22 +361,58 @@ that consumes `PlaceIr` or Lean definitions extracted by Stage 0 still trusts
 the Stage 0 front end. Executable refinement for the actual compiler, and
 coverage of all release artifacts, are open.
 
-**Packages (Chapter 11).** The Loom closure and ceiling proofs cover the
-emitted worklist and table decisions. Not verified: system lookup
-construction, spelling order, system name syntax, external semver ordering,
-input offsets, candidate and feature-table ordering, full root traversal,
-scheduling and target resolution across packages, active graph construction,
-diagnostic text and order, and native execution. The full launcher path for
-cross-platform scripts is not verified. `CapabilityEffects` models a per-function
-effect graph that has no matching code: the checker tests declared effect rows at
-each call, `vesper publish` compares reported effects with `capability_ceiling`,
-and the unused-capability lint takes one union over the whole package.
+**Package resolution (Chapter 11).** `LoomCorrespondence` covers feature
+visits, scheduling, retained edges, capability closure, diagnostics and the
+snapshot decision on decoded tables with stated invariants. The proofs assume
+the input spans, lookup tables, ordering and storage bounds they use.
+They leave open the construction of those inputs from arbitrary manifests,
+the full root traversal, system lookup and name validation, conformance to
+external SemVer, completeness of version search, the wording and order of
+the full report, and native execution. `CapabilityEffects` models a per-function
+effect graph. The checker tests declared effect rows at each call, and the
+unused-capability lint takes a union over the package.
+
+The resolver can activate an optional dependency, include it in a solution
+and validate a locked feature request. Package checking and native builds
+reject an import of that dependency with `E0111` even when it is selected.
+Also, `@vesper/loom-registry` requests a declared `default` feature when
+admitting one edge. A catalog solve does not request that feature by name
+automatically.
+
+**Scripts and schema generation (Chapter 11).** `ScriptSafety` covers a
+canonical Windows argument codec and successful cleanup in a child-process
+model. It does not establish correspondence with each platform's launcher
+or with programs that parse their own command lines. The standard-library
+script path cannot combine native execution with a script lock. The script
+launcher does not maintain a persistent executable cache.
+
+The schema planner accepts the manifest tables in Section 11.10. The
+ordinary package reader rejects `[build-dependencies]` with `E0115` in both
+`vesper check` and the preliminary check in `vesper build`, before reaching
+the schema driver. The driver expects a host-supplied
+`VESPER_LOOM_BUILD_CONTEXT` and a runner that accepts
+`run --cache DIR --request FILE --out DIR`. The command
+`vesper-loom-step` runs a component directly or serves the sandbox protocol.
+The mixed-protocol acceptance test checks its output in a temporary package
+independently of the scheduler. `SchemaCodegenSafety` takes effect rows as
+input and models tag allocation and retirement within one message lineage.
+It leaves open the extraction of effects, guest isolation, compiler lowering
+and wire compatibility of generated codecs. A generated function can grow
+a `ChunkSeq` without declaring `Alloc`. With both bounds empty,
+`lower_schema_outputs` accepts this function. Ordinary package checking
+rejects the same source in a handwritten module with `E0700`.
+
+For the delivery handler in Section 11.10, `vesper check` diagnoses a
+parameter consumed on only one branch (`E0309`). It accepts two successive
+`(sink lease).ack()` calls on the same branch if the first result is
+discarded. A native build that reaches the handler rejects this example
+at the check of linear balance after optimization (`E0414`).
 
 **Package registry (Chapter 11).** `vesper-fetch`
 (`packages/vesper-tool-fetch`) reads a manifest's `[registries]`, verifies the
 releases its registry dependencies can reach and writes them to a catalog, from
-which `vesper resolve --catalog` selects and records a `releases` row per
-package in `Loom.lock`. These parts of Chapter 11 are missing:
+which `vesper resolve --catalog` selects a release for each registry
+dependency. The following limitations apply.
 
 - On Windows the registry state directory of `vesper fetch` is protected only by
   its access control list: `@vesper/loom-tuf` checks no owner and no permissions
