@@ -4569,6 +4569,48 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
 }
 
 test {
+    use @vesper/check-lower-input::lower_input_words;
+    use @vesper/ir-opt::simd::optimize_vectors;
+
+    // Count actual register rewrites in the lowered body, then check
+    // that a second pass has no fusion or permutation left to perform.
+    fn register_rewrites(in source: Str, expected: u64) -> bool {
+        let words = lower_input_words(in source);
+        if words.try_get(0) != Option::Some(INPUT_PRODUCED) {
+            return false;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        push_word_bytes(inout bytes, in words.as_slice(), 1);
+        let mut r = Reader { pos: 0 };
+        let ctx = read_ctx(inout r, in bytes.as_slice());
+        let ast = read_ast(inout r, in bytes.as_slice(), in ctx);
+        let mut l = l_new(sink ctx, sink ast);
+        lower_all(inout l);
+        l.skipped == 0
+            && optimize_vectors(inout l.program, inout l.ctx.names) == expected
+            && optimize_vectors(inout l.program, inout l.ctx.names) == 0
+    }
+
+    @test
+    fn test_named_register_fusion() -> bool {
+        let shuffles = "fn f(x: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Baseline128]] { let y = x.swizzle(2, 3, 0, 1); y.swizzle(1, 2, 3, 0) }";
+        let product = "fn f(x: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Baseline128]] { let y = x.mul(x); y.add(x) }";
+        let dot = "fn f(x: Vec[u8, 16], z: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Avx2]] { let a = x.widen_u16(); let b = x.widen_u16(); let p = a.mul(b); let q = p.sum_quads(); q.add(z) }";
+        register_rewrites(in shuffles, 1)
+            && register_rewrites(in product, 1)
+            && register_rewrites(in dot, 2)
+    }
+
+    @test
+    fn test_register_fusion_preserves_other_uses() -> bool {
+        let shared = "fn f(x: Vec[u32, 4], b: bool) -> Vec[u32, 4] eff [Isa[Baseline128]] { let y = x.mul(x); let z = y.add(x); if b { y } else { z } }";
+        let written = "fn f(x: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Baseline128]] { let mut y = x.mul(x); y = x; y.add(x) }";
+        let rounded = "fn f(x: Vec[f32, 4]) -> Vec[f32, 4] eff [Isa[Baseline128]] { let y = x.mul(x); y.add(x) }";
+        register_rewrites(in shared, 0)
+            && register_rewrites(in written, 0)
+            && register_rewrites(in rounded, 0)
+    }
+
     fn test_package_report_looks_up_a_copied_display() -> bool {
         let mut files = ChunkSeq::new[u8]();
         put_u64(inout files, 2);
