@@ -125,16 +125,23 @@ use @vesper/place-ir-lower::ast::{
     handler_return_input,
     lent_function_type,
 };
+use @vesper/place-ir-lower::handler_heads::{
+    HANDLER_GROUP_AMBIGUOUS,
+    HANDLER_GROUP_DUPLICATE_LABEL,
+    HANDLER_GROUP_UNKNOWN,
+};
 use @vesper/place-ir-lower::ops::{
     INTO_STREAM,
     INVALID_STREAM_DISPATCH,
     OwnedStream,
     STREAM_NEXT,
     StreamTarget,
+    col_name_from_type_args,
     generator_arguments_match_bounds,
     generator_cursor,
     has_stream_dispatch,
     is_stream_poll_stub,
+    load_vec_col_name,
     owned_stream,
     owned_stream_targets,
     resolve_seq_call,
@@ -149,12 +156,7 @@ use @vesper/place-ir-lower::ops::{
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use self::ast_lower::{
-    HANDLER_GROUP_AMBIGUOUS,
-    HANDLER_GROUP_DUPLICATE_LABEL,
-    HANDLER_GROUP_UNKNOWN,
-    I128_SIGN_WORD,
-};
+use self::ast_lower::I128_SIGN_WORD;
 use self::box_types::{
     BOX_CONSTRUCTOR,
     check_box_call,
@@ -211,12 +213,13 @@ use self::sugar_policy::{
     empty_inputs,
     failure_row,
     has_codegen_policy_at,
-    has_policy_at,
+    has_policy_over,
     primitive_failure,
     region_at,
     resolved_place_failure,
     resolved_span,
     scoped_effect_failure,
+    source_module,
     unhandled_child,
 };
 use self::tables::{int_fits, int_kind};
@@ -269,6 +272,7 @@ use self::vector_types::{
     check_array_set,
     check_vector_call,
     check_vector_method,
+    vector_type,
 };
 
 pub const NONE32: u32 = 4294967295;
@@ -311,7 +315,7 @@ pub const X_RANGE: u8 = 17;
 pub const X_BREAK: u8 = 18;
 pub const X_CONTINUE: u8 = 19;
 pub const X_RETURN: u8 = 20;
-const X_CLOSURE: u8 = 21;
+pub const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 
 copy struct Binding {
@@ -1304,6 +1308,10 @@ fn sequence_payload(in tc: Tc, ty: u32) -> u32 {
     tc.types.arg(ty, index)
 }
 
+fn is_byte(in tc: Tc, ty: u32) -> bool {
+    tc.types.arity(ty) == 0 && tc.types.name(ty) == tc.world.k.u8_
+}
+
 fn seq_method_result(inout tc: Tc, bt: u32, mname: u32) -> u32 {
     if tc.types.arity(bt) == 0 {
         return NONE32;
@@ -1406,7 +1414,8 @@ fn seq_arg_goal(inout tc: Tc, bt: u32, mname: u32, ai: u64, n: u64) -> u32 {
         || is_op(in tc, mname, in "try_make_ascii_lowercase")
         || is_op(in tc, mname, in "try_fill")
         || is_op(in tc, mname, in "find_not_in")
-        || (is_op(in tc, mname, in "fill") && n == SEQ_FILL_RANGE_ARGS);
+        || (is_op(in tc, mname, in "fill") && n == SEQ_FILL_RANGE_ARGS)
+        || is_op(in tc, mname, in SWAP_OPERATION);
     let three_index = is_op(in tc, mname, in "copy_within")
         || is_op(in tc, mname, in "try_copy_within");
     if (ai == 0 && first_index)
@@ -1632,7 +1641,7 @@ fn sugar_operation_span(inout tc.{sugar_violation, sugar}: Tc, e: Ex) -> Option[
     match resolved_span(in tc.sugar, e.s0, e.s1) {
         Option::Some(span) => Option::Some(span),
         Option::None => {
-            if has_policy_at(in tc.sugar, e.s0) || has_policy_at(in tc.sugar, e.s1) {
+            if has_policy_over(in tc.sugar, e.s0, e.s1) {
                 // A malformed span cannot establish that the operation was
                 // outside its expansion or inside a caller hole.
                 note_sugar_violation(inout tc, POLICY_BAD_METADATA);
@@ -3721,13 +3730,114 @@ fn check_projection_access(inout tc: Tc, in a: Ast, id: u64, pass: u8) {
     }
 }
 
+// The type of the call `e` of `method` on a `TiledSeq` of type `receiver`, or
+// NONE32 when its element or the column it names is unknown. The typed spans of
+// these results give the native build the types of the values it computes.
+fn tiled_method_result(
+    inout tc.{names, scratch1, types, u64_ty, unit_ty, world}: Tc,
+    in a: Ast,
+    e: Ex,
+    receiver: u32,
+    method: u32,
+) -> u32 {
+    if tc.names.spells(method, in "len".as_bytes())
+        || tc.names.spells(method, in "tile_count".as_bytes())
+    {
+        return tc.u64_ty;
+    }
+    if tc.names.spells(method, in "push".as_bytes())
+        || tc.names.spells(method, in "set".as_bytes())
+        || tc.names.spells(method, in "col_set".as_bytes())
+    {
+        return tc.unit_ty;
+    }
+    if tc.types.arity(receiver) == 0 {
+        return NONE32;
+    }
+    let element = tc.types.arg(receiver, 0);
+    if tc.names.spells(method, in "get".as_bytes()) {
+        return element;
+    }
+    let loads = tc.names.spells(method, in "load_tile_vec".as_bytes());
+    let column = if loads {
+        load_vec_col_name(in tc.types, in a, e, false)
+    } else if tc.names.spells(method, in "col_get".as_bytes()) {
+        col_name_from_type_args(in tc.types, in a, e, false)
+    } else {
+        NONE32
+    };
+    if column == NONE32 || tc.types.kind(element) != TyKind::Named {
+        return NONE32;
+    }
+    let field = field_step(inout tc.types, in tc.names, in tc.world, element, column, false);
+    if field == NONE32 || !loads {
+        return field;
+    }
+    let adt = tc.world.lookup(tc.types.name(element));
+    if adt == NONE32 || tc.world.adt(adt).tile == 0 {
+        return NONE32;
+    }
+    // One lane for each row of a tile: `tile` holds the width plus one.
+    let mut digits = take_vector[u8](inout tc.types.work.bytes);
+    push_decimal(inout digits, widen_u64(tc.world.adt(adt).tile -% 1));
+    let count = tc.names.intern(in digits.as_slice());
+    return_vector[u8](inout tc.types.work.bytes, sink digits);
+    let lanes = tc.types.named0(count);
+    vector_type(inout tc, tc.world.k.vec, field, lanes)
+}
+
 // Builtin method modes are available after the typed spans have been installed.
-fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex) {
+// A `TiledSeq` method that reads no column (`len`, `tile_count`) or one
+// column needs permission for that column alone, which this checks. False for
+// a method of the whole sequence.
+fn check_tiled_projection(
+    inout tc: Tc,
+    in a: Ast,
+    id: u64,
+    callee: Ex,
+    root: u32,
+    in fields: ChunkSeq[u32],
+) -> bool {
+    let method = n32(callee.b);
+    if tc.names.spells(method, in "len".as_bytes())
+        || tc.names.spells(method, in "tile_count".as_bytes())
+    {
+        return true;
+    }
+    let call = a.ex(id);
+    let writes = tc.names.spells(method, in "col_set".as_bytes());
+    let column = if writes || tc.names.spells(method, in "col_get".as_bytes()) {
+        col_name_from_type_args(in tc.types, in a, call, false)
+    } else if tc.names.spells(method, in "load_tile_vec".as_bytes()) {
+        load_vec_col_name(in tc.types, in a, call, false)
+    } else {
+        NONE32
+    };
+    if column == NONE32 {
+        return false;
+    }
+    let mut path = take_vector[u32](inout tc.types.work.ids);
+    for i in 0..fields.len() {
+        path.push(u32_at(in fields, i));
+    }
+    path.push(column);
+    let pass = if writes { TyPass::Inout } else { TyPass::In };
+    check_projection_fields(inout tc, in a, root, in path, pass, a.ex(callee.a));
+    return_vector[u32](inout tc.types.work.ids, sink path);
+    true
+}
+
+fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex, receiver_ty: u32) {
     if tc.projected_methods.is_empty() || tc.projection_fault.is_some() || tc.lit_probe {
         return;
     }
     let (root, fields) = projection_fields(in a, callee.a);
     if root == NONE32 {
+        return;
+    }
+    if tc.types.name(receiver_ty) == tc.world.k.tiled_seq
+        && check_tiled_projection(inout tc, in a, id, callee, root, in fields)
+    {
         return;
     }
     match projection_permission(in tc, in a, root, in fields, TyPass::Sink) {
@@ -4309,11 +4419,13 @@ fn checkpoint_body(in tc: Tc, in a: Ast, id: u64) -> Option[Ex] {
 // lexical wrapper around the supplied body. Its fixed Clock and open
 // child row still require their ordinary checks.
 fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
+    // Reachability pruning clears `has_body` but keeps the body, and a
+    // `within` in a function the entry never reaches still needs it.
     if tc.sugar.policies.regions.is_empty()
         || e.n != 1
         || e.m != 0
         || f.param_count != 1
-        || !f.has_body
+        || f.body == NONE64
         || !tc.names.spells(f.name, in PULSE_TIMER.as_bytes())
         || checkpoint_body(in tc, in a, f.body).is_none()
     {
@@ -4326,7 +4438,7 @@ fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
     let handled = checkpoint_body(in tc, in a, child.c)?;
     let body = sugar_operation_span(inout tc, handled)?;
     let call = sugar_operation_span(inout tc, e)?;
-    let author = a.ex(f.body).s0 >> 32;
+    let author = source_module(in tc.sugar, a.ex(f.body).s0)?;
     let mut at = cover_end(in tc.sugar.policies, call);
     loop {
         at = cover_before(in tc.sugar.policies, call, at);
@@ -8469,7 +8581,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             return check_fn_call(inout tc, in a, f, bt, e, ce, expected);
                         },
                         Option::None => {
-                            record_projected_method(inout tc, in a, eid, ce);
+                            record_projected_method(inout tc, in a, eid, ce, bt);
                             if tc.tr.active {
                                 match trait_call(
                                     inout tc,
@@ -8525,6 +8637,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             }
                             if is_op(in tc, mname, in "len") && array_element(in tc, bt) != NONE32 {
                                 check_receiver_mode(inout tc, ce, TyPass::In);
+                                // Not a sequence operation, so the sugar
+                                // audit cannot resolve it by itself.
+                                certify_sugar_call(inout tc, eid);
                             }
                             let regional = tname == tc.world.k.region_seq;
                             if regional {
@@ -8619,7 +8734,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 }
                             }
                             let seq_result = seq_method_result(inout tc, bt, mname);
-                            let rty = if regional && is_op(in tc, mname, in TRY_RESERVE_EXACT) {
+                            let tiled_result = if tname == tc.world.k.tiled_seq {
+                                tiled_method_result(inout tc, in a, e, bt, mname)
+                            } else {
+                                NONE32
+                            };
+                            let rty = if tiled_result != NONE32 {
+                                tiled_result
+                            } else if regional && is_op(in tc, mname, in TRY_RESERVE_EXACT) {
                                 tc.bool_ty
                             } else if regional && is_op(in tc, mname, in RESERVE_EXACT) {
                                 tc.unit_ty
@@ -8671,9 +8793,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             } else if is_op(in tc, mname, in "byte_at") {
                                 tc.types.named0(tc.world.k.u8_)
                             } else if is_op(in tc, mname, in "cmp")
-                                && tc.names.spells(tname, in "Slice".as_bytes())
+                                && (tc.names.spells(tname, in "Slice".as_bytes())
+                                    || (tname == tc.world.k.chunk_seq
+                                        && is_byte(in tc, sequence_payload(in tc, bt))))
                             {
-                                // `Slice[u8]::cmp`: `Ordering as i32` (#1996).
+                                // `cmp` of a byte slice or sequence: `Ordering
+                                // as i32` (#1996).
                                 tc.types.named0(tc.world.k.i32_)
                             } else if is_op(in tc, mname, in "try_byte_at") {
                                 let u8t = tc.types.named0(tc.world.k.u8_);

@@ -1,0 +1,420 @@
+// The daily keys held in Google Cloud KMS, for `daily_public` and
+// `daily_signature`. A key ring, `projects/P/locations/L/keyRings/R`, holds one
+// signing key for each daily key, each used at version 1: an ECDSA P-256 key
+// with SHA-256 for `loom-metadata`, and Ed25519 keys for `loom-package`,
+// `loom-countersign` and `loom-log`.
+//
+// Cloud KMS takes what an Ed25519 key signs whole, at most 64 KiB of it, and a
+// digest of what an ECDSA key signs. `loom-metadata` signs the documents that
+// grow with the registry, the targets and the snapshot, so it is the ECDSA one.
+// The other keys sign documents of bounded size.
+//
+// Every request goes through `gcloud`, the one `VESPER_GCLOUD` names or the one
+// on PATH, which signs in as its own configuration says. Public keys and
+// signatures are kept in a directory, made for its owner alone, so a registry
+// rebuilt from what it published asks Cloud KMS for nothing it has asked
+// before. The directory belongs with the registry: an ECDSA signature differs
+// each time it is made, so without it a rebuild serves other bytes under the
+// same versions.
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{
+    IoError,
+    create_dir_mode,
+    is_dir_path,
+    is_file_path,
+    process_id,
+    read_path,
+    remove_file,
+    rename_path,
+    write_path,
+};
+use @vesper-std/process::{arg_bytes, command_path, output, success};
+use @vesper-std/sugar::ensure;
+use @vesper/crypto::{EcdsaAlg, ecdsa_verify, ed25519_verify};
+use @vesper/loom-tlog::base64::base64_decode;
+use @vesper/loom-tuf::tuf_sha256_hex;
+use @vesper/tool-kit::{push_decimal, report_error, same};
+use self::PublishError;
+use self::sign::DailyKey;
+
+const GCLOUD_VARIABLE: Str = "VESPER_GCLOUD";
+const GCLOUD: Str = "gcloud";
+const KEY_PATH: Str = "/cryptoKeys/";
+const VERSION_PATH: Str = "/cryptoKeyVersions/1";
+const METADATA_KEY: Str = "loom-metadata";
+const PACKAGE_KEY: Str = "loom-package";
+const COUNTERSIGN_KEY: Str = "loom-countersign";
+const LOG_KEY: Str = "loom-log";
+const PEM_BEGIN: Str = "-----BEGIN PUBLIC KEY-----";
+const PEM_END: Str = "-----END PUBLIC KEY-----";
+// The base64 of the twelve bytes that open the DER of an Ed25519 public key,
+// and the lengths of that DER and of those bytes.
+const ED25519_DER_BASE64: Str = "MCowBQYDK2VwAyEA";
+const ED25519_DER_BYTES: u64 = 44;
+const ED25519_DER_PREFIX_BYTES: u64 = 12;
+// The same for an ECDSA P-256 public key: its DER opens with 26 bytes and ends
+// with the uncompressed point, whose first byte the base64 here holds too.
+const P256_DER_BASE64: Str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE";
+const P256_DER_BYTES: u64 = 91;
+const P256_DER_PREFIX_BYTES: u64 = 26;
+// An ECDSA P-256 signature in DER is at most this long, and no shorter than two
+// one-byte integers.
+const P256_SIGNATURE_MOST_BYTES: u64 = 72;
+const P256_SIGNATURE_LEAST_BYTES: u64 = 8;
+const DIGEST_FLAG: Str = "--digest-algorithm";
+const DIGEST: Str = "sha256";
+const PUBLIC_SUFFIX: Str = ".pub";
+const SIGNATURE_SUFFIX: Str = ".sig";
+const MESSAGE_SUFFIX: Str = ".message";
+const STAGING_SUFFIX: Str = ".partial";
+const ED25519_SIGNATURE_BYTES: u64 = 64;
+// The permissions of the directory: its owner's alone.
+const DIRECTORY_MODE: u32 = 0o700;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const DASH: u8 = 45;
+
+fn text(in value: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in value.as_bytes());
+    r#out
+}
+
+fn key_name(which: DailyKey) -> ChunkSeq[u8] {
+    match which {
+        DailyKey::DailyMetadata => text(in METADATA_KEY),
+        DailyKey::DailyPackage => text(in PACKAGE_KEY),
+        DailyKey::DailyCountersign => text(in COUNTERSIGN_KEY),
+        DailyKey::DailyLog => text(in LOG_KEY),
+    }
+}
+
+// Whether `which` is an ECDSA key, which signs a digest.
+fn signs_digest(which: DailyKey) -> bool {
+    match which {
+        DailyKey::DailyMetadata => true,
+        _ => false,
+    }
+}
+
+// The resource name of the version of `which` in `key_ring`.
+fn version_name(in key_ring: Slice[u8], which: DailyKey) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in key_ring);
+    r#out.extend(in KEY_PATH.as_bytes());
+    let name = key_name(which);
+    r#out.extend(in name.as_slice());
+    r#out.extend(in VERSION_PATH.as_bytes());
+    r#out
+}
+
+// The hex SHA-256 of `data`.
+fn digest_of(in data: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in data);
+    tuf_sha256_hex(in bytes)
+}
+
+// What the files about `which` in `key_ring` are named in `directory`, less
+// their suffixes: the key, and a digest of the ring, so that a directory never
+// answers for one ring what it was given for another.
+fn kept(in key_ring: Slice[u8], in directory: Slice[u8], which: DailyKey) -> ChunkSeq[u8]
+    eff [Ffi[Crypto]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in directory);
+    r#out.push(SLASH);
+    let name = key_name(which);
+    r#out.extend(in name.as_slice());
+    r#out.push(DASH);
+    let ring = digest_of(in key_ring);
+    r#out.extend(in ring.as_slice());
+    r#out
+}
+
+// The bytes of the file at `path`, empty when it cannot be read.
+fn contents(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    if !is_file_path(in path) {
+        return ChunkSeq::new[u8]();
+    }
+    handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// Makes `directory` if it is not there; false when it cannot.
+fn private_directory(in directory: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if is_dir_path(in directory) {
+        return true;
+    }
+    let Option::Some(name) = String::from_utf8(in directory) else {
+        return false;
+    };
+    handle Fail[IoError] in {
+        create_dir_mode(in name.as_str(), DIRECTORY_MODE);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => is_dir_path(in directory),
+    }
+}
+
+fn moved(in from: Slice[u8], in to: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        rename_path(in from, in to);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn stored(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Removes the file at `path`; one that stays is left behind.
+fn discarded(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let Option::Some(name) = String::from_utf8(in path) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_file(in name.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+// Runs `gcloud kms` with `arguments`; whether it succeeded.
+fn gcloud(in arguments: Slice[ChunkSeq[u8]]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut program = text(in GCLOUD);
+    if let Option::Some(named) = var_bytes(GCLOUD_VARIABLE) {
+        if !named.is_empty() {
+            program = named;
+        }
+    }
+    let mut c = command_path(in program.as_slice());
+    arg_bytes(inout c, in "kms".as_bytes());
+    for i in 0..arguments.len() {
+        if let Option::Some(argument) = arguments.try_get(i) {
+            arg_bytes(inout c, in argument.as_slice());
+        }
+    }
+    handle Fail[IoError] in {
+        let finished = output(sink c);
+        if !success(finished.status) {
+            report_error(in finished.stderr.as_slice());
+        }
+        success(finished.status)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// `pem` without its carriage returns.
+fn unix_lines(in pem: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..pem.len() {
+        if let Option::Some(byte) = pem.try_get(i) {
+            if byte != CARRIAGE_RETURN {
+                r#out.push(byte);
+            }
+        }
+    }
+    r#out
+}
+
+// The base64 of the key in the PEM `pem`: its lines but the first and last.
+fn pem_body(in pem: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    for i in 0..pem.len() +% 1 {
+        if i == pem.len() || pem.try_get(i) == Option::Some(LINE_FEED) {
+            let line = pem[start..i];
+            if !same(in line, in PEM_BEGIN.as_bytes()) && !same(in line, in PEM_END.as_bytes()) {
+                body.extend(in line);
+            }
+            start = i +% 1;
+        }
+    }
+    body
+}
+
+// The bytes after the first `skip` of the DER in `pem`, when it opens with the
+// base64 `prefix` and is `length` bytes long; empty otherwise.
+fn key_after(in pem: Slice[u8], in prefix: Str, length: u64, skip: u64) -> ChunkSeq[u8] {
+    let body = pem_body(in pem);
+    let opening = prefix.as_bytes();
+    let mut der = ChunkSeq::new[u8]();
+    let mut key = ChunkSeq::new[u8]();
+    if body.len() >= opening.len()
+        && same(in body.as_slice()[0..opening.len()], in opening)
+        && base64_decode(in body.as_slice(), inout der)
+        && der.len() == length
+    {
+        key.extend(in der.as_slice()[skip..length]);
+    }
+    key
+}
+
+// The key that signatures of `which` are checked with, from its PEM: the 32
+// bytes of an Ed25519 key or the point of an ECDSA one; empty when `pem` is not
+// such a key.
+fn checking_key(in pem: Slice[u8], which: DailyKey) -> ChunkSeq[u8] {
+    if signs_digest(which) {
+        key_after(in pem, in P256_DER_BASE64, P256_DER_BYTES, P256_DER_PREFIX_BYTES)
+    } else {
+        key_after(in pem, in ED25519_DER_BASE64, ED25519_DER_BYTES, ED25519_DER_PREFIX_BYTES)
+    }
+}
+
+// The PEM of the public key of `which`, from `directory` or from Cloud KMS.
+fn public_pem(in key_ring: Slice[u8], in directory: Slice[u8], which: DailyKey) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let ready = private_directory(in directory);
+    ensure ready else PublishError::SigningKeyUnusable;
+    let mut path = kept(in key_ring, in directory, which);
+    path.extend(in PUBLIC_SUFFIX.as_bytes());
+    if !is_file_path(in path.as_slice()) {
+        let mut staging = ChunkSeq::new[u8]();
+        staging.extend(in path.as_slice());
+        staging.push(DOT);
+        push_decimal(inout staging, widen_u64(process_id()));
+        let mut arguments = ChunkSeq::new[ChunkSeq[u8]]();
+        arguments.push(text(in "keys"));
+        arguments.push(text(in "versions"));
+        arguments.push(text(in "get-public-key"));
+        arguments.push(version_name(in key_ring, which));
+        arguments.push(text(in "--output-file"));
+        let mut wanted = ChunkSeq::new[u8]();
+        wanted.extend(in staging.as_slice());
+        arguments.push(sink wanted);
+        let fetched = gcloud(in arguments.as_slice())
+            && moved(in staging.as_slice(), in path.as_slice());
+        ensure fetched else PublishError::SigningKeyUnusable;
+    }
+    let held = contents(in path.as_slice());
+    let pem = unix_lines(in held.as_slice());
+    let key = checking_key(in pem.as_slice(), which);
+    let usable = !key.is_empty();
+    ensure usable else PublishError::SigningKeyUnusable;
+    pem
+}
+
+// The public key of `which` as the registry's documents name it: the 32 bytes
+// of an Ed25519 key, or the PEM of an ECDSA one.
+pub fn kms_public(in key_ring: Slice[u8], in directory: Slice[u8], which: DailyKey) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let pem = public_pem(in key_ring, in directory, which);
+    if signs_digest(which) {
+        pem
+    } else {
+        checking_key(in pem.as_slice(), which)
+    }
+}
+
+// Whether `signature` is over `message` by the key `which`, checked with `key`.
+fn verifies(
+    which: DailyKey,
+    in key: ChunkSeq[u8],
+    in message: ChunkSeq[u8],
+    in signature: ChunkSeq[u8],
+) -> bool eff [Ffi[Crypto]] {
+    if signs_digest(which) {
+        signature.len() >= P256_SIGNATURE_LEAST_BYTES
+            && signature.len() <= P256_SIGNATURE_MOST_BYTES
+            && ecdsa_verify(
+                EcdsaAlg::P256Sha256Asn1,
+                in key.as_slice(),
+                in message.as_slice(),
+                in signature.as_slice(),
+            )
+    } else {
+        signature.len() == ED25519_SIGNATURE_BYTES
+            && ed25519_verify(in key.as_slice(), in message.as_slice(), in signature.as_slice())
+    }
+}
+
+// Asks for the signature of `message` by `which` and leaves it at `path` if
+// `public` verifies it.
+fn signs(
+    in key_ring: Slice[u8],
+    which: DailyKey,
+    in public: ChunkSeq[u8],
+    in message: ChunkSeq[u8],
+    in path: Slice[u8],
+) -> bool eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    // Names of this process's own, so that two signers do not share a file.
+    let mut stem = ChunkSeq::new[u8]();
+    stem.extend(in path);
+    stem.push(DOT);
+    push_decimal(inout stem, widen_u64(process_id()));
+    let mut input = ChunkSeq::new[u8]();
+    input.extend(in stem.as_slice());
+    input.extend(in MESSAGE_SUFFIX.as_bytes());
+    let mut staging = stem;
+    staging.extend(in STAGING_SUFFIX.as_bytes());
+    if !stored(in input.as_slice(), in message.as_slice()) {
+        return false;
+    }
+    let mut arguments = ChunkSeq::new[ChunkSeq[u8]]();
+    arguments.push(text(in "asymmetric-sign"));
+    arguments.push(text(in "--version"));
+    arguments.push(version_name(in key_ring, which));
+    arguments.push(text(in "--input-file"));
+    let mut named = ChunkSeq::new[u8]();
+    named.extend(in input.as_slice());
+    arguments.push(sink named);
+    arguments.push(text(in "--signature-file"));
+    let mut wanted = ChunkSeq::new[u8]();
+    wanted.extend(in staging.as_slice());
+    arguments.push(sink wanted);
+    if signs_digest(which) {
+        arguments.push(text(in DIGEST_FLAG));
+        arguments.push(text(in DIGEST));
+    }
+    let answered = gcloud(in arguments.as_slice());
+    discarded(in input.as_slice());
+    if !answered {
+        return false;
+    }
+    let signature = contents(in staging.as_slice());
+    verifies(which, in public, in message, in signature) && moved(in staging.as_slice(), in path)
+}
+
+// The signature of `message` by `which` of the key ring `key_ring`, from
+// `directory` or from Cloud KMS. One that the key does not verify is not kept.
+pub fn kms_signature(
+    which: DailyKey,
+    in key_ring: Slice[u8],
+    in directory: Slice[u8],
+    in message: ChunkSeq[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    let pem = public_pem(in key_ring, in directory, which);
+    let public = checking_key(in pem.as_slice(), which);
+    let mut path = kept(in key_ring, in directory, which);
+    path.push(DASH);
+    let digest = digest_of(in message.as_slice());
+    path.extend(in digest.as_slice());
+    path.extend(in SIGNATURE_SUFFIX.as_bytes());
+    let held = contents(in path.as_slice());
+    if verifies(which, in public, in message, in held) {
+        return held;
+    }
+    let signed = signs(in key_ring, which, in public, in message, in path.as_slice());
+    ensure signed else PublishError::SignatureRefused;
+    contents(in path.as_slice())
+}
