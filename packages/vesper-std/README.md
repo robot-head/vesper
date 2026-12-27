@@ -177,6 +177,33 @@ Keys need the builtin `Ord` (`CacheBTree`, `OrderedSet`) or `Eq + Hash`
 (`FlatTable`, `FlatSet`). The integers, `bool`, `()` and small tuples have
 them; a struct opts in with empty impls such as `impl Ord for Point {}`.
 
+The `flat_disjoint` module adds `get_disjoint_mut` to `FlatTable`. It lends the
+callback two values in key order. A missing key or two keys that name the
+same entry produce `None` without calling the callback.
+
+For a known maximum number of copy keys and values, `flat_region` reserves
+the index and dense entries together in one `RegionSeq`. The first slot holds
+the entry count. A zero-capacity table reserves nothing. Operations take the
+region label as an argument and leave the region cursor unchanged after
+construction. A replacement returns `Ok(Some(old))`, a fresh insertion returns
+`Ok(None)`, and a full table returns the uninserted value in `Err`.
+
+```vesper
+use @vesper-std/collections::flat_region::{flat_table_with_region, get, try_insert};
+
+fn main() -> u64 eff [] {
+    region scratch(4096) {
+        let mut table = flat_table_with_region[scratch: Region, u64, u64](32);
+        let _ = try_insert[scratch: Region](inout table, 7u64, 42u64);
+        get[scratch: Region](in table, 7).unwrap_or(0)
+    }
+}
+```
+
+Use `length` and `entry_at` to scan the dense entries. As with `FlatTable`,
+`remove` fills a hole with the last entry. Treat the underlying sequence as
+table storage and use the module functions for all mutations.
+
 Pull-stream adapters own their sources. Terminal consumers such as `find`,
 `nth`, and `collect_seq` take an `inout` stream, so it is still available after
 the call. Import `Stream` alongside the source to call `.next()` or use

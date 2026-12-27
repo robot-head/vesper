@@ -1,0 +1,100 @@
+//! The owner must come back exactly once from either outcome of preparation.
+use @vesper/bridge::{
+    CallFailure,
+    Library,
+    Preparation,
+    PreparedCall,
+    RawArgument,
+    find_function,
+    parse,
+    prepare_call,
+};
+use @vesper/pulse::{
+    URING_CURRENT_OFFSET,
+    UringDriver,
+    uring_driver_fixed_available,
+    uring_driver_pending,
+    uring_driver_poll,
+    uring_lend_dma,
+};
+use @vesper/vsys::lexer::default_limits;
+
+const LIBRARY: Str = "sys library Shared (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { fn process(nocapture inout bytes: CSlice[u8]) -> ForeignVal[Unit]; }";
+const SYMBOL: Str = "process";
+const PREFIX: Str = "page";
+const TOKEN: u64 = 17;
+
+linear struct Receipt {
+    token: u64,
+}
+
+fn prepare[O](in library: Library, address: u64, length: u64, sink owner: O) -> (O, bool) {
+    match find_function(in library, in SYMBOL.as_bytes()) {
+        None => (owner, false),
+        Some(function) => {
+            let mut args = ChunkSeq::new[RawArgument]();
+            args.push(RawArgument::RawSlice { address, length });
+            match prepare_call(in library, function, sink args, sink owner) {
+                Preparation::Prepared(PreparedCall { words, owner }) => {
+                    let correct = match (words.try_get(0), words.try_get(1)) {
+                        (Some(base), Some(len)) =>
+                            words.len() == 2 && base.bits == address && len.bits == length,
+                        _ => false,
+                    };
+                    (owner, correct)
+                },
+                Preparation::Refused(CallFailure { error: _, argument: _, arguments: _, owner }) =>
+                    (owner, false),
+            }
+        },
+    }
+}
+
+pub fn check_preparation() -> bool {
+    let Result::Ok(lib) = parse(in LIBRARY.as_bytes(), default_limits()) else {
+        return false;
+    };
+    let (returned, valid) = prepare(in lib, 4096, PREFIX.len(), Receipt { token: TOKEN });
+    let (receipt, refused) = prepare(in lib, 0, PREFIX.len(), sink returned);
+    let Receipt { token } = receipt;
+    valid && !refused && token == TOKEN
+}
+
+pub fn loan_write(sink driver: UringDriver, fd: i32) -> (UringDriver, bool) eff [Ffi[PulseSys]] {
+    let Result::Ok(lib) = parse(in LIBRARY.as_bytes(), default_limits()) else {
+        return (driver, false);
+    };
+    let page = match uring_lend_dma(sink driver, in PREFIX.as_bytes()) {
+        Result::Ok(page) => page,
+        Result::Err(returned) => return (returned, false),
+    };
+    let address = page.address();
+    let length = page.len();
+    let (loan, ready) = prepare(in lib, address, length, sink page);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(length, 0);
+    if !ready
+        || loan.key() <= 0
+        || !loan.copy_to(inout bytes[..])
+        || !bytes.as_slice().eq(in PREFIX.as_bytes())
+    {
+        return (loan.release(), false);
+    }
+    let (returned, issued) = loan.submit_write(fd, URING_CURRENT_OFFSET, TOKEN);
+    let Result::Ok(id) = issued else {
+        return (returned, false);
+    };
+    // The page belongs to the kernel through the terminal completion.
+    let mut d = match uring_lend_dma(sink returned, in PREFIX.as_bytes()) {
+        Result::Ok(unexpected) => return (unexpected.release(), false),
+        Result::Err(busy) => busy,
+    };
+    let busy = uring_driver_fixed_available(in d) == 0 && uring_driver_pending(in d) == 1;
+    let poll = uring_driver_poll(inout d, true);
+    let ok = match poll.completions.try_get(0) {
+        Some(row) => row.ok && row.id.bits == id.bits && row.token == TOKEN && row.bytes == length,
+        None => false,
+    };
+    let ready_again = busy && ok && poll.error == 0 && uring_driver_fixed_available(in d) == 1;
+    (d, ready_again)
+}

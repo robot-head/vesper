@@ -118,19 +118,27 @@ checked against; and the release of what a failed block wrote.
 **Lazy variants (Chapter 13).** The compiler lowers a `lazy` variant to a
 strict one with a function for its body, and a `match` whose first arm names a
 variant of the enum forces its scrutinee first, as do `if let`, `while let` and
-`let else` with such a pattern. A force takes constant stack
-where one lazy value is another's body, and where a body is a `match` of its
-`!` child: that child is forced before the body runs, with the variants that
-wait for it on a heap list, where Section 13.4 reverses pointers in place. A
-body that forces a lazy value anywhere else recurses; one that instead returns
-another lazy variant, whose body starts with that `match`, takes constant
-stack. An owned scrutinee is
-consumed. A place lent `inout`, and the operand of `match inout`, is forced by
-moving the value out and writing the result back. A forcing match through a
+`let else` with such a pattern. When a match on the `!` child is the first
+observable operation in the body, the driver reverses the links in the
+existing `Box` cells and restores them on the way back. It follows local
+moves, skips simple operands such as wrapping arithmetic, and can test
+scalar fields to select a branch or the right side of `&&` or `||`.
+These matches take constant stack, as does following a body that returns
+another lazy variant. A force after a call, a write or a computation
+that can trap can still recurse.
+An owned scrutinee is consumed. For a place lent `inout` or the operand of
+`match inout`, the driver replaces the value with a private marker and writes
+the result back. Forcing a marked cell traps. A forcing match through a
 shared borrow and a nested pattern of such an enum are refused.
-There is no lock on the cell: the exclusive loan keeps other code out. An enum
-with lazy variants cannot be `pub` or derive traits. A body may allocate, where
-Section 13.4 admits only an empty or `Div` row.
+The exclusive loan keeps other code out of the cell. An enum with lazy
+variants cannot be `pub` or derive traits. A body may diverge. The checker
+rejects heap growth in the body and its callees, with one exception. A
+`Box::new` of the same enum can form a field of the returned constructor.
+When a body matches its marked child directly, an arm can reuse the
+child's cell for one field of the same type. The manuscript's `Append`
+uses this form and can be forced in `eff []`. Callers that force a
+stream pay for any fresh cell. Section 13.4 admits only an empty or
+`Div` row.
 [Issue 9491](https://github.com/robot-head/vesper/issues/9491) tracks these.
 
 **Lent closures in Lean.** The extractor models a lent closure's captured

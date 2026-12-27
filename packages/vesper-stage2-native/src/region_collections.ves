@@ -1,9 +1,8 @@
-//! A collection occupies its length, one generation word per allocation,
-//! then the contiguous payload cells. A unique product has one allocation
-//! and can only be moved out whole. All offsets are relative to the owning
-//! region, including when a helper borrows its caller's frame.
-use @vesper/check-data::util::{take_vector, return_vector};
-use @vesper/check-data::util::{add, inc};
+//! A two-word header holds the length and entry stride. Each generation
+//! word immediately precedes its payload. One offset addresses both, so
+//! a loan uses exactly the same handle in an owning or a borrowed frame.
+
+use @vesper/check-data::util::{add, inc, return_vector, take_vector};
 use @vesper/native-backend::scalar::{
     ADD,
     AND,
@@ -19,8 +18,6 @@ use @vesper/native-backend::scalar::{
     NO_VALUE,
     OR,
     SELECT,
-    SHL,
-    SHR,
     SUB,
     SYMBOL_GOT,
     SYMBOL_RELATIVE,
@@ -28,7 +25,7 @@ use @vesper/native-backend::scalar::{
     UNSIGNED_GREATER,
     UNSIGNED_GREATER_EQUAL,
 };
-use @vesper/native-backend::x86_64::QWORD_BITS;
+use @vesper/native-backend::x86_64::{DWORD_BITS, QWORD_BITS};
 use @vesper/place-ir::InstRow;
 use @vesper/place-ir-lower::lower::L;
 use self::abi::{
@@ -46,32 +43,27 @@ use self::memory::{load_product, product_cells, store_fields};
 use self::native::Function;
 use self::region::{
     MAX_REGION_CHARGE,
-    REGION_OFFSET_BITS,
+    REGION_ALIGNMENT,
     REGION_USED_OFFSET,
     REGION_WORD_BYTES,
-    REGION_WORD_SHIFT,
     RegionOp,
     box_payload,
 };
 use self::region_fault::{BOUND_MESSAGE, REGION_FAULT_STATUS, STDERR_FD};
-use self::region_timeline::discardable_payload;
+use self::region_timeline::{MAX_CHECKPOINTS, discardable_payload};
 
-// Payload and generation addresses are word aligned. The payload uses
-// a tagged byte offset. Pack the generation word index directly above it
-// by overlapping the alignment zeros, which the decoder masks back out.
-const GENERATION_SHIFT: u64 = REGION_OFFSET_BITS - REGION_WORD_SHIFT;
-const ALIGNED_OFFSET_MASK: u64 = MAX_REGION_CHARGE;
+// The low word holds a region-relative byte offset (native regions
+// are at most 1 GiB). The two tag bits fit in its alignment zeros.
+// The high word is the generation, including on a borrowed reference.
+const EPOCH_STEP: u64 = 1 << DWORD_BITS;
+const ALIGNED_OFFSET_MASK: u64 = EPOCH_STEP - REGION_WORD_BYTES;
 const INDEXED: u64 = 1;
-const EPOCH_STEP: u64 = 1 << (REGION_OFFSET_BITS + GENERATION_SHIFT);
-const VACANT: u64 = 1 << (QWORD_BITS - 1);
+const VACANT: u64 = 2;
 const LENGTH: u64 = 0;
-const FIRST_ENTRY: u64 = REGION_WORD_BYTES;
+const STRIDE: u64 = REGION_WORD_BYTES;
+const FIRST_ENTRY: u64 = STRIDE + REGION_WORD_BYTES;
 const PRODUCT_START: u64 = FIRST_ENTRY + REGION_WORD_BYTES;
 const INSERT_VALUE: u64 = 2;
-// The Wasm backend keeps a table's entries out of line (#7689), which grows
-// its header by one word. The native table charges that word at its end so
-// `used()` answers the same number; no entry lives there.
-const TABLE_TAIL_WORDS: u64 = 1;
 
 pub fn indexed_operation(op: u8) -> bool {
     op == RegionOp::Len
@@ -100,7 +92,7 @@ pub fn collection_bytes(in low: L, inst: InstRow) -> u64 {
     {
         return 0;
     }
-    let bytes = (inc(count *% inc(cells)) +% TABLE_TAIL_WORDS) *% REGION_WORD_BYTES;
+    let bytes = FIRST_ENTRY +% count *% inc(cells) *% REGION_WORD_BYTES;
     if bytes > MAX_REGION_CHARGE { 0 } else { bytes }
 }
 
@@ -117,35 +109,37 @@ fn arg(in low: L, inst: InstRow, index: u64, in m: Function) -> u64 {
     add(m.arguments, low.program.op(add(call_argument(inst.a, index), ARGUMENT_VALUE)))
 }
 
-pub fn shared_used(base: u64, inout m: Function) -> u64 {
-    let header = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
-    masked(header, ALIGNED_OFFSET_MASK, inout m)
-}
-
-// Return the old cursor. Check the unpacked sum before updating the
-// header or touching any payload. A full frame plus one word must fault
-// instead of carrying into the limit bits and wrapping to offset zero.
+// A borrowed frame carries the same byte, record and serial counters as
+// a sequence region. A statically placed table needs only the byte cursor.
 pub fn advance_cursor(
     base: u64,
     size: u64,
+    records: u64,
     shared: bool,
     inout m: Function,
     inout graph.{imports, pending}: CallGraph,
 ) -> u64 {
-    let header = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
-    let before = if shared {
-        let cursor = masked(header, ALIGNED_OFFSET_MASK, inout m);
-        let limit = m.record(SHR, header, REGION_OFFSET_BITS, QWORD_BITS);
-        let next = offset(cursor, size, inout m);
-        let exhausted = m.record(COMPARE, next, limit, UNSIGNED_GREATER);
-        guard(exhausted, inout m, inout graph);
-        cursor
-    } else {
-        header
-    };
-    let after = offset(header, size, inout m);
+    if shared {
+        let limit = m.record(LOAD, base, REGION_BYTE_LIMIT, QWORD_BITS);
+        let bytes = constant(size, inout m);
+        let count = constant(records, inout m);
+        return advance_reservation(base, bytes, count, limit, inout m, inout graph);
+    }
+    let before = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    let after = offset(before, size, inout m);
     m.store_addressed(base, after, ScalarKind::U64, REGION_USED_OFFSET);
     before
+}
+
+// A table index is relative to the word before the payload. A dynamic
+// ledger can have more fields before that word without moving the bits
+// reserved for a generation or changing the range of a table index.
+pub fn table_base(base: u64, shared: bool, inout m: Function) -> u64 {
+    if shared {
+        offset(base, SEQ_PAYLOAD_OFFSET -% REGION_WORD_BYTES, inout m)
+    } else {
+        base
+    }
 }
 
 pub fn collection_store(
@@ -163,26 +157,9 @@ pub fn collection_store(
     }
     let count = low.program.op(add(inst.a, CALL_COUNT));
     let entries = records(in low, inst);
-    let start = inc(entries) *% REGION_WORD_BYTES;
-    let mut fields = take_vector[u64](inout m.work.words);
-    for i in 0..count {
-        let source = arg(in low, inst, i, in m);
-        if !product_cells(in low, source, inout m, inout fields) {
-            return NO_VALUE;
-        }
-    }
-    if add(add(start, fields.len() *% REGION_WORD_BYTES), TABLE_TAIL_WORDS *% REGION_WORD_BYTES)
-        != size
-    {
-        return NO_VALUE;
-    }
-    let before = if m.region.sequences {
-        let state = m.sequence_region_base();
-        let capacity = m.region.scope.capacity;
-        advance_sequence_cursor(state, size, inc(entries), capacity, inout m, inout graph)
-    } else {
-        advance_cursor(base, size, shared, inout m, inout graph)
-    };
+    let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
+    let stride = inc(cells) *% REGION_WORD_BYTES;
+    let before = advance_cursor(base, size, inc(entries), shared, inout m, inout graph);
     let first = if shared {
         offset(before, REGION_WORD_BYTES, inout m)
     } else {
@@ -191,22 +168,32 @@ pub fn collection_store(
             Option::None => return NO_VALUE,
         }
     };
-    let table = m.record(ADD, base, first, QWORD_BITS);
+    let origin = table_base(base, shared, inout m);
+    let table = m.record(ADD, origin, first, QWORD_BITS);
     let length = constant(count, inout m);
     m.store_addressed(table, length, ScalarKind::U64, LENGTH);
-    let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
-    let stride = cells *% REGION_WORD_BYTES;
+    let step = constant(stride, inout m);
+    m.store_addressed(table, step, ScalarKind::U64, STRIDE);
+    let mut fields = take_vector[u64](inout m.work.words);
     for i in 0..entries {
-        let index = inc(i) *% REGION_WORD_BYTES;
-        let generation = offset(first, index, inout m);
-        let upper = m.record(SHL, generation, GENERATION_SHIFT, QWORD_BITS);
-        let payload = offset(first, add(add(start, i *% stride), INDEXED), inout m);
-        let handle = m.record(OR, upper, payload, QWORD_BITS);
-        m.store_addressed(table, handle, ScalarKind::U64, index);
-    }
-    let data = offset(table, start, inout m);
-    if !store_fields(in fields, data, block, inout m) {
-        return NO_VALUE;
+        fields.clear();
+        // Unique collections move one whole product. A copy collection
+        // has one entry and generation per argument.
+        let end = if entries == 1 { count } else { inc(i) };
+        for j in i..end {
+            let source = arg(in low, inst, j, in m);
+            if !product_cells(in low, source, inout m, inout fields) {
+                return NO_VALUE;
+            }
+        }
+        let at = FIRST_ENTRY +% i *% stride;
+        let index = offset(first, at, inout m);
+        let handle = offset(index, INDEXED, inout m);
+        m.store_addressed(table, handle, ScalarKind::U64, at);
+        let data = offset(table, add(at, REGION_WORD_BYTES), inout m);
+        if fields.len() != cells || !store_fields(in fields, data, block, inout m) {
+            return NO_VALUE;
+        }
     }
     let result_value = table;
     return_vector(inout m.work.words, sink fields);
@@ -261,6 +248,8 @@ fn guard_region(
         output.push(length, 0, inout m);
         let _ = output.call(write, ScalarKind::Unit, false, inout m);
     }
+    // The process terminates in exit, before the ordinary return path.
+    let _ = m.drain_region();
     let status = constant(REGION_FAULT_STATUS, inout m);
     let mut args = CallArguments::new();
     args.push(status, 0, inout m);
@@ -283,9 +272,97 @@ pub const SEQ_REGION: u64 = SEQ_DATA + REGION_WORD_BYTES;
 pub const SEQ_LIMIT: u64 = SEQ_REGION + REGION_WORD_BYTES;
 pub const SEQ_DESCRIPTOR_BYTES: u64 = SEQ_LIMIT + REGION_WORD_BYTES;
 const SEQ_MAX_COUNT: u64 = 4294967295;
-pub const SEQ_RECORD_COUNT: u64 = REGION_USED_OFFSET + REGION_WORD_BYTES;
-pub const SEQ_PAYLOAD_OFFSET: u64 = SEQ_RECORD_COUNT + REGION_WORD_BYTES;
-const SEQ_MAX_RECORDS: u64 = 1048576;
+const SEQ_RECORD_COUNT: u64 = REGION_USED_OFFSET + REGION_WORD_BYTES;
+// A checkpoint fits in a descriptor. The ledger itself is the sentinel
+// of the doubly linked list, so even a middle commit takes constant time.
+const MARK_OLDER: u64 = SEQ_RECORD_COUNT + REGION_WORD_BYTES;
+const MARK_NEWER: u64 = MARK_OLDER + REGION_WORD_BYTES;
+// The fifth descriptor word belongs to the owning frame. Borrowers
+// restore the cursor only and never touch another frame's finalizers.
+pub const MARK_DROP_HEAD: u64 = MARK_NEWER + REGION_WORD_BYTES;
+const SEQ_MARK_COUNT: u64 = MARK_NEWER + REGION_WORD_BYTES;
+const SEQ_SERIAL_COUNT: u64 = SEQ_MARK_COUNT + REGION_WORD_BYTES;
+pub const REGION_BYTE_LIMIT: u64 = SEQ_SERIAL_COUNT + REGION_WORD_BYTES;
+pub const SEQ_PAYLOAD_OFFSET: u64 = REGION_BYTE_LIMIT + REGION_WORD_BYTES;
+pub const SEQ_MAX_RECORDS: u64 = 1048576;
+const SEQ_MAX_SERIALS: u64 = 4398046511104;
+
+pub fn init_sequence_state(base: u64, zero: u64, inout m: Function) {
+    m.store_addressed(base, zero, ScalarKind::U64, REGION_USED_OFFSET);
+    m.store_addressed(base, zero, ScalarKind::U64, SEQ_RECORD_COUNT);
+    m.store_addressed(base, base, ScalarKind::U64, MARK_OLDER);
+    m.store_addressed(base, base, ScalarKind::U64, MARK_NEWER);
+    m.store_addressed(base, zero, ScalarKind::U64, SEQ_MARK_COUNT);
+    m.store_addressed(base, zero, ScalarKind::U64, SEQ_SERIAL_COUNT);
+    let bound = if m.region.shared && !m.region.external {
+        m.region.bytes -% SEQ_PAYLOAD_OFFSET
+    } else {
+        m.region.scope.capacity
+    };
+    let limit = constant(bound, inout m);
+    m.store_addressed(base, limit, ScalarKind::U64, REGION_BYTE_LIMIT);
+}
+
+// Only bytes and records can be recovered. Identities are spent even
+// when the next allocation starts at exactly the same address.
+fn copy_cursor(source: u64, target: u64, inout m: Function) {
+    let used = m.record(LOAD, source, REGION_USED_OFFSET, QWORD_BITS);
+    let count = m.record(LOAD, source, SEQ_RECORD_COUNT, QWORD_BITS);
+    m.store_addressed(target, used, ScalarKind::U64, REGION_USED_OFFSET);
+    m.store_addressed(target, count, ScalarKind::U64, SEQ_RECORD_COUNT);
+}
+
+fn serial_exhausted(next: u64, inout m: Function) -> u64 {
+    let limit = constant(SEQ_MAX_SERIALS, inout m);
+    m.record(COMPARE, next, limit, UNSIGNED_GREATER)
+}
+
+pub fn push_checkpoint(
+    base: u64,
+    mark: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) {
+    let serials = m.record(LOAD, base, SEQ_SERIAL_COUNT, QWORD_BITS);
+    let next = offset(serials, 1, inout m);
+    let exhausted = serial_exhausted(next, inout m);
+    let count = m.record(LOAD, base, SEQ_MARK_COUNT, QWORD_BITS);
+    let limit = constant(MAX_CHECKPOINTS, inout m);
+    let full = m.record(COMPARE, count, limit, UNSIGNED_GREATER_EQUAL);
+    let fault = m.record(OR, full, exhausted, QWORD_BITS);
+    guard_region(fault, true, inout m, inout graph);
+    let depth = offset(count, 1, inout m);
+    let older = m.record(LOAD, base, MARK_OLDER, QWORD_BITS);
+    copy_cursor(base, mark, inout m);
+    m.store_addressed(mark, older, ScalarKind::U64, MARK_OLDER);
+    m.store_addressed(mark, base, ScalarKind::U64, MARK_NEWER);
+    m.store_addressed(older, mark, ScalarKind::U64, MARK_NEWER);
+    m.store_addressed(base, mark, ScalarKind::U64, MARK_OLDER);
+    m.store_addressed(base, depth, ScalarKind::U64, SEQ_MARK_COUNT);
+    m.store_addressed(base, next, ScalarKind::U64, SEQ_SERIAL_COUNT);
+}
+
+pub fn finish_checkpoint(
+    base: u64,
+    mark: u64,
+    rewind: bool,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) {
+    let newer = m.record(LOAD, mark, MARK_NEWER, QWORD_BITS);
+    if rewind {
+        let stale = m.record(COMPARE, newer, base, NOT_EQUAL);
+        guard(stale, inout m, inout graph);
+        copy_cursor(mark, base, inout m);
+    }
+    let older = m.record(LOAD, mark, MARK_OLDER, QWORD_BITS);
+    m.store_addressed(older, newer, ScalarKind::U64, MARK_NEWER);
+    m.store_addressed(newer, older, ScalarKind::U64, MARK_OLDER);
+    let count = m.record(LOAD, base, SEQ_MARK_COUNT, QWORD_BITS);
+    let one = constant(1, inout m);
+    let depth = m.record(SUB, count, one, QWORD_BITS);
+    m.store_addressed(base, depth, ScalarKind::U64, SEQ_MARK_COUNT);
+}
 
 // An ordinary region object after a byte buffer still requires word
 // alignment. Account for the gap and the complete object before writing.
@@ -297,18 +374,41 @@ pub fn advance_sequence_cursor(
     inout m: Function,
     inout graph.{imports, pending}: CallGraph,
 ) -> u64 {
+    let bytes = constant(size, inout m);
+    let entries = constant(records, inout m);
+    let limit = constant(capacity, inout m);
+    advance_reservation(base, bytes, entries, limit, inout m, inout graph)
+}
+
+// All amounts are machine values. A reservation of zero entries (rows
+// covered by an earlier reservation) leaves even an unaligned tip intact.
+pub fn advance_reservation(
+    base: u64,
+    bytes: u64,
+    entries: u64,
+    limit: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) -> u64 {
     let cursor = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
     let padded = offset(cursor, REGION_WORD_BYTES -% 1, inout m);
-    let start = masked(padded, 0u64 -% REGION_WORD_BYTES, inout m);
-    let after = offset(start, size, inout m);
-    let limit = constant(capacity, inout m);
+    let aligned = masked(padded, 0u64 -% REGION_WORD_BYTES, inout m);
+    let zero = constant(0, inout m);
+    let grows = m.record(COMPARE, entries, zero, NOT_EQUAL);
+    let start = m.record(SELECT, grows, aligned, cursor);
+    let after = m.record(ADD, start, bytes, QWORD_BITS);
     let count = m.record(LOAD, base, SEQ_RECORD_COUNT, QWORD_BITS);
-    let next = offset(count, records, inout m);
+    let next = m.record(ADD, count, entries, QWORD_BITS);
     let max_records = constant(SEQ_MAX_RECORDS, inout m);
     let record_fault = m.record(COMPARE, next, max_records, UNSIGNED_GREATER);
     let byte_fault = m.record(COMPARE, after, limit, UNSIGNED_GREATER);
-    let exhausted = m.record(OR, byte_fault, record_fault, QWORD_BITS);
+    let serials = m.record(LOAD, base, SEQ_SERIAL_COUNT, QWORD_BITS);
+    let spent = m.record(ADD, serials, entries, QWORD_BITS);
+    let serial_fault = serial_exhausted(spent, inout m);
+    let invalid = m.record(OR, byte_fault, record_fault, QWORD_BITS);
+    let exhausted = m.record(OR, invalid, serial_fault, QWORD_BITS);
     guard_region(exhausted, true, inout m, inout graph);
+    m.store_addressed(base, spent, ScalarKind::U64, SEQ_SERIAL_COUNT);
     m.store_addressed(base, after, ScalarKind::U64, REGION_USED_OFFSET);
     m.store_addressed(base, next, ScalarKind::U64, SEQ_RECORD_COUNT);
     start
@@ -327,6 +427,7 @@ pub fn grow_sequence(
     if buffer == NO_VALUE
         || extra == NO_VALUE
         || stride > REGION_WORD_BYTES * MAX_RESULT_CELLS
+        || alignment > REGION_ALIGNMENT
         || (stride != 0 && (alignment == 0 || (alignment & (alignment -% 1)) != 0))
     {
         return NO_VALUE;
@@ -383,8 +484,12 @@ pub fn grow_sequence(
     let new_count = m.record(ADD, count, fresh, QWORD_BITS);
     let max_records = constant(SEQ_MAX_RECORDS, inout m);
     let record_fault = m.record(COMPARE, new_count, max_records, UNSIGNED_GREATER);
+    let serials = m.record(LOAD, base, SEQ_SERIAL_COUNT, QWORD_BITS);
+    let spent = m.record(ADD, serials, fresh, QWORD_BITS);
+    let serial_fault = serial_exhausted(spent, inout m);
+    let metadata_fault = m.record(OR, record_fault, serial_fault, QWORD_BITS);
     let size_fault = m.record(OR, exceeds, too_many, QWORD_BITS);
-    let invalid = m.record(OR, record_fault, size_fault, QWORD_BITS);
+    let invalid = m.record(OR, metadata_fault, size_fault, QWORD_BITS);
     let exhausted = m.record(AND, grows, invalid, QWORD_BITS);
     let fault = m.record(OR, overflow, exhausted, QWORD_BITS);
     let success = m.record(COMPARE, fault, zero, EQUAL);
@@ -412,24 +517,25 @@ pub fn grow_sequence(
     }
     let new_used = m.record(SELECT, commit, after, used);
     let records_after = m.record(SELECT, commit, new_count, count);
+    let serials_after = m.record(SELECT, commit, spent, serials);
     let new_capacity = m.record(SELECT, commit, next, capacity);
     let new_data = m.record(SELECT, commit, target, old);
     m.store_addressed(base, new_used, ScalarKind::U64, REGION_USED_OFFSET);
     m.store_addressed(base, records_after, ScalarKind::U64, SEQ_RECORD_COUNT);
+    m.store_addressed(base, serials_after, ScalarKind::U64, SEQ_SERIAL_COUNT);
     m.store_addressed(buffer, new_capacity, ScalarKind::U64, SEQ_CAPACITY);
     m.store_addressed(buffer, new_data, ScalarKind::U64, SEQ_DATA);
     success
 }
 
 fn generation_address(handle: u64, base: u64, inout m: Function) -> u64 {
-    let upper = m.record(SHR, handle, GENERATION_SHIFT, QWORD_BITS);
-    let index = masked(upper, ALIGNED_OFFSET_MASK, inout m);
+    let index = masked(handle, ALIGNED_OFFSET_MASK, inout m);
     m.record(ADD, base, index, QWORD_BITS)
 }
 
 fn payload_address(handle: u64, base: u64, inout m: Function) -> u64 {
-    let data = masked(handle, ALIGNED_OFFSET_MASK, inout m);
-    m.record(ADD, base, data, QWORD_BITS)
+    let entry = generation_address(handle, base, inout m);
+    offset(entry, REGION_WORD_BYTES, inout m)
 }
 
 // A direct ref has no table. Select the valid frame header before the
@@ -447,7 +553,7 @@ pub fn reference_address(
     let mismatch = m.record(COMPARE, current, handle, NOT_EQUAL);
     let stale = m.record(AND, mismatch, indexed, QWORD_BITS);
     guard(stale, inout m, inout graph);
-    let data = payload_address(handle, base, inout m);
+    let data = offset(generation, REGION_WORD_BYTES, inout m);
     m.record(SELECT, indexed, data, handle)
 }
 
@@ -475,7 +581,7 @@ pub fn collection_access(
         return NO_VALUE;
     }
     let first = offset(table, FIRST_ENTRY, inout m);
-    let stride = constant(REGION_WORD_BYTES, inout m);
+    let stride = m.record(LOAD, table, STRIDE, QWORD_BITS);
     let keyed = op == RegionOp::Lookup || op == RegionOp::Remove;
     let entry = if keyed {
         let address = generation_address(operand, base, inout m);
@@ -522,8 +628,7 @@ pub fn collection_access(
     // Retire aliases immediately. Refuse generation exhaustion before
     // modifying the table, so a stale key cannot become live again.
     let next = offset(handle, EPOCH_STEP, inout m);
-    let overflow = masked(next, VACANT, inout m);
-    let exhausted = m.record(COMPARE, overflow, zero, NOT_EQUAL);
+    let exhausted = m.record(COMPARE, handle, next, UNSIGNED_GREATER);
     guard(exhausted, inout m, inout graph);
     let retired = offset(next, VACANT, inout m);
     m.store_addressed(entry, retired, ScalarKind::U64, 0);

@@ -14,6 +14,7 @@ use self::call_graph::{
     body_uses_only_local_ops,
     call_arity,
     is_raise,
+    isa_witness,
     lifted_function,
 };
 use self::failure::{exact_fail, fail_only};
@@ -32,6 +33,7 @@ use self::region::{
     single_execution,
 };
 use self::region_collections::indexed_operation;
+use self::tiled::uses_tile_region;
 
 const MAX_CALL_DEPTH: u64 = 24;
 const MAX_PROOF_INSTRUCTIONS: u64 = 4096;
@@ -46,9 +48,10 @@ pub copy struct Usage {
     shared: bool,
     takes: bool,
     measures: bool,
-    // A callee touching the raw region header requires the packed
-    // shared-frame ABI. Descriptor-only helpers do not inspect that header.
-    shared_header: bool,
+    // The owner must reserve the entire byte budget, including growth
+    // in a function that constructs its own descriptor on a loan.
+    sequences: bool,
+    checkpoints: bool,
 }
 
 pub fn region_only(in low: L, effects: u32) -> bool {
@@ -97,6 +100,9 @@ pub fn requested_regions(in low: L, f: FnR, error_ty: u32) -> RegionScope {
     }
     for i in 0..w(row.n) {
         let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if isa_witness(in low, effect) {
+            continue;
+        }
         if effect.label != 0
             && effect.name == low.ctx.world.k.region
             && effect.n == 0
@@ -104,7 +110,7 @@ pub fn requested_regions(in low: L, f: FnR, error_ty: u32) -> RegionScope {
             && requested.find_loan(effect.label) == NO_VALUE
         {
             let brand = brand_symbol(function_region_lookup(in low.ctx.names, f.name, i));
-            requested.loans.push(RegionBinding { label: effect.label, brand });
+            requested.loans.push(RegionBinding { label: effect.label, brand, capacity: 0 });
         } else if error_ty == 0 || effect.label != 0 || !exact_fail(in low, effect, error_ty) {
             return region_scope_binding(0, 0);
         }
@@ -125,8 +131,17 @@ pub fn lexical_region_brand(in low: L, span: u64) -> u32 {
     brand_symbol(region_identity_lookup(in low.ctx.names, span))
 }
 
-fn box_brand(in low: L, ty: u32) -> u32 {
-    let brand = low.ctx.types.node(low.ctx.types.arg(ty, 0));
+fn brand_arg(in low: L, ty: u32) -> u32 {
+    let index: u64 = if low.ctx.types.name(ty) == low.ctx.world.k.tiled_seq {
+        1
+    } else {
+        0
+    };
+    low.ctx.types.arg(ty, index)
+}
+
+pub fn box_brand(in low: L, ty: u32) -> u32 {
+    let brand = low.ctx.types.node(brand_arg(in low, ty));
     if brand.kind != TyKind::Row || !region_only(in low, brand.r2) {
         return 0;
     }
@@ -141,7 +156,7 @@ fn formal_box_brand(in low: L, ty: u32, formal: u32, label: u32) -> bool {
     if identity != 0 {
         return identity == formal;
     }
-    let source = low.ctx.types.node(low.ctx.types.arg(ty, 0));
+    let source = low.ctx.types.node(brand_arg(in low, ty));
     if source.kind == TyKind::Named && source.n == 0 {
         return n32(inc(w(source.name))) == label;
     }
@@ -176,7 +191,8 @@ fn branded_layout(
         return actual == formal;
     }
     let next = depth -% 1;
-    if left.kind == TyKind::Named && low.ctx.world.k.region_handle(left.name) {
+    let tiled = left.name == low.ctx.world.k.tiled_seq && left.n == REGION_BOX_TYPE_ARGUMENTS;
+    if left.kind == TyKind::Named && (tiled || low.ctx.world.k.region_handle(left.name)) {
         let owner = box_brand(in low, actual);
         if !opaque {
             let mut found = false;
@@ -193,6 +209,9 @@ fn branded_layout(
             if !found {
                 return false;
             }
+        }
+        if tiled {
+            return low.ctx.types.arg(actual, 0) == low.ctx.types.arg(formal, 0);
         }
         if !low.ctx.world.k.region_storage(left.name) {
             return left.n == 1;
@@ -271,7 +290,8 @@ fn empty_usage() -> Usage {
         shared: false,
         takes: false,
         measures: false,
-        shared_header: false,
+        sequences: false,
+        checkpoints: false,
     }
 }
 
@@ -301,6 +321,7 @@ fn nested_region(
         let outer = inner.visible_as(RegionBinding {
             label: target,
             brand: scope.identity(target),
+            capacity: scope.bound(target),
         });
         if outer == 0 {
             return Option::None;
@@ -334,7 +355,8 @@ fn nested_region(
             shared: use.accessed,
             takes: use.takes,
             measures: use.measures,
-            shared_header: use.accessed,
+            sequences: use.sequences,
+            checkpoints: use.checkpoints,
         });
     }
     Option::None
@@ -406,7 +428,8 @@ fn call_usage(
         shared: true,
         takes: usage.takes,
         measures: usage.measures,
-        shared_header: usage.accessed,
+        sequences: usage.sequences,
+        checkpoints: usage.checkpoints,
     })
 }
 
@@ -450,6 +473,9 @@ fn summarize(
                 recursive = true;
                 continue;
             }
+            let checkpoint = op == RegionOp::Checkpoint
+                || op == RegionOp::Rewind
+                || op == RegionOp::Commit;
             let usage = if op == RegionOp::Other {
                 let ordinary = match inst.op {
                     Op::Call => call_usage(
@@ -496,12 +522,7 @@ fn summarize(
                 }
             } else if op == RegionOp::Box
                 || op == RegionOp::Sequence
-                || (depth == MAX_CALL_DEPTH
-                    && target == scope.capability
-                    && (op == RegionOp::Checkpoint
-                        || op == RegionOp::Rewind
-                        || op == RegionOp::Commit)
-                    && contains_sequence(in low, row, in scope))
+                || checkpoint
                 || indexed_operation(op)
                 || op == RegionOp::Take
                 || op == RegionOp::Get
@@ -526,7 +547,8 @@ fn summarize(
                     shared: false,
                     takes: op == RegionOp::Take,
                     measures: op == RegionOp::Used,
-                    shared_header: false,
+                    sequences: op == RegionOp::Sequence,
+                    checkpoints: checkpoint,
                 }
             } else {
                 return Option::None;
@@ -535,7 +557,10 @@ fn summarize(
             total.repeated = total.repeated || usage.repeated;
             total.accessed = total.accessed || usage.accessed;
             total.shared = total.shared || usage.shared;
-            total.shared_header = total.shared_header || usage.shared_header;
+            total.sequences = total.sequences
+                || usage.sequences
+                || uses_tile_region(in low, inst, target);
+            total.checkpoints = total.checkpoints || usage.checkpoints;
             total.takes = total.takes || usage.takes;
             total.measures = total.measures || usage.measures;
             // A shared frame reserves every allocation, including retired
@@ -557,20 +582,6 @@ fn summarize(
         return Option::None;
     }
     Option::Some(total)
-}
-
-// Ordinary checkpoints still require the static timeline proof. A sequence
-// activation snapshots its own dynamic cursor and record count instead.
-fn contains_sequence(in low: L, row: FnRow, in scope: RegionScope) -> bool {
-    for b in 0..row.bc {
-        let block = low.program.block(add(row.b0, b));
-        for i in block.i0..add(block.i0, block.ic) {
-            if region_call(in low, low.program.inst(i), in scope) == RegionOp::Sequence {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 pub fn region_usage(

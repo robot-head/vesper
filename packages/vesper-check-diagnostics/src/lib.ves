@@ -73,6 +73,7 @@ use @vesper/ast::{
     needs_model_brands,
     none,
     symbol_eq,
+    symbol_has_prefix,
 };
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
@@ -184,11 +185,13 @@ use @vesper/check-core-typing::vectors::is_vector_intrinsic;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{
+    ALLOC_EFFECT,
     GENERATOR_FRAME_PREFIX,
     GENERATOR_OWNED_METHOD_FRAME_PREFIX,
     HELP_NODE_ID,
     HELP_REGION_STORAGE,
     HELP_WATERMARK,
+    LAZY_BODY_PREFIX,
     NODE_ID_NAME,
     Names,
     SEQUENCE_IS_EMPTY,
@@ -2871,13 +2874,9 @@ fn checker_name(inout ck.{ctx.names}: Ck, in a: Ast, sym: u32) -> u32 {
 }
 
 fn bare_parameters(in ck: Ck) -> ChunkSeq[u32] {
-    let mut declared = ChunkSeq::new[u32]();
-    for i in 0..ck.ctx.world.adts.len() {
-        declared.push(ck.ctx.world.adt(wrapping_u32(i)).name);
-    }
     let mut r#out = ChunkSeq::new[u32]();
     for name in generic_names(in ck) {
-        if !contains_name(in declared, name) {
+        if ck.ctx.world.lookup(name) == NONE32 {
             r#out.push(name);
         }
     }
@@ -2912,7 +2911,7 @@ fn lending_pact_methods(inout ck.{ctx.names}: Ck, in a: Ast) -> ChunkSeq[u32] {
     r#out
 }
 
-fn contains_name(in names: ChunkSeq[u32], name: u32) -> bool {
+fn contains_name(in names: Slice[u32], name: u32) -> bool {
     for i in 0..names.len() {
         if names.try_get(i).unwrap_or(NONE32) == name {
             return true;
@@ -2934,9 +2933,9 @@ fn method_lends_receiver(
         let node = ck.ctx.types.node(receiver);
         if node.kind == TyKind::Named
             && node.n == 0
-            && contains_name(in binders.parameters, node.name)
+            && contains_name(in binders.parameters.as_slice(), node.name)
         {
-            return contains_name(in binders.lending, method);
+            return contains_name(in binders.lending.as_slice(), method);
         }
     }
     method_param_inout(inout ck, method, 0, receiver)
@@ -4879,6 +4878,7 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
                 injection.user_len,
                 inout d,
             );
+            remap_region_rows(in a, injection.user_len, inout d);
             if reason.is_empty() && builtin_rows(in d, injection.user_len) {
                 return reason_text(in REASON_BUILTIN_SPAN);
             }
@@ -5180,7 +5180,14 @@ fn region_argument_error(inout d.{rels, rows, text}: Diags, in a: Ast, error: Re
 
 fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
     let reason = checked_module(in source, in a, standalone, inout d);
-    if diagnostic_past_source(in d, source.len()) {
+    remap_region_rows(in a, source.len(), inout d);
+    reason
+}
+
+// Region specializations carry synthetic spans past the last source item.
+// Translate them before deciding whether a label belongs to the prelude.
+fn remap_region_rows(in a: Ast, user_len: u64, inout d: Diags) {
+    if builtin_rows(in d, user_len) {
         let mut changed = false;
         for i in 0..d.rows.len() {
             let mut row = diag_at(in d.rows.as_slice(), i);
@@ -5204,7 +5211,6 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
             d.rows = kept;
         }
     }
-    reason
 }
 
 // A module that uses tensor types is checked as the reference checker checks it: lowered to core
@@ -6025,7 +6031,7 @@ fn checked_projection(
                     inout d,
                 );
             }
-            report_held(inout d, in a, in adapted.findings);
+            report_held(inout d, in a, in adapted.findings.as_slice());
             return ChunkSeq::new[u8]();
         }
     }
@@ -6116,7 +6122,7 @@ fn relocate_rows(inout d: Diags, in ctx: D) {
 }
 
 // An adapter's use that would let the lent callback it holds leave the call.
-fn report_held(inout d.{rels, rows, text}: Diags, in a: Ast, in findings: ChunkSeq[u64]) {
+fn report_held(inout d.{rels, rows, text}: Diags, in a: Ast, in findings: Slice[u64]) {
     for i in 0..findings.len() / FINDING_WORDS {
         let at = i *% FINDING_WORDS;
         let start = findings.try_get(at).unwrap_or(0);
@@ -6621,7 +6627,7 @@ const TILE_LOAD_WORDS: u64 = 4;
 const DOT: u8 = 46;
 const COLD_LOAD_CODE: Str = "E1505";
 const COLD_LOAD_START: Str = "cannot SIMD-load cold field '";
-const COLD_LOAD_END: Str = "' via load_tile_vec; cold fields live in the side slab";
+const COLD_LOAD_END: Str = "' because cold fields live in the side slab";
 const TILED_NEW: Str = "TiledSeq::new";
 const TILED_CAPACITY: Str = "TiledSeq::with_capacity";
 const TILED_PUSH: Str = "TiledSeq::push";
@@ -6652,7 +6658,7 @@ fn zero_alloc_candidate(in src: Slice[u8], in tokens: Tokens) -> bool {
     false
 }
 
-fn zero_alloc_tests(in source: Str) -> ChunkSeq[u64] {
+pub fn zero_alloc_tests(in source: Str) -> ChunkSeq[u64] {
     let mut starts = ChunkSeq::new[u64]();
     let src = source.as_bytes();
     if !contains_text(in src, in ZERO_ALLOC_ATTR) {
@@ -6807,15 +6813,19 @@ fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}:
         if f.body == none() {
             continue;
         }
-        let mut forbidden = false;
+        let mut forbidden = f.fip;
         for start in starts.as_slice() {
             forbidden = forbidden || start == w(f.start);
         }
         if let Option::Some(row) = a.effects.at(w(f.effects)) {
+            let mut realtime = false;
+            let mut alloc = false;
             for j in 0..list_len(in a, row.instances) {
                 let effect = effect_at(in a, list_at(in a, row.instances, j));
-                forbidden = forbidden || effect.name == symbol(in a, REALTIME_EFFECT);
+                realtime = realtime || effect.name == symbol(in a, REALTIME_EFFECT);
+                alloc = alloc || effect.name == symbol(in a, ALLOC_EFFECT);
             }
+            forbidden = forbidden || (realtime && !alloc);
         }
         if !forbidden {
             continue;
@@ -7060,6 +7070,13 @@ fn capped_starts(in a: Ast, in ranges: Slice[u64]) -> ChunkSeq[u64] {
 
 fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let mut starts = zero_alloc_tests(in source);
+    // A generated lazy body has no written function header. Its
+    // allocation budget also covers the functions it calls.
+    for f in a.fns.items.as_slice() {
+        if symbol_has_prefix(in a, f.name, LAZY_BODY_PREFIX) {
+            starts.push(w(f.start));
+        }
+    }
     let src = source.as_bytes();
     let texts = empty_row_texts(in src);
     if texts.is_empty() {
@@ -8207,7 +8224,7 @@ fn rewritten_module(
     second: bool,
     loops_after: u64,
     sink answers: FirstAnswers,
-    inout d: Diags,
+    inout d.{synthetic_from}: Diags,
 ) -> Option[(Ast, u64)] {
     let FirstAnswers { known, vectors, tries, updates, clean, skipped } = answers;
     // Method calls of profile vectors and masks are path calls. A scout run
@@ -8319,7 +8336,7 @@ fn first_step(
     resolving: bool,
     second: bool,
     loops_after: u64,
-    inout d: Diags,
+    inout d.{capped, rels, rows, synthetic_from, text}: Diags,
 ) -> FirstStep {
     let asks = may_call_vector_methods(in a)
         || (!second && (has_try(in a) || has_struct_update(in a)));
@@ -8978,7 +8995,7 @@ fn typed_answer(
     let unported = world_check_reason(in source, in a, in ck);
     // Errors already found are reported: a part of the module the checker
     // cannot vet must not let them through.
-    if !unported.is_empty() && !owning_finding(in ck, in unwinds) {
+    if !unported.is_empty() && !owning_finding(in ck, in unwinds.as_slice()) {
         // Pact's passes check the module with the trait resolver, which runs
         // no world check; only a module without one is `check_core`'s.
         if !d.defer_world || resolving || second {
@@ -9001,7 +9018,7 @@ fn typed_answer(
 // Whether the ownership walk found an error that stands whatever the unvetted
 // part of the module holds: any finding but a move of a `Str` or `Slice`
 // view, which owns nothing and which `str-slice` leaves to the world check.
-fn owning_finding(in ck: Ck, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+fn owning_finding(in ck: Ck, in unwinds: Slice[FailUnwind]) -> bool {
     for i in 0..unwinds.len() {
         if let Option::Some(u) = unwinds.try_get(i) {
             if u.kind != FINDING_BORROWED_MOVE || !spans_view(in ck, u.start, u.end) {
@@ -9821,6 +9838,7 @@ pub fn wire_view_merged(in text: Str, sink a: Ast) -> Ast {
     let own_end = text.len() -% items.len() -% 1;
     let ModuleBuiltins::Injected(injection) = injected_module(
         in text[0..own_end],
+        in a,
         in items.as_str(),
         sink ChunkSeq::new[u32](),
         false,
@@ -9950,6 +9968,7 @@ fn checked_package_injected(
                 injection.user_len,
                 inout d,
             );
+            remap_region_rows(in a, injection.user_len, inout d);
             if reason.is_empty() && builtin_rows(in d, injection.user_len) {
                 return reason_text(in REASON_BUILTIN_SPAN);
             }
@@ -10181,6 +10200,14 @@ test {
             DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
             _ => false,
         }
+    }
+
+    // The generated instance starts just past main, where the Hash prelude
+    // would otherwise place its first functions.
+    fn test_region_instance_keeps_its_trait_scope() -> bool {
+        clean_through_ownership(
+            in "copy struct Entry[K: mod copy, V: mod copy] { key: K, value: V } fn find[r: Region, K: mod copy + Eq + Hash, V: mod copy](in data: RegionSeq[r,Entry[K,V]], key: K) -> Option[V] { for i in 0..data.len() { let Option::Some(e) = data.try_get(i) else { break; }; if e.key.hash() == key.hash() && e.key == key { return Option::Some(e.value); } } Option::None } fn main() -> u64 { region w(1024) { let mut data = w.seq[Entry[u64,u64]](); data.push(Entry { key: 12u64, value: 42u64 }); find[w: Region,u64,u64](in data, 12u64).unwrap_or(0) } }"
+        )
     }
 
     fn test_nested_owned_match_can_shadow_a_borrowed_binding() -> bool {

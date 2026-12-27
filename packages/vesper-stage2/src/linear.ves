@@ -260,7 +260,7 @@ pub enum LinearCode: _ {
     ResumeClause = 14,
     PushGeneratorLoan = 15,
     OpaquePushGeneratorLoan = 16,
-    BorrowedBox = 17,
+    BorrowedOwner = 17,
     ScopeAbort = 18,
     PropagationAbort = 19,
     Discarded = 20,
@@ -811,6 +811,10 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         && ty != NONE32
         && c.types.kind(ty) == TyKind::Named
         && c.types.name(ty) == c.world.k.box_;
+    // A returned or reassigned sequence transfers the descriptor. Track
+    // loans as well, so a borrowed descriptor cannot become an owner.
+    let sequence = ty != NONE32
+        && (c.types.name(ty) == c.world.k.tiled_seq || c.types.name(ty) == c.world.k.region_seq);
     // A linear local with no later read has no suspension slot. Its
     // declaration still creates an ownership obligation in this poll.
     let generator_local = owned
@@ -818,7 +822,7 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         && c.names.has_prefix(name, in GENERATOR_LOCAL_SLOT_PREFIX.as_bytes());
     let mode = if owned && strict_linear {
         TyMode::Linear
-    } else if boxed && !(owned && is_linear(in c, in lc, ty)) {
+    } else if sequence || (boxed && !(owned && is_linear(in c, in lc, ty))) {
         TyMode::Affine
     } else if owned && (region || named_record || generator_local) {
         mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds)
@@ -1014,7 +1018,7 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         let code = if b.lent {
             LinearCode::BorrowedElement
         } else {
-            LinearCode::BorrowedBox
+            LinearCode::BorrowedOwner
         };
         report(inout lc, code, b);
         return;
@@ -6987,6 +6991,12 @@ fn prepare_linear(
             }
         }
         if !guarded && !propagation_exits && !argument_loans {
+            // Even a function with no calls can return a borrowed tile owner.
+            for i in 0..c.world.adts.len() {
+                if c.world.adt(n32(i)).tile != 0 {
+                    return (has_linear_handler, true, false);
+                }
+            }
             return (has_linear_handler, false, false);
         }
     }
@@ -7072,8 +7082,8 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "E0305: cannot move a linear field out of borrowed binding '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
-    } else if fault.code == LinearCode::BorrowedBox {
-        r#out.extend(in "E0305: cannot consume borrowed Box '".as_bytes());
+    } else if fault.code == LinearCode::BorrowedOwner {
+        r#out.extend(in "E0305: cannot consume borrowed binding '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::BorrowedElement {

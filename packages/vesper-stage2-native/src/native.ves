@@ -76,6 +76,7 @@ use @vesper/native-backend::scalar::{
     NO_VALUE,
     OR,
     OVERFLOW_FLAG,
+    PIN_VMCTX,
     RECORD_WORDS,
     RETURN_VALUE,
     ROTATE_LEFT_REGISTER,
@@ -117,6 +118,7 @@ use @vesper/native-backend::scalar::{
     XMM_ARGUMENTS,
     XOR,
     ZERO_EXTEND,
+    align_up,
     encode_block,
     encode_windows_function,
     read_record,
@@ -135,6 +137,7 @@ use @vesper/native-backend::x86_64::{
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, Tag, Term};
 use @vesper/place-ir-lower::ast::{FnR, Hd, X_CLOSURE};
 use @vesper/place-ir-lower::lower::{FIELD_PATH_SEPARATOR, L};
+use @vesper/place-ir::box_slots::box_callers;
 use @vesper/stage2::float_math::{FUSED_FLOAT_ARGUMENTS, FloatMath, UNARY_FLOAT_ARGUMENTS, math_op};
 use self::abi::{
     ENUM_TAG_CELLS,
@@ -157,6 +160,7 @@ use self::abi::{
     is_float,
     is_integer,
     is_private_sequence,
+    is_private_slice,
     is_signed,
     is_stack_sequence,
     is_wide,
@@ -172,7 +176,16 @@ use self::atomics::{AtomicFrame, atomic_operation, lower_atomic};
 use self::borrowed_access::needs_byte_fallback;
 use self::borrowed_bytes::HEADER_BYTES as BORROWED_FALLBACK_BYTES;
 use self::box_flow::{box_entry_supported, box_function_supported};
-use self::box_memory::{box_name, lower_create, lower_take, plan_take};
+use self::box_memory::{
+    ReuseCell,
+    box_name,
+    call_cell,
+    lower_create,
+    lower_take,
+    plan_cell,
+    plan_rebuild,
+    plan_take,
+};
 use self::call_abi::CallArguments;
 use self::call_graph::{
     ARGUMENT_VALUE,
@@ -335,6 +348,9 @@ use self::region::{
     region_scope_binding,
     scoped_call_arity,
 };
+use self::region_bumps::BoxRun;
+use self::region_collections::SEQ_DESCRIPTOR_BYTES;
+use self::region_drops::{DRAIN_NAME, DRAIN_TEXT_NAME, RegionDrops, drain_words};
 use self::region_fault::{
     BOUND_MESSAGE,
     MESSAGE_NAME,
@@ -358,11 +374,19 @@ use self::sequence_builder::lower_builder_call;
 use self::sequence_loans::disjoint_view_call;
 use self::sequence_option::{sequence_option, word_row_tags};
 use self::string_literal::{compile_string_literal, string_result};
-use self::string_owners::{StringOwners, empty_string_owners, plan_string_owners};
+use self::string_owners::{StringOwners, empty_string_owners, plan_string_owners, string_new};
 use self::string_scope::{StringScope, string_scope};
 use self::string_scope_emit::{STRING_SCOPE_BYTES, enter_owner_block, exit_owner_block, validate};
 use self::string_transfer::{lower_string_call, owned_string_signature};
-use self::text_order::{borrowed_text_argument, emit_text_order, lower_text_order, text_value_kind};
+use self::text_order::{
+    borrowed_text_argument,
+    emit_private,
+    emit_text_order,
+    lower_text_order,
+    text_value_kind,
+};
+use self::tile_growth::{TILE_GROW_NAME, tile_growth_words};
+use self::tiled::{TileFrame, lower_tiled, plan_tiled, tile_frame};
 use self::tmc::{TmcPlan, lower_tmc_step, plan_tmc, tmc_replaces, tmc_step_index};
 use self::typed_effect::{
     TypedScope,
@@ -409,9 +433,9 @@ pub const READ_PASS: u64 = 2;
 pub const BIND_PATTERN: u64 = 1;
 pub const BIND_NAME: u64 = BIND_PATTERN + PATTERN_HEADER_WORDS;
 const RESULT_VARIANTS: u32 = 2;
-const WRITE_WORDS: u64 = 3;
+pub const WRITE_WORDS: u64 = 3;
 const WRITE_OPERATOR: u64 = 1;
-const WRITE_VALUE: u64 = 2;
+pub const WRITE_VALUE: u64 = 2;
 const RANGE_CURSOR_READ_DISTANCE: u64 = 2;
 const RANGE_CURSOR_PREFIX: Str = "$loop";
 pub const MATCH_ARM_COUNT: u64 = 1;
@@ -419,6 +443,8 @@ pub const MATCH_FIRST_ARM: u64 = 2;
 const DIRECT_MATCH_ARM_LIMIT: u64 = 2;
 const ALL_BOOL_PATTERNS: u64 = 3;
 pub const HOME_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+// One place word points to its own descriptor after a move.
+const REGION_OWNER_CELLS: u64 = 1 + SEQ_DESCRIPTOR_BYTES / HOME_BYTES;
 pub const HOME_SLOT: u64 = 0;
 const LITERAL_HOME: u64 = NO_VALUE - 1;
 pub const RESULT_ADDRESS: u64 = 0;
@@ -483,6 +509,8 @@ pub struct Function {
     pattern_values: ChunkSeq[PatternValue],
     pattern_stack: ChunkSeq[u64],
     enum_fields: ChunkSeq[EnumPatternField],
+    box_cells: ChunkSeq[ReuseCell],
+    box_output: u64,
     public_route: Option[PublicRoute],
     deferred_perform: Option[DeferredPerform],
     detfloat: bool,
@@ -490,9 +518,12 @@ pub struct Function {
     denorm: bool,
     region: RegionPlan,
     region_home: u64,
+    vmctx_home: u64,
     region_release: u64,
+    drops: RegionDrops,
     sequence: SequenceFrame,
     vectors: VectorFrame,
+    tiles: TileFrame,
     sequence_home: u64,
     borrowed_home: u64,
     string_scope: Option[StringScope],
@@ -789,6 +820,7 @@ impl Function {
     pub fn record(inout self, op: u64, lhs: u64, rhs: u64, extra: u64) -> u64 {
         if op == EARLY_RETURN {
             self.cleanup_strings();
+            self.cleanup_tiles();
             if !self.release_region() {
                 return NO_VALUE;
             }
@@ -1209,9 +1241,20 @@ fn collect_binding(in low: L, inst: InstRow, inout m.{bindings, arguments}: Func
     pattern == Pat::Tuple || pattern == Pat::Constructor
 }
 
+// A private tiled loan already points at the caller's descriptor. Its
+// address is stable, even when a write replaces the owned heap buffers.
+// A branded extent may belong to this frame and must never escape it.
+fn replaceable_tiles(in low: L, f: FnR, argument: u64, in m: Function) -> bool {
+    if argument >= f.param_count || m.value_kind(argument) != ScalarKind::TileSequence {
+        return false;
+    }
+    let param = low.ast.param(add(f.param_start, argument));
+    param.pass == TyPass::Inout && low.ctx.types.arity(param.ty) == 1
+}
+
 fn collect_mutating_place(in low: L, f: FnR, row: FnRow, name: u32, inout m: Function) -> bool {
     let argument = argument_value(in low, f, name);
-    if m.is_inout(argument) {
+    if m.is_inout(argument) || replaceable_tiles(in low, f, argument, in m) {
         return true;
     }
     if u32_at(in m.bindings, w(name)) == 0 {
@@ -1226,7 +1269,9 @@ fn collect_mutating_place(in low: L, f: FnR, row: FnRow, name: u32, inout m: Fun
     }
     let source = place_value(in low, f, name, in m);
     let mut cells: u64 = 1;
-    if m.value_kind(source) == ScalarKind::Struct {
+    if m.value_kind(source) == ScalarKind::RegionSequence {
+        cells = REGION_OWNER_CELLS;
+    } else if m.value_kind(source) == ScalarKind::Struct {
         let index = source -% m.arguments;
         let ty = match declared_value_type(in low, row, m.arguments, index) {
             Option::Some(ty) => ty,
@@ -1287,6 +1332,8 @@ fn assignment(in low: L, at: u64) -> u8 {
 
 fn collect_mutable_slots(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
     let mut track_writes = false;
+    let mut moves_tiles = false;
+    let mut moves_sequences = false;
     for layout in 0..m.blocks.len() {
         let block = m.blocks.try_get(layout).unwrap_or(0);
         let b = low.program.block(add(row.b0, block));
@@ -1303,6 +1350,9 @@ fn collect_mutable_slots(in low: L, f: FnR, row: FnRow, inout m: Function) -> bo
                     return false;
                 }
                 track_writes = track_writes || op != Assignment::Replace;
+                let source = low.program.op(add(inst.a, WRITE_VALUE));
+                moves_tiles = moves_tiles || m.kind(source) == ScalarKind::TileSequence;
+                moves_sequences = moves_sequences || m.kind(source) == ScalarKind::RegionSequence;
             } else if is_call(inst.op) {
                 let count = planned_arity(in low, inst, in m);
                 if count == NO_VALUE {
@@ -1312,12 +1362,13 @@ fn collect_mutable_slots(in low: L, f: FnR, row: FnRow, inout m: Function) -> bo
                     let at = call_argument(inst.a, index);
                     if low.program.op(at) == TyPass::Inout {
                         let name = argument_root(in low, at);
-                        if m.kind(low.program.op(add(at, ARGUMENT_VALUE)))
-                            == ScalarKind::WordSlice
+                        let operand_kind = m.kind(low.program.op(add(at, ARGUMENT_VALUE)));
+                        if is_private_slice(operand_kind)
+                            || operand_kind == ScalarKind::TileSequence
                         {
                             continue;
                         }
-                        if is_stack_sequence(m.kind(low.program.op(add(at, ARGUMENT_VALUE)))) {
+                        if is_stack_sequence(operand_kind) {
                             if !m.sequence.mutating_stack(inc(w(name))) {
                                 return false;
                             }
@@ -1349,6 +1400,37 @@ fn collect_mutable_slots(in low: L, f: FnR, row: FnRow, inout m: Function) -> bo
                         }
                     }
                 }
+            }
+        }
+    }
+    if moves_tiles || moves_sequences {
+        // A binding needs a distinct descriptor only in functions that
+        // can replace an owner. Ordinary inout column operations borrow.
+        for layout in 0..m.blocks.len() {
+            let block = m.blocks.try_get(layout).unwrap_or(0);
+            let b = low.program.block(add(row.b0, block));
+            for index in b.i0..add(b.i0, b.ic) {
+                let inst = low.program.inst(index);
+                if inst.op != Op::Bind || inst.n != inc(BIND_NAME) {
+                    continue;
+                }
+                let source = low.program.op(inst.a);
+                let name = n32(low.program.op(add(inst.a, BIND_NAME)));
+                if moves_sequences && m.kind(source) == ScalarKind::RegionSequence {
+                    reserve_mutable_cells(name, REGION_OWNER_CELLS, inout m);
+                    continue;
+                }
+                if !moves_tiles || m.kind(source) != ScalarKind::TileSequence {
+                    continue;
+                }
+                let ty = match declared_value_type(in low, row, m.arguments, source) {
+                    Option::Some(ty) => ty,
+                    Option::None => return false,
+                };
+                if !m.tiles.reserve_binding(in low, name, ty, in m.region.scope) {
+                    return false;
+                }
+                reserve_mutable_slot(name, inout m);
             }
         }
     }
@@ -1499,6 +1581,15 @@ fn lower_local_store(
             return true;
         }
         let target = argument_value(in low, f, name);
+        if kind == ScalarKind::TileSequence && replaceable_tiles(in low, f, target, in m) {
+            let address = m.read(target, block);
+            let rhs = m.read(add(m.arguments, source), block);
+            if op != Assignment::Replace || address == NO_VALUE || rhs == NO_VALUE {
+                return false;
+            }
+            m.exchange_tiles(address, rhs);
+            return true;
+        }
         if m.is_inout(target) {
             // A borrowed slice permits mutation of its elements only.
             if kind == ScalarKind::ByteSlice {
@@ -1512,6 +1603,14 @@ fn lower_local_store(
             let rhs = m.read(add(m.arguments, source), block);
             if address == NO_VALUE || rhs == NO_VALUE {
                 return false;
+            }
+            if kind == ScalarKind::RegionSequence {
+                if op != Assignment::Replace {
+                    return false;
+                }
+                let target = m.record(LOAD, address, 0, QWORD_BITS);
+                m.move_region_sequence(target, rhs);
+                return true;
             }
             let value = if op == Assignment::Replace {
                 rhs
@@ -1540,7 +1639,13 @@ fn lower_local_store(
     }
     let addressed = m.address_taken(name);
     let slot = (offset -% m.home_bytes) / HOME_BYTES;
-    let value = if op == Assignment::Replace {
+    let value = if kind == ScalarKind::TileSequence && op == Assignment::Replace {
+        m.move_tiles(name, rhs)
+    } else if kind == ScalarKind::RegionSequence && op == Assignment::Replace {
+        let target = m.record(STACK_ADDRESS, HOME_SLOT, add(offset, HOME_BYTES), 0);
+        m.move_region_sequence(target, rhs);
+        target
+    } else if op == Assignment::Replace {
         rhs
     } else {
         let lhs = m.load_mutable(name, offset, kind, block);
@@ -1600,9 +1705,6 @@ fn lower_call(
         if let Option::Some(scope) = typed_operation(in low, inst, count, m.typed_scope, in graph) {
             return lower_typed_operation(in low, inst, count, scope, block, inout m, inout graph);
         }
-    }
-    if m.is_region_call(in low, inst) {
-        return m.lower_region_call(in low, row, inst, block, inout graph);
     }
     if let Option::Some(value) = deferred_perform(in low, inst, inout m) {
         return value;
@@ -1758,7 +1860,7 @@ fn lower_call(
         return lower_float_unary(in low, symbol, inst.ty, source_kind, value, inout m, inout graph);
     }
     let callee = low.ast.function(index);
-    let requested = if indirect {
+    let mut requested = if indirect {
         region_scope_binding(0, 0)
     } else {
         requested_regions(in low, callee, m.region.scope.fail_ty)
@@ -1804,7 +1906,9 @@ fn lower_call(
             || (ambient && sysv_shape(in low, callee))
             || worker_call_signature(in low, callee, in m))
         || result != scalar_kind(in low, callee.result)
-        || (aggregate
+        || ((aggregate
+            || result == ScalarKind::TileSequence
+            || result == ScalarKind::RegionSequence)
             && !region_call_layout(
                 in low,
                 callee,
@@ -1820,9 +1924,34 @@ fn lower_call(
     let mut arguments = CallArguments::new();
     let buffer = m.call_result_home();
     let mut result_pointer = NO_VALUE;
-    if aggregate {
+    if result == ScalarKind::RegionSequence {
+        if indirect || !ambient {
+            return NO_VALUE;
+        }
+        let Option::Some(slot) = m.region.slot(inst) else {
+            return NO_VALUE;
+        };
+        result_pointer = m.record(STACK_ADDRESS, HOME_SLOT, add(m.region_home, slot.offset), 0);
+        arguments.push(result_pointer, 0, inout m);
+    } else if result == ScalarKind::TileSequence {
+        result_pointer = m.tile_address(inst.dest, block);
+        if result_pointer == NO_VALUE || indirect {
+            return NO_VALUE;
+        }
+        arguments.push(result_pointer, 0, inout m);
+    } else if aggregate {
         result_pointer = m.record(STACK_ADDRESS, HOME_SLOT, buffer, 0);
         arguments.push(result_pointer, 0, inout m);
+    }
+    if !indirect && u32_at(in graph.box_callers, w(name)) != 0 {
+        if result != ScalarKind::OwnedBox {
+            return NO_VALUE;
+        }
+        let cell = call_cell(in low, row, inst, block, inout m, inout graph);
+        if cell == NO_VALUE {
+            return NO_VALUE;
+        }
+        arguments.push(cell, 0, inout m);
     }
     if ambient {
         if (m.handler.is_some() && m.region.scope.fail_ty == 0)
@@ -1832,10 +1961,13 @@ fn lower_call(
             return NO_VALUE;
         }
         for i in 0..requested.loans.len() {
-            let region = m.region_context(requested.loan(i).label);
+            let mut loan = requested.loan(i);
+            let region = m.region_context(loan.label);
             if region == NO_VALUE {
                 return NO_VALUE;
             }
+            loan.capacity = m.region.scope.bound(loan.label);
+            let _ = requested.loans.try_set(i, loan);
             arguments.push(region, 0, inout m);
         }
     }
@@ -1921,7 +2053,7 @@ fn lower_call(
         if is_private_sequence(kind)
             && (indirect
                 || (inout_arg
-                    && kind == ScalarKind::WordSlice
+                    && is_private_slice(kind)
                     && !disjoint_view_call(in low, caller, row, inst, in m.sequence))
                 || (inout_arg
                     && is_stack_sequence(kind)
@@ -2077,6 +2209,9 @@ fn lower_call(
     }
     if checked_call {
         check_abort(inout m);
+    }
+    if result == ScalarKind::TileSequence || result == ScalarKind::RegionSequence {
+        return result_pointer;
     }
     if aggregate {
         // Take the scalar fields out before another call can reuse this buffer.
@@ -2381,6 +2516,11 @@ fn plan_types(
             return false;
         }
         let value = low.program.op(at);
+        // A removed trailing instruction can leave its type in the header.
+        // Only instructions and block parameters need machine values.
+        if value >= m.kinds.len() {
+            continue;
+        }
         let ty = n32(low.program.op(ty_at));
         let kind = if m.vectors.reserve(in low, ty, value) {
             ScalarKind::Vector
@@ -2966,10 +3106,15 @@ fn plan_aggregates(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
             }
             if (inst.op == Op::Data && m.value_kind(value) == ScalarKind::Enum)
                 || sequence_option(in low, inst)
+                || (aggregate && inst.op == Op::Tiled)
                 || wide_definition(in low, inst)
             {
                 let root = PendingProduct { value, ty: inst.ty };
-                let constructor = if inst.op == Op::Seq { NO_VALUE } else { index };
+                let constructor = if inst.op == Op::Seq || inst.op == Op::Tiled {
+                    NO_VALUE
+                } else {
+                    index
+                };
                 if plan_product(in low, root, block, constructor, inout m) == 0 {
                     return false;
                 }
@@ -3309,6 +3454,10 @@ fn plan_enum_match(in low: L, b: BlockRow, source: u64, block: u64, inout m: Fun
 
 // Stack homes hold branch results and the values read outside their defining block.
 fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
+    let returning = m.result == ScalarKind::TileSequence && low.ctx.types.arity(f.result) > 1;
+    if returning && (m.region.scope.capability != 0 || m.region.scope.loans.len() != 1) {
+        return false;
+    }
     let mut value_count: u64 = 0;
     let mut has_place_actions = false;
     let mut has_aggregates = false;
@@ -3329,6 +3478,26 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 value_count = inc(dest);
             }
             if reachable {
+                if (inst.op == Op::Fip || (inst.op == Op::Call && row.tn != 0))
+                    && !plan_cell(in low, row, inst, inout m.box_cells)
+                {
+                    return false;
+                }
+                if inst.op == Op::Tiled
+                    || (inst.op == Op::Call
+                        && low.ctx.types.name(inst.ty) == low.ctx.world.k.tiled_seq)
+                {
+                    if returning
+                        && low.ctx.types.name(inst.ty) == low.ctx.world.k.tiled_seq
+                        && low.ctx.types.arity(inst.ty) > 1
+                        && low.ctx.types.arg(inst.ty, 0) != low.ctx.types.arg(f.result, 0)
+                    {
+                        return false;
+                    }
+                    if !m.tiles.reserve(in low, inst, in m.region.scope, returning) {
+                        return false;
+                    }
+                }
                 if inst.op == Op::Handle {
                     let count = low.program.op(add(inst.a, HANDLE_ALIASES));
                     // The same captured name can be needed by both clauses.
@@ -3346,7 +3515,7 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                     || (inst.op == Op::Bind
                         && (low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Tuple
                             || low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Constructor))
-                    || ((is_call(inst.op) || inst.op == Op::Handle)
+                    || ((is_call(inst.op) || inst.op == Op::Handle || inst.op == Op::Tiled)
                         && is_aggregate(scalar_kind(in low, inst.ty)));
                 if inst.op == Op::Bind
                     && !is_match_test_binding(in low, row, b, index, inst)
@@ -3420,8 +3589,17 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 }
                 continue;
             }
+            if (inst.op == Op::Fip || (inst.op == Op::Call && row.tn != 0))
+                && !plan_rebuild(in low, row, inst, block, inout m)
+            {
+                return false;
+            }
             if inst.op == Op::Vector {
                 if !plan_vector(in low, inst, block, inout m) {
+                    return false;
+                }
+            } else if inst.op == Op::Tiled {
+                if !plan_tiled(in low, inst, block, inout m) {
                     return false;
                 }
             } else if inst.op == Op::Seq {
@@ -3521,7 +3699,9 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 }
                 let (name, _) = write_place(in low, n32(low.program.op(at)));
                 let dst = argument_value(in low, f, name);
-                if m.is_inout(dst) && !m.use_in(dst, block) {
+                if (m.is_inout(dst) || replaceable_tiles(in low, f, dst, in m))
+                    && !m.use_in(dst, block)
+                {
                     return false;
                 }
             } else if inst.op == Op::Bind && inst.n == inc(BIND_NAME) {
@@ -3639,7 +3819,9 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                     if low.program.op(argument) == TyPass::Inout {
                         let name = argument_root(in low, argument);
                         let dst = argument_value(in low, f, name);
-                        if m.is_inout(dst) && !m.use_in(dst, block) {
+                        if (m.is_inout(dst) || replaceable_tiles(in low, f, dst, in m))
+                            && !m.use_in(dst, block)
+                        {
                             return false;
                         }
                     } else {
@@ -5604,6 +5786,7 @@ fn lower_block(
 ) -> bool {
     // A result is resident until another call writes this block's shared buffer.
     let mut detfloat_literals = LiteralCallables::new();
+    let mut boxes = BoxRun::new(add(b.i0, b.ic));
     let mut resident = NO_VALUE;
     let mut nonzero = ChunkSeq::new[bool]();
     if guarded != NO_VALUE {
@@ -5674,6 +5857,13 @@ fn lower_block(
             if !ok {
                 return false;
             }
+            continue;
+        }
+        if inst.op == Op::Tiled {
+            if !lower_tiled(in low, row, inst, block, inout m, inout graph) {
+                return false;
+            }
+            resident = NO_VALUE;
             continue;
         }
         if inst.op == Op::Vector {
@@ -5843,8 +6033,16 @@ fn lower_block(
                 return machine_return(dummy, inout m);
             }
         }
-        if m.string_owners.contains(inst.dest) && (inst.op == Op::Read || inst.op == Op::Const) {
+        if m.string_owners.contains(inst.dest)
+            && (inst.op == Op::Read || inst.op == Op::Const || string_new(in low, inst))
+        {
             let mut value = m.string_owner_address(inst.dest);
+            if value == NO_VALUE {
+                return false;
+            }
+            if inst.op != Op::Read {
+                m.reset_string_owner(value);
+            }
             if inst.op == Op::Const {
                 value = m.write_literal_header(in low, inst, value, inout graph);
             }
@@ -5925,6 +6123,7 @@ fn lower_block(
         } else if inst.op == Op::Read
             && inst.n == add(PLAIN_READ_WORDS, low.program.op(add(at, READ_PROJECTIONS)))
             && (low.program.op(add(at, READ_PROJECTIONS)) == 0
+                || kind == ScalarKind::TileSequence
                 || (kind == ScalarKind::Struct
                     && low.program.op(add(at, READ_PASS)) == TyPass::Inout))
         {
@@ -5978,8 +6177,9 @@ fn lower_block(
                 && !m.is_inout(source)
                 && !record
                 && low.ctx.types.name(inst.ty) != low.ctx.world.k.region_seq
+                && kind != ScalarKind::TileSequence
                 && !(is_stack_sequence(kind) && m.sequence.mutating_stack(inc(w(name))))
-                && !(kind == ScalarKind::WordSlice && m.sequence.mutable_slice(name))
+                && !(is_private_slice(kind) && m.sequence.mutable_slice(name))
                 && !(m.worker_role == WorkerRole::Owner && kind == ScalarKind::WordSequence)
             {
                 return false;
@@ -6079,18 +6279,13 @@ fn lower_block(
         } else if block == 0 && m.at_resume(inst, index == b.i0) {
             if m.handler.is_some() { 1 } else { 0 }
         } else if is_call(inst.op) {
-            let tail = tail_call(in low, row, b, inst, index);
-            let value = lower_call(
-                in low,
-                f,
-                row,
-                inst,
-                block,
-                resident,
-                tail,
-                inout m,
-                inout graph,
-            );
+            let region_call = m.is_region_call(in low, inst);
+            let value = if region_call {
+                m.lower_region_call(in low, row, inst, block, index, inout boxes, inout graph)
+            } else {
+                let tail = tail_call(in low, row, b, inst, index);
+                lower_call(in low, f, row, inst, block, resident, tail, inout m, inout graph)
+            };
             if m.exited {
                 if value == NO_VALUE {
                     return false;
@@ -6103,7 +6298,7 @@ fn lower_block(
                 return machine_return(result, inout m);
             }
             if is_aggregate(kind) {
-                resident = if m.is_region_call(in low, inst) {
+                resident = if region_call {
                     NO_VALUE
                 } else {
                     m.product_index(add(m.arguments, w(inst.dest)))
@@ -6154,6 +6349,7 @@ impl Function {
 
 pub fn machine_return(value: u64, inout m: Function) -> bool {
     m.cleanup_strings();
+    m.cleanup_tiles();
     if !m.release_region() {
         return false;
     }
@@ -6924,6 +7120,11 @@ fn lower_entry(in low: L, f: FnR, inout m: Function) -> bool {
         }
         gp = inc(gp);
     }
+    if m.box_output != NO_VALUE {
+        let pointer = incoming_integer(in m, gp, stack_start);
+        m.store_cell(pointer, m.box_output, ScalarKind::U64);
+        gp = inc(gp);
+    }
     for i in 0..m.region.scope.loans.len() {
         let offset = add(m.region.bytes, i *% HOME_BYTES);
         let pointer = incoming_integer(in m, gp, stack_start);
@@ -7049,7 +7250,7 @@ fn lower_function(
     inout calls: ChunkSeq[u64],
     inout unwind: ChunkSeq[u8],
 ) -> ChunkSeq[u8] {
-    if row.bc == 0 || !box_function_supported(in low, f, row) {
+    if row.bc == 0 {
         return ChunkSeq::new[u8]();
     }
     // Loan checks can share the call buffer until machine encoding starts.
@@ -7076,14 +7277,22 @@ fn lower_function(
     };
     let detfloat = declares_detfloat(in low, f.effects);
     let denorm = denorm_row(in low, f.effects);
-    let specialized = handler.is_some()
+    let specialized_call = handler.is_some()
         || lexical.is_some()
         || operation.is_some()
-        || scope.is_some()
         || selector.is_some()
         || continuation_return != NO_VALUE
         || pure_arguments != 0
         || scoped_arguments != 0;
+    if result == ScalarKind::RegionSequence && (specialized_call || exported || scope.is_none()) {
+        return ChunkSeq::new[u8]();
+    }
+    if result == ScalarKind::TileSequence
+        && (specialized_call || exported || (scope.is_some() && low.ctx.types.arity(f.result) == 1))
+    {
+        return ChunkSeq::new[u8]();
+    }
+    let specialized = specialized_call || scope.is_some();
     if result == ScalarKind::LocalString && (specialized || !owned_string_signature(in low, f)) {
         return ChunkSeq::new[u8]();
     }
@@ -7121,11 +7330,16 @@ fn lower_function(
         },
         Option::None => RegionPlan::empty(),
     };
+    let mut drops = RegionDrops::empty();
+    if !box_function_supported(in low, f, row, in region, inout drops.sites) {
+        return ChunkSeq::new[u8]();
+    }
     let builder_symbol = graph.builder_symbols.try_get(symbol).unwrap_or(false);
     let (worker, sequence, atomic_frame) = match storage_plan(
         in low,
         f,
         row,
+        in region,
         graph.worker,
         exported,
         builder_symbol,
@@ -7139,7 +7353,7 @@ fn lower_function(
     let string_owners = if strings.is_some() {
         empty_string_owners()
     } else {
-        match plan_string_owners(in low, f, row, in literal_views) {
+        match plan_string_owners(in low, f, row, in literal_views, in region, inout drops) {
             Option::Some(owners) => owners,
             Option::None => return ChunkSeq::new[u8](),
         }
@@ -7150,6 +7364,8 @@ fn lower_function(
         pattern_values: ChunkSeq::new[PatternValue](),
         pattern_stack: ChunkSeq::new[u64](),
         enum_fields: ChunkSeq::new[EnumPatternField](),
+        box_cells: ChunkSeq::new[ReuseCell](),
+        box_output: NO_VALUE,
         public_route,
         deferred_perform: graph.deferred_performs.try_get(symbol).unwrap_or(Option::None),
         detfloat,
@@ -7157,7 +7373,9 @@ fn lower_function(
         denorm,
         region,
         region_home: 0,
+        vmctx_home: NO_VALUE,
         region_release: NO_VALUE,
+        drops,
         sequence,
         sequence_home: 0,
         borrowed_home: NO_VALUE,
@@ -7213,10 +7431,18 @@ fn lower_function(
         mutable_values: ChunkSeq::new[LocalValue](),
         addressed_locals: ChunkSeq::new[u32](),
         vectors: vector_frame(),
+        tiles: tile_frame(),
         mutable_bytes: 0,
         home_bytes: 0,
         tmc_active: false,
     };
+    let receives_box = u32_at(in graph.box_callers, w(f.name)) != 0;
+    if receives_box {
+        if exported || m.result != ScalarKind::OwnedBox || !f.fip {
+            return ChunkSeq::new[u8]();
+        }
+        m.gp_arguments = inc(m.gp_arguments);
+    }
     if has_result_buffer(m.machine_result()) {
         m.gp_arguments = inc(m.gp_arguments);
     }
@@ -7255,16 +7481,20 @@ fn lower_function(
         let param = low.ast.param(add(f.param_start, arg));
         let kind = scalar_kind(in low, param.ty);
         let private_loan = param.pass == TyPass::Inout
-            && ((kind == ScalarKind::WordSequence && m.sequence.append_loan == inc(w(param.name)))
+            && (kind == ScalarKind::TileSequence
+                || (kind == ScalarKind::WordSequence
+                    && m.sequence.append_loan == inc(w(param.name)))
                 || (kind == ScalarKind::FixedSequence
                     && m.sequence.mutable_bytes(inc(w(param.name))))
-                || (kind == ScalarKind::WordSlice && m.sequence.mutable_slice(param.name)));
+                || (is_private_slice(kind) && m.sequence.mutable_slice(param.name)));
         let shared = !private_loan
             && capture_passes_address(in low, f, Option::Some(row), param.name, param.pass);
         if (arm_darwin_export && kind == ScalarKind::Function) || (exported && is_wide(kind)) {
             return ChunkSeq::new[u8]();
         }
-        if is_private_sequence(kind) && (exported || shared) {
+        if (is_private_sequence(kind) && (exported || shared))
+            || (kind == ScalarKind::RegionSequence && exported)
+        {
             return ChunkSeq::new[u8]();
         }
         m.parameters.push(kind);
@@ -7290,6 +7520,12 @@ fn lower_function(
         m.gp_arguments = add(m.gp_arguments, floats -% XMM_ARGUMENTS);
     }
     if !plan_blocks(in low, row, inout m) || !plan_homes(in low, f, row, inout m) {
+        return ChunkSeq::new[u8]();
+    }
+    if result == ScalarKind::TileSequence
+        && low.ctx.types.arity(f.result) > 1
+        && m.tiles.forwarded == NO_VALUE
+    {
         return ChunkSeq::new[u8]();
     }
     let tmc = match plan_tmc(in low, f, row, in m) {
@@ -7320,13 +7556,9 @@ fn lower_function(
             let _ = m.scoped_functions.try_set(arg, true);
         }
     }
-    m.words.push(
-        if windows {
-            m.gp_arguments | WINDOWS_ABI
-        } else {
-            m.gp_arguments
-        }
-    );
+    let flags = if windows { WINDOWS_ABI } else { 0 };
+    let pin = m.region.pinned_label() != 0;
+    m.words.push(m.gp_arguments | flags | if pin { PIN_VMCTX } else { 0 });
     m.words.push(NO_VALUE);
     let mut frame_bytes = if operation_environment || lexical.is_some() {
         add(m.environment_home(), HOME_BYTES)
@@ -7345,6 +7577,8 @@ fn lower_function(
     if m.capture_bytes != 0 {
         frame_bytes = add(m.capture_home(), m.capture_bytes);
     }
+    m.region.reserve_tile_backing(m.tiles.region_bytes);
+    m.drops.place_nodes(inout m.region);
     m.region_home = frame_bytes;
     m.sequence_home = add(frame_bytes, m.region.bytes);
     m.sequence_home = add(m.sequence_home, m.region.scope.loans.len() *% HOME_BYTES);
@@ -7360,7 +7594,17 @@ fn lower_function(
     frame_bytes = reserve_worker_storage(frame_bytes, inout m);
     frame_bytes = m.literal_views.reserve_frame(frame_bytes);
     frame_bytes = m.string_owners.reserve(frame_bytes);
+    frame_bytes = m.drops.reserve(frame_bytes, in m.region);
     frame_bytes = m.vectors.allocate(frame_bytes);
+    frame_bytes = m.tiles.allocate(frame_bytes);
+    if receives_box {
+        m.box_output = align_up(frame_bytes, HOME_BYTES);
+        frame_bytes = add(m.box_output, HOME_BYTES);
+    }
+    if pin {
+        m.vmctx_home = align_up(frame_bytes, HOME_BYTES);
+        frame_bytes = add(m.vmctx_home, HOME_BYTES);
+    }
     if frame_bytes != 0 {
         let _ = m.record(STACK_SLOT, frame_bytes, HOME_BYTES, 0);
     }
@@ -7386,9 +7630,11 @@ fn lower_function(
             return ChunkSeq::new[u8]();
         }
         if block == 0 {
-            if !m.init_region(inout graph) {
+            if !m.init_region(target_format, inout graph) {
                 return ChunkSeq::new[u8]();
             }
+            m.initialize_region_drops(inout graph);
+            m.initialize_tiles(inout graph);
             m.initialize_borrowed_bytes();
             m.initialize_strings(inout graph);
             let header = tmc_header(in tmc);
@@ -7487,6 +7733,19 @@ pub fn compile_object(
     target_format: u8,
     inout shared_refused: bool,
 ) -> ChunkSeq[u8] {
+    let mut runtime = false;
+    compile_linkable(inout low, entry, in name, target_format, inout shared_refused, inout runtime)
+}
+
+pub fn compile_linkable(
+    inout low: L,
+    entry: u32,
+    in name: Slice[u8],
+    target_format: u8,
+    inout shared_refused: bool,
+    inout sequence_runtime: bool,
+) -> ChunkSeq[u8] {
+    sequence_runtime = false;
     let mut calls = take_vector[u64](inout low.ctx.types.work.words);
     let mut unwind = take_vector[u8](inout low.ctx.types.work.bytes);
     let mut spelling = take_vector[u8](inout low.ctx.types.work.bytes);
@@ -7499,6 +7758,7 @@ pub fn compile_object(
         inout unwind,
         inout spelling,
         inout shared_refused,
+        inout sequence_runtime,
     );
     return_vector(inout low.ctx.types.work.bytes, sink spelling);
     return_vector(inout low.ctx.types.work.bytes, sink unwind);
@@ -7515,6 +7775,7 @@ fn compile_symbols(
     inout unwind: ChunkSeq[u8],
     inout spelling: ChunkSeq[u8],
     inout shared_refused: bool,
+    inout sequence_runtime: bool,
 ) -> ChunkSeq[u8] {
     let arm_darwin = target_format == NativeTarget::ArmMachO;
     let aarch64 = arm_darwin || target_format == NativeTarget::ArmElf;
@@ -7553,6 +7814,7 @@ fn compile_symbols(
         scan_state: ChunkSeq::new[u8](),
         worker,
         rows,
+        box_callers: box_callers(in low.program, in low.ctx.names),
         indices: ChunkSeq::new[u64](),
         imports: ChunkSeq::new[u64](),
         typed_scopes: ChunkSeq::new[TypedScope](),
@@ -7632,6 +7894,40 @@ fn compile_symbols(
             symbol = inc(symbol);
             continue;
         }
+        if target.imported == NativeImport::TileGrow
+            || target.imported == NativeImport::RegionDrain
+            || target.imported == NativeImport::RegionDrainText
+        {
+            let windows = target_format == NativeTarget::WinCoff;
+            let tiles = target.imported == NativeImport::TileGrow;
+            let text = target.imported == NativeImport::RegionDrainText;
+            let words = if tiles {
+                tile_growth_words(windows, inout graph)
+            } else {
+                drain_words(windows, text, inout graph)
+            };
+            let name = if tiles {
+                TILE_GROW_NAME
+            } else if text {
+                DRAIN_TEXT_NAME
+            } else {
+                DRAIN_NAME
+            };
+            if !emit_private(
+                target_format,
+                symbol,
+                in name,
+                in words,
+                inout object,
+                inout coff,
+                inout calls,
+                inout unwind,
+            ) {
+                return ChunkSeq::new[u8]();
+            }
+            symbol = inc(symbol);
+            continue;
+        }
         if target.imported == NativeImport::RegionMessage {
             if !object.add_readonly_data(
                 in BOUND_MESSAGE.as_bytes(),
@@ -7644,6 +7940,14 @@ fn compile_symbols(
             continue;
         }
         if target.imported != NativeImport::None {
+            if target.imported == NativeImport::SeqGrow
+                || target.imported == NativeImport::SeqFault
+                || target.imported == NativeImport::StrRelease
+                || target.imported == NativeImport::StrPushStr
+                || target.imported == NativeImport::StrPushChar
+            {
+                sequence_runtime = true;
+            }
             let runtime = if target.imported == NativeImport::RegionWrite {
                 if target_format == NativeTarget::WinCoff {
                     WINDOWS_WRITE_NAME

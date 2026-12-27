@@ -78,6 +78,7 @@ use self::x86_64::{
     UNASSIGNED,
     VECTOR_BITS,
     VECTOR_HOME_CANDIDATES,
+    VMCTX_REGISTER,
     WIN64_ARGUMENTS,
     WIN64_NONVOLATILE_XMM_MASK,
     WIN64_XMM_LEFT_SCRATCH,
@@ -409,6 +410,11 @@ pub const LIBCALL_TARGET_BASE: u64 = DISP32_MASK + 1;
 pub const INDIRECT_CALL: u64 = 0x8000000000000000;
 // The high bit of the argument count selects the Win64 calling convention.
 pub const WINDOWS_ABI: u64 = 0x8000000000000000;
+// An active region reserves the last word of the private frame slot.
+// No guest address reaches that word. It can live in a nonvolatile
+// register even when the function passes other frame addresses to calls.
+pub const PIN_VMCTX: u64 = 0x4000000000000000;
+const ABI_FLAGS: u64 = WINDOWS_ABI | PIN_VMCTX;
 const WIN64_REFERENCE_CALL: u64 = 1;
 pub const MEMSET_LIBCALL: u64 = 2;
 const MEMORY_CALL_ARGUMENTS: u64 = 3;
@@ -1333,7 +1339,27 @@ fn preserve_vector_homes(
     }
 }
 
-fn promoted_home(in frame: FrameLayout, in record: Record) -> u8 {
+pub fn vmctx_offset(in words: Slice[u64]) -> u64 {
+    if (word_at(in words, ARGUMENT_COUNT) & PIN_VMCTX) == 0 {
+        return NO_VALUE;
+    }
+    let slot = read_record(in words, 0);
+    if slot.op != STACK_SLOT || slot.left == 0 || slot.left % SPILL_SLOT_BYTES != 0 {
+        return NO_VALUE;
+    }
+    slot.left -% SPILL_SLOT_BYTES
+}
+
+pub fn vmctx_access(in r: Record, offset: u64) -> bool {
+    offset != NO_VALUE
+        && ((r.op == STACK_LOAD && r.left == 0 && r.right == offset && r.extra == QWORD_BITS)
+            || (r.op == STACK_STORE_QWORD && r.right == 0 && r.extra == offset))
+}
+
+fn promoted_home(in frame: FrameLayout, in record: Record, vmctx: u64) -> u8 {
+    if vmctx_access(in record, vmctx) {
+        return VMCTX_REGISTER;
+    }
     let home = stack_access_offset(in record) / SPILL_SLOT_BYTES;
     if stack_slot(in record) != frame.home_slot || home >= frame.promoted {
         return UNASSIGNED;
@@ -1688,7 +1714,7 @@ fn valid_edge_copy(
     };
     let address = read_record(in words, address_index);
     let store = read_record(in words, address_index +% 1);
-    let arguments = word_at(in words, ARGUMENT_COUNT) & ~WINDOWS_ABI;
+    let arguments = word_at(in words, ARGUMENT_COUNT) & ~ABI_FLAGS;
     if address.op != STACK_ADDRESS
         || address.left >= start
         || store.op != VECTOR_STORE
@@ -2995,6 +3021,9 @@ fn allocate(
         };
         reserved = reserved | scratch;
         callee_save_mask = callee_save_mask | scratch;
+    }
+    if vmctx_offset(in words) != NO_VALUE {
+        callee_save_mask = callee_save_mask | register_bit(VMCTX_REGISTER);
     }
     let xmm_homes = frame.single_homes | frame.double_homes;
     for home in 0..frame.promoted {
@@ -4675,7 +4704,8 @@ fn encode_block_pass(
     let count = body_words / RECORD_WORDS;
     let argument_word = word_at(in words, ARGUMENT_COUNT);
     let windows_abi = (argument_word & WINDOWS_ABI) != 0;
-    let arguments = argument_word & ~WINDOWS_ABI;
+    let arguments = argument_word & ~ABI_FLAGS;
+    let vmctx = vmctx_offset(in words);
     let result = word_at(in words, RETURN_VALUE);
     if (count *% RECORD_WORDS) != body_words
         || arguments > MAX_ARGUMENTS
@@ -4708,12 +4738,17 @@ fn encode_block_pass(
         }
         let count = home.size / SPILL_SLOT_BYTES;
         // Windows keeps CFG homes on the stack until the encoder can save XMM homes.
+        let available = if vmctx == NO_VALUE {
+            HOME_REGISTERS
+        } else {
+            HOME_REGISTERS -% 1
+        };
         frame.promoted = if windows_abi {
             0
-        } else if count < HOME_REGISTERS {
+        } else if count < available {
             count
         } else {
-            HOME_REGISTERS
+            available
         };
     }
     let tail = if count == 0 {
@@ -5191,7 +5226,7 @@ fn encode_block_pass(
             let promoted = if vector {
                 promoted_vector_home(in frame, in record)
             } else {
-                promoted_home(in frame, in record)
+                promoted_home(in frame, in record, vmctx)
             };
             if promoted != UNASSIGNED && vector {
                 let value = materialize_width(inout output, in source, promoted, VECTOR_BITS);
@@ -5360,7 +5395,7 @@ fn encode_block_pass(
             let promoted = if record.op == VECTOR_STACK_LOAD {
                 promoted_vector_home(in frame, in record)
             } else {
-                promoted_home(in frame, in record)
+                promoted_home(in frame, in record, vmctx)
             };
             let instruction = if promoted != UNASSIGNED {
                 Instruction::Move(destination, promoted)

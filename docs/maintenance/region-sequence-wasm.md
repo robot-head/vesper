@@ -36,7 +36,7 @@ result is observed directly.
 | helper | The branded helper grows the u32 buffer from 4 to 8 bytes. Adding 24 read back gives 32. |
 | interleaved | Two 16-byte reservations followed by a fresh 32-byte range retain 64 bytes. Reading 9 and 11 through the sequence and the other live view gives 84. |
 | many | 4,096 one-byte exact increments at the tip consume 4,096. The last byte is 255, giving 4,351. |
-| mixed | The 90-byte budget includes two tables and replacement storage. A table read and the first byte bring the result to 135. |
+| mixed | One byte and seven padding bytes precede two tables. Each costs 16 bytes for the header, 16 for entries and 16 for payloads. Two replacement bytes bring usage to 106. Reading 40 and 5 gives 151. |
 | recursive | Eight u32 pushes charge 32 bytes. The returned length and first element bring the result to 48. |
 | pair | Two 16-byte records consume 32. Adding the first record's y field gives 52. |
 | physical | A failed reservation leaves the first u16 intact. A subsequent push grows the logical charge to 4. Adding 23 gives 27. |
@@ -259,7 +259,7 @@ fn main() -> u64 {
 
 ```vesper
 fn main() -> u64 {
-    region r(cap = 90) {
+    region r(cap = 106) {
         let mut a = r.seq[u8]();
         a.push(5u8);
         let items = r.slice(1u64, 2u64);

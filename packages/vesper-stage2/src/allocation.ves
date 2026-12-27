@@ -1,0 +1,493 @@
+// The source distinguishes an omitted effect row from eff []. Record the
+// restricted declarations before discarding the files. Resolve growth in
+// the typed tree, where e.g. push on a RegionSeq has a different receiver
+// from push on a ChunkSeq.
+use @vesper/ast::{expr_at, none};
+use @vesper/check-data::input::Ctx;
+use @vesper/check-data::names::{ALLOC_EFFECT, DIV_EFFECT, LAZY_BODY_PREFIX, Names};
+use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::util::{n32, push_decimal, w};
+use @vesper/check-data::world::SOURCE_OFFSET_MASK;
+use @vesper/check-diagnostics::{empty_effect_row, zero_alloc_tests};
+use @vesper/check-names-packages::{
+    AssembledModule,
+    Assembly,
+    assembly_capped_range,
+    assembly_module_count,
+    assembly_source,
+};
+use @vesper/check-regions-seqs::seqs::{SeqNames, heap_growth, resolve, seq_names_new};
+use @vesper/place-ir-lower::ast::{
+    Ast,
+    Ex,
+    FnSpan,
+    X_BLOCK,
+    X_CALL,
+    X_FIELD,
+    X_HANDLE,
+    X_IF,
+    X_MATCH,
+    X_NAME,
+    X_RETURN,
+};
+use self::box_types::{BOX_CONSTRUCTOR, BOX_IN_CALLER};
+use self::linear::is_constructor;
+use self::typecheck::{call_arg_expr, find_eop, join_method_sym};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+const REALTIME_EFFECT: Str = "Realtime";
+const TILE_CAPACITY: Str = "TiledSeq::with_capacity";
+const TILE_PUSH: Str = "TiledSeq::push";
+const PUSH: Str = "push";
+
+// A package ceiling covers an entire source file. An explicit row or
+// zero-allocation test applies to a single declaration start.
+pub copy struct Budget {
+    start: u64,
+    end: u64,
+    capped: bool,
+}
+
+// File offsets survive renaming. The high module bits on the checked
+// spans can also describe an instantiation of the same declaration.
+pub fn allocation_budgets(
+    in assembly: Assembly,
+    in encoded: Slice[u8],
+    in modules: ChunkSeq[AssembledModule],
+) -> ChunkSeq[Budget] {
+    let mut budgets = ChunkSeq::new[Budget]();
+    for i in 0..assembly_module_count(in assembly) {
+        if let Option::Some((start, end)) = assembly_capped_range(in assembly, i) {
+            budgets.push(Budget { start, end, capped: true });
+        }
+    }
+    let Some(source) = assembly_source(in assembly, in encoded) else {
+        return budgets;
+    };
+    let mut starts = zero_alloc_tests(in source.as_str());
+    for i in 0..modules.len() {
+        if let Option::Some(m) = modules.try_get(i) {
+            for f in m.ast.fns.items.as_slice() {
+                if f.body == none() || f.fip {
+                    continue;
+                }
+                let start = w(f.start);
+                let end = w(expr_at(in m.ast, f.body).start);
+                if start < end
+                    && end <= source.len()
+                    && empty_effect_row(in source.as_str().as_bytes()[start..end])
+                {
+                    starts.push(start);
+                }
+            }
+        }
+    }
+    for start in starts {
+        budgets.push(Budget { start, end: start +% 1, capped: false });
+    }
+    budgets
+}
+
+pub fn attach_budgets(inout a.{fn_spans}: Ast, in budgets: ChunkSeq[Budget]) {
+    if budgets.is_empty() {
+        return;
+    }
+    for i in 0..a.fn_spans.len() {
+        if let Option::Some(span) = a.fn_spans.try_get_mut(i) {
+            let start = span.start & SOURCE_OFFSET_MASK;
+            for budget in budgets.as_slice() {
+                if start >= budget.start && start < budget.end {
+                    span.zero_alloc = true;
+                    span.capped = budget.capped;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn lists(in types: Types, id: u32, name: u32) -> bool {
+    if name == NONE32 {
+        return false;
+    }
+    let row = types.row(id);
+    for i in 0..w(row.n) {
+        if types.effect_at(w(row.a) +% i).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+// An effect called Alloc with operations is an ordinary handled effect.
+fn ambient_alloc(in a: Ast, in names: Names) -> u32 {
+    let name = names.lookup(in ALLOC_EFFECT.as_bytes());
+    let index = a.effect_index(name);
+    if index != NONE64 && a.effect_decl(index).op_count != 0 {
+        NONE32
+    } else {
+        name
+    }
+}
+
+fn prelude_growth(in names: Names, name: u32, fip: bool) -> bool {
+    // The separate reuse pass verifies each constructor credit in @fip.
+    (!fip && names.spells(name, in BOX_CONSTRUCTOR.as_bytes()))
+        || names.spells(name, in "Atomic::new".as_bytes())
+        || names.spells(name, in "Shared::new".as_bytes())
+        || names.spells(name, in "AppendBuffer::with_capacity".as_bytes())
+        || names.spells(name, in "open_hole".as_bytes())
+        || names.spells(name, in "try_open_hole".as_bytes())
+        || names.spells(name, in "String::with_capacity".as_bytes())
+        || names.spells(name, in "String::from_utf8".as_bytes())
+        || names.spells(name, in "String::concat".as_bytes())
+        || names.spells(name, in "Str::concat".as_bytes())
+        || names.spells(name, in TILE_CAPACITY.as_bytes())
+}
+
+fn heap_tile(in c: Ctx, base: Ex) -> bool {
+    let ty = c.world.expr_type(base.s0, base.s1);
+    ty != NONE32 && c.types.name(ty) == c.world.k.tiled_seq && c.types.arity(ty) == 1
+}
+
+// Only the recursive field of a returned constructor can suspend work.
+// A Box evaluated in a statement, a guard or a call argument is ordinary
+// heap growth even when it holds this same enum.
+fn returned_field(in a: Ast, in c: Ctx, id: u64, cell: u64) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    let e = a.ex(id);
+    if e.kind == X_CALL {
+        let callee = a.ex(e.a);
+        if callee.kind == X_NAME && is_constructor(in c, n32(callee.a)) {
+            for i in 0..e.n {
+                if call_arg_expr(in a, e, i) == cell {
+                    return true;
+                }
+            }
+        }
+    } else if e.kind == X_BLOCK {
+        return returned_field(in a, in c, e.b, cell);
+    } else if e.kind == X_IF {
+        return returned_field(in a, in c, e.b, cell) || returned_field(in a, in c, e.c, cell);
+    } else if e.kind == X_MATCH {
+        for i in 0..e.n {
+            if returned_field(in a, in c, a.match_body(e, i), cell) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn recursive_tail(in a: Ast, in c: Ctx, result: u32, body: u64, id: u64) -> bool {
+    let e = a.ex(id);
+    let ty = c.world.expr_type(e.s0, e.s1);
+    e.kind == X_CALL
+        && ty != NONE32
+        && c.types.name(ty) == c.world.k.box_
+        && c.types.name(c.types.arg(ty, 0)) == c.types.name(result)
+        && returned_field(in a, in c, body, id)
+}
+
+// A handler outside the body could abandon a suspended cell's update.
+// A handler inside it finishes before the update, including on failure.
+fn locally_handled(in a: Ast, span: FnSpan, call: Ex, name: u32) -> bool {
+    for i in span.first..span.past {
+        let e = a.ex(i);
+        if e.kind == X_HANDLE {
+            let h = a.handler(e.a);
+            let body = a.ex(h.body);
+            if h.eff_name == name && body.s0 <= call.s0 && call.s1 <= body.s1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn lazy_effect(
+    in a: Ast,
+    inout c.{names, types, world}: Ctx,
+    span: FnSpan,
+    call: Ex,
+    target: u64,
+) -> bool {
+    let mut id = c.types.empty_row;
+    if target != NONE64 {
+        id = a.function(target).effects;
+    } else {
+        let callee = a.ex(call.a);
+        if callee.kind == X_NAME {
+            if let Option::Some((ef, _)) = find_eop(in a, inout c.names, n32(callee.a)) {
+                return !locally_handled(in a, span, call, ef.name);
+            }
+        }
+        let ty = c.world.expr_type(callee.s0, callee.s1);
+        if ty != NONE32 && c.types.kind(ty) == TyKind::Fn {
+            id = c.types.node(ty).r2;
+        }
+    }
+    let row = c.types.row(id);
+    for i in 0..w(row.n) {
+        let name = c.types.effect_at(w(row.a) +% i).name;
+        if locally_handled(in a, span, call, name) {
+            continue;
+        }
+        if !c.names.spells(name, in DIV_EFFECT.as_bytes()) {
+            return true;
+        }
+        let decl = a.effect_index(name);
+        if decl != NONE64 && a.effect_decl(decl).op_count != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Return the function this expression uses, if any, and whether the
+// expression itself requires the heap. A function name passed as a value
+// carries the same requirement as a direct call.
+fn use_site(
+    in a: Ast,
+    inout c: Ctx,
+    in seqs: SeqNames,
+    e: Ex,
+    alloc: u32,
+    fip: bool,
+) -> (u64, bool) {
+    if e.kind == X_NAME {
+        let target = a.fn_index(n32(e.a));
+        if target != NONE64 {
+            let ty = c.world.expr_type(e.s0, e.s1);
+            if ty != NONE32 && c.types.kind(ty) == TyKind::Fn {
+                return (target, false);
+            }
+        }
+        return (NONE64, false);
+    }
+    let callee = a.ex(e.a);
+    let known = c.world.k;
+    if callee.kind == X_NAME {
+        let name = n32(callee.a);
+        let target = a.fn_index(name);
+        if prelude_growth(in c.names, name, fip)
+            || (e.n > 0
+                && c.names.spells(name, in TILE_PUSH.as_bytes())
+                && heap_tile(in c, a.ex(call_arg_expr(in a, e, 0))))
+        {
+            return (target, true);
+        }
+        let op = resolve(inout c.names, in seqs, in c.types, known, name, NONE32);
+        if heap_growth(op) || target != NONE64 {
+            return (target, heap_growth(op));
+        }
+    } else if callee.kind == X_FIELD {
+        let base = a.ex(callee.a);
+        let ty = c.world.expr_type(base.s0, base.s1);
+        if ty != NONE32 && c.types.kind(ty) == TyKind::Named {
+            // RegionSeq deliberately shares the ChunkSeq method codes.
+            // Its growth is charged to the brand, never to the heap.
+            if c.types.name(ty) == known.region_seq {
+                return (NONE64, false);
+            }
+            let name = n32(callee.b);
+            if heap_tile(in c, base) && c.names.spells(name, in PUSH.as_bytes()) {
+                return (NONE64, true);
+            }
+            let op = resolve(inout c.names, in seqs, in c.types, known, name, ty);
+            if op != 0 {
+                return (NONE64, heap_growth(op));
+            }
+            let method = join_method_sym(inout c.names, c.types.name(ty), name);
+            let target = a.fn_index(method);
+            if target != NONE64 {
+                return (target, prelude_growth(in c.names, method, fip));
+            }
+        }
+    }
+    let ty = c.world.expr_type(callee.s0, callee.s1);
+    let grows = ty != NONE32
+        && c.types.kind(ty) == TyKind::Fn
+        && lists(in c.types, c.types.node(ty).r2, alloc);
+    (NONE64, grows)
+}
+
+// A call in result position can forward a destination. A call that
+// supplies an intermediate value in @fip must use a consumed cell and
+// imposes no cost on the caller. The IR reuse pass checks those credits.
+fn forwards_cell(in a: Ast, in names: Names, in cells: ChunkSeq[bool], id: u64) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    let e = a.ex(id);
+    if e.kind == X_CALL {
+        let callee = a.ex(e.a);
+        if callee.kind == X_NAME {
+            let name = n32(callee.a);
+            return names.spells(name, in BOX_IN_CALLER.as_bytes())
+                || cells.try_get(a.fn_index(name)) == Option::Some(true);
+        }
+    } else if e.kind == X_BLOCK {
+        return forwards_cell(in a, in names, in cells, e.b);
+    } else if e.kind == X_IF {
+        return forwards_cell(in a, in names, in cells, e.b)
+            || forwards_cell(in a, in names, in cells, e.c);
+    } else if e.kind == X_MATCH {
+        for i in 0..e.n {
+            if forwards_cell(in a, in names, in cells, a.match_body(e, i)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn caller_cells(in a: Ast, in c: Ctx) -> ChunkSeq[bool] {
+    let mut cells = ChunkSeq::new[bool]();
+    if !c.world.box_active || c.names.lookup(in BOX_IN_CALLER.as_bytes()) == NONE32 {
+        return cells;
+    }
+    cells.resize(a.fn_spans.len(), false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..a.fn_spans.len() {
+            let f = a.function(i);
+            // Entry reachability clears has_body before checking. A
+            // budget still covers declarations outside the entry graph.
+            if !f.fip || f.body == NONE64 || cells.try_get(i) == Option::Some(true) {
+                continue;
+            }
+            let mut needed = forwards_cell(in a, in c.names, in cells, f.body);
+            if !needed {
+                if let Option::Some(span) = a.fn_spans.try_get(i) {
+                    for j in span.first..span.past {
+                        let e = a.ex(j);
+                        if e.kind == X_RETURN && forwards_cell(in a, in c.names, in cells, e.a) {
+                            needed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if needed {
+                let _ = cells.try_set(i, true);
+                changed = true;
+            }
+        }
+    }
+    cells
+}
+
+copy struct Visit {
+    function: u64,
+    root: u64,
+    site: u64,
+}
+
+// Check the implicit budget of lazy bodies separately. A suspended
+// tail can be constructed there, but an explicitly allocation-free
+// caller must also pay for the tail if it forces this stream.
+pub fn check_allocations(in a: Ast, inout c: Ctx, inout err: ChunkSeq[u8]) -> bool {
+    let alloc = ambient_alloc(in a, in c.names);
+    let realtime = c.names.lookup(in REALTIME_EFFECT.as_bytes());
+    let mut roots = ChunkSeq::new[Visit]();
+    let mut lazy_bodies = ChunkSeq::new[Visit]();
+    for i in 0..a.fn_spans.len() {
+        let Some(span) = a.fn_spans.try_get(i) else {
+            continue;
+        };
+        let f = a.function(i);
+        let root = Visit { function: i, root: i, site: NONE64 };
+        if span.zero_alloc
+            || f.fip
+            || (lists(in c.types, f.effects, realtime) && !lists(in c.types, f.effects, alloc))
+        {
+            roots.push(root);
+        }
+        if c.names.has_prefix(f.name, in LAZY_BODY_PREFIX.as_bytes()) {
+            lazy_bodies.push(root);
+        }
+    }
+    check_reachable(in a, inout c, alloc, sink roots, false, inout err)
+        && check_reachable(in a, inout c, alloc, sink lazy_bodies, true, inout err)
+}
+
+// Schedule each function on discovery, including roots. A call and
+// its callee name share an edge, and cycles do not grow the worklist.
+fn check_reachable(
+    in a: Ast,
+    inout c: Ctx,
+    alloc: u32,
+    sink roots: ChunkSeq[Visit],
+    suspension: bool,
+    inout err: ChunkSeq[u8],
+) -> bool {
+    let mut work = roots;
+    if work.is_empty() {
+        return true;
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(a.fn_spans.len(), false);
+    for root in work.as_slice() {
+        let _ = seen.try_set(root.function, true);
+    }
+    let seqs = seq_names_new(inout c.names);
+    let cells = caller_cells(in a, in c);
+    while let Option::Some(visit) = work.pop() {
+        let id = visit.function;
+        let Some(span) = a.fn_spans.try_get(id) else {
+            continue;
+        };
+        let f = a.function(id);
+        let lazy_body = c.names.has_prefix(f.name, in LAZY_BODY_PREFIX.as_bytes());
+        for ei in span.first..span.past {
+            let e = a.ex(ei);
+            if e.kind != X_NAME && e.kind != X_CALL {
+                continue;
+            }
+            let reuse = f.fip
+                || (suspension && lazy_body && recursive_tail(in a, in c, f.result, f.body, ei));
+            let (target, growth) = use_site(in a, inout c, in seqs, e, alloc, reuse);
+            let site = if visit.site == NONE64 {
+                e.s0
+            } else {
+                visit.site
+            };
+            if growth
+                || (!f.fip && cells.try_get(target) == Option::Some(true))
+                || (target != NONE64 && lists(in c.types, a.function(target).effects, alloc))
+            {
+                let capped = match a.fn_spans.try_get(visit.root) {
+                    Option::Some(root) => root.capped,
+                    Option::None => false,
+                };
+                if capped {
+                    err.extend(
+                        in "E0700 heap growth in a package whose `capability_ceiling` omits `Alloc` at byte "
+                            .as_bytes()
+                    );
+                } else if a.function(visit.root).fip {
+                    err.extend(in "E0801 allocating operation in @fip at byte ".as_bytes());
+                } else {
+                    err.extend(in "E0401 unhandled effect 'Alloc' at byte ".as_bytes());
+                }
+                push_decimal(inout err, site & SOURCE_OFFSET_MASK);
+                return false;
+            }
+            if lazy_body && e.kind == X_CALL && lazy_effect(in a, inout c, span, e, target) {
+                err.extend(in "E0401 effect in a lazy variant body at byte ".as_bytes());
+                push_decimal(inout err, site & SOURCE_OFFSET_MASK);
+                return false;
+            }
+            if target != NONE64 && seen.try_get(target) == Option::Some(false) {
+                let _ = seen.try_set(target, true);
+                work.push(Visit { function: target, root: visit.root, site });
+            }
+        }
+    }
+    true
+}

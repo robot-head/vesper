@@ -865,6 +865,11 @@ const HOLE_MOVE_WORD: u64 = 12;
 // The body is a tail-modulo-cons loop (§4.4): the result pointer is a cursor
 // and a self call with a boxed constructor jumps back to the entry.
 const RUNTIME_TMC: u64 = 32;
+// The planner's FIP operands. A destination precedes the ordinary
+// instruction payload. A fresh caller allocation also carries its size.
+const RUNTIME_CALLER: u64 = 64;
+const BOX_DESTINATION: u64 = 281474976710656;
+const INST_BOX_JOIN: u64 = 177;
 // The planner's `INST_TMC_ARGS`: a self call's arguments, kept for the jump
 // that replaces the call.
 const INST_TMC_ARGS: u64 = 160;
@@ -982,6 +987,8 @@ const SEQ_FREE: Str = "vesper_seq_free";
 const DISPATCH_TRAP: u32 = 4;
 // No slot.
 const NONE64: u64 = 18446744073709551615;
+const CALLER: u64 = NONE64 - 1;
+const FRESH: u64 = NONE64 - 2;
 
 // The size word of an `inout` call whose small enum result is kept in
 // registers (`scalar_call_words`): the planner's result words follow.
@@ -1318,6 +1325,7 @@ const RANGE_EXCLUSIVE: u64 = 2;
 const RANGE_WIDE: u64 = 4;
 // A 128-bit literal (@vesper/codegen-scalar `PNODE_WIDE`).
 const PNODE_WIDE: u64 = 14;
+const PNODE_REUSE_BOX: u64 = 15;
 // Set in a field's or a box's lane word when its binding is a place: the
 // pattern hands over the address rather than the loaded value.
 const LANE_PLACE: u64 = 256;
@@ -2826,6 +2834,8 @@ copy struct PackedArraySlice {
 }
 
 pub struct Body {
+    caller_box: Value,
+    box_credits: ChunkSeq[u32],
     // Leaf calls and returns finish encoding before the next use.
     call_args: ChunkSeq[u32],
     vector_batch: ChunkSeq[u64],
@@ -3220,6 +3230,49 @@ impl Body {
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, done, in no_args.as_slice());
         switch_to_block(inout b, done);
+    }
+
+    // A join defines the same variable on each predecessor. Cranelift
+    // inserts the corresponding block parameter when the slot is used.
+    fn save_box(inout self.{box_credits}, inout b.{raw}: Builder, slot: u64, ptr: Value) -> bool {
+        if is_invalid(ptr) {
+            return false;
+        }
+        while self.box_credits.len() <= slot {
+            self.box_credits.push(declare_var(inout b, ty_i64()).id);
+        }
+        def_var(inout b, var_at(in self.box_credits, slot), ptr);
+        true
+    }
+
+    // Only calls and box constructors carry a destination before their
+    // ordinary payload. FRESH buys the cell at the call site.
+    fn box_destination(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        inout w: Words,
+        kind_word: u64,
+    ) -> Value {
+        if (kind_word & BOX_DESTINATION) == 0 {
+            return Value { id: invalid() };
+        }
+        let slot = w.next();
+        if slot == FRESH {
+            self.box_alloc(inout b, inout m, w.next())
+        } else {
+            self.box_pointer(inout b, slot)
+        }
+    }
+
+    fn box_pointer(in self, inout b.{raw}: Builder, slot: u64) -> Value {
+        if slot == CALLER {
+            return self.caller_box;
+        }
+        if slot >= self.box_credits.len() {
+            return Value { id: invalid() };
+        }
+        use_var(inout b, var_at(in self.box_credits, slot))
     }
 
     // `emit_fip_box_free` (#3987): a call of `vesper_box_free` on `ptr`,
@@ -4227,10 +4280,15 @@ impl Body {
             let _ok = self.addresses.try_set(local, address.id);
             return true;
         }
-        if node == PNODE_BOX || node == PNODE_BORROWED_BOX {
+        if node == PNODE_BOX || node == PNODE_BORROWED_BOX || node == PNODE_REUSE_BOX {
             // `bind_ir` of `Box(x)`: the inner value loaded (an aggregate
             // is the box's own address), bound (an aggregate copied to
-            // fresh storage first), then an owned box freed.
+            // fresh storage first), then an owned box recycled or freed.
+            let credit = if node == PNODE_REUSE_BOX {
+                w.next()
+            } else {
+                NONE64
+            };
             let copy = w.next();
             let word = w.next();
             let place = (word & LANE_PLACE) != 0;
@@ -4249,6 +4307,9 @@ impl Body {
             };
             if !self.bind_node(inout b, inout m, inout w, bound) {
                 return false;
+            }
+            if credit != NONE64 {
+                return self.save_box(inout b, credit, v);
             }
             return node == PNODE_BORROWED_BOX || self.box_free(inout b, inout m, v);
         }
@@ -9468,6 +9529,10 @@ impl Body {
         let post = head.post;
         let location = head.location;
         let n = operand_words(inout w, inout ops);
+        if kind == INST_BOX_JOIN {
+            let ptr = self.box_pointer(inout b, at64(in ops.as_slice(), 0));
+            return self.save_box(inout b, dest, ptr);
+        }
         if !self.packed_slices.is_empty() {
             for k in 0..ops.len() {
                 let ps = self.find_packed_slice(at64(in ops.as_slice(), k));
@@ -10057,6 +10122,10 @@ impl Body {
             recycle(inout self.free_ids, sink results);
             zero
         } else if kind == INST_CALL || kind == INST_FAIL_CALL {
+            let supplied_box = self.box_destination(inout b, inout m, inout w, kind_word);
+            if (kind_word & BOX_DESTINATION) != 0 && is_invalid(supplied_box) {
+                return false;
+            }
             // `ir_temp` of every argument, then each read back and coerced
             // in order, then `declare_func_in_func` and `call` (part 6b).
             // A `fail_only` callee (#2425) also takes a failure record,
@@ -10098,6 +10167,12 @@ impl Body {
                     let tv = Var { id: at32(in temps.as_slice(), k) };
                     args.push(body_operand(inout b, tv, read, self.optimize).id);
                 }
+            }
+            if !is_invalid(supplied_box) {
+                if dynamic || words_call || fails {
+                    return false;
+                }
+                args.push(supplied_box.id);
             }
             let emitted = if dynamic {
                 self.dyn_call(inout b, inout m, inout w, in temps, n, word, home)
@@ -10448,6 +10523,10 @@ impl Body {
             // The trap after a `Never` raise is the call's (`NEVER_CALL`).
             raised
         } else if kind == INST_INOUT_CALL || kind == INST_VALUE_CALL {
+            let supplied_box = self.box_destination(inout b, inout m, inout w, kind_word);
+            if (kind_word & BOX_DESTINATION) != 0 && is_invalid(supplied_box) {
+                return false;
+            }
             // `INST_VALUE_CALL` calls the code address the record `ops[0]`
             // starts with, with the record and then the arguments, and names
             // the result's lane where a direct call names its callee. The
@@ -10550,6 +10629,12 @@ impl Body {
             let size = w.next();
             let words_call = (word & WORDS_CALL) != 0;
             let sret_call = (word & SRET_CALL) != 0;
+            if !is_invalid(supplied_box) {
+                if through_record || words_call || sret_call || fails {
+                    return false;
+                }
+                args.push(supplied_box.id);
+            }
             if (size != 0) != (words_call || sret_call) || (words_call && fails) {
                 return false;
             }
@@ -11466,6 +11551,10 @@ impl Body {
             recycle(inout self.free_ids, sink temps);
             ptr
         } else if kind == INST_BOX_NEW {
+            let supplied_box = self.box_destination(inout b, inout m, inout w, kind_word);
+            if (kind_word & BOX_DESTINATION) != 0 && is_invalid(supplied_box) {
+                return false;
+            }
             // `Codegen::fip_op` of `Box::new` (#3987): the value, the
             // block's address from `vesper_box_alloc`, then `store` of the
             // value in it (the words of a struct or enum kept in memory,
@@ -11478,7 +11567,11 @@ impl Body {
             } else {
                 self.value(at64(in ops.as_slice(), 0))
             };
-            let ptr = self.box_alloc(inout b, inout m, size);
+            let ptr = if is_invalid(supplied_box) {
+                self.box_alloc(inout b, inout m, size)
+            } else {
+                supplied_box
+            };
             if is_invalid(ptr) {
                 return false;
             }
@@ -14941,6 +15034,8 @@ fn new_body(
     session: SessionEmit,
 ) -> Body {
     Body {
+        caller_box: Value { id: invalid() },
+        box_credits: ChunkSeq::new[u32](),
         call_args: ChunkSeq::new[u32](),
         vector_batch: ChunkSeq::new[u64](),
         vector_mask: ChunkSeq::new[u8](),
@@ -15340,6 +15435,14 @@ pub fn emit_session_body_words_why(
         sink phomes,
         session,
     );
+    if (runtime & RUNTIME_CALLER) != 0 {
+        let index = if nfail != 0 { np -% 1 } else { np };
+        if index == 0 {
+            return BODY_ERROR;
+        }
+        let var = Var { id: wrapping_u32(w.arg(ARG_PARAMS +% index)) };
+        s.caller_box = use_var(inout b, var);
+    }
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
     // its words. Without them, or in a freestanding image, the walk frees.

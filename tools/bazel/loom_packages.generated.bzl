@@ -32,6 +32,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-aether-vsock",
     "packages/vesper-aether-whpx",
     "packages/vesper-alloc",
+    "packages/vesper-alloc-dma",
+    "packages/vesper-alloc-vm",
     "packages/vesper-anvil",
     "packages/vesper-anvil/artifacts",
     "packages/vesper-anvil/blackbox",

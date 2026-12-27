@@ -1,25 +1,15 @@
-//! Stack storage for lexically scoped region allocations.
+//! Frame storage and guarded mappings for lexically scoped regions.
 //!
 //! Every live box has a distinct slot, including a box containing unit. This
 //! representation relies on the source checker keeping handles in scope.
 //! Repeated allocations use a checked cursor within the full declared bound.
 //! Destructive operations require a statically replayable allocation timeline.
-use @vesper/check-data::util::{take_vector, return_vector};
-use @vesper/check-data::types::TyKind;
-use @vesper/check-data::util::{add, inc, n32, u32_at, w};
-use @vesper/native-backend::scalar::{
-    ADD,
-    AND,
-    COMPARE,
-    CONSTANT,
-    EQUAL,
-    FLOAT_LOAD,
-    LOAD,
-    NO_VALUE,
-    STACK_ADDRESS,
-};
+use @vesper-std/sugar::guard;
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, w};
+use @vesper/native-backend::scalar::{ADD, AND, CONSTANT, FLOAT_LOAD, LOAD, NO_VALUE, STACK_ADDRESS};
 use @vesper/native-backend::x86_64::QWORD_BITS;
-use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag};
 use @vesper/place-ir-lower::ast::{FnR, Hd};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/stage2::region_flow::builtin_region;
@@ -29,11 +19,12 @@ use self::abi::{
     enum_field_cells,
     is_aggregate,
     is_float,
+    is_stack_sequence,
     scalar_kind,
     sysv_shape,
 };
 use self::ambient_region::{lexical_region_brand, only_region_effects, region_usage};
-use self::call_abi::CallArguments;
+use self::borrowed_bytes::HEADER_BYTES as TEXT_BYTES;
 use self::call_graph::{
     ARGUMENT_VALUE,
     ARGUMENT_WORDS,
@@ -41,7 +32,6 @@ use self::call_graph::{
     CALL_COUNT,
     CallGraph,
     FailExit,
-    NativeImport,
     PLAIN_READ_WORDS,
     READ_PATH,
     READ_PROJECTIONS,
@@ -60,14 +50,16 @@ use self::native::{
     handler_call,
     sysv_signature,
 };
+use self::region_bumps::{BoxRun, Reservation};
 use self::region_collections::{
+    MARK_DROP_HEAD,
+    REGION_BYTE_LIMIT,
     SEQ_CAPACITY,
     SEQ_DATA,
     SEQ_DESCRIPTOR_BYTES,
     SEQ_LENGTH,
     SEQ_LIMIT,
     SEQ_PAYLOAD_OFFSET,
-    SEQ_RECORD_COUNT,
     SEQ_REGION,
     advance_cursor,
     advance_sequence_cursor,
@@ -75,14 +67,20 @@ use self::region_collections::{
     collection_bytes,
     collection_store,
     collection_value,
+    finish_checkpoint,
     first_address,
-    guard,
     indexed_operation,
+    init_sequence_state,
+    push_checkpoint,
     reference_address,
-    shared_used,
+    table_base,
 };
 use self::region_timeline::{RegionChange, prove_region_timeline};
 use self::sequence_acyclic_builder::local_region_owner;
+use self::sequence_append::reads_value;
+use self::sequence_builder::binding;
+use self::string_owners::string_box;
+use self::string_transfer::transfer_string_result;
 
 const REGION_MARKER: Str = "$region";
 const REGION_CAPACITY_PREFIX: Str = "$region:";
@@ -119,8 +117,8 @@ const REGION_TAKE: Str = "Region::take";
 const SET_ARGUMENTS: u64 = 2;
 pub const REGION_WORD_SHIFT: u64 = 3;
 pub const REGION_WORD_BYTES: u64 = 1 << REGION_WORD_SHIFT;
-const REGION_ALIGNMENT: u64 = 64;
-const REGION_BACKING_PADDING: u64 = REGION_ALIGNMENT + SEQ_PAYLOAD_OFFSET - 1;
+pub const REGION_ALIGNMENT: u64 = 64;
+pub const REGION_BACKING_PADDING: u64 = REGION_ALIGNMENT + SEQ_PAYLOAD_OFFSET - 1;
 pub const REGION_USED_OFFSET: u64 = 0;
 // An offset can address any word in the native frame. The target checks
 // the final combined layout, including non-region homes and spills.
@@ -134,6 +132,7 @@ pub const MAX_REGION_CHARGE: u64 = MAX_LEXICAL_STORAGE_BYTES - REGION_WORD_BYTES
 pub copy struct RegionBinding {
     label: u32,
     brand: u32,
+    capacity: u64,
 }
 
 pub struct RegionScope {
@@ -156,7 +155,7 @@ pub fn region_scope_binding(capability: u32, capacity: u64) -> RegionScope {
 
 impl RegionScope {
     pub fn loan(in self, index: u64) -> RegionBinding {
-        self.loans.try_get(index).unwrap_or(RegionBinding { label: 0, brand: 0 })
+        self.loans.try_get(index).unwrap_or(RegionBinding { label: 0, brand: 0, capacity: 0 })
     }
 
     pub fn find_loan(in self, label: u32) -> u64 {
@@ -166,6 +165,14 @@ impl RegionScope {
             }
         }
         NO_VALUE
+    }
+
+    pub fn bound(in self, label: u32) -> u64 {
+        if label == self.capability {
+            self.capacity
+        } else {
+            self.loan(self.find_loan(label)).capacity
+        }
     }
 
     pub fn identity(in self, label: u32) -> u32 {
@@ -195,12 +202,17 @@ impl RegionScope {
         for i in 0..parent.loans.len() {
             let loan = parent.loan(i);
             let label = self.visible_as(loan);
-            self.loans.push(RegionBinding { label, brand: loan.brand });
+            self.loans.push(RegionBinding { label, brand: loan.brand, capacity: loan.capacity });
         }
         if shared && parent.capability != 0 {
-            let binding = RegionBinding { label: parent.capability, brand: parent.brand };
+            let binding = RegionBinding {
+                label: parent.capability,
+                brand: parent.brand,
+                capacity: parent.capacity,
+            };
             let label = self.visible_as(binding);
-            self.loans.push(RegionBinding { label, brand: binding.brand });
+            self.loans
+                .push(RegionBinding { label, brand: binding.brand, capacity: binding.capacity });
         }
     }
 }
@@ -242,6 +254,47 @@ pub struct RegionPlan {
 }
 
 impl RegionPlan {
+    // An active lexical region takes precedence over inherited contexts.
+    // A helper serving a single region can pin the borrowed pointer too.
+    pub fn pinned_label(in self) -> u32 {
+        if self.shared || self.sequences {
+            self.scope.capability
+        } else if self.scope.loans.len() == 1 {
+            self.scope.loan(0).label
+        } else {
+            0
+        }
+    }
+
+    pub fn header_bytes(in self) -> u64 {
+        match self.boxes.try_get(self.boxes.len() -% 1) {
+            Option::Some(slot) => add(slot.offset, slot.bytes),
+            Option::None => REGION_WORD_BYTES,
+        }
+    }
+
+    // Column padding and the page-aligned cold side belong to the
+    // reservation. They do not consume logical region bytes.
+    pub fn reserve_tile_backing(inout self, bytes: u64) {
+        if bytes == 0 || self.external {
+            return;
+        }
+        // A helper without a lexical payload still needs alignment space
+        // for its nonescaping columns, after all descriptor slots.
+        let start = if self.scope.capability == 0 {
+            add(self.header_bytes(), REGION_BACKING_PADDING)
+        } else {
+            self.bytes
+        };
+        let words = (start +% bytes +% REGION_WORD_BYTES -% 1) / REGION_WORD_BYTES;
+        if words > MAX_LEXICAL_STORAGE_BYTES / REGION_WORD_BYTES {
+            self.external = true;
+            self.bytes = self.header_bytes();
+        } else {
+            self.bytes = words *% REGION_WORD_BYTES;
+        }
+    }
+
     pub fn empty() -> RegionPlan {
         RegionPlan {
             scope: region_scope_binding(0, 0),
@@ -275,9 +328,8 @@ impl RegionPlan {
         let mut high = self.boxes.len();
         while low < high {
             let middle = add(low, (high -% low) / 2);
-            let slot = match self.boxes.try_get(middle) {
-                Option::Some(slot) => slot,
-                Option::None => return Option::None,
+            guard let Option::Some(slot) = self.boxes.try_get(middle) else {
+                return Option::None;
             };
             if slot.instruction < inst.a {
                 low = inc(middle);
@@ -290,15 +342,29 @@ impl RegionPlan {
         Option::None
     }
 
-    fn used_after(in self, inst: InstRow) -> Option[u64] {
+    pub fn change(in self, inst: InstRow) -> Option[RegionChange] {
         for i in 0..self.changes.len() {
             if let Option::Some(change) = self.changes.try_get(i) {
                 if change.instruction == inst.a {
-                    return Option::Some(change.used);
+                    return Option::Some(change);
                 }
             }
         }
         Option::None
+    }
+
+    // The timeline resolves every take in its allocating basic block.
+    // Nothing can return or unwind between such a pair, so its payload
+    // can transfer directly without installing a drop node.
+    pub fn taken(in self, allocation: u64) -> bool {
+        for i in 0..self.changes.len() {
+            if let Option::Some(change) = self.changes.try_get(i) {
+                if change.origin == allocation {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -457,6 +523,17 @@ pub fn box_payload(in low: L, ty: u32) -> u32 {
     low.ctx.types.arg(ty, BOX_PAYLOAD_TYPE)
 }
 
+// A ChunkSeq with an inline frame buffer has a one-word handle. It can
+// move into the region owned by that frame. A caller's region could
+// outlive the buffer.
+pub fn sequence_box(in low: L, inst: InstRow) -> bool {
+    inst.op == Op::Call
+        && low.ctx.types.name(inst.ty) == low.ctx.world.k.region_box
+        && low.ctx.types.node(inst.ty).n == REGION_BOX_TYPE_ARGUMENTS
+        && low.ctx.names.spells(n32(low.program.op(inst.a)), in REGION_BOX.as_bytes())
+        && is_stack_sequence(scalar_kind(in low, box_payload(in low, inst.ty)))
+}
+
 pub fn allocation_bytes(in low: L, inst: InstRow) -> u64 {
     let ty = inst.ty;
     let node = low.ctx.types.node(ty);
@@ -473,6 +550,12 @@ pub fn allocation_bytes(in low: L, inst: InstRow) -> u64 {
         return 0;
     }
     let payload = box_payload(in low, ty);
+    if string_box(in low, ty) {
+        return TEXT_BYTES;
+    }
+    if sequence_box(in low, inst) {
+        return REGION_WORD_BYTES;
+    }
     let cells = enum_field_cells(in low, payload);
     if cells > MAX_LEXICAL_STORAGE_BYTES / REGION_WORD_BYTES {
         return 0;
@@ -494,9 +577,8 @@ pub fn single_execution(in low: L, row: FnRow, site: u64, inout seen: ChunkSeq[u
     seen.push(site);
     let mut cursor = row.bc;
     while cursor < seen.len() {
-        let index = match seen.try_get(cursor) {
-            Option::Some(index) => index,
-            Option::None => return false,
+        guard let Option::Some(index) = seen.try_get(cursor) else {
+            return false;
         };
         let block = low.program.block(add(row.b0, index));
         for operand in block.ta..add(block.ta, block.tn) {
@@ -517,6 +599,37 @@ pub fn single_execution(in low: L, row: FnRow, site: u64, inout seen: ChunkSeq[u
 }
 
 // Reserve descriptors first so the backing decision includes every owner.
+// A repeated checkpoint may reuse its descriptor when the same block
+// consumes the linear binding before any back edge. A commitment keeps
+// the bytes but retires the descriptor just as a rewind does.
+fn local_mark(in low: L, in scope: RegionScope, block: BlockRow, at: u64, mark: InstRow) -> bool {
+    let end = add(block.i0, block.ic);
+    if inc(at) >= end {
+        return false;
+    }
+    let owner = binding(in low, low.program.inst(inc(at)), mark.dest);
+    if owner == n32(NO_VALUE) {
+        return false;
+    }
+    let target = region_receiver(in low, mark, in scope);
+    for i in inc(inc(at))..end {
+        let inst = low.program.inst(i);
+        let op = region_call(in low, inst, in scope);
+        if (op == RegionOp::Commit || op == RegionOp::Rewind)
+            && region_receiver(in low, inst, in scope) == target
+        {
+            let arg = call_argument(inst.a, 0);
+            let value = low.program.op(add(arg, ARGUMENT_VALUE));
+            if low.program.op(arg) == widen_u64(TyPass::Sink)
+                && reads_value(in low, block, value, owner, TyPass::Sink)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // The first word holds the backing pointer when the arena is out of line.
 fn sequence_region_plan(
     inout control: ChunkSeq[u64],
@@ -525,30 +638,27 @@ fn sequence_region_plan(
     sink scope: RegionScope,
 ) -> Option[RegionPlan] {
     let mut plan = RegionPlan::empty();
-    plan.sequences = true;
+    plan.sequences = scope.capability != 0;
     plan.scope = scope;
+    // Leave the first word free for a guarded mapping, including in
+    // helpers whose only payload is a local set of tiled columns.
     plan.bytes = REGION_WORD_BYTES;
     for b in 0..row.bc {
         let block = low.program.block(add(row.b0, b));
         for i in block.i0..add(block.i0, block.ic) {
             let inst = low.program.inst(i);
             let op = region_call(in low, inst, in plan.scope);
-            // Keep generation handles frame-relative. Charge the table and
-            // payload to the region at the point of execution.
-            if op == RegionOp::Box
-                && low.ctx.world.k.region_collection(low.ctx.types.name(inst.ty))
-            {
+            // Constructors and calls returning a sequence need distinct
+            // descriptor slots. Only the owning region reserves the bytes.
+            let descriptor = inst.op == Op::Call
+                && low.ctx.types.name(inst.ty) == low.ctx.world.k.region_seq;
+            if descriptor || op == RegionOp::Checkpoint {
                 let offset = plan.bytes;
-                if !single_execution(in low, row, b, inout control)
-                    || !plan.reserve(inst, offset, collection_bytes(in low, inst))
-                {
-                    return Option::None;
-                }
-            }
-            if op == RegionOp::Sequence || op == RegionOp::Checkpoint {
-                let offset = plan.bytes;
-                let reusable = op == RegionOp::Sequence
-                    && local_region_owner(in low, row, b, i, inst);
+                let reusable = if descriptor {
+                    local_region_owner(in low, row, b, i, inst)
+                } else {
+                    local_mark(in low, in plan.scope, block, i, inst)
+                };
                 if (!reusable && !single_execution(in low, row, b, inout control))
                     || !plan.reserve(inst, offset, SEQ_DESCRIPTOR_BYTES)
                 {
@@ -556,6 +666,9 @@ fn sequence_region_plan(
                 }
             }
         }
+    }
+    if !plan.sequences {
+        return Option::Some(plan);
     }
     let required = add(plan.bytes, add(plan.scope.capacity, REGION_BACKING_PADDING));
     plan.external = required > MAX_LEXICAL_STORAGE_BYTES;
@@ -573,16 +686,28 @@ pub fn region_plan(
     sink scope: RegionScope,
     in rows: ChunkSeq[u32],
 ) -> Option[RegionPlan] {
+    let mut borrowed_sequences = false;
     for i in 0..scope.loans.len() {
         let label = scope.loan(i).label;
-        if region_usage(inout control, in low, row, in scope, label, in rows).is_none() {
+        guard let Option::Some(usage) = region_usage(
+            inout control,
+            in low,
+            row,
+            in scope,
+            label,
+            in rows,
+        ) else {
             return Option::None;
-        }
+        };
+        borrowed_sequences = borrowed_sequences || usage.sequences || usage.checkpoints;
     }
     if scope.capability == 0 {
-        let mut plan = RegionPlan::empty();
-        plan.scope = scope;
-        return Option::Some(plan);
+        if scope.loans.is_empty() {
+            let mut plan = RegionPlan::empty();
+            plan.scope = scope;
+            return Option::Some(plan);
+        }
+        return sequence_region_plan(inout control, in low, row, sink scope);
     }
     if let Option::Some(usage) = region_usage(
         inout control,
@@ -592,38 +717,38 @@ pub fn region_plan(
         scope.capability,
         in rows,
     ) {
-        for b in 0..row.bc {
-            let block = low.program.block(add(row.b0, b));
-            for i in block.i0..add(block.i0, block.ic) {
-                if region_call(in low, low.program.inst(i), in scope) == RegionOp::Sequence {
-                    if usage.takes || usage.shared_header || !scope.loans.is_empty() {
-                        return Option::None;
-                    }
-                    return sequence_region_plan(inout control, in low, row, sink scope);
-                }
-            }
-        }
-        if usage.shared || usage.repeated {
-            if usage.repeated && scope.capacity > MAX_REGION_CHARGE {
+        // A checkpoint taken across an activation boundary needs the
+        // owner's live ledger. Purely local boxes can use the static plan.
+        let dynamic_marks = usage.checkpoints
+            && (usage.shared || usage.repeated || usage.bytes == 0);
+        if usage.sequences || borrowed_sequences || dynamic_marks {
+            // Scalar boxes and indexed collections use the same ledger
+            // as sequences, including in helpers that borrow this frame.
+            if usage.takes {
                 return Option::None;
             }
+            return sequence_region_plan(inout control, in low, row, sink scope);
+        }
+        if usage.shared || usage.repeated {
             // Repeated sites have no static trip count. Every allocation
             // is a whole number of words, so a trailing partial word is
             // unusable and must not misalign the following frame pointers.
             let charge = if usage.repeated {
-                scope.capacity & MAX_REGION_CHARGE
+                scope.capacity & (0u64 -% REGION_WORD_BYTES)
             } else {
                 if usage.bytes > scope.capacity {
                     return Option::None;
                 }
                 usage.bytes
             };
+            let bytes = add(SEQ_PAYLOAD_OFFSET, charge);
+            let external = bytes > MAX_LEXICAL_STORAGE_BYTES;
             return Option::Some(RegionPlan {
                 scope,
-                bytes: add(REGION_WORD_BYTES, charge),
+                bytes: if external { REGION_WORD_BYTES } else { bytes },
                 shared: true,
                 sequences: false,
-                external: false,
+                external,
                 boxes: ChunkSeq::new[RegionSlot](),
                 changes: ChunkSeq::new[RegionChange](),
             });
@@ -702,10 +827,10 @@ pub fn lower_region_handle(
     inout m: Function,
     inout graph: CallGraph,
 ) -> u64 {
-    let mut scope = match region_scope(in low, h) {
-        Option::Some(scope) => scope,
-        Option::None => return NO_VALUE,
+    guard let Option::Some(initial) = region_scope(in low, h) else {
+        return NO_VALUE;
     };
+    let mut scope = initial;
     scope.brand = lexical_region_brand(in low, inst.s0);
     let body = low.ast.function(body_index);
     let ret = low.ast.function(ret_index);
@@ -719,7 +844,7 @@ pub fn lower_region_handle(
             scope.fail_ty = parent.error_ty;
         }
     }
-    scope.inherit(in m.region.scope, m.region.shared);
+    scope.inherit(in m.region.scope, m.region.shared || m.region.sequences);
     let mut ambient = take_vector[u64](inout m.work.words);
     if !scope.loans.is_empty() {
         let number = u32_at(in graph.rows, w(body.name));
@@ -776,7 +901,8 @@ pub fn lower_region_handle(
     {
         return NO_VALUE;
     }
-    if aggregate && !region_returns_argument(in low, ret, in graph) {
+    let identity_return = aggregate || kind == ScalarKind::OwnedBox;
+    if identity_return && !region_returns_argument(in low, ret, in graph) {
         return NO_VALUE;
     }
     let lexical = match m.lexical {
@@ -803,9 +929,9 @@ pub fn lower_region_handle(
         inout m,
     );
     return_vector(inout m.work.words, sink ambient);
-    if value == NO_VALUE || aggregate {
-        // An identity clause never observes the aggregate's storage. The body
-        // already moved its result into the parent's reserved output buffer.
+    if value == NO_VALUE || identity_return {
+        // An identity clause simply transfers the owned cell or the
+        // aggregate already in the parent's reserved output buffer.
         return value;
     }
     let finish = graph.discover(ret_index);
@@ -836,15 +962,35 @@ fn region_returns_argument(in low: L, ret: FnR, in graph: CallGraph) -> bool {
 }
 
 impl Function {
+    // The descriptor owns no bytes. Its pointer is frame-local, so move
+    // its fields into the destination instead of lending the frame slot.
+    pub fn move_region_sequence(inout self, target: u64, source: u64) {
+        for i in 0..SEQ_DESCRIPTOR_BYTES / REGION_WORD_BYTES {
+            let offset = i *% REGION_WORD_BYTES;
+            let word = self.record(LOAD, source, offset, QWORD_BITS);
+            self.store_addressed(target, word, ScalarKind::U64, offset);
+        }
+    }
+
     pub fn region_context(inout self, label: u32) -> u64 {
         if label == 0 {
             return NO_VALUE;
         }
+        if self.vmctx_home != NO_VALUE && label == self.region.pinned_label() {
+            return self.load_cell(self.vmctx_home, ScalarKind::U64);
+        }
+        self.context_address(label)
+    }
+
+    fn context_address(inout self, label: u32) -> u64 {
         if self.region.shared && label == self.region.scope.capability {
+            if self.region.external {
+                return self.load_cell(self.region_home, ScalarKind::U64);
+            }
             return self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0);
         }
         if self.region.sequences && label == self.region.scope.capability {
-            return self.sequence_region_base();
+            return self.aligned_region_base();
         }
         let index = self.region.scope.find_loan(label);
         if index == NO_VALUE {
@@ -858,16 +1004,17 @@ impl Function {
         region_call(in low, inst, in self.region.scope) != RegionOp::Other
     }
 
-    // Large bounded regions keep only their backing pointer in the frame.
-    // The cursor and record count precede the aligned payload.
     pub fn sequence_region_base(inout self) -> u64 {
+        self.region_context(self.region.scope.capability)
+    }
+
+    // Large bounded regions keep only their backing pointer in the frame.
+    // The region ledger precedes the aligned payload.
+    pub fn aligned_region_base(inout self) -> u64 {
         let raw = if self.region.external {
             self.load_cell(self.region_home, ScalarKind::U64)
         } else {
-            let end = match self.region.boxes.try_get(self.region.boxes.len() -% 1) {
-                Option::Some(slot) => add(slot.offset, slot.bytes),
-                Option::None => REGION_WORD_BYTES,
-            };
+            let end = self.region.header_bytes();
             let start = add(self.region_home, end);
             self.record(STACK_ADDRESS, HOME_SLOT, start, 0)
         };
@@ -879,52 +1026,23 @@ impl Function {
         self.record(ADD, aligned, delta, QWORD_BITS)
     }
 
-    pub fn release_region(inout self) -> bool {
-        if self.region_release == NO_VALUE {
-            return true;
+    pub fn init_region(inout self, target: u64, inout graph.{imports, pending}: CallGraph) -> bool {
+        if self.region.external && !self.map_region(target, inout graph) {
+            return false;
         }
-        let ptr = self.load_cell(self.region_home, ScalarKind::U64);
-        let mut args = CallArguments::new();
-        args.push(ptr, 0, inout self);
-        let free = self.region_release;
-        args.call(free, ScalarKind::Unit, false, inout self) != NO_VALUE
-    }
-
-    pub fn init_region(inout self, inout graph.{imports, pending}: CallGraph) -> bool {
-        if self.region.external {
-            let bytes = add(self.region.scope.capacity, REGION_BACKING_PADDING);
-            let size = self.record(CONSTANT, bytes, 0, 0);
-            let one = self.record(CONSTANT, 1, 0, 0);
-            let mut args = CallArguments::new();
-            args.push(one, 0, inout self);
-            args.push(size, 0, inout self);
-            let alloc = graph.discover_import(NativeImport::Calloc);
-            let ptr = args.call(alloc, ScalarKind::U64, false, inout self);
-            if ptr == NO_VALUE {
+        if self.vmctx_home != NO_VALUE {
+            let label = self.region.pinned_label();
+            let base = self.context_address(label);
+            if base == NO_VALUE {
                 return false;
             }
-            let zero = self.record(CONSTANT, 0, 0, 0);
-            let failed = self.record(COMPARE, ptr, zero, EQUAL);
-            guard(failed, inout self, inout graph);
-            self.store_cell(ptr, self.region_home, ScalarKind::U64);
-            // Arm cleanup only after the allocation guard. Every returning
-            // edge, including a forwarded exit, owns the same backing.
-            self.region_release = graph.discover_import(NativeImport::Free);
-            return true;
+            self.store_cell(base, self.vmctx_home, ScalarKind::U64);
         }
-        if self.region.bytes > 0 {
-            // The frame pointer is the entire hidden argument. Keep the
-            // limit above the cursor so helpers use their caller's bound.
-            let header = if self.region.shared {
-                wrapping_shl_u64(self.region.bytes -% REGION_WORD_BYTES, n32(REGION_OFFSET_BITS))
-            } else {
-                0
-            };
-            let used = self.record(CONSTANT, header, 0, 0);
-            if self.region.sequences {
-                let base = self.sequence_region_base();
-                self.store_addressed(base, used, ScalarKind::U64, REGION_USED_OFFSET);
-                self.store_addressed(base, used, ScalarKind::U64, SEQ_RECORD_COUNT);
+        if self.region.bytes > 0 && self.region.scope.capability != 0 {
+            let used = self.record(CONSTANT, 0, 0, 0);
+            if self.region.sequences || self.region.shared {
+                let base = self.region_context(self.region.scope.capability);
+                init_sequence_state(base, used, inout self);
             } else {
                 self.store_cell(used, add(self.region_home, REGION_USED_OFFSET), ScalarKind::U64);
             }
@@ -943,7 +1061,10 @@ impl Function {
         if sym == low.ctx.world.k.region_box {
             return handle;
         }
-        let base = if receiver != self.region.scope.capability || self.region.shared {
+        let shared = receiver != self.region.scope.capability
+            || self.region.shared
+            || self.region.sequences;
+        let base = if shared {
             self.region_context(receiver)
         } else {
             self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0)
@@ -951,6 +1072,7 @@ impl Function {
         if base == NO_VALUE {
             return NO_VALUE;
         }
+        let base = table_base(base, shared, inout self);
         if low.ctx.world.k.region_collection(sym) {
             first_address(handle, base, inout self, inout graph)
         } else if sym == low.ctx.world.k.region_ref {
@@ -960,12 +1082,33 @@ impl Function {
         }
     }
 
+    fn payload_cells(
+        inout self,
+        in low: L,
+        inst: InstRow,
+        first: u64,
+        inout fields: ChunkSeq[u64],
+    ) -> bool {
+        if !sequence_box(in low, inst) {
+            return product_cells(in low, first, inout self, inout fields);
+        }
+        if region_receiver(in low, inst, in self.region.scope) != self.region.scope.capability
+            || self.value_kind(first) != scalar_kind(in low, box_payload(in low, inst.ty))
+        {
+            return false;
+        }
+        fields.push(first);
+        true
+    }
+
     pub fn lower_region_call(
         inout self,
         in low: L,
         row: FnRow,
         inst: InstRow,
         block: u64,
+        site: u64,
+        inout boxes: BoxRun,
         inout graph.{imports, pending}: CallGraph,
     ) -> u64 {
         let op = region_call(in low, inst, in self.region.scope);
@@ -973,39 +1116,43 @@ impl Function {
         let shared = receiver != self.region.scope.capability || self.region.shared;
         let used_home = add(self.region_home, REGION_USED_OFFSET);
         if op == RegionOp::Used {
-            if self.region.sequences {
-                let base = self.sequence_region_base();
-                return self.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
-            }
-            if shared {
+            if shared || self.region.sequences {
                 let base = self.region_context(receiver);
                 if base == NO_VALUE {
                     return NO_VALUE;
                 }
-                return shared_used(base, inout self);
+                return self.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
             }
             return self.load_cell(used_home, ScalarKind::U64);
         }
         if op == RegionOp::Checkpoint {
-            if self.region.sequences {
+            if self.region.sequences || shared {
                 // Use the same fixed slot size as a descriptor so the frame
                 // layout and payload alignment remain independent of order.
-                let slot = match self.region.slot(inst) {
-                    Option::Some(slot) => slot,
-                    Option::None => return NO_VALUE,
+                guard let Option::Some(slot) = self.region.slot(inst) else {
+                    return NO_VALUE;
                 };
                 let home = add(self.region_home, slot.offset);
                 let mark = self.record(STACK_ADDRESS, HOME_SLOT, home, 0);
-                let base = self.sequence_region_base();
-                self.copy_region_cursor(base, mark);
+                let base = self.region_context(receiver);
+                if base == NO_VALUE {
+                    return NO_VALUE;
+                }
+                push_checkpoint(base, mark, inout self, inout graph);
+                if receiver == self.region.scope.capability && self.drops.head != NO_VALUE {
+                    let head = self.load_cell(self.drops.head, ScalarKind::U64);
+                    self.store_addressed(mark, head, ScalarKind::U64, MARK_DROP_HEAD);
+                }
                 return mark;
+            }
+            if self.drops.head != NO_VALUE {
+                return self.load_cell(self.drops.head, ScalarKind::U64);
             }
             return self.record(CONSTANT, inst.a, 0, 0);
         }
         if op == RegionOp::Sequence {
-            let slot = match self.region.slot(inst) {
-                Option::Some(slot) => slot,
-                Option::None => return NO_VALUE,
+            guard let Option::Some(slot) = self.region.slot(inst) else {
+                return NO_VALUE;
             };
             let buffer = self.record(
                 STACK_ADDRESS,
@@ -1013,8 +1160,11 @@ impl Function {
                 add(self.region_home, slot.offset),
                 0,
             );
-            let base = self.sequence_region_base();
-            let limit = self.record(CONSTANT, self.region.scope.capacity, 0, 0);
+            let base = self.region_context(receiver);
+            if base == NO_VALUE {
+                return NO_VALUE;
+            }
+            let limit = self.record(LOAD, base, REGION_BYTE_LIMIT, QWORD_BITS);
             let zero = self.record(CONSTANT, 0, 0, 0);
             self.store_addressed(buffer, zero, ScalarKind::U64, SEQ_LENGTH);
             self.store_addressed(buffer, zero, ScalarKind::U64, SEQ_CAPACITY);
@@ -1031,7 +1181,8 @@ impl Function {
             || (op == RegionOp::Box
                 && low.ctx.world.k.region_collection(low.ctx.types.name(inst.ty)))
         {
-            let base = if shared {
+            let shared_table = shared || self.region.sequences;
+            let base = if shared_table {
                 self.region_context(receiver)
             } else {
                 self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0)
@@ -1040,49 +1191,100 @@ impl Function {
                 return NO_VALUE;
             }
             if op == RegionOp::Box {
-                return collection_store(in low, inst, block, base, shared, inout self, inout graph);
+                return collection_store(
+                    in low,
+                    inst,
+                    block,
+                    base,
+                    shared_table,
+                    inout self,
+                    inout graph,
+                );
             }
-            return collection_access(in low, inst, block, op, base, inout self, inout graph);
+            let origin = table_base(base, shared_table, inout self);
+            return collection_access(in low, inst, block, op, origin, inout self, inout graph);
         }
         if op == RegionOp::Box {
+            let size = allocation_bytes(in low, inst);
+            let reservation = boxes.reserve(
+                in low,
+                in self.region.scope,
+                site,
+                inst,
+                receiver,
+                size,
+            );
             if shared || self.region.sequences {
-                return self.allocate_shared(in low, inst, first, receiver, block, inout graph);
+                return self.allocate_shared(
+                    in low,
+                    inst,
+                    first,
+                    receiver,
+                    block,
+                    size,
+                    reservation,
+                    inout boxes,
+                    inout graph,
+                );
             }
-            let slot = match self.region.slot(inst) {
-                Option::Some(slot) => slot,
-                Option::None => return NO_VALUE,
-            };
-            let mut fields = take_vector[u64](inout self.work.words);
-            if !product_cells(in low, first, inout self, inout fields)
-                || (fields.len() *% REGION_WORD_BYTES) != slot.bytes
-            {
+            guard let Option::Some(slot) = self.region.slot(inst) else {
                 return NO_VALUE;
-            }
+            };
             let address = self.record(
                 STACK_ADDRESS,
                 HOME_SLOT,
                 add(self.region_home, slot.offset),
                 0,
             );
-            if !store_fields(in fields, address, block, inout self) {
-                return NO_VALUE;
-            }
-            let before = self.load_cell(used_home, ScalarKind::U64);
-            let charge = self.record(CONSTANT, slot.bytes, 0, 0);
-            let after = self.record(ADD, before, charge, QWORD_BITS);
-            self.store_cell(after, used_home, ScalarKind::U64);
-            let result_value = address;
-            return_vector(inout self.work.words, sink fields);
-            return result_value;
-        }
-        if self.region.sequences && (op == RegionOp::Rewind || op == RegionOp::Commit) {
-            if op == RegionOp::Rewind {
-                let mark = self.read(first, block);
-                if mark == NO_VALUE {
+            if string_box(in low, inst.ty) {
+                let owner = self.string_owner_address(n32(first -% self.arguments));
+                if !transfer_string_result(owner, address, inout self)
+                    || (!self.region.taken(inst.a) && !self.own_region_text(inst.a, address))
+                {
                     return NO_VALUE;
                 }
-                let base = self.sequence_region_base();
-                self.copy_region_cursor(mark, base);
+            } else {
+                let mut fields = take_vector[u64](inout self.work.words);
+                if !self.payload_cells(in low, inst, first, inout fields)
+                    || (fields.len() *% REGION_WORD_BYTES) != slot.bytes
+                    || !store_fields(in fields, address, block, inout self)
+                {
+                    return NO_VALUE;
+                }
+                return_vector(inout self.work.words, sink fields);
+                if self.value_kind(first) == ScalarKind::OwnedBox && !self.region.taken(inst.a) {
+                    let payload = self.record(LOAD, address, 0, QWORD_BITS);
+                    if !self.own_region_cell(inst.a, payload) {
+                        return NO_VALUE;
+                    }
+                }
+            }
+            if reservation.offset == 0 {
+                let before = self.load_cell(used_home, ScalarKind::U64);
+                let charge = self.record(CONSTANT, reservation.bytes, 0, 0);
+                let after = self.record(ADD, before, charge, QWORD_BITS);
+                self.store_cell(after, used_home, ScalarKind::U64);
+            }
+            return address;
+        }
+        if (self.region.sequences || shared) && (op == RegionOp::Rewind || op == RegionOp::Commit) {
+            let mark = self.read(first, block);
+            if mark == NO_VALUE {
+                return NO_VALUE;
+            }
+            let base = self.region_context(receiver);
+            if base == NO_VALUE {
+                return NO_VALUE;
+            }
+            finish_checkpoint(base, mark, op == RegionOp::Rewind, inout self, inout graph);
+            if op == RegionOp::Rewind
+                && receiver == self.region.scope.capability
+                && self.drops.head != NO_VALUE
+            {
+                let stop = self.record(LOAD, mark, MARK_DROP_HEAD, QWORD_BITS);
+                if !self.drain_region_to(stop) {
+                    return NO_VALUE;
+                }
             }
             return self.record(CONSTANT, 0, 0, 0);
         }
@@ -1091,8 +1293,14 @@ impl Function {
             // cursor and reserves all sites. Ownership consumes the
             // product, but no address in this activation is reused.
         } else if op == RegionOp::Take || op == RegionOp::Commit || op == RegionOp::Rewind {
-            let after = match self.region.used_after(inst) {
-                Option::Some(used) => self.record(CONSTANT, used, 0, 0),
+            if op == RegionOp::Rewind && self.drops.head != NO_VALUE {
+                let stop = self.read(first, block);
+                if stop == NO_VALUE || !self.drain_region_to(stop) {
+                    return NO_VALUE;
+                }
+            }
+            let after = match self.region.change(inst) {
+                Option::Some(change) => self.record(CONSTANT, change.used, 0, 0),
                 Option::None => return NO_VALUE,
             };
             self.store_cell(after, used_home, ScalarKind::U64);
@@ -1107,9 +1315,13 @@ impl Function {
             return NO_VALUE;
         }
         let operand = first -% self.arguments;
-        let ty = match declared_value_type(in low, row, self.arguments, operand) {
-            Option::Some(ty) => ty,
-            Option::None => return NO_VALUE,
+        guard let Option::Some(ty) = declared_value_type(
+            in low,
+            row,
+            self.arguments,
+            operand,
+        ) else {
+            return NO_VALUE;
         };
         let sym = low.ctx.types.name(ty);
         if op == RegionOp::Take && low.ctx.world.k.region_collection(sym) {
@@ -1136,6 +1348,21 @@ impl Function {
             return result_value;
         }
         let kind = scalar_kind(in low, inst.ty);
+        if kind == ScalarKind::LocalString {
+            if op != RegionOp::Take || !string_box(in low, ty) {
+                return NO_VALUE;
+            }
+            let owner = self.string_owner_address(inst.dest);
+            if owner == NO_VALUE {
+                return NO_VALUE;
+            }
+            self.reset_string_owner(owner);
+            return if transfer_string_result(address, owner, inout self) {
+                owner
+            } else {
+                NO_VALUE
+            };
+        }
         if is_aggregate(kind) {
             if !load_product(
                 in low,
@@ -1153,13 +1380,6 @@ impl Function {
         self.record(CONSTANT, 0, 0, 0)
     }
 
-    fn copy_region_cursor(inout self, source: u64, target: u64) {
-        let used = self.record(LOAD, source, REGION_USED_OFFSET, QWORD_BITS);
-        let count = self.record(LOAD, source, SEQ_RECORD_COUNT, QWORD_BITS);
-        self.store_addressed(target, used, ScalarKind::U64, REGION_USED_OFFSET);
-        self.store_addressed(target, count, ScalarKind::U64, SEQ_RECORD_COUNT);
-    }
-
     fn allocate_shared(
         inout self,
         in low: L,
@@ -1167,43 +1387,87 @@ impl Function {
         first: u64,
         label: u32,
         block: u64,
+        size: u64,
+        reservation: Reservation,
+        inout boxes.{address}: BoxRun,
         inout graph.{imports, pending}: CallGraph,
     ) -> u64 {
-        let size = allocation_bytes(in low, inst);
         let mut fields = take_vector[u64](inout self.work.words);
+        let text = string_box(in low, inst.ty);
         if size == 0
-            || !product_cells(in low, first, inout self, inout fields)
-            || (fields.len() *% REGION_WORD_BYTES) != size
+            || (!text
+                && (!self.payload_cells(in low, inst, first, inout fields)
+                    || (fields.len() *% REGION_WORD_BYTES) != size))
         {
             return NO_VALUE;
         }
-        let base = if self.region.sequences {
-            self.sequence_region_base()
+        let mut source = NO_VALUE;
+        if text {
+            source = self.string_owner_address(n32(first -% self.arguments));
+            if source == NO_VALUE || !self.own_region_text(inst.a, source) {
+                return NO_VALUE;
+            }
+        } else if self.value_kind(first) == ScalarKind::OwnedBox {
+            let payload = self.read(first, block);
+            if !self.own_region_cell(inst.a, payload) {
+                return NO_VALUE;
+            }
+        }
+        let address = if reservation.offset == 0 {
+            boxes.address = self.reserve_boxes(label, reservation, inout graph);
+            boxes.address
         } else {
-            self.region_context(label)
+            let offset = self.record(CONSTANT, reservation.offset, 0, 0);
+            self.record(ADD, boxes.address, offset, QWORD_BITS)
         };
-        if base == NO_VALUE {
+        if address == NO_VALUE {
             return NO_VALUE;
         }
-        let before = if self.region.sequences {
-            let capacity = self.region.scope.capacity;
-            advance_sequence_cursor(base, size, 1, capacity, inout self, inout graph)
-        } else {
-            advance_cursor(base, size, true, inout self, inout graph)
-        };
-        let header_size = if self.region.sequences {
-            SEQ_PAYLOAD_OFFSET
-        } else {
-            REGION_WORD_BYTES
-        };
-        let header = self.record(CONSTANT, header_size, 0, 0);
-        let begin = self.record(ADD, base, header, QWORD_BITS);
-        let address = self.record(ADD, begin, before, QWORD_BITS);
-        if !store_fields(in fields, address, block, inout self) {
+        if text {
+            if !transfer_string_result(source, address, inout self) {
+                return NO_VALUE;
+            }
+            self.move_region_text(address);
+        } else if !store_fields(in fields, address, block, inout self) {
             return NO_VALUE;
         }
         let result_value = address;
         return_vector(inout self.work.words, sink fields);
         result_value
+    }
+
+    fn reserve_boxes(
+        inout self,
+        label: u32,
+        reservation: Reservation,
+        inout graph.{imports, pending}: CallGraph,
+    ) -> u64 {
+        let base = self.region_context(label);
+        if base == NO_VALUE {
+            return NO_VALUE;
+        }
+        let before = if self.region.sequences && label == self.region.scope.capability {
+            let capacity = self.region.scope.capacity;
+            advance_sequence_cursor(
+                base,
+                reservation.bytes,
+                reservation.records,
+                capacity,
+                inout self,
+                inout graph,
+            )
+        } else {
+            advance_cursor(
+                base,
+                reservation.bytes,
+                reservation.records,
+                true,
+                inout self,
+                inout graph,
+            )
+        };
+        let header = self.record(CONSTANT, SEQ_PAYLOAD_OFFSET, 0, 0);
+        let begin = self.record(ADD, base, header, QWORD_BITS);
+        self.record(ADD, begin, before, QWORD_BITS)
     }
 }

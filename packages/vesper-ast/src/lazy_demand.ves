@@ -1,0 +1,282 @@
+//! Find the first demand for a lazy constructor's marked child. The
+//! driver can descend past pure, total operands. A call, a checked
+//! operation or a write has to run in its original order.
+use @vesper-std/intern::symbol_from_id;
+use @vesper/check-data::util::inc;
+use self::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    EX_UNARY,
+    ExprNode,
+    GHOST_ARG_OPERATOR,
+    TYPE_NAMED,
+    arg_at,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    pat_at,
+    stmt_at,
+    type_at,
+};
+use self::contracts::spells;
+use self::generators::{
+    EX_INDEX,
+    EX_MATCH,
+    EX_RETURN,
+    EX_STRUCT,
+    EX_TRY,
+    PAT_BIND,
+    PAT_WILD,
+    STMT_EXPR,
+    STMT_LET,
+};
+use self::lazy::NO_SPINE;
+use self::lower::{
+    FOLD_AND,
+    FOLD_OR,
+    FOLD_WRAP_ADD,
+    FOLD_WRAP_MUL,
+    FOLD_WRAP_SUB,
+    FOLD_XOR,
+    L,
+    fold_integer_suffix_kind,
+    fold_operator_spelling,
+    integer_fold_bounds,
+};
+use self::refined_values::{AND, AT_LEAST, AT_MOST, DISTINCT, EQUAL, GREATER, LESS, NOT, OR};
+
+const BOOL_TYPE: Str = "bool";
+// Bound the traversal and the size of a test duplicated in the driver.
+const TEST_BUDGET: u64 = 64;
+
+pub copy struct SpineGuard {
+    params: u32,
+    test: u32,
+    when_true: bool,
+}
+
+pub fn parameter_index(in a: Ast, params: u32, name: u32) -> u64 {
+    for i in 0..list_len(in a, params) {
+        if param_at(in a, list_at(in a, params, i)).name == name {
+            return i;
+        }
+    }
+    NO_SPINE
+}
+
+fn scalar_parameter(in a: Ast, params: u32, name: u32) -> bool {
+    let index = parameter_index(in a, params, name);
+    if index == NO_SPINE {
+        return false;
+    }
+    let ty = type_at(in a, param_at(in a, list_at(in a, params, index)).ty);
+    if ty.kind != TYPE_NAMED || list_len(in a, ty.b) != 0 {
+        return false;
+    }
+    if spells(in a, ty.a, in BOOL_TYPE) {
+        return true;
+    }
+    let mut text = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(ty.a), inout text);
+    integer_fold_bounds(text.as_str()).is_some()
+}
+
+fn short_circuit(in a: Ast, op: u32) -> bool {
+    spells(in a, op, in AND) || spells(in a, op, in OR)
+}
+
+fn total_operator(in a: Ast, op: u32) -> bool {
+    spells(in a, op, in fold_operator_spelling(FOLD_WRAP_ADD))
+        || spells(in a, op, in fold_operator_spelling(FOLD_WRAP_SUB))
+        || spells(in a, op, in fold_operator_spelling(FOLD_WRAP_MUL))
+        || spells(in a, op, in fold_operator_spelling(FOLD_AND))
+        || spells(in a, op, in fold_operator_spelling(FOLD_OR))
+        || spells(in a, op, in fold_operator_spelling(FOLD_XOR))
+}
+
+// A copied test can refer only to scalar fields. For a prefix evaluated
+// once by the body, a local read is also safe. Never duplicate user Eq.
+fn total(in a: Ast, id: u32, params: u32, inout budget: u64) -> bool {
+    if id == none() || budget == 0 {
+        return false;
+    }
+    budget = budget -% 1;
+    let e = expr_at(in a, id);
+    match e.kind {
+        EX_NAME => params == none() || scalar_parameter(in a, params, e.a),
+        EX_LITERAL => true,
+        EX_UNARY =>
+            fold_integer_suffix_kind(in a, id).is_some()
+                || (spells(in a, e.a, in NOT) && total(in a, e.b, params, inout budget)),
+        EX_BINARY => {
+            let op = e.a;
+            let comparison = params != none()
+                && (spells(in a, op, in EQUAL)
+                    || spells(in a, op, in DISTINCT)
+                    || spells(in a, op, in LESS)
+                    || spells(in a, op, in AT_MOST)
+                    || spells(in a, op, in GREATER)
+                    || spells(in a, op, in AT_LEAST));
+            (total_operator(in a, op) || comparison || short_circuit(in a, op))
+                && total(in a, e.b, params, inout budget)
+                && total(in a, e.c, params, inout budget)
+        },
+        _ => false,
+    }
+}
+
+fn simple(in a: Ast, id: u32, params: u32) -> bool {
+    let mut budget = TEST_BUDGET;
+    total(in a, id, params, inout budget)
+}
+
+// A sequence of ordinary let bindings may move the marked box. Keep
+// its current name. Stop at patterns that inspect a value, and never
+// mistake a shadowing local for an original parameter.
+fn block_first(in a: Ast, node: ExprNode, params: u32, inout child: u32) -> u32 {
+    for i in 0..list_len(in a, node.a) {
+        let stmt = stmt_at(in a, list_at(in a, node.a, i));
+        if stmt.kind != STMT_LET && stmt.kind != STMT_EXPR {
+            return none();
+        }
+        if !simple(in a, stmt.value, none()) {
+            return stmt.value;
+        }
+        if stmt.kind == STMT_LET {
+            let pat = pat_at(in a, stmt.pat);
+            if pat.kind == PAT_WILD {
+                continue;
+            }
+            if pat.kind != PAT_BIND
+                || pat.a == child
+                || parameter_index(in a, params, pat.a) != NO_SPINE
+            {
+                return none();
+            }
+            let value = expr_at(in a, stmt.value);
+            if value.kind == EX_NAME && value.a == child {
+                child = pat.a;
+            }
+        }
+    }
+    node.b
+}
+
+fn first_operand(in a: Ast, node: ExprNode) -> u32 {
+    if node.kind == EX_CALL {
+        if expr_at(in a, node.a).kind != EX_NAME {
+            return node.a;
+        }
+        for i in 0..list_len(in a, node.c) {
+            let arg = arg_at(in a, list_at(in a, node.c, i));
+            if !simple(in a, arg.expr, none()) {
+                return arg.expr;
+            }
+        }
+    } else {
+        let fields = node.kind == EX_STRUCT;
+        let ids = if fields { node.b } else { node.a };
+        let mut i = if fields { 1u64 } else { 0u64 };
+        while i < list_len(in a, ids) {
+            let id = list_at(in a, ids, i);
+            if !simple(in a, id, none()) {
+                return id;
+            }
+            i = if fields { inc(inc(i)) } else { inc(i) };
+        }
+    }
+    none()
+}
+
+// Each child precedes its parent. Never follow a closure, a ghost
+// operand or the conditionally evaluated side of a Boolean operator.
+fn first(in a: Ast, body: u32, params: u32, name: u32) -> (ExprNode, u32) {
+    let mut child = name;
+    let mut id = body;
+    loop {
+        let node = expr_at(in a, id);
+        let next = match node.kind {
+            EX_BLOCK => block_first(in a, node, params, inout child),
+            EX_TUPLE | EX_STRUCT | EX_CALL => first_operand(in a, node),
+            EX_FIELD | EX_INDEX | EX_TRY | EX_RETURN => node.a,
+            EX_UNARY if !spells(in a, node.a, in GHOST_ARG_OPERATOR) => node.b,
+            EX_BINARY if !simple(in a, node.b, none()) => node.b,
+            EX_BINARY if !short_circuit(in a, node.a) => node.c,
+            EX_IF if !simple(in a, node.a, params) => node.a,
+            _ => none(),
+        };
+        if next == none() || next >= id {
+            return (node, child);
+        }
+        id = next;
+    }
+}
+
+fn forces(in a: Ast, node: ExprNode, child: u32) -> bool {
+    if node.kind != EX_MATCH {
+        return false;
+    }
+    let call = expr_at(in a, node.a);
+    // Only the force call starts where the match does.
+    if call.kind != EX_CALL || call.start != node.start || list_len(in a, call.c) != 1 {
+        return false;
+    }
+    let value = expr_at(in a, arg_at(in a, list_at(in a, call.c, 0)).expr);
+    value.kind == EX_NAME && value.a == child
+}
+
+// A prior statement may already demand the spine and leave a match on
+// another cell as the result. Only the demanded match may skip its force.
+pub fn demands_match(in a: Ast, body: u32, params: u32, name: u32, result: ExprNode) -> bool {
+    let (node, child) = first(in a, body, params, name);
+    node.start == result.start && node.end == result.end && forces(in a, node, child)
+}
+
+fn forces_first(in a: Ast, body: u32, params: u32, name: u32) -> bool {
+    let (node, child) = first(in a, body, params, name);
+    forces(in a, node, child)
+}
+
+pub fn first_force(
+    in l: L,
+    body: u32,
+    params: u32,
+    name: u32,
+    child: u64,
+) -> (u64, Option[SpineGuard]) {
+    if child == NO_SPINE {
+        return (NO_SPINE, Option::None);
+    }
+    let (node, current) = first(in l.ast, body, params, name);
+    if forces(in l.ast, node, current) {
+        return (child, Option::None);
+    }
+    if node.kind == EX_IF && simple(in l.ast, node.a, params) {
+        let yes = forces_first(in l.ast, node.b, params, current);
+        let no = node.c != none() && forces_first(in l.ast, node.c, params, current);
+        if yes && no {
+            return (child, Option::None);
+        }
+        if yes || no {
+            return (child, Option::Some(SpineGuard { params, test: node.a, when_true: yes }));
+        }
+    }
+    if node.kind == EX_BINARY
+        && short_circuit(in l.ast, node.a)
+        && simple(in l.ast, node.b, params)
+        && forces_first(in l.ast, node.c, params, current)
+    {
+        let when_true = spells(in l.ast, node.a, in AND);
+        return (child, Option::Some(SpineGuard { params, test: node.b, when_true }));
+    }
+    (NO_SPINE, Option::None)
+}

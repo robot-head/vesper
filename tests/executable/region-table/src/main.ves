@@ -1,0 +1,135 @@
+//! Compact log offsets into a region without ambient allocation.
+use @vesper-std/collections::flat_region::{
+    flat_table_with_region,
+    length,
+    entry_at,
+    get,
+    remove,
+    try_insert,
+};
+
+tiled(8) copy struct LogEntry {
+    hot key: u64,
+    hot value: u64,
+    cold offset: u64,
+}
+
+// The last three records replace the first three offsets. All rows fit
+// in the initial reservations, including the partially filled final tile.
+fn scan() -> u64 eff [] {
+    region scratch(262144) {
+        let mut latest = flat_table_with_region[scratch: Region, u64, u64](4096);
+        let mut entries = TiledSeq::with_region[LogEntry](in scratch, 4096);
+        let before = scratch.used();
+        for i in 0..19 {
+            let key = i & 15u64;
+            let _ = try_insert[scratch: Region](inout latest, key, i);
+            entries.push(LogEntry { key, value: i +% 8, offset: i });
+        }
+        let index = get[scratch: Region](in latest, 2).unwrap_or(0);
+        if scratch.used() == before
+            && entries.col_get[@offset](index) == index
+            && entries.col_get[@key](index) == 2
+        {
+            entries.col_get[@value](index) +% length[scratch: Region](in latest)
+        } else {
+            0
+        }
+    }
+}
+
+// A miss in a full table must terminate. Removal moves the tail entry
+// to the second slot, then insertion reuses the only vacant bucket.
+fn full_table() -> u64 eff [] {
+    region w(2048) {
+        let mut table = flat_table_with_region[w: Region, u64, u64](3);
+        let start = w.used();
+        for i in 0..3 {
+            let _ = try_insert[w: Region](inout table, i, 10u64 +% i);
+        }
+        let overflow = try_insert[w: Region](inout table, 4u64, 44u64);
+        let replaced = try_insert[w: Region](inout table, 2u64, 42u64);
+        let gone = remove[w: Region](inout table, 1u64);
+        let middle = entry_at[w: Region](in table, 1u64);
+        let _ = try_insert[w: Region](inout table, 5u64, 55u64);
+        let over = match overflow {
+            Result::Err(v) => v == 44,
+            _ => false
+        };
+        let was = match replaced {
+            Result::Ok(Option::Some(v)) => v == 12,
+            _ => false
+        };
+        let moved = match middle {
+            Option::Some((k, v)) => k == 2 && v == 42,
+            _ => false
+        };
+        if w.used() == start
+            && over
+            && was
+            && moved
+            && gone.unwrap_or(0) == 11
+            && length[w: Region](in table) == 3
+            && get[w: Region](in table, 5).unwrap_or(0) == 55
+            && get[w: Region](in table, 1).is_none()
+        {
+            get[w: Region](in table, 2).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}
+
+fn empty() -> bool eff [] {
+    region spare(64) {
+        let mut table = flat_table_with_region[spare: Region, u64, u64](0);
+        let refused = try_insert[spare: Region](inout table, 1u64, 2u64);
+        let returned = match refused {
+            Result::Err(n) => n == 2,
+            _ => false
+        };
+        returned
+            && length[spare: Region](in table) == 0
+            && get[spare: Region](in table, 1).is_none()
+            && remove[spare: Region](inout table, 1).is_none()
+            && entry_at[spare: Region](in table, 0).is_none()
+            && spare.used() == 0
+    }
+}
+
+// Among four keys at least two start in the same one of three buckets.
+// Exercise each pair so the test is independent of the hash function.
+fn probe_chains() -> bool eff [] {
+    region w(2048) {
+        let mut table = flat_table_with_region[w: Region, u64, u64](3);
+        let mut valid = true;
+        for a in 0..4 {
+            for b in (a +% 1)..4 {
+                let _ = try_insert[w: Region](inout table, a, a);
+                let _ = try_insert[w: Region](inout table, b, b);
+                let _ = remove[w: Region](inout table, a);
+                if get[w: Region](in table, b).unwrap_or(0) != b {
+                    valid = false;
+                }
+                let _ = remove[w: Region](inout table, b);
+            }
+        }
+        valid && length[w: Region](in table) == 0
+    }
+}
+
+pub fn main() -> u64 eff [] {
+    if scan() != 42 {
+        return 1;
+    }
+    if full_table() != 42 {
+        return 2;
+    }
+    if !empty() {
+        return 3;
+    }
+    if !probe_chains() {
+        return 4;
+    }
+    0
+}

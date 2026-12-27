@@ -25,7 +25,11 @@ use @vesper/check-collect::floats::{
     float_uses_mask,
 };
 use @vesper/check-collect::prelude::{PARALLEL_FOR, needs_workers, uses_of};
-use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
+use @vesper/check-data::names::{
+    ALLOC_EFFECT,
+    GENERATED_PRELUDE_FILE,
+    GENERATOR_TRAIT_SOURCE_PREFIX,
+};
 use @vesper/check-data::util::{
     WorkVectors,
     find_byte,
@@ -44,7 +48,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
-use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
+use @vesper/check-names-packages::load::{NO_ALLOC_MODULE, PACKAGE_PRIVATE_MODULE};
 use @vesper/loom-sources::{Pinned, root_releases, selected_release, source_tree};
 use @vesper/preludes::{
     append_buffer_source,
@@ -513,6 +517,7 @@ const OBJECT_LIST_END: u8 = 93;
 const MANIFEST_VERIFY_SECTION: u8 = 3;
 const MANIFEST_VERIFY_HEADER: Str = "[verify]";
 const MANIFEST_TRUSTED_KEY: Str = "trusted";
+const MANIFEST_CEILING_KEY: Str = "capability_ceiling";
 const OBJECT_COMMENT: u8 = 35;
 const QUOTE_BYTE: u8 = 34;
 // The bytes and the length of the `_f32` / `_f64` suffix of a transcendental
@@ -531,6 +536,7 @@ const FLOAT_SUFFIX_ONES: u64 = 3;
 const LITERAL_QUOTE_BYTE: u8 = 39;
 
 struct Manifest {
+    capped: bool,
     name: ChunkSeq[u8],
     deps: ChunkSeq[DepSpec],
     dependency_names: ChunkSeq[ChunkSeq[u8]],
@@ -911,6 +917,7 @@ fn copy_embeds(in embeds: Slice[EmbedSpec]) -> ChunkSeq[EmbedSpec] {
 }
 
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
+    let mut capped = false;
     let mut pkg_name = ChunkSeq::new[u8]();
     let mut deps = ChunkSeq::new[DepSpec]();
     let mut dependency_names = ChunkSeq::new[ChunkSeq[u8]]();
@@ -971,6 +978,17 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                     if ok {
                         pkg_name.clear();
                         pkg_name.extend(in text[a..z]);
+                    }
+                } else if eq_bytes(in text[ka..kz], in MANIFEST_CEILING_KEY.as_bytes()) {
+                    let mut effects = ChunkSeq::new[ChunkSeq[u8]]();
+                    pos = read_object_list(in text, eq +% 1, inout effects);
+                    capped = true;
+                    for i in 0..effects.len() {
+                        if let Option::Some(effect) = effects.try_get(i) {
+                            if eq_bytes(in effect.as_slice(), in ALLOC_EFFECT.as_bytes()) {
+                                capped = false;
+                            }
+                        }
                     }
                 } else if eq_bytes(in text[ka..kz], in "vsys".as_bytes()) {
                     pos = read_object_list(in text, eq +% 1, inout vsys);
@@ -1096,7 +1114,17 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
         in public_modules.as_slice(),
         in workspace_modules.as_slice(),
     );
-    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules, embeds }
+    Manifest {
+        capped,
+        name: pkg_name,
+        deps,
+        dependency_names,
+        vsys,
+        objects,
+        trusted,
+        modules,
+        embeds,
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -1205,6 +1233,7 @@ fn scan_mods(
 }
 
 struct PkgNode {
+    capped: bool,
     name: ChunkSeq[u8],
     dir: ChunkSeq[u8],
     dep_names: ChunkSeq[ChunkSeq[u8]],
@@ -1436,6 +1465,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 let mut indices = ChunkSeq::with_capacity[u64](p.dep_indices.len());
                 indices.extend(in p.dep_indices.as_slice());
                 packages.push(sink PkgNode {
+                    capped: p.capped,
                     name: copy_bytes_seq(in p.name),
                     dir: copy_bytes_seq(in p.dir),
                     dep_names: copy_byte_seqs(in p.dep_names.as_slice()),
@@ -1933,6 +1963,7 @@ fn load_pkg_graph(
     let idx = pkgs.len();
     record_package(inout keys, idx, in norm.as_slice(), in manifest.name.as_slice());
     pkgs.push(sink PkgNode {
+        capped: manifest.capped,
         name: manifest.name,
         dir: norm,
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -1989,6 +2020,7 @@ fn load_pkg_graph(
     let _ = pkgs.try_set(
         idx,
         sink PkgNode {
+            capped: manifest.capped,
             name: name_copy,
             dir: dir_copy,
             dep_names,
@@ -5390,6 +5422,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
     name.extend(in STANDALONE_PACKAGE.as_bytes());
     let mut pkgs = ChunkSeq::new[PkgNode]();
     pkgs.push(PkgNode {
+        capped: false,
         name,
         dir: ChunkSeq::new[u8](),
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -7199,11 +7232,16 @@ fn encode_package_graph(
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
+                let mut word = m.pkg;
                 if m.package_private {
-                    put_u64(inout r#out, m.pkg +% PACKAGE_PRIVATE_MODULE);
-                } else {
-                    put_u64(inout r#out, m.pkg);
+                    word = word | PACKAGE_PRIVATE_MODULE;
                 }
+                if let Option::Some(package) = pkgs.try_get(m.pkg) {
+                    if package.capped {
+                        word = word | NO_ALLOC_MODULE;
+                    }
+                }
+                put_u64(inout r#out, word);
                 put_u64(inout r#out, m.segs.len());
                 for si in 0..m.segs.len() {
                     match m.segs.try_get(si) {
@@ -7295,6 +7333,18 @@ fn encode_package_graph(
 }
 
 test {
+    fn test_package_allocation_ceiling() -> bool {
+        let absent = parse_manifest(in "[package]\nname = \"@test/ambient\"\n".as_bytes());
+        let empty = parse_manifest(in "[package]\ncapability_ceiling = []\n".as_bytes());
+        let capped = parse_manifest(
+            in "[package]\ncapability_ceiling = ['Ffi[Alloc]'] # Alloc\n".as_bytes(),
+        );
+        let heap = parse_manifest(
+            in "[package]\ncapability_ceiling = [\n  'Fail', # Alloc\n  'Alloc',\n]\n".as_bytes(),
+        );
+        !absent.capped && empty.capped && capped.capped && !heap.capped
+    }
+
     fn test_combined_prelude_scans_keep_distinct_comment_rules() -> bool {
         let text = "/* Stream Trace Atomic .unwrap_or() */ type Sink {} gen // comment\nfn items() {}";
         let masks = scan_lexical_preludes(in text.as_bytes(), 0, 0, 0);
@@ -7555,6 +7605,7 @@ test {
 
     fn fixture_package(in name: Str) -> PkgNode {
         PkgNode {
+            capped: false,
             name: fixture_bytes(in name),
             dir: ChunkSeq::new[u8](),
             dep_names: ChunkSeq::new[ChunkSeq[u8]](),

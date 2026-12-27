@@ -1,0 +1,310 @@
+//! Guarded backing for a single bounded region. A reservation belongs to
+//! one linear owner. Keys survive a tip extension, but not a rewind past
+//! their allocation, a reset, or a switch to a different arena.
+use @vesper/alloc::{
+    Book,
+    ByteRange,
+    Extended,
+    Placed,
+    Stats,
+    VA_ALLOC_OK,
+    VA_EXTEND_OK,
+    VIRTUAL_PAGE,
+    book_alloc,
+    book_checkpoint,
+    book_commit,
+    book_extend,
+    book_reset,
+    region_rewind,
+    book_stats,
+    book_try_range,
+    bounded_book,
+    virtual_arena_plan_alloc,
+    virtual_arena_plan_extend,
+    virtual_commit_target,
+    virtual_reserve_layout,
+};
+use @vesper/alloc::records::{ISIZE_MAX, Kind, MAX_U64};
+use @vesper/vm-sys::{SUCCESS, commit_pages, decommit, page_size, release_pages, reserve};
+use self::sys::arena_bytes::{fill, load_bytes, store_bytes};
+
+pub copy struct VirtualBytes {
+    arena: u64,
+    slot: u64,
+    serial: u64,
+}
+
+pub copy struct ArenaMark {
+    arena: u64,
+    serial: u64,
+}
+
+pub linear struct VirtualArena {
+    identity: u64,
+    mapping: u64,
+    mapping_len: u64,
+    page: u64,
+    base: u64,
+    usable: u64,
+    committed: u64,
+    high_water: u64,
+    book: Book,
+}
+
+/// Supply a distinct identity for each reservation, including a replacement
+/// that the operating system happens to place at the same address.
+pub fn virtual_arena(identity: u64, capacity: u64) -> Option[VirtualArena] eff [Ffi[vm_sys]] {
+    if capacity == 0 || capacity > ISIZE_MAX {
+        return Option::None;
+    }
+    let page = match page_size() {
+        Result::Ok(n) => n,
+        Result::Err(_) => return Option::None,
+    };
+    if page < VIRTUAL_PAGE || (page & (page -% 1)) != 0 {
+        return Option::None;
+    }
+    let layout = virtual_reserve_layout(capacity, page, false, true, ISIZE_MAX);
+    // Add a leading guard to the payload and trailing guard. Page rounding
+    // never increases the capacity reported to the region book.
+    if !layout.ok || layout.mapping_len > ISIZE_MAX -% page {
+        return Option::None;
+    }
+    let mapping_len = layout.mapping_len +% page;
+    let mapping = match reserve(mapping_len) {
+        Result::Ok(address) => address,
+        Result::Err(_) => return Option::None,
+    };
+    if mapping == 0 || mapping > MAX_U64 -% mapping_len {
+        let _ = release_pages(mapping, mapping_len);
+        return Option::None;
+    }
+    Option::Some(VirtualArena {
+        identity,
+        mapping,
+        mapping_len,
+        page,
+        base: mapping +% page,
+        usable: layout.guard_offset,
+        committed: 0,
+        high_water: 0,
+        book: bounded_book(capacity, VIRTUAL_PAGE),
+    })
+}
+
+impl VirtualArena {
+    pub fn stats(in self) -> Stats {
+        book_stats(in self.book)
+    }
+
+    pub fn committed_bytes(in self) -> u64 {
+        self.committed
+    }
+
+    pub fn capacity(in self) -> u64 {
+        self.book.cfg.max_reserved
+    }
+
+    // Commit complete host pages before publishing the cursor or a serial.
+    // The two guards are never part of the accessible range.
+    fn ensure(inout self, end: u64) -> bool eff [Ffi[vm_sys]] {
+        if end > self.capacity() {
+            return false;
+        }
+        if end <= self.committed {
+            return true;
+        }
+        let target = virtual_commit_target(end, self.usable, self.page).unwrap_or(0);
+        if target < end
+            || commit_pages(self.base +% self.committed, target -% self.committed) != SUCCESS
+        {
+            return false;
+        }
+        self.committed = target;
+        true
+    }
+
+    // Fresh anonymous pages read as zero and need no eager writes. Bytes
+    // exposed twice may still contain data after lazy reclamation.
+    fn initialize(in self, start: u64, end: u64) eff [Ffi[arena_bytes]] {
+        let reused_end = if end < self.high_water {
+            end
+        } else {
+            self.high_water
+        };
+        if start < reused_end {
+            let _ = fill(self.base +% start, 0, reused_end -% start);
+        }
+    }
+
+    fn recycle(inout self) eff [Ffi[vm_sys]] {
+        let used = self.stats().used;
+        if let Option::Some(start) = virtual_commit_target(used, self.usable, self.page) {
+            if start < self.committed
+                && decommit(self.base +% start, self.committed -% start) == SUCCESS
+            {
+                self.committed = start;
+            }
+        }
+    }
+
+    pub fn alloc_bytes(inout self, len: u64, align: u64) -> Option[VirtualBytes]
+        eff [Ffi[vm_sys], Ffi[arena_bytes]] {
+        let stats = self.stats();
+        let cap = self.capacity();
+        let plan = virtual_arena_plan_alloc(
+            stats.used,
+            cap,
+            len,
+            align,
+            stats.tracked,
+            self.book.cfg.max_allocations,
+        );
+        if plan.status != VA_ALLOC_OK
+            || self.book.next_serial == MAX_U64
+            || !self.ensure(plan.end)
+        {
+            return Option::None;
+        }
+        match book_alloc(inout self.book, len, align, Kind::Bytes, 0, false, self.base, cap) {
+            Placed::Done { slot, serial, .. } => {
+                self.initialize(plan.start, plan.end);
+                Option::Some(VirtualBytes { arena: self.identity, slot, serial })
+            },
+            _ => Option::None,
+        }
+    }
+
+    fn resolve(in self, key: VirtualBytes) -> ByteRange {
+        if key.arena != self.identity {
+            return ByteRange { addr: 0, len: 0 };
+        }
+        book_try_range(in self.book, key.slot, key.serial, Kind::Bytes)
+    }
+
+    pub fn size(in self, key: VirtualBytes) -> Option[u64] {
+        let block = self.resolve(key);
+        if block.addr == 0 {
+            Option::None
+        } else {
+            Option::Some(block.len)
+        }
+    }
+
+    /// Grow the unprotected tip in place. No new record or serial is needed.
+    pub fn extend(inout self, key: VirtualBytes, additional: u64) -> bool
+        eff [Ffi[vm_sys], Ffi[arena_bytes]] {
+        let block = self.resolve(key);
+        if block.addr == 0 {
+            return false;
+        }
+        let floor = match self.book.marks.try_get(self.book.marks.len() -% 1) {
+            Option::Some(mark) => mark.slot_len,
+            Option::None => 0,
+        };
+        let plan = virtual_arena_plan_extend(
+            key.slot,
+            self.book.nslots,
+            !self.book.marks.is_empty(),
+            floor,
+            block.addr -% self.base,
+            block.len,
+            additional,
+            self.capacity(),
+        );
+        if plan.status != VA_EXTEND_OK || !self.ensure(plan.new_end) {
+            return false;
+        }
+        match book_extend(inout self.book, key.slot, key.serial, additional, 0, 0) {
+            Extended::InPlace { .. } => {
+                self.initialize(plan.end, plan.new_end);
+                true
+            },
+            Extended::Unchanged => true,
+            _ => false,
+        }
+    }
+
+    pub fn read(in self, key: VirtualBytes, at: u64, inout dest: Slice[u8]) -> bool
+        eff [Ffi[arena_bytes]] {
+        let block = self.resolve(key);
+        if block.addr == 0 || at > block.len || dest.len() > block.len -% at {
+            return false;
+        }
+        if !dest.is_empty() {
+            let _ = load_bytes(inout dest, block.addr +% at);
+        }
+        true
+    }
+
+    pub fn write(inout self, key: VirtualBytes, at: u64, in src: Slice[u8]) -> bool
+        eff [Ffi[arena_bytes]] {
+        let block = self.resolve(key);
+        if block.addr == 0 || at > block.len || src.len() > block.len -% at {
+            return false;
+        }
+        if !src.is_empty() {
+            let _ = store_bytes(block.addr +% at, in src);
+            let end = block.addr -% self.base +% at +% src.len();
+            if end > self.high_water {
+                self.high_water = end;
+            }
+        }
+        true
+    }
+
+    pub fn checkpoint(inout self.{book, identity}) -> Option[ArenaMark] {
+        match book_checkpoint(inout self.book) {
+            Result::Ok(serial) => Option::Some(ArenaMark { arena: self.identity, serial }),
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    pub fn commit(inout self.{book, identity}, mark: ArenaMark) -> bool {
+        if mark.arena != self.identity {
+            return false;
+        }
+        match book_commit(inout self.book, mark.serial) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    }
+
+    pub fn rewind(inout self, mark: ArenaMark) -> bool eff [Ffi[vm_sys]] {
+        if mark.arena != self.identity {
+            return false;
+        }
+        match region_rewind(inout self.book, mark.serial) {
+            Result::Ok(_) => {
+                self.recycle();
+                true
+            },
+            Result::Err(_) => false,
+        }
+    }
+
+    pub fn reset(inout self) -> bool eff [Ffi[vm_sys]] {
+        match book_reset(inout self.book) {
+            Result::Ok(_) => {
+                self.recycle();
+                true
+            },
+            Result::Err(_) => false,
+        }
+    }
+
+    pub fn close(sink self) -> bool eff [Ffi[vm_sys]] {
+        let VirtualArena {
+            mapping,
+            mapping_len,
+            identity: _,
+            page: _,
+            base: _,
+            usable: _,
+            committed: _,
+            high_water: _,
+            book: _,
+        } = self;
+        release_pages(mapping, mapping_len) == SUCCESS
+    }
+}

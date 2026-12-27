@@ -25,8 +25,10 @@ use @vesper/check-data::id_slots::{
 };
 use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap};
 use @vesper/check-data::names::{
+    DIV_EFFECT,
     GENERATOR_EXHAUST_METHOD,
     GENERATOR_SUSPEND_WORD,
+    LAZY_BODY_PREFIX,
     Names,
     OR_PATTERN,
     OUTPUT_PROBE_WORD,
@@ -265,6 +267,7 @@ const REALTIME_EFFECT: Str = "Realtime";
 const ALLOC_EFFECT: Str = "Alloc";
 const REALTIME_ALLOCATION: Str = "E0401 unhandled effect 'Alloc'; move heap growth outside the realtime callback";
 const FORBIDDEN_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a zero_alloc test or an explicitly empty effect row";
+const LAZY_ALLOCATION: Str = "E0401 unhandled effect 'Alloc' in a lazy variant body";
 const CEILING_ALLOCATION: Str = "E0700 heap growth in a package whose `capability_ceiling` omits `Alloc`; add \"Alloc\" to `capability_ceiling` in Loom.toml";
 const DET_FLOAT_EFFECT: Str = "DetFloat";
 const ATOMIC_BOX_PRIVATE: Str = "E0822 an `AtomicBox` cell is private; use `take`, `swap`, `is_some` or `into_inner`";
@@ -788,6 +791,15 @@ pub copy struct StreamIteration {
     pub item: u32,
 }
 
+// Ordered for propagation along a call edge. A suspended stream tail
+// charges the caller that forces it. Any other growth also violates the
+// implicit effect boundary of the lazy body itself.
+enum Growth: _ {
+    Empty = 0,
+    SuspendedTail = 1,
+    Heap = 2,
+}
+
 enum LoopForm: _ {
     ValueLoop = 0,
     RangeLoop = 1,
@@ -890,7 +902,7 @@ pub struct Ck {
     capped: bool,
     // Indexed by signature. Direct allocations are marked during checking and
     // transitive call edges are propagated once after convergence.
-    allocating: ChunkSeq[bool],
+    allocating: ChunkSeq[u8],
     zero_alloc_fns: ChunkSeq[bool],
     capped_fns: ChunkSeq[bool],
     alloc_edges: ChunkSeq[u64],
@@ -1288,7 +1300,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         zero_alloc: ck.zero_alloc,
         reusing: ck.reusing,
         capped: ck.capped,
-        allocating: copy_seq[bool](in ck.allocating),
+        allocating: copy_seq[u8](in ck.allocating),
         zero_alloc_fns: copy_seq[bool](in ck.zero_alloc_fns),
         capped_fns: copy_seq[bool](in ck.capped_fns),
         alloc_edges: copy_seq[u64](in ck.alloc_edges),
@@ -1777,7 +1789,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         zero_alloc: false,
         reusing: false,
         capped: false,
-        allocating: ChunkSeq::new[bool](),
+        allocating: ChunkSeq::new[u8](),
         zero_alloc_fns: ChunkSeq::new[bool](),
         capped_fns: ChunkSeq::new[bool](),
         alloc_edges: ChunkSeq::new[u64](),
@@ -7382,6 +7394,64 @@ pub fn check_realtime_allocation(inout ck: Ck, ex: Ex) {
     heap_growth(inout ck, ex.start, ex.end);
 }
 
+fn lazy_body(in ck: Ck, function: u32) -> bool {
+    function != NONE32
+        && ck.ctx.names.has_prefix(ck.fsig(function).name, in LAZY_BODY_PREFIX.as_bytes())
+}
+
+fn budget_message(in ck: Ck, function: u32) -> Str {
+    if lazy_body(in ck, function) {
+        LAZY_ALLOCATION
+    } else {
+        FORBIDDEN_ALLOCATION
+    }
+}
+
+fn permits_divergence(in ck: Ck, name: u32) -> bool {
+    ck.ctx.names.spells(name, in DIV_EFFECT.as_bytes())
+        && effect_decl(in ck, name).op_count == 0
+        && lazy_body(in ck, ck.current)
+}
+
+// A suspended tail is an immediate field of the returned constructor.
+// A temporary or a discarded Box of the same enum still grows the heap.
+fn returned_field(in ck: Ck, id: u32, cell: u32) -> bool {
+    if id == NONE32 {
+        return false;
+    }
+    let e = ck.ex(id);
+    if e.kind == E_CALL {
+        let callee = ck.ex(e.x);
+        if callee.kind == E_NAME && ctor_of(in ck, callee.y, callee.z).is_some() {
+            for i in 0..w(e.n) {
+                if actual_arg(in ck, e, i).expr == cell {
+                    return true;
+                }
+            }
+        }
+    } else if e.kind == E_BLOCK {
+        return returned_field(in ck, e.x, cell);
+    } else if e.kind == E_IF {
+        return returned_field(in ck, e.y, cell) || returned_field(in ck, e.z, cell);
+    } else if e.kind == E_MATCH {
+        for i in 0..w(e.n) {
+            if returned_field(in ck, ck.arm(add(w(e.a), i)).body, cell) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn recursive_tail(in ck: Ck, e: u32, ty: u32) -> bool {
+    ty != NONE32
+        && ck.ctx.types.name(ty) == ck.ctx.world.k.box_
+        && lazy_body(in ck, ck.current)
+        && ck.ctx.types.name(ck.ctx.types.arg(ty, 0))
+            == ck.ctx.types.name(ck.fsig(ck.current).result)
+        && returned_field(in ck, n32(ck.holders_end(e) -% 1), e)
+}
+
 // The current function grows the heap at `start..end`: an error where it
 // must not, and otherwise a fact its callers take on. A `@fip` function
 // builds its `Box` cells in the cells it consumes (`vesper-check-fip` refuses
@@ -7390,11 +7460,10 @@ pub fn heap_growth(inout ck: Ck, start: u64, end: u64) {
     if ck.reusing {
         return;
     }
-    if ck.allocating.try_get(w(ck.current)) == Option::Some(false) {
-        let _ = ck.allocating.try_set(w(ck.current), true);
-    }
+    let _ = ck.allocating.try_set(w(ck.current), Growth::Heap);
     if ck.zero_alloc {
-        error(inout ck, FORBIDDEN_ALLOCATION, start, end);
+        let message = budget_message(in ck, ck.current);
+        error(inout ck, message, start, end);
         return;
     }
     if fn_forbids_realtime_alloc(in ck, ck.current) {
@@ -7451,10 +7520,48 @@ fn alloc_edge(
     if ck.allocating.is_empty() || ck.reusing || callee == NONE32 || ck.current == NONE32 {
         return;
     }
-    ck.alloc_edges.push(w(ck.current));
-    ck.alloc_edges.push(w(callee));
-    ck.alloc_edges.push(start);
-    ck.alloc_edges.push(end);
+    add_alloc_edge(inout ck.alloc_edges, ck.current, callee, start, end);
+}
+
+fn add_alloc_edge(inout edges: ChunkSeq[u64], caller: u32, callee: u32, start: u64, end: u64) {
+    edges.push(w(caller));
+    edges.push(w(callee));
+    edges.push(start);
+    edges.push(end);
+}
+
+// A destination passed to @fip belongs to the caller. Only a result
+// position forwards it. Calls within the computation use credits from
+// unpacked cells and the reuse checker verifies those separately.
+fn result_cell(inout ck: Ck, id: u32) {
+    if id == NONE32 {
+        return;
+    }
+    let ex = ck.ex(id);
+    if ex.kind == E_CALL {
+        let callee = ck.ex(ex.x);
+        if callee.kind != E_NAME {
+            return;
+        }
+        if is_qualified(in ck, callee.x, BOX_NEW_IN_CALLER) {
+            let _ = ck.allocating.try_set(w(ck.current), Growth::Heap);
+        } else {
+            let target = fn_index(in ck, callee.x);
+            if target != NONE32 {
+                add_alloc_edge(inout ck.alloc_edges, ck.current, target, ex.start, ex.end);
+            }
+        }
+    } else if ex.kind == E_BLOCK {
+        result_cell(inout ck, ex.x);
+    } else if ex.kind == E_IF {
+        result_cell(inout ck, ex.y);
+        result_cell(inout ck, ex.z);
+    } else if ex.kind == E_MATCH {
+        for i in 0..w(ex.n) {
+            let arm = ck.arm(add(w(ex.a), i));
+            result_cell(inout ck, arm.body);
+        }
+    }
 }
 
 fn propagate_realtime_allocations(inout ck: Ck) {
@@ -7465,10 +7572,9 @@ fn propagate_realtime_allocations(inout ck: Ck) {
         while k < ck.alloc_edges.len() {
             let caller = u64_at(in ck.alloc_edges, k);
             let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
-            if ck.allocating.try_get(callee) == Option::Some(true)
-                && ck.allocating.try_get(caller) == Option::Some(false)
-            {
-                let _ = ck.allocating.try_set(caller, true);
+            let cost = ck.allocating.try_get(callee).unwrap_or(Growth::Empty);
+            if cost > ck.allocating.try_get(caller).unwrap_or(Growth::Heap) {
+                let _ = ck.allocating.try_set(caller, cost);
                 changed = true;
             }
             k = k +% ALLOC_EDGE_WORDS;
@@ -7478,8 +7584,10 @@ fn propagate_realtime_allocations(inout ck: Ck) {
     while k < ck.alloc_edges.len() {
         let caller = u64_at(in ck.alloc_edges, k);
         let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
-        if ck.allocating.try_get(callee) == Option::Some(true) {
-            let is_zero = ck.zero_alloc_fns.try_get(caller) == Option::Some(true);
+        let cost = ck.allocating.try_get(callee).unwrap_or(Growth::Empty);
+        if cost != Growth::Empty {
+            let is_zero = ck.zero_alloc_fns.try_get(caller) == Option::Some(true)
+                && (cost == Growth::Heap || !lazy_body(in ck, n32(caller)));
             let is_rt = !is_zero && fn_forbids_realtime_alloc(in ck, n32(caller));
             // A capped caller of a capped callee adds nothing: the callee
             // reports its own growth.
@@ -7491,7 +7599,7 @@ fn propagate_realtime_allocations(inout ck: Ck) {
                 let start = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_START);
                 let end = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_END);
                 let code = if is_zero {
-                    FORBIDDEN_ALLOCATION
+                    budget_message(in ck, n32(caller))
                 } else if is_rt {
                     REALTIME_ALLOCATION
                 } else {
@@ -7854,6 +7962,9 @@ fn handler_start(in ck: Ck, label: u32) -> u64 {
 // at this depth, and the closure's observed row unless a capability of the
 // closure itself (or one inside it) provides it.
 pub fn require_effect(inout ck: Ck, request: Inst) {
+    if permits_divergence(in ck, request.name) {
+        return;
+    }
     // Built-in capability effects constrain callees, not callers: they are
     // never requested from the caller's row (`is_capability_effect`).
     if is_capability_effect(in ck, request.name) {
@@ -8414,10 +8525,11 @@ pub fn effect_decl(in ck: Ck, name: u32) -> EffDecl {
             Option::None => {},
         }
     }
-    // Alloc has no user operations. Keep it out of is_capability_effect:
-    // callers must discharge this ordinary row requirement. A source
-    // declaration still supplies its operations during migration.
-    let builtin = name != NONE32 && name == ck.ctx.names.lookup(in ALLOC_EFFECT.as_bytes());
+    // Alloc and Div are ordinary row entries with no operations. An
+    // explicit source declaration above still supplies its operations.
+    let builtin = name != NONE32
+        && (name == ck.ctx.names.lookup(in ALLOC_EFFECT.as_bytes())
+            || name == ck.ctx.names.lookup(in DIV_EFFECT.as_bytes()));
     let resolved = if builtin { name } else { NONE32 };
     EffDecl { name: resolved, generic_start: 0, generic_count: 0, op_start: 0, op_count: 0 }
 }
@@ -10361,7 +10473,7 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
 // declares no capability of the effect), which `unhandled` leaves to the
 // caller.
 fn require_value_effect(inout ck: Ck, request: Inst, call: Ex) {
-    if is_capability_effect(in ck, request.name) {
+    if is_capability_effect(in ck, request.name) || permits_divergence(in ck, request.name) {
         return;
     }
     if is_ambient_alloc(in ck, request.name) {
@@ -10886,10 +10998,17 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         return value_call(inout ck, ex, expected);
     }
     if callee.kind == E_NAME && lookup(in ck, callee.x) == NONE32 && is_box_new(in ck, ex) {
+        let result = box_call(inout ck, ex, expected);
         if ex.n == 1 && ex.m <= 1 && is_qualified(in ck, callee.x, BOX_NEW) {
-            check_realtime_allocation(inout ck, ex);
+            if !ck.capped && recursive_tail(in ck, e, result) {
+                if ck.allocating.try_get(w(ck.current)) == Option::Some(Growth::Empty) {
+                    let _ = ck.allocating.try_set(w(ck.current), Growth::SuspendedTail);
+                }
+            } else {
+                check_realtime_allocation(inout ck, ex);
+            }
         }
-        return box_call(inout ck, ex, expected);
+        return result;
     }
     if callee.kind != E_NAME || lookup(in ck, callee.x) != NONE32 || ex.y != 0 {
         // Closures, function values and intrinsics: not handled yet.
@@ -11988,7 +12107,7 @@ fn apply_specialized(
         for i in 0..w(sig.inst_count) {
             let inst = ck.inst(add(w(sig.inst_start), i));
             capability.push(
-                if is_capability_effect(in ck, inst.name) {
+                if is_capability_effect(in ck, inst.name) || permits_divergence(in ck, inst.name) {
                     1
                 } else {
                     0
@@ -13395,6 +13514,15 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     let sig_index = fn_index(in ck, fname);
     ck.current = sig_index;
     let sig = ck.fsig(sig_index);
+    if ck.reusing && !ck.allocating.is_empty() && sig_index != NONE32 && body != NONE32 {
+        result_cell(inout ck, body);
+        for i in w(first)..w(body) {
+            let ex = ck.ex(n32(i));
+            if ex.kind == E_RETURN && ex.y != 0 {
+                result_cell(inout ck, ex.x);
+            }
+        }
+    }
     // `cap_aliases`: each labeled instance names the function's own
     // capability.
     ck.alias_from.truncate(0);
@@ -13652,7 +13780,7 @@ pub fn check_exprs_with_budgets(
     // the checked world's results, one round suffices.
     let out_mark = ck.r#out.len();
     if !zero_alloc.is_empty() || !capped.is_empty() || has_realtime_function(in ck) {
-        ck.allocating.resize(ck.fns.len(), false);
+        ck.allocating.resize(ck.fns.len(), Growth::Empty);
         ck.zero_alloc_fns.resize(ck.fns.len(), false);
         ck.capped_fns.truncate(0);
         ck.capped_fns.resize(ck.fns.len(), false);

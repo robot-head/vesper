@@ -13,6 +13,7 @@ use self::exprs::{
     Arg,
     Ck,
     Ex,
+    FROZEN_OWNED_CALLEE,
     actual_arg,
     check_realtime_allocation,
     expect_type,
@@ -67,6 +68,7 @@ pub copy enum TiledOp {
     TiledColGet,
     TiledColSet,
     TiledLoadTileVec,
+    TiledActiveMask,
     TiledUnknown,
 }
 
@@ -88,6 +90,8 @@ fn operation(in ck: Ck, name: u32) -> TiledOp {
         TiledOp::TiledColSet
     } else if is_qualified(in ck, name, "load_tile_vec") {
         TiledOp::TiledLoadTileVec
+    } else if is_qualified(in ck, name, "tile_active_mask") {
+        TiledOp::TiledActiveMask
     } else {
         TiledOp::TiledUnknown
     }
@@ -103,7 +107,10 @@ fn writes(op: TiledOp) -> bool {
 // The operations that name a column.
 fn columned(op: TiledOp) -> bool {
     match op {
-        TiledOp::TiledColGet | TiledOp::TiledColSet | TiledOp::TiledLoadTileVec => true,
+        TiledOp::TiledColGet
+        | TiledOp::TiledColSet
+        | TiledOp::TiledLoadTileVec
+        | TiledOp::TiledActiveMask => true,
         _ => false,
     }
 }
@@ -111,8 +118,11 @@ fn columned(op: TiledOp) -> bool {
 // The operands after the receiver.
 fn operands(op: TiledOp) -> u32 {
     match op {
-        TiledOp::TiledPush | TiledOp::TiledGet | TiledOp::TiledColGet | TiledOp::TiledLoadTileVec =>
-            1,
+        TiledOp::TiledPush
+        | TiledOp::TiledGet
+        | TiledOp::TiledColGet
+        | TiledOp::TiledLoadTileVec
+        | TiledOp::TiledActiveMask => 1,
         TiledOp::TiledSet | TiledOp::TiledColSet => 2,
         _ => 0,
     }
@@ -372,6 +382,7 @@ pub fn tiled_path_call(inout ck: Ck, ex: Ex, callee: u32, expected: u32) -> u32 
     }
     let name = ck.ctx.names.intern(in text.as_slice()[prefix.len()..text.len()]);
     if is_qualified(in ck, name, "new") || is_qualified(in ck, name, "with_capacity") {
+        let _ = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
         let capacity = is_qualified(in ck, name, "with_capacity");
         let arity: u32 = if capacity { CAPACITY_ARGS } else { 0 };
         if ex.n != arity {
@@ -388,7 +399,9 @@ pub fn tiled_path_call(inout ck: Ck, ex: Ex, callee: u32, expected: u32) -> u32 
         return ck.ctx.types.named1(ck.ctx.world.k.tiled_seq, elem);
     }
     if is_qualified(in ck, name, "with_region") {
-        check_realtime_allocation(inout ck, ex);
+        // Neither argument lends a place. A specialized region label can
+        // share its spelling with an immutable local in another function.
+        let _ = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
         return with_region(inout ck, ex, expected);
     }
     let op = operation(in ck, name);
@@ -541,7 +554,10 @@ fn operation_type(
         TiledOp::TiledLen => named(inout ck, ck.ctx.world.k.u64_),
         TiledOp::TiledTileCount => named(inout ck, ck.ctx.world.k.u64_),
         TiledOp::TiledPush => {
-            check_realtime_allocation(inout ck, ex);
+            // A branded owner grows only against its region's budget.
+            if ck.ctx.types.node(base_ty).n != REGION_ARITY {
+                check_realtime_allocation(inout ck, ex);
+            }
             value_operand(inout ck, ex, first, elem);
             ck.ctx.types.unit
         },
@@ -567,7 +583,8 @@ fn operation_type(
         },
         TiledOp::TiledColGet => column_access(inout ck, ex, record_id, first, skipped, false),
         TiledOp::TiledColSet => column_access(inout ck, ex, record_id, first, skipped, true),
-        TiledOp::TiledLoadTileVec => tile_load(inout ck, ex, record_id, first, skipped),
+        TiledOp::TiledLoadTileVec => tile_load(inout ck, ex, record_id, first, skipped, false),
+        TiledOp::TiledActiveMask => tile_load(inout ck, ex, record_id, first, skipped, true),
         _ => hole,
     }
 }
@@ -661,9 +678,9 @@ fn profile(in ck: Ck, name: u32) -> bool {
         || is_qualified(in ck, name, "Rvv1")
 }
 
-// `load_tile_vec[@c](tile)` and `load_tile_vec[P, @c](tile)`: one tile of a hot
-// column as a vector of the tile's width.
-fn tile_load(inout ck: Ck, ex: Ex, record_id: u32, first: u32, skipped: u32) -> u32 {
+// Both operations name a hot column and optionally a profile. A mask has
+// exactly the same element type and lane count as its corresponding load.
+fn tile_load(inout ck: Ck, ex: Ex, record_id: u32, first: u32, skipped: u32, mask: bool) -> u32 {
     let hole = ck.ctx.types.infer;
     let types = ex.m -% skipped;
     let column = if types == 1 {
@@ -678,7 +695,11 @@ fn tile_load(inout ck: Ck, ex: Ex, record_id: u32, first: u32, skipped: u32) -> 
     if column == NONE32 {
         error(
             inout ck,
-            "E1508 load_tile_vec expects [field] or [Profile, field]",
+            if mask {
+                "E1508 tile_active_mask expects [field] or [Profile, field]"
+            } else {
+                "E1508 load_tile_vec expects [field] or [Profile, field]"
+            },
             ex.start,
             ex.end,
         );
@@ -688,7 +709,11 @@ fn tile_load(inout ck: Ck, ex: Ex, record_id: u32, first: u32, skipped: u32) -> 
         if node.kind == TyKind::Named && !(node.n == 0 && profile(in ck, node.name)) {
             fail(
                 inout ck,
-                "E1404 unknown ISA profile '$n' in load_tile_vec[$n, $n]",
+                if mask {
+                    "E1404 unknown ISA profile '$n' in tile_active_mask[$n, $n]"
+                } else {
+                    "E1404 unknown ISA profile '$n' in load_tile_vec[$n, $n]"
+                },
                 w(node.name),
                 w(node.name),
                 w(column),
@@ -713,7 +738,7 @@ fn tile_load(inout ck: Ck, ex: Ex, record_id: u32, first: u32, skipped: u32) -> 
     let node = ck.ctx.types.node(ty);
     let width = w(adt.tile -% 1);
     let vector = if node.kind == TyKind::Named && node.n == 0 {
-        tile_vector(inout ck, node.name, width)
+        tile_vector(inout ck, node.name, width, mask)
     } else {
         NONE32
     };

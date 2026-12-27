@@ -1,0 +1,494 @@
+//! Owner-local 64 KiB slabs. Each size class has a bump cursor for
+//! unused slots and a stack of returned slots. A free slot holds its own
+//! next link in its first word. Handles remain indices when the page
+//! directory moves. The heap supplies a distinct identity for each pool.
+use self::records::{ISIZE_MAX, MAX_U64};
+use self::slab::{
+    SHARDED_CFG_OK,
+    SHARDED_FREE_LOCAL,
+    SHARDED_FREE_REMOTE_FLUSH,
+    SHARDED_MAX_SHARDS,
+    SLAB_BYTES,
+    SLAB_CLASS_COUNT,
+    SLAB_CLASS_OK,
+    SLAB_SLOT_OK,
+    ShardedStats,
+    sharded_free_route,
+    sharded_provision_plan,
+    sharded_slab_config_validate,
+    slab_class_bytes,
+    slab_class_for,
+    slab_resize_in_place_ok,
+    slab_resize_requested_bytes,
+    slab_validate_slot,
+};
+
+pub const REMOTE_BATCH: u64 = 64;
+const EMPTY: u64 = MAX_U64;
+
+/// The slot stride for a backing that supplies its own pages, such as
+/// Pulse's shared fiber records. Zero denotes an unsupported layout.
+pub fn slab_stride(size: u64, align: u64) -> u64 {
+    let result = slab_class_for(size, align, ISIZE_MAX);
+    if result.status == SLAB_CLASS_OK {
+        slab_class_bytes(result.class_index)
+    } else {
+        0
+    }
+}
+
+pub copy struct SlabKey {
+    heap: u64,
+    owner: u64,
+    slot: u64,
+    generation: u64,
+}
+
+copy struct Slot {
+    page: u64,
+    offset: u64,
+    class: u64,
+    size: u64,
+    generation: u64,
+}
+
+copy struct Class {
+    page: u64,
+    pages: u64,
+    remaining: u64,
+    cursor: u64,
+    free: u64,
+}
+
+fn empty_class() -> Class {
+    Class { page: EMPTY, pages: 0, remaining: 0, cursor: 0, free: EMPTY }
+}
+
+pub struct ShardSlab {
+    heap: u64,
+    owner: u64,
+    max_pages: u64,
+    classes: ChunkSeq[Class],
+    pages: ChunkSeq[ChunkSeq[u8]],
+    slots: ChunkSeq[Slot],
+    serial: u64,
+    remote: u64,
+    requested: u64,
+    occupied: u64,
+    counts: ShardedStats,
+}
+
+pub fn shard_slab(heap: u64, owner: u64, max_pages: u64) -> Option[ShardSlab] {
+    if sharded_slab_config_validate(owner +% 1, max_pages, REMOTE_BATCH) != SHARDED_CFG_OK {
+        return Option::None;
+    }
+    let mut classes = ChunkSeq::new[Class]();
+    classes.resize(SLAB_CLASS_COUNT, empty_class());
+    Option::Some(ShardSlab {
+        heap,
+        owner,
+        max_pages,
+        classes,
+        pages: ChunkSeq::new[ChunkSeq[u8]](),
+        slots: ChunkSeq::new[Slot](),
+        serial: 0,
+        remote: EMPTY,
+        requested: 0,
+        occupied: 0,
+        counts: ShardedStats {
+            slabs: 0,
+            reserved_bytes: 0,
+            live_blocks: 0,
+            local_frees: 0,
+            remote_frees: 0,
+            remote_batches: 0,
+            queued_remote_frees: 0,
+        },
+    })
+}
+
+impl ShardSlab {
+    pub fn stats(in self) -> ShardedStats {
+        self.counts
+    }
+
+    pub fn requested_bytes(in self) -> u64 {
+        self.requested
+    }
+
+    pub fn occupied_bytes(in self) -> u64 {
+        self.occupied
+    }
+
+    fn lookup(in self, key: SlabKey) -> Option[Slot] {
+        if key.owner != self.owner {
+            return Option::None;
+        }
+        let Option::Some(slot) = self.slots.try_get(key.slot) else {
+            return Option::None;
+        };
+        let check = slab_validate_slot(
+            self.heap,
+            key.heap,
+            true,
+            slot.generation != 0,
+            slot.generation,
+            key.generation,
+        );
+        if check == SLAB_SLOT_OK {
+            Option::Some(slot)
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn size(in self, key: SlabKey) -> Option[u64] {
+        match self.lookup(key) {
+            Option::Some(slot) => Option::Some(slot.size),
+            Option::None => Option::None,
+        }
+    }
+
+    pub fn read_byte(in self, key: SlabKey, at: u64) -> Option[u8] {
+        let Option::Some(slot) = self.lookup(key) else {
+            return Option::None;
+        };
+        if at >= slot.size {
+            return Option::None;
+        }
+        match self.pages.try_get(slot.page) {
+            Option::Some(page) => page.try_get(slot.offset +% at),
+            Option::None => Option::None,
+        }
+    }
+
+    pub fn write_byte(inout self, key: SlabKey, at: u64, value: u8) -> bool {
+        let Option::Some(slot) = self.lookup(key) else {
+            return false;
+        };
+        if at >= slot.size {
+            return false;
+        }
+        match self.pages.try_get_mut(slot.page) {
+            Option::Some(page) => page.try_set(slot.offset +% at, value),
+            Option::None => false,
+        }
+    }
+
+    fn set_link(inout self.{pages}, slot: Slot, next: u64) -> bool {
+        match self.pages.try_get_mut(slot.page) {
+            Option::Some(page) => page.try_write_u64_le(slot.offset, next),
+            Option::None => false,
+        }
+    }
+
+    fn link(in self, slot: Slot) -> u64 {
+        match self.pages.try_get(slot.page) {
+            Option::Some(page) => page.try_read_u64_le(slot.offset).unwrap_or(EMPTY),
+            Option::None => EMPTY,
+        }
+    }
+
+    fn provision(
+        inout self.{counts.slabs, counts.reserved_bytes, pages},
+        index: u64,
+        inout class.{page, pages, remaining, cursor}: Class,
+    ) -> bool {
+        let plan = sharded_provision_plan(index, class.pages);
+        if !plan.ok {
+            return false;
+        }
+        let mut page = ChunkSeq::with_capacity[u8](SLAB_BYTES);
+        page.resize(SLAB_BYTES, 0);
+        class.page = self.pages.len();
+        class.pages = class.pages +% 1;
+        class.remaining = plan.count;
+        class.cursor = 0;
+        self.pages.push(sink page);
+        self.counts.slabs = self.pages.len();
+        self.counts.reserved_bytes = self.pages.len() *% SLAB_BYTES;
+        true
+    }
+
+    /// Reclaim pending slots on the owner. A partial batch is drained on
+    /// demand before a fresh page is provisioned or exhaustion is reported.
+    pub fn drain_remote(inout self) -> u64 {
+        let mut drained: u64 = 0;
+        while self.remote != EMPTY {
+            let id = self.remote;
+            let Option::Some(slot) = self.slots.try_get(id) else {
+                break;
+            };
+            let mut class = self.classes.try_get(slot.class).unwrap_or(empty_class());
+            let next = self.link(slot);
+            if !self.set_link(slot, class.free) {
+                break;
+            }
+            self.remote = next;
+            class.free = id;
+            let _ = self.classes.try_set(slot.class, class);
+            drained = drained +% 1;
+        }
+        if drained != 0 {
+            self.counts.remote_batches = self.counts.remote_batches +% 1;
+            self.counts.queued_remote_frees = self.counts.queued_remote_frees -% drained;
+        }
+        drained
+    }
+
+    pub fn allocate(inout self, size: u64, align: u64) -> Option[SlabKey] {
+        let result = slab_class_for(size, align, ISIZE_MAX);
+        if result.status != SLAB_CLASS_OK || self.serial == MAX_U64 {
+            return Option::None;
+        }
+        let index = result.class_index;
+        let stride = slab_class_bytes(index);
+        let mut class = self.classes.try_get(index).unwrap_or(empty_class());
+        if class.free == EMPTY && class.remaining == 0 && self.remote != EMPTY {
+            let _ = self.drain_remote();
+            class = self.classes.try_get(index).unwrap_or(empty_class());
+        }
+        let generation = self.serial +% 1;
+        let id = if class.free != EMPTY {
+            let id = class.free;
+            let Option::Some(last) = self.slots.try_get(id) else {
+                return Option::None;
+            };
+            class.free = self.link(last);
+            // The list link belongs to the allocator, never to its caller.
+            match self.pages.try_get_mut(last.page) {
+                Option::Some(page) => {
+                    let _ = page.try_fill(last.offset, last.offset +% stride, 0);
+                },
+                Option::None => return Option::None,
+            }
+            let mut slot = last;
+            slot.size = size;
+            slot.generation = generation;
+            let _ = self.slots.try_set(id, slot);
+            id
+        } else {
+            if class.remaining == 0
+                && (self.pages.len() >= self.max_pages || !self.provision(index, inout class))
+            {
+                return Option::None;
+            }
+            let id = self.slots.len();
+            self.slots.push(Slot {
+                page: class.page,
+                offset: class.cursor,
+                class: index,
+                size,
+                generation,
+            });
+            class.remaining = class.remaining -% 1;
+            class.cursor = class.cursor +% stride;
+            id
+        };
+        let _ = self.classes.try_set(index, class);
+        self.serial = generation;
+        self.counts.live_blocks = self.counts.live_blocks +% 1;
+        self.requested = self.requested +% size;
+        self.occupied = self.occupied +% stride;
+        Option::Some(SlabKey { heap: self.heap, owner: self.owner, slot: id, generation })
+    }
+
+    pub fn resize_in_place(inout self, key: SlabKey, size: u64, align: u64) -> bool {
+        let Option::Some(found) = self.lookup(key) else {
+            return false;
+        };
+        let stride = slab_class_bytes(found.class);
+        if align > SLAB_BYTES || !slab_resize_in_place_ok(size, stride, found.offset, align) {
+            return false;
+        }
+        if let Option::Some(total) = slab_resize_requested_bytes(self.requested, found.size, size) {
+            let mut slot = found;
+            slot.size = size;
+            self.requested = total;
+            self.slots.try_set(key.slot, slot)
+        } else {
+            false
+        }
+    }
+
+    /// Route a release on behalf of the current worker. A remote release
+    /// retires its key before the owner reclaims the batch.
+    pub fn free(inout self, worker: u64, key: SlabKey) -> bool {
+        if worker >= SHARDED_MAX_SHARDS {
+            return false;
+        }
+        let Option::Some(found) = self.lookup(key) else {
+            return false;
+        };
+        let route = sharded_free_route(
+            self.heap,
+            key.heap,
+            worker,
+            key.owner,
+            self.counts.queued_remote_frees +% 1,
+            REMOTE_BATCH,
+        );
+        let mut class = self.classes.try_get(found.class).unwrap_or(empty_class());
+        let local = route == SHARDED_FREE_LOCAL;
+        if !self.set_link(found, if local { class.free } else { self.remote }) {
+            return false;
+        }
+        let mut slot = found;
+        slot.generation = 0;
+        let _ = self.slots.try_set(key.slot, slot);
+        self.requested = self.requested -% found.size;
+        self.occupied = self.occupied -% slab_class_bytes(found.class);
+        self.counts.live_blocks = self.counts.live_blocks -% 1;
+        if local {
+            class.free = key.slot;
+            let _ = self.classes.try_set(found.class, class);
+            self.counts.local_frees = self.counts.local_frees +% 1;
+        } else {
+            self.remote = key.slot;
+            self.counts.remote_frees = self.counts.remote_frees +% 1;
+            self.counts.queued_remote_frees = self.counts.queued_remote_frees +% 1;
+            if route == SHARDED_FREE_REMOTE_FLUSH {
+                let _ = self.drain_remote();
+            }
+        }
+        true
+    }
+}
+
+test {
+    fn test_slab_reuse_and_bounds() -> bool {
+        let mut slab = match shard_slab(7, 1, 1) {
+            Option::Some(pool) => pool,
+            Option::None => return false,
+        };
+        if slab.allocate(1, 3) != Option::None || slab.allocate(16385, 1) != Option::None {
+            return false;
+        }
+        let Option::Some(first) = slab.allocate(16383, 64) else {
+            return false;
+        };
+        if !slab.write_byte(first, 0, 11)
+            || !slab.write_byte(first, 16382, 22)
+            || slab.write_byte(first, 16383, 33)
+            || slab.resize_in_place(first, 16385, 1)
+            || !slab.resize_in_place(first, 32, 64)
+            || slab.requested_bytes() != 32
+            || slab.occupied_bytes() != 16384
+            || slab.read_byte(first, 32) != Option::None
+        {
+            return false;
+        }
+        for i in 0..3 {
+            let Option::Some(key) = slab.allocate(16384, 16384) else {
+                return false;
+            };
+            if !slab.write_byte(key, i, 42) {
+                return false;
+            }
+        }
+        if slab.allocate(1, 1) != Option::None
+            || slab.allocate(16384, 1) != Option::None
+            || slab.read_byte(first, 0) != Option::Some(11)
+            || !slab.free(1, first)
+            || slab.free(1, first)
+        {
+            return false;
+        }
+        let Option::Some(next) = slab.allocate(16384, 8) else {
+            return false;
+        };
+        let stats = slab.stats();
+        next.slot == first.slot
+            && next.generation > first.generation
+            && slab.size(first) == Option::None
+            && !slab.free(1, first)
+            && slab.read_byte(next, 0) == Option::Some(0)
+            && slab.read_byte(next, 16382) == Option::Some(0)
+            && stats.slabs == 1
+            && stats.local_frees == 1
+            && stats.live_blocks == 4
+            && slab.requested_bytes() == SLAB_BYTES
+            && slab.occupied_bytes() == SLAB_BYTES
+    }
+
+    fn test_slab_remote_batches() -> bool {
+        let mut slab = match shard_slab(9, 0, 1) {
+            Option::Some(pool) => pool,
+            Option::None => return false,
+        };
+        let mut keys = ChunkSeq::new[SlabKey]();
+        for _ in 0..REMOTE_BATCH {
+            let Option::Some(key) = slab.allocate(1024, 1) else {
+                return false;
+            };
+            keys.push(key);
+        }
+        for i in 0..REMOTE_BATCH {
+            let Option::Some(key) = keys.try_get(i) else {
+                return false;
+            };
+            if slab.stats().queued_remote_frees != i
+                || !slab.free(1, key)
+                || slab.size(key) != Option::None
+                || slab.free(0, key)
+            {
+                return false;
+            }
+        }
+        let stats = slab.stats();
+        if stats.remote_batches != 1
+            || stats.remote_frees != REMOTE_BATCH
+            || stats.queued_remote_frees != 0
+            || stats.live_blocks != 0
+            || slab.occupied_bytes() != 0
+            || slab.drain_remote() != 0
+        {
+            return false;
+        }
+        for _ in 0..REMOTE_BATCH {
+            if slab.allocate(1024, 1) == Option::None {
+                return false;
+            }
+        }
+        slab.allocate(1024, 1) == Option::None && slab.stats().slabs == 1
+    }
+
+    fn test_slab_key_identity_and_pending_drain() -> bool {
+        let mut slab = match shard_slab(42, 2, 1) {
+            Option::Some(pool) => pool,
+            Option::None => return false,
+        };
+        let Option::Some(key) = slab.allocate(16384, 1) else {
+            return false;
+        };
+        let mut foreign = key;
+        foreign.heap = 43;
+        if slab.free(2, foreign) || slab.read_byte(foreign, 0) != Option::None {
+            return false;
+        }
+        foreign.heap = 42;
+        foreign.owner = 3;
+        if slab.resize_in_place(foreign, 0, 8)
+            || slab.free(2, foreign)
+            || !slab.free(3, key)
+            || slab.free(3, key)
+        {
+            return false;
+        }
+        for _ in 0..3 {
+            if slab.allocate(16384, 1) == Option::None {
+                return false;
+            }
+        }
+        if slab.stats().queued_remote_frees != 1 {
+            return false;
+        }
+        let Option::Some(next) = slab.allocate(16384, 1) else {
+            return false;
+        };
+        next.slot == key.slot
+            && next.generation != key.generation
+            && slab.stats().queued_remote_frees == 0
+            && slab.stats().remote_batches == 1
+    }
+}

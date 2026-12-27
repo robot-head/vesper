@@ -124,13 +124,12 @@ const M_SLOTS: i32 = 8;
 const M_CURSOR: i32 = 16;
 const M_MARK: i64 = 24;
 
-const INDEX_BITS: i64 = 21;
-// (1 << INDEX_BITS) - 1
-const INDEX_MASK: i64 = 2097151;
-// 1 << (63 - INDEX_BITS)
-const MAX_SERIAL: i64 = 4398046511104;
-// crate::regions::store::{MAX_ALLOCATIONS, MAX_CHECKPOINTS}
+// Slots are zero based. Reserve a full 43 bits above the slot for the
+// one-based serial, including the last valid value, 2^42.
+const INDEX_BITS: i64 = 20;
 const MAX_ALLOCATIONS: i64 = 1048576;
+const INDEX_MASK: i64 = MAX_ALLOCATIONS - 1;
+const MAX_SERIAL: i64 = 4398046511104;
 const MAX_CHECKPOINTS: i64 = 256;
 
 // Exit status of an executable after a region fault.
@@ -801,7 +800,7 @@ fn rg_sequence_reserve(
     let full = ins_icmp_imm(inout builder, cc_uge(), count, MAX_ALLOCATIONS);
     rg_step(inout builder, metadata, full);
     let serial = rg_ld(inout builder, record, R_SERIAL);
-    let full = ins_icmp_imm(inout builder, cc_uge(), serial, MAX_SERIAL);
+    let full = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
     rg_step(inout builder, metadata, full);
     let alignment = rg_ld(inout builder, desc, SEQ_ALIGNMENT);
     let mask = ins_iadd_imm(inout builder, alignment, -1);
@@ -872,7 +871,7 @@ fn rg_alloc(
     let exceeded = ins_icmp_imm(inout builder, cc_uge(), slot_count, MAX_ALLOCATIONS);
     rg_fault_if(inout builder, in module, in imports, exceeded, F_ALLOCATIONS);
     let serial = rg_ld(inout builder, record, R_SERIAL);
-    let exceeded = ins_icmp_imm(inout builder, cc_uge(), serial, MAX_SERIAL);
+    let exceeded = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
     rg_fault_if(inout builder, in module, in imports, exceeded, F_ALLOCATIONS);
     let cap = rg_ld(inout builder, record, R_CAP);
     let cursor = rg_ld(inout builder, record, R_CURSOR);
@@ -995,7 +994,7 @@ fn rg_rekey(
     let args = vals2(record, handle);
     let entry = rt_call1(inout builder, in module, imports.resolve, in args.as_slice());
     let serial = rg_ld(inout builder, record, R_SERIAL);
-    let exhausted = ins_icmp_imm(inout builder, cc_uge(), serial, MAX_SERIAL);
+    let exhausted = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
     rg_fault_if(inout builder, in module, in imports, exhausted, F_ALLOCATIONS);
     rg_st(inout builder, serial, entry, S_SERIAL);
     let next = ins_iadd_imm(inout builder, serial, 1);
@@ -1099,6 +1098,9 @@ fn rg_checkpoint(
     let mark_count = rg_ld(inout builder, record, R_NMARKS);
     let too_many = ins_icmp_imm(inout builder, cc_uge(), mark_count, MAX_CHECKPOINTS);
     rg_fault_if(inout builder, in module, in imports, too_many, F_CHECKPOINTS);
+    let serial = rg_ld(inout builder, record, R_SERIAL);
+    let exhausted = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
+    rg_fault_if(inout builder, in module, in imports, exhausted, F_ALLOCATIONS);
     let marks = rg_reserve(
         inout builder,
         in module,
@@ -1112,7 +1114,6 @@ fn rg_checkpoint(
     );
     let off = ins_imul_imm(inout builder, mark_count, M_MARK);
     let entry = ins_iadd(inout builder, marks, off);
-    let serial = rg_ld(inout builder, record, R_SERIAL);
     rg_st(inout builder, serial, entry, M_SERIAL);
     let slot_count = rg_ld(inout builder, record, R_NSLOTS);
     rg_st(inout builder, slot_count, entry, M_SLOTS);
@@ -1167,9 +1168,13 @@ fn rg_rewind(
     record: Value,
     serial: Value,
 ) {
-    let args = vals2(record, serial);
-    let pos = rt_call1(inout builder, in module, imports.find_mark, in args.as_slice());
+    let count = rg_ld(inout builder, record, R_NMARKS);
+    rg_fault_if_zero(inout builder, in module, in imports, count, F_STALE);
+    let pos = ins_iadd_imm(inout builder, count, -1);
     let entry = rg_mark_at(inout builder, record, pos);
+    let newest = rg_ld(inout builder, entry, M_SERIAL);
+    let mismatch = ins_icmp(inout builder, cc_ne(), newest, serial);
+    rg_fault_if(inout builder, in module, in imports, mismatch, F_STALE);
     let slots = rg_ld(inout builder, entry, M_SLOTS);
     let cursor = rg_ld(inout builder, entry, M_CURSOR);
     rg_check_discard(inout builder, in module, in imports, record, slots);

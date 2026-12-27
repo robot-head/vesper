@@ -8,6 +8,7 @@
 use @vesper/check-data::names::{
     GENERATOR_FRAME_PREFIX,
     GENERATOR_OWNED_METHOD_FRAME_PREFIX,
+    LAZY_FORCING_VARIANT,
     OUT_STORAGE,
     function_region_lookup,
 };
@@ -15,6 +16,21 @@ use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/library-ir::drops::Table;
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
+use @vesper/place-ir::box_slots::{
+    BOX_IN_CALLER,
+    BOX_NEW,
+    BoxDestination,
+    CALL_SLOT_WORDS,
+    JOIN_COUNT,
+    JOIN_GROUP_WORDS,
+    JOIN_HEAD_WORDS,
+    JOIN_INDEX,
+    JOIN_SOURCE_WORDS,
+    REUSE_PREFIX,
+    box_callers,
+    box_credit,
+    call_destination,
+};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
 use self::cfg::{Cfg, cfg_of, dominators, natural_loop, reaches_header, topological};
 use self::cps::{CpsEmit, CpsPoint, cps_emit_new, prepare_cps};
@@ -104,6 +120,7 @@ use self::tables::{
     profile_table,
     stage2_heap_mark,
     stage2_heap_reset,
+    sym_ends_with,
 };
 use self::threads::{fast_limit_global, threads_declare, threads_globals, threads_import};
 use self::wasm_imports::declare_wasm_imports;
@@ -203,7 +220,7 @@ const OP_I64_CLZ: u8 = 121;
 pub const OP_I64_SUB: u8 = 125;
 pub const OP_I64_MUL: u8 = 126;
 const OP_I64_DIV_S: u8 = 127;
-const OP_I64_DIV_U: u8 = 128;
+pub const OP_I64_DIV_U: u8 = 128;
 const OP_I64_REM_S: u8 = 129;
 const OP_I64_REM_U: u8 = 130;
 const OP_I64_XOR: u8 = 133;
@@ -489,28 +506,11 @@ fn bind_read(
     }
 }
 
-const CALL_SLOT_WORDS: u64 = 5;
-const FORWARD_SLOT: u64 = 0;
-const REUSE_SLOT: u64 = 1;
-const CALL_BIND: u64 = 2;
-const CALL_INDEX: u64 = 3;
-const BOX_IN_CALLER: Str = "BoxNewInCaller";
-const BOX_NEW: Str = "BoxNew";
 // The initial word of `note_filled_box`'s first global: above every address.
 const NO_FILLED_BOX: i64 = -1;
-const JOIN_GROUP_WORDS: u64 = 2;
-const JOIN_COUNT: u64 = 2;
-const JOIN_HEAD_WORDS: u64 = 3;
-const JOIN_INDEX: u64 = 2;
-const JOIN_SOURCE_WORDS: u64 = 3;
 const MISSING_BOX_SLOT: u64 = 246;
 const INVALID_TUPLE_BINDING: u64 = 172;
 const UNKNOWN_CONSTRUCTOR_FIELD: u64 = 195;
-const DIGIT_ZERO: u8 = 48;
-const DIGIT_NINE: u8 = 57;
-const DECIMAL_RADIX: u64 = 10;
-const REUSE_PREFIX: Str = "BoxReuse { bind_dest: ";
-const REUSE_INDEX: Str = ", slot_index: ";
 
 copy struct BoxSlot {
     bind: u64,
@@ -1155,48 +1155,6 @@ fn boxed_data(in ctx: Cx, fi: u64, block: u64, at: u64) -> u64 {
     NONE64
 }
 
-// A caller slot is a hidden final i64 parameter of the concrete
-// function. The IR records every transfer in its call-slot trailer.
-// Passing it as an argument also handles recursion and reentrant calls.
-fn box_callers(in ctx: Cx) -> ChunkSeq[u32] {
-    let mut table = ChunkSeq::new[u32]();
-    let mut active = false;
-    for i in 0..ctx.ir.program.pool.len() {
-        let row = ctx.ir.program.pool_row(i);
-        if (row.kind == PoolKind::MakeFip || row.kind == PoolKind::Fip)
-            && ctx.names.spells(row.label, in BOX_IN_CALLER.as_bytes())
-        {
-            active = true;
-            break;
-        }
-    }
-    if !active {
-        return table;
-    }
-    for fi in 0..ctx.ir.program.fn_count() {
-        let f = ctx.ir.program.function(fi);
-        for i in 0..ctx.ir.word(f.ta) {
-            let slot = add(inc(f.ta), i *% CALL_SLOT_WORDS);
-            if ctx.ir.word(inc(slot)) == FORWARD_SLOT {
-                set32(inout table, f.name, 1);
-            }
-        }
-        for bi in f.b0..add(f.b0, f.bc) {
-            let b = ctx.ir.program.block(bi);
-            for at in b.i0..add(b.i0, b.ic) {
-                let i = ctx.ir.program.inst(at);
-                if i.op == Op::Fip {
-                    let label = ctx.ir.program.pool_row(ctx.ir.word(i.a)).label;
-                    if ctx.names.spells(label, in BOX_IN_CALLER.as_bytes()) {
-                        set32(inout table, f.name, 1);
-                    }
-                }
-            }
-        }
-    }
-    table
-}
-
 // A box has a pointer-sized value and, when the module reconstructs
 // aggregates in place, room for their widest flat Wasm representation.
 // Native layout-equivalent types can have different Wasm arities. One
@@ -1389,7 +1347,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         }
     }
     let box_bytes = box_storage(in ctx);
-    let caller_slots = box_callers(in ctx);
+    let caller_slots = box_callers(in ctx.ir.program, in ctx.names);
     L {
         emission: Emission::Direct,
         ctx,
@@ -4488,6 +4446,16 @@ impl L {
             } else {
                 self.ctx.variant_count(shape)
             };
+            // Forcing reverses the spine through its original Box cells.
+            // An older cell may therefore point above the heap mark. The
+            // recursive copier would both miss such a link and traverse
+            // an unbounded chain on each back edge. Keep these roots live.
+            if shape.kind == SH_ENUM && n_variants != 0 {
+                let last = self.ctx.variant(shape, n_variants -% 1);
+                if sym_ends_with(in self.ctx.names, last.name, in LAZY_FORCING_VARIANT.as_bytes()) {
+                    return false;
+                }
+            }
             for variant_index in 0..n_variants {
                 for field_index in 0..self.ctx.field_count(shape, variant_index) {
                     let (fname, field_ty) = self.ctx.variant_field(
@@ -4742,21 +4710,6 @@ impl L {
         }
     }
 
-    // Pool labels are shared with the PlaceIR serializer.
-    fn slot_number(in self, label: u32, inout pos: u64) -> u64 {
-        let start = pos;
-        let mut v = 0u64;
-        while pos < self.ctx.names.size(label) {
-            let digit = self.ctx.names.byte(label, pos);
-            if digit < DIGIT_ZERO || digit > DIGIT_NINE {
-                break;
-            }
-            v = add(v *% DECIMAL_RADIX, widen_u64(digit -% DIGIT_ZERO));
-            pos = inc(pos);
-        }
-        if start == pos { NONE64 } else { v }
-    }
-
     fn caller_pointer(in self) -> u32 eff [Fail[WErr]] {
         if get32(in self.caller_slots, self.cur_fn.inst.base) == 0 {
             Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
@@ -4769,32 +4722,21 @@ impl L {
             return;
         }
         let f = self.ctx.ir.program.function(self.cur_fn.inst.fn_index);
-        for i in 0..self.ctx.ir.word(f.ta) {
-            let at = add(inc(f.ta), i *% CALL_SLOT_WORDS);
-            if self.ctx.ir.word(at) != dest {
-                continue;
-            }
-            let kind = self.ctx.ir.word(inc(at));
-            let slot = if kind == FORWARD_SLOT {
-                self.caller_pointer()
-            } else if kind == REUSE_SLOT {
-                self.box_slot(
-                    self.ctx.ir.word(add(at, CALL_BIND)),
-                    self.ctx.ir.word(add(at, CALL_INDEX)),
-                )
-            } else {
-                NONE32
-            };
-            if slot == NONE32 {
-                Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
-            }
-            self.cur_fn.code.get(slot);
-            return;
+        let slot = match call_destination(in self.ctx.ir.program, f, dest) {
+            BoxDestination::ForwardCell => self.caller_pointer(),
+            BoxDestination::ReuseCellAt(credit) => self.box_slot(credit.bind, credit.index),
+            BoxDestination::FreshCell => {
+                // verify_reuse rejects annotated calls without a slot.
+                self.cur_fn.code.u64_const(self.box_bytes);
+                self.cur_fn.code.call(self.alloc);
+                return;
+            },
+            BoxDestination::InvalidCell => NONE32,
+        };
+        if slot == NONE32 {
+            Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
         }
-        // Ordinary callers supply fresh storage. An annotated caller
-        // without a proven slot has already failed verify_reuse.
-        self.cur_fn.code.u64_const(self.box_bytes);
-        self.cur_fn.code.call(self.alloc);
+        self.cur_fn.code.get(slot);
     }
 
     fn reuse_pointer(in self, operands: u64) -> u32 eff [Fail[WErr]] {
@@ -4805,14 +4747,10 @@ impl L {
         if self.is_op(label, in BOX_NEW) {
             return NONE32;
         }
-        if !self.has_prefix(label, in REUSE_PREFIX) {
-            Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
-        }
-        let mut pos = REUSE_PREFIX.len();
-        let bind = self.slot_number(label, inout pos);
-        pos = add(pos, REUSE_INDEX.len());
-        let index = self.slot_number(label, inout pos);
-        let ptr = self.box_slot(bind, index);
+        let ptr = match box_credit(in self.ctx.names, label) {
+            Option::Some(key) => self.box_slot(key.bind, key.index),
+            Option::None => NONE32,
+        };
         if ptr == NONE32 {
             Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
         }
@@ -5613,6 +5551,8 @@ impl L {
             self.cur_fn.code.op(OP_END);
         } else if op == Op::Seq {
             self.seq(at, ty, dest_val, block_index);
+        } else if op == Op::Tiled {
+            self.tiled(operands, dest_val);
         } else if op == Op::Fip {
             // A proven reuse consumes the original pattern's storage.
             if self.ctx.ir.word(inc(operands)) != 1 {
@@ -8584,7 +8524,7 @@ impl L {
         argument_at(args_at, arg_index)
     }
 
-    fn seq_val(in self, args_at: u64, arg_index: u64) -> u32 eff [Fail[WErr]] {
+    pub fn seq_val(in self, args_at: u64, arg_index: u64) -> u32 eff [Fail[WErr]] {
         self.value(self.ctx.ir.word(inc(self.seq_arg(args_at, arg_index))))
     }
 

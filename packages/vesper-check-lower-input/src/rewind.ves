@@ -27,8 +27,8 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, w};
-use @vesper/check-data::world::region_source_name;
-use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
+use @vesper/check-data::world::{REGION_STORAGE_ARITY, region_source_name};
+use @vesper/check-regions-seqs::regions::{box_label, seq_region_label, watermark_label};
 use @vesper/place-ir-lower::ast::{Ast, Ex, PT_MUTABLE, RegionSpan, call_arg_mode_pass};
 use @vesper/place-ir-lower::lower::{
     L,
@@ -64,6 +64,10 @@ const LOCAL_MARK: Str = "rewind requires a checkpoint acquired and consumed dire
 const RETAINED: Str = "a write may retain a post-checkpoint region handle";
 const DISCARDED: Str = "rewind discards this storage";
 const REWIND_CODE: Str = "E0796";
+const ORDER_CODE: Str = "E0315";
+const ORDER_MESSAGE: Str = "cannot rewind past a newer live checkpoint of this region";
+const ORDER_RELATED: Str = "newer checkpoint acquired here";
+const ORDER_HELP: Str = "commit or rewind the newer checkpoint first";
 const REWIND_MESSAGE_HEAD: Str = "region box '";
 const REWIND_MESSAGE_TAIL: Str = "' is used after a rewind discarded its allocation";
 const REWIND_RELATED: Str = "rewound past the allocation here";
@@ -294,6 +298,11 @@ fn helper_conflict(
                 return true;
             }
             if target.kind == X_NAME && !shadowed_region(in low, in scopes, site, label, brand) {
+                // TiledSeq::with_region is a free constructor, so there is
+                // no receiver from which to discover the capability.
+                if !owner && sequence_label(in low, expression_type(in low, site)) == brand {
+                    return true;
+                }
                 let next = low.ast.fn_index(n32(target.a));
                 if next >= low.ast.fns.len() {
                     continue;
@@ -355,10 +364,14 @@ const SEQUENCE_CONFLICT: Str = "a sequence and a checkpoint cannot be live in th
 const SEQUENCE_HELP: Str = "use a nested region for temporary storage or end the sequence scope first";
 
 fn sequence_label(in low: L, ty: u32) -> u32 {
-    if ty == NONE32 || low.ctx.types.name(ty) != low.ctx.world.k.region_seq {
+    if ty == NONE32 {
         return 0;
     }
-    box_label(in low.ctx.types, low.ctx.world.k, ty)
+    if low.ctx.types.name(ty) == low.ctx.world.k.region_seq {
+        box_label(in low.ctx.types, low.ctx.world.k, ty)
+    } else {
+        seq_region_label(in low.ctx.types, low.ctx.world.k, ty)
+    }
 }
 
 fn sequence_conflict(inout rows: Diags, site: Ex) {
@@ -605,10 +618,20 @@ fn check_parameter_intervals(in low: L, in scopes: Slice[RegionScope], inout row
         for j in 0..f.param_count {
             let p = low.ast.param(add(f.param_start, j));
             let node = low.ctx.types.node(p.ty);
-            if node.kind != TyKind::Named || node.name != low.ctx.world.k.region_seq {
+            if node.kind != TyKind::Named
+                || node.n != REGION_STORAGE_ARITY
+                || (node.name != low.ctx.world.k.region_seq
+                    && node.name != low.ctx.world.k.tiled_seq)
+            {
                 continue;
             }
             let mut cap = sequence_label(in low, p.ty);
+            let row = if node.name == low.ctx.world.k.tiled_seq {
+                1
+            } else {
+                0
+            };
+            let source = region_source_name(in low.ctx.types, low.ctx.types.arg(p.ty, row));
             let mut label = NONE32;
             let effects = low.ctx.types.row(f.effects);
             for index in 0..w(effects.n) {
@@ -621,17 +644,23 @@ fn check_parameter_intervals(in low: L, in scopes: Slice[RegionScope], inout row
                     continue;
                 }
                 let normalized = sym +% 1;
-                let source = region_source_name(in low.ctx.types, low.ctx.types.arg(p.ty, 0));
                 if cap == normalized || source == effect.label {
                     cap = normalized;
                     label = effect.label;
                     break;
                 }
             }
-            if cap == 0 {
-                continue;
-            }
-            if !check_storage_expression(in low, in scopes, f.body, label, cap, true, inout rows) {
+            if cap != 0
+                && !check_storage_expression(
+                    in low,
+                    in scopes,
+                    f.body,
+                    label,
+                    cap,
+                    true,
+                    inout rows,
+                )
+            {
                 return false;
             }
         }
@@ -640,7 +669,7 @@ fn check_parameter_intervals(in low: L, in scopes: Slice[RegionScope], inout row
 }
 
 fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
-    // A function can receive a RegionSeq parameter even if this unit never
+    // A function can receive a branded sequence even if this unit never
     // constructs one. Check its body independently of constructor spelling.
     // Index lexical scopes while scanning for constructors. Preserve
     // expression order for equal spans and the first matching origin.
@@ -964,6 +993,22 @@ fn bind(
     after: u64,
     inout names: ChunkSeq[u32],
 ) {
+    // Moving a watermark preserves its place in the stack and the
+    // identities of allocations made since it was taken.
+    let pat = low.ast.pt(pattern);
+    if pat.kind == Pat::Bind && value.kind == X_NAME {
+        for i in 0..flow.marks.len() {
+            if let Option::Some(mark) = flow.marks.try_get(i) {
+                if mark.live && mark.name == n32(value.a) {
+                    let mut moved = mark;
+                    moved.name = n32(pat.a);
+                    shadow(inout flow, moved.name);
+                    let _ = flow.marks.try_set(i, moved);
+                    return;
+                }
+            }
+        }
+    }
     let mut pending = ChunkSeq::new[Allocated]();
     bindings(in low, in flow, pattern, value, inout pending, inout names);
     names.clear();
@@ -972,7 +1017,7 @@ fn bind(
         shadow(inout flow, u32_at(in names, i));
     }
     flow.boxes.extend(in pending.as_slice());
-    if low.ast.pt(pattern).kind == Pat::Bind && value.kind == X_CALL {
+    if pat.kind == Pat::Bind && value.kind == X_CALL {
         let callee = low.ast.ex(value.a);
         if callee.kind == X_FIELD
             && low.ctx.names.spells(n32(callee.b), in REGION_CHECKPOINT.as_bytes())
@@ -1190,6 +1235,24 @@ fn block_rewinds(in low: L, block: Ex, rewind: u32) -> bool {
     false
 }
 
+// A commit removes one protection. A rewind would invalidate every
+// newer token, even when two checkpoints save the same byte cursor.
+fn check_order(in low: L, in flow: BlockFlow, block: Ex, mark: Mark, at: Ex, inout rows: Diags) {
+    for i in 0..flow.marks.len() {
+        let Option::Some(other) = flow.marks.try_get(i) else {
+            continue;
+        };
+        if other.live && other.region == mark.region && other.after > mark.after {
+            let site = low.ast.ex(statement_value(in low.ast, block, other.after -% 1));
+            let code = rows.open(ORDER_CODE);
+            let msg = rows.text.len();
+            rows.text.extend(in ORDER_MESSAGE.as_bytes());
+            related(inout rows, code, msg, at, site, ORDER_RELATED, ORDER_HELP);
+            return;
+        }
+    }
+}
+
 fn check_writes(in low: L, block: Ex, mark: Mark, stop: u64, at: Ex, inout rows: Diags) -> bool {
     for i in mark.after..stop {
         let id = statement_value(in low.ast, block, i);
@@ -1341,6 +1404,7 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
                 mark_argument(in low, value, commit_name)
             };
             if let Option::Some(mark) = close_mark(inout flow, value, name, discard) {
+                check_order(in low, in flow, block, mark, value, inout rows);
                 if !check_writes(in low, block, mark, j, value, inout rows) {
                     return Option::None;
                 }
@@ -1354,7 +1418,7 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
         return_vector[u32](inout low.ctx.types.work.ids, sink scratch);
     }
     // Every actual rewind must have been certified by its own enclosing
-    // block. A moved mark or a rewind hidden in another expression fails.
+    // block. A rewind hidden in another expression fails.
     for i in 0..low.ast.exs.len() {
         let e = low.ast.ex(i);
         if e.kind != X_CALL || e.n != 1 || proven.try_get(i).unwrap_or(false) {

@@ -67,7 +67,8 @@ use @vesper/codegen-seq::{
     SEQ_TRY_SET_DROP,
     SHAPE_TEXT,
 };
-use @vesper/place-ir::{FnRow, InstRow, Program};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
+use @vesper/place-ir::box_slots::{BOX_IN_CALLER, BoxCredit, box_credit};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, RANGE_BODY_WORDS, Tag, Term};
 use @vesper/place-ir::tiled::{TILED_RT_NAMES, tiled_runtime_name};
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
@@ -137,6 +138,7 @@ use super::box_drops::{
     releases_whole,
 };
 use super::fields::NODE_STR;
+use super::fip::{BoxPlan, CALLER, FRESH};
 use super::foreign::ForeignFacts;
 use super::handlers::{
     BIND_NAME,
@@ -849,6 +851,10 @@ const RUNTIME_BOX: u64 = 8;
 // The body is a tail-modulo-cons loop (§4.4, #8208): the emitter's
 // `RUNTIME_TMC`.
 const RUNTIME_TMC: u64 = 32;
+const RUNTIME_CALLER: u64 = 64;
+// An existing Box pointer supplied to a constructor or direct call.
+const BOX_DESTINATION: u64 = 281474976710656;
+const INST_BOX_JOIN: u64 = 177;
 // Whether the planner marks tail-modulo-cons steps. Off until a native
 // probe builds a million-deep list in constant stack.
 const TMC_ENABLED: bool = true;
@@ -1459,6 +1465,7 @@ pub const PNODE_PAYLOAD: u64 = 12;
 pub const PNODE_RANGE: u64 = 13;
 // A 128-bit integer literal the value is compared with: its low and high words.
 pub const PNODE_WIDE: u64 = 14;
+const PNODE_REUSE_BOX: u64 = 15;
 // The values compare as signed ones.
 pub const RANGE_SIGNED: u64 = 1;
 // The last value is outside the range.
@@ -1913,6 +1920,7 @@ fn at(in s: ChunkSeq[u64], i: u64) -> u64 {
 
 // One function's header, as the body plan reads it.
 pub struct Header {
+    boxes: BoxPlan,
     // parameter names, in order
     params: ChunkSeq[u64],
     result: u32,
@@ -2653,22 +2661,31 @@ impl Gen {
     // inner type's size, then `store` of the value in it. Words, in
     // `extra`: the block's size, then how the value is stored (as
     // `body_write`'s `store`: STORE_AGGREGATE plus its size for a struct or
-    // enum kept in memory, else its integer kind). A value coerced to a
-    // trait object, `Box::new_in_caller` and a reused block are left to the
-    // walk.
+    // enum kept in memory, else its integer kind). A caller destination
+    // or a recycled pattern slot supplies the address before the store.
     fn body_box_new(
         inout self,
         in h: Header,
         i: InstRow,
+        inout destination: u64,
         inout kind: u64,
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
         let pool = self.program.pool_row(self.program.op(i.a));
-        if !self.ctx.names.spells(pool.label, in BOX_NEW_LABEL.as_bytes())
-            || self.program.op(inc(i.a)) != 1
-        {
+        if self.program.op(inc(i.a)) != 1 {
             return false;
+        }
+        if self.ctx.names.spells(pool.label, in BOX_IN_CALLER.as_bytes()) {
+            destination = CALLER;
+        } else if !self.ctx.names.spells(pool.label, in BOX_NEW_LABEL.as_bytes()) {
+            destination = match box_credit(in self.ctx.names, pool.label) {
+                Option::Some(key) => h.boxes.slot(key),
+                Option::None => NONE64,
+            };
+            if destination == NONE64 {
+                return false;
+            }
         }
         let base = add(i.a, CALL_ARGS);
         if self.program.op(base) != PASS_SINK || !self.body_operand(in h, inc(base), inout ops) {
@@ -2685,7 +2702,9 @@ impl Gen {
         // vtable's drop helper (`dyn_drop_helper`), which frees what
         // `body_fields_tree` names; any other is refused.
         let dynamic = inner != vty;
-        if dynamic && (!self.body_is_object(inner) || self.body_is_object(vty)) {
+        if dynamic
+            && (destination != NONE64 || !self.body_is_object(inner) || self.body_is_object(vty))
+        {
             return false;
         }
         let stored = if dynamic { vty } else { inner };
@@ -4871,6 +4890,7 @@ impl Gen {
 
     fn body_header(inout self, f: FnRow) -> Header {
         let mut h = Header {
+            boxes: BoxPlan::empty(),
             params: ChunkSeq::new[u64](),
             result: NONE32,
             index: ChunkSeq::new[u64](),
@@ -6376,7 +6396,6 @@ impl Gen {
         }
         // All subpatterns inherit the ownership of the original scrutinee.
         // A separate loan in this function has no effect on this binding.
-        // FIP reuse tables are rejected by the trailer check.
         // A `Shared` match reads through the handle and never consumes it.
         let mut node = if shared {
             PNODE_BORROWED_BOX
@@ -6399,7 +6418,19 @@ impl Gen {
         if place && binding != NONE64 && node != PNODE_BORROWED_BOX {
             return NONE64;
         }
-        o.push(node);
+        if binding != NONE64 && node == PNODE_BOX {
+            let slot = h.boxes.slot(self.box_binding);
+            self.box_binding.index = inc(self.box_binding.index);
+            if slot != NONE64 {
+                node = PNODE_REUSE_BOX;
+                o.push(node);
+                o.push(slot);
+            } else {
+                o.push(node);
+            }
+        } else {
+            o.push(node);
+        }
         o.push(copy);
         if place && binding != NONE64 && lane != LANE_PRODUCT {
             o.push(lane | LANE_PLACE);
@@ -6407,7 +6438,7 @@ impl Gen {
             o.push(lane);
         }
         let outer = self.consumed_box;
-        self.consumed_box = binding != NONE64 && node == PNODE_BOX;
+        self.consumed_box = binding != NONE64 && (node == PNODE_BOX || node == PNODE_REUSE_BOX);
         let after = self.body_pattern(in h, sub, inner, binding, false, false, place, inout o);
         self.consumed_box = outer;
         after
@@ -8081,6 +8112,7 @@ impl Gen {
                 return true;
             }
         }
+        let mut destination = NONE64;
         let dest = self.body_value(in h, widen_u64(i.dest));
         if dest == NONE64 {
             self.why = why_of(WHY_INST_DEST, widen_u64(i.op));
@@ -8681,6 +8713,7 @@ impl Gen {
                     && self.body_takes(in h, self.program.function(self.fi), binding, vt);
                 let owning_tuple = pat == Pat::Tuple
                     && self.body_owns_tuple(self.program.function(self.fi), binding, vt);
+                self.box_binding = BoxCredit { bind: widen_u64(i.dest), index: 0 };
                 if self.body_pattern(
                     in h,
                     inc(i.a),
@@ -8727,7 +8760,7 @@ impl Gen {
             }
         } else if i.op == Op::Fip {
             kind = INST_BOX_NEW;
-            if !self.body_box_new(in h, i, inout kind, inout ops, inout extra) {
+            if !self.body_box_new(in h, i, inout destination, inout kind, inout ops, inout extra) {
                 return false;
             }
         } else if i.op == Op::Project {
@@ -9382,6 +9415,25 @@ impl Gen {
         // inlined from a callee has the callee's result type, and the walk
         // goes on in the failure exit's dead block alone.
         let mut kind_word = kind | self.tmc_flag;
+        if i.op == Op::Call && u32_at(in self.box_destinations, self.program.op(i.a)) != 0 {
+            if (kind != INST_CALL && kind != INST_INOUT_CALL) || indirect {
+                return false;
+            }
+            destination = h.boxes.destination(
+                in self.program,
+                self.program.function(self.fi),
+                widen_u64(i.dest),
+            );
+            if destination == NONE64 {
+                return false;
+            }
+        }
+        if destination != NONE64 {
+            if destination == CALLER && u32_at(in self.box_destinations, widen_u64(fname)) == 0 {
+                return false;
+            }
+            kind_word = kind_word | BOX_DESTINATION;
+        }
         if i.op == Op::Call && self.body_never(i.ty) {
             kind_word = kind_word | NEVER_CALL;
         }
@@ -9465,6 +9517,16 @@ impl Gen {
         append_operands(in ops, inout o);
         if kind == INST_PLANNED {
             append_planned(in self.plan, planned, inout o);
+        } else if destination != NONE64 {
+            o.push(destination);
+            if destination == FRESH {
+                let box_ty = default_type(inout self.ctx.types, i.ty);
+                if !self.is_box(box_ty) {
+                    return false;
+                }
+                let inner = self.ctx.types.arg(box_ty, 0);
+                o.push(self.body_product_size(inner));
+            }
         }
         for k in 0..extra.len() {
             o.push(u64_at(in extra, k));
@@ -12620,6 +12682,43 @@ impl Gen {
         }
     }
 
+    // lower_let_else packs the success binders into a tuple, jumps to
+    // a join and unpacks them there. Both the bind and the tuple have
+    // the span of the `let` keyword. Preserve the loan across this
+    // synthetic jump. A tuple written by the user has its own span.
+    fn borrowed_let_else(in self, f: FnRow, row: BlockRow, bind: InstRow) -> u64 {
+        if row.term != Term::Jump
+            || row.tn != JUMP_WORDS_ONE_VALUE
+            || self.program.op(add(row.ta, JUMP_COUNT_AT)) != 1
+            || bind.s0 >= bind.s1
+        {
+            return NONE64;
+        }
+        let packed = self.program.inst(add(row.i0, row.ic) -% 1);
+        if packed.op != Op::Tuple
+            || packed.s0 != bind.s0
+            || packed.s1 != bind.s1
+            || widen_u64(packed.dest) != self.program.op(add(row.ta, JUMP_VALUE_AT))
+        {
+            return NONE64;
+        }
+        let join = self.program.block(add(f.b0, self.program.op(row.ta)));
+        let params = self.body_params_at(join.ha);
+        if join.ic == 0 || self.program.op(params) != 1 {
+            return NONE64;
+        }
+        let value = self.program.op(inc(params));
+        let unpack = self.program.inst(join.i0);
+        if unpack.op == Op::Bind
+            && self.program.op(unpack.a) == value
+            && self.program.op(inc(unpack.a)) == Pat::Tuple
+            && unpack.s0 == bind.s0
+        {
+            return value;
+        }
+        NONE64
+    }
+
     // Every value `body_borrowed_scrutinee` answers yes for.
     fn body_borrowed_scrutinees(inout self, in h: Header, f: FnRow) -> Option[ChunkSeq[u64]] {
         let mut names = self.take_words();
@@ -12658,6 +12757,10 @@ impl Gen {
                             marked.push(dest);
                         }
                     } else if i.op == Op::Bind && word_in(in marked, self.program.op(i.a)) {
+                        let joined = self.borrowed_let_else(f, row, i);
+                        if joined != NONE64 && !word_in(in marked, joined) {
+                            marked.push(joined);
+                        }
                         bound.clear();
                         if !self.body_pattern_locals(in h, inc(i.a), 0, inout bound) {
                             // No matching local. Do not infer ownership.
@@ -14715,8 +14818,7 @@ impl Gen {
         f.tn == 0 || self.program.trailer_plain(f) || only_optional_releases(in self.program, f)
     }
 
-    // FIP slot recycling stays outside the scalar plan. Whole-box drops
-    // are type checked and scheduled when the blocks are planned.
+    // Whole-box drops are type checked when the blocks are planned.
     fn body_trailer_supported(in self, f: FnRow) -> bool {
         self.body_no_trailer(f) || has_box_schedule(in self.program, self.fi)
     }
@@ -15174,6 +15276,14 @@ impl Gen {
                     replayed,
                     append_releases(in schedule, bi, Point::Term, 0, inout block_words),
                 );
+            }
+            for transfer in h.boxes.transfers {
+                if transfer.predecessor == bi {
+                    append_inst_header(INST_BOX_JOIN, transfer.to, 0, NONE64, inout block_words);
+                    block_words.push(1);
+                    block_words.push(transfer.from);
+                    replayed = inc(replayed);
+                }
             }
             if replayed != 0 {
                 let counted = at(in block_words, count_at);
@@ -15643,7 +15753,13 @@ impl Gen {
         self.scope_fn = fi;
         self.scope_base = 0;
         self.closure_scopes = ChunkSeq::new[u64]();
-        let h = self.body_header(f);
+        let mut h = self.body_header(f);
+        if self.ctx.world.boxes_active()
+            && !h.boxes.prepare(in self.program, in self.ctx.names, f)
+        {
+            self.why = why_of(WHY_TRAILER, 0);
+            return;
+        }
         self.denorm = h.denorm;
         self.exit_owner = f.name;
         self.exit_result = h.result;
@@ -15864,14 +15980,20 @@ impl Gen {
         }
         let mut o = self.take_words();
         o.push(f.bc);
-        // A `fail_only` function takes its failure record after its
-        // parameters (#2425): the request binds it to one more variable.
+        // Caller destinations precede the optional failure record in the
+        // native ABI. Each hidden argument gets its own variable.
         let nfail = h.fails.len();
+        let caller = u32_at(in self.box_destinations, widen_u64(f.name)) != 0;
+        let parameters = if caller {
+            inc(h.params.len())
+        } else {
+            h.params.len()
+        };
         o.push(
             if nfail == 0 {
-                h.params.len()
+                parameters
             } else {
-                inc(h.params.len())
+                inc(parameters)
             }
         );
         o.push(builtin_calls.len());
@@ -15897,7 +16019,12 @@ impl Gen {
             } else {
                 0
             }
-            | if !self.tmc.is_empty() { RUNTIME_TMC } else { 0 }
+            | if !self.tmc.is_empty() {
+                RUNTIME_TMC
+            } else {
+                0
+            }
+            | if caller { RUNTIME_CALLER } else { 0 }
         );
         // The values built in a field of a later constructor (#2924).
         if !self.body_field_homes(f, in h, inout o) {
