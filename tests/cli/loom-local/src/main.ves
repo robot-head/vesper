@@ -3,12 +3,16 @@
 // journal the ones before it wrote. It then serves the registry and publishes
 // and yanks through it. On Linux the compiler runs under `vesper-confine`,
 // built here too and tried on what it must refuse. A second server takes GitHub
-// Actions tokens signed with the test key in tests/fixtures/github-oidc.
+// Actions tokens signed with the test key in tests/fixtures/github-oidc. With
+// `VESPER_RUNSC` naming gVisor's `runsc`, `vesper-gvisor` is built and tried
+// too: what it must refuse, a publication under it and a client inside it,
+// which cannot reach the server.
 use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{
     IoError,
     create_dir,
     create_dir_all_path,
+    is_file_path,
     read_path,
     remove_dir_all,
     write_path,
@@ -49,6 +53,13 @@ const WARP_KEYS: Str = "VESPER_WARP_KEYS_DIR";
 // from.
 const TOOL_COMPILER: Str = "VESPER_COMPILER";
 const TOOL_CONFINE: Str = "VESPER_CONFINE";
+// gVisor's `runsc`; the cases that need it are not run without it.
+const RUNSC: Str = "VESPER_RUNSC";
+const GVISOR_PACKAGE: Str = "/packages/vesper-tool-gvisor";
+const ENVIRONMENT_FLAG: Str = "--env";
+const NOT_THERE: Str = "No such file";
+const READ_ONLY: Str = "Read-only file system";
+const NO_SANDBOX: Str = "loom local: gVisor cases not run; set VESPER_RUNSC to run them\n";
 const UNCONFINED_FLAG: Str = "--unconfined";
 const CONFINE_PACKAGE: Str = "/packages/vesper-tool-confine";
 const READ_FLAG: Str = "--read";
@@ -488,12 +499,43 @@ fn signs_in(in tool: Slice[u8], in account: Str, inout token: ChunkSeq[u8])
     let _ = token.pop();
 }
 
-// Publishes and yanks through the server at `url`, which is running.
+// A client inside `gvisor`, which may read `work`, with the publisher's token:
+// it finds no server at `url`, which is running outside.
+fn unreachable(
+    in gvisor: Slice[u8],
+    in tool: Slice[u8],
+    in token: Slice[u8],
+    in url: Slice[u8],
+    in package: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut c = confining(in gvisor, in work);
+    option(inout c, in ENVIRONMENT_FLAG, in ID_TOKEN.as_bytes());
+    env_bytes(inout c, in ID_TOKEN, in token);
+    option(inout c, in END_FLAG, in tool);
+    arg_bytes(inout c, in UPLOAD.as_bytes());
+    arg_bytes(inout c, in url);
+    arg_bytes(inout c, in package);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in NOT_ANSWERED),
+        in "gVisor: no network",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Publishes and yanks through the server at `url`, which is running. With
+// `gvisor`, first tries to reach it from inside the sandbox.
 fn served_cases(
     in tool: Slice[u8],
     in registry: Slice[u8],
     in url: Slice[u8],
     in package: Slice[u8],
+    in gvisor: Slice[u8],
+    in work: Slice[u8],
     inout all: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut said = ChunkSeq::new[u8]();
@@ -517,6 +559,18 @@ fn served_cases(
         in said.as_slice(),
         inout all,
     );
+    // The server has just answered outside the sandbox.
+    if !gvisor.is_empty() {
+        unreachable(
+            in gvisor,
+            in tool,
+            in publisher.as_slice(),
+            in url,
+            in package,
+            in work,
+            inout all,
+        );
+    }
 
     let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
     arg_bytes(inout c, in package);
@@ -702,6 +756,7 @@ fn serving(
     in registry: Slice[u8],
     in work: Slice[u8],
     in keys: Slice[u8],
+    in gvisor: Slice[u8],
     inout all: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut said = ChunkSeq::new[u8]();
@@ -767,6 +822,8 @@ fn serving(
                         in registry,
                         in url.as_slice(),
                         in package.as_slice(),
+                        in gvisor,
+                        in work,
                         inout all,
                     );
                 }
@@ -784,12 +841,163 @@ fn serving(
     }
 }
 
+// Tries `gvisor` on what it must allow and refuse, then publishes `package`
+// into a new registry with the compiler under it.
+fn sandboxed(
+    in gvisor: Slice[u8],
+    in tool: Slice[u8],
+    in compiler: Slice[u8],
+    in package: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let open = under(in work, in "/open-to-gvisor");
+    create_dir_all_path(in open.as_slice());
+    let note = under(in open.as_slice(), in "/note");
+    write_path(in note.as_slice(), in "readable".as_bytes());
+    let secret = under(in work, in "/kept-from-gvisor");
+    write_path(in secret.as_slice(), in SECRET.as_bytes());
+    let made = under(in open.as_slice(), in "/made");
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in note.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in "readable"),
+        in "gVisor: a file it may read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in secret.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in NOT_THERE),
+        in "gVisor: a file it was not given",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in made.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in READ_ONLY),
+        in "gVisor: writing where it may only read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in WRITE_FLAG, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in made.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && is_file_path(in made.as_slice()),
+        in "gVisor: writing where it may",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in "/usr/bin/env".as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && !holds(in said.as_slice(), in SECRET),
+        in "gVisor: no environment",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in END_FLAG, in note.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        status.exited && status.code == NOT_RUN,
+        in "gVisor: a program that cannot be run",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // A grant to write holds where the same place is also given to read.
+    let shared = under(in open.as_slice(), in "/shared");
+    let mut c = confining(in gvisor, in open.as_slice());
+    option(inout c, in WRITE_FLAG, in open.as_slice());
+    option(inout c, in READ_FLAG, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    arg_bytes(inout c, in shared.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && is_file_path(in shared.as_slice()),
+        in "gVisor: writing where it may also read",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let around = under(in open.as_slice(), in "/../open-to-gvisor/./note");
+    let mut c = confining(in gvisor, in around.as_slice());
+    option(inout c, in END_FLAG, in "/bin/cat".as_bytes());
+    arg_bytes(inout c, in around.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in "readable"),
+        in "gVisor: a path with . and .. in it",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // The sandbox's own directory, made under the temporary one it is given.
+    let mut c = confining(in gvisor, in open.as_slice());
+    env_bytes(inout c, in TEMPORARY, in open.as_slice());
+    option(inout c, in END_FLAG, in "/usr/bin/find".as_bytes());
+    arg_bytes(inout c, in open.as_slice());
+    arg_bytes(inout c, in "-name".as_bytes());
+    arg_bytes(inout c, in "vesper-gvisor-*".as_bytes());
+    arg_bytes(inout c, in "-perm".as_bytes());
+    arg_bytes(inout c, in "700".as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in "/vesper-gvisor-"),
+        in "gVisor: its own directory is private",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let registry = under(in work, in "/sandboxed");
+    let made_registry = run(
+        in tool,
+        in compiler,
+        in gvisor,
+        in INIT.as_bytes(),
+        in registry.as_slice(),
+        in "".as_bytes(),
+        inout said,
+    );
+    expect(made_registry, in "gVisor: init", in said.as_slice(), inout all);
+    let published = run(
+        in tool,
+        in compiler,
+        in gvisor,
+        in PUBLISH.as_bytes(),
+        in registry.as_slice(),
+        in package,
+        inout said,
+    );
+    expect(published, in "gVisor: a publication", in said.as_slice(), inout all);
+}
+
 fn cases(
     in compiler: Slice[u8],
     in repository: Slice[u8],
     in libraries: Libraries,
     in work: Slice[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut all = true;
     let mut said = ChunkSeq::new[u8]();
     let tool = under(in work, in "/loom-local");
@@ -818,6 +1026,26 @@ fn cases(
             inout said,
         );
         expect(built, in "the confining program builds", in said.as_slice(), inout all);
+        if !built {
+            return false;
+        }
+    }
+    // `vesper-gvisor` is tried where there is a `runsc` to run it.
+    let mut gvisor = ChunkSeq::new[u8]();
+    let runsc = setting(in RUNSC);
+    if runsc.is_empty() {
+        write_stderr(in NO_SANDBOX.as_bytes());
+    } else {
+        gvisor = under(in work, in "/vesper-gvisor");
+        let built = builds(
+            in compiler,
+            in repository,
+            in GVISOR_PACKAGE,
+            in libraries,
+            in gvisor.as_slice(),
+            inout said,
+        );
+        expect(built, in "the gVisor program builds", in said.as_slice(), inout all);
         if !built {
             return false;
         }
@@ -919,6 +1147,7 @@ fn cases(
         in registry.as_slice(),
         in work,
         in "".as_bytes(),
+        in gvisor.as_slice(),
         inout all,
     );
     let keys = under(in work, in KEYS_FILE);
@@ -930,8 +1159,19 @@ fn cases(
         in registry.as_slice(),
         in work,
         in keys.as_slice(),
+        in "".as_bytes(),
         inout all,
     );
+    if !gvisor.is_empty() {
+        sandboxed(
+            in gvisor.as_slice(),
+            in tool.as_slice(),
+            in compiler,
+            in first.as_slice(),
+            in work,
+            inout all,
+        );
+    }
     if !confine.is_empty() {
         confinement(
             in confine.as_slice(),
