@@ -29,7 +29,7 @@ Set these variables to absolute paths before running `aspect ci flip-gate -- sh7
 | `VESPER_EXE_BUILDER` | `target/sh7/vesper-exe-builder.wasm` |
 | `VESPER_PORT_COMPILER` | Independent reference compiler |
 | `VESPER_PUBLISHED_STAGE2` | Published native Stage 2 CLI for three-way package JIT comparisons |
-| `VESPER_LEAN` | Lean 4.35.0 |
+| `VESPER_LEAN` | Lean 4.37.1 |
 | `WASMTIME_BIN` | Pinned Wasmtime executable |
 
 The native CLI comparison publishes the executable under `target/flip-gate` only after the comparisons pass. On Linux, keep symbols in both the compiler and its generated Fibonacci executable for the artifact audit before timing.
