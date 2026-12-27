@@ -969,9 +969,9 @@ const BUILD_ENTRY: Str = "main";
 // The targets whose package builds do not run through this check: a bare-metal
 // image and eBPF are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
-// What the check before a package's build found.
+// What the check before a package's build or run found.
 pub enum BuildCheck {
-    // The build goes on: the package is clean, or is not for this check.
+    // The command goes on: the package is clean, or is not for this check.
     BuildProceeds,
     // The check reported errors or declined the package: the exit code.
     BuildFails(i64),
@@ -981,7 +981,7 @@ pub enum BuildCheck {
     BuildNeedsTyper(ChunkSeq[u8], bool),
 }
 
-// What the check before a build found for a decline with the code `r`.
+// What the check before a command found for a decline with the code `r`.
 fn declined_build(in s: HostSession, r: i64, libraries: bool) -> BuildCheck eff [Ffi[StdFs]] {
     if dh_build_needs_typer(in s) {
         BuildCheck::BuildNeedsTyper(text(in s), libraries)
@@ -1028,6 +1028,28 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
     }
     let input = value(in o, slot_input());
     if !is_package(in input.as_slice()) {
+        return BuildCheck::BuildProceeds;
+    }
+    let mark = stage2_heap_mark();
+    let found = package_check_code(in o);
+    stage2_heap_reset(mark);
+    found
+}
+
+// The same check before `vesper run` or `vesper jit` of a package with `.vsys`
+// imports, which the front hands to the evaluator as a whole without a `.vsys`
+// pass (`drive_front_with_jit`). The front checks every other run itself.
+pub fn check_package_run(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let p = parse(in args);
+    if p.status != parsed_ok() {
+        return BuildCheck::BuildProceeds;
+    }
+    let o = p.options;
+    if o.command != cmd_run() && o.command != cmd_jit() {
+        return BuildCheck::BuildProceeds;
+    }
+    let input = value(in o, slot_input());
+    if o.include_tests || exclusive(in o) || !is_package(in input.as_slice()) {
         return BuildCheck::BuildProceeds;
     }
     let mark = stage2_heap_mark();
@@ -1083,6 +1105,11 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
         }
         dh_close(in s);
         return found;
+    }
+    // The front checks a run of a package without libraries.
+    if o.command != cmd_build() {
+        dh_close(in s);
+        return BuildCheck::BuildProceeds;
     }
     let r = check(inout s);
     if is_failure(r) {

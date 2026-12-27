@@ -670,7 +670,7 @@ ghost code.
 
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, `TaggedDelimExpr`, or `name!(...)`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
-+ *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
++ *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: 4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
 + *Header mode.* The scrutinee of `match`, the condition of `if`, the range of `for`, and every `HeaderExpr` head of a sugar form parse in header mode: the expression ends before a `{` that follows a complete operand and before a `HeadWord`. A struct literal or clause sugar in those positions needs parentheses, as with Rust's restriction on struct literals in conditions. So `if ready { ... }`, `scratch tmp[256] { ... }`, and `decreases hi - lo { ... }` all end their header at the `{`, and `send (AppendReq { entry }) on sink ch;` parenthesizes its struct literal.
 + *Skeleton entry.* At an item or statement start, or where an expression starts, a `LowerIdent` (optionally after `ghost`) begins a skeleton when the next token is a spaced `{`, another identifier, a literal, `let`, `else`, or a pass-mode keyword; none of these can follow an identifier in core syntax. `ghost calc { ... }` is therefore a ghost `TailSugarStmt`, not a `GhostExpr`.
 + *Calls versus parenthesized heads.* `name(args)` is parsed as an argument list in either case. If the token after `)` is a spaced `{` or a skeleton-entry token, the form is a sugar head (`errdefer(e, IoErr) { ... }`); otherwise it stays a call. So `x;` and `f(x);` remain expression statements without backtracking.
@@ -1280,7 +1280,7 @@ The ungraded handler rule requires state-frame safety and lexical discharge in a
 
 
 + Captured delimited continuations (`k`) carry mode $q + upright("pinned") + upright("lifo")$ with $q in {upright("affine"), upright("linear")}$, never `copy`, and brand their handler label $l$ so `k` cannot escape the clause frame (`E0405`). When `state` is omitted ($tau_s = upright("Unit")$), surface syntax permits 2-binder clauses `op(y, k) => ...` (or 1-binder `raise(err) => ...` when an affine continuation `k` is unused) and 1-binder `return x => ...`. For abortable effects such as `effect Fail[Err]` ($q = upright("affine")$), `raise(err, s, k) => Err(err)` drops `k` soundly via `discard`. For non-abortable effects such as `linear effect Storage` ($q = upright("linear")$), every clause must resume `k` exactly once, either inline (tail-resumptive fusion) or by parking the linear fiber handle in a completion table (`io_uring`, `kqueue`, or IOCP).
-+ Because $e_(upright("body"))$ may perform `op_i` repeatedly inside loops, ambient bindings $Gamma_h$ captured directly by handler clauses must be `copy`. Unique or `linear` handler state (such as a submission ring or bump cursor) threads linearly through the explicit state parameter $s :_((1, bold(m)_s)) tau_s$.
++ Because $e_(upright("body"))$ may perform `op_i` repeatedly inside loops, ambient bindings $Gamma_h$ captured directly by handler clauses must be `copy`. Unique or `linear` handler state (such as a submission ring or bump cursor) threads linearly through the explicit state parameter $s :_((1, bold(m)_s)) tau_s$. The source checker also lets the clauses of a handler without `state` borrow an affine binding of $Gamma_h$. A clause moves such a binding only if it never names its continuation, so that it runs at most once, and no clause that does name its continuation uses the binding, because that clause may go on after the move; the `return` clause runs once and follows the same rule. Any other move by a clause is `E0312`.
 + The capability label $l$ is scoped to $e_(upright("body"))$ and discharged from the outer effect row $epsilon$. Any closure capturing $l$ records $l : E^q$ in its function type (`[T-Abs]`, `[T-LentAbs]`), keeping capabilities inside their defining handler frame.
 + *Per-effect lowering strategy:* Stage 5 selects handler representation from the capability's resumption qualifier $q$ and call-frequency profile (#link("https://doi.org/10.1145/3763177")[Ma et al.]; #link("https://doi.org/10.1145/3747529")[Muhcu et al.]). Rare abortive `affine` handlers (`Fail[E]`, `Cancel`) emit call-site *stack hoppers* carrying static provenance tables, incurring zero register pressure and zero mainline instructions when no effect is raised; reified continuation capture sets require distinct effect names so stack traversal resolves the target label uniquely without dynamic evidence bubbling. High-frequency `linear` handlers (`Emit[T]`, `Storage`, `Net`) pass direct capability pointers in registers against stable stack prompts, yielding $O(1)$ tail-resumptive dispatch and $O(1)$ access to stack-allocated `state s` frames.
 
@@ -1341,7 +1341,7 @@ The proposed generator context $Xi$ is either empty or $upright("gen")(tau_y, q_
 - *`[T-Yield]`* requires a generator context and an operand of type $tau_y$. Bare `yield` supplies `()`. The expression resumes with type `()` and has the operand's effects. At each suspension, every binding needed again must be owned, first-class, and have usage mode at most $q_g$. `Slice`, `Str`, `OsStrView`, unboxed `dyn Trait`, and live `inout` loans cannot enter the frame. A copy argument may be materialized as an owned value before suspension.
 - *`[T-YieldFrom]`* applies the same suspension checks and retains the delegated source in the frame until exhaustion. The delegated item type equals $tau_y$. Evaluating the source contributes its own effects, followed by those of stepping it. An `inout` projection may be reborrowed for a step when the frame owns its root. Retaining a loan into the caller across successive `next` calls is outside this design.
 - *`[T-Gen]`* checks the body with a fresh generator context, a unit return, and the owned, first-class captures. A suspended linear obligation requires a linear frame. Every normal completion path discharges the remaining obligations. An aborting effect is subject to the ordinary resumption and resource checks.
-- *Borrowed parameters:* A `gen fn` at module scope that has no type parameters, is not `linear`, and takes a non-copy `in` parameter builds no frame. It runs in place in each `for` loop that consumes it, and each `yield` runs the loop body, so the argument stays borrowed until the loop ends: moving or modifying it in the loop is `E0301`. Such a generator is not a value: a `for` loop that calls it with plain places as arguments is its only use. A `for` loop over other arguments, or a `return` in the generator's body, is `E0002`. The loop may end at any `yield`, so the generator holds no linear value there (`E0302`), and the loop body consumes each linear item it binds. In a single source file the generator writes its item type, or a `yield` of something other than an integer literal, or a generator it delegates to, decides it; otherwise the file is refused (`E0320`). `vesper check`, `vesper run`, `vesper jit` and native builds accept it, and `--codegen verified`, Lean extraction and the WebAssembly target do not.
+- *Borrowed parameters:* A `gen fn` at module scope that has no type parameters, is not `linear`, and takes a non-copy `in` parameter builds no frame. It runs in place in each `for` loop that consumes it, and each `yield` runs the loop body, so the argument stays borrowed until the loop ends: moving or modifying it in the loop is `E0301`. Such a generator is not a value: a `for` loop that calls it with plain places as arguments is its only use. A `for` loop over other arguments, or a `return` in the generator's body, is `E0002`. The loop may end at any `yield`, so the generator holds no linear value there (`E0302`), and the loop body consumes each linear item it binds. In a single source file the generator writes its item type, or a `yield` of something other than an integer literal, or a generator it delegates to, decides it; otherwise the file is refused (`E0320`). `vesper check`, `vesper run`, `vesper jit` and native builds accept it, and `--codegen verified`, Lean extraction and the WebAssembly target do not. A generator method does not borrow `self` this way: one that takes a `self` that is not `copy` by shared borrow is `E0320`, so it takes `sink self` or is written at module scope.
 - *`[T-ForStream]`* evaluates or resolves the source once, then binds each `Some` payload to an irrefutable pattern. The source evaluation, the steps, and the loop body contribute their effects in execution order. An owned linear source remains an obligation until a `None` step supplies an exhaustion witness. A `break` or `return` that would drop this obligation is rejected. `for p in inout s` over a stream steps a mutable place and releases the loan when the loop leaves, preserving the unconsumed tail. Over an array, `ChunkSeq` or `Slice` it lends the elements instead (_Element loops in place_).
 
 A linear generator can yield a linear item. The caller must consume each item and finish the generator. After a borrowed loop exits early, an owned loop can consume the remaining items and exhaust the generator. The consuming `drain` method is available when the item type permits implicit drop.
@@ -2152,7 +2152,7 @@ The standard library sugars have two jobs. They move ad hoc syntax out of the co
     [`@vesper-std/core::holding::holding_lifo`], [`holding_lifo g = acquire_lifo_guard(1) { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Pairs `@ lifo` guard acquisition with reverse-order release on normal, early-return, and `Fail` paths.],
     [`@vesper-std/core::pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr`], [Expands two-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
     [`@vesper-std/core::pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
-    [`@vesper-std/bytes::bits::bits`], [`bits{ 4: 4, n: 12 }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word.],
+    [`@vesper-std/bytes::bits::bits`], [`bits{ version: 4 = 4, length: 12 = n }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word, or `None` when a value does not fit.],
     [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@0` ghost, `@lean_notation`)], [Chains intermediate arithmetic equalities and bounds at no runtime cost, mirrored to a Lean `calc` block.],
   ),
   kind: table,
@@ -2160,7 +2160,7 @@ The standard library sugars have two jobs. They move ad hoc syntax out of the co
 
 ==== Linear-Checked Unwind Cleanup: `errdefer` and `ensure` (`@vesper-std/sugar`)
 
-In Zig, an `errdefer` block that forgets to release a resource leaks it silently. In Vesper, the expansion places `match __res` _outside_ a local `handle Fail`. Because the outgoing row of `handle Fail` is `linear`, `Mode::Linear` values such as `WriteTxn` and `OwnedFd` may stay live across `?` inside `$..rest`. `[T-Match]` then requires the `Err` arm to consume them, so an `errdefer` block that forgets `tx` is rejected as a dropped linear value (`E0302`).
+In Zig, an `errdefer` block that forgets to release a resource leaks it silently. In Vesper, the expansion places `match __res` _outside_ a local `handle Fail`. Because the outgoing row of `handle Fail` is `linear`, `Mode::Linear` values such as `WriteTxn` and `OwnedFd` may stay live across `?` inside `$..rest`. `[T-Match]` then requires the `Err` arm to consume them, so an `errdefer` block that forgets `tx` is rejected as a dropped linear value (`E0302`). The `Err` arm starts from the ownership state at the failing call: a value that only the completing path consumes is still live there.
 
 #figure(
   {
@@ -2306,14 +2306,15 @@ Tagged literals and `@lean_notation` sugars connect low-level bit manipulation t
 
 #_compact-listing[
 ```vesper
-// 1. `@0` equational proof chain (`@vesper-std/verify`): feeds intermediate lemmas to
-//    Sundance and unexpands 1-to-1 into a Lean 4 `calc` block in `Notations.lean`:
+// 1. Checked equational proof chain (`@vesper-std/verify`): the two
+//    `ghost_require` calls state the links, and the chain unexpands 1-to-1
+//    into a Lean 4 `calc` block in `Notations.lean`:
 @lean_notation
 pub sugar ghost_calc: stmt {
     rule (ghost calc { $lhs:expr == $mid:expr; <= $bound:expr } $..rest:stmts) => {
         {
-            let ghost _ = @vesper-std/verify::ghost_eq($lhs, $mid);
-            let ghost _ = @vesper-std/verify::ghost_le($mid, $bound);
+            ghost_require($lhs == $mid);
+            ghost_require($lhs <= $bound);
             $..rest
         }
     }
@@ -2353,7 +2354,7 @@ Beyond control flow and memory helpers, `sugar` gives Vesper's specialized subsy
     [`@vesper-std/core::secret::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr`], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `ct_select` with no `brif`.],
     [`@vesper-std/core::fip::morph`], [`morph sink node { Black(n) => Red(n) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Rewrites an owned `Box` variant in place under `@fip` reuse checking.],
     [`@vesper-std/core::silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one `read_for_update`, ALU setters, and one `write`; rejects `W1C` registers statically.],
-    [`@vesper-std/core::focus::focus`], [`focus inout app.{ a, b } => { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opens named disjoint `FieldTree` sub-borrows together under `[T-CallProj]` without repeating paths.],
+    [`@vesper-std/core::focus::focus`], [`focus{ inout app.{ a, b }, in.{ c } => step(dt) }`], [`TaggedDelimExpr`], [Lends named disjoint fields of one local to a single named call under `[T-CallProj]` without repeating the path.],
     [`@vesper/flux::zset`], [`zset{ r.v => 1 | r in batch if { r.ok } }`], [`TaggedDelimExpr`], [Compiles weighted relational comprehensions to sequential Z-set insertions with optional filter guards.],
     [`@vesper-std/verify::while_verified`], [`while c invariant phi decreases d { ... }`], [`ClauseSugarExpr` (`@lean_notation`)], [Expands to `loop` with `@0` ghost entry and step checks for Sundance and Lean 4 extraction.],
     [`@vesper-std/core::pact::using`], [`using model ReverseOrd { map.insert(k, v) }`], [`ClauseSugarExpr`], [Confines a non-canonical Pact `model` override (#link(<ch-6-3>)[Section 7.3]) to one expression instead of a whole block.],
@@ -2478,7 +2479,8 @@ pub sugar ct_if: expr {
         {
             let __t = $then_b;
             let __f = $else_b;
-            @vesper-std/core::secret::ct_select($mask, __t, __f)
+            let __m = $mask;
+            __m.ct_select(__t, __f)
         }
     }
 }
@@ -2502,28 +2504,39 @@ modify_reg inout spi1.ctrl1 { .baud_div = 4, .master = 1, .spe = 1 };
 
 ==== Checked Loop Invariants and Stream Comprehensions: `while ... invariant ... decreases` (`@vesper-std/verify`) and `zset{...}` (`@vesper/flux`)
 
-Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Sundance verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). The ghost checks have `@0` presence and erase in Stage 5A.
+Loop invariants and differential DBSP comprehensions (#link(<ch-36>)[Chapter 39]) stay concise in `.ves` source while lowering to Sundance verification conditions and Lean 4 extraction obligations. The decorated loop extends the core conditional loop (#link(<ch-2-2>)[Section 2.2]). `vesper verify` proves the `invariant` and `decreases` clauses at the loop as written, whether or not the function states an `ensures` clause, and they erase before the program is compiled. A function without parameters or without a result may hold such a loop.
+
+`ghost_require` and `ghost_decreases` state the obligations of the `while_verified`, `ghost_calc` and `assert_because` sugars as `where` clauses, which the checker proves at each use or rejects. They are empty functions that take their arguments at run time, so a condition with an effect performs it, and `ghost_calc` performs its left term twice.
 
 #_compact-listing[
 ```vesper
 // Checked loop invariant and strict well-founded variant (`@vesper-std/verify`):
+pub fn ghost_require(holds: bool)
+    where holds == true
+{}
+
+pub fn ghost_decreases(before: usize, after: usize)
+    where after < before
+{}
+
 @lean_notation
 pub sugar while_verified: expr {
     rule (while $cond:expr invariant $inv:expr decreases $v:expr $body:block) => {
         {
-            let ghost _ = @vesper-std/verify::ghost_require($inv);
+            ghost_require($inv);
             loop {
                 if !($cond) { break; }
-                let ghost __v0 = $v;
+                let __v0: usize = $v;
                 $body;
-                let ghost _ = @vesper-std/verify::ghost_require($inv);
-                let ghost _ = @vesper-std/verify::ghost_decreases(__v0, $v);
+                ghost_require($inv);
+                ghost_decreases(__v0, $v);
             }
         }
     }
 }
 
-// Usage: no runtime overhead once ghosts erase; termination is checked in Sundance and Lean:
+// Usage: the clauses are proved and erased, so the compiled loop is the plain
+// `while`; termination is checked in Sundance and Lean:
 while lo < hi
     invariant lo <= hi && hi <= table.len()
     decreases hi - lo
@@ -2547,15 +2560,15 @@ The sugars in this section target the places where Vesper code is noisiest: reso
     align: (left, left, left, left),
     table.header([*Module and Sugar*], [*Call-Site Shape*], [*Slot*], [*What It Replaces*]),
     [`@vesper-std/core::holding::holding`, `@vesper-std/sync::holding_lock`], [`holding f = File::open(p)? { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Generalizes the `@ lifo` guard form of #link(<ch-6-std-sugar>)[Section 7.6] to any `Release` value or `RawMutex`, released on every exit path.],
-    [`@vesper-std/fmt::fmt`, `@vesper-std/sugar::log`], [`fmt{ new; "lsn="; lsn }`, `log{ count }`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` checks `@pii` redaction through `Telemetrable` under `eff [Trace]`.],
-    [`@vesper-std/bytes::lit::{hex, bytes, dur, ip, re}`], [`hex{ 0xde, 0xad }`, `bytes{ "4KiB" }`, `dur{ "5ms" }`, `ip{ 10, 0, 0, 1 }`, `re{ "[a-z]+" }`], [`TaggedDelimExpr`], [Byte-sequence vectors, IEC/SI size literals, durations, IPv4 octets, and bounded linear-time NFA matchers.],
+    [`@vesper-std/fmt::fmt`, `@vesper-std/sugar::log`], [`fmt{ new; write_str(in "lsn="), write_u64(lsn) }`, `log"synced"`, `log{ "synced"; attr trace_count(n) }`], [`TaggedDelimExpr`], [Hand-written `Writer` call chains; `log` checks `@pii` redaction through `Telemetrable` under `eff [Trace]`.],
+    [`@vesper-std/bytes::lit::{hex, bytes, dur, ip, re}`], [`hex"dead beef"`, `bytes{ "4KiB" }`, `dur{ "5ms" }`, `ip"10.0.0.1"`, `re{ "[a-z]+" }`], [`TaggedDelimExpr`], [Byte-sequence vectors, IEC/SI size literals, durations, IPv4 addresses, and bounded linear-time NFA matchers. Each is an `Option` that is `None` for malformed text.],
     [`@vesper-std/sugar::{pipe, pipe_try}`], [`frame |> parse(in cfg) |?> validate()`], [`PipeExpr` (`@lean_notation`)], [Nested call chains across pure (`|>`) and fallible (`|?>`) stages.],
-    [`@vesper-std/core::pulse::race`], [`race{ timeout 5.ms() => fb, primary => work() }`], [`TaggedDelimExpr` (`emits eff [Clock]`)], [Inline `Clock` deadline racing with local `Cancel` handling and explicit timeout fallback.],
+    [`@vesper-std/core::pulse::race`], [`race{ primary { probe() }; fallback { slow() }; timeout 5.ms() => { stale() } }`], [`TaggedDelimExpr` (`emits eff [Clock]`)], [Runs `fallback` when `primary` yields `None`, both under one `Clock` deadline with local `Cancel` handling; the `timeout` arm supplies the result once the deadline expires.],
     [`@vesper-std/core::retry::retry`], [`retry{ 3 retries; attempt { ... } backoff(e) { ... } }`], [`TaggedDelimExpr`], [Counted `Result` retry loops. The backoff block runs between attempts and does any waiting, so its effects stay visible; `when(e) { ... }` before `backoff` limits which errors are retried.],
     [`@vesper-std/core::iter::{sum, max, any, all}`], [`sum{ { x * w } | (x, w) in src }`, `max{ { x }: u64 | x in src }`], [`TaggedDelimExpr`], [Accumulator loops; each expands to one counted loop with no allocation. `max` returns an `Option`, so it names the element type.],
     [`@vesper-std/sugar::lanes`], [`lanes v in xs { ... }`], [`TailSugarStmt`], [`Vec4` strip-mining across 4-element slices without manual chunk index arithmetic.],
     [`@vesper-std/core::config::update`], [`update cfg { port = 80, tls = true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
-    [`@vesper-std/core::transition::transition`], [`transition inout conn from Handshake to Open { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Checked typestate transition assertion and state update on an `inout` place.],
+    [`@vesper-std/core::transition::transition`], [`transition sink conn from[Handshake] to[Open] { accept(sink conn) }`], [`TailSugarStmt` (`sink $name:ident`)], [Checked typestate change of an owned binding: the block consumes it at the source type, and the rest of the enclosing block sees it at the destination type.],
     [`@vesper-std/verify::assert_because`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Assertions paired with an explicit proof witness, mirrored to Lean `Notations.lean`.],
     [`@vesper-std/core::anvil::{test, prop}`], [`test wal_replay { ... }`, `prop roundtrip(x: Frame) { ... }`], [`ItemSugar`], [Test and property-check item declarations expanding to `pub fn` harnesses.],
   ),
@@ -2610,28 +2623,34 @@ pub sugar sum: tag {
 }
 
 // Usage:
-fn replay_segment(in path: Path, in cfg: WalCfg) -> u64 eff [Storage, Clock, Trace, Fail[IoErr]] {
+// The scope has its own function: an exit-aware sugar cannot relay `Trace`.
+fn read_segment(in path: Path, in cfg: WalCfg) -> ChunkSeq[Page] eff [Storage, Clock, Fail[IoErr]] {
     holding f = File::open(in path)? {
-        let hdr = f.read_header()? |?> validate(in cfg);
+        let hdr = f.read_header() |?> validate(in cfg);
         assert hdr.len <= cfg.max_segment because lemma_segment_bounded(in hdr);
-        let pages = retry{
+        retry{
             3 retries;
             attempt { f.read_pages(in hdr) }
-            backoff(e) { let _ = e; perform Clock.sleep(dur{ "10ms" }); }
-        }?;
-        log{ pages.len() };
-        sum{ { p.checksum } | p in pages }
+            backoff(e) { let _ = e; wait_ns(dur{ "10ms" }.unwrap_or(0)); }
+        }?
     }
 }
 
+fn replay_segment(in path: Path, in cfg: WalCfg) -> Option[u64] eff [Storage, Clock, Trace, Fail[IoErr]] {
+    let pages = read_segment(in path, in cfg);
+    log{ "pages replayed"; attr trace_count(pages.len()) };
+    max{ { p.lsn }: u64 | p in pages }
+}
+
 test replay_rejects_truncated_segments {
-    let bytes = hex{ 0x56, 0x53, 0x50, 0x31, 0x00, 0x00, 0x00, 0xff };
+    let bytes = hex"5653 5031 0000 00ff".unwrap_or(ChunkSeq::new[u8]());
     assert replay_bytes(in bytes).is_err() because lemma_truncation_detected(in bytes);
+    true
 }
 ```
 ]
 
-The usage above shows how the rules keep these forms apart: `log{...}`, `hex{...}`, `dur{...}`, `retry{...}`, and `sum{...}` are tags because they touch their opening braces; `holding f = ... {` is a clause form whose header ends at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
+The usage above shows how the rules keep these forms apart: `log{...}`, `hex"..."`, `dur{...}`, `retry{...}`, and `max{...}` are tags because they touch their opening brace or quote; `holding f = ... {` is a clause form whose header ends at the spaced `{`; `assert ... because ...;` is a tail statement whose header ends at the head word `because`; and `test replay_rejects_truncated_segments {` is an item because a `LowerIdent` cannot begin a core item.
 
 
 === 7.9 Trait Solver, Enforester, and Hygiene Engine (`@vesper/pact`, `packages/vesper-forge-engine`, and `packages/vesper-sugar`)
@@ -2943,7 +2962,7 @@ Vesper aims to validate both user programs and the compiler that builds them. Th
 These five mechanisms are design targets. #link(<appendix-a>)[Appendix A] identifies the implemented proofs and the assumptions they require.
 
 + *Executable Lean 4 Reference Oracle and Diverse Rust Oracles:* #link(<appendix-a>)[Appendix A] describes the finite Lean 4 reference checker and evaluator checked by the Lean kernel, while the sealed Logos checker independently replays exported declarations. For differential testing, `crates/vesper-oracles` is written in Rust on purpose as an independent suite of `*42` differential oracles (arithmetic, resource, Lean, and lexer) used by *Vesper Crucible* (#link(<ch-21>)[Chapter 22]). Keeping those oracles in a separate language prevents shared compiler bugs from masking each other.
-+ *Proof-Producing Equality Saturation (`EgglogRewriteWitness`):* The witness format records rule IDs, substitutions, and congruence steps for linear-time replay before code emission. `lean/RewriteWitness.lean` proves rewrites for bounded integer expressions with overflow failure; `@fip` constructor-reuse and TMC destination-passing rewrites model uninitialized hole ownership $(ell + i) mapsto bot$ via Simuliris relational separation logic (#link("https://doi.org/10.1145/3704915")[Allain et al.]), and tail-resumptive handler-fusion witnesses follow parameterized relational handler refinement (`blaze`, #link("https://iris-project.org/pdfs/2026-popl-blaze.pdf")[de Vilhena et al.]) so discarded continuations cannot silently leak owned state; SIMD (#link(<ch-13>)[Chapter 14]), `@fip` constructor reuse (#link(<ch-12-4>)[Section 13.4]), graded bump-check elision, and handler fusion need separate refinement proofs in the production certificate replay gate. `lean/FunctionalBehavior.lean` proves properties of small models of the usage-grade, constructor-hole, chunk-density, capability-scope, case-of-case and `$sync` extraction rules, apart from the compiler, and `@vesper/rewrite-cert` (`packages/vesper-rewrite-cert`) replays serialized `VRWC\x01` certificate chains of bounded integer identities, `@fip` destination-hole traces and handler refinements. No compiler stage emits or requires such a certificate.
++ *Proof-Producing Equality Saturation (`EgglogRewriteWitness`):* The witness format records rule IDs, substitutions, and congruence steps for linear-time replay before code emission. `lean/RewriteWitness.lean` proves rewrites for bounded integer expressions with overflow failure; `@fip` constructor-reuse and TMC destination-passing rewrites model uninitialized hole ownership $(ell + i) mapsto bot$ via Simuliris relational separation logic (#link("https://doi.org/10.1145/3704915")[Allain et al.]), and tail-resumptive handler-fusion witnesses follow parameterized relational handler refinement (`blaze`, #link("https://iris-project.org/pdfs/2026-popl-blaze.pdf")[de Vilhena et al.]) so discarded continuations cannot silently leak owned state; SIMD (#link(<ch-13>)[Chapter 14]), `@fip` constructor reuse (#link(<ch-12-4>)[Section 13.4]), graded bump-check elision, and handler fusion need separate refinement proofs in the production certificate replay gate. `lean/FunctionalBehavior.lean` proves properties of small models of the usage-grade, constructor-hole, chunk-density, capability-scope, case-of-case and `$sync` extraction rules, apart from the compiler, and `@vesper/rewrite-cert` (`packages/vesper-rewrite-cert`) replays serialized `VRWC\x01` certificate chains of bounded integer identities, `@fip` destination-hole traces and handler refinements. The AST optimizer replays a rewrite's integer rule steps as such a chain before it installs the rewrite; no build keeps a chain, and no stage emits one for destination holes or handler refinements.
 + *Dual-Tier Backend Soundness (Pure-Vesper Native + `@vesper/verified-codegen`):*
   - *Pure-Vesper Native and Oracle-Shim Tiers:* The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli`) lowers through `packages/vesper-codegen-*`, `packages/vesper-cranelift-native`, and `packages/vesper-native-backend` with SSA constant-time taint checks (#link(<ch-27-5>)[Section 30.5]) to emit `x86_64` and `AArch64` ELF, Mach-O, and COFF objects directly without linking `vesper-cranelift-sys` (which lives only in the manual oracle workspace `tools/cranelift-oracles/cranelift-sys`). Physical timing behavior requires separate hardware measurement.
   - *Direct Verified Backend:* `@vesper/verified-codegen` (`packages/vesper-verified-codegen`) emits `x86_64`, `AArch64`, and `RV64` machine code accompanied by range and flow certificates by default, cross-checked against `tools/cranelift-oracles/native-machine`. #link(<appendix-a>)[Appendix A] distinguishes the checked slot-IR simulation from the modeled machine instructions. General correspondence from `PlaceIr` to emitted binaries remains open.
@@ -4192,7 +4211,7 @@ theorem revisions_preserve_reservations {hist next : DescriptorHistory}
 
 `vesper semver` (`packages/vesper-tool-semver`, using `packages/vesper-semver`) conservatively compares supported, resolved source interfaces. Its diagnostics do not prove contextual substitutability for the whole language. A source-compatible change can still alter sizes, alignments, field offsets, calling conventions, or caller resource bounds; precompiled consumers and layout-sensitive graded callers need a separate checked layout contract not certified by the current source-interface schema.
 
-The separate `@vesper/semver` function `abi::export_compatible` compares a matched pair of exports given canonical target signatures, ordered fields, model identities, layouts and resource grades. It rejects a changed identity, a raised upper bound or a changed exact grade. For representable slice lengths, `ExportCorrespondence.comparison` relates the emitted decision to the compatibility relation, including checks for missing names, zero alignment and offsets past the payload. An offset at the end can denote a zero-width field. Checking field widths requires separate layout evidence. In `ReleaseContract.client_transport`, a client predicate over identity and observed cost survives a compatible upgrade if it holds for all costs allowed by the old contract. This assumes faithful descriptions and a new implementation that respects its bound. The release command does not yet derive these descriptions from binaries or check every export.
+The separate `@vesper/semver` function `abi::export_compatible` compares a matched pair of exports given canonical target signatures, ordered fields, model identities, layouts and resource grades. It rejects a changed identity, a raised upper bound or a changed exact grade. `vesper semver <old.json> <new.json> --abi` applies it to each baseline export of two JSON export descriptions, and reports each missing or incompatible one.For representable slice lengths, `ExportCorrespondence.comparison` relates the emitted decision to the compatibility relation, including checks for missing names, zero alignment and offsets past the payload. An offset at the end can denote a zero-width field. Checking field widths requires separate layout evidence. In `ReleaseContract.client_transport`, a client predicate over identity and observed cost survives a compatible upgrade if it holds for all costs allowed by the old contract. This assumes faithful descriptions and a new implementation that respects its bound. The release command does not yet derive these descriptions from binaries or check every export.
 
 For two supplied library builds, `aspect ci compare-export-builds` rebuilds the objects, checks external symbols and compiles both generated Rust bindings for the selected target. A separate Rust consumer checks each public C mirror's size, alignment, field offsets and field widths against the interface. In particular, a signed or unsigned 128-bit integer occupies two eight-byte words in the mirror. Converted values have no C mirror to measure. These checks do not prove that the machine instructions implement the advertised argument and result conventions.
 
@@ -4268,7 +4287,7 @@ Refinement predicates and pomonoid resource budgets check via Sundance bit-vecto
 - *`[SV-Refine-Pre]` (Contravariant Preconditions):* Weakening a `where` clause or input refinement ($upright("Valid")_(upright("SMT"))(phi.alt_(upright("old")) arrow.r.double.long phi.alt_(upright("new")))$) is *Minor-compatible*. Strengthening an input refinement is *Major-breaking*, and Sundance's satisfying assignment for $phi.alt_(upright("old")) and not phi.alt_(upright("new"))$ fills in the concrete counterexample literal in `vesper semver`'s broken-caller witness.
 - *`[SV-Refine-Post]` (Covariant Postconditions and `~>` Outputs):* Strengthening a return refinement, `ensures` clause, or `inout`/`out` post-update type ($upright("Valid")_(upright("SMT"))(psi_(upright("new")) arrow.r.double.long psi_(upright("old")))$) is *Minor-compatible*.
 - *`[SV-Grade]` (Upper-Bound Resource Budgets):* Lowering a published resource ceiling ($g_(upright("new")) prec.curly.eq g_(upright("old"))$, e.g., `Stack @ <= 384` to `Stack @ <= 256`) is *Minor-compatible*; raising a budget is *Major-breaking*. Exact costs require equality, so changing `== 100` to `== 99`, `<= 100`, or ungraded is rejected.
-- *Open Enum and Effect Guardrails (`[SV-Enum-Open]`, `[SV-Effect-Decl]`):* Adding a `linear` payload variant to an `affine` `open enum` fails because downstream wildcard arms (`_ => ...`) rely on `discard`, and tightening an `open` effect from `affine` to `linear` fails because third-party `handle` clauses that drop continuation `k` would violate `[T-Handle]`.
+- *Open Enum and Effect Guardrails (`[SV-Enum-Open]`, `[SV-Effect-Decl]`):* Adding a `linear` payload variant to an `affine` `open enum` fails because downstream wildcard arms (`_ => ...`) rely on `discard`, and tightening an `open` effect from `affine` to `linear` fails because third-party `handle` clauses that drop continuation `k` would violate `[T-Handle]`. The downstream wildcard arm is required: a `match` in another package on an `open enum` needs one as though the enum had one more variant, and reports `E0212` without it. The declaring package may name every variant.
 
 === 12.3 Complete SemVer Classification Matrix and Witness Synthesis
 <ch-11-3>
@@ -4566,7 +4585,7 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
 - *`CacheBTree[K, V, B = 16]` (SIMD-Searched Cache-Line B+Tree):* Runs branchless SIMD rank search over 16-key cache-aligned nodes using `u32` slab-relative indices (50% smaller node pointers, `memcpy`-relocatable without `Pin`).
 - *`ChunkSeq[T]` and `SeqSnap[T]` (Mode-Specialized Transient Chunked Sequence):* Combines an ephemeral double-ended sequence (`ChunkSeq[T]`) with a persistent snapshot (`SeqSnap[T]`) over a shared multi-arity chunked tree (#link("https://doi.org/10.1145/3828706")[Charguéraud and Pottier, _Sek_]), parameterized by `LEAF_CHUNK_CAP` ($K_0 = 128$), `NODE_CHUNK_CAP` ($K = 16$), and exact-array compact threshold `SHORT_SEQ_LIMIT` ($T = 32$). An ephemeral `ChunkSeq[T]` unboxes four uniquely owned raw circular supports (`front`, `ifront`, `iback`, `back`) around a weight-indexed persistent middle sequence whose adjacent middle chunks satisfy the density invariant $n_i + n_(i+1) > K$, yielding $O(log_K N)$ amortized `push`/`pop` at either end, $O(K log_K n + log_K^2 n)$ balanced three-way `split` and `concat` for fork-join `Pulse::scope` reductions (`par_map`, `par_filter`, `par_reduce`), and $(1 + 6 / (K_0 - 1)) n$ (`1.05n`) words of leaf storage when built without concatenation. Calling `freeze(sink seq)` mints a fresh 64-bit tree ownership ID in $O(1)$ time (for $n > T$), turning shared supports immutable; each shared support carries one 32-bit chunk-level reference count so discarded path-copied subtrees reclaim immediately without waiting for full container drop. Monotonic in-place tail pushes into an aligned shared persistent support execute only when `SeqSnap[T]` holds mode `uncontended`; crossing a snapshot to `contended` across fibers statically disables in-place shared-support writes in favor of fresh chunk allocation, eliminating concurrent monotonic-push data races without atomic write barriers on sequential paths.
   - *Current core (built in):* `ChunkSeq[T]` is today one growable buffer behind a one-word handle (`new`, `with_capacity`, `push`, `pop`, `len`, `get`, `set`, `try_get`, `try_set`, `clear`, `truncate`, `reserve`, `extend` (also spelled `extend_from_slice`), `as_slice`, `as_slice_mut`, and the block operations below) whose capacity doubles. `s.reserve(n)` makes room for at least `n` more elements and is a capacity hint only: it changes no element or length, raises nothing, and, like any growth, exits an executable with status 71 only when the allocation cannot be satisfied. The chunked tree and `O(1)` freeze are library work over it: `@vesper-std/collections::sek` has `Sek[T]`, the ephemeral double-ended sequence, `SeqSnap[T]`, its snapshot, and `LocalSnap[T]`, a snapshot on one thread that appends in place through an `AppendBuffer` (#link(<ch-14-4-append-buffer>)[Section 14.4]), for `copy` elements. Its mode is the element mode joined with `affine`, so a `ChunkSeq` of `linear` elements is consumed by `ChunkSeq::finish`. A raising `finish` would drop `linear` elements, so on a sequence of them the call is accepted only where the sequence is known to be drained, and is `E0402` elsewhere: a new sequence, one popped to its `None` arm (also through a loop that leaves by that arm), the `then` branch of `s.is_empty()` or `s.len() == 0`, or one whose pushes have all been popped. A sequence received from a caller is not known to be drained until it is popped to `None`. `get`, `set`, `s[i]` and `finish` of a sequence of non-`linear` elements raise `Fail[RuntimeError]` `IndexOutOfBounds`; `try_get` and `try_set` are total, which code holding an `inout` loan uses because no abortable effect may cross a live `inout` loan. `ChunkSeq::new()` is pure. `with_capacity`, `push`, `reserve`, `resize` and the `extend` family are heap growth (#link(<ch-12-1>)[Section 13.1]) even if the current capacity suffices. So are `Box::new`, `Atomic::new`, `Shared::new`, `AppendBuffer::with_capacity`, a hole block (`open_hole`, `try_open_hole`), and operations that can grow a `String` or `TiledSeq`. Native code frees a sequence or string that its function owns (a `let` binding or by-value parameter that was not moved out) when the binding is bound or assigned again and on every exit of the function, including `return` from a handled block and a `Fail` exit; `ChunkSeq::finish` frees the drained sequence. Before releasing or overwriting an owned buffer, drop each live affine element once in reverse index order, starting at `len - 1` for a nonempty sequence and ending at zero. Empty or drained buffers have no live elements.
-  - *`Slice[T]`:* A borrowed view `s[a..b]` (or `s.as_slice()`) of a `ChunkSeq` or another slice, with `len`, `s[i]`, `get`, `set`, `try_get` and `try_set`. Slices are second class: a `Slice` appears only as the whole type of an `in` or `inout` parameter (`E1520`), and a view is written only as such an argument, as the receiver of a reading `Slice` method (`b[a..c].find_byte(x)`), or as the initializer of a bound view (`E1521`). Two `inout` views of one sequence in one call must be disjoint by construction: the upper bound of one is syntactically the lower bound of the other, or known facts order them (`E0301`). An interval outside its sequence is a run-time fault, not `Fail`: executables exit with status 71. At a direct call to a source function, standalone Stage 2 accepts a local `ChunkSeq[T]` place as a shared `in Slice[T]` argument. The conversion preserves the element type and borrows the whole sequence. An exclusive argument for the same place or an enclosing place conflicts with that loan, while separate fields can be passed together.
+  - *`Slice[T]`:* A borrowed view `s[a..b]` (or `s.as_slice()`) of a `ChunkSeq` or another slice, with `len`, `s[i]`, `get`, `set`, `try_get` and `try_set`. Slices are second class: a `Slice` appears only as the whole type of an `in` or `inout` parameter (`E1520`), and a view is written only as such an argument, as the receiver of a reading `Slice` method (`b[a..c].find_byte(x)`), or as the initializer of a bound view (`E1521`). A view is therefore never a type argument or a component of another type (`ChunkSeq[Slice[u8]]`, `Option[Slice[u8]]`, `Box[Slice[u8]]`, a tuple, an array or a generic struct holding a view, or the `E` of `Fail[E]`), which would store it (`E1520`). A type parameter may be instantiated with `Slice[T]` only when every value of that type the generic function takes, returns or raises is a whole `in` parameter, of the function itself or of a function value passed to it; it may then not be the type of a `sink` or `inout` parameter, the result or an effect argument, or part of one. Two `inout` views of one sequence in one call must be disjoint by construction: the upper bound of one is syntactically the lower bound of the other, or known facts order them (`E0301`). An interval outside its sequence is a run-time fault, not `Fail`: executables exit with status 71. At a direct call to a source function, standalone Stage 2 accepts a local `ChunkSeq[T]` place as a shared `in Slice[T]` argument. The conversion preserves the element type and borrows the whole sequence. An exclusive argument for the same place or an enclosing place conflicts with that loan, while separate fields can be passed together.
   - *Block and fixed-width operations:* A sequence or slice `s` of a copy element type also has `s.copy_from(at, in src)`, which copies every element of the slice `src` to `s[at..at + src.len()]`, and `s.fill(v)`, which sets every element to `v`. A `ChunkSeq[u8]` or `Slice[u8]` has `s.read_u16_le(at)`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_u64_le` and `read_u64_be`, which read the integer stored in the `2`, `4` or `8` bytes at `at` in little- or big-endian order, and the matching `s.write_u16_le(at, v)` through `write_u64_be`. Each checks its whole interval once and raises `Fail[RuntimeError]` `IndexOutOfBounds` before writing anything when the interval does not fit, so a short buffer is never partly written. `try_copy_from`, `try_read_*` and `try_write_*` are their total forms: a read returns an `Option`, and a copy or write returns `false` and writes nothing. `src` cannot be a view of `s`'s own sequence (`E0301`), so a copy never overlaps its source; a view of the other half of one sequence passed beside it, as in `f(inout s[0..k], in s[k..n])`, may be copied from. Receiver and source places are compared by field path, as call arguments are (`[T-CallProj]`), so a sequence in another field of the same value may be the source (`q.a.extend(in q.b[0..k])`). To move elements within one sequence, `s.copy_within(lo, hi, at)` copies `s[lo..hi]` to `s[at..at + (hi - lo)]` like `memmove`, so the two intervals may overlap; it checks `lo <= hi <= s.len()` and that the destination fits once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_copy_within` is its total form (`false`, nothing written). Like `copy_from`, it needs a copy element type (`E1522`).
   - *Bulk sequence operations:* A sequence or slice `s` of a copy element type also has `s.fill(lo, hi, v)`, which sets every element of `s[lo..hi]` to `v` without requiring a slice view as receiver; it checks `lo <= hi <= s.len()` once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_fill` is its total form (`false`, nothing written). A `ChunkSeq[T]` `s` of a copy `T` has `s.resize(n, v)`, which shortens `s` to `n` elements or appends copies of `v` until it holds `n`, with one growth; it is total. `s.extend_from_within(lo, hi)` appends a copy of `s[lo..hi]`, reading through the grown buffer, so a sequence can repeat its own elements (which `extend` refuses with `E0301`); it checks `lo <= hi <= s.len()` once and raises `IndexOutOfBounds` before appending anything otherwise, and `try_extend_from_within` is its total form. `s.extend_reversed(in src)` appends the elements of the slice `src` last first, with one growth; it is total, and like `extend` its source may not be a view of `s`'s own sequence (`E0301`). These need a copy element type (`E1522`), and `resize`, `extend_from_within` and `extend_reversed` exist only on `ChunkSeq` (`E1525` on a `Slice`). Lean extraction refuses them for now.
   - *Place primitives `swap` and `replace`:* `swap(inout a, inout b)` exchanges the values of two places of one type, and `replace(inout a, v)` stores `v` in `a` and returns the value `a` held. Use `replace(inout a, sink v)` in Stage 2 when the replacement moves a non-copy place. The type need not be copy, so a non-copy field of an `inout` parameter, which cannot be moved out (`E0305`), can be exchanged or replaced in place: `swap(inout rec.st, inout rec.stage)` publishes a staged state without copying it. Both arguments of `swap` are `inout` places (`E0308`, `E0300`) that must be disjoint (`E0301`), and neither may be a second-class view (`E1520`). Both are total. A declared function named `swap` or `replace` takes precedence over the primitive. Lean extraction refuses them for now, as it does `copy_from` and `copy_within`.
@@ -4574,7 +4593,7 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
   - *Disjoint element borrows:* A call argument `s[i]` lent `in` or `inout` borrows the place of element `i` of the sequence place `s` (`[T-CallProj]` with an element segment). It overlaps `s` itself and any other element of `s` that may be the same one, and is disjoint from an element `s[j]` when `i` and `j` are distinct integer literals, so `swap(inout s[0], inout s[1])` and `f(inout s[0], in s[1])` are accepted. When the indices are not distinct literals and one of the borrows is `inout`, the call checks them at run time: those indices are evaluated first, in argument order, and if two of them are equal the call raises `Fail[RuntimeError]` `IndexOutOfBounds` before any argument is lent, as an index past the end does, so `f(inout s[i], in s[j])` means "two different elements". `s.swap(i, j)` on an `inout` sequence or slice exchanges two elements in place (`swap(inout s[i], inout s[j])` when `i != j`); it raises `IndexOutOfBounds` when either index is out of range and is a no-op when `i == j < s.len()`. _Paths through an element:_ a field path through an element, `s[i].f.g`, is a place: `s[i].f.g = v` (and compound assignment) writes the field in place, `f(inout s[i].f)` and `f(in s[i].f)` lend it, `s[i].f.m()` borrows it as a receiver, and `s[i].f` reads a copy field of a non-copy element. Each means the element view `match s.try_get_mut(i) { Some(x) => .., None => raise }` (`try_get` for an `in` borrow or a read) around the assignment, call or read with `x.f.g` in place of the path, where `raise` is `Fail::raise(RuntimeError::IndexOutOfBounds)`: one bounds check, then the element's address. The index, and any value operand that mentions `s`, is evaluated before the view lends `s`; other operands are evaluated inside it, so they may not use `s` (`E0301`), and two paths through elements of one sequence in one call are refused (`E0301`). A path through an element needs the effect `Fail[RuntimeError]` even where bounds facts would prove the index in range. _A field of a lent receiver:_ `f(in st, inout st.err)` stays refused (`E0301`): an `in` borrow of `st` reaches every field, so the callee could read `st.err` while it is written. Pass the fields the callee reads instead of `st`, or a struct that does not contain `err`.
   - *Byte scans:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.sum_be16()`, the sum modulo $2^64$ of its big-endian 16-bit words `s[2k] << 8 | s[2k + 1]`, where an odd last byte counts as `s[n - 1] << 8` (folding the sum gives the RFC 1071 one's-complement checksum); `s.eq(in t)`, whether the byte slice `t` has the same length and bytes as `s`; `s.cmp(in t)`, the three-way lexicographic order of the bytes of `s` and `t` as an `i32` that is `-1`, `0` or `1`, where a proper prefix orders first (C `memcmp` over the shorter length, then the lengths); and `s.find_byte(b)`, the index of the first byte equal to `b` as an `Option[u64]`. All four are total and only read, so `t` may be a view of `s`'s own sequence. Byte slices have no `<` operators: `s.cmp(in t)` answers a three-way question with one scan.
   - *Byte classes and ASCII case:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.find_either(a, b)`, the index of the first byte equal to `a` or to `b`; `s.find_not_in(lo, hi, high)`, the index of the first byte outside a byte class, where a byte `x < 64` is in the class when bit `x` of the `u64` `lo` is set, a byte `64 <= x < 128` when bit `x - 64` of the `u64` `hi` is set, and a byte `x >= 128` when the `bool` `high` holds (so `s.find_not_in(lo, hi, high)` is `None` exactly when every byte is in the class; optimized code on x86-64 without SSSE3 tests one byte at a time but skips a run of one repeated class byte 16 bytes per step, so `s.find_not_in(1, 0, false)`, the all-zero test, reads 16 bytes per step on every native target); and `s.eq_ignore_ascii_case(in t)`, whether `t` has the same length and the same bytes as `s` once ASCII `A`-`Z` are mapped to `a`-`z` (no other byte changes). The two searches return an `Option[u64]`. A `ChunkSeq[u8]` `out` has `out.extend_ascii_lowercase(in src)`, which appends the bytes of the slice `src` with `A`-`Z` mapped to `a`-`z`. All four are total; `t` may be a view of `s`'s own sequence, while `src` may not be a view of `out`'s (`E0301`), as for `extend`. A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.make_ascii_lowercase(lo, hi)`, which maps `A`-`Z` to `a`-`z` in `s[lo..hi]` where they are (lowercasing part of a sequence in place); it checks `lo <= hi <= s.len()` once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_make_ascii_lowercase` is its total form (`false`, nothing written).
-- *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction models string byte length, UTF-8 byte views, optional byte reads, string append and checked scalar append. Reserving capacity leaves the modeled contents unchanged. String slices that require UTF-8 boundary checks remain unsupported.
+- *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). Like a slice, `Str` is never a type argument or a component of another type (`ChunkSeq[Str]`, `Option[Str]`, `Fail[Str]`), even for static text (`E1530`), except the array of string literals a `for` loop iterates, and a type parameter takes `Str` only where it may take `Slice[T]`. _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction models string byte length, UTF-8 byte views, optional byte reads, string append and checked scalar append. Reserving capacity leaves the modeled contents unchanged. String slices that require UTF-8 boundary checks remain unsupported.
 - *Standard library packages (implemented in Vesper, `packages/vesper-std/`):* `@vesper-std/core` (`min`, `max`, `clamp`, `swap`, ordering helpers; modules `option` and `result` with the usual combinators), `@vesper-std/collections` (modules `btree`, `btree_cursor`, `btree_edit`, `flat_table`, `sets`, `radix_seq`), `@vesper-std/fmt` (integer formatting into `ChunkSeq[u8]`, integer parsing with `ParseIntError`, FNV-1a 64), `@vesper-std/bytes` (little- and big-endian integer reads, appends and in-place writes over `Slice[u8]`/`ChunkSeq[u8]`; module `ct` with `all_zero` and `ct_eq`, a comparison whose time depends only on the lengths; module `ascii`, the ASCII bytes by name), `@vesper-std/num` (`WORD_BYTES`, `BYTE_BITS`, `BYTE_MASK` and `DECIMAL_BASE`, with `capability_ceiling = []`) and `@vesper-std/sort` (module `unstable`: the in-place introsort `sort` and `is_sorted`, allocation free; `stable`: the merge sort `stable_sort`, which allocates one scratch sequence; `keyed`: `sort_by_key(in keys, inout order)`, which orders a `Slice[u32]` of indices by a parallel key slice with ties broken by index, and `sort_pairs`, a stable sort of two parallel slices by the first; `floats`: `sort_f64`, `stable_sort_f64` and `is_sorted_f64` under the IEEE 754 total order through the named model `TotalOrderF64`, and `sort_f32_bits` over `f32` bit patterns). Every sort takes an `inout Slice[T]` of a copy `T: Ord` and is total and `O(n log n)`. `@vesper-std/core` also has module `saturating`: `saturating_add_k`, `saturating_sub_k` and `saturating_mul_k` for `k` in `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`. Each except `@vesper-std/num` declares `capability_ceiling = ["Fail", "Alloc"]` and is pure Vesper over `ChunkSeq`. Current revision: `CacheBTree[K, V]` is a B+tree with 16 keys per node in flat `u64`-indexed arenas (SIMD rank search and the `B` parameter are future work), and removal leaves underfull or empty leaves in place rather than merging them; `FlatTable[K, V]` stores entries densely in insertion order (removal moves the last entry into the hole) behind a linear-probing index keyed by the builtin `Hash`, so no public result depends on hash values; keys are copy, while values need not be: `insert` moves the value in and returns the one it replaced, `remove` moves the value out, `position(k)` names the value's slot in the dense `vals` sequence (the absent position `u64::MAX` for a missing key), and a non-copy value is read in place through an element view of `vals` (`match t.vals.try_get(t.position(k))`), while `get`, `entry` and the other copying reads need a copy value type; `OrderedSet[K]` and `FlatSet[K]` wrap them; `RadixSeq[T]` is the 32-way radix sequence with `O(1)` `freeze` snapshots (`SeqSnapshot`), `thaw`, and path-copying edits, whose nodes are reclaimed only with the sequence. The Strata conformance traces regenerate byte for byte from these implementations.
 - *Standard I/O packages (`@vesper-std/fs`, `@vesper-std/process`, `@vesper-std/env`):* the operating-system edge a compiler driver needs, written in Vesper over one `.vsys` module each (capabilities `StdFs`, `StdProcess`, `StdEnv`, #link(<ch-15-3>)[Section 16.3]) that imports the operating system's own C API: the C library on Linux and macOS, `kernel32` on Windows, and WASI 0.2 on `wasm32-wasip2`. _Effects:_ every operation performs the Bridge capability of its library, `Ffi[StdFs]`, `Ffi[StdProcess]` or `Ffi[StdEnv]`. There is no separate `Fs` or `Process` effect because a `.vsys` capability already names one module and Loom confines it, so a package that touches files declares `"Ffi[StdFs]"` in its `capability_ceiling` and pure code cannot reach them. A failure raises `Fail[IoError]`, a copy struct of a stable `kind` code (`not_found`, `permission_denied`, `already_exists`, `not_a_directory`, `is_a_directory`, `directory_not_empty`, `invalid_input`, `interrupted`, `unexpected_eof`, `write_zero`, `unsupported`, `out_of_memory`, `other`) and the raw OS error. `@vesper-std/fs` reads and writes whole files (`read` to a `ChunkSeq[u8]`, `read_string`, `write`, `append`, `create_new`), replaces a file atomically (`replace`: a temporary file in the same directory, flushed, renamed over the target, then the directory flushed), creates and removes directories, renames, and reports `metadata` (size, modification time, kind); module `walk` lists a directory (`list_dir`) or a whole tree (`walk`) as `Entries`, one byte arena of `/`-separated relative paths sorted by their bytes, so the order is identical on every platform. Open files and directory listings are `linear extern resource` handles that never leave the package. `@vesper-std/process` builds a command (program, arguments, environment, directory, standard streams), spawns it, waits, captures stdout and stderr, and `exit`s; the command and the child are linear handles, a child released without a wait is killed and reaped, and functions that take a live handle return a `Result` instead of raising, since a linear handle may not stay live across an unhandled `Fail`. `@vesper-std/env` reads arguments, variables and the current directory. Paths, arguments and names cross the boundary as byte slices, never NUL-terminated strings: any bytes but NUL on Unix, UTF-8 on Windows. Text results use a copy-out protocol (the host returns the length and copies only into a large enough buffer).
 - *CPU instructions (`@vesper-std/cpu`):* instructions Cranelift has no instruction for, over the assembly library `StdCpu` (`src/cpu.vasm`, #link(<ch-15-7>)[Section 16.7]). `x86_cpuid(leaf, subleaf)` (the four registers, with `x86_has_rdrand`), `x86_rdtsc` (`lfence; rdtsc`), `x86_rdpmc(index)` (`lfence; rdpmc; lfence`), `x86_rdrand64`, the protection-key register `x86_rdpkru`/`x86_wrpkru(value)` (with `x86_has_pku`, CPUID `OSPKE`) and the fences `x86_lfence`, `x86_mfence` and `x86_sfence` on `x86_64`; `aarch64_cntvct` (`isb; mrs cntvct_el0`), `aarch64_pmccntr`, `aarch64_pmevcntr(index)` (reads `pmevcntr<index>_el0` by its name for `0 <= index < 31`, returning `0` when `index >= 31`), `aarch64_rndr`, the permission-overlay register `aarch64_rdpor`/`aarch64_wrpor(value)` (`POR_EL0`, FEAT_S1POE; the write ends with `isb`) and the barriers `aarch64_isb`, `aarch64_dmb_ish` and `aarch64_dsb_sy` on `AArch64`. The random reads return `None` when the generator had no word ready. _Effects:_ every operation performs `Ffi[StdCpu]`, so only a package whose `capability_ceiling` lists it reaches the CPU. Each is a routine of `cpu.vasm` for System V or Win64 `x86_64`, or for `AArch64`, so objects and executables link nothing else for it. A build that reaches a function of the other architecture fails, and the evaluator, `vesper run` and `vesper jit` refuse them. The performance-counter, protection-key and permission-overlay accesses trap unless hardware and the operating system enable user-space access (`CR4.PCE` for `RDPMC`, `PMUSERENR_EL0` on `AArch64`, `x86_has_pku` for `PKRU`, and OS `FEAT_S1POE` / `HWCAP2_POE` for `POR_EL0`); callers check that first.
@@ -5062,6 +5081,12 @@ fn stamp_batch_header(
     Ok(hdr.base_offset.to_native())
 }
 ```
+
+_Source values:_ the compiler checks the layout of a source `wire struct` and builds its values. A field of an explicit-endian type holds the integer of the same sign and width (a `u32be` field holds a `u32`, an `i64le` field an `i64`), and a `ByteArray[N]` or `ZeroPad[N]` field holds `()`. The byte order and the offsets are those of the declared layout, which no operation on a source value observes. The projection `split_wire_mut` and the conversions `to_native`, `to_be` and `to_le` that the listing above uses are not implemented.
+
+_Views:_ `bytes.view_wire[W]()` on a `Slice[u8]` returns `Result[W, WireLayoutError]`: the fields of `W` read from the first `sizeof(W)` bytes, each in its declared byte order, or `WireLayoutError::ShortBuffer { needed, actual }` when the slice is shorter. The bytes past `sizeof(W)` are not part of the value. The result is a copy made at the call, so a later write to the buffer does not change it, and the bytes of a `ByteArray[N]` or `ZeroPad[N]` field are read from the buffer itself. `bytes.view_wire_checked[W]()` reads the same value, and returns `WireLayoutError::ConstMismatch { offset }` unless every `const` field of `W` and of the wire structs in it holds its declared value; `offset` is that of the first field that does not. The compiler declares `WireLayoutError` for a program that names it or calls either projection; a program that declares a type of that name has neither.
+
+_Constant fields:_ `const name: T = K` in a `wire struct` declares a field that holds `K`: an integer literal in the range of the integer type `T`, `*b"..."` of `N` bytes for `ByteArray[N]`, or `ZeroPad::ZERO` for `ZeroPad[N]` (`E0767` otherwise). A struct literal leaves a `const` field out and is given its value, and writing it in a literal is refused (`E0828`). `view_wire` reads a `const` integer as the buffer holds it, so only `view_wire_checked` establishes the declared value. An assignment to a `const` field of a value is not refused.
 
 === 16.3 Declarative `.vsys` Foreign Modules, `Validated[T]`, and Linear Foreign Resources
 <ch-15-3>
@@ -6437,7 +6462,7 @@ To scale across bare-metal kernels, deterministic simulators, and application se
     [Probable logic bugs: tautological comparisons, empty ranges, inclusive length OOB, and non-progressing loops.],
     [`suspicious`],
     [`warn`],
-    [`L0301`, `L0602`, `L0605`–`L0606`, `L0631`, `L0641`–`L0642`],
+    [`L0301`, `L0602`, `L0605`–`L0607`, `L0631`, `L0641`–`L0642`],
     [Code whose operational meaning diverges from visual structure: float `==`, operator-precedence traps, dead handler clauses, and vacuous ghost specs.],
     [`substructural`],
     [`warn`],
@@ -6461,8 +6486,8 @@ To scale across bare-metal kernels, deterministic simulators, and application se
     [High-bar architectural refinements such as `@fip` reuse-slot constructor pairing that may require deliberate data-layout refactoring.],
     [`restriction`],
     [`allow`],
-    [`L0633`],
-    [Opt-in project bans for safety-critical or hard-realtime profiles, such as forbidding `wrapping_*` arithmetic, floating-point ops, or a local `eff [Alloc]` row.],
+    [`L0633`–`L0634`],
+    [Opt-in project bans for safety-critical or hard-realtime profiles, such as forbidding `wrapping_*` arithmetic, floating-point ops, or a local `eff [Alloc]` row, or a number written without a name.],
   ),
   caption: [Hierarchical `[lints.vesper]` category groups, default severities, and diagnostic code assignments.],
   kind: table,
@@ -6506,19 +6531,139 @@ A check has the severity of its rule unless something names the check. At one sc
     [`L0601`], [`panicking_overflow_checks`], [An unsigned `a + b < a` or `a - b > a`, where checked arithmetic fails before the comparison can see a wrapped result.],
     [`L0601`], [`ifs_same_cond`], [A condition of an `if` and `else if` chain repeats an earlier one that has no effects.],
     [`L0601`], [`almost_swapped`], [`a = b; b = a;` in sequence.],
+    [`L0601`], [`absurd_extreme_comparisons`], [An unsigned value is compared with `0` by `<` or `>=`, so the answer is fixed.],
+    [`L0601`], [`zero_divided_by_zero`], [`0 / 0` or `0 % 0` over literals.],
+    [`L0601`], [`mistyped_literal_suffixes`], [A number ends in one `_` group of `8`, `16`, `32`, or `64`, as in `2_32` written for `2u32`.],
+    [`L0601`], [`invisible_characters`], [A string literal holds a zero-width space, soft hyphen, or word joiner.],
+    [`L0601`], [`misrefactored_assign_op`], [A compound assignment has its target as an operand of its value, as in `a += a + b`.],
+    [`L0601`], [`unit_cmp`], [A comparison with `==` or `!=` has `()` as an operand.],
+    [`L0601`], [`char_indices_as_byte_indices`], [Opt-in. A loop up to `char_count()` uses its counter as a byte offset into the same string.],
+    [`L0601`], [`inverted_saturating_sub`], [Opt-in. An unsigned `saturating_sub` in a branch subtracts the larger operand from the smaller one, so it is always 0.],
+    [`L0601`], [`iter_skip_zero`], [Opt-in. A `stream` `skip` has a count of 0.],
+    [`L0601`], [`panicking_unwrap`], [Opt-in. A branch that runs only for `None` starts by unwrapping the same value.],
+    [`L0601`], [`possible_missing_comma`], [Opt-in. An element of an array literal is a binary operation spaced like a signed value, as in `a -b`.],
+    [`L0601`], [`almost_complete_range`], [Opt-in. An exclusive range runs from `'a'` to `'z'`, `'A'` to `'Z'` or `'0'` to `'9'`.],
+    [`L0601`], [`const_is_empty`], [Opt-in. `is_empty` is called on a string or array literal.],
+    [`L0601`], [`float_equality_without_abs`], [Opt-in. `a - b` is compared as less than an `EPSILON` name.],
+    [`L0601`], [`misnamed_getters`], [Opt-in. A method named after one field of its struct returns another field.],
+    [`L0601`], [`octal_escapes`], [Opt-in. A string literal holds `\0` followed by an octal digit.],
+    [`L0601`], [`option_zip_none`], [Opt-in. An operand of `zip` is `Option::None`.],
+    [`L0601`], [`possible_missing_else`], [Opt-in. An `if` without `else` is followed by an `if` on the same line.],
+    [`L0601`], [`zero_repeat_side_effects`], [Opt-in. An array repetition of length 0 has a value that calls a function.],
+    [`L0601`], [`redundant_locals`], [Opt-in. `let x = x;` rebinds a name that nothing can write.],
+    [`L0601`], [`suspicious_else_formatting`], [Opt-in. `else` has its block or `if` on a later line.],
+    [`L0601`], [`suspicious_unary_op_formatting`], [Opt-in. A unary operator is written against the binary operator before it, as in `x =-1`.],
+    [`L0601`], [`unconditional_recursion`], [Opt-in. The first thing a function or method evaluates is a call to itself.],
+    [`L0601`], [`infinite_iter`], [Opt-in. A `stream` `counter` is collected, counted or folded without a bound.],
+    [`L0601`], [`block_scrutinee`], [Opt-in. The value of a `match` is a block with statements.],
     [`L0603`], [`match_overlapping_arm`], [An integer `match` arm shares a value with an earlier unguarded arm without covering all of that arm and more.],
     [`L0603`], [`out_of_bounds_indexing`], [A constant index is at or past the length of a fixed array.],
     [`L0603`], [`iterator_step_by_zero`], [`step_by` receives a constant zero, so the stream yields nothing.],
     [`L0606`], [`mut_range_bound`], [A `for` loop body assigns the end of its range, or lends it `inout`, in a block that neither breaks nor returns after it.],
     [`L0615`], [`manual_swap`], [Opt-in. `let t = a; a = b; b = t;`.],
     [`L0615`], [`manual_slice_fill`], [Opt-in. A `for` loop over `0..s.len()` sets `s[i]` to the same literal or name at every index.],
+    [`L0615`], [`box_collection`], [Opt-in. A written type boxes a collection.],
+    [`L0615`], [`vec_box`], [Opt-in. A written type is a collection of boxes.],
+    [`L0615`], [`redundant_allocation`], [Opt-in. A written type boxes a box.],
     [`L0621`], [`bool_comparison`], [Opt-in. `==` or `!=` has a boolean literal as an operand.],
     [`L0621`], [`collapsible_else_if`], [Opt-in. An `else` block holds only an `if`.],
     [`L0621`], [`needless_return`], [Opt-in. `return` stands where the function's last expression is its value.],
     [`L0621`], [`single_match`], [Opt-in. A `match` of two arms does something in the first and nothing in a final `_` arm.],
     [`L0621`], [`unnecessary_cast`], [Opt-in. `:>`, `as%`, or `as|` casts an integer to its own type.],
     [`L0621`], [`unnecessary_fallible_conversions`], [Opt-in. `as?` converts to a type that holds every value of the source.],
+    [`L0621`], [`empty_loop`], [Opt-in. A `loop` has an empty body and no comment.],
+    [`L0621`], [`let_and_return`], [Opt-in. A block ends by binding a name and yielding it.],
+    [`L0621`], [`needless_ifs`], [Opt-in. An `if` without `else` has an empty body and no comment.],
+    [`L0621`], [`needless_else`], [Opt-in. An `else` block is empty and has no comment.],
+    [`L0621`], [`bool_to_int_with_if`], [Opt-in. An `if` yields `1` or `0`.],
+    [`L0621`], [`if_not_else`], [Opt-in. An `if` with a plain `else` tests a `!` or `!=` condition.],
+    [`L0621`], [`double_comparisons`], [Opt-in. `a < b || a == b`, or the same with `>`, which is one comparison.],
+    [`L0621`], [`int_plus_one`], [Opt-in. `x >= y + 1` or `x + 1 <= y`.],
+    [`L0621`], [`neg_multiply`], [Opt-in. A value is multiplied by `-1`.],
+    [`L0621`], [`unreadable_literal`], [Opt-in. A number of more than four digits has no `_`.],
+    [`L0621`], [`inconsistent_digit_grouping`], [Opt-in. The `_` groups of a number differ in length.],
+    [`L0621`], [`large_digit_groups`], [Opt-in. The groups of a decimal number are longer than 3 digits, or of another base longer than 4.],
+    [`L0621`], [`mixed_case_hex_literals`], [Opt-in. A hexadecimal number has both upper and lower case digits.],
+    [`L0621`], [`zero_prefixed_literal`], [Opt-in. A decimal number starts with `0`.],
+    [`L0621`], [`double_parens`], [Opt-in. An expression is wrapped in two pairs of parentheses.],
+    [`L0621`], [`unnecessary_semicolon`], [Opt-in. A `;` follows a `for` or `while` loop, or an `if` without `else`.],
+    [`L0621`], [`needless_continue`], [Opt-in. `continue` is the last thing a loop body runs.],
+    [`L0621`], [`unused_unit`], [Opt-in. A function signature writes `-> ()`.],
+    [`L0621`], [`needless_parens_on_range_literals`], [Opt-in. A literal range bound is in parentheses.],
+    [`L0621`], [`range_plus_one`], [Opt-in. A `for` range ends at `a..b + 1`.],
+    [`L0621`], [`range_minus_one`], [Opt-in. A `for` range ends at `a..=b - 1`.],
+    [`L0621`], [`decimal_bitwise_operands`], [Opt-in. An operand of `&`, `|`, or `^` is a decimal literal above 9.],
+    [`L0621`], [`single_match_else`], [Opt-in. A `match` has a first pattern arm and a `_` arm that holds a block of statements.],
+    [`L0621`], [`short_circuit_statement`], [Opt-in. A statement is an `&&` or `||` expression.],
+    [`L0621`], [`manual_let_else`], [Opt-in. A `let` binds a `match` whose first arm yields the bound value and whose second returns, breaks, or continues.],
+    [`L0621`], [`while_let_loop`], [Opt-in. A `loop` starts with a `let` of a `match` whose second arm is `break`.],
+    [`L0621`], [`blocks_in_conditions`], [Opt-in. An `if` condition is a block with statements.],
+    [`L0621`], [`redundant_closure`], [Opt-in. A closure only passes its parameters to a function.],
+    [`L0621`], [`redundant_closure_call`], [Opt-in. A closure is called where it is written.],
+    [`L0621`], [`partialeq_to_none`], [Opt-in. A value is compared with `None` by `==` or `!=`.],
+    [`L0621`], [`comparison_to_empty`], [Opt-in. A value is compared with `""` by `==` or `!=`.],
+    [`L0621`], [`char_lit_as_u8`], [Opt-in. A character literal is converted to `u8`.],
+    [`L0621`], [`diverging_sub_expression`], [Opt-in. `return`, `break` or `continue` is an operand or an argument.],
+    [`L0621`], [`needless_bool_assign`], [Opt-in. Both branches of an `if` assign a boolean literal to the same place.],
+    [`L0621`], [`needless_update`], [Opt-in. A struct literal writes every field and also a `..base`.],
+    [`L0621`], [`only_used_in_recursion`], [Opt-in. A parameter is read only as its own argument of a recursive call.],
+    [`L0621`], [`redundant_guards`], [Opt-in. A match guard compares a binding of the arm's pattern with a literal.],
+    [`L0621`], [`single_element_loop`], [Opt-in. A `for` iterates an array literal with one element.],
+    [`L0621`], [`unit_arg`], [Opt-in. A block with statements and no value is passed as an argument.],
+    [`L0621`], [`wildcard_in_or_patterns`], [Opt-in. An or-pattern has `_` as one alternative.],
+    [`L0621`], [`manual_clear`], [Opt-in. `truncate(0)` empties a collection.],
+    [`L0621`], [`byte_char_slices`], [Opt-in. An array literal holds only byte literals.],
+    [`L0621`], [`collapsible_match`], [Opt-in. A match arm matches its own binding again and falls back the same way.],
+    [`L0621`], [`excessive_precision`], [Opt-in. A float literal has more than 17 significant digits, or 9 for `f32`.],
+    [`L0621`], [`implicit_saturating_add`], [Opt-in. An increment is guarded by a test against the type's greatest value.],
+    [`L0621`], [`implicit_saturating_sub`], [Opt-in. A decrement or difference is guarded so that it stops at 0.],
+    [`L0621`], [`manual_rotate`], [Opt-in. Two opposite shifts whose amounts add to the width are combined with `|`.],
+    [`L0621`], [`manual_saturating_arithmetic`], [Opt-in. A `checked_` operation falls back to the type's limit.],
+    [`L0621`], [`manual_while_let_some`], [Opt-in. A `while !v.is_empty()` loop starts by popping `v`.],
+    [`L0621`], [`main_recursion`], [Opt-in. `main` calls `main`.],
+    [`L0621`], [`needless_return_with_question_mark`], [Opt-in. `return Result::Err(..)?` has a `return` that is never reached.],
+    [`L0621`], [`multiple_bound_locations`], [Opt-in. A type parameter is bounded both in the brackets and in `where`.],
+    [`L0621`], [`let_unit_value`], [Opt-in. A `let` binds `()`.],
+    [`L0621`], [`same_item_push`], [Opt-in. A `for` loop only pushes one literal.],
+    [`L0621`], [`unusual_byte_groupings`], [Opt-in. A hex literal has digit groups of another size.],
+    [`L0621`], [`wrong_self_convention`], [Opt-in. An `into_` method borrows `self`, or an `as_`, `to_` or `is_` method takes it as `sink`.],
+    [`L0621`], [`neg_cmp_op_on_partial_ord`], [Opt-in. An ordering comparison of floats is negated.],
+    [`L0621`], [`doc_nested_refdefs`], [Opt-in. A documentation list item or quote starts with a link definition.],
+    [`L0621`], [`doc_suspicious_footnotes`], [Opt-in. A documentation comment refers to a footnote that the file does not define.],
     [`L0622`], [`question_mark`], [Opt-in. A `match` unwraps `Some` or `Ok` and returns `None` or the same `Err`, which `?` does.],
+    [`L0622`], [`map_identity`], [Opt-in. `map` receives a closure that returns its argument.],
+    [`L0622`], [`map_or_identity`], [Opt-in. `map_or` receives a closure that returns its argument.],
+    [`L0622`], [`option_map_or_none`], [Opt-in. `map_or` has `None` as its fallback.],
+    [`L0622`], [`result_map_or_into_option`], [Opt-in. `map_or` turns a value into an `Option` with `None` and `Some`.],
+    [`L0622`], [`option_map_unit_fn`], [Opt-in. `map` receives a closure that returns nothing.],
+    [`L0622`], [`bind_instead_of_map`], [Opt-in. `and_then` receives a closure that only builds `Some` or `Ok`.],
+    [`L0622`], [`manual_option_zip`], [Opt-in. `and_then` and `map` pair two values.],
+    [`L0622`], [`unnecessary_lazy_evaluations`], [Opt-in. `unwrap_or_else` receives a closure that yields a literal or a captured name.],
+    [`L0622`], [`or_fun_call`], [Opt-in. The fallback of `unwrap_or` is a function call.],
+    [`L0622`], [`map_unwrap_or`], [Opt-in. `unwrap_or` follows `map`.],
+    [`L0622`], [`redundant_pattern_matching`], [Opt-in. A `match` or `if let` only tests which variant of `Option` or `Result` a value is.],
+    [`L0622`], [`match_result_ok`], [Opt-in. `if let Some(x) = ok(r)`.],
+    [`L0622`], [`manual_ok_err`], [Opt-in. A `match` builds the `Option` that `ok` or `err` returns.],
+    [`L0622`], [`needless_match`], [Opt-in. A `match` of an `Option` or `Result` rebuilds the value it matches.],
+    [`L0622`], [`manual_filter`], [Opt-in. A `match` keeps a `Some` value only when a condition holds.],
+    [`L0622`], [`manual_checked_ops`], [Opt-in. A branch on `a >= b` returns `Some(a - b)` and otherwise `None`.],
+    [`L0622`], [`needless_as_bytes`], [Opt-in. `len` or `is_empty` is read through `as_bytes`.],
+    [`L0622`], [`unnecessary_as_slice`], [Opt-in. `len` or `is_empty` is read through `as_slice`.],
+    [`L0622`], [`unnecessary_first_then_check`], [Opt-in. `try_get(0)` is only asked whether it holds a value.],
+    [`L0622`], [`unnecessary_get_then_check`], [Opt-in. `try_get(i)` is only asked whether it holds a value.],
+    [`L0622`], [`string_from_utf8_as_bytes`], [Opt-in. `from_utf8` is applied to `as_bytes`.],
+    [`L0622`], [`unnecessary_literal_unwrap`], [Opt-in. `unwrap`, `unwrap_or` or `unwrap_or_else` is applied to a written `Some` or `None`.],
+    [`L0622`], [`or_then_unwrap`], [Opt-in. `or` with a `Some` fallback is unwrapped.],
+    [`L0622`], [`unnecessary_map_on_constructor`], [Opt-in. `map` is applied to a written `Some` or `Ok`.],
+    [`L0622`], [`some_filter`], [Opt-in. `filter` is applied to a written `Some`.],
+    [`L0622`], [`unnecessary_min_or_max`], [Opt-in. `min` or `max` takes an unsigned type's greatest value, or 0 with an unsigned value.],
+    [`L0622`], [`unnecessary_unwrap`], [Opt-in. A branch that runs only for `Some` starts by unwrapping the same value.],
+    [`L0622`], [`redundant_slicing`], [Opt-in. A slice runs from 0 to the value's own `len()`.],
+    [`L0622`], [`needless_question_mark`], [Opt-in. A function returning `Option` ends in `Some(x?)`.],
+    [`L0622`], [`unnecessary_map_or`], [Opt-in. `map_or(false, ..)` only tests the value for equality.],
+    [`L0622`], [`iter_nth_zero`], [Opt-in. `stream` `nth` is asked for element 0.],
+    [`L0622`], [`iter_skip_next`], [Opt-in. A `stream` `skip` is only asked for its next element.],
+    [`L0622`], [`unnecessary_fold`], [Opt-in. A `stream` `fold` only combines a test with `||` or `&&`.],
     [`L0633`], [`wildcard_enum_match_arm`], [Opt-in. A `match` that names enum variants has a `_` arm.],
     [`L0633`], [`too_many_arguments`], [Opt-in. A function has more than 7 parameters.],
     [`L0633`], [`too_many_lines`], [Opt-in. A function body has more than 100 lines that hold code.],
@@ -6526,10 +6671,216 @@ A check has the severity of its rule unless something names the check. At one sc
     [`L0633`], [`shadow_same`], [Opt-in. `let x = x;` rebinds a name the function already binds.],
     [`L0633`], [`shadow_reuse`], [Opt-in. A `let` rebinds a visible name with a value that reads it.],
     [`L0633`], [`shadow_unrelated`], [Opt-in. A `let` rebinds a visible name with a value that does not read it.],
+    [`L0633`], [`non_ascii_literal`], [Opt-in. A string literal holds a character outside ASCII.],
+    [`L0633`], [`suspicious_xor_used_as_pow`], [Opt-in. `^` has two decimal literal operands.],
+    [`L0633`], [`precedence_bits`], [Opt-in. A shift without parentheses is an operand of `&`, `|`, or `^`.],
+    [`L0633`], [`integer_division`], [Opt-in. An integer is divided with `/`.],
+    [`L0633`], [`else_if_without_else`], [Opt-in. An `if` and `else if` chain has no final `else`.],
+    [`L0633`], [`exit`], [Opt-in. A call of `exit` in a file that imports `@vesper-std/process`.],
+    [`L0633`], [`upper_case_acronyms`], [Opt-in. A type or variant name is all capitals.],
+    [`L0633`], [`enum_variant_names`], [Opt-in. Every variant of an `enum` of three or more starts, or ends, with the same word.],
+    [`L0633`], [`builtin_type_shadow`], [Opt-in. A type parameter has the name of a type from the language or its prelude.],
+    [`L0633`], [`result_unit_err`], [Opt-in. A `pub` function returns a `Result` whose error is `()`.],
+    [`L0633`], [`len_without_is_empty`], [Opt-in. An `impl` has `len` and no `is_empty`.],
+    [`L0633`], [`new_ret_no_self`], [Opt-in. A method named `new` does not return its type.],
+    [`L0633`], [`self_named_constructors`], [Opt-in. A method is named after its type.],
+    [`L0633`], [`multiple_inherent_impl`], [Opt-in. A type has more than one inherent `impl`.],
+    [`L0633`], [`just_underscores_and_digits`], [Opt-in. A binding is named `_` and digits.],
+    [`L0633`], [`duplicate_underscore_argument`], [Opt-in. A function has parameters `x` and `_x`.],
+    [`L0633`], [`disallowed_names`], [Opt-in. A binding is named `foo`, `baz`, or `quux`.],
+    [`L0633`], [`min_ident_chars`], [Opt-in. A binding has a one-letter name.],
+    [`L0633`], [`type_complexity`], [Opt-in. A written type holds more than 8 types.],
+    [`L0633`], [`extra_unused_type_parameters`], [Opt-in. A function declares a type parameter that it never writes again.],
+    [`L0633`], [`excessive_nesting`], [Opt-in. A function body nests blocks more than 6 deep.],
+    [`L0633`], [`empty_docs`], [Opt-in. A documentation comment holds no text.],
+    [`L0633`], [`empty_line_after_doc_comments`], [Opt-in. A blank line follows a documentation comment.],
+    [`L0633`], [`four_forward_slashes`], [Opt-in. A `////` comment stands where an item's documentation would.],
+    [`L0633`], [`suspicious_doc_comments`], [Opt-in. A comment starts with `///!`.],
+    [`L0633`], [`tabs_in_doc_comments`], [Opt-in. A documentation comment holds a tab.],
+    [`L0633`], [`doc_lazy_continuation`], [Opt-in. A documentation list item continues on an unindented line.],
+    [`L0633`], [`doc_overindented_list_items`], [Opt-in. A list item's continuation is indented past the item's text.],
+    [`L0633`], [`doc_paragraphs_missing_punctuation`], [Opt-in. A documentation paragraph does not end with punctuation.],
+    [`L0633`], [`empty_line_after_outer_attr`], [Opt-in. A blank line separates an attribute from its item.],
+    [`L0633`], [`duplicated_attributes`], [Opt-in. The same attribute line is written twice in a row.],
+    [`L0601`], [`invalid_upcast_comparisons`], [Opt-in. A widened unsigned value is compared with a constant outside what the narrow type holds.],
+    [`L0601`], [`overly_complex_bool_expr`], [Opt-in. An operand of `&&` or `||` does not affect the result, as in `a && !a` or `a || (a && b)`.],
+    [`L0601`], [`same_functions_in_if_condition`], [Opt-in. A condition of an `if` and `else if` chain that calls a function repeats an earlier one.],
+    [`L0601`], [`suspicious_operation_groupings`], [Opt-in. One comparison of an `&&` chain of field equalities pairs different fields.],
+    [`L0601`], [`eq_op`], [Opt-in. A division has the same value on both sides.],
+    [`L0601`], [`identity_op`], [Opt-in. `0` is added or subtracted, or a value is multiplied or divided by `1`.],
+    [`L0601`], [`if_same_then_else`], [Opt-in. The two blocks of an `if` are written with the same tokens.],
+    [`L0606`], [`no_effect_underscore_binding`], [Opt-in. A `_` name is bound to a value with no effects and never used.],
+    [`L0606`], [`collection_is_never_read`], [Opt-in. A local sequence is filled and never read.],
+    [`L0606`], [`unused_peekable`], [Opt-in. A `peekable` value is only advanced with `next`.],
+    [`L0606`], [`unnecessary_operation`], [Opt-in. A statement only builds a struct.],
+    [`L0615`], [`case_sensitive_file_extension_comparisons`], [Opt-in. `ends_with` tests a file extension by case.],
+    [`L0615`], [`stable_sort_primitive`], [Opt-in. `stable_sort` sorts integers.],
+    [`L0615`], [`set_contains_or_insert`], [Opt-in. `contains` guards an `insert` of the same key.],
+    [`L0615`], [`with_capacity_zero`], [Opt-in. `with_capacity(0)`.],
+    [`L0615`], [`new_instead_of_clear`], [Opt-in. A loop assigns a new collection to a name it could clear.],
+    [`L0615`], [`format_push_string`], [Opt-in. A formatted string is built only to `extend` another.],
+    [`L0615`], [`zero_sized_map_values`], [Opt-in. A map type has `()` as its value.],
+    [`L0615`], [`unused_rounding`], [Opt-in. A whole literal float is rounded.],
+    [`L0615`], [`verbose_bit_mask`], [Opt-in. `x & mask == 0` with a mask of low ones.],
+    [`L0615`], [`checked_conversions`], [Opt-in. A widened value is compared with a type bound, which `as?` checks.],
+    [`L0621`], [`semicolon_if_nothing_returned`], [Opt-in. A block's last line yields nothing and has no `;`.],
+    [`L0621`], [`ifs_as_logical_ops`], [Opt-in. An `if` with a `true` or `false` arm spells `||` or `&&`.],
+    [`L0621`], [`nonminimal_bool`], [Opt-in. A negation can be folded into its operand.],
+    [`L0621`], [`useless_let_if_seq`], [Opt-in. A `let mut` is followed by an `if` that only assigns it.],
+    [`L0621`], [`equatable_if_let`], [Opt-in. `if let` matches one constant.],
+    [`L0621`], [`branches_sharing_code`], [Opt-in. Both branches of an `if` start or end with the same code.],
+    [`L0621`], [`comparison_chain`], [Opt-in. An `if` and `else if` chain compares one pair of values.],
+    [`L0621`], [`while_float`], [Opt-in. A `while` condition compares floats.],
+    [`L0621`], [`needless_type_cast`], [Opt-in. Every use of a typed binding widens it to one other type.],
+    [`L0633`], [`used_underscore_binding`], [Opt-in. A name that starts with `_` is used.],
+    [`L0633`], [`used_underscore_items`], [Opt-in. A function whose name starts with `_` is called.],
+    [`L0633`], [`many_single_char_names`], [Opt-in. A function has more than 4 one-letter names.],
+    [`L0633`], [`similar_names`], [Opt-in. Two names of five letters or more differ in one letter.],
+    [`L0633`], [`unused_self`], [Opt-in. A method of an inherent `impl` does not use `self`.],
+    [`L0633`], [`self_only_used_in_recursion`], [Opt-in. `self` is only passed to the method's own recursive call.],
+    [`L0633`], [`unnecessary_wraps`], [Opt-in. A private function always returns `Some` or `Ok`.],
+    [`L0633`], [`unnecessary_box_returns`], [Opt-in. A function returns a `Box` of a sized value.],
+    [`L0633`], [`option_option`], [Opt-in. A written type is `Option[Option[..]]`.],
+    [`L0633`], [`single_option_map`], [Opt-in. A function only maps its `Option` argument.],
+    [`L0633`], [`cognitive_complexity`], [Opt-in. A function branches more than 25 times.],
+    [`L0633`], [`missing_errors_doc`], [Opt-in. A `pub` function with a `Fail` effect has no `# Errors` section.],
+    [`L0633`], [`use_self`], [Opt-in. An inherent `impl` writes its type's name where `Self` works.],
+    [`L0633`], [`struct_excessive_bools`], [Opt-in. A struct has more than 3 `bool` fields.],
+    [`L0633`], [`struct_field_names`], [Opt-in. All fields of a struct share a prefix or suffix.],
+    [`L0633`], [`pub_underscore_fields`], [Opt-in. A public field starts with `_`.],
+    [`L0633`], [`empty_enums`], [Opt-in. An enum has no variants.],
+    [`L0633`], [`inconsistent_struct_constructor`], [Opt-in. A struct literal lists its fields in another order than the declaration.],
+    [`L0633`], [`match_wildcard_for_single_variants`], [Opt-in. A `_` arm stands for one variant.],
+    [`L0633`], [`mismatching_type_param_order`], [Opt-in. An `impl` names a type's parameters in another order.],
+    [`L0633`], [`trait_duplication_in_bounds`], [Opt-in. A trait bound is listed twice.],
+    [`L0633`], [`type_repetition_in_bounds`], [Opt-in. A `where` clause bounds one type twice.],
+    [`L0633`], [`doc_markdown`], [Opt-in. A doc comment names code outside backticks.],
+    [`L0633`], [`doc_link_with_quotes`], [Opt-in. A doc link uses quotes instead of backticks.],
+    [`L0633`], [`doc_broken_link`], [Opt-in. A doc link is not closed.],
+    [`L0633`], [`doc_comment_double_space_linebreaks`], [Opt-in. A doc line ends in two spaces to force a line break.],
+    [`L0633`], [`doc_link_code`], [Opt-in. Code spans and links in a doc comment touch and render with a gap.],
+    [`L0633`], [`too_long_first_doc_paragraph`], [Opt-in. The first paragraph of a doc comment is longer than 300 characters.],
+    [`L0603`], [`maybe_infinite_iter`], [Opt-in. An endless `counter` stream is lent to a search that may never stop it.],
+    [`L0603`], [`min_max`], [Opt-in. `min` of `max`, or the reverse, has constant bounds in the wrong order.],
+    [`L0615`], [`iter_on_empty_collections`], [Opt-in. A stream is made from a new, empty sequence.],
+    [`L0615`], [`read_zero_byte_vec`], [Opt-in. `read_wait` fills a sequence that has no length.],
+    [`L0615`], [`len_zero`], [Opt-in. A length is compared with 0 or 1 to ask whether it is not 0.],
+    [`L0621`], [`redundant_closure_for_method_calls`], [Opt-in. A closure only calls a method on its parameter, which the method's path says.],
+    [`L0621`], [`ignored_unit_patterns`], [Opt-in. A `_` pattern stands for a `()` payload.],
+    [`L0621`], [`needless_for_each`], [Opt-in. `for_each` receives a closure of statements that a `for` loop can run.],
+    [`L0621`], [`precedence`], [Opt-in. A shift has an unparenthesized `*`, `/` or `%` operand.],
+    [`L0621`], [`match_bool`], [Opt-in. A `match` has `true` and `false` arms.],
+    [`L0633`], [`unicode_not_nfc`], [Opt-in. A string literal is not in Unicode normalization form C.],
+    [`L0633`], [`absolute_paths`], [Opt-in. An item is named by a `self::` or `super::` path outside a `use`.],
+    [`L0633`], [`arbitrary_source_item_ordering`], [Opt-in. Fields, variants or methods are not in alphabetical order.],
+    [`L0633`], [`big_endian_bytes`], [Opt-in. A call fixes big-endian byte order.],
+    [`L0633`], [`little_endian_bytes`], [Opt-in. A call fixes little-endian byte order.],
+    [`L0633`], [`create_dir`], [Opt-in. `create_dir` fails when a parent directory is missing.],
+    [`L0633`], [`decimal_literal_representation`], [Opt-in. A round hexadecimal value is written in decimal.],
+    [`L0633`], [`default_numeric_fallback`], [Opt-in. An unannotated binding of an unsuffixed integer has the kind `i64`.],
+    [`L0633`], [`empty_enum_variants_with_brackets`], [Opt-in. A variant with no payload is written with brackets.],
+    [`L0633`], [`get_unwrap`], [Opt-in. `unwrap` takes the result of `get` or `try_get`.],
+    [`L0633`], [`implicit_return`], [Opt-in. A function ends in a value without `return`.],
+    [`L0633`], [`infinite_loop`], [Opt-in. A `loop` or `while true` has no exit and the function does not return `Never`.],
+    [`L0633`], [`inline_trait_bounds`], [Opt-in. A function writes a trait bound among its generic parameters.],
+    [`L0633`], [`integer_division_remainder_used`], [Opt-in. An integer is divided, or its remainder taken.],
+    [`L0633`], [`let_underscore_must_use`], [Opt-in. `let _` discards a `Result`.],
+    [`L0633`], [`let_underscore_untyped`], [Opt-in. `let _` discards a value without writing its type.],
+    [`L0633`], [`lossy_float_literal`], [Opt-in. A whole-number float literal has no exact value in its kind.],
+    [`L0633`], [`map_err_ignore`], [Opt-in. The closure of `map_err` ignores the error.],
+    [`L0633`], [`mixed_read_write_in_expression`], [Opt-in. One operand assigns a local that the other reads.],
+    [`L0633`], [`module_name_repetitions`], [Opt-in. A public type's name begins or ends with its module's name.],
+    [`L0633`], [`modulo_arithmetic`], [Opt-in. `%` takes a signed integer or a float.],
+    [`L0633`], [`mutex_atomic`], [Opt-in. A `Mutex[bool]` can be an atomic.],
+    [`L0633`], [`mutex_integer`], [Opt-in. A `Mutex` of an integer can be an atomic.],
+    [`L0633`], [`partial_pub_fields`], [Opt-in. A struct mixes public and private fields.],
+    [`L0633`], [`pub_use`], [Opt-in. A `pub use` re-exports a name.],
+    [`L0633`], [`question_mark_used`], [Opt-in. An expression uses `?`.],
+    [`L0633`], [`redundant_test_prefix`], [Opt-in. A function marked `@test` also begins with `test_`.],
+    [`L0633`], [`redundant_type_annotations`], [Opt-in. A `let` annotates a type that its literal value states.],
+    [`L0633`], [`renamed_function_params`], [Opt-in. An implementation names a parameter differently from the trait.],
+    [`L0633`], [`rest_pattern_accessible_field`], [Opt-in. `..` in a struct pattern hides fields.],
+    [`L0633`], [`unnecessary_rest_pattern`], [Opt-in. `..` in a struct pattern that names every field matches nothing.],
+    [`L0633`], [`return_and_then`], [Opt-in. A function returns `and_then` of a closure, where `?` binds the value.],
+    [`L0633`], [`same_name_method`], [Opt-in. An inherent method and a trait method of one type share a name.],
+    [`L0633`], [`semicolon_inside_block`], [Opt-in. A block's last expression has its `;` after the block.],
+    [`L0633`], [`semicolon_outside_block`], [Opt-in. A block statement has its last `;` inside the block.],
+    [`L0633`], [`separated_literal_suffix`], [Opt-in. A literal suffix is separated by `_`.],
+    [`L0633`], [`unseparated_literal_suffix`], [Opt-in. A literal suffix is not separated by `_`.],
+    [`L0633`], [`single_call_fn`], [Opt-in. A private function is used once.],
+    [`L0633`], [`string_slice`], [Opt-in. A string is sliced by bytes.],
+    [`L0633`], [`tests_outside_test_module`], [Opt-in. A `@test` function is outside every `test` block.],
+    [`L0633`], [`try_err`], [Opt-in. `?` applies to a written `Err` or `None`.],
+    [`L0633`], [`unneeded_field_pattern`], [Opt-in. A struct pattern writes `field: _`.],
+    [`L0633`], [`unused_result_ok`], [Opt-in. A statement calls `ok` and drops the value.],
+    [`L0633`], [`unwrap_in_result`], [Opt-in. A function that returns `Result` calls `unwrap`.],
+    [`L0633`], [`missing_docs_in_private_items`], [Opt-in. A function, type, trait, constant, field or variant without `pub` has no `///` comment.],
+    [`L0633`], [`disallowed_methods`], [Opt-in. A function or method that `disallowed-methods` lists is imported or called. Listing a path turns the check on.],
+    [`L0633`], [`disallowed_types`], [Opt-in. A type that `disallowed-types` lists is imported or written.],
+    [`L0633`], [`disallowed_fields`], [Opt-in. A field that `disallowed-fields` lists, written `Type::field`, is read.],
+    [`L0633`], [`disallowed_macros`], [Opt-in. A sugar that `disallowed-macros` lists is imported or used.],
+    [`L0633`], [`missing_enforced_import_renames`], [Opt-in. An import that `enforced-import-renames` lists takes another name.],
+    [`L0633`], [`wildcard_dependencies`], [Opt-in. A dependency's `version` is `*`.],
+    [`L0633`], [`cargo_common_metadata`], [Opt-in. `[package]` has no `license`.],
+    [`L0633`], [`negative_feature_names`], [Opt-in. A feature's name starts with `no-` or `not-`.],
+    [`L0633`], [`redundant_feature_names`], [Opt-in. A feature's name starts with `use-` or `with-`, or ends with `-support`.],
+    [`L0633`], [`large_enum_variant`], [Opt-in. The largest variant of an enum is over 200 bytes larger than the next.],
+    [`L0633`], [`large_unopt_stack_frames`], [Opt-in. The arrays a function binds take over 512,000 bytes.],
+    [`L0633`], [`result_large_err`], [Opt-in. The error type of a returned `Result` is over 128 bytes.],
+    [`L0633`], [`boxed_local`], [Opt-in. A local `Box::new` value is only opened again.],
+    [`L0633`], [`explicit_counter_loop`], [Opt-in. A counter is stepped once in each pass of a range loop.],
+    [`L0633`], [`missing_spin_loop`], [Opt-in. A `while` that loads an atomic has an empty body.],
+    [`L0633`], [`readonly_write_lock`], [Opt-in. A `with_write` closure only reads its argument.],
+    [`L0633`], [`replace_box`], [Opt-in. A new `Box` is assigned over an existing one.],
+    [`L0633`], [`sliced_string_as_bytes`], [Opt-in. A string slice is turned into bytes.],
+    [`L0633`], [`slow_vector_initialization`], [Opt-in. A new sequence is filled with zeros or `false` one `push` at a time.],
+    [`L0633`], [`module_inception`], [Opt-in. A module has the name of the module that holds it, as `src/a/a.ves`.],
+    [`L0633`], [`items_after_test_module`], [Opt-in. An item follows a `test` block.],
+    [`L0633`], [`vec_resize_to_zero`], [Opt-in. A sequence is resized to length zero.],
+    [`L0633`], [`reserve_after_initialization`], [Opt-in. A new sequence or string is reserved in the next statement.],
+    [`L0633`], [`get_last_with_len`], [Opt-in. `try_get` reads index `len() - 1`.],
+    [`L0633`], [`single_char_add_str`], [Opt-in. `push_str` takes a one-character literal.],
+    [`L0633`], [`clone_on_ref_ptr`], [Opt-in. A `Shared` handle is copied with `.clone()`.],
+    [`L0633`], [`unneeded_struct_pattern`], [Opt-in. A unit variant's pattern has `()` or `{}`.],
+    [`L0633`], [`from_str_radix_10`], [Opt-in. `parse_u64_radix` is called with radix 10.],
+    [`L0633`], [`string_lit_as_bytes`], [Opt-in. `as_bytes` is called on an ASCII string literal.],
+    [`L0633`], [`print_stdout`], [Opt-in. `write_stdout` is called.],
+    [`L0633`], [`print_stderr`], [Opt-in. `write_stderr` is called.],
+    [`L0633`], [`filetype_is_file`], [Opt-in. `is_file_path` is called.],
+    [`L0633`], [`suboptimal_flops`], [Opt-in. A float product is added to or subtracted from a third value.],
+    [`L0633`], [`repeat_once`], [Opt-in. `repeat_n` repeats a value once.],
+    [`L0633`], [`range_zip_with_len`], [Opt-in. A counter from zero is zipped with a stream.],
+    [`L0633`], [`manual_string_new`], [Opt-in. A `let mut` string starts as `""`.],
+    [`L0633`], [`manual_strip`], [Opt-in. A `starts_with` or `ends_with` test is followed by a slice that cuts the literal off.],
+    [`L0633`], [`needless_doctest_main`], [Opt-in. A doctest's only item is `fn main`.],
+    [`L0633`], [`test_attr_in_doctest`], [Opt-in. A doctest declares a `@test` function.],
+    [`L0633`], [`manual_ignore_case_cmp`], [Opt-in. Two lowercased copies are compared.],
+    [`L0633`], [`iter_out_of_bounds`], [Opt-in. `take` or `skip` asks for more than a `once` or `repeat_n` stream holds.],
+    [`L0633`], [`filter_map_identity`], [Opt-in. `filter_map_emitted` takes a closure that returns its argument.],
+    [`L0633`], [`unnecessary_filter_map`], [Opt-in. A `filter_map_emitted` closure always returns `Some`.],
+    [`L0633`], [`iter_count`], [Opt-in. A stream over a whole sequence is built only to `count` it.],
+    [`L0633`], [`iter_nth`], [Opt-in. A stream over a whole sequence is built only for one `nth` item.],
+    [`L0633`], [`unused_enumerate_index`], [Opt-in. A `for` loop over `enumerate` ignores the index.],
+    [`L0633`], [`large_include_file`], [Opt-in. An `include_str` reads a file larger than `max-include-file-size`.],
+    [`L0633`], [`cast_enum_truncation`], [Opt-in. A wrapping cast of a value enum member changes its value.],
   ),
   caption: [Named checks under the lint rules.],
   kind: table,
 ) <tab:lint-checks>
+
+The `disallowed_*` and `missing_enforced_import_renames` checks report what `[lints.settings]` in `Loom.toml` lists, under the names `cargo clippy` gives its settings. An entry is a path, written as a string or as `{ path = ".." }`, and an entry of `enforced-import-renames` also gives the name the import takes. A path matches when its written form ends in the listed parts. Listing anything turns that check on at `warn`, and `[lints.vesper]` can set its level. `max-include-file-size` is the size in bytes above which `large_include_file` reports an included file, written as a decimal integer. It is 1000000 when unset and turns nothing on.
+
+```toml
+[lints.settings]
+disallowed-methods = ["process::exit"]
+disallowed-types = [{ path = "Legacy" }]
+disallowed-fields = ["Config::unchecked"]
+disallowed-macros = ["trace"]
+enforced-import-renames = [{ path = "a::Vec", rename = "Seq" }]
+max-include-file-size = 100000
+```
+
+The `cargo` checks report on `Loom.toml` itself, and `module_inception` and `large_include_file` report on a module file, so they run when `vesper lint` takes a package.
 
 ==== Compile-Graph Sugar Discovery and Automatic Template Inversion <sec:vesper-lint-sugar-fold>
 
@@ -6669,6 +7020,10 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
     [`dead_handler_or_ignored_value`],
     [`suspicious`],
     [`handle` clause intercepts an effect already discharged inside the handled block, or expression statement discards a pure computation / `@must_inspect` result.],
+    [`L0607`],
+    [`adhoc_sentinel_protocol`],
+    [`suspicious`],
+    [A function with an integer result returns a reserved value (the greatest value of an unsigned type, or `-1` of a signed one, written as a literal or a `const`) on one path and another value on a different path, where the result can be an `Option`. This rule is `allow` until it or its group is named.],
     [`L0611`],
     [`unreserved_loop_push`],
     [`perf`],
@@ -6709,6 +7064,10 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
     [`restricted_arithmetic_or_alloc`],
     [`restriction`],
     [Opt-in module/package ban on `wrapping_*` modular arithmetic, IEEE-754 float ops, or a written `eff [Alloc]` row where hardware determinism or heap auditing is mandated. A written `eff []` is what forbids heap growth.],
+    [`L0634`],
+    [`unexplained_magic_literal`],
+    [`restriction`],
+    [A function body writes a number of more than one digit, or with a radix prefix, where a `const` can name it. The radices `10` and `16`, shift amounts, literal indices, `const` initializers, and `test` blocks are exempt.],
   ),
   caption: [Compile-graph sugar (`L05xx`) and curated Clippy-parity (`L06xx`) diagnostic catalog.],
   kind: table,
@@ -6716,7 +7075,7 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
 
 ==== Checks for Vesper's Own Forms <sec:vesper-lint-forms>
 
-Several rules also hold named checks for code that a form of the language writes more directly. A check marked `--fix` has a mechanical repair, which `vesper lint --fix` applies to a single source file; the rest are advice. Each of these checks is opt-in except `work_before_cancel_check` and `unredacted_sensitive_value`, which have the severity of their rules.
+Several rules also hold named checks for code that a form of the language writes more directly. A check marked `--fix` has a mechanical repair, which `vesper lint --fix` applies to a source file or to a package that type checks; the rest are advice. Where a repair would change what a program does, such as by running a call with effects fewer times or by writing a field before a step that can fail, the finding is advice. Each of these checks is opt-in except `work_before_cancel_check` and `unredacted_sensitive_value`, which have the severity of their rules.
 
 #figure(
   table(
@@ -6754,8 +7113,8 @@ Several rules also hold named checks for code that a form of the language writes
     [advice],
     [`L0503`],
     [`manual_any`, `manual_all`, `manual_max`, `unfolded_fmt_append`],
-    [A search loop is `any{..}` or `all{..}`; a running maximum is `max{..}`; a run of writes to a new sequence is `fmt{ new; .. }`.],
-    [advice],
+    [A search loop is `any{..}` or `all{..}`; a running maximum is `max{..}`; a run of writes to a new sequence is `fmt{ new; .. }`. The repair needs the file to import the tag.],
+    [`--fix`],
     [`L0606`],
     [`captured_handler_state`],
     [A handler clause assigns a captured local that `handle E state s = init` can hold.],
@@ -6763,6 +7122,10 @@ Several rules also hold named checks for code that a form of the language writes
     [`L0612`],
     [`single_pass_sequence`],
     [A private function returns a sequence that every caller iterates once, which a `gen fn` can yield.],
+    [advice],
+    [`L0614`],
+    [`sparse_field_scan`],
+    [A `for` loop over a `ChunkSeq` or `Slice` of a non-generic copy struct of at least 64 bytes uses its elements only through fields, those fields are under a quarter of the element, and each is a type a `hot` field may have. A `tiled(8) copy struct` in a `TiledSeq` (#link(<ch-12-5>)[Section 13.5]) loads them without the rest.],
     [advice],
     [`L0615`],
     [`guarded_index`, `manual_total_index`, `needless_range_loop`, `push_in_loop`],
@@ -13105,8 +13468,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The two x86 call conventions preserve aligned outgoing space under the checked argument limits. The register scan and callee masks bound the save area.],
   [#_matrix-citations("", "ArenaCorrespondence", "NativeFrames.Vesper", "count_index", "can_grow", "spill_scan", "spill_length", "x_counts", "x_caller", chapter: 1)],
   [Successful finite spill scans bound the slot count, including reuse. Call and allocation histories yield signed x86 displacement and stack room for an active layout with preserved size and limit and sufficient aligned entry stack. Connecting the histories to the complete liveness pass remains open.],
-  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "before_end", "zero_open", "zero_start", "clear_step", "clear_report", "clear_stop", "clear_exact", "clear_slot", chapter: 1)],
-  [A spill zeroes its slot through the sequence emitter's shared loop. The generated loop requests a zero store at each successive word offset. For any whole number of remaining words ending at the slot boundary the offset never wraps. The loop propagates failure of either the constant or store operation.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "before_end", "whole_width", "zero_start", "clear_step", "clear_report", "clear_stop", "clear_exact", "clear_slot", chapter: 1)],
+  [A spill zeroes its slot through the sequence emitter's shared loop. While a whole word remains, the generated loop picks a word-wide access, requests a zero store at the current offset and advances by one word. For any whole number of remaining words ending at the slot boundary the offset never wraps. The loop propagates failure of either the constant or store operation.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "spill_end", "spill_address_set", "spill_writes", "spill_execution", chapter: 1)],
   [Given a successful variable read and stack-address instruction, the emitted spill continues through zeroing, coercion, the final store and pointer definition. The address update changes only the selected entry when in bounds. These equations describe calls to the builder and do not establish the behavior of a linked machine-code store.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "address_path", "address_generated", "spill_address_generated", chapter: 1)],

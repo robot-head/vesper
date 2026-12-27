@@ -1,6 +1,7 @@
 // The clean-up steps of src/native_clif_opt.rs in Vesper (#2362 part 4):
 // remove_dead and sink_slot_inits.
 
+use @vesper-std/sugar::guard;
 use @vesper/clif::{Func, inc, n32, u32_at, w};
 use @vesper/clif::codes::{
     F_BRANCH,
@@ -25,8 +26,8 @@ use @vesper/clif::codes::{
     OP_ULOAD32,
     OP_ULOAD8,
 };
-use super::layout_insts;
-use super::branches::{cfg_of, constant, count_values_of_u64, dom_of, values_of};
+use super::{layout_blocks, layout_insts};
+use super::branches::{cfg_of, constant, dom_of, use_counts, values_into};
 
 // The effect bits that keep an instruction with unused results.
 const KEEP_EFFECTS: u64 = F_TRAP
@@ -77,66 +78,134 @@ fn is_plain_load(op: u64) -> bool {
         || op == OP_SLOAD32
 }
 
-// `removable`: an instruction with results that only loads or computes.
-fn removable(in f: Func, i: u32) -> bool {
-    if f.nresults(i) == 0 {
+fn dead(in f: Func, in uses: Slice[u32], i: u32) -> bool {
+    guard let Option::Some(row) = f.insts.try_get(w(i)) else {
+        return false;
+    };
+    if row.rn == 0 {
         return false;
     }
-    let op = f.op(i);
-    if is_plain_load(op) {
-        return true;
-    }
-    (f.inst(w(i)).eff & KEEP_EFFECTS) == 0
-}
-
-fn dead(in f: Func, in uses: ChunkSeq[u64], i: u32) -> bool {
-    if !removable(in f, i) {
+    if (row.eff & KEEP_EFFECTS) != 0 && !is_plain_load(row.op) {
         return false;
     }
-    for k in 0..f.nresults(i) {
-        if g64(in uses.as_slice(), w(f.result(i, k))) != 0 {
+    let r0 = w(row.r0);
+    for k in 0..w(row.rn) {
+        let mut r = NONE;
+        if let Option::Some(x) = f.results.try_get(r0 +% k) {
+            r = x;
+        }
+        let mut count: u32 = 0;
+        if let Option::Some(c) = uses.try_get(w(r)) {
+            count = c;
+        }
+        if count != 0 {
             return false;
         }
     }
     true
 }
 
+fn collect_dead(in f: Func, in uses: Slice[u32]) -> ChunkSeq[u32] {
+    let mut work = ChunkSeq::new[u32]();
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let results_s = f.results.as_slice();
+    let mut b = f.lfirst;
+    loop {
+        if b == NONE {
+            break;
+        }
+        let blk = match blks_s.try_get(w(b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        let mut i = blk.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            let row = match insts_s.try_get(w(i)) {
+                Option::Some(r) => r,
+                Option::None => break,
+            };
+            if row.rn != 0 && ((row.eff & KEEP_EFFECTS) == 0 || is_plain_load(row.op)) {
+                if row.rn == 1 {
+                    let mut r = NONE;
+                    if let Option::Some(x) = results_s.try_get(w(row.r0)) {
+                        r = x;
+                    }
+                    let mut count: u32 = 0;
+                    if let Option::Some(c) = uses.try_get(w(r)) {
+                        count = c;
+                    }
+                    if count == 0 {
+                        work.push(i);
+                    }
+                } else {
+                    let r0 = w(row.r0);
+                    let mut unused = true;
+                    for k in 0..w(row.rn) {
+                        let mut r = NONE;
+                        if let Option::Some(x) = results_s.try_get(r0 +% k) {
+                            r = x;
+                        }
+                        let mut count: u32 = 0;
+                        if let Option::Some(c) = uses.try_get(w(r)) {
+                            count = c;
+                        }
+                        if count != 0 {
+                            unused = false;
+                            break;
+                        }
+                    }
+                    if unused {
+                        work.push(i);
+                    }
+                }
+            }
+            i = row.next;
+        }
+        b = blk.next;
+    }
+    work
+}
+
 // `remove_dead`: unused loads and pure instructions go, and so do the
 // definitions that only they used.
 pub fn remove_dead(inout f: Func) {
-    let mut all = layout_insts(in f);
-    let mut uses = ChunkSeq::new[u64]();
-    uses.resize(f.nvalues(), 0);
-    for q in 0..all.len() {
-        count_values_of_u64(in f, u32_at(in all, q), inout uses);
+    let mut uses = use_counts(in f);
+    let mut work = collect_dead(in f, in uses.as_slice());
+    if work.is_empty() {
+        return;
     }
-    let mut live_end: u64 = 0;
-    for q in 0..all.len() {
-        let i = u32_at(in all, q);
-        if dead(in f, in uses, i) {
-            let _ = all.try_set(live_end, i);
-            live_end = live_end +% 1;
-        }
-    }
-    while all.len() > live_end {
-        let _ = all.pop();
-    }
-    let mut removed = ChunkSeq::new[u8]();
-    removed.resize(f.ninsts(), 0);
+    let ni = f.ninsts();
+    let mut removed = ChunkSeq::with_capacity[u8](ni);
+    removed.resize(ni, 0);
+    let mut args = ChunkSeq::new[u32]();
     loop {
-        let inst = match all.pop() {
+        let inst = match work.pop() {
             Option::Some(x) => x,
             Option::None => break,
         };
-        if g8(in removed.as_slice(), w(inst)) != 0 || !dead(in f, in uses, inst) {
+        let mut already: u8 = 0;
+        if let Option::Some(x) = removed.try_get(w(inst)) {
+            already = x;
+        }
+        if already != 0 || !dead(in f, in uses.as_slice(), inst) {
             continue;
         }
-        let args = values_of(in f, inst);
+        values_into(in f, inst, inout args);
         f.remove_inst(inst);
         let ok = removed.try_set(w(inst), 1);
         for k in 0..args.len() {
-            let v = u32_at(in args, k);
-            let n = g64(in uses.as_slice(), w(v));
+            let mut v = NONE;
+            if let Option::Some(x) = args.try_get(k) {
+                v = x;
+            }
+            let mut n: u32 = 0;
+            if let Option::Some(x) = uses.try_get(w(v)) {
+                n = x;
+            }
             if n == 0 {
                 continue;
             }
@@ -144,8 +213,12 @@ pub fn remove_dead(inout f: Func) {
             let ok2 = uses.try_set(w(v), left);
             if left == 0 {
                 let d = f.def_inst(v);
-                if d != NONE && f.inst(w(d)).block != NONE {
-                    all.push(d);
+                if d != NONE {
+                    if let Option::Some(row) = f.insts.try_get(w(d)) {
+                        if row.block != NONE {
+                            work.push(d);
+                        }
+                    }
                 }
             }
         }
@@ -204,6 +277,37 @@ struct SlotUses {
     use_block: ChunkSeq[u32],
 }
 
+fn has_stack_addr(in f: Func) -> bool {
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let mut b = f.lfirst;
+    loop {
+        if b == NONE {
+            break;
+        }
+        let blk = match blks_s.try_get(w(b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        let mut i = blk.first;
+        loop {
+            if i == NONE {
+                break;
+            }
+            let row = match insts_s.try_get(w(i)) {
+                Option::Some(r) => r,
+                Option::None => break,
+            };
+            if row.op == OP_STACK_ADDR {
+                return true;
+            }
+            i = row.next;
+        }
+        b = blk.next;
+    }
+    false
+}
+
 // `sink_slot_inits`: a slot's entry-block stores of constants move to the
 // top of the nearest block that dominates every other use of the slot,
 // when that block is in no cycle.
@@ -212,19 +316,15 @@ pub fn sink_slot_inits(inout f: Func) {
     if entry == NONE {
         return;
     }
-    let cfg = cfg_of(in f);
-    let dom = dom_of(in f, in cfg);
-    let nb = f.nblocks();
-    let mut rank = ChunkSeq::new[u64]();
-    rank.resize(nb, NO_RANK);
-    let np = dom.post.len();
-    for k in 0..np {
-        let b = u32_at(in dom.post, k);
-        let ok = rank.try_set(w(b), (np -% 1) -% k);
+    let ns = f.nslots();
+    if ns == 0 {
+        return;
+    }
+    if !has_stack_addr(in f) {
+        return;
     }
     let all = layout_insts(in f);
     let nv = f.nvalues();
-    let ns = f.nslots();
     let mut addresses = ChunkSeq::new[u32]();
     addresses.resize(nv, NONE);
     let mut mixed = ChunkSeq::new[u8]();
@@ -235,11 +335,12 @@ pub fn sink_slot_inits(inout f: Func) {
             let ok = addresses.try_set(w(f.result(inst, 0)), n32(f.inst(w(inst)).imm));
         }
     }
+    let blocks = layout_blocks(in f);
     loop {
         let mut grew = false;
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
-            if (f.inst(w(inst)).eff & F_BRANCH) == 0 {
+        for q in 0..blocks.len() {
+            let inst = f.last_inst(u32_at(in blocks, q));
+            if inst == NONE || (f.inst(w(inst)).eff & F_BRANCH) == 0 {
                 continue;
             }
             for d in 0..f.ndests(inst) {
@@ -280,17 +381,19 @@ pub fn sink_slot_inits(inout f: Func) {
         use_block: ChunkSeq::new[u32](),
     };
     u.unsafe_use.resize(ns, 0);
+    let mut vals = ChunkSeq::new[u32]();
+    let mut seen = ChunkSeq::new[u32]();
     for q in 0..all.len() {
         let inst = u32_at(in all, q);
         let row = f.inst(w(inst));
         let block = row.block;
-        let op = f.op(inst);
+        let op = row.op;
         if (row.eff & F_STACK_SLOT) != 0 && op != OP_STACK_ADDR {
             let ok = u.unsafe_use.try_set(row.imm, 1);
             continue;
         }
-        let vals = values_of(in f, inst);
-        let mut seen = ChunkSeq::new[u32]();
+        values_into(in f, inst, inout vals);
+        seen.clear();
         for k in 0..vals.len() {
             let s = g32(in addresses.as_slice(), w(u32_at(in vals, k)));
             if s != NONE {
@@ -318,6 +421,19 @@ pub fn sink_slot_inits(inout f: Func) {
                 u.use_block.push(block);
             }
         }
+    }
+    if u.init_slot.is_empty() {
+        return;
+    }
+    let cfg = cfg_of(in f);
+    let dom = dom_of(in f, in cfg);
+    let nb = f.nblocks();
+    let mut rank = ChunkSeq::new[u64]();
+    rank.resize(nb, NO_RANK);
+    let np = dom.post.len();
+    for k in 0..np {
+        let b = u32_at(in dom.post, k);
+        let ok = rank.try_set(w(b), (np -% 1) -% k);
     }
     for s in 0..ns {
         let slot = n32(s);

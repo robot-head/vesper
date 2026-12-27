@@ -12,7 +12,7 @@ use @vesper-std/bytes::ascii::{
     UPPER_Z,
 };
 use @vesper/check-collect::{Collected, name_text};
-use @vesper/cli-commands::doc_json::{MISSING, elements, field, fields, parse, text, value};
+use @vesper/cli-commands::doc_json::{elements, field, fields, parse, text, value};
 use @vesper/cli-commands::doc_store::bounded;
 use @vesper/proof-audit::strs::{count, same_str};
 use @vesper/serde::{Doc, Kind};
@@ -95,7 +95,7 @@ fn ty(inout q: Query, in d: Doc, in b: Slice[u8], i: u64, depth: u64) -> Option[
     let named = field(in d, in b, i, in NAMED);
     let mut name = ChunkSeq::new[u8]();
     let mut children = field(in d, in b, i, in TUPLE_TAG);
-    if named != MISSING {
+    if let Option::Some(named) = named {
         let pair = elements(in d, named)?;
         if pair.len() != NAMED_PARTS {
             return Option::None;
@@ -104,11 +104,11 @@ fn ty(inout q: Query, in d: Doc, in b: Slice[u8], i: u64, depth: u64) -> Option[
         if !valid(in name.as_slice()) || same_str(in name.as_slice(), in self::query::ANY) {
             return Option::None;
         }
-        children = pair.try_get(1)?;
+        children = pair.try_get(1);
     }
-    let args = elements(in d, children)?;
+    let args = elements(in d, children?)?;
     let unit = args.is_empty() && same_str(in name.as_slice(), in UNIT);
-    let id = if unit || named == MISSING {
+    let id = if unit || named == Option::None {
         begin(inout q, in TUPLE.as_bytes())
     } else {
         begin(inout q, in name.as_slice())
@@ -129,7 +129,8 @@ fn paths(inout q.{paths}: Query, in d: Doc, in b: Slice[u8], i: u64) -> Option[b
     if !same_str(in tag.as_slice(), in PATHS) || fields(in d, i) != PATH_FIELDS {
         return Option::None;
     }
-    let ids = elements(in d, field(in d, in b, i, in "paths"))?;
+    let paths_at = field(in d, in b, i, in "paths")?;
+    let ids = elements(in d, paths_at)?;
     if ids.is_empty() || ids.len() > MAX_PATHS {
         return Option::None;
     }
@@ -160,7 +161,8 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
     if fields(in d, 0) != QUERY_FIELDS {
         return Option::None;
     }
-    let params = elements(in d, field(in d, in b, 0, in "parameters"))?;
+    let params_at = field(in d, in b, 0, in "parameters")?;
+    let params = elements(in d, params_at)?;
     if params.len() > MAX_ARGUMENTS {
         return Option::None;
     }
@@ -173,20 +175,23 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
         let mode_text = value(in d, in b, i, in "mode");
         let passing = pass(in pass_text.as_slice())?;
         let m = mode(in mode_text.as_slice())?;
-        let id = ty(inout q, in d, in b, field(in d, in b, i, in "ty"), 0)?;
+        let ty_at = field(in d, in b, i, in "ty")?;
+        let id = ty(inout q, in d, in b, ty_at, 0)?;
         let from = count(in q.paths);
-        let _ = paths(inout q, in d, in b, field(in d, in b, i, in "selector"))?;
+        let selector_at = field(in d, in b, i, in "selector")?;
+        let _ = paths(inout q, in d, in b, selector_at)?;
         q.params.push(Parameter { pass: passing, mode: m, ty: id, from, to: count(in q.paths) });
     }
-    let result = ty(inout q, in d, in b, field(in d, in b, 0, in "result"), 0)?;
+    let result_at = field(in d, in b, 0, in "result")?;
+    let result = ty(inout q, in d, in b, result_at, 0)?;
     q.result = result;
     let result_mode = value(in d, in b, 0, in "result_max_mode");
     q.mode = mode(in result_mode.as_slice())?;
-    let row = field(in d, in b, 0, in "effect_ceiling");
+    let row = field(in d, in b, 0, in "effect_ceiling")?;
     let tail = field(in d, in b, row, in "tail");
     if fields(in d, row)
         != (
-            if tail == MISSING {
+            if tail == Option::None {
                 ROW_FIELDS -% 1
             } else {
                 ROW_FIELDS
@@ -195,11 +200,14 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
     {
         return Option::None;
     }
-    if tail != MISSING && tok(in d.tokens, tail).kind != Kind::Null {
-        fail_query(inout q, in "open query effect ceilings are unsupported");
-        return Option::None;
+    if let Option::Some(tail) = tail {
+        if tok(in d.tokens, tail).kind != Kind::Null {
+            fail_query(inout q, in "open query effect ceilings are unsupported");
+            return Option::None;
+        }
     }
-    let instances = elements(in d, field(in d, in b, row, in "instances"))?;
+    let instances_at = field(in d, in b, row, in "instances")?;
+    let instances = elements(in d, instances_at)?;
     if instances.len() > MAX_EFFECTS {
         return Option::None;
     }
@@ -209,7 +217,7 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
         let label = field(in d, in b, i, in "label");
         if fields(in d, i)
             != (
-                if label == MISSING {
+                if label == Option::None {
                     INSTANCE_FIELDS -% 1
                 } else {
                     INSTANCE_FIELDS
@@ -222,19 +230,29 @@ fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
         if !valid(in name.as_slice()) {
             return Option::None;
         }
-        let mut instance = if label != MISSING && tok(in d.tokens, label).kind != Kind::Null {
-            let mut key = text(in d, in b, label);
-            if !valid(in key.as_slice()) {
-                return Option::None;
-            }
-            put(inout key, in ":");
-            key.extend(in name.as_slice());
-            key
-        } else {
-            name
+        let named_label = match label {
+            Option::Some(at) => if tok(in d.tokens, at).kind != Kind::Null {
+                label
+            } else {
+                Option::None
+            },
+            Option::None => Option::None,
+        };
+        let mut instance = match named_label {
+            Option::Some(label) => {
+                let mut key = text(in d, in b, label);
+                if !valid(in key.as_slice()) {
+                    return Option::None;
+                }
+                put(inout key, in ":");
+                key.extend(in name.as_slice());
+                key
+            },
+            Option::None => name,
         };
 
-        let args = elements(in d, field(in d, in b, i, in "args"))?;
+        let args_at = field(in d, in b, i, in "args")?;
+        let args = elements(in d, args_at)?;
         if args.len() > MAX_EFFECT_ARGS {
             return Option::None;
         }

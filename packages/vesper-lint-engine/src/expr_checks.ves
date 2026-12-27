@@ -1,0 +1,273 @@
+// The checks of one expression or block that a shorter or clearer form
+// replaces.
+use @vesper/ast::{Ast, EX_BINARY, EX_BLOCK, EX_IF, EX_NAME, EX_TUPLE, EX_UNARY, ExprNode};
+use @vesper/ast::{TYPE_INFER, expr_at, list_at, list_len, none, pat_at, stmt_at, type_at};
+use @vesper/ast::generators::{EX_ASSIGN, EX_LOOP, PAT_BIND, STMT_LET};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_else, k_if};
+use @vesper/lint::checks::{CheckedRule, FlowCheck, TautologyCheck, check_id};
+
+use self::check_syntax::{constant_of, same_pure_tree, unsigned_place, written_operator};
+use self::idioms::{IdiomFinding, add_finding, same_place_ast, token_at, token_kind, trivia};
+
+const SLASH: u8 = 47;
+
+pub fn expression_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_BINARY {
+        binary_checks(in ast, in world, in tokens, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_IF {
+        if written(in tokens, e, k_if()) {
+            if_checks(in ast, in tokens, in bytes, e, fi, inout r#out);
+        }
+    } else if e.kind == EX_LOOP {
+        if empty_block(in ast, in bytes, e.a) {
+            report(inout r#out, flow(FlowCheck::EmptyLoop), fi, e);
+        }
+    } else if e.kind == EX_BLOCK {
+        if let_then_return(in ast, e) {
+            report(inout r#out, flow(FlowCheck::LetAndReturn), fi, expr_at(in ast, e.b));
+        }
+    } else if e.kind == EX_ASSIGN && repeats_target(in ast, in tokens, in bytes, e) {
+        let code = check_id(CheckedRule::Tautology, TautologyCheck::MisrefactoredAssignOp);
+        report(inout r#out, code, fi, e);
+    }
+}
+
+fn written(in tokens: Tokens, e: ExprNode, keyword: u8) -> bool {
+    token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == keyword
+}
+
+fn spelled(in ast: Ast, symbol: u32, in text: Str) -> bool {
+    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
+}
+
+fn operator(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], e: ExprNode, in op: Str) -> bool {
+    spelled(in ast, e.a, in op)
+        && written_operator(in tokens, in bytes, expr_at(in ast, e.b), expr_at(in ast, e.c), in op)
+}
+
+// A block or unit with nothing in it and no comment to say why.
+fn empty_block(in ast: Ast, in bytes: Slice[u8], id: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.start >= e.end {
+        return false;
+    }
+    for i in widen_u64(e.start)..widen_u64(e.end) {
+        if bytes.try_get(i) == Option::Some(SLASH) {
+            return false;
+        }
+    }
+    if e.kind == EX_BLOCK {
+        list_len(in ast, e.a) == 0 && (e.b == none() || unit(in ast, e.b))
+    } else {
+        unit(in ast, id)
+    }
+}
+
+fn unit(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    e.kind == EX_TUPLE && list_len(in ast, e.a) == 0
+}
+
+// The value of a block that holds one literal and no statement.
+fn only_constant(in ast: Ast, id: u32) -> Option[i64] {
+    if id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_BLOCK {
+        constant_of(in ast, id)
+    } else if list_len(in ast, e.a) == 0 && e.b != none() {
+        constant_of(in ast, e.b)
+    } else {
+        Option::None
+    }
+}
+
+fn if_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let written_else = e.c != none() && {
+        let other = expr_at(in ast, e.c);
+        other.start < other.end
+    };
+    if !written_else {
+        if empty_block(in ast, in bytes, e.b) {
+            report(inout r#out, flow(FlowCheck::NeedlessIfs), fi, e);
+        }
+        return;
+    }
+    if empty_block(in ast, in bytes, e.c) {
+        report(inout r#out, flow(FlowCheck::NeedlessElse), fi, expr_at(in ast, e.c));
+    }
+    if only_constant(in ast, e.b) == Option::Some(1)
+        && only_constant(in ast, e.c) == Option::Some(0)
+    {
+        report(inout r#out, flow(FlowCheck::BoolToIntWithIf), fi, e);
+    }
+    // An `else if` chain reads in the order it is written.
+    let other = expr_at(in ast, e.c);
+    let chained = other.kind == EX_IF && written(in tokens, other, k_if());
+    if !chained && !else_clause(in tokens, e) && negated(in ast, e.a) {
+        report(inout r#out, flow(FlowCheck::IfNotElse), fi, e);
+    }
+}
+
+// Whether the `if` is written right after an `else`.
+fn else_clause(in tokens: Tokens, e: ExprNode) -> bool {
+    let mut at = token_at(in tokens, widen_u64(e.start));
+    while at > 0 {
+        at = at -% 1;
+        if !trivia(token_kind(in tokens, at)) {
+            return token_kind(in tokens, at) == k_else();
+        }
+    }
+    false
+}
+
+fn negated(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    (e.kind == EX_UNARY && spelled(in ast, e.a, in "!"))
+        || (e.kind == EX_BINARY && spelled(in ast, e.a, in "!="))
+}
+
+fn binary_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if absurd_extreme(in ast, in world, in tokens, in bytes, e) {
+        let code = check_id(CheckedRule::Tautology, TautologyCheck::AbsurdExtremeComparisons);
+        report(inout r#out, code, fi, e);
+    }
+    if zero_over_zero(in ast, in tokens, in bytes, e) {
+        let code = check_id(CheckedRule::Tautology, TautologyCheck::ZeroDividedByZero);
+        report(inout r#out, code, fi, e);
+    }
+    if operator(in ast, in tokens, in bytes, e, in "||") && one_comparison(in ast, e.b, e.c) {
+        report(inout r#out, flow(FlowCheck::DoubleComparisons), fi, e);
+    }
+    if (operator(in ast, in tokens, in bytes, e, in ">=") && plus_one(in ast, e.c))
+        || (operator(in ast, in tokens, in bytes, e, in "<=") && plus_one(in ast, e.b))
+    {
+        report(inout r#out, flow(FlowCheck::IntPlusOne), fi, e);
+    }
+    if operator(in ast, in tokens, in bytes, e, in "*")
+        && (constant_of(in ast, e.b) == Option::Some(-1)
+            || constant_of(in ast, e.c) == Option::Some(-1))
+    {
+        report(inout r#out, flow(FlowCheck::NegMultiply), fi, e);
+    }
+}
+
+// An unsigned value against its least value, where the answer is fixed.
+fn absurd_extreme(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+) -> bool {
+    let zero_right = constant_of(in ast, e.c) == Option::Some(0)
+        && unsigned_place(in ast, in world, e.b)
+        && (operator(in ast, in tokens, in bytes, e, in "<")
+            || operator(in ast, in tokens, in bytes, e, in ">="));
+    let zero_left = constant_of(in ast, e.b) == Option::Some(0)
+        && unsigned_place(in ast, in world, e.c)
+        && (operator(in ast, in tokens, in bytes, e, in ">")
+            || operator(in ast, in tokens, in bytes, e, in "<="));
+    zero_right || zero_left
+}
+
+fn zero_over_zero(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], e: ExprNode) -> bool {
+    constant_of(in ast, e.b) == Option::Some(0)
+        && constant_of(in ast, e.c) == Option::Some(0)
+        && (operator(in ast, in tokens, in bytes, e, in "/")
+            || operator(in ast, in tokens, in bytes, e, in "%"))
+}
+
+// `a < b || a == b`, which is `a <= b`.
+fn one_comparison(in ast: Ast, first: u32, second: u32) -> bool {
+    let a = expr_at(in ast, first);
+    let b = expr_at(in ast, second);
+    if a.kind != EX_BINARY || b.kind != EX_BINARY {
+        return false;
+    }
+    let ordered = spelled(in ast, a.a, in "<") || spelled(in ast, a.a, in ">");
+    let equal = spelled(in ast, b.a, in "==");
+    ordered && equal && same_pure_tree(in ast, a.b, b.b) && same_pure_tree(in ast, a.c, b.c)
+}
+
+fn plus_one(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    e.kind == EX_BINARY
+        && spelled(in ast, e.a, in "+")
+        && constant_of(in ast, e.c) == Option::Some(1)
+}
+
+// `let x = value; x`
+fn let_then_return(in ast: Ast, block: ExprNode) -> bool {
+    let count = list_len(in ast, block.a);
+    if count == 0 || block.b == none() {
+        return false;
+    }
+    let stmt = stmt_at(in ast, list_at(in ast, block.a, count -% 1));
+    let tail = expr_at(in ast, block.b);
+    let annotated = stmt.ty != none() && type_at(in ast, stmt.ty).kind != TYPE_INFER;
+    if stmt.kind != STMT_LET || annotated || tail.kind != EX_NAME {
+        return false;
+    }
+    let pattern = pat_at(in ast, stmt.pat);
+    pattern.kind == PAT_BIND
+        && pattern.start < pattern.end
+        && lint_name_bytes(in ast, pattern.a)
+            .as_slice()
+            .eq(in lint_name_bytes(in ast, tail.a).as_slice())
+}
+
+// `a += a + b`, which adds `a` twice.
+fn repeats_target(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], e: ExprNode) -> bool {
+    let value = expr_at(in ast, e.c);
+    if value.kind != EX_BINARY {
+        return false;
+    }
+    let target = expr_at(in ast, e.b);
+    let compound = (spelled(in ast, value.a, in "+")
+        && written_operator(in tokens, in bytes, target, value, in "+="))
+        || (spelled(in ast, value.a, in "*")
+            && written_operator(in tokens, in bytes, target, value, in "*="))
+        || (spelled(in ast, value.a, in "-")
+            && written_operator(in tokens, in bytes, target, value, in "-="));
+    let first = same_place_ast(in ast, e.b, value.b);
+    let second = same_place_ast(in ast, e.b, value.c);
+    compound && (first || (second && !spelled(in ast, value.a, in "-")))
+}
+
+fn flow(slot: u64) -> u64 {
+    check_id(CheckedRule::RedundantFlow, slot)
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], code: u64, fi: u64, e: ExprNode) {
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}

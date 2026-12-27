@@ -2,7 +2,8 @@
 // migrate.rs): lift a preprocessor-free C header or a Rust crate into Vesper
 // declarations, a migration report and a Bridge `.vsys` spec. Every line and
 // error text is what the Rust tool prints.
-use @vesper/tool-kit::{take_vector, return_vector};
+use @vesper-codegen/core::proto_lens::emit_projection_lens;
+use @vesper-codegen/core::proto_message::parse_message;
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, create_dir_all_path, is_dir_path, read_path, write_path};
 use @vesper-std/hash::blake3::blake3_new;
@@ -19,7 +20,9 @@ use @vesper/tool-kit::{
     print,
     push_decimal,
     report_error,
+    return_vector,
     same,
+    take_vector,
     utf8_error,
 };
 use self::analyze::analyze_header;
@@ -39,6 +42,13 @@ const HELP: Str = "Usage: vesper migrate --source <path> -o <dir> [options]\n\nL
 
 const INVALID_UTF8: Str = "stream did not contain valid UTF-8";
 const DEFAULT_TRIPLE: Str = "x86_64-unknown-linux-gnu";
+const PROTO_LENS_FLAG: Str = "--proto-lens";
+const OLD_TYPE_FLAG: Str = "--old-type";
+const NEW_TYPE_FLAG: Str = "--new-type";
+const DEFAULT_OLD_TYPE: Str = "V1";
+const DEFAULT_NEW_TYPE: Str = "V2";
+const MAX_PROTO_LENS_BYTES: u64 = 1048576;
+const MAX_PROTO_LENS_ITEMS: u64 = 1024;
 const DIGEST_BYTES: u64 = 32;
 const BYTE_SLASH: u8 = 47;
 const BYTE_LF: u8 = 10;
@@ -62,6 +72,11 @@ struct Options {
     has_artifact: bool,
     pkg_config: ChunkSeq[u8],
     has_pkg: bool,
+    has_proto_lens: bool,
+    proto_old: ChunkSeq[u8],
+    proto_new: ChunkSeq[u8],
+    old_type: ChunkSeq[u8],
+    new_type: ChunkSeq[u8],
 }
 
 fn line(in text: Slice[u8]) eff [Ffi[StdFs]] {
@@ -194,6 +209,21 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
         {
             return PARSE_HELP;
         }
+        if same(in arg.as_slice(), in PROTO_LENS_FLAG.as_bytes()) {
+            if o.has_proto_lens {
+                put(inout error, in "--proto-lens may only be specified once");
+                return PARSE_ERROR;
+            }
+            if i +% 1 >= n {
+                put(inout error, in "--proto-lens requires old and new .proto paths");
+                return PARSE_ERROR;
+            }
+            o.proto_old = argument(in args, i);
+            o.proto_new = argument(in args, i +% 1);
+            o.has_proto_lens = true;
+            i = (i +% 2);
+            continue;
+        }
         let takes_value = same(in arg.as_slice(), in "--source".as_bytes())
             || same(in arg.as_slice(), in "-o".as_bytes())
             || same(in arg.as_slice(), in "--library".as_bytes())
@@ -201,7 +231,9 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
             || same(in arg.as_slice(), in "--link".as_bytes())
             || same(in arg.as_slice(), in "--link-name".as_bytes())
             || same(in arg.as_slice(), in "--artifact".as_bytes())
-            || same(in arg.as_slice(), in "--pkg-config".as_bytes());
+            || same(in arg.as_slice(), in "--pkg-config".as_bytes())
+            || same(in arg.as_slice(), in OLD_TYPE_FLAG.as_bytes())
+            || same(in arg.as_slice(), in NEW_TYPE_FLAG.as_bytes());
         if !takes_value {
             put(inout error, in "unknown migrate option '");
             error.extend(in arg.as_slice());
@@ -243,6 +275,10 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
         } else if same(in arg.as_slice(), in "--artifact".as_bytes()) {
             o.artifact = value;
             o.has_artifact = true;
+        } else if same(in arg.as_slice(), in OLD_TYPE_FLAG.as_bytes()) {
+            o.old_type = value;
+        } else if same(in arg.as_slice(), in NEW_TYPE_FLAG.as_bytes()) {
+            o.new_type = value;
         } else {
             o.pkg_config = value;
             o.has_pkg = true;
@@ -468,6 +504,79 @@ fn write_migration(
     true
 }
 
+fn default_lens_type(in source: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    if let Option::Some(msg) = parse_message(in source) {
+        if msg.name_start < msg.name_end && msg.name_end <= source.len() {
+            name.extend(in source[msg.name_start..msg.name_end]);
+        }
+    }
+    name.extend(in suffix.as_bytes());
+    name
+}
+
+fn emit_proto_lens_text(
+    in old_source: Slice[u8],
+    in new_source: Slice[u8],
+    in old_type_override: Slice[u8],
+    in new_type_override: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    let old_type = if old_type_override.is_empty() {
+        default_lens_type(in old_source, in DEFAULT_OLD_TYPE)
+    } else {
+        let mut t = ChunkSeq::new[u8]();
+        t.extend(in old_type_override);
+        t
+    };
+    let new_type = if new_type_override.is_empty() {
+        default_lens_type(in new_source, in DEFAULT_NEW_TYPE)
+    } else {
+        let mut t = ChunkSeq::new[u8]();
+        t.extend(in new_type_override);
+        t
+    };
+    emit_projection_lens(
+        in old_source,
+        in new_source,
+        in old_type.as_slice(),
+        in new_type.as_slice(),
+        MAX_PROTO_LENS_BYTES,
+        MAX_PROTO_LENS_ITEMS,
+    )
+}
+
+fn run_proto_lens(in o: Options, inout error: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut old_bytes = ChunkSeq::new[u8]();
+    if !read_file(in o.proto_old.as_slice(), inout old_bytes, inout error) {
+        return EXIT_FAILED;
+    }
+    let mut new_bytes = ChunkSeq::new[u8]();
+    if !read_file(in o.proto_new.as_slice(), inout new_bytes, inout error) {
+        return EXIT_FAILED;
+    }
+    match emit_proto_lens_text(
+        in old_bytes.as_slice(),
+        in new_bytes.as_slice(),
+        in o.old_type.as_slice(),
+        in o.new_type.as_slice(),
+    ) {
+        Option::Some(rendered) => {
+            if print(in rendered.as_slice()) {
+                EXIT_OK
+            } else {
+                EXIT_PANIC
+            }
+        },
+        Option::None => {
+            put(
+                inout error,
+                in "protobuf schemas are incompatible or cannot produce a total projection lens",
+            );
+            EXIT_FAILED
+        },
+    }
+}
+
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let args = arguments();
     let mut o = Options {
@@ -485,6 +594,11 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
         has_artifact: false,
         pkg_config: ChunkSeq::new[u8](),
         has_pkg: false,
+        has_proto_lens: false,
+        proto_old: ChunkSeq::new[u8](),
+        proto_new: ChunkSeq::new[u8](),
+        old_type: ChunkSeq::new[u8](),
+        new_type: ChunkSeq::new[u8](),
     };
     o.triple.extend(in DEFAULT_TRIPLE.as_bytes());
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -497,9 +611,50 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
         report_error(in error.as_slice());
         return EXIT_FAILED;
     }
+    if o.has_proto_lens {
+        let status = run_proto_lens(in o, inout error);
+        if status != EXIT_OK && !error.is_empty() {
+            report_error(in error.as_slice());
+        }
+        return status;
+    }
     if migrate(in o, inout error) {
         return EXIT_OK;
     }
     report_error(in error.as_slice());
     EXIT_FAILED
+}
+
+test {
+    fn test_proto_lens_default_types_and_emission() -> bool {
+        let old = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n}\n";
+        let compat = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n  optional uint64 memo = 2;\n}\n";
+        let bad_type = "syntax = \"proto3\";\nmessage Entry {\n  string id = 1;\n}\n";
+        let bad_req = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n  uint64 memo = 2;\n}\n";
+        let expected = "pub fn upcast(in value: EntryV1) -> EntryV2 {\n    EntryV2 {\n        id: value.id,\n        memo: Option::None\n    }\n}\n\npub fn try_downcast(in value: EntryV2) -> Option[EntryV1] {\n    if value.memo != Option::None {\n        return Option::None;\n    }\n    Option::Some(EntryV1 {\n        id: value.id\n    })\n}\n";
+        let ok = match emit_proto_lens_text(
+            in old.as_bytes(),
+            in compat.as_bytes(),
+            in "".as_bytes(),
+            in "".as_bytes(),
+        ) {
+            Option::Some(rendered) => rendered.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        };
+        ok
+            && emit_proto_lens_text(
+                in old.as_bytes(),
+                in bad_type.as_bytes(),
+                in "".as_bytes(),
+                in "".as_bytes(),
+            )
+                == Option::None
+            && emit_proto_lens_text(
+                in old.as_bytes(),
+                in bad_req.as_bytes(),
+                in "".as_bytes(),
+                in "".as_bytes(),
+            )
+                == Option::None
+    }
 }

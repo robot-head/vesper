@@ -446,4 +446,60 @@ test {
                 )
             && http2_stream_ended(in reader)
     }
+
+    const PROP_H2_KIND_MOD: u8 = 12;
+    const PROP_H2_STREAM_ID: u32 = 1;
+    const PROP_H2_MAX_FLAGS: u8 = 0xff;
+
+    @fuzz_prop
+    fn prop_http2_frame_roundtrip_and_truncation(
+        raw_sid: u32,
+        raw_kind: u8,
+        flags: u8,
+        in payload: ChunkSeq[u8],
+    ) -> bool {
+        let sid = raw_sid & HTTP2_STREAM_ID_MASK;
+        let kind = raw_kind % PROP_H2_KIND_MOD;
+        let mut wire = ChunkSeq::new[u8]();
+        append_http2_frame_header(inout wire, sid, 0, kind, flags);
+        wire.extend(in payload.as_slice());
+        if !finish_http2_frame(inout wire, 0, MIN_FRAME_PAYLOAD) {
+            return payload.len() > MIN_FRAME_PAYLOAD;
+        }
+        let ok_full = read_http2_frame(in wire.as_slice(), MIN_FRAME_PAYLOAD)
+            == Result::Ok(
+                Option::Some(Http2Frame {
+                    stream_id: sid,
+                    kind,
+                    flags: flags & PROP_H2_MAX_FLAGS,
+                    next: wire.len(),
+                })
+            );
+        let ok_trunc = read_http2_frame(in wire[0..(wire.len() -% 1)], MIN_FRAME_PAYLOAD)
+            == Result::Ok(Option::None);
+        ok_full && ok_trunc
+    }
+
+    @fuzz_prop
+    fn prop_http2_stream_reader_error_is_atomic(in raw: ChunkSeq[u8]) -> bool {
+        let mut reader = match http2_stream_reader(PROP_H2_STREAM_ID, MIN_FRAME_PAYLOAD) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        let was_cont = http2_stream_awaits_continuation(in reader);
+        let was_end = http2_stream_ended(in reader);
+        match read_http2_stream_frame(inout reader, in raw.as_slice()) {
+            Result::Ok(Option::Some(sf)) =>
+                sf.payload_start >= HTTP2_FRAME_HEADER_BYTES
+                    && sf.payload_start <= sf.payload_end
+                    && sf.payload_end <= sf.next
+                    && sf.next <= raw.len(),
+            Result::Ok(Option::None) =>
+                http2_stream_awaits_continuation(in reader) == was_cont
+                    && http2_stream_ended(in reader) == was_end,
+            Result::Err(_) =>
+                http2_stream_awaits_continuation(in reader) == was_cont
+                    && http2_stream_ended(in reader) == was_end,
+        }
+    }
 }

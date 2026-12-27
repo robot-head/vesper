@@ -1,13 +1,34 @@
-// Ed25519 signatures and key strings in the registry's documents.
+// Signatures and key strings in the registry's documents. The test keys are
+// Ed25519 ones. Every signature the registry makes with a key it holds day to
+// day is made by `daily_signature`, from the seeds or, when they name a Cloud
+// KMS key ring, by the ring's keys.
 use @vesper/loom-cas-codec::id::hex_into;
 use @vesper-std/sugar::ensure;
 use @vesper/crypto::{CryptoError, ed25519_public, ed25519_sign};
-use self::PublishError;
+use self::{PublishError, Seeds};
+use self::json::copy_of;
+use self::kms::{kms_public, kms_signature};
 
 const PUBLIC_KEY_BYTES: u64 = 32;
 const SIGNATURE_BYTES: u64 = 64;
 
-pub fn public_hex(in seed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[PublishError]] {
+// The keys the registry signs with while it runs. The root key is not one.
+pub copy enum DailyKey {
+    // The targets, snapshot and timestamp roles.
+    DailyMetadata,
+    // The role of each package.
+    DailyPackage,
+    DailyCountersign,
+    DailyLog,
+}
+
+pub fn hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    hex_into(in bytes, inout r#out);
+    r#out
+}
+
+pub fn public_of(in seed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[PublishError]] {
     let mut public = ChunkSeq::new[u8]();
     public.resize(PUBLIC_KEY_BYTES, 0);
     let made = handle Fail[CryptoError] in {
@@ -18,12 +39,10 @@ pub fn public_hex(in seed: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[Pub
         raise(_, _) => false,
     };
     ensure made else PublishError::SigningKeyUnusable;
-    let mut r#out = ChunkSeq::new[u8]();
-    hex_into(in public.as_slice(), inout r#out);
-    r#out
+    public
 }
 
-pub fn signature_hex(in seed: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8]
+pub fn signature_of(in seed: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[PublishError]] {
     let mut signature = ChunkSeq::new[u8]();
     signature.resize(SIGNATURE_BYTES, 0);
@@ -35,7 +54,35 @@ pub fn signature_hex(in seed: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8]
         raise(_, _) => false,
     };
     ensure made else PublishError::SigningKeyUnusable;
-    let mut r#out = ChunkSeq::new[u8]();
-    hex_into(in signature.as_slice(), inout r#out);
-    r#out
+    signature
+}
+
+// The public key of `which`: 32 bytes of an Ed25519 key, or the PEM of the
+// ECDSA key a key ring holds for `DailyMetadata`.
+pub fn daily_public(in seeds: Seeds, which: DailyKey) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    if !seeds.ring.is_empty() {
+        return kms_public(in seeds.ring.as_slice(), in seeds.cache.as_slice(), which);
+    }
+    match which {
+        DailyKey::DailyMetadata => public_of(in seeds.online.as_slice()),
+        DailyKey::DailyPackage => public_of(in seeds.role.as_slice()),
+        DailyKey::DailyCountersign => public_of(in seeds.countersig.as_slice()),
+        DailyKey::DailyLog => public_of(in seeds.log.as_slice()),
+    }
+}
+
+// The signature of `message` by `which`: 64 bytes of Ed25519, or ECDSA in DER.
+pub fn daily_signature(in seeds: Seeds, which: DailyKey, in message: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    if !seeds.ring.is_empty() {
+        let asked = copy_of(in message);
+        return kms_signature(which, in seeds.ring.as_slice(), in seeds.cache.as_slice(), in asked);
+    }
+    match which {
+        DailyKey::DailyMetadata => signature_of(in seeds.online.as_slice(), in message),
+        DailyKey::DailyPackage => signature_of(in seeds.role.as_slice(), in message),
+        DailyKey::DailyCountersign => signature_of(in seeds.countersig.as_slice(), in message),
+        DailyKey::DailyLog => signature_of(in seeds.log.as_slice(), in message),
+    }
 }
