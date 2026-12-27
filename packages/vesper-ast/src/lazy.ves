@@ -1233,11 +1233,32 @@ fn drive_call(
 copy struct TestScope {
     params: u32,
     site: u32,
+    floor: u64,
 }
 
+copy struct TestLocal {
+    original: u32,
+    binding: u32,
+}
+
+const TEST_LOCAL: Str = "$lazy_local";
 const TEST_PREFIX: Str = "$lazy_test";
 
-fn test_name(inout l.{ast, buf}: L, scope: TestScope, name: u32) -> u32 {
+fn test_name(
+    inout l.{ast, buf}: L,
+    scope: TestScope,
+    in locals: ChunkSeq[TestLocal],
+    name: u32,
+) -> u32 {
+    let mut i = locals.len();
+    while i > scope.floor {
+        i = i -% 1;
+        if let Option::Some(entry) = locals.try_get(i) {
+            if entry.original == name {
+                return entry.binding;
+            }
+        }
+    }
     let index = parameter_index(in l.ast, scope.params, name);
     if index == NO_SPINE {
         return name;
@@ -1252,21 +1273,27 @@ fn test_name(inout l.{ast, buf}: L, scope: TestScope, name: u32) -> u32 {
     join_names(inout l, stem, in "_", number)
 }
 
-fn guard_test(inout l: L, scope: TestScope, id: u32, inout at.{start, end}: Spans) -> u32 {
+fn guard_test(
+    inout l: L,
+    scope: TestScope,
+    inout locals: ChunkSeq[TestLocal],
+    id: u32,
+    inout at.{start, end}: Spans,
+) -> u32 {
     let node = expr_at(in l.ast, id);
     if node.kind == EX_NAME {
-        let name = test_name(inout l, scope, node.a);
+        let name = test_name(inout l, scope, in locals, node.a);
         return read(inout l, name, inout at);
     }
     if node.kind == EX_MATCH {
-        let value = guard_test(inout l, scope, node.a, inout at);
+        let value = guard_test(inout l, scope, inout locals, node.a, inout at);
         let base = mark(in l);
         let mut i = 0u64;
         while inc(i) < list_len(in l.ast, node.b) {
             let p = pat_at(in l.ast, list_at(in l.ast, node.b, i));
             let pat = mkp(inout l, p.kind, at.start, take(inout at), p.a, p.b, p.c);
             let body = list_at(in l.ast, node.b, inc(i));
-            let test = guard_test(inout l, scope, body, inout at);
+            let test = guard_test(inout l, scope, inout locals, body, inout at);
             push(inout l, pat);
             push(inout l, test);
             i = inc(inc(i));
@@ -1274,21 +1301,31 @@ fn guard_test(inout l: L, scope: TestScope, id: u32, inout at.{start, end}: Span
         return matching(inout l, value, base, none(), inout at);
     }
     if node.kind == EX_BLOCK {
+        let depth = locals.len();
         let nested = if node.c == none() {
             scope
         } else {
-            TestScope { params: node.c, site: id }
+            TestScope { params: node.c, site: id, floor: depth }
         };
         let base = mark(in l);
         for i in 0..list_len(in l.ast, node.a) {
             let stmt = stmt_at(in l.ast, list_at(in l.ast, node.a, i));
-            let value = guard_test(inout l, scope, stmt.value, inout at);
+            let value = guard_test(inout l, scope, inout locals, stmt.value, inout at);
             let new_stmt = if stmt.kind == STMT_LET {
                 let p = pat_at(in l.ast, stmt.pat);
-                let name = if node.c == none() {
+                // Arguments read the caller's scope. A helper body cannot
+                // see those locals, even when it calls a function whose
+                // name a local shadows. Clone each let with a private name.
+                let name = if p.kind != PAT_BIND {
                     p.a
+                } else if node.c != none() {
+                    test_name(inout l, nested, in locals, p.a)
                 } else {
-                    test_name(inout l, nested, p.a)
+                    let prefix = l.ast.names.intern(in TEST_LOCAL).id();
+                    let tag = decimal_name(inout l, w(stmt.pat));
+                    let binding = join_names(inout l, prefix, in "", tag);
+                    locals.push(TestLocal { original: p.a, binding });
+                    binding
                 };
                 let pat = mkp(inout l, p.kind, at.start, take(inout at), name, p.b, p.c);
                 let_stmt(inout l, pat, stmt.ty, value, stmt.mutable)
@@ -1298,15 +1335,16 @@ fn guard_test(inout l: L, scope: TestScope, id: u32, inout at.{start, end}: Span
             push(inout l, new_stmt);
         }
         let stmts = list_from(inout l, base);
-        let tail = guard_test(inout l, nested, node.b, inout at);
+        let tail = guard_test(inout l, nested, inout locals, node.b, inout at);
+        locals.truncate(depth);
         return mk(inout l, EX_BLOCK, at.start, take(inout at), stmts, tail, none());
     }
     if node.kind == EX_CALL {
-        let callee = guard_test(inout l, scope, node.a, inout at);
+        let callee = guard_test(inout l, scope, inout locals, node.a, inout at);
         let base = mark(in l);
         for i in 0..list_len(in l.ast, node.c) {
             let arg = arg_at(in l.ast, list_at(in l.ast, node.c, i));
-            let expr = guard_test(inout l, scope, arg.expr, inout at);
+            let expr = guard_test(inout l, scope, inout locals, arg.expr, inout at);
             let fresh = l.ast.args.alloc(ArgNode { expr, ..arg });
             push(inout l, fresh.raw());
         }
@@ -1314,7 +1352,7 @@ fn guard_test(inout l: L, scope: TestScope, id: u32, inout at.{start, end}: Span
         return mk(inout l, EX_CALL, at.start, take(inout at), callee, node.b, args);
     }
     let head = if node.kind == EX_IF {
-        guard_test(inout l, scope, node.a, inout at)
+        guard_test(inout l, scope, inout locals, node.a, inout at)
     } else {
         node.a
     };
@@ -1322,10 +1360,10 @@ fn guard_test(inout l: L, scope: TestScope, id: u32, inout at.{start, end}: Span
     let mut right = node.c;
     let pair = node.kind == EX_BINARY || node.kind == EX_ASSIGN || node.kind == EX_IF;
     if pair || node.kind == EX_UNARY {
-        left = guard_test(inout l, scope, node.b, inout at);
+        left = guard_test(inout l, scope, inout locals, node.b, inout at);
     }
     if pair {
-        right = guard_test(inout l, scope, node.c, inout at);
+        right = guard_test(inout l, scope, inout locals, node.c, inout at);
     }
     mk(inout l, node.kind, at.start, take(inout at), head, left, right)
 }
@@ -1453,8 +1491,9 @@ fn spine_arm(
     let mut body = mk(inout l, EX_BLOCK, at.start, take(inout at), stmts, tail, none());
     if !resume {
         if let Option::Some(testing) = row.condition {
-            let scope = TestScope { params: testing.params, site: none() };
-            let test = guard_test(inout l, scope, testing.test, inout at);
+            let scope = TestScope { params: testing.params, site: none(), floor: 0 };
+            let mut locals = ChunkSeq::new[TestLocal]();
+            let test = guard_test(inout l, scope, inout locals, testing.test, inout at);
             let when_true = testing.when_true;
             let skip = force_body(inout l, drive, row, value, inout at);
             let yes = if when_true { body } else { skip };
