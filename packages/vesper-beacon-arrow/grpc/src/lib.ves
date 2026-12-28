@@ -25,12 +25,16 @@ use @vesper/prism-http2::{
     HTTP2_DATA_FRAME,
     HTTP2_END_HEADERS,
     HTTP2_END_STREAM,
+    HTTP2_ERROR_CODE_BYTES,
+    HTTP2_GOAWAY_BYTES,
+    HTTP2_GOAWAY_FRAME,
     HTTP2_HEADERS_FRAME,
     HTTP2_INITIAL_WINDOW,
     HTTP2_MAX_CONCURRENT_STREAMS,
     HTTP2_SETTINGS_FRAME,
     HTTP2_SETTING_BYTES,
     HTTP2_SETTING_ID_BYTES,
+    HTTP2_STREAM_ID_BYTES,
     HTTP2_STREAM_ID_MASK,
     Http2StreamReader,
     append_http2_frame_header,
@@ -178,6 +182,10 @@ pub const PAYLOAD_TOO_LARGE: u64 = 20;
 pub const RESERVED: u64 = 0;
 pub const CLOSED: u64 = 1;
 pub const FULL: u64 = 2;
+// HTTP/2 error codes a GOAWAY names.
+const H2_PROTOCOL_ERROR: u64 = 1;
+const H2_FLOW_CONTROL_ERROR: u64 = 3;
+const H2_ENHANCE_YOUR_CALM: u64 = 11;
 const ACCEPTED: i64 = 0;
 const INVALID_ARGUMENT: i64 = 3;
 const RESOURCE_EXHAUSTED: i64 = 8;
@@ -439,6 +447,8 @@ pub struct Call {
     status: u64,
     last_stream: u64,
     error: u64,
+    // A request of the selected stream did not expand.
+    spoiled: bool,
     // Set for a server that takes several streams at once.
     multiplex: bool,
     // The highest identifier a peer's stream has had.
@@ -523,6 +533,7 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         status: UNSET,
         last_stream: UNSET,
         error: OK,
+        spoiled: false,
         multiplex: false,
         highest: 0,
         stream_consumed: 0,
@@ -935,6 +946,7 @@ pub fn call_ack(
         message,
         pending,
         server,
+        spoiled,
         started,
         status
     }: Call,
@@ -959,6 +971,7 @@ fn acknowledge(
         message,
         pending,
         server,
+        spoiled,
         started,
         status
     }: Call,
@@ -1012,6 +1025,7 @@ pub fn call_wait_ack(
         message,
         pending,
         server,
+        spoiled,
         started,
         status
     }: Call,
@@ -1361,6 +1375,7 @@ pub fn call_export_response(
         max_message,
         message,
         server,
+        spoiled,
         started,
         status
     }: Call
@@ -1649,6 +1664,7 @@ pub fn exchange_poll(
         call.message,
         call.pending,
         call.server,
+        call.spoiled,
         call.started,
         call.status,
         retired,
@@ -2001,6 +2017,28 @@ pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
     c.error
 }
 
+// True when a request on the selected stream did not expand, which leaves
+// the stream to be answered with an error.
+pub fn call_spoiled(in c: Call) -> bool {
+    c.spoiled
+}
+
+// The GOAWAY frame that tells the peer why a failed connection closes.
+pub fn call_goaway(in c: Call) -> ChunkSeq[u8] {
+    let code = if c.error == BAD_WINDOW {
+        H2_FLOW_CONTROL_ERROR
+    } else if c.error == OVER_LIMIT {
+        H2_ENHANCE_YOUR_CALM
+    } else {
+        H2_PROTOCOL_ERROR
+    };
+    let mut wire = ChunkSeq::new[u8]();
+    append_http2_frame_header(inout wire, 0, HTTP2_GOAWAY_BYTES, HTTP2_GOAWAY_FRAME, 0);
+    append_http2_number(inout wire, widen_u64(c.highest), HTTP2_STREAM_ID_BYTES);
+    append_http2_number(inout wire, code, HTTP2_ERROR_CODE_BYTES);
+    wire
+}
+
 pub fn call_next(
     inout c.{
         body,
@@ -2011,12 +2049,14 @@ pub fn call_next(
         has_message,
         inbound,
         max_message,
-        message
+        message,
+        server,
+        spoiled
     }: Call
 ) -> bool {
     c.message.clear();
     c.has_message = false;
-    if c.error != OK || c.body.len() -% c.cursor < FRAME_HEADER_BYTES {
+    if c.error != OK || c.spoiled || c.body.len() -% c.cursor < FRAME_HEADER_BYTES {
         return false;
     }
     let mut len: u64 = 0;
@@ -2037,7 +2077,12 @@ pub fn call_next(
         if c.inbound == IDENTITY
             || !expand(inout c.message, in c.body[start..end], c.inbound, c.max_message)
         {
-            c.error = BAD_MESSAGE;
+            // A server fails this stream alone.
+            if c.server {
+                c.spoiled = true;
+            } else {
+                c.error = BAD_MESSAGE;
+            }
             return false;
         }
     } else {

@@ -1,6 +1,6 @@
 // What `sender_step` and `exporter_step` answer a server that writes its HTTP/2
-// frames by hand. The exit status is zero, or the number of the first check
-// that failed.
+// frames by hand, and what the receiver answers a client that does. The exit
+// status is zero, or the number of the first check that failed.
 use @vesper/beacon-arrow-grpc::Service;
 use @vesper/beacon-arrow-transport::client::{
     Exporter,
@@ -18,6 +18,7 @@ use @vesper/beacon-arrow-transport::client::{
 };
 use @vesper/beacon-arrow-transport::server::{
     Receiver,
+    receiver_accept_error,
     receiver_close,
     receiver_config,
     receiver_listen,
@@ -29,6 +30,7 @@ use @vesper/tcp::{
     loopback,
     socket_accept,
     socket_close_fd,
+    socket_connect,
     socket_listen,
     socket_receive,
     socket_transmit,
@@ -41,6 +43,7 @@ use @vesper/tcp::{
 const OK: u64 = 0;
 const RESOURCE_EXHAUSTED: u64 = 8;
 const UNIMPLEMENTED: u64 = 12;
+const INTERNAL: u64 = 13;
 // What a check answers when the sockets it needs cannot be had.
 const NO_SOCKET: u64 = 1000;
 const MAX_MESSAGE: u64 = 16777216;
@@ -351,6 +354,253 @@ fn never_sent() -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
     code
 }
 
+// What a hand-written client sends: the preface and empty SETTINGS.
+const PREFACE: Str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const DATA_KIND: u8 = 0;
+const HEADERS_KIND: u8 = 1;
+const SETTINGS_KIND: u8 = 4;
+const GOAWAY_KIND: u8 = 7;
+const END_STREAM_FLAG: u8 = 1;
+const END_HEADERS_FLAG: u8 = 4;
+const FIRST: u8 = 1;
+const SECOND: u8 = 3;
+const LOGS_PATH: Str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+const ARROW_PATH: Str = "/opentelemetry.proto.experimental.arrow.v1.ArrowLogsService/ArrowLogs";
+const GRPC: Str = "application/grpc";
+// A message's prefix: not compressed and empty, compressed with two bytes that
+// no coding reads, compressed and empty, and past the size limit.
+const PLAIN: Str = "\x00\x00\x00\x00\x00";
+const SPOILED: Str = "\x01\x00\x00\x00\x02ab";
+const FLAGGED: Str = "\x01\x00\x00\x00\x00";
+const TOO_LONG: Str = "\x00\x7f\x00\x00\x00";
+const STATUS_FIELD: Str = "grpc-status";
+const DIGIT_ZERO: u8 = 48;
+const TEN: u64 = 10;
+const BYTE: u64 = 256;
+// No status seen.
+const NO_STATUS: u64 = 1000;
+const QUIET_WAIT_MS: i32 = 200;
+
+fn frame(kind: u8, flags: u8, stream: u8, in payload: Slice[u8], inout wire: ChunkSeq[u8]) {
+    let n = payload.len();
+    wire.push(0);
+    wire.push(wrapping_u8(n / BYTE));
+    wire.push(wrapping_u8(n));
+    wire.push(kind);
+    wire.push(flags);
+    wire.push(0);
+    wire.push(0);
+    wire.push(0);
+    wire.push(stream);
+    wire.extend(in payload);
+}
+
+// A literal field that enters no table.
+fn field(in name: Str, in value: Str, inout block: ChunkSeq[u8]) {
+    block.push(0);
+    block.push(wrapping_u8(name.as_bytes().len()));
+    block.extend(in name.as_bytes());
+    block.push(wrapping_u8(value.as_bytes().len()));
+    block.extend(in value.as_bytes());
+}
+
+fn request(stream: u8, in path: Str, in mime: Str, in coding: Str, inout wire: ChunkSeq[u8]) {
+    let mut block = ChunkSeq::new[u8]();
+    field(in ":method", in "POST", inout block);
+    field(in ":scheme", in "http", inout block);
+    field(in ":path", in path, inout block);
+    field(in ":authority", in "localhost", inout block);
+    field(in "content-type", in mime, inout block);
+    field(in "te", in "trailers", inout block);
+    if !coding.as_bytes().is_empty() {
+        field(in "grpc-encoding", in coding, inout block);
+    }
+    frame(HEADERS_KIND, END_HEADERS_FLAG, stream, in block.as_slice(), inout wire);
+}
+
+// The status in the header block `block`, or `NO_STATUS`.
+fn status_in(in block: Slice[u8]) -> u64 {
+    let name = STATUS_FIELD.as_bytes();
+    for at in 0..block.len() {
+        let mut same = at +% name.len() < block.len();
+        if same {
+            for i in 0..name.len() {
+                same = same && block.try_get(at +% i) == name.try_get(i);
+            }
+        }
+        if same {
+            let digits = widen_u64(block.try_get(at +% name.len()).unwrap_or(0));
+            let mut code: u64 = 0;
+            for i in 0..digits {
+                let digit = block.try_get(at +% name.len() +% 1 +% i).unwrap_or(DIGIT_ZERO);
+                code = code *% TEN +% widen_u64(digit -% DIGIT_ZERO);
+            }
+            return code;
+        }
+    }
+    NO_STATUS
+}
+
+// The statuses of the first and second stream in `got`, and whether it holds a
+// GOAWAY.
+fn answers(in got: Slice[u8]) -> (u64, u64, bool) {
+    let mut at: u64 = 0;
+    let mut first = NO_STATUS;
+    let mut second = NO_STATUS;
+    let mut going = false;
+    while got.len() -% at >= FRAME_HEADER {
+        let length = widen_u64(got.try_get(at +% 1).unwrap_or(0)) *% BYTE
+            +% widen_u64(
+                got.try_get(at +% 2).unwrap_or(0),
+            );
+        let kind = got.try_get(at +% 3).unwrap_or(0);
+        let stream = got.try_get(at +% 8).unwrap_or(0);
+        let start = at +% FRAME_HEADER;
+        if length > got.len() -% start {
+            break;
+        }
+        if kind == GOAWAY_KIND {
+            going = true;
+        }
+        if kind == HEADERS_KIND {
+            let code = status_in(in got[start..start +% length]);
+            if code != NO_STATUS && stream == FIRST {
+                first = code;
+            }
+            if code != NO_STATUS && stream == SECOND {
+                second = code;
+            }
+        }
+        at = start +% length;
+    }
+    (first, second, going)
+}
+
+// Send `wire` to a receiver and read until both streams are answered or the
+// connection is told to go.
+fn told(in wire: Slice[u8]) -> (u64, u64, bool) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let none = (NO_STATUS, NO_STATUS, false);
+    let mut r = match listen(0) {
+        Option::Some(v) => v,
+        Option::None => return none,
+    };
+    let fd = match socket_connect(loopback(receiver_port(in r)), WAIT_MS * 1000) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return none,
+    };
+    let mut sent: u64 = 0;
+    let mut got = ChunkSeq::new[u8]();
+    let mut result = none;
+    for _ in 0..ROUNDS {
+        let _ = socket_transmit(fd, in wire, inout sent);
+        let _ = receiver_step(inout r, WAIT_MS);
+        let _ = socket_receive(fd, inout got, READ_BYTES);
+        result = answers(in got.as_slice());
+        let (first, second, going) = result;
+        if going || (first != NO_STATUS && second != NO_STATUS) {
+            break;
+        }
+    }
+    socket_close_fd(fd);
+    receiver_close(inout r);
+    result
+}
+
+fn opening() -> ChunkSeq[u8] {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.extend(in PREFACE.as_bytes());
+    frame(SETTINGS_KIND, 0, 0, in "".as_bytes(), inout wire);
+    wire
+}
+
+// One refused request, then a sound one on the same connection.
+fn beside(in path: Str, in mime: Str, in coding: Str, in message: Str, end: u8) -> (u64, u64, bool)
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut wire = opening();
+    request(FIRST, in path, in mime, in coding, inout wire);
+    frame(DATA_KIND, end, FIRST, in message.as_bytes(), inout wire);
+    request(SECOND, in LOGS_PATH, in GRPC, in "", inout wire);
+    frame(DATA_KIND, END_STREAM_FLAG, SECOND, in PLAIN.as_bytes(), inout wire);
+    told(in wire.as_slice())
+}
+
+fn refused(in path: Str, in mime: Str, in coding: Str, in message: Str, end: u8, code: u64) -> bool
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let (first, second, going) = beside(in path, in mime, in coding, in message, end);
+    first == code && second == OK && !going
+}
+
+// A DATA frame on stream zero is an error of the connection.
+fn told_to_go() -> bool eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut wire = opening();
+    frame(DATA_KIND, 0, 0, in PLAIN.as_bytes(), inout wire);
+    let (_, _, going) = told(in wire.as_slice());
+    going
+}
+
+// An accept that fails does not end the step, and the next one that succeeds
+// clears the failure. The listener is stood in for by a socket that is ready
+// to read and cannot accept.
+fn accept_failure() -> i32 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let l = match socket_listen(in loopback(0)) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return 17,
+    };
+    // Nothing waits, so a listener that blocks would never come back.
+    if let Result::Ok(_) = socket_accept(l.fd) {
+        return 17;
+    }
+    let client = match socket_connect(loopback(l.port), WAIT_MS * 1000) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return 17,
+    };
+    let mut ready = peer();
+    for _ in 0..ROUNDS {
+        match socket_accept(l.fd) {
+            Result::Ok(v) => {
+                ready.fd = v;
+                break;
+            },
+            Result::Err(_) => {},
+        }
+    }
+    let mut sent: u64 = 0;
+    let _ = socket_transmit(client, in PREFACE.as_bytes(), inout sent);
+    pause(inout ready);
+    let mut r = match listen(0) {
+        Option::Some(v) => v,
+        Option::None => return 17,
+    };
+    let real = r.listener;
+    r.listener = ready.fd;
+    if let Result::Err(_) = receiver_step(inout r, QUIET_WAIT_MS) {
+        return 18;
+    }
+    if let Option::None = receiver_accept_error(in r) {
+        return 18;
+    }
+    r.listener = real;
+    let mut e = exporter_new(
+        loopback(receiver_port(in r)),
+        in "localhost".as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    let code = through(inout r, inout e);
+    let cleared = if let Option::None = receiver_accept_error(in r) {
+        true
+    } else {
+        false
+    };
+    socket_close_fd(ready.fd);
+    socket_close_fd(client);
+    socket_close_fd(l.fd);
+    receiver_close(inout r);
+    exporter_close(inout e);
+    if code == OK && cleared { 0 } else { 19 }
+}
+
 fn main() -> i32 eff [Ffi[TcpNet], Ffi[Crypto]] {
     let bytes = BATCH.as_bytes().len();
     if arrow(Answer::ReplyUnimplemented, false, MAX_MESSAGE, bytes) != UNIMPLEMENTED {
@@ -382,6 +632,31 @@ fn main() -> i32 eff [Ffi[TcpNet], Ffi[Crypto]] {
     }
     if unary(Answer::ReplyServed, false, SMALL_MESSAGE, BATCH_BYTES) != SEND_OVER_LIMIT {
         return 10;
+    }
+    if !refused(in LOGS_PATH, in GRPC, in "snappy", in PLAIN, END_STREAM_FLAG, UNIMPLEMENTED) {
+        return 11;
+    }
+    if !refused(in LOGS_PATH, in GRPC, in "", in TOO_LONG, 0, RESOURCE_EXHAUSTED) {
+        return 12;
+    }
+    if !refused(in LOGS_PATH, in GRPC, in "", in FLAGGED, END_STREAM_FLAG, INTERNAL) {
+        return 13;
+    }
+    if !refused(in LOGS_PATH, in "text/plain", in "", in PLAIN, END_STREAM_FLAG, INTERNAL) {
+        return 14;
+    }
+    if !refused(in LOGS_PATH, in GRPC, in "gzip", in SPOILED, END_STREAM_FLAG, INTERNAL) {
+        return 15;
+    }
+    if !refused(in ARROW_PATH, in GRPC, in "gzip", in SPOILED, 0, INTERNAL) {
+        return 16;
+    }
+    let accepting = accept_failure();
+    if accepting != 0 {
+        return accepting;
+    }
+    if !told_to_go() {
+        return 20;
     }
     0
 }
