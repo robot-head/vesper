@@ -27,7 +27,7 @@ use std::sync::atomic::{Ordering, fence};
 
 use zeroize::Zeroize;
 
-use crate::{LENGTH, OK, guard, slice, slice_mut};
+use crate::{FAILED, LENGTH, OK, guard, guard_or, slice, slice_mut};
 
 /// Whether a platform protection was applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,21 +327,25 @@ pub unsafe extern "C" fn vcr_pages_new(
     }
 }
 
-/// One `INFO_*` field of `p`; 0 for an unknown field.
+/// One `INFO_*` field of `p`, or 0 for a missing handle or unknown field.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcr_pages_info(p: *const Pages, field: u32) -> u64 {
-    // SAFETY: the `.vsys` contract: `p` is live.
-    let p = unsafe { &*p };
-    match field {
-        INFO_MLOCK => p.mlock.code(),
-        INFO_MLOCK_OS_ERROR => p.mlock.os_error_word(),
-        INFO_DONTDUMP => p.dontdump.code(),
-        INFO_DONTDUMP_OS_ERROR => p.dontdump.os_error_word(),
-        INFO_MAPPED_LEN => p.mapped_len() as u64,
-        INFO_PAGE_ALIGNED => u64::from(p.is_page_aligned()),
-        INFO_LEN => p.len as u64,
-        _ => 0,
-    }
+    guard_or(0, || {
+        // SAFETY: the .vsys caller lends a live handle or null.
+        let Some(p) = (unsafe { p.as_ref() }) else {
+            return 0;
+        };
+        match field {
+            INFO_MLOCK => p.mlock.code(),
+            INFO_MLOCK_OS_ERROR => p.mlock.os_error_word(),
+            INFO_DONTDUMP => p.dontdump.code(),
+            INFO_DONTDUMP_OS_ERROR => p.dontdump.os_error_word(),
+            INFO_MAPPED_LEN => p.mapped_len() as u64,
+            INFO_PAGE_ALIGNED => u64::from(p.is_page_aligned()),
+            INFO_LEN => p.len as u64,
+            _ => 0,
+        }
+    })
 }
 
 /// Copies `out_len` bytes starting at `off` out of the pages. [`LENGTH`]
@@ -353,14 +357,20 @@ pub unsafe extern "C" fn vcr_pages_read(
     out: *mut u8,
     out_len: usize,
 ) -> u32 {
-    // SAFETY: the `.vsys` contract: `p` is live, `(out, out_len)` writable.
-    let (p, out) = unsafe { (&*p, slice_mut(out, out_len)) };
-    guard(|| match range(p.len, off, out.len()) {
-        Some(at) => {
-            out.copy_from_slice(&p.bytes()[at..at + out.len()]);
-            OK
+    guard(|| {
+        // SAFETY: the .vsys caller lends a live handle or null.
+        let Some(p) = (unsafe { p.as_ref() }) else {
+            return FAILED;
+        };
+        let Some(at) = range(p.len, off, out_len) else {
+            return LENGTH;
+        };
+        if out_len != 0 && out.is_null() {
+            return LENGTH;
         }
-        None => LENGTH,
+        // SAFETY: the caller supplies a disjoint writable buffer.
+        unsafe { slice_mut(out, out_len) }.copy_from_slice(&p.bytes()[at..at + out_len]);
+        OK
     })
 }
 
@@ -373,15 +383,20 @@ pub unsafe extern "C" fn vcr_pages_write(
     src: *const u8,
     src_len: usize,
 ) -> u32 {
-    // SAFETY: the `.vsys` contract: `p` is live and exclusive, `(src,
-    // src_len)` readable.
-    let (p, src) = unsafe { (&mut *p, slice(src, src_len)) };
-    guard(|| match range(p.len, off, src.len()) {
-        Some(at) => {
-            p.bytes_mut()[at..at + src.len()].copy_from_slice(src);
-            OK
+    guard(|| {
+        // SAFETY: the .vsys caller lends an exclusive live handle or null.
+        let Some(p) = (unsafe { p.as_mut() }) else {
+            return FAILED;
+        };
+        let Some(at) = range(p.len, off, src_len) else {
+            return LENGTH;
+        };
+        if src_len != 0 && src.is_null() {
+            return LENGTH;
         }
-        None => LENGTH,
+        // SAFETY: the caller supplies a disjoint readable buffer.
+        p.bytes_mut()[at..at + src_len].copy_from_slice(unsafe { slice(src, src_len) });
+        OK
     })
 }
 
@@ -395,9 +410,11 @@ fn range(len: usize, off: u64, n: usize) -> Option<usize> {
 /// Volatile zero-fill of the whole mapping.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcr_pages_wipe(p: *mut Pages) -> u32 {
-    // SAFETY: the `.vsys` contract: `p` is live and exclusive.
-    let p = unsafe { &mut *p };
     guard(|| {
+        // SAFETY: the .vsys caller lends an exclusive live handle or null.
+        let Some(p) = (unsafe { p.as_mut() }) else {
+            return FAILED;
+        };
         p.wipe();
         OK
     })
@@ -409,10 +426,13 @@ const NOT_ZERO: u32 = 0;
 /// 1 when a volatile read-back finds every mapped byte zero, else 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcr_pages_all_zero(p: *const Pages) -> u32 {
-    // SAFETY: the `.vsys` contract: `p` is live.
-    let p = unsafe { &*p };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| u32::from(p.all_zero())))
-        .unwrap_or(NOT_ZERO)
+    guard_or(NOT_ZERO, || {
+        // SAFETY: the .vsys caller lends a live handle or null.
+        let Some(p) = (unsafe { p.as_ref() }) else {
+            return NOT_ZERO;
+        };
+        u32::from(p.all_zero())
+    })
 }
 
 /// Wipes, unlocks and unmaps the pages. Null is a no-op.

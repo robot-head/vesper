@@ -63,6 +63,10 @@ impl Adt {
     }
 }
 
+// The bound of a struct's or enum's region parameter, which is no mode: its
+// argument names a region.
+pub const REGION_GENERIC_BOUND: u8 = 4;
+
 pub copy struct Generic {
     name: u32,
     bound: u8,
@@ -410,6 +414,29 @@ pub fn has_linear_region_payload(
     cap: u32,
     in bounds: Bounds,
 ) -> bool {
+    let mut walk = PayloadWalk { seen: ChunkSeq::new[u32]() };
+    region_payload_in(inout types, in names, in world, ty, cap, in bounds, inout walk)
+}
+
+// The compound types one payload walk has visited.
+struct PayloadWalk {
+    seen: ChunkSeq[u32],
+}
+
+// The instances of one struct or enum a payload walk opens before it answers
+// that a linear payload may be there. A polymorphic recursion never repeats an
+// instance, and its arguments can double in size at each one.
+const MAX_PAYLOAD_INSTANCES: u64 = 8;
+
+fn region_payload_in(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    cap: u32,
+    in bounds: Bounds,
+    inout walk: PayloadWalk,
+) -> bool {
     if ty == NONE32 || cap == 0 {
         return false;
     }
@@ -417,6 +444,15 @@ pub fn has_linear_region_payload(
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return false;
     }
+    // Types are shared, so one visit of each answers for them all.
+    for i in 0..walk.seen.len() {
+        if let Option::Some(other) = walk.seen.try_get(i) {
+            if other == ty {
+                return false;
+            }
+        }
+    }
+    walk.seen.push(ty);
     if node.kind == TyKind::Named
         && world.lookup(node.name) == NO_ADT
         && world.k.region_storage(node.name)
@@ -430,8 +466,68 @@ pub fn has_linear_region_payload(
     }
     for i in 0..w(node.n) {
         let part = types.arg(ty, i);
-        if has_linear_region_payload(inout types, in names, in world, part, cap, in bounds) {
+        if region_payload_in(inout types, in names, in world, part, cap, in bounds, inout walk) {
             return true;
+        }
+    }
+    node.kind == TyKind::Named
+        && field_region_payload(inout types, in names, in world, ty, cap, in bounds, inout walk)
+}
+
+// The only argument of `H[r]` is the capability, so the boxes of a struct or
+// enum with a region parameter are found in its fields.
+fn field_region_payload(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    cap: u32,
+    in bounds: Bounds,
+    inout walk: PayloadWalk,
+) -> bool {
+    let adt_index = world.lookup(types.node(ty).name);
+    if adt_index == NO_ADT {
+        return false;
+    }
+    let adt = world.adt(adt_index);
+    let mut takes_region = false;
+    for i in 0..w(adt.gn) {
+        takes_region = takes_region
+            || world.generic(add(w(adt.ga), i)).bound == REGION_GENERIC_BOUND;
+    }
+    if !takes_region {
+        return false;
+    }
+    let name = types.node(ty).name;
+    let mut instances: u64 = 0;
+    for i in 0..walk.seen.len() {
+        if let Option::Some(other) = walk.seen.try_get(i) {
+            let node = types.node(other);
+            if node.kind == TyKind::Named && node.name == name {
+                instances = instances +% 1;
+            }
+        }
+    }
+    if instances > MAX_PAYLOAD_INSTANCES {
+        return true;
+    }
+    let vars = world.vars_of(in types, adt, ty);
+    for vi in 0..w(adt.vn) {
+        let variant = world.variant(add(w(adt.va), vi));
+        for fi in 0..w(variant.fc) {
+            let field = world.field(add(w(variant.fa), fi));
+            let part = substitute(inout types, field.ty, in vars);
+            if region_payload_in(
+                inout types,
+                in names,
+                in world,
+                part,
+                cap,
+                in bounds,
+                inout walk,
+            ) {
+                return true;
+            }
         }
     }
     false
@@ -500,8 +596,14 @@ pub fn normalize_regions(inout types: Types, known: Known, ty: u32, in labels: V
         return id;
     }
     let tiled = node.name == known.tiled_seq && node.n == 2;
-    if tiled || known.region_handle(node.name) {
-        let slot: u64 = if tiled { 1 } else { 0 };
+    // A handle names its region in one argument. Any argument of another
+    // type that names one is a region parameter's (`H[r]`).
+    let handle = tiled || known.region_handle(node.name);
+    let label_slot: u64 = if tiled { 1 } else { 0 };
+    for slot in 0..args.len() {
+        if handle && slot != label_slot {
+            continue;
+        }
         let source = region_source_name(in types, u32_at(in args, slot));
         if source != 0 {
             let cap = labels.get(source -% 1);
@@ -1203,6 +1305,29 @@ impl World {
         }
     }
 
+    // Whether a struct or enum declares `name` as a region parameter.
+    pub fn region_parameter(in self, name: u32) -> bool {
+        for i in 0..self.generics.len() {
+            let generic = self.generic(i);
+            if generic.name == name && generic.bound == REGION_GENERIC_BOUND {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether the argument `arg` has the kind `generic` takes: a row for a
+    // row generic, a region for a region parameter, and otherwise a type. A
+    // region is a capability row, or a region parameter's name.
+    pub fn takes_kind(in self, in types: Types, generic: Generic, arg: u32) -> bool {
+        let node = types.node(arg);
+        if generic.bound == REGION_GENERIC_BOUND {
+            return node.kind == TyKind::Row
+                || (node.kind == TyKind::Named && node.n == 0 && self.region_parameter(node.name));
+        }
+        generic.row == (node.kind == TyKind::Row)
+    }
+
     pub fn generic(in self, i: u64) -> Generic {
         match self.generics.try_get(i) {
             Option::Some(generic) => generic,
@@ -1646,6 +1771,9 @@ pub const AVX512_PROFILE: Str = "Avx512";
 pub const SVE_PROFILE: Str = "Sve2";
 pub const RVV_PROFILE: Str = "Rvv1";
 pub const ISA_PROFILE_BOUND: Str = "IsaProfile";
+// The mark the lowering puts on the owner of a bound that sits where none is
+// supported, such as on an effect operation.
+pub const UNSUPPORTED_BOUND_PREFIX: Str = "$unsupported::";
 const PROFILE_VECTOR_NAME: Str = "VVec";
 const PROFILE_MASK_NAME: Str = "VMask";
 const WORD_BITS: u32 = 64;

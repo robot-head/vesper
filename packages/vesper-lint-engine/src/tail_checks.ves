@@ -41,6 +41,15 @@ use @vesper/lint::checks::{
 
 use @vesper-std/arena::idx_from_raw;
 
+use self::bug_checks::at;
+use self::call_support::{
+    callee_symbol,
+    from_stream,
+    manual_combinator,
+    redundant_flow,
+    report_at,
+    spelled,
+};
 use self::check_syntax::{
     call_argument,
     constant_of,
@@ -59,7 +68,7 @@ use self::idioms::{
     tokens_start,
     trivia,
 };
-use self::pedantic_util::NO_FUNCTION;
+use self::pedantic_util::{NO_FUNCTION, same_name};
 
 const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
@@ -85,7 +94,6 @@ const NTH_ARITY: u64 = 2;
 // A match holds a pattern and a body per arm.
 const PAIR_WORDS: u64 = 2;
 const BOOL_ARMS: u64 = 2;
-const STREAM_PACKAGE: Str = "stream";
 
 /// The checks that read one whole function.
 pub fn tail_function_checks(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
@@ -97,8 +105,8 @@ pub fn tail_function_checks(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkS
             stream_checks(in ast, e, fi, inout r#out);
         } else if e.kind == EX_UNARY {
             if negated_order(in ast, f, e) {
-                let code = flow(FlowCheck::NegCmpOpOnPartialOrd);
-                report(inout r#out, code, fi, e);
+                let code = redundant_flow(FlowCheck::NegCmpOpOnPartialOrd);
+                report_at(inout r#out, code, fi, e);
             }
         } else if e.kind == EX_BLOCK {
             skip_then_next(in ast, f, e, fi, inout r#out);
@@ -129,73 +137,11 @@ pub fn tail_comment_checks(
     }
 }
 
-fn flow(slot: u64) -> u64 {
-    check_id(CheckedRule::RedundantFlow, slot)
-}
-
-fn combinator(slot: u64) -> u64 {
-    check_id(CheckedRule::ManualCombinator, slot)
-}
-
-fn report(inout r#out: ChunkSeq[IdiomFinding], code: u64, fi: u64, e: ExprNode) {
-    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
-}
-
-fn at(in bytes: Slice[u8], i: u64) -> u8 {
-    bytes.try_get(i).unwrap_or(0)
-}
-
-fn starts(in bytes: Slice[u8], from: u64, in text: Str) -> bool {
-    let wanted = text.as_bytes();
-    for i in 0..wanted.len() {
-        if bytes.try_get(from +% i) != wanted.try_get(i) {
-            return false;
-        }
-    }
-    true
-}
-
 fn documentation(in bytes: Slice[u8], start: u64) -> bool {
     at(in bytes, start) == SLASH
         && at(in bytes, start +% 1) == SLASH
         && (at(in bytes, start +% 2) == SLASH && at(in bytes, start +% 3) != SLASH
             || at(in bytes, start +% 2) == BANG)
-}
-
-fn spelled(in ast: Ast, symbol: u32, in text: Str) -> bool {
-    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
-}
-
-fn same_name(in ast: Ast, a: u32, b: u32) -> bool {
-    lint_name_bytes(in ast, a).as_slice().eq(in lint_name_bytes(in ast, b).as_slice())
-}
-
-fn called(in ast: Ast, call: ExprNode) -> u32 {
-    let callee = expr_at(in ast, call.a);
-    if callee.kind == EX_NAME {
-        callee.a
-    } else if callee.kind == EX_FIELD {
-        callee.b
-    } else {
-        none()
-    }
-}
-
-// Whether the call is of `name` from the `stream` package.
-fn from_stream(in ast: Ast, call: ExprNode, in name: Str) -> bool {
-    let symbol = called(in ast, call);
-    if symbol == none() || !names_item(in ast, symbol, in name) {
-        return false;
-    }
-    let text = lint_name_bytes(in ast, symbol);
-    let path = item_start(in text.as_slice());
-    let package = STREAM_PACKAGE.as_bytes().len();
-    for i in 0..path {
-        if i +% package <= path && starts(in text.as_slice(), i, in STREAM_PACKAGE) {
-            return true;
-        }
-    }
-    false
 }
 
 /// The checks of one expression or block, for forms that a rule reports only
@@ -213,19 +159,19 @@ pub fn tail_checks(
     } else if e.kind == EX_CALL {
         if empty_clamp(in ast, e) {
             let code = check_id(CheckedRule::EmptyBounds, EmptyBoundsCheck::MinMax);
-            report(inout r#out, code, fi, e);
+            report_at(inout r#out, code, fi, e);
         }
     } else if e.kind == EX_IF {
         if token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_if()
             && same_blocks(in ast, in tokens, in bytes, e)
         {
-            report(inout r#out, tautology(TautologyCheck::IfSameThenElse), fi, e);
+            report_at(inout r#out, tautology(TautologyCheck::IfSameThenElse), fi, e);
         }
     } else if e.kind == EX_MATCH {
         if token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_match()
             && on_bool(in ast, e)
         {
-            report(inout r#out, flow(FlowCheck::MatchBool), fi, e);
+            report_at(inout r#out, redundant_flow(FlowCheck::MatchBool), fi, e);
         }
     } else if e.kind == EX_BLOCK {
         discarded_literals(in ast, e, fi, inout r#out);
@@ -252,20 +198,20 @@ fn operator_checks(
         && same_pure_tree(in ast, e.b, e.c)
         && constant_of(in ast, e.b) != Option::Some(0)
     {
-        report(inout r#out, tautology(TautologyCheck::EqOp), fi, e);
+        report_at(inout r#out, tautology(TautologyCheck::EqOp), fi, e);
     }
     if identity(in ast, in tokens, in bytes, e) {
-        report(inout r#out, tautology(TautologyCheck::IdentityOp), fi, e);
+        report_at(inout r#out, tautology(TautologyCheck::IdentityOp), fi, e);
     }
     if asks_nonzero_length(in ast, e) {
         let code = check_id(CheckedRule::ContainerMath, ContainerMathCheck::LenZero);
-        report(inout r#out, code, fi, e);
+        report_at(inout r#out, code, fi, e);
     }
     if (spelled(in ast, e.a, in "<<") || spelled(in ast, e.a, in ">>"))
         && (bare_product(in ast, in bytes, widen_u64(e.start), e.b)
             || bare_product(in ast, in bytes, widen_u64(left.end), e.c))
     {
-        report(inout r#out, flow(FlowCheck::Precedence), fi, e);
+        report_at(inout r#out, redundant_flow(FlowCheck::Precedence), fi, e);
     }
 }
 
@@ -344,7 +290,7 @@ fn empty_clamp(in ast: Ast, e: ExprNode) -> bool {
     if list_len(in ast, e.c) != NTH_ARITY {
         return false;
     }
-    let outer = called(in ast, e);
+    let outer = callee_symbol(in ast, e);
     if outer == none() {
         return false;
     }
@@ -356,7 +302,7 @@ fn empty_clamp(in ast: Ast, e: ExprNode) -> bool {
     if nested.kind != EX_CALL || list_len(in ast, nested.c) != NTH_ARITY {
         return false;
     }
-    let inner = called(in ast, nested);
+    let inner = callee_symbol(in ast, nested);
     let opposite = if lower { "max" } else { "min" };
     if inner == none() || !names_item(in ast, inner, in opposite) {
         return false;
@@ -438,11 +384,11 @@ fn discarded_literals(in ast: Ast, block: ExprNode, fi: u64, inout r#out: ChunkS
             continue;
         }
         let code = check_id(CheckedRule::IgnoredValue, IgnoredCheck::UnnecessaryOperation);
-        report(inout r#out, code, fi, value);
+        report_at(inout r#out, code, fi, value);
     }
 }
 
-fn calls(in ast: Ast, root: u32) -> bool {
+pub fn calls(in ast: Ast, root: u32) -> bool {
     let mut walk = expression_walk(in ast, false);
     walk.start(root);
     while let Option::Some(id) = walk.next(in ast) {
@@ -459,12 +405,12 @@ fn stream_checks(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomF
     let count = list_len(in ast, e.c);
     if count == NTH_ARITY && from_stream(in ast, e, in "nth") {
         if constant_of(in ast, call_argument(in ast, e, 1)) == Option::Some(0) {
-            report(inout r#out, combinator(CombinatorCheck::IterNthZero), fi, e);
+            report_at(inout r#out, manual_combinator(CombinatorCheck::IterNthZero), fi, e);
         }
     } else if count == FOLD_ARITY && from_stream(in ast, e, in "fold") {
         let initial = bool_expr_value(in ast, call_argument(in ast, e, 1));
         if short_circuits(in ast, initial, call_argument(in ast, e, 2)) {
-            report(inout r#out, combinator(CombinatorCheck::UnnecessaryFold), fi, e);
+            report_at(inout r#out, manual_combinator(CombinatorCheck::UnnecessaryFold), fi, e);
         }
     }
 }
@@ -574,8 +520,8 @@ fn skip_then_next(
             }
         }
         if uses == 1 && next != none() {
-            let code = combinator(CombinatorCheck::IterSkipNext);
-            report(inout r#out, code, fi, expr_at(in ast, next));
+            let code = manual_combinator(CombinatorCheck::IterSkipNext);
+            report_at(inout r#out, code, fi, expr_at(in ast, next));
         }
     }
 }
@@ -624,7 +570,7 @@ fn nested_definition(
         close = close +% 1;
     }
     if close < end && close > item +% 1 && at(in bytes, close +% 1) == COLON {
-        let code = flow(FlowCheck::DocNestedRefdefs);
+        let code = redundant_flow(FlowCheck::DocNestedRefdefs);
         add_finding(inout r#out, code, NO_FUNCTION, item, end, 0);
     }
 }
@@ -655,7 +601,7 @@ fn undefined_footnote(
             && at(in bytes, close +% 1) != COLON
             && !defined(in bytes, i, close +% 1)
         {
-            let code = flow(FlowCheck::DocSuspiciousFootnotes);
+            let code = redundant_flow(FlowCheck::DocSuspiciousFootnotes);
             add_finding(inout r#out, code, NO_FUNCTION, i, close +% 1, 0);
         }
         i = close;

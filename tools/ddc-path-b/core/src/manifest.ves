@@ -1,0 +1,189 @@
+// Local, single-line Loom dependencies, embeds and system declarations.
+// The driver resolves these paths against the directory of the manifest.
+use self::catalog::Catalog;
+use @vesper-std/bytes::ascii::{BACKSLASH, COMMA, EQUALS, HASH, NEWLINE, OPEN_BRACKET, QUOTE, SLASH};
+use self::text::{Names, begins, char_at, ends, find, trim};
+
+pub const DEPENDENCY: u8 = 1;
+pub const EMBED: u8 = 2;
+pub const SYSTEM: u8 = 3;
+const PACKAGE: Str = "[package]";
+const DEPENDENCIES: Str = "[dependencies]";
+const EMBEDS: Str = "[embed]";
+const VSYS: Str = "[vsys.";
+const VES: Str = ".ves";
+
+pub copy struct Link {
+    pub kind: u8,
+    pub key: u64,
+    pub path: u64,
+}
+
+// Comments and separators count only outside a string. The accepted
+// manifest subset has unescaped quoted keys, paths and versions.
+fn separator(in text: Str, start: u64, token: u8) -> u64 {
+    let mut inside = false;
+    for i in start..text.len() {
+        let b = char_at(in text, i);
+        if b == QUOTE {
+            inside = !inside;
+        } else if !inside && b == token {
+            return i;
+        }
+    }
+    text.len()
+}
+
+fn quoted(inout n: Names, in text: Str) -> u64 {
+    if char_at(in text, 0) != QUOTE {
+        return 0;
+    }
+    let end = find(in text, 1, QUOTE);
+    if end +% 1 != text.len() || end == 1 || find(in text, 1, BACKSLASH) < end {
+        return 0;
+    }
+    n.sym(in text[1..end])
+}
+
+fn equal(in a: Str, in b: Str) -> bool {
+    a.as_bytes().eq(in b.as_bytes())
+}
+
+fn dependency(inout n: Names, in text: Str) -> u64 {
+    if !begins(in text, in "{") || !ends(in text, in "}") {
+        return 0;
+    }
+    let body = text[1..(text.len() -% 1)];
+    let mut i: u64 = 0;
+    let mut path: u64 = 0;
+    let mut version = false;
+    while i < body.len() {
+        let end = separator(in body, i, COMMA);
+        let eq = find(in body, i, EQUALS);
+        if eq >= end {
+            return 0;
+        }
+        let key = trim(in body[i..eq]);
+        let raw = trim(in body[(eq +% 1)..end]);
+        let value = quoted(inout n, in raw.as_str());
+        if value == 0 {
+            return 0;
+        }
+        if equal(in key.as_str(), in "path") && path == 0 {
+            path = value;
+        } else if equal(in key.as_str(), in "version") && !version {
+            version = true;
+        } else {
+            return 0;
+        }
+        i = end +% 1;
+    }
+    path
+}
+
+pub fn manifest(
+    inout db.{lex}: Catalog,
+    file: u64,
+    in text: Str,
+    inout links: ChunkSeq[Link],
+) -> u64 {
+    let mut section: u64 = 0;
+    let mut name: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= text.len() || !db.lex.good() {
+            break;
+        }
+        let end = find(in text, i, NEWLINE);
+        let raw = text[i..end];
+        let tail = separator(in raw, 0, HASH);
+        let line = trim(in raw[0..tail]);
+        i = end +% 1;
+        if line.is_empty() {
+            continue;
+        }
+        if char_at(in line.as_str(), 0) == OPEN_BRACKET {
+            section = if begins(in line.as_str(), in VSYS) {
+                db.lex.n.sym(in VSYS)
+            } else {
+                db.lex.n.sym(in line.as_str())
+            };
+            continue;
+        }
+        let at = find(in line.as_str(), 0, EQUALS);
+        if at == line.len() {
+            continue;
+        }
+        let left = trim(in line[0..at]);
+        let right = trim(in line[(at +% 1)..line.len()]);
+        if db.lex.n.eq(section, in PACKAGE) && equal(in left.as_str(), in "name") {
+            if name != 0 {
+                db.fail(in "duplicate package name", file);
+            }
+            name = quoted(inout db.lex.n, in right.as_str());
+            continue;
+        }
+        let mut kind: u8 = 0;
+        let mut key: u64 = 0;
+        let mut path: u64 = 0;
+        if db.lex.n.eq(section, in DEPENDENCIES) {
+            kind = DEPENDENCY;
+            key = if char_at(in left.as_str(), 0) == QUOTE {
+                quoted(inout db.lex.n, in left.as_str())
+            } else {
+                db.lex.n.sym(in left.as_str())
+            };
+            path = dependency(inout db.lex.n, in right.as_str());
+        } else if db.lex.n.eq(section, in EMBEDS) {
+            kind = EMBED;
+            key = db.lex.n.sym(in left.as_str());
+            path = quoted(inout db.lex.n, in right.as_str());
+        } else if db.lex.n.eq(section, in VSYS) && equal(in left.as_str(), in "path") {
+            kind = SYSTEM;
+            path = quoted(inout db.lex.n, in right.as_str());
+        } else {
+            continue;
+        }
+        let raw_path = db.lex.n.text(path);
+        if path == 0 || char_at(in raw_path.as_str(), 0) == SLASH || (key == 0 && kind != SYSTEM) {
+            db.fail(in "expected a local source path", file);
+            break;
+        }
+        if kind != SYSTEM {
+            for link in links.as_slice() {
+                if link.key == key && link.kind == kind {
+                    db.fail(in "duplicate package input", key);
+                    break;
+                }
+            }
+        }
+        links.push(Link { kind, key, path });
+    }
+    if name == 0 {
+        db.fail(in "missing package name", file);
+    }
+    name
+}
+
+pub fn module_key(inout n: Names, base: u64, in path: Str) -> u64 {
+    if !ends(in path, in VES) {
+        return 0;
+    }
+    let mut full = base;
+    let mut start: u64 = 0;
+    loop {
+        let end = find(in path, start, SLASH);
+        if end == path.len() {
+            break;
+        }
+        let child = n.sym(in path[start..end]);
+        full = n.join(full, child);
+        start = end +% 1;
+    }
+    let stem = n.sym(in path[start..(path.len() -% VES.len())]);
+    if n.eq(stem, in "lib") || n.eq(stem, in "main") || n.eq(stem, in "mod") {
+        full
+    } else {
+        n.join(full, stem)
+    }
+}

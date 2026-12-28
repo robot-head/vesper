@@ -73,7 +73,9 @@ theorem add_left (n : Nat) (kind : «EGraph::arity_of» g k.op = arity)
       kind, decide_eq_true_eq]
     split at first
     · rename_i h
-      rw [ite_eq_left h, «$block_EGraph::add_uncanonical_1$fuel», first]
+      rw [ite_eq_left h, «$block_EGraph::add_uncanonical_1$fuel»]
+      dsimp only
+      rw [first]
       rfl
     · rename_i h
       rw [ite_eq_right h, first]
@@ -86,7 +88,9 @@ theorem add_right (n : Nat) (second : if arity ≥ 2 then
     simp only [«$block_EGraph::add_uncanonical_3$fuel», decide_eq_true_eq]
     split at second
     · rename_i h
-      rw [ite_eq_left h, «$block_EGraph::add_uncanonical_4$fuel», second]
+      rw [ite_eq_left h, «$block_EGraph::add_uncanonical_4$fuel»]
+      dsimp only
+      rw [second]
       rfl
     · rename_i h
       rw [ite_eq_right h, second]
@@ -99,7 +103,9 @@ theorem add_call (n : Nat)
     «EGraph::add_uncanonical$fuel» (m := Option) (n+16) g k.op k.data k.left k.right =
       «EGraph::make_class$fuel» (m := Option) (n+8) g k.op k.data k.left k.right k.left k.right := by
   obtain ⟨first, second⟩ := children
-  rw [add_left g k arity n kind first, add_right g k arity (n+11) second, «$block_EGraph::add_uncanonical_6$fuel», miss]
+  rw [add_left g k arity n kind first, add_right g k arity (n+11) second, «$block_EGraph::add_uncanonical_6$fuel»]
+  dsimp only
+  rw [miss]
   simp only [Option.bind_eq_bind, Option.bind_some, noNode, bne_self_eq_false, Bool.false_eq_true,
     ↓reduceIte, «$block_EGraph::add_uncanonical_8$fuel», «$block_EGraph::add_uncanonical_9$fuel»]
   cases «EGraph::make_class$fuel» (m := Option) (n+8) g k.op k.data k.left k.right k.left k.right <;> rfl
@@ -346,7 +352,9 @@ theorem process_left (n : Nat) (op : «EGraph::raw_op» g k.op = k.op)
   simp only [op, kind, decide_eq_true_eq]
   split at left
   · rename_i h
-    rw [ite_eq_left h, «$block_EGraph::process_unions_7$fuel», left]
+    rw [ite_eq_left h, «$block_EGraph::process_unions_7$fuel»]
+    dsimp only
+    rw [left]
     rfl
   · rename_i h
     rw [ite_eq_right h, left]
@@ -361,7 +369,9 @@ theorem process_right (n : Nat) (right : if arity ≥ 2 then
   simp only [decide_eq_true_eq]
   split at right
   · rename_i h
-    rw [ite_eq_left h, «$block_EGraph::process_unions_10$fuel», right]
+    rw [ite_eq_left h, «$block_EGraph::process_unions_10$fuel»]
+    dsimp only
+    rw [right]
     rfl
   · rename_i h
     rw [ite_eq_right h, right]

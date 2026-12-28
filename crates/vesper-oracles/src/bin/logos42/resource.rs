@@ -7,6 +7,9 @@ pub const MODULE: &str = "ResourceModel42Kernel";
 pub const ORIGINAL: &str = "ResourceModel42.Acceptance";
 pub const MARKER: &[u8] = b"VESPER_RESOURCE_KERNEL_SNAPSHOT_V1:";
 const MIB: usize = 1024 * 1024;
+/// Why the snapshot tool leaves a compiler-generated helper out of the replay.
+const PARTIAL_OMISSION: &str = "matched_partial_unsafe_rec";
+const CTOR_INDEX_OMISSION: &str = "matched_ctor_idx_impl";
 const BUNDLE: &[u8] = include_bytes!("../../../../../tools/logos42/resource-source-manifest.json");
 pub(super) const TOOL: &[u8] =
     include_bytes!("../../../../../tools/resource-model42/KernelSnapshot.lean");
@@ -689,11 +692,14 @@ pub(super) fn bind(
     for o in &p.omitted {
         display_name(&o.name)?;
         display_name(&o.parent)?;
-        if o.reason != "matched_partial_unsafe_rec"
-            || o.name != format!("{}._unsafe_rec", o.parent)
-            || !modules.contains(&o.module)
-            || omitted.insert(o.name.as_str(), o).is_some()
-        {
+        let shaped = match o.reason.as_str() {
+            PARTIAL_OMISSION => o.name == format!("{}._unsafe_rec", o.parent),
+            CTOR_INDEX_OMISSION => {
+                o.parent.ends_with(".ctorIdx") && o.name == format!("{}._impl", o.parent)
+            }
+            _ => false,
+        };
+        if !shaped || !modules.contains(&o.module) || omitted.insert(o.name.as_str(), o).is_some() {
             return Err(bad("resource omitted auxiliary mapping"));
         }
     }

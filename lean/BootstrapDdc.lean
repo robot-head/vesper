@@ -1,13 +1,12 @@
 /-!
-# §42.4 bootstrap simulation and DDC theorems, and a model of the §42.5 gate
+# Chapter 10 bootstrap simulation, diverse double-compiling and audit
 
-The two §42.4 theorems are stated over abstract evaluators and compilers,
-exactly as in the specification. `gate` models the fixed-point gate in
-`crates/vesper-codegen-verified` (`audit_ddc_bootstrap_quorum`) over abstract
-artifacts, an abstract digest function and a list of verified builder
-operators. The theorems are about these Lean models only: they are not a
-proof about the Rust crate, about BLAKE3 or about any real compiler. Digest
-collision resistance enters only as an explicit injectivity hypothesis.
+The simulation theorems use abstract evaluators and compilers. `gate`
+models the fixed-point checks in `audit_ddc_bootstrap_quorum` on artifacts,
+digests and verified operator identities. `attested` adds the replay and
+binding requirements of `audit_ddc_release`. Passing from equal digests
+to equal artifacts requires an explicit injectivity hypothesis. Direct
+comparison of artifacts can supply equality without that hypothesis.
 -/
 namespace Vesper.BootstrapDdc
 
@@ -19,7 +18,8 @@ theorem end_to_end_verified_codegen_simulation
     (evalMach : Mach -> Outcome)
     (verifyWitness : Ir -> Ir -> Bool)
     (emitMach      : Ir -> Option Mach)
-    (h_witness_sound : forall ir1 ir2, verifyWitness ir1 ir2 = true -> evalIr ir2 = evalIr ir1)
+    (h_witness_sound : forall ir1 ir2,
+      verifyWitness ir1 ir2 = true -> evalIr ir2 = evalIr ir1)
     (h_backend_sim   : forall opt m, emitMach opt = some m -> evalMach m = evalIr opt)
     (srcIr optIr : Ir) (machBin : Mach)
     (hw : verifyWitness srcIr optIr = true)
@@ -178,6 +178,88 @@ example : gate (fun n : Nat => n) ⟨5, 5, 5, 3⟩ ⟨5, 5, 5, [1, 2, 3]⟩ = .o
 example : gate (fun n : Nat => n) ⟨5, 5, 5, 3⟩ ⟨5, 5, 5, [1, 1, 1]⟩ = .error .insufficientQuorum :=
   rfl
 
+
+/-! ## Two independent builds and the attested profile
+
+The caller supplies authenticated operator identities, the result of
+certificate replay and verified report data. The context binds the recipe,
+first build, lock, platform and certificate bytes. The model does not
+implement quote verification, signature verification or hashing. -/
+
+structure Bindings (D : Type) where
+  context : D
+  signedContext : D
+  reportContext : D
+  reportImage : D
+  replayed : Bool
+  minimum : Nat
+
+def operatorFloor : Nat := 3
+
+def attested (hash : B → D) (lock : Lock D) (ev : Evidence B) (b : Bindings D) : Option D :=
+  if b.replayed ∧ b.signedContext = b.context ∧ b.reportContext = b.context ∧
+      b.reportImage = lock.stage3 ∧ max operatorFloor b.minimum ≤ distinctOperators ev.operators then
+    (gate hash lock ev).toOption
+  else none
+
+theorem attested_obligations (hash : B → D) (lock : Lock D) (ev : Evidence B)
+    (b : Bindings D) (d : D) (ok : attested hash lock ev b = some d) :
+    gate hash lock ev = .ok d ∧ b.replayed = true ∧ b.signedContext = b.context ∧
+    b.reportContext = b.context ∧ b.reportImage = d ∧
+    max operatorFloor (max b.minimum lock.quorum) ≤ distinctOperators ev.operators := by
+  unfold attested at ok
+  split at ok
+  · next h =>
+    cases result : gate hash lock ev with
+    | error e => rw [result] at ok; contradiction
+    | ok digest =>
+      rw [result] at ok
+      change some digest = some d at ok
+      cases ok
+      obtain ⟨_,_,_,_,locked,_,quorum⟩ := gate_accepts_only_fixed_point hash lock ev d result
+      obtain ⟨replay,signed,reported,image,policy⟩ := h
+      exact ⟨rfl,replay,signed,reported,image.trans locked,by omega⟩
+  · contradiction
+
+/-- When the caller compares the actual outputs, the correspondence
+argument can use these equalities directly. No property of a digest
+function is needed in this version. -/
+theorem two_build_bytes {Src Ref : Type} (ev : Evidence B)
+    (compileRef : Src → Ref) (execRef : Ref → Src → B) (execSelf : B → Src → B)
+    (spec : Src → B) (src : Src) (first : Ref)
+    (fixed : ev.stage2 = ev.stage3) (ddc : ev.stage3 = ev.pathB)
+    (stage1B : compileRef src = first) (stage2B : execRef first src = ev.pathB)
+    (stage3A : execSelf ev.stage2 src = ev.stage3)
+    (faithful : execRef (compileRef src) src = spec src) :
+    ev.stage2 = spec src ∧ execSelf ev.stage2 src = spec src := by
+  rw [stage1B, stage2B] at faithful
+  exact ⟨fixed.trans (ddc.trans faithful), stage3A.trans (ddc.trans faithful)⟩
+
+/-- The first reference output may have a different type and instruction
+set from a self-build. Independent parsing and faithful compilation are
+premises of the reference semantics. A fixed point alone supplies neither. -/
+theorem two_build_ddc {Src Ref : Type} (hash : B → D) (lock : Lock D)
+    (ev : Evidence B) (b : Bindings D) (d : D)
+    (compileRef : Src → Ref) (execRef : Ref → Src → B) (execSelf : B → Src → B)
+    (spec : Src → B) (src : Src) (first : Ref)
+    (inj : ∀ x y, hash x = hash y → x = y)
+    (ok : attested hash lock ev b = some d)
+    (stage1B : compileRef src = first) (stage2B : execRef first src = ev.pathB)
+    (stage3A : execSelf ev.stage2 src = ev.stage3)
+    (faithful : execRef (compileRef src) src = spec src) :
+    ev.stage2 = spec src ∧ execSelf ev.stage2 src = spec src := by
+  have accepted := (attested_obligations hash lock ev b d ok).1
+  obtain ⟨fixed,ddc⟩ := gate_accepts_identical_artifacts hash lock ev d inj accepted
+  exact two_build_bytes ev compileRef execRef execSelf spec src first
+    fixed ddc stage1B stage2B stage3A faithful
+
+example : attested (fun n : Nat => n) ⟨5,5,5,2⟩ ⟨5,5,5,[1,2,1]⟩
+    ⟨8,8,8,5,true,2⟩ = none := by decide
+example : attested (fun n : Nat => n) ⟨5,5,5,3⟩ ⟨5,5,5,[1,2,3]⟩
+    ⟨8,8,7,5,true,2⟩ = none := by decide
+example : attested (fun n : Nat => n) ⟨5,5,5,3⟩ ⟨5,5,5,[1,2,3]⟩
+    ⟨8,8,8,5,true,2⟩ = some 5 := by decide
+
 end Vesper.BootstrapDdc
 
 #print axioms Vesper.BootstrapDdc.end_to_end_verified_codegen_simulation
@@ -188,3 +270,6 @@ end Vesper.BootstrapDdc
 #print axioms Vesper.BootstrapDdc.gate_rejects_missing_signature
 #print axioms Vesper.BootstrapDdc.gate_accepts_identical_artifacts
 #print axioms Vesper.BootstrapDdc.gate_eliminates_seed_trojan
+#print axioms Vesper.BootstrapDdc.attested_obligations
+#print axioms Vesper.BootstrapDdc.two_build_bytes
+#print axioms Vesper.BootstrapDdc.two_build_ddc
