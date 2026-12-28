@@ -3234,7 +3234,7 @@ A request consists of a root manifest, a set of requested root features (`--feat
 + Once all package names have selections, take the newest catalog version of each required system library that satisfies all its constraints. System versions use the same SemVer comparison. The solver does no host library discovery.
 + Submit the complete selection to `@vesper/loom-calculus`. Return the first valid graph with no unused selections. Otherwise backtrack.
 
-The distinction between an exhausted catalog and an exhausted search budget is observable. In `--json` output, `unsatisfiable` reports that the search finds no solution. `budget_exhausted` leaves the answer open. The budget defaults to 100,000 decisions. Use `--max-decisions` with a positive integer to change it. Invalid inputs and unsupported policies have separate errors. Only `-o` writes a new snapshot. The tool stages the bytes before replacing the destination, so a failed solve leaves the existing file intact.
+The distinction between an exhausted catalog and an exhausted search budget is observable. In `--json` output, `unsatisfiable` reports that the search finds no solution. `budget_exhausted` leaves the answer open. The budget defaults to 100,000 decisions. Use `--max-decisions` with a positive integer to change it. A search that uses up its budget runs once more with the same budget, taking the dependency with the fewest matching versions next, and a budget error names the package of the last conflict. Invalid inputs and unsupported policies have separate errors. Only `-o` writes a new snapshot. The tool stages the bytes before replacing the destination, so a failed solve leaves the existing file intact.
 
 ==== Policy and choice
 
@@ -3431,7 +3431,7 @@ Use `--baseline` for a different decision. It validates an earlier snapshot, res
 
 ==== Staging and loading sources
 
-`vesper fetch` writes the catalog *before* it downloads archives. If an archive is unavailable, the new catalog can still support another solve. A missing default lockfile means there are no pins. A missing file named explicitly by `--lockfile` is an error. By default the client keeps its registry state in `~/.vesper/registry` and shared objects in `~/.vesper/store`. `--state` and `--store` select other directories.
+`vesper fetch` writes the catalog *before* it downloads archives. If an archive is unavailable, the new catalog can still support another solve. A missing default lockfile means there are no pins. A missing file named explicitly by `--lockfile` is an error. By default the client keeps its registry state in `~/.vesper/registry` and shared objects in `~/.vesper/store`. Fetches that share a state directory take turns at the registry metadata, and one that has to wait says so. `--state` and `--store` select other directories.
 
 For `source_id = b3v1:source:blob:<hex>` the client verifies the archive digest, caches the bytes and places the archive at `.vesper/sources/<prefix>/<hex>.vpkg`. Here `<hex>` is the full 64-digit digest and `<prefix>` its first two digits. The unpacked tree occupies the adjacent directory named `<hex>`. The client uses copy-on-write clones where available and copies otherwise. Once all selected sources are staged, it can remove an intact workspace copy held by neither the root lock nor the lock used for this run. Changed trees stay in place. This cleanup leaves the shared store alone.
 

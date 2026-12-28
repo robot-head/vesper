@@ -17,7 +17,15 @@ pub use self::ck::{
 pub use self::errors::{TufError, error_bytes, error_of, error_with, fail};
 pub use self::url::parse_base_url;
 pub use @vesper/loom-fetch::{Roots, Url, roots_from_pem};
-pub use self::snapshot::{SnapshotLimits, Tree, absolute_path, new_tree, read_target, snapshot_tree};
+pub use self::snapshot::{
+    SnapshotLimits,
+    Tree,
+    absolute_path,
+    new_tree,
+    read_target,
+    snapshot_tree,
+    tree_copy,
+};
 pub use self::store::{
     Store,
     store_close,
@@ -26,6 +34,9 @@ pub use self::store::{
     store_load,
     store_open,
     store_resume,
+    Turn,
+    store_turn,
+    store_turn_end,
 };
 pub use self::update::{
     OUTCOME_BODY,
@@ -37,6 +48,7 @@ pub use self::update::{
     new_script,
     script_step,
     source_script,
+    source_keep,
     Attempt,
     Instant,
     Limits,
@@ -2468,6 +2480,65 @@ struct ObjectBuffers {
     raw: ChunkSeq[u8],
     spans: ChunkSeq[u64],
     order: ChunkSeq[u64],
+    // Scratch for `canon_sort`.
+    merged: ChunkSeq[u64],
+}
+
+// The indices of `count` entries into `order`, sorted by encoded key. A merge
+// sort: equal keys keep their order, and names in any order cost the same.
+fn canon_sort(
+    in blob: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    count: u64,
+    inout order: ChunkSeq[u64],
+    inout merged: ChunkSeq[u64],
+) {
+    order.clear();
+    for x in 0..count {
+        order.push(x);
+    }
+    let mut width: u64 = 1;
+    while width < count {
+        merged.clear();
+        let mut low: u64 = 0;
+        while low < count {
+            let middle = if count -% low > width {
+                low +% width
+            } else {
+                count
+            };
+            let high = if count -% middle > width {
+                middle +% width
+            } else {
+                count
+            };
+            let mut x = low;
+            let mut y = middle;
+            while x < middle || y < high {
+                let left = x < middle
+                    && (y >= high
+                        || canon_key_cmp(
+                            in blob,
+                            in spans,
+                            at_u64(in order.as_slice(), x),
+                            at_u64(in order.as_slice(), y),
+                        )
+                            != CMP_GREATER);
+                if left {
+                    merged.push(at_u64(in order.as_slice(), x));
+                    x = x +% 1;
+                } else {
+                    merged.push(at_u64(in order.as_slice(), y));
+                    y = y +% 1;
+                }
+            }
+            low = high;
+        }
+        for i in 0..count {
+            put_u64(inout order, i, at_u64(in merged.as_slice(), i));
+        }
+        width = width +% width;
+    }
 }
 
 fn take_buffers(inout idle: ChunkSeq[ObjectBuffers]) -> ObjectBuffers {
@@ -2478,6 +2549,7 @@ fn take_buffers(inout idle: ChunkSeq[ObjectBuffers]) -> ObjectBuffers {
             raw: ChunkSeq::new[u8](),
             spans: ChunkSeq::new[u64](),
             order: ChunkSeq::new[u64](),
+            merged: ChunkSeq::new[u64](),
         },
     };
     frame.storage.clear();
@@ -2619,30 +2691,8 @@ fn canon_value(
             canon_set_err(inout err, CANON_INVALID);
             return i;
         }
-        // Stable insertion sort of entry indices by encoded key.
         let count = frame.spans.len() / SPAN_WORDS;
-        let mut x: u64 = 0;
-        loop {
-            if x >= count {
-                break;
-            }
-            frame.order.push(x);
-            let mut j = x;
-            loop {
-                if j == 0 {
-                    break;
-                }
-                let prev = at_u64(in frame.order.as_slice(), (j -% 1));
-                let cur = at_u64(in frame.order.as_slice(), j);
-                if canon_key_cmp(in frame.storage, in frame.spans, prev, cur) != CMP_GREATER {
-                    break;
-                }
-                put_u64(inout frame.order, (j -% 1), cur);
-                put_u64(inout frame.order, j, prev);
-                j = j -% 1;
-            }
-            x = x +% 1;
-        }
+        canon_sort(in frame.storage, in frame.spans, count, inout frame.order, inout frame.merged);
         buf_out.push(BYTE_LBRACE);
         let mut first = true;
         let mut r: u64 = 0;
@@ -6591,7 +6641,7 @@ pub fn tuf_parse_targets(
     };
     let buffers = take_buffers(inout document.frames);
     let c = document.data;
-    let ObjectBuffers { storage, raw, spans, order } = buffers;
+    let ObjectBuffers { storage, raw, spans, order, merged: _ } = buffers;
     let mut words = spans;
     let mut bytes = ChunkSeq::new[u8]();
     let mut text = raw;

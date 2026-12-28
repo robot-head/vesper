@@ -218,7 +218,7 @@ Successful JSON output is `{"status":"resolved","solution":...}`. Solver errors 
 
 Lockfiles are written via a temporary file and atomic replacement after successful resolution and serialization. Staging names have a fixed short prefix independent of the destination filename, so a valid maximum-length output name remains usable. A resolution or temporary-write failure leaves an existing lockfile intact. As with the standalone calculus, capability checks validate declared metadata, not actual compiler-body authority. Package-qualified authority analysis and provenance verification remain separate integration gates. Unsupported optimization/attestation/vetting policies fail closed rather than being reported as enforced.
 
-The resolver uses bounded deterministic backtracking. It has no CDCL or Max-SMT engine, no performance targets and no external trust services.
+The resolver uses bounded deterministic backtracking. It goes back one choice at a time, so when a search uses up its budget it searches once more with the same budget, choosing the dependency with the fewest matching versions first. The second search can select other versions than an unbounded first one. A budget error names the package of the last conflict. The resolver has no CDCL or Max-SMT engine, no performance targets and no external trust services.
 
 ## Read-only locked resolution
 

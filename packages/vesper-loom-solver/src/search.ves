@@ -2,6 +2,11 @@
 // bounded newest-first depth-first search) and `resolve_optimized` (the
 // same search scoring every complete solution), which share one loop.
 //
+// The search takes dependencies in the order their requirements appear. It
+// goes back one choice at a time, so a conflict between two of them can use
+// up the budget on the choices in between. A search that runs out is run
+// once more, taking the dependency with the fewest matching versions next.
+//
 // The pending stack holds node indices; a node's assignment is its chain
 // to the root node. Nodes are allocated in push order, so when node n is
 // popped every node above n is dead and the node list is cut back to n.
@@ -160,6 +165,7 @@ fn reachable(inout s: S, owner: u64) -> u64 {
 
 // "<prefix><r1> and <r2> ..." over the requirements of x.
 fn emit_none_satisfies(inout s: S, x: u64, systems: bool) {
+    s.conflict = x;
     let (so, sl, mo) = subj_id(inout s, x);
     if systems {
         dlit(inout s, "no local native version satisfies ");
@@ -398,6 +404,7 @@ fn version_conflicts(inout s: S) -> bool {
                     dlit(inout s, " does not satisfy ");
                     dreq(inout s, r);
                     emit(inout s, SolverCode::VersionConflict, x, so, sl, mo);
+                    s.conflict = x;
                     conflict = true;
                 }
                 at = sw(in s.rl_next, at);
@@ -466,6 +473,55 @@ enum Step: _ {
     Continue,
     Finished,
     Stop,
+    Exhausted,
+}
+
+// How many versions of the name `x` every requirement on it allows.
+fn matching(in s: S, x: u64) -> u64 {
+    let at = sw(in s.cstart, x);
+    let mut count: u64 = 0;
+    for j in 0..sw(in s.ccount, x) {
+        let mi = sw(in s.clist, add(at, j));
+        if all_reqs_match(in s, x, man(in s.l, mi).ver, false) {
+            count = inc(count);
+        }
+    }
+    count
+}
+
+// The required name to choose a version of next, or none when all have one.
+fn unassigned(in s: S) -> u64 {
+    let mut next = none();
+    let mut fewest: u64 = 0;
+    for i in 0..s.rnames.len() {
+        let x = sw(in s.rnames, i);
+        if assigned(in s, x) != none() {
+            continue;
+        }
+        if !s.fewest {
+            return x;
+        }
+        let count = matching(in s, x);
+        if next == none() || count < fewest {
+            next = x;
+            fewest = count;
+        }
+    }
+    next
+}
+
+// Ends a search that found nothing within its budget.
+fn out_exhausted(inout s: S) {
+    reset_diags(inout s);
+    let (so, sl, mo) = subj_lit(inout s, "max_decisions");
+    dlit(inout s, "search budget exhausted; satisfiability is unknown");
+    if s.conflict != none() {
+        dlit(inout s, "; the last conflict was over ");
+        did(inout s, s.conflict);
+    }
+    emit(inout s, SolverCode::BudgetExhausted, none(), so, sl, mo);
+    let d = s.sdec;
+    out_error(inout s, ErrorKind::BudgetExhausted, d);
 }
 
 // One popped node: go on, finished (out written) or stop searching.
@@ -479,13 +535,7 @@ fn step(inout s: S, n: u64, opt: bool, needs_meta: bool) -> u64 {
                 out_best(inout s, e);
                 return Step::Finished;
             }
-            reset_diags(inout s);
-            let (so, sl, mo) = subj_lit(inout s, "max_decisions");
-            dlit(inout s, "search budget exhausted; satisfiability is unknown");
-            emit(inout s, SolverCode::BudgetExhausted, none(), so, sl, mo);
-            let d = s.sdec;
-            out_error(inout s, ErrorKind::BudgetExhausted, d);
-            return Step::Finished;
+            return Step::Exhausted;
         }
         s.sdec = inc(s.sdec);
     }
@@ -519,13 +569,7 @@ fn step(inout s: S, n: u64, opt: bool, needs_meta: bool) -> u64 {
     if conflict {
         return Step::Continue;
     }
-    let mut next = none();
-    for i in 0..s.rnames.len() {
-        let x = sw(in s.rnames, i);
-        if next == none() && assigned(in s, x) == none() {
-            next = x;
-        }
-    }
+    let next = unassigned(in s);
     if next != none() {
         branch(inout s, n, next, opt, needs_meta);
         return Step::Continue;
@@ -577,29 +621,37 @@ pub fn search(inout s: S, opt: bool) {
         }
     }
     let root = man(in s.l, s.root).name;
-    s.nodes.clear();
-    s.stack.clear();
-    s.nodes.push(Node { parent: none(), name: root, man: rm });
-    s.stack.push(0);
-    s.sdec = 0;
-    s.sunsup = false;
-    s.seval = 0;
-    s.has_best = false;
+    s.fewest = false;
+    s.conflict = none();
     loop {
-        let depth = s.stack.len();
-        if depth == 0 {
-            break;
+        s.nodes.clear();
+        s.stack.clear();
+        s.nodes.push(Node { parent: none(), name: root, man: rm });
+        s.stack.push(0);
+        s.sdec = 0;
+        s.sunsup = false;
+        s.seval = 0;
+        s.has_best = false;
+        let mut r: u64 = Step::Continue;
+        while r == Step::Continue && !s.stack.is_empty() {
+            let depth = s.stack.len();
+            let n = sw(in s.stack, depth -% 1);
+            s.stack.truncate(depth -% 1);
+            s.nodes.truncate(inc(n));
+            r = step(inout s, n, opt, needs_meta);
         }
-        let n = sw(in s.stack, depth -% 1);
-        s.stack.truncate(depth -% 1);
-        s.nodes.truncate(inc(n));
-        let r = step(inout s, n, opt, needs_meta);
         if r == Step::Finished {
             return;
         }
-        if r == Step::Stop {
+        if r != Step::Exhausted {
             break;
         }
+        if s.fewest {
+            out_exhausted(inout s);
+            return;
+        }
+        s.fewest = true;
+        reset_diags(inout s);
     }
     if opt && s.has_best {
         let e = s.seval;

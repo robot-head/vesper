@@ -16,6 +16,7 @@ use @vesper/loom-os::{
     file_owner,
     is_path_separator,
     lock_exclusive,
+    lock_exclusive_waiting,
     path_owner,
     path_root_len,
     process_number,
@@ -253,6 +254,57 @@ fn parent_directory(in path: Slice[u8]) -> ChunkSeq[u8] {
         parent.extend(in path[0..root]);
     }
     parent
+}
+
+// A turn at the store in a directory, for processes that wait for each other.
+// Its lock is a file beside the store, so a turn also covers making the store.
+pub copy struct Turn {
+    fd: i32,
+}
+
+const TURN_SUFFIX: Str = ".turn";
+
+// The lock file of turns, made when it is not there yet.
+fn turn_file(in path: Slice[u8]) -> Result[i32, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    match open_private(in path, false) {
+        Result::Ok(fd) => Result::Ok(fd),
+        Result::Err(_) => match open_private(in path, true) {
+            Result::Ok(fd) => Result::Ok(fd),
+            // Another process made it in between.
+            Result::Err(_) => open_private(in path, false),
+        },
+    }
+}
+
+// Takes the turn at the store in `directory`. While another holds it, waits
+// when `wait` is set, and otherwise answers `None`.
+pub fn store_turn(in directory: Slice[u8], wait: bool) -> Result[Option[Turn], TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut path = match absolute_path(in directory) {
+        Result::Ok(p) => p,
+        Result::Err(failure) => return Result::Err(store_error(in failure.message.as_slice())),
+    };
+    path.extend(in TURN_SUFFIX.as_bytes());
+    let fd = turn_file(in path.as_slice())?;
+    let mut word: u64 = 0;
+    let locked = if wait {
+        lock_exclusive_waiting(fd, inout word)
+    } else {
+        lock_exclusive(fd, inout word)
+    };
+    if locked == LOCK_TAKEN {
+        return Result::Ok(Option::Some(Turn { fd }));
+    }
+    os_close(fd);
+    if locked == LOCK_HELD {
+        Result::Ok(Option::None)
+    } else {
+        Result::Err(io_failure(word))
+    }
+}
+
+pub fn store_turn_end(turn: Turn) eff [Ffi[StdFs], Ffi[TufSys]] {
+    release(turn.fd);
 }
 
 // Explicit initialization; fails if the directory already exists, even if
