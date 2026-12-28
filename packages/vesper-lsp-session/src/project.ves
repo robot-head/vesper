@@ -4,6 +4,7 @@
 // which can read files, loads each module the resolution asks for and runs it
 // again.
 use @vesper/lsp::{decoded, new_doc};
+use @vesper/lsp-features::json::{put, put_string};
 use @vesper/lsp::commands::method_is;
 use @vesper/span::Position;
 use @vesper/vsys::module_ir::SysSpan;
@@ -45,22 +46,44 @@ const SOURCE_SUFFIX: Str = ".ves";
 const DIRECTORY_MODULE: Str = "/mod";
 const LIBRARY_STEM: Str = "lib";
 const PROGRAM_STEM: Str = "main";
+// The bytes a declaration's header is cut at.
+const LINE_FEED: u8 = 10;
+const TAB_BYTE: u8 = 9;
+const BLANK: u8 = 32;
+const BANG: u8 = 33;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const MEMBER_END: u8 = 44;
+const SOLIDUS: u8 = 47;
+const STATEMENT_END: u8 = 59;
+const LESS: u8 = 60;
+const EQUALS: u8 = 61;
+const GREATER: u8 = 62;
+const OPEN_SQUARE: u8 = 91;
+const CLOSE_SQUARE: u8 = 93;
+const OPEN_CURLY: u8 = 123;
+// A hover around the JSON string of a declaration's header.
+const HOVER_HEAD: Str = "{\"contents\":{\"kind\":\"plaintext\",\"value\":";
+const HOVER_TAIL: Str = "}}";
 
 // A `textDocument/definition` request over an open `.ves` document.
 pub struct DefinitionSite {
     pub uri: ChunkSeq[u8],
     pub text: ChunkSeq[u8],
     pub position: Position,
+    // A hover request, else a definition request.
+    pub hover: bool,
 }
 
-// The definition request in `body` over the open documents `docs`, when it is
-// for a document that is not a `sys module`.
+// The definition or hover request in `body` over the open documents `docs`,
+// when it is for a document that is not a `sys module`.
 pub fn definition_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[DefinitionSite] {
     let mut doc = new_doc();
     let env = parse_request(inout doc, in body)?;
     let mut method = ChunkSeq::new[u8]();
     decoded(in doc, in body, env.method, inout method);
-    if !method_is(in method.as_slice(), in "textDocument/definition") {
+    let hover = method_is(in method.as_slice(), in "textDocument/hover");
+    if !hover && !method_is(in method.as_slice(), in "textDocument/definition") {
         return Option::None;
     }
     let mut uri = ChunkSeq::new[u8]();
@@ -75,7 +98,7 @@ pub fn definition_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[Definit
     let position = request_position(in doc, in body, env.params, inout unused)?;
     let mut text = ChunkSeq::new[u8]();
     text.extend(in docs[open.text_at..(open.text_at +% open.text_len)]);
-    Option::Some(DefinitionSite { uri, text, position })
+    Option::Some(DefinitionSite { uri, text, position, hover })
 }
 
 // The modules loaded for one request. Module 0 is the requesting document.
@@ -1274,6 +1297,111 @@ pub fn project_definition(
         return PROJECT_NEEDS;
     }
     if put_declaration(in project, in decl, inout result) {
+        PROJECT_FOUND
+    } else {
+        PROJECT_NONE
+    }
+}
+
+// Where the source line `at` is on begins, past its indentation.
+fn header_start(in text: Slice[u8], at: u64) -> u64 {
+    let mut from = at;
+    while from > 0 && text.try_get(from -% 1) != Option::Some(LINE_FEED) {
+        from = from -% 1;
+    }
+    while text.try_get(from) == Option::Some(BLANK)
+        || text.try_get(from) == Option::Some(TAB_BYTE)
+    {
+        from = from +% 1;
+    }
+    from
+}
+
+// Where the declaration's header from `from` ends, `name_end` being past its
+// name: before a body, an initializer, a comment or the next member, and
+// never inside brackets.
+fn header_end(in text: Slice[u8], from: u64, name_end: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = from;
+    while i < text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        let next = text.try_get(i +% 1).unwrap_or(0);
+        if c == OPEN_PAREN || c == OPEN_SQUARE {
+            depth = depth +% 1;
+        } else if c == CLOSE_PAREN || c == CLOSE_SQUARE {
+            if depth == 0 {
+                break;
+            }
+            depth = depth -% 1;
+        } else if depth == 0 && i >= name_end {
+            let before = if i == 0 {
+                0
+            } else {
+                text.try_get(i -% 1).unwrap_or(0)
+            };
+            let assigns = c == EQUALS
+                && next != EQUALS
+                && next != GREATER
+                && before != EQUALS
+                && before != GREATER
+                && before != LESS
+                && before != BANG;
+            let comment = c == SOLIDUS && next == SOLIDUS;
+            if assigns
+                || comment
+                || c == OPEN_CURLY
+                || c == STATEMENT_END
+                || c == MEMBER_END
+                || c == LINE_FEED
+            {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+    while i > from && text.try_get(i -% 1).unwrap_or(0) <= BLANK {
+        i = i -% 1;
+    }
+    i
+}
+
+// The hover of `decl`: the header of its declaration.
+fn put_hover(in project: Project, in decl: Decl, inout result: ChunkSeq[u8]) -> bool {
+    if !found(in decl) {
+        return false;
+    }
+    let home = open_module(in project, decl.module);
+    let Option::Some(span) = home.tokens.try_get(decl.token) else {
+        return false;
+    };
+    let text = home.text.as_slice();
+    let from = header_start(in text, span.start);
+    let to = header_end(in text, from, span.end);
+    result.truncate(0);
+    put(inout result, in HOVER_HEAD);
+    put_string(inout result, in text[from..to]);
+    put(inout result, in HOVER_TAIL);
+    true
+}
+
+// The hover of the declaration that the name at `position` of the document
+// refers to, written to `result`, with the statuses of `project_definition`.
+pub fn project_hover(
+    inout project: Project,
+    position: Position,
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    project.needs = false;
+    let document = open_module(in project, 0);
+    let cursor = token_holding(in document, position);
+    if cursor == NONE || !word_at(in document, cursor) {
+        return PROJECT_NONE;
+    }
+    let decl = resolve(inout project, in document, cursor);
+    if project.needs {
+        return PROJECT_NEEDS;
+    }
+    if put_hover(in project, in decl, inout result) {
         PROJECT_FOUND
     } else {
         PROJECT_NONE

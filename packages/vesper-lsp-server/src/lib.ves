@@ -47,6 +47,7 @@ use @vesper/lsp::{
     gate_new,
     gate_note,
     gate_request,
+    hard,
     new_doc,
     parse_envelope,
     perr_name,
@@ -226,6 +227,9 @@ const UNOPENED_HEAD: Str = "Vesper is not following ";
 const UNOPENED_TAIL: Str = ". It follows at most 32 open documents of at most 128 KiB: ";
 const DROPPED_HEAD: Str = "Vesper could not apply a change and stopped following ";
 const DROPPED_TAIL: Str = ". Reopen the file to restore editor support: ";
+// What a user reads after a message too large to take.
+const OVERSIZED_HEAD: Str = "Vesper ignored a message over its limit of ";
+const OVERSIZED_TAIL: Str = " bytes and stopped following the open documents, since it may have changed one. Reopen them to restore editor support.";
 // A message notification's warning type and its two members.
 const LOG_WARNING: u64 = 2;
 const LOG_MEMBERS: u64 = 2;
@@ -886,6 +890,12 @@ fn session_answer(
             return answer_json_result(inout s, limits, in result.as_slice());
         }
         if outcome == SESSION_ERROR {
+            // A hover the single-file checker cannot answer, as in a module
+            // that imports from another, is asked of the package's sources.
+            if s.client.chunk != 0 && method_is(in s.method.as_slice(), in "textDocument/hover") {
+                s.pending_action = Option::Some(env);
+                return Next::NextGo;
+            }
             return answer_json_error(inout s, limits, in result.as_slice());
         }
     }
@@ -1117,6 +1127,33 @@ fn accept_mirror(
 // gates: the mirror takes the change as the store accepts
 // it, and the notification publishes the document's diagnostics. A manifest
 // is not analyzed, and its notifications are ignored.
+// After a message too large to take, which may have changed any open
+// document: clears their diagnostics, forgets them and tells the user.
+fn drop_all(inout s: Server, limits: Plimits) -> Next {
+    for i in 0..doc_count(in s.formatting_docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in s.formatting_docs, i, inout uri, inout text);
+        s.payload.clear();
+        s.payload.extend(in CLOSED_PARAMS_HEAD.as_bytes());
+        put_json_string(inout s.payload, in uri.as_slice());
+        s.payload.push(OBJECT_END);
+        match publish(inout s, limits, in s.payload.as_slice()) {
+            Next::NextGo => {},
+            other => return other,
+        }
+    }
+    s.snapshots = documents();
+    s.checked_docs = documents();
+    s.formatting_docs = formatting_documents();
+    reset_mirrors(inout s);
+    let mut told = ChunkSeq::new[u8]();
+    told.extend(in OVERSIZED_HEAD.as_bytes());
+    push_u64(inout told, limits.max_body_bytes);
+    told.extend(in OVERSIZED_TAIL.as_bytes());
+    warning(inout s, in SHOW_METHOD, in told.as_slice(), limits)
+}
+
 // Forgets the document `params` names and clears its diagnostics.
 fn close_document(
     inout s.{
@@ -1526,8 +1563,10 @@ fn frame(
         if method_is(in s.method.as_slice(), in "textDocument/documentSymbol") {
             let mut doc_uri = ChunkSeq::new[u8]();
             let mut doc_src = ChunkSeq::new[u8]();
+            // The outline is built from the syntax alone, so a document the
+            // checker rejects, as one with imports, still has one.
             if lookup_text(
-                in s.checked_docs,
+                in s.snapshots,
                 in doc,
                 in body,
                 env.params,
@@ -1602,7 +1641,7 @@ fn frame(
         }
         if method_is(in s.method.as_slice(), in "workspace/symbol") && !s.mirrors_lost {
             let total_docs = doc_count(in s.snapshots);
-            if total_docs == doc_count(in s.checked_docs) && workspace_symbol_docs_ok(total_docs) {
+            if workspace_symbol_docs_ok(total_docs) {
                 let mut query = ChunkSeq::new[u8]();
                 if request_query(in doc, in body, env.params, inout query)
                     && workspace_symbol_query_ok(in query.as_slice())
@@ -1940,6 +1979,10 @@ fn serve_live_with_views(
     let mut ended = false;
     let mut doc = new_doc();
     let mut ok = true;
+    // A frame is read up to the hard limit, so that one past `limits` can be
+    // skipped instead of ending the server.
+    let mut framing = limits;
+    framing.max_body_bytes = hard().max_body_bytes;
     loop {
         if s.packages.enabled {
             s.packages.flags = s.publication;
@@ -1958,7 +2001,7 @@ fn serve_live_with_views(
             }
         }
         let mut cursor = Cursor { pos: 0 };
-        let read = read_step(in pending[start..pending.len()], inout cursor, limits);
+        let read = read_step(in pending[start..pending.len()], inout cursor, framing);
         let partial = match read.step {
             Step::ReadFrame => false,
             Step::ReadEnd => true,
@@ -2003,6 +2046,20 @@ fn serve_live_with_views(
         let from = start +% read.start;
         let end = from +% read.len;
         start = start +% cursor.pos;
+        if read.len > limits.max_body_bytes {
+            match drop_all(inout s, limits) {
+                Next::NextGo => {},
+                _ => {
+                    ok = false;
+                    break;
+                },
+            }
+            if !flush(inout s) {
+                ok = false;
+                break;
+            }
+            continue;
+        }
         let mut next = frame(in schema, inout s, inout doc, in pending[from..end], limits);
         if s.client.native && method_is(in s.method.as_slice(), in "textDocument/didOpen") {
             let open_parsed = parse_step(inout doc, in pending[from..end], limits);
