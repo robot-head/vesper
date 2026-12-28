@@ -1,0 +1,437 @@
+// `vesper add`: verifies what the registry serves for a package, takes the
+// newest release that meets the requirement, refuses one that asks for more
+// than was granted, and writes the dependency into `Loom.toml`.
+use self::edit::with_dependency;
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::not_found;
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SeedDoc};
+use @vesper/loom-os::is_path_separator;
+use @vesper/loom-registry::package_name_ok;
+use @vesper/loom-sync::{SyncRequest, sync};
+use @vesper/manifest-core::parse_manifest;
+use @vesper/tool-kit::{
+    atomic_write,
+    io_message,
+    json_string,
+    print,
+    read_bounded,
+    read_limited,
+    same,
+};
+use self::json::{member, named, node, parsed, text};
+use self::releases::{Candidate, Demands, candidates, demands, holds_line, missing_lines};
+
+// The largest manifest or lockfile read.
+const MAX_INPUT_BYTES: u64 = 16777216;
+const DEFAULT_LOCKFILE: Str = "Loom.lock";
+const DEFAULT_STATE: Str = "/.vesper/registry";
+const HOME_VARIABLE: Str = "HOME";
+// Where Windows names the home directory.
+const PROFILE_VARIABLE: Str = "USERPROFILE";
+const ANY_VERSION: Str = "*";
+const LINE_FEED: u8 = 10;
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+const CARET: u8 = 94;
+const UNSAFE_HEAD: Str = "UnsafeFfi";
+const FOREIGN_HEAD: Str = "Ffi";
+const OPEN_BRACKET: u8 = 91;
+
+pub struct AddOptions {
+    pub name: ChunkSeq[u8],
+    // Empty when the newest release may be any version.
+    pub requirement: ChunkSeq[u8],
+    // The features and the granted capabilities, one a line.
+    pub features: ChunkSeq[u8],
+    pub effects: ChunkSeq[u8],
+    pub registry: ChunkSeq[u8],
+    pub manifest: ChunkSeq[u8],
+    pub state_dir: ChunkSeq[u8],
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// An empty buffer for an output that is read and dropped.
+fn buffer() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+fn caret_of(in version: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.push(CARET);
+    r#out.extend(in version);
+    r#out
+}
+
+fn say(inout message: ChunkSeq[u8], in first: Slice[u8], in then: Str) {
+    message.clear();
+    message.extend(in first);
+    message.extend(in then.as_bytes());
+}
+
+// The directory of `path`, `.` for a bare file name.
+fn directory_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = path.len();
+    while end > 0 && !is_path_separator(path.try_get(end -% 1).unwrap_or(0)) {
+        end = end -% 1;
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    if end == 0 {
+        r#out.push(DOT);
+    } else {
+        r#out.extend(in path[0..end]);
+    }
+    r#out
+}
+
+fn beside(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut r#out = copy_of(in directory);
+    if !is_path_separator(r#out.try_get(r#out.len() -% 1).unwrap_or(0)) {
+        r#out.push(SLASH);
+    }
+    r#out.extend(in name.as_bytes());
+    r#out
+}
+
+// The registry state directory: `given`, or the one under the home directory.
+// Empty, with why in `message`, when neither is there.
+fn state_of(in given: Slice[u8], inout message: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    if !given.is_empty() {
+        return copy_of(in given);
+    }
+    let home = match var_bytes(in HOME_VARIABLE) {
+        Option::Some(found) => Option::Some(found),
+        Option::None => var_bytes(in PROFILE_VARIABLE),
+    };
+    match home {
+        Option::Some(found) => {
+            let mut r#out = copy_of(in found.as_slice());
+            r#out.extend(in DEFAULT_STATE.as_bytes());
+            r#out
+        },
+        Option::None => {
+            say(inout message, in "HOME is not set; pass ".as_bytes(), in "--state");
+            ChunkSeq::new[u8]()
+        },
+    }
+}
+
+// The canonical JSON of the manifest `source`; empty, with why in `message`,
+// when it is not a manifest.
+fn manifest_json(
+    in source: Slice[u8],
+    in path: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> ChunkSeq[u8] {
+    let mut json = ChunkSeq::new[u8]();
+    let mut errors = buffer();
+    if !parse_manifest(in source, inout json, inout errors) {
+        say(inout message, in path, in ": ");
+        message.extend(in errors.as_slice());
+        json.clear();
+    }
+    json
+}
+
+fn depends_on(in doc: SeedDoc, in name: Slice[u8]) -> bool {
+    member(in doc, named(in doc, 0, in "dependencies"), in name) != SEED_NONE
+}
+
+// `items`, one a line, as a TOML array of strings.
+fn array(inout r#out: ChunkSeq[u8], in items: Slice[u8]) {
+    r#out.extend(in "[".as_bytes());
+    let mut start: u64 = 0;
+    for i in 0..items.len() {
+        if items.try_get(i) == Option::Some(LINE_FEED) {
+            if start > 0 {
+                r#out.extend(in ", ".as_bytes());
+            }
+            json_string(inout r#out, in items[start..i]);
+            start = i +% 1;
+        }
+    }
+    r#out.extend(in "]".as_bytes());
+}
+
+// The line of the dependency on `name` at `requirement`. A JSON string is a TOML
+// basic string.
+fn entry_of(in o: AddOptions, in requirement: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    json_string(inout r#out, in o.name.as_slice());
+    r#out.extend(in " = { version = ".as_bytes());
+    json_string(inout r#out, in requirement);
+    r#out.extend(in ", effects = ".as_bytes());
+    array(inout r#out, in o.effects.as_slice());
+    if !o.features.is_empty() {
+        r#out.extend(in ", features = ".as_bytes());
+        array(inout r#out, in o.features.as_slice());
+    }
+    if !o.registry.is_empty() {
+        r#out.extend(in ", registry = ".as_bytes());
+        json_string(inout r#out, in o.registry.as_slice());
+    }
+    r#out.extend(in " }".as_bytes());
+    r#out
+}
+
+// `items`, one a line, joined with commas, as `--effects` takes them.
+fn commas(inout r#out: ChunkSeq[u8], in items: Slice[u8]) {
+    let mut start: u64 = 0;
+    for i in 0..items.len() {
+        if items.try_get(i) == Option::Some(LINE_FEED) {
+            if start > 0 {
+                r#out.extend(in ",".as_bytes());
+            }
+            r#out.extend(in items[start..i]);
+            start = i +% 1;
+        }
+    }
+}
+
+// Whether the capability `item` reaches foreign code.
+fn foreign(in item: Slice[u8]) -> bool {
+    let mut head: u64 = 0;
+    while head < item.len() && item.try_get(head) != Option::Some(OPEN_BRACKET) {
+        head = head +% 1;
+    }
+    same(in item[0..head], in FOREIGN_HEAD.as_bytes())
+        || same(in item[0..head], in UNSAFE_HEAD.as_bytes())
+}
+
+fn any_foreign(in items: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..items.len() {
+        if items.try_get(i) == Option::Some(LINE_FEED) {
+            if foreign(in items[start..i]) {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+fn subject(in name: Slice[u8], in version: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = copy_of(in name);
+    r#out.push(32);
+    r#out.extend(in version);
+    r#out
+}
+
+// Takes the newest release the grant covers to be `chosen`, or says in
+// `message` why the newest of all is refused.
+fn choose(
+    in o: AddOptions,
+    in catalog: SeedDoc,
+    in found: ChunkSeq[Candidate],
+    in root: SeedDoc,
+    inout chosen: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> bool {
+    if found.is_empty() {
+        say(inout message, in o.name.as_slice(), in ": the registry has no release");
+        if !o.requirement.is_empty() {
+            message.extend(in " that meets ".as_bytes());
+            message.extend(in o.requirement.as_slice());
+        }
+        return false;
+    }
+    let mut at: u64 = 0;
+    let mut version = ChunkSeq::new[u8]();
+    if let Option::Some(newest) = found.try_get(0) {
+        at = newest.at;
+        version.extend(in newest.version.as_slice());
+    }
+    let mut asked = Demands { capabilities: ChunkSeq::new[u8](), forbids_unsafe_ffi: false };
+    let mut unknown = ChunkSeq::new[u8]();
+    let what = subject(in o.name.as_slice(), in version.as_slice());
+    if !demands(in catalog, at, in o.features.as_slice(), inout asked, inout unknown) {
+        say(inout message, in what.as_slice(), in " has no feature ");
+        message.extend(in unknown.as_slice());
+        return false;
+    }
+    let short = missing_lines(in asked.capabilities.as_slice(), in o.effects.as_slice());
+    if !short.is_empty() {
+        say(inout message, in what.as_slice(), in " asks for ");
+        commas(inout message, in asked.capabilities.as_slice());
+        message.extend(in ". Grant what it asks with --effects ".as_bytes());
+        commas(inout message, in asked.capabilities.as_slice());
+        older_that_fits(in o, in catalog, in found.as_slice(), inout message);
+        return false;
+    }
+    let package = named(in root, 0, in "package");
+    let mut ceiling = ChunkSeq::new[u8]();
+    self::json::add_lines(in root, named(in root, package, in "capability_ceiling"), inout ceiling);
+    let above = missing_lines(in o.effects.as_slice(), in ceiling.as_slice());
+    if !above.is_empty() {
+        say(
+            inout message,
+            in "this package's capability_ceiling does not allow ".as_bytes(),
+            in "",
+        );
+        commas(inout message, in above.as_slice());
+        message.extend(in "; add it to Loom.toml first".as_bytes());
+        return false;
+    }
+    if self::json::is_true(in root, named(in root, package, in "forbid_unsafe_ffi"))
+        && (!asked.forbids_unsafe_ffi || any_foreign(in asked.capabilities.as_slice()))
+    {
+        say(
+            inout message,
+            in what.as_slice(),
+            in " does not forbid unsafe FFI, and this package does",
+        );
+        return false;
+    }
+    chosen.extend(in version.as_slice());
+    true
+}
+
+// Appends the newest release that asks for no more than was granted, if any.
+fn older_that_fits(
+    in o: AddOptions,
+    in catalog: SeedDoc,
+    in found: Slice[Candidate],
+    inout message: ChunkSeq[u8],
+) {
+    for i in 1..found.len() {
+        if let Option::Some(candidate) = found.try_get(i) {
+            let mut asked = Demands {
+                capabilities: ChunkSeq::new[u8](),
+                forbids_unsafe_ffi: false,
+            };
+            let mut unknown = ChunkSeq::new[u8]();
+            if demands(
+                in catalog,
+                candidate.at,
+                in o.features.as_slice(),
+                inout asked,
+                inout unknown,
+            )
+                && missing_lines(in asked.capabilities.as_slice(), in o.effects.as_slice())
+                    .is_empty()
+            {
+                message.extend(in ", or take ".as_bytes());
+                message.extend(in candidate.version.as_slice());
+                message.extend(
+                    in ", which needs no more than you granted, with a requirement that stops there"
+                        .as_bytes()
+                );
+                return;
+            }
+        }
+    }
+}
+
+// Writes the dependency; `message` says why when it does not.
+pub fn add(in o: AddOptions, inout message: ChunkSeq[u8]) -> bool
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+    ] {
+    if !package_name_ok(in o.name.as_slice()) {
+        say(inout message, in o.name.as_slice(), in " is not a package name");
+        return false;
+    }
+    let path = o.manifest.as_slice();
+    let mut source = ChunkSeq::new[u8]();
+    if !read_bounded(in path, MAX_INPUT_BYTES, inout source, inout message) {
+        return false;
+    }
+    let json = manifest_json(in source.as_slice(), in path, inout message);
+    if json.is_empty() {
+        return false;
+    }
+    let root = parsed(in json.as_slice());
+    if depends_on(in root, in o.name.as_slice()) {
+        say(
+            inout message,
+            in o.name.as_slice(),
+            in " is already a dependency; edit its entry in Loom.toml",
+        );
+        return false;
+    }
+    // The catalog of the manifest with the dependency in it, which is what the
+    // next `vesper fetch` reads.
+    let requirement = if o.requirement.is_empty() {
+        copy_of(in ANY_VERSION.as_bytes())
+    } else {
+        copy_of(in o.requirement.as_slice())
+    };
+    let probe_entry = entry_of(in o, in requirement.as_slice());
+    let probe = with_dependency(in source.as_slice(), in probe_entry.as_slice());
+    let probe_json = manifest_json(in probe.as_slice(), in path, inout message);
+    if probe_json.is_empty()
+        || !depends_on(in parsed(in probe_json.as_slice()), in o.name.as_slice())
+    {
+        say(
+            inout message,
+            in "cannot edit this Loom.toml; add this line to [dependencies] yourself:\n".as_bytes(),
+            in "",
+        );
+        message.extend(in probe_entry.as_slice());
+        return false;
+    }
+    let directory = directory_of(in path);
+    let lock_path = beside(in directory.as_slice(), in DEFAULT_LOCKFILE);
+    let mut lock = ChunkSeq::new[u8]();
+    match read_limited(in lock_path.as_slice(), MAX_INPUT_BYTES, inout lock) {
+        Option::Some(failure) => {
+            if failure.kind != not_found() {
+                io_message(in lock_path.as_slice(), failure, inout message);
+                return false;
+            }
+            lock.clear();
+        },
+        Option::None => {},
+    }
+    let home = state_of(in o.state_dir.as_slice(), inout message);
+    if home.is_empty() {
+        return false;
+    }
+    let request = SyncRequest { directory, manifest: probe, lock, home };
+    let synced = match sync(in request) {
+        Result::Ok(synced) => synced,
+        Result::Err(failure) => {
+            message.clear();
+            message.extend(in failure.as_slice());
+            return false;
+        },
+    };
+    let catalog = parsed(in synced.catalog.as_slice());
+    let found = candidates(in catalog, in o.name.as_slice(), in requirement.as_slice());
+    let mut chosen = ChunkSeq::new[u8]();
+    if !choose(in o, in catalog, in found, in root, inout chosen, inout message) {
+        return false;
+    }
+    let written = if o.requirement.is_empty() {
+        caret_of(in chosen.as_slice())
+    } else {
+        requirement
+    };
+    let line = entry_of(in o, in written.as_slice());
+    let edited = with_dependency(in source.as_slice(), in line.as_slice());
+    if !atomic_write(in path, in edited.as_slice(), inout message) {
+        return false;
+    }
+    let mut said = copy_of(in "added ".as_bytes());
+    said.extend(in o.name.as_slice());
+    said.extend(in " ".as_bytes());
+    said.extend(in written.as_slice());
+    said.extend(in " to ".as_bytes());
+    said.extend(in path);
+    said.extend(in "; the newest verified release that meets it is ".as_bytes());
+    said.extend(in chosen.as_slice());
+    said.extend(
+        in "\nnext: vesper fetch, then vesper resolve --catalog Loom.catalog.json -o Loom.lock, then vesper fetch\n"
+            .as_bytes()
+    );
+    print(in said.as_slice())
+}

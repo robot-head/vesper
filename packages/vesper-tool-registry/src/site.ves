@@ -1,0 +1,128 @@
+// Which URL `login`, `yank` and `owner` speak to: `--url`, or the `api_url` of
+// the registry that `Loom.toml` routes the package to.
+use @vesper/loom-registry::{DEFAULT_REGISTRY, route};
+use @vesper/loom-sync::{Manifest, read_manifest, routes};
+use @vesper/manifest-core::parse_manifest;
+use @vesper/tool-kit::{read_bounded, same};
+
+// The largest manifest read.
+const MAX_MANIFEST_BYTES: u64 = 16777216;
+
+pub struct Target {
+    // `--url`, which says it all when given.
+    pub url: ChunkSeq[u8],
+    // `--registry`, or empty.
+    pub registry: ChunkSeq[u8],
+    pub manifest: ChunkSeq[u8],
+    // The package, or empty for the registry itself.
+    pub name: ChunkSeq[u8],
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// An empty buffer for an output that is read and dropped.
+fn buffer() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+fn say(inout message: ChunkSeq[u8], in first: Slice[u8], in then: Str) {
+    message.clear();
+    message.extend(in first);
+    message.extend(in then.as_bytes());
+}
+
+// The position in `manifest.registries` of the one named `wanted`, or their
+// number.
+fn called(in manifest: Manifest, in wanted: Slice[u8]) -> u64 {
+    for i in 0..manifest.registries.len() {
+        if let Option::Some(registry) = manifest.registries.try_get(i) {
+            if same(in registry.name.as_slice(), in wanted) {
+                return i;
+            }
+        }
+    }
+    manifest.registries.len()
+}
+
+fn chosen(in manifest: Manifest, in target: Target, inout message: ChunkSeq[u8]) -> u64 {
+    let count = manifest.registries.len();
+    if !target.registry.is_empty() {
+        let at = called(in manifest, in target.registry.as_slice());
+        if at == count {
+            say(inout message, in target.registry.as_slice(), in " is not a registry in Loom.toml");
+        }
+        return at;
+    }
+    if target.name.is_empty() {
+        let at = called(in manifest, in DEFAULT_REGISTRY.as_bytes());
+        if at == count {
+            say(
+                inout message,
+                in "".as_bytes(),
+                in "Loom.toml has no default registry; pass --registry or --url",
+            );
+        }
+        return at;
+    }
+    let table = routes(in manifest.registries.as_slice());
+    let none = "".as_bytes();
+    match route(in table.as_slice(), in target.name.as_slice(), in none) {
+        Result::Ok(at) => at,
+        Result::Err(_) => {
+            say(
+                inout message,
+                in target.name.as_slice(),
+                in " has no registry in Loom.toml; pass --registry or --url",
+            );
+            count
+        },
+    }
+}
+
+// Empty, with why in `message`, when there is no URL to speak to.
+pub fn registry_url(in target: Target, inout message: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    if !target.url.is_empty() {
+        return copy_of(in target.url.as_slice());
+    }
+    let mut source = ChunkSeq::new[u8]();
+    if !read_bounded(
+        in target.manifest.as_slice(),
+        MAX_MANIFEST_BYTES,
+        inout source,
+        inout message,
+    ) {
+        message.extend(in "; pass --url to name the registry".as_bytes());
+        return ChunkSeq::new[u8]();
+    }
+    let mut json = ChunkSeq::new[u8]();
+    let mut errors = buffer();
+    if !parse_manifest(in source.as_slice(), inout json, inout errors) {
+        say(inout message, in target.manifest.as_slice(), in ": ");
+        message.extend(in errors.as_slice());
+        return ChunkSeq::new[u8]();
+    }
+    let manifest = match read_manifest(in json.as_slice()) {
+        Result::Ok(manifest) => manifest,
+        Result::Err(failure) => {
+            message.clear();
+            message.extend(in failure.as_slice());
+            return ChunkSeq::new[u8]();
+        },
+    };
+    let at = chosen(in manifest, in target, inout message);
+    let mut url = ChunkSeq::new[u8]();
+    if let Option::Some(registry) = manifest.registries.try_get(at) {
+        url.extend(in registry.api_url.as_slice());
+        if url.is_empty() {
+            say(inout message, in "the registry ".as_bytes(), in "");
+            message.extend(in registry.name.as_slice());
+            message.extend(in " has no api_url in Loom.toml; add it or pass --url".as_bytes());
+        }
+    }
+    url
+}
