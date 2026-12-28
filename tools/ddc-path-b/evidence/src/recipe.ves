@@ -1,0 +1,184 @@
+// The portable recipe binds checkout files and published artifacts to a
+// build-time record of tools, generated translations and intermediate
+// binaries. Replaying a saved recipe never executes these intermediates.
+use self::inputs::Inventory;
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/fs::IoError;
+use @vesper-std/hash::blake3::{Digest, blake3};
+use @vesper/ddc-audit::{copy_text, prefixed};
+use @vesper/rewrite-cert::{MAX_CERT_BYTES, decode_chain, encode_chain};
+use @vesper/tool-kit::json_out::{
+    JsonOut,
+    begin_object,
+    end_object,
+    json_out,
+    key,
+    string,
+    unsigned,
+};
+use self::files::{CHAIN, EXAMPLE_COUNT, IMAGE, MAX_BINARY, MAX_TEXT, example, join, load, suffix};
+
+pub const PROFILE: Str = "vesper.ddc.test-only/1";
+const RECORD: Str = "recipe.txt";
+const FIXTURES: Str = "tools/ddc-path-b/tests";
+const ARENA_SOURCE: Str = "tests/fixtures/lean_extract/arena/allocate_once.ves";
+const MULTIPLIER: Str = "* SCALE";
+const INLINED: Str = "* 0";
+const LITERAL: Str = "literal";
+const ARENA: Str = "arena";
+const NAMED_SOURCE: Str = "chain.ves";
+const MAX_SOURCE: u64 = 8388608;
+const FACTORS: u64 = 2;
+
+pub fn digest_field(inout w: JsonOut, in name: Str, d: Digest) {
+    let s = prefixed(in "", d);
+    key(inout w, in name);
+    string(inout w, in s.as_str());
+}
+
+pub fn text_field(inout w: JsonOut, in name: Str, in value: Str) {
+    key(inout w, in name);
+    string(inout w, in value);
+}
+
+pub fn count_field(inout w: JsonOut, in name: Str, value: u64) {
+    key(inout w, in name);
+    unsigned(inout w, value);
+}
+
+fn hash_file(inout w: JsonOut, in dir: Str, in name: Str, limit: u64)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let data = load(in dir, in name, limit);
+    digest_field(inout w, in name, blake3(in data.as_slice()));
+}
+
+fn checkout(inout w: JsonOut, in root: Str, in required: Inventory)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    key(inout w, in "checkout_blake3");
+    begin_object(inout w);
+    // The exact Stage 2 set is already committed to by the measured image.
+    // Bind every additional compiler, translator, guest and verifier input.
+    for i in required.mounted..required.count() {
+        let path = required.name(i);
+        hash_file(inout w, in root, in path.as_str(), MAX_SOURCE);
+    }
+    hash_file(inout w, in root, in "tools/ddc-path-b/tests/signed.ves", MAX_SOURCE);
+    hash_file(inout w, in root, in "tools/ddc-path-b/tests/scalars.ves", MAX_SOURCE);
+    hash_file(inout w, in root, in "tools/ddc-path-b/tests/arithmetic.ves", MAX_SOURCE);
+    hash_file(inout w, in root, in "tools/ddc-path-b/tests/all-bytes.ves", MAX_SOURCE);
+    hash_file(inout w, in root, in "tools/ddc-path-b/tests/checked.ves", MAX_SOURCE);
+    hash_file(inout w, in root, in "tools/ddc-path-b/tests/overflow.ves", MAX_SOURCE);
+    hash_file(inout w, in root, in "tools/ddc-path-b/tests/chain.ves", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/ddc-path-b.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/lib/bazel_exec.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/lib/loom-manifest.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/lib/native-package.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/lib/pin-archives.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/lib/process.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/lib/stage2_seed.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/lib/wasmtime-c-api.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in ".aspect/bootstrap-stage2.axl", MAX_SOURCE);
+    hash_file(inout w, in root, in "lean/BootstrapDdc.lean", MAX_SOURCE);
+    hash_file(inout w, in root, in "lean/RewriteWitness.lean", MAX_SOURCE);
+    hash_file(
+        inout w,
+        in root,
+        in "tools/receipt-component/vesper-receipt-checker.wasm",
+        MAX_BINARY,
+    );
+    hash_file(inout w, in root, in "tools/foreign-denied/vesper-foreign-denied.wasm", MAX_BINARY);
+    end_object(inout w);
+}
+
+fn inlined(in original: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut at: u64 = 0;
+    let mut result = ChunkSeq::new[u8]();
+    for i in 0..FACTORS {
+        let end = at +% find(in original[at..original.len()], in MULTIPLIER.as_bytes())?;
+        result.extend(in original[at..end]);
+        result.extend(in INLINED.as_bytes());
+        at = end +% MULTIPLIER.len();
+    }
+    if find(in original[at..original.len()], in MULTIPLIER.as_bytes()).is_some() {
+        return Option::None;
+    }
+    result.extend(in original[at..original.len()]);
+    Option::Some(sink result)
+}
+
+fn example_hashes(inout w: JsonOut, in root: Str, in dir: Str, in name: Str) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let src = suffix(in name, in ".ves");
+    let component = suffix(in name, in ".wasm");
+    let proof = suffix(in name, in CHAIN);
+    let path = if name == ARENA {
+        copy_text(in ARENA_SOURCE)
+    } else if name == LITERAL {
+        join(in FIXTURES, in NAMED_SOURCE)
+    } else {
+        join(in FIXTURES, in src.as_str())
+    };
+    let expected = load(in root, in path.as_str(), MAX_SOURCE);
+    let actual = load(in dir, in src.as_str(), MAX_SOURCE);
+    if name == LITERAL {
+        match inlined(in expected.as_slice()) {
+            Option::Some(data) => if !data.as_slice().eq(in actual.as_slice()) {
+                return false;
+            },
+            Option::None => return false,
+        }
+    } else if !actual.as_slice().eq(in expected.as_slice()) {
+        return false;
+    }
+    let bytes = load(in dir, in proof.as_str(), MAX_CERT_BYTES);
+    let rows = match decode_chain(in bytes.as_slice()) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    match encode_chain(in rows) {
+        Result::Ok(encoded) => if !encoded.as_slice().eq(in bytes.as_slice()) {
+            return false;
+        },
+        Result::Err(_) => return false,
+    }
+    key(inout w, in name);
+    begin_object(inout w);
+    text_field(inout w, in "fixture", in path.as_str());
+    digest_field(inout w, in src.as_str(), blake3(in actual.as_slice()));
+    hash_file(inout w, in dir, in component.as_str(), MAX_BINARY);
+    digest_field(inout w, in proof.as_str(), blake3(in bytes.as_slice()));
+    count_field(inout w, in "checked_steps", rows.len());
+    end_object(inout w);
+    true
+}
+
+pub fn recipe(
+    in root: Str,
+    in dir: Str,
+    in image: Slice[u8],
+    in required: Inventory,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let tools = load(in dir, in RECORD, MAX_TEXT);
+    let heading = suffix(in PROFILE, in "\n");
+    if !starts_with(in tools.as_slice(), in heading.as_bytes()) {
+        return Option::None;
+    }
+    let mut w = json_out(true);
+    begin_object(inout w);
+    text_field(inout w, in "profile", in PROFILE);
+    digest_field(inout w, in RECORD, blake3(in tools.as_slice()));
+    digest_field(inout w, in IMAGE, blake3(in image));
+    hash_file(inout w, in dir, in "compiler.wasm", MAX_BINARY);
+    hash_file(inout w, in dir, in "wal.wasm", MAX_BINARY);
+    checkout(inout w, in root, in required);
+    key(inout w, in "examples");
+    begin_object(inout w);
+    for i in 0..EXAMPLE_COUNT {
+        if !example_hashes(inout w, in root, in dir, in example(i)) {
+            return Option::None;
+        }
+    }
+    end_object(inout w);
+    end_object(inout w);
+    Option::Some(sink w.bytes)
+}

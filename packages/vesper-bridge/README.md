@@ -6,9 +6,9 @@ The runtime of Vesper Bridge, the foreign function interface (manuscript section
 - `layout`: wire record declarations, compiled into checked layouts with no implicit padding.
 - `view`: checked reads and writes of a wire layout over a byte buffer. An owning holder views the
   buffer on each use; `view_bytes` hands back the buffer's own slice.
-- `descriptor`: one `.vsys` library. `@vesper/vsys` parses it, and the descriptor keeps its
-  canonical bytes and their BLAKE3 identity. `verify_artifact` checks a library file against the
-  declared digest.
+- `descriptor`: the library of one `sys module`. `@vesper/vsys` reads it, and the descriptor keeps
+  its canonical bytes and their BLAKE3 identity. `verify_artifact` checks a library file against
+  the digest a descriptor records.
 - `abi`: the carrier types and the ABI signature of each foreign function.
 - `value`: validation of the words a foreign function returns, including refined scalar results.
 - `assume`: what one call assumes about the library, each assumption held, violated or unchecked,

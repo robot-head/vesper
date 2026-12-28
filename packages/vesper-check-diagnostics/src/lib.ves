@@ -860,6 +860,9 @@ struct Diags {
     // carries the rows before them and `world_pending` names the reason the
     // chain would otherwise decline.
     defer_world: bool,
+    // Only a caller that runs the native ownership pass on this same graph
+    // can defer an unsupported ownership walk after core typing.
+    native_ownership: bool,
     world_pending: ChunkSeq[u8],
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
@@ -891,6 +894,7 @@ fn diags_new() -> Diags {
         unhandled: false,
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
+        native_ownership: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
@@ -8602,6 +8606,7 @@ fn typed_answer(
                 };
                 let mut next = diags_new();
                 next.defer_world = d.defer_world;
+                next.native_ownership = d.native_ownership;
                 next.tensor_lowered = d.tensor_lowered;
                 next.capped.extend(in d.capped.as_slice());
                 // The forwarded `dyn` arguments dyn lowering found before this
@@ -8793,7 +8798,13 @@ fn typed_answer(
     );
     // A check that declines after it has established findings reports them: the
     // decline must not let those errors through.
-    if !ownership.is_empty() && unwinds.is_empty() {
+    // A dependency may require Stage 2's ownership checker. Defer only
+    // an unsupported ownership walk after full typing. Keep the remaining
+    // checks and any typing or allocation diagnostics on this graph.
+    let defer_ownership = d.native_ownership
+        && !d.unported
+        && (!ck.ceiling_refused || !d.rows.is_empty());
+    if !ownership.is_empty() && unwinds.is_empty() && !defer_ownership {
         let mut why = reason_text(in ownership);
         if d.defer_world && declined_expr != NONE32 {
             let ex = ck.ex(declined_expr);
@@ -9484,9 +9495,20 @@ pub fn checked_markers_for_graph(
     in capped: Slice[u64],
     inout retry: bool,
 ) -> (DeferredFields, ChunkSeq[u64]) {
+    checked_graph_markers(in source, in a, in capped, false, inout retry)
+}
+
+pub fn checked_graph_markers(
+    in source: Str,
+    in a: Ast,
+    in capped: Slice[u64],
+    native_ownership: bool,
+    inout retry: bool,
+) -> (DeferredFields, ChunkSeq[u64]) {
     let base = stage2_heap_mark();
     let mut d = diags_new();
     d.defer_world = true;
+    d.native_ownership = native_ownership;
     d.capped.extend(in capped);
     let reason = checked_package(in source, in a, inout d);
     retry = !reason.is_empty()

@@ -309,10 +309,10 @@ fn genuine_positive(
     let tools = &report["tools"];
     assert_eq!(tools["profile"], "vesper.logos42/2");
     assert_eq!(tools["lean_release"], receipt["lean_release"]);
-    assert_eq!(receipt["lean_release"], "leanprover/lean4:v4.35.0");
+    assert_eq!(receipt["lean_release"], "leanprover/lean4:v4.37.1");
     assert_eq!(
         tools["lean_commit"],
-        "eb6cafb7290e8bd5f2937522d8d804f58f02bafc"
+        "6be762c4573d467cf3159beda61a8e74cc269a36"
     );
     assert_eq!(tools["os"], std::env::consts::OS);
     assert_eq!(tools["arch"], std::env::consts::ARCH);
@@ -714,7 +714,7 @@ fn refresh_header(frames: &mut [Value]) {
     frames[0][6] = json!(bytes);
 }
 fn hello(mode: u8, target: u8) -> Value {
-    json!([1, 0, TOKEN, mode, target, "4.35.0", "vesper.logos42/2"])
+    json!([1, 0, TOKEN, mode, target, "4.37.1", "vesper.logos42/2"])
 }
 fn terminal(mode: u8, target: u8, counters: [u64; 14]) -> Value {
     let mut values = vec![json!(1), json!(9), json!(TOKEN), json!(mode), json!(target)];
@@ -1138,13 +1138,13 @@ fn control_and_shape_refusals(limits: &Limits, expected: &[ExpectedControl]) {
         rejected(machine, error);
     }
     for payload in [
-        br#"[2,0,"00000000000000000000000000000000",3,2,"4.35.0","vesper.logos42/2"]"#.as_slice(),
-        br#"[1,0,"00000000000000000000000000000001",3,2,"4.35.0","vesper.logos42/2"]"#.as_slice(),
-        br#"[1,0,"00000000000000000000000000000000",3.0,2,"4.35.0","vesper.logos42/2"]"#.as_slice(),
-        br#"[1,0,"00000000000000000000000000000000",3e0,2,"4.35.0","vesper.logos42/2"]"#.as_slice(),
-        br#"[1,0,"00000000000000000000000000000000",3,true,"4.35.0","vesper.logos42/2"]"#
+        br#"[2,0,"00000000000000000000000000000000",3,2,"4.37.1","vesper.logos42/2"]"#.as_slice(),
+        br#"[1,0,"00000000000000000000000000000001",3,2,"4.37.1","vesper.logos42/2"]"#.as_slice(),
+        br#"[1,0,"00000000000000000000000000000000",3.0,2,"4.37.1","vesper.logos42/2"]"#.as_slice(),
+        br#"[1,0,"00000000000000000000000000000000",3e0,2,"4.37.1","vesper.logos42/2"]"#.as_slice(),
+        br#"[1,0,"00000000000000000000000000000000",3,true,"4.37.1","vesper.logos42/2"]"#
             .as_slice(),
-        br#"[1,0,"00000000000000000000000000000000",3,2,"4.35.0","vesper.logos42/2",0]"#.as_slice(),
+        br#"[1,0,"00000000000000000000000000000000",3,2,"4.37.1","vesper.logos42/2",0]"#.as_slice(),
         b"{}".as_slice(),
         b"[".as_slice(),
     ] {

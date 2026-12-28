@@ -1,5 +1,8 @@
 /-!
-# Path B reference evaluator for the bootstrap corpus (vesperc-lean-ddc stand-in)
+# Independent evaluator for the Stage 0 bootstrap corpus
+
+The Stage 2 comparison in Chapter 10 uses the source compiler in
+`tools/ddc-path-b` and compares complete WebAssembly components.
 
 An executable Lean 4 lexer, parser and fuel-bounded evaluator for the scalar
 subset of Vesper used by `bootstrap/corpus/*.ves`: `i64` functions, `let`,
