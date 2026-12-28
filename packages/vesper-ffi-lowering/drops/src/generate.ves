@@ -4,7 +4,6 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
-    AdtNode,
     ArgNode,
     Ast,
     EffectNode,
@@ -16,60 +15,20 @@ use @vesper/ast::{
     PROJECTION_BRANCH_WORDS,
     ParamNode,
     PatNode,
-    StmtNode,
-    TYPE_NAMED,
-    TYPE_TUPLE,
-    TypeAliasNode,
     TypeNode,
-    adt_at,
     expr_at,
-    field_at,
     list_at,
     list_len,
     none,
     pat_at,
-    stmt_at,
     type_at,
-    variant_at,
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/ffi-lowering::S;
 
 const NONE: u32 = 4294967295;
-// The name prefixes of the drop functions of a handle, of a handle in an
-// `Option`, and of the two functions of a sequence that holds handles: the one
-// that releases it, and the one that empties it for `ChunkSeq::finish`. All
-// start with `$drop$`, by which native code generation finds the callees of an
-// inserted release.
+// The name prefix of a handle's drop functions.
 const DROP_NAME_PREFIX: Str = "$drop$";
-const DROP_OPTION_NAME_PREFIX: Str = "$drop$Option$";
-pub const DROP_SEQUENCE_PREFIX: Str = "$drop$seq$";
-pub const DRAIN_SEQUENCE_PREFIX: Str = "$drop$drain$";
-// The type that stands for the element in the text of a sequence's functions.
-const ELEMENT_PLACEHOLDER: Str = "Element__";
-const SEQUENCE_TYPE_NAME: Str = "ChunkSeq";
-const OPTION_TYPE_NAME: Str = "Option";
-// The byte that, doubled, separates a handle's name from its library's.
-const UNDERSCORE: u8 = 95;
-// The calls whose type argument is a sequence's element type.
-const NEW_SEQUENCE: Str = "ChunkSeq::new";
-const SIZED_SEQUENCE: Str = "ChunkSeq::with_capacity";
-// `AdtNode.mode` of a type declared `linear`.
-const LINEAR_MODE: u8 = 2;
-// Expression kinds `copy_expr` rebuilds (`ExprNode`).
-const EXPR_NAME: u8 = 2;
-const EXPR_TUPLE: u8 = 3;
-const EXPR_BLOCK: u8 = 5;
-const EXPR_CALL: u8 = 6;
-const EXPR_FIELD: u8 = 7;
-const EXPR_MATCH: u8 = 14;
-const EXPR_LOOP: u8 = 17;
-const EXPR_RETURN: u8 = 21;
-// `ItemNode.kind` of a function.
-const ITEM_FN: u8 = 2;
-// The digits of a sequence function's number.
-const DECIMAL_BASE: u64 = 10;
-const DIGIT_ZERO: u32 = 48;
 
 fn max2(a: u32, b: u32) -> u32 {
     if a > b { a } else { b }
@@ -221,35 +180,31 @@ fn copy_sym(inout dst.{names}: Ast, in src: Ast, sym: u32) -> u32 {
     dst.names.intern(in text.as_str()).id
 }
 
-// `element` is the type of `dst` that replaces `ELEMENT_PLACEHOLDER`, or NONE.
-fn copy_type(inout dst: Ast, in src: Ast, id: u32, element: u32) -> u32 {
+fn copy_type(inout dst: Ast, in src: Ast, id: u32) -> u32 {
     if id == none() {
         return none();
     }
     let node = type_at(in src, id);
-    if node.kind == TYPE_NAMED {
+    if node.kind == 1 {
         let n = list_len(in src, node.b);
-        if element != NONE && n == 0 && name_is(in src, node.a, ELEMENT_PLACEHOLDER) {
-            return element;
-        }
         let args_mark = dst.list_mark();
         for i in 0..n {
-            let arg_word = copy_type(inout dst, in src, list_at(in src, node.b, i), element);
+            let arg_word = copy_type(inout dst, in src, list_at(in src, node.b, i));
             dst.list_word(arg_word);
         }
         let a = copy_sym(inout dst, in src, node.a);
         let b = dst.finish_list(args_mark);
-        return dst.types.alloc(TypeNode { kind: TYPE_NAMED, a, b, c: 0, d: 0 }).raw;
+        return dst.types.alloc(TypeNode { kind: 1, a, b, c: 0, d: 0 }).raw;
     }
-    if node.kind == TYPE_TUPLE {
+    if node.kind == 2 {
         let n = list_len(in src, node.a);
         let args_mark = dst.list_mark();
         for i in 0..n {
-            let arg_word = copy_type(inout dst, in src, list_at(in src, node.a, i), element);
+            let arg_word = copy_type(inout dst, in src, list_at(in src, node.a, i));
             dst.list_word(arg_word);
         }
         let a = dst.finish_list(args_mark);
-        return dst.types.alloc(TypeNode { kind: TYPE_TUPLE, a, b: 0, c: 0, d: 0 }).raw;
+        return dst.types.alloc(TypeNode { kind: 2, a, b: 0, c: 0, d: 0 }).raw;
     }
     dst.types.alloc(node).raw
 }
@@ -260,7 +215,7 @@ fn copy_effect(inout dst: Ast, in src: Ast, id: u32) -> u32 {
     let n = list_len(in src, effect.args);
     let args_mark = dst.list_mark();
     for i in 0..n {
-        let arg_word = copy_type(inout dst, in src, list_at(in src, effect.args, i), NONE);
+        let arg_word = copy_type(inout dst, in src, list_at(in src, effect.args, i));
         dst.list_word(arg_word);
     }
     let label = copy_sym(inout dst, in src, effect.label);
@@ -283,7 +238,7 @@ fn copy_effects(inout dst: Ast, in src: Ast, id: u32) -> u32 {
     dst.effects.alloc(EffectsNode { instances, tail }).raw
 }
 
-fn copy_param(inout dst: Ast, in src: Ast, id: u32, base: u32, element: u32) -> u32 {
+fn copy_param(inout dst: Ast, in src: Ast, id: u32, base: u32) -> u32 {
     let param = src.params.get_or(
         idx_from_raw[ParamNode](id),
         ParamNode {
@@ -297,7 +252,7 @@ fn copy_param(inout dst: Ast, in src: Ast, id: u32, base: u32, element: u32) -> 
         },
     );
     let name = copy_sym(inout dst, in src, param.name);
-    let ty = copy_type(inout dst, in src, param.ty, element);
+    let ty = copy_type(inout dst, in src, param.ty);
     dst.params
         .alloc(ParamNode {
             name,
@@ -381,9 +336,9 @@ fn copy_expr(inout dst: Ast, in src: Ast, id: u32, base: u32) -> u32 {
     let mut a = node.a;
     let mut b = node.b;
     let mut c = node.c;
-    if node.kind == EXPR_NAME {
+    if node.kind == 2 {
         a = copy_sym(inout dst, in src, node.a);
-    } else if node.kind == EXPR_TUPLE {
+    } else if node.kind == 3 {
         let n = list_len(in src, node.a);
         let sub_mark = dst.list_mark();
         for i in 0..n {
@@ -391,23 +346,15 @@ fn copy_expr(inout dst: Ast, in src: Ast, id: u32, base: u32) -> u32 {
             dst.list_word(sub_word);
         }
         a = dst.finish_list(sub_mark);
-    } else if node.kind == EXPR_BLOCK {
-        let n = list_len(in src, node.a);
-        let stmts_mark = dst.list_mark();
-        for i in 0..n {
-            let stmt_word = copy_stmt(inout dst, in src, list_at(in src, node.a, i), base);
-            dst.list_word(stmt_word);
-        }
-        a = dst.finish_list(stmts_mark);
+    } else if node.kind == 5 {
+        a = 0;
         b = copy_expr(inout dst, in src, node.b, base);
-    } else if node.kind == EXPR_LOOP || node.kind == EXPR_RETURN {
-        a = copy_expr(inout dst, in src, node.a, base);
-    } else if node.kind == EXPR_CALL {
+    } else if node.kind == 6 {
         a = copy_expr(inout dst, in src, node.a, base);
         let ty_count = list_len(in src, node.b);
         let tys_mark = dst.list_mark();
         for i in 0..ty_count {
-            let ty_word = copy_type(inout dst, in src, list_at(in src, node.b, i), NONE);
+            let ty_word = copy_type(inout dst, in src, list_at(in src, node.b, i));
             dst.list_word(ty_word);
         }
         b = dst.finish_list(tys_mark);
@@ -418,10 +365,10 @@ fn copy_expr(inout dst: Ast, in src: Ast, id: u32, base: u32) -> u32 {
             dst.list_word(arg_word);
         }
         c = dst.finish_list(args_mark);
-    } else if node.kind == EXPR_FIELD {
+    } else if node.kind == 7 {
         a = copy_expr(inout dst, in src, node.a, base);
         b = copy_sym(inout dst, in src, node.b);
-    } else if node.kind == EXPR_MATCH {
+    } else if node.kind == 14 {
         a = copy_expr(inout dst, in src, node.a, base);
         let n = list_len(in src, node.b) >> 1;
         let arms_mark = dst.list_mark();
@@ -448,19 +395,7 @@ fn copy_expr(inout dst: Ast, in src: Ast, id: u32, base: u32) -> u32 {
         .raw
 }
 
-// A statement of a block: a `let` binds no type here.
-fn copy_stmt(inout dst: Ast, in src: Ast, id: u32, base: u32) -> u32 {
-    let stmt = stmt_at(in src, id);
-    let value = copy_expr(inout dst, in src, stmt.value, base);
-    let pat = if stmt.pat == NONE {
-        NONE
-    } else {
-        copy_pat(inout dst, in src, stmt.pat, base)
-    };
-    dst.stmts.alloc(StmtNode { kind: stmt.kind, pat, ty: NONE, value, mutable: stmt.mutable }).raw
-}
-
-fn copy_fn(inout dst: Ast, in src: Ast, id: u32, base: u32, new_name: u32, element: u32) -> u32 {
+fn copy_fn(inout dst: Ast, in src: Ast, id: u32, base: u32, new_name: u32) -> u32 {
     let func = src.fns.get_or(
         idx_from_raw[FnNode](id),
         FnNode {
@@ -478,12 +413,11 @@ fn copy_fn(inout dst: Ast, in src: Ast, id: u32, base: u32, new_name: u32, eleme
     let param_count = list_len(in src, func.params);
     let params_mark = dst.list_mark();
     for i in 0..param_count {
-        let param = list_at(in src, func.params, i);
-        let param_word = copy_param(inout dst, in src, param, base, element);
+        let param_word = copy_param(inout dst, in src, list_at(in src, func.params, i), base);
         dst.list_word(param_word);
     }
     let param_list = dst.finish_list(params_mark);
-    let result = copy_type(inout dst, in src, func.result, element);
+    let result = copy_type(inout dst, in src, func.result);
     let effects = copy_effects(inout dst, in src, func.effects);
     let body = copy_expr(inout dst, in src, func.body, base);
     dst.fns.alloc(FnNode {
@@ -500,456 +434,10 @@ fn copy_fn(inout dst: Ast, in src: Ast, id: u32, base: u32, new_name: u32, eleme
         .raw
 }
 
-// ----- what a module says about sequences ----------------------------------
-
-// A struct or enum declaration: whether it is declared `linear` or has type
-// parameters, and the type names its fields mention.
-struct AdtShape {
-    name: String,
-    linear: bool,
-    generic: bool,
-    mentions: ChunkSeq[String],
-}
-
-// The element type of a `ChunkSeq` the program spells: its spelling, its
-// outermost name, the type in `scratch` and the type names it mentions.
-struct Element {
-    key: String,
-    head: String,
-    ty: u32,
-    mentions: ChunkSeq[String],
-}
-
-// The declarations and `ChunkSeq` element types of the modules collected so
-// far (`collect_sequence_types`).
-pub struct SequenceTypes {
-    scratch: Ast,
-    adts: ChunkSeq[AdtShape],
-    elements: ChunkSeq[Element],
-}
-
-pub fn sequence_types_new() -> SequenceTypes {
-    let parsed = lower_source(in "");
-    SequenceTypes {
-        scratch: parsed.ast,
-        adts: ChunkSeq::new[AdtShape](),
-        elements: ChunkSeq::new[Element](),
-    }
-}
-
-fn sym_text(in ast: Ast, sym: u32) -> String {
-    let mut text = String::new();
-    if sym != none() {
-        let (lo, hi) = ast.names.span(symbol_from_id(sym));
-        for i in lo..hi {
-            let byte = ast.names.text_byte(i).unwrap_or(0);
-            let _ = text.push_char(widen_u32(byte));
-        }
-    }
-    text
-}
-
-fn name_is(in ast: Ast, sym: u32, in text: Str) -> bool {
-    sym != none() && sym_text(in ast, sym).as_str() == text
-}
-
-fn has_text(in names: Slice[String], in name: Str) -> bool {
-    for i in 0..names.len() {
-        match names.try_get(i) {
-            Option::Some(held) => if held.as_str() == name {
-                return true;
-            },
-            Option::None => {},
-        }
-    }
-    false
-}
-
-fn owned_text(in text: Str) -> String {
-    let mut r#out = String::new();
-    r#out.push_str(in text);
-    r#out
-}
-
-// Adds the type names `id` mentions to `mentions`, and its spelling to `key`.
-// False for a type this spelling does not cover (a function, row or
-// inferred type).
-fn describe_type(
-    in ast: Ast,
-    id: u32,
-    inout mentions: ChunkSeq[String],
-    inout key: String,
-) -> bool {
-    if id == none() {
-        return false;
-    }
-    let node = type_at(in ast, id);
-    let mut list: u32 = 0;
-    if node.kind == TYPE_NAMED {
-        let name = sym_text(in ast, node.a);
-        key.push_str(in name.as_str());
-        mentions.push(sink name);
-        list = node.b;
-    } else if node.kind == TYPE_TUPLE {
-        list = node.a;
-    } else {
-        return false;
-    }
-    let mut covered = true;
-    key.push_str(in "[");
-    for i in 0..list_len(in ast, list) {
-        covered = describe_type(in ast, list_at(in ast, list, i), inout mentions, inout key)
-            && covered;
-        key.push_str(in ",");
-    }
-    key.push_str(in "]");
-    covered
-}
-
-fn adt_shape(in ast: Ast, adt: AdtNode) -> AdtShape {
-    let mut mentions = ChunkSeq::new[String]();
-    for vi in 0..list_len(in ast, adt.variants) {
-        let variant = variant_at(in ast, list_at(in ast, adt.variants, vi));
-        for fi in 0..list_len(in ast, variant.fields) {
-            let field = field_at(in ast, list_at(in ast, variant.fields, fi));
-            let mut key = String::new();
-            let _ = describe_type(in ast, field.ty, inout mentions, inout key);
-        }
-    }
-    AdtShape {
-        name: sym_text(in ast, adt.name),
-        linear: adt.mode == LINEAR_MODE,
-        generic: list_len(in ast, adt.generics) != 0,
-        mentions,
-    }
-}
-
-fn alias_shape(in ast: Ast, alias: TypeAliasNode) -> AdtShape {
-    let mut mentions = ChunkSeq::new[String]();
-    let mut key = String::new();
-    let _ = describe_type(in ast, alias.ty, inout mentions, inout key);
-    AdtShape {
-        name: sym_text(in ast, alias.name),
-        linear: false,
-        generic: list_len(in ast, alias.params) != 0,
-        mentions,
-    }
-}
-
-// Records `element`, a sequence's element type, once for each spelling.
-fn add_element(inout found.{elements, scratch}: SequenceTypes, in ast: Ast, element: u32) {
-    let mut mentions = ChunkSeq::new[String]();
-    let mut key = String::new();
-    if !describe_type(in ast, element, inout mentions, inout key) {
-        return;
-    }
-    for k in 0..found.elements.len() {
-        match found.elements.try_get(k) {
-            Option::Some(known) => if known.key.as_str() == key.as_str() {
-                return;
-            },
-            Option::None => {},
-        }
-    }
-    let head = sym_text(in ast, type_at(in ast, element).a);
-    let ty = copy_type(inout found.scratch, in ast, element, NONE);
-    found.elements.push(Element { key, head, ty, mentions });
-}
-
-// Records the declarations of `ast` and the element types of the sequences it
-// spells, as a type or as a constructor's type argument.
-pub fn collect_sequence_types(inout found: SequenceTypes, in ast: Ast) {
-    for i in 0..ast.adts.len() {
-        found.adts.push(adt_shape(in ast, adt_at(in ast, wrapping_u32(i))));
-    }
-    // An alias holds what the type it names holds. An import of a handle is
-    // one.
-    for i in 0..ast.type_aliases.len() {
-        if let Option::Some(alias) = ast.type_aliases
-            .get(idx_from_raw[TypeAliasNode](wrapping_u32(i)))
-        {
-            found.adts.push(alias_shape(in ast, alias));
-        }
-    }
-    for i in 0..ast.types.len() {
-        let node = type_at(in ast, wrapping_u32(i));
-        if node.kind == TYPE_NAMED
-            && list_len(in ast, node.b) == 1
-            && name_is(in ast, node.a, SEQUENCE_TYPE_NAME)
-        {
-            add_element(inout found, in ast, list_at(in ast, node.b, 0));
-        }
-    }
-    for i in 0..ast.exprs.len() {
-        let node = expr_at(in ast, wrapping_u32(i));
-        if node.kind != EXPR_CALL || list_len(in ast, node.b) != 1 {
-            continue;
-        }
-        let callee = expr_at(in ast, node.a);
-        if callee.kind == EXPR_NAME
-            && (name_is(in ast, callee.a, NEW_SEQUENCE)
-                || name_is(in ast, callee.a, SIZED_SEQUENCE))
-        {
-            add_element(inout found, in ast, list_at(in ast, node.b, 0));
-        }
-    }
-}
-
-// The handles with a drop import and the types that hold one. `holding` and
-// `effects` run together: the libraries of the handles a type holds.
-struct Holding {
-    holding: ChunkSeq[String],
-    effects: ChunkSeq[ChunkSeq[String]],
-    linear: ChunkSeq[String],
-}
-
-// The libraries of the handles `mentions` reach, each once.
-fn libraries_of(in held: Holding, in mentions: ChunkSeq[String]) -> ChunkSeq[String] {
-    let mut libraries = ChunkSeq::new[String]();
-    for i in 0..held.holding.len() {
-        match held.holding.try_get(i) {
-            Option::Some(name) => if has_text(in mentions.as_slice(), name.as_str()) {
-                match held.effects.try_get(i) {
-                    Option::Some(effects) => add_texts(inout libraries, in effects.as_slice()),
-                    Option::None => {},
-                }
-            },
-            Option::None => {},
-        }
-    }
-    libraries
-}
-
-// Adds the texts of `more` that `texts` lacks.
-fn add_texts(inout texts: ChunkSeq[String], in more: Slice[String]) {
-    for i in 0..more.len() {
-        match more.try_get(i) {
-            Option::Some(text) => if !has_text(in texts.as_slice(), text.as_str()) {
-                texts.push(owned_text(in text.as_str()));
-            },
-            Option::None => {},
-        }
-    }
-}
-
-fn state_text(in state: S, sym: u32) -> String {
-    let mut text = String::new();
-    push_ffi_sym(inout text, in state, sym);
-    text
-}
-
-// Adds the names a module spells the handle `sym` by: its own, `Name__Lib`,
-// and the `Name` an import of it is written with before imports are resolved.
-fn add_spellings(inout names: ChunkSeq[String], in state: S, sym: u32) {
-    let lo = state.start(sym);
-    let hi = state.end(sym);
-    let mut i = lo;
-    while i +% 1 < hi {
-        if state.text.try_get(i) == Option::Some(UNDERSCORE)
-            && state.text.try_get(i +% 1) == Option::Some(UNDERSCORE)
-        {
-            let mut plain = String::new();
-            for k in lo..i {
-                let _ = plain.push_char(widen_u32(state.text.try_get(k).unwrap_or(0)));
-            }
-            names.push(sink plain);
-            break;
-        }
-        i = i +% 1;
-    }
-    names.push(state_text(in state, sym));
-}
-
-// Records `adt` as linear or as holding handles, where the types it mentions
-// make it so. Whether that was news.
-fn add_adt(inout held: Holding, in adt: AdtShape) -> bool {
-    let name = adt.name.as_str();
-    let mut linear = adt.linear;
-    for k in 0..adt.mentions.len() {
-        match adt.mentions.try_get(k) {
-            Option::Some(mentioned) => if has_text(in held.linear.as_slice(), mentioned.as_str()) {
-                linear = true;
-            },
-            Option::None => {},
-        }
-    }
-    if linear {
-        if has_text(in held.linear.as_slice(), name) {
-            return false;
-        }
-        held.linear.push(owned_text(in name));
-        return true;
-    }
-    if has_text(in held.holding.as_slice(), name) {
-        return false;
-    }
-    let libraries = libraries_of(in held, in adt.mentions);
-    if libraries.is_empty() {
-        return false;
-    }
-    held.holding.push(owned_text(in name));
-    held.effects.push(sink libraries);
-    true
-}
-
-// Which declared types hold a handle with a drop import, and which are linear,
-// so that no release is written for them.
-fn holding_types(in found: SequenceTypes, in state: S) -> Holding {
-    let mut held = Holding {
-        holding: ChunkSeq::new[String](),
-        effects: ChunkSeq::new[ChunkSeq[String]](),
-        linear: ChunkSeq::new[String](),
-    };
-    for li in 0.. state.libs.len() {
-        let lib = state.lib(li);
-        for xi in lib.extern_start..(lib.extern_start +% lib.extern_count) {
-            let ext_type = state.xt(xi);
-            if ext_type.linear {
-                add_spellings(inout held.linear, in state, ext_type.name);
-            } else if ext_type.drop != NONE {
-                let before = held.holding.len();
-                add_spellings(inout held.holding, in state, ext_type.name);
-                for _ in before..held.holding.len() {
-                    let mut libraries = ChunkSeq::new[String]();
-                    libraries.push(state_text(in state, lib.name));
-                    held.effects.push(sink libraries);
-                }
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 0..found.adts.len() {
-            match found.adts.try_get(i) {
-                Option::Some(adt) => changed = add_adt(inout held, in adt) || changed,
-                Option::None => {},
-            }
-        }
-    }
-    held
-}
-
-fn is_generic(in found: SequenceTypes, in name: Str) -> bool {
-    for i in 0..found.adts.len() {
-        match found.adts.try_get(i) {
-            Option::Some(adt) => if adt.generic && adt.name.as_str() == name {
-                return true;
-            },
-            Option::None => {},
-        }
-    }
-    false
-}
-
-// The libraries whose effects releasing a sequence of `element` performs, or
-// none when the sequence needs no release that can be written: its elements
-// hold no handle, or are linear, or are a generic type.
-fn release_effects(
-    in found: SequenceTypes,
-    in held: Holding,
-    in element: Element,
-) -> ChunkSeq[String] {
-    let mut releasable = !is_generic(in found, element.head.as_str());
-    for i in 0..element.mentions.len() {
-        match element.mentions.try_get(i) {
-            Option::Some(name) => if has_text(in held.linear.as_slice(), name.as_str()) {
-                releasable = false;
-            },
-            Option::None => {},
-        }
-    }
-    let nested = element.head.as_str() == OPTION_TYPE_NAME
-        || element.head.as_str() == SEQUENCE_TYPE_NAME;
-    if !releasable || (!nested && !has_text(in held.holding.as_slice(), element.head.as_str())) {
-        return ChunkSeq::new[String]();
-    }
-    libraries_of(in held, in element.mentions)
-}
-
-// ----- the drop functions ---------------------------------------------------
-
-// Appends the functions of `text` to `dst` under `names`, in order, with
-// `element` for the element placeholder.
-fn append_functions(inout dst: Ast, in text: Str, in names: Slice[u32], base: u32, element: u32) {
-    let parsed = lower_source(in text);
-    for ii in 0..parsed.ast.m_items.len() {
-        let item_id = match parsed.ast.m_items.try_get(ii) {
-            Option::Some(v) => v,
-            Option::None => continue,
-        };
-        let item = parsed.ast
-            .items
-            .get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: 0 });
-        if item.kind != ITEM_FN {
-            continue;
-        }
-        let Option::Some(name) = names.try_get(ii) else {
-            continue;
-        };
-        let fn_id = copy_fn(inout dst, in parsed.ast, item.node, base, name, element);
-        let new_item = dst.items.alloc(ItemNode { kind: ITEM_FN, node: fn_id }).raw;
-        dst.m_items.push(new_item);
-    }
-}
-
-fn prefixed(inout dst.{names}: Ast, in prefix: Str, in suffix: Str) -> u32 {
-    let mut name = String::new();
-    name.push_str(in prefix);
-    name.push_str(in suffix);
-    dst.names.intern(in name.as_str()).id
-}
-
-fn push_library_row(inout text: String, in libraries: Slice[String]) {
-    text.push_str(in " eff [");
-    for i in 0..libraries.len() {
-        match libraries.try_get(i) {
-            Option::Some(library) => {
-                if i != 0 {
-                    text.push_str(in ", ");
-                }
-                text.push_str(in "Ffi[");
-                text.push_str(in library.as_str());
-                text.push_str(in "]");
-            },
-            Option::None => {},
-        }
-    }
-    text.push_str(in "]");
-}
-
-fn push_decimal(inout r#out: String, value: u64) {
-    if value >= DECIMAL_BASE {
-        push_decimal(inout r#out, value / DECIMAL_BASE);
-    }
-    let _ = r#out.push_char(wrapping_u32(value % DECIMAL_BASE) +% DIGIT_ZERO);
-}
-
-// The function that releases a sequence, whose emptied buffer native code
-// frees as it returns, and the one that hands the emptied sequence back to
-// `ChunkSeq::finish`. Each pops the elements, so they go in reverse index
-// order and each is released as its binding ends.
-fn sequence_functions(in libraries: ChunkSeq[String]) -> String {
-    let mut text = String::new();
-    text.push_str(in "fn release_sequence(sink items: ChunkSeq[Element__])");
-    push_library_row(inout text, in libraries.as_slice());
-    text.push_str(
-        in " { loop { match items.pop() { Option::Some(element) => (), Option::None => return (), } } }\n",
-    );
-    text.push_str(in "fn drain_sequence(sink items: ChunkSeq[Element__]) -> ChunkSeq[Element__]");
-    push_library_row(inout text, in libraries.as_slice());
-    text.push_str(
-        in " { loop { match items.pop() { Option::Some(element) => (), Option::None => return items, } } }\n",
-    );
-    text
-}
-
 // Appends `$drop$H` and `$drop$Option$H` to `dst` for every handle `H` with a
-// drop import, each of which moves its argument into the import, and
-// `$drop$seq$n` and `$drop$drain$n` for every sequence of `found` whose elements
-// hold such a handle. Their spans start past every span of `dst`, which must
-// be the module of the highest spans.
-pub fn append_drops(inout dst: Ast, in state: S, in found: SequenceTypes) {
+// drop import: each moves its argument into the import. Their spans start
+// past every span of `dst`, which must be the module of the highest spans.
+pub fn append_drops(inout dst: Ast, in state: S) {
     let mut base = span_base(in dst);
     for li in 0.. state.libs.len() {
         let lib = state.lib(li);
@@ -976,34 +464,32 @@ pub fn append_drops(inout dst: Ast, in state: S, in found: SequenceTypes) {
             text.push_str(in "::");
             push_ffi_sym(inout text, in state, ext_type.drop);
             text.push_str(in "(sink h), None => () }\n}\n");
-            let handle = state_text(in state, ext_type.name);
-            let mut names = ChunkSeq::new[u32]();
-            names.push(prefixed(inout dst, in DROP_NAME_PREFIX, in handle.as_str()));
-            names.push(prefixed(inout dst, in DROP_OPTION_NAME_PREFIX, in handle.as_str()));
-            append_functions(inout dst, in text.as_str(), in names.as_slice(), base, NONE);
-            base = base +% (wrapping_u32(text.len()) +% 1);
-        }
-    }
-    let held = holding_types(in found, in state);
-    // Inner sequence types come before the sequences that hold them, so a
-    // nested release finds the inner one.
-    for i in 0..found.elements.len() {
-        match found.elements.try_get(i) {
-            Option::Some(element) => {
-                let libraries = release_effects(in found, in held, in element);
-                if !libraries.is_empty() {
-                    let ty = copy_type(inout dst, in found.scratch, element.ty, NONE);
-                    let text = sequence_functions(in libraries);
-                    let mut number = String::new();
-                    push_decimal(inout number, i);
-                    let mut names = ChunkSeq::new[u32]();
-                    names.push(prefixed(inout dst, in DROP_SEQUENCE_PREFIX, in number.as_str()));
-                    names.push(prefixed(inout dst, in DRAIN_SEQUENCE_PREFIX, in number.as_str()));
-                    append_functions(inout dst, in text.as_str(), in names.as_slice(), base, ty);
-                    base = base +% (wrapping_u32(text.len()) +% 1);
+            let parsed = lower_source(in text.as_str());
+            let mut drop_name = String::new();
+            drop_name.push_str(in DROP_NAME_PREFIX);
+            push_ffi_sym(inout drop_name, in state, ext_type.name);
+            let mut option_drop_name = String::new();
+            option_drop_name.push_str(in "$drop$Option$");
+            push_ffi_sym(inout option_drop_name, in state, ext_type.name);
+            let drop_sym = dst.names.intern(in drop_name.as_str()).id;
+            let option_drop_sym = dst.names.intern(in option_drop_name.as_str()).id;
+            for ii in 0..parsed.ast.m_items.len() {
+                let item_id = match parsed.ast.m_items.try_get(ii) {
+                    Option::Some(v) => v,
+                    Option::None => continue,
+                };
+                let item = parsed.ast
+                    .items
+                    .get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: 0 });
+                if item.kind != 2 {
+                    continue;
                 }
-            },
-            Option::None => {},
+                let name = if ii == 0 { drop_sym } else { option_drop_sym };
+                let fn_id = copy_fn(inout dst, in parsed.ast, item.node, base, name);
+                let new_item = dst.items.alloc(ItemNode { kind: 2, node: fn_id }).raw;
+                dst.m_items.push(new_item);
+            }
+            base = base +% (wrapping_u32(text.len()) +% 1);
         }
     }
 }
