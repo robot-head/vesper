@@ -10,6 +10,7 @@ use @vesper/prism-response::{
     ResponseError,
     ResponseLimits,
     response_plan_finish,
+    response_plan_finish_chunked,
     response_plan_header,
     response_plan_new,
 };
@@ -510,6 +511,38 @@ fn check_field_limits() -> bool eff [Fail[ResponseError]] {
         && short_total == Option::Some(ResponseError::TotalLimit)
 }
 
+fn chunked_head(limits: ResponseLimits) -> ChunkSeq[u8] eff [Fail[ResponseError]] {
+    let plan = response_plan_new(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::Close,
+        0,
+        limits,
+    );
+    response_plan_finish_chunked(in plan)
+}
+
+// A chunked head is longer than the fixed one its plan allowed for, and counts
+// against the total too.
+fn check_chunked_limits() -> bool {
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let total = wire.len();
+    let fits = handle Fail[ResponseError] in {
+        chunked_head(limited(total, 2, 0, total)).as_slice().eq(in wire.as_bytes())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    let over = handle Fail[ResponseError] in {
+        let _ = chunked_head(limited(total, 2, 0, total -% 1));
+        false
+    } with {
+        return v => v,
+        raise(error, _) => error == ResponseError::TotalLimit,
+    };
+    fits && over
+}
+
 fn check_overflow() -> bool {
     let unbounded = limited(UNBOUNDED, UNBOUNDED, UNBOUNDED, UNBOUNDED);
     let ordinary = finish(
@@ -604,6 +637,9 @@ fn run() -> u8 eff [Fail[ResponseError]] {
     }
     if !check_application_response() {
         return 13;
+    }
+    if !check_chunked_limits() {
+        return 14;
     }
     0
 }
