@@ -23,6 +23,13 @@ of a package, and a file outside every package that is past the session's
 analysis bounds. The check's report answers for them, so the editor shows what
 a batch check shows.
 
+An edit of only white space and comments starts no check while none is waiting
+or running: the last check's diagnostics move with their tokens
+(`src/trivia.ves`). Doc comments, `#!` lines and the header of inner doc
+comments count as code, as does adding or removing a line break between two
+tokens. A file that changes on disk without an open buffer is read at the next
+edit of anything else.
+
 `serve_live` reads its `Client` as bytes arrive and writes its frames itself,
 with `read_wait` (`poll` on Unix, `PeekNamedPipe` on Windows) and `write_all`
 of `@vesper-std/process`. `serve_stdio_native` serves standard input and

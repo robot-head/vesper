@@ -1,0 +1,189 @@
+// Which edits leave what a check answers as it was: those to white space and
+// to comments that nothing reads. A `Pairing` holds the other tokens of two
+// such texts, to move positions from the old text to the new.
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
+
+const SLASH: u8 = 47;
+const STAR: u8 = 42;
+const BANG: u8 = 33;
+const HASH: u8 = 35;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+
+// The gaps between two tokens a parser can tell apart: none, one on a line,
+// and one that ends the line.
+const GAP_NONE: u64 = 0;
+const GAP_SPACE: u64 = 1;
+const GAP_BREAK: u64 = 2;
+
+pub struct Pairing {
+    // Whether the texts differ only in white space and comments.
+    pub same: bool,
+    // Where each paired token starts in each text, and its length.
+    old_at: ChunkSeq[u64],
+    new_at: ChunkSeq[u64],
+    len: ChunkSeq[u64],
+    old_len: u64,
+    new_len: u64,
+}
+
+// The pairing of no texts.
+pub fn unpaired() -> Pairing {
+    Pairing {
+        same: false,
+        old_at: ChunkSeq::new[u64](),
+        new_at: ChunkSeq::new[u64](),
+        len: ChunkSeq::new[u64](),
+        old_len: 0,
+        new_len: 0,
+    }
+}
+
+// The tokens of a text that a check reads.
+struct Read {
+    ok: bool,
+    start: ChunkSeq[u64],
+    end: ChunkSeq[u64],
+    // The end of the last inner doc comment (`//!`), which the text's header
+    // ends with.
+    header: u64,
+}
+
+fn byte_of(in text: Slice[u8], at: u64) -> u8 {
+    text.try_get(at).unwrap_or(0)
+}
+
+// Whether the trivia token at `start` is read after all: a doc comment or a
+// `#!` line.
+fn read_trivia(in text: Slice[u8], start: u64) -> bool {
+    let first = byte_of(in text, start);
+    let second = byte_of(in text, start +% 1);
+    let third = byte_of(in text, start +% 2);
+    (first == HASH && second == BANG)
+        || (first == SLASH && second == SLASH && (third == SLASH || third == BANG))
+        || (first == SLASH && second == STAR && (third == STAR || third == BANG))
+}
+
+fn read_tokens(in text: Slice[u8]) -> Read {
+    let mut diags = diags_new();
+    let tokens = lex_raw(in text, inout diags);
+    let mut read = Read {
+        ok: !tokens.limited && !tokens.rejected,
+        start: ChunkSeq::new[u64](),
+        end: ChunkSeq::new[u64](),
+        header: 0,
+    };
+    for i in 0..tokens.kind.len() {
+        let start = widen_u64(tokens.start.try_get(i).unwrap_or(0));
+        let end = token_end(in tokens, i);
+        let kind = tokens.kind.try_get(i).unwrap_or(0);
+        // The last row of the table is the end of the text.
+        if start >= end || (trivia_kind(kind) && !read_trivia(in text, start)) {
+            continue;
+        }
+        if byte_of(in text, start +% 2) == BANG && byte_of(in text, start) == SLASH {
+            read.header = end;
+        }
+        read.start.push(start);
+        read.end.push(end);
+    }
+    read
+}
+
+fn gap(in text: Slice[u8], from: u64, to: u64) -> u64 {
+    if from >= to {
+        return GAP_NONE;
+    }
+    for i in from..to {
+        let c = byte_of(in text, i);
+        if c == NEWLINE || c == CARRIAGE_RETURN {
+            return GAP_BREAK;
+        }
+    }
+    GAP_SPACE
+}
+
+// Pairs the tokens of `old` and `new`. They are the same to a check when they
+// hold the same tokens and doc comments, with a line break, other space or
+// nothing between each two as before, and the same header where it has inner
+// doc comments.
+pub fn pair_texts(in old: Slice[u8], in new: Slice[u8]) -> Pairing {
+    let mut pairing = unpaired();
+    let before = read_tokens(in old);
+    let after = read_tokens(in new);
+    if !before.ok
+        || !after.ok
+        || before.start.len() != after.start.len()
+        || before.header != after.header
+        || !old[0..before.header].eq(in new[0..after.header])
+    {
+        return pairing;
+    }
+    let mut old_end: u64 = 0;
+    let mut new_end: u64 = 0;
+    for i in 0..before.start.len() {
+        let a = before.start.try_get(i).unwrap_or(0);
+        let b = before.end.try_get(i).unwrap_or(0);
+        let c = after.start.try_get(i).unwrap_or(0);
+        let d = after.end.try_get(i).unwrap_or(0);
+        if !old[a..b].eq(in new[c..d])
+            || (i != 0 && gap(in old, old_end, a) != gap(in new, new_end, c))
+        {
+            return pairing;
+        }
+        pairing.old_at.push(a);
+        pairing.new_at.push(c);
+        pairing.len.push(b -% a);
+        old_end = b;
+        new_end = d;
+    }
+    pairing.same = true;
+    pairing.old_len = old.len();
+    pairing.new_len = new.len();
+    pairing
+}
+
+// Where the offset `at` of the old text is in the new one: with its token, or
+// after the token it follows.
+pub fn paired_offset(in pairing: Pairing, at: u64) -> u64 {
+    if at >= pairing.old_len {
+        return pairing.new_len;
+    }
+    // The last paired token that starts at or before `at`.
+    let mut low: u64 = 0;
+    let mut high = pairing.old_at.len();
+    while low < high {
+        let middle = (low +% high) / 2;
+        if pairing.old_at.try_get(middle).unwrap_or(0) <= at {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    if low == 0 {
+        return 0;
+    }
+    let token = low -% 1;
+    let start = pairing.old_at.try_get(token).unwrap_or(0);
+    let length = pairing.len.try_get(token).unwrap_or(0);
+    let into = at -% start;
+    pairing.new_at.try_get(token).unwrap_or(0) +% (if into < length { into } else { length })
+}
+
+test {
+    fn test_spacing_and_comments_pair() -> bool {
+        let old = "fn f() {\n    g(x);\n}\n".as_bytes();
+        let new = "// note\nfn f() { // more\n\n  g(x);  \n}\n".as_bytes();
+        let pairing = pair_texts(in old, in new);
+        // `g` is at byte 13 of the old text and byte 28 of the new one.
+        pairing.same && paired_offset(in pairing, 13) == 28
+    }
+
+    fn test_edits_a_check_reads_do_not_pair() -> bool {
+        !pair_texts(in "a + b".as_bytes(), in "a + c".as_bytes()).same
+            && !pair_texts(in "a b".as_bytes(), in "a\nb".as_bytes()).same
+            && !pair_texts(in "a()".as_bytes(), in "a ()".as_bytes()).same
+            && !pair_texts(in "/// a\nfn f() {}".as_bytes(), in "/// b\nfn f() {}".as_bytes()).same
+    }
+}
