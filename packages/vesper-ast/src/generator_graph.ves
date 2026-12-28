@@ -77,6 +77,8 @@ use self::generators::{
     STMT_LET,
     binding_matches,
     collect_pattern_bindings,
+    generator_arm_body,
+    generator_arm_guard,
     generator_at,
     generator_bind_pattern,
     generator_binding,
@@ -87,6 +89,7 @@ use self::generators::{
     generator_expr_type,
     generator_field,
     generator_field_result,
+    generator_guarded_arm,
     generator_indexed_item,
     generator_inferred_call_result,
     generator_local,
@@ -723,7 +726,9 @@ pub fn plan_generator_branches(
         for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
             let at = i *% GENERATOR_MATCH_ARM_WORDS;
             let pattern = list_at(in l.ast, node.b, at);
-            let value = list_at(in l.ast, node.b, inc(at));
+            let arm = list_at(in l.ast, node.b, inc(at));
+            let guard = generator_arm_guard(in l, arm);
+            let value = generator_arm_body(in l, arm);
             let target = match plan_generator_branches(
                 inout l,
                 value,
@@ -738,6 +743,7 @@ pub fn plan_generator_branches(
             };
             changed = changed || target != next;
             let pc = generator_number(inout l, w(node.start), false, target);
+            let pc = generator_guarded_arm(inout l, guard, pc);
             push(inout l, pattern);
             push(inout l, pc);
         }
@@ -1675,7 +1681,9 @@ fn plan_branch_initializer(
         for i in 0..(list_len(in l.ast, value.b) / GENERATOR_MATCH_ARM_WORDS) {
             let arm_at = i *% GENERATOR_MATCH_ARM_WORDS;
             let mut arm = statement;
-            arm.value = list_at(in l.ast, value.b, inc(arm_at));
+            let written = list_at(in l.ast, value.b, inc(arm_at));
+            let guard = generator_arm_guard(in l, written);
+            arm.value = generator_arm_body(in l, written);
             let target = plan_branch_initializer(
                 inout l,
                 arm,
@@ -1686,6 +1694,7 @@ fn plan_branch_initializer(
                 inout steps,
             )?;
             let pc = generator_number(inout l, at, false, target);
+            let pc = generator_guarded_arm(inout l, guard, pc);
             arms.push(list_at(in l.ast, value.b, arm_at));
             arms.push(pc);
         }
@@ -3149,12 +3158,40 @@ pub fn plan_branch_locals(
                 ) {
                     return Option::None;
                 }
-                live.push(
-                    !local.nested && (reads_before_assignment || (!assigned && uses.len() > before))
-                );
-                defines.push(
-                    !local.nested && (assigned || (local.statement_id == none() && j == local.step))
-                );
+                let bound_here = local.statement_id == none() && j == local.step;
+                let mut read = uses.len() > before;
+                // A guard runs in the match's step. The names its own arm binds are
+                // defined there; any other local it reads has to reach the step.
+                if let GeneratorAction::SelectGenerator(select) = step.action {
+                    let node = ex(in l, select);
+                    if node.kind == EX_MATCH {
+                        let subject = uses.len();
+                        for m in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+                            let arm = list_at(
+                                in l.ast,
+                                node.b,
+                                inc(m *% GENERATOR_MATCH_ARM_WORDS),
+                            );
+                            let guard = generator_arm_guard(in l, arm);
+                            if guard != none()
+                                && !branch_scoped_reads(
+                                    in l,
+                                    guard,
+                                    name,
+                                    i,
+                                    in_scope,
+                                    in locals.as_slice(),
+                                    inout uses,
+                                )
+                            {
+                                return Option::None;
+                            }
+                        }
+                        read = read || (!bound_here && uses.len() > subject);
+                    }
+                }
+                live.push(!local.nested && (reads_before_assignment || (!assigned && read)));
+                defines.push(!local.nested && (assigned || bound_here));
             } else {
                 return Option::None;
             }
