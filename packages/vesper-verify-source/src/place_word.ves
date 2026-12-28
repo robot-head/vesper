@@ -568,6 +568,41 @@ fn matches_word(in l: L, ty: u64, width: u64, signed: bool) -> bool {
         && signed_type_width(in l.ctx.names, node.name) == width
 }
 
+// The width of the signed integer type `ty`, or zero when it is not one.
+fn signed_word_width(in l: L, ty: u64) -> u64 {
+    if ty >= l.ctx.types.nodes.len() {
+        return 0;
+    }
+    let node = l.ctx.types.node(wrapping_u32(ty));
+    if node.kind != TyKind::Named || node.n != 0 {
+        return 0;
+    }
+    signed_type_width(in l.ctx.names, node.name)
+}
+
+// The value of a word whose every bit is a constant.
+fn constant_value(in bits: ChunkSeq[u64], falsity: u64) -> Option[u64] {
+    if bits.len() > DOUBLE_BITS {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..bits.len() {
+        let wire = bits.try_get(i)?;
+        if wire == opposite(falsity) {
+            value = value | wrapping_shl_u64(1, wrapping_u32(i));
+        } else if wire != falsity {
+            return Option::None;
+        }
+    }
+    Option::Some(value)
+}
+
+fn low_bits(value: u64, width: u64, falsity: u64) -> ChunkSeq[u64] {
+    let mut word = self::word_region::constant_word(value, falsity);
+    word.truncate(width);
+    word
+}
+
 fn unsigned_double_word(in l: L, ty: u64) -> bool {
     if ty >= l.ctx.types.nodes.len() {
         return false;
@@ -3024,7 +3059,7 @@ fn path(
                 {
                     return Option::None;
                 }
-                let index = match ssa(
+                let mut index = match ssa(
                     in state.keys.as_slice(),
                     in state.words.as_slice(),
                     l.program.op(position),
@@ -3032,6 +3067,17 @@ fn path(
                     Option::Some(v) => v,
                     Option::None => return Option::None,
                 };
+                // An index is a `u64`; a constant one that fits is compared at the
+                // length's width.
+                if index.len() != state.width {
+                    let value = constant_value(in index, state.falsity)?;
+                    if state.width < DOUBLE_BITS
+                        && wrapping_shr_u64(value, wrapping_u32(state.width)) != 0
+                    {
+                        return Option::None;
+                    }
+                    index = low_bits(value, state.width, state.falsity);
+                }
                 let bound = match predicate(inout g, in index, in length, true) {
                     Option::Some(v) => v,
                     Option::None => return Option::None,
@@ -3091,17 +3137,20 @@ fn path(
         } else if inst.op == Op::Const {
             let mut value = l.program.op(first);
             let high = l.program.op(at +% HIGH_WORD);
-            let literal_width = if state.signed
-                && narrow_word_width(state.width)
-                && matches_word(in l, widen_u64(inst.ty), DOUBLE_BITS, true)
-            {
-                DOUBLE_BITS
+            // A literal has the width and sign of its own type, which need not be the
+            // function's: a local of another width wraps where it wraps at run time, and
+            // the operations below refuse a word of a width they do not model.
+            let unsigned = mixed && unsigned_double_word(in l, widen_u64(inst.ty));
+            let literal_width = if state.signed && !unsigned {
+                signed_word_width(in l, widen_u64(inst.ty))
             } else {
-                state.width
+                typed_width(in l, widen_u64(inst.ty))
             };
+            if literal_width == 0 {
+                return Option::None;
+            }
             // A negative literal arrives sign-extended across both words.
             let sign = wrapping_u32(literal_width -% 1);
-            let unsigned = mixed && unsigned_double_word(in l, widen_u64(inst.ty));
             let extended = state.signed
                 && !unsigned
                 && high == self::affine_state::WORD_MAX
@@ -3110,9 +3159,6 @@ fn path(
             if inst.n != LITERAL_WORDS
                 || (l.program.op(at) != Lit::Int && l.program.op(at) != Lit::WideInt)
                 || (high != 0 && !extended)
-                || (state.signed
-                    && !unsigned
-                    && !matches_word(in l, widen_u64(inst.ty), literal_width, true))
             {
                 return Option::None;
             }
@@ -3320,6 +3366,21 @@ fn path(
                 state.words.push(sink bits);
                 continue;
             }
+            // A shift count is a `u32` whatever the width of the value it shifts. Only a
+            // constant count is modelled at another width: a wrapping shift reads its low
+            // bits, and a checked one needs it below the value's width.
+            let shifting = shift_right
+                || l.ctx.names.spells(sym, in WRAPPING_SHIFT_LEFT.as_bytes())
+                || l.ctx.names.spells(sym, in WRAPPING_SHIFT_RIGHT.as_bytes());
+            let b = if shifting && a.len() == state.width && b.len() != state.width {
+                let count = constant_value(in b, state.falsity)?;
+                if shift_right && count >= state.width {
+                    return Option::None;
+                }
+                low_bits(count, state.width, state.falsity)
+            } else {
+                b
+            };
             if a.len() != state.width || b.len() != state.width {
                 return Option::None;
             }
