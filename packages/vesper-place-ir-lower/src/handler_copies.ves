@@ -70,7 +70,7 @@ use self::ast::{
     hd_lit_tys,
     hd_out_ty,
 };
-use self::lower::{L, clause_free_names, closure_written_names};
+use self::lower::{L, clause_free_names, closure_written_names, path_text, span_type};
 use self::specialize::{
     Capture,
     LET_ITEM,
@@ -80,6 +80,7 @@ use self::specialize::{
     capture_param,
     copy_tree,
     direct_callee,
+    expands_widely,
     expr_known_type,
     has_name,
     has_node,
@@ -802,13 +803,63 @@ fn copyable(inout l: L, g: FnR, effect: u32, inout moved: bool) -> bool {
     }
     moved = holds_handler(in l, g);
     if moved {
-        if times_named(in l, g.name) != 1 || !handlers_apart(inout l, g, g.body, effect) {
+        if !handlers_apart(inout l, g, g.body, effect) {
             return false;
         }
     } else if g.generic_count != 0 {
         return false;
     }
     row_without(inout l, g.effects, effect) != NONE32
+}
+
+// Makes each method call under `root` that names a function performing
+// `effect` a call of that function by name, the receiver first, as lowering
+// reads it, so that it is reached and retargeted like any other call.
+fn name_methods(inout l: L, root: u64, effect: u32) {
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if node.kind != X_CALL {
+            continue;
+        }
+        let callee = l.ast.ex(node.a);
+        if callee.kind != X_FIELD {
+            continue;
+        }
+        let base = l.ast.ex(callee.a);
+        let receiver = span_type(in l, base.s0, base.s1);
+        let mut text = ChunkSeq::new[u8]();
+        path_text(in l, l.ctx.types.name(receiver), n32(callee.b), inout text);
+        let name = l.ctx.names.lookup(in text.as_slice());
+        if name == NONE32 {
+            continue;
+        }
+        let at = l.ast.fn_index(name);
+        if at == NONE64 {
+            continue;
+        }
+        let f = l.ast.function(at);
+        if f.param_count != inc(node.n)
+            || f.generic_count != 0
+            || !performs(in l, f.effects, effect)
+        {
+            continue;
+        }
+        let pass = l.ast.param(f.param_start).pass;
+        let start = l.ast.xs.len();
+        l.ast.xs.push(call_arg_mode_word(pass, pass != TyPass::In));
+        l.ast.xs.push(callee.a);
+        for i in 0..(node.n *% CALL_ARG_WORDS) {
+            let word = l.ast.x(add(node.b, i));
+            l.ast.xs.push(word);
+        }
+        let mut call = node;
+        call.a = name_ex(inout l.ast, name, node.a);
+        call.b = start;
+        call.n = inc(node.n);
+        let _set = l.ast.exs.try_set(id, call);
+    }
 }
 
 // Drops `effect` from the rows of the handlers under `root`, whose graphs
@@ -1386,6 +1437,40 @@ fn thread_state(inout l.{ast, ctx.names}: L, id: u64, state: Capture) {
     let _ = l.ast.exs.try_set(id, block);
 }
 
+// Whether every expression that names the function `fi` calls it, in the
+// handled body `root` or in a `reached` function.
+fn called_only_from(
+    in l: L,
+    root: u64,
+    in locals: ChunkSeq[u32],
+    in reached: Slice[Reached],
+    fi: u64,
+) -> bool {
+    let nodes = nodes_of(in l, root);
+    let mut calls = calls_of(in l, in nodes, in locals, fi);
+    for i in 0..reached.len() {
+        if let Option::Some(row) = reached.try_get(i) {
+            let g = l.ast.function(row.function);
+            let inner = bound_names(in l, g);
+            let body = nodes_of(in l, g.body);
+            calls = add(calls, calls_of(in l, in body, in inner, fi));
+        }
+    }
+    calls == times_named(in l, l.ast.function(fi).name)
+}
+
+// How many calls among `nodes` name the function `fi`.
+fn calls_of(in l: L, in nodes: ChunkSeq[u64], in locals: ChunkSeq[u32], fi: u64) -> u64 {
+    let mut count: u64 = 0;
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_CALL && direct_callee(in l, node, in locals) == fi {
+            count = inc(count);
+        }
+    }
+    count
+}
+
 // Rewrites the handler at `id`, in function `from`, when a function it reaches
 // calls itself and every part of it has a shape the rewrite takes.
 fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
@@ -1431,6 +1516,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     }
     let locals = bound_names(in l, from);
     let mut reached = ChunkSeq::new[Reached]();
+    name_methods(inout l, h.body, effect.name);
     reach(inout l, at, h.body, in locals, effect.name, inout reached);
     let mut next: u64 = 0;
     let mut calls_itself = false;
@@ -1440,6 +1526,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
         };
         next = inc(next);
         let g = l.ast.function(row.function);
+        name_methods(inout l, g.body, effect.name);
         let mut moved = false;
         if !copyable(inout l, g, effect.name, inout moved) {
             return;
@@ -1454,8 +1541,19 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             calls_itself = recursive(inout l, row.function);
         }
     }
-    if !calls_itself {
+    if !calls_itself && !expands_widely(inout l, h.body, in locals, effect.name) {
         return;
+    }
+    // A function that holds a handler is rewritten where it is, so only the
+    // calls rewritten here may name it.
+    for i in 0..reached.len() {
+        if let Option::Some(row) = reached.try_get(i) {
+            if row.moved
+                && !called_only_from(in l, h.body, in locals, in reached.as_slice(), row.function)
+            {
+                return;
+            }
+        }
     }
     let fail = interned(inout l, FAIL_NAME);
     let mut raised = NONE32;
@@ -1573,9 +1671,11 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
 // Rewrites the handlers of the source functions whose handled bodies reach a
 // recursive function.
 pub fn copy_handled_recursion(inout l: L) {
-    let count = l.ast.fns.len();
-    for fi in 0..count {
+    // A rewrite adds functions, which hold the handlers it moved.
+    let mut fi: u64 = 0;
+    while fi < l.ast.fns.len() {
         let f = l.ast.function(fi);
+        fi = inc(fi);
         if !f.has_body || f.constant || f.body == NONE64 {
             continue;
         }

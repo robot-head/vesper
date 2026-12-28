@@ -222,6 +222,8 @@ const HIDDEN_ELEMENT_SUFFIX: Str = "_x";
 // module's last span, which the calls-input comparison reads by order.
 pub const HIDDEN_FOR_BASE: u64 = 4611686018427387904;
 const HIDDEN_PREFIX: Str = "$for";
+// The name of a `sink` argument a clause pattern discards, before its position.
+const DISCARDED_PREFIX: Str = "$discarded";
 // The pass of an `Arg` that is not a whole view (no real pass has this value).
 const NO_VIEW_PASS: u8 = 255;
 const TRY_GET_METHOD: Str = "try_get";
@@ -3731,7 +3733,7 @@ fn unary_call(inout l: L, ex: Ex, op: u32, operand: u64) -> u32 {
 }
 
 // "{a}::{b}" of two symbols' spellings, as bytes.
-fn path_text(in l: L, qual: u32, member: u32, inout r#out: ChunkSeq[u8]) {
+pub fn path_text(in l: L, qual: u32, member: u32, inout r#out: ChunkSeq[u8]) {
     name_bytes(in l, qual, inout r#out);
     r#out.push(58);
     r#out.push(58);
@@ -6114,6 +6116,21 @@ fn pm_at(in params: Slice[Pm], i: u64) -> Pm {
     }
 }
 
+// A clause owns its `sink` arguments, so one a `_` discards gets a name to be
+// freed by.
+fn name_discarded(inout l: L, pattern_id: u64, position: u64) {
+    let mut pattern = l.ast.pt(pattern_id);
+    if pattern.kind != Pat::Wild {
+        return;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in DISCARDED_PREFIX.as_bytes());
+    push_decimal(inout bytes, position);
+    pattern.kind = Pat::Bind;
+    pattern.a = w(intern_bytes(inout l, in bytes));
+    let _ = l.ast.pts.try_set(pattern_id, pattern);
+}
+
 // `pattern_params`: the bindings of pattern `pattern_id` at type `ty`.
 fn pattern_params(inout l: L, pattern_id: u64, ty: u32, pass: u8, inout r#out: ChunkSeq[Pm]) {
     let pat = l.ast.pt(pattern_id);
@@ -6698,11 +6715,11 @@ fn prepare_handler(inout l: L, ex: Ex) {
     // The body is typed with no expected type, so a constructor there can
     // leave a type argument open (`Result::Ok(x)`, whose error type only the
     // clauses name). A `return` clause that passes the value on makes the
-    // body's type the handler's, which fills it. A body that always raises has
-    // type `Never`, which no graph returns: its `return` clause never runs, so
-    // its graph declares the handler's type where the clause passes the value
-    // on, else the unit.
-    let body_type = if is_never(in l, recorded_body) {
+    // body's type the handler's, which fills it. A body that never returns has
+    // type `Never`, or none, which no graph returns: its `return` clause never
+    // runs, so its graph declares the handler's type where the clause passes
+    // the value on, else the unit.
+    let body_type = if recorded_body == l.ctx.types.infer || is_never(in l, recorded_body) {
         if returns_body_value(in l, handler_row) {
             output
         } else {
@@ -6801,6 +6818,9 @@ fn prepare_handler(inout l: L, ex: Ex) {
                 let pattern_id = l.ast.x(add(clause.pattern_start, i));
                 let sig_param = l.ast.param(add(op_sig.param_start, i));
                 let param_ty = u32_at(in signature, i);
+                if sig_param.pass == TyPass::Sink {
+                    name_discarded(inout l, pattern_id, i);
+                }
                 pattern_params(inout l, pattern_id, param_ty, sig_param.pass, inout op_params);
                 let pat = l.ast.pt(pattern_id);
                 if pat.kind == Pat::Bind {
