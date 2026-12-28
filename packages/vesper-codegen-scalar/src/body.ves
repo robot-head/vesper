@@ -248,6 +248,7 @@ use super::refusals::{
     why_of,
 };
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
+use super::vectors::IO_PREDICATED_OPERANDS;
 
 // The plan's lane codes (`native::scalar` of a value's type).
 pub const LANE_I64: u64 = 1;
@@ -678,7 +679,8 @@ const SEQ_FILL: u64 = 62;
 const SEQ_RESERVE: u64 = 63;
 const FILL_LABEL: Str = "Fill";
 // `fill(lo, hi, v)` of a slice or sequence of plain elements (quarry's
-// `internal_build`): `SEQ_FILL`'s words, stored over `lo..hi`.
+// `internal_build`): `SEQ_FILL`'s words, stored over `lo..hi`, then the words
+// of the raise for an interval that is reversed or ends past the view.
 const SEQ_FILL_RANGE: u64 = 72;
 // `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
 pub const SEQ_VECTOR: u64 = 76;
@@ -1168,6 +1170,11 @@ pub const ALIAS_PAIR_WORDS: u64 = 2;
 // Marks a captured local (or a closure graph's capture name) that a lent
 // closure writes (§4.2): the closure borrows the caller's variable `inout`.
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// Or-ed into a capture of a closure C keeps that moves out of the caller's
+// local, with the bytes of its storage from `MOVED_SIZE_SHIFT` up (0 for a
+// value of one word).
+const CAPTURE_MOVED: u64 = 4611686018427387904;
+const MOVED_SIZE_SHIFT: u32 = 32;
 // Where a closure call's `inout` parameter name keeps the caller's local it
 // shares, above the name's symbol and marked `CAPTURE_LENT`.
 const LENT_LOCAL_SHIFT: u64 = 32;
@@ -1564,11 +1571,12 @@ const WIDE_BITS: u64 = 128;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
-// Added to the size of a vector in the read kind of an `in` argument that
-// names a local: the call takes a copy of it (@vesper/codegen-scalar-emit).
+// Added to the size of a vector copied to a call argument or from a
+// vector operation into a local (@vesper/codegen-scalar-emit).
 pub const READ_VECTOR_COPY: u64 = 4294967296;
 // The bytes of one 128-bit chunk of a vector.
 const VECTOR_CHUNK_BYTES: u64 = 16;
+const VECTOR_PREDICATE_INDEX: u64 = 2;
 // A call's operands (place-ir `operands`): the callee, the argument count,
 // then each argument's pass, value, place root and place path.
 pub const CALL_ARGS: u64 = 2;
@@ -3415,6 +3423,21 @@ impl Gen {
         }
     }
 
+    // A predicated access consumes its mask before touching the view.
+    // Keep the ordinary copying rule for the view and payload themselves.
+    fn body_vector_predicate(in self, i: InstRow, id: u64) -> bool {
+        if i.op != Op::Seq || self.program.op(inc(i.a)) != IO_PREDICATED_OPERANDS {
+            return false;
+        }
+        let at = add(add(i.a, CALL_ARGS), VECTOR_PREDICATE_INDEX *% CALL_ARG_WORDS);
+        if self.program.op(inc(at)) != id {
+            return false;
+        }
+        let row = self.program.pool_row(self.program.op(i.a));
+        row.kind != PoolKind::Hoisted
+            && self.ctx.names.has_prefix(row.label, in VECTOR_PREFIX.as_bytes())
+    }
+
     // The read kind of the `in` argument of type `t` whose words start at
     // `at`: its `body_kind`, or a copy for a vector that names a local. A
     // local whose own storage is lent stays in memory for the whole function,
@@ -3816,7 +3839,7 @@ impl Gen {
                 for k in 0..widen_u64(row.n) {
                     let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
                     if effect.name != syms.fail
-                        && !syms.is_erased(effect.name)
+                        && !syms.erased_instance(effect)
                         && !self.ctx
                             .names
                             .has_prefix(effect.name, in FOREIGN_EFFECT_PREFIX.as_bytes())
@@ -3952,6 +3975,7 @@ impl Gen {
         let made = widen_u64(i.dest);
         let owns = self.body_sunk_value(self.program.function(self.fi), made);
         let lends = self.body_lent_value(self.program.function(self.fi), made);
+        let kept = self.body_keeps(self.fi, made, 0, false);
         for k in 0..captured {
             let name = u64_at(in ch.params, k);
             let outer = capture_slot(in self.program, i, name, NONE64);
@@ -3969,6 +3993,18 @@ impl Gen {
             let local_ty = n32(u64_at(in h.lty, local));
             let local_def = default_type(inout self.ctx.types, local_ty);
             let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
+            // A closure C keeps takes what it captures out of its local.
+            if kept && !tag && !self.body_scalar_type(local_ty) {
+                if !self.body_owned_local(in h, outer, local_ty) {
+                    return false;
+                }
+                let size = self.body_moved_capture(self.program.function(fi), name, local_ty);
+                if size == NONE64 {
+                    return false;
+                }
+                extra.push(local | CAPTURE_MOVED | wrapping_shl_u64(size, MOVED_SIZE_SHIFT));
+                continue;
+            }
             if !tag
                 && !self.body_scalar_type(local_ty)
                 && !(self.body_borrowed_capture(
@@ -4109,25 +4145,43 @@ impl Gen {
         let base = self.handle_base;
         let mut inner = site_captures(
             in self.program,
-            in self.ctx.names,
             in self.inline_by_name,
             in self.fn_by_name,
             self.fi,
             in self.fn_env,
             self.site_inst,
+            self.site_target,
         );
         swap(inout inner, inout self.fn_env);
         let outer_scope = self.scope_fn;
         let outer_base = self.scope_base;
         let shadowing = self.mask_shadowing(x);
         let hidden = self.hide_bindings(x);
+        // An effect the called value's type names by label binds at the call,
+        // for the closure and what it calls.
+        let bound = self.bindings.len();
+        self.bind_called_labels(in h, self.program.op(i.a));
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.bindings.truncate(bound);
         self.restore_bindings(in hidden);
         self.unmask(in shadowing);
         self.scope_fn = outer_scope;
         self.scope_base = outer_base;
         swap(inout inner, inout self.fn_env);
         planned
+    }
+
+    // `bind_labels` for the row of the function value `v`.
+    fn bind_called_labels(inout self, in h: Header, v: u64) {
+        let at = self.body_value(in h, v);
+        if at == NONE64 {
+            return;
+        }
+        let ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, at)));
+        let node = self.ctx.types.node(ty);
+        if node.kind == TyKind::Fn {
+            self.bind_labels(node.r2);
+        }
     }
 
     // Whether value `v` of the graph reads a function parameter that
@@ -4413,7 +4467,7 @@ impl Gen {
         // No operand is named ahead of a struct's build or a field's write.
         records.push(0);
         records.push(v);
-        self.body_record(in h, value, true, inout builtin_calls, inout records)
+        self.body_record(in h, value, true, false, inout builtin_calls, inout records)
     }
 
     fn replaces_record(in self, i: InstRow) -> bool {
@@ -4544,6 +4598,7 @@ impl Gen {
                 k,
                 value,
                 inout base,
+                false,
                 inout builtin_calls,
                 inout records,
             ) {
@@ -4579,6 +4634,7 @@ impl Gen {
                 position,
                 value,
                 inout base,
+                self.body_kept_argument(n32(self.program.op(i.a)), k),
                 inout builtin_calls,
                 inout records,
             ) {
@@ -4598,6 +4654,7 @@ impl Gen {
         k: u64,
         value: u64,
         inout base: u64,
+        kept: bool,
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> bool {
@@ -4610,7 +4667,7 @@ impl Gen {
         let target = self.body_static_function(self.fi, in self.fn_env, value);
         let outer_base = self.handle_base;
         self.handle_base = base;
-        let ok = self.body_record(in h, value, false, inout builtin_calls, inout records);
+        let ok = self.body_record(in h, value, false, kept, inout builtin_calls, inout records);
         self.handle_base = outer_base;
         if ok && target >= CLOSURE_TARGET {
             base = add(base, self.closure_call_count(target));
@@ -4630,6 +4687,7 @@ impl Gen {
         in h: Header,
         v: u64,
         stored: bool,
+        kept: bool,
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> bool {
@@ -4679,12 +4737,45 @@ impl Gen {
         if !ch.plain || !self.body_scalar_type(ch.result) {
             return false;
         }
+        // A record C keeps owns what its closure captures: for each capture,
+        // the bytes of storage moved and the drop tree after its length.
+        let mut releases = self.take_words();
         for k in 0..ch.params.len() {
             let pass = u64_at(in ch.ppass, k);
-            if !self.body_scalar_type(n32(u64_at(in ch.pty, k)))
-                || (k >= captured && pass != PASS_IN)
-            {
+            let pty = n32(u64_at(in ch.pty, k));
+            if k < captured && !self.body_scalar_type(pty) {
+                // The record takes only what the closure moved out of its
+                // frame where it was made.
+                if !kept || !self.body_moves_captures(fi) {
+                    return false;
+                }
+                let name = u64_at(in ch.params, k);
+                let size = self.body_moved_capture(f, name, pty);
+                if size == NONE64 {
+                    return false;
+                }
+                let mut tree = self.take_words();
+                let owned = default_type(inout self.ctx.types, pty);
+                // The record owns a box outright, whatever it holds.
+                let boxes = self.owned_boxes;
+                self.owned_boxes = true;
+                let planned = self.body_drop_tree(owned, inout tree);
+                self.owned_boxes = boxes;
+                if !planned {
+                    return false;
+                }
+                releases.push(size);
+                releases.push(tree.len());
+                releases.extend(in tree.as_slice());
+                self.recycle_words(sink tree);
+                continue;
+            }
+            if !self.body_scalar_type(pty) || (k >= captured && pass != PASS_IN) {
                 return false;
+            }
+            if k < captured {
+                releases.push(0);
+                releases.push(0);
             }
         }
         for bi in 0..f.bc {
@@ -4746,8 +4837,184 @@ impl Gen {
         for k in 0..fails.len() {
             records.push(self.body_fail_code(u64_at(in fails, k)));
         }
+        // Then, for a record C keeps, its captures' releases.
+        if kept {
+            records.extend(in releases.as_slice());
+        }
+        self.recycle_words(sink releases);
         self.recycle_words(sink fails);
         planned
+    }
+
+    // Whether the closure whose graph is `graph` moves what it captures into a
+    // record C keeps.
+    fn body_moves_captures(inout self, graph: u64) -> bool {
+        let Option::Some((owner, made, _)) = self.closure_of_graph(graph) else {
+            return false;
+        };
+        self.body_keeps(owner, made, 0, false)
+    }
+
+    // Whether the frame being planned owns local `name`, of type `t`, so a
+    // record may take it and free it: it is not a capture, a borrowed
+    // parameter or a name bound from a borrow.
+    fn body_owned_local(inout self, in h: Header, name: u64, t: u32) -> bool {
+        if self.body_borrowed_param(in h, name) || self.body_is_capture(in h, name) {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        let ty = default_type(inout self.ctx.types, t);
+        // A sequence or `String` the frame frees is one of its drop slots.
+        if !self.body_is_box(ty) {
+            let mut slots = self.take_words();
+            let owned = self.body_drop_slots(f, in h, inout slots) && word_in(in slots, name);
+            self.recycle_words(sink slots);
+            return owned;
+        }
+        let borrowed = match self.body_borrowed_scrutinees(in h, f) {
+            Option::Some(marked) => marked,
+            Option::None => return false,
+        };
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Bind || !self.body_binds(inc(i.a), name, 0) {
+                    continue;
+                }
+                let value = self.program.op(i.a);
+                if word_in(in borrowed, value) || self.body_borrowing_read(f, value) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether value `v` of `f` is a read that leaves what it reads in place.
+    fn body_borrowing_read(in self, f: FnRow, v: u64) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if widen_u64(i.dest) == v {
+                    return i.op == Op::Read && self.program.op(add(i.a, READ_PASS)) != PASS_SINK;
+                }
+            }
+        }
+        false
+    }
+
+    // The bytes of storage that `name`, a capture of type `t` of the closure
+    // graph `f`, moves into a record C keeps with (0 for a value of one word),
+    // or NONE64 when the record cannot own it: it is a sequence, a `String` or
+    // a `Box` that the graph neither assigns nor moves out.
+    fn body_moved_capture(inout self, f: FnRow, name: u64, t: u32) -> u64 {
+        let ty = default_type(inout self.ctx.types, t);
+        let string = self.body_string_type(ty);
+        if !(string || self.body_seq_type(ty) || self.body_is_box(ty))
+            || self.body_lane(ty) == 0
+            || self.body_written(f, name)
+            || self.body_moved_out(f, name)
+        {
+            return NONE64;
+        }
+        if self.body_lane(ty) != LANE_PRODUCT {
+            return 0;
+        }
+        let size = self.body_product_size(ty);
+        if size == 0 || size % WORD_BYTES != 0 {
+            NONE64
+        } else {
+            size
+        }
+    }
+
+    // Whether C keeps the value `v` of graph `fi` as a callback's context,
+    // followed through the functions it is passed on to, and gets it however
+    // the graph runs: nothing between the value and the call that takes it, or
+    // from a function's start with `entry`, can leave or skip that call.
+    fn body_keeps(inout self, fi: u64, v: u64, depth: u64, entry: bool) -> bool {
+        if depth >= INLINE_CALL_DEPTH || fi >= self.program.fn_count() {
+            return false;
+        }
+        let f = self.program.function(fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let mut since: u64 = if entry && bi == 0 { 0 } else { NONE64 };
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if !entry && widen_u64(i.dest) == v {
+                    since = inc(ii);
+                    continue;
+                }
+                if i.op != Op::Call {
+                    continue;
+                }
+                let name = n32(self.program.op(i.a));
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    if self.program.op(inc(at)) != v {
+                        continue;
+                    }
+                    if since == NONE64 || !self.body_runs_on(row.i0, since, ii) {
+                        return false;
+                    }
+                    if self.foreign.row(name).is_some() {
+                        return self.body_kept_argument(name, k);
+                    }
+                    let callee = self.body_function(name);
+                    if callee == NONE64 {
+                        return false;
+                    }
+                    let inner = self.body_header(self.program.function(callee));
+                    if k >= inner.params.len() {
+                        return false;
+                    }
+                    return self.body_keeps_param(callee, u64_at(in inner.params, k), inc(depth));
+                }
+            }
+        }
+        false
+    }
+
+    // `body_keeps` of the values that read parameter `name` in graph `fi`.
+    fn body_keeps_param(inout self, fi: u64, name: u64, depth: u64) -> bool {
+        let f = self.program.function(fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Read
+                    && self.program.op(i.a) == name
+                    && self.body_keeps(fi, widen_u64(i.dest), depth, true)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether the instructions `from..to` of the block at `first` run on to
+    // the next: none can fail, return or branch.
+    fn body_runs_on(in self, first: u64, from: u64, to: u64) -> bool {
+        for ii in from..to {
+            let op = self.program.inst(add(first, ii)).op;
+            if !(op == Op::Const
+                || op == Op::Unit
+                || op == Op::Read
+                || op == Op::Bind
+                || op == Op::Tuple
+                || op == Op::Data
+                || op == Op::Project
+                || op == Op::Closure
+                || op == Op::ScopeEnd)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     // The record of the function named `name`, whose header is `ch`: its code
@@ -4978,9 +5245,20 @@ impl Gen {
         inline_callee_in(in self.inline_by_name, name)
     }
 
-    // The graph the instruction `x` inlines, or NONE64: a call (not through
-    // a capability) to a function `inline_callee` names.
-    pub fn inline_site(in self, x: u64) -> u64 {
+    // Resolve a named callback in the enclosing function's bindings. Its
+    // calls and effects belong to the same handler as a direct call.
+    pub fn inline_site(in self, fi: u64, x: u64, in env: ChunkSeq[u64]) -> u64 {
+        if self.program.inst(x).op == Op::Indirect {
+            let target = site_target(
+                in self.program,
+                in self.inline_by_name,
+                in self.fn_by_name,
+                fi,
+                in env,
+                x,
+            );
+            return inline_target_in(in self.inline_by_name, target);
+        }
         inline_site_in(in self.program, in self.inline_by_name, x)
     }
 
@@ -7318,9 +7596,25 @@ impl Gen {
             }
             field_kind
         };
-        let temp = self.body_kind(val_ty);
+        let mut temp = self.body_kind(val_ty);
         if temp == NONE64 {
             return false;
+        }
+        // An Op::Vector producing a complete vector already has the ISA
+        // capability for its width. Keep the width on its assignment so
+        // the next iteration can load the result with store forwarding.
+        if store > STORE_AGGREGATE && parts.len() == 1 {
+            let f = self.program.function(self.fi);
+            // The operand table holds compact body indices. Look up the
+            // producer by its original Place IR value number.
+            let at = self.table_def(f, self.program.op(add(i.a, WRITE_VALUE)));
+            let bytes = store -% STORE_AGGREGATE;
+            if at != NONE64
+                && self.program.inst(at).op == Op::Vector
+                && bytes % VECTOR_CHUNK_BYTES == 0
+            {
+                temp = READ_VECTOR_COPY +% bytes;
+            }
         }
         kind = INST_WRITE_FIELD;
         extra.push(k);
@@ -8782,12 +9076,12 @@ impl Gen {
                         extra.push(k);
                         extra.push(0);
                     } else if pass == PASS_SINK {
-                        // An array read only indexed right away (`read_in_place`)
-                        // is its place, and so is a read a split local's
-                        // binding loads from (`split_sources`, #2924).
+                        // A local consumed by an index or a vector operation
+                        // can be read directly, as can a split local's source.
                         let f = self.program.function(self.fi);
                         let at = self.table_def(f, widen_u64(i.dest));
-                        if (at != NONE64 && self.array_in_place(f, at))
+                        let allow_vector = self.body_drop_bit(root) == 0;
+                        if (at != NONE64 && self.read_in_place(f, at, allow_vector))
                             || self.split_source(widen_u64(i.dest))
                         {
                             kind = INST_READ;
@@ -9370,9 +9664,22 @@ impl Gen {
             {
                 return false;
             }
-        } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
+        } else if (i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64)
+            || (i.op == Op::Indirect
+                && inline_target_in(in self.inline_by_name, self.site_target) != NONE64)
+        {
             kind = INST_INLINE_CALL;
-            let callee = self.inline_callee(n32(self.program.op(i.a)));
+            let callee = if i.op == Op::Indirect {
+                indirect = true;
+                callee_value = self.body_value(in h, self.program.op(i.a));
+                if callee_value == NONE64 {
+                    return false;
+                }
+                reread_from = 1;
+                inline_target_in(in self.inline_by_name, self.site_target)
+            } else {
+                self.inline_callee(n32(self.program.op(i.a)))
+            };
             if !self.body_inline_instance(
                 in h,
                 i,
@@ -10945,7 +11252,15 @@ impl Gen {
             extra.push(flags);
             extra.push(ty);
             extra.push(if fill_total { 1 } else { 0 });
-            return true;
+            if fill_total {
+                return true;
+            }
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra,
+            );
         }
         if chunk && n == 3 && label == ops_s.seq_resize {
             let (word_stride, lane) = self.body_elem(receiver);
@@ -11751,14 +12066,22 @@ impl Gen {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(d, 0));
         let en = self.ctx.types.node(elem);
         let lane = self.body_lane(elem);
-        // A struct or enum payload (generic ones included) is copied whole.
+        // A struct, tuple or enum payload (generic ones included) is copied
+        // whole.
         let product = lane == LANE_PRODUCT && kept == 0;
         // A region reference carries its brand and generation through
-        // the same Option payload path as other one-word handles.
+        // the same Option payload path as other one-word handles. A popped
+        // `Box` is one word, as an inner sequence is.
         let handle = self.ctx.world.k.region_word(en.name)
             || self.body_seq_type(elem)
             || (self.is_box(elem) && !self.body_box_dyn(elem));
-        if en.kind != TyKind::Named || (en.n != 0 && !product && !handle) || en.name != elem_name {
+        // A tuple has no name to compare, so only its layout matters.
+        let tuple = en.kind == TyKind::Tuple && product;
+        if !tuple
+            && (en.kind != TyKind::Named
+                || (en.n != 0 && !product && !handle)
+                || en.name != elem_name)
+        {
             return false;
         }
         if kept != 0 && (kept != OPTION_WORDS || lane != LANE_I64) {
@@ -12390,6 +12713,11 @@ impl Gen {
                     let mut taken = self.take_words();
                     if !self.body_closure_owned(f, add(row.i0, ii), inout taken) {
                         return self.drop_refused(DROP_INST);
+                    }
+                    // A record C keeps takes its captures out of their slots,
+                    // which the call leaves empty (`body_closure`).
+                    if self.body_keeps(self.fi, widen_u64(i.dest), 0, false) {
+                        taken.clear();
                     }
                     for k in 0..taken.len() {
                         if word_in(in slots, u64_at(in taken, k)) {
@@ -13279,8 +13607,10 @@ impl Gen {
                     let dest = widen_u64(i.dest);
                     if i.op == Op::Read && self.body_scrutinee(f, dest) {
                         let root = self.program.op(i.a);
-                        if (self.program.op(add(i.a, READ_PASS)) == PASS_IN
-                            || word_in(in names, root))
+                        // `match inout e` lends `e` to its arms, which own
+                        // none of what they bind.
+                        let pass = self.program.op(add(i.a, READ_PASS));
+                        if (pass == PASS_IN || pass == PASS_INOUT || word_in(in names, root))
                             && !word_in(in marked, dest)
                         {
                             marked.push(dest);
@@ -16972,9 +17302,11 @@ fn inline_function_param(
         let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
         // A `Fail` is raised through the caller's own instances.
         let fails = eff.n == 1 && ctx.names.spells(eff.name, in FAIL_NAME.as_bytes());
+        // Same rule as codegen-calls::instances::inline_function_param.
         let verified = eff.name == ops.const_time
             || eff.name == ops.realtime
-            || eff.name == ops.det_float;
+            || eff.name == ops.det_float
+            || (eff.name == ops.isa && eff.n == 1);
         let foreign = ctx.names.has_prefix(eff.name, in FOREIGN_EFFECT_PREFIX.as_bytes());
         if eff.label != 0 || !(fails || foreign || verified) {
             return false;
@@ -17056,6 +17388,15 @@ pub fn closure_captured_in(in rows: ChunkSeq[u64], name: u32) -> u64 {
 pub fn inline_callee_in(in rows: ChunkSeq[u64], name: u32) -> u64 {
     let found = at(in rows, widen_u64(name));
     if found == 0 { NONE64 } else { found -% 1 }
+}
+
+// A named indirect target encodes the name plus one. Closures use a
+// separate tag and bring their own capture environment.
+pub fn inline_target_in(in rows: ChunkSeq[u64], target: u64) -> u64 {
+    if target == 0 || target >= CLOSURE_TARGET {
+        return NONE64;
+    }
+    inline_callee_in(in rows, n32(target -% 1))
 }
 
 // The graph the instruction `x` inlines, or NONE64: a call (not through a

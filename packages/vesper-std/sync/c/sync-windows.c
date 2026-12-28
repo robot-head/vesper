@@ -29,7 +29,6 @@ static volatile LONG64 g_vesper_sync_next_key = 1;
 
 static INIT_ONCE g_vesper_sync_init_once = INIT_ONCE_STATIC_INIT;
 static vesper_wait_on_address_fn g_wait_on_address = NULL;
-static vesper_wake_by_address_fn g_wake_single = NULL;
 static vesper_wake_by_address_fn g_wake_all = NULL;
 
 static BOOL CALLBACK vesper_sync_resolve_synch_apis(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -39,7 +38,6 @@ static BOOL CALLBACK vesper_sync_resolve_synch_apis(PINIT_ONCE once, PVOID param
     HMODULE mod = LoadLibraryA("api-ms-win-core-synch-l1-2-0.dll");
     if (mod != NULL) {
         g_wait_on_address = (vesper_wait_on_address_fn)(void *)GetProcAddress(mod, "WaitOnAddress");
-        g_wake_single = (vesper_wake_by_address_fn)(void *)GetProcAddress(mod, "WakeByAddressSingle");
         g_wake_all = (vesper_wake_by_address_fn)(void *)GetProcAddress(mod, "WakeByAddressAll");
     }
     return TRUE;
@@ -95,17 +93,6 @@ uint32_t vesper_sync_park_wait(uint64_t key, uint32_t expected_epoch, uint64_t t
     return VESPER_SYNC_WAIT_WOKEN;
 }
 
-uint32_t vesper_sync_park_wake_one(uint64_t key) {
-    vesper_sync_ensure_init();
-    struct vesper_sync_bucket *bucket = &g_vesper_sync_buckets[vesper_sync_bucket_index(key)];
-    InterlockedIncrement(&bucket->epoch);
-    if (g_wake_single != NULL) {
-        g_wake_single((PVOID)&bucket->epoch);
-        return 1u;
-    }
-    return 0u;
-}
-
 uint32_t vesper_sync_park_wake_all(uint64_t key) {
     vesper_sync_ensure_init();
     struct vesper_sync_bucket *bucket = &g_vesper_sync_buckets[vesper_sync_bucket_index(key)];
@@ -115,6 +102,13 @@ uint32_t vesper_sync_park_wake_all(uint64_t key) {
         return 1u;
     }
     return 0u;
+}
+
+// Keys share buckets, and the system picks which sleeper of a bucket to wake,
+// which may be one that waits on another key. Waking them all cannot miss the
+// waiter of `key`, and every waiter checks its own state again.
+uint32_t vesper_sync_park_wake_one(uint64_t key) {
+    return vesper_sync_park_wake_all(key);
 }
 
 void vesper_sync_spin_hint(void) {

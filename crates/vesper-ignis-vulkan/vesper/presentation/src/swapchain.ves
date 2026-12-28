@@ -209,6 +209,9 @@ pub linear struct Swapchain {
     // A copy was submitted with `fence` and has not been seen complete, so the
     // command buffer, acquire semaphore and source texture are still in use.
     in_flight: bool,
+    // An image was acquired and never presented, so the acquire semaphore is
+    // still signalled: the swapchain cannot be used again.
+    stale: bool,
     presents: u64,
 }
 
@@ -216,6 +219,9 @@ pub linear struct Swapchain {
 pub copy struct Presented {
     pub status: VkError,
     pub index: u32,
+    // The image was presented, but the swapchain no longer matches its surface
+    // exactly: make a new one when convenient.
+    pub suboptimal: bool,
 }
 
 // Offsets inside the creation block.
@@ -588,7 +594,7 @@ fn open(in d: Device, at: Surface, desc: SwapchainDesc) -> Swapchain
         release_parts(in d, in parts);
         raise_error(status.kind, status.detail, status.code);
     }
-    Swapchain { parts, in_flight: false, presents: 0 }
+    Swapchain { parts, in_flight: false, stale: false, presents: 0 }
 }
 
 // A surface for `window` and a swapchain of its size, with images usable as
@@ -958,7 +964,7 @@ fn acquire(in d: Device, chain: u64, semaphore: u64) -> Presented eff [Ffi[Ignis
         handle Fail[ArithOverflow] in {
             let mut s = match try_block_new(WORD_BYTES) {
                 Option::Some(block) => block,
-                Option::None => return Presented { status: host_memory_error(), index: 0 },
+                Option::None => return failed(host_memory_error()),
             };
             let rc = vkAcquireNextImageKHR(
                 d.device,
@@ -978,25 +984,25 @@ fn acquire(in d: Device, chain: u64, semaphore: u64) -> Presented eff [Ffi[Ignis
             } else {
                 status_ok()
             };
-            Presented { status, index }
+            Presented { status, index, suboptimal: rc == VK_SUBOPTIMAL }
         } with {
             return presented => presented,
-            raise(_, _) => Presented { status: internal_status(), index: 0 },
+            raise(_, _) => failed(internal_status()),
         }
     } with {
         return presented => presented,
-        raise(_, _) => Presented { status: internal_status(), index: 0 },
+        raise(_, _) => failed(internal_status()),
     }
 }
 
 // Queues image `index` for presentation once `rendered` is signalled.
-fn queue_present(queue: u64, chain: u64, rendered: u64, index: u32) -> VkError
+fn queue_present(queue: u64, chain: u64, rendered: u64, index: u32) -> Presented
     eff [Ffi[IgnisWsi], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
             let mut s = match try_block_new(PresentBlock::Bytes) {
                 Option::Some(block) => block,
-                Option::None => return host_memory_error(),
+                Option::None => return failed(host_memory_error()),
             };
             put64(inout s, PresentBlock::WaitSemaphore, rendered);
             put64(inout s, PresentBlock::Chain, chain);
@@ -1011,25 +1017,26 @@ fn queue_present(queue: u64, chain: u64, rendered: u64, index: u32) -> VkError
             flush(in s);
             let rc = vkQueuePresentKHR(queue, addr(in s, info));
             release(in s);
-            if rc == VK_ERROR_OUT_OF_DATE {
+            let status = if rc == VK_ERROR_OUT_OF_DATE {
                 present_error(PresentKind::OutOfDate, PresentCall::QueuePresent, widen_i64(rc))
             } else if rc < 0 {
                 call_error(rc, PresentCall::QueuePresent)
             } else {
                 status_ok()
-            }
+            };
+            Presented { status, index, suboptimal: rc == VK_SUBOPTIMAL }
         } with {
-            return status => status,
-            raise(_, _) => internal_status(),
+            return presented => presented,
+            raise(_, _) => failed(internal_status()),
         }
     } with {
-        return status => status,
-        raise(_, _) => internal_status(),
+        return presented => presented,
+        raise(_, _) => failed(internal_status()),
     }
 }
 
 fn failed(status: VkError) -> Presented {
-    Presented { status, index: 0 }
+    Presented { status, index: 0, suboptimal: false }
 }
 
 // A color image to present: a copy source of `format`, `width` by `height`,
@@ -1066,6 +1073,9 @@ pub fn swapchain_present_image(
 // Acquires, blits and presents a source whose format has been checked.
 fn present_blit(in d: Device, inout chain: Swapchain, source: PresentSource) -> Presented
     eff [Ffi[IgnisWsi], Ffi[LibC]] {
+    if chain.stale {
+        return failed(present_error(PresentKind::OutOfDate, Reason::AcquireUnused, 0));
+    }
     if source.layout == IMAGE_UNDEFINED {
         return failed(present_error(Kind::InvalidDesc, Reason::UndefinedSource, 0));
     }
@@ -1078,6 +1088,8 @@ fn present_blit(in d: Device, inout chain: Swapchain, source: PresentSource) -> 
         return next;
     }
     let at = widen_u64(next.index);
+    // Set until the copy that waits on the acquire semaphore is submitted.
+    chain.stale = true;
     let image = match chain.parts.images.try_get(at) {
         Option::Some(image) => image,
         Option::None => return failed(internal_status()),
@@ -1103,6 +1115,7 @@ fn present_blit(in d: Device, inout chain: Swapchain, source: PresentSource) -> 
     if submitted.kind != Kind::Ok {
         return failed(submitted);
     }
+    chain.stale = false;
     chain.in_flight = true;
     chain.presents = chain.presents +% 1;
     let queued = queue_present(chain.parts.queue, chain.parts.chain, rendered, next.index);
@@ -1111,10 +1124,14 @@ fn present_blit(in d: Device, inout chain: Swapchain, source: PresentSource) -> 
     if finished.kind != Kind::Ok {
         return failed(finished);
     }
-    if queued.kind != Kind::Ok {
-        return failed(queued);
+    if queued.status.kind != Kind::Ok {
+        return queued;
     }
-    next
+    Presented {
+        status: next.status,
+        index: next.index,
+        suboptimal: next.suboptimal || queued.suboptimal,
+    }
 }
 
 // Presents mip 0 and layer 0 of `texture` as `swapchain_present_image` does.
@@ -1163,6 +1180,6 @@ pub fn swapchain_present(
 // Waits for the queue, then destroys the swapchain, its surface and
 // synchronization objects. The window outlives it.
 pub fn swapchain_destroy(in d: Device, sink chain: Swapchain) eff [Ffi[IgnisWsi]] {
-    let Swapchain { parts, in_flight, presents } = chain;
+    let Swapchain { parts, in_flight, stale, presents } = chain;
     release_parts(in d, in parts);
 }

@@ -18,9 +18,9 @@ A Lean model of two pieces of `packages/vesper-aegis` (design §33.4):
    reported in the design's order, and the check accepts exactly when all
    conditions hold.
 
-These are theorems about this model, not about the Rust code. The Rust
-test `tests/lean_model.rs` compares `checkPolicy` with the Rust policy on
-all 128 single-condition-failure combinations printed below.
+These are theorems about this model, not about the package. The policy model
+follows `check_policy` in `packages/vesper-aegis/src/claims.ves`; no check
+compares the two.
 -/
 
 namespace AegisToctou
@@ -179,8 +179,7 @@ theorem debug_reported_first (c : Claims) (p : Policy) (e : Nat)
 /-! ## Differential fixture
 
 Bit `k` of `mask` breaks condition `k` (0 arch, 1 debug, 2 TCB,
-3 measurement, 4 Loom, 5 olean, 6 binding). The Rust test builds the same
-128 claim sets and compares the first reported error. -/
+3 measurement, 4 Loom, 5 olean, 6 binding). -/
 
 def fixturePolicy : Policy :=
   { allowedArchs := [1, 2], floor := fun _ => 10,

@@ -47,6 +47,7 @@ use @vesper/ast::{
     EX_BLOCK,
     EX_CALL,
     EX_FIELD,
+    EX_IF,
     EX_LITERAL,
     EX_NAME,
     EX_UNARY,
@@ -83,7 +84,12 @@ use @vesper/ast::contracts::{
     problem_code,
     problem_message,
 };
-use @vesper/ast::generators::{generator_shells, has_push_shells, push_shells_viewable};
+use @vesper/ast::generators::{
+    GENERATOR_BORROW_CODE,
+    generator_shells,
+    has_push_shells,
+    push_shells_viewable,
+};
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
     RegionError,
@@ -93,6 +99,7 @@ use @vesper/ast::region_calls::{
     region_source_shift,
     specialize_regions,
 };
+use @vesper/ast::simd::DISPATCH_ROOT;
 use @vesper/ast::try_option::{
     FACT_ELEMENT,
     FACT_INTERVAL,
@@ -125,6 +132,7 @@ use @vesper/check-collect::trace::{
     trace_prelude,
 };
 use @vesper/check-core-typing::exprs::{
+    actual_arg,
     ANSWER_DIAGNOSTIC,
     ANSWER_END,
     ANSWER_FUNCTION,
@@ -197,7 +205,7 @@ use @vesper/check-data::names::{
     SEQUENCE_IS_EMPTY,
     STRUCT_BASE,
 };
-use @vesper/check-data::types::{TyKind, TyMode, display};
+use @vesper/check-data::types::{GENERATED_REPLACE_NAME, TyKind, TyMode, display};
 use @vesper/check-data::util::{
     add,
     copy_seq,
@@ -303,10 +311,12 @@ use self::gate_diagnostic::{
     gate_message,
     needs_contract_check,
 };
+use self::generator_plain::plain_generators;
 use self::generators::{
     BorrowedCapture,
     ConstructorRefusal,
     ShellLowering,
+    ShellRefusal,
     constructor_refusal,
     drain_key_surplus,
     lower_package_shells,
@@ -321,12 +331,19 @@ use self::index_check::check_ghost;
 use self::index_typestate::{Typestate, surface_and_typestate, typestate};
 use self::lent_adapters::{FINDING_WORDS, HELD_CODE, lent_adapter_module};
 use self::modal_check::{check_modal, rebuilt_ops};
+use self::model_brands::{BrandConflict, brand_conflicts, model_trait};
 use self::modes_4axis::{has_ghost, has_modal, needs_capsule, symbol};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refine_surface::refine_surface;
 use self::refinements::check_refinements;
 use self::sentinels::sentinel_faults;
-use self::source_contracts::{Decision, verify_contracts, verify_whole_module};
+use self::source_contracts::{
+    Decision,
+    erase_ensures,
+    erase_signatures,
+    verify_contracts,
+    verify_whole_module,
+};
 use self::source_proof::nonzero_reserved_ok;
 use self::type_alias::{ALIAS_RELATED, AliasExpansion, alias_rejection_code, expand_type_aliases};
 use self::unknown_types::{
@@ -348,6 +365,9 @@ use self::linear::{
     FINDING_BORROWED_MOVE,
     FINDING_BRANCH,
     FINDING_CLAUSE_MOVE,
+    FINDING_CLAUSE_REPLACED,
+    FINDING_CLAUSE_WRITE,
+    FINDING_HANDLED_WRITE,
     FINDING_FROZEN,
     FINDING_KEPT,
     FINDING_KEPT_HANDLE,
@@ -371,6 +391,7 @@ use self::linear::{
     FINDING_UNCONSUMED,
     FINDING_PROJECTION_MISMATCH,
     FINDING_PROJECTION_OUTSIDE,
+    FINDING_VIEW_ESCAPE,
     FINDING_VIEW_SOURCE,
     FINDING_LIVE_REGION,
     FINDING_STATE_ABORT,
@@ -418,7 +439,10 @@ use self::ownership::{
     maybe_ownership_error,
     method_range,
     one_function,
+    open_call_types,
+    outside_functions_of,
     receiver_match,
+    receiver_written,
     shared_builtin_read,
     sorted_by_start,
     view_sources_only,
@@ -449,6 +473,9 @@ use self::pact_mono::{
     mono_plan_traced,
 };
 use self::profiles::{
+    FAULT_ELEMENT,
+    FAULT_LANES,
+    FAULT_VIEW,
     MASK_TYPE,
     ProfileStage,
     authored_text,
@@ -598,6 +625,17 @@ const CLAUSE_MOVE_SHARED: Str = "' is moved by a handler clause and used by a cl
 const CLAUSE_MOVE_BINDING: Str = "binding introduced here, outside the handler";
 const CLAUSE_MOVE_USE: Str = "used here after a resume can return";
 const CLAUSE_MOVE_HELP: Str = "A clause that names its continuation can run once for each operation. Borrow the value there, and move it only in a clause that never resumes.";
+const CLAUSE_REPLACED_START: Str = "cannot replace '";
+const CLAUSE_REPLACED_END: Str = "' while a clause of its handler uses it";
+const CLAUSE_REPLACED_USE: Str = "the clause uses the value from before the `handle` here";
+const CLAUSE_REPLACED_HELP: Str = "Build the new value in a binding of the handled body and return it, or assign it after the `handle`.";
+const CLAUSE_WRITE_END: Str = "' in a clause of a handler that it was made outside of";
+const CLAUSE_WRITE_USE: Str = "the clause has a copy of the binding, which this leaves as it was";
+const CLAUSE_WRITE_HELP: Str = "Change the contents in place, or keep the value in the handler's `state`.";
+const HANDLED_WRITE_START: Str = "cannot change '";
+const HANDLED_WRITE_END: Str = "' while another part of its `handle` borrows it";
+const HANDLED_WRITE_USE: Str = "borrowed here until after the operation or the resumption that leads to the change";
+const HANDLED_WRITE_HELP: Str = "End the borrow before the operation or the call of the continuation, for example by copying out what is needed later.";
 const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
 const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
 const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
@@ -632,7 +670,12 @@ const VIEW_SOURCE_MIDDLE: Str = "' while the view '";
 const VIEW_SOURCE_END: Str = "' of it is in scope";
 const VIEW_SOURCE_ORIGIN: Str = "the view is bound here";
 const VIEW_SOURCE_HELP: Str = "A bound view lives until the end of its block; change or move the source after that block, or copy what the view reads.";
-const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
+const VIEW_ESCAPE_START: Str = "a `handle` cannot answer a view of '";
+const VIEW_ESCAPE_END: Str = "', which it drops when it ends";
+const VIEW_ESCAPE_OWNER: Str = "bound here, inside the `handle`";
+const VIEW_ESCAPE_HELP: Str = "Return the owned value and view it after the `handle`, or bind the value before the `handle`.";
+const VIEW_TEMPORARY: Str = "a view cannot outlive the value it reads, which no binding holds";
+const VIEW_TEMPORARY_HELP: Str = "Bind the value with `let` first and view the binding, or write the view directly as an `in` call argument.";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
 const E_NAME: u8 = 5;
@@ -656,6 +699,7 @@ const MISMATCH_CODE: Str = "E0308";
 const PROJECTION_MISMATCH: Str = "argument projection paths and modes must match the parameter";
 const PROJECTION_OUTSIDE_CODE: Str = "E0304";
 const PROJECTION_OUTSIDE: Str = "' is outside the parameter's declared projections";
+const SELECTOR_OUTSIDE: Str = "access outside the parameter's selected interval";
 const WITNESS_MESSAGE: Str = "an owned linear stream needs an exhaustion witness; iterate it with 'inout'";
 
 // The method separator of world function names (`Type::method`).
@@ -675,7 +719,9 @@ const OUT_REPEATED: Str = "overlapping out initialization (AlreadyInitialized)";
 const INVALID_UPDATE: Str = "a strong update requires a whole inout parameter, a refinement, and the same storage type";
 const FAILED_REFINEMENT: Str = "refinement does not hold for all inputs";
 const REFINEMENT_LABEL: Str = "required refinement";
+const UNPROVED_REFINEMENT: Str = "refinement could not be proved or refuted within the solver's work limit";
 const REASON_SKIPPED: Str = "skipped-function";
+const BRAND_MISMATCH_CODE: Str = "E0200";
 const HELD_MESSAGE_HOLDS: Str = "' holds the lent callback '";
 const HELD_MESSAGE_END: Str = "', so it cannot leave this call; call it or read the other fields";
 // A receiver written with a pass that the checker cannot vouch for
@@ -686,7 +732,6 @@ const REASON_PROFILE: Str = "isa-profile";
 // A generator constructor captures a shared borrow of a non-copy parameter
 // (the reference checker's E0320).
 const REASON_GENERATOR_BORROW: Str = "generator-borrow";
-const GENERATOR_BORROW_CODE: Str = "E0320";
 const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borrow of a non-copy parameter";
 // A generator constructor drops a non-copy owned parameter (the reference checker's E0302).
 const REASON_GENERATOR_DROP: Str = "generator-drop";
@@ -722,6 +767,9 @@ const REASON_TYPE_ALIAS: Str = "type-alias";
 // `Option[NonZeroU64]` layout is sound for.
 const REASON_RESERVED_TYPE: Str = "reserved-type";
 const REASON_FROZEN: Str = "frozen-binding";
+// A function with a typing row holds a value whose type names a parameter of
+// the function that it calls.
+const REASON_OPEN_TYPE: Str = "open-type-parameter";
 const PLACE_REPLACE: Str = "replace";
 const PLACE_SWAP: Str = "swap";
 const REASON_ATOMICS: Str = "atomics";
@@ -753,7 +801,7 @@ const CODE_VECTOR_SHAPE: Str = "E1401";
 const CODE_ISA_ENTRY: Str = "E1404";
 const ISA_ENTRY_MESSAGE: Str = "'Isa' takes one ISA profile argument, found [";
 const HELP_ISA_ENTRY: Str = "use Isa[Baseline128], Isa[Avx2], Isa[Avx512], Isa[Sve2] or Isa[Rvv1]";
-const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64, found ";
+const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, i8, u16, i16, u32, i32, u64, i64, f32 or f64, found ";
 const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
 const PROFILE_SHAPE_MESSAGE: Str = " requires a supported profile and lane type";
 const CODE_REGION: Str = "E0797";
@@ -854,6 +902,9 @@ struct Diags {
     unported: bool,
     // A `U` row: an effect requirement core typing did not follow.
     unhandled: bool,
+    // Type a module whose contracts are not proved: the caller rejects it
+    // already and wants the type error that stopped the proof.
+    types_only: bool,
     // The forwarded `dyn` arguments of the lowered module (`DynLowered`),
     // checked once pass 1 is clean.
     dyn_forwards: ChunkSeq[u64],
@@ -865,6 +916,13 @@ struct Diags {
     // Only a caller that runs the native ownership pass on this same graph
     // can defer an unsupported ownership walk after core typing.
     native_ownership: bool,
+    // Leave the moves in generator frames to the check of their plain form.
+    skip_generator_moves: bool,
+    // The ownership proof declined at a move in a generator frame.
+    generator_move: bool,
+    // The ownership walk or the check of immutable bindings found an error, so
+    // no other checker may answer for this module.
+    ownership_found: bool,
     world_pending: ChunkSeq[u8],
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
@@ -894,9 +952,13 @@ fn diags_new() -> Diags {
         annots: ChunkSeq::new[AnnotMark](),
         unported: false,
         unhandled: false,
+        types_only: false,
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         native_ownership: false,
+        skip_generator_moves: false,
+        generator_move: false,
+        ownership_found: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
@@ -2145,7 +2207,7 @@ fn rewrites_element_paths(in ck: Ck) -> bool {
                 return true;
             }
         } else if ex.kind == E_ASSIGN {
-            if element_bottom(in ck, ex.x) != BOTTOM_NONE {
+            if element_bottom(in ck, ex.x) != BOTTOM_NONE && !failed_target(in ck, ex.x) {
                 return true;
             }
         } else if ex.kind == E_CALL {
@@ -2165,6 +2227,18 @@ fn rewrites_element_paths(in ck: Ck) -> bool {
         }
     }
     false
+}
+
+// Whether core typing reported errors and gave the target of a write no
+// type, as for a field its struct does not have: nothing is rewritten, and
+// the errors are the answer. The count of errors is that of one run of
+// functions; the rows are those of the module.
+fn failed_target(in ck: Ck, target: u32) -> bool {
+    if ck.r#out.is_empty() {
+        return false;
+    }
+    let ty = ex_type(in ck, target);
+    ty == NONE32 || ty == ck.ctx.types.infer
 }
 
 // A chain through an element whose base core typing left unsettled: the
@@ -3157,7 +3231,9 @@ fn function_value(in ck: Ck, e: u32) -> bool {
 // `replace`: each writes its `inout` operands and takes any other by value.
 fn place_intrinsic(in ck: Ck, callee: Ex) -> bool {
     callee.kind == E_NAME
-        && (is_method(in ck, callee.x, PLACE_REPLACE) || is_method(in ck, callee.x, PLACE_SWAP))
+        && (is_method(in ck, callee.x, PLACE_REPLACE)
+            || is_method(in ck, callee.x, GENERATED_REPLACE_NAME)
+            || is_method(in ck, callee.x, PLACE_SWAP))
 }
 
 // The function of the module the callee `e` names, `NONE32` when it names
@@ -3168,6 +3244,34 @@ fn called_function(in ck: Ck, e: u32) -> u32 {
         return NONE32;
     }
     fn_index(in ck, callee.x)
+}
+
+// Whether the method call `ex` changes its receiver for certain, so that a
+// frozen receiver is E0313. An argument the call also lends keeps the guard of
+// `call_borrows_frozen`.
+fn certain_receiver_write(inout ck: Ck, ex: Ex, callee: Ex, in binders: FrozenBinders) -> bool {
+    if string_method_mutates(in ck, callee) {
+        return true;
+    }
+    let fact = frozen_fact(in ck, ex.x);
+    if fact == FROZEN_OWNED_CALLEE
+        || fact == FROZEN_UNTYPED_CALLEE
+        || fact == FROZEN_CAPABILITY_CALLEE
+        || answered_diagnostic(in ck, ex.start, ex.end)
+        || !receiver_written(in ck, ex, callee)
+    {
+        return false;
+    }
+    for i in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, widen_u64(ex.a) +% i);
+        if possibly_frozen(in ck, in binders, arg.expr)
+            && (arg.pass == PASS_INOUT
+                || method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // Whether a call may lend a frozen binding `inout`: as an argument whose
@@ -3363,8 +3467,8 @@ fn borrows_frozen(
             // A `String` method that updates its receiver lends it `inout`;
             // its other operands are reads.
             if callee.kind == E_FIELD
-                && string_method_mutates(in ck, callee)
                 && possibly_frozen(in ck, in binders, callee.x)
+                && certain_receiver_write(inout ck, ex, callee, in binders)
             {
                 let receiver = ck.ex(callee.x);
                 match frozen_finding(in ck, in binders, callee.x, receiver.start, receiver.end) {
@@ -3663,6 +3767,54 @@ fn report_clause_move(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
     d.rows.push(row);
 }
 
+// A replacement of a binding that a clause of the handler around it uses.
+fn report_clause_replaced(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    report_handler_loan(
+        inout d,
+        in ck,
+        unwind,
+        CLAUSE_REPLACED_START,
+        CLAUSE_REPLACED_END,
+        CLAUSE_REPLACED_USE,
+        CLAUSE_REPLACED_HELP,
+    );
+}
+
+// A write between the handled body and the clauses of a handler (E0301): the
+// message is `start`, the binding's name and `end`, and `label` is for the
+// conflicting use.
+fn report_handler_loan(
+    inout d.{rels, rows, text}: Diags,
+    in ck: Ck,
+    unwind: FailUnwind,
+    in start: Str,
+    in end: Str,
+    in label: Str,
+    in help: Str,
+) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in start.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in end.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    let (a, b) = add_text(inout d, in CLAUSE_MOVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+    let (use_a, use_b) = add_text(inout d, in label.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: use_a, b: use_b });
+    row.rel_n = 2;
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // A loop move (E0312) or a shadowed linear binding (E0302).
 fn report_flow(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut message = ChunkSeq::new[u8]();
@@ -3847,6 +3999,41 @@ fn report_view_source(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
     });
     row.rel_n = 1;
     let (help_a, help_b) = add_text(inout d, in VIEW_SOURCE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
+// The row for a view that outlives what it reads.
+fn report_view_escape(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    let owned = unwind.name != NONE32;
+    if owned {
+        message.extend(in VIEW_ESCAPE_START.as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in VIEW_ESCAPE_END.as_bytes());
+    } else {
+        message.extend(in VIEW_TEMPORARY.as_bytes());
+    }
+    let mut row = new_diag(
+        inout d,
+        in VIEW_SOURCE_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    if owned {
+        let (a, b) = add_text(inout d, in VIEW_ESCAPE_OWNER.as_bytes());
+        d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+        row.rel_n = 1;
+    }
+    let help = if owned {
+        VIEW_ESCAPE_HELP
+    } else {
+        VIEW_TEMPORARY_HELP
+    };
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
@@ -4249,6 +4436,11 @@ fn assemble_rows(
                     continue;
                 }
                 if row.end > unwind.end && !opens_scope(in d, row) {
+                    // A write under an argument loan is reported as it is
+                    // reached: before the rows of the expressions around it.
+                    if unwind.kind == FINDING_NESTED_LOAN && row.start <= unwind.start {
+                        break;
+                    }
                     return false;
                 }
                 at = i +% 1;
@@ -4408,6 +4600,38 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     }
     if unwind.kind == FINDING_CLAUSE_MOVE {
         report_clause_move(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_CLAUSE_REPLACED {
+        report_clause_replaced(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_CLAUSE_WRITE {
+        report_handler_loan(
+            inout d,
+            in ck,
+            unwind,
+            CLAUSE_REPLACED_START,
+            CLAUSE_WRITE_END,
+            CLAUSE_WRITE_USE,
+            CLAUSE_WRITE_HELP,
+        );
+        return;
+    }
+    if unwind.kind == FINDING_HANDLED_WRITE {
+        report_handler_loan(
+            inout d,
+            in ck,
+            unwind,
+            HANDLED_WRITE_START,
+            HANDLED_WRITE_END,
+            HANDLED_WRITE_USE,
+            HANDLED_WRITE_HELP,
+        );
+        return;
+    }
+    if unwind.kind == FINDING_VIEW_ESCAPE {
+        report_view_escape(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
@@ -4620,25 +4844,149 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     d.rows.push(row);
 }
 
+// The line and column of byte `at`, for a report printed without an excerpt.
+fn push_place(inout message: ChunkSeq[u8], in source: Slice[u8], at: u64) {
+    let mut line: u64 = 1;
+    let mut line_start: u64 = 0;
+    for i in 0..at {
+        if source.try_get(i) == Option::Some(NEWLINE) {
+            line = line +% 1;
+            line_start = i +% 1;
+        }
+    }
+    message.extend(in " at line ".as_bytes());
+    push_decimal(inout message, line);
+    message.extend(in ", column ".as_bytes());
+    push_decimal(inout message, at -% line_start +% 1);
+}
+
 // Preserve the verifier failure unless the independent checker identifies
 // a contract violation. In particular, private projections need typed fields.
 pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8]] {
+    rejected_row(in source, in a, false)
+}
+
+// The type error that a source with contracts has, if it has one. A caller asks only
+// once it has decided to reject the source, so this never changes a verdict.
+pub fn rejected_type_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8]] {
+    rejected_row(in source, in a, true)
+}
+
+// The first row of the checker's diagnostics whose code is one asked for, as `code message`.
+fn rejected_row(in source: Str, in a: Ast, types: bool) -> Option[ChunkSeq[u8]] {
     let mut details = diags_new();
+    details.types_only = types;
     // A later pass may decline after typing has diagnosed a private field.
     // This path can only add detail to an already rejected source.
     let _ = checked_of(in source, in a, true, inout details);
     for row in details.rows.as_slice() {
-        if code_is(in details, row, in RESOURCE_GRADE_CODE)
-            || code_is(in details, row, in CLOCK_OR_QUOTIENT_CODE)
-        {
+        let wanted = if types {
+            code_is(in details, row, in TYPE_MISMATCH_CODE)
+                || code_is(in details, row, in CODE_UNKNOWN_NAME)
+                || code_is(in details, row, in UNKNOWN_FIELD_CODE)
+                || code_is(in details, row, in NOT_CALLABLE_CODE)
+                || code_is(in details, row, in CODE_ARITY)
+        } else {
+            code_is(in details, row, in RESOURCE_GRADE_CODE)
+                || code_is(in details, row, in CLOCK_OR_QUOTIENT_CODE)
+        };
+        if wanted {
             let mut message = ChunkSeq::new[u8]();
             message.extend(in details.text.as_slice()[row.code_a..row.code_b]);
             message.extend(in " ".as_bytes());
             message.extend(in details.text.as_slice()[row.msg_a..row.msg_b]);
+            if row.end > row.start && row.start < source.len() {
+                push_place(inout message, in source.as_bytes(), row.start);
+            }
             return Option::Some(message);
         }
     }
     Option::None
+}
+
+// `checked` of a caller's source. The proof cannot follow every move through the
+// state machine a generator lowers to: such a generator is proven on its plain
+// form (`plain_generators`), and everything else on the lowered module.
+fn checked_source(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
+    let deferred = d.defer_world;
+    let reason = checked(in source, inout d);
+    if !d.generator_move || reason.is_empty() {
+        return reason;
+    }
+    let Option::Some(plain) = plain_generators(in source) else {
+        return reason;
+    };
+    let mut rest = diags_new();
+    rest.defer_world = deferred;
+    rest.skip_generator_moves = true;
+    let rest_reason = checked(in source, inout rest);
+    if !found_nothing(in rest_reason, in rest) {
+        return reason;
+    }
+    let mut bodies = diags_new();
+    bodies.defer_world = deferred;
+    let bodies_reason = checked(in plain.as_str(), inout bodies);
+    if found_nothing(in bodies_reason, in bodies) {
+        d = rest;
+        return rest_reason;
+    }
+    if bodies_reason.is_empty() && only_move_rows(in bodies) {
+        d = bodies;
+        return bodies_reason;
+    }
+    reason
+}
+
+// The diagnostics of the moves that the plain form of `source`'s generators
+// reports, when it reports moves and nothing else.
+pub fn plain_move_fields(in source: Str) -> Option[CheckedFields] {
+    let plain = plain_generators(in source)?;
+    let mut d = diags_new();
+    let reason = checked(in plain.as_str(), inout d);
+    if !reason.is_empty() || !only_move_rows(in d) {
+        return Option::None;
+    }
+    Option::Some(fields_of(sink reason, in d))
+}
+
+// Whether a check ran to the end and reported no diagnostic.
+fn found_nothing(in reason: ChunkSeq[u8], in d: Diags) -> bool {
+    d.rows.is_empty()
+        && !d.unported
+        && !d.unhandled
+        && (reason.is_empty() || is_clean_decline(in reason.as_slice()))
+}
+
+// Whether every diagnostic is one of a move: a use of a moved value, or a move
+// a loop repeats.
+fn only_move_rows(in d: Diags) -> bool {
+    if d.rows.is_empty() || d.unported || d.unhandled {
+        return false;
+    }
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if !code_is(in d, row, MOVED_CODE) && !code_is(in d, row, LOOP_MOVE_CODE) {
+            return false;
+        }
+    }
+    true
+}
+
+// A deferred generator may acquire a register slot only once its
+// operand types are known. Report that violation at the original span.
+fn shell_failure(in refusal: ShellRefusal, inout d.{rels, rows, text}: Diags) -> ChunkSeq[u8] {
+    if let ShellRefusal::Borrow(start, end, message) = refusal {
+        let row = new_diag(
+            inout d,
+            in GENERATOR_BORROW_CODE.as_bytes(),
+            in message.as_slice(),
+            widen_u64(start),
+            widen_u64(end),
+        );
+        d.rows.push(row);
+        return ChunkSeq::new[u8]();
+    }
+    reason_text(in refusal.reason())
 }
 
 // `check::check(source).diagnostics` into `d`, or the reason the chain
@@ -4664,7 +5012,7 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     }
     match lower_shells(in source, sink parsed) {
         ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -4893,7 +5241,7 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
             }
             reason
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -5222,6 +5570,17 @@ fn remap_region_rows(in a: Ast, user_len: u64, inout d: Diags) {
     }
 }
 
+// The shape pass over `a`, its type aliases expanded first where it has tensor
+// work: the pass reads no alias. A faulty alias is left for the checker.
+pub fn elaborate_aliased(in a: Ast) -> TensorStage {
+    if a.type_aliases.len() != 0 && uses_tensor_types(in a) {
+        if let AliasExpansion::AliasExpanded(expanded) = expand_type_aliases(in a) {
+            return elaborate_module(in expanded);
+        }
+    }
+    elaborate_module(in a)
+}
+
 // A module that uses tensor types is checked as the reference checker checks it: lowered to core
 // syntax by `tensor_types` (@vesper/check-tensor-types), then typed like any
 // module, its diagnostics pointed back at the source. A module the lowering does
@@ -5241,7 +5600,7 @@ fn checked_module(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -
         }
     }
     if standalone {
-        match elaborate_module(in a) {
+        match elaborate_aliased(in a) {
             TensorStage::TensorLowered(lowered) => {
                 d.tensor_lowered = true;
                 let reason = checked_core(
@@ -5476,9 +5835,17 @@ fn checked_core(
             for i in 0..faults.len() {
                 if let Option::Some(fault) = faults.try_get(i) {
                     let message = fault_message(in a, fault);
+                    let code = if fault.kind == FAULT_ELEMENT
+                        || fault.kind == FAULT_LANES
+                        || fault.kind == FAULT_VIEW
+                    {
+                        CODE_VECTOR_SHAPE
+                    } else {
+                        CODE_ISA_ENTRY
+                    };
                     let row = new_diag(
                         inout d,
-                        in CODE_ISA_ENTRY.as_bytes(),
+                        in code.as_bytes(),
                         in message.as_bytes(),
                         widen_u64(fault.start),
                         widen_u64(fault.end),
@@ -5512,6 +5879,7 @@ fn checked_core(
                 inout d,
             );
             uninstance_rows(inout d, in lowered.copies);
+            dispatch_spans(in a, inout d);
             unname_copies(inout d);
             let kept = deduplicated(in d);
             d.rows = kept;
@@ -5735,6 +6103,18 @@ fn checked_gated(
             d.rows.push(row);
             return ChunkSeq::new[u8]();
         },
+        Destinations::OutSelector(site) => {
+            let e = expr_at(in a, site);
+            let row = new_diag(
+                inout d,
+                in PROJECTION_OUTSIDE_CODE.as_bytes(),
+                in SELECTOR_OUTSIDE.as_bytes(),
+                widen_u64(e.start),
+                widen_u64(e.end),
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
         Destinations::OutUnwind(name, site) => {
             let e = expr_at(in a, site);
             let mut message = ChunkSeq::new[u8]();
@@ -5801,6 +6181,19 @@ fn checked_gated(
         || check_refinements(in a, inout gate)
     {
         if let Option::Some(rejection) = gate {
+            if d.types_only {
+                let mut erased = ast_clone_in_heap(in a);
+                let _ = erase_signatures(in a, inout erased);
+                erase_ensures(in a, inout erased);
+                return checked_modal(
+                    in source,
+                    in erased,
+                    standalone,
+                    builtin_from,
+                    scan_len,
+                    inout d,
+                );
+            }
             if needs_contract_check(in a, rejection.reason) {
                 let mut erased = ast_clone_in_heap(in a);
                 match verify_contracts(in a, builtin_from, scan_len, inout erased) {
@@ -5859,6 +6252,25 @@ fn checked_gated(
                             inout d,
                             in REFINEMENT_CODE.as_bytes(),
                             in FAILED_REFINEMENT.as_bytes(),
+                            widen_u64(start),
+                            widen_u64(end),
+                        );
+                        let (lo, hi) = add_text(inout d, in REFINEMENT_LABEL.as_bytes());
+                        d.rels.push(Rel {
+                            start: widen_u64(pred.start),
+                            end: widen_u64(pred.end),
+                            a: lo,
+                            b: hi,
+                        });
+                        row.rel_n = 1;
+                        d.rows.push(row);
+                    },
+                    Decision::UnprovedRefinement(start, end, id) => {
+                        let pred = expr_at(in a, id);
+                        let mut row = new_diag(
+                            inout d,
+                            in REFINEMENT_CODE.as_bytes(),
+                            in UNPROVED_REFINEMENT.as_bytes(),
                             widen_u64(start),
                             widen_u64(end),
                         );
@@ -5941,6 +6353,24 @@ fn checked_modal(
 // The package backend owns its runtime projection. Require a complete clean
 // proof check here before it is allowed to remove any source obligations.
 pub fn checked_ghost_proof(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
+    // As `checked_indexed`: index typestate is followed once, then erased for
+    // the gates, which do not read a parameter's change of index.
+    match typestate(in a) {
+        Typestate::TypestateErased(erased) =>
+            checked_ghost_contracts(in source, in erased, inout detail),
+        Typestate::TypestateViolation(start, _) => {
+            detail.extend(in gate_code(GateReason::GhostIndex).as_bytes());
+            detail.extend(in ": ".as_bytes());
+            detail.extend(in gate_message(GateReason::GhostIndex).as_bytes());
+            detail.extend(in " at byte ".as_bytes());
+            push_decimal(inout detail, start);
+            false
+        },
+        _ => checked_ghost_contracts(in source, in a, inout detail),
+    }
+}
+
+fn checked_ghost_contracts(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
     // Match checked_core's order. In particular, clock forcing in a ghost
     // binding violates the clock contract before the generic effect gate.
     // Elaborate a copy so the runtime projection still sees source names.
@@ -6162,6 +6592,33 @@ fn uninstance_rows(inout d: Diags, in copies: ChunkSeq[u64]) {
         rel.start = original_position(in copies, rel.start);
         rel.end = original_position(in copies, rel.end);
         let ok = d.rels.try_set(i, rel);
+    }
+}
+
+// The synthetic calls and choices need distinct spans in the type tables.
+// Report them at the one written dispatch, so the normal diagnostic key
+// merges equal faults. Arguments have their own spans outside this prefix.
+fn dispatch_spans(in a: Ast, inout d.{rows}: Diags) {
+    if d.rows.is_empty() {
+        return;
+    }
+    for i in 0..a.exprs.len() {
+        let root = expr_at(in a, wrapping_u32(i));
+        if root.kind != EX_IF || root.d != DISPATCH_ROOT {
+            continue;
+        }
+        let last = expr_at(in a, root.b);
+        for j in 0..d.rows.len() {
+            let mut row = diag_at(in d.rows.as_slice(), j);
+            if row.start >= widen_u64(root.start)
+                && row.start <= widen_u64(last.start)
+                && (row.end == widen_u64(root.end) || row.end == widen_u64(last.end))
+            {
+                row.start = widen_u64(root.start);
+                row.end = widen_u64(root.end);
+                let _ = d.rows.try_set(j, row);
+            }
+        }
     }
 }
 
@@ -6407,13 +6864,67 @@ fn checked_pass2(
         NONE64,
         inout d,
     );
-    if reason.is_empty()
+    let mut branded = false;
+    if d.rows.is_empty() && (reason.is_empty() || is_clean_decline(in reason.as_slice())) {
+        let conflicts = brand_conflicts(in inst.ast);
+        branded = !conflicts.is_empty();
+        push_brand_rows(in inst.ast, in conflicts.as_slice(), inout d);
+    }
+    if (branded || reason.is_empty())
         && !d.rows.is_empty()
         && !relocate_pass2_diags(in inst, source.len(), inout d)
     {
         return reason_text(in REASON_MONOMORPHIZE);
     }
+    if branded {
+        return ChunkSeq::new[u8]();
+    }
     reason
+}
+
+// A collection ordered by one model and used as ordered by another
+// (`[T-ModelBrand]`).
+fn push_brand_rows(
+    in a: Ast,
+    in conflicts: Slice[BrandConflict],
+    inout d.{rels, rows, text}: Diags,
+) {
+    for i in 0..conflicts.len() {
+        let Option::Some(conflict) = conflicts.try_get(i) else {
+            continue;
+        };
+        let model = if conflict.found != none() {
+            conflict.found
+        } else {
+            conflict.expected
+        };
+        let trait_name = model_trait(in a, model);
+        let mut message = String::new();
+        message.push_str(in "mismatched collection models: expected ");
+        push_brand_name(in a, conflict.expected, in trait_name, inout message);
+        message.push_str(in ", found ");
+        push_brand_name(in a, conflict.found, in trait_name, inout message);
+        message.push_str(in "; build and use a collection under the same `use model`");
+        let row = new_diag(
+            inout d,
+            in BRAND_MISMATCH_CODE.as_bytes(),
+            in message.as_bytes(),
+            widen_u64(conflict.start),
+            widen_u64(conflict.end),
+        );
+        d.rows.push(row);
+    }
+}
+
+fn push_brand_name(in a: Ast, model: u32, in trait_name: Str, inout message: String) {
+    if model == none() {
+        message.push_str(in "the canonical `");
+        message.push_str(in trait_name);
+    } else {
+        message.push_str(in "model `");
+        message.push_str(in name_text(in a, model).as_str());
+    }
+    message.push_str(in "`");
 }
 
 fn relocate_pass2_offset(in inst: Instantiated, source_len: u64, offset: u64) -> u64 {
@@ -7935,9 +8446,9 @@ fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
     borrows >= MIN_ELEMENT_BORROWS && writes && dynamic && !grouped
 }
 
-// The module the reference checker checks in place of `a` where its first typing run answers no
-// row but goes through elements (`element_path_module`), with the first span
-// past it; none otherwise. The run's heap is freed again, as
+// The module the reference checker checks in place of `a` where its first typing run goes
+// through elements (`element_path_module`), with the first span past it; none
+// otherwise. The run's heap is freed again, as
 // `struct_update_scout` does.
 fn element_path_scout(
     in source: Str,
@@ -7988,9 +8499,8 @@ fn scout_element_paths(
             if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
                 return (Option::None, 0);
             }
-            if !scratch.rows.is_empty() {
-                return (Option::None, 0);
-            }
+            // A row of this run stands in the rewritten module too, whose own
+            // typing reports it.
             let after = option_try_after(in a, in ck);
             (element_path_module(in a, inout ck, after), after)
         },
@@ -7998,7 +8508,78 @@ fn scout_element_paths(
     }
 }
 
-// `a` with the method calls of profile vectors and masks that a typing run
+// Lower the very same concrete instances that checked_core typed. Keep
+// their relocated source spans for the type and operand tables of run,
+// emit-ir and the WebAssembly back end. A method rewrite can expose
+// another vector receiver, as in v.simd_eq(w).and(mask).
+pub fn vector_lowering_module(sink source: String, sink a: Ast) -> Option[(String, Ast, bool)] {
+    lower_vector_calls(sink source, sink a, false)
+}
+
+// The executable loader supplies foreign types and elaborates conformances
+// outside the merged source tree. When the general checker needs that
+// environment, retain the vector instantiations and concrete receiver
+// calls for the ISA walk. The builder still checks the original graph.
+fn vector_package_module(in source: Str, in a: Ast, in why: Slice[u8]) -> Option[InjectedModule] {
+    if !why.eq(in REASON_UNRESOLVED_TYPES.as_bytes()) && !why.eq(in REASON_FRONTEND.as_bytes()) {
+        return Option::None;
+    }
+    let module = if a.type_aliases.is_empty() {
+        ast_clone_in_heap(in a)
+    } else {
+        match expand_type_aliases(in a) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    };
+    let mut input = String::new();
+    input.push_str(in source);
+    let (text, module, _) = lower_vector_calls(sink input, sink module, true)?;
+    Option::Some(InjectedModule {
+        text,
+        module,
+        original: ast_new(),
+        plain: true,
+        resolving: false,
+        injected: false,
+        second: false,
+        tensor: false,
+        answered: Option::None,
+    })
+}
+
+fn lower_vector_calls(
+    sink source: String,
+    sink a: Ast,
+    plain: bool,
+) -> Option[(String, Ast, bool)] {
+    let (text, parsed, specialized) = match specialize_profiles(in a, source.len(), NO_BUILTINS) {
+        ProfileStage::ProfileNone => (source, a, false),
+        ProfileStage::ProfileLowered(lowered) => {
+            let text = instanced_source(in source.as_str(), in lowered.copies)?;
+            (text, lowered.module, true)
+        },
+        _ => return Option::None,
+    };
+    let mut module = parsed;
+    let mut changed = specialized;
+    while may_call_vector_methods(in module) {
+        let Option::Some(rewritten) = vector_method_scout(
+            in text.as_str(),
+            in module,
+            plain,
+            in module,
+            false,
+        ) else {
+            break;
+        };
+        module = rewritten;
+        changed = true;
+    }
+    Option::Some((text, module, changed))
+}
+
+// `a` with the method calls of vectors and masks that a typing run
 // settles written as path calls, or None when there is none.
 fn vector_method_scout(
     in source: Str,
@@ -8056,17 +8637,29 @@ fn vector_method_sites(in ck: Ck) -> ChunkSeq[u64] {
             continue;
         }
         let node = ck.ctx.types.node(ty);
+        let profile = profile_vector(in ck.ctx.names, node.name);
         let known = ck.ctx.world.k;
         if node.kind == TyKind::Named
-            && (node.name == known.vec
-                || node.name == known.mask
-                || profile_vector(in ck.ctx.names, node.name))
+            && (profile || node.name == known.vec || node.name == known.mask)
         {
             sites.push(widen_u64(ex.start));
             sites.push(widen_u64(ex.end));
             let mask = node.name == known.mask
                 || ck.ctx.names.spells(node.name, in MASK_TYPE.as_bytes());
             sites.push(if mask { 1 } else { 0 });
+            // A fixed register, such as one a tile load answers, takes the
+            // profile operation when an operand is a profile register.
+            let mut register = profile;
+            for k in 0..widen_u64(ex.n) {
+                if register {
+                    break;
+                }
+                let arg_ty = ex_type(in ck, actual_arg(in ck, ex, k).expr);
+                if arg_ty != NONE32 {
+                    register = profile_vector(in ck.ctx.names, ck.ctx.types.node(arg_ty).name);
+                }
+            }
+            sites.push(if register { 1 } else { 0 });
         }
     }
     sites
@@ -8375,8 +8968,30 @@ fn first_step(
     if let Option::Some((rewritten, loops)) = found {
         return FirstStep::Rewritten(rewritten, loops);
     }
-    match kept {
-        Option::Some((ck, input_types)) => FirstStep::Typed(ck, input_types),
+    let from = stage2_heap_mark();
+    if let Option::Some(step) = typed_step(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        second,
+        sink kept,
+        inout d,
+    ) {
+        return step;
+    }
+    // The run's heap is freed before the scout runs: both would not fit the
+    // heap of a large package.
+    if from != NO_HEAP_MARK {
+        stage2_heap_reset(from);
+    }
+    let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+    match found {
+        Option::Some(rewritten) => {
+            d.synthetic_from = recorded_span(d.synthetic_from, after);
+            FirstStep::Rewritten(rewritten, recorded_span(loops_after, after))
+        },
         Option::None => {
             match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
                 FirstRun::Built(ck, input_types) => FirstStep::Typed(ck, input_types),
@@ -8384,6 +8999,46 @@ fn first_step(
             }
         },
     }
+}
+
+// The step from the first typing run of `a`, `kept` when one is, or None
+// when that run skipped an element path (`skips_element_path`): the run is
+// then dropped, for the caller to rewrite the module.
+fn typed_step(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    second: bool,
+    sink kept: Option[(Ck, u64)],
+    inout d.{capped, rels, rows, text}: Diags,
+) -> Option[FirstStep] {
+    let (ck, input_types) = match kept {
+        Option::Some(run) => run,
+        Option::None => {
+            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
+                FirstRun::Built(ck, input_types) => (ck, input_types),
+                FirstRun::Finished(reason) => {
+                    return Option::Some(FirstStep::Finished(reason));
+                },
+            }
+        },
+    };
+    if !second && skips_element_path(in source, in a, in ck) {
+        return Option::None;
+    }
+    Option::Some(FirstStep::Typed(ck, input_types))
+}
+
+// Whether the run `ck` of `a` skipped a function with a path through a
+// sequence element. Core typing types one only in the rewritten module, and
+// the scout leaves a module with rows as it is, so such a module is rewritten
+// with its rows: its run reports them.
+fn skips_element_path(in source: Str, in a: Ast, in ck: Ck) -> bool {
+    let mut rows = diags_new();
+    let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
+    skipped != NONE64 && has_element_chain(in a) && !skips_again(in a, skipped)
 }
 
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
@@ -8730,6 +9385,7 @@ fn typed_checks(
                 let mut next = diags_new();
                 next.defer_world = d.defer_world;
                 next.native_ownership = d.native_ownership;
+                next.skip_generator_moves = d.skip_generator_moves;
                 next.tensor_lowered = d.tensor_lowered;
                 next.capped.extend(in d.capped.as_slice());
                 // The forwarded `dyn` arguments dyn lowering found before this
@@ -8768,6 +9424,7 @@ fn typed_checks(
                     )
                 };
                 let first_round = replace(inout d, sink next);
+                d.generator_move = d.generator_move || first_round.generator_move;
                 return answer;
             },
             Option::None => (),
@@ -8821,7 +9478,10 @@ fn typed_checks(
         }
     }
     let rewrite = rewrite_reason(in ck);
-    if !rewrite.is_empty() {
+    // With the view arguments as the only pending rewrite, a diagnostic of the
+    // run stands: it typed each view as the slice it is lent as.
+    let reported = ck.view_rewrite && view_rewrite_alone(in ck) && !d.rows.is_empty();
+    if !rewrite.is_empty() && !reported {
         return reason_text(in rewrite);
     }
     // A world with no diagnostics yet is clean only once the guards below
@@ -8918,6 +9578,9 @@ fn typed_checks(
         in proj,
         generated_from,
         loop_after,
+        in source.as_bytes(),
+        d.skip_generator_moves,
+        inout d.generator_move,
     );
     // A check that declines after it has established findings reports them: the
     // decline must not let those errors through.
@@ -8952,10 +9615,13 @@ fn typed_checks(
         }
         return why;
     }
+    d.ownership_found = !unwinds.is_empty();
     let binders = frozen_binders(inout ck, in source, in a);
     let mut frozen_found = ChunkSeq::new[FailUnwind]();
     let mut frozen_at = NONE32;
-    if borrows_frozen(inout ck, in binders, inout frozen_found, inout frozen_at) {
+    let undecided = borrows_frozen(inout ck, in binders, inout frozen_found, inout frozen_at);
+    d.ownership_found = d.ownership_found || !frozen_found.is_empty();
+    if undecided {
         let mut why = reason_text(in REASON_FROZEN);
         if d.defer_world && frozen_at != NONE32 {
             let ex = ck.ex(frozen_at);
@@ -8973,18 +9639,19 @@ fn typed_checks(
     }
     if !frozen_found.is_empty() {
         unwinds = without_frozen_writes(in frozen_found.as_slice(), in unwinds.as_slice());
-        // The linear proof's findings come per function; one order for
-        // both kinds is not modelled. A bound view's source finding closes
-        // with its block, after the frozen rows inside it.
-        if !unwinds.is_empty()
-            && (!view_sources_only(in unwinds) || !one_function(in ck, in frozen_found, in unwinds))
-        {
-            return reason_text(in REASON_FROZEN);
+        // A bound view's source finding closes with its block, after the
+        // frozen rows inside it. Any other findings are told in source order.
+        let closes_later = !unwinds.is_empty()
+            && view_sources_only(in unwinds)
+            && one_function(in ck, in frozen_found, in unwinds);
+        if closes_later {
+            let mut ordered = sorted_by_start(in frozen_found);
+            ordered.extend(in unwinds.as_slice());
+            unwinds = ordered;
+        } else {
+            frozen_found.extend(in unwinds.as_slice());
+            unwinds = sorted_by_start(in frozen_found);
         }
-        // The frozen rows come first: a bound view's finding closes later.
-        let mut ordered = sorted_by_start(in frozen_found);
-        ordered.extend(in unwinds.as_slice());
-        unwinds = ordered;
     }
     let mut found = ChunkSeq::new[DeclRow]();
     let check_declarations = type_rows || maybe_declaration_error(in a);
@@ -9037,28 +9704,36 @@ fn typed_checks(
         && !store_pass_precedes(in d, in unwinds.as_slice())
         && !witness_precedes(in d, in unwinds.as_slice())
     {
-        // The ownership walk runs separately from core typing. Mixed diagnostics
-        // need their original evaluation order before the driver can print them.
         // The value of an unknown call has no type, so the walk's findings
         // beside that error say nothing: the typing rows answer alone.
-        if !unknown_callee_row(in d) {
-            return reason_text(in REASON_UNWIND_ORDER);
-        }
-        unwinds = ChunkSeq::new[FailUnwind]();
+        unwinds = if unknown_callee_row(in d) {
+            ChunkSeq::new[FailUnwind]()
+        } else {
+            if open_call_types(in ck, in row_starts(in d)) {
+                return reason_text(in REASON_OPEN_TYPE);
+            }
+            findings_apart(in ck, in d, in unwinds)
+        };
     }
     if !found.is_empty() || place_moved_uses || place_scope_exits {
-        let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
-        if !assemble_rows(inout d, in a, in ck, in found.as_slice(), in proof, collect_end) {
-            return reason_text(
-                in if !found.is_empty() {
-                    REASON_DECLARATION
-                } else {
-                    REASON_UNWIND_ORDER
-                }
-            );
+        placed_unwinds = assemble_rows(
+            inout d,
+            in a,
+            in ck,
+            in found.as_slice(),
+            in proof,
+            collect_end,
+        );
+        if !placed_unwinds {
+            if !found.is_empty() {
+                return reason_text(in REASON_DECLARATION);
+            }
+            if open_call_types(in ck, in row_starts(in d)) {
+                return reason_text(in REASON_OPEN_TYPE);
+            }
+            unwinds = findings_apart(in ck, in d, in unwinds);
         }
-        placed_unwinds = true;
     }
     if clean {
         // The trace rules run only under the built-in Beacon prelude; a
@@ -9153,6 +9828,26 @@ fn typed_checks(
     }
     finish_rows(inout d, in ck, in unwinds, in a, placed_unwinds);
     ChunkSeq::new[u8]()
+}
+
+// The ownership findings of the functions that hold no typing row. A type error
+// may change what the walk makes of its own function, so that function's
+// findings wait until the error is gone.
+fn findings_apart(
+    in ck: Ck,
+    in d: Diags,
+    in unwinds: ChunkSeq[FailUnwind],
+) -> ChunkSeq[FailUnwind] {
+    outside_functions_of(in ck, in unwinds, in row_starts(in d))
+}
+
+// Where each typing row of `d` begins.
+fn row_starts(in d.{rows}: Diags) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::with_capacity[u64](d.rows.len());
+    for i in 0..d.rows.len() {
+        starts.push(diag_at(in d.rows.as_slice(), i).start);
+    }
+    starts
 }
 
 // Whether the ownership walk found an error that stands whatever the unvetted
@@ -9278,6 +9973,7 @@ fn pass1_ownership_rows(
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
     let loop_after = lent_loop_after(in a, in ck, NONE64);
+    let mut generator_move = false;
     let mut declined_expr = NONE32;
     let ownership = maybe_ownership_error(
         inout ck,
@@ -9287,6 +9983,9 @@ fn pass1_ownership_rows(
         in proj,
         widen_u64(source.len()),
         loop_after,
+        in source.as_bytes(),
+        false,
+        inout generator_move,
     );
     if !ownership.is_empty() || unwinds.is_empty() {
         return false;
@@ -9341,7 +10040,7 @@ fn put_line_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64)
 // `declined <reason>`.
 pub fn checked_diagnostics(in source: Str) -> ChunkSeq[u64] {
     let mut d = diags_new();
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     diagnostics_answer(in reason, in d)
 }
 
@@ -9450,7 +10149,7 @@ fn skip_diag_text(in fields: Slice[u8], inout at: u64) {
 // the front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
     let mut d = diags_new();
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     fields_of(sink reason, in d)
 }
 
@@ -9473,7 +10172,24 @@ pub enum DeferredFields {
 pub fn checked_fields_deferred(in source: Str) -> DeferredFields {
     let mut d = diags_new();
     d.defer_world = true;
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
+    deferred_of(sink reason, sink d)
+}
+
+// A raw package build has no CLI checker to retry. Preserve diagnostics
+// found before a source-only pass asks for the build's foreign environment.
+pub fn vector_graph_fields(in source: Str, in a: Ast) -> DeferredFields {
+    let mut d = diags_new();
+    d.defer_world = true;
+    let reason = checked_package(in source, in a, inout d);
+    if !reason.is_empty() && !is_clean_decline(in reason.as_slice()) {
+        if !d.rows.is_empty() {
+            return DeferredFields::Complete(fields_of(sink ChunkSeq::new[u8](), in d));
+        }
+        if let Option::Some(module) = vector_package_module(in source, in a, in reason.as_slice()) {
+            return DeferredFields::CleanModule(module);
+        }
+    }
     deferred_of(sink reason, sink d)
 }
 
@@ -9591,7 +10307,7 @@ fn resolved_markers(in d: Diags, length: u64) -> ChunkSeq[u64] {
 pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64]) {
     let mut d = diags_new();
     d.defer_world = true;
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     let markers = resolved_markers(in d, source.len());
     (deferred_of(sink reason, sink d), markers)
 }
@@ -9609,7 +10325,11 @@ pub fn checked_markers_deferred_of(in source: Str, in a: Ast) -> (DeferredFields
 // before moving the diagnostic rows, so lint cannot mistake it for a clean
 // front-end refusal and retry the graph on another checker.
 fn graph_retry_allowed(in d: Diags) -> bool {
-    d.rows.is_empty() && d.world_pending.is_empty() && !d.unported && !d.unhandled
+    d.rows.is_empty()
+        && d.world_pending.is_empty()
+        && !d.unported
+        && !d.unhandled
+        && !d.ownership_found
 }
 
 pub fn checked_markers_for_graph(
@@ -9710,6 +10430,11 @@ test {
         }
         d.unhandled = false;
         d.unported = true;
+        if graph_retry_allowed(in d) {
+            return false;
+        }
+        d.unported = false;
+        d.ownership_found = true;
         !graph_retry_allowed(in d)
     }
 }
@@ -9909,7 +10634,7 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         }
         let reason = match lower_package_shells(in source, sink module) {
             ShellLowering::Lowered(lowered) => checked_package(in source, in lowered, inout d),
-            ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+            ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
         };
         // The view of a push-style generator leaves some of its rules to the
         // Stage 2 typer (`view_push_shells`), so with nothing found, decline
@@ -10125,7 +10850,7 @@ fn checked_package_injected(
             }
             reason
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -10145,7 +10870,7 @@ fn checked_core_tensors(
     if !uses_tensor_types(in merged) {
         return checked_core(in text, in merged, true, builtin_from, user_len, inout d);
     }
-    match elaborate_module(in merged) {
+    match elaborate_aliased(in merged) {
         TensorStage::NoTensors => {},
         TensorStage::TensorRefused => return reason_text(in REASON_FRONTEND),
         TensorStage::TensorDiagnosed(found) => {
@@ -10220,7 +10945,7 @@ pub fn pact_pass2_diagnostics(in source: Str) -> ChunkSeq[u64] {
             },
             Option::None => reason_text(in REASON_MONOMORPHIZE),
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     };
     diagnostics_answer(in reason, in d)
 }

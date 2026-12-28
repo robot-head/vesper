@@ -20,6 +20,7 @@ use @vesper/crypto::{
 };
 use @vesper/vault-cpu::{scrub_registers, scrub_stack};
 use self::secret::{SecU64, load_sec_u64le};
+use self::slab::{SecretSlab, SlabKey, wipe_slab, zero_place};
 
 const WORD_BYTES: u64 = 8;
 
@@ -36,6 +37,8 @@ pub copy enum SlotError {
     SlotMapFailed,
     SlotMlockFailed,
     SlotAccessFailed,
+    SlotSlabFull,
+    SlotSizeMismatch,
 }
 
 // What `Vault::shred` did: the bytes it zero-filled (the whole mapping), and
@@ -59,7 +62,7 @@ pub linear struct SecretSlot {
 }
 
 // The pages_new failure kinds mapped to slot errors.
-fn fail_kind(in record: Slice[u8]) -> SlotError {
+pub fn fail_kind(in record: Slice[u8]) -> SlotError {
     match record.try_read_u32_le(0) {
         Option::Some(kind) => {
             if kind == PagesFail::Mlock {
@@ -194,6 +197,21 @@ impl Vault {
         scrub_stack();
         scrub_registers();
         ShredReceipt { wiped_bytes: mapped_bytes, verified_zero }
+    }
+
+    // The exit of one key of a slab: zeroes its place, reads it back and frees
+    // it. A key of another slab is used up with nothing zeroed, which the
+    // receipt reports; it stays until its own slab is shredded.
+    pub fn shred_slot(inout slab: SecretSlab, sink key: SlabKey) -> ShredReceipt
+        eff [Ffi[Crypto], Ffi[Cpu]] {
+        let receipt = zero_place(inout slab, in key);
+        let SlabKey { slab: _, place: _ } = key;
+        receipt
+    }
+
+    // The exit of a slab: zero-fills and unmaps every place.
+    pub fn shred_slab(sink slab: SecretSlab) -> ShredReceipt eff [Ffi[Crypto], Ffi[Cpu]] {
+        wipe_slab(sink slab)
     }
 
     // Zeroes `buf` with volatile stores and a fence, so the writes are made

@@ -31,6 +31,11 @@ use @vesper/check-diagnostics::{
 use @vesper/check-lower-input::{checked_before_markers, lowered_with_calls};
 use @vesper/check-lower-input::ircheck::call_vars;
 use @vesper/check-lower-input::markers::marker_fields;
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_at, k_fn, k_impl, k_struct, k_upper};
+use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
+use @vesper/front::util::w32;
 use @vesper/place-ir::Op;
 use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
 use self::authority::{NAME_OVERFLOW, NAME_RUNTIME, READ_PASS};
@@ -44,6 +49,8 @@ const FLOOR_INOUT: u64 = 2;
 const FLOOR_OUT: u64 = 3;
 const FLOOR_SINK: u64 = 4;
 const FAIL_NAME: Str = "Fail";
+// The built-in raise, which no declared effect lists as its operation.
+const RAISE_CALL: Str = "Fail::raise";
 const ROOT_LEVEL: u64 = 0;
 
 pub struct PolicyErrors {
@@ -241,6 +248,20 @@ fn argument_matches(
     true
 }
 
+// Whether the row `allowed` lists an unlabelled `Fail`, of any payload.
+fn declares_fail(in allowed: Ast) -> bool {
+    for k in 0..allowed.effect_nodes.len() {
+        if let Option::Some(e) = allowed.effect_nodes.at(k) {
+            if e.label == none()
+                && bytes_equal(in name_text(in allowed, e.name).as_bytes(), in FAIL_NAME.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn permits_instance(
     in row: Ast,
     in owner: Slice[u8],
@@ -321,6 +342,25 @@ fn call_effects(
             }
             return;
         }
+    }
+    if callee.len() == RAISE_CALL.as_bytes().len()
+        && bytes_equal(in callee, in RAISE_CALL.as_bytes())
+    {
+        // The payload's type is not written at the call, so any `Fail` the row
+        // declares covers it.
+        if !declares_fail(in allowed) {
+            require_effect(
+                inout issues,
+                in region,
+                in allowed,
+                in FAIL_NAME.as_bytes(),
+                in a,
+                none(),
+                none(),
+                in "",
+            );
+        }
+        return;
     }
     // Only registered effect operations have a qualified effect owner.
     for i in 0..a.effect_decls.len() {
@@ -417,6 +457,86 @@ fn check_read(inout issues: PolicyErrors, in region: ForgeRegion, start: u64, en
     }
 }
 
+// Whether the significant token `j` of `sig` begins a declaration or type the
+// policy check cannot lower. Most of these words are contextual, so the token
+// beside each one decides.
+fn beyond_policy(in bytes: Slice[u8], in tokens: Tokens, in sig: Slice[u64], j: u64) -> bool {
+    let i = sig.try_get(j).unwrap_or(0);
+    let start = w32(in tokens.start, i);
+    let end = token_end(in tokens, i);
+    if end > bytes.len() || start > end {
+        return false;
+    }
+    let word = bytes[start..end];
+    let before = if j == 0 {
+        0
+    } else {
+        kind_of(in tokens, sig.try_get(j -% 1))
+    };
+    let after = kind_of(in tokens, sig.try_get(j +% 1));
+    bytes_equal(in word, in "impl".as_bytes()) && kind_of(in tokens, Option::Some(i)) == k_impl()
+        || (bytes_equal(in word, in "trait".as_bytes())
+            || bytes_equal(in word, in "dyn".as_bytes()))
+            && after == k_upper()
+        || bytes_equal(in word, in "gen".as_bytes()) && after == k_fn()
+        || bytes_equal(in word, in "wire".as_bytes()) && after == k_struct()
+        || bytes_equal(in word, in "derive".as_bytes()) && before == k_at()
+}
+
+// The kind of the token `at`, or 0 past either end.
+fn kind_of(in tokens: Tokens, at: Option[u64]) -> u8 {
+    match at {
+        Option::Some(i) => tokens.kind.try_get(i).unwrap_or(0),
+        Option::None => 0,
+    }
+}
+
+// An error at the first sugar use of `text` that names the feature which keeps
+// the rule's effects and access from being checked. None when `text` shows no
+// such feature. `text` is the expansion, so the feature's line in the user's
+// file is not known here.
+fn unchecked_policy(in text: Str, in regions: Slice[ForgeRegion]) -> Option[PolicyErrors] {
+    let bytes = text.as_bytes();
+    let mut diags = diags_new();
+    let tokens = lex_raw(in bytes, inout diags);
+    let mut sig = ChunkSeq::new[u64]();
+    for i in 0..tokens.kind.len() {
+        if !trivia_kind(kind_of(in tokens, Option::Some(i))) {
+            sig.push(i);
+        }
+    }
+    for j in 0..sig.len() {
+        if !beyond_policy(in bytes, in tokens, in sig.as_slice(), j) {
+            continue;
+        }
+        let i = sig.try_get(j).unwrap_or(0);
+        for region in regions {
+            if region.span.start == NONE {
+                continue;
+            }
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(
+                in "the effects and access of a sugar cannot yet be checked in a single file that uses `"
+                    .as_bytes()
+            );
+            message.extend(in bytes[w32(in tokens.start, i)..token_end(in tokens, i)]);
+            message.extend(in "`; put the sugar in another module of a package".as_bytes());
+            let mut issues = PolicyErrors { count: 0, fields: ChunkSeq::new[u8]() };
+            word(inout issues.fields, 0);
+            error(
+                inout issues,
+                in region,
+                in SUGAR_CODE_USE,
+                in message.as_slice(),
+                in "the sugar used here",
+            );
+            issues.fields.try_write_u64_le(0, issues.count);
+            return Option::Some(issues);
+        }
+    }
+    Option::None
+}
+
 // Policy errors name the original invocation and rule. Other errors
 // still need the expansion source map.
 pub fn checked_regions(
@@ -437,9 +557,20 @@ pub fn checked_regions(
                         }
                     },
                     Option::None => {
-                        let mut why = ChunkSeq::new[u8]();
-                        why.extend(in "could not lower sugar policy obligations".as_bytes());
-                        return CheckedFields::Declined(why);
+                        // Say what stops the check, where the source shows it.
+                        match unchecked_policy(in text, in regions.as_slice()) {
+                            Option::Some(errors) => {
+                                original = true;
+                                return CheckedFields::Fields(errors.count, errors.fields);
+                            },
+                            Option::None => {
+                                let mut why = ChunkSeq::new[u8]();
+                                why.extend(
+                                    in "could not lower sugar policy obligations".as_bytes()
+                                );
+                                return CheckedFields::Declined(why);
+                            },
+                        }
                     },
                 }
             }

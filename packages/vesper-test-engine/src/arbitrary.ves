@@ -7,8 +7,16 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{Ast, FnNode, ParamNode, list_at, list_len};
-use @vesper/test-runner::source::{discover_input, function_of, name_bytes, signature_of};
+use @vesper/test-runner::source::{
+    Expanded,
+    discover_input,
+    expand_cases,
+    function_of,
+    name_bytes,
+    signature_of,
+};
 use @vesper/test-runner::util::push_decimal;
+use super::evaluate::parse_tests;
 use super::tests::{
     Discovery,
     KIND_PROPERTY,
@@ -26,6 +34,7 @@ pub const PROPERTY_WRAPPER: Str = "vesper_property_";
 pub const DRAWN_WRAPPER: Str = "vesper_drawn_";
 
 const FUZZ_SOURCE: Str = "FuzzSource";
+const RESULT_TYPE: Str = "Result[";
 const FUZZ_PROP_MARKER: Str = "@fuzz_prop";
 const TEST_MARKER: Str = "@test";
 // A function so named is a test without an attribute (discover.ves).
@@ -291,7 +300,7 @@ fn parameters_of(in source: Slice[u8], in a: Ast, f: FnNode) -> Option[ChunkSeq[
 }
 
 // The wrappers of the property test `f`, appended to `wrappers` when it draws.
-fn wrap_test(in source: Slice[u8], in a: Ast, f: FnNode, inout wrappers: Wrappers) {
+fn wrap_test(in source: Slice[u8], in a: Ast, f: FnNode, fuzzed: bool, inout wrappers: Wrappers) {
     if list_len(in a, f.generics) != 0 {
         return;
     }
@@ -303,7 +312,10 @@ fn wrap_test(in source: Slice[u8], in a: Ast, f: FnNode, inout wrappers: Wrapper
     let Option::Some(parameters) = parameters_of(in source, in a, f) else {
         return;
     };
-    let mut draws = holds(in signature.as_slice(), in FUZZ_SOURCE.as_bytes());
+    // A campaign judges only a `bool` result of its own, so it draws a case
+    // that answers with a `Result`.
+    let mut draws = holds(in signature.as_slice(), in FUZZ_SOURCE.as_bytes())
+        || (fuzzed && holds(in signature.as_slice(), in RESULT_TYPE.as_bytes()));
     for i in 0..parameters.len() {
         match parameters.try_get(i) {
             Option::Some(p) => {
@@ -408,16 +420,37 @@ pub fn wrappers_of(in source: Slice[u8], in a: Ast, in rows: Slice[u64]) -> Wrap
         if rows.try_get(at +% ROW_KIND) != Option::Some(KIND_PROPERTY) {
             continue;
         }
-        wrap_test(in source, in a, f, inout wrappers);
+        wrap_test(in source, in a, f, false, inout wrappers);
     }
     wrappers
 }
 
 // Whether discovery of `source` finds the function item `item` a property.
 fn is_property(in source: Slice[u8], in a: Ast, item: u64) -> bool {
-    let none = ChunkSeq::new[u64]();
-    let names = ChunkSeq::new[u8]();
-    let input = discover_input(in source, in a, in none.as_slice(), in names.as_slice());
+    // Discovery takes a `@case` row's function, which has parameters, only
+    // with the module's rows expanded. The expansion appends to the source,
+    // so `item` is the same function in it.
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in source);
+    let mut case_rows = ChunkSeq::new[u64]();
+    let mut case_names = ChunkSeq::new[u8]();
+    if let Expanded::CasesDone(cases) = expand_cases(in source, in a) {
+        if !cases.rows.is_empty() {
+            text = cases.text;
+            case_rows = cases.rows;
+            case_names = cases.texts;
+        }
+    }
+    let Option::Some(expanded) = String::from_utf8(in text.as_slice()) else {
+        return false;
+    };
+    let a = parse_tests(in expanded.as_str());
+    let input = discover_input(
+        in expanded.as_bytes(),
+        in a,
+        in case_rows.as_slice(),
+        in case_names.as_slice(),
+    );
     match discover_unit(in input.as_slice(), in a) {
         Discovery::FoundUnit(_, rows, _) => {
             for t in 0..(rows.len() / ROW_WORDS) {
@@ -453,7 +486,7 @@ pub fn function_wrappers(in source: Slice[u8], in a: Ast, in name: Slice[u8]) ->
             Option::None => false,
         };
         if drawing || is_property(in source, in a, i) {
-            wrap_test(in source, in a, f, inout wrappers);
+            wrap_test(in source, in a, f, true, inout wrappers);
         }
         break;
     }

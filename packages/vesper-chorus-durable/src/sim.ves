@@ -1,8 +1,10 @@
 // An in-memory file system that loses unsynced data on `sim_crash`. Every file keeps
 // only its synced contents, possibly followed by a prefix of what was appended
 // since and a few garbage bytes (a torn write); a truncation since the last
-// sync may or may not survive; directory operations since the last directory
-// sync survive as a prefix in order.
+// sync may or may not survive, and where it does not, the new contents of the
+// page that holds the cut may have reached the disk ahead of the new length;
+// directory operations since the last directory sync survive as a prefix in
+// order.
 //
 // Files are numbered in creation order, and `sim_crash` draws for them in that
 // order. Their bytes live in one arena (`bytes`), one span for the current
@@ -17,6 +19,8 @@ const SEED_SIM_DISK_XOR: u64 = 7235441181414547827;
 const COIN_FLIP_PER_MILLE: u64 = 500;
 // Most garbage bytes a torn write leaves after a crash.
 const MAX_TORN_GARBAGE: u64 = 15;
+// The unit in which file contents reach the disk.
+const SIM_PAGE_LEN: u64 = 4096;
 
 // A directory operation not yet synced. Names and files are numbers.
 copy enum DirOp {
@@ -360,7 +364,8 @@ fn starts_with_span(in bytes: Slice[u8], in f: SimFile, len: u64) -> bool {
 
 // What a crash leaves of the file `f`: the synced contents, cut if the
 // truncation reached the disk, then at random a prefix of what was appended
-// since and some garbage.
+// since and some garbage. Where the truncation is lost, the page that holds
+// the cut is at random the current one, zeros past the end of the file.
 fn survivor(
     inout d.{rng, stats.lost_bytes, stats.torn_bytes}: SimDisk,
     in bytes: Slice[u8],
@@ -368,14 +373,30 @@ fn survivor(
     inout kept: ChunkSeq[u8],
 ) {
     let mut base = f.synced.len;
+    // Where the current page overwrote the synced one, if it did.
+    let mut overwritten: Option[u64] = Option::None;
     if let Option::Some(cut) = f.cut {
         if sm_chance(inout d.rng, COIN_FLIP_PER_MILLE) {
             base = cut;
+        } else if sm_chance(inout d.rng, COIN_FLIP_PER_MILLE) {
+            overwritten = Option::Some(cut);
         }
     }
     kept.clear();
     for i in 0..base {
         kept.push(byte_at(in bytes, f.synced.off +% i));
+    }
+    if let Option::Some(cut) = overwritten {
+        let page_end = (cut / SIM_PAGE_LEN +% 1) *% SIM_PAGE_LEN;
+        let end = if page_end < base { page_end } else { base };
+        for i in cut..end {
+            let b = if i < f.cur.len {
+                byte_at(in bytes, f.cur.off +% i)
+            } else {
+                0
+            };
+            let _ = kept.try_set(i, b);
+        }
     }
     if f.cur.len > base && starts_with_span(in bytes, in f, base) {
         let extra = f.cur.len -% base;

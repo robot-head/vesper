@@ -88,10 +88,25 @@ const E_HANDLE: u8 = 16;
 const E_LOOP: u8 = 17;
 const E_CONTINUE: u8 = 22;
 
+// What a type may own (`owned_memory`), each counting for more than the last.
+const OWNS_NOTHING: u8 = 0;
+const OWNS_SEQUENCE: u8 = 1;
+const OWNS_BOX: u8 = 2;
+
 const PT_WILD: u8 = 1;
 const PT_BIND: u8 = 2;
 const PT_TUPLE: u8 = 4;
 const PT_CTOR: u8 = 5;
+
+// A clause of a handler is its body, the number of its patterns, and the patterns.
+const CLAUSE_HEADER_WORDS: u64 = 2;
+
+// A name bound in an operation clause: whether calling it resumes the clause's
+// continuation.
+copy struct ClauseName {
+    name: u32,
+    resumes: bool,
+}
 
 // Symbols the checks compare against, interned once.
 pub copy struct Syms {
@@ -155,8 +170,12 @@ pub struct Fip {
     syms: Syms,
     sizes: Sizes,
     paths: Paths,
-    // per type id: 0 unknown, 1 no Box, 2 contains a Box
+    // per type id: 0 unknown, else one more than what the type owns
+    // (`OWNS_NOTHING`, `OWNS_SEQUENCE`, `OWNS_BOX`)
     box_memo: ChunkSeq[u8],
+    // The names bound in the enclosing operation clauses, innermost last, and
+    // which of them are the clause's continuation.
+    continuations: ChunkSeq[ClauseName],
     // `type_contains_box`'s `seen` ADT names
     seen: ChunkSeq[u32],
     // tuple field names "0", "1", ...
@@ -191,6 +210,7 @@ pub fn fip_new(sink input_ctx: Ctx, sink ast: Ast) -> Fip {
         sizes: sizes_new(),
         paths: paths_new(),
         box_memo: ChunkSeq::new[u8](),
+        continuations: ChunkSeq::new[ClauseName](),
         seen: ChunkSeq::new[u32](),
         digits: ChunkSeq::new[u32](),
         caller_slot,
@@ -207,6 +227,11 @@ fn put(inout r#out: ChunkSeq[u8], in text: Str) {
 
 fn flag(in flags: Slice[bool], i: u32) -> bool {
     flags.try_get(w(i)).unwrap_or(false)
+}
+
+// The larger of what two parts of a type own.
+fn larger(left: u8, right: u8) -> u8 {
+    if left < right { right } else { left }
 }
 
 impl Fip {
@@ -248,6 +273,24 @@ impl Fip {
         self.r#out.push(39);
         self.ctx.names.write(name, inout self.r#out);
         self.r#out.push(39);
+        put(inout self.r#out, suffix);
+        self.end_diag();
+    }
+
+    // `{prefix}{what 'ty' owns}{suffix}`.
+    fn owned(
+        inout self,
+        in code: Str,
+        start: u64,
+        end: u64,
+        in prefix: Str,
+        ty: u32,
+        in suffix: Str,
+    ) {
+        let boxed = self.contains_box(ty);
+        self.diag(code, start, end);
+        put(inout self.r#out, prefix);
+        put(inout self.r#out, in if boxed { "Box" } else { "ChunkSeq or String" });
         put(inout self.r#out, suffix);
         self.end_diag();
     }
@@ -514,80 +557,107 @@ impl Fip {
     }
 
     // `type_contains_box`.
+    // Whether a value of `ty` may own a `Box`.
     fn contains_box(inout self, ty: u32) -> bool {
+        self.owned_memory(ty) == OWNS_BOX
+    }
+
+    // Whether dropping a value of `ty` may free memory.
+    fn owns_memory(inout self, ty: u32) -> bool {
+        self.owned_memory(ty) != OWNS_NOTHING
+    }
+
+    // What a value of `ty` may own, the largest of `OWNS_NOTHING`,
+    // `OWNS_SEQUENCE` and `OWNS_BOX`.
+    fn owned_memory(inout self, ty: u32) -> u8 {
         let slot = w(ty);
         let cached = u8_at(in self.box_memo, slot);
         if cached != 0 {
-            return cached == 2;
+            return cached -% 1;
         }
         self.seen.clear();
-        let found = self.box_visit(ty);
+        let found = self.owned_visit(ty);
         if slot >= self.box_memo.len() {
             self.box_memo.resize(inc(slot), 0);
         }
-        let ok = self.box_memo.try_set(slot, if found { 2 } else { 1 });
+        let ok = self.box_memo.try_set(slot, found +% 1);
         found
     }
 
-    fn box_visit(inout self, ty: u32) -> bool {
+    fn is_sequence(in self, ty: u32) -> bool {
+        let node = self.ctx.types.node(ty);
+        node.kind == TyKind::Named
+            && ((node.name == self.syms.chunk_seq && node.n == 1)
+                || (node.name == self.syms.string && node.n == 0))
+    }
+
+    fn owned_visit(inout self, ty: u32) -> u8 {
         if self.is_box(ty) {
-            return true;
+            return OWNS_BOX;
         }
         let node = self.ctx.types.node(ty);
+        let mut found = if self.is_sequence(ty) {
+            OWNS_SEQUENCE
+        } else {
+            OWNS_NOTHING
+        };
         if node.kind == TyKind::Tuple {
             for i in 0..w(node.n) {
-                if self.box_visit(self.ctx.types.arg(ty, i)) {
-                    return true;
+                found = larger(found, self.owned_visit(self.ctx.types.arg(ty, i)));
+                if found == OWNS_BOX {
+                    break;
                 }
             }
-            return false;
+            return found;
         }
         if node.kind != TyKind::Named {
-            return false;
+            return found;
         }
-        // A hole or a reuse slot points at a cell and owns no `Box`: its type
+        // A hole or a reuse slot points at a cell and owns no memory: its type
         // argument is what goes there. Both are linear, so none is dropped.
         if self.holes
             && (self.last_segment_is(node.name, in HOLE_TYPE_NAME, false)
                 || self.last_segment_is(node.name, in SLOT_TYPE_NAME, false))
         {
-            return false;
-        }
-        for i in 0..w(node.n) {
-            if self.box_visit(self.ctx.types.arg(ty, i)) {
-                return true;
-            }
+            return found;
         }
         let adt_index = self.ctx.world.lookup(node.name);
-        if adt_index == NONE32 {
-            return false;
+        for i in 0..w(node.n) {
+            // A `Box` counts wherever the type names it; a sequence only as
+            // a field, since a view of sequences owns none of them.
+            let held = self.owned_visit(self.ctx.types.arg(ty, i));
+            if held == OWNS_BOX {
+                return OWNS_BOX;
+            }
         }
+        if adt_index == NONE32 {
+            return found;
+        }
+        // A name already walked is on the path to this one or owns no `Box`,
+        // since one that does ends the whole walk. Its fields are walked once
+        // however many places name it.
         for i in 0..self.seen.len() {
             if u32_at(in self.seen, i) == node.name {
-                return false;
+                return found;
             }
         }
         self.seen.push(node.name);
         let adt = self.ctx.world.adt(adt_index);
         let vars = self.ctx.world.vars_of(in self.ctx.types, adt, ty);
-        let mut found = false;
         for vi in 0..w(adt.vn) {
             let variant = self.ctx.world.variant(add(w(adt.va), vi));
             for fi in 0..w(variant.fc) {
                 let field = self.ctx.world.field(add(w(variant.fa), fi));
                 let field_ty = substitute(inout self.ctx.types, field.ty, in vars);
-                if self.box_visit(field_ty) {
-                    found = true;
+                found = larger(found, self.owned_visit(field_ty));
+                if found == OWNS_BOX {
                     break;
                 }
             }
-            if found {
+            if found == OWNS_BOX {
                 break;
             }
         }
-        // `seen.remove(n)`: the name is the last one pushed.
-        let last = self.seen.len() -% 1;
-        self.seen.truncate(last);
         found
     }
 
@@ -1169,6 +1239,25 @@ impl Fip {
         NONE32
     }
 
+    // The type of the binding or `inout` parameter `root` that an assignment
+    // writes into, or NONE32 when it owns no memory.
+    fn written_root(in self, func: FnRow, root: u32, in fip_state: FipState) -> u32 {
+        if root == NONE32 {
+            return NONE32;
+        }
+        let at = fip_state.binds.find(root);
+        if at != NONE64 {
+            return fip_state.binds.row(at).ty;
+        }
+        for i in 0..w(func.param_count) {
+            let param = self.ast.param(add(w(func.param_start), i));
+            if param.name == root && param.pass == TyPass::Inout {
+                return param.ty;
+            }
+        }
+        NONE32
+    }
+
     // Borrow tests only need the name. Walk the fields without constructing
     // either the forward or the reversed path used by the move checker.
     fn place_root(in self, expr_id: u32) -> u32 {
@@ -1219,10 +1308,10 @@ impl Fip {
                 return false;
             }
         }
-        if !self.contains_box(ty) {
+        if !self.owns_memory(ty) {
             return false;
         }
-        if self.is_box(ty) {
+        if self.is_box(ty) || self.is_sequence(ty) {
             return true;
         }
         let node = self.ctx.types.node(ty);
@@ -1276,11 +1365,16 @@ impl Fip {
             let row = binds.row(at);
             let moved = binds.moved_of(name);
             if self.has_remaining(row.ty, in moved) {
+                let prefix = if self.contains_box(row.ty) {
+                    "@fip function cannot drop owned Box in "
+                } else {
+                    "@fip function cannot drop owned ChunkSeq or String in "
+                };
                 self.named(
                     "E0806",
                     row.start,
                     row.end,
-                    "@fip function cannot drop owned Box in ",
+                    prefix,
                     name,
                     " without unpacking or moving it",
                 );
@@ -1309,18 +1403,24 @@ impl Fip {
     fn bind_pattern(inout self, pat_id: u32, ty: u32, inout fip_state: FipState) {
         let pat = self.ast.pat(pat_id);
         if pat.kind == PT_WILD {
-            if self.contains_box(ty) {
-                self.simple(
+            if self.owns_memory(ty) {
+                self.owned(
                     "E0806",
                     pat.start,
                     pat.end,
-                    "@fip function cannot discard Box value with '_' pattern",
+                    "@fip function cannot discard ",
+                    ty,
+                    " value with '_' pattern",
                 );
             }
             return;
         }
         if pat.kind == PT_BIND {
-            if self.contains_box(ty) {
+            // The name hides a continuation that has it.
+            if !self.continuations.is_empty() {
+                self.continuations.push(ClauseName { name: pat.a, resumes: false });
+            }
+            if self.owns_memory(ty) {
                 fip_state.binds.insert(
                     in self.ctx.names,
                     BindRow { name: pat.a, ty, start: pat.start, end: pat.end },
@@ -1379,7 +1479,34 @@ impl Fip {
                     self.bind_pattern(field_pat, field_ty, inout fip_state);
                 }
             }
+            for i in 0..w(variant.fc) {
+                let field = self.ctx.world.field(add(w(variant.fa), i));
+                if self.names_field(pat, field.name) {
+                    continue;
+                }
+                let field_ty = substitute(inout self.ctx.types, field.ty, in vars);
+                if self.owns_memory(field_ty) {
+                    self.named(
+                        "E0806",
+                        pat.start,
+                        pat.end,
+                        "@fip function cannot leave out field ",
+                        field.name,
+                        ", which owns memory",
+                    );
+                }
+            }
         }
+    }
+
+    // Whether the constructor pattern `pat` has a pattern for `field_name`.
+    fn names_field(in self, pat: PatRow, field_name: u32) -> bool {
+        for i in 0..w(pat.c) {
+            if self.ast.at(add(w(pat.b), i *% 2)) == field_name {
+                return true;
+            }
+        }
+        false
     }
 
     // `pop_matching_slot`.
@@ -1598,11 +1725,11 @@ impl Fip {
             }
             let param = self.ast.param(add(w(callee.param_start), i));
             if param.pass == TyPass::Sink {
-                if self.contains_box(param.ty) {
+                if self.owns_memory(param.ty) {
                     return true;
                 }
                 let arg_ty = self.expr_type(self.ast.expr(u32_at(in args, i)));
-                if self.contains_box(arg_ty) {
+                if self.owns_memory(arg_ty) {
                     return true;
                 }
             }
@@ -1683,7 +1810,7 @@ impl Fip {
                 expr.end,
                 "@fip function cannot call non-@fip function ",
                 name,
-                " that uses Box",
+                " that may allocate or free memory",
             );
         }
         let mut first_arg: u64 = 0;
@@ -1694,15 +1821,14 @@ impl Fip {
             let base = self.ast.expr(receiver);
             let base_ty = self.expr_type(base);
             self.check_expr(func, receiver, inout fip_state, receiver_owned, false);
-            if !receiver_owned
-                && self.place_root(receiver) == NONE32
-                && self.contains_box(base_ty)
-            {
-                self.simple(
+            if !receiver_owned && self.place_root(receiver) == NONE32 && self.owns_memory(base_ty) {
+                self.owned(
                     "E0806",
                     base.start,
                     base.end,
-                    "@fip function drops temporary Box passed as receiver by borrow",
+                    "@fip function drops temporary ",
+                    base_ty,
+                    " passed as receiver by borrow",
                 );
             }
         }
@@ -1718,12 +1844,14 @@ impl Fip {
             let arg_expr = self.ast.expr(arg);
             let arg_ty = self.expr_type(arg_expr);
             self.check_expr(func, arg, inout fip_state, arg_owned, false);
-            if !arg_owned && self.place_root(arg) == NONE32 && self.contains_box(arg_ty) {
-                self.simple(
+            if !arg_owned && self.place_root(arg) == NONE32 && self.owns_memory(arg_ty) {
+                self.owned(
                     "E0806",
                     arg_expr.start,
                     arg_expr.end,
-                    "@fip function drops temporary Box passed by borrow",
+                    "@fip function drops temporary ",
+                    arg_ty,
+                    " passed by borrow",
                 );
             }
         }
@@ -1742,6 +1870,25 @@ impl Fip {
                 } else {
                     self.pop_matching_slot(func, inner, expr.start, expr.end, inout fip_state);
                 }
+            }
+        }
+    }
+
+    // The handler of an operation is not checked with its caller, so an operation
+    // takes no value that owns memory: the handler might drop it.
+    fn check_operation_args(inout self, expr: ExprRow, name: u32) {
+        for i in 0..w(expr.c) {
+            let arg = self.ast.expr(self.ast.at(add(add(w(expr.b), i *% 2), 1)));
+            let pass = self.arg_pass(expr, i);
+            if pass == TyPass::Sink && self.owns_memory(self.expr_type(arg)) {
+                self.named(
+                    "E0801",
+                    expr.start,
+                    expr.end,
+                    "@fip function cannot call effect operation ",
+                    name,
+                    " with a value that owns memory",
+                );
             }
         }
     }
@@ -1815,35 +1962,25 @@ impl Fip {
         } else if kind == E_ASSIGN {
             path.clear();
             let root = self.place_of(expr.a, inout path);
-            if root != NONE32 {
-                let at = fip_state.binds.find(root);
-                if at != NONE64 {
-                    let bind_ty = fip_state.binds.row(at).ty;
-                    let mut place_ty = bind_ty;
-                    for i in 0..path.len() {
-                        if place_ty == NONE32 {
-                            break;
-                        }
-                        let seg = u32_at(in path, i);
-                        let is_index_step = self.ctx.names.has_prefix(seg, in "[".as_bytes());
-                        place_ty = field_step(
-                            inout self.ctx.types,
-                            in self.ctx.names,
-                            in self.ctx.world,
-                            place_ty,
-                            seg,
-                            is_index_step,
-                        );
-                    }
-                    if place_ty != NONE32 && self.contains_box(place_ty) {
-                        let lhs = self.ast.expr(expr.a);
-                        self.simple(
-                            "E0806",
-                            lhs.start,
-                            lhs.end,
-                            "@fip function cannot overwrite an owned Box without unpacking or moving it first",
-                        );
-                    }
+            let root_ty = self.written_root(func, root, in fip_state);
+            if root_ty != NONE32 {
+                let place_ty = place_type(
+                    inout self.ctx.types,
+                    in self.ctx.names,
+                    in self.ctx.world,
+                    root_ty,
+                    in path,
+                );
+                let lhs = self.ast.expr(expr.a);
+                if place_ty != NONE32 && self.owns_memory(place_ty) {
+                    self.owned(
+                        "E0806",
+                        lhs.start,
+                        lhs.end,
+                        "@fip function cannot overwrite an owned ",
+                        place_ty,
+                        " without unpacking or moving it first",
+                    );
                 }
             }
             self.check_expr(func, expr.b, inout fip_state, true, false);
@@ -1859,6 +1996,7 @@ impl Fip {
             }
         } else if kind == E_BLOCK {
             let outer = copy_binds(in fip_state.binds);
+            let depth = self.continuations.len();
             for i in 0..w(expr.b) {
                 if fip_state.diverged {
                     break;
@@ -1875,18 +2013,25 @@ impl Fip {
                         self.ast.at(inc(at))
                     };
                     self.check_expr(func, value_id, inout fip_state, true, false);
+                    let resumes = value_expr.kind == E_NAME && self.is_continuation(value_expr.a);
                     if !fip_state.diverged {
                         self.bind_pattern(stmt_pat -% 1, val_ty, inout fip_state);
+                    }
+                    let bound = self.ast.pat(stmt_pat -% 1);
+                    if resumes && bound.kind == PT_BIND {
+                        self.continuations.push(ClauseName { name: bound.a, resumes: true });
                     }
                 } else {
                     let stmt_ty = self.expr_type(value_expr);
                     self.check_expr(func, value_id, inout fip_state, true, false);
-                    if self.contains_box(stmt_ty) {
-                        self.simple(
+                    if self.owns_memory(stmt_ty) {
+                        self.owned(
                             "E0806",
                             value_expr.start,
                             value_expr.end,
-                            "@fip function drops temporary Box value in statement",
+                            "@fip function drops temporary ",
+                            stmt_ty,
+                            " value in statement",
                         );
                     }
                 }
@@ -1894,6 +2039,7 @@ impl Fip {
             if !fip_state.diverged && expr.c != 0 {
                 self.check_expr(func, expr.c -% 1, inout fip_state, owned, in_tail);
             }
+            self.continuations.truncate(depth);
             self.close_scope(inout fip_state, in outer);
         } else if kind >= E_LOOP && kind <= E_CONTINUE {
             // Loops and early exits leave the FIP ownership model.
@@ -1928,15 +2074,149 @@ impl Fip {
                     "@fip function cannot handle the 'Alloc' effect",
                 );
             }
+            let depth = self.continuations.len();
             if expr.b != 0 {
                 let state_ty = self.expr_type(self.ast.expr(expr.c));
                 self.check_expr(func, expr.c, inout fip_state, true, false);
                 self.bind_pattern(expr.b -% 1, state_ty, inout fip_state);
             }
-            self.check_expr(func, expr.d, inout fip_state, owned, in_tail);
+            self.check_handled(func, expr, inout fip_state, owned);
+            self.continuations.truncate(depth);
         }
         if self.is_never(expr_ty) {
             fip_state.diverged = true;
+        }
+    }
+
+    // The body and the clauses of the handler `expr`. No call in them is a tail
+    // call of the function: the handler still has to end.
+    fn check_handled(
+        inout self,
+        func: FnRow,
+        expr: ExprRow,
+        inout fip_state: FipState,
+        owned: bool,
+    ) {
+        let entry = copy_state(in fip_state);
+        self.check_expr(func, expr.d, inout fip_state, owned, false);
+        let clause_count = w(self.ast.at(w(expr.e)));
+        let mut at = inc(w(expr.e));
+        let mut answers = false;
+        for i in 0..clause_count {
+            let clause_body = self.ast.at(at);
+            let pat_count = w(self.ast.at(inc(at)));
+            let pats = add(at, CLAUSE_HEADER_WORDS);
+            if i == 0 {
+                if !fip_state.diverged {
+                    self.check_return_clause(
+                        func,
+                        expr,
+                        clause_body,
+                        pats,
+                        pat_count,
+                        inout fip_state,
+                    );
+                }
+            } else {
+                answers = self.check_operation_clause(func, clause_body, pats, pat_count, in entry)
+                    || answers;
+            }
+            at = add(pats, pat_count);
+        }
+        // A body that never ends normally leaves the answer to a clause that
+        // drops the continuation.
+        if fip_state.diverged && answers {
+            fip_state = entry;
+        }
+    }
+
+    // The return clause runs once, after the body, with the body's value.
+    fn check_return_clause(
+        inout self,
+        func: FnRow,
+        expr: ExprRow,
+        clause_body: u32,
+        pats: u64,
+        pat_count: u64,
+        inout fip_state: FipState,
+    ) {
+        let outer = copy_binds(in fip_state.binds);
+        let depth = self.continuations.len();
+        if pat_count > 0 {
+            let body_ty = self.expr_type(self.ast.expr(expr.d));
+            // With a state, the pattern takes the body's value and the state.
+            let answer = if expr.b != 0 {
+                let state_ty = self.expr_type(self.ast.expr(expr.c));
+                self.ctx.types.tuple2(body_ty, state_ty)
+            } else {
+                body_ty
+            };
+            self.bind_pattern(self.ast.at(pats), answer, inout fip_state);
+        }
+        self.check_expr(func, clause_body, inout fip_state, true, false);
+        self.continuations.truncate(depth);
+        self.close_scope(inout fip_state, in outer);
+    }
+
+    // An operation clause runs each time the body performs its operation, so
+    // it has no `ReuseSlot` but those it unpacks and fills itself, and what it
+    // moves counts for no other path. Whether it can end is the answer.
+    fn check_operation_clause(
+        inout self,
+        func: FnRow,
+        clause_body: u32,
+        pats: u64,
+        pat_count: u64,
+        in entry: FipState,
+    ) -> bool {
+        let mut clause_state = state_new(false);
+        clause_state.binds = copy_binds(in entry.binds);
+        clause_state.caller_used = true;
+        let outer = copy_binds(in clause_state.binds);
+        let depth = self.continuations.len();
+        for i in 0..pat_count {
+            self.bind_pattern(self.ast.at(add(pats, i)), self.ctx.types.infer, inout clause_state);
+        }
+        // The last pattern names the continuation.
+        let continuation = if pat_count > 0 {
+            self.ast.pat(self.ast.at(add(pats, pat_count -% 1)))
+        } else {
+            self.ast.pat(NONE32)
+        };
+        if continuation.kind == PT_BIND {
+            self.continuations.push(ClauseName { name: continuation.a, resumes: true });
+        }
+        self.check_expr(func, clause_body, inout clause_state, true, false);
+        self.continuations.truncate(depth);
+        if !clause_state.diverged {
+            self.report_slots(in clause_state);
+        }
+        let ends = !clause_state.diverged;
+        self.close_scope(inout clause_state, in outer);
+        ends
+    }
+
+    // Whether `name` is the continuation of a clause around the expression.
+    fn is_continuation(in self, name: u32) -> bool {
+        let mut resumes = false;
+        for bound in self.continuations.as_slice() {
+            if bound.name == name {
+                resumes = bound.resumes;
+            }
+        }
+        resumes
+    }
+
+    // E0805 for every `ReuseSlot` a path ends with.
+    fn report_slots(inout self.{count, r#out}, in fip_state: FipState) {
+        for i in 0..fip_state.slots.len() {
+            let slot = fip_state.slot(i);
+            self.simple(
+                "E0805",
+                slot.start,
+                slot.end,
+                "@fip function leaves an unconsumed Box ReuseSlot (would drop/deallocate)",
+            );
         }
     }
 
@@ -1967,8 +2247,8 @@ impl Fip {
         // A match on a borrowed place binds `in` borrows: its boxes are the
         // caller's and supply no ReuseSlot.
         let root = self.place_root(expr.a);
+        let mut borrowed = false;
         if root != NONE32 {
-            let mut borrowed = false;
             for i in 0..w(func.param_count) {
                 let param = self.ast.param(add(w(func.param_start), i));
                 if param.name == root && param.pass != TyPass::Sink {
@@ -1993,8 +2273,13 @@ impl Fip {
             let at = add(w(expr.b), i *% 2);
             let mut arm = copy_state(in fip_state);
             let arm_outer = copy_binds(in arm.binds);
-            self.bind_pattern(self.ast.at(at), scrutinee_ty, inout arm);
+            let depth = self.continuations.len();
+            // A sequence of a borrowed value stays its owner's.
+            if !borrowed || self.contains_box(scrutinee_ty) {
+                self.bind_pattern(self.ast.at(at), scrutinee_ty, inout arm);
+            }
             self.check_expr(func, self.ast.at(inc(at)), inout arm, owned, in_tail);
+            self.continuations.truncate(depth);
             self.close_scope(inout arm, in arm_outer);
             self.merge_step(func, inout acc, inout have, sink arm, inout flags);
         }
@@ -2051,6 +2336,10 @@ impl Fip {
                 self.check_args(func, expr, inout fip_state, true);
                 return true;
             }
+            if self.is_continuation(name) {
+                self.check_args(func, expr, inout fip_state, true);
+                return true;
+            }
             if self.is_fn_type(self.expr_type(callee)) {
                 self.check_args(func, expr, inout fip_state, false);
                 self.simple(
@@ -2084,6 +2373,9 @@ impl Fip {
                     name,
                     " producing Box",
                 );
+            }
+            if self.has_path_sep(name) {
+                self.check_operation_args(expr, name);
             }
             self.check_args(func, expr, inout fip_state, false);
             return true;
@@ -2138,7 +2430,7 @@ impl Fip {
         let mut fip_state = state_new(false);
         for i in 0..w(func.param_count) {
             let param = self.ast.param(add(w(func.param_start), i));
-            if param.pass == TyPass::Sink && self.contains_box(param.ty) {
+            if param.pass == TyPass::Sink && self.owns_memory(param.ty) {
                 fip_state.binds.insert(
                     in self.ctx.names,
                     BindRow { name: param.name, ty: param.ty, start: param.start, end: param.end },
@@ -2147,15 +2439,7 @@ impl Fip {
         }
         self.check_expr(func, func.body, inout fip_state, true, true);
         if !fip_state.diverged {
-            for i in 0..fip_state.slots.len() {
-                let slot = fip_state.slot(i);
-                self.simple(
-                    "E0805",
-                    slot.start,
-                    slot.end,
-                    "@fip function leaves an unconsumed Box ReuseSlot (would drop/deallocate)",
-                );
-            }
+            self.report_slots(in fip_state);
             bound_names.clear();
             for i in 0..fip_state.binds.len() {
                 bound_names.push(fip_state.binds.row(i).name);
@@ -2179,4 +2463,24 @@ impl Fip {
             }
         }
     }
+}
+
+// The type of the place `path` leads to from a value of `root_ty`, or NONE32.
+fn place_type(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    root_ty: u32,
+    in path: ChunkSeq[u32],
+) -> u32 {
+    let mut place_ty = root_ty;
+    for i in 0..path.len() {
+        if place_ty == NONE32 {
+            break;
+        }
+        let seg = u32_at(in path, i);
+        let is_index_step = names.has_prefix(seg, in "[".as_bytes());
+        place_ty = field_step(inout types, in names, in world, place_ty, seg, is_index_step);
+    }
+    place_ty
 }

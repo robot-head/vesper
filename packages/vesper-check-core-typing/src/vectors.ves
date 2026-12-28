@@ -7,6 +7,7 @@
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, return_vector, take_vector, u32_at, u8_at, w};
 use @vesper/check-data::world::{
+    DOT_GROUP_LANES,
     SCALABLE_SLOT_BITS,
     VECTOR_TYPE_ARGS,
     profile_bits,
@@ -87,6 +88,9 @@ const OP_FROM_BITS: u8 = 6;
 const OP_WIDEN: u8 = 7;
 const OP_NARROW: u8 = 8;
 const OP_ADD: u8 = 9;
+const OP_WIDEN_U16: u8 = 10;
+const OP_SUM_QUADS: u8 = 11;
+const OP_DOT: u8 = 12;
 
 // The reserved namespaces.
 const VEC_SPACE: Str = "Vec::";
@@ -198,7 +202,7 @@ fn vec_op(in text: ChunkSeq[u8], at: u64) -> Intr {
         intr(F_SPLAT, OP_OTHER)
     } else if rest_is(in text, at, "from") {
         intr(F_FROM, OP_OTHER)
-    } else if rest_is(in text, at, "add") {
+    } else if rest_is(in text, at, "add") || rest_is(in text, at, "wrapping_add") {
         intr(F_BINARY, OP_ADD)
     } else if rest_is(in text, at, "sub")
         || rest_is(in text, at, "min")
@@ -231,6 +235,12 @@ fn vec_op(in text: ChunkSeq[u8], at: u64) -> Intr {
         intr(F_CONVERT, OP_FROM_BITS)
     } else if rest_is(in text, at, "widen_f64") {
         intr(F_CONVERT, OP_WIDEN)
+    } else if rest_is(in text, at, "widen_u16") {
+        intr(F_CONVERT, OP_WIDEN_U16)
+    } else if rest_is(in text, at, "sum_quads") {
+        intr(F_CONVERT, OP_SUM_QUADS)
+    } else if rest_is(in text, at, "dot") {
+        intr(F_CONVERT, OP_DOT)
     } else if rest_is(in text, at, "nearest_f32") {
         intr(F_CONVERT, OP_NARROW)
     } else if rest_is(in text, at, "load") {
@@ -265,7 +275,7 @@ fn vec_op(in text: ChunkSeq[u8], at: u64) -> Intr {
         intr(F_EXTRACT, OP_OTHER)
     } else if rest_is(in text, at, "replace") {
         intr(F_REPLACE, OP_OTHER)
-    } else if rest_is(in text, at, "shuffle") {
+    } else if rest_is(in text, at, "shuffle") || rest_is(in text, at, "swizzle") {
         intr(F_SHUFFLE, OP_OTHER)
     } else if rest_is(in text, at, "load_masked") {
         intr(F_LOAD_MASKED, OP_OTHER)
@@ -332,7 +342,13 @@ fn intrinsic_text(in text: ChunkSeq[u8]) -> Intr {
         if rest_is(in text, at, "lanes") {
             return intr(F_MASK_COUNT, OP_OTHER);
         }
-        if rest_is(in text, at, "simd_eq") || rest_is(in text, at, "simd_lt") {
+        if rest_is(in text, at, "simd_eq")
+            || rest_is(in text, at, "simd_lt")
+            || rest_is(in text, at, "simd_ne")
+            || rest_is(in text, at, "simd_le")
+            || rest_is(in text, at, "simd_gt")
+            || rest_is(in text, at, "simd_ge")
+        {
             return intr(F_COMPARE, OP_OTHER);
         }
         if rest_is(in text, at, "bit_xor")
@@ -340,9 +356,6 @@ fn intrinsic_text(in text: ChunkSeq[u8]) -> Intr {
             || rest_is(in text, at, "bit_or")
         {
             return intr(F_BINARY, OP_BITWISE);
-        }
-        if rest_is(in text, at, "wrapping_add") {
-            return intr(F_BINARY, OP_ADD);
         }
         if rest_is(in text, at, "load") || rest_is(in text, at, "store") {
             return intr(F_UNKNOWN, OP_OTHER);
@@ -437,6 +450,10 @@ fn conv_accepts(in ck: Ck, op: u8, elem: u32) -> bool {
         is_float_elem(in ck, elem)
     } else if op == OP_FROM_BITS {
         elem == known.u32_ || elem == known.u64_
+    } else if op == OP_WIDEN_U16 || op == OP_DOT {
+        elem == known.u8_
+    } else if op == OP_SUM_QUADS {
+        elem == known.u16_
     } else if op == OP_WIDEN {
         elem == known.f32_
     } else {
@@ -455,6 +472,10 @@ fn conv_target(in ck: Ck, op: u8, elem: u32) -> u32 {
         } else {
             elem
         }
+    } else if op == OP_WIDEN_U16 {
+        known.u16_
+    } else if op == OP_SUM_QUADS || op == OP_DOT {
+        known.u32_
     } else if (op == OP_FROM_BITS && elem == known.u32_) || op == OP_NARROW {
         known.f32_
     } else {
@@ -464,7 +485,6 @@ fn conv_target(in ck: Ck, op: u8, elem: u32) -> u32 {
 
 // Why `Intrinsic::lane_error` refuses an element, by message.
 const LANE_OK: u8 = 0;
-const LANE_MUL_U8: u8 = 1;
 const LANE_DIV: u8 = 2;
 const LANE_FLOAT_ONLY: u8 = 3;
 const LANE_TO_BITS: u8 = 4;
@@ -474,6 +494,8 @@ const LANE_NARROW: u8 = 7;
 const LANE_SATURATING: u8 = 8;
 const LANE_BITWISE: u8 = 9;
 const LANE_STRING_LOAD: u8 = 10;
+const LANE_BYTES: u8 = 11;
+const LANE_QUADS: u8 = 12;
 
 // `Intrinsic::lane_error`: why the intrinsic is undefined for `elem`, or
 // LANE_OK.
@@ -481,13 +503,10 @@ fn lane_error(in ck: Ck, it: Intr, elem: u32) -> u8 {
     let known = ck.ctx.world.k;
     let float = is_float_elem(in ck, elem);
     let f = it.family;
-    if f == F_BINARY && it.op == OP_MUL && elem == known.u8_ {
-        return LANE_MUL_U8;
-    }
     if f == F_BINARY && it.op == OP_DIV && !float {
         return LANE_DIV;
     }
-    if (f == F_UNARY || f == F_MUL_ADD) && !float {
+    if f == F_UNARY && !float {
         return LANE_FLOAT_ONLY;
     }
     if f == F_CONVERT && !conv_accepts(in ck, it.op, elem) {
@@ -495,13 +514,17 @@ fn lane_error(in ck: Ck, it: Intr, elem: u32) -> u8 {
             LANE_TO_BITS
         } else if it.op == OP_FROM_BITS {
             LANE_FROM_BITS
+        } else if it.op == OP_DOT || it.op == OP_WIDEN_U16 {
+            LANE_BYTES
+        } else if it.op == OP_SUM_QUADS {
+            LANE_QUADS
         } else if it.op == OP_WIDEN {
             LANE_WIDEN
         } else {
             LANE_NARROW
         };
     }
-    if f == F_BINARY && it.op == OP_SATURATING && elem != known.u8_ {
+    if f == F_BINARY && it.op == OP_SATURATING && float {
         return LANE_SATURATING;
     }
     let bitwise = (f == F_BINARY && it.op == OP_BITWISE)
@@ -519,17 +542,19 @@ fn lane_error(in ck: Ck, it: Intr, elem: u32) -> u8 {
 
 // The E1402 row of a `lane_error` reason, with Rust's message.
 fn lane_row(inout ck: Ck, reason: u8, ex: Ex) {
-    if reason == LANE_MUL_U8 {
-        error(inout ck, "E1402 Vec::mul is not defined for u8 lanes", ex.start, ex.end);
-    } else if reason == LANE_DIV {
+    if reason == LANE_DIV {
         error(inout ck, "E1402 Vec::div is defined for f32 and f64 lanes only", ex.start, ex.end);
     } else if reason == LANE_FLOAT_ONLY {
         error(
             inout ck,
-            "E1402 Vec::sqrt, Vec::abs, Vec::neg and Vec::mul_add are defined for f32 and f64 lanes only",
+            "E1402 Vec::sqrt, Vec::abs and Vec::neg are defined for f32 and f64 lanes only",
             ex.start,
             ex.end,
         );
+    } else if reason == LANE_BYTES {
+        error(inout ck, "E1402 Vec::widen_u16 and Vec::dot take u8 lanes", ex.start, ex.end);
+    } else if reason == LANE_QUADS {
+        error(inout ck, "E1402 Vec::sum_quads takes u16 lanes", ex.start, ex.end);
     } else if reason == LANE_TO_BITS {
         error(inout ck, "E1402 Vec::to_bits takes f32 or f64 lanes", ex.start, ex.end);
     } else if reason == LANE_FROM_BITS {
@@ -541,7 +566,7 @@ fn lane_row(inout ck: Ck, reason: u8, ex: Ex) {
     } else if reason == LANE_SATURATING {
         error(
             inout ck,
-            "E1402 saturating lane arithmetic is defined for u8 lanes only",
+            "E1402 saturating lane arithmetic requires integer lanes",
             ex.start,
             ex.end,
         );
@@ -746,29 +771,41 @@ fn register_goal(inout ck: Ck, profiled: bool, goal: u32, arg: u32) -> u32 {
     goal
 }
 
-// The method call `ex` of a profile vector or mask `receiver_ty`, typed as
+// The method call `ex` of a vector or mask `receiver_ty`, typed as
 // the path call of the operation with the receiver first (`v.simd_eq(w)` is
 // `VVec::simd_eq(v, w)`), or NONE32 when the type has no such operation.
 pub fn profile_method(inout ck: Ck, ex: Ex, callee: Ex, receiver_ty: u32, expected: u32) -> u32 {
     let node = ck.ctx.types.node(receiver_ty);
     let known = ck.ctx.world.k;
+    let profile = profile_vector(in ck.ctx.names, node.name);
     if node.kind != TyKind::Named
-        || (node.name != known.vec
-            && node.name != known.mask
-            && !profile_vector(in ck.ctx.names, node.name))
+        || !(profile || node.name == known.vec || node.name == known.mask)
     {
         return NONE32;
     }
-    let mut path = ChunkSeq::new[u8]();
-    if node.name == known.vec || ck.ctx.names.spells(node.name, in VVEC_TYPE.as_bytes()) {
-        path.extend(in VVEC_SPACE.as_bytes());
-    } else {
-        path.extend(in VMASK_SPACE.as_bytes());
-    }
-    ck.ctx.names.write(callee.y, inout path);
-    if !is_vector_operation(in path) {
+    let mask = node.name == known.mask || ck.ctx.names.spells(node.name, in "VMask".as_bytes());
+    let mut method = ChunkSeq::new[u8]();
+    ck.ctx.names.write(callee.y, inout method);
+    let operation = @vesper/check-data::vector_methods::receiver_path(in method.as_slice(), mask);
+    if operation.as_bytes().is_empty() {
         return NONE32;
     }
+    // A fixed register, such as one a tile load answers, takes the profile
+    // operation when an operand is a profile register.
+    let mut register = profile;
+    for i in 0..w(ex.n) {
+        if register {
+            break;
+        }
+        let written = actual_arg(in ck, ex, i);
+        let ty = peek_type(inout ck, written.expr);
+        register = profile_vector(in ck.ctx.names, ck.ctx.types.name(ty));
+    }
+    let mut path = ChunkSeq::new[u8]();
+    if register {
+        path.extend(in @vesper/check-data::vector_methods::REGISTER_PREFIX.as_bytes());
+    }
+    path.extend(in operation.as_bytes());
     let name = ck.ctx.names.intern(path.as_slice());
     let first = wrapping_u32(ck.args.len());
     ck.args.push(Arg { pass: P_IN, explicit: false, expr: callee.x });
@@ -805,7 +842,7 @@ fn shape_row(inout ck: Ck, ex: Ex, name: u32, spelled: bool) {
     if spelled {
         fail(
             inout ck,
-            "E1401 [$t, $t] is not a 128-, 256- or 512-bit shape of u8, u32, u64, i64, f32 or f64 lanes",
+            "E1401 [$t, $t] is not a 128-, 256- or 512-bit shape of u8, i8, u16, i16, u32, i32, u64, i64, f32 or f64 lanes",
             w(u32_at(in ck.targs, w(ex.b))),
             w(u32_at(in ck.targs, add(w(ex.b), 1))),
             0,
@@ -1162,6 +1199,14 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         operands.push(vec);
     } else if family == F_CONVERT {
         operands.push(vec);
+        if it.op == OP_DOT {
+            operands.push(vec);
+        }
+        let lanes = if it.op == OP_SUM_QUADS || it.op == OP_DOT {
+            shape.lanes / DOT_GROUP_LANES
+        } else {
+            shape.lanes
+        };
         let target = conv_target(in ck, it.op, shape.elem);
         // A reinterpretation keeps a profile's vector, whatever its lanes.
         let reinterpreted = shape.profile != NONE32
@@ -1169,11 +1214,11 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         let converted = if reinterpreted {
             Shape { profile: shape.profile, elem: target, lanes: shape.lanes }
         } else {
-            shape_new(in ck, target, shape.lanes)
+            shape_new(in ck, target, lanes)
         };
         if converted.lanes == 0 {
             let target_bits = w(ck.ctx.world.k.elem_bits(conv_target(in ck, it.op, shape.elem)))
-                *% shape.lanes;
+                *% lanes;
             fail(
                 inout ck,
                 "E1401 '$n' of $t would be a $d-bit vector; convert 128-, 256- or 512-bit halves",

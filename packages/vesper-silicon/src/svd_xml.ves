@@ -20,9 +20,26 @@ const STR_OFF_MASK: u64 = 9223372036854775807;
 
 // Sentinel index for "none".
 
-// ItemRef kinds inside `<registers>` / `<cluster>`.
+// ItemRef kinds. `<registers>` and `<cluster>` list the first two; the others
+// are named only by `derivedFrom` resolution.
 const ITEM_REG: u64 = 0;
 const ITEM_CLUSTER: u64 = 1;
+const ITEM_PERIPH: u64 = 2;
+const ITEM_FIELD: u64 = 3;
+// No element: the parent of a peripheral.
+const ITEM_NONE: u64 = 4;
+
+// How far `derivedFrom` resolution has got with one element.
+const MARK_TODO: u8 = 0;
+const MARK_BUSY: u8 = 1;
+const MARK_DONE: u8 = 2;
+// The longest chain of `derivedFrom`, and the deepest nesting of clusters.
+const MAX_DERIVE_DEPTH: u64 = 64;
+// The length of the `%s` an array's name holds its index at.
+const PLACEHOLDER_LEN: u64 = 2;
+const TAG_ALTERNATE_REGISTER: Str = "alternateRegister";
+// `find_child` looks for the written name, then for an element's name.
+const NAME_PASSES: u64 = 2;
 
 // `Access` codes (matching svd.ves), plus ACCESS_UNSET.
 const ACCESS_READ_ONLY: u64 = 0;
@@ -87,6 +104,7 @@ const CH_UPPER_A: u64 = 65;
 const CH_UPPER_B: u64 = 66;
 const CH_UPPER_F: u64 = 70;
 const CH_UPPER_X: u64 = 88;
+const CH_UPPER_Z: u64 = 90;
 const CH_LBRACKET: u64 = 91;
 const CH_RBRACKET: u64 = 93;
 const CH_LOWER_A: u64 = 97;
@@ -94,6 +112,11 @@ const CH_LOWER_B: u64 = 98;
 const CH_LOWER_F: u64 = 102;
 const CH_LOWER_S: u64 = 115;
 const CH_LOWER_X: u64 = 120;
+const CH_LOWER_Z: u64 = 122;
+// The most digits of one end of a numeric `dimIndex` range.
+const MAX_INDEX_DIGITS: u64 = 9;
+// The bytes of a letter range such as `A-D`.
+const LETTER_RANGE_LEN: u64 = 3;
 
 const UTF8_BOM_0: u64 = 239;
 const UTF8_BOM_1: u64 = 187;
@@ -163,6 +186,7 @@ copy struct RegRec {
     dim_inc: u64,
     dim_idx: StrRef,
     derived: StrRef,
+    alternate: StrRef,
 }
 
 copy struct ClusterRec {
@@ -1069,6 +1093,7 @@ fn parse_register(
         dim_inc: 0,
         dim_idx: empty_str(),
         derived: tag.derived,
+        alternate: empty_str(),
     };
     if !tag.self_closing {
         loop {
@@ -1123,6 +1148,13 @@ fn parse_register(
                     r.ra_str = s;
                     r.has_ra = true;
                 }
+            } else if str_eq_lit(
+                in xml,
+                in p.bytes,
+                child.name,
+                in TAG_ALTERNATE_REGISTER.as_bytes(),
+            ) {
+                r.alternate = read_text_elem(in xml, inout p, child);
             } else if str_eq_lit(in xml, in p.bytes, child.name, in "fields".as_bytes()) {
                 parse_fields(in xml, inout p, child, inout r);
             } else if str_eq_lit(in xml, in p.bytes, child.name, in "dim".as_bytes()) {
@@ -1475,78 +1507,131 @@ fn push_u64_dec(inout bytes: ChunkSeq[u8], n: u64) -> StrRef {
     StrRef { off: start | STR_SYNTH_BIT, len: bytes.len() -% start }
 }
 
+// What a `lo-hi` `dimIndex` names: decimal numbers, or single letters.
+copy struct IndexRange {
+    first: u64,
+    count: u64,
+    letters: bool,
+}
+
+// The number written in digits `from..to` of `s`.
+fn index_number(
+    in xml: Slice[u8],
+    in bytes: Slice[u8],
+    s: StrRef,
+    from: u64,
+    to: u64,
+) -> Option[u64] {
+    if from >= to || to -% from > MAX_INDEX_DIGITS {
+        return Option::None;
+    }
+    let mut n: u64 = 0;
+    let mut k = from;
+    while k < to {
+        let c = str_byte(in xml, in bytes, s, k);
+        if c < CH_0 || c > CH_9 {
+            return Option::None;
+        }
+        n = n *% RADIX_10 +% (c -% CH_0);
+        k = k +% 1;
+    }
+    Option::Some(n)
+}
+
+// The names from `first` to `last`; none if they run backwards.
+fn index_range(first: u64, last: u64, letters: bool) -> IndexRange {
+    let count = if last >= first { last -% first +% 1 } else { 0 };
+    IndexRange { first, count, letters }
+}
+
+// The range `dim_idx` spells; none if it is a list.
+fn dim_index_range(in xml: Slice[u8], in bytes: Slice[u8], dim_idx: StrRef) -> Option[IndexRange] {
+    let mut dash: u64 = 0;
+    while dash < dim_idx.len && str_byte(in xml, in bytes, dim_idx, dash) != CH_DASH {
+        dash = dash +% 1;
+    }
+    if dash >= dim_idx.len {
+        return Option::None;
+    }
+    let low = index_number(in xml, in bytes, dim_idx, 0, dash);
+    let high = index_number(in xml, in bytes, dim_idx, dash +% 1, dim_idx.len);
+    if let Option::Some(first) = low {
+        if let Option::Some(last) = high {
+            return Option::Some(index_range(first, last, false));
+        }
+    }
+    if dash != 1 || dim_idx.len != LETTER_RANGE_LEN {
+        return Option::None;
+    }
+    let first = str_byte(in xml, in bytes, dim_idx, 0);
+    let last = str_byte(in xml, in bytes, dim_idx, LETTER_RANGE_LEN -% 1);
+    let upper = first >= CH_UPPER_A
+        && first <= CH_UPPER_Z
+        && last >= CH_UPPER_A
+        && last <= CH_UPPER_Z;
+    let lower = first >= CH_LOWER_A
+        && first <= CH_LOWER_Z
+        && last >= CH_LOWER_A
+        && last <= CH_LOWER_Z;
+    if upper || lower {
+        Option::Some(index_range(first, last, true))
+    } else {
+        Option::None
+    }
+}
+
+// Fails the parse unless a `dimIndex` names exactly the `dim` elements.
+fn check_dim_index(
+    in xml: Slice[u8],
+    inout p.{bytes, err, err_w1, err_w2}: Parser,
+    dim_idx: StrRef,
+    dim: u64,
+) {
+    if dim_idx.len == 0 {
+        return;
+    }
+    let named = match dim_index_range(in xml, in p.bytes.as_slice(), dim_idx) {
+        Option::Some(range) => range.count,
+        Option::None => {
+            let mut items: u64 = 1;
+            for j in 0..dim_idx.len {
+                if str_byte(in xml, in p.bytes.as_slice(), dim_idx, j) == CH_COMMA {
+                    items = items +% 1;
+                }
+            }
+            items
+        },
+    };
+    if named != dim {
+        fail_parse(inout p, in "<dimIndex> does not name <dim> elements".as_bytes());
+    }
+}
+
+// The name of element `i`: its number, or what `dim_idx` calls it.
 fn dim_index_at(in xml: Slice[u8], inout bytes: ChunkSeq[u8], dim_idx: StrRef, i: u64) -> StrRef {
     if dim_idx.len == 0 {
         return push_u64_dec(inout bytes, i);
     }
-    // Check for comma-separated list first, then range `A-B` / `0-3`.
-    let mut cur: u64 = 0;
-    let mut tok_start: u64 = 0;
-    let mut j: u64 = 0;
-    let mut has_comma = false;
-    loop {
-        if j >= dim_idx.len {
-            break;
-        }
-        if str_byte(in xml, in bytes.as_slice(), dim_idx, j) == CH_COMMA {
-            has_comma = true;
-            if cur == i {
-                let out_start = bytes.len();
-                let mut k = tok_start;
-                loop {
-                    if k >= j {
-                        break;
-                    }
-                    let ch = str_byte(in xml, in bytes.as_slice(), dim_idx, k);
-                    if !is_ws(ch) {
-                        push_byte(inout bytes, ch);
-                    }
-                    k = k +% 1;
-                }
-                return StrRef { off: out_start | STR_SYNTH_BIT, len: bytes.len() -% out_start };
-            }
-            cur = cur +% 1;
-            tok_start = j +% 1;
-        }
-        j = j +% 1;
-    }
-    if has_comma && cur == i {
-        let out_start = bytes.len();
-        let mut k = tok_start;
-        loop {
-            if k >= dim_idx.len {
-                break;
-            }
-            let ch = str_byte(in xml, in bytes.as_slice(), dim_idx, k);
-            if !is_ws(ch) {
-                push_byte(inout bytes, ch);
-            }
-            k = k +% 1;
-        }
-        return StrRef { off: out_start | STR_SYNTH_BIT, len: bytes.len() -% out_start };
-    }
-    // Range `lo-hi`.
-    let mut dash: Option[u64] = Option::None;
-    let mut dpos: u64 = 0;
-    loop {
-        if dpos >= dim_idx.len {
-            break;
-        }
-        if str_byte(in xml, in bytes.as_slice(), dim_idx, dpos) == CH_DASH {
-            dash = Option::Some(dpos);
-            break;
-        }
-        dpos = dpos +% 1;
-    }
-    if dash == Option::Some(1) && dim_idx.len == 3 {
-        let lo = str_byte(in xml, in bytes.as_slice(), dim_idx, 0);
-        if (lo >= CH_UPPER_A && lo <= 90) || (lo >= CH_LOWER_A && lo <= 122) {
+    if let Option::Some(range) = dim_index_range(in xml, in bytes.as_slice(), dim_idx) {
+        if range.letters {
             let out_start = bytes.len();
-            push_byte(inout bytes, lo +% i);
+            push_byte(inout bytes, range.first +% i);
             return StrRef { off: out_start | STR_SYNTH_BIT, len: 1 };
         }
+        return push_u64_dec(inout bytes, range.first +% i);
     }
-    push_u64_dec(inout bytes, i)
+    // Item `i` of the comma-separated list, without its spaces.
+    let out_start = bytes.len();
+    let mut item: u64 = 0;
+    for j in 0..dim_idx.len {
+        let ch = str_byte(in xml, in bytes.as_slice(), dim_idx, j);
+        if ch == CH_COMMA {
+            item = item +% 1;
+        } else if item == i && !is_ws(ch) {
+            push_byte(inout bytes, ch);
+        }
+    }
+    StrRef { off: out_start | STR_SYNTH_BIT, len: bytes.len() -% out_start }
 }
 
 fn expand_dim_name(
@@ -1596,41 +1681,647 @@ fn join_underscore(in xml: Slice[u8], inout bytes: ChunkSeq[u8], a: StrRef, b: S
     StrRef { off: start | STR_SYNTH_BIT, len: bytes.len() -% start }
 }
 
-fn find_periph(in xml: Slice[u8], in p: Parser, name: StrRef, limit: u64) -> Option[u64] {
-    let mut i: u64 = 0;
-    loop {
-        if i >= limit {
-            return Option::None;
+// The state of `derivedFrom` resolution: one mark and one declared parent for
+// every element, peripherals first, then clusters, registers and fields.
+struct Derivation {
+    marks: ChunkSeq[u8],
+    parents: ChunkSeq[ItemRef],
+}
+
+fn no_item() -> ItemRef {
+    ItemRef { kind: ITEM_NONE, idx: 0 }
+}
+
+fn slot_of(in p: Parser, node: ItemRef) -> u64 {
+    if node.kind == ITEM_PERIPH {
+        return node.idx;
+    }
+    if node.kind == ITEM_CLUSTER {
+        return p.periphs.len() +% node.idx;
+    }
+    if node.kind == ITEM_REG {
+        return p.periphs.len() +% p.clusters.len() +% node.idx;
+    }
+    p.periphs.len() +% p.clusters.len() +% p.regs.len() +% node.idx
+}
+
+fn name_of(in p: Parser, node: ItemRef) -> StrRef {
+    if node.kind == ITEM_PERIPH {
+        if let Option::Some(v) = p.periphs.try_get(node.idx) {
+            return v.name;
         }
-        match p.periphs.try_get(i) {
-            Option::Some(pr) => {
-                if str_eq(in xml, in p.bytes, pr.name, name) {
-                    return Option::Some(i);
-                }
-            },
-            Option::None => {},
+    } else if node.kind == ITEM_CLUSTER {
+        if let Option::Some(v) = p.clusters.try_get(node.idx) {
+            return v.name;
         }
-        i = i +% 1;
+    } else if node.kind == ITEM_REG {
+        if let Option::Some(v) = p.regs.try_get(node.idx) {
+            return v.name;
+        }
+    } else if let Option::Some(v) = p.fields.try_get(node.idx) {
+        return v.name;
+    }
+    empty_str()
+}
+
+fn derived_of(in p: Parser, node: ItemRef) -> StrRef {
+    if node.kind == ITEM_PERIPH {
+        if let Option::Some(v) = p.periphs.try_get(node.idx) {
+            return v.derived;
+        }
+    } else if node.kind == ITEM_CLUSTER {
+        if let Option::Some(v) = p.clusters.try_get(node.idx) {
+            return v.derived;
+        }
+    } else if node.kind == ITEM_REG {
+        if let Option::Some(v) = p.regs.try_get(node.idx) {
+            return v.derived;
+        }
+    } else if let Option::Some(v) = p.fields.try_get(node.idx) {
+        return v.derived;
+    }
+    empty_str()
+}
+
+fn child_count(in p: Parser, node: ItemRef) -> u64 {
+    if node.kind == ITEM_PERIPH {
+        if let Option::Some(v) = p.periphs.try_get(node.idx) {
+            return v.items_len;
+        }
+    } else if node.kind == ITEM_CLUSTER {
+        if let Option::Some(v) = p.clusters.try_get(node.idx) {
+            return v.items_len;
+        }
+    } else if node.kind == ITEM_REG {
+        if let Option::Some(v) = p.regs.try_get(node.idx) {
+            return v.fields_len;
+        }
+    }
+    0
+}
+
+fn child_at(in p: Parser, node: ItemRef, i: u64) -> ItemRef {
+    if node.kind == ITEM_REG {
+        if let Option::Some(v) = p.regs.try_get(node.idx) {
+            return ItemRef { kind: ITEM_FIELD, idx: v.fields_start +% i };
+        }
+        return no_item();
+    }
+    let mut start: u64 = 0;
+    if node.kind == ITEM_PERIPH {
+        if let Option::Some(v) = p.periphs.try_get(node.idx) {
+            start = v.items_start;
+        }
+    } else if let Option::Some(v) = p.clusters.try_get(node.idx) {
+        start = v.items_start;
+    }
+    p.items.try_get(start +% i).unwrap_or(no_item())
+}
+
+// Records `parent` as the declared parent of `node` and of all below it.
+fn declare(in p: Parser, inout d: Derivation, node: ItemRef, parent: ItemRef) {
+    let slot = slot_of(in p, node);
+    let _ = d.parents.try_set(slot, parent);
+    for i in 0..child_count(in p, node) {
+        declare(in p, inout d, child_at(in p, node, i), node);
     }
 }
 
-fn seen_contains(in seen: Slice[u64], v: u64) -> bool {
-    let n = seen.len();
-    let mut i: u64 = 0;
-    loop {
-        if i >= n {
-            return false;
+// The `dim` and `dimIndex` of an array element; `dim` is 0 for any other.
+copy struct ArrayShape {
+    dim: u64,
+    dim_idx: StrRef,
+}
+
+fn shape_of(in p: Parser, node: ItemRef) -> ArrayShape {
+    if node.kind == ITEM_PERIPH {
+        if let Option::Some(v) = p.periphs.try_get(node.idx) {
+            return ArrayShape { dim: v.dim, dim_idx: v.dim_idx };
         }
-        match seen.try_get(i) {
-            Option::Some(x) => {
-                if x == v {
-                    return true;
-                }
-            },
-            Option::None => {},
+    } else if node.kind == ITEM_CLUSTER {
+        if let Option::Some(v) = p.clusters.try_get(node.idx) {
+            return ArrayShape { dim: v.dim, dim_idx: v.dim_idx };
+        }
+    } else if node.kind == ITEM_REG {
+        if let Option::Some(v) = p.regs.try_get(node.idx) {
+            return ArrayShape { dim: v.dim, dim_idx: v.dim_idx };
+        }
+    } else if let Option::Some(v) = p.fields.try_get(node.idx) {
+        return ArrayShape { dim: v.dim, dim_idx: v.dim_idx };
+    }
+    ArrayShape { dim: 0, dim_idx: empty_str() }
+}
+
+fn part_of(s: StrRef, start: u64, len: u64) -> StrRef {
+    StrRef { off: s.off +% start, len }
+}
+
+// The index of the element of the array called `tmpl` whose name is `name`.
+fn names_element(
+    in xml: Slice[u8],
+    inout bytes: ChunkSeq[u8],
+    tmpl: StrRef,
+    shape: ArrayShape,
+    name: StrRef,
+) -> Option[u64] {
+    let mut at: u64 = 0;
+    while at +% 1 < tmpl.len
+        && !(str_byte(in xml, in bytes.as_slice(), tmpl, at) == CH_PCT
+            && str_byte(in xml, in bytes.as_slice(), tmpl, at +% 1) == CH_LOWER_S)
+    {
+        at = at +% 1;
+    }
+    if shape.dim == 0 || at +% 1 >= tmpl.len {
+        return Option::None;
+    }
+    let after = tmpl.len -% at -% PLACEHOLDER_LEN;
+    if name.len < at +% after {
+        return Option::None;
+    }
+    let index = part_of(name, at, name.len -% at -% after);
+    if !str_eq(in xml, in bytes, part_of(tmpl, 0, at), part_of(name, 0, at))
+        || !str_eq(
+            in xml,
+            in bytes,
+            part_of(tmpl, at +% PLACEHOLDER_LEN, after),
+            part_of(name, name.len -% after, after),
+        )
+    {
+        return Option::None;
+    }
+    let range = dim_index_range(in xml, in bytes.as_slice(), shape.dim_idx);
+    // The one element whose index could read as `index`, or for a list each in
+    // turn.
+    let mut first: u64 = 0;
+    let mut past = shape.dim;
+    if let Option::Some(r) = range {
+        if r.letters {
+            let ch = str_byte(in xml, in bytes.as_slice(), index, 0);
+            if index.len == 1 && ch >= r.first && ch -% r.first < shape.dim {
+                return Option::Some(ch -% r.first);
+            }
+            return Option::None;
+        }
+    }
+    if shape.dim_idx.len == 0 || range != Option::None {
+        let base = match range {
+            Option::Some(r) => r.first,
+            Option::None => 0,
+        };
+        let Option::Some(n) = index_number(in xml, in bytes.as_slice(), index, 0, index.len) else {
+            return Option::None;
+        };
+        if n < base || n -% base >= shape.dim {
+            return Option::None;
+        }
+        first = n -% base;
+        past = first +% 1;
+    } else if past > shape.dim_idx.len {
+        past = shape.dim_idx.len;
+    }
+    let mark = bytes.len();
+    let mut found: Option[u64] = Option::None;
+    let mut i = first;
+    while i < past && found == Option::None {
+        let element = dim_index_at(in xml, inout bytes, shape.dim_idx, i);
+        if str_eq(in xml, in bytes, element, index) {
+            found = Option::Some(i);
+        }
+        bytes.truncate(mark);
+        i = i +% 1;
+    }
+    found
+}
+
+// How far the element `path` ends in is above the first of the array `base`: 0
+// when the path names `base` as written.
+fn element_shift(in xml: Slice[u8], inout p: Parser, base: ItemRef, path: StrRef) -> u64 {
+    let mut start: u64 = 0;
+    for i in 0..path.len {
+        if str_byte(in xml, in p.bytes.as_slice(), path, i) == CH_DOT {
+            start = i +% 1;
+        }
+    }
+    let last = part_of(path, start, path.len -% start);
+    let written = name_of(in p, base);
+    if str_eq(in xml, in p.bytes, written, last) {
+        return 0;
+    }
+    let shape = shape_of(in p, base);
+    match names_element(in xml, inout p.bytes, written, shape, last) {
+        Option::Some(element) => element *% increment_of(in p, base),
+        Option::None => 0,
+    }
+}
+
+fn increment_of(in p: Parser, node: ItemRef) -> u64 {
+    if node.kind == ITEM_PERIPH {
+        if let Option::Some(v) = p.periphs.try_get(node.idx) {
+            return v.dim_inc;
+        }
+    } else if node.kind == ITEM_CLUSTER {
+        if let Option::Some(v) = p.clusters.try_get(node.idx) {
+            return v.dim_inc;
+        }
+    } else if node.kind == ITEM_REG {
+        if let Option::Some(v) = p.regs.try_get(node.idx) {
+            return v.dim_inc;
+        }
+    } else if let Option::Some(v) = p.fields.try_get(node.idx) {
+        return v.dim_inc;
+    }
+    0
+}
+
+// The child of `parent` named `name`, other than `skip`: of kind `kind`, or
+// of any kind when that is `ITEM_NONE`. The children of no element are the
+// peripherals. An element is found by the name it is written with, else an
+// array by the name of one of its elements.
+fn find_child(
+    in xml: Slice[u8],
+    inout p: Parser,
+    parent: ItemRef,
+    name: StrRef,
+    kind: u64,
+    skip: ItemRef,
+) -> Option[ItemRef] {
+    let top = parent.kind == ITEM_NONE;
+    let count = if top {
+        p.periphs.len()
+    } else {
+        child_count(in p, parent)
+    };
+    for by_element in 0..NAME_PASSES {
+        for i in 0..count {
+            let child = if top {
+                ItemRef { kind: ITEM_PERIPH, idx: i }
+            } else {
+                child_at(in p, parent, i)
+            };
+            if (kind != ITEM_NONE && child.kind != kind)
+                || (child.kind == skip.kind && child.idx == skip.idx)
+            {
+                continue;
+            }
+            let written = name_of(in p, child);
+            let found = if by_element == 0 {
+                str_eq(in xml, in p.bytes, written, name)
+            } else {
+                let shape = shape_of(in p, child);
+                names_element(in xml, inout p.bytes, written, shape, name) != Option::None
+            };
+            if found {
+                return Option::Some(child);
+            }
+        }
+    }
+    Option::None
+}
+
+// Follows the dotted path `name` down from `scope` to an element of the kind
+// of `from`.
+fn follow(
+    in xml: Slice[u8],
+    inout p: Parser,
+    inout d: Derivation,
+    scope: ItemRef,
+    name: StrRef,
+    from: ItemRef,
+    depth: u64,
+) -> Option[ItemRef] {
+    let mut at = scope;
+    let mut start: u64 = 0;
+    loop {
+        let mut end = start;
+        while end < name.len && str_byte(in xml, in p.bytes.as_slice(), name, end) != CH_DOT {
+            end = end +% 1;
+        }
+        // An element has what it inherits only once it is resolved.
+        if at.kind != ITEM_NONE && d.marks.try_get(slot_of(in p, at)) != Option::Some(MARK_BUSY) {
+            resolve_derived(in xml, inout p, inout d, at, depth +% 1);
+        }
+        let segment = StrRef { off: name.off +% start, len: end -% start };
+        let last = end >= name.len;
+        let kind = if last { from.kind } else { ITEM_NONE };
+        let child = find_child(in xml, inout p, at, segment, kind, from);
+        if let Option::Some(next) = child {
+            at = next;
+        } else {
+            return Option::None;
+        }
+        if last {
+            return Option::Some(at);
+        }
+        start = end +% 1;
+    }
+}
+
+// What `from` derives from: `name` as a path from its own scope, else from
+// each scope around that one, the last being the whole device.
+fn derive_target(
+    in xml: Slice[u8],
+    inout p: Parser,
+    inout d: Derivation,
+    from: ItemRef,
+    name: StrRef,
+    depth: u64,
+) -> Option[ItemRef] {
+    let mut scope = d.parents.try_get(slot_of(in p, from)).unwrap_or(no_item());
+    loop {
+        let found = follow(in xml, inout p, inout d, scope, name, from, depth);
+        if found != Option::None || scope.kind == ITEM_NONE || p.err != STATUS_OK {
+            return found;
+        }
+        scope = d.parents.try_get(slot_of(in p, scope)).unwrap_or(no_item());
+    }
+}
+
+fn fail_derived(
+    in xml: Slice[u8],
+    inout p.{bytes, err, err_w1, err_w2}: Parser,
+    in why: Str,
+    name: StrRef,
+) {
+    let mut msg = ChunkSeq::new[u8]();
+    msg.extend(in why.as_bytes());
+    for i in 0..name.len {
+        push_byte(inout msg, str_byte(in xml, in p.bytes.as_slice(), name, i));
+    }
+    fail_parse(inout p, in msg.as_slice());
+}
+
+// Whether an array inherited from a base belongs to an element of this name.
+fn takes_index(in xml: Slice[u8], in p: Parser, name: StrRef) -> bool {
+    let mut i: u64 = 0;
+    while i +% 1 < name.len {
+        if str_byte(in xml, in p.bytes.as_slice(), name, i) == CH_PCT
+            && str_byte(in xml, in p.bytes.as_slice(), name, i +% 1) == CH_LOWER_S
+        {
+            return true;
         }
         i = i +% 1;
     }
+    false
+}
+
+fn inherit_periph(in xml: Slice[u8], inout p: Parser, at: u64, from: u64, shift: u64) {
+    let Option::Some(base) = p.periphs.try_get(from) else {
+        return;
+    };
+    let Option::Some(own) = p.periphs.try_get(at) else {
+        return;
+    };
+    let mut pr = own;
+    if !pr.has_base_addr && base.has_base_addr {
+        pr.base_addr = base.base_addr +% shift;
+        pr.has_base_addr = true;
+    }
+    if !pr.has_size && base.has_size {
+        pr.size = base.size;
+        pr.has_size = true;
+    }
+    if pr.access == ACCESS_UNSET {
+        pr.access = base.access;
+    }
+    if !pr.has_reset_val && base.has_reset_val {
+        pr.reset_val = base.reset_val;
+        pr.has_reset_val = true;
+    }
+    if pr.items_len == 0 {
+        pr.items_start = base.items_start;
+        pr.items_len = base.items_len;
+    }
+    if pr.dim == 0 && takes_index(in xml, in p, pr.name) {
+        pr.dim = base.dim;
+        pr.dim_inc = base.dim_inc;
+        pr.dim_idx = base.dim_idx;
+    }
+    let _ = p.periphs.try_set(at, pr);
+}
+
+fn inherit_cluster(in xml: Slice[u8], inout p: Parser, at: u64, from: u64, shift: u64) {
+    let Option::Some(base) = p.clusters.try_get(from) else {
+        return;
+    };
+    let Option::Some(own) = p.clusters.try_get(at) else {
+        return;
+    };
+    let mut c = own;
+    if !c.has_offset && base.has_offset {
+        c.offset = base.offset +% shift;
+        c.has_offset = true;
+    }
+    if !c.has_size && base.has_size {
+        c.size = base.size;
+        c.has_size = true;
+    }
+    if c.access == ACCESS_UNSET {
+        c.access = base.access;
+    }
+    if !c.has_reset_val && base.has_reset_val {
+        c.reset_val = base.reset_val;
+        c.has_reset_val = true;
+    }
+    if c.items_len == 0 {
+        c.items_start = base.items_start;
+        c.items_len = base.items_len;
+    }
+    if c.dim == 0 && takes_index(in xml, in p, c.name) {
+        c.dim = base.dim;
+        c.dim_inc = base.dim_inc;
+        c.dim_idx = base.dim_idx;
+    }
+    let _ = p.clusters.try_set(at, c);
+}
+
+fn inherit_register(in xml: Slice[u8], inout p: Parser, at: u64, from: u64, shift: u64) {
+    let Option::Some(base) = p.regs.try_get(from) else {
+        return;
+    };
+    let Option::Some(own) = p.regs.try_get(at) else {
+        return;
+    };
+    let mut reg = own;
+    if !reg.has_offset && base.has_offset {
+        reg.offset = base.offset +% shift;
+        reg.has_offset = true;
+    }
+    if !reg.has_size && base.has_size {
+        reg.size = base.size;
+        reg.has_size = true;
+    }
+    if reg.access == ACCESS_UNSET {
+        reg.access = base.access;
+    }
+    if !reg.has_reset_val && base.has_reset_val {
+        reg.reset_val = base.reset_val;
+        reg.has_reset_val = true;
+    }
+    if !reg.has_mwv && base.has_mwv {
+        reg.mwv = base.mwv;
+        reg.mwv_str = base.mwv_str;
+        reg.has_mwv = true;
+    }
+    if !reg.has_ra && base.has_ra {
+        reg.ra = base.ra;
+        reg.ra_str = base.ra_str;
+        reg.has_ra = true;
+    }
+    if reg.fields_len == 0 {
+        reg.fields_start = base.fields_start;
+        reg.fields_len = base.fields_len;
+    }
+    if reg.alternate.len == 0 {
+        reg.alternate = base.alternate;
+    }
+    if reg.dim == 0 && takes_index(in xml, in p, reg.name) {
+        reg.dim = base.dim;
+        reg.dim_inc = base.dim_inc;
+        reg.dim_idx = base.dim_idx;
+    }
+    let _ = p.regs.try_set(at, reg);
+}
+
+fn inherit_field(in xml: Slice[u8], inout p: Parser, at: u64, from: u64, shift: u64) {
+    let Option::Some(base) = p.fields.try_get(from) else {
+        return;
+    };
+    let Option::Some(own) = p.fields.try_get(at) else {
+        return;
+    };
+    let mut f = own;
+    if !f.has_offset && base.has_offset {
+        f.offset = base.offset +% shift;
+        f.has_offset = true;
+    }
+    if !f.has_width {
+        f.width = base.width;
+        f.has_width = base.has_width;
+    }
+    if f.access == ACCESS_UNSET {
+        f.access = base.access;
+    }
+    if !f.has_mwv && base.has_mwv {
+        f.mwv = base.mwv;
+        f.mwv_str = base.mwv_str;
+        f.has_mwv = true;
+    }
+    if !f.has_ra && base.has_ra {
+        f.ra = base.ra;
+        f.ra_str = base.ra_str;
+        f.has_ra = true;
+    }
+    if f.dim == 0 && takes_index(in xml, in p, f.name) {
+        f.dim = base.dim;
+        f.dim_inc = base.dim_inc;
+        f.dim_idx = base.dim_idx;
+    }
+    let _ = p.fields.try_set(at, f);
+}
+
+// Gives `node` what it inherits, after its base has what that one inherits.
+fn resolve_derived(
+    in xml: Slice[u8],
+    inout p: Parser,
+    inout d: Derivation,
+    node: ItemRef,
+    depth: u64,
+) {
+    let slot = slot_of(in p, node);
+    let mark = d.marks.try_get(slot).unwrap_or(MARK_DONE);
+    if mark == MARK_DONE || p.err != STATUS_OK {
+        return;
+    }
+    let name = derived_of(in p, node);
+    if name.len > 0 {
+        if mark == MARK_BUSY {
+            fail_derived(in xml, inout p, in "derivedFrom cycle at ", name);
+            return;
+        }
+        if depth >= MAX_DERIVE_DEPTH {
+            fail_derived(in xml, inout p, in "derivedFrom chain too long at ", name);
+            return;
+        }
+        let _ = d.marks.try_set(slot, MARK_BUSY);
+        let target = derive_target(in xml, inout p, inout d, node, name, depth);
+        if let Option::Some(base) = target {
+            resolve_derived(in xml, inout p, inout d, base, depth +% 1);
+            // An element of an array sits above the one the array is written as.
+            let shift = element_shift(in xml, inout p, base, name);
+            if node.kind == ITEM_PERIPH {
+                inherit_periph(in xml, inout p, node.idx, base.idx, shift);
+            } else if node.kind == ITEM_CLUSTER {
+                inherit_cluster(in xml, inout p, node.idx, base.idx, shift);
+            } else if node.kind == ITEM_REG {
+                inherit_register(in xml, inout p, node.idx, base.idx, shift);
+            } else {
+                inherit_field(in xml, inout p, node.idx, base.idx, shift);
+            }
+        } else {
+            fail_derived(in xml, inout p, in "derivedFrom names nothing: ", name);
+        }
+    }
+    let _ = d.marks.try_set(slot, MARK_DONE);
+}
+
+// Applies every `derivedFrom` of the device.
+fn resolve_all(in xml: Slice[u8], inout p: Parser) {
+    let nodes = p.periphs.len() +% p.clusters.len() +% p.regs.len() +% p.fields.len();
+    let mut d = Derivation { marks: ChunkSeq::new(), parents: ChunkSeq::new() };
+    d.marks.resize(nodes, MARK_TODO);
+    d.parents.resize(nodes, no_item());
+    for i in 0..p.periphs.len() {
+        declare(in p, inout d, ItemRef { kind: ITEM_PERIPH, idx: i }, no_item());
+    }
+    for i in 0..p.periphs.len() {
+        resolve_derived(in xml, inout p, inout d, ItemRef { kind: ITEM_PERIPH, idx: i }, 0);
+    }
+    for i in 0..p.clusters.len() {
+        resolve_derived(in xml, inout p, inout d, ItemRef { kind: ITEM_CLUSTER, idx: i }, 0);
+    }
+    for i in 0..p.regs.len() {
+        resolve_derived(in xml, inout p, inout d, ItemRef { kind: ITEM_REG, idx: i }, 0);
+    }
+    for i in 0..p.fields.len() {
+        resolve_derived(in xml, inout p, inout d, ItemRef { kind: ITEM_FIELD, idx: i }, 0);
+    }
+}
+
+// A register already placed at an offset of its peripheral.
+copy struct SeenReg {
+    offset: u64,
+    name: StrRef,
+    template: StrRef,
+    alternate: StrRef,
+}
+
+// Whether `a` names `b` in its `alternateRegister`.
+fn names_alternate(in xml: Slice[u8], in bytes: ChunkSeq[u8], a: SeenReg, b: SeenReg) -> bool {
+    a.alternate.len > 0
+        && (str_eq(in xml, in bytes, a.alternate, b.name)
+            || str_eq(in xml, in bytes, a.alternate, b.template))
+}
+
+// Whether `reg` collides with the registers placed before it: one is at its
+// offset and none there is an alternate view of it or it of one.
+fn collides(
+    in xml: Slice[u8],
+    in bytes: ChunkSeq[u8],
+    in seen: Slice[SeenReg],
+    reg: SeenReg,
+) -> bool {
+    let mut taken = false;
+    for other in seen {
+        if other.offset == reg.offset {
+            if names_alternate(in xml, in bytes, reg, other)
+                || names_alternate(in xml, in bytes, other, reg)
+            {
+                return false;
+            }
+            taken = true;
+        }
+    }
+    taken
 }
 
 fn sort_fields(inout fs: ChunkSeq[ResolvedField]) {
@@ -1691,40 +2382,9 @@ fn set_err_unsupported_access(
     }
 }
 
-fn find_reg_in_items(
-    in xml: Slice[u8],
-    in p: Parser,
-    items_start: u64,
-    items_len: u64,
-    name: StrRef,
-) -> Option[u64] {
-    let mut i: u64 = 0;
-    loop {
-        if i >= items_len {
-            return Option::None;
-        }
-        match p.items.try_get(items_start +% i) {
-            Option::Some(it) => {
-                if it.kind == ITEM_REG {
-                    match p.regs.try_get(it.idx) {
-                        Option::Some(r) => {
-                            if str_eq(in xml, in p.bytes, r.name, name) {
-                                return Option::Some(it.idx);
-                            }
-                        },
-                        Option::None => {},
-                    }
-                }
-            },
-            Option::None => {},
-        }
-        i = i +% 1;
-    }
-}
-
 fn collect_register(
     in xml: Slice[u8],
-    inout p: Parser,
+    inout p.{bytes, err, err_w1, err_w2, err_w3, err_w4, err_w5, err_w6, err_w7, fields}: Parser,
     periph_name: StrRef,
     cluster_prefix: StrRef,
     base_addr: u64,
@@ -1734,67 +2394,22 @@ fn collect_register(
     inh_access: u64,
     inh_reset: u64,
     inh_has_reset: bool,
-    periph_items_start: u64,
-    periph_items_len: u64,
-    r: RegRec,
-    inout seen: ChunkSeq[u64],
+    reg: RegRec,
+    inout seen: ChunkSeq[SeenReg],
     inout reg_words: ChunkSeq[u64],
     inout reg_count: u64,
 ) {
     if p.err != STATUS_OK {
         return;
     }
-    let mut reg = r;
-    if reg.derived.len > 0 {
-        let bidx = find_reg_in_items(
-            in xml,
-            in p,
-            periph_items_start,
-            periph_items_len,
-            reg.derived,
-        );
-        if let Option::Some(bidx) = bidx {
-            match p.regs.try_get(bidx) {
-                Option::Some(base_r) => {
-                    if !reg.has_offset && base_r.has_offset {
-                        reg.offset = base_r.offset;
-                        reg.has_offset = true;
-                    }
-                    if !reg.has_size && base_r.has_size {
-                        reg.size = base_r.size;
-                        reg.has_size = true;
-                    }
-                    if reg.access == ACCESS_UNSET {
-                        reg.access = base_r.access;
-                    }
-                    if !reg.has_reset_val && base_r.has_reset_val {
-                        reg.reset_val = base_r.reset_val;
-                        reg.has_reset_val = true;
-                    }
-                    if !reg.has_mwv && base_r.has_mwv {
-                        reg.mwv = base_r.mwv;
-                        reg.mwv_str = base_r.mwv_str;
-                        reg.has_mwv = true;
-                    }
-                    if !reg.has_ra && base_r.has_ra {
-                        reg.ra = base_r.ra;
-                        reg.ra_str = base_r.ra_str;
-                        reg.has_ra = true;
-                    }
-                    if reg.fields_len == 0 && base_r.fields_len > 0 {
-                        reg.fields_start = base_r.fields_start;
-                        reg.fields_len = base_r.fields_len;
-                    }
-                },
-                Option::None => {},
-            }
-        }
-    }
     if !reg.has_offset {
         fail_parse(inout p, in "register missing addressOffset".as_bytes());
         return;
     }
     let count = if reg.dim > 0 { reg.dim } else { 1 };
+    if reg.dim > 0 {
+        check_dim_index(in xml, inout p, reg.dim_idx, count);
+    }
     let mut di: u64 = 0;
     loop {
         if di >= count || p.err != STATUS_OK {
@@ -1841,14 +2456,20 @@ fn collect_register(
             return;
         }
         let address = base_addr +% off64;
-        if seen_contains(in seen.as_slice(), off64) {
+        let placed = SeenReg {
+            offset: off64,
+            name: raw_rname,
+            template: reg.name,
+            alternate: reg.alternate,
+        };
+        if collides(in xml, in p.bytes, in seen.as_slice(), placed) {
             p.err = STATUS_ERR_DUPLICATE_REGISTER;
             p.err_w1 = path.off;
             p.err_w2 = path.len;
             p.err_w3 = off64;
             return;
         }
-        seen.push(off64);
+        seen.push(placed);
         let eff_access = if reg.access != ACCESS_UNSET {
             reg.access
         } else {
@@ -1892,6 +2513,12 @@ fn collect_register(
                     return;
                 }
                 let fcount = if f.dim > 0 { f.dim } else { 1 };
+                if f.dim > 0 {
+                    check_dim_index(in xml, inout p, f.dim_idx, fcount);
+                    if p.err != STATUS_OK {
+                        return;
+                    }
+                }
                 let mut fdi: u64 = 0;
                 loop {
                     if fdi >= fcount {
@@ -2010,12 +2637,15 @@ fn collect_items(
     inh_has_reset: bool,
     items_start: u64,
     items_len: u64,
-    periph_items_start: u64,
-    periph_items_len: u64,
-    inout seen: ChunkSeq[u64],
+    depth: u64,
+    inout seen: ChunkSeq[SeenReg],
     inout reg_words: ChunkSeq[u64],
     inout reg_count: u64,
 ) {
+    if depth >= MAX_DERIVE_DEPTH {
+        fail_parse(inout p, in "cluster nested too deeply or inside itself".as_bytes());
+        return;
+    }
     let mut i: u64 = 0;
     loop {
         if i >= items_len || p.err != STATUS_OK {
@@ -2042,8 +2672,6 @@ fn collect_items(
                 inh_access,
                 inh_reset,
                 inh_has_reset,
-                periph_items_start,
-                periph_items_len,
                 r,
                 inout seen,
                 inout reg_words,
@@ -2059,6 +2687,9 @@ fn collect_items(
                 return;
             }
             let ccount = if c.dim > 0 { c.dim } else { 1 };
+            if c.dim > 0 {
+                check_dim_index(in xml, inout p, c.dim_idx, ccount);
+            }
             let mut cdi: u64 = 0;
             loop {
                 if cdi >= ccount || p.err != STATUS_OK {
@@ -2102,8 +2733,7 @@ fn collect_items(
                     chas_reset,
                     c.items_start,
                     c.items_len,
-                    periph_items_start,
-                    periph_items_len,
+                    depth +% 1,
                     inout seen,
                     inout reg_words,
                     inout reg_count,
@@ -2117,7 +2747,7 @@ fn collect_items(
 
 struct RegisterWriter {
     pwords: ChunkSeq[u64],
-    seen: ChunkSeq[u64],
+    seen: ChunkSeq[SeenReg],
     reg_words: ChunkSeq[u64],
 }
 
@@ -2155,55 +2785,28 @@ pub fn m_parse_svd(in xml: Slice[u8]) -> SvdParsed {
         bytes: ChunkSeq::new(),
     };
     parse_device(in xml, inout p);
+    if p.err == STATUS_OK {
+        resolve_all(in xml, inout p);
+    }
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
     if p.err == STATUS_OK {
-        // Resolve peripheral `derivedFrom` and collect registers.
+        // Collect the registers of each peripheral, one per array element.
         let np = p.periphs.len();
         let mut registers = RegisterWriter {
             pwords: ChunkSeq::new(),
             seen: ChunkSeq::new(),
             reg_words: ChunkSeq::new(),
         };
+        let mut placed: u64 = 0;
         let mut pi: u64 = 0;
         loop {
             if pi >= np || p.err != STATUS_OK {
                 break;
             }
-            let mut pr = match p.periphs.try_get(pi) {
+            let pr = match p.periphs.try_get(pi) {
                 Option::Some(v) => v,
                 Option::None => break,
             };
-            if pr.derived.len > 0 {
-                let Option::Some(bidx) = find_periph(in xml, in p, pr.derived, pi) else {
-                    fail_parse(inout p, in "peripheral derivedFrom not found".as_bytes());
-                    break;
-                };
-                match p.periphs.try_get(bidx) {
-                    Option::Some(base_p) => {
-                        if !pr.has_base_addr && base_p.has_base_addr {
-                            pr.base_addr = base_p.base_addr;
-                            pr.has_base_addr = true;
-                        }
-                        if !pr.has_size && base_p.has_size {
-                            pr.size = base_p.size;
-                            pr.has_size = true;
-                        }
-                        if pr.access == ACCESS_UNSET {
-                            pr.access = base_p.access;
-                        }
-                        if !pr.has_reset_val && base_p.has_reset_val {
-                            pr.reset_val = base_p.reset_val;
-                            pr.has_reset_val = true;
-                        }
-                        if pr.items_len == 0 {
-                            pr.items_start = base_p.items_start;
-                            pr.items_len = base_p.items_len;
-                        }
-                    },
-                    Option::None => {},
-                }
-                let _ = p.periphs.try_set(pi, pr);
-            }
             if !pr.has_base_addr {
                 fail_parse(inout p, in "peripheral missing baseAddress".as_bytes());
                 break;
@@ -2220,45 +2823,71 @@ pub fn m_parse_svd(in xml: Slice[u8]) -> SvdParsed {
             } else {
                 p.dev_reset_val
             };
-            registers.seen.clear();
-            registers.reg_words.clear();
             let phas_reset = pr.has_reset_val || p.dev_has_reset_val;
-            let mut reg_count: u64 = 0;
-            collect_items(
-                in xml,
-                inout p,
-                pr.name,
-                empty_str(),
-                pr.base_addr,
-                0,
-                psize,
-                phas_size,
-                paccess,
-                preset,
-                phas_reset,
-                pr.items_start,
-                pr.items_len,
-                pr.items_start,
-                pr.items_len,
-                inout registers.seen,
-                inout registers.reg_words,
-                inout reg_count,
-            );
-            if p.err != STATUS_OK {
-                break;
+            let copies = if pr.dim > 0 { pr.dim } else { 1 };
+            if pr.dim > 0 {
+                check_dim_index(in xml, inout p, pr.dim_idx, copies);
             }
-            registers.pwords.push(pr.name.off);
-            registers.pwords.push(pr.name.len);
-            registers.pwords.push(pr.base_addr);
-            registers.pwords.push(reg_count);
-            registers.pwords.extend(in registers.reg_words.as_slice());
+            // Each copy is `dimIncrement` above the one before, and `past_end`
+            // says the next one does not fit in 64 bits.
+            let mut next_base = pr.base_addr;
+            let mut past_end = false;
+            let mut ci: u64 = 0;
+            while ci < copies && p.err == STATUS_OK {
+                let pname = if pr.dim > 0 {
+                    expand_dim_name(in xml, inout p.bytes, pr.name, pr.dim_idx, ci)
+                } else {
+                    pr.name
+                };
+                if past_end {
+                    p.err = STATUS_ERR_ADDRESS_OVERFLOW;
+                    p.err_w1 = pname.off;
+                    p.err_w2 = pname.len;
+                    break;
+                }
+                let base = next_base;
+                past_end = base > U64_MAX -% pr.dim_inc;
+                next_base = base +% pr.dim_inc;
+                registers.seen.clear();
+                registers.reg_words.clear();
+                let mut reg_count: u64 = 0;
+                collect_items(
+                    in xml,
+                    inout p,
+                    pname,
+                    empty_str(),
+                    base,
+                    0,
+                    psize,
+                    phas_size,
+                    paccess,
+                    preset,
+                    phas_reset,
+                    pr.items_start,
+                    pr.items_len,
+                    0,
+                    inout registers.seen,
+                    inout registers.reg_words,
+                    inout reg_count,
+                );
+                if p.err != STATUS_OK {
+                    break;
+                }
+                registers.pwords.push(pname.off);
+                registers.pwords.push(pname.len);
+                registers.pwords.push(base);
+                registers.pwords.push(reg_count);
+                registers.pwords.extend(in registers.reg_words.as_slice());
+                placed = placed +% 1;
+                ci = ci +% 1;
+            }
             pi = pi +% 1;
         }
         if p.err == STATUS_OK {
             words.push(STATUS_OK);
             words.push(p.dev_name.off);
             words.push(p.dev_name.len);
-            words.push(np);
+            words.push(placed);
             words.extend(in registers.pwords.as_slice());
             return SvdParsed { words, bytes: p.bytes };
         }

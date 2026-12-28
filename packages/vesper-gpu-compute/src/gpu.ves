@@ -3,13 +3,21 @@
 // Buffers, kernels and recordings are named by ids that only the `Gpu` that
 // made them accepts, and an id stops resolving once its object is freed, so
 // nothing is used after it is freed. The `Gpu` tracks which submission last
-// used each object: host access and freeing wait for it first. `close_gpu`
+// used each object: host access and freeing wait for it first. Freeing an
+// object that an open recording binds raises `GpuErr`: submit or discard the
+// recording first. `close_gpu`
 // frees whatever is left and returns how many submissions were never waited
 // for.
 use self::sys::libc::{calloc};
 use @vesper/tensor::error::{SHAPE_INVALID_GQA_RATIO, TensorError};
 use @vesper/tensor::shape::gqa_ratio;
-use self::errors::{SHAPE_RECORDING_STATE, foreign_error, raise_gpu, shape_error};
+use self::errors::{
+    SHAPE_BOUND_BY_RECORDING,
+    SHAPE_RECORDING_STATE,
+    foreign_error,
+    raise_gpu,
+    shape_error,
+};
 use self::runtime::{
     BpBuffers,
     BpKernels,
@@ -321,6 +329,34 @@ fn invalid_ratio() eff [Fail[TensorError]] {
     Fail::raise(TensorError::BadShape(SHAPE_INVALID_GQA_RATIO));
 }
 
+// Raises if an open recording binds the kernel, or else the buffer, in
+// slot `index`: its commands name the object until it is submitted.
+fn check_unbound(inout records: ChunkSeq[RecordSlot], index: u64, kernel: bool)
+    eff [Fail[GpuErr], Fail[RuntimeError]] {
+    let mut bound = false;
+    for i in 0..records.len() {
+        match records.try_get_mut(i) {
+            Some(slot) => {
+                if slot.state == RECORD_OPEN {
+                    if kernel {
+                        for j in 0..slot.kernels.len() {
+                            bound = bound || slot.kernels[j] == index;
+                        }
+                    } else {
+                        for j in 0..slot.buffers.len() {
+                            bound = bound || slot.buffers[j] == index;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if bound {
+        raise_gpu(shape_error(SHAPE_BOUND_BY_RECORDING));
+    }
+}
+
 fn recording_state() eff [Fail[GpuErr]] {
     Fail::raise(shape_error(SHAPE_RECORDING_STATE));
 }
@@ -434,6 +470,7 @@ impl Gpu {
     pub fn free_buffer(inout self, b: BufferId)
         eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
         let slot = self.buffer_slot(b);
+        check_unbound(inout self.records, b.index, false);
         self.settle(slot.busy_until);
         buffer_free(in self.dev, in slot.buf);
         match self.buffers.try_get_mut(b.index) {
@@ -512,6 +549,7 @@ impl Gpu {
     pub fn free_kernel(inout self, k: KernelId)
         eff [Ffi[Vk], Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
         let slot = self.kernel_slot(k);
+        check_unbound(inout self.records, k.index, true);
         self.settle(slot.busy_until);
         kernel_free(in self.dev, in slot.kern);
         match self.kernels.try_get_mut(k.index) {
