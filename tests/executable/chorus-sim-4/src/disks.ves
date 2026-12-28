@@ -28,6 +28,7 @@ use @vesper/chorus-durable::{
     sim_sync,
     sim_truncate,
     sync,
+    truncate_after,
 };
 use self::states::{between, entry_at, log_between, mutate, vote_word};
 
@@ -47,6 +48,11 @@ const DAMAGE_SEED: u64 = 9;
 // The least a sweep must hit for its checks to mean something.
 const MIN_CRASHES: u64 = 1000;
 const MIN_FAILURES: u64 = 1000;
+// The entries of a two-page log, and how many a new leader's batch keeps.
+const PAGED_ENTRIES: u64 = 200;
+const PAGED_KEPT: u64 = 100;
+// More writes than a sweep step makes: the power does not fail.
+const AMPLE_WRITES: u64 = 1000;
 // Seeds the draws of the sweep that fails inside atomic replacements.
 const REPLACEMENT_SEED_MASK: u64 = 2672;
 const RECORD_LEN: u64 = 32;
@@ -220,6 +226,107 @@ pub fn power_failures_inside_replacements() -> bool eff [Ffi[durable_os]] {
         }
     }
     seen.failures > MIN_FAILURES && seen.old > 0 && seen.new > 0 && seen.mixed > 0
+}
+
+// A follower replaces the second half of its log by one entry and loses power
+// on the way: the log still opens, with the old entries, those kept or the new
+// ones.
+pub fn a_replaced_suffix_survives_power_failures() -> bool eff [Ffi[durable_os]] {
+    for seed in 0..SEEDS {
+        let mut log = match fresh(seed) {
+            Result::Ok(o) => o.log,
+            Result::Err(_) => return false,
+        };
+        let mut old = empty_state();
+        old.term = 1;
+        for i in 0..PAGED_ENTRIES {
+            old.log.push(Entry { term: 1, cmd: i });
+        }
+        match persist(inout log, in old) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+        let mut new = clone_state(in old);
+        new.log.truncate(PAGED_KEPT);
+        new.log.push(Entry { term: 1, cmd: PAGED_ENTRIES });
+        sim_power_fail_after(inout log.disk.sim, seed % MAX_WRITES_BEFORE_FAILURE);
+        let done = match persist(inout log, in new) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        if !power_cycle(inout log) || !log_between(in old, in new, in log.persisted) {
+            return false;
+        }
+        if done && !same_state(in log.persisted, in new) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_invalid(sink answer: Result[bool, StorageError]) -> bool {
+    match answer {
+        Result::Ok(_) => false,
+        Result::Err(e) => match e.kind {
+            ErrorKind::StorageInvalid => true,
+            _ => false,
+        },
+    }
+}
+
+// Every change to the log is refused.
+fn refuses_changes(inout log: DurableLog, in one: Slice[Entry]) -> bool eff [Ffi[durable_os]] {
+    let empty = ChunkSeq::new[Entry]();
+    let none = ChunkSeq::new[Entry]();
+    let appended = append(inout log, in one);
+    let synced = sync(inout log);
+    let cut = truncate_after(inout log, 0);
+    let voted = set_term_vote(inout log, 1, Option::Some(0));
+    let installed = install(inout log, 0, 0, in empty.as_slice(), in none.as_slice());
+    is_invalid(sink appended)
+        && is_invalid(sink synced)
+        && is_invalid(sink cut)
+        && is_invalid(sink voted)
+        && is_invalid(sink installed)
+}
+
+// After a write or a sync fails, the log takes no more changes until it is
+// opened again, also when the disk works again.
+pub fn a_failed_write_refuses_later_changes() -> bool eff [Ffi[durable_os]] {
+    let mut terms = ChunkSeq::new[u64]();
+    terms.push(1);
+    let one = entries(in terms.as_slice(), 1);
+    // The append fails first, then the sync.
+    for writes in 0..2 {
+        let mut log = match fresh(writes) {
+            Result::Ok(o) => o.log,
+            Result::Err(_) => return false,
+        };
+        sim_power_fail_after(inout log.disk.sim, writes);
+        let appended = match append(inout log, in one.as_slice()) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        let synced = appended && match sync(inout log) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        if appended != (writes > 0) || synced {
+            return false;
+        }
+        sim_power_fail_after(inout log.disk.sim, AMPLE_WRITES);
+        if !refuses_changes(inout log, in one.as_slice()) {
+            return false;
+        }
+        if !power_cycle(inout log) {
+            return false;
+        }
+        match append(inout log, in one.as_slice()) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn entries(in terms: Slice[u64], from: u64) -> ChunkSeq[Entry] {
