@@ -15,7 +15,7 @@
 // debounce timers the engine armed.
 use @vesper-std/sugar::guard;
 use @vesper-std/fs::{IoError, error_text, unsupported};
-use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
+use @vesper-std/process::{ProcChild, read_wait, stdin_handle, stdout_handle, write_all};
 use @vesper/driver-engines::{
     lsp_engine_deadline,
     lsp_engine_error_text,
@@ -105,9 +105,9 @@ use self::package_check::{
     PackageChecks,
     advance,
     package_checks,
+    release_running,
     route_change,
     route_close,
-    stop,
     wait_millis,
 };
 use self::schema::{
@@ -1732,6 +1732,7 @@ fn fill(
         client.ticks,
         packages
     }: Server,
+    in running: ChunkSeq[ProcChild],
     inout pending: ChunkSeq[u8],
 ) -> Fill eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
     if s.client.ticks && !s.client.ticked {
@@ -1742,7 +1743,7 @@ fn fill(
     let deadline = if s.client.ticks {
         0
     } else if s.client.native {
-        wait_millis(in s.packages)
+        wait_millis(in s.packages, in running)
     } else {
         lsp_engine_deadline()
     };
@@ -1841,6 +1842,8 @@ fn serve_live_with_views(
         client,
     };
     s.packages.enabled = client.checks_packages;
+    // The package check in progress, if any.
+    let mut running = ChunkSeq::new[ProcChild]();
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
     let mut start: u64 = 0;
     let mut ended = false;
@@ -1850,7 +1853,7 @@ fn serve_live_with_views(
         if s.packages.enabled {
             s.packages.flags = s.publication;
             let mut outbox = ChunkSeq::new[u8]();
-            advance(inout s.packages, in s.snapshots, inout outbox);
+            advance(inout s.packages, inout running, in s.snapshots, inout outbox);
             match send_outbox(inout s, limits, in outbox.as_slice()) {
                 Next::NextGo => {}
                 _ => {
@@ -1874,7 +1877,7 @@ fn serve_live_with_views(
             },
         };
         if partial && !ended {
-            match fill(inout s, inout pending) {
+            match fill(inout s, in running, inout pending) {
                 Fill::FillMore => {}
                 Fill::FillEnd => ended = true,
                 Fill::FillTick => match tick(inout s) {
@@ -1940,7 +1943,7 @@ fn serve_live_with_views(
             next = finish_benchmark(inout s, limits);
         }
         if !s.packages.noted_uri.is_empty() || !s.packages.closed_uri.is_empty() {
-            let routed = route_packages(inout s, limits);
+            let routed = route_packages(inout s, inout running, limits);
             match routed {
                 Next::NextGo => {}
                 _ => next = routed,
@@ -1998,7 +2001,7 @@ fn serve_live_with_views(
             start = 0;
         }
     }
-    stop(inout s.packages);
+    release_running(sink running);
     let _flushed = flush(inout s);
     error.extend(in s.error[0..s.error.len()]);
     ok
@@ -2019,16 +2022,16 @@ fn route_packages(
         packages.noted_uri,
         packages.queue,
         packages.reported,
-        packages.running,
         packages.running_input,
         packages.running_root,
         packages.shown,
         packages.unparsed
     }: Server,
+    inout running: ChunkSeq[ProcChild],
     limits: Plimits,
 ) -> Next eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut outbox = ChunkSeq::new[u8]();
-    route_close(inout s.packages, in s.snapshots, inout outbox);
+    route_close(inout s.packages, inout running, in s.snapshots, inout outbox);
     let waits = !s.pending_publish.is_empty();
     if waits {
         s.packages.noted_params.clear();
@@ -2036,7 +2039,14 @@ fn route_packages(
     }
     let parse_failed = ends_with(in s.packages.noted_params.as_slice(), in PARSE_PARAMS_END);
     let passed = ends_with(in s.packages.noted_params.as_slice(), in CHECKED_PARAMS_END);
-    let held = route_change(inout s.packages, in s.snapshots, parse_failed, passed, inout outbox);
+    let held = route_change(
+        inout s.packages,
+        inout running,
+        in s.snapshots,
+        parse_failed,
+        passed,
+        inout outbox,
+    );
     if held {
         s.pending_publish.clear();
     } else if !waits && !s.packages.noted_params.is_empty() {
