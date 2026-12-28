@@ -1340,8 +1340,10 @@ struct Walk {
     // The effects performed so far, as a sorted set of names.
     performed: ChunkSeq[u8],
     complete: bool,
-    // A runtime fault (an overflow, an index, `?`) may be raised here.
+    // A runtime fault (an overflow, an index) may be raised here.
     faults: bool,
+    // A `Fail` of another type may pass through here: `?`, or a callee's row.
+    typed: bool,
     // The module functions called, whose completeness this one depends on.
     callees: ChunkSeq[u32],
     // The walk met a form the report does not follow.
@@ -1515,6 +1517,8 @@ fn call_effects(inout w: Walk, in a: Ast, callee: u32) {
             set_add(inout w.performed, in name.as_bytes());
             if runtime_fail(in a, list_at(in a, row.instances, k)) {
                 w.faults = true;
+            } else if path_is(in name.as_bytes(), in EFFECT_FAIL) {
+                w.typed = true;
             }
         }
         return;
@@ -1675,16 +1679,19 @@ fn walk_handle(inout w: Walk, in a: Ast, x: ExprNode, next: u64) {
     }
     let outer = set_clone(in w.performed.as_slice());
     let faulted = w.faults;
+    let typed_before = w.typed;
     w.faults = false;
+    w.typed = false;
     w.performed = ChunkSeq::new[u8]();
     walk_expr(inout w, in a, x.d, CTX_VALUE, next);
-    // The handled effect leaves the body's row. A `Fail` of another type
-    // lets the body's runtime faults past.
-    let passes = w.faults
-        && path_is(in effect_name.as_bytes(), in EFFECT_FAIL)
-        && !runtime_fail(in a, x.a);
-    let handles_faults = path_is(in effect_name.as_bytes(), in EFFECT_FAIL) && !passes;
-    w.faults = faulted || (w.faults && !handles_faults);
+    // The handled effect leaves the body's row. A `Fail` handler takes
+    // either the runtime faults or the other failures, and lets the rest
+    // past.
+    let fails = path_is(in effect_name.as_bytes(), in EFFECT_FAIL);
+    let runtime = fails && runtime_fail(in a, x.a);
+    let passes = fails && ((w.faults && !runtime) || (w.typed && runtime));
+    w.faults = faulted || (w.faults && !runtime);
+    w.typed = typed_before || (w.typed && !(fails && !runtime));
     let mut inner = set_clone(in w.performed.as_slice());
     if !passes {
         set_remove(inout inner, in effect_name.as_bytes());
@@ -1765,7 +1772,8 @@ fn walk_expr(inout w: Walk, in a: Ast, e: u32, ctx: u8, depth: u64) {
             field = field +% PAIR_WORDS;
         }
     } else if x.kind == X_TRY {
-        perform_fail(inout w);
+        w.typed = true;
+        set_add(inout w.performed, in EFFECT_FAIL.as_bytes());
         walk_expr(inout w, in a, x.a, CTX_VALUE, next);
     } else if x.kind == X_CLOSURE {
         let mark = w.locals.len();
@@ -1894,6 +1902,7 @@ fn walk_function(in a: Ast, id: u32, in order: Slice[u32], sink flow: Flow) -> W
         performed: ChunkSeq::new[u8](),
         complete: true,
         faults: false,
+        typed: false,
         callees: ChunkSeq::new[u32](),
         unsupported: false,
         nodes: 0,
@@ -2716,7 +2725,7 @@ fn analyze(in a: Ast, in order: ChunkSeq[u32]) -> Flow {
                 let _ = flow.complete.try_set(caller, 0);
                 changed = true;
             }
-            k = k +% 2;
+            k = k +% PAIR_WORDS;
         }
     }
     if !solve(inout flow) {

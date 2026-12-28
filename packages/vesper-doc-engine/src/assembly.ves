@@ -204,8 +204,22 @@ pub fn expanded_source(
     result
 }
 
-// The sugar declarations section of the assembler's input, after the foreign
-// types it has none of. A `use` of a sugar resolves against it.
+// The module whose text is `text`, or the count when none is.
+fn module_of(in texts: ChunkSeq[ChunkSeq[u8]], in text: Slice[u8]) -> u64 {
+    let mut module = 0u64;
+    for entry in texts.as_slice() {
+        if same(in entry.as_slice(), in text) {
+            break;
+        }
+        module = module +% 1;
+    }
+    module
+}
+
+// The sugar sections of the assembler's input, after the foreign types it has
+// none of: the declarations, which a `use` of a sugar resolves against, and
+// the regions the expansions wrote, whose free names resolve where the rule
+// is declared.
 fn put_sugar_declarations(
     inout input: ChunkSeq[u8],
     in texts: ChunkSeq[ChunkSeq[u8]],
@@ -214,16 +228,12 @@ fn put_sugar_declarations(
     let mut entries = ChunkSeq::new[u8]();
     let mut count = 0u64;
     for declaration in sugar.declarations.as_slice() {
-        let mut module = 0u64;
-        for text in texts.as_slice() {
-            if same(in text.as_slice(), in declaration.module_text.as_slice()) {
-                push_word(inout entries, module);
-                string(inout entries, in declaration.name.as_slice());
-                push_word(inout entries, declaration.public);
-                count = count +% 1;
-                break;
-            }
-            module = module +% 1;
+        let module = module_of(in texts, in declaration.module_text.as_slice());
+        if module < texts.len() {
+            push_word(inout entries, module);
+            string(inout entries, in declaration.name.as_slice());
+            push_word(inout entries, declaration.public);
+            count = count +% 1;
         }
     }
     if count == 0 {
@@ -232,6 +242,51 @@ fn put_sugar_declarations(
     push_word(inout input, 0);
     push_word(inout input, count);
     input.extend(in entries.as_slice());
+    put_sugar_regions(inout input, in texts, in sugar);
+}
+
+fn put_sugar_regions(
+    inout input: ChunkSeq[u8],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in sugar: SugarExpansions,
+) {
+    let mut blocks = ChunkSeq::new[u8]();
+    let mut count = 0u64;
+    for regions in sugar.regions.as_slice() {
+        let module = module_of(in texts, in regions.module_text.as_slice());
+        if module >= texts.len() {
+            continue;
+        }
+        // The author numbers are the loader's; these modules have their own.
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in regions.body.as_slice());
+        let mut k = 0u64;
+        for text in regions.author_texts.as_slice() {
+            let author = module_of(in texts, in text.as_slice());
+            set_word(inout body, regions.author_at.try_get(k).unwrap_or(0), author);
+            k = k +% 1;
+        }
+        push_word(inout blocks, module);
+        blocks.extend(in body.as_slice());
+        count = count +% 1;
+    }
+    if count == 0 {
+        return;
+    }
+    // No source maps and an empty policy precede the blocks.
+    push_word(inout input, 0);
+    push_word(inout input, 0);
+    push_word(inout input, count);
+    input.extend(in blocks.as_slice());
+}
+
+// Overwrite the word at `at` with `value`.
+fn set_word(inout o: ChunkSeq[u8], at: u64, value: u64) {
+    let mut word = ChunkSeq::new[u8]();
+    push_word(inout word, value);
+    for k in 0..word.len() {
+        let _ = o.try_set(at +% k, word.try_get(k).unwrap_or(0));
+    }
 }
 
 fn add(
