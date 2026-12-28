@@ -11,7 +11,7 @@
 // returns, call arguments and results, and reports a value that reaches two
 // brands. Each call relates its arguments and result as the callee's body
 // does, apart from every other call. A value held in a field, tuple or pattern
-// is not followed.
+// is not followed, nor is a function passed as an argument, returned or stored.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
@@ -146,10 +146,14 @@ struct Flow {
     // The methods left in their inherent impls, and the type of each.
     methods: ChunkSeq[u32],
     heads: ChunkSeq[u32],
-    // By a closure's value: where its parameters' values and then its result's
-    // start in `signature_values`, plus one, and the count of its parameters.
+    // By the value of a closure or of a named function: where its parameters'
+    // values and then its result's start in `signature_values`, plus one, and
+    // the count of its parameters.
     closures: ChunkSeq[u32],
     arities: ChunkSeq[u32],
+    // By a closure's value: the value itself. Values older than it are the ones
+    // it can capture; a named function has none.
+    marks: ChunkSeq[u32],
     // By function node: where its parameters' values and then its result's
     // start in `signature_values`, plus one.
     signatures: ChunkSeq[u32],
@@ -183,6 +187,7 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         heads: ChunkSeq::new[u32](),
         closures: ChunkSeq::new[u32](),
         arities: ChunkSeq::new[u32](),
+        marks: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
         signature_values: ChunkSeq::new[u32](),
         states: ChunkSeq::new[u32](),
@@ -765,6 +770,38 @@ fn lookup(in flow: Flow, name: u32) -> u32 {
     NO_SLOT
 }
 
+fn is_bound(in flow: Flow, name: u32) -> bool {
+    let mut at = flow.names.len();
+    while at > flow.base {
+        at = at -% 1;
+        if flow.names.try_get(at) == Option::Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
+// A named function used as a value: a call through a binding of it relates its
+// arguments and result as the function does.
+fn function_value(inout flow: Flow, in a: Ast, name: u32) -> u32 {
+    let mut target = recorded(in flow.functions.as_slice(), name);
+    if target == 0 {
+        target = associated_target(in flow, in a, name);
+    }
+    if target == 0 {
+        return NO_SLOT;
+    }
+    let node = target -% 1;
+    analyze(inout flow, in a, node);
+    flow.used = flow.used | recorded(in flow.evidence.as_slice(), node);
+    let first = signature(inout flow, in a, node);
+    let value = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+    record(inout flow.closures, value, wrapping_u32(first) +% 1);
+    let count = list_len(in a, fn_node_at(in a, node).params);
+    record(inout flow.arities, value, wrapping_u32(count));
+    value
+}
+
 fn walk_list(inout flow: Flow, in a: Ast, list: u32) {
     for i in 0..list_len(in a, list) {
         let _ = walk(inout flow, in a, list_at(in a, list, i));
@@ -779,7 +816,10 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     let n = expr_at(in a, e);
     let k = n.kind;
     if k == EX_NAME {
-        return lookup(in flow, n.a);
+        if is_bound(in flow, n.a) {
+            return lookup(in flow, n.a);
+        }
+        return function_value(inout flow, in a, n.a);
     }
     if k == EX_BLOCK {
         let mark = flow.names.len();
@@ -885,6 +925,7 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     let first = wrapping_u32(flow.signature_values.len());
     record(inout flow.closures, result, first +% 1);
     record(inout flow.arities, result, wrapping_u32(count));
+    record(inout flow.marks, result, result);
     for i in 0..count {
         let p = param_at(in a, list_at(in a, n.a, i));
         let brands = if collection_kind_of_type(in a, p.ty) != 0 {
@@ -907,8 +948,8 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     result
 }
 
-// A call of a local value: a closure relates the values of each call apart
-// from every other, as its body relates its own.
+// A call of a local value: a closure or function value relates the values of
+// each call apart from every other, as its body relates its own.
 fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
     let n = expr_at(in a, e);
     let known = recorded(in flow.closures.as_slice(), value);
@@ -942,7 +983,7 @@ fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
     // What the closure captures stays one value across its calls.
     for i in 0..values.len() {
         let slot = signature_value(in flow, first +% i);
-        if captures(inout flow, slot, value) {
+        if captures(inout flow, slot, recorded(in flow.marks.as_slice(), value)) {
             let start = starts.try_get(i).unwrap_or(n.start);
             let end = ends.try_get(i).unwrap_or(n.end);
             let found = values.try_get(i).unwrap_or(NO_SLOT);
@@ -952,11 +993,10 @@ fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
     result
 }
 
-// Whether the value `slot` of the closure `closure` is one with a value older
-// than the closure.
-fn captures(inout flow.{parent}: Flow, slot: u32, closure: u32) -> bool {
+// Whether the value `slot` is one with a value older than `mark`.
+fn captures(inout flow.{parent}: Flow, slot: u32, mark: u32) -> bool {
     let class = root(inout flow, slot);
-    for older in 0..closure {
+    for older in 0..mark {
         if root(inout flow, older) == class {
             return true;
         }
