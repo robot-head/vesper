@@ -104,6 +104,7 @@ its gates:
 | `textDocument/formatting`, `textDocument/rangeFormatting` | `formatting.ves`, over `@vesper/lsp-format` |
 | `textDocument/documentSymbol`, `textDocument/definition`, `workspace/symbol` | `navigation.ves`; for a rejected document, the `ANALYSIS_UNAVAILABLE` error with the diagnostics (`unavailable.ves`) |
 | `textDocument/references` | `references.ves` |
+| `textDocument/prepareRename`, `textDocument/rename` | `rename.ves` |
 | `textDocument/hover` | `hover.ves` |
 | `textDocument/completion`, `textDocument/inlayHint` | `lens.ves`, over the Lens request layer of `@vesper/lsp-features` |
 | `textDocument/codeLens` | `lenses.ves` |
@@ -143,6 +144,30 @@ file under the package's `src`, including uses through `use` lists, aliases,
 holds it. Modules of other packages are not searched. The request reads
 tokens and the syntax tree, so it does not need the package to check. For a
 document outside `src`, or outside a package, only its own uses are listed.
+
+### Rename
+
+`textDocument/rename` renames what find references resolves: a local binding,
+or an item of this package. `textDocument/prepareRename` answers null on
+anything else, including fields, methods, enum variants, aliases and items of
+other packages. A local's rename edits its document. An item's rename edits
+every module under the package's `src` that uses it. A `{ name }` shorthand in
+a struct literal or pattern becomes `name: new`, so the field keeps its name.
+
+The request is refused, with the reason as its error message, when:
+
+- The new name is not an identifier, is a reserved word, or does not start in
+  the same case as the old one.
+- The new name is already used in the local's top-level declaration, or, for
+  an item, in any module the rename changes.
+- A module that uses the name does not parse or cannot be read.
+- The item is `main`, or has an `@export` or `@link_name` attribute.
+- The item is public and a file elsewhere in the repository imports it from
+  this package. The repository is the nearest directory above the package that
+  holds `.git`.
+- The document is in no package and imports the item from another module.
+
+The rename does not run the checker. Uses in other repositories are not seen.
 
 Completion and inlay hints work on a document the checker rejects: the module
 is typed with its diagnostics kept, and the Lens request layer runs over that

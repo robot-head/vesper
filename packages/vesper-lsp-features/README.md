@@ -20,6 +20,7 @@ compact writer (`json.ves`) rather than `@vesper/serde`.
 | Anvil code actions | `lsp_anvil_actions` | `anvil.ves` |
 | Extract function: the parameters, borrow modes, field projections, results and effect row of a selection, and the edited source. A checker chooses among the candidates | `extract_plan`, `extract_render` | `extract.ves` |
 | Find references: the local or item under the cursor, and its uses in a module | `refs_symbol`, `refs_local_uses`, `refs_item_uses` | `refs.ves` |
+| Rename: what may be renamed, why a new name is refused, and the edits | `rename_target`, `rename_local_problem`, `rename_module_problem`, `rename_put_edits` | `rename.ves` |
 | Benchmark code lenses and `vesper.runBenchmark` | `run_benchmark` | `benchmark.ves` |
 | Macro preview | `lsp_macro_preview` | `macro_preview.ves` |
 | The recovery gate: limits, source identity, syntax diagnostic bound, declaration, site and token census, checked before any complete item is parsed | `lsp_recovery_gate` | `recovery.ves` |

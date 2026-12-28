@@ -12,7 +12,7 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{Ast, GenericNode, expr_at, list_at, list_len, pat_at};
-use @vesper/ast::lower::lower_source;
+use @vesper/ast::lower::lower_source_tests;
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::{lex, token_end, token_start};
@@ -24,6 +24,8 @@ use self::nav::{
     E_FOR,
     E_HANDLE,
     E_MATCH,
+    E_NAME,
+    E_STRUCT,
     P_BIND,
     P_CONSTRUCTOR,
     P_TUPLE,
@@ -42,31 +44,31 @@ const NO_NODE: u32 = 4294967295;
 const TK_COMMENT: u8 = 1;
 const TK_BLOCK_COMMENT: u8 = 2;
 const TK_WHITESPACE: u8 = 0;
-const TK_UPPER: u8 = 3;
-const TK_LOWER: u8 = 4;
-const TK_L_PAREN: u8 = 32;
-const TK_R_PAREN: u8 = 33;
-const TK_L_BRACE: u8 = 34;
-const TK_R_BRACE: u8 = 35;
-const TK_COMMA: u8 = 38;
-const TK_SEMI: u8 = 39;
-const TK_COLON: u8 = 40;
-const TK_COLON_COLON: u8 = 41;
-const TK_DOT: u8 = 42;
-const TK_AT: u8 = 44;
+pub const TK_UPPER: u8 = 3;
+pub const TK_LOWER: u8 = 4;
+pub const TK_L_PAREN: u8 = 32;
+pub const TK_R_PAREN: u8 = 33;
+pub const TK_L_BRACE: u8 = 34;
+pub const TK_R_BRACE: u8 = 35;
+pub const TK_COMMA: u8 = 38;
+pub const TK_SEMI: u8 = 39;
+pub const TK_COLON: u8 = 40;
+pub const TK_COLON_COLON: u8 = 41;
+pub const TK_DOT: u8 = 42;
+pub const TK_AT: u8 = 44;
 const TK_FAT_ARROW: u8 = 47;
 const TK_EOF: u8 = 70;
 
 // What a token is, apart from its text.
 const ROLE_PLAIN: u8 = 0;
 // Inside a `use` declaration.
-const ROLE_USE: u8 = 1;
+pub const ROLE_USE: u8 = 1;
 // A field path inside `.{ }`.
-const ROLE_PROJECTION: u8 = 2;
+pub const ROLE_PROJECTION: u8 = 2;
 // The name a top-level `fn`, `struct` and the like declares.
-const ROLE_DECLARATION: u8 = 3;
+pub const ROLE_DECLARATION: u8 = 3;
 // A method or an enum variant being declared.
-const ROLE_MEMBER: u8 = 4;
+pub const ROLE_MEMBER: u8 = 4;
 
 // The root module of a package: `lib.ves` or `main.ves`, named by `self`.
 pub const ROOT_MODULE: Str = "";
@@ -98,6 +100,11 @@ pub struct Scan {
     use_module: ChunkSeq[u64],
     use_external: ChunkSeq[bool],
     use_public: ChunkSeq[bool],
+    // Tokens written as `{ name }` in a struct literal or pattern, where the
+    // name is also a field's.
+    shorthand: ChunkSeq[u64],
+    // The syntax tree, and so the scopes, is that of the whole module.
+    parses: bool,
 }
 
 // The name a cursor stands on.
@@ -132,20 +139,20 @@ pub fn spans_new() -> Spans {
     }
 }
 
-fn at_u64(in column: Slice[u64], i: u64) -> u64 {
+pub fn at_u64(in column: Slice[u64], i: u64) -> u64 {
     column.try_get(i).unwrap_or(NO_TOKEN_INDEX)
 }
 
-fn kind_of(in scan: Scan, i: u64) -> u8 {
+pub fn kind_of(in scan: Scan, i: u64) -> u8 {
     scan.kind.try_get(i).unwrap_or(TK_EOF)
 }
 
-fn role_of(in scan: Scan, i: u64) -> u8 {
+pub fn role_of(in scan: Scan, i: u64) -> u8 {
     scan.role.try_get(i).unwrap_or(ROLE_PLAIN)
 }
 
 // The kind of the token before `i`, or `TK_EOF` for the first.
-fn before(in scan: Scan, i: u64) -> u8 {
+pub fn before(in scan: Scan, i: u64) -> u8 {
     if i == 0 {
         TK_EOF
     } else {
@@ -153,7 +160,7 @@ fn before(in scan: Scan, i: u64) -> u8 {
     }
 }
 
-fn identifier(in scan: Scan, i: u64) -> bool {
+pub fn identifier(in scan: Scan, i: u64) -> bool {
     let kind = kind_of(in scan, i);
     kind == TK_UPPER || kind == TK_LOWER
 }
@@ -163,7 +170,7 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 // Whether tokens `i` and `j` of `src` spell the same text.
-fn spelled_alike(in scan: Scan, in src: Slice[u8], i: u64, j: u64) -> bool {
+pub fn spelled_alike(in scan: Scan, in src: Slice[u8], i: u64, j: u64) -> bool {
     let a = at_u64(in scan.start.as_slice(), i);
     let b = at_u64(in scan.start.as_slice(), j);
     let a_end = at_u64(in scan.end.as_slice(), i);
@@ -174,7 +181,7 @@ fn spelled_alike(in scan: Scan, in src: Slice[u8], i: u64, j: u64) -> bool {
     same(in src[a..a_end], in src[b..b_end])
 }
 
-fn spells(in scan: Scan, in src: Slice[u8], i: u64, in text: Slice[u8]) -> bool {
+pub fn spells(in scan: Scan, in src: Slice[u8], i: u64, in text: Slice[u8]) -> bool {
     let a = at_u64(in scan.start.as_slice(), i);
     let b = at_u64(in scan.end.as_slice(), i);
     if b -% a != text.len() {
@@ -183,7 +190,7 @@ fn spells(in scan: Scan, in src: Slice[u8], i: u64, in text: Slice[u8]) -> bool 
     same(in src[a..b], in text)
 }
 
-fn put_token(inout r#out: ChunkSeq[u8], in scan: Scan, in src: Slice[u8], i: u64) {
+pub fn put_token(inout r#out: ChunkSeq[u8], in scan: Scan, in src: Slice[u8], i: u64) {
     let a = at_u64(in scan.start.as_slice(), i);
     let b = at_u64(in scan.end.as_slice(), i);
     if a != NO_TOKEN_INDEX && b != NO_TOKEN_INDEX {
@@ -192,7 +199,7 @@ fn put_token(inout r#out: ChunkSeq[u8], in scan: Scan, in src: Slice[u8], i: u64
 }
 
 // The first significant token that starts at `at` or later.
-fn first_from(in scan: Scan, at: u64) -> u64 {
+pub fn first_from(in scan: Scan, at: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = scan.start.len();
     while lo < hi {
@@ -398,6 +405,19 @@ fn name_text(in ast: Ast, sym: u32) -> ChunkSeq[u8] {
     text
 }
 
+// Records the token at `at` as the shorthand for the field `field`.
+fn note_shorthand(inout scan: Scan, in src: Slice[u8], in ast: Ast, field: u32, at: u64) {
+    let token = first_from(in scan, at);
+    let previous = before(in scan, token);
+    if previous != TK_L_BRACE && previous != TK_COMMA {
+        return;
+    }
+    let text = name_text(in ast, field);
+    if spells(in scan, in src, token, in text.as_slice()) {
+        scan.shorthand.push(token);
+    }
+}
+
 // Binds every name pattern `pat` declares as visible in `from..to`.
 fn bind_pattern(inout scan: Scan, in src: Slice[u8], in ast: Ast, pat: u32, from: u64, to: u64) {
     let node = pat_at(in ast, pat);
@@ -418,7 +438,13 @@ fn bind_pattern(inout scan: Scan, in src: Slice[u8], in ast: Ast, pat: u32, from
     } else if node.kind == P_CONSTRUCTOR {
         for i in 0..(list_len(in ast, node.b) >> 1) {
             let at = (i +% i) +% 1;
-            bind_pattern(inout scan, in src, in ast, list_at(in ast, node.b, at), from, to);
+            let field = list_at(in ast, node.b, i +% i);
+            let part = list_at(in ast, node.b, at);
+            let inner = pat_at(in ast, part);
+            if node.c != 0 && inner.kind == P_BIND {
+                note_shorthand(inout scan, in src, in ast, field, widen_u64(inner.start));
+            }
+            bind_pattern(inout scan, in src, in ast, part, from, to);
         }
     }
 }
@@ -473,7 +499,15 @@ fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
     let node = expr_at(in ast, id);
     let start = widen_u64(node.start);
     let end = widen_u64(node.end);
-    if node.kind == E_CLOSURE {
+    if node.kind == E_STRUCT {
+        for i in 0..(list_len(in ast, node.b) >> 1) {
+            let value = expr_at(in ast, list_at(in ast, node.b, (i +% i) +% 1));
+            if value.kind == E_NAME {
+                let field = list_at(in ast, node.b, i +% i);
+                note_shorthand(inout scan, in src, in ast, field, widen_u64(value.start));
+            }
+        }
+    } else if node.kind == E_CLOSURE {
         for i in 0..list_len(in ast, node.a) {
             bind_parameter(inout scan, in src, in ast, list_at(in ast, node.a, i), end);
         }
@@ -538,10 +572,13 @@ pub fn refs_scan(in text: Str) -> Scan {
         use_module: ChunkSeq::new[u64](),
         use_external: ChunkSeq::new[bool](),
         use_public: ChunkSeq::new[bool](),
+        shorthand: ChunkSeq::new[u64](),
+        parses: false,
     };
     add_tokens(inout scan, in tokens);
     assign_roles(inout scan, in src);
-    let lowered = lower_source(in text);
+    let lowered = lower_source_tests(in text, false);
+    scan.parses = lowered.p.d.code.is_empty() && lowered.desync == 0;
     for i in 0..lowered.ast.fns.len() {
         let Option::Some(node) = lowered.ast.fns.at(i) else {
             continue;
@@ -579,7 +616,7 @@ pub fn refs_scan(in text: Str) -> Scan {
 }
 
 // The identifier token that holds byte `at` or ends there.
-fn token_at(in scan: Scan, at: u64) -> u64 {
+pub fn token_at(in scan: Scan, at: u64) -> u64 {
     let mut i = first_from(in scan, at +% 1);
     loop {
         if i == 0 {
@@ -598,7 +635,7 @@ fn token_at(in scan: Scan, at: u64) -> u64 {
 
 // Whether token `i` is a handler clause's name: `name(..) =>` in clause
 // position.
-fn clause_name(in scan: Scan, i: u64) -> bool {
+pub fn clause_name(in scan: Scan, i: u64) -> bool {
     let previous = before(in scan, i);
     if previous != TK_L_BRACE && previous != TK_COMMA && previous != TK_R_BRACE {
         return false;
@@ -647,7 +684,7 @@ fn may_name(in scan: Scan, i: u64) -> bool {
 }
 
 // The declaring token of the local binding that token `i` refers to.
-fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
+pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
     for k in 0..scan.bound_token.len() {
         if at_u64(in scan.bound_token.as_slice(), k) == i {
             return i;
@@ -968,11 +1005,11 @@ pub fn refs_offset(in src: Slice[u8], line: u32, character: u32) -> Option[u64] 
     Option::Some(at)
 }
 
-fn continuation(byte: u8) -> bool {
+pub fn continuation(byte: u8) -> bool {
     (byte & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION
 }
 
-fn units_of(byte: u8) -> u32 {
+pub fn units_of(byte: u8) -> u32 {
     if continuation(byte) {
         0
     } else if byte >= UTF8_FOUR_BYTES {
@@ -982,9 +1019,42 @@ fn units_of(byte: u8) -> u32 {
     }
 }
 
+// A byte of a source and its UTF-16 position.
+pub struct Cursor {
+    at: u64,
+    line: u32,
+    character: u32,
+}
+
+pub fn cursor_new() -> Cursor {
+    Cursor { at: 0, line: 0, character: 0 }
+}
+
+// The range of the name at `start..end`, which lies on one line at or after
+// the cursor. The source is read once for spans taken in order.
+pub fn range_of(in src: Slice[u8], inout cursor: Cursor, start: u64, end: u64) -> Range {
+    while cursor.at < start && cursor.at < src.len() {
+        let byte = src.try_get(cursor.at).unwrap_or(0);
+        if byte == NEWLINE {
+            cursor.line = cursor.line +% 1;
+            cursor.character = 0;
+        } else {
+            cursor.character = cursor.character +% units_of(byte);
+        }
+        cursor.at = cursor.at +% 1;
+    }
+    let mut width: u32 = 0;
+    for k in start..end {
+        width = width +% units_of(src.try_get(k).unwrap_or(0));
+    }
+    Range {
+        start: Position { line: cursor.line, character: cursor.character },
+        end: Position { line: cursor.line, character: cursor.character +% width },
+    }
+}
+
 // Appends an LSP `Location` of `uri` for each span, comma separated, while
-// `out` stays within `limit` bytes. Spans are in source order, so the source
-// is read once.
+// `out` stays within `limit` bytes. Spans are in source order.
 pub fn refs_put_locations(
     inout r#out: ChunkSeq[u8],
     in uri: Slice[u8],
@@ -993,9 +1063,7 @@ pub fn refs_put_locations(
     include_declaration: bool,
     limit: u64,
 ) {
-    let mut at: u64 = 0;
-    let mut line: u32 = 0;
-    let mut character: u32 = 0;
+    let mut cursor = cursor_new();
     for i in 0..spans.start.len() {
         if !include_declaration && spans.declares.try_get(i).unwrap_or(false) {
             continue;
@@ -1005,32 +1073,12 @@ pub fn refs_put_locations(
         }
         let start = at_u64(in spans.start.as_slice(), i);
         let end = at_u64(in spans.end.as_slice(), i);
-        while at < start && at < src.len() {
-            let byte = src.try_get(at).unwrap_or(0);
-            if byte == NEWLINE {
-                line = line +% 1;
-                character = 0;
-            } else {
-                character = character +% units_of(byte);
-            }
-            at = at +% 1;
-        }
-        // A name lies on one line.
-        let mut width: u32 = 0;
-        for k in start..end {
-            width = width +% units_of(src.try_get(k).unwrap_or(0));
-        }
+        let range = range_of(in src, inout cursor, start, end);
         if r#out.len() > 1 {
             r#out.push(44);
         }
         put(inout r#out, in "{\"range\":");
-        put_range(
-            inout r#out,
-            Range {
-                start: Position { line, character },
-                end: Position { line, character: character +% width },
-            },
-        );
+        put_range(inout r#out, range);
         put(inout r#out, in ",\"uri\":");
         put_string(inout r#out, in uri);
         r#out.push(125);
