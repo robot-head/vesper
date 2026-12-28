@@ -12,7 +12,6 @@ use @vesper/ast::{
     EffectsNode,
     GenericNode,
     TYPE_NAMED,
-    TYPE_TUPLE,
     list_at,
     list_len,
     none,
@@ -21,9 +20,10 @@ use @vesper/ast::{
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::items_with_aliases;
 use @vesper/check-collect::name_text;
+use @vesper/check-core-typing::relations::{compatible, unresolved};
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::{Names, PULSE_CANCEL, PULSE_TIMER};
-use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, Vars};
+use @vesper/check-data::names::{PULSE_CANCEL, PULSE_TIMER};
+use @vesper/check-data::types::{TyMode, TyPass, Vars, substitute};
 use @vesper/check-data::world::{Bounds, SpanRow, bounds_new, mode_of, sort_span_rows};
 use @vesper/check-diagnostics::{
     CheckedFields,
@@ -42,10 +42,10 @@ use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{k_at, k_fn, k_impl, k_struct, k_upper};
 use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
 use @vesper/front::util::w32;
+use @vesper/check-lower-input::section::ty;
 use @vesper/place-ir::{Op, Program};
 use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
 use self::authority::{NAME_OVERFLOW, NAME_RUNTIME, READ_PASS};
-use self::classify::MAX_DEPTH;
 use self::expand::NONE;
 use self::report::{SUGAR_CODE_DEFINITION, SUGAR_CODE_USE, WORD_BYTES};
 use self::scope::bytes_equal;
@@ -57,7 +57,6 @@ const FLOOR_SINK: u64 = 4;
 const FAIL_NAME: Str = "Fail";
 // The built-in raise, which no declared effect lists as its operation.
 const RAISE_CALL: Str = "Fail::raise";
-const ROOT_LEVEL: u64 = 0;
 // `ExprNode.kind` of an index, a `?` and an assignment.
 const EX_INDEX: u8 = 8;
 const EX_TRY: u8 = 9;
@@ -128,102 +127,29 @@ fn emitted(in region: ForgeRegion) -> Ast {
     lower_source(in text.as_str()).ast
 }
 
-// Whether type `i` of the emitted row is type `j` of the module. A type
-// parameter of the called function is the type `vars` has for it.
-fn called_type_matches(
-    in row: Ast,
-    i: u32,
-    in a: Ast,
-    j: u32,
-    in types: Types,
-    in names: Names,
-    in vars: Vars,
-    depth: u64,
-) -> bool {
-    if depth > MAX_DEPTH {
-        return false;
-    }
-    let expected = type_at(in row, i);
-    let actual = type_at(in a, j);
-    if actual.kind == TYPE_NAMED && list_len(in a, actual.b) == 0 {
-        let bound = vars.get(names.lookup(in name_text(in a, actual.a).as_bytes()));
-        if bound != none() {
-            return argument_matches(in row, i, in types, in names, bound, depth);
-        }
-    }
-    if expected.kind != actual.kind {
-        return false;
-    }
-    if expected.kind == TYPE_NAMED {
-        if !bytes_equal(
-            in name_text(in row, expected.a).as_bytes(),
-            in name_text(in a, actual.a).as_bytes(),
-        ) {
-            return false;
-        }
-        return called_args_match(
-            in row,
-            expected.b,
-            in a,
-            actual.b,
-            in types,
-            in names,
-            in vars,
-            depth +% 1,
-        );
-    }
-    expected.kind == TYPE_TUPLE
-        && called_args_match(
-            in row,
-            expected.a,
-            in a,
-            actual.a,
-            in types,
-            in names,
-            in vars,
-            depth +% 1,
-        )
+// The type of node `node` of `a`, with the type arguments `vars` of a call.
+fn called_type(inout ctx: Ctx, in a: Ast, node: u32, in vars: Vars) -> u32 {
+    let written = ty(inout ctx, in a, node);
+    substitute(inout ctx.types, written, in vars)
 }
 
-fn called_args_match(
-    in row: Ast,
-    xs: u32,
-    in a: Ast,
-    ys: u32,
-    in types: Types,
-    in names: Names,
-    in vars: Vars,
-    depth: u64,
-) -> bool {
-    let n = list_len(in row, xs);
-    if n != list_len(in a, ys) {
+// Whether type `node` of the row `allowed` is the checked type `actual`, by the
+// rule that compares effect arguments in the checker.
+fn row_type_matches(inout ctx: Ctx, in allowed: Ast, node: u32, actual: u32) -> bool {
+    if actual == none() || unresolved(in ctx.types, actual) {
         return false;
     }
-    for i in 0..n {
-        if !called_type_matches(
-            in row,
-            list_at(in row, xs, i),
-            in a,
-            list_at(in a, ys, i),
-            in types,
-            in names,
-            in vars,
-            depth,
-        ) {
-            return false;
-        }
-    }
-    true
+    let expected = ty(inout ctx, in allowed, node);
+    compatible(in ctx.types, ctx.world.k, expected, actual)
 }
 
 // Whether the row `allowed` has the effect `actual` that a called function
 // declares, at the type arguments `vars` of the call.
 fn permits_called(
+    inout ctx: Ctx,
     in allowed: Ast,
     in a: Ast,
     actual: EffectNode,
-    in types: Types,
-    in names: Names,
     in vars: Vars,
 ) -> bool {
     let name = name_text(in a, actual.name);
@@ -241,19 +167,20 @@ fn permits_called(
             {
                 continue;
             }
-            if list_len(in allowed, e.args) == 0
-                || actual.args != none()
-                    && called_args_match(
-                        in allowed,
-                        e.args,
-                        in a,
-                        actual.args,
-                        in types,
-                        in names,
-                        in vars,
-                        ROOT_LEVEL,
-                    )
-            {
+            let arity = list_len(in allowed, e.args);
+            if arity == 0 {
+                return true;
+            }
+            if actual.args == none() || list_len(in a, actual.args) != arity {
+                continue;
+            }
+            let mut valid = true;
+            for i in 0..arity {
+                let declared = called_type(inout ctx, in a, list_at(in a, actual.args, i), in vars);
+                let node = list_at(in allowed, e.args, i);
+                valid = valid && row_type_matches(inout ctx, in allowed, node, declared);
+            }
+            if valid {
                 return true;
             }
         }
@@ -317,51 +244,6 @@ fn refuse_effect(inout issues: PolicyErrors, in region: ForgeRegion, in name: Sl
     );
 }
 
-// Effect arguments on an operation are usually inferred. Compare the
-// actual substitution from the checked call site to the emitted row,
-// including the full structure of tuple and nested named arguments.
-fn argument_matches(
-    in row: Ast,
-    node: u32,
-    in types: Types,
-    in names: Names,
-    ty: u32,
-    depth: u64,
-) -> bool {
-    if ty == none() || depth > MAX_DEPTH {
-        return false;
-    }
-    let expected = type_at(in row, node);
-    let mut children = none();
-    if expected.kind == TYPE_NAMED && types.kind(ty) == TyKind::Named {
-        let name = name_text(in row, expected.a);
-        if names.lookup(in name.as_bytes()) != types.name(ty) {
-            return false;
-        }
-        children = expected.b;
-    } else if expected.kind == TYPE_TUPLE && types.kind(ty) == TyKind::Tuple {
-        children = expected.a;
-    } else {
-        return false;
-    }
-    if types.arity(ty) != list_len(in row, children) {
-        return false;
-    }
-    for i in 0..types.arity(ty) {
-        if !argument_matches(
-            in row,
-            list_at(in row, children, i),
-            in types,
-            in names,
-            types.arg(ty, i),
-            depth +% 1,
-        ) {
-            return false;
-        }
-    }
-    true
-}
-
 // Whether the row `allowed` lists an unlabelled `Fail`, of any payload.
 fn declares_fail(in allowed: Ast) -> bool {
     for k in 0..allowed.effect_nodes.len() {
@@ -376,13 +258,15 @@ fn declares_fail(in allowed: Ast) -> bool {
     false
 }
 
+// Whether the row `row` has the effect `owner` at the type arguments that the
+// checked call `vars` gives its parameters `params`. The arguments of an
+// operation's effect are usually inferred.
 fn permits_instance(
+    inout ctx: Ctx,
     in row: Ast,
     in owner: Slice[u8],
     in a: Ast,
     params: u32,
-    in types: Types,
-    in names: Names,
     in vars: Vars,
 ) -> bool {
     let arity = list_len(in a, params);
@@ -400,15 +284,9 @@ fn permits_instance(
                 guard let Option::Some(param) = a.generics.get(idx_from_raw[GenericNode](id)) else {
                     return false;
                 };
-                let symbol = names.lookup(in name_text(in a, param.name).as_bytes());
-                if !argument_matches(
-                    in row,
-                    list_at(in row, e.args, j),
-                    in types,
-                    in names,
-                    vars.get(symbol),
-                    ROOT_LEVEL,
-                ) {
+                let symbol = ctx.names.lookup(in name_text(in a, param.name).as_bytes());
+                let node = list_at(in row, e.args, j);
+                if !row_type_matches(inout ctx, in row, node, vars.get(symbol)) {
                     valid = false;
                     break;
                 }
@@ -423,13 +301,12 @@ fn permits_instance(
 
 fn call_effects(
     inout issues: PolicyErrors,
+    inout ctx: Ctx,
     in region: ForgeRegion,
     in allowed: Ast,
     in a: Ast,
     in callee: Slice[u8],
     timed: bool,
-    in types: Types,
-    in names: Names,
     in vars: Vars,
 ) {
     for i in 0..a.fns.len() {
@@ -441,7 +318,7 @@ fn call_effects(
                 for j in 0..list_len(in a, row.instances) {
                     let id = list_at(in a, row.instances, j);
                     if let Option::Some(e) = a.effect_nodes.get(idx_from_raw[EffectNode](id)) {
-                        if !permits_called(in allowed, in a, e, in types, in names, in vars) {
+                        if !permits_called(inout ctx, in allowed, in a, e, in vars) {
                             let name = name_text(in a, e.name);
                             refuse_effect(inout issues, in region, in name.as_bytes());
                         }
@@ -485,12 +362,11 @@ fn call_effects(
                 }
                 if list_len(in a, decl.generics) != 0
                     && permits_instance(
+                        inout ctx,
                         in allowed,
                         in name.as_bytes(),
                         in a,
                         decl.generics,
-                        in types,
-                        in names,
                         in vars,
                     )
                 {
@@ -987,7 +863,7 @@ fn check_plain_policy(
             if let Option::Some(allowed) = rows.try_get(r) {
                 check_region(
                     inout issues,
-                    in l.ctx,
+                    inout l.ctx,
                     in l.program,
                     in ast,
                     in region,
@@ -1010,7 +886,7 @@ fn check_plain_policy(
 // `allowed` the row its rule may use.
 fn check_region(
     inout issues: PolicyErrors,
-    in ctx: Ctx,
+    inout ctx: Ctx,
     in program: Program,
     in ast: Ast,
     in region: ForgeRegion,
@@ -1071,13 +947,12 @@ fn check_region(
             let vars = call_vars(in calls, inst.s0, inst.s1);
             call_effects(
                 inout issues,
+                inout ctx,
                 in region,
                 in allowed,
                 in ast,
                 in name.as_slice(),
                 timers.cover(inst.s0, inst.s1),
-                in ctx.types,
-                in ctx.names,
                 in vars,
             );
         }
