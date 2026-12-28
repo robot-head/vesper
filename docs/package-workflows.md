@@ -179,7 +179,7 @@ vesper publish path/to/package --vpkg /tmp/package.vpkg
 vesper publish path/to/package --store /tmp/cas -o /tmp/receipt.json --json
 ```
 
-Given a directory, `vesper publish` reads its `Loom.toml`, runs `vesper check` on the package and builds its `.vpkg` source archive. It uploads nothing and needs no registry. `--vpkg` writes the archive, `--store` puts it into a local CAS directory as a source blob, and `-o` writes the receipt. The receipt has `status: "packaged"`, the package name and version, `source_id`, `archive_bytes`, the list of `files` and the `cas` record; the text output also lists every file, so read it to see what the archive holds.
+Given a directory, `vesper publish` reads its `Loom.toml`, runs `vesper check` on the package and builds its `.vpkg` source archive. Without `--registry` or `--url` (see [registry commands](#registry-commands)) it uploads nothing and needs no registry. `--vpkg` writes the archive, `--store` puts it into a local CAS directory as a source blob, and `-o` writes the receipt. The receipt has `status: "packaged"`, the package name and version, `source_id`, `archive_bytes`, the list of `files` and the `cas` record; the text output also lists every file, so read it to see what the archive holds.
 
 With a release mode, a directory is also held to the SemVer gate:
 
@@ -306,9 +306,10 @@ A grant is not enough on its own. A workflow may act on `@scope/name` only if th
 
 ## Registry commands
 
-`vesper add`, `vesper login`, `vesper yank` and `vesper owner` are what a package's users and authors run against a registry. `vesper-registry`, built from `packages/vesper-tool-registry` with the same libraries as `loom-local`, serves them from beside `vesper` or from `PATH`. It runs on Linux and macOS.
+`vesper publish --registry`, `vesper add`, `vesper login`, `vesper yank` and `vesper owner` are what a package's users and authors run against a registry. `vesper-registry`, built from `packages/vesper-tool-registry` with the same libraries as `loom-local`, serves them from beside `vesper` or from `PATH`. It runs on Linux and macOS.
 
 ```sh
+vesper publish path/to/package --registry default
 vesper add @scope/name --effects Alloc
 vesper login
 vesper yank @scope/name@1.0.0 --reason "a bad build"
@@ -317,8 +318,9 @@ vesper owner add @scope/name owner/repository
 
 `add @scope/name[@REQUIREMENT]` takes the registry from the `[registries]` table of `Loom.toml`, verifies what it serves as `vesper fetch` does, picks the newest release that meets the requirement and writes it into `[dependencies]`. Without a requirement it writes `^` and that version. `--effects` lists the capabilities granted to the dependency and `--features` the features requested. A release that asks for a capability that was not granted is refused and nothing is written, as is a grant outside the package's own `capability_ceiling`. A package forbids unsafe FFI unless its manifest says `forbid_unsafe_ffi = false`, and one that does takes neither a release that asks for foreign code nor one that turns the ban off. `--registry` names a registry, `--manifest` the file to edit and `--state` the registry state directory, `~/.vesper/registry` otherwise.
 
-`login`, `yank` and `owner` send requests to the registry's `api_url`, taken from `--url` or from `Loom.toml`:
+`publish`, `login`, `yank` and `owner` send requests to the registry's `api_url`, taken from `--url` or from `Loom.toml`:
 
+- `publish PACKAGE_DIR` sends the package's `.vpkg` archive to the registry named by `--registry` or `--url`. `--registry NAME` reads the `[registries]` table of the package's own `Loom.toml`, or of the file `--manifest` names. The registry runs its own checks; none of the local release gates run.
 - `login` checks that the registry accepts this job's identity and prints the account.
 - `yank` withdraws a release. It requires a reason.
 - `owner list`, `owner add` and `owner remove` show and change the accounts that may publish and yank a package. A package keeps at least one owner, and where the registry takes GitHub's tokens, an owner is a repository of the account that has the scope.
