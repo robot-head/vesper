@@ -75,6 +75,7 @@ use @vesper/check-data::row_slots::{
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at};
 use @vesper/check-data::world::{Variant, constructor};
+use self::handler_loans::handler_loan_findings;
 use self::pact_ast::{DYN_TYPE_NAME, GENERATED_PREFIX, VTABLE_STUB_PREFIX};
 use self::projections::{
     NameUses,
@@ -93,6 +94,7 @@ use self::projections::{
 };
 use self::scopes::ident_byte;
 use self::slice_proof::{disjoint_intervals, distinct_indices, pure};
+use self::view_loans::{ViewLoan, gives_apart, view_loans};
 use self::linear::{
     SPAN_WIDTH,
     drain_checkpoint,
@@ -718,7 +720,7 @@ fn reads_copy_callee(in ck: Ck, e: u32) -> bool {
 }
 
 // The pass of argument `i` of the call `ex`.
-fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
+pub fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
     let callee = ck.ex(ex.x);
     // An unqualified call can resolve to a local function value even
     // when the module has a helper with the same name. Its own checked
@@ -2202,12 +2204,14 @@ fn view_source_findings(
     in writes: Slice[Write],
     inout found: ChunkSeq[FailUnwind],
 ) -> bool {
+    let loans = view_loans(inout ck);
     let mut viewed = take_vector[u32](inout ck.work.ids);
     let mut path = take_vector[u32](inout ck.work.ids);
     let checked = view_source_findings_with_buffers(
         in ck,
         in user,
         in spans,
+        in loans.as_slice(),
         in writes,
         inout found,
         inout viewed,
@@ -2222,32 +2226,26 @@ fn view_source_findings_with_buffers(
     in ck: Ck,
     in user: ChunkSeq[u8],
     in spans: FunctionSpans,
+    in loans: Slice[ViewLoan],
     in writes: Slice[Write],
     inout found: ChunkSeq[FailUnwind],
     inout viewed: ChunkSeq[u32],
     inout path: ChunkSeq[u32],
 ) -> bool {
-    for r in 0..ck.let_views.len() / LET_VIEW_WIDTH {
-        let row = r *% LET_VIEW_WIDTH;
-        let place = wrapping_u32(ck.let_views.try_get(row +% LET_VIEW_PLACE).unwrap_or(0));
-        let root = place_root(in ck, place);
+    for loan in loans {
+        let root = place_root(in ck, loan.place);
         if root == NONE32 {
             continue;
         }
-        let from = ck.let_views.try_get(row +% LET_VIEW_LET_END).unwrap_or(0);
-        let to = ck.let_views.try_get(row +% LET_VIEW_BLOCK_END).unwrap_or(0);
-        let name = wrapping_u32(ck.let_views.try_get(row +% LET_VIEW_NAME).unwrap_or(0));
-        let pat_start = ck.let_views.try_get(row +% LET_VIEW_PAT_START).unwrap_or(0);
-        let pat_end = ck.let_views.try_get(row +% LET_VIEW_PAT_END).unwrap_or(0);
-        let source_site = root_site(in ck, place);
+        let source_site = root_site(in ck, loan.place);
         viewed.clear();
-        place_of(in ck, place, inout viewed);
+        place_of(in ck, loan.place, inout viewed);
         for i in 0..writes.len() {
             let wr = match writes.try_get(i) {
                 Option::Some(x) => x,
                 Option::None => continue,
             };
-            if wr.root != root || wr.start < from || wr.end > to {
+            if wr.root != root || wr.start < loan.from || wr.end > loan.to {
                 continue;
             }
             // Only a `sink` or `inout` source records the loan.
@@ -2290,18 +2288,21 @@ fn view_source_findings_with_buffers(
                 if !paths_overlap(in path, in viewed) {
                     continue;
                 }
+                let span = ck.ex(at);
+                if gives_apart(in ck, loan, span) {
+                    continue;
+                }
                 if interval_of(in ck, at) {
                     return false;
                 }
-                let span = ck.ex(at);
                 found.push(FailUnwind {
                     kind: FINDING_VIEW_SOURCE,
-                    effect: name,
+                    effect: loan.name,
                     start: span.start,
                     end: span.end,
                     name: at,
-                    binding_start: pat_start,
-                    binding_end: pat_end,
+                    binding_start: loan.pat_start,
+                    binding_end: loan.pat_end,
                     use_start: if wr.moved {
                         VIEW_SOURCE_MOVED
                     } else {
@@ -3393,7 +3394,7 @@ fn names_outside_views(
 // `copy` lent by an expression other than a closure or a parameter. Marks
 // its borrowed operands and records its `inout` writes.
 // How the method call `ex` (`e`, callee `callee`) passes its receiver.
-fn receiver_pass(inout ck: Ck, e: u32, ex: Ex, callee: Ex) -> u8 {
+pub fn receiver_pass(inout ck: Ck, e: u32, ex: Ex, callee: Ex) -> u8 {
     let answered = answered_function(in ck, ex.start, ex.end);
     let mut pass = if answered != NONE32 {
         param_pass(in ck, answered, 0)
@@ -5849,7 +5850,7 @@ fn returns_from_function(in ck: Ck, moved: Ex, function_end: u64) -> bool {
 }
 
 // The binder start of the binding the place `e` is rooted at, or `NONE64`.
-fn root_site(in ck: Ck, e: u32) -> u64 {
+pub fn root_site(in ck: Ck, e: u32) -> u64 {
     let mut at = e;
     for guard in 0..ck.exs.len() {
         if widen_u64(at) >= ck.exs.len() {
@@ -5869,7 +5870,7 @@ fn root_site(in ck: Ck, e: u32) -> u64 {
 
 // Whether no execution runs both expressions: they lie in the two branches of
 // one `if` or in different arms of one `match`.
-fn exclusive(in ck: Ck, a: Ex, b: Ex) -> bool {
+pub fn exclusive(in ck: Ck, a: Ex, b: Ex) -> bool {
     // A construct reaching outside the function holding both is generated
     // code whose span is not its own.
     let mut scope: u64 = 0;
@@ -6606,7 +6607,7 @@ fn reach_end(in ck: Ck, e: u32, end: u64) -> u64 {
 
 // Whether the jump `jump` belongs to a loop that lies between `from` and `to`,
 // so that it cannot take control past `to`.
-fn in_loop_between(in ck: Ck, jump: u32, from: u64, to: u64) -> bool {
+pub fn in_loop_between(in ck: Ck, jump: u32, from: u64, to: u64) -> bool {
     let x = ck.ex(jump);
     let mut next = ck.next_enclosing(0, x.start, x.end);
     while next < ck.exs.len() {
@@ -7122,7 +7123,7 @@ fn loop_move_finding(
 
 // The clause of the handler `around` whose body holds `e`, or NONE64 when
 // `e` is in its state or handled body.
-fn clause_holding(in ck: Ck, around: Ex, e: Ex) -> u64 {
+pub fn clause_holding(in ck: Ck, around: Ex, e: Ex) -> u64 {
     for c in 0..widen_u64(around.n) {
         match ck.clauses.try_get(widen_u64(around.a) +% c) {
             Option::Some(cl) => {
@@ -7334,7 +7335,7 @@ fn without_viewed_causes(in found: Slice[FailUnwind]) -> ChunkSeq[FailUnwind] {
 }
 
 // The body block of the loop `lp`.
-fn loop_body_of(lp: Ex) -> u32 {
+pub fn loop_body_of(lp: Ex) -> u32 {
     if lp.kind == E_FOR { lp.z } else { lp.x }
 }
 
@@ -7514,7 +7515,7 @@ fn in_iterable(in ck: Ck, around: Ex, inner: Ex) -> bool {
 }
 
 // The span of the binder that starts at `site` (`NONE64` start when none).
-fn binder_span(in ck: Ck, root: u32, site: u64) -> (u64, u64) {
+pub fn binder_span(in ck: Ck, root: u32, site: u64) -> (u64, u64) {
     let mut pats = ck.pat_starts.first_at(ck.pat_extras.len(), site);
     while let Option::Some(i) = ck.pat_starts.step(ck.pat_extras.len(), inout pats) {
         match ck.pat_extras.try_get(i) {
@@ -8347,7 +8348,7 @@ fn element_argument_findings(
 
 // Whether the call `call` of a method on a place is an element view of a
 // sequence (`seq/check.rs` `element_view_scrutinee`).
-fn element_view_call(in ck: Ck, call: Ex) -> bool {
+pub fn element_view_call(in ck: Ck, call: Ex) -> bool {
     let callee = ck.ex(call.x);
     let receiver_type = ex_type(in ck, callee.x);
     if call.n != 1 || receiver_type == NONE32 {
@@ -9265,6 +9266,7 @@ pub fn maybe_ownership_error(
     }
     lent_read_findings(inout ck, in proj, in writes.as_slice(), inout found);
     element_argument_findings(inout ck, in proj, in writes.as_slice(), inout found);
+    handler_loan_findings(inout ck, inout found);
     taken.extend(in writes.as_slice());
     if !guard_findings(in ck, in taken, inout found) {
         return OWNERSHIP_MATCH;
