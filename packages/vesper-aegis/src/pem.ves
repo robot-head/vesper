@@ -1,5 +1,6 @@
-// @vesper/aegis::pem: PEM CERTIFICATE block scanner and RFC 4648 Base64 decoder (`src/chain.rs`).
+// @vesper/aegis::pem: PEM certificate and public key scanner and RFC 4648 Base64 decoder.
 
+const STATUS_OK: u64 = 0;
 const STATUS_MALFORMED: u64 = 1;
 const STATUS_EMPTY: u64 = 2;
 const STATUS_TOO_SMALL: u64 = 3;
@@ -26,10 +27,10 @@ const B64_PLUS_VAL: u64 = 62;
 const B64_SLASH_VAL: u64 = 63;
 const B64_INVALID: u64 = 255;
 
-const BEGIN_LEN: u64 = 27;
-const END_LEN: u64 = 25;
-const PUBKEY_BEGIN_LEN: u64 = 26;
-const PUBKEY_END_LEN: u64 = 24;
+const CERT_BEGIN: Str = "-----BEGIN CERTIFICATE-----";
+const CERT_END: Str = "-----END CERTIFICATE-----";
+const PUBKEY_BEGIN: Str = "-----BEGIN PUBLIC KEY-----";
+const PUBKEY_END: Str = "-----END PUBLIC KEY-----";
 const SPAN_STRIDE: u64 = 2;
 const BYTE_MASK: u64 = 255;
 const SHIFT_B0: u64 = 16;
@@ -70,70 +71,17 @@ fn b64_val(c: u64) -> u64 {
     B64_INVALID
 }
 
-// Match "-----BEGIN CERTIFICATE-----" (27 bytes) at `pos`.
-fn match_begin(in b: Slice[u8], pos: u64) -> bool {
-    if (pos +% BEGIN_LEN) > b.len() {
+// Whether `text` starts at `pos`.
+fn matches_at(in b: Slice[u8], pos: u64, in text: Slice[u8]) -> bool {
+    if (pos +% text.len()) > b.len() {
         return false;
     }
-    byte_at(in b, pos) == BYTE_DASH
-        && byte_at(in b, pos +% 1) == BYTE_DASH
-        && byte_at(in b, pos +% 2) == BYTE_DASH
-        && byte_at(in b, pos +% 3) == BYTE_DASH
-        && byte_at(in b, pos +% 4) == BYTE_DASH
-        && byte_at(in b, pos +% 5) == 66
-        && byte_at(in b, pos +% 6) == 69
-        && byte_at(in b, pos +% 7) == 71
-        && byte_at(in b, pos +% 8) == 73
-        && byte_at(in b, pos +% 9) == 78
-        && byte_at(in b, pos +% 10) == BYTE_SPACE
-        && byte_at(in b, pos +% 11) == 67
-        && byte_at(in b, pos +% 12) == 69
-        && byte_at(in b, pos +% 13) == 82
-        && byte_at(in b, pos +% 14) == 84
-        && byte_at(in b, pos +% 15) == 73
-        && byte_at(in b, pos +% 16) == 70
-        && byte_at(in b, pos +% 17) == 73
-        && byte_at(in b, pos +% 18) == 67
-        && byte_at(in b, pos +% 19) == 65
-        && byte_at(in b, pos +% 20) == 84
-        && byte_at(in b, pos +% 21) == 69
-        && byte_at(in b, pos +% 22) == BYTE_DASH
-        && byte_at(in b, pos +% 23) == BYTE_DASH
-        && byte_at(in b, pos +% 24) == BYTE_DASH
-        && byte_at(in b, pos +% 25) == BYTE_DASH
-        && byte_at(in b, pos +% 26) == BYTE_DASH
-}
-
-// Match "-----END CERTIFICATE-----" (25 bytes) at `pos`.
-fn match_end(in b: Slice[u8], pos: u64) -> bool {
-    if (pos +% END_LEN) > b.len() {
-        return false;
+    for i in 0..text.len() {
+        if byte_at(in b, pos +% i) != byte_at(in text, i) {
+            return false;
+        }
     }
-    byte_at(in b, pos) == BYTE_DASH
-        && byte_at(in b, pos +% 1) == BYTE_DASH
-        && byte_at(in b, pos +% 2) == BYTE_DASH
-        && byte_at(in b, pos +% 3) == BYTE_DASH
-        && byte_at(in b, pos +% 4) == BYTE_DASH
-        && byte_at(in b, pos +% 5) == 69
-        && byte_at(in b, pos +% 6) == 78
-        && byte_at(in b, pos +% 7) == 68
-        && byte_at(in b, pos +% 8) == BYTE_SPACE
-        && byte_at(in b, pos +% 9) == 67
-        && byte_at(in b, pos +% 10) == 69
-        && byte_at(in b, pos +% 11) == 82
-        && byte_at(in b, pos +% 12) == 84
-        && byte_at(in b, pos +% 13) == 73
-        && byte_at(in b, pos +% 14) == 70
-        && byte_at(in b, pos +% 15) == 73
-        && byte_at(in b, pos +% 16) == 67
-        && byte_at(in b, pos +% 17) == 65
-        && byte_at(in b, pos +% 18) == 84
-        && byte_at(in b, pos +% 19) == 69
-        && byte_at(in b, pos +% 20) == BYTE_DASH
-        && byte_at(in b, pos +% 21) == BYTE_DASH
-        && byte_at(in b, pos +% 22) == BYTE_DASH
-        && byte_at(in b, pos +% 23) == BYTE_DASH
-        && byte_at(in b, pos +% 24) == BYTE_DASH
+    true
 }
 
 fn skip_to_next_line(in b: Slice[u8], pos: u64) -> u64 {
@@ -151,266 +99,35 @@ fn skip_to_next_line(in b: Slice[u8], pos: u64) -> u64 {
     }
 }
 
-pub fn decode_pem_certificates(
+// Moves `pos` past the rest of a BEGIN line, which may only hold blanks.
+fn skip_header_end(in pem: Slice[u8], inout pos: u64) -> bool {
+    loop {
+        if pos >= pem.len() {
+            return true;
+        }
+        let c = byte_at(in pem, pos);
+        pos = pos +% 1;
+        if c == BYTE_LF {
+            return true;
+        }
+        if !is_ws(c) {
+            return false;
+        }
+    }
+}
+
+// Decodes the Base64 body that starts at `pos` into `der_out` from `out_pos`.
+// Stops with `pos` at the `footer` line and returns `STATUS_OK`, or returns the
+// status word of the failure.
+fn decode_body(
     in pem: Slice[u8],
+    inout pos: u64,
+    in footer: Slice[u8],
     inout der_out: Slice[u8],
-    inout spans: Slice[u64],
+    inout out_pos: u64,
 ) -> u64 {
     let n = pem.len();
     let out_cap = der_out.len();
-    let span_cap = spans.len();
-    let mut pos: u64 = 0;
-    let mut out_pos: u64 = 0;
-    let mut count: u64 = 0;
-
-    loop {
-        if pos >= n {
-            break;
-        }
-        if !match_begin(in pem, pos) {
-            pos = skip_to_next_line(in pem, pos);
-            continue;
-        }
-        // Advance past BEGIN line
-        pos = pos +% BEGIN_LEN;
-        loop {
-            if pos >= n {
-                break;
-            }
-            let c = byte_at(in pem, pos);
-            if c == BYTE_SPACE || c == BYTE_TAB || c == BYTE_CR {
-                pos = pos +% 1;
-                continue;
-            }
-            if c == BYTE_LF {
-                pos = pos +% 1;
-                break;
-            }
-            return STATUS_MALFORMED;
-        }
-
-        let cert_start = out_pos;
-        let mut acc: u64 = 0;
-        let mut q_len: u64 = 0;
-        let mut pad: u64 = 0;
-        let mut found_end = false;
-
-        loop {
-            if pos >= n {
-                break;
-            }
-            let c = byte_at(in pem, pos);
-            if c == BYTE_DASH && match_end(in pem, pos) {
-                pos = skip_to_next_line(in pem, pos +% END_LEN);
-                found_end = true;
-                break;
-            }
-            // Fast path: 4-byte Base64 quantum when q_len == 0 and no whitespace/padding.
-            if q_len == 0 && pad == 0 && (pos +% QUANTUM_LEN) <= n {
-                let v0 = b64_val(c);
-                let v1 = b64_val(byte_at(in pem, pos +% 1));
-                let v2 = b64_val(byte_at(in pem, pos +% 2));
-                let v3 = b64_val(byte_at(in pem, pos +% 3));
-                if (v0 | v1 | v2 | v3) < B64_INVALID {
-                    if (out_pos +% QUANTUM_OUT_BYTES) > out_cap {
-                        return STATUS_TOO_SMALL;
-                    }
-                    let q = (v0 << SHIFT_Q0) | (v1 << SHIFT_Q1) | (v2 << SHIFT_Q) | v3;
-                    der_out.try_set(out_pos, wrapping_u8((q >> SHIFT_B0) & BYTE_MASK));
-                    der_out.try_set(out_pos +% 1, wrapping_u8((q >> SHIFT_B1) & BYTE_MASK));
-                    der_out.try_set(out_pos +% 2, wrapping_u8(q & BYTE_MASK));
-                    out_pos = out_pos +% QUANTUM_OUT_BYTES;
-                    pos = pos +% QUANTUM_LEN;
-                    continue;
-                }
-            }
-            pos = pos +% 1;
-            if is_ws(c) {
-                continue;
-            }
-            if c == BYTE_EQ {
-                if q_len < 2 {
-                    return STATUS_MALFORMED;
-                }
-                pad = pad +% 1;
-                acc = acc << SHIFT_Q;
-                q_len = q_len +% 1;
-                if q_len == QUANTUM_LEN {
-                    if pad == 1 {
-                        if (out_pos +% 2) > out_cap {
-                            return STATUS_TOO_SMALL;
-                        }
-                        der_out.try_set(out_pos, wrapping_u8((acc >> SHIFT_B0) & BYTE_MASK));
-                        der_out.try_set(out_pos +% 1, wrapping_u8((acc >> SHIFT_B1) & BYTE_MASK));
-                        out_pos = out_pos +% 2;
-                    } else if pad == 2 {
-                        if (out_pos +% 1) > out_cap {
-                            return STATUS_TOO_SMALL;
-                        }
-                        der_out.try_set(out_pos, wrapping_u8((acc >> SHIFT_B0) & BYTE_MASK));
-                        out_pos = out_pos +% 1;
-                    } else {
-                        return STATUS_MALFORMED;
-                    }
-                    acc = 0;
-                    q_len = 0;
-                    // After padding, only whitespace allowed until END line
-                    loop {
-                        if pos >= n {
-                            break;
-                        }
-                        if match_end(in pem, pos) {
-                            pos = skip_to_next_line(in pem, pos +% END_LEN);
-                            found_end = true;
-                            break;
-                        }
-                        let w = byte_at(in pem, pos);
-                        if !is_ws(w) {
-                            return STATUS_MALFORMED;
-                        }
-                        pos = pos +% 1;
-                    }
-                    break;
-                }
-                continue;
-            }
-            if pad != 0 {
-                return STATUS_MALFORMED;
-            }
-            let v = b64_val(c);
-            if v == B64_INVALID {
-                return STATUS_MALFORMED;
-            }
-            acc = (acc << SHIFT_Q) | v;
-            q_len = q_len +% 1;
-            if q_len == QUANTUM_LEN {
-                if (out_pos +% 3) > out_cap {
-                    return STATUS_TOO_SMALL;
-                }
-                der_out.try_set(out_pos, wrapping_u8((acc >> SHIFT_B0) & BYTE_MASK));
-                der_out.try_set(out_pos +% 1, wrapping_u8((acc >> SHIFT_B1) & BYTE_MASK));
-                der_out.try_set(out_pos +% 2, wrapping_u8(acc & BYTE_MASK));
-                out_pos = out_pos +% 3;
-                acc = 0;
-                q_len = 0;
-            }
-        }
-
-        if !found_end || q_len != 0 {
-            return STATUS_MALFORMED;
-        }
-        let span_idx = count *% SPAN_STRIDE;
-        if (span_idx +% SPAN_STRIDE) > span_cap {
-            return STATUS_TOO_SMALL;
-        }
-        spans.try_set(span_idx, cert_start);
-        spans.try_set(span_idx +% 1, out_pos);
-        count = count +% 1;
-    }
-
-    if count == 0 {
-        return STATUS_EMPTY;
-    }
-    count << STATUS_SHIFT
-}
-
-// Match "-----BEGIN PUBLIC KEY-----" (26 bytes) at `pos`.
-fn match_pubkey_begin(in b: Slice[u8], pos: u64) -> bool {
-    if (pos +% PUBKEY_BEGIN_LEN) > b.len() {
-        return false;
-    }
-    byte_at(in b, pos) == BYTE_DASH
-        && byte_at(in b, pos +% 1) == BYTE_DASH
-        && byte_at(in b, pos +% 2) == BYTE_DASH
-        && byte_at(in b, pos +% 3) == BYTE_DASH
-        && byte_at(in b, pos +% 4) == BYTE_DASH
-        && byte_at(in b, pos +% 5) == 66
-        && byte_at(in b, pos +% 6) == 69
-        && byte_at(in b, pos +% 7) == 71
-        && byte_at(in b, pos +% 8) == 73
-        && byte_at(in b, pos +% 9) == 78
-        && byte_at(in b, pos +% 10) == BYTE_SPACE
-        && byte_at(in b, pos +% 11) == 80
-        && byte_at(in b, pos +% 12) == 85
-        && byte_at(in b, pos +% 13) == 66
-        && byte_at(in b, pos +% 14) == 76
-        && byte_at(in b, pos +% 15) == 73
-        && byte_at(in b, pos +% 16) == 67
-        && byte_at(in b, pos +% 17) == BYTE_SPACE
-        && byte_at(in b, pos +% 18) == 75
-        && byte_at(in b, pos +% 19) == 69
-        && byte_at(in b, pos +% 20) == 89
-        && byte_at(in b, pos +% 21) == BYTE_DASH
-        && byte_at(in b, pos +% 22) == BYTE_DASH
-        && byte_at(in b, pos +% 23) == BYTE_DASH
-        && byte_at(in b, pos +% 24) == BYTE_DASH
-        && byte_at(in b, pos +% 25) == BYTE_DASH
-}
-
-// Match "-----END PUBLIC KEY-----" (24 bytes) at `pos`.
-fn match_pubkey_end(in b: Slice[u8], pos: u64) -> bool {
-    if (pos +% PUBKEY_END_LEN) > b.len() {
-        return false;
-    }
-    byte_at(in b, pos) == BYTE_DASH
-        && byte_at(in b, pos +% 1) == BYTE_DASH
-        && byte_at(in b, pos +% 2) == BYTE_DASH
-        && byte_at(in b, pos +% 3) == BYTE_DASH
-        && byte_at(in b, pos +% 4) == BYTE_DASH
-        && byte_at(in b, pos +% 5) == 69
-        && byte_at(in b, pos +% 6) == 78
-        && byte_at(in b, pos +% 7) == 68
-        && byte_at(in b, pos +% 8) == BYTE_SPACE
-        && byte_at(in b, pos +% 9) == 80
-        && byte_at(in b, pos +% 10) == 85
-        && byte_at(in b, pos +% 11) == 66
-        && byte_at(in b, pos +% 12) == 76
-        && byte_at(in b, pos +% 13) == 73
-        && byte_at(in b, pos +% 14) == 67
-        && byte_at(in b, pos +% 15) == BYTE_SPACE
-        && byte_at(in b, pos +% 16) == 75
-        && byte_at(in b, pos +% 17) == 69
-        && byte_at(in b, pos +% 18) == 89
-        && byte_at(in b, pos +% 19) == BYTE_DASH
-        && byte_at(in b, pos +% 20) == BYTE_DASH
-        && byte_at(in b, pos +% 21) == BYTE_DASH
-        && byte_at(in b, pos +% 22) == BYTE_DASH
-        && byte_at(in b, pos +% 23) == BYTE_DASH
-}
-
-pub fn decode_pem_public_key(in pem: Slice[u8], inout der_out: Slice[u8]) -> u64 {
-    let n = pem.len();
-    let out_cap = der_out.len();
-    let mut pos: u64 = 0;
-
-    loop {
-        if pos >= n {
-            return STATUS_EMPTY;
-        }
-        if match_pubkey_begin(in pem, pos) {
-            break;
-        }
-        pos = skip_to_next_line(in pem, pos);
-    }
-
-    pos = pos +% PUBKEY_BEGIN_LEN;
-    loop {
-        if pos >= n {
-            break;
-        }
-        let c = byte_at(in pem, pos);
-        if c == BYTE_SPACE || c == BYTE_TAB || c == BYTE_CR {
-            pos = pos +% 1;
-            continue;
-        }
-        if c == BYTE_LF {
-            pos = pos +% 1;
-            break;
-        }
-        return STATUS_MALFORMED;
-    }
-
-    let mut out_pos: u64 = 0;
     let mut acc: u64 = 0;
     let mut q_len: u64 = 0;
     let mut pad: u64 = 0;
@@ -421,10 +138,11 @@ pub fn decode_pem_public_key(in pem: Slice[u8], inout der_out: Slice[u8]) -> u64
             break;
         }
         let c = byte_at(in pem, pos);
-        if c == BYTE_DASH && match_pubkey_end(in pem, pos) {
+        if c == BYTE_DASH && matches_at(in pem, pos, in footer) {
             found_end = true;
             break;
         }
+        // Fast path: 4-byte Base64 quantum when q_len == 0 and no whitespace/padding.
         if q_len == 0 && pad == 0 && (pos +% QUANTUM_LEN) <= n {
             let v0 = b64_val(c);
             let v1 = b64_val(byte_at(in pem, pos +% 1));
@@ -473,11 +191,12 @@ pub fn decode_pem_public_key(in pem: Slice[u8], inout der_out: Slice[u8]) -> u64
                 }
                 acc = 0;
                 q_len = 0;
+                // After padding, only whitespace allowed until END line
                 loop {
                     if pos >= n {
                         break;
                     }
-                    if match_pubkey_end(in pem, pos) {
+                    if matches_at(in pem, pos, in footer) {
                         found_end = true;
                         break;
                     }
@@ -515,6 +234,80 @@ pub fn decode_pem_public_key(in pem: Slice[u8], inout der_out: Slice[u8]) -> u64
 
     if !found_end || q_len != 0 {
         return STATUS_MALFORMED;
+    }
+    STATUS_OK
+}
+
+pub fn decode_pem_certificates(
+    in pem: Slice[u8],
+    inout der_out: Slice[u8],
+    inout spans: Slice[u64],
+) -> u64 {
+    let n = pem.len();
+    let span_cap = spans.len();
+    let begin = CERT_BEGIN.as_bytes();
+    let end = CERT_END.as_bytes();
+    let mut pos: u64 = 0;
+    let mut out_pos: u64 = 0;
+    let mut count: u64 = 0;
+
+    loop {
+        if pos >= n {
+            break;
+        }
+        if !matches_at(in pem, pos, in begin) {
+            pos = skip_to_next_line(in pem, pos);
+            continue;
+        }
+        pos = pos +% begin.len();
+        if !skip_header_end(in pem, inout pos) {
+            return STATUS_MALFORMED;
+        }
+        let cert_start = out_pos;
+        let status = decode_body(in pem, inout pos, in end, inout der_out, inout out_pos);
+        if status != STATUS_OK {
+            return status;
+        }
+        pos = skip_to_next_line(in pem, pos +% end.len());
+        let span_idx = count *% SPAN_STRIDE;
+        if (span_idx +% SPAN_STRIDE) > span_cap {
+            return STATUS_TOO_SMALL;
+        }
+        spans.try_set(span_idx, cert_start);
+        spans.try_set(span_idx +% 1, out_pos);
+        count = count +% 1;
+    }
+
+    if count == 0 {
+        return STATUS_EMPTY;
+    }
+    count << STATUS_SHIFT
+}
+
+pub fn decode_pem_public_key(in pem: Slice[u8], inout der_out: Slice[u8]) -> u64 {
+    let n = pem.len();
+    let begin = PUBKEY_BEGIN.as_bytes();
+    let mut pos: u64 = 0;
+
+    loop {
+        if pos >= n {
+            return STATUS_EMPTY;
+        }
+        if matches_at(in pem, pos, in begin) {
+            break;
+        }
+        pos = skip_to_next_line(in pem, pos);
+    }
+
+    pos = pos +% begin.len();
+    if !skip_header_end(in pem, inout pos) {
+        return STATUS_MALFORMED;
+    }
+    let mut out_pos: u64 = 0;
+    let end = PUBKEY_END.as_bytes();
+    let status = decode_body(in pem, inout pos, in end, inout der_out, inout out_pos);
+    if status != STATUS_OK {
+        return status;
     }
     out_pos << STATUS_SHIFT
 }
