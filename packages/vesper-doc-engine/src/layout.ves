@@ -18,6 +18,11 @@ pub const COLD: u8 = 2;
 const WORD_BYTES: u64 = 8;
 const MAX_LINE: u64 = 65535;
 const MAX_WIDTH: u64 = 4294967295;
+// The file of a ruler whose declaration is in a dependency.
+const NO_FILE: u64 = 18446744073709551615;
+// Package rulers are listed in two passes: wire records, then tiled slabs.
+const WIRE_PASS: u64 = 0;
+const RULER_PASSES: u64 = 2;
 
 // A ruler owns a single string table. Field descriptors remain plain
 // values across the walk, renderer, and hover boundary.
@@ -150,7 +155,119 @@ fn columns(
     Option::Some(true)
 }
 
-pub fn checked(in a: Ast, in source: Slice[u8], in adts: Slice[u32]) -> Option[ChunkSeq[Ruler]] {
+// Rulers computed on a package's assembled program, where every field type
+// is in scope. `files[i]` and `starts[i]` place the declaration of `rulers[i]`.
+pub struct PackageLayouts {
+    files: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    rulers: ChunkSeq[Ruler],
+}
+
+pub fn no_layouts() -> PackageLayouts {
+    PackageLayouts {
+        files: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        rulers: ChunkSeq::new[Ruler](),
+    }
+}
+
+// `a` is the assembled program of `source`, whose root file `i` begins at
+// `offsets[i]`; the root files end at `end`.
+pub fn package_layouts(
+    in a: Ast,
+    in source: Slice[u8],
+    in offsets: Slice[u64],
+    end: u64,
+) -> Option[PackageLayouts] {
+    let mut adts = ChunkSeq::new[u32]();
+    for id in self::types::sorted_adts(in a).as_slice() {
+        let n = adt_node(in a, id);
+        // A dependency's wire records can be fields of the package's own.
+        if n.wire || (n.tiled && widen_u64(n.start) < end) {
+            adts.push(id);
+        }
+    }
+    let mut found = no_layouts();
+    if adts.is_empty() {
+        return Option::Some(found);
+    }
+    let none_known = no_layouts();
+    found.rulers = checked(in a, in source, in adts.as_slice(), in none_known, 0)?;
+    for i in 0..found.rulers.len() {
+        let mut file = NO_FILE;
+        let mut start = 0u64;
+        if let Option::Some(r) = found.rulers.try_get(i) {
+            let at = widen_u64(adt_node(in a, r.adt).start);
+            for k in 0..offsets.len() {
+                let from = offsets[k];
+                if from <= at && at < end {
+                    file = k;
+                    start = at -% from;
+                }
+            }
+        }
+        found.files.push(file);
+        found.starts.push(start);
+    }
+    Option::Some(found)
+}
+
+fn copy_ruler(in r: Ruler, adt: u32) -> Ruler {
+    let mut result = slab(adt, r.kind, r.lanes, r.bytes, r.alignment);
+    result.names.extend(in r.names.as_slice());
+    result.fields.extend(in r.fields.as_slice());
+    result
+}
+
+// The package's rulers for `adts` of root file `file`, wire rulers first, or
+// None when one of those declarations has none.
+fn known(
+    in a: Ast,
+    in adts: Slice[u32],
+    in layouts: PackageLayouts,
+    file: u64,
+) -> Option[ChunkSeq[Ruler]] {
+    let mut result = ChunkSeq::new[Ruler]();
+    for pass in 0..RULER_PASSES {
+        for id in adts {
+            let n = adt_node(in a, id);
+            if !n.wire && !n.tiled {
+                continue;
+            }
+            let mut seen = false;
+            for i in 0..layouts.rulers.len() {
+                if layouts.files.try_get(i).unwrap_or(NO_FILE) != file
+                    || layouts.starts.try_get(i).unwrap_or(0) != widen_u64(n.start)
+                {
+                    continue;
+                }
+                seen = true;
+                if let Option::Some(r) = layouts.rulers.try_get(i) {
+                    if (r.kind == WIRE) == (pass == WIRE_PASS) {
+                        result.push(sink copy_ruler(in r, id));
+                    }
+                }
+            }
+            if !seen {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(result)
+}
+
+pub fn checked(
+    in a: Ast,
+    in source: Slice[u8],
+    in adts: Slice[u32],
+    in layouts: PackageLayouts,
+    file: u64,
+) -> Option[ChunkSeq[Ruler]] {
+    if !layouts.rulers.is_empty() {
+        if let Option::Some(found) = known(in a, in adts, in layouts, file) {
+            return Option::Some(found);
+        }
+    }
     let mut result = ChunkSeq::new[Ruler]();
     let mut wire = false;
     let mut tiled = false;
