@@ -231,6 +231,8 @@ const ERRNO_NAME: Str = "errno";
 const RESULT_LOCAL: Str = "ret";
 const WORD_LOCAL: Str = "os_word";
 const CODE_LOCAL: Str = "os_code";
+// What `put_local` adds to a local whose name a parameter has.
+const LOCAL_SUFFIX: Str = "__";
 
 // The least `neg_errno` result that carries an error code.
 const NEG_ERRNO_FLOOR: Str = "-4095";
@@ -377,6 +379,19 @@ pub fn put_integer(inout text_out: ChunkSeq[u8], value: SysInt) {
 
 fn named(in ir: SysModuleIr, name: SysName, in text: Str) -> bool {
     ir.arena[name.start..name.end].eq(in text.as_bytes())
+}
+
+// The wrapper's local `base`, suffixed where a parameter of `fun` has that
+// name: C may name a parameter `raw` or `os_code`, and the predicate of an
+// error contract still reads the parameter.
+fn put_local(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun, in base: Str) {
+    put(inout text_out, base);
+    for i in fun.params.start..fun.params.start +% fun.params.count {
+        if named(in ir, param_at(in ir, i).name, in base) {
+            put(inout text_out, LOCAL_SUFFIX);
+            return;
+        }
+    }
 }
 
 // A type as a library or a wrapper spells it.
@@ -857,13 +872,13 @@ fn put_operand(
     if named(in ir, node.name, in RESULT_NAME) {
         if is_c_bool(in ir, word_type(fun)) {
             put(inout text_out, "(");
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
             put(inout text_out, " != 0)");
         } else {
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
         }
     } else if named(in ir, node.name, in ERRNO_NAME) {
-        put(inout text_out, CODE_LOCAL);
+        put_local(inout text_out, in ir, fun, CODE_LOCAL);
     } else {
         match find_constant(in ir, node.name) {
             Option::Some(value) => put_integer(inout text_out, value),
@@ -1995,15 +2010,20 @@ fn reads_errno_itself(in ir: SysModuleIr) -> bool {
 }
 
 // Reads `errno` into the low half of the word the split reads its code from.
-fn put_errno_read(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+fn put_errno_read(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
     put(inout text_out, "    let mut ");
-    put(inout text_out, WORD_LOCAL);
+    put_local(inout text_out, in ir, fun, WORD_LOCAL);
     put(inout text_out, ": u64 = 0;\n    let _ = ");
     text_out.extend(in module);
     put(inout text_out, "::");
     put(inout text_out, ERRNO_READ);
     put(inout text_out, "(inout ");
-    put(inout text_out, WORD_LOCAL);
+    put_local(inout text_out, in ir, fun, WORD_LOCAL);
     put(inout text_out, ", ");
     text_out.extend(in module);
     put(inout text_out, "::");
@@ -3063,7 +3083,7 @@ fn splits_on_none(in ir: SysModuleIr, fun: SysFun) -> bool {
 // The rest of the body of a wrapper returning `Result[Option[H], OsError]`.
 fn put_split_on_none(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysFun) {
     put(inout text_out, "    match ");
-    put(inout text_out, RESULT_LOCAL);
+    put_local(inout text_out, in ir, fun, RESULT_LOCAL);
     put(inout text_out, " {\n        Option::Some(");
     put(inout text_out, VALUE_LOCAL);
     put(inout text_out, ") => Result::Ok(Option::Some(");
@@ -3076,7 +3096,7 @@ fn put_split_on_none(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysF
         put(inout text_out, " {\n            ");
     }
     put(inout text_out, "Result::Err(OsError { code: ");
-    put(inout text_out, CODE_LOCAL);
+    put_local(inout text_out, in ir, fun, CODE_LOCAL);
     put(inout text_out, " })");
     if rest != SYS_NONE {
         put(inout text_out, "\n        } else {\n            Result::Ok(Option::None)\n        }");
@@ -4211,7 +4231,7 @@ fn put_enum_match(
     let declaration = enum_at(in ir, item);
     put(inout text_out, "match ");
     if held {
-        put(inout text_out, RESULT_LOCAL);
+        put_local(inout text_out, in ir, fun, RESULT_LOCAL);
     } else {
         put_call(inout text_out, in ir, fun, in module);
     }
@@ -4314,12 +4334,12 @@ fn put_checked_body(
     put(inout text_out, "    let ");
     if beside {
         put(inout text_out, "(");
-        put(inout text_out, result_local);
+        put_local(inout text_out, in ir, fun, result_local);
         put(inout text_out, ", ");
-        put(inout text_out, WORD_LOCAL);
+        put_local(inout text_out, in ir, fun, WORD_LOCAL);
         put(inout text_out, ")");
     } else {
-        put(inout text_out, result_local);
+        put_local(inout text_out, in ir, fun, result_local);
     }
     put(inout text_out, " = ");
     put_call(inout text_out, in ir, fun, in module);
@@ -4327,7 +4347,7 @@ fn put_checked_body(
     put_write_backs(inout text_out, in ir, fun);
     if made {
         put(inout text_out, "    let ");
-        put(inout text_out, RESULT_LOCAL);
+        put_local(inout text_out, in ir, fun, RESULT_LOCAL);
         put(inout text_out, " = ");
         let _ = put_maker_name(inout text_out, in ir, ok);
         put(inout text_out, "(");
@@ -4335,7 +4355,7 @@ fn put_checked_body(
         if is_c_string_result(ok) {
             put(inout text_out, "sink ");
         }
-        put(inout text_out, CARRIER_LOCAL);
+        put_local(inout text_out, in ir, fun, CARRIER_LOCAL);
         if converted {
             put(inout text_out, ")");
         }
@@ -4343,13 +4363,13 @@ fn put_checked_body(
         put(inout text_out, ");\n");
     }
     if reads_errno_after(in ir, fun) {
-        put_errno_read(inout text_out, in module);
+        put_errno_read(inout text_out, in ir, fun, in module);
     }
     if reads_errno(fun.contract) {
         put(inout text_out, "    let ");
-        put(inout text_out, CODE_LOCAL);
+        put_local(inout text_out, in ir, fun, CODE_LOCAL);
         put(inout text_out, " = wrapping_i32(");
-        put(inout text_out, WORD_LOCAL);
+        put_local(inout text_out, in ir, fun, WORD_LOCAL);
         put(inout text_out, ");\n");
     }
     match ok_type(in ir, fun) {
@@ -4367,13 +4387,13 @@ fn put_checked_body(
     put(inout text_out, "    if ");
     match fun.contract {
         SysErrorContract::YeDirectErrno => {
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
             put(inout text_out, " != 0");
         },
         SysErrorContract::YeNegErrno => {
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
             put(inout text_out, " < 0 && ");
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
             put(inout text_out, " >= ");
             put(inout text_out, NEG_ERRNO_FLOOR);
         },
@@ -4383,13 +4403,13 @@ fn put_checked_body(
     }
     put(inout text_out, " {\n        Result::Err(OsError { code: ");
     match fun.contract {
-        SysErrorContract::YeDirectErrno => put(inout text_out, RESULT_LOCAL),
+        SysErrorContract::YeDirectErrno => put_local(inout text_out, in ir, fun, RESULT_LOCAL),
         SysErrorContract::YeNegErrno => {
             put(inout text_out, "wrapping_i32(wrapping_neg_i64(");
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
             put(inout text_out, "))");
         },
-        _ => put(inout text_out, CODE_LOCAL),
+        _ => put_local(inout text_out, in ir, fun, CODE_LOCAL),
     }
     put(inout text_out, " })\n    } else {\n        Result::Ok(");
     match ok_type(in ir, fun) {
@@ -4402,7 +4422,7 @@ fn put_checked_body(
             let from = library_result(in ir, fun);
             let to = Spelled::SpInteger(carrier_repr(carrier(in ir, item)));
             let converted = put_conversion(inout text_out, from, to);
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
             if converted {
                 put(inout text_out, ")");
             }
@@ -4411,7 +4431,7 @@ fn put_checked_body(
         to => {
             let from = library_result(in ir, fun);
             let converted = put_conversion(inout text_out, from, to);
-            put(inout text_out, RESULT_LOCAL);
+            put_local(inout text_out, in ir, fun, RESULT_LOCAL);
             if converted {
                 put(inout text_out, ")");
             }

@@ -937,6 +937,77 @@ fn tests_presence(in ir: SysModuleIr, expr: u64) -> bool {
     }
 }
 
+// Whether the predicate compares `ret` with a negative number, or asks for it
+// to be below zero: for an unsigned result, a test C's error value never meets
+// or a comparison that says nothing.
+fn tests_for_negative(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxAnd | SysExprKind::YxOr =>
+            tests_for_negative(in ir, node.lhs) || tests_for_negative(in ir, node.rhs),
+        SysExprKind::YxNot => tests_for_negative(in ir, node.lhs),
+        SysExprKind::YxEq
+        | SysExprKind::YxNe
+        | SysExprKind::YxLt
+        | SysExprKind::YxLe
+        | SysExprKind::YxGt
+        | SysExprKind::YxGe => {
+            let result_first = is_result(in ir, node.lhs);
+            if !result_first && !is_result(in ir, node.rhs) {
+                return false;
+            }
+            let other = if result_first { node.rhs } else { node.lhs };
+            let below = if result_first {
+                node.kind == SysExprKind::YxLt
+            } else {
+                node.kind == SysExprKind::YxGt
+            };
+            is_negative(in ir, other) || (below && is_zero(in ir, other))
+        },
+        _ => false,
+    }
+}
+
+fn is_result(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    node.kind == SysExprKind::YxIdent && name_is(in ir, node.name, in "ret")
+}
+
+// The value of a literal or a constant, or `None` for any other expression.
+fn plain_value(in ir: SysModuleIr, expr: u64) -> Option[SysInt] {
+    let node = expr_at(in ir, expr);
+    if node.kind == SysExprKind::YxLiteral {
+        return Option::Some(SysInt { negative: false, magnitude: node.value });
+    }
+    if node.kind == SysExprKind::YxIdent {
+        if let Option::Some(index) = find_const(in ir, node.name) {
+            return Option::Some(const_at(in ir, index).value);
+        }
+    }
+    Option::None
+}
+
+fn is_negative(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    if node.kind == SysExprKind::YxNegate {
+        return match plain_value(in ir, node.lhs) {
+            Option::Some(value) => !value.negative && value.magnitude != 0,
+            Option::None => false,
+        };
+    }
+    match plain_value(in ir, expr) {
+        Option::Some(value) => value.negative,
+        Option::None => false,
+    }
+}
+
+fn is_zero(in ir: SysModuleIr, expr: u64) -> bool {
+    match plain_value(in ir, expr) {
+        Option::Some(value) => value.magnitude == 0,
+        Option::None => false,
+    }
+}
+
 // Whether the type at `ty` and `result` are integers of one width.
 fn same_width(in e: Evaluator, ty: u64, result: SysTypeNode) -> bool {
     let node = type_at(in e.ir, ty);
@@ -971,6 +1042,18 @@ fn check_contract(in e: Evaluator, fun: SysFun) eff [Fail[ModuleError]] {
         );
         if unit && fun.raw == SYS_NONE && reads_result(in e.ir, fun.when) {
             return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+        // The predicate reads the word as `raw` names it, or else as the result.
+        let word = if fun.raw != SYS_NONE {
+            type_at(in e.ir, fun.raw)
+        } else {
+            result
+        };
+        if word.kind == SysTypeKind::YtInteger
+            && !width_of(in e, word.scalar).signed
+            && tests_for_negative(in e.ir, fun.when)
+        {
+            return refuse(SysRefusal::YrUnsignedErrorTest, span);
         }
         if tests_presence(in e.ir, fun.when) && result.kind != SysTypeKind::YtOption {
             return refuse(SysRefusal::YrErrorContractForm, span);
