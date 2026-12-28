@@ -10669,7 +10669,7 @@ fn ingest_event[P: IsaProfile](
     TenantDb,
     Net
 ] {
-    if req_raw.peer_stream_reset() {
+    if res.peer_stream_reset() {
         return res.abort_on_peer_reset();
     }
 
@@ -10809,7 +10809,9 @@ A connection that opens with the HTTP/2 client preface is served as HTTP/2 witho
 
 `res.stream(status, content_type)` sends the head of a response whose body is written over time, and `serve_streaming`, or `server_step_streaming`, then calls a body handler. Each call takes a `linear` `Responder[StreamingBody]` and returns the `BodyReply` it turns into, by `keep`, `finish` or `abort`, so no path leaves the body undecided. The handler is asked for more once the connection has taken the last part, so a client that reads slowly, or an HTTP/2 window that is closed, holds it back, and the server holds at most one part of each body. A program with nothing to send yet keeps the response and is asked again. It is told once when a response ends before it finishes: the client reset the stream or left, or asked for the head alone. HTTP/1.1 sends the body in chunks and takes no further request on the connection until the body has left; an HTTP/1.1 client that ends its side while the body is open counts as gone. HTTP/2 streams beside each other. `idle_ms` closes a connection whose body moves nothing for that long. `serve_all` serves both WebSocket sessions and streamed bodies.
 
-`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams. The server does not speak HTTP/3. Per-request `Region` arenas and the `@route` effect-row auditor are not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
+A handler asks about its client and its time through the response it holds. `res.peer_stream_reset()` is true once the client has closed or reset the connection, and `res.deadline_passed()` once `ServerConfig.deadline_ms`, thirty seconds unless set and never at 0, has gone by since the server began the turn that called the handler. `res.abort_on_peer_reset()` gives the request up: an HTTP/1.1 connection closes and an HTTP/2 stream is reset with `CANCEL`. Nothing interrupts a handler. The server runs on one thread and reads nothing while one runs, so it sees an HTTP/2 `RST_STREAM`, or a departure behind bytes it has not read, only after the handler returns.
+
+`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams. The server does not speak HTTP/3. The `Cancel` effect, per-request `Region` arenas and the `@route` effect-row auditor are not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
 
 
 == 37. Vesper Chorus: Choreographic Consensus and Zero-Copy RDMA
