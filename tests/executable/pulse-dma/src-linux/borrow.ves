@@ -17,9 +17,9 @@ use @vesper/pulse::{
     uring_driver_poll,
     uring_lend_dma,
 };
-use @vesper/vsys::lexer::default_limits;
 
-const LIBRARY: Str = "sys library Shared (target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { fn process(nocapture inout bytes: CSlice[u8]) -> ForeignVal[Unit]; }";
+const LIBRARY: Str = "sys module shared; link system \"c\"; fn process(inout byte: *mut u8);";
+const TRIPLE: Str = "x86_64-unknown-linux-gnu";
 const SYMBOL: Str = "process";
 const PREFIX: Str = "page";
 const TOKEN: u64 = 17;
@@ -28,18 +28,17 @@ linear struct Receipt {
     token: u64,
 }
 
-fn prepare[O](in library: Library, address: u64, length: u64, sink owner: O) -> (O, bool) {
+fn prepare[O](in library: Library, address: u64, sink owner: O) -> (O, bool) {
     match find_function(in library, in SYMBOL.as_bytes()) {
         None => (owner, false),
         Some(function) => {
             let mut args = ChunkSeq::new[RawArgument]();
-            args.push(RawArgument::RawSlice { address, length });
+            args.push(RawArgument::RawPointer { address });
             match prepare_call(in library, function, sink args, sink owner) {
                 Preparation::Prepared(PreparedCall { words, owner }) => {
-                    let correct = match (words.try_get(0), words.try_get(1)) {
-                        (Some(base), Some(len)) =>
-                            words.len() == 2 && base.bits == address && len.bits == length,
-                        _ => false,
+                    let correct = match words.try_get(0) {
+                        Some(base) => words.len() == 1 && base.bits == address,
+                        None => false,
                     };
                     (owner, correct)
                 },
@@ -51,17 +50,17 @@ fn prepare[O](in library: Library, address: u64, length: u64, sink owner: O) -> 
 }
 
 pub fn check_preparation() -> bool {
-    let Result::Ok(lib) = parse(in LIBRARY.as_bytes(), default_limits()) else {
+    let Result::Ok(lib) = parse(in LIBRARY.as_bytes(), TRIPLE) else {
         return false;
     };
-    let (returned, valid) = prepare(in lib, 4096, PREFIX.len(), Receipt { token: TOKEN });
-    let (receipt, refused) = prepare(in lib, 0, PREFIX.len(), sink returned);
+    let (returned, valid) = prepare(in lib, 4096, Receipt { token: TOKEN });
+    let (receipt, refused) = prepare(in lib, 0, sink returned);
     let Receipt { token } = receipt;
     valid && !refused && token == TOKEN
 }
 
 pub fn loan_write(sink driver: UringDriver, fd: i32) -> (UringDriver, bool) eff [Ffi[PulseSys]] {
-    let Result::Ok(lib) = parse(in LIBRARY.as_bytes(), default_limits()) else {
+    let Result::Ok(lib) = parse(in LIBRARY.as_bytes(), TRIPLE) else {
         return (driver, false);
     };
     let page = match uring_lend_dma(sink driver, in PREFIX.as_bytes()) {
@@ -70,7 +69,7 @@ pub fn loan_write(sink driver: UringDriver, fd: i32) -> (UringDriver, bool) eff 
     };
     let address = page.address();
     let length = page.len();
-    let (loan, ready) = prepare(in lib, address, length, sink page);
+    let (loan, ready) = prepare(in lib, address, sink page);
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(length, 0);
     if !ready
