@@ -3648,7 +3648,7 @@ Use `--baseline` for a different decision. It validates an earlier snapshot, res
 
 For `source_id = b3v1:source:blob:<hex>` the client verifies the archive digest, caches the bytes and places the archive at `.vesper/sources/<prefix>/<hex>.vpkg`. Here `<hex>` is the full 64-digit digest and `<prefix>` its first two digits. The unpacked tree occupies the adjacent directory named `<hex>`. The client uses copy-on-write clones where available and copies otherwise. Once all selected sources are staged, it can remove an intact workspace copy held by neither the root lock nor the lock used for this run. Changed trees stay in place. This cleanup leaves the shared store alone.
 
-`vesper check`, `run`, `jit`, `build` and `emit` accept a package directory. Their loader makes no registry request. `@vesper/loom-verify` compares the archive with the pinned `source_id` and checks the unpacked files against the archive. A missing pin, missing source or changed tree gives `E0115`. Replacing an unpacked file while keeping the archive leaves a detectable mismatch. Replacing the lock itself changes the trust input, which is why review of the lock matters.
+`vesper check`, `run`, `jit`, `build` and `emit` accept a package directory. Their loader makes no registry request. `@vesper/loom-verify` compares the archive with the pinned `source_id` and checks the unpacked files against the archive. A missing pin, missing source or changed tree gives `E0115`. Replacing an unpacked file while keeping the archive leaves a detectable mismatch. Replacing the lock itself changes the trust input, which is why review of the lock matters. `vesper check --target <triple>` checks the sources and `.vsys` conditions that another target selects, such as the `src-windows` directory for `x86_64-pc-windows-msvc`, on any host.
 
 For a registry package the loader ignores development paths in its manifest. It takes dependencies from the root lock, except for `@vesper-std` packages supplied with the compiler. `vesper check --as-published` and `vesper emit --emit interface --as-published` apply this rule to a package directory. The loader checks names and versions, rejects conflicting definitions of a package and rejects cycles when it assembles the source modules.
 
@@ -6655,7 +6655,10 @@ missed_fip_opportunity     = "warn"     # L0205
 vesper lint src/lib.ves                          # Human-readable multi-span diagnostics
 vesper lint src/lib.ves --fix --semver-safe      # Hygiene- & SemVer-gated CST autofixes
 vesper lint src/lib.ves --json --config ci.toml  # Machine-readable JSON report (schema_version 1)
+vesper lint . --target x86_64-pc-windows-msvc    # Lint the package's Windows sources
 ```
+
+In a package, `vesper lint --target <triple>` first checks the package as `vesper check --target <triple>` does. It lints the sources and `.vsys` conditions that the target selects. A package that the check refuses is not linted, and the run is invalid. A package that the checker cannot check yet is linted and reported as partial, never as passed.
 
 Across the C ABI boundary between the Vesper CLI layer and host I/O (`hc_lint_run`), standard-output write failures (such as broken pipes or `/dev/full` redirection) are caught before unwinding across `extern "C"`; the toolchain exits with code `101` without aborting. Oversized inputs deterministically return structured `LintError` diagnostics (`"type complexity limit"` or `"candidate byte limit"`) without stack overflow or unbounded intermediate allocation.
 

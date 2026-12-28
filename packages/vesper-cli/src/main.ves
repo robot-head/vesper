@@ -47,8 +47,9 @@ use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 use @vesper/sim-driver::sim_command;
 use self::build::{is_front_build, run_build};
 use self::ebpf::run_ebpf;
-use self::front::{check_package_with_stage2, front_command};
+use self::front::{CHECK, check_package_with_stage2, front_command};
 use self::integration::integration;
+use self::lint_target::{LintGate, lint_target_gate};
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
 use self::script::{Launched, launch};
 use self::sim_host::{SimRun, run_sim_host};
@@ -75,7 +76,6 @@ const NOT_YET: Str = ": not yet supported by vesper\n";
 const ERROR_PREFIX: Str = "vesper: ";
 const BUILD: Str = "build";
 // The compile commands the front answers (front.ves).
-const CHECK: Str = "check";
 const EMIT: Str = "emit";
 const RUN: Str = "run";
 const JIT: Str = "jit";
@@ -253,8 +253,8 @@ fn arguments_after_command() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     args
 }
 
-// The engine command `name` (`DOC`, `FORGE`, `LINT` or `TEST`) over the
-// command's arguments `args`.
+// The engine command `name` (`DOC`, `FORGE` or `TEST`) over the command's
+// arguments `args`.
 fn run_engine(in name: Slice[u8], in args: Args) -> i64
     eff [
         Ffi[StdFs],
@@ -270,9 +270,6 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
     if eq(in name, in FORGE) {
         return run_forge(in args);
     }
-    if eq(in name, in LINT) {
-        return run_lint(in args);
-    }
     run_test(in args)
 }
 
@@ -283,6 +280,19 @@ fn engine_command(in name: Slice[u8]) -> u64
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_engine(in name, in args)
+    } with {
+        return v => v,
+        raise(failure, _) => print_panic(failure),
+    };
+    wrapping_u64(code)
+}
+
+// The exit status of `lint`. `types_unchecked` is set when the check of its
+// target could not answer (`lint_target_gate`).
+fn lint_command(types_unchecked: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands]] {
+    let args = command_args();
+    let code = handle Fail[PrintFailed] in {
+        run_lint(in args, types_unchecked)
     } with {
         return v => v,
         raise(failure, _) => print_panic(failure),
@@ -448,7 +458,12 @@ fn route() -> u64
     }
     if eq(in name, in LINT) {
         @vesper-std/process::block_command_sigpipe();
-        return engine_command(in name);
+        let types_unchecked = match lint_target_gate(in command_args()) {
+            LintGate::LintRefused(code) => return code,
+            LintGate::LintChecked => false,
+            LintGate::LintUnchecked => true,
+        };
+        return lint_command(types_unchecked);
     }
     if eq(in name, in TEST) {
         let args = command_args();
