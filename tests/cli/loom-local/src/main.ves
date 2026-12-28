@@ -108,6 +108,21 @@ const CONSUMER: Str = "/consumer";
 const SECOND_CONSUMER: Str = "/consumer-after-yank";
 const CONSUMER_MANIFEST: Str = "/Loom.toml";
 const STATE_DIRECTORY: Str = "/state";
+// A consumer whose dependency names a registry that is not the default one.
+const ROUTED_CONSUMER: Str = "/consumer-routed";
+// A release that asks for foreign code, and the consumers it is added to: one
+// that keeps the ban on unsafe FFI a manifest has, and one that lifts it.
+const FOREIGN_VERSION: Str = "3.0.0";
+const FOREIGN_PUBLISHED: Str = "published @acme/str 3.0.0";
+const FOREIGN_CEILING: Str = "capability_ceiling = [\"Ffi\"]\nforbid_unsafe_ffi = false\n";
+const FFI: Str = "Ffi";
+const FOREIGN_CONSUMER: Str = "/consumer-taking-foreign-code";
+const FORBIDDING_HEADER: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = [\"Ffi\"]\n\n[dependencies]\n\n";
+const ALLOWING_HEADER: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = [\"Ffi\"]\nforbid_unsafe_ffi = false\n\n[dependencies]\n\n";
+const FOREIGN_REFUSED: Str = "asks for foreign code";
+const ADDED_FOREIGN: Str = "added @acme/str ^3.0.0";
+const ROUTED_HEADER: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\n\n[dependencies]\n\"@acme/str\" = { version = \"^1.0\", effects = [], registry = \"mirror\" }\n\n[registries.default]\nindex_url = \"http://127.0.0.1:1\"\ncas_url = \"http://127.0.0.1:1\"\ntlog_url = \"http://127.0.0.1:1\"\napi_url = \"http://127.0.0.1:1\"\ntuf_root_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\n";
+const MIRROR_TABLE: Str = "[registries.mirror]";
 const ADD: Str = "add";
 const OWNER: Str = "owner";
 const OWNER_LIST: Str = "list";
@@ -1173,6 +1188,105 @@ fn yanks_major(
     success(finish(sink c, inout said))
 }
 
+// `owner` speaks to the registry that the manifest's dependency names, not to
+// the default one, where nothing listens.
+fn routed_case(
+    in commands: Slice[u8],
+    in publisher: Slice[u8],
+    in registries: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in work, in ROUTED_CONSUMER);
+    create_dir_all_path(in directory.as_slice());
+    let mut source = text(in ROUTED_HEADER);
+    source.extend(in MIRROR_TABLE.as_bytes());
+    let table = CONFIGURATION.as_bytes();
+    source.extend(in registries[table.len()..registries.len()]);
+    let manifest = under(in directory.as_slice(), in CONSUMER_MANIFEST);
+    write_path(in manifest.as_slice(), in source.as_slice());
+    let mut said = ChunkSeq::new[u8]();
+    let listed = owners(
+        in commands,
+        in publisher,
+        in OWNER_LIST,
+        in "",
+        in manifest.as_slice(),
+        inout said,
+    );
+    expect(
+        listed && holds(in said.as_slice(), in OWNER_LINE),
+        in "owner: the registry a dependency names",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Writes a consumer that opens with `header` and adds the foreign release to it.
+fn adds_foreign(
+    in commands: Slice[u8],
+    in header: Str,
+    in registries: Slice[u8],
+    in work: Slice[u8],
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in work, in FOREIGN_CONSUMER);
+    create_dir_all_path(in directory.as_slice());
+    let mut source = text(in header);
+    source.extend(in registries);
+    let manifest = under(in directory.as_slice(), in CONSUMER_MANIFEST);
+    write_path(in manifest.as_slice(), in source.as_slice());
+    adds(in commands, in PACKAGE_NAME, in directory.as_slice(), in work, in FFI, inout said)
+}
+
+// Publishes a release that asks for foreign code, then adds it.
+fn foreign_cases(
+    in tool: Slice[u8],
+    in commands: Slice[u8],
+    in publisher: Slice[u8],
+    in url: Slice[u8],
+    in registries: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let release = under(in work, in "/foreign");
+    write_package(in release.as_slice(), in FOREIGN_VERSION, in SECOND_SOURCE);
+    let file = under(in release.as_slice(), in CONSUMER_MANIFEST);
+    let mut declared = read_path(in file.as_slice());
+    declared.extend(in FOREIGN_CEILING.as_bytes());
+    write_path(in file.as_slice(), in declared.as_slice());
+    let mut c = client(in tool, in publisher, in UPLOAD, in url);
+    arg_bytes(inout c, in release.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in FOREIGN_PUBLISHED),
+        in "add: a release that asks for foreign code",
+        in said.as_slice(),
+        inout all,
+    );
+    let refused = adds_foreign(
+        in commands,
+        in FORBIDDING_HEADER,
+        in registries,
+        in work,
+        inout said,
+    );
+    expect(
+        !refused && holds(in said.as_slice(), in FOREIGN_REFUSED),
+        in "add: foreign code where unsafe FFI is forbidden",
+        in said.as_slice(),
+        inout all,
+    );
+    let added = adds_foreign(in commands, in ALLOWING_HEADER, in registries, in work, inout said);
+    expect(
+        added && holds(in said.as_slice(), in ADDED_FOREIGN),
+        in "add: foreign code where unsafe FFI is allowed",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
 // The commands of `vesper-registry` against the server at `url`, which serves
 // `@acme/str` with 1.2.0 as its one release that is not yanked.
 fn command_cases(
@@ -1341,6 +1455,16 @@ fn command_cases(
         after && holds(in said.as_slice(), in ADDED_PLAIN),
         in "add: a yanked release is passed over",
         in said.as_slice(),
+        inout all,
+    );
+    routed_case(in commands, in publisher.as_slice(), in registries.as_slice(), in work, inout all);
+    foreign_cases(
+        in tool,
+        in commands,
+        in publisher.as_slice(),
+        in url,
+        in registries.as_slice(),
+        in work,
         inout all,
     );
 }

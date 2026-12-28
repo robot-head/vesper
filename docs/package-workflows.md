@@ -149,7 +149,7 @@ vesper yank @scope/name@1.0.0 --reason "a bad build"
 vesper owner add @scope/name owner/repository
 ```
 
-`add @scope/name[@REQUIREMENT]` takes the registry from the `[registries]` table of `Loom.toml`, verifies what it serves as `vesper fetch` does, picks the newest release that meets the requirement and writes it into `[dependencies]`. Without a requirement it writes `^` and that version. `--effects` lists the capabilities granted to the dependency and `--features` the features requested. A release that asks for a capability that was not granted is refused and nothing is written, as is a grant outside the package's own `capability_ceiling`. `--registry` names a registry, `--manifest` the file to edit and `--state` the registry state directory, `~/.vesper/registry` otherwise.
+`add @scope/name[@REQUIREMENT]` takes the registry from the `[registries]` table of `Loom.toml`, verifies what it serves as `vesper fetch` does, picks the newest release that meets the requirement and writes it into `[dependencies]`. Without a requirement it writes `^` and that version. `--effects` lists the capabilities granted to the dependency and `--features` the features requested. A release that asks for a capability that was not granted is refused and nothing is written, as is a grant outside the package's own `capability_ceiling`. A package forbids unsafe FFI unless its manifest says `forbid_unsafe_ffi = false`, and one that does takes neither a release that asks for foreign code nor one that turns the ban off. `--registry` names a registry, `--manifest` the file to edit and `--state` the registry state directory, `~/.vesper/registry` otherwise.
 
 `login`, `yank` and `owner` send requests to the registry's `api_url`, taken from `--url` or from `Loom.toml`:
 
