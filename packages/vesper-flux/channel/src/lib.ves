@@ -137,6 +137,7 @@ use @vesper/flux-wire::kafka_api::{
     resp_create_topic,
     resp_delete_records,
     resp_fetch,
+    resp_fetch_throttle,
     resp_header,
     resp_list_offsets,
     resp_offset_fetch,
@@ -3617,8 +3618,27 @@ pub fn cluster_fetch(
             raise(error, _) => Result::Err(error),
         };
         match result {
-            Result::Ok(body) =>
-                return fetched(in body.as_slice(), partition, max_decoded, committed),
+            Result::Ok(body) => {
+                // A throttled reply holds nothing: ask again once its time has
+                // passed, within `retry_ms`.
+                let spent = now_ms() -% start;
+                match resp_fetch_throttle(in body.as_slice()) {
+                    Option::Some(wait) if spent < retry_ms => {
+                        let left = retry_ms -% spent;
+                        let slept: Result[(), SocketError] = handle Fail[SocketError] in {
+                            tcp_sleep_ms(if wait < left { wait } else { left })
+                        } with {
+                            return value => Result::Ok(value),
+                            raise(error, _) => Result::Err(error),
+                        };
+                        match slept {
+                            Result::Ok(_) => (),
+                            Result::Err(error) => Fail::raise(lifted(error)),
+                        }
+                    },
+                    _ => return fetched(in body.as_slice(), partition, max_decoded, committed),
+                }
+            },
             Result::Err(failure) => {
                 delay = cluster_backoff(
                     inout cluster,
