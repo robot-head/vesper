@@ -44,6 +44,7 @@ use @vesper/json-doc::raw::{
     entry_key,
     entry_value,
     field,
+    i64_value,
     is_true,
     item,
     items,
@@ -138,8 +139,7 @@ const DATA_FIELDS: u64 = 2;
 const DATA_TRACKED: u64 = 3;
 const PAIR_VALUE: u64 = 0;
 const PAIR_BITS: u64 = 1;
-// `i64::MAX` and `u32::MAX`: the largest values of the integer slots.
-const I64_MAX: u64 = 9223372036854775807;
+// `u64::MAX` and `u32::MAX`: the largest values of the unsigned slots.
 const U64_MAX_VALUE: u64 = 18446744073709551615;
 const U32_MAX: u64 = 4294967295;
 // The symbol of a name the program does not have.
@@ -321,12 +321,6 @@ fn string_bytes(in doc: Doc, node: u64) -> ChunkSeq[u8] {
     bytes
 }
 
-// Whether `node` is a number that is not a `u64`: a negative or fractional
-// number, which this document model does not read further.
-fn is_other_number(in doc: Doc, node: u64) -> bool {
-    kind(in doc, node) == NUMBER && u64_value(in doc, node).is_none()
-}
-
 // Whether the key node `a` orders before `b` (`String`'s order).
 fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
     let left = string_bytes(in doc, a);
@@ -406,13 +400,17 @@ fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
         return true;
     }
     if k == NUMBER {
-        return match u64_value(in doc, node) {
-            Option::Some(n) => {
-                put_u64(inout r#out, n);
-                true
-            },
-            Option::None => false,
-        };
+        if let Option::Some(n) = u64_value(in doc, node) {
+            put_u64(inout r#out, n);
+            return true;
+        }
+        // Any other integer the model holds is negative.
+        if let Option::Some(n) = i64_value(in doc, node) {
+            put_text(inout r#out, "-");
+            put_u64(inout r#out, 0 -% wrapping_u64(n));
+            return true;
+        }
+        return false;
     }
     if k == STRING {
         let bytes = string_bytes(in doc, node);
@@ -465,30 +463,11 @@ enum Wire {
     WireBad(u64),
     // The tracked-resource error.
     WireTracked,
-    // A number this document model cannot read, so the request is declined.
-    WireUnsupported,
 }
 
-// `value.as_i64()` of a node known to be in a slot that takes one: whether
-// it is one, or this document model cannot tell.
-enum Slot {
-    SlotOk,
-    SlotBad,
-    SlotUnknown,
-}
-
-fn int_slot(in doc: Doc, node: u64) -> Slot {
-    if kind(in doc, node) != NUMBER {
-        return Slot::SlotBad;
-    }
-    match u64_value(in doc, node) {
-        Option::Some(n) => if n <= I64_MAX {
-            Slot::SlotOk
-        } else {
-            Slot::SlotBad
-        },
-        Option::None => Slot::SlotUnknown,
-    }
+// Whether `node` is an `i64` (`value.as_i64()`).
+fn int_slot(in doc: Doc, node: u64) -> bool {
+    i64_value(in doc, node).is_some()
 }
 
 // `value.as_u64()` fitting `limit`.
@@ -515,10 +494,10 @@ fn wire_value(in doc: Doc, node: u64) -> Wire {
     let tag = pairs.try_get(0).unwrap_or(NONE);
     let body = pairs.try_get(1).unwrap_or(NONE);
     if str_is(in doc, tag, in TAG_INT.as_bytes()) {
-        return match int_slot(in doc, body) {
-            Slot::SlotOk => Wire::WireOk,
-            Slot::SlotBad => Wire::WireBad(node),
-            Slot::SlotUnknown => Wire::WireUnsupported,
+        return if int_slot(in doc, body) {
+            Wire::WireOk
+        } else {
+            Wire::WireBad(node)
         };
     }
     if str_is(in doc, tag, in TAG_UINT.as_bytes()) {
@@ -533,10 +512,10 @@ fn wire_value(in doc: Doc, node: u64) -> Wire {
         if !pair_ok(in doc, body) {
             return Wire::WireBad(node);
         }
-        return match int_slot(in doc, item(in doc, body, PAIR_VALUE)) {
-            Slot::SlotOk => Wire::WireOk,
-            Slot::SlotBad => Wire::WireBad(node),
-            Slot::SlotUnknown => Wire::WireUnsupported,
+        return if int_slot(in doc, item(in doc, body, PAIR_VALUE)) {
+            Wire::WireOk
+        } else {
+            Wire::WireBad(node)
         };
     }
     if str_is(in doc, tag, in TAG_FLOAT.as_bytes()) {
@@ -604,7 +583,6 @@ fn wire_step(in doc: Doc, wire: Wire) -> SimStep {
     match wire {
         Wire::WireOk => SimStep::SimDeclined,
         Wire::WireTracked => error_text(MSG_TRACKED),
-        Wire::WireUnsupported => SimStep::SimDeclined,
         Wire::WireBad(node) => {
             match request_error(in doc, node, true) {
                 Option::Some(message) => SimStep::SimReply(error_reply(in message.as_slice())),
@@ -726,7 +704,7 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
     let tag = pairs.try_get(0).unwrap_or(NONE);
     let body = pairs.try_get(1).unwrap_or(NONE);
     if str_is(in doc, tag, in TAG_INT.as_bytes()) {
-        let n = u64_value(in doc, body)?;
+        let n = i64_value(in doc, body)?;
         return Option::Some(int_val(K_I64, widen_i128(n)));
     }
     if str_is(in doc, tag, in TAG_UINT.as_bytes()) {
@@ -746,7 +724,7 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
         return Option::Some(int_val(kind, widen_i128(n)));
     }
     if str_is(in doc, tag, in TAG_SINT.as_bytes()) {
-        let n = u64_value(in doc, item(in doc, body, PAIR_VALUE))?;
+        let n = i64_value(in doc, item(in doc, body, PAIR_VALUE))?;
         let bits = u64_value(in doc, item(in doc, body, PAIR_BITS))?;
         let kind = if bits == BITS_8 {
             K_I8
