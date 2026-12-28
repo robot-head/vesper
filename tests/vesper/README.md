@@ -6,7 +6,7 @@ The compiler's integration tests, written in Vesper and run by Anvil
 Run it from the repository root:
 
 ```sh
-vesper test tests/vesper --engines all --no-cache --fuel 200000000
+vesper test tests/vesper --no-cache --fuel 200000000
 ```
 
 `vesper test DIR` takes at most 1,024 `.ves` sources per directory, and the suite is past that, so
@@ -42,12 +42,10 @@ test {
 }
 ```
 
-With `--engines all`, `vesper test` runs each passing unit test again on the
-evaluator and the JIT, optimized and not, and requires `true` from each; the
-JIT must leave nothing for teardown and free every `Box` it allocates; the
-test and `main` must compile to objects for `x86_64-unknown-linux-gnu` and
-`aarch64-unknown-linux-gnu`; and where a C driver links executables, the
-executable's exit status must be the low byte of the evaluator's `main()`.
+`vesper test` runs each test on the evaluator. `--engines all` runs no other
+engine and says so: no test runs on the JIT, and nothing checks that a file
+builds natively
+([issue 6606](https://github.com/robot-head/vesper/issues/6606)).
 
 A program the checker rejects:
 

@@ -30,8 +30,10 @@ use self::frame::{Val, reject, val};
 use self::gen::Gen;
 use self::lex::digit;
 use self::text::{begins, char_at, copy_text, ends, find};
+use self::tree::{ATOM, UNARY};
 use self::types::{WIDE_BITS, WORD_BITS, signed, wide, width};
 
+const LOWER_I: u8 = 105;
 const OCTAL: u64 = 8;
 const OCTAL_WIDTH: u64 = 3;
 const HEX: u64 = 16;
@@ -174,11 +176,16 @@ pub fn quoted(inout g.{db}: Gen, in s: Str, key: u64) -> Val {
     reject(inout g, in "expected one Unicode scalar", key)
 }
 
-fn integer(inout g.{db}: Gen, n: u128, ty: u64) -> Val {
+fn integer(inout g: Gen, n: u128, ty: u64) -> Val {
     let low = g.num(wrapping_u64(n));
     if wide(in g.db, ty) {
         let high = g.num(wrapping_u64(n >> WORD_BITS));
         return val(ty, g.two(in "v_pair($ULL,$ULL)", low, high));
+    }
+    // The bits of a negative value mean it only at its own width.
+    if signed(in g.db, ty) {
+        let ct = g.ctype(ty);
+        return val(ty, g.two(in "(($)$ULL)", ct, low));
     }
     val(ty, g.one(in "$ULL", low))
 }
@@ -191,7 +198,7 @@ fn sign_bit(bits: u64) -> u128 {
     wrapping_shl_u128(1, wrapping_u32(bits -% 1))
 }
 
-pub fn limit(inout g.{db}: Gen, ty: u64, maximum: bool) -> Val {
+pub fn limit(inout g: Gen, ty: u64, maximum: bool) -> Val {
     let bits = width(in g.db, ty);
     if bits == 0 {
         return reject(inout g, in "expected integer type", ty);
@@ -213,7 +220,7 @@ pub fn limit(inout g.{db}: Gen, ty: u64, maximum: bool) -> Val {
 
 // The sign belongs to the literal. In particular, the magnitude of a
 // signed minimum is one larger than that type's largest positive integer.
-pub fn magnitude(inout g.{db}: Gen, n: u128, explicit: u64, want: u64, negative: bool) -> Val {
+pub fn magnitude(inout g: Gen, n: u128, explicit: u64, want: u64, negative: bool) -> Val {
     let ty = if explicit != 0 {
         explicit
     } else if width(in g.db, want) != 0 && (!negative || signed(in g.db, want)) {
@@ -246,9 +253,9 @@ pub fn magnitude(inout g.{db}: Gen, n: u128, explicit: u64, want: u64, negative:
     integer(inout g, n, ty)
 }
 
-fn decimal_float(inout g.{db.lex}: Gen, in s: Str, negative: bool) -> Val {
-    let short = ends(in s, in "f32");
-    let typed = short || ends(in s, in "f64");
+fn decimal_float(inout g.{db.lex}: Gen, in s: Str, want: u64, negative: bool) -> Val {
+    let typed = ends(in s, in "f32") || ends(in s, in "f64");
+    let short = ends(in s, in "f32") || !typed && g.db.lex.n.eq(want, in "f32");
     let end = if typed {
         s.len() -% "f64".len()
     } else {
@@ -273,6 +280,10 @@ fn decimal_float(inout g.{db.lex}: Gen, in s: Str, negative: bool) -> Val {
     if !dot {
         value.push_str(in ".0");
     }
+    // C reads an unsuffixed constant as a double.
+    if short {
+        value.push_str(in "f");
+    }
     let t = if short {
         g.lit(in "f32")
     } else {
@@ -281,7 +292,29 @@ fn decimal_float(inout g.{db.lex}: Gen, in s: Str, negative: bool) -> Val {
     val(t, g.lit(in value.as_str()))
 }
 
-pub fn numeric(inout g.{db}: Gen, in s: Str, want: u64, negative: bool) -> Val {
+// Whether `s` is an integer literal that names no type.
+pub fn untyped_integer(in s: Str) -> bool {
+    digit(char_at(in s, 0))
+        && find(in s, 0, LOWER_U) == s.len()
+        && find(in s, 0, LOWER_I) == s.len()
+        && (begins(in s, in "0x")
+            || find(in s, 0, DOT) == s.len() && !ends(in s, in "f32") && !ends(in s, in "f64"))
+}
+
+// Whether the expression `id` is such a literal, negated or not.
+pub fn untyped(inout g: Gen, id: u64) -> bool {
+    let node = g.t.node(id);
+    if node.kind == UNARY && g.eq(node.key, in "-") {
+        return untyped(inout g, node.a);
+    }
+    if node.kind != ATOM {
+        return false;
+    }
+    let text = g.db.lex.n.text(node.key);
+    untyped_integer(in text.as_str())
+}
+
+pub fn numeric(inout g: Gen, in s: Str, want: u64, negative: bool) -> Val {
     let radix = if begins(in s, in "0x") {
         HEX
     } else if begins(in s, in "0b") {
@@ -294,7 +327,7 @@ pub fn numeric(inout g.{db}: Gen, in s: Str, want: u64, negative: bool) -> Val {
     if radix == DECIMAL
         && (find(in s, 0, DOT) < s.len() || ends(in s, in "f32") || ends(in s, in "f64"))
     {
-        return decimal_float(inout g, in s, negative);
+        return decimal_float(inout g, in s, want, negative);
     }
     let mut i: u64 = if radix == DECIMAL { 0 } else { RADIX_PREFIX };
     let mut n: u128 = 0;

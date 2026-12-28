@@ -133,6 +133,109 @@ theorem equality_cannot_weaken_to_bound :
     ¬ Compatible (.atMost 100) (.exact 100) := by simp [Compatible]
 
 
+-- The two rates for one argument. An absent maximum denotes a length.
+-- A missing tail of the input list is the all-zero assignment.
+structure Rate where
+  candidate : Nat
+  baseline : Nat
+  limit : Option Nat
+
+def Domain : List Rate → List Nat → Prop
+  | r :: rs, x :: xs => (∀ b, r.limit = some b → x ≤ b) ∧ Domain rs xs
+  | _, _ => True
+
+def charge (rate : Rate → Nat) : List Rate → List Nat → Nat
+  | r :: rs, x :: xs => x * rate r + charge rate rs xs
+  | _, _ => 0
+
+-- The comparison in semver::cost subtracts the worst excess of each
+-- rising term from the available constant difference. The division
+-- guard guarantees the product fits before the machine computes it.
+def Covers : List Rate → Nat → Prop
+  | [], _ => True
+  | r :: rs, room =>
+    if r.candidate ≤ r.baseline then Covers rs room
+    else ∃ b, r.limit = some b ∧ b ≤ room / (r.candidate - r.baseline) ∧
+      Covers rs (room - b * (r.candidate - r.baseline))
+
+theorem covers_iff (rs : List Rate) (room : Nat) :
+    Covers rs room ↔ ∀ xs, Domain rs xs →
+      charge Rate.candidate rs xs ≤ room + charge Rate.baseline rs xs := by
+  induction rs generalizing room with
+  | nil => simp [Covers, charge]
+  | cons r rs ih =>
+    rw [Covers]
+    split
+    next h =>
+      rw [ih]
+      constructor
+      · intro tail xs ok
+        cases xs with
+        | nil => simp [charge]
+        | cons x xs =>
+          have rest := tail xs ok.2
+          have term := Nat.mul_le_mul_left x h
+          simp only [charge]
+          omega
+      · intro all xs ok
+        simpa [charge] using all (0 :: xs) ⟨fun _ _ => Nat.zero_le _, ok⟩
+    next h =>
+      have pos : 0 < r.candidate - r.baseline := by omega
+      constructor
+      · rintro ⟨b, lim, fits, tail⟩ xs ok
+        cases xs with
+        | nil => simp [charge]
+        | cons x xs =>
+          have rest := (ih _).mp tail xs ok.2
+          have budget := (Nat.le_div_iff_mul_le pos).mp fits
+          have term := Nat.mul_le_mul_right (r.candidate - r.baseline) (ok.1 b lim)
+          rw [Nat.mul_sub x] at term
+          simp only [charge]
+          omega
+      · intro all
+        cases lim : r.limit with
+        | none =>
+          have tooMuch := all [room + 1] ⟨by simp [lim], by simp [Domain]⟩
+          have term := Nat.mul_le_mul_left (room + 1) (Nat.succ_le_of_lt (Nat.lt_of_not_le h))
+          rw [Nat.mul_succ] at term
+          simp only [charge] at tooMuch
+          omega
+        | some b =>
+          have top : ∀ xs, Domain rs xs →
+              b * r.candidate + charge Rate.candidate rs xs ≤
+                room + (b * r.baseline + charge Rate.baseline rs xs) := by
+            intro xs ok
+            exact all (b :: xs) ⟨by simp [lim], ok⟩
+          refine ⟨b, rfl, (Nat.le_div_iff_mul_le pos).mpr ?_, (ih _).mpr ?_⟩
+          · have edge := top [] (by simp [Domain])
+            simp only [charge] at edge
+            rw [Nat.mul_sub]
+            omega
+          · intro xs ok
+            have edge := top xs ok
+            have order := Nat.mul_le_mul_left b (Nat.le_of_lt (Nat.lt_of_not_le h))
+            rw [Nat.mul_sub]
+            omega
+
+theorem affine_compatible (rs : List Rate) (newBase oldBase : Nat) :
+    (newBase ≤ oldBase ∧ Covers rs (oldBase - newBase)) ↔
+    ∀ xs, Domain rs xs → Compatible
+      (.atMost (newBase + charge Rate.candidate rs xs))
+      (.atMost (oldBase + charge Rate.baseline rs xs)) := by
+  rw [covers_iff]
+  simp only [Compatible]
+  constructor
+  · rintro ⟨base, terms⟩ xs ok
+    have bound := terms xs ok
+    omega
+  · intro all
+    have base := all [] (by simp [Domain])
+    simp only [charge] at base
+    refine ⟨by omega, ?_⟩
+    intro xs ok
+    have bound := all xs ok
+    omega
+
 -- Bounded countdown recursion: `n` nested recursive step frames around a base case.
 def countdownProgram (n frameBytes : Nat) (stepWork base : Program) : Program :=
   match n with
@@ -207,6 +310,8 @@ end Vesper.ResourceGrades
 #print axioms Vesper.ResourceGrades.compatible_contract_preserves_callers
 #print axioms Vesper.ResourceGrades.smaller_exact_cost_is_not_compatible
 #print axioms Vesper.ResourceGrades.equality_cannot_weaken_to_bound
+#print axioms Vesper.ResourceGrades.covers_iff
+#print axioms Vesper.ResourceGrades.affine_compatible
 #print axioms Vesper.ResourceGrades.countdown_stack_bound_sound
 #print axioms Vesper.ResourceGrades.countdown_exact_time
 #print axioms Vesper.ResourceGrades.countdown_exact_noninterference

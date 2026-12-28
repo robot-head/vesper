@@ -17,7 +17,8 @@ use self::lower::{
     lower_surface_source,
     lower_template_source,
 };
-use self::wire_consts::{WIRE_CONST_CARRIER, stamp_wire_consts, wire_const_type};
+use self::wire::lower_fields_with;
+use self::wire_consts::stamp_wire_consts;
 use self::words::{words_count, words_dump};
 
 // An absent child, name or optional value.
@@ -28,6 +29,11 @@ pub fn none() -> u32 { ABSENT_CHILD }
 // `ExprNode.c` of an `EX_MATCH` written `match inout e { .. }`: the arms'
 // bindings write through the scrutinee (§4.3). A plain match leaves `none()`.
 pub const MATCH_INOUT: u32 = 4294967294;
+
+// `PatNode.c` of the pair a wire split binds, `let (inout h, in p)`: the modes
+// that differ from those, a bit each. A plain tuple leaves `none()`.
+pub const SPLIT_SHARED_HEADER: u32 = 1;
+pub const SPLIT_WRITTEN_PAYLOAD: u32 = 2;
 
 // A run of words in `Ast.pool`: `len` words from `first`. Lists of pairs
 // (struct fields, match arms, constructor fields, function type
@@ -60,6 +66,9 @@ pub const SUBSET_BINDER_INDEX: u64 = 1;
 pub const SUBSET_PRED_INDEX: u64 = 2;
 pub const PATTERN_REFINEMENT_TYPE_NAME: Str = "$pattern_refinement";
 pub const ENSURES_TYPE_NAME: Str = "$ensures";
+// The arguments of an ensures result: value type, predicate.
+pub const ENSURES_VALUE_INDEX: u64 = 0;
+pub const ENSURES_PRED_INDEX: u64 = 1;
 pub const WHERE_PREDICATE_NAME: Str = "$where_predicate";
 pub const PARAM_INDEX_SELECTOR_NAME: Str = "$param_index_selector";
 pub const PARAM_INDEX_RANGE_NAME: Str = "$param_index_range";
@@ -139,6 +148,9 @@ pub const EX_TUPLE: u8 = 3;
 // `ExprNode.b` of an `EX_TUPLE` written `[a, b, c]`: an array literal, whose
 // elements share one kind. A tuple written `(a, b)` has another value there.
 pub const ARRAY_LITERAL: u32 = 1;
+// A repeat [x; n] reuses one expression. It has the same array storage
+// restriction as a list literal, with no extra element types to unify.
+pub const ARRAY_REPEAT: u32 = 2;
 pub const EX_BLOCK: u8 = 5;
 pub const EX_CALL: u8 = 6;
 pub const EX_FIELD: u8 = 7;
@@ -183,6 +195,8 @@ pub copy struct PatNode {
 //
 pub const TYPE_NAMED: u8 = 1;
 pub const TYPE_TUPLE: u8 = 2;
+// TypeNode.b distinguishes array storage [T; n] from an ordinary tuple.
+pub const ARRAY_TYPE: u32 = 1;
 pub const TYPE_FUNCTION: u8 = 3;
 pub const TYPE_ROW: u8 = 4;
 pub const TYPE_INFER: u8 = 5;
@@ -1501,7 +1515,7 @@ pub fn symbol_base_eq(in a: Ast, sym: u32, in target: Str) -> bool {
     true
 }
 
-fn symbol_has_prefix(in a: Ast, sym: u32, in prefix: Str) -> bool {
+pub fn symbol_has_prefix(in a: Ast, sym: u32, in prefix: Str) -> bool {
     if sym == none() {
         return false;
     }
@@ -1966,8 +1980,19 @@ fn is_canonical_brand_ast(in a: Ast, brand_ty: u32, in expected_trait: Str, key_
     false
 }
 
+// Whether the module's own type `name` has as many parameters as the branded
+// form of a library collection, so it is not that collection.
+fn declares_branded_arity(in a: Ast, name: u32) -> bool {
+    match a.adts.get(idx_from_raw[AdtNode](find_local_adt_node(in a, name))) {
+        Option::Some(adt) => list_len(in a, adt.generics) == BRANDED_COLLECTION_ARITY,
+        Option::None => false,
+    }
+}
+
 pub fn needs_model_brands(in a: Ast) -> bool {
-    if !a.generic_type_defaults.is_empty() {
+    // A data type can have an omitted effect row as its only
+    // default. It needs the same expansion as a default type.
+    if !a.generic_type_defaults.is_empty() || !a.generic_defaults.is_empty() {
         return true;
     }
     if a.names.lookup(in CANONICAL_TYPE_NAME).is_some() {
@@ -1980,6 +2005,7 @@ pub fn needs_model_brands(in a: Ast) -> bool {
             if arity == BRANDED_COLLECTION_ARITY
                 && (symbol_base_eq(in a, n.a, in CACHE_BTREE_BASE_NAME)
                     || symbol_base_eq(in a, n.a, in FLAT_TABLE_BASE_NAME))
+                && !declares_branded_arity(in a, n.a)
             {
                 return true;
             }
@@ -2133,6 +2159,7 @@ fn visit_brand_type(
     if count == BRANDED_COLLECTION_ARITY
         && (symbol_base_eq(in a, n.a, in CACHE_BTREE_BASE_NAME)
             || symbol_base_eq(in a, n.a, in FLAT_TABLE_BASE_NAME))
+        && !declares_branded_arity(in a, n.a)
     {
         let is_btree = symbol_base_eq(in a, n.a, in CACHE_BTREE_BASE_NAME);
         let key_ty = list_at(in a, n.b, FIRST_TYPE_ARG);
@@ -2796,54 +2823,16 @@ pub fn ast_rows(in source: Str) -> ChunkSeq[u64] {
     r
 }
 
-// The field types only a `wire struct` writes: the byte arrays, and the
-// explicit-endian integers.
+// The byte array field types only a `wire struct` writes.
 pub const WIRE_BYTE_ARRAY: Str = "ByteArray";
 pub const WIRE_ZERO_PAD: Str = "ZeroPad";
-const WIRE_U16LE: Str = "u16le";
-const WIRE_U16BE: Str = "u16be";
-const WIRE_U32LE: Str = "u32le";
-const WIRE_U32BE: Str = "u32be";
-const WIRE_U64LE: Str = "u64le";
-const WIRE_U64BE: Str = "u64be";
-const WIRE_I16LE: Str = "i16le";
-const WIRE_I16BE: Str = "i16be";
-const WIRE_I32LE: Str = "i32le";
-const WIRE_I32BE: Str = "i32be";
-const WIRE_I64LE: Str = "i64le";
-const WIRE_I64BE: Str = "i64be";
-
-// The integer a value of the explicit-endian type `sym` is: the one of the
-// same sign and width, the byte order being one of its layout only. Empty for
-// any other type.
-pub fn wire_integer_carrier(in a: Ast, sym: u32) -> Str {
-    if symbol_eq(in a, sym, in WIRE_U16LE) || symbol_eq(in a, sym, in WIRE_U16BE) {
-        "u16"
-    } else if symbol_eq(in a, sym, in WIRE_U32LE) || symbol_eq(in a, sym, in WIRE_U32BE) {
-        "u32"
-    } else if symbol_eq(in a, sym, in WIRE_U64LE) || symbol_eq(in a, sym, in WIRE_U64BE) {
-        "u64"
-    } else if symbol_eq(in a, sym, in WIRE_I16LE) || symbol_eq(in a, sym, in WIRE_I16BE) {
-        "i16"
-    } else if symbol_eq(in a, sym, in WIRE_I32LE) || symbol_eq(in a, sym, in WIRE_I32BE) {
-        "i32"
-    } else if symbol_eq(in a, sym, in WIRE_I64LE) || symbol_eq(in a, sym, in WIRE_I64BE) {
-        "i64"
-    } else {
-        ""
-    }
-}
-
-// Whether `sym` names `ByteArray[N]` or `ZeroPad[N]`, whose value is `()`.
-pub fn is_wire_bytes(in a: Ast, sym: u32) -> bool {
-    symbol_eq(in a, sym, in WIRE_BYTE_ARRAY) || symbol_eq(in a, sym, in WIRE_ZERO_PAD)
-}
 
 // Makes each `wire struct` of `a` the plain struct of its values, each field
-// having the type of its value, for a compiler stage that reads the module
-// without the tensor lowering.
+// having the type of its value (`wire::lower_fields`), for a compiler stage
+// that reads the module without the tensor lowering.
 pub fn lower_wire_fields(inout a: Ast) {
     stamp_wire_consts(inout a);
+    lower_fields_with(inout a, true);
     for k in 0..a.adts.len() {
         let Option::Some(adt) = a.adts.at(k) else {
             continue;
@@ -2851,56 +2840,12 @@ pub fn lower_wire_fields(inout a: Ast) {
         if !adt.wire {
             continue;
         }
-        for v in 0..list_len(in a, adt.variants) {
-            let at = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
-            let Option::Some(variant) = a.variants.get(at) else {
-                continue;
-            };
-            for f in 0..list_len(in a, variant.fields) {
-                lower_wire_field(inout a, list_at(in a, variant.fields, f));
-            }
-        }
         // The typed world takes a `wire` declaration for a module still to be
         // lowered.
         let mut plain = adt;
         plain.wire = false;
         let _ = a.adts.set(idx_from_raw[AdtNode](wrapping_u32(k)), plain);
     }
-}
-
-fn lower_wire_field(inout a: Ast, id: u32) {
-    let at = idx_from_raw[FieldNode](id);
-    let Option::Some(field) = a.fields.get(at) else {
-        return;
-    };
-    let Option::Some(constant) = wire_const_type(in a, field.ty) else {
-        lower_wire_type(inout a, field.ty);
-        return;
-    };
-    let carrier = list_at(in a, constant.b, WIRE_CONST_CARRIER);
-    lower_wire_type(inout a, carrier);
-    let value = type_at(in a, carrier);
-    let _ = a.types.set(idx_from_raw[TypeNode](field.ty), value);
-}
-
-// Makes the wire type `t` the type of its values.
-fn lower_wire_type(inout a: Ast, t: u32) {
-    let ty = type_at(in a, t);
-    if ty.kind != TYPE_NAMED {
-        return;
-    }
-    let value = if is_wire_bytes(in a, ty.a) {
-        TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 }
-    } else {
-        let carrier = wire_integer_carrier(in a, ty.a);
-        if carrier.is_empty() {
-            return;
-        }
-        let name = a.names.intern(in carrier).id();
-        TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 }
-    };
-    // In place: the checker reads every type node, referenced or not.
-    let _ = a.types.set(idx_from_raw[TypeNode](t), value);
 }
 
 test {

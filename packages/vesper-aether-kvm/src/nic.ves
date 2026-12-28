@@ -4,10 +4,10 @@
 use super::outcome::{int_outcome, word_outcome};
 use @vesper/aether-net::{
     NET_CONFIG_BYTES,
-    NET_ETHERNET_HEADER_BYTES,
     NET_F_CTRL_VQ,
     NET_F_MQ,
     NET_HDR_BYTES,
+    NET_MAX_HEADER_BYTES,
     NET_MAX_MTU,
     NET_MAX_PAIRS,
     NET_MIN_MTU,
@@ -152,7 +152,7 @@ pub fn nic_new(options: NetworkOptions) -> Nic {
     }
     let state = net_state_new(in config.as_slice(), options.mtu, options.pairs);
     let pairs = widen_u64(options.pairs);
-    let stride = LENGTH_BYTES +% NET_ETHERNET_HEADER_BYTES +% widen_u64(options.mtu);
+    let stride = LENGTH_BYTES +% NET_MAX_HEADER_BYTES +% widen_u64(options.mtu);
     let mut front = ChunkSeq::new[u64]();
     front.resize(pairs, 0);
     config.resize(NET_CONFIG_BYTES, 0);
@@ -431,6 +431,41 @@ test {
         }
         receive(inout nic, 0, 1, inout reply.as_slice_mut());
         reply.try_get(12) == Option::Some(55) && pending(in nic, 0) == 0
+    }
+
+    // A full-size frame with a VLAN tag is carried on every pair, and one
+    // byte more is dropped.
+    fn test_frame_tagged_full_size_fits_its_slot() -> bool {
+        let mut options = default_network();
+        options.pairs = 2;
+        let mut nic = nic_new(options);
+        nic_activate(inout nic, NET_F_MQ | NET_F_CTRL_VQ);
+        let mut cmd = ChunkSeq::new[u8]();
+        cmd.resize(4, 0);
+        cmd.try_write_u32_le(0, 0x20004);
+        if control(inout nic, in cmd.as_slice()) != 0 {
+            return false;
+        }
+        let tagged = NET_HDR_BYTES +% NET_MAX_HEADER_BYTES +% widen_u64(options.mtu);
+        let mut packet = ChunkSeq::new[u8]();
+        packet.resize(tagged, 0);
+        packet.try_set(tagged -% 1, 55);
+        loopback(inout nic, 0, in packet.as_slice());
+        packet.try_set(tagged -% 1, 88);
+        loopback(inout nic, 1, in packet.as_slice());
+        packet.resize(tagged +% 1, 0);
+        loopback(inout nic, 0, in packet.as_slice());
+        if pending(in nic, 0) != 1 || pending(in nic, 1) != 1 {
+            return false;
+        }
+        let mut reply = ChunkSeq::new[u8]();
+        reply.resize(tagged, 0);
+        let (plan, length) = first_buffer(inout nic, 0, true, tagged);
+        if plan != NET_RX_ONE || length != tagged {
+            return false;
+        }
+        receive(inout nic, 0, 1, inout reply.as_slice_mut());
+        reply.try_get(tagged -% 1) == Option::Some(55)
     }
 
     fn test_frame_lifetime_and_backpressure() -> bool {

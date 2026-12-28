@@ -4,6 +4,7 @@
 
 use @vesper/ast::{ARRAY_LITERAL, LATER_TYPE_NAME};
 use @vesper/ast::contracts::{PRIVATE_REPR_FIELD, REPR_FIELD};
+use @vesper/ast::simd::ISA;
 use @vesper/check-core-typing::ints::{Lit as IntegerLit, fits as integer_fits, int_unsigned};
 use @vesper/check-core-typing::regions::type_contains_capability;
 use @vesper/check-core-typing::relations::{
@@ -33,6 +34,7 @@ use @vesper/check-data::rebase::{Prefix, Rebase, merge_tables, prefix};
 use @vesper/check-data::types::{
     EffNode,
     FAIL_NAME,
+    GENERATED_REPLACE_NAME,
     RESULT_ARITY,
     RESULT_ERROR_ARG,
     RESULT_ERROR_CTOR,
@@ -84,6 +86,7 @@ use @vesper/check-data::world::{
     field_step,
     known_new,
     mode_of,
+    profile_vector,
     region_sequence_layout,
     world_new,
 };
@@ -1450,6 +1453,11 @@ fn seq_arg_goal(inout tc: Tc, bt: u32, mname: u32, ai: u64, n: u64) -> u32 {
     if elem_arg { elem } else { tc.infer_ty }
 }
 
+// Whether `sym` names `replace`, the program's way or the compiler's.
+fn is_replace(in tc: Tc, sym: u32) -> bool {
+    is_op(in tc, sym, in REPLACE_OPERATION) || is_op(in tc, sym, in GENERATED_REPLACE_NAME)
+}
+
 pub fn is_op(in tc: Tc, sym: u32, in lit: Str) -> bool {
     let b = lit.as_bytes();
     if tc.names.size(sym) != b.len() {
@@ -2053,10 +2061,23 @@ fn type_region_closure_with_buffers(
             || (!inferred_copy_body(in tc, in a, e)
                 && !inferred_total_body(inout tc, in a, e, result)))
     {
-        // Preserve the checked result of a callback that supplies the
-        // callee's type argument. Returning the original hole here loses
-        // the substitution before infer sees the actual argument.
-        if ordinary_signature && tc.types.kind(signature.r) == TyKind::Infer {
+        // A callback can supply both a result type and an effect row.
+        // An open contextual row is a hole, as in a profile kernel
+        // taking a copy fn(T) -> U eff [r]. Leaving r in the argument
+        // would make the caller itself appear generic during planning.
+        let mut row = signature.r2;
+        if ordinary_signature && tc.types.row(row).tail != 0 {
+            if (flags & CLOSURE_INFER_EFFECTS) == 0 {
+                row = n32(a.x(e.x +% CLOSURE_EFFECTS));
+            } else if inferred_copy_body(in tc, in a, e)
+                || inferred_total_body(inout tc, in a, e, result)
+            {
+                row = tc.types.empty_row;
+            }
+        }
+        if ordinary_signature
+            && (row != signature.r2 || tc.types.kind(signature.r) == TyKind::Infer)
+        {
             return tc.types.mk_with(
                 TyKind::Fn,
                 signature.mode,
@@ -2064,7 +2085,7 @@ fn type_region_closure_with_buffers(
                 in params,
                 in passes,
                 result,
-                signature.r2,
+                row,
                 0,
             );
         }
@@ -2733,7 +2754,7 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
         return Option::None;
     }
     let swap = is_op(in tc, name, in SWAP_OPERATION);
-    let replace = is_op(in tc, name, in REPLACE_OPERATION);
+    let replace = is_replace(in tc, name);
     let finish = is_op(in tc, name, in CHUNK_SEQ_FINISH_OPERATION);
     if !(swap || replace || finish) {
         return Option::None;
@@ -4242,6 +4263,8 @@ fn check_exclusive_type(inout tc: Tc, pm: Pm, expected: u32, actual: u32, site: 
         && tc.types.name(expected) == tc.types.name(actual)
         && conflicting_arguments(in tc, expected, actual)
     {
+        // The place may hold a literal whose kind another run settles.
+        tc.lit_mismatch = true;
         tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument, NONE32));
     }
 }
@@ -4685,15 +4708,17 @@ fn bind_literal_parameters(
         if vars.get(name) != NONE32 {
             continue;
         }
-        let mut only = ChunkSeq::new[u32]();
+        let mut only = take_vector[u32](inout tc.types.work.ids);
         for gi in 0..gnames.len() {
             if u32_at(in gnames, gi) == name {
                 only.push(name);
+                break;
             }
         }
         if !only.is_empty() {
             infer_closure_annotations(inout tc, in a, f, e, p_off, in only, inout vars);
         }
+        return_vector[u32](inout tc.types.work.ids, sink only);
     }
 }
 
@@ -5029,6 +5054,27 @@ fn check_fn_call_with_buffers(
             e.s0,
             inout vars,
         );
+    }
+    // Match the checker before recording the substitutions for code generation.
+    // Explicit and inferred choices win. A default can use an earlier choice.
+    if infer_remaining {
+        for gi in 0..f.generic_count {
+            let generic = a.generic(f.generic_start +% gi);
+            if generic.default_ty == NONE32 {
+                continue;
+            }
+            let actual = vars.get(generic.name);
+            if actual != NONE32 && actual != tc.infer_ty {
+                continue;
+            }
+            let value = substitute(inout tc.types, generic.default_ty, in vars);
+            let argument = if generic.is_row {
+                captured_argument(in tc.tr, tc.cur_fn, e, value)
+            } else {
+                value
+            };
+            vars.set(generic.name, argument);
+        }
     }
     if f.generic_count > 0 {
         let v0 = tc.pairs.len();
@@ -8264,6 +8310,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         && qf != tc.world.k.tiled_seq
                                         && qf != tc.world.k.vec
                                         && qf != tc.world.k.mask
+                                        && !profile_vector(in tc.names, qf)
+                                        && !tc.names
+                                            .spells(qf, in ISA.as_bytes())
+                                            // During instance discovery P::lanes and
+                                    // P::active_mask still carry their generic
+                                    // qualifier. Resolve those after substitution.
+                                    && u32_at(in tc.tr.isa_params, w(tc.cur_fn)) != qf +% 1
                                         && find_effect_method(in a, qf, sf).is_none()
                                     {
                                         find_fn(in a, sf)
@@ -8375,7 +8428,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             } else {
                                 let swap = is_op(in tc, cname, in SWAP_OPERATION);
                                 let finish = is_op(in tc, cname, in CHUNK_SEQ_FINISH_OPERATION);
-                                let replace = is_op(in tc, cname, in REPLACE_OPERATION);
+                                let replace = is_replace(in tc, cname);
                                 for ai in 0..e.n {
                                     let av = call_arg_expr(in a, e, ai);
                                     let mut pt = tc.infer_ty;
@@ -8518,7 +8571,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             {
                                 // Both primitives return Unit without an expected type.
                                 tc.unit_ty
-                            } else if is_op(in tc, cname, in REPLACE_OPERATION) {
+                            } else if is_replace(in tc, cname) {
                                 arg0_ty
                             } else if is_op(in tc, cname, in BOX_CONSTRUCTOR)
                                 && e.m != 0

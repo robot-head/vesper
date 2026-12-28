@@ -6,3 +6,77 @@
 // Metal lowering), lifecycle and lifecycle_completion (submission and
 // completion), recording (the headless recorder).
 use self::assemble::graph_plan;
+
+test {
+    use self::assemble::graph_plan;
+    use self::d3d12::{
+        ACCESS_CONSTANT_BUFFER,
+        ACCESS_COPY_DEST,
+        ACCESS_SHADER_RESOURCE,
+        Layout,
+        QueueKind,
+        SYNC_COMPUTE_SHADING,
+        SYNC_COPY,
+        SYNC_PIXEL_SHADING,
+    };
+    use self::graph::{
+        Graph,
+        SubresourceRange,
+        UseDesc,
+        graph_add_buffer,
+        graph_add_pass,
+        graph_add_queue,
+        graph_new,
+    };
+
+    const BYTES: u64 = 256;
+
+    // Adds a direct-queue pass that uses the whole of buffer 0.
+    fn add_use(inout g: Graph, access: u32, sync: u32) {
+        let mut uses = ChunkSeq::new[UseDesc]();
+        uses.push(UseDesc {
+            foreign: false,
+            resource: 0,
+            bytes: true,
+            offset: 0,
+            size: BYTES,
+            range: SubresourceRange {
+                first_mip: 0,
+                mip_count: 1,
+                first_slice: 0,
+                slice_count: 1,
+                first_plane: 0,
+                plane_count: 1,
+            },
+            access,
+            sync,
+            has_layout: false,
+            layout: Layout::Undefined,
+        });
+        let _ = graph_add_pass(inout g, 0, in uses.as_slice());
+    }
+
+    // After a write, a pixel shader resource read and a compute constant read,
+    // a pixel constant read is a new pair: a barrier has to name it.
+    fn test_reads_of_two_pairs_do_not_cover_their_cross_pair() -> bool {
+        let mut g = graph_new();
+        let _ = graph_add_queue(inout g, QueueKind::Direct);
+        let _ = graph_add_buffer(inout g, BYTES);
+        add_use(inout g, ACCESS_COPY_DEST, SYNC_COPY);
+        add_use(inout g, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING);
+        add_use(inout g, ACCESS_CONSTANT_BUFFER, SYNC_COMPUTE_SHADING);
+        add_use(inout g, ACCESS_CONSTANT_BUFFER, SYNC_PIXEL_SHADING);
+        let plan = graph_plan(in g, false);
+        let mut named = false;
+        for i in 0..plan.barriers.len() {
+            if let Option::Some(b) = plan.barriers.try_get(i) {
+                if (b.sync_after & SYNC_PIXEL_SHADING) != 0
+                    && (b.access_after & ACCESS_CONSTANT_BUFFER) != 0
+                {
+                    named = true;
+                }
+            }
+        }
+        named
+    }
+}

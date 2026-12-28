@@ -1,19 +1,18 @@
 // The C side of ring.vsys. `ring_new` returns a 64-byte aligned ring and
-// starts a thread that, 15 ms later, stores the payload, raises the flag
-// with release ordering and waits for the acknowledgement; `ring_free`
-// joins it.
+// starts a thread that, once the reader says it is about to spin on the flag,
+// stores the payload, raises the flag with release ordering and waits for the
+// acknowledgement; `ring_free` joins it.
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define RING_BYTES 64u
-#define PUBLISH_DELAY_NS 15000000L
 #define PAYLOAD 0x123456789abcdef0ull
 #define PUBLISHED 1u
 #define ACKNOWLEDGED 2u
+#define WAITING 1u
 
 struct ring {
     _Atomic uint32_t flag;
@@ -26,8 +25,8 @@ static pthread_t producer;
 
 static void *produce(void *arg) {
     struct ring *r = arg;
-    struct timespec delay = {0, PUBLISH_DELAY_NS};
-    nanosleep(&delay, NULL);
+    while (atomic_load_explicit(&r->ack, memory_order_acquire) != WAITING) {
+    }
     atomic_store_explicit(&r->payload, PAYLOAD, memory_order_relaxed);
     atomic_store_explicit(&r->flag, PUBLISHED, memory_order_release);
     while (atomic_load_explicit(&r->ack, memory_order_acquire) != ACKNOWLEDGED) {
