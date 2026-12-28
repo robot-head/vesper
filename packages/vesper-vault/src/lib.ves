@@ -5,8 +5,9 @@
 //   (`verify_tag_16_ct`)
 // - §30.1 locked key slots with a wiping exit (`SecretSlot`, `Vault::shred`,
 //   module slot)
-// - §30.3 linear nonce tickets (`AeadSealer`, `NonceTicket`), the frame opener
-//   (buffers are zeroized on every failure) and per-algorithm record limits
+// - §30.3 linear nonce tickets (`AeadSealer`, `NonceTicket`), per-algorithm
+//   record limits, and opening a frame (`open_in_place` with `CiphertextFrame`
+//   and `VerifiedPlaintext`; buffers are zeroized on every failure)
 // - hybrid X25519MLKEM768 key establishment (`KemIsa`, client share,
 //   encapsulation, validation, decapsulation, non-contributory rejection)
 //
@@ -66,7 +67,13 @@ const NONCE_LEN: u64 = 12;
 pub const AEAD_KEY_LEN: u64 = 32;
 const SEALER_ID_LEN: u64 = 8;
 const SEQ_SPACE_LIMIT: u64 = 18446744073709551614;
+// How many records one AES-256-GCM key may seal: 2^24.5 full-size records
+// (RFC 8446 §5.5), where a full-size record is 2^14 bytes. The bound counts
+// AES blocks, so a longer record is refused.
 const AES256_RECORD_LIMIT: u64 = 23726566;
+const AES256_RECORD_BYTES: u64 = 16384;
+// ChaCha20-Poly1305 reaches no limit before the sequence number wraps.
+const ANY_RECORD_BYTES: u64 = 18446744073709551615;
 const U32_MAX: u32 = 4294967295;
 
 const MLKEM768_EK_LEN: u64 = 1184;
@@ -100,6 +107,7 @@ pub copy enum VaultErr {
     EpochSpaceExhausted,
     VaultBufferTooSmall,
     ForeignTicket,
+    VaultRecordTooLarge,
     CipherRejected,
     MalformedHeader,
     WrongEpoch {
@@ -192,6 +200,14 @@ pub fn alg_record_limit(alg: AeadKind) -> u64 {
     match alg {
         AeadKind::VaultAes256Gcm => AES256_RECORD_LIMIT,
         AeadKind::VaultChaCha20Poly1305 => SEQ_SPACE_LIMIT,
+    }
+}
+
+// The most bytes of associated data and plaintext in one record.
+pub fn alg_record_bytes(alg: AeadKind) -> u64 {
+    match alg {
+        AeadKind::VaultAes256Gcm => AES256_RECORD_BYTES,
+        AeadKind::VaultChaCha20Poly1305 => ANY_RECORD_BYTES,
     }
 }
 
@@ -327,7 +343,17 @@ impl AeadSealer {
             wipe(inout frame);
             Fail::raise(VaultErr::ForeignTicket);
         }
-        seal_frame(in self.aead, epoch, seq, in aad, inout frame, inout nonce, inout work)
+        let record_bytes = alg_record_bytes(self.alg);
+        seal_frame(
+            in self.aead,
+            record_bytes,
+            epoch,
+            seq,
+            in aad,
+            inout frame,
+            inout nonce,
+            inout work,
+        )
     }
 
     pub fn remaining(in self) -> u64 {
@@ -381,6 +407,7 @@ fn write_nonce(epoch: u32, seq: u64, inout nonce: Slice[u8]) {
 
 fn seal_frame(
     in a: Aead,
+    record_bytes: u64,
     ticket_epoch: u32,
     ticket_seq: u64,
     in aad: Slice[u8],
@@ -399,6 +426,10 @@ fn seal_frame(
     if with_aad < aad_len || total < with_aad || work.len() < total || nonce.len() < NONCE_LEN {
         wipe(inout frame);
         Fail::raise(VaultErr::CipherRejected);
+    }
+    if with_aad > record_bytes {
+        wipe(inout frame);
+        Fail::raise(VaultErr::VaultRecordTooLarge);
     }
     write_nonce(ticket_epoch, ticket_seq, inout nonce);
     let _c1 = work.try_copy_from(0, in aad);
@@ -470,6 +501,91 @@ pub fn opener_open_frame(
     let _p = frame.try_copy_from(28, in work[aad_len..with_aad]);
     wipe(inout work[aad_len..with_aad]);
     hdr
+}
+
+// An encrypted frame as it arrived: the header and the ciphertext. Opening
+// consumes it.
+pub linear struct CiphertextFrame {
+    bytes: ChunkSeq[u8],
+}
+
+// The plaintext of a frame whose tag verified. `release` wipes it.
+pub linear struct VerifiedPlaintext {
+    bytes: ChunkSeq[u8],
+    header: FrameHdr,
+}
+
+impl CiphertextFrame {
+    pub fn received(sink bytes: ChunkSeq[u8]) -> CiphertextFrame {
+        CiphertextFrame { bytes }
+    }
+
+    pub fn discard(sink self) {
+        let CiphertextFrame { bytes: _bytes } = self;
+    }
+}
+
+impl VerifiedPlaintext {
+    pub fn header(in self) -> FrameHdr {
+        self.header
+    }
+
+    pub fn len(in self) -> u64 {
+        self.bytes.len() -% FRAME_HEADER_LEN
+    }
+
+    // Copies the plaintext to the start of `dest`; false, copying nothing, when
+    // `dest` is too short.
+    pub fn copy_into(in self, inout dest: Slice[u8]) -> bool {
+        if dest.len() < self.len() {
+            return false;
+        }
+        let framed = self.bytes.as_slice();
+        let start = FRAME_HEADER_LEN;
+        let _copied = dest.try_copy_from(0, in framed[start..framed.len()]);
+        true
+    }
+
+    pub fn release(sink self) eff [Ffi[Crypto]] {
+        let VerifiedPlaintext { bytes, header: _header } = self;
+        let mut bytes = bytes;
+        wipe(inout bytes.as_slice_mut());
+    }
+}
+
+// Opens `frame`, or gives it up: unverified plaintext is zeroed before the
+// error returns.
+pub fn open_in_place(
+    sink frame: CiphertextFrame,
+    expected_epoch: u32,
+    in a: Aead,
+    in aad: Slice[u8],
+) -> Result[VerifiedPlaintext, VaultErr] eff [Ffi[Crypto]] {
+    let CiphertextFrame { bytes } = frame;
+    let mut bytes = bytes;
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.resize(NONCE_LEN, 0);
+    let mut work = ChunkSeq::new[u8]();
+    work.resize(aad.len() +% bytes.len() +% TAG_LEN, 0);
+    let opened = handle Fail[VaultErr] in {
+        let header = opener_open_frame(
+            expected_epoch,
+            in a,
+            in aad,
+            inout bytes.as_slice_mut(),
+            inout nonce.as_slice_mut(),
+            inout work.as_slice_mut(),
+        );
+        Result::Ok[FrameHdr, VaultErr](header)
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[FrameHdr, VaultErr](e),
+    };
+    match opened {
+        Result::Ok(header) =>
+            Result::Ok[VerifiedPlaintext, VaultErr](VerifiedPlaintext { bytes, header }),
+        Result::Err(e) => Result::Err[VerifiedPlaintext, VaultErr](e),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -62,6 +62,16 @@ the algorithm's record limit. A sealer refuses a ticket that another sealer
 minted. Each sealer counts from 0, so two sealers of the same key bytes need
 different epochs.
 
+The AES-256-GCM limit is 2^24.5 records under one key (RFC 8446 §5.5), counted
+for records of 2^14 bytes. The sealer refuses an AES-256-GCM record whose
+associated data and plaintext are longer than that.
+
+## Opening
+
+`open_in_place` consumes a `CiphertextFrame` and returns a `VerifiedPlaintext`,
+or an error with the unverified plaintext zeroed. `VerifiedPlaintext::release`
+wipes it. `opener_open_frame` does the same in a buffer the caller owns.
+
 ## What is not guaranteed
 
 - **No proof of constant time.** The checks above are taint rules over the
@@ -81,6 +91,8 @@ different epochs.
   or hibernation images.
 - **The key schedule is not in locked pages.** A sealer's expanded key is in
   the library's heap. It is zeroed when the sealer retires.
+- **`VerifiedPlaintext` is not proof of verification.** Fields are not private,
+  so another package can build one.
 - **`SecVec` and a secret slab do not exist.** A slot holds bytes, and the
   algorithm is chosen at run time (`AeadKind`).
 

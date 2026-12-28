@@ -4,6 +4,7 @@ use @vesper/crypto::aead_free;
 use @vesper/vault::{
     AeadKind,
     AeadSealer,
+    CiphertextFrame,
     ConstTime,
     DataTiming,
     LockPolicy,
@@ -16,6 +17,7 @@ use @vesper/vault::{
     Vault,
     VaultErr,
     ct_select,
+    open_in_place,
     opener_open_frame,
     sealer_new,
     slot_aead,
@@ -26,7 +28,7 @@ use @vesper/vault::{
 };
 use @vesper/vault-cpu::{dit_enter, dit_is_set, dit_restore, dit_supported};
 
-const SCENARIOS: u64 = 5;
+const SCENARIOS: u64 = 6;
 const WORDS: u64 = 8;
 const TAG: u64 = 16;
 const KEY_BYTES: u64 = 32;
@@ -42,6 +44,8 @@ const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
 const SPACE: u8 = 32;
 const NO_SCENARIO: u64 = 99;
+// The largest associated data and plaintext of one AES-256-GCM record.
+const AES_RECORD_BYTES: u64 = 16384;
 
 fn golden() -> Str {
     include_str("data/ct.golden")
@@ -430,6 +434,108 @@ fn scenario_5() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     aes && chacha
 }
 
+// The longest AES-256-GCM record is sealed. One byte more is refused by AES,
+// with the frame wiped, and sealed by ChaCha20-Poly1305.
+fn records(alg: AeadKind, bounded: bool) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut sealer = match sealer_of(alg) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let aad = filled(AAD_LEN, 1);
+    let mut full = filled(HEADER +% AES_RECORD_BYTES -% AAD_LEN, 5);
+    let mut ok = seal_next(inout sealer, in aad.as_slice(), inout full.as_slice_mut())
+        == Option::None;
+    let mut over = filled(HEADER +% AES_RECORD_BYTES -% AAD_LEN +% 1, 5);
+    let verdict = seal_next(inout sealer, in aad.as_slice(), inout over.as_slice_mut());
+    if bounded {
+        ok = verdict == Option::Some(VaultErr::VaultRecordTooLarge)
+            && all_zero(in over.as_slice())
+            && ok;
+    } else {
+        ok = verdict == Option::None && ok;
+    }
+    let receipt = sealer.retire();
+    receipt.verified_zero && ok
+}
+
+// A sealed frame of PAYLOAD bytes, as a receiver gets it.
+fn sealed(alg: AeadKind) -> Option[ChunkSeq[u8]] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut sealer = match sealer_of(alg) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    let aad = filled(AAD_LEN, 1);
+    let mut frame = filled(HEADER +% PAYLOAD, 5);
+    let verdict = seal_next(inout sealer, in aad.as_slice(), inout frame.as_slice_mut());
+    let _receipt = sealer.retire();
+    if verdict == Option::None {
+        Option::Some(frame)
+    } else {
+        Option::None
+    }
+}
+
+// Whether `open_in_place` gives the plaintext of an intact frame, and only an
+// error for a changed one.
+fn arrives(alg: AeadKind) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let frame = match sealed(alg) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    let mut changed = match sealed(alg) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    let _flipped = changed.try_set(HEADER, changed.try_get(HEADER).unwrap_or(0) ^ 1);
+    let slot = match keyed_slot() {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let aead = match slot_aead(in slot, alg) {
+        Option::Some(a) => a,
+        Option::None => {
+            let _receipt = Vault::shred(sink slot);
+            return false;
+        },
+    };
+    let aad = filled(AAD_LEN, 1);
+    let intact = CiphertextFrame::received(sink frame);
+    let mut ok = match open_in_place(sink intact, EPOCH, in aead, in aad.as_slice()) {
+        Result::Ok(plain) => {
+            let mut short = filled(PAYLOAD -% 1, 0);
+            let mut dest = filled(PAYLOAD, 0);
+            let header = plain.header();
+            let mut right = header.nonce_seq == 0 && plain.len() == PAYLOAD;
+            right = !plain.copy_into(inout short.as_slice_mut()) && right;
+            right = plain.copy_into(inout dest.as_slice_mut()) && right;
+            right = dest.try_get(0) == Option::Some(5) && right;
+            right = dest.try_get(PAYLOAD -% 1) == Option::Some(5) && right;
+            plain.release();
+            right
+        },
+        Result::Err(_) => false,
+    };
+    let forged = CiphertextFrame::received(sink changed);
+    let refused = match open_in_place(sink forged, EPOCH, in aead, in aad.as_slice()) {
+        Result::Ok(plain) => {
+            plain.release();
+            false
+        },
+        Result::Err(e) => e == VaultErr::AuthenticationTagMismatch,
+    };
+    ok = refused && ok;
+    aead_free(sink aead);
+    let receipt = Vault::shred(sink slot);
+    receipt.verified_zero && ok
+}
+
+fn scenario_6() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let aes = records(AeadKind::VaultAes256Gcm, true) && arrives(AeadKind::VaultAes256Gcm);
+    let chacha = records(AeadKind::VaultChaCha20Poly1305, false)
+        && arrives(AeadKind::VaultChaCha20Poly1305);
+    aes && chacha
+}
+
 fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[Cpu], Ffi[HwCap]] {
     let passed = if n == 1 {
         scenario_1()
@@ -439,8 +545,10 @@ fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[Cpu], Ffi[HwCap]] {
         scenario_3()
     } else if n == 4 {
         scenario_4()
-    } else {
+    } else if n == 5 {
         scenario_5()
+    } else {
+        scenario_6()
     };
     if passed { 1 } else { 0 }
 }
