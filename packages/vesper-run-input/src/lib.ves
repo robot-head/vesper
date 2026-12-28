@@ -16,7 +16,7 @@
 // text.
 
 use @vesper/check-data::input::{Ctx, put_world};
-use @vesper/check-data::names::Names;
+use @vesper/check-data::names::{Names, TRACE_EFFECT};
 use @vesper/check-data::types::{TyKind, Types, debug_type};
 use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::lowered_run_source;
@@ -528,7 +528,8 @@ pub const FOREIGN_PREFIX: Str = "Ffi$";
 
 // The error `Runtime::run` gives for the entry `entry` of the lowered module
 // `l`, or empty when it can run: it is a function without parameters and
-// leaves no effect unhandled (no instance, no row tail).
+// leaves no effect unhandled (no instance but a static capability or an
+// effect declared without operations, and no row tail).
 pub fn lowered_entry_error(in l: L, in entry: Str) -> Str {
     let no_imports = ChunkSeq::new[u32]();
     let mut bindings = empty_bindings();
@@ -554,6 +555,24 @@ pub fn imported_jit_entry_error(
 ) -> Str {
     bindings.host_effects.clear();
     entry_error(in l, in entry, true, in imports, inout bindings.host_effects)
+}
+
+// What [`Ast::effect_index`] gives a name with no declaration.
+const NONE64: u64 = 18446744073709551615;
+
+// An effect declared without operations that a host does not supply: not
+// `linear`, generic, foreign or `Trace`. Native builds drop it from rows.
+fn is_marker_effect(in l: L, name: u32) -> bool {
+    let index = l.ast.effect_index(name);
+    if index == NONE64 {
+        return false;
+    }
+    let decl = l.ast.effect_decl(index);
+    decl.name == name
+        && decl.op_count == 0
+        && !decl.linear && decl.generic_count == 0
+        && !l.ctx.names.has_prefix(name, in FOREIGN_PREFIX.as_bytes())
+        && !l.ctx.names.spells(name, in TRACE_EFFECT.as_bytes())
 }
 
 fn entry_error(
@@ -588,15 +607,26 @@ fn entry_error(
             }
         }
         let row = l.ctx.types.row(f.effects);
-        if row.tail != 0 || (row.n != 0 && imports.is_empty()) {
-            return if jit {
-                JIT_ENTRY_EFFECTS
-            } else {
-                ENTRY_UNHANDLED_EFFECTS
-            };
+        let unhandled = if jit {
+            JIT_ENTRY_EFFECTS
+        } else {
+            ENTRY_UNHANDLED_EFFECTS
+        };
+        if row.tail != 0 {
+            return unhandled;
         }
         for j in 0..w(row.n) {
             let effect = l.ctx.types.effect_at(add(w(row.a), j));
+            // Nothing handles an effect with no operations.
+            if effect.n == 0
+                && ((effect.label == 0 && l.ctx.names.spells_static_capability(effect.name))
+                    || is_marker_effect(in l, effect.name))
+            {
+                continue;
+            }
+            if imports.is_empty() {
+                return unhandled;
+            }
             if effect.n != 0
                 || effect.label != 0
                 || !l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes())
