@@ -47,7 +47,8 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
   golden), or `@<id>`.
 - A token longer than 48 characters is a blob, `@<FNV-1a 64 of the token>`,
   defined once on an `@` line.
-- The words are the export ABI's (see [porting a crate](porting-a-crate.md)),
+- The words are the export ABI's (see the manuscript, "Exporting Vesper
+  Libraries"),
   so a recorded value is exactly what the Rust binding passed to the Vesper
   object.
 

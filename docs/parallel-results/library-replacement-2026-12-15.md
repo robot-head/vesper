@@ -99,8 +99,8 @@ Codec and query comparisons cover individual kernels. Check Kafka wire behavior,
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`flux`](../../crates/vesper-flux/) | `checkpoints`, `cluster`, `dbsp`, `durable`, `kafka`, `kernels`, `lean_model`, `live_rescale`, `platform_recovery`, `port_memory`, `recovery`, `rescale`, `sources_sinks` | — | — |
-| [`quarry`](../../crates/vesper-quarry/) | `direct_io`, `durable`, `lean_model`, `pages`, `planner_spec`, `port_bazel`, `port_memory`, `sql`, `store`, `store_concurrency`, `store_crash`, `store_index`, `store_ssi`, `vector`, `vector_join`, `vesper_device`, `vesper_durable`, `vesper_pool`, `vesper_sim_device`, `vesper_wal` | `flux`, `tempest` | — |
+| `flux` | `checkpoints`, `cluster`, `dbsp`, `durable`, `kafka`, `kernels`, `lean_model`, `live_rescale`, `platform_recovery`, `port_memory`, `recovery`, `rescale`, `sources_sinks` | — | — |
+| `quarry` | `direct_io`, `durable`, `lean_model`, `pages`, `planner_spec`, `port_bazel`, `port_memory`, `sql`, `store`, `store_concurrency`, `store_crash`, `store_index`, `store_ssi`, `vector`, `vector_join`, `vesper_device`, `vesper_durable`, `vesper_pool`, `vesper_sim_device`, `vesper_wal` | `flux`, `tempest` | — |
 
 - **flux** — Replay Kafka exchanges and compare durable state before and after restart and rescale. Loom callers include `@vesper/beacon-arrow-grpc`, `@vesper/beacon-arrow-ipc`.
 - **quarry** — Replay durable Flux state across crash recovery, concurrent transactions and direct I/O.
@@ -139,7 +139,7 @@ Trace replay and dirty-page comparisons need live Intel PT and Arm CoreSight cap
 
 | Library | Cargo integration targets | Direct Cargo consumers | Crate gate |
 | --- | --- | --- | --- |
-| [`chrono`](../../crates/vesper-chrono/) | `arena`, `bundle`, `capture`, `checkpoint`, `coresight_flow`, `ete`, `hwpath`, `image_checkpoint`, `ipt`, `lean_model`, `lineage`, `redaction`, `replay_simpulse`, `review_fixes`, `ring`, `timeline`, `trace_decoders`, `tracked_arena`, `zero_alloc` | — | [config](../../crates/vesper-chrono/flip-gate.json) |
+| `chrono` | `arena`, `bundle`, `capture`, `checkpoint`, `coresight_flow`, `ete`, `hwpath`, `image_checkpoint`, `ipt`, `lean_model`, `lineage`, `redaction`, `replay_simpulse`, `review_fixes`, `ring`, `timeline`, `trace_decoders`, `tracked_arena`, `zero_alloc` | — | config |
 
 - **chrono** — Compare sealed bytes, replay, trace decoding and dirty pages to the Rust oracles. Loom callers include `@vesper/tool-chrono`, `@vesper/tool-replay`, `@vesper/tool-top`, `@vesper/verify-chrono`.
 
