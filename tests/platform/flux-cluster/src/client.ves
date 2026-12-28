@@ -1,5 +1,6 @@
-// The client: the pool's name lookup, connect, request, reconnect, errors and
-// a Fetch that the broker throttles first.
+// The client: the pool's name lookup, connect, request, reconnect, errors, a
+// Fetch that the broker throttles first, and the request timeout after a group
+// join.
 use @vesper/flux-channel::{
     ChannelError,
     Cluster,
@@ -8,10 +9,13 @@ use @vesper/flux-channel::{
     cluster_connect,
     cluster_disconnect,
     cluster_fetch,
+    cluster_group_sync,
+    cluster_group_join,
     cluster_new,
     cluster_next_id,
     cluster_request,
     cluster_set_timeout,
+    membership_new,
     refusal_new,
     routes_bootstrap,
     routes_connected,
@@ -19,7 +23,7 @@ use @vesper/flux-channel::{
 };
 use @vesper-std/fs::{IoError, write_stderr};
 use @vesper/flux-client::{Client, fetched_high_watermark};
-use @vesper/flux-pulse::{SocketError, tcp_unix_seconds};
+use @vesper/flux-pulse::{SocketError, tcp_now_ms, tcp_unix_seconds};
 use @vesper/flux-wire::KwErr;
 use @vesper/flux-wire::kafka_api::req_metadata;
 use self::server::{FETCH_TOPIC, HIGH_WATERMARK, REPLY_BODY};
@@ -55,6 +59,15 @@ const UNRESOLVED: u64 = 6;
 const BAD_ADDRESS: u64 = 7;
 const CHANNEL_FAILED: u64 = 8;
 const THROTTLED: u64 = 9;
+const LONG_WAIT: u64 = 10;
+const GROUP: Str = "flux-group";
+const BRIEF_TIMEOUT_MILLIS: i32 = 500;
+const SESSION_MILLIS: i64 = 10000;
+const REBALANCE_MILLIS: i64 = 1000;
+// Between the request timeout and the join's, which is the rebalance time and
+// 5 seconds.
+const SYNC_LIMIT_MILLIS: u64 = 3000;
+const ONE_ATTEMPT_MILLIS: u64 = 1;
 const PARTITION: i64 = 0;
 const FETCH_OFFSET: i64 = 0;
 const FETCH_MAX_BYTES: i64 = 65536;
@@ -206,7 +219,86 @@ fn fetches_after_a_throttle(inout cluster: Cluster, inout routes: Client) -> boo
     fetched_high_watermark(in fetched) == wrapping_i64(HIGH_WATERMARK)
 }
 
-fn checks(inout cluster: Cluster, inout routes: Client) -> u64
+fn now_millis() -> u64 eff [Ffi[FluxClock]] {
+    handle Fail[SocketError] in {
+        tcp_now_ms()
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    }
+}
+
+// Join the group at `address`, then send a SyncGroup that gets no answer:
+// whether it gives up after the request timeout, not the join's.
+fn times_out_after_a_join(in address: Slice[u8]) -> bool
+    eff [
+        Ffi[PulseSys],
+        Ffi[FluxTcp],
+        Ffi[FluxClock],
+        Ffi[Crypto],
+        Ffi[FluxResolve],
+        Ffi[flux_memory],
+        Fail[ChannelError]
+    ] {
+    let mut routes = routes_new();
+    let _ = routes_bootstrap(inout routes, in address, ADDRESS_HOLDS_PORT);
+    let mut cluster = cluster_new(
+        in CLIENT_ID.as_bytes(),
+        BRIEF_TIMEOUT_MILLIS,
+        Option::None,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        NO_SCRAM_ROUNDS,
+        MAX_RESPONSE,
+    );
+    let mut lengths = ChunkSeq::new[u64]();
+    lengths.push(FETCH_TOPIC.as_bytes().len());
+    let mut partitions = ChunkSeq::new[i64]();
+    partitions.push(1);
+    let mut member = handle Fail[KwErr] in {
+        membership_new(
+            in GROUP.as_bytes(),
+            false,
+            in "".as_bytes(),
+            SESSION_MILLIS,
+            REBALANCE_MILLIS,
+            in FETCH_TOPIC.as_bytes(),
+            in lengths.as_slice(),
+            in partitions.as_slice(),
+        )
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    };
+    let mut refusal = refusal_new();
+    let _ = cluster_group_join(
+        inout cluster,
+        inout routes,
+        inout member,
+        inout refusal,
+        ONE_ATTEMPT_MILLIS,
+    );
+    let start = now_millis();
+    let gave_up = handle Fail[ChannelError] in {
+        cluster_group_sync(
+            inout cluster,
+            inout routes,
+            inout member,
+            inout refusal,
+            ONE_ATTEMPT_MILLIS,
+        );
+        false
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    };
+    let waited = now_millis() -% start;
+    cluster_close(inout cluster);
+    // At least the request timeout: the SyncGroup was sent.
+    gave_up && waited >= widen_u64(wrapping_u32(BRIEF_TIMEOUT_MILLIS)) && waited < SYNC_LIMIT_MILLIS
+}
+
+fn checks(inout cluster: Cluster, inout routes: Client, in address: Slice[u8]) -> u64
     eff [
         Ffi[PulseSys],
         Ffi[FluxTcp],
@@ -249,6 +341,10 @@ fn checks(inout cluster: Cluster, inout routes: Client) -> u64
     }
     say("flux-cluster: throttled fetch retried\n");
     cluster_close(inout cluster);
+    if !times_out_after_a_join(in address) {
+        return LONG_WAIT;
+    }
+    say("flux-cluster: request timeout restored after a join\n");
     OK
 }
 
@@ -282,7 +378,7 @@ pub fn run_client(port: u64) -> u64
         MAX_RESPONSE,
     );
     handle Fail[ChannelError] in {
-        checks(inout cluster, inout routes)
+        checks(inout cluster, inout routes, in address.as_slice())
     } with {
         return status => status,
         raise(_, _) => CHANNEL_FAILED,

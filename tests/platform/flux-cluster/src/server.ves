@@ -1,7 +1,8 @@
 // The listener: a loopback socket that answers ApiVersions with the versions
 // the client asks about, a Metadata request for `FETCH_TOPIC` with itself as
-// the leader, Fetch as a broker over its quota does the first time, and every
-// other request with `REPLY_BODY`.
+// the leader, Fetch as a broker over its quota does the first time, FindCoordinator
+// with itself, JoinGroup with a member of an empty group, no SyncGroup at all,
+// and every other request with `REPLY_BODY`.
 // What a request is answered with, after its correlation id.
 use @vesper/ffi::{OsError};
 use self::sys::listener::{
@@ -45,8 +46,9 @@ const PORT_LOW_SHIFT: u64 = 24;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 // The connections the client opens: the first one, the reconnect, the one that
-// asks who leads `FETCH_TOPIC` and the one to that leader.
-const CONNECTIONS: u64 = 4;
+// asks who leads `FETCH_TOPIC`, the one to that leader, the one that asks for
+// the group's coordinator and the one to that coordinator.
+const CONNECTIONS: u64 = 6;
 // The longest the listener waits for the client to connect or send.
 const WAIT_MILLIS: i32 = 30000;
 const CHUNK: u64 = 4096;
@@ -58,18 +60,28 @@ const CORRELATION_AT: u64 = 8;
 const CORRELATION_BYTES: u64 = 4;
 const API_VERSIONS: u64 = 18;
 // The ApiVersions reply: an error code, a count, then per API its key and the
-// oldest and newest versions. It offers Metadata and Fetch.
+// oldest and newest versions. It offers Metadata, Fetch and the group calls.
 const ERROR_BYTES: u64 = 2;
 const COUNT_BYTES: u64 = 4;
 const VERSION_BYTES: u64 = 2;
 const NO_ERROR: u64 = 0;
-const API_COUNT: u64 = 2;
+const API_COUNT: u64 = 5;
 const METADATA: u64 = 3;
 const METADATA_MIN_VERSION: u64 = 0;
 const METADATA_MAX_VERSION: u64 = 8;
 const FETCH: u64 = 1;
 const FETCH_MIN_VERSION: u64 = 0;
 const FETCH_MAX_VERSION: u64 = 11;
+const FIND_COORDINATOR: u64 = 10;
+const FIND_COORDINATOR_MAX_VERSION: u64 = 2;
+const JOIN_GROUP: u64 = 11;
+const JOIN_GROUP_MAX_VERSION: u64 = 5;
+const SYNC_GROUP: u64 = 14;
+const SYNC_GROUP_MAX_VERSION: u64 = 3;
+const GENERATION: u64 = 1;
+const PROTOCOL: Str = "vesper-flux-roundrobin";
+const LEADER: Str = "another-member";
+const MEMBER: Str = "this-member";
 // The widths of the Metadata and Fetch replies' fields.
 const INT8_BYTES: u64 = 1;
 const INT16_BYTES: u64 = 2;
@@ -238,6 +250,33 @@ fn fetch_reply(inout body: ChunkSeq[u8]) {
     push_number(inout body, 0, INT32_BYTES);
 }
 
+// A FindCoordinator v2 reply: this listener.
+fn coordinator_reply(inout body: ChunkSeq[u8], port: u64) {
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, NULL_STRING, INT16_BYTES);
+    push_number(inout body, BROKER_ID, INT32_BYTES);
+    push_string(inout body, in HOST.as_bytes());
+    push_number(inout body, port, INT32_BYTES);
+}
+
+// A JoinGroup v5 reply to a member that does not lead the group.
+fn join_reply(inout body: ChunkSeq[u8]) {
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, GENERATION, INT32_BYTES);
+    push_string(inout body, in PROTOCOL.as_bytes());
+    push_string(inout body, in LEADER.as_bytes());
+    push_string(inout body, in MEMBER.as_bytes());
+    push_number(inout body, 0, INT32_BYTES);
+}
+
+fn offer(inout body: ChunkSeq[u8], key: u64, max_version: u64) {
+    push_number(inout body, key, API_KEY_BYTES);
+    push_number(inout body, 0, VERSION_BYTES);
+    push_number(inout body, max_version, VERSION_BYTES);
+}
+
 // What `request` is answered with, after its correlation id. `fetches` counts
 // the Fetch requests of this connection.
 fn body_of(in request: Slice[u8], port: u64, inout fetches: u64) -> ChunkSeq[u8] {
@@ -252,6 +291,13 @@ fn body_of(in request: Slice[u8], port: u64, inout fetches: u64) -> ChunkSeq[u8]
         push_number(inout body, FETCH, API_KEY_BYTES);
         push_number(inout body, FETCH_MIN_VERSION, VERSION_BYTES);
         push_number(inout body, FETCH_MAX_VERSION, VERSION_BYTES);
+        offer(inout body, FIND_COORDINATOR, FIND_COORDINATOR_MAX_VERSION);
+        offer(inout body, JOIN_GROUP, JOIN_GROUP_MAX_VERSION);
+        offer(inout body, SYNC_GROUP, SYNC_GROUP_MAX_VERSION);
+    } else if key == FIND_COORDINATOR {
+        coordinator_reply(inout body, port);
+    } else if key == JOIN_GROUP {
+        join_reply(inout body);
     } else if key == METADATA && contains(in request, in FETCH_TOPIC.as_bytes()) {
         leader_reply(inout body, port);
     } else if key == FETCH {
@@ -285,10 +331,17 @@ fn zeroed(length: u64) -> ChunkSeq[u8] {
     bytes
 }
 
-// Answer the requests on `fd` until the client closes it, or until it has been
-// told who leads `FETCH_TOPIC`: the client then connects to that leader with
-// this connection still open. The client waits for each reply before it sends
-// again.
+// Whether the client connects elsewhere after this request's reply, with this
+// connection still open: it asked who leads `FETCH_TOPIC` or who coordinates
+// its group.
+fn sends_the_client_elsewhere(in request: Slice[u8]) -> bool {
+    let key = number(in request, KEY_AT, API_KEY_BYTES);
+    key == FIND_COORDINATOR || (key == METADATA && contains(in request, in FETCH_TOPIC.as_bytes()))
+}
+
+// Answer the requests on `fd` until the client closes it, or has been sent
+// elsewhere. The client waits for each reply before it sends again, and a
+// SyncGroup gets none.
 fn answer(fd: u64, port: u64) -> bool eff [Ffi[Listener]] {
     let mut fetches: u64 = 0;
     let mut pending = zeroed(0);
@@ -307,12 +360,13 @@ fn answer(fd: u64, port: u64) -> bool eff [Ffi[Listener]] {
         if pending.len() >= LENGTH_BYTES
             && pending.len() >= LENGTH_BYTES +% number(in pending.as_slice(), 0, LENGTH_BYTES)
         {
-            let last = number(in pending.as_slice(), KEY_AT, API_KEY_BYTES) == METADATA
-                && contains(in pending.as_slice(), in FETCH_TOPIC.as_bytes());
-            let frame = reply(in pending.as_slice(), port, inout fetches);
-            let (sent, _) = int_outcome(send(fd, in frame.as_slice(), NO_FLAGS));
-            if widen_u64(wrapping_u32(sent)) != frame.len() {
-                return false;
+            let last = sends_the_client_elsewhere(in pending.as_slice());
+            if number(in pending.as_slice(), KEY_AT, API_KEY_BYTES) != SYNC_GROUP {
+                let frame = reply(in pending.as_slice(), port, inout fetches);
+                let (sent, _) = int_outcome(send(fd, in frame.as_slice(), NO_FLAGS));
+                if widen_u64(wrapping_u32(sent)) != frame.len() {
+                    return false;
+                }
             }
             if last {
                 return true;
