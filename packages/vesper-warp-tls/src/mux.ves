@@ -31,6 +31,7 @@ use self::recovery::{
     recovery_can_send,
     recovery_confirm,
     recovery_event,
+    recovery_forget,
     recovery_new,
     recovery_sent,
     recovery_timeout,
@@ -651,6 +652,33 @@ fn check_room(in path: Mux) eff [Fail[RecoveryError]] {
     }
 }
 
+// A probe leaves even when the history is full (RFC 9002 §6.2.4): a reliable path stops tracking
+// its oldest packet and owes that payload again. A raw path keeps every original, so its probe is
+// refused by `check_room`.
+fn make_room(inout path: Mux) eff [Fail[RecoveryError]] {
+    if room(in path, 0) || path.slots.try_get(0) == Option::None {
+        return;
+    }
+    let gone = match recovery_forget(inout path.recovery, PktType::OneRtt) {
+        Option::Some(pn) => pn,
+        Option::None => return,
+    };
+    for i in 0..path.packets.len() {
+        match path.packets.try_get(i) {
+            Option::Some(a) => {
+                if a.active && a.pn == gone {
+                    let mut inactive = a;
+                    inactive.active = false;
+                    path.packets.try_set(i, inactive);
+                    release(inout path, a.slot, false);
+                    break;
+                }
+            },
+            Option::None => break,
+        }
+    }
+}
+
 fn record(inout path.{packets, slots}: Mux, slot: u64, pn: u64, value: Payload)
     eff [Fail[RecoveryError]] {
     for i in 0..path.packets.len() {
@@ -802,7 +830,9 @@ pub fn schedule_packet(
     let frame = if !eliciting {
         short_packet(in dcid, in path.ack[0..n], pn, PN_BYTES, phase, inout dst)
     } else {
-        if !probe && !ready {
+        if probe {
+            make_room(inout path);
+        } else if !ready {
             return Option::None;
         }
         let info = match path.slots.try_get(slot) {

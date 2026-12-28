@@ -1,0 +1,1338 @@
+// `textDocument/definition` across the modules of a package and of its path
+// dependencies: a name a `use` brings in, `Type::member`, and the field or
+// method of `value.name`, following the types the sources write. The driver,
+// which can read files, loads each module the resolution asks for and runs it
+// again.
+use @vesper/lsp::{decoded, new_doc};
+use @vesper/lsp::commands::method_is;
+use @vesper/span::Position;
+use @vesper/vsys::module_ir::SysSpan;
+use @vesper/vsys::module_parse::reads_as_sys_module;
+use self::answer::{document_uri, find_document};
+use self::request::parse_request;
+use self::sys_imports::{
+    UsePath,
+    bound_path,
+    package_word,
+    token_bytes,
+    token_is,
+    token_is_word,
+    tokens_of,
+    use_holding,
+    use_path_of,
+};
+use self::sys_requests::{lines_of, offset_of, put_location, range_of, request_position};
+
+// What one run of `project_definition` came to.
+pub const PROJECT_NONE: u64 = 0;
+pub const PROJECT_FOUND: u64 = 1;
+pub const PROJECT_NEEDS: u64 = 2;
+
+// No module or token.
+const NONE: u64 = 18446744073709551615;
+// The most declarations, `use` steps and receivers followed for one name.
+const MAX_DEPTH: u64 = 16;
+const KEY_SEPARATOR: u8 = 10;
+const COLON_COLON: Str = "::";
+const SYS_SEGMENT: Str = "sys";
+const SUPER_SEGMENT: Str = "super";
+// A module's file is `src/<path>.ves` or `src/<path>/mod.ves`; the roots are
+// `lib.ves` and `main.ves`.
+const PATH_SEPARATOR: u8 = 47;
+const SEGMENT_SEPARATOR: u8 = 58;
+const SOURCE_PREFIX: Str = "src/";
+const SOURCE_SUFFIX: Str = ".ves";
+const DIRECTORY_MODULE: Str = "/mod";
+const LIBRARY_STEM: Str = "lib";
+const PROGRAM_STEM: Str = "main";
+
+// A `textDocument/definition` request over an open `.ves` document.
+pub struct DefinitionSite {
+    pub uri: ChunkSeq[u8],
+    pub text: ChunkSeq[u8],
+    pub position: Position,
+}
+
+// The definition request in `body` over the open documents `docs`, when it is
+// for a document that is not a `sys module`.
+pub fn definition_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[DefinitionSite] {
+    let mut doc = new_doc();
+    let env = parse_request(inout doc, in body)?;
+    let mut method = ChunkSeq::new[u8]();
+    decoded(in doc, in body, env.method, inout method);
+    if !method_is(in method.as_slice(), in "textDocument/definition") {
+        return Option::None;
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    let mut unused = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, env.params, inout uri, inout unused) {
+        return Option::None;
+    }
+    let open = find_document(in docs, in uri.as_slice());
+    if !open.ok || reads_as_sys_module(in uri.as_slice()) {
+        return Option::None;
+    }
+    let position = request_position(in doc, in body, env.params, inout unused)?;
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in docs[open.text_at..(open.text_at +% open.text_len)]);
+    Option::Some(DefinitionSite { uri, text, position })
+}
+
+// The modules loaded for one request. Module 0 is the requesting document.
+pub struct Project {
+    bytes: ChunkSeq[u8],
+    uris: ChunkSeq[SysSpan],
+    directories: ChunkSeq[SysSpan],
+    texts: ChunkSeq[SysSpan],
+    // The imports asked for so far, and the module each one names (NONE when
+    // there is no such module).
+    keys: ChunkSeq[SysSpan],
+    modules: ChunkSeq[u64],
+    // The import the last run stopped at.
+    needs: bool,
+    need_from: u64,
+    need_key: ChunkSeq[u8],
+    need_dependency: ChunkSeq[u8],
+    need_module: ChunkSeq[u8],
+}
+
+// A module under scan.
+struct Module {
+    id: u64,
+    text: ChunkSeq[u8],
+    tokens: ChunkSeq[SysSpan],
+}
+
+// The token that names a declaration, in its module.
+copy struct Decl {
+    module: u64,
+    token: u64,
+}
+
+fn no_decl() -> Decl {
+    Decl { module: NONE, token: NONE }
+}
+
+fn found(in decl: Decl) -> bool {
+    decl.token != NONE
+}
+
+fn keep(inout bytes: ChunkSeq[u8], in value: Slice[u8]) -> SysSpan {
+    let start = bytes.len();
+    bytes.extend(in value);
+    SysSpan { start, end: bytes.len() }
+}
+
+fn held(in project: Project, in spans: Slice[SysSpan], i: u64) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    if let Option::Some(span) = spans.try_get(i) {
+        value.extend(in project.bytes[span.start..span.end]);
+    }
+    value
+}
+
+fn add_module(
+    inout project.{bytes, directories, texts, uris}: Project,
+    in uri: Slice[u8],
+    in directory: Slice[u8],
+    in text: Slice[u8],
+) -> u64 {
+    let id = project.texts.len();
+    let uri_span = keep(inout project.bytes, in uri);
+    project.uris.push(uri_span);
+    let directory_span = keep(inout project.bytes, in directory);
+    project.directories.push(directory_span);
+    let text_span = keep(inout project.bytes, in text);
+    project.texts.push(text_span);
+    id
+}
+
+// The project of the document `uri`, whose package directory is `directory`
+// (empty when it is in none).
+pub fn project_new(in uri: Slice[u8], in directory: Slice[u8], in text: Slice[u8]) -> Project {
+    let mut project = Project {
+        bytes: ChunkSeq::new[u8](),
+        uris: ChunkSeq::new[SysSpan](),
+        directories: ChunkSeq::new[SysSpan](),
+        texts: ChunkSeq::new[SysSpan](),
+        keys: ChunkSeq::new[SysSpan](),
+        modules: ChunkSeq::new[u64](),
+        needs: false,
+        need_from: 0,
+        need_key: ChunkSeq::new[u8](),
+        need_dependency: ChunkSeq::new[u8](),
+        need_module: ChunkSeq::new[u8](),
+    };
+    let _ = add_module(inout project, in uri, in directory, in text);
+    project
+}
+
+// The package directory of the module that asked for the missing import.
+pub fn project_need_directory(in project: Project) -> ChunkSeq[u8] {
+    held(in project, in project.directories.as_slice(), project.need_from)
+}
+
+// The dependency of the missing import, such as `@vesper/front`, or empty for
+// the asking module's own package.
+pub fn project_need_dependency(in project: Project) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    value.extend(in project.need_dependency.as_slice());
+    value
+}
+
+// The module path of the missing import, `::`-separated; empty for the
+// package's root module.
+pub fn project_need_module(in project: Project) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    value.extend(in project.need_module.as_slice());
+    value
+}
+
+// The missing import is the module `uri` of the package in `directory`.
+pub fn project_add(
+    inout project.{bytes, directories, texts, uris, keys, modules, need_key}: Project,
+    in uri: Slice[u8],
+    in directory: Slice[u8],
+    in text: Slice[u8],
+) {
+    let id = add_module(inout project, in uri, in directory, in text);
+    let key = keep(inout project.bytes, in project.need_key.as_slice());
+    project.keys.push(key);
+    project.modules.push(id);
+}
+
+// The missing import names no module the driver can read.
+pub fn project_missing(inout project.{bytes, keys, modules, need_key}: Project) {
+    let key = keep(inout project.bytes, in project.need_key.as_slice());
+    project.keys.push(key);
+    project.modules.push(NONE);
+}
+
+fn open_module(in project: Project, id: u64) -> Module {
+    let text = held(in project, in project.texts.as_slice(), id);
+    let tokens = tokens_of(in text.as_slice());
+    Module { id, text, tokens }
+}
+
+fn is(in module: Module, i: u64, in word: Str) -> bool {
+    token_is(in module.text.as_slice(), in module.tokens.as_slice(), i, in word)
+}
+
+fn name_at(in module: Module, i: u64) -> ChunkSeq[u8] {
+    token_bytes(in module.text.as_slice(), in module.tokens.as_slice(), i)
+}
+
+// Whether token `i` is a name: an identifier or a keyword.
+fn word_at(in module: Module, i: u64) -> bool {
+    token_is_word(in module.text.as_slice(), in module.tokens.as_slice(), i)
+}
+
+fn upper_at(in module: Module, i: u64) -> bool {
+    let Option::Some(span) = module.tokens.try_get(i) else {
+        return false;
+    };
+    let first = module.text.try_get(span.start).unwrap_or(0);
+    first >= b'A' && first <= b'Z'
+}
+
+fn start_of(in module: Module, i: u64) -> u64 {
+    match module.tokens.try_get(i) {
+        Option::Some(span) => span.start,
+        Option::None => NONE,
+    }
+}
+
+// The token that starts at the byte `at`, or NONE.
+fn token_starting(in module: Module, at: u64) -> u64 {
+    for i in 0..module.tokens.len() {
+        if start_of(in module, i) == at {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn opens(in module: Module, i: u64) -> bool {
+    is(in module, i, in "{") || is(in module, i, in "(") || is(in module, i, in "[")
+}
+
+fn closes(in module: Module, i: u64) -> bool {
+    is(in module, i, in "}") || is(in module, i, in ")") || is(in module, i, in "]")
+}
+
+// The token that closes the brace, bracket or parenthesis at `open`, or NONE.
+fn closing(in module: Module, open: u64) -> u64 {
+    let mut depth: u64 = 0;
+    for i in open..module.tokens.len() {
+        if opens(in module, i) {
+            depth = depth +% 1;
+        } else if closes(in module, i) {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+    NONE
+}
+
+// The bracket that the one at `close` closes, or NONE.
+fn opening(in module: Module, close: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = close +% 1;
+    while i > 0 {
+        i = i -% 1;
+        if closes(in module, i) {
+            depth = depth +% 1;
+        } else if opens(in module, i) {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+    NONE
+}
+
+// The `{` around token `at`, or NONE.
+fn brace_around(in module: Module, at: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = at;
+    while i > 0 {
+        i = i -% 1;
+        if closes(in module, i) {
+            depth = depth +% 1;
+        } else if opens(in module, i) {
+            if depth == 0 {
+                return if is(in module, i, in "{") { i } else { NONE };
+            }
+            depth = depth -% 1;
+        }
+    }
+    NONE
+}
+
+// The first token at or after `from`, at its bracket depth, that is `word`.
+fn next_at_depth(in module: Module, from: u64, in word: Str) -> u64 {
+    let mut i = from;
+    while i < module.tokens.len() {
+        if is(in module, i, in word) {
+            return i;
+        }
+        if opens(in module, i) {
+            let close = closing(in module, i);
+            if close == NONE {
+                return NONE;
+            }
+            i = close;
+        } else if closes(in module, i) {
+            return NONE;
+        }
+        i = i +% 1;
+    }
+    NONE
+}
+
+// The path of the module `id` in its package, as `a::b`: empty for the library
+// or program root.
+fn module_path(in project: Project, id: u64) -> ChunkSeq[u8] {
+    let uri = held(in project, in project.uris.as_slice(), id);
+    let directory = held(in project, in project.directories.as_slice(), id);
+    let mut path = ChunkSeq::new[u8]();
+    let mut from = directory.len();
+    while from < uri.len() && uri.try_get(from) == Option::Some(PATH_SEPARATOR) {
+        from = from +% 1;
+    }
+    let prefix = SOURCE_PREFIX.as_bytes();
+    let suffix = SOURCE_SUFFIX.as_bytes();
+    if from +% prefix.len() +% suffix.len() > uri.len()
+        || !uri[from..(from +% prefix.len())].eq(in prefix)
+        || !uri[(uri.len() -% suffix.len())..uri.len()].eq(in suffix)
+    {
+        return path;
+    }
+    from = from +% prefix.len();
+    let mut to = uri.len() -% suffix.len();
+    let file = DIRECTORY_MODULE.as_bytes();
+    if to >= from +% file.len() && uri[(to -% file.len())..to].eq(in file) {
+        to = to -% file.len();
+    }
+    let whole = uri[from..to];
+    if whole.eq(in LIBRARY_STEM.as_bytes()) || whole.eq(in PROGRAM_STEM.as_bytes()) {
+        return path;
+    }
+    for i in 0..whole.len() {
+        let byte = whole.try_get(i).unwrap_or(0);
+        if byte == PATH_SEPARATOR {
+            path.extend(in COLON_COLON.as_bytes());
+        } else {
+            path.push(byte);
+        }
+    }
+    path
+}
+
+// The path of the ancestor `levels` above the module `path`, or false when
+// that is above the package root.
+fn ancestor(inout path: ChunkSeq[u8], levels: u64) -> bool {
+    for _ in 0..levels {
+        if path.is_empty() {
+            return false;
+        }
+        let mut keep: u64 = 0;
+        for i in 1..path.len() {
+            if path.try_get(i) == Option::Some(SEGMENT_SEPARATOR)
+                && path.try_get(i -% 1) == Option::Some(SEGMENT_SEPARATOR)
+            {
+                keep = i -% 1;
+            }
+        }
+        path.truncate(narrow_usize(keep));
+    }
+    true
+}
+
+// The module that the first `count` segments of `path`, written in `module`,
+// name. NONE while the driver still has to load it.
+fn imported_module(inout project: Project, in module: Module, in path: UsePath, count: u64) -> u64 {
+    let mut from: u64 = 0;
+    let mut supers: u64 = 0;
+    while from < count
+        && package_word(
+            in module.text.as_slice(),
+            in module.tokens.as_slice(),
+            path.segments.try_get(from).unwrap_or(NONE),
+        )
+    {
+        if is(in module, path.segments.try_get(from).unwrap_or(NONE), in SUPER_SEGMENT) {
+            supers = supers +% 1;
+        }
+        from = from +% 1;
+    }
+    // `self` and `crate` start at the package root, `super` above this module.
+    let mut name = ChunkSeq::new[u8]();
+    if supers != 0 {
+        name = module_path(in project, module.id);
+        if !ancestor(inout name, supers) {
+            return NONE;
+        }
+    }
+    for i in from..count {
+        let at = path.segments.try_get(i).unwrap_or(NONE);
+        if is(in module, at, in SYS_SEGMENT) {
+            return NONE;
+        }
+        if !name.is_empty() {
+            name.extend(in COLON_COLON.as_bytes());
+        }
+        let segment = name_at(in module, at);
+        name.extend(in segment.as_slice());
+    }
+    let mut dependency = ChunkSeq::new[u8]();
+    dependency.extend(in module.text[path.dependency.start..path.dependency.end]);
+    let mut key = held(in project, in project.directories.as_slice(), module.id);
+    key.push(KEY_SEPARATOR);
+    key.extend(in dependency.as_slice());
+    key.push(KEY_SEPARATOR);
+    key.extend(in name.as_slice());
+    for i in 0..project.keys.len() {
+        let asked = held(in project, in project.keys.as_slice(), i);
+        if asked.as_slice().eq(in key.as_slice()) {
+            return project.modules.try_get(i).unwrap_or(NONE);
+        }
+    }
+    if !project.needs {
+        project.needs = true;
+        project.need_from = module.id;
+        project.need_key = key;
+        project.need_dependency = dependency;
+        project.need_module = name;
+    }
+    NONE
+}
+
+fn declaring_word(in module: Module, i: u64) -> bool {
+    is(in module, i, in "struct")
+        || is(in module, i, in "enum")
+        || is(in module, i, in "fn")
+        || is(in module, i, in "const")
+        || is(in module, i, in "trait")
+        || is(in module, i, in "interface")
+        || is(in module, i, in "effect")
+        || is(in module, i, in "type")
+}
+
+// The declaration of the item `name` in the module `id`: its own top-level
+// one, or the one it imports under that name.
+fn item(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Decl {
+    if id == NONE || depth > MAX_DEPTH {
+        return no_decl();
+    }
+    let module = open_module(in project, id);
+    let mut braces: u64 = 0;
+    for i in 0..module.tokens.len() {
+        if is(in module, i, in "{") {
+            braces = braces +% 1;
+        } else if is(in module, i, in "}") {
+            braces = braces -% 1;
+        } else if braces == 0 && declaring_word(in module, i) {
+            let declared = name_at(in module, i +% 1);
+            if declared.as_slice().eq(in name) {
+                return Decl { module: id, token: i +% 1 };
+            }
+        }
+    }
+    imported(inout project, in module, in name, depth)
+}
+
+// The declaration that a `use` of `module` binds to `name`.
+fn imported(inout project: Project, in module: Module, in name: Slice[u8], depth: u64) -> Decl {
+    let Option::Some(path) = bound_path(
+        in module.text.as_slice(),
+        in module.tokens.as_slice(),
+        in name,
+    ) else {
+        return no_decl();
+    };
+    let count = path.segments.len();
+    if count == 0 {
+        return no_decl();
+    }
+    let target = imported_module(inout project, in module, in path, count -% 1);
+    let original = name_at(in module, path.segments.try_get(count -% 1).unwrap_or(NONE));
+    item(inout project, target, in original.as_slice(), depth +% 1)
+}
+
+// The struct or enum `name` as the module `id` means it.
+fn type_named(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Decl {
+    let decl = item(inout project, id, in name, depth);
+    if !found(in decl) {
+        return decl;
+    }
+    let module = open_module(in project, decl.module);
+    if is(in module, decl.token -% 1, in "struct") || is(in module, decl.token -% 1, in "enum") {
+        decl
+    } else {
+        no_decl()
+    }
+}
+
+// The token that names the type of the `impl` block at token `i`, and the
+// block's `{` in `open`.
+fn impl_target(in module: Module, i: u64, inout open: u64) -> u64 {
+    let mut at = i +% 1;
+    if is(in module, at, in "[") {
+        let close = closing(in module, at);
+        if close == NONE {
+            open = NONE;
+            return NONE;
+        }
+        at = close +% 1;
+    }
+    let mut target = at;
+    while at < module.tokens.len() && !is(in module, at, in "{") {
+        // `impl Interface for Type`.
+        if is(in module, at, in "for") {
+            target = at +% 1;
+        }
+        at = at +% 1;
+    }
+    open = if at < module.tokens.len() { at } else { NONE };
+    target
+}
+
+// The struct or enum of the `impl` block around token `at` of `module`.
+fn self_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Decl {
+    for i in 0..at {
+        if !is(in module, i, in "impl") {
+            continue;
+        }
+        let mut open: u64 = NONE;
+        let target = impl_target(in module, i, inout open);
+        if open == NONE || open > at {
+            continue;
+        }
+        let close = closing(in module, open);
+        if close != NONE && at < close {
+            let name = name_at(in module, target);
+            return type_named(inout project, module.id, in name.as_slice(), depth);
+        }
+    }
+    no_decl()
+}
+
+// The first token past the declaration whose generics end at `list_end`: the
+// end of its body, or its `;`.
+fn declaration_end(in module: Module, list_end: u64) -> u64 {
+    let body = next_at_depth(in module, list_end +% 1, in "{");
+    let signature = next_at_depth(in module, list_end +% 1, in ";");
+    if signature < body {
+        return signature;
+    }
+    if body == NONE {
+        return NONE;
+    }
+    closing(in module, body)
+}
+
+// Whether `name` is a type parameter of a declaration around token `at`:
+// `[T, ..]` after the name of a declaration, or after `impl`.
+fn generic_parameter(in module: Module, at: u64, in name: Slice[u8]) -> bool {
+    for i in 0..at {
+        let list = if is(in module, i, in "impl") {
+            i +% 1
+        } else if declaring_word(in module, i) {
+            i +% 2
+        } else {
+            NONE
+        };
+        if list == NONE || !is(in module, list, in "[") {
+            continue;
+        }
+        let end = closing(in module, list);
+        if end == NONE {
+            continue;
+        }
+        let mut j = list +% 1;
+        while j < end {
+            if is(in module, j -% 1, in "[") || is(in module, j -% 1, in ",") {
+                let declared = name_at(in module, j);
+                if declared.as_slice().eq(in name) && at < declaration_end(in module, end) {
+                    return true;
+                }
+            }
+            // A bound's own arguments declare nothing.
+            if opens(in module, j) {
+                let inner = closing(in module, j);
+                if inner == NONE {
+                    break;
+                }
+                j = inner;
+            }
+            j = j +% 1;
+        }
+    }
+    false
+}
+
+// The struct or enum that the type written at token `at` of `module` names.
+fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Decl {
+    let mut i = at;
+    while is(in module, i, in "&")
+        || is(in module, i, in "in")
+        || is(in module, i, in "sink")
+        || is(in module, i, in "inout")
+        || is(in module, i, in "mut")
+    {
+        i = i +% 1;
+    }
+    if is(in module, i, in "Self") {
+        return self_type(inout project, in module, i, depth);
+    }
+    if !upper_at(in module, i) {
+        return no_decl();
+    }
+    let name = name_at(in module, i);
+    if generic_parameter(in module, i, in name.as_slice()) {
+        return no_decl();
+    }
+    type_named(inout project, module.id, in name.as_slice(), depth)
+}
+
+// The token after `->` in the declaration of the function at `decl` of
+// `module`, or NONE.
+fn result_at(in module: Module, decl: u64) -> u64 {
+    let mut at = decl +% 1;
+    if is(in module, at, in "[") {
+        at = closing(in module, at) +% 1;
+    }
+    if !is(in module, at, in "(") {
+        return NONE;
+    }
+    let close = closing(in module, at);
+    if close == NONE || !is(in module, close +% 1, in "->") {
+        return NONE;
+    }
+    close +% 2
+}
+
+// The type written after `->` in the declaration of the function at `decl`.
+fn return_type(inout project: Project, in decl: Decl, depth: u64) -> Decl {
+    if !found(in decl) {
+        return no_decl();
+    }
+    let module = open_module(in project, decl.module);
+    let at = result_at(in module, decl.token);
+    if at == NONE {
+        return no_decl();
+    }
+    written_type(inout project, in module, at, depth)
+}
+
+// What the function at `decl` returns inside its `Option` or `Result`.
+fn wrapped_return_type(inout project: Project, in decl: Decl, depth: u64) -> Decl {
+    if !found(in decl) {
+        return no_decl();
+    }
+    let module = open_module(in project, decl.module);
+    let at = result_at(in module, decl.token);
+    if at == NONE
+        || !(is(in module, at, in "Option") || is(in module, at, in "Result"))
+        || !is(in module, at +% 1, in "[")
+    {
+        return no_decl();
+    }
+    written_type(inout project, in module, at +% 2, depth)
+}
+
+// The method `name` in an `impl` block of the module `id` for the type `owner`
+// names.
+fn method_in(in project: Project, id: u64, in owner: Slice[u8], in name: Slice[u8]) -> Decl {
+    let module = open_module(in project, id);
+    for i in 0..module.tokens.len() {
+        if !is(in module, i, in "impl") {
+            continue;
+        }
+        let mut open: u64 = NONE;
+        let target = impl_target(in module, i, inout open);
+        if open == NONE {
+            continue;
+        }
+        let written = name_at(in module, target);
+        if !written.as_slice().eq(in owner) {
+            continue;
+        }
+        let close = closing(in module, open);
+        if close == NONE {
+            continue;
+        }
+        for at in (open +% 1)..close {
+            if is(in module, at, in "fn") {
+                let declared = name_at(in module, at +% 1);
+                if declared.as_slice().eq(in name) {
+                    return Decl { module: id, token: at +% 1 };
+                }
+            }
+        }
+    }
+    no_decl()
+}
+
+// The field of the struct, or the variant of the enum, declared at `owner`.
+fn declared_member(in project: Project, in owner: Decl, in name: Slice[u8]) -> Decl {
+    let module = open_module(in project, owner.module);
+    let open = next_at_depth(in module, owner.token +% 1, in "{");
+    if open == NONE {
+        return no_decl();
+    }
+    let close = closing(in module, open);
+    if close == NONE {
+        return no_decl();
+    }
+    let field = is(in module, owner.token -% 1, in "struct");
+    let mut at = open +% 1;
+    while at < close {
+        if opens(in module, at) {
+            let end = closing(in module, at);
+            if end == NONE {
+                return no_decl();
+            }
+            at = end;
+        } else {
+            let declares = if field {
+                is(in module, at +% 1, in ":")
+            } else {
+                at == open +% 1 || is(in module, at -% 1, in ",")
+            };
+            if declares {
+                let declared = name_at(in module, at);
+                if declared.as_slice().eq(in name) {
+                    return Decl { module: owner.module, token: at };
+                }
+            }
+        }
+        at = at +% 1;
+    }
+    no_decl()
+}
+
+// Whether the name at token `at` is called.
+fn called(in module: Module, at: u64) -> bool {
+    is(in module, at +% 1, in "(") || is(in module, at +% 1, in "[")
+}
+
+// The member `name` of the type declared at `owner`: a method first when it
+// is `called`, searched in the type's module and then in the document.
+fn member(in project: Project, in owner: Decl, in name: Slice[u8], is_called: bool) -> Decl {
+    if !found(in owner) {
+        return no_decl();
+    }
+    let module = open_module(in project, owner.module);
+    let type_name = name_at(in module, owner.token);
+    if is_called {
+        let own = method_in(in project, owner.module, in type_name.as_slice(), in name);
+        if found(in own) {
+            return own;
+        }
+        let local = method_in(in project, 0, in type_name.as_slice(), in name);
+        if found(in local) {
+            return local;
+        }
+    }
+    declared_member(in project, in owner, in name)
+}
+
+// The type of the binding in the pattern `Option::Some(x)` or `Result::Ok(x)`
+// whose `(` is at `open`: what the call it matches returns inside the wrapper,
+// for `let pattern = call(..)` and for the arms of `match call(..)`.
+fn unwrapped_type(inout project: Project, in document: Module, open: u64, depth: u64) -> Decl {
+    if !is(in document, open -% 1, in "Some") && !is(in document, open -% 1, in "Ok") {
+        return no_decl();
+    }
+    let after = closing(in document, open);
+    let last = if after != NONE && is(in document, after +% 1, in "=") {
+        let other = next_at_depth(in document, after +% 2, in "else");
+        let end = if other == NONE {
+            next_at_depth(in document, after +% 2, in ";")
+        } else {
+            other
+        };
+        if end == NONE {
+            return no_decl();
+        }
+        end -% 1
+    } else {
+        let arms = brace_around(in document, open -% 3);
+        if arms == NONE || arms == 0 {
+            return no_decl();
+        }
+        arms -% 1
+    };
+    if !is(in document, last, in ")") {
+        return no_decl();
+    }
+    let callee = called_function(inout project, in document, last, depth +% 1);
+    wrapped_return_type(inout project, in callee, depth +% 1)
+}
+
+// The type of the binding that the variant pattern around token `at` of
+// `module` declares: the payload at its place in `Enum::Variant(..)`.
+fn payload_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Decl {
+    let mut open = at;
+    let mut place: u64 = 0;
+    while open > 0 && !is(in module, open, in "(") {
+        if is(in module, open, in ",") {
+            place = place +% 1;
+        }
+        open = open -% 1;
+    }
+    // `Enum :: Variant (`.
+    if open < 3 || !is(in module, open -% 2, in COLON_COLON) {
+        return no_decl();
+    }
+    let type_name = name_at(in module, open -% 3);
+    if is(in module, open -% 3, in "Option") || is(in module, open -% 3, in "Result") {
+        return unwrapped_type(inout project, in module, open, depth);
+    }
+    let owner = type_named(inout project, module.id, in type_name.as_slice(), depth);
+    if !found(in owner) {
+        return no_decl();
+    }
+    let variant_name = name_at(in module, open -% 1);
+    let variant = declared_member(in project, in owner, in variant_name.as_slice());
+    if !found(in variant) {
+        return no_decl();
+    }
+    let home = open_module(in project, variant.module);
+    if !is(in home, variant.token +% 1, in "(") {
+        return no_decl();
+    }
+    let mut payload = variant.token +% 2;
+    for _ in 0..place {
+        payload = next_at_depth(in home, payload, in ",");
+        if payload == NONE {
+            return no_decl();
+        }
+        payload = payload +% 1;
+    }
+    written_type(inout project, in home, payload, depth)
+}
+
+// The `(` around token `at`, or NONE.
+fn parenthesis_around(in module: Module, at: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = at;
+    while i > 0 {
+        i = i -% 1;
+        if closes(in module, i) {
+            depth = depth +% 1;
+        } else if opens(in module, i) {
+            if depth == 0 {
+                return if is(in module, i, in "(") { i } else { NONE };
+            }
+            depth = depth -% 1;
+        }
+    }
+    NONE
+}
+
+// Whether the name at token `i` is bound there: by `let` or `for`, as a
+// parameter, or by a tuple or variant pattern.
+fn binds_at(in module: Module, i: u64) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let before = i -% 1;
+    if is(in module, before, in "let")
+        || (is(in module, before, in "mut") && before > 0 && is(in module, before -% 1, in "let"))
+        || (is(in module, before, in "for") && is(in module, i +% 1, in "in"))
+    {
+        return true;
+    }
+    let mut open = parenthesis_around(in module, i);
+    if open == NONE {
+        return false;
+    }
+    let after_opening = is(in module, before, in "(") || is(in module, before, in ",");
+    if is(in module, i +% 1, in ":") {
+        return after_opening
+            || is(in module, before, in "in")
+            || is(in module, before, in "sink")
+            || is(in module, before, in "inout")
+            || is(in module, before, in "&")
+            || is(in module, before, in "mut");
+    }
+    if !after_opening || !(is(in module, i +% 1, in ")") || is(in module, i +% 1, in ",")) {
+        return false;
+    }
+    loop {
+        let outer = parenthesis_around(in module, open);
+        if outer == NONE {
+            break;
+        }
+        open = outer;
+    }
+    // A pattern is followed by `=`, `=>` or a guard.
+    let next = closing(in module, open) +% 1;
+    next != 0
+        && (is(in module, next, in "=")
+            || is(in module, next, in "=>")
+            || is(in module, next, in "if"))
+}
+
+// Where the construct whose block opens at `open` starts to bind: its `for`,
+// `if` or `while`, whose names end with the block, or else `open`.
+fn construct_start(in module: Module, open: u64) -> u64 {
+    let mut i = open;
+    while i > 0 {
+        i = i -% 1;
+        if is(in module, i, in "for") || is(in module, i, in "if") || is(in module, i, in "while") {
+            return i;
+        }
+        if is(in module, i, in ";") || is(in module, i, in "{") || is(in module, i, in "}") {
+            break;
+        }
+        if closes(in module, i) {
+            let from = opening(in module, i);
+            if from == NONE {
+                break;
+            }
+            i = from;
+        } else if opens(in module, i) {
+            break;
+        }
+    }
+    open
+}
+
+// Where the match arm whose `=>` is at `arrow` starts: the token after the
+// `,` or the `{` before its pattern.
+fn arm_start(in module: Module, arrow: u64) -> u64 {
+    let mut i = arrow;
+    while i > 0 {
+        i = i -% 1;
+        if closes(in module, i) {
+            let from = opening(in module, i);
+            if from == NONE {
+                break;
+            }
+            i = from;
+        } else if opens(in module, i) || is(in module, i, in ",") {
+            return i +% 1;
+        }
+    }
+    arrow
+}
+
+// The token where the name at token `at` of the document is bound: the nearest
+// binding before it that no closed block or earlier match arm hides, up to the
+// enclosing function.
+fn local_binding(in document: Module, at: u64) -> u64 {
+    if binds_at(in document, at) {
+        return at;
+    }
+    let name = name_at(in document, at);
+    let mut i = at;
+    // How deep in `(` and `[` the scan is, and whether it has passed out of the
+    // match arm it started in, so that the next `=>` ends an earlier one.
+    let mut depth: u64 = 0;
+    let mut past_arm = false;
+    while i > 0 {
+        i = i -% 1;
+        if is(in document, i, in "}") {
+            let open = opening(in document, i);
+            if open == NONE {
+                return NONE;
+            }
+            i = construct_start(in document, open);
+            past_arm = true;
+        } else if is(in document, i, in ")") || is(in document, i, in "]") {
+            depth = depth +% 1;
+        } else if opens(in document, i) {
+            if depth == 0 {
+                past_arm = false;
+            } else {
+                depth = depth -% 1;
+            }
+        } else if is(in document, i, in ",") && depth == 0 {
+            past_arm = true;
+        } else if is(in document, i, in "=>") && depth == 0 && past_arm {
+            i = arm_start(in document, i);
+        } else if is(in document, i, in "fn") {
+            return NONE;
+        } else if word_at(in document, i) {
+            let other = name_at(in document, i);
+            if other.as_slice().eq(in name.as_slice()) && binds_at(in document, i) {
+                return i;
+            }
+        }
+    }
+    NONE
+}
+
+// Whether a `(` after token `i` opens the arguments of a call.
+fn takes_arguments(in module: Module, i: u64) -> bool {
+    if is(in module, i, in "]") || is(in module, i, in ")") {
+        return true;
+    }
+    word_at(in module, i)
+        && !(is(in module, i, in "return")
+            || is(in module, i, in "if")
+            || is(in module, i, in "match")
+            || is(in module, i, in "while")
+            || is(in module, i, in "in")
+            || is(in module, i, in "else"))
+}
+
+// The function or method whose call the `)` at token `last` closes.
+fn called_function(inout project: Project, in document: Module, last: u64, depth: u64) -> Decl {
+    let open = opening(in document, last);
+    if depth > MAX_DEPTH || open == NONE || open == 0 {
+        return no_decl();
+    }
+    let mut callee = open -% 1;
+    // `name[T](..)`.
+    if is(in document, callee, in "]") {
+        let list = opening(in document, callee);
+        if list == NONE || list == 0 {
+            return no_decl();
+        }
+        callee = list -% 1;
+    }
+    if !word_at(in document, callee) {
+        return no_decl();
+    }
+    let name = name_at(in document, callee);
+    if callee >= 2 && is(in document, callee -% 1, in ".") {
+        let owner = expression_type(inout project, in document, callee -% 2, depth +% 1);
+        return member(in project, in owner, in name.as_slice(), true);
+    }
+    if callee >= 2 && is(in document, callee -% 1, in COLON_COLON) {
+        let type_name = name_at(in document, callee -% 2);
+        let owner = type_named(inout project, 0, in type_name.as_slice(), depth);
+        return member(in project, in owner, in name.as_slice(), true);
+    }
+    item(inout project, 0, in name.as_slice(), depth)
+}
+
+// The struct or enum that is the type of the expression ending at token `last`
+fn expression_type(inout project: Project, in document: Module, last: u64, depth: u64) -> Decl {
+    if depth > MAX_DEPTH || last >= document.tokens.len() {
+        return no_decl();
+    }
+    let before = if last == 0 { NONE } else { last -% 1 };
+    if is(in document, last, in "?") && last > 0 && is(in document, last -% 1, in ")") {
+        let callee = called_function(inout project, in document, last -% 1, depth);
+        return wrapped_return_type(inout project, in callee, depth +% 1);
+    }
+    if is(in document, last, in ")") {
+        let callee = called_function(inout project, in document, last, depth);
+        if found(in callee) {
+            return return_type(inout project, in callee, depth +% 1);
+        }
+        // Parentheses, unless they hold the arguments of a call.
+        let open = opening(in document, last);
+        if open == NONE || (open > 0 && takes_arguments(in document, open -% 1)) {
+            return no_decl();
+        }
+        return expression_type(inout project, in document, last -% 1, depth +% 1);
+    }
+    if is(in document, last, in "}") {
+        // A struct literal `Type { .. }`.
+        let open = opening(in document, last);
+        if open == NONE || open == 0 || !upper_at(in document, open -% 1) {
+            return no_decl();
+        }
+        let name = name_at(in document, open -% 1);
+        return type_named(inout project, 0, in name.as_slice(), depth);
+    }
+    if is(in document, last, in "self") {
+        return self_type(inout project, in document, last, depth);
+    }
+    if !word_at(in document, last) {
+        return no_decl();
+    }
+    let name = name_at(in document, last);
+    if before != NONE && is(in document, before, in ".") {
+        // A field has the type its struct writes.
+        if before == 0 {
+            return no_decl();
+        }
+        let owner = expression_type(inout project, in document, before -% 1, depth +% 1);
+        let field = member(in project, in owner, in name.as_slice(), false);
+        if !found(in field) {
+            return no_decl();
+        }
+        let home = open_module(in project, field.module);
+        return written_type(inout project, in home, field.token +% 2, depth);
+    }
+    if before != NONE && is(in document, before, in COLON_COLON) {
+        // A variant without a payload.
+        if before == 0 {
+            return no_decl();
+        }
+        let type_name = name_at(in document, before -% 1);
+        return type_named(inout project, 0, in type_name.as_slice(), depth);
+    }
+    // A binding: the type it is written with, or that of its initializer.
+    let binding = local_binding(in document, last);
+    if binding == NONE {
+        return no_decl();
+    }
+    if is(in document, binding +% 1, in ":") {
+        return written_type(inout project, in document, binding +% 2, depth);
+    }
+    if is(in document, binding +% 1, in "=") {
+        let end = next_at_depth(in document, binding +% 2, in ";");
+        if end == NONE {
+            return no_decl();
+        }
+        return expression_type(inout project, in document, end -% 1, depth +% 1);
+    }
+    payload_type(inout project, in document, binding, depth)
+}
+
+// The declaration that the token `at` of the document refers to.
+fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
+    let name = name_at(in document, at);
+    let start = start_of(in document, at);
+    let before = if at == 0 { NONE } else { at -% 1 };
+    let declaration = use_holding(
+        in document.text.as_slice(),
+        in document.tokens.as_slice(),
+        start,
+    );
+    if declaration != NONE {
+        let none = ChunkSeq::new[u8]();
+        let Option::Some(path) = use_path_of(
+            in document.text.as_slice(),
+            in document.tokens.as_slice(),
+            declaration,
+            at,
+            in none.as_slice(),
+        ) else {
+            return no_decl();
+        };
+        let count = path.segments.len();
+        if count == 0 {
+            return no_decl();
+        }
+        let target = imported_module(inout project, in document, in path, count -% 1);
+        let original = name_at(in document, path.segments.try_get(count -% 1).unwrap_or(NONE));
+        return item(inout project, target, in original.as_slice(), 0);
+    }
+    if before != NONE && before > 0 && is(in document, before, in ".") {
+        let owner = expression_type(inout project, in document, before -% 1, 0);
+        return member(in project, in owner, in name.as_slice(), called(in document, at));
+    }
+    if before != NONE && before > 0 && is(in document, before, in COLON_COLON) {
+        let qualifier = name_at(in document, before -% 1);
+        if upper_at(in document, before -% 1) {
+            if generic_parameter(in document, at, in qualifier.as_slice()) {
+                return no_decl();
+            }
+            let owner = type_named(inout project, 0, in qualifier.as_slice(), 0);
+            return member(in project, in owner, in name.as_slice(), true);
+        }
+        // A module brought in by a `use`.
+        let Option::Some(path) = bound_path(
+            in document.text.as_slice(),
+            in document.tokens.as_slice(),
+            in qualifier.as_slice(),
+        ) else {
+            return no_decl();
+        };
+        let target = imported_module(inout project, in document, in path, path.segments.len());
+        return item(inout project, target, in name.as_slice(), 0);
+    }
+    // A declaration's own name.
+    if before != NONE && declaring_word(in document, before) {
+        return Decl { module: 0, token: at };
+    }
+    // A field of a struct literal or pattern, `Type { name: .. }`.
+    if is(in document, at +% 1, in ":") {
+        let open = brace_around(in document, at);
+        if open != NONE && open > 0 && upper_at(in document, open -% 1) {
+            let type_name = name_at(in document, open -% 1);
+            let owner = type_named(inout project, 0, in type_name.as_slice(), 0);
+            if found(in owner) {
+                return member(in project, in owner, in name.as_slice(), false);
+            }
+        }
+    }
+    let local = local_binding(in document, at);
+    if local != NONE {
+        return Decl { module: 0, token: local };
+    }
+    if generic_parameter(in document, at, in name.as_slice()) {
+        return no_decl();
+    }
+    item(inout project, 0, in name.as_slice(), 0)
+}
+
+// The token of the document that holds `position`, or NONE.
+fn token_holding(in document: Module, position: Position) -> u64 {
+    let Option::Some(text) = String::from_utf8(in document.text.as_slice()) else {
+        return NONE;
+    };
+    let Option::Some(lines) = lines_of(in text.as_str()) else {
+        return NONE;
+    };
+    let Option::Some(offset) = offset_of(in text.as_str(), in lines, position) else {
+        return NONE;
+    };
+    for i in 0..document.tokens.len() {
+        if let Option::Some(span) = document.tokens.try_get(i) {
+            if offset >= span.start && offset < span.end {
+                return i;
+            }
+        }
+    }
+    NONE
+}
+
+// Writes the location of `decl` to `result`: false for no declaration.
+fn put_declaration(in project: Project, in decl: Decl, inout result: ChunkSeq[u8]) -> bool {
+    if !found(in decl) {
+        return false;
+    }
+    let home = open_module(in project, decl.module);
+    let Option::Some(text) = String::from_utf8(in home.text.as_slice()) else {
+        return false;
+    };
+    let Option::Some(lines) = lines_of(in text.as_str()) else {
+        return false;
+    };
+    let Option::Some(span) = home.tokens.try_get(decl.token) else {
+        return false;
+    };
+    let Option::Some(range) = range_of(in text.as_str(), in lines, span) else {
+        return false;
+    };
+    let uri = held(in project, in project.uris.as_slice(), decl.module);
+    result.truncate(0);
+    put_location(inout result, in uri.as_slice(), range);
+    true
+}
+
+// The location of the declaration that the name at `position` of the document
+// refers to, written to `result`: PROJECT_FOUND; PROJECT_NEEDS when a module
+// has to be loaded first; PROJECT_NONE when the sources do not tell.
+pub fn project_definition(
+    inout project: Project,
+    position: Position,
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    project.needs = false;
+    let document = open_module(in project, 0);
+    let cursor = token_holding(in document, position);
+    if cursor == NONE || !word_at(in document, cursor) {
+        return PROJECT_NONE;
+    }
+    let decl = resolve(inout project, in document, cursor);
+    if project.needs {
+        return PROJECT_NEEDS;
+    }
+    if put_declaration(in project, in decl, inout result) {
+        PROJECT_FOUND
+    } else {
+        PROJECT_NONE
+    }
+}
+
+// The declaration that the name at `position` of the document refers to, for a
+// caller that compares names: the URI of its module and the byte span of the
+// declared name there. The statuses are those of `project_definition`.
+pub fn project_declaration(
+    inout project: Project,
+    position: Position,
+    inout uri: ChunkSeq[u8],
+    inout start: u64,
+    inout end: u64,
+) -> u64 {
+    project.needs = false;
+    let document = open_module(in project, 0);
+    let cursor = token_holding(in document, position);
+    if cursor == NONE || !word_at(in document, cursor) {
+        return PROJECT_NONE;
+    }
+    let decl = resolve(inout project, in document, cursor);
+    if project.needs {
+        return PROJECT_NEEDS;
+    }
+    if !found(in decl) {
+        return PROJECT_NONE;
+    }
+    let home = open_module(in project, decl.module);
+    let Option::Some(span) = home.tokens.try_get(decl.token) else {
+        return PROJECT_NONE;
+    };
+    let held_uri = held(in project, in project.uris.as_slice(), decl.module);
+    uri.truncate(0);
+    uri.extend(in held_uri.as_slice());
+    start = span.start;
+    end = span.end;
+    PROJECT_FOUND
+}
+
+// The definition of the member at `position` of the document `text` alone,
+// for a receiver the checker gave the type `type_name`: its location written to
+// `result`, or false when the document does not declare the member.
+pub fn typed_member_definition(
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    in type_name: Slice[u8],
+    position: Position,
+    inout result: ChunkSeq[u8],
+) -> bool {
+    let mut project = project_new(in uri, in "".as_bytes(), in text);
+    let document = open_module(in project, 0);
+    let cursor = token_holding(in document, position);
+    if cursor == NONE {
+        return false;
+    }
+    let owner = type_named(inout project, 0, in type_name, 0);
+    let name = name_at(in document, cursor);
+    let decl = member(in project, in owner, in name.as_slice(), called(in document, cursor));
+    put_declaration(in project, in decl, inout result)
+}

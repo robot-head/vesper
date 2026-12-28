@@ -12,7 +12,12 @@ use @vesper/codegen-numeric::boxes::define_box_runtime;
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
 use @vesper/codegen-numeric::tiled::define_tiled_runtime;
-use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
+use @vesper/codegen-numeric::vector::{
+    store_vector_result,
+    vector_lane_op,
+    vector_slice_full,
+    vector_slice_io,
+};
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
@@ -76,6 +81,7 @@ use @vesper/cranelift-native::api::{
     append_block_param,
     append_block_params_for_function_params,
     arch_aarch64,
+    arch_riscv64,
     arch_x86_64,
     block_param,
     builder_new,
@@ -110,6 +116,7 @@ use @vesper/cranelift-native::api::{
     ext_none,
     ext_sext,
     ext_uext,
+    fma_needs_libm,
     import_data,
     import_fork_mark,
     import_function,
@@ -246,7 +253,7 @@ use @vesper/ffi-emit::{
     restore_u32_wire,
 };
 use @vesper/place-ir::tiled::tiled_runtime_name;
-use self::memory::{MemoryAccess, emit_memory_access, memory_access};
+use self::memory::{MemoryAccess, emit_memory_access, memory_access, release_method};
 use super::{
     BODY_ERROR,
     DECLINED,
@@ -753,7 +760,8 @@ const SEQ_REPLACE_SCALAR: u64 = 93;
 // big-endian 16-bit words (`sum_be16`).
 const SEQ_SUM_BE16: u64 = 71;
 // `fill(lo, hi, v)` of a slice or sequence of plain elements: `seq_fill_elems`
-// over `lo..hi`; the value is the fourth operand.
+// over `lo..hi`; the value is the fourth operand. The words of the raise for an
+// interval outside the view follow.
 const SEQ_FILL_RANGE: u64 = 72;
 // `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
 const SEQ_VECTOR: u64 = 76;
@@ -1191,6 +1199,8 @@ const FBIN_REM: u64 = 13;
 // The C library's float remainders, imported like Rust's `fmod` call.
 const FMOD_SYMBOL: Str = "fmod";
 const FMODF_SYMBOL: Str = "fmodf";
+const FMA_SYMBOL: Str = "fma";
+const FMAF_SYMBOL: Str = "fmaf";
 
 // Sub-operations of `INST_INT_EXTRA`.
 const IEX_WIDEN_U64: u64 = 1;
@@ -1488,6 +1498,8 @@ const FOREIGN_CALL_SHARED: u64 = 3;
 const FOREIGN_CALL_CPU: u64 = 4;
 // The architecture word of an x86_64 CPU function (`cpu::ARCH_X86_64`).
 const FOREIGN_CPU_X86_64: u64 = 0;
+const FOREIGN_CPU_AARCH64: u64 = 1;
+const FOREIGN_CPU_RISCV64: u64 = 3;
 // The alignment of a CPU function's code (`HELPER_CODE_ALIGN`).
 const CPU_CODE_ALIGN: u64 = 16;
 const FOREIGN_PARAM_CSTR: u64 = 4;
@@ -2650,6 +2662,36 @@ fn float_cast_overflow(inout b.{raw}: Builder, src: Value, to: u64) -> Value {
     let below = ins_fcmp(inout b, FloatCc::Lt, truncated, hi);
     let fits = ins_band(inout b, above, below);
     ins_icmp_imm(inout b, cc_eq(), fits, 0)
+}
+
+// `x * y + z` rounded once, by the C library's `fma` or `fmaf`.
+fn emit_libm_fma(
+    inout args: ChunkSeq[u32],
+    inout b.{raw}: Builder,
+    inout m: Module,
+    x: Value,
+    y: Value,
+    z: Value,
+) -> Value {
+    let ty = value_type(inout b, x);
+    let name = if ty.code == TyCode::F32 {
+        FMAF_SYMBOL
+    } else {
+        FMA_SYMBOL
+    };
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty);
+    sig_param(inout m, sig, ty);
+    sig_param(inout m, sig, ty);
+    sig_return(inout m, sig, ty);
+    let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
+    let reference = m.import_function(inout b, id);
+    args.clear();
+    args.push(x.id);
+    args.push(y.id);
+    args.push(z.id);
+    let _ = ins_call(inout b, reference, in args.as_slice());
+    inst_result(inout b, 0)
 }
 
 fn emit_float_binary(
@@ -4742,13 +4784,20 @@ impl Body {
         // The machine code of a CPU function, packed into words.
         let mut cpu_x86_64 = false;
         if cpu {
-            cpu_x86_64 = w.next() == FOREIGN_CPU_X86_64;
+            let cpu_arch = w.next();
+            cpu_x86_64 = cpu_arch == FOREIGN_CPU_X86_64;
             // An instruction of another architecture is no code for this
             // target: left undone, as Rust refuses it.
-            let module_arch = isa_triple_arch(in m);
-            if (cpu_x86_64 && module_arch != arch_x86_64())
-                || (!cpu_x86_64 && module_arch != arch_aarch64())
-            {
+            let wanted_arch = if cpu_x86_64 {
+                arch_x86_64()
+            } else if cpu_arch == FOREIGN_CPU_AARCH64 {
+                arch_aarch64()
+            } else if cpu_arch == FOREIGN_CPU_RISCV64 {
+                arch_riscv64()
+            } else {
+                return Value { id: invalid() };
+            };
+            if isa_triple_arch(in m) != wanted_arch {
                 return Value { id: invalid() };
             }
             let length = w.next();
@@ -5398,10 +5447,18 @@ impl Body {
             MemoryAccess::MaNone => false,
             _ => true,
         };
+        // Releasing a COM object is the one access that calls C, through the
+        // object's method table.
+        let releases = match access {
+            MemoryAccess::MaComRelease => true,
+            _ => false,
+        };
         // The callee is imported before a refusable call's check
         // (`foreign_import`, or the signature of an indirect call).
         let mut through_address = indirect || shared;
-        let callee = if accesses {
+        let callee = if releases {
+            import_signature(inout b, in m, sig).id
+        } else if accesses {
             ACCESS_NO_CALLEE
         } else if indirect {
             import_signature(inout b, in m, sig).id
@@ -5503,7 +5560,16 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if accesses {} else if through_address {
+        if releases {
+            let object = Value { id: at32(in work.args.as_slice(), 0) };
+            let method = release_method(inout b, object);
+            let _ = ins_call_indirect(
+                inout b,
+                SigRef { id: callee },
+                method,
+                in work.args.as_slice(),
+            );
+        } else if accesses {} else if through_address {
             let _ = ins_call_indirect(
                 inout b,
                 SigRef { id: callee },
@@ -7353,12 +7419,12 @@ impl Body {
             let value = self.value(at64(in ops.as_slice(), FILL_RANGE_VALUE));
             let desc = ElemDesc { flags, size_or_ty: ty, stride: wrapping_i64(stride) };
             let invariant = self.is_invariant(handle);
+            let ordered = ins_icmp(inout b, cc_ule(), y, z);
+            let inside = ins_icmp(inout b, cc_ule(), z, len);
+            let valid = ins_band(inout b, ordered, inside);
             if total {
                 // `try_fill`: the stores behind `lo <= hi <= len`, the test
                 // as the result.
-                let ordered = ins_icmp(inout b, cc_ule(), y, z);
-                let inside = ins_icmp(inout b, cc_ule(), z, len);
-                let valid = ins_band(inout b, ordered, inside);
                 let yes = create_block(inout b);
                 let done = create_block(inout b);
                 ins_brif0(inout b, valid, yes, done);
@@ -7381,6 +7447,12 @@ impl Body {
                 ins_jump(inout b, done, in none.as_slice());
                 switch_to_block(inout b, done);
                 return ins_uextend(inout b, ty_i64(), valid);
+            }
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
             }
             let from = ins_iadd(inout b, start, y);
             let count = ins_isub(inout b, z, y);
@@ -7497,7 +7569,7 @@ impl Body {
                 inout self.vector_batch,
                 inout self.call_args,
                 inout b,
-                in m,
+                inout m,
                 elem,
                 lanes,
                 store,
@@ -9734,7 +9806,7 @@ impl Body {
                 vector_lane_op(
                     in request.as_slice(),
                     inout b,
-                    in m,
+                    inout m,
                     inout self.vector_batch,
                     inout self.call_args,
                     inout self.vector_mask,
@@ -9989,7 +10061,7 @@ impl Body {
                 } else {
                     let t = temp(inout b, x);
                     let read = body_operand(inout b, t, temp_kind, self.optimize);
-                    if store >= STORE_AGGREGATE {
+                    if store >= STORE_AGGREGATE && temp_kind <= READ_VECTOR_COPY {
                         let size = store -% STORE_AGGREGATE;
                         let copy = self.zeroed(inout b, in m, size);
                         copy_bytes(inout b, read, copy, size);
@@ -10002,7 +10074,9 @@ impl Body {
                 for k in 0..nsteps {
                     field = ins_iadd_imm(inout b, field, wrapping_i64(w.arg(offsets +% k)));
                 }
-                if store >= STORE_AGGREGATE {
+                if temp_kind > READ_VECTOR_COPY {
+                    store_vector_result(inout b, in m, value, field, temp_kind -% READ_VECTOR_COPY);
+                } else if store >= STORE_AGGREGATE {
                     copy_bytes(inout b, value, field, store -% STORE_AGGREGATE);
                 } else {
                     let stored = body_coerce(inout b, value, store, self.optimize);
@@ -10798,7 +10872,7 @@ impl Body {
         } else if kind == INST_ISA_SUPPORTED {
             // A profile the object is not built for is asked of the running
             // CPU where there is a way to ask: the scalable ones on Linux,
-            // and Avx2 and Avx512 on x86-64.
+            // and the fixed profiles on x86-64.
             let profile = wrapping_u32(w.next());
             match scalable_supported(inout b, inout m, profile) {
                 Option::Some(flag) => flag,
@@ -11263,7 +11337,11 @@ impl Body {
                 let x0 = flush_marked(inout b, sub, a0);
                 let x1 = flush_marked(inout b, sub, a1);
                 let x2 = flush_marked(inout b, sub, a2);
-                let raw = ins_fma(inout b, x0, x1, x2);
+                let raw = if fma_needs_libm(in m) {
+                    emit_libm_fma(inout self.call_args, inout b, inout m, x0, x1, x2)
+                } else {
+                    ins_fma(inout b, x0, x1, x2)
+                };
                 flush_marked(inout b, sub, raw)
             } else if cb == CB_FMIN || cb == CB_FMAX {
                 let x0 = flush_marked(inout b, sub, a0);
@@ -14392,6 +14470,11 @@ impl Body {
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
+        // A tail resume leaves the clause, so it frees what the clause
+        // still owns first.
+        if tail {
+            self.drop_from(inout b, inout m, self.drop_base);
+        }
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);

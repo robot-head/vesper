@@ -1,0 +1,264 @@
+// Properties of the log's pure parts: base64 has one spelling per byte string,
+// proof ranges are the nodes RFC 6962 names, and the tiles listed for a proof
+// hold every hash it reads.
+test {
+    use self::base64::{base64_decode, base64_encode};
+    use self::errors::{TlogError};
+    use self::tiles::{
+        MAX_TREE_SIZE,
+        Range,
+        TILE_HEIGHT,
+        TILE_WIDTH,
+        TileId,
+        consistency_ranges,
+        inclusion_ranges,
+        inclusion_tiles,
+    };
+
+    // The alphabet drawn text is mapped into, so that it often decodes.
+    const UPPER_A: u8 = 65;
+    const PAD: u8 = 61;
+    const LETTERS: u8 = 26;
+    // One draw in `PAD_ONE_IN` is padding.
+    const PAD_ONE_IN: u8 = 5;
+
+    // Trees near a power of two, where the shape of a proof changes.
+    const HEIGHTS: u64 = 62;
+    const NEAR: u64 = 5;
+    // The smallest tree with an earlier tree to be consistent with.
+    const SMALLEST_GROWN: u64 = 2;
+
+    fn equal(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    @fuzz_prop
+    fn prop_base64_reads_back_what_it_wrote(in data: ChunkSeq[u8]) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        base64_encode(in data.as_slice(), inout text);
+        let mut back = ChunkSeq::new[u8]();
+        base64_decode(in text.as_slice(), inout back) && equal(in back, in data)
+    }
+
+    @fuzz_prop
+    fn prop_base64_accepts_only_its_own_spelling(in drawn: ChunkSeq[u8]) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        for i in 0..drawn.len() {
+            let b = drawn.try_get(i).unwrap_or(0);
+            text.push(
+                if b % PAD_ONE_IN == 0 {
+                    PAD
+                } else {
+                    UPPER_A +% (b % LETTERS)
+                }
+            );
+        }
+        let mut data = ChunkSeq::new[u8]();
+        if !base64_decode(in text.as_slice(), inout data) {
+            return true;
+        }
+        let mut again = ChunkSeq::new[u8]();
+        base64_encode(in data.as_slice(), inout again);
+        equal(in again, in text)
+    }
+
+    // `a % b`, and 0 for `b` of 0.
+    fn rem(a: u64, b: u64) -> u64 {
+        if b == 0 { 0 } else { a % b }
+    }
+
+    // A size within `NEAR` of a power of two, or any size at all.
+    fn size_of(height: u64, near: u64, exact: bool, any: u64) -> u64 {
+        if exact {
+            let base = wrapping_shl_u64(1, wrapping_u32(height % HEIGHTS));
+            base +% (near % NEAR)
+        } else {
+            rem(any, MAX_TREE_SIZE +% 1)
+        }
+    }
+
+    // The largest power of two below `n`, for `n` of at least 2.
+    fn left_size(n: u64) -> u64 {
+        let mut k: u64 = 1;
+        while k < n -% k {
+            k = k +% k;
+        }
+        k
+    }
+
+    // Walks up from `node`: every next range is the other child of the node
+    // above, split where RFC 6962 splits it, and the last node is the root.
+    fn climbs_to(node: Range, in ranges: ChunkSeq[Range], from: u64, size: u64) -> bool {
+        let mut start = node.start;
+        let mut end = node.end;
+        for i in from..ranges.len() {
+            let other = ranges.try_get(i).unwrap_or(Range { start: 0, end: 0 });
+            let joins = if other.start == end {
+                let joined = other.end;
+                if left_size(joined -% start) != end -% start {
+                    return false;
+                }
+                end = joined;
+                true
+            } else if other.end == start {
+                if left_size(end -% other.start) != start -% other.start {
+                    return false;
+                }
+                start = other.start;
+                true
+            } else {
+                false
+            };
+            if !joins {
+                return false;
+            }
+        }
+        start == 0 && end == size
+    }
+
+    @fuzz_prop
+    fn prop_an_inclusion_proof_climbs_from_the_leaf_to_the_root(
+        height: u64,
+        near: u64,
+        exact: bool,
+        any: u64,
+        pick: u64,
+    ) -> bool {
+        let size = size_of(height, near, exact, any);
+        if size == 0 {
+            return true;
+        }
+        let index = rem(pick, size);
+        handle Fail[TlogError] in {
+            let ranges = inclusion_ranges(index, size);
+            climbs_to(Range { start: index, end: index +% 1 }, in ranges, 0, size)
+        } with {
+            return v => v,
+            raise(_e, _) => size > MAX_TREE_SIZE,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_a_consistency_proof_climbs_from_the_old_edge_to_the_root(
+        height: u64,
+        near: u64,
+        exact: bool,
+        any: u64,
+        pick: u64,
+    ) -> bool {
+        let size = size_of(height, near, exact, any);
+        if size < SMALLEST_GROWN {
+            return true;
+        }
+        let old = 1 +% rem(pick, size -% 1);
+        handle Fail[TlogError] in {
+            let ranges = consistency_ranges(old, size);
+            // The proof starts at the largest node that ends at the old edge.
+            // When the old tree is itself a node of the new one, the verifier
+            // has it already and the proof leaves it out.
+            let whole = (old & (old -% 1)) == 0;
+            let first = ranges.try_get(0).unwrap_or(Range { start: 0, end: 0 });
+            let node = if whole {
+                Range { start: 0, end: old }
+            } else {
+                first
+            };
+            let from = if whole { 0 } else { 1 };
+            node.end == old && climbs_to(node, in ranges, from, size)
+        } with {
+            return v => v,
+            raise(_e, _) => size > MAX_TREE_SIZE,
+        }
+    }
+
+    // Whether one of `tiles` holds the `count` hashes of `level` from hash
+    // number `first` on.
+    fn held(in tiles: ChunkSeq[TileId], level: u64, first: u64, count: u64) -> bool {
+        for i in 0..tiles.len() {
+            let tile = tiles.try_get(i).unwrap_or(TileId { level: 0, index: 0, width: 0 });
+            if tile.level == level
+                && tile.index == first / TILE_WIDTH
+                && first % TILE_WIDTH +% count <= tile.width
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether no tile is wider than the tree of `size` entries makes it.
+    fn within(in tiles: ChunkSeq[TileId], size: u64) -> bool {
+        for i in 0..tiles.len() {
+            let tile = tiles.try_get(i).unwrap_or(TileId { level: 0, index: 0, width: 0 });
+            let total = wrapping_shr_u64(size, wrapping_u32(tile.level *% TILE_HEIGHT));
+            if tile.width == 0
+                || tile.width > TILE_WIDTH
+                || tile.index *% TILE_WIDTH +% tile.width > total
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Whether `tiles` hold every whole subtree `range` is made of: the largest
+    // one aligned at its start, again and again.
+    fn covers(in tiles: ChunkSeq[TileId], range: Range) -> bool {
+        let mut start = range.start;
+        while start < range.end {
+            let mut height: u64 = 0;
+            let mut leaves: u64 = 1;
+            while leaves +% leaves <= range.end -% start && rem(start, leaves +% leaves) == 0 {
+                leaves = leaves +% leaves;
+                height = height +% 1;
+            }
+            let level = height / TILE_HEIGHT;
+            let first = wrapping_shr_u64(start, wrapping_u32(level *% TILE_HEIGHT));
+            let count = wrapping_shl_u64(1, wrapping_u32(height % TILE_HEIGHT));
+            if !held(in tiles, level, first, count) {
+                return false;
+            }
+            start = start +% leaves;
+        }
+        true
+    }
+
+    @fuzz_prop
+    fn prop_the_tiles_of_a_proof_hold_its_hashes(
+        height: u64,
+        near: u64,
+        exact: bool,
+        any: u64,
+        pick: u64,
+    ) -> bool {
+        let size = size_of(height, near, exact, any);
+        if size == 0 {
+            return true;
+        }
+        let index = rem(pick, size);
+        handle Fail[TlogError] in {
+            let ranges = inclusion_ranges(index, size);
+            let tiles = inclusion_tiles(index, size);
+            if !within(in tiles, size) {
+                return false;
+            }
+            for i in 0..ranges.len() {
+                if !covers(in tiles, ranges.try_get(i).unwrap_or(Range { start: 0, end: 0 })) {
+                    return false;
+                }
+            }
+            true
+        } with {
+            return v => v,
+            raise(_e, _) => size > MAX_TREE_SIZE,
+        }
+    }
+}

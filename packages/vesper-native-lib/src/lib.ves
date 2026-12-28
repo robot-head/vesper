@@ -15,7 +15,14 @@ use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNP
 use @vesper/codegen-calls::data::{Calls, calls_input_round_trip, read_calls};
 use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar-emit::HANDLED;
-use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
+use @vesper/codegen-scalar-emit::body::{
+    DECLINE_BOX_FREESTANDING,
+    DECLINE_EMPTY_HEADER_FREESTANDING,
+    DECLINE_FREES_FREESTANDING,
+    DECLINE_GROWS_FREESTANDING,
+    NESTED_CALLS_SHIFT,
+    emit_body_words_why,
+};
 use @vesper/codegen-scalar::box_drops::has_box_schedule;
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
@@ -112,6 +119,7 @@ use @vesper/native-walk::{
 };
 use @vesper/native-walk::frame::graph_plain;
 use @vesper/place-ir::{Program, read_program_sized};
+use @vesper/vasm::bindings::NativeText;
 use self::assembly::{clear_macho_flags, define_library_routines};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
 use self::coverage::{Plan, emit_definition, start_coverage};
@@ -132,6 +140,7 @@ use self::declare::{
     param_load_ty,
 };
 use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
+pub use self::freestanding::{FreestandingEntry, freestanding_entry};
 use self::generic::{
     HOMES_ENTRY,
     HOME_HEADER_WORDS,
@@ -151,6 +160,7 @@ use self::generic::{
     main_plan_word,
     read_instance_batches,
 };
+use self::jit_exports::linked_text;
 use self::scope_threads::define_scope_runtime;
 use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
 use self::wcsd::observe_body;
@@ -242,6 +252,9 @@ const RESULT_WORDS_SHIFT: u32 = 32;
 const RESULT_WORD_BYTES: u64 = 8;
 const RESULT_ALIGN_SHIFT: u32 = 3;
 pub const MALFORMED: Str = "malformed native-lib request";
+// The audit reads x86_64 and aarch64 machine code, so a build that asks for it
+// for another target is refused.
+const NO_AUDIT: Str = "`ConstTime`, `Realtime` and `DetFloat` code is checked in its machine code, which supports x86_64 and aarch64 targets only";
 pub const UNKNOWN_FUNCTION: Str = "a definition names an unknown function";
 const NOT_PLAIN: Str = "the body hook's plain gate refuses a definition: ";
 const NO_WALK_PROGRAM: Str = "the library IR pipeline refused the program: status ";
@@ -251,6 +264,9 @@ const DECLINED_BODY: Str = "the body hook declined a definition: ";
 // Follows the name: which `DECLINE_*` check of the emitter declined (0: the
 // body error or none).
 const DECLINED_WHY: Str = ": emit check ";
+// Precedes the definition the emitter declined for reaching a runtime a
+// freestanding image lacks.
+const NEEDS_HEAP: Str = "a freestanding image has no heap, and a definition needs one: ";
 const DEFINE_FAILED: Str = "defining a function failed";
 const PASS_FAILED: Str = "a CLIF pass failed on a definition: ";
 const STEP_NOT_PORTED: Str = "a native_clif_opt step is not ported";
@@ -275,6 +291,13 @@ const WHY_SEPARATOR: Str = ": ";
 const CALLED_FROM: Str = ", called from ";
 // Names the definition whose Cranelift definition failed.
 const DEFINE_FAILED_IN: Str = " in definition ";
+
+fn needs_heap(why: u64) -> bool {
+    why == DECLINE_EMPTY_HEADER_FREESTANDING
+        || why == DECLINE_BOX_FREESTANDING
+        || why == DECLINE_GROWS_FREESTANDING
+        || why == DECLINE_FREES_FREESTANDING
+}
 
 pub struct Reader {
     pub pos: u64,
@@ -656,11 +679,18 @@ fn define_one(
 
     if answer != HANDLED {
         builder_free(sink b);
-        err.extend(in DECLINED_BODY.as_bytes());
+        let heap = needs_heap(why);
+        if heap {
+            err.extend(in NEEDS_HEAP.as_bytes());
+        } else {
+            err.extend(in DECLINED_BODY.as_bytes());
+        }
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
-        err.extend(in DECLINED_WHY.as_bytes());
-        push_dec(inout err, why);
+        if !heap {
+            err.extend(in DECLINED_WHY.as_bytes());
+            push_dec(inout err, why);
+        }
         return err;
     }
     // On a native heap the lane that optimizes a definition seals and
@@ -760,9 +790,9 @@ fn define_one(
 
 // The deferred definition of instance `index`, up to its machine code: its
 // cold paths outlined by `cold` (the outliner's script; none for a
-// constant-time definition) and its scopes split. Its helpers are declared in
-// outline order. Answers how many cold helpers it has. Empty on success,
-// else the error.
+// constant-time definition) when `outline` is set, and its scopes split. Its
+// helpers are declared in outline order. Answers how many cold helpers it
+// has. Empty on success, else the error.
 fn prepare_deferred(
     inout m.{config.cc, raw}: Module,
     index: u64,
@@ -770,13 +800,16 @@ fn prepare_deferred(
     in cold: Option[ChunkSeq[u64]],
     in d: Declared,
     split: bool,
+    outline: bool,
 ) -> (u64, ChunkSeq[u8]) {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut helpers: u32 = 0;
     let mut has_cold = false;
     if let Option::Some(script) = cold {
-        has_cold = true;
-        helpers = outline_cold(inout b, inout m, in script.as_slice());
+        if outline {
+            has_cold = true;
+            helpers = outline_cold(inout b, inout m, in script.as_slice());
+        }
     }
     if helpers == invalid() || !fork_scopes(inout b, inout m, split && has_cold) {
         err.extend(in PASS_FAILED.as_bytes());
@@ -875,7 +908,8 @@ fn define_pending(
     // read or change each builder just before its definition.
     let plain = log.audits.is_empty() && stats.probes.is_empty();
     let mut prepared: u64 = 0;
-    let mut helpers: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut helpers = take_vector[u64](inout m.raw.work.words);
+    helpers.reserve(count);
     let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..count {
         if let Option::Some(b) = rest.try_get_mut(k) {
@@ -887,6 +921,9 @@ fn define_pending(
                     in script,
                     in d,
                     plain,
+                    // A freestanding image's traps and frames are read per
+                    // instance, so its cold paths stay where they are.
+                    !fs_log.keep,
                 );
                 helpers.push(made);
                 refusal = why;
@@ -938,6 +975,7 @@ fn define_pending(
         }
     }
     drained(sink order);
+    return_vector(inout m.raw.work.words, sink helpers);
     if err.is_empty() && !refusal.is_empty() {
         append_origin(inout origin, in d, at64(in pending_at, prepared));
         return (refusal, origin);
@@ -1290,8 +1328,11 @@ fn kept_bytes(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
 
 fn kept_stats(in stats: BuildStats) -> BuildStats {
     BuildStats {
+        abi_record: kept_bytes(in stats.abi_record),
         // Coverage owns live site tables and never enters keep_group.
         coverage_arity: Option::None,
+        native_requested: stats.native_requested,
+        native_bindings: Option::None,
         instrument: stats.instrument,
         probes: ChunkSeq::new[Plan](),
         verdict: kept_bytes(in stats.verdict),
@@ -1300,7 +1341,7 @@ fn kept_stats(in stats: BuildStats) -> BuildStats {
         emitted_functions: stats.emitted_functions,
         optimized_functions: stats.optimized_functions,
         vectorized_loops: stats.vectorized_loops,
-        outlined_helpers: stats.outlined_helpers
+        outlined_helpers: stats.outlined_helpers,
     }
 }
 
@@ -1443,47 +1484,39 @@ fn flush_batch(
     let mut emitted = emitted;
     free_pending(inout emitted);
     drained(sink emitted);
-    let mut order = ChunkSeq::with_capacity[Optimized](count);
-    loop {
-        match results.pop() {
-            Option::Some(row) => order.push(sink row),
-            Option::None => break,
-        }
-    }
     let mut pending = ChunkSeq::with_capacity[Builder](count);
     let mut pending_at = take_vector[u64](inout m.raw.work.words);
     let mut cold = ChunkSeq::with_capacity[Option[ChunkSeq[u64]]](count);
     let mut refused: u64 = 0;
-    let mut pos: u64 = 0;
-    loop {
-        match order.pop() {
-            Option::Some(row) => {
-                let index = at64(in batch_at, pos);
-                pos = (pos +% 1);
-                let Optimized { code, loops, builder, cold: script } = row;
-                stats.vectorized_loops = (stats.vectorized_loops +% loops);
-                if let Option::Some(b) = builder {
-                    pending.push(sink b);
-                    pending_at.push(index);
-                    cold.push(sink script);
-                    stats.optimized_functions = (stats.optimized_functions +% 1);
+    // Consume in input order. A vacant slot owns neither a builder nor an
+    // outline script, so each worker result moves exactly once.
+    for pos in 0..results.len() {
+        if let Option::Some(slot) = results.try_get_mut(pos) {
+            let mut row = refused_passes(OPTIMIZE_PASS_FAILED, 0);
+            swap(inout row, inout slot);
+            let index = at64(in batch_at, pos);
+            let Optimized { code, loops, builder, cold: script } = row;
+            stats.vectorized_loops = (stats.vectorized_loops +% loops);
+            if let Option::Some(b) = builder {
+                pending.push(sink b);
+                pending_at.push(index);
+                cold.push(sink script);
+                stats.optimized_functions = (stats.optimized_functions +% 1);
+            } else {
+                if refused == 0 {
+                    append_origin(inout origin, in d, index);
                 } else {
-                    if refused == 0 {
-                        append_origin(inout origin, in d, index);
-                    } else {
-                        errors.push(NEWLINE);
-                    }
-                    if code == OPTIMIZE_STEP_NOT_PORTED {
-                        errors.extend(in STEP_NOT_PORTED.as_bytes());
-                    } else {
-                        errors.extend(in PASS_FAILED.as_bytes());
-                    }
-                    push_dec(inout errors, index);
-                    push_instance_name(inout errors, in d, index);
-                    refused = (refused +% 1);
+                    errors.push(NEWLINE);
                 }
-            },
-            Option::None => break,
+                if code == OPTIMIZE_STEP_NOT_PORTED {
+                    errors.extend(in STEP_NOT_PORTED.as_bytes());
+                } else {
+                    errors.extend(in PASS_FAILED.as_bytes());
+                }
+                push_dec(inout errors, index);
+                push_instance_name(inout errors, in d, index);
+                refused = (refused +% 1);
+            }
         }
     }
     batch_at.resize(0, 0);
@@ -2087,7 +2120,11 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
 // Work completed by the self-hosted native backend. The instance count
 // excludes generated adapters and counts their cold helpers separately.
 pub struct BuildStats {
+    pub abi_record: ChunkSeq[u8],
     pub coverage_arity: Option[u64],
+    // The request is copyable while the resulting code buffer is affine.
+    pub native_requested: bool,
+    pub native_bindings: Option[NativeText],
     pub instrument: bool,
     pub probes: ChunkSeq[Plan],
     pub verdict: ChunkSeq[u8],
@@ -2101,7 +2138,10 @@ pub struct BuildStats {
 
 pub fn build_stats() -> BuildStats {
     BuildStats {
+        abi_record: ChunkSeq::new[u8](),
         coverage_arity: Option::None,
+        native_requested: false,
+        native_bindings: Option::None,
         instrument: false,
         probes: ChunkSeq::new[Plan](),
         verdict: ChunkSeq::new[u8](),
@@ -2150,7 +2190,7 @@ pub fn object_bytes_with_origin(
 // pipeline in one heap: `library_walk` runs the library IR pipeline's first
 // segment and answers the walk file's header and then its program, which a
 // copy into one buffer would double (or `FAILED`'s error text); the inliner's runs
-// (`executable_inline_input` and on) and `executable_walk_hoist` take the
+// (`executable_inline_input` and on) and `library_walk_hoist` take the
 // walk file on from there, `library_facts` and `executable_main` plan the
 // whole program, `library_instance_batch` its generic instances, and
 // `library_object_batched` defines the object from the last walk file.
@@ -2384,7 +2424,7 @@ fn failed(in message: Slice[u8]) -> ChunkSeq[u8] {
 // do not fit in one. `executable_walk` declares the instances (for their
 // errors and the task's optimize flag) and runs the pipeline's first
 // segment (@vesper/library-ir `Walk::Optimize`); the inliner's runs
-// (`executable_inline_input` and on) and then `executable_walk_hoist` run
+// (`executable_inline_input` and on) and then `library_walk_hoist` run
 // the later ones over the walk file the last one wrote; `executable_object_walked` declares the instances
 // again and defines the object from the last walk file, answering as
 // `executable_object` does. A walk answer is `OK` and the walk file, or
@@ -2502,29 +2542,10 @@ pub fn executable_inline_checkpoint(
     (true, header, payload)
 }
 
-// Return the checkpoint header and payload separately so the writer can
-// publish them without allocating a second buffer for the program.
-pub fn executable_walk_hoist(in walk: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
-    if walk.len() < ((WALK_FILE_WORDS *% WORD_BYTES)) {
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        error.extend(in MALFORMED_WALK.as_bytes());
-        return (false, ChunkSeq::new[u8](), error);
-    }
-    let rest = walk.try_read_u64_le(0).unwrap_or(0);
-    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
-    let from = (WALK_FILE_WORDS *% WORD_BYTES);
-    let to = walk.len();
-    let (status, r#out, _rest) = library_walk_segment(in walk[from..to], optimize, Walk::Hoist);
-    if status != IrStatus::Ok {
-        return (false, ChunkSeq::new[u8](), walk_refusal(status, in r#out.as_slice()));
-    }
-    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_walk_header(inout header, rest, optimize);
-    (true, header, r#out)
-}
-
-// `executable_walk_hoist` for a walk file that the caller read from the heap
-// mark `floor` on and does not use again, which the state may take the room of.
+// `Walk::Hoist` of a walk file that the caller read from the heap mark `floor`
+// on and does not use again, which the state may take the room of. It returns
+// the checkpoint header and payload separately so the writer can publish them
+// without allocating a second buffer for the program.
 pub fn library_walk_hoist(in walk: Slice[u8], floor: u64) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
     if walk.len() < ((WALK_FILE_WORDS *% WORD_BYTES)) {
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3372,11 +3393,42 @@ fn define_walked(
             return failure(sink why);
         }
     }
+    if stats.native_requested {
+        guard let Option::Some(code) = linked_text(in m, in exports, executable) else {
+            return {
+                module_free(sink m);
+                let mut why = ChunkSeq::new[u8]();
+                why.extend(
+                    in "jit: assembly calls a function with unresolved native references".as_bytes()
+                );
+                failure(sink why)
+            };
+        };
+        stats.native_bindings = Option::Some(code);
+    }
+    if !stats.abi_record.is_empty()
+        && !self::exports::define_record(inout m, in stats.abi_record.as_slice())
+    {
+        module_free(sink m);
+        let mut why = ChunkSeq::new[u8]();
+        why.extend(in "cannot define the local ABI record".as_bytes());
+        return failure(sink why);
+    }
     match module_finish(sink m) {
         Option::Some(product) => {
             let mut bytes = object_bytes(sink product);
             if !files.is_empty() {
                 clear_macho_flags(inout bytes);
+            }
+            if !stats.abi_record.is_empty()
+                && !@vesper/codegen-export::record::stamp(
+                    inout bytes,
+                    in stats.abi_record.as_slice(),
+                )
+            {
+                let mut why = ChunkSeq::new[u8]();
+                why.extend(in "cannot bind the ABI record to the emitted object".as_bytes());
+                return failure(sink why);
             }
             (true, bytes, clif)
         },
@@ -3712,6 +3764,11 @@ pub fn define_into(
         Option::None => (),
     }
     if checking {
+        if arch != arch_x86_64() && arch != arch_aarch64() {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in NO_AUDIT.as_bytes());
+            return failure(sink message);
+        }
         let (first, last) = r.span(in req);
         if r.bad || last != req.len() {
             return malformed();

@@ -22,14 +22,14 @@ fn cycle(round: u64) {
     for i in 0..32 {
         let _ = wheel.insert(i * 997 + round, i).unwrap();
         leases
-            .park(PacketNumberSpace::Handshake, i, i * 1_500, i)
+            .park(PacketNumberSpace::HandshakeSpace, i, i * 1_500, i)
             .unwrap();
         edt.submit(0, i * 100, i).unwrap();
     }
     while wheel.poll(10_000).unwrap().is_some() {}
     while leases.poll_pto(10_000).unwrap().is_some() {}
     let mut n = 0;
-    leases.discard_space(PacketNumberSpace::Handshake, |_, _| n += 1);
+    leases.discard_space(PacketNumberSpace::HandshakeSpace, |_, _| n += 1);
     wheel.drain(|_, _| n += 1);
     leases.drain(|_, _| n += 1);
     edt.drain(|_, _| n += 1);

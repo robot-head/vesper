@@ -35,6 +35,8 @@ const CODECS: i64 = 5;
 // The round trip's records: an index as the key, three batch texts as the
 // value (null every thirteenth) and one header naming the index.
 const RECORDS: u64 = 2048;
+// The batches of the reply that the decoding limit cuts short.
+const COPIES: u64 = 3;
 const NULL_EVERY: u64 = 13;
 const VALUE_TEXTS: u64 = 3;
 const HEADER_NAME: Str = "trace";
@@ -330,8 +332,64 @@ fn every_codec_round_trips() -> bool {
     at == text.len()
 }
 
+// What `fetched` holds: record bytes and the words that index them.
+fn held(in fetched: Fetched) -> u64 {
+    fetched.payload.len() +% (fetched.records.len() +% fetched.headers.len()) *% WORD_BYTES
+}
+
+// A reply of three copies of a batch, read with a limit that ends before the
+// second one and with one that ends inside it, gives the first batch whole and
+// the offset after it.
+fn stops_at_the_limit(codec: i64, in records: Packed) -> bool {
+    handle Fail[KwErr] in {
+        let batch = records_batch(
+            in records.data.as_slice(),
+            in records.meta.as_slice(),
+            in records.sizes.as_slice(),
+            codec,
+            0,
+            wrapping_i64(RECORDS -% 1),
+        );
+        let mut copies = ChunkSeq::new[u8]();
+        for _ in 0..COPIES {
+            copies.extend(in batch.as_slice());
+        }
+        let single = client_fetch(
+            in reply_of(in batch.as_slice()).as_slice(),
+            0,
+            MAX_DECODED,
+            false,
+        );
+        let reply = reply_of(in copies.as_slice());
+        let unlimited = client_fetch(in reply.as_slice(), 0, COPIES *% MAX_DECODED, false);
+        let batch_bytes = single.payload.len();
+        let before = client_fetch(in reply.as_slice(), 0, batch_bytes, false);
+        let inside = client_fetch(
+            in reply.as_slice(),
+            0,
+            held(in single) +% batch_bytes / 2,
+            false,
+        );
+        unlimited.records.len() == COPIES *% single.records.len()
+            && all_records(in before)
+            && (codec == 0 || all_records(in inside))
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn every_codec_stops_at_the_limit() -> bool {
+    let records = packed_records();
+    let mut all = true;
+    for codec in 0..CODECS {
+        all = stops_at_the_limit(codec, in records) && all;
+    }
+    all
+}
+
 pub fn main() -> u64 {
-    if !every_codec_round_trips() {
+    if !every_codec_round_trips() || !every_codec_stops_at_the_limit() {
         return EXIT_ROUND_TRIP;
     }
     let mismatch = replies_match_their_records();

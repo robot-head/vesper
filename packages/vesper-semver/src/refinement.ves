@@ -1,0 +1,403 @@
+// Conditions conjoin disjunctions of x - y <= k with typed word clauses.
+// Sundance checks each assignment or certificate of inconsistency. The
+// origin may have a nonzero potential, so subtract it in the witness.
+use @vesper-std/verify::{
+    Int,
+    compare,
+    copy_int,
+    decimal_bytes,
+    from_decimal,
+    from_i64,
+    subtract,
+    zero,
+};
+use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_ROWS};
+use @vesper/sundance::difference::{Answer, Edge, copy_edge, solve};
+use self::contract::{ARG_COLUMNS, ORIGIN, RESULT, input_column};
+use self::util::{put, put_u64};
+use self::word_term::{BIT, Program, Sort, parse, same, untyped};
+
+const SEARCH_BUDGET: u64 = MAX_COLUMNS * MAX_ROWS;
+// A difference of two 128-bit endpoints, a sign and room for a strict step.
+const MAX_BOUND_BYTES: u64 = 41;
+const MAX_BRANCHES: u64 = 4096;
+const MAX_SPLITS: u64 = 64;
+
+pub struct Clause {
+    pub alternatives: ChunkSeq[Edge],
+}
+
+pub fn clause() -> Clause {
+    Clause { alternatives: ChunkSeq::new[Edge]() }
+}
+
+pub struct Conditions {
+    pub columns: ChunkSeq[Sort],
+    pub inputs: ChunkSeq[Clause],
+    pub outputs: ChunkSeq[Clause],
+    pub pre_words: ChunkSeq[Program],
+    pub post_words: ChunkSeq[Program],
+    count: u64,
+    pub valid: bool,
+    pub active: ChunkSeq[bool],
+}
+
+pub fn conditions(arity: u64) -> Conditions {
+    let mut active = ChunkSeq::new[bool]();
+    let mut columns = ChunkSeq::new[Sort]();
+    let allowed = input_column(arity) <= MAX_COLUMNS;
+    if allowed {
+        active.resize(input_column(arity), false);
+        columns.resize(input_column(arity), untyped());
+        let _ = active.try_set(ORIGIN, true);
+    }
+    Conditions {
+        columns,
+        pre_words: ChunkSeq::new[Program](),
+        post_words: ChunkSeq::new[Program](),
+        inputs: ChunkSeq::new[Clause](),
+        outputs: ChunkSeq::new[Clause](),
+        count: 0,
+        valid: allowed,
+        active,
+    }
+}
+
+pub fn word_filter(
+    inout c.{columns, count, post_words, pre_words, valid}: Conditions,
+    post: bool,
+    in text: Slice[u8],
+) {
+    let Option::Some(program) = parse(in c.columns.as_slice(), in text, post) else {
+        c.valid = false;
+        return;
+    };
+    if program.nodes.len() >= MAX_ROWS -% c.count {
+        c.valid = false;
+        return;
+    }
+    c.count = c.count +% program.nodes.len();
+    if post {
+        c.post_words.push(sink program);
+    } else {
+        c.pre_words.push(sink program);
+    }
+}
+
+pub fn incoming(column: u64) -> bool {
+    column == ORIGIN || (column != RESULT && column % ARG_COLUMNS == 0)
+}
+
+// Preconditions use only incoming values. A different result or updated
+// place cannot excuse a stronger precondition. Postconditions also use
+// the old inputs, so all columns must agree for that query.
+pub fn same_columns(in old: Conditions, in new: Conditions, post: bool) -> bool {
+    if !old.valid || !new.valid || old.columns.len() != new.columns.len() {
+        return false;
+    }
+    for i in 0..old.columns.len() {
+        if !post && !incoming(i) {
+            continue;
+        }
+        let a = old.columns.try_get(i).unwrap_or(untyped());
+        let b = new.columns.try_get(i).unwrap_or(untyped());
+        if !same(a, b) || old.active.try_get(i) != new.active.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn append(inout c.{count, inputs, outputs, valid}: Conditions, post: bool, sink group: Clause) {
+    let count = group.alternatives.len();
+    if count == 0 || count >= MAX_ROWS -% c.count {
+        c.valid = false;
+        return;
+    }
+    c.count = c.count +% count;
+    if post {
+        c.outputs.push(sink group);
+    } else {
+        c.inputs.push(sink group);
+    }
+}
+
+fn unit(inout c.{count, inputs, outputs, valid}: Conditions, post: bool, sink edge: Edge) {
+    let mut group = clause();
+    group.alternatives.push(sink edge);
+    append(inout c, post, sink group);
+}
+
+pub fn domain(
+    inout c.{active, count, inputs, outputs, valid}: Conditions,
+    column: u64,
+    in low: Int,
+    sink high: Int,
+) {
+    if !c.valid || !c.active.try_set(column, true) || compare(in low, in high) > 0 {
+        c.valid = false;
+        return;
+    }
+    let post = !incoming(column);
+    unit(inout c, post, Edge { lhs: ORIGIN, rhs: column, bound: subtract(in zero(), in low) });
+    unit(inout c, post, Edge { lhs: column, rhs: ORIGIN, bound: high });
+}
+
+pub fn constraint(
+    inout c.{active, valid}: Conditions,
+    inout group: Clause,
+    post: bool,
+    lhs: u64,
+    rhs: u64,
+    in bound: Slice[u8],
+) {
+    if !c.valid
+        || group.alternatives.len() >= MAX_ROWS
+        || bound.len() > MAX_BOUND_BYTES
+        || !c.active.try_get(lhs).unwrap_or(false)
+        || !c.active.try_get(rhs).unwrap_or(false)
+        || (!post && (!incoming(lhs) || !incoming(rhs)))
+    {
+        c.valid = false;
+        return;
+    }
+    let Option::Some(value) = from_decimal(in bound) else {
+        c.valid = false;
+        return;
+    };
+    group.alternatives.push(Edge { lhs, rhs, bound: value });
+}
+
+pub struct Assignment {
+    pub text: ChunkSeq[u8],
+    pub columns: ChunkSeq[ChunkSeq[u8]],
+}
+
+pub enum Verdict {
+    RefinementPreserved,
+    RefinementCounterexample(Assignment),
+    RefinementUnresolved,
+}
+
+pub fn assignment(in c: Conditions, in values: Slice[Int], post: bool) -> Assignment {
+    let mut text = ChunkSeq::new[u8]();
+    let mut columns = ChunkSeq::with_capacity[ChunkSeq[u8]](values.len());
+    columns.push(sink ChunkSeq::new[u8]());
+    let origin = match values.try_get(ORIGIN) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => return Assignment { text, columns },
+    };
+    for column in 1..values.len() {
+        if !c.active.try_get(column).unwrap_or(false) || (!post && !incoming(column)) {
+            columns.push(sink ChunkSeq::new[u8]());
+            continue;
+        }
+        let value = match values.try_get(column) {
+            Option::Some(v) => copy_int(in v),
+            Option::None => {
+                columns.push(sink ChunkSeq::new[u8]());
+                continue;
+            },
+        };
+        if !text.is_empty() {
+            put(inout text, ", ");
+        }
+        if column == RESULT {
+            put(inout text, "result");
+        } else {
+            put(
+                inout text,
+                if incoming(column) {
+                    "input["
+                } else {
+                    "output["
+                },
+            );
+            put_u64(inout text, (column -% input_column(0)) / ARG_COLUMNS);
+            put(inout text, "]");
+        }
+        put(inout text, " = ");
+        let mut digits = ChunkSeq::new[u8]();
+        if c.columns.try_get(column).unwrap_or(untyped()).width == BIT {
+            put(
+                inout digits,
+                if compare(in value, in origin) == 0 {
+                    "false"
+                } else {
+                    "true"
+                },
+            );
+        } else {
+            digits = decimal_bytes(in subtract(in value, in origin));
+        }
+        text.extend(in digits.as_slice());
+        columns.push(sink digits);
+    }
+    Assignment { text, columns }
+}
+
+fn contains(in facts: Slice[Edge], in goal: Edge) -> bool {
+    for fact in facts {
+        if fact.lhs == goal.lhs
+            && fact.rhs == goal.rhs
+            && compare(in fact.bound, in goal.bound) <= 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_units(inout facts: ChunkSeq[Edge], in clauses: Slice[Clause]) {
+    for group in clauses {
+        if group.alternatives.len() == 1 {
+            for edge in group.alternatives {
+                facts.push(sink copy_edge(in edge));
+            }
+        }
+    }
+}
+
+fn holds(in edge: Edge, in values: Slice[Int]) -> bool {
+    let lhs = match values.try_get(edge.lhs) {
+        Option::Some(v) => copy_int(in v),
+        Option::None => return false,
+    };
+    match values.try_get(edge.rhs) {
+        Option::Some(rhs) => compare(in subtract(in lhs, in rhs), in edge.bound) <= 0,
+        Option::None => false,
+    }
+}
+
+fn unsatisfied(in clauses: Slice[Clause], in values: Slice[Int]) -> Option[u64] {
+    let mut index: u64 = 0;
+    for group in clauses {
+        let mut satisfied = false;
+        for edge in group.alternatives {
+            if holds(in edge, in values) {
+                satisfied = true;
+                break;
+            }
+        }
+        if !satisfied {
+            return Option::Some(index);
+        }
+        index = index +% 1;
+    }
+    Option::None
+}
+
+struct Search {
+    facts: ChunkSeq[Edge],
+    branches: u64,
+    post: bool,
+}
+
+// Refine a model only at a clause it violates. Each branch assumes one
+// alternative. Together these branches cover every satisfying assignment.
+fn split(
+    inout search: Search,
+    in old: Conditions,
+    in new: Conditions,
+    in group: Clause,
+    depth: u64,
+) -> Verdict {
+    if group.alternatives.len() <= 1 || depth >= MAX_SPLITS {
+        return Verdict::RefinementUnresolved;
+    }
+    let base = search.facts.len();
+    for edge in group.alternatives {
+        search.facts.push(sink copy_edge(in edge));
+        let result = refute(inout search, in old, in new, depth +% 1);
+        search.facts.truncate(base);
+        match result {
+            Verdict::RefinementPreserved => {},
+            Verdict::RefinementUnresolved => return Verdict::RefinementUnresolved,
+            Verdict::RefinementCounterexample(values) =>
+                return Verdict::RefinementCounterexample(values),
+        }
+    }
+    Verdict::RefinementPreserved
+}
+
+fn refute(inout search: Search, in old: Conditions, in new: Conditions, depth: u64) -> Verdict {
+    if search.branches >= MAX_BRANCHES || search.facts.len() > MAX_ROWS {
+        return Verdict::RefinementUnresolved;
+    }
+    search.branches = search.branches +% 1;
+    match solve(old.active.len(), in search.facts, SEARCH_BUDGET) {
+        Answer::Inconsistent(_) => Verdict::RefinementPreserved,
+        Answer::Unresolved => Verdict::RefinementUnresolved,
+        Answer::Feasible(values) => {
+            if let Option::Some(i) = unsatisfied(in old.inputs.as_slice(), in values.as_slice()) {
+                return match old.inputs.try_get(i) {
+                    Option::Some(group) => split(inout search, in old, in new, in group, depth),
+                    Option::None => Verdict::RefinementUnresolved,
+                };
+            }
+            if search.post {
+                if let Option::Some(i) = unsatisfied(
+                    in new.outputs.as_slice(),
+                    in values.as_slice(),
+                ) {
+                    return match new.outputs.try_get(i) {
+                        Option::Some(group) => split(inout search, in old, in new, in group, depth),
+                        Option::None => Verdict::RefinementUnresolved,
+                    };
+                }
+            }
+            Verdict::RefinementCounterexample(assignment(in old, in values.as_slice(), search.post))
+        },
+    }
+}
+
+// Input obligation: old requires => new requires.
+// Output obligation: old requires AND new ensures => old ensures.
+pub fn implies(in old: Conditions, in new: Conditions, post: bool) -> Verdict {
+    if !same_columns(in old, in new, post) {
+        return Verdict::RefinementUnresolved;
+    }
+    if !old.pre_words.is_empty()
+        || (!post && !new.pre_words.is_empty())
+        || (post && (!new.post_words.is_empty() || !old.post_words.is_empty()))
+    {
+        return self::word_compare::prove_words(in old, in new, post);
+    }
+    let mut search = Search { facts: ChunkSeq::new[Edge](), branches: 0, post };
+    collect_units(inout search.facts, in old.inputs.as_slice());
+    if post {
+        collect_units(inout search.facts, in new.outputs.as_slice());
+    }
+    let goals = if post {
+        old.outputs.as_slice()
+    } else {
+        new.inputs.as_slice()
+    };
+    let base = search.facts.len();
+    for group in goals {
+        let mut known = false;
+        for goal in group.alternatives {
+            if contains(in search.facts.as_slice(), in goal) {
+                known = true;
+                break;
+            }
+            // Falsifying a disjunction requires every negation at once.
+            // Over the integers not(x - y <= k) is y - x <= -1 - k.
+            search.facts.push(Edge {
+                lhs: goal.rhs,
+                rhs: goal.lhs,
+                bound: subtract(in from_i64(-1), in goal.bound),
+            });
+        }
+        if !known {
+            match refute(inout search, in old, in new, 0) {
+                Verdict::RefinementPreserved => {},
+                Verdict::RefinementUnresolved => return Verdict::RefinementUnresolved,
+                Verdict::RefinementCounterexample(values) =>
+                    return Verdict::RefinementCounterexample(values),
+            }
+        }
+        search.facts.truncate(base);
+    }
+    Verdict::RefinementPreserved
+}

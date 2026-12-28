@@ -28,12 +28,19 @@ use @vesper/check-data::types::{
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u8_at, w};
 use @vesper/check-data::world::{
     Bounds,
+    RVV_PROFILE,
     RVV_SLOT,
     SCALABLE_SLOT_BITS,
+    SVE_PROFILE,
     SVE_SLOT,
+    VECTOR_TYPE_ARGS,
+    VectorElem,
     World,
     bounds_new,
     mode_of,
+    profile_bits,
+    profile_vector,
+    vector_elem_bits,
     vector_lanes,
 };
 use @vesper/place-ir::codes::Lit;
@@ -41,6 +48,7 @@ use self::ast::{Ast, Ex, FnR, X_CALL};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+pub const SEQ_EXTEND_LABEL: Str = "Extend";
 pub const SEQ_FINISH_LABEL: Str = "Finish";
 
 // AST expression kinds (ast.ves).
@@ -50,14 +58,8 @@ const X_STRUCT: u8 = 4;
 const X_FIELD: u8 = 5;
 const X_BINARY: u8 = 8;
 
-// Vector element codes (Elem).
-const E_NONE: u8 = 0;
-const E_U8: u8 = 1;
-const E_U32: u8 = 2;
-const E_U64: u8 = 3;
-const E_I64: u8 = 4;
-const E_F32: u8 = 5;
-const E_F64: u8 = 6;
+const E_NONE: u8 = VectorElem::Invalid;
+const E_U8: u8 = VectorElem::U8;
 
 // Intrinsic constant position modes.
 const C_NONE: u8 = 0;
@@ -925,50 +927,28 @@ fn put_quoted(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
 // ----- Shapes ----------------------------------------------------------------
 
 fn elem_of_name(in ctx: Ctx, name: u32) -> u8 {
-    let known = ctx.world.k;
-    if name == known.u8_ {
-        E_U8
-    } else if name == known.u32_ {
-        E_U32
-    } else if name == known.u64_ {
-        E_U64
-    } else if name == known.i64_ {
-        E_I64
-    } else if name == known.f32_ {
-        E_F32
-    } else if name == known.f64_ {
-        E_F64
-    } else {
-        E_NONE
-    }
+    ctx.world.k.vector_elem(name)
 }
 
 fn elem_bits(elem: u8) -> u64 {
-    if elem == E_U8 {
-        8
-    } else if elem == E_U32 || elem == E_F32 {
-        32
-    } else if elem == E_U64 || elem == E_I64 || elem == E_F64 {
-        64
-    } else {
-        0
-    }
+    w(vector_elem_bits(elem))
 }
 
 fn put_elem(inout r#out: ChunkSeq[u8], elem: u8) {
-    if elem == E_U8 {
-        put_str(inout r#out, "U8");
-    } else if elem == E_U32 {
-        put_str(inout r#out, "U32");
-    } else if elem == E_U64 {
-        put_str(inout r#out, "U64");
-    } else if elem == E_I64 {
-        put_str(inout r#out, "I64");
-    } else if elem == E_F32 {
-        put_str(inout r#out, "F32");
-    } else {
-        put_str(inout r#out, "F64");
-    }
+    let name = match elem {
+        VectorElem::U8 => "U8",
+        VectorElem::I8 => "I8",
+        VectorElem::U16 => "U16",
+        VectorElem::I16 => "I16",
+        VectorElem::U32 => "U32",
+        VectorElem::I32 => "I32",
+        VectorElem::U64 => "U64",
+        VectorElem::I64 => "I64",
+        VectorElem::F32 => "F32",
+        VectorElem::F64 => "F64",
+        _ => return,
+    };
+    put_str(inout r#out, in name);
 }
 
 // Internal u16 shape tags. pack_shape never accepts either as a
@@ -1007,7 +987,7 @@ fn put_shape(inout r#out: ChunkSeq[u8], elem: u8, lanes: u64) {
     put_str(inout r#out, " }");
 }
 
-fn parse_u16_sym(in names: Names, sym: u32) -> u64 {
+pub fn parse_u16_sym(in names: Names, sym: u32) -> u64 {
     let size = names.size(sym);
     if size == 0 {
         return NONE64;
@@ -1060,12 +1040,38 @@ fn packed_vector(in names: Names, elem: u8, count: u32) -> u64 {
     pack_shape(elem, parse_u16_sym(in names, count))
 }
 
+// The checked front end retains VVec[P, T] and VMask[P, T]. The native
+// front end has already lowered them to Vec[T, N] and Mask[T, N]. Both
+// produce the same shape, including the scalable profile identity.
+fn profile_shape(in ctx: Ctx, profile: u32, lane: u32) -> u64 {
+    let elem = elem_from_type(in ctx, lane);
+    if elem == E_NONE {
+        return NONE64;
+    }
+    let tag = if eq(in ctx, profile, in SVE_PROFILE) {
+        SVE_TAG
+    } else if eq(in ctx, profile, in RVV_PROFILE) {
+        RVV_TAG
+    } else {
+        let bits = profile_bits(in ctx.names, profile);
+        return pack_shape(elem, vector_lanes(w(bits), elem_bits(elem)));
+    };
+    wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | tag
+}
+
 fn shape_of(in ctx: Ctx, ty: u32) -> u64 {
     if ty == NONE32 {
         return NONE64;
     }
     let node = ctx.types.node(ty);
     let known = ctx.world.k;
+    if node.kind == TyKind::Named
+        && node.n == VECTOR_TYPE_ARGS
+        && profile_vector(in ctx.names, node.name)
+    {
+        let profile = ctx.types.name(ctx.types.arg(ty, 0));
+        return profile_shape(in ctx, profile, ctx.types.arg(ty, 1));
+    }
     if node.kind != TyKind::Named
         || (node.name != known.vec && node.name != known.mask)
         || node.n != 2
@@ -1087,7 +1093,12 @@ fn explicit_shape(in ctx: Ctx, in ast: Ast, ex: Ex) -> u64 {
     if ex.m != 2 {
         return NONE64;
     }
-    let elem = elem_from_type(in ctx, n32(ast.x(ex.c)));
+    let first = n32(ast.x(ex.c));
+    let profile = ctx.types.name(first);
+    if profile_name(in ctx, profile) {
+        return profile_shape(in ctx, profile, n32(ast.x(inc(ex.c))));
+    }
+    let elem = elem_from_type(in ctx, first);
     if elem == E_NONE {
         return NONE64;
     }
@@ -1152,6 +1163,13 @@ fn slice_prefix(in names: Names, sym: u32, prefix_len: u64, in target: Str) -> b
 }
 
 fn resolve_slice_io(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> SeqRes {
+    let name = if eq(in ctx, name, "VVec::load_masked") {
+        ctx.names.intern(in "Vec::load_masked".as_bytes())
+    } else if eq(in ctx, name, "VVec::store_masked") {
+        ctx.names.intern(in "Vec::store_masked".as_bytes())
+    } else {
+        name
+    };
     if !ctx.names.has_prefix(name, in "Vec::".as_bytes()) {
         return no_seq();
     }
@@ -1911,7 +1929,7 @@ pub fn resolve_seq_call_with_receiver(
         if eq(in ctx, method, "extend") || eq(in ctx, method, "extend_from_slice") {
             return SeqRes {
                 matched: true,
-                label: sym_str(inout ctx, "Extend"),
+                label: sym_str(inout ctx, in SEQ_EXTEND_LABEL),
                 has_receiver: true,
                 receiver_pass: TyPass::Inout,
                 arg_mode: 1,
@@ -2363,6 +2381,8 @@ fn profile_name(in ctx: Ctx, sym: u32) -> bool {
         || eq(in ctx, sym, "Rvv1")
 }
 
+const PATH_SEPARATOR_BYTES: u64 = 2; // ::
+
 // Lookup intrinsic Debug string and mode: returns (label bytes in `intrinsic_text`,
 // is_convert, const_mode, is_load_masked), or false if not a vector intrinsic.
 fn lookup_vec_intrinsic(
@@ -2374,7 +2394,7 @@ fn lookup_vec_intrinsic(
     inout const_mode: u8,
     inout is_load_masked: bool,
 ) -> bool {
-    let method_at = add(sep_at, 2);
+    let method_at = add(sep_at, PATH_SEPARATOR_BYTES);
     is_convert = false;
     const_mode = C_NONE;
     is_load_masked = false;
@@ -2383,7 +2403,9 @@ fn lookup_vec_intrinsic(
             put_str(inout intrinsic_text, "Splat");
         } else if slice_suffix(in ctx.names, name, method_at, "from") {
             put_str(inout intrinsic_text, "From");
-        } else if slice_suffix(in ctx.names, name, method_at, "add") {
+        } else if slice_suffix(in ctx.names, name, method_at, "add")
+            || slice_suffix(in ctx.names, name, method_at, "wrapping_add")
+        {
             put_str(inout intrinsic_text, "Binary(Add)");
         } else if slice_suffix(in ctx.names, name, method_at, "sub") {
             put_str(inout intrinsic_text, "Binary(Sub)");
@@ -2424,6 +2446,15 @@ fn lookup_vec_intrinsic(
         } else if slice_suffix(in ctx.names, name, method_at, "widen_f64") {
             put_str(inout intrinsic_text, "Convert(Widen)");
             is_convert = true;
+        } else if slice_suffix(in ctx.names, name, method_at, "widen_u16") {
+            put_str(inout intrinsic_text, "Convert(WidenU16)");
+            is_convert = true;
+        } else if slice_suffix(in ctx.names, name, method_at, "sum_quads") {
+            put_str(inout intrinsic_text, "Convert(SumQuads)");
+            is_convert = true;
+        } else if slice_suffix(in ctx.names, name, method_at, "dot") {
+            put_str(inout intrinsic_text, "Convert(Dot)");
+            is_convert = true;
         } else if slice_suffix(in ctx.names, name, method_at, "nearest_f32") {
             put_str(inout intrinsic_text, "Convert(Narrow)");
             is_convert = true;
@@ -2463,7 +2494,9 @@ fn lookup_vec_intrinsic(
         } else if slice_suffix(in ctx.names, name, method_at, "replace") {
             put_str(inout intrinsic_text, "Replace");
             const_mode = C_SECOND;
-        } else if slice_suffix(in ctx.names, name, method_at, "shuffle") {
+        } else if slice_suffix(in ctx.names, name, method_at, "shuffle")
+            || slice_suffix(in ctx.names, name, method_at, "swizzle")
+        {
             put_str(inout intrinsic_text, "Shuffle");
             const_mode = C_TAIL;
         } else if slice_suffix(in ctx.names, name, method_at, "load_masked") {
@@ -2503,52 +2536,55 @@ fn lookup_vec_intrinsic(
     false
 }
 
-// The scanner's method syntax is sugar for these reserved paths. Callers
-// establish a vector or mask receiver before consulting this table.
-pub fn vector_method(in names: Names, mask: bool, method: u32) -> Str {
-    if mask {
-        if names.spells(method, in "count_ones".as_bytes()) {
-            return "Mask::count";
+// Only vector and mask receivers consult the reserved operation table.
+pub fn vector_method(in names: Names, mask: bool, method: u32) -> String {
+    let mut text = ChunkSeq::new[u8]();
+    names.write(method, inout text);
+    @vesper/check-data::vector_methods::receiver_path(in text.as_slice(), mask)
+}
+
+// Normalize a profile operation only after its profile and operands have
+// been checked. A user-defined type may have a method called `lanes`.
+fn canonical_vector_path(inout ctx: Ctx, name: u32, sep: u64) -> u32 {
+    let vec = slice_prefix(in ctx.names, name, sep, "VVec");
+    let mask = slice_prefix(in ctx.names, name, sep, "VMask");
+    let at = sep +% PATH_SEPARATOR_BYTES;
+    if !vec && !mask {
+        let active = slice_suffix(in ctx.names, name, at, "active_mask");
+        if !active && !slice_suffix(in ctx.names, name, at, "lanes") {
+            return name;
         }
-        if names.spells(method, in "to_bitmask64".as_bytes()) {
-            return "Mask::bitmask";
+        let mut prefix = ChunkSeq::new[u8]();
+        for i in 0..sep {
+            prefix.push(ctx.names.byte(name, i));
         }
-        if names.spells(method, in "and".as_bytes()) {
-            return "Mask::and";
+        let profile = ctx.names.intern(in prefix.as_slice());
+        if !profile_name(in ctx, profile) {
+            return name;
         }
-        if names.spells(method, in "or".as_bytes()) {
-            return "Mask::or";
-        }
-        if names.spells(method, in "xor".as_bytes()) {
-            return "Mask::xor";
-        }
-    } else {
-        if names.spells(method, in "simd_eq".as_bytes()) {
-            return "Vec::eq";
-        }
-        if names.spells(method, in "simd_lt".as_bytes()) {
-            return "Vec::lt";
-        }
-        if names.spells(method, in "bit_xor".as_bytes()) {
-            return "Vec::xor";
-        }
-        if names.spells(method, in "bit_and".as_bytes()) {
-            return "Vec::and";
-        }
-        if names.spells(method, in "bit_or".as_bytes()) {
-            return "Vec::or";
-        }
-        if names.spells(method, in "wrapping_add".as_bytes()) {
-            return "Vec::add";
-        }
-        if names.spells(method, in "reduce_xor".as_bytes()) {
-            return "Vec::reduce_xor";
-        }
-        if names.spells(method, in "reduce_add".as_bytes()) {
-            return "Vec::reduce_add";
-        }
+        return if active {
+            ctx.names.intern(in "Mask::active".as_bytes())
+        } else {
+            ctx.names.intern(in "Mask::count".as_bytes())
+        };
     }
-    ""
+    if vec && slice_suffix(in ctx.names, name, at, "lanes") {
+        return ctx.names.intern(in "Mask::count".as_bytes());
+    }
+    let mut method = ChunkSeq::new[u8]();
+    for i in at..ctx.names.size(name) {
+        method.push(ctx.names.byte(name, i));
+    }
+    let op = ctx.names.intern(in method.as_slice());
+    let path = vector_method(in ctx.names, mask, op);
+    if !path.as_bytes().is_empty() {
+        return ctx.names.intern(in path.as_bytes());
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for i in 1..ctx.names.size(name) {
+        text.push(ctx.names.byte(name, i));
+    }
+    ctx.names.intern(in text.as_slice())
 }
 
 pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes {
@@ -2579,6 +2615,8 @@ pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes 
     if sep_at == NONE64 {
         return no_vec();
     }
+    let name = canonical_vector_path(inout ctx, name, sep_at);
+    let sep_at = split_colons(in ctx.names, name);
     let mut intrinsic_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut is_convert = false;
     let mut const_mode = C_NONE;
