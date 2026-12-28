@@ -862,7 +862,10 @@ fn rename_label(
         let kind = wrapping_u8(w64(in fragment_toks, row));
         let tok_start = w64(in fragment_toks, add(row, LEXED_START));
         let tok_end = w64(in fragment_toks, add(row, LEXED_END));
+        // The declaration is the name ahead of the `:`. An earlier token, the
+        // `handle` keyword, can spell the same name as a raw identifier.
         if parameter_name_token(kind)
+            && next_token_is(in fragment_toks, tok, k_colon())
             && source_spells_name(in fragment, tok_start, tok_end, in ast, effect.label)
         {
             let num = fresh(inout flow);
@@ -875,6 +878,17 @@ fn rename_label(
             return;
         }
     }
+}
+
+// Whether the first token after `tok` that is not trivia has the kind `want`.
+fn next_token_is(in rows: ChunkSeq[u64], tok: u64, want: u8) -> bool {
+    for next in inc(tok)..(rows.len() / LEXED_WORDS) {
+        let kind = wrapping_u8(w64(in rows, next *% LEXED_WORDS));
+        if !trivia_kind(kind) {
+            return kind == want;
+        }
+    }
+    false
 }
 
 // The expression kind of a handler in the surface tree.
@@ -1375,30 +1389,46 @@ fn walk(
         }
         walk(inout flow, in skeleton, in caps, in ast, expr_node.e, parent, E_DEFERRED, inout env);
     } else if kind == 16 {
-        if expr_node.b != none() {
-            walk(
-                inout flow,
-                in skeleton,
-                in caps,
-                in ast,
-                expr_node.c,
-                parent,
-                E_ALWAYS,
-                inout env,
-            );
+        // A handler with several heads nests them. Every initializer is read
+        // outside the handler, and the labels of all heads cover the body only.
+        let mut heads = ChunkSeq::new[u32]();
+        heads.push(expr);
+        let mut body = expr_node.d;
+        loop {
+            let inner = expr_at(in ast, body);
+            if inner.kind != EX_HANDLE || inner.end != expr_node.end {
+                break;
+            }
+            heads.push(body);
+            body = inner.d;
+        }
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            if head.b == none() {
+                continue;
+            }
+            walk(inout flow, in skeleton, in caps, in ast, head.c, parent, E_ALWAYS, inout env);
             if flow.failed {
                 return;
             }
-            pattern(inout flow, in skeleton, in ast, expr_node.b, inout env);
         }
         let unlabelled = env_len(in env.as_slice());
-        rename_label(inout flow, in skeleton, in ast, expr_node, inout env);
-        walk(inout flow, in skeleton, in caps, in ast, expr_node.d, parent, E_ALWAYS, inout env);
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            rename_label(inout flow, in skeleton, in ast, head, inout env);
+        }
+        walk(inout flow, in skeleton, in caps, in ast, body, parent, E_ALWAYS, inout env);
         if flow.failed {
             return;
         }
         env_truncate(inout env, unlabelled);
-        let base = unlabelled;
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            if head.b != none() {
+                pattern(inout flow, in skeleton, in ast, head.b, inout env);
+            }
+        }
+        let base = env_len(in env.as_slice());
         for i in 0..list_len(in ast, expr_node.e) {
             let clause = clause_of(in ast, list_at(in ast, expr_node.e, i));
             for q in 0..list_len(in ast, clause.pats) {
@@ -1623,6 +1653,39 @@ fn crosses_copy(
     false
 }
 
+// Whether the uses below the node `common` are in alternative clauses of one
+// handler, its `return` clause and the clauses that never resume, so that one
+// run takes at most one of them. A loop around the handler rules this out.
+fn alternative_clauses(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    from: u64,
+    count: u64,
+    common: u64,
+) -> bool {
+    for i in 0..inc(common) {
+        let node = path_at(in rows, in paths, from, i);
+        if node != NONE && repeats(nd(in flow, node, 1)) {
+            return false;
+        }
+    }
+    let mut stops = false;
+    for usage in from..add(from, count) {
+        let next_node = path_at(in rows, in paths, usage, inc(common));
+        if next_node == NONE {
+            return false;
+        }
+        let edge = nd(in flow, next_node, 1);
+        if edge == E_ONCE_CLAUSE {
+            stops = true;
+        } else if edge != E_CONDITIONAL {
+            return false;
+        }
+    }
+    stops
+}
+
 // Whether every run of the node `common` reaches a use.
 fn always_used(
     in flow: Fx,
@@ -1691,10 +1754,12 @@ fn plan(
         }
         common = inc(common);
     }
-    if count > 1 && crosses_copy(in flow, in rows, in paths, from, count, common) {
+    let exclusive = count > 1
+        && alternative_clauses(in flow, in rows, in paths, from, count, common);
+    if !exclusive && count > 1 && crosses_copy(in flow, in rows, in paths, from, count, common) {
         repeatable = true;
     }
-    if !repeatable {
+    if exclusive || !repeatable {
         let mut branches = true;
         for usage in from..add(from, count) {
             let next_node = path_at(in rows, in paths, usage, inc(common));
@@ -1703,7 +1768,7 @@ fn plan(
                 break;
             }
         }
-        if branches {
+        if exclusive || branches {
             let mut start = from;
             loop {
                 if start >= add(from, count) {
