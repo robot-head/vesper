@@ -9303,21 +9303,26 @@ impl L {
     // Write `val` to the place of Seq argument `arg_index` (an element view, or the
     // receiver's root and path).
     fn write_arg(inout self, args_at: u64, arg_index: u64, val: u32) eff [Fail[WErr]] {
+        if !self.try_write_arg(args_at, arg_index, val) {
+            Fail::raise(werr(K_INVALID, 0, 232));
+        }
+    }
+
+    // `write_arg`, answering false for a temporary, which has no place.
+    fn try_write_arg(inout self, args_at: u64, arg_index: u64, val: u32) -> bool eff [Fail[WErr]] {
         let arg_at = self.seq_arg(args_at, arg_index);
         let vid = self.ctx.ir.word(inc(arg_at));
         if let Some(binding) = bound_element(in self.cur_fn.elems, vid) {
             self.write_element(binding, val);
-            return;
+            return true;
         }
         let root = self.ctx.ir.word(add(arg_at, 2));
         if root == 0 {
-            if self.write_indexed_element(vid, val) {
-                return;
-            }
-            Fail::raise(werr(K_INVALID, 0, 232));
+            return self.write_indexed_element(vid, val);
         }
         let segs = self.path_names(self.ctx.ir.word(add(arg_at, 3)));
         self.write_place(n32(root -% 1), in segs, val);
+        true
     }
 
     // Write `val` to the element `a[i]` of a fixed array place that value
@@ -9739,6 +9744,15 @@ impl L {
             let lo = self.seq_val(args_at, 1);
             let hi = self.seq_val(args_at, 2);
             self.check_interval(lo, hi, n);
+            // The array's block is shared with its copies, so an `inout`
+            // slice writes a fresh one, which becomes the array's value.
+            let mut array = recv;
+            if self.ctx.ir.word(self.seq_arg(args_at, 0)) == widen_u64(TyPass::Inout) {
+                let fresh = self.shallow_aggregate_copy(recv, arr_len);
+                if self.try_write_arg(args_at, 0, fresh) {
+                    array = fresh;
+                }
+            }
             let len = self.local();
             self.cur_fn.code.get(hi);
             self.cur_fn.code.get(lo);
@@ -9756,7 +9770,7 @@ impl L {
                 self.cur_fn.code.op(OP_I64_GE_U);
                 self.cur_fn.code.br_if(1);
                 let src_idx = self.add_locals(lo, idx);
-                let elem = self.elem_load(recv, src_idx, ARRAY_WORD_STRIDE);
+                let elem = self.elem_load(array, src_idx, ARRAY_WORD_STRIDE);
                 self.elem_store(buf, idx, ARRAY_BYTE_STRIDE, elem);
                 let next = self.add_locals(idx, one);
                 self.cur_fn.code.get(next);
@@ -9766,13 +9780,15 @@ impl L {
                 self.cur_fn.code.op(OP_END);
                 let val = self.pack(buf, len);
                 self.set_value(dest_val, val);
-                self.cur_fn.packed_slices.push(PackedSlice { vid: dest_val, recv, buf, lo, len });
+                self.cur_fn
+                    .packed_slices
+                    .push(PackedSlice { vid: dest_val, recv: array, buf, lo, len });
             } else {
                 // Every non-`u8` element in Wasm `Op::Tuple` and `Slice[T]`
                 // occupies one `ABI_SLOT_BYTES` (8-byte) `i64` word (scalars
                 // directly, aggregates as heap pointers), matching `stride`.
                 let start = self.local();
-                self.elem_addr(recv, lo, stride);
+                self.elem_addr(array, lo, stride);
                 self.cur_fn.code.addr_value();
                 self.cur_fn.code.set(start);
                 let val = self.pack(start, len);
