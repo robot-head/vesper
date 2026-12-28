@@ -1962,16 +1962,97 @@ pub fn length_zero_replacement(
     Option::Some(sink replacement)
 }
 
+fn blank(in bytes: Slice[u8], at: u64) -> bool {
+    let b = bytes[at..(at +% 1)];
+    b.eq(in " ".as_bytes())
+        || b.eq(in "\n".as_bytes())
+        || b.eq(in "\t".as_bytes())
+        || b.eq(in "\r".as_bytes())
+}
+
+// The span of the expression at `[start, end)` with the parentheses it cuts
+// through. A node's span begins and ends inside the parentheses of its first
+// and last operand, so text copied from the bare span loses the grouping.
+pub fn operand_span(in bytes: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    if start > end || end > bytes.len() {
+        return (start, end);
+    }
+    let mut unopened: u64 = 0;
+    let mut unclosed: u64 = 0;
+    let mut double = false;
+    let mut single = false;
+    let mut i = start;
+    while i < end {
+        let b = bytes[i..(i +% 1)];
+        if double || single {
+            if b.eq(in "\\".as_bytes()) {
+                i = i +% 1;
+            } else if double && b.eq(in "\"".as_bytes()) {
+                double = false;
+            } else if single && b.eq(in "'".as_bytes()) {
+                single = false;
+            }
+        } else if b.eq(in "\"".as_bytes()) {
+            double = true;
+        } else if b.eq(in "'".as_bytes()) {
+            single = true;
+        } else if b.eq(in "(".as_bytes()) {
+            unclosed = unclosed +% 1;
+        } else if b.eq(in ")".as_bytes()) {
+            if unclosed == 0 {
+                unopened = unopened +% 1;
+            } else {
+                unclosed = unclosed -% 1;
+            }
+        }
+        i = i +% 1;
+    }
+    let mut from = start;
+    while unopened > 0 {
+        let mut at = from;
+        while at > 0 && blank(in bytes, at -% 1) {
+            at = at -% 1;
+        }
+        if at == 0 || !bytes[(at -% 1)..at].eq(in "(".as_bytes()) {
+            return (start, end);
+        }
+        from = at -% 1;
+        unopened = unopened -% 1;
+    }
+    let mut to = end;
+    while unclosed > 0 {
+        let mut at = to;
+        while at < bytes.len() && blank(in bytes, at) {
+            at = at +% 1;
+        }
+        if at >= bytes.len() || !bytes[at..(at +% 1)].eq(in ")".as_bytes()) {
+            return (start, end);
+        }
+        to = at +% 1;
+        unclosed = unclosed -% 1;
+    }
+    (from, to)
+}
+
+// Appends the source text of `e` with its own grouping.
+pub fn copy_expr(inout result: ChunkSeq[u8], in bytes: Slice[u8], e: ExprNode) {
+    let (from, to) = operand_span(in bytes, widen_u64(e.start), widen_u64(e.end));
+    if from <= to && to <= bytes.len() {
+        result.extend(in bytes[from..to]);
+    }
+}
+
 fn append_part(
     inout result: ChunkSeq[u8],
     in bytes: Slice[u8],
     item: IdiomFinding,
     e: ExprNode,
 ) -> bool {
-    if widen_u64(e.start) < item.start || e.start >= e.end || widen_u64(e.end) > item.end {
+    let (from, to) = operand_span(in bytes, widen_u64(e.start), widen_u64(e.end));
+    if from < item.start || e.start >= e.end || to > item.end {
         return false;
     }
-    result.extend(in bytes[widen_u64(e.start)..widen_u64(e.end)]);
+    result.extend(in bytes[from..to]);
     true
 }
 
@@ -3755,6 +3836,39 @@ test {
                 in "fn f(a: u64) -> bool { match a == 1 { true => false, false => true } }",
                 in "(!(a == 1))",
             )
+    }
+
+    // A span starts inside the first operand's parentheses and ends inside the
+    // last's; a rewrite keeps both pairs.
+    fn test_l0621_boolean_fixes_keep_grouping() -> bool {
+        boolean_fix_matches(
+            in "fn f(a: bool, b: bool, c: bool) -> bool { if (a || b) && (c || a) { false } else { true } }",
+            in "(!((a || b) && (c || a)))",
+        )
+            && boolean_fix_matches(
+                in "fn f(a: bool, b: bool, c: bool) -> bool { match (a || b) && c { true => false, false => true } }",
+                in "(!((a || b) && c))",
+            )
+            && boolean_fix_matches(
+                in "fn f(a: bool, b: bool, c: bool) -> bool { if a && (b || c) { return false; } else { return true; } }",
+                in "return !(a && (b || c));",
+            )
+            && boolean_fix_matches(
+                in "fn f(a: bool, b: bool, c: bool) -> u64 { if (a && b) || (b && c) { if c != a { return 1; } } 0 }",
+                in "if ((a && b) || (b && c)) && (c != a) { return 1; }",
+            )
+    }
+
+    fn operand_span_is(in source: Str, start: u64, end: u64, in expected: Str) -> bool {
+        let (from, to) = operand_span(in source.as_bytes(), start, end);
+        source.as_bytes()[from..to].eq(in expected.as_bytes())
+    }
+
+    fn test_operand_span_pairs_parentheses() -> bool {
+        operand_span_is(in "f((a) + (b))", 3, 10, in "(a) + (b)")
+            && operand_span_is(in "f( ( (a) * 2 ) )", 6, 12, in "(a) * 2")
+            && operand_span_is(in "g(x == ')' && y)", 2, 15, in "x == ')' && y")
+            && operand_span_is(in "g(x == \"(\" && y)", 2, 15, in "x == \"(\" && y")
     }
 
     fn test_l0621_single_arm_and_guard() -> bool {
