@@ -3,7 +3,9 @@
 Branch protection requires this one status (#6189) instead of a list of
 contexts kept in step with the workflows by hand. Every GitHub Actions run
 that checks the commit (pull request and push runs, including Linux checks,
-and Platforms runs dispatched for it) must pass. A commit from before
+and Platforms runs dispatched for it) must pass, and a pull request of this
+repository that ran Linux checks waits until Platforms has started for it. A
+commit from before
 BuildBuddy was retired (#6781) also carries a buildbuddy.yaml, whose actions
 report commit statuses that must pass too.
 """
@@ -19,9 +21,11 @@ _DESCRIPTION_LIMIT = 140
 # `status` or `workflow_run` event (this gate) only react to other results.
 _CHECKING_EVENTS = ["pull_request", "push"]
 
-# Platforms is dispatched for a pull request head (native-checks.yml); its
-# macOS and Windows jobs check that commit.
+# Linux checks dispatches Platforms for a pull request head of this
+# repository; its macOS and Windows jobs check that commit.
+_LINUX_CHECKS = ".github/workflows/linux-checks.yml"
 _DISPATCHED_CHECKS = [".github/workflows/platforms.yml"]
+_PLATFORMS_WAIT = "Platforms to start"
 
 _RUN_PASSED = ["success", "neutral"]
 
@@ -64,12 +68,17 @@ def _describe(verb, names):
         return text
     return text[:_DESCRIPTION_LIMIT - 3] + "..."
 
-def gate_verdict(expected, statuses, runs):
+def _platforms_missing(checking, repo):
+    """Whether Linux checks ran for a head of `repo` and no Platforms run did."""
+    due = any([run["path"] == _LINUX_CHECKS and run["event"] == "pull_request" and run.get("head_repository") == repo for run in checking])
+    return due and not any([run["path"] in _DISPATCHED_CHECKS for run in checking])
+
+def gate_verdict(expected, statuses, runs, repo = ""):
     """The gate's (state, description) for one commit.
 
     `expected` lists the BuildBuddy contexts, `statuses` maps each reported
     context to its latest state, and `runs` holds the commit's GitHub
-    Actions workflow runs.
+    Actions workflow runs. `repo` is the repository the gate runs for.
     """
     failed = []
     waiting = []
@@ -85,6 +94,8 @@ def gate_verdict(expected, statuses, runs):
             waiting.append(run["name"])
         elif run["conclusion"] not in _RUN_PASSED:
             failed.append(run["name"])
+    if _platforms_missing(checking, repo):
+        waiting.append(_PLATFORMS_WAIT)
     if failed:
         return (STATE_FAILURE, _describe("Failed", failed))
     if waiting:
@@ -126,7 +137,7 @@ def _statuses(ctx, root, repo, sha):
 def _runs(ctx, root, repo, sha):
     rows = _gh(ctx, root, [
         "api", "--paginate", "repos/%s/actions/runs?head_sha=%s&per_page=100" % (repo, sha),
-        "--jq", ".workflow_runs[] | {name, path, event, status, conclusion, run_number} | @json",
+        "--jq", ".workflow_runs[] | {name, path, event, status, conclusion, run_number, head_repository: .head_repository.full_name} | @json",
     ])
     return [json.decode(row) for row in rows.splitlines() if row]
 
@@ -134,7 +145,7 @@ def _gate(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     repo = _required(ctx, "REPO")
     sha = _required(ctx, "SHA")
-    state, description = gate_verdict(_expected(ctx, root, repo, sha), _statuses(ctx, root, repo, sha), _runs(ctx, root, repo, sha))
+    state, description = gate_verdict(_expected(ctx, root, repo, sha), _statuses(ctx, root, repo, sha), _runs(ctx, root, repo, sha), repo)
     ctx.std.io.stdout.write("%s: %s (%s)\n" % (GATE_CONTEXT, state, description))
     argv = [
         "api", "repos/%s/statuses/%s" % (repo, sha),

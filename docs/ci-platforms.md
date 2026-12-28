@@ -47,9 +47,11 @@ fails the run when the environment requires no reviewer.
   run fails it. GitHub fails a run that waits 30 days.
 - Merging without CI takes the administrator bypass of the `main` ruleset
   (`gh pr merge --admin`).
-- A newer push to a pull request cancels its waiting runs. On main, a waiting
-  run holds its workflow's concurrency group, where there is one, so later
-  runs queue behind it; cancel it to test a newer commit.
+- A newer push to a pull request cancels its waiting runs. A newer scheduled
+  Linux checks run on main replaces one still waiting for approval, and an
+  approved run is left to finish. In the other workflows a waiting run on main
+  holds the concurrency group, where there is one, so later runs queue behind
+  it; cancel it to test a newer commit.
 - `CI gate` needs no approval, because it only reports. Release validation,
   which is dispatched by hand, asks for approval where it calls Platforms.
 
@@ -144,8 +146,10 @@ Platforms runs on pushes to main, nightly, on merge queue groups and by
 dispatch. Pull requests do not trigger it directly: once
 `Native and acceptance scripts` passes and no other Linux job has failed,
 `Dispatch native checks` starts Platforms on the branch with `pull_request` set, and the macOS
-and Windows jobs report on the pull request head. Never start Platforms by
-hand (`AGENTS.md`); leave hand dispatches to a maintainer.
+and Windows jobs report on the pull request head. When another Linux job has
+failed, or GitHub refuses the dispatch, `Dispatch native checks` fails too, so
+rerunning the failed jobs starts Platforms. Never start Platforms by hand
+(`AGENTS.md`); leave hand dispatches to a maintainer.
 
 | Job | What it does |
 | --- | --- |
@@ -201,6 +205,8 @@ request, and posts `CI gate` on the commit:
   `pull_request` or `push` event, and for Platforms runs dispatched for it.
   Only the newest run of each workflow counts, so a rerun replaces a cancelled
   run.
+- For a pull request of this repository that ran Linux checks, it stays pending
+  until Platforms has started. A pull request from a fork starts none.
 - It fails as soon as any of them fails, stays pending while any is
   unfinished, waiting for approval or skipped as a whole (Linux checks on a
   draft), and passes when all have passed. Its description names the checks it
@@ -209,4 +215,5 @@ request, and posts `CI gate` on the commit:
 `workflow_run` in `ci-gate.yml` must name every workflow it follows. Add a new
 workflow with a `pull_request` or `push` trigger to that list;
 `aspect ci tests workflows` fails until you do. Release validation requires
-`CI gate` on the candidate SHA.
+`CI gate` on the candidate SHA and a passing scheduled Linux checks run at
+that SHA.
