@@ -12064,8 +12064,7 @@ tiled(16) copy struct StaticMeshInstance {
 
 // 100% safe AVX2/AVX-512 kinematic integration over AoSoA tiles (zero unsafe!):
 fn integrate_kinematics[P: IsaProfile](
-    inout instances.{pos_x, pos_y, pos_z}: TiledSeq[StaticMeshInstance],
-    in instances.{vel_x, vel_y, vel_z}: TiledSeq[StaticMeshInstance],
+    instances.{inout pos_x, inout pos_y, inout pos_z, vel_x, vel_y, vel_z}: TiledSeq[StaticMeshInstance],
     dt: f32,
 ) eff [Isa[P]] {
     let v_dt = VVec::splat[P, f32](dt);
@@ -12103,8 +12102,7 @@ fn step_and_render_frame[P: IsaProfile](
         Pulse::scope(|inout s| eff [Scope, Isa[P]] {
             let sim_join = s.spawn(|| eff [Isa[P]] {
                 integrate_kinematics[P](
-                    inout world.instances.{pos_x, pos_y, pos_z},
-                    in world.instances.{vel_x, vel_y, vel_z},
+                    world.instances.{inout pos_x, inout pos_y, inout pos_z, vel_x, vel_y, vel_z},
                     dt,
                 )
             });
@@ -12239,8 +12237,7 @@ fn step_and_render_portable[B: GpuBackend, P: IsaProfile](
         Pulse::scope(|inout s| eff [Scope, Isa[P]] {
             let sim_join = s.spawn(|| eff [Isa[P]] {
                 integrate_kinematics[P](
-                    inout world.instances.{pos_x, pos_y, pos_z},
-                    in world.instances.{vel_x, vel_y, vel_z},
+                    world.instances.{inout pos_x, inout pos_y, inout pos_z, vel_x, vel_y, vel_z},
                     dt,
                 )
             });
@@ -12351,8 +12348,7 @@ Each fixed-timestep simulation tick (`dt = 1/120 s` split into 4 TGS/XPBD subste
 
 ```
 fn solve_xpbd_color_batch_simd[P: IsaProfile](
-    inout bodies.{pos_x, pos_y, pos_z}: TiledSeq[RigidBodyTile],
-    in bodies.{inv_mass, compliance_alpha}: TiledSeq[RigidBodyTile],
+    bodies.{inout pos_x, inout pos_y, inout pos_z, inv_mass, compliance_alpha}: TiledSeq[RigidBodyTile],
     inout batch: ColoredConstraintBatch,
     inv_dt_sq: f32,
 ) -> Unit eff [DetFloat, Isa[P]] {
@@ -12382,8 +12378,7 @@ fn step_physics_world_deterministic[P: IsaProfile](
             for layer in colored_layers {
                 for mut simd_batch in layer.simd_batches_mut() {
                     solve_xpbd_color_batch_simd[P](
-                        inout bodies.{pos_x, pos_y, pos_z},
-                        in bodies.{inv_mass, compliance_alpha},
+                        bodies.{inout pos_x, inout pos_y, inout pos_z, inv_mass, compliance_alpha},
                         inout simd_batch,
                         inv_sub_dt_sq,
                     );
