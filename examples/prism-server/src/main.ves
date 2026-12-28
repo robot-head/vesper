@@ -4,6 +4,8 @@
 //     ./prism-server
 //     curl -i http://127.0.0.1:8080/greet/Ada
 //
+// A WebSocket client of ws://127.0.0.1:8080/ws gets each message back.
+//
 // The exit status is 1 if the port is taken.
 
 use @vesper/prism-http1::defaults::default_router_limits;
@@ -18,7 +20,8 @@ use @vesper/prism-http1::routing::{
 };
 use @vesper/prism-router::RouteFault;
 use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
-use @vesper/prism::server::{serve, server_config, server_listen};
+use @vesper/prism::server::{serve_websocket, server_config, server_listen};
+use @vesper/prism::websocket::{WsEvent, WsReply, WsSession};
 use @vesper/tcp::loopback;
 
 const PORT: u16 = 8080;
@@ -26,16 +29,20 @@ const PORT: u16 = 8080;
 // The route ids, in the order `routes` registers them.
 const GREET: u64 = 0;
 const ECHO: u64 = 1;
+const CHAT: u64 = 2;
 
 struct App {
     router: Router,
     requests: u64,
+    // Calls the WebSocket sessions were owed.
+    messages: u64,
 }
 
 fn routes() -> Router eff [Fail[RouteFault]] {
     let mut router = router_new(default_router_limits());
     let _ = router_insert(inout router, in "GET".as_bytes(), in "/greet/:name".as_bytes());
     let _ = router_insert(inout router, in "POST".as_bytes(), in "/echo".as_bytes());
+    let _ = router_insert(inout router, in "GET".as_bytes(), in "/ws".as_bytes());
     router
 }
 
@@ -63,6 +70,8 @@ fn answer(
             }
             body.extend(in "\n".as_bytes());
             res.send(200, in "text/plain; charset=utf-8", in body.as_slice())
+        } else if found.route == CHAT {
+            res.upgrade_websocket(in request)
         } else {
             res.send(200, in "application/octet-stream", in request.request.body.as_slice())
         },
@@ -73,6 +82,18 @@ fn answer(
         },
         Routed::RoutedNowhere => res.problem(404, "no such route"),
     }
+}
+
+fn message(inout app: App, in event: WsEvent, sink session: WsSession) -> WsReply {
+    app.messages = app.messages +% 1;
+    let mut ws = session;
+    match event {
+        WsEvent::WsText(body) => ws.send_text(in body.as_slice()),
+        WsEvent::WsBinary(body) => ws.send_binary(in body.as_slice()),
+        WsEvent::WsOpened => {},
+        WsEvent::WsClosed(_) => {},
+    }
+    ws.keep()
 }
 
 pub fn main() -> i32 eff [Ffi[TcpNet]] {
@@ -88,8 +109,8 @@ pub fn main() -> i32 eff [Ffi[TcpNet]] {
     match server_listen(in loopback(PORT), server_config()) {
         Result::Ok(listening) => {
             let mut server = listening;
-            let mut app = App { router, requests: 0 };
-            match serve(inout server, inout app, answer) {
+            let mut app = App { router, requests: 0, messages: 0 };
+            match serve_websocket(inout server, inout app, answer, message) {
                 Result::Ok(_) => 0,
                 Result::Err(_) => 1,
             }

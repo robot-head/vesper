@@ -1,0 +1,609 @@
+// The server's side of RFC 6455. A `WsReader` takes the bytes of one
+// connection and answers its messages in order, with fragments joined. The
+// frames a client sends are masked and the ones written here are not. There is
+// no I/O and no extension: a frame with a reserved bit set is a violation.
+
+use self::sha1::sha1;
+
+// Appended to the client's key before hashing (section 4.2.2).
+const KEY_SUFFIX: Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const BASE64: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_PAD: u8 = 61;
+const SEXTET_BITS: u64 = 6;
+const SEXTET_MASK: u64 = 63;
+const BYTE_BITS: u64 = 8;
+const BYTE_SHIFT: u32 = 8;
+const GROUP_BYTES: u64 = 3;
+const GROUP_DIGITS: u64 = 4;
+// A key is 16 bytes in base64: 22 digits and two pads.
+const KEY_DIGITS: u64 = 22;
+const KEY_CHARS: u64 = 24;
+
+const FIN_BIT: u8 = 128;
+const RESERVED_BITS: u8 = 112;
+const OPCODE_BITS: u8 = 15;
+const MASK_BIT: u8 = 128;
+const LENGTH_BITS: u8 = 127;
+const LENGTH_IN_TWO: u8 = 126;
+const LENGTH_IN_EIGHT: u8 = 127;
+const BASE_HEADER: u64 = 2;
+const TWO_BYTE_LENGTH: u64 = 2;
+const EIGHT_BYTE_LENGTH: u64 = 8;
+const TWO_BYTE_LIMIT: u64 = 65535;
+const MASK_BYTES: u64 = 4;
+const MAX_CONTROL_PAYLOAD: u64 = 125;
+const OP_CONTINUATION: u8 = 0;
+const OP_TEXT: u8 = 1;
+const OP_BINARY: u8 = 2;
+const OP_CLOSE: u8 = 8;
+const OP_PING: u8 = 9;
+const OP_PONG: u8 = 10;
+// Consumed input is dropped once it passes this.
+const COMPACT_AT: u64 = 65536;
+
+const CODE_BYTES: u64 = 2;
+pub const CLOSE_NORMAL: u16 = 1000;
+pub const CLOSE_GOING_AWAY: u16 = 1001;
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002;
+// What a Close frame without a code stands for. Never sent.
+pub const CLOSE_NO_CODE: u16 = 1005;
+// What a connection that ends without a Close frame stands for. Never sent.
+pub const CLOSE_ABNORMAL: u16 = 1006;
+pub const CLOSE_INVALID_DATA: u16 = 1007;
+pub const CLOSE_TOO_BIG: u16 = 1009;
+pub const CLOSE_INTERNAL_ERROR: u16 = 1011;
+// The codes a peer may name: the registered ones, less the three that are
+// never sent, and the ranges for libraries and applications.
+const FIRST_REGISTERED: u16 = 1000;
+const LAST_BEFORE_RESERVED: u16 = 1003;
+const FIRST_AFTER_RESERVED: u16 = 1007;
+const LAST_REGISTERED: u16 = 1014;
+const FIRST_APPLICATION: u16 = 3000;
+const LAST_APPLICATION: u16 = 4999;
+
+pub enum WsIncoming {
+    // No whole message has arrived.
+    ReadIncomplete,
+    ReadText(ChunkSeq[u8]),
+    ReadBinary(ChunkSeq[u8]),
+    // Answer with a pong carrying the same bytes.
+    ReadPing(ChunkSeq[u8]),
+    ReadPong,
+    // The peer's Close frame, with `CLOSE_NO_CODE` if it names none.
+    ReadClose(u16),
+    // The peer broke the protocol: close with this code.
+    ReadViolation(u16),
+}
+
+pub copy enum WsFrameKind {
+    FrameText,
+    FrameBinary,
+    FrameClose,
+    FramePing,
+    FramePong,
+}
+
+pub struct WsReader {
+    input: ChunkSeq[u8],
+    // How much of `input` is consumed.
+    at: u64,
+    // The fragments of the message being joined, and its opcode, or 0.
+    message: ChunkSeq[u8],
+    kind: u8,
+    max_message: u64,
+}
+
+copy struct Header {
+    opcode: u8,
+    fin: bool,
+    // The header's length, masking key included.
+    size: u64,
+    payload: u64,
+}
+
+fn base64(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let digits = BASE64.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < data.len() {
+        let mut group: u64 = 0;
+        for i in 0..GROUP_BYTES {
+            group = wrapping_shl_u64(group, BYTE_SHIFT)
+                | widen_u64(data.try_get(at +% i).unwrap_or(0));
+        }
+        // A short group spells one more digit than it has bytes, then pads.
+        let left = data.len() -% at;
+        let spelled = if left < GROUP_BYTES {
+            left +% 1
+        } else {
+            GROUP_DIGITS
+        };
+        for i in 0..GROUP_DIGITS {
+            if i < spelled {
+                let shift = wrapping_u32(SEXTET_BITS *% (GROUP_DIGITS -% 1 -% i));
+                let sextet = wrapping_shr_u64(group, shift) & SEXTET_MASK;
+                r#out.push(digits.try_get(sextet).unwrap_or(BASE64_PAD));
+            } else {
+                r#out.push(BASE64_PAD);
+            }
+        }
+        at = at +% GROUP_BYTES;
+    }
+    r#out
+}
+
+fn is_base64_digit(byte: u8) -> bool {
+    let digits = BASE64.as_bytes();
+    for i in 0..digits.len() {
+        if digits.try_get(i) == Option::Some(byte) {
+            return true;
+        }
+    }
+    false
+}
+
+// The `Sec-WebSocket-Accept` value for a `Sec-WebSocket-Key`, or nothing when
+// the key is not 16 bytes in base64.
+pub fn ws_accept_value(in key: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if key.len() != KEY_CHARS {
+        return Option::None;
+    }
+    for i in 0..KEY_CHARS {
+        let byte = key.try_get(i).unwrap_or(0);
+        let fits = if i < KEY_DIGITS {
+            is_base64_digit(byte)
+        } else {
+            byte == BASE64_PAD
+        };
+        if !fits {
+            return Option::None;
+        }
+    }
+    let mut input = ChunkSeq::new[u8]();
+    input.extend(in key);
+    input.extend(in KEY_SUFFIX.as_bytes());
+    let digest = sha1(in input.as_slice());
+    Option::Some(base64(in digest.as_slice()))
+}
+
+// A reader that refuses a message longer than `max_message` bytes.
+pub fn ws_reader(max_message: u64) -> WsReader {
+    WsReader {
+        input: ChunkSeq::new[u8](),
+        at: 0,
+        message: ChunkSeq::new[u8](),
+        kind: OP_CONTINUATION,
+        max_message,
+    }
+}
+
+pub fn ws_feed(inout reader.{input}: WsReader, in bytes: Slice[u8]) {
+    reader.input.extend(in bytes);
+}
+
+// The bytes fed and not yet consumed.
+pub fn ws_buffered(in reader: WsReader) -> u64 {
+    reader.input.len() -% reader.at
+}
+
+fn byte_at(in reader: WsReader, offset: u64) -> u8 {
+    reader.input.try_get(reader.at +% offset).unwrap_or(0)
+}
+
+fn big_endian(in reader: WsReader, offset: u64, bytes: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..bytes {
+        value = wrapping_shl_u64(value, BYTE_SHIFT) | widen_u64(byte_at(in reader, offset +% i));
+    }
+    value
+}
+
+enum Parsed {
+    ParsedShort,
+    ParsedBad(u16),
+    ParsedHeader(Header),
+}
+
+fn header(in reader: WsReader) -> Parsed {
+    let available = ws_buffered(in reader);
+    if available < BASE_HEADER {
+        return Parsed::ParsedShort;
+    }
+    let first = byte_at(in reader, 0);
+    let second = byte_at(in reader, 1);
+    if (first & RESERVED_BITS) != 0 || (second & MASK_BIT) == 0 {
+        return Parsed::ParsedBad(CLOSE_PROTOCOL_ERROR);
+    }
+    let opcode = first & OPCODE_BITS;
+    let fin = (first & FIN_BIT) != 0;
+    let short = second & LENGTH_BITS;
+    let mut length_bytes: u64 = 0;
+    if short == LENGTH_IN_TWO {
+        length_bytes = TWO_BYTE_LENGTH;
+    } else if short == LENGTH_IN_EIGHT {
+        length_bytes = EIGHT_BYTE_LENGTH;
+    }
+    let size = BASE_HEADER +% length_bytes +% MASK_BYTES;
+    if available < size {
+        return Parsed::ParsedShort;
+    }
+    let payload = if length_bytes == 0 {
+        widen_u64(short)
+    } else {
+        big_endian(in reader, BASE_HEADER, length_bytes)
+    };
+    // RFC 6455 section 5.2: a length takes the shortest form that holds it.
+    if (short == LENGTH_IN_TWO && payload < widen_u64(LENGTH_IN_TWO))
+        || (short == LENGTH_IN_EIGHT && payload <= TWO_BYTE_LIMIT)
+    {
+        return Parsed::ParsedBad(CLOSE_PROTOCOL_ERROR);
+    }
+    if opcode >= OP_CLOSE {
+        if !fin || payload > MAX_CONTROL_PAYLOAD {
+            return Parsed::ParsedBad(CLOSE_PROTOCOL_ERROR);
+        }
+    } else if payload > reader.max_message -% reader.message.len() {
+        return Parsed::ParsedBad(CLOSE_TOO_BIG);
+    }
+    Parsed::ParsedHeader(Header { opcode, fin, size, payload })
+}
+
+// Unmask the frame's payload and consume the frame.
+fn take_payload(inout reader: WsReader, frame: Header) -> ChunkSeq[u8] {
+    let key = frame.size -% MASK_BYTES;
+    let mut payload = ChunkSeq::with_capacity[u8](frame.payload);
+    for i in 0..frame.payload {
+        let mask = byte_at(in reader, key +% i % MASK_BYTES);
+        payload.push(byte_at(in reader, frame.size +% i) ^ mask);
+    }
+    reader.at = reader.at +% frame.size +% frame.payload;
+    if reader.at == reader.input.len() {
+        reader.input.clear();
+        reader.at = 0;
+    } else if reader.at >= COMPACT_AT {
+        let mut rest = ChunkSeq::new[u8]();
+        let from = reader.at;
+        let to = reader.input.len();
+        rest.extend(in reader.input[from..to]);
+        reader.input = rest;
+        reader.at = 0;
+    }
+    payload
+}
+
+fn is_text(in bytes: Slice[u8]) -> bool {
+    match String::from_utf8(in bytes) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn finished(opcode: u8, sink payload: ChunkSeq[u8]) -> WsIncoming {
+    if opcode == OP_BINARY {
+        WsIncoming::ReadBinary(payload)
+    } else if is_text(in payload.as_slice()) {
+        WsIncoming::ReadText(payload)
+    } else {
+        WsIncoming::ReadViolation(CLOSE_INVALID_DATA)
+    }
+}
+
+fn may_be_sent(code: u16) -> bool {
+    (code >= FIRST_REGISTERED && code <= LAST_BEFORE_RESERVED)
+        || (code >= FIRST_AFTER_RESERVED && code <= LAST_REGISTERED)
+        || (code >= FIRST_APPLICATION && code <= LAST_APPLICATION)
+}
+
+fn closed(in payload: Slice[u8]) -> WsIncoming {
+    if payload.is_empty() {
+        return WsIncoming::ReadClose(CLOSE_NO_CODE);
+    }
+    if payload.len() < CODE_BYTES {
+        return WsIncoming::ReadViolation(CLOSE_PROTOCOL_ERROR);
+    }
+    let high = widen_u64(payload.try_get(0).unwrap_or(0));
+    let low = widen_u64(payload.try_get(1).unwrap_or(0));
+    let code = wrapping_u16(wrapping_shl_u64(high, BYTE_SHIFT) | low);
+    if !may_be_sent(code) {
+        return WsIncoming::ReadViolation(CLOSE_PROTOCOL_ERROR);
+    }
+    let from = CODE_BYTES;
+    let end = payload.len();
+    if !is_text(in payload[from..end]) {
+        return WsIncoming::ReadViolation(CLOSE_INVALID_DATA);
+    }
+    WsIncoming::ReadClose(code)
+}
+
+// The next message or control frame. After a `ReadViolation` or a `ReadClose` the
+// connection is over and the reader is not asked again.
+pub fn ws_next(inout reader: WsReader) -> WsIncoming {
+    loop {
+        let frame = match header(in reader) {
+            Parsed::ParsedShort => return WsIncoming::ReadIncomplete,
+            Parsed::ParsedBad(code) => return WsIncoming::ReadViolation(code),
+            Parsed::ParsedHeader(found) => found,
+        };
+        if ws_buffered(in reader) < frame.size +% frame.payload {
+            return WsIncoming::ReadIncomplete;
+        }
+        let payload = take_payload(inout reader, frame);
+        if frame.opcode == OP_PING {
+            return WsIncoming::ReadPing(payload);
+        }
+        if frame.opcode == OP_PONG {
+            return WsIncoming::ReadPong;
+        }
+        if frame.opcode == OP_CLOSE {
+            return closed(in payload.as_slice());
+        }
+        if frame.opcode == OP_TEXT || frame.opcode == OP_BINARY {
+            if reader.kind != OP_CONTINUATION {
+                return WsIncoming::ReadViolation(CLOSE_PROTOCOL_ERROR);
+            }
+            if frame.fin {
+                return finished(frame.opcode, sink payload);
+            }
+            reader.kind = frame.opcode;
+            reader.message.extend(in payload.as_slice());
+        } else if frame.opcode == OP_CONTINUATION && reader.kind != OP_CONTINUATION {
+            reader.message.extend(in payload.as_slice());
+            if frame.fin {
+                let opcode = reader.kind;
+                let mut whole = ChunkSeq::new[u8]();
+                whole.extend(in reader.message.as_slice());
+                reader.message.clear();
+                reader.kind = OP_CONTINUATION;
+                return finished(opcode, sink whole);
+            }
+        } else {
+            return WsIncoming::ReadViolation(CLOSE_PROTOCOL_ERROR);
+        }
+    }
+}
+
+fn opcode_of(kind: WsFrameKind) -> u8 {
+    match kind {
+        WsFrameKind::FrameText => OP_TEXT,
+        WsFrameKind::FrameBinary => OP_BINARY,
+        WsFrameKind::FrameClose => OP_CLOSE,
+        WsFrameKind::FramePing => OP_PING,
+        WsFrameKind::FramePong => OP_PONG,
+    }
+}
+
+// Append one unfragmented, unmasked frame.
+pub fn ws_write(inout r#out: ChunkSeq[u8], kind: WsFrameKind, in payload: Slice[u8]) {
+    r#out.push(FIN_BIT | opcode_of(kind));
+    let length = payload.len();
+    let mut length_bytes: u64 = 0;
+    if length <= MAX_CONTROL_PAYLOAD {
+        r#out.push(wrapping_u8(length));
+    } else if length <= TWO_BYTE_LIMIT {
+        r#out.push(LENGTH_IN_TWO);
+        length_bytes = TWO_BYTE_LENGTH;
+    } else {
+        r#out.push(LENGTH_IN_EIGHT);
+        length_bytes = EIGHT_BYTE_LENGTH;
+    }
+    for i in 0..length_bytes {
+        let shift = wrapping_u32((length_bytes -% 1 -% i) *% BYTE_BITS);
+        r#out.push(wrapping_u8(wrapping_shr_u64(length, shift)));
+    }
+    r#out.extend(in payload);
+}
+
+// Append a Close frame with `code`, or an empty one for `CLOSE_NO_CODE`.
+pub fn ws_write_close(inout r#out: ChunkSeq[u8], code: u16) {
+    let mut payload = ChunkSeq::new[u8]();
+    if code != CLOSE_NO_CODE {
+        let wide = widen_u64(code);
+        payload.push(wrapping_u8(wrapping_shr_u64(wide, BYTE_SHIFT)));
+        payload.push(wrapping_u8(wide));
+    }
+    ws_write(inout r#out, WsFrameKind::FrameClose, in payload.as_slice());
+}
+
+test {
+    fn nibble(digit: u8) -> u8 {
+        let digits = "0123456789abcdef".as_bytes();
+        for i in 0..digits.len() {
+            if digits.try_get(i) == Option::Some(digit) {
+                return wrapping_u8(i);
+            }
+        }
+        0
+    }
+
+    // A wire string holds only ASCII, so bytes are spelled in hex.
+    fn hex(in text: Str) -> ChunkSeq[u8] {
+        let digits = text.as_bytes();
+        let mut r#out = ChunkSeq::new[u8]();
+        let mut at: u64 = 0;
+        while at < digits.len() {
+            let high = nibble(digits.try_get(at).unwrap_or(0));
+            let low = nibble(digits.try_get(at +% 1).unwrap_or(0));
+            r#out.push(wrapping_u8(widen_u64(high) *% 16 +% widen_u64(low)));
+            at = at +% 2;
+        }
+        r#out
+    }
+
+    // A client's frame: `first` is the FIN bit and opcode, and the payload is
+    // masked with a fixed key.
+    fn masked(inout r#out: ChunkSeq[u8], first: u8, in payload: Slice[u8]) {
+        let mask = hex(in "37fa213d");
+        r#out.push(first);
+        let length = payload.len();
+        if length <= MAX_CONTROL_PAYLOAD {
+            r#out.push(MASK_BIT | wrapping_u8(length));
+        } else {
+            r#out.push(MASK_BIT | LENGTH_IN_TWO);
+            r#out.push(wrapping_u8(wrapping_shr_u64(length, 8)));
+            r#out.push(wrapping_u8(length));
+        }
+        r#out.extend(in mask.as_slice());
+        for i in 0..length {
+            let key = mask.try_get(i % MASK_BYTES).unwrap_or(0);
+            r#out.push(payload.try_get(i).unwrap_or(0) ^ key);
+        }
+    }
+
+    fn read_all(inout reader: WsReader, in wire: Slice[u8]) -> WsIncoming {
+        ws_feed(inout reader, in wire);
+        ws_next(inout reader)
+    }
+
+    fn violates(in wire: Slice[u8], code: u16) -> bool {
+        let mut reader = ws_reader(64);
+        match read_all(inout reader, in wire) {
+            WsIncoming::ReadViolation(found) => found == code,
+            _ => false,
+        }
+    }
+
+    fn frame_violates(first: u8, in payload: Slice[u8], code: u16) -> bool {
+        let mut wire = ChunkSeq::new[u8]();
+        masked(inout wire, first, in payload);
+        violates(in wire.as_slice(), code)
+    }
+
+    fn is_message(in incoming: WsIncoming, binary: bool, in expected: Str) -> bool {
+        match incoming {
+            WsIncoming::ReadText(body) => !binary && body.as_slice().eq(in expected.as_bytes()),
+            WsIncoming::ReadBinary(body) => binary && body.as_slice().eq(in expected.as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn test_accept_value_of_rfc_example() -> bool {
+        match ws_accept_value(in "dGhlIHNhbXBsZSBub25jZQ==".as_bytes()) {
+            Option::Some(value) =>
+                value.as_slice().eq(in "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn refused(in key: Str) -> bool {
+        match ws_accept_value(in key.as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_accept_value_refuses_bad_keys() -> bool {
+        refused(in "")
+            && refused(in "dGhlIHNhbXBsZSBub25jZQ=")
+            && refused(in "dGhlIHNhbXBsZSBub25jZQAA")
+            && refused(in "dGhlIHNhbXBsZSBub25j!Q==")
+    }
+
+    fn is_incomplete(inout reader: WsReader) -> bool {
+        match ws_next(inout reader) {
+            WsIncoming::ReadIncomplete => true,
+            _ => false,
+        }
+    }
+
+    fn test_masked_text_and_split_delivery() -> bool {
+        // RFC 6455 section 5.7: a masked "Hello", one byte at a time.
+        let spelled = hex(in "818537fa213d7f9f4d5158");
+        let wire = spelled.as_slice();
+        let mut reader = ws_reader(64);
+        let last = wire.len() -% 1;
+        for i in 0..last {
+            let next = i +% 1;
+            ws_feed(inout reader, in wire[i..next]);
+            if !is_incomplete(inout reader) {
+                return false;
+            }
+        }
+        let end = wire.len();
+        ws_feed(inout reader, in wire[last..end]);
+        let incoming = ws_next(inout reader);
+        is_message(in incoming, false, in "Hello") && ws_buffered(in reader) == 0
+    }
+
+    fn test_fragments_join_around_a_ping() -> bool {
+        let mut wire = ChunkSeq::new[u8]();
+        masked(inout wire, OP_BINARY, in "ab".as_bytes());
+        masked(inout wire, FIN_BIT | OP_PING, in "p".as_bytes());
+        masked(inout wire, OP_CONTINUATION, in "cd".as_bytes());
+        masked(inout wire, FIN_BIT | OP_CONTINUATION, in "e".as_bytes());
+        let mut reader = ws_reader(64);
+        ws_feed(inout reader, in wire.as_slice());
+        let pinged = match ws_next(inout reader) {
+            WsIncoming::ReadPing(body) => body.as_slice().eq(in "p".as_bytes()),
+            _ => false,
+        };
+        let joined = ws_next(inout reader);
+        pinged && is_message(in joined, true, in "abcde")
+    }
+
+    fn test_protocol_violations() -> bool {
+        let unmasked = hex(in "8100");
+        let overlong = hex(in "c328");
+        let half_code = hex(in "03");
+        let reserved_code = hex(in "03ed");
+        // One byte, its length spelled in two bytes and in eight.
+        let long_in_two = hex(in "81fe00010000000061");
+        let long_in_eight = hex(in "81ff00000000000000010000000061");
+        violates(in unmasked.as_slice(), CLOSE_PROTOCOL_ERROR)
+            && violates(in long_in_two.as_slice(), CLOSE_PROTOCOL_ERROR)
+            && violates(in long_in_eight.as_slice(), CLOSE_PROTOCOL_ERROR)
+            && frame_violates(FIN_BIT | 0x41, in "".as_bytes(), CLOSE_PROTOCOL_ERROR)
+            && frame_violates(FIN_BIT | 3, in "".as_bytes(), CLOSE_PROTOCOL_ERROR)
+            && frame_violates(FIN_BIT | OP_CONTINUATION, in "x".as_bytes(), CLOSE_PROTOCOL_ERROR)
+            && frame_violates(OP_PING, in "".as_bytes(), CLOSE_PROTOCOL_ERROR)
+            && frame_violates(FIN_BIT | OP_TEXT, in overlong.as_slice(), CLOSE_INVALID_DATA)
+            && frame_violates(FIN_BIT | OP_CLOSE, in half_code.as_slice(), CLOSE_PROTOCOL_ERROR)
+            && frame_violates(FIN_BIT | OP_CLOSE, in reserved_code.as_slice(), CLOSE_PROTOCOL_ERROR)
+    }
+
+    fn closes_with(in payload: Slice[u8], code: u16) -> bool {
+        let mut wire = ChunkSeq::new[u8]();
+        masked(inout wire, FIN_BIT | OP_CLOSE, in payload);
+        let mut reader = ws_reader(64);
+        match read_all(inout reader, in wire.as_slice()) {
+            WsIncoming::ReadClose(found) => found == code,
+            _ => false,
+        }
+    }
+
+    fn test_close_codes() -> bool {
+        let normal = hex(in "03e8627965");
+        let application = hex(in "0bb8");
+        closes_with(in normal.as_slice(), CLOSE_NORMAL)
+            && closes_with(in "".as_bytes(), CLOSE_NO_CODE)
+            && closes_with(in application.as_slice(), FIRST_APPLICATION)
+    }
+
+    fn test_message_limit_counts_fragments() -> bool {
+        let mut wire = ChunkSeq::new[u8]();
+        masked(inout wire, OP_BINARY, in "abcde".as_bytes());
+        masked(inout wire, FIN_BIT | OP_CONTINUATION, in "fghi".as_bytes());
+        let mut reader = ws_reader(8);
+        match read_all(inout reader, in wire.as_slice()) {
+            WsIncoming::ReadViolation(code) => code == CLOSE_TOO_BIG,
+            _ => false,
+        }
+    }
+
+    fn written_header(length: u64, in expected: Slice[u8]) -> bool {
+        let mut payload = ChunkSeq::new[u8]();
+        payload.resize(length, 0);
+        let mut r#out = ChunkSeq::new[u8]();
+        ws_write(inout r#out, WsFrameKind::FrameBinary, in payload.as_slice());
+        let size = expected.len();
+        r#out.len() == size +% length && r#out[0..size].eq(in expected)
+    }
+
+    fn test_written_lengths() -> bool {
+        let short = hex(in "827d");
+        let two = hex(in "827e007e");
+        let eight = hex(in "827f0000000000010000");
+        written_header(125, in short.as_slice())
+            && written_header(126, in two.as_slice())
+            && written_header(65536, in eight.as_slice())
+    }
+}
