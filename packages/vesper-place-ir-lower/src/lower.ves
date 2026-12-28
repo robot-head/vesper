@@ -588,6 +588,8 @@ pub struct L {
     // symbol -> 1 for a local a `for` over its view must read each iteration
     // (a `let mut` local, a parameter not passed `in`)
     unbound: ChunkSeq[u32],
+    // symbol -> 1 for a slot that views storage the function only borrows
+    lent_slots: ChunkSeq[u32],
     // `capabilities`: label -> effect + 1
     cap_effects: ChunkSeq[u32],
     cap_labels: ChunkSeq[u32],
@@ -709,6 +711,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         alias_trail: ChunkSeq::new[u64](),
         local_ty: ChunkSeq::new[u32](),
         unbound: ChunkSeq::new[u32](),
+        lent_slots: ChunkSeq::new[u32](),
         locals: ChunkSeq::new[u32](),
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
@@ -774,6 +777,29 @@ fn mark_unbound(inout l.{unbound}: L, sym: u32) {
 
 fn is_unbound(in l: L, sym: u32) -> bool {
     u32_at(in l.unbound, w(sym)) != 0
+}
+
+// Records the slots bound since alias trail position `mark` as views of storage
+// the function only borrows.
+fn mark_lent(inout l: L, mark: u64) {
+    for i in mark..l.alias_trail.len() {
+        let sym = n32(wrapping_shr_u64(u64_at(in l.alias_trail, i), 32));
+        let slot = alias_of(in l, sym);
+        set_by_symbol(inout l.lent_slots, slot, 1);
+    }
+}
+
+// Whether `root` names storage the function only borrows: a parameter not
+// passed `sink`, or a view bound from borrowed storage.
+fn borrowed_root(in l: L, root: u32) -> bool {
+    if root == NONE32 {
+        return false;
+    }
+    let param = permission(in l, root);
+    if param != NONE64 {
+        return l.ast.param(param).pass != TyPass::Sink;
+    }
+    u32_at(in l.lent_slots, w(root)) != 0
 }
 
 fn cap_of(in l: L, label: u32) -> u32 {
@@ -3285,8 +3311,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let source = l.ast.ex(ex.a);
     let mut path = take_vector[u32](inout l.ctx.types.work.ids);
     let root = place(inout l, ex.a, inout path, false);
-    let param = permission(in l, root);
-    let lent = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
+    let lent = borrowed_root(in l, root);
     let view = guarded_element_view(inout l, source);
     let shared = shared_scrutinee(inout l, ex.a);
     let value = if shared {
@@ -3380,6 +3405,9 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
                 jump(inout l, l.cur_block, guard, NONE32);
             }
             l.cur_block = guard;
+            if borrowed {
+                mark_lent(inout l, mark);
+            }
             let condition = expr(inout l, arm.a);
             let accepted = new_block(inout l);
             branch(inout l, l.cur_block, condition, accepted, next_group);
@@ -3418,6 +3446,9 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
             jump(inout l, l.cur_block, body_block, NONE32);
         }
         l.cur_block = body_block;
+        if borrowed {
+            mark_lent(inout l, mark);
+        }
         let output = expr(inout l, body);
         close_scope(inout l, scope);
         jump(inout l, l.cur_block, join, output);
@@ -3574,6 +3605,10 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     // `match inout e`: the scrutinee is read `inout`, so its arms' bindings
     // write through it (§4.3). A `Shared` handle is only ever lent `in`, so
     // a write through what its arms bind is refused.
+    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
+    let root = place(inout l, ex.a, inout path, false);
+    let lent = borrowed_root(in l, root);
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
     let value = if shared_scrutinee(inout l, ex.a) {
         argument(inout l, ex.a, TyPass::In, 0, 0).value
     } else if ex.c == MATCH_WRITABLE {
@@ -3615,6 +3650,9 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         put(inout l, w(value), Tag::Value);
         let arm = add(ex.b, i *% MATCH_ROW_WORDS);
         pattern(inout l, l.ast.x(arm), value_ty, true);
+        if lent {
+            mark_lent(inout l, mark);
+        }
         let bind = emit(inout l, Op::Bind, bind_start, first_body.s0, first_body.s1);
         let arm_value = expr(inout l, l.ast.x(add(arm, MATCH_BODY_WORD)));
         close_scope(inout l, scope);
@@ -5608,7 +5646,9 @@ fn checked_for_element(
         let bind_at = l.operands.len();
         put(inout l, w(item), Tag::Value);
         try_constructor(inout l, ex, some, field);
+        let bound = l.alias_trail.len();
         pattern(inout l, ex.a, elem_ty, true);
+        mark_lent(inout l, bound);
         let _bound = emit_at(inout l, Op::Bind, bind_at, pos, pos, unit_ty);
     } else {
         let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty, payload_name);
@@ -9777,6 +9817,7 @@ fn reset(
         continue_blocks,
         cur_block,
         insts,
+        lent_slots,
         local_ty,
         locals,
         loops,
@@ -9801,6 +9842,7 @@ fn reset(
     for i in 0..l.locals.len() {
         set_by_symbol(inout l.local_ty, u32_at(in l.locals, i), 0);
         set_by_symbol(inout l.unbound, u32_at(in l.locals, i), 0);
+        set_by_symbol(inout l.lent_slots, u32_at(in l.locals, i), 0);
     }
     l.locals.clear();
     for i in 0..l.cap_labels.len() {
@@ -10022,6 +10064,7 @@ fn dummy_low() -> L {
         alias_trail: ChunkSeq::new[u64](),
         local_ty: ChunkSeq::new[u32](),
         unbound: ChunkSeq::new[u32](),
+        lent_slots: ChunkSeq::new[u32](),
         locals: ChunkSeq::new[u32](),
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
@@ -10115,6 +10158,7 @@ fn rebuild_low(
         alias_trail: _trail,
         local_ty: _local_ty,
         unbound: _unbound,
+        lent_slots: _lent_slots,
         locals: _locals,
         cap_effects: _cap_of,
         cap_labels: _cap_set,
@@ -10205,6 +10249,7 @@ fn rebuild_low(
         alias_trail: ChunkSeq::new[u64](),
         local_ty: ChunkSeq::new[u32](),
         unbound: ChunkSeq::new[u32](),
+        lent_slots: ChunkSeq::new[u32](),
         locals: ChunkSeq::new[u32](),
         cap_effects: ChunkSeq::new[u32](),
         cap_labels: ChunkSeq::new[u32](),
