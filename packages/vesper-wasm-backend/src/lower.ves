@@ -986,6 +986,8 @@ pub struct L {
     module_arenas: bool,
     // The module reads a `Shared` count (shared_counts.ves).
     module_counts: bool,
+    // Some closure writes a capture (`writes_captures`).
+    module_lends: bool,
     // type display -> `$release` function + 1
     release_fns: ChunkSeq[u32],
     cur_fn: Em,
@@ -1447,6 +1449,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         module_pins: false,
         module_arenas: false,
         module_counts: false,
+        module_lends: false,
         release_fns: ChunkSeq::new[u32](),
         cur_fn,
         det_float: canonical,
@@ -1512,6 +1515,7 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         module_pins: src.module_pins,
         module_arenas: src.module_arenas,
         module_counts: src.module_counts,
+        module_lends: src.module_lends,
         release_fns: copy_seq[u32](in src.release_fns),
         cur_fn: em_new(plan_inst0(), info0(), false),
         det_float: src.det_float,
@@ -2302,12 +2306,42 @@ impl L {
                 return false;
             }
         }
-        !self.module_holes || !self.may_outlive_mark(key)
+        !self.module_holes && !self.module_lends || !self.may_outlive_mark(key)
+    }
+
+    // Whether some closure takes a capture `inout`: a call of it stores what
+    // it allocates in storage made before the call.
+    pub fn writes_captures(in self) -> bool {
+        for fi in 0..self.ctx.ir.program.fn_count() {
+            let f = self.ctx.ir.program.function(fi);
+            for bi in f.b0..add(f.b0, f.bc) {
+                let b = self.ctx.ir.program.block(bi);
+                for at in b.i0..add(b.i0, b.ic) {
+                    let i = self.ctx.ir.program.inst(at);
+                    if i.op != Op::Closure {
+                        continue;
+                    }
+                    let (pool, _, _) = closure_operands(in self.ctx, i.a);
+                    let nested = self.ctx.ir.find(self.ctx.facts.expr(pool).fn_);
+                    if nested == 0 {
+                        continue;
+                    }
+                    let info = self.ctx.ir.info(nested -% 1);
+                    for k in 0..info.pn {
+                        if self.ctx.ir.param(add(info.p0, k)).pass == TyPass::Inout {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     // Whether an argument of `key` can hand it a hole made before its heap
-    // mark: a block filled there must outlive the function. A function without
-    // such an argument fills only the holes of blocks it opens itself.
+    // mark, or a callback that writes a capture: a block filled or stored there
+    // must outlive the function. A function without such an argument fills only
+    // the holes of blocks it opens itself.
     fn may_outlive_mark(inout self, key: u32) -> bool {
         let (passes, param_tys) = self.params_of(key);
         let mut seen = ChunkSeq::new[u32]();
