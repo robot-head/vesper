@@ -25,11 +25,25 @@ const STATUS: u64 = 0x5000;
 const DATA: u64 = 0x100000;
 const DATA_STRIDE: u64 = 0x200000;
 
+// A descriptor: the buffer's address and length, its flags and the next one.
 const DESCRIPTOR_BYTES: u64 = 16;
-const HEADER_BYTES: u64 = 16;
-const STATUS_BYTES: u64 = 1;
+const ADDRESS_BYTES: u64 = 8;
+const LENGTH_AT: u64 = 8;
+const LENGTH_BYTES: u64 = 4;
+const FLAGS_AT: u64 = 12;
+const NEXT_AT: u64 = 14;
+// Descriptor flags and links, and ring indexes and entries.
+const HALF_BYTES: u64 = 2;
+// A ring starts with its flags and index, then its entries.
 const RING_HEADER: u64 = 4;
 const INDEX_OFFSET: u64 = 2;
+// A request header: the request type and a reserved word, then the sector.
+const HEADER_BYTES: u64 = 16;
+const SECTOR_AT: u64 = 8;
+const HEADER_WORD_BYTES: u64 = 8;
+const STATUS_BYTES: u64 = 1;
+const STATUS_OK: u64 = 0;
+const DATA_BYTE: u64 = 1;
 const DESCRIPTOR_NEXT: u64 = 1;
 const DESCRIPTOR_WRITE: u64 = 2;
 const CHAIN_DESCRIPTORS: u64 = 3;
@@ -64,30 +78,31 @@ fn peek(at: u64, bytes: u64) -> u64 eff [Ffi[Ram]] {
 
 fn descriptor(base: u64, i: u64, gpa: u64, len: u64, flags: u64, next: u64) eff [Ffi[Ram]] {
     let at = base +% DESC +% i *% DESCRIPTOR_BYTES;
-    put(at, gpa, 8);
-    put(at +% 8, len, 4);
-    put(at +% 12, flags, 2);
-    put(at +% 14, next, 2);
+    put(at, gpa, ADDRESS_BYTES);
+    put(at +% LENGTH_AT, len, LENGTH_BYTES);
+    put(at +% FLAGS_AT, flags, HALF_BYTES);
+    put(at +% NEXT_AT, next, HALF_BYTES);
 }
 
 // Posts request `k`, a read of `size` bytes from sector 0.
 fn post(base: u64, k: u64, size: u64) eff [Ffi[Ram]] {
     let d = k *% CHAIN_DESCRIPTORS;
     let header = HEADERS +% k *% HEADER_BYTES;
-    put(base +% header, 0, 8);
-    put(base +% header +% 8, 0, 8);
+    put(base +% header, 0, HEADER_WORD_BYTES);
+    put(base +% header +% SECTOR_AT, 0, HEADER_WORD_BYTES);
     put(base +% STATUS +% k, STATUS_UNSERVED, STATUS_BYTES);
     descriptor(base, d, header, HEADER_BYTES, DESCRIPTOR_NEXT, d +% 1);
     let flags = DESCRIPTOR_NEXT | DESCRIPTOR_WRITE;
     descriptor(base, d +% 1, DATA +% k *% DATA_STRIDE, size, flags, d +% 2);
     descriptor(base, d +% 2, STATUS +% k, STATUS_BYTES, DESCRIPTOR_WRITE, 0);
-    put(base +% AVAIL +% RING_HEADER +% k *% 2, d, 2);
-    put(base +% AVAIL +% INDEX_OFFSET, k +% 1, 2);
+    put(base +% AVAIL +% RING_HEADER +% k *% HALF_BYTES, d, HALF_BYTES);
+    put(base +% AVAIL +% INDEX_OFFSET, k +% 1, HALF_BYTES);
 }
 
 fn served(base: u64, k: u64, size: u64) -> bool eff [Ffi[Ram]] {
-    peek(base +% STATUS +% k, STATUS_BYTES) == 0
-        && peek(base +% DATA +% k *% DATA_STRIDE +% size -% 1, 1) == widen_u64(DISK_FILL)
+    let last = base +% DATA +% k *% DATA_STRIDE +% size -% 1;
+    peek(base +% STATUS +% k, STATUS_BYTES) == STATUS_OK
+        && peek(last, DATA_BYTE) == widen_u64(DISK_FILL)
 }
 
 // Posts `count` reads of `size` bytes, notifies once, and answers whether
@@ -125,7 +140,7 @@ fn notified_once(count: u64, size: u64) -> bool eff [Ffi[KvmHost], Ffi[Ram]] {
         QueueKind::DiskIo,
     ) {
         Option::Some((done, _, _)) => {
-            let mut all = done == count && peek(base +% USED +% INDEX_OFFSET, 2) == count;
+            let mut all = done == count && peek(base +% USED +% INDEX_OFFSET, HALF_BYTES) == count;
             for k in 0..count {
                 all = all && served(base, k, size);
             }
