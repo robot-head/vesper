@@ -505,6 +505,28 @@ fn ed25519_rfc8032_test_1() {
 }
 
 #[test]
+fn mlkem768_refuses_short_outputs_before_copying_secrets() {
+    let seed = [0x42; 64];
+    let mut ek = [0xaa; MLKEM768_EK_LEN];
+    let mut dk = [0xbb; MLKEM768_DK_LEN - 1];
+    // SAFETY: the buffers are live, disjoint and passed with their exact lengths.
+    let status = unsafe {
+        vcr_mlkem768_keygen(
+            isa::PORTABLE,
+            seed.as_ptr(),
+            seed.len(),
+            ek.as_mut_ptr(),
+            ek.len(),
+            dk.as_mut_ptr(),
+            dk.len(),
+        )
+    };
+    assert_eq!(status, LENGTH);
+    assert_eq!(ek, [0xaa; MLKEM768_EK_LEN]);
+    assert_eq!(dk, [0xbb; MLKEM768_DK_LEN - 1]);
+}
+
+#[test]
 fn mlkem768_round_trips_on_every_backend() {
     let seed: Vec<u8> = (0..64).collect();
     let m = [0x42u8; 32];
@@ -603,7 +625,7 @@ fn pkcs8_signs_interoperable_signatures_and_preserves_outputs_on_failure() {
     use ring::signature::{self as sig, EcdsaKeyPair, KeyPair, RsaKeyPair, UnparsedPublicKey};
     let rng = SystemRandom::new();
     let msg = b"test message";
-    let sign = |alg, key: &[u8], output: &mut [u8], len: &mut u32| unsafe {
+    let sign = |alg, key: &[u8], output: &mut [u8], len: *mut u32| unsafe {
         vcr_pkcs8_sign(
             alg,
             key.as_ptr(),
@@ -629,6 +651,11 @@ fn pkcs8_signs_interoperable_signatures_and_preserves_outputs_on_failure() {
             assert_eq!(small, [0xaa]);
             let saved = (len, output);
             assert_eq!(sign(alg, &[], &mut output, &mut len), AUTH);
+            let mut words = [0u32; 2];
+            let unaligned = words.as_mut_ptr().wrapping_byte_add(1);
+            assert_eq!(sign(alg, key, &mut output, unaligned), LENGTH);
+            assert_eq!(sign(alg, key, &mut output, std::ptr::null_mut()), LENGTH);
+            assert_eq!(words, [0; 2]);
             assert_eq!((len, output), saved);
         };
     for (alg, signing, verify) in [
@@ -821,16 +848,27 @@ fn ephemeral_ecdh_consumes_the_key_on_every_exit() {
             unsafe { vcr_ecdh_agree(key, peer.as_ptr(), peer.len(), dst.as_mut_ptr(), dst.len()) }
         };
         let slot = EcdhSlot::default();
-        assert!(vcr_ecdh_take(&slot).is_null());
-        // SAFETY: each call consumes the supplied live key.
+        let take = || {
+            // SAFETY: the slot is initialized and outlives all calls.
+            unsafe { vcr_ecdh_take(&slot) }
+        };
+        assert!(take().is_null());
+        // SAFETY: each call consumes a fresh key. Invalid slot addresses
+        // must be rejected before any access.
         unsafe {
+            let unaligned = std::ptr::from_ref(&slot).wrapping_byte_add(1);
+            for invalid in [std::ptr::null(), unaligned] {
+                assert_eq!(vcr_ecdh_put(invalid, new(&mut vec![0; point_len])), FAILED);
+                assert!(vcr_ecdh_take(invalid).is_null());
+                assert_eq!(live_ecdh_handles(), before + 2);
+            }
             assert_eq!(vcr_ecdh_put(&slot, a), OK);
             assert_eq!(vcr_ecdh_put(&slot, new(&mut vec![0; point_len])), FAILED);
         }
         assert_eq!(live_ecdh_handles(), before + 2);
-        let a = vcr_ecdh_take(&slot);
+        let a = take();
         assert!(!a.is_null());
-        assert!(vcr_ecdh_take(&slot).is_null());
+        assert!(take().is_null());
         let mut first = vec![SENTINEL; shared_len];
         let mut second = vec![0; shared_len];
         assert_eq!(agree(a, &public_b, &mut first), OK);
@@ -852,7 +890,7 @@ fn ephemeral_ecdh_consumes_the_key_on_every_exit() {
             assert_eq!(vcr_ecdh_put(&slot, new(&mut public_a)), OK);
             vcr_ecdh_free(vcr_ecdh_take(&slot));
         }
-        assert!(vcr_ecdh_take(&slot).is_null());
+        assert!(take().is_null());
         assert_eq!(live_ecdh_handles(), before);
     }
 }
