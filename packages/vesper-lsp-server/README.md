@@ -27,8 +27,8 @@ An edit of only white space and comments starts no check while none is waiting
 or running: the last check's diagnostics move with their tokens
 (`src/trivia.ves`). Doc comments, `#!` lines and the header of inner doc
 comments count as code, as does adding or removing a line break between two
-tokens. A file that changes on disk without an open buffer is read at the next
-edit of anything else.
+tokens. A file that changes on disk without an open buffer is read by the next
+check, so an edit of only white space and comments does not pick it up.
 
 `serve_live` reads its `Client` as bytes arrive and writes its frames itself,
 with `read_wait` (`poll` on Unix, `PeekNamedPipe` on Windows) and `write_all`
