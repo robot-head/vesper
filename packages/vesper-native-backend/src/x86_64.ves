@@ -834,6 +834,46 @@ pub fn emit_jump_table_entry(inout r#out: ChunkSeq[u8]) -> u64 {
     offset
 }
 
+// The number of guard pages a frame of `size` bytes reaches past the first.
+pub fn probe_pages(size: u32) -> u64 {
+    if size == 0 {
+        return 0;
+    }
+    (widen_u64(size) -% 1) / STACK_PROBE_INTERVAL
+}
+
+// A System V prologue probes a frame of more than a page in three parts, with
+// RSP at the page each store touches, so that no store lands below RSP. The
+// caller tells the unwinder which register holds the entry RSP between them.
+
+// Keep the entry RSP.
+pub fn hold_stack_pointer(inout r#out: ChunkSeq[u8]) {
+    gp_move(inout r#out, PROBE_CURSOR, RSP);
+}
+
+// Move RSP down `probes` pages, touching each, and back to where it was held.
+pub fn walk_stack_pages(inout r#out: ChunkSeq[u8], probes: u64) {
+    move_constant(inout r#out, PROBE_COUNT, probes);
+    let top = r#out.len();
+    alu_immediate(
+        inout r#out,
+        ALU_SUB_EXTENSION,
+        RSP,
+        wrapping_u32(STACK_PROBE_INTERVAL),
+        QWORD_BITS,
+    );
+    store_memory(inout r#out, RAX, RSP, 0, QWORD_BITS);
+    alu_immediate(inout r#out, ALU_SUB_EXTENSION, PROBE_COUNT, 1, QWORD_BITS);
+    branch_back_while_not_zero(inout r#out, top);
+    gp_move(inout r#out, RSP, PROBE_CURSOR);
+}
+
+fn branch_back_while_not_zero(inout r#out: ChunkSeq[u8], top: u64) {
+    r#out.push(JCC_SHORT | CC_NE);
+    let distance = top -% (r#out.len() +% 1);
+    r#out.push(wrapping_u8(distance));
+}
+
 // Stores to the same pages as the unrolled probes, in the same order, from a
 // cursor below RSP: the guard pages are touched one at a time and RSP stays at
 // the return address throughout.
@@ -850,9 +890,7 @@ fn probe_stack_loop(inout r#out: ChunkSeq[u8], probes: u64) {
     );
     store_memory(inout r#out, RAX, PROBE_CURSOR, 0, QWORD_BITS);
     alu_immediate(inout r#out, ALU_SUB_EXTENSION, PROBE_COUNT, 1, QWORD_BITS);
-    r#out.push(JCC_SHORT | CC_NE);
-    let distance = top -% (r#out.len() +% 1);
-    r#out.push(wrapping_u8(distance));
+    branch_back_while_not_zero(inout r#out, top);
 }
 
 fn adjust_stack(inout r#out: ChunkSeq[u8], extension: u8, size: u32) {
@@ -860,11 +898,12 @@ fn adjust_stack(inout r#out: ChunkSeq[u8], extension: u8, size: u32) {
         return;
     }
     if extension == ALU_SUB_EXTENSION {
-        // Touch each guard page in order before committing the allocation.
-        // RSP still points at the return address throughout these stores,
-        // so faults and asynchronous unwinds use the entry CFA. No argument
-        // register or incoming stack slot is modified.
-        let probes = (widen_u64(size) -% 1) / STACK_PROBE_INTERVAL;
+        // A Win64 prologue touches each guard page in order before committing
+        // the allocation. RSP still points at the return address throughout
+        // these stores, so faults and asynchronous unwinds see the entry
+        // frame. No argument register or incoming stack slot is modified.
+        // A System V frame of more than a page is probed by its own prologue.
+        let probes = probe_pages(size);
         if probes > STACK_PROBE_UNROLL_LIMIT {
             probe_stack_loop(inout r#out, probes);
         } else {
@@ -876,6 +915,11 @@ fn adjust_stack(inout r#out: ChunkSeq[u8], extension: u8, size: u32) {
             }
         }
     }
+    move_stack_pointer(inout r#out, extension, size);
+}
+
+// Add to or subtract from RSP, as `extension` says.
+pub fn move_stack_pointer(inout r#out: ChunkSeq[u8], extension: u8, size: u32) {
     r#out.push(REX_W);
     if size <= DISP8_MAX {
         r#out.push(ALU_RM64_IMM8);
