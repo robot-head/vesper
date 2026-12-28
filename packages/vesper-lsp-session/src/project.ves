@@ -62,6 +62,11 @@ const GREATER: u8 = 62;
 const OPEN_SQUARE: u8 = 91;
 const CLOSE_SQUARE: u8 = 93;
 const OPEN_CURLY: u8 = 123;
+const CLOSE_CURLY: u8 = 125;
+// What a written type follows: `name: T` and `-> T`.
+const TYPE_COLON: u8 = 58;
+const HYPHEN: u8 = 45;
+const ARROW_BYTES: u64 = 2;
 // A hover around the JSON string of a declaration's header.
 const HOVER_HEAD: Str = "{\"contents\":{\"kind\":\"plaintext\",\"value\":";
 const HOVER_TAIL: Str = "}}";
@@ -608,7 +613,7 @@ fn generic_parameter(in module: Module, at: u64, in name: Slice[u8]) -> bool {
     for i in 0..at {
         let list = if is(in module, i, in "impl") {
             i +% 1
-        } else if declaring_word(in module, i) {
+        } else if declaring_word(in module, i) && word_at(in module, i +% 1) {
             i +% KEYWORD_BEFORE_PARAMETERS
         } else {
             NONE
@@ -666,6 +671,8 @@ fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) 
     type_named(inout project, module.id, in name.as_slice(), depth)
 }
 
+// The word that makes a function a generator.
+const GENERATOR_WORD: Str = "gen";
 // In `gen fn name`, how many tokens before the name `gen` is written.
 const GEN_BEFORE_NAME: u64 = 2;
 
@@ -673,7 +680,7 @@ const GEN_BEFORE_NAME: u64 = 2;
 // `module`, or NONE. A generator writes what it yields there, not what a call
 // of it returns.
 fn result_at(in module: Module, decl: u64) -> u64 {
-    if decl >= GEN_BEFORE_NAME && is(in module, decl -% GEN_BEFORE_NAME, in "gen") {
+    if decl >= GEN_BEFORE_NAME && is(in module, decl -% GEN_BEFORE_NAME, in GENERATOR_WORD) {
         return NONE;
     }
     let mut at = decl +% 1;
@@ -1384,9 +1391,45 @@ fn header_start(in module: Module, name: u64, at: u64) -> u64 {
     from
 }
 
+// Whether a type is written at the `{` at byte `at`: it follows `->` or `:`.
+fn writes_type(in text: Slice[u8], at: u64) -> bool {
+    let mut i = at;
+    while i > 0 && text.try_get(i -% 1).unwrap_or(0) <= BLANK {
+        i = i -% 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let last = text.try_get(i -% 1).unwrap_or(0);
+    last == TYPE_COLON
+        || (last == GREATER
+            && i >= ARROW_BYTES
+            && text.try_get(i -% ARROW_BYTES) == Option::Some(HYPHEN))
+}
+
+// The byte of the `}` that closes the `{` at byte `open`, or the last byte.
+fn curly_end(in text: Slice[u8], open: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = open;
+    while i < text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == OPEN_CURLY {
+            depth = depth +% 1;
+        } else if c == CLOSE_CURLY {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i +% 1;
+    }
+    i
+}
+
 // Where the declaration's header from `from` ends, `name_end` being past its
 // name: before a body, an initializer, a comment or the next member, and
-// never inside brackets.
+// never inside brackets. The braces of a refinement type, after `->` or `:`,
+// belong to the header.
 fn header_end(in text: Slice[u8], from: u64, name_end: u64) -> u64 {
     let mut depth: u64 = 0;
     let mut i = from;
@@ -1400,6 +1443,8 @@ fn header_end(in text: Slice[u8], from: u64, name_end: u64) -> u64 {
                 break;
             }
             depth = depth -% 1;
+        } else if c == OPEN_CURLY && depth == 0 && i >= name_end && writes_type(in text, i) {
+            i = curly_end(in text, i);
         } else if depth == 0 && i >= name_end {
             let before = if i == 0 {
                 0
