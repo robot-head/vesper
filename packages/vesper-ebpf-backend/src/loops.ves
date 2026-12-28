@@ -25,6 +25,15 @@ const BOUND_SUFFIX: Str = "_bound";
 const INCLUSIVE_TEST: Str = "<=";
 // No block.
 const NO_BLOCK: u64 = 18446744073709551615;
+// The largest count, which one more would wrap.
+const MOST_TRIPS: u64 = 18446744073709551615;
+// The front end's unsigned widenings, which keep the value.
+pub const WIDEN_U32: Str = "widen_u32";
+pub const WIDEN_U64: Str = "widen_u64";
+// Place IR record offsets: the name a `let` binds, from its instruction's
+// operands, and the high word of an integer literal, from its constant.
+const BIND_NAME_WORD: u64 = 4;
+const LITERAL_HIGH_WORD: u64 = 2;
 
 // The `bpf_loop` regions of one function; loop `l` counts from 1, and
 // every list is indexed by `l - 1`.
@@ -339,7 +348,10 @@ fn literal_value(in program: Program, in names: Names, func: FnRow, value: u64) 
     } else {
         inst
     };
-    if inst.op == Op::Const && program.op(inst.a) == Lit::Int && program.op(add(inst.a, 2)) == 0 {
+    if inst.op == Op::Const
+        && program.op(inst.a) == Lit::Int
+        && program.op(add(inst.a, LITERAL_HIGH_WORD)) == 0
+    {
         Option::Some(program.op(inc(inst.a)))
     } else {
         Option::None
@@ -348,7 +360,14 @@ fn literal_value(in program: Program, in names: Names, func: FnRow, value: u64) 
 
 // Whether `op` is an unsigned widening, which keeps the value.
 fn widening(in names: Names, op: u32) -> bool {
-    names.spells(op, in "widen_u32".as_bytes()) || names.spells(op, in "widen_u64".as_bytes())
+    names.spells(op, in WIDEN_U32.as_bytes()) || names.spells(op, in WIDEN_U64.as_bytes())
+}
+
+// Whether `inst` is a `let` of the one name `name`.
+fn binds(in program: Program, inst: InstRow, name: u32) -> bool {
+    inst.op == Op::Bind
+        && program.op(inc(inst.a)) == Pat::Bind
+        && program.op(add(inst.a, BIND_NAME_WORD)) == widen_u64(name)
 }
 
 // The constant a `for`'s local `name` starts with, when the instruction
@@ -359,10 +378,7 @@ fn bound_constant(in program: Program, in names: Names, func: FnRow, name: u32) 
         let block = program.block(add(func.b0, b));
         for k in 0..block.ic {
             let inst = inst_of(in program, block, k);
-            if inst.op == Op::Bind
-                && program.op(inc(inst.a)) == Pat::Bind
-                && program.op(add(inst.a, 4)) == widen_u64(name)
-            {
+            if binds(in program, inst, name) {
                 value = program.op(inst.a);
             }
         }
@@ -406,7 +422,7 @@ fn for_range(in program: Program, in names: Names, func: FnRow, block: BlockRow)
         Option::Some(start) => match bound_constant(in program, in names, func, bound) {
             Option::Some(end) => {
                 let below = if end > start { end -% start } else { 0 };
-                let trips = if inclusive && end >= start {
+                let trips = if inclusive && end >= start && below < MOST_TRIPS {
                     add(below, 1)
                 } else {
                     below
@@ -512,10 +528,7 @@ fn declares(in program: Program, func: FnRow, in loops: Loops, l: u64, name: u32
         let block = program.block(add(func.b0, b));
         for k in 0..block.ic {
             let inst = inst_of(in program, block, k);
-            if inst.op == Op::Bind
-                && program.op(inc(inst.a)) == Pat::Bind
-                && program.op(add(inst.a, 4)) == widen_u64(name)
-            {
+            if binds(in program, inst, name) {
                 return true;
             }
         }
