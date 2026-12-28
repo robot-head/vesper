@@ -139,12 +139,23 @@ use self::lexer::VsysError;
 use self::module_check::reads_result;
 use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_eval::divide;
+use self::module_interface::{
+    IID_NAME,
+    guid_struct,
+    has_interfaces,
+    iid_bytes,
+    integer_at,
+    interface_methods,
+    is_method,
+    releases,
+};
 use self::module_ir::{
     SYS_NONE,
     SysErrorContract,
     SysExpr,
     SysExprKind,
     SysFun,
+    SysGroup,
     SysInt,
     SysLengthUnit,
     SysLink,
@@ -161,6 +172,7 @@ use self::module_ir::{
     const_at,
     enum_at,
     expr_at,
+    field_at,
     fun_at,
     group_at,
     no_name,
@@ -186,6 +198,7 @@ use self::module_memory::{
     CARRIER_RAW,
     CARRIER_SECOND,
     CARRIER_WRAP,
+    COM_RELEASE,
     DOMAIN_BELOW,
     DOMAIN_BELOW_SIGNED,
     DOMAIN_DIRECTIVE,
@@ -193,8 +206,10 @@ use self::module_memory::{
     LINK_INTO,
     LINK_RAW,
     LINK_WRAP,
+    LOAD_64,
+    VTABLE_SLOT_BYTES,
 };
-use self::module_target::{SysArch, SysOs, SysTarget, scalar_name};
+use self::module_target::{SysArch, SysOs, SysTarget, scalar_bytes, scalar_name};
 use self::module_wasm::{
     SysImport,
     WIT_BOOL,
@@ -315,6 +330,12 @@ const ADDRESS_IDENTITY: Str = "memset";
 const ADDRESS_SUFFIX: Str = "__at";
 // The parameter a call through a function pointer takes the pointer in.
 const RECEIVER: Str = "self";
+// What an interface method passes to the method it calls through a pointer:
+// that pointer, then the object's own.
+const METHOD_LOCAL: Str = "method__";
+const THIS_LOCAL: Str = "this__";
+// The function that reads one word of a COM object or of its method table.
+const VTABLE_WORD: Str = "vtable_word__";
 
 // The name the library gives a callback's context parameter, and the parameter
 // of the function that carries the context to it. `@vesper/ffi-lowering` reads
@@ -1678,10 +1699,7 @@ pub fn library_interface(in ir: SysModuleIr) -> ChunkSeq[u8] eff [Fail[ModuleErr
 }
 
 fn check_function(in ir: SysModuleIr, fun: SysFun) eff [Fail[ModuleError]] {
-    let interface = grouped(fun) && group_at(in ir, fun.group).interface;
-    let plain = !interface
-        && fun.slot_expr == SYS_NONE
-        && (!fun.optional || grouped(fun))
+    let plain = (!fun.optional || grouped(fun))
         && (fun.variadic_from == SYS_NONE || !indirect(fun))
         && contract_mountable(in ir, fun)
         && optional_pointers(in ir, fun) <= MAX_OPTIONAL_POINTERS;
@@ -2982,6 +3000,10 @@ fn put_c_string_maker(inout text_out: ChunkSeq[u8], wide: bool) {
 
 // Whether a function takes or returns the resource at `item`.
 fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
+    // Each method of an interface takes its resource as `self`.
+    if resource_at(in ir, item).interface != SYS_NONE {
+        return true;
+    }
     for i in 0..callable_count(in ir) {
         let fun = match callable_at(in ir, i) {
             Option::Some(fun) => fun,
@@ -3167,7 +3189,8 @@ fn add_resource_handle(inout library: Library, in ir: SysModuleIr, item: u64, in
     eff [Fail[VsysError]] {
     let resource = resource_at(in ir, item);
     let handle = handle_word(in ir, item, in module);
-    let drop = if resource.drop_fn != SYS_NONE {
+    let released = resource.interface != SYS_NONE && !resource.modality.linear;
+    let drop = if resource.drop_fn != SYS_NONE || released {
         joined_word(in CARRIER_DROP, in ir, resource.name)
     } else {
         ChunkSeq::new[u8]()
@@ -3186,6 +3209,16 @@ fn add_resource_handle(inout library: Library, in ir: SysModuleIr, item: u64, in
             in ir.arena[symbol.start..symbol.end],
             false,
         );
+        add_handle_parameter(
+            inout library,
+            in "h".as_bytes(),
+            LibraryAccess::LaSink,
+            in handle.as_slice(),
+        );
+        end_plain(inout library, in "Unit");
+    }
+    if released {
+        add_function(inout library, in drop.as_slice(), in COM_RELEASE.as_bytes(), false);
         add_handle_parameter(
             inout library,
             in "h".as_bytes(),
@@ -3483,6 +3516,9 @@ fn add_library_function(
         in ir.arena[symbol.start..symbol.end],
         indirect(fun),
     );
+    if is_method(in ir, fun) {
+        add_value_parameter(inout library, in THIS_LOCAL.as_bytes(), in "usize".as_bytes());
+    }
     for i in fun.params.start..fun.params.start +% fun.params.count {
         if carried_length(in ir, fun, i) {
             continue;
@@ -3508,8 +3544,10 @@ fn add_library_function(
     end_function(inout library, in result, errno);
 }
 
-// The import that makes an address a pointer to `fun`, a `dynload` member or
-// a `fnptr` type (`put_pointer_maker`, `put_from_raw_pointer`).
+// The import that makes an address a pointer to `fun`, a `dynload` or
+// `interface` member or a `fnptr` type (`put_pointer_maker`,
+// `put_from_raw_pointer`, `put_method_prologue`). A method table holds no
+// null, so a method's traps on 0 and answers the pointer.
 fn add_address_import(inout library: Library, in ir: SysModuleIr, fun: SysFun, in module: Slice[u8])
     eff [Fail[VsysError]] {
     let mut name = ChunkSeq::new[u8]();
@@ -3520,7 +3558,12 @@ fn add_address_import(inout library: Library, in ir: SysModuleIr, fun: SysFun, i
     add_value_parameter(inout library, in "size".as_bytes(), in "u64".as_bytes());
     let mut callee = ChunkSeq::new[u8]();
     put_callee_name(inout callee, in ir, fun, in module);
-    end_function(inout library, in LibraryResult::LrOptionHandle(callee), false);
+    let result = if is_method(in ir, fun) {
+        LibraryResult::LrNonNullHandle(callee)
+    } else {
+        LibraryResult::LrOptionHandle(callee)
+    };
+    end_function(inout library, in result, false);
 }
 
 // The imports that read and clear `errno` (`put_errno_imports`).
@@ -3568,6 +3611,7 @@ pub fn library_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -
         add_u32_constant(inout library, in CAPABILITY_ONLY_NAME.as_bytes(), 0);
         return Option::Some(library);
     }
+    check_interface_target(in ir, target);
     let link = library_link(in ir);
     // A bundled library is its module's own C sources, so it takes the module's
     // name and links as those of a package's objects do.
@@ -3659,7 +3703,25 @@ pub fn library_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -
         }
     }
     add_errno_imports(inout library, in ir, target);
+    if has_interfaces(in ir) {
+        add_function(inout library, in VTABLE_WORD.as_bytes(), in LOAD_64.as_bytes(), false);
+        add_value_parameter(inout library, in "address".as_bytes(), in "u64".as_bytes());
+        end_plain(inout library, in "u64");
+    }
     Option::Some(library)
+}
+
+// Refuses an interface on wasm32, which calls no COM object.
+fn check_interface_target(in ir: SysModuleIr, target: SysTarget) eff [Fail[ModuleError]] {
+    if target.arch != SysArch::YaWasm32 {
+        return;
+    }
+    for i in 0..ir.groups.len() {
+        let group = group_at(in ir, i);
+        if group.interface {
+            return refuse_name(SysRefusal::YrUnsupportedFunction, group.span, group.name);
+        }
+    }
 }
 
 const CAPABILITY_ONLY_NAME: Str = "VSYS_CAPABILITY_ONLY";
@@ -3811,7 +3873,11 @@ fn put_declared_call(
     put_callee_name(inout text_out, in ir, fun, in module);
     put_nulls_suffix(inout text_out, nulls);
     put(inout text_out, "(");
-    if indirect(fun) {
+    if is_method(in ir, fun) {
+        put(inout text_out, METHOD_LOCAL);
+        put(inout text_out, ", ");
+        put(inout text_out, THIS_LOCAL);
+    } else if indirect(fun) {
         put(inout text_out, RECEIVER);
     }
     for i in fun.params.start..fun.params.start +% fun.params.count {
@@ -4517,7 +4583,12 @@ pub fn put_imports(inout text_out: ChunkSeq[u8], in ir: SysModuleIr) {
 
 // The wrapper of each function, which `sys::<module>` exports. Only for a
 // module whose `library_source` succeeds.
-pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module: Slice[u8]) {
+pub fn put_wrappers(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    in module: Slice[u8],
+    target: SysTarget,
+) {
     for item in 0..ir.resources.len() {
         if uses_resource(in ir, item) {
             put_resource_declaration(inout text_out, in ir, item, in module);
@@ -4531,10 +4602,124 @@ pub fn put_wrappers(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, in module:
     }
     for i in 0..callable_count(in ir) {
         match callable_at(in ir, i) {
-            Option::Some(fun) => put_wrapper(inout text_out, in ir, fun, in module),
+            // A method is written in the `impl` of each interface that has it.
+            Option::Some(fun) => if !is_method(in ir, fun) {
+                put_wrapper(inout text_out, in ir, fun, in module);
+            },
             Option::None => (),
         }
     }
+    for i in 0..ir.groups.len() {
+        if group_at(in ir, i).interface {
+            put_interface(inout text_out, in ir, i, in module, target);
+        }
+    }
+}
+
+// `iid` and the methods of the interface at `index`, in an `impl` of its
+// resource.
+fn put_interface(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    index: u64,
+    in module: Slice[u8],
+    target: SysTarget,
+) {
+    let group = group_at(in ir, index);
+    put(inout text_out, "impl ");
+    put_name(inout text_out, in ir, group.name);
+    put(inout text_out, "__");
+    text_out.extend(in module);
+    put(inout text_out, " {\n");
+    put_iid(inout text_out, in ir, group, target);
+    for m in interface_methods(in ir, index) {
+        put_wrapper(inout text_out, in ir, fun_at(in ir, m), in module);
+    }
+    put(inout text_out, "}\n");
+}
+
+// `pub fn iid() -> Guid`, the fields of `Guid` filled from the id's bytes.
+fn put_iid(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, group: SysGroup, target: SysTarget) {
+    let Option::Some(guid) = guid_struct(in ir, target) else {
+        return;
+    };
+    let memory = iid_bytes(in ir, group.iid);
+    put(inout text_out, "pub fn ");
+    put(inout text_out, IID_NAME);
+    put(inout text_out, "() -> ");
+    put_name(inout text_out, in ir, guid.name);
+    put(inout text_out, " {\n    ");
+    put_name(inout text_out, in ir, guid.name);
+    put(inout text_out, " {\n");
+    let mut at: u64 = 0;
+    for f in guid.fields.start..(guid.fields.start +% guid.fields.count) {
+        let field = field_at(in ir, f);
+        let node = type_at(in ir, field.ty);
+        let array = node.kind == SysTypeKind::YtArray;
+        let element = if array {
+            type_at(in ir, node.inner)
+        } else {
+            node
+        };
+        let bytes = scalar_bytes(element.scalar, target);
+        put(inout text_out, "        ");
+        put_field_name(inout text_out, in ir, field.name);
+        put(inout text_out, if array { ": [" } else { ": " });
+        for i in 0..(if array { node.length } else { 1 }) {
+            if i != 0 {
+                put(inout text_out, ", ");
+            }
+            put_number(inout text_out, integer_at(in memory.as_slice(), at, bytes));
+            at = at +% bytes;
+        }
+        put(inout text_out, if array { "],\n" } else { ",\n" });
+    }
+    put(inout text_out, "    }\n}\n");
+}
+
+// Binds the object's pointer, taken from `self`, and the method its table has
+// in `fun`'s slot.
+fn put_method_prologue(
+    inout text_out: ChunkSeq[u8],
+    in ir: SysModuleIr,
+    fun: SysFun,
+    in module: Slice[u8],
+) {
+    put(inout text_out, "    let ");
+    put(inout text_out, THIS_LOCAL);
+    put(inout text_out, " = self.");
+    put(inout text_out, if releases(fun) { INTO_RAW } else { AS_RAW });
+    put(inout text_out, "();\n    let ");
+    put(inout text_out, METHOD_LOCAL);
+    put(inout text_out, " = ");
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put_address_name(inout text_out, in ir, fun, in module);
+    put(inout text_out, "(");
+    let word = Spelled::SpInteger(SysScalar::YcU64);
+    let pointer = Spelled::SpInteger(SysScalar::YcUsize);
+    let narrowed = put_conversion(inout text_out, word, pointer);
+    put_vtable_word(inout text_out, in module);
+    put_vtable_word(inout text_out, in module);
+    let widened = put_conversion(inout text_out, pointer, word);
+    put(inout text_out, THIS_LOCAL);
+    if widened {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, ") +% ");
+    put_number(inout text_out, fun.slot *% VTABLE_SLOT_BYTES);
+    put(inout text_out, ")");
+    if narrowed {
+        put(inout text_out, ")");
+    }
+    put(inout text_out, ", 0, 0);\n");
+}
+
+fn put_vtable_word(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    text_out.extend(in module);
+    put(inout text_out, "::");
+    put(inout text_out, VTABLE_WORD);
+    put(inout text_out, "(");
 }
 
 // The `from_raw` of a `fnptr` type: `None` for address 0, else the pointer
@@ -4656,7 +4841,14 @@ fn put_wrapper(
     in module: Slice[u8],
 ) {
     let total = fun.contract == SysErrorContract::YeTotal;
-    if indirect(fun) {
+    let method = is_method(in ir, fun);
+    if method {
+        put(inout text_out, "pub fn ");
+        put_name(inout text_out, in ir, fun.name);
+        // `release` gives up the object, so `drop` does not release it again.
+        put(inout text_out, if releases(fun) { "(sink " } else { "(in " });
+        put(inout text_out, RECEIVER);
+    } else if indirect(fun) {
         if fun.group == FNPTR_GROUP {
             put(inout text_out, "pub type ");
             put_name(inout text_out, in ir, fun.name);
@@ -4799,6 +4991,9 @@ fn put_wrapper(
     put(inout text_out, " eff [Ffi[");
     text_out.extend(in module);
     put(inout text_out, "]] {\n");
+    if method {
+        put_method_prologue(inout text_out, in ir, fun, in module);
+    }
     put_wire_locals(inout text_out, in ir, fun, in module);
     put_c_strings(inout text_out, in ir, fun);
     put_c_string_lists(inout text_out, in ir, fun);
@@ -4813,7 +5008,7 @@ fn put_wrapper(
         put_checked_body(inout text_out, in ir, fun, in module);
     }
     put(inout text_out, "}\n");
-    if indirect(fun) {
+    if indirect(fun) && !method {
         put(inout text_out, "}\n");
     }
 }
