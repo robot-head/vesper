@@ -66,6 +66,31 @@ impl Adt {
 // The bound of a struct's or enum's region parameter, which is no mode: its
 // argument names a region.
 pub const REGION_GENERIC_BOUND: u8 = 4;
+// The bound of a struct's or enum's `N: dim` parameter (§44.1), which is no
+// mode: its argument is a dimension, and shape checking erases it.
+pub const DIM_GENERIC_BOUND: u8 = 5;
+
+// The checked function table reserves the low byte for the mode
+// bound. A nonzero high part names an interned default type or row,
+// biased by one so a declaration without a default keeps its encoding.
+const GENERIC_BOUND_BITS: u64 = 8;
+
+pub fn generic_word(bound: u8, fallback: Option[u64]) -> u64 {
+    let encoded = match fallback {
+        Option::Some(index) => index +% 1,
+        Option::None => 0,
+    };
+    widen_u64(bound) | (encoded << GENERIC_BOUND_BITS)
+}
+
+pub fn generic_fallback(word: u64) -> Option[u64] {
+    let encoded = word >> GENERIC_BOUND_BITS;
+    if encoded == 0 {
+        Option::None
+    } else {
+        Option::Some(encoded -% 1)
+    }
+}
 
 pub copy struct Generic {
     name: u32,
@@ -297,6 +322,32 @@ pub fn default_literals_to_result(inout types: Types, known: Known, result: u32)
     true
 }
 
+// The one-based codes in checked shapes and the Place IR label writer.
+// The numeric backend uses the same order, starting at zero.
+pub enum VectorElem: _ {
+    Invalid = 0,
+    U8 = 1,
+    U32 = 2,
+    U64 = 3,
+    I64 = 4,
+    F32 = 5,
+    F64 = 6,
+    I8 = 7,
+    U16 = 8,
+    I16 = 9,
+    I32 = 10,
+}
+
+pub fn vector_elem_bits(elem: u8) -> u32 {
+    match elem {
+        VectorElem::U8 | VectorElem::I8 => BITS_PER_BYTE,
+        VectorElem::U16 | VectorElem::I16 => HALFWORD_BITS,
+        VectorElem::U32 | VectorElem::I32 | VectorElem::F32 => SINGLE_BITS,
+        VectorElem::U64 | VectorElem::I64 | VectorElem::F64 => WORD_BITS,
+        _ => 0,
+    }
+}
+
 impl Known {
     pub fn region_pointer(self, sym: u32) -> bool {
         sym == self.region_box || sym == self.region_ref
@@ -356,17 +407,34 @@ impl Known {
             || sym == self.never
     }
 
-    // Bits of a vector element (`vector::Elem::from_name`), or 0.
-    pub fn elem_bits(self, sym: u32) -> u32 {
+    pub fn vector_elem(self, sym: u32) -> u8 {
         if sym == self.u8_ {
-            8
-        } else if sym == self.u32_ || sym == self.f32_ {
-            32
-        } else if sym == self.u64_ || sym == self.i64_ || sym == self.f64_ {
-            64
+            VectorElem::U8
+        } else if sym == self.i8_ {
+            VectorElem::I8
+        } else if sym == self.u16_ {
+            VectorElem::U16
+        } else if sym == self.i16_ {
+            VectorElem::I16
+        } else if sym == self.u32_ {
+            VectorElem::U32
+        } else if sym == self.i32_ {
+            VectorElem::I32
+        } else if sym == self.u64_ {
+            VectorElem::U64
+        } else if sym == self.i64_ {
+            VectorElem::I64
+        } else if sym == self.f32_ {
+            VectorElem::F32
+        } else if sym == self.f64_ {
+            VectorElem::F64
         } else {
-            0
+            VectorElem::Invalid
         }
+    }
+
+    pub fn elem_bits(self, sym: u32) -> u32 {
+        vector_elem_bits(self.vector_elem(sym))
     }
 }
 
@@ -1679,6 +1747,18 @@ impl World {
 }
 
 test {
+    fn test_function_generic_defaults_preserve_bounds_and_zero_index() -> bool {
+        let bound = 13u8;
+        let with_first = generic_word(bound, Option::Some(0));
+        let with_later = generic_word(bound, Option::Some(123456));
+        generic_word(bound, Option::None) == widen_u64(bound)
+            && generic_fallback(widen_u64(bound)) == Option::None
+            && wrapping_u8(with_first) == bound
+            && generic_fallback(with_first) == Option::Some(0)
+            && wrapping_u8(with_later) == bound
+            && generic_fallback(with_later) == Option::Some(123456)
+    }
+
     fn test_span_keys_match_heap_order_on_saturated_and_duplicate_rows() -> bool {
         let mut rows = ChunkSeq::new[SpanRow]();
         for i in 0..128 {
@@ -1762,9 +1842,12 @@ test {
     }
 }
 
+pub const DOT_GROUP_LANES: u64 = 4;
+pub const BINARY_LANE_ARGS: u64 = 2;
+pub const TERNARY_LANE_ARGS: u64 = 3;
 pub const BASELINE_BITS: u32 = 128;
-const AVX2_BITS: u32 = 256;
-const AVX512_BITS: u32 = 512;
+pub const AVX2_BITS: u32 = 256;
+pub const AVX512_BITS: u32 = 512;
 pub const BASELINE_PROFILE: Str = "Baseline128";
 pub const AVX2_PROFILE: Str = "Avx2";
 pub const AVX512_PROFILE: Str = "Avx512";
@@ -1774,9 +1857,12 @@ pub const ISA_PROFILE_BOUND: Str = "IsaProfile";
 // The mark the lowering puts on the owner of a bound that sits where none is
 // supported, such as on an effect operation.
 pub const UNSUPPORTED_BOUND_PREFIX: Str = "$unsupported::";
+pub const SIMD_ELEMENT_BOUND: Str = "SimdElem";
 const PROFILE_VECTOR_NAME: Str = "VVec";
 const PROFILE_MASK_NAME: Str = "VMask";
-const WORD_BITS: u32 = 64;
+pub const HALFWORD_BITS: u32 = 16;
+pub const SINGLE_BITS: u32 = 32;
+pub const WORD_BITS: u32 = 64;
 pub const VECTOR_TYPE_ARGS: u32 = 2;
 
 pub fn vector_lanes(bits: u64, width: u64) -> u64 {

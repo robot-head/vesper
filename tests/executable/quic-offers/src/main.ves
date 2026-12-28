@@ -1,0 +1,168 @@
+// A ticket the client cannot use, a ClientHello that offers post-handshake
+// authentication, and address tokens from another port. The exit status is
+// zero, or the number of the first check that failed.
+use @vesper/crypto::CryptoError;
+use @vesper/warp-tls::address::{AddressError, address_token, address_validate};
+use @vesper/warp-tls::post::{PostHandshake, post_new, post_receive};
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::wire::{ED25519, WireError, client_hello, parse_client_hello};
+
+// NewSessionTicket messages of one body field, the lifetime, and one byte
+// after it that tells them apart.
+const DISCARDED: Str = "\x04\x00\x00\x05\x00\x00\x00\x00x";
+const PAST_SEVEN_DAYS: Str = "\x04\x00\x00\x05\x00\x0a\x00\x00x";
+const SEVEN_DAYS: Str = "\x04\x00\x00\x05\x00\x09\x3a\x00y";
+const TICKET_BYTES: u64 = 9;
+// The `post_handshake_auth` extension, which holds nothing.
+const POST_HANDSHAKE_AUTH: Str = "\x00\x31\x00\x00";
+const EXTENSION_BYTES: u64 = 4;
+const HEADER_BYTES: u64 = 4;
+// The widths of TLS length fields, and where a handshake header holds its own.
+const U8_BYTES: u64 = 1;
+const U16_BYTES: u64 = 2;
+const U24_BYTES: u64 = 3;
+const LENGTH_AT: u64 = 1;
+const VERSION_AND_RANDOM: u64 = 34;
+const BYTE: u64 = 256;
+const KEY_BYTES: u64 = 32;
+const PORT: u16 = 1000;
+const OTHER_PORT: u16 = 2000;
+const NOW: u64 = 1000000000;
+const LIFETIME: u64 = 60000000000;
+const SAME_HOST: Str = "\x7f\x00\x00\x01";
+const OTHER_HOST: Str = "\x7f\x00\x00\x02";
+
+// Whether the client keeps `kept` bytes of the tickets `first` then `second`,
+// which are `second`'s.
+fn keeps(in first: Str, in second: Str, kept: u64) -> bool {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.extend(in first.as_bytes());
+    wire.extend(in second.as_bytes());
+    let mut state = post_new();
+    state.enabled = true;
+    handle Fail[SpaceError] in {
+        post_receive(inout state, 0, in wire.as_slice());
+        state.complete == kept
+            && state.bytes.len() == kept
+            && (kept == 0 || state.bytes.try_get(kept -% 1) == second.as_bytes().try_get(kept -% 1))
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn number(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..count {
+        value = value *% BYTE +% widen_u64(bytes.try_get(at +% i).unwrap_or(0));
+    }
+    value
+}
+
+fn put(inout bytes: ChunkSeq[u8], at: u64, count: u64, value: u64) {
+    let mut left = value;
+    for i in 0..count {
+        let _ = bytes.try_set(at +% count -% 1 -% i, wrapping_u8(left % BYTE));
+        left = left / BYTE;
+    }
+}
+
+// Whether a ClientHello that also offers post-handshake authentication is read.
+fn offer_ignored() -> bool {
+    let random = "random 0123456789012345678901234".as_bytes();
+    let share = "share 01234567890123456789012345".as_bytes();
+    let alpn = "h3".as_bytes();
+    let params = "\x0f\x00".as_bytes();
+    handle Fail[WireError] in {
+        let mut hello = client_hello(
+            in random,
+            in share,
+            in "example.com".as_bytes(),
+            in alpn,
+            in params,
+        );
+        // The header, the version and random, the session ID, the cipher
+        // suites and the compression methods come before the extensions.
+        let mut at = HEADER_BYTES +% VERSION_AND_RANDOM;
+        at = at +% U8_BYTES +% number(in hello.as_slice(), at, U8_BYTES);
+        at = at +% U16_BYTES +% number(in hello.as_slice(), at, U16_BYTES);
+        at = at +% U8_BYTES +% number(in hello.as_slice(), at, U8_BYTES);
+        let extensions = number(in hello.as_slice(), at, U16_BYTES);
+        hello.extend(in POST_HANDSHAKE_AUTH.as_bytes());
+        put(inout hello, at, U16_BYTES, extensions +% EXTENSION_BYTES);
+        let body = hello.len() -% HEADER_BYTES;
+        put(inout hello, LENGTH_AT, U24_BYTES, body);
+        let parsed = parse_client_hello(in hello.as_slice(), in alpn, ED25519);
+        parsed.params.as_slice().eq(in params)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Whether a token from `PORT` of 192.0.2.1 is taken from `port` of `from`.
+fn accept(retry: bool, in from: Slice[u8], port: u16)
+    eff [Ffi[Crypto], Fail[CryptoError], Fail[AddressError]] {
+    let mut key = ChunkSeq::new[u8]();
+    key.resize(KEY_BYTES, 7);
+    let mut ip = ChunkSeq::new[u8]();
+    ip.extend(in SAME_HOST.as_bytes());
+    let none = ChunkSeq::new[u8]();
+    let token = address_token(
+        in key.as_slice(),
+        in ip.as_slice(),
+        PORT,
+        retry,
+        in none.as_slice(),
+        NOW,
+    );
+    let _ = address_validate(
+        in key.as_slice(),
+        in from,
+        port,
+        in token.as_slice(),
+        NOW,
+        LIFETIME,
+        LIFETIME,
+    );
+}
+
+fn taken(retry: bool, in from: Str, port: u16) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[AddressError] in {
+            accept(retry, in from.as_bytes(), port);
+            true
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn main() -> i32 eff [Ffi[Crypto]] {
+    if !keeps(in DISCARDED, in SEVEN_DAYS, TICKET_BYTES) {
+        return 1;
+    }
+    if !keeps(in PAST_SEVEN_DAYS, in SEVEN_DAYS, TICKET_BYTES) {
+        return 2;
+    }
+    if !offer_ignored() {
+        return 3;
+    }
+    if !taken(false, in SAME_HOST, OTHER_PORT) {
+        return 4;
+    }
+    if taken(false, in OTHER_HOST, PORT) {
+        return 5;
+    }
+    if !taken(true, in SAME_HOST, PORT) {
+        return 6;
+    }
+    if taken(true, in SAME_HOST, OTHER_PORT) {
+        return 7;
+    }
+    0
+}

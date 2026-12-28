@@ -42,9 +42,9 @@ use self::llama::{
     ENTRY_LEN,
     ENTRY_SCORE,
     check_tokenizer,
-    decode_piece,
     entry_word,
     llama_failure,
+    split_piece,
 };
 use self::model::MAX_VOCAB;
 use self::num::u64_zero;
@@ -131,15 +131,21 @@ impl Tokenizer {
         self.pieces.copy_at(widen_u64(token))
     }
 
-    // Appends the bytes `run.c` prints for `token` after `previous`: a
-    // leading space is dropped after BOS, a `<0xHH>` piece becomes that byte,
-    // and a single byte that is neither graphic nor whitespace is dropped.
+    // Appends the bytes of `token` after `previous`: a leading space is
+    // dropped after BOS, and a `<0xHH>` piece becomes that byte. A character
+    // outside the vocabulary arrives as one such byte per token, so the bytes
+    // can hold control characters: filter them before writing to a terminal.
     pub fn decode(in self, previous: u32, token: u32, inout r#out: ChunkSeq[u8])
         eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
         let piece = self.piece(token);
         let mut got = ChunkSeq::with_capacity[u64](DECODE_WORDS);
         got.resize(DECODE_WORDS, 0);
-        let kind = decode_piece(in piece.as_slice(), previous == BOS, inout got[0..DECODE_WORDS]);
+        let kind = split_piece(
+            in piece.as_slice(),
+            previous == BOS,
+            false,
+            inout got[0..DECODE_WORDS],
+        );
         if kind == DECODE_PIECE {
             let from = got[(DECODE_AT)];
             r#out.extend(in piece[from..from + got[(DECODE_LEN)]]);
@@ -272,5 +278,26 @@ impl Encoder {
         };
         r#out.truncate(n);
         r#out
+    }
+}
+
+test {
+    // U+1F600 as the four byte pieces a llama2 vocabulary spells it with.
+    @test
+    fn a_character_spelled_as_bytes_decodes_whole() -> bool
+        eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+        let mut pieces = strings();
+        let mut scores = ChunkSeq::new[f32]();
+        for piece in ["<unk>", "<s>", "</s>", "<0xF0>", "<0x9F>", "<0x98>", "<0x80>"] {
+            pieces.add(in piece.as_bytes());
+            scores.push(0.0);
+        }
+        let tokenizer = new_tokenizer(sink pieces, sink scores, 6);
+        let mut ids = ChunkSeq::new[u32]();
+        for id in [3, 4, 5, 6] {
+            ids.push(id);
+        }
+        let text = tokenizer.decode_all(BOS, in ids.as_slice());
+        text.as_slice().eq(in "\u{1F600}".as_bytes())
     }
 }

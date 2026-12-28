@@ -1121,7 +1121,7 @@ theorem taken_read (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
 -- Check the id assignment at submit and every step from a completion queue
 -- entry to the request it releases.
 noncomputable def parseTable (bodies : List (List String)) : Option Bool := do
-  let [bit, ring, submit, index, complete, poll] := bodies | none
+  let [bit, ring, submit, index, complete, harvest, poll] := bodies | none
   guard <| bit == [")", "->", "u64", "{", "9223372036854775808"]
   let [_, initial] := ring.splitOn "next:" | none
   guard <| initial.take 3 == ["1,", "requests:", "ChunkSeq::new[UringRequest](),"]
@@ -1133,7 +1133,11 @@ noncomputable def parseTable (bodies : List (List String)) : Option Bool := do
   let [_, stored] := pushed.splitOn "d.requests.push(UringRequest" | none
   guard <| stored == ["{", "id,", "fd,", "op,", "offset,", "token,", "buf,", "len", "});",
     "uring_flush_for_outside_loop(in", "d);", "Result::Ok(id)"]
-  let [_, called] := poll.splitOn "uring_complete(inout" | none
+  -- A poll collects through the harvest, on a refused submission and at its end.
+  let [_, retried, collected] := poll.splitOn "uring_harvest(inout" | none
+  guard <| retried.take 3 == ["d,", "inout", "r#out)"]
+  guard <| collected == ["d,", "inout", "r#out);", "r#out"]
+  let [_, called] := harvest.splitOn "uring_complete(inout" | none
   guard <| called.take 5 == ["d,", "c.user_data,", "c.res,", "c.flags,", "inout"]
   guard <| complete == ["inout", "d:", "UringDriver,", "user_data:", "u64,", "res:", "i32,", "flags:",
     "u32,", "inout", "r#out.{completions,", "data}:", "UringPoll,", ")", "->", "u32", "eff",

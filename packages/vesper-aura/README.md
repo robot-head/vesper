@@ -7,7 +7,9 @@ event subscriptions. The package validates it against budgets (nodes, children,
 depth, properties, subscriptions, text, patches), plans a sparse patch list
 against the mounted tree, and keeps widget, property-slot and subscription
 identities stable across reorder and reparent. A change of kind replaces the
-widget.
+widget. A backend reports each change event it delivers with
+`reconciler_edited`, and the next plan then writes that field's `Value` even if
+the view's is unchanged.
 
 | Module | Contents |
 | --- | --- |
