@@ -4,18 +4,20 @@
 //
 // Monomorphization names each instance after the models its bounds selected,
 // so a collection is branded where it is built (the struct literal in a
-// constructor instance) and where its order is used (the receiver of a method
-// instance that takes more than the map). This pass unifies the collection
-// values that flow between those places, through bindings, assignments, block
-// and arm results, returns, call arguments and results, and reports a value
-// that reaches two brands. A value held in a field, tuple or pattern is not
-// followed.
+// constructor instance) and where its order is used: the receiver of a method
+// instance that calls a comparison or hash conformance, directly or through
+// the methods it calls. This pass unifies the collection values that flow
+// between those places, through bindings, assignments, block and arm results,
+// returns, call arguments and results, and reports a value that reaches two
+// brands. Each call relates its arguments and result as the callee's body
+// does, apart from every other call. A value held in a field, tuple or pattern
+// is not followed.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     Ast,
-    ConfNode,
+    ClauseNode,
     EX_BINARY,
     EX_BLOCK,
     EX_CALL,
@@ -25,16 +27,15 @@ use @vesper/ast::{
     EX_TUPLE,
     EX_UNARY,
     FnNode,
+    GenericNode,
     ItemNode,
     PAT_CONSTRUCTOR,
-    TYPE_INFER,
     TYPE_NAMED,
     TraitRefNode,
     arg_at,
     expr_at,
     fn_node_at,
     item_at,
-    item_count,
     list_at,
     list_len,
     none,
@@ -44,24 +45,26 @@ use @vesper/ast::{
     symbol_base_eq,
     type_at,
 };
+use @vesper/ast::generators::{
+    EX_ASSIGN,
+    EX_BREAK,
+    EX_CLOSURE,
+    EX_FOR,
+    EX_HANDLE,
+    EX_INDEX,
+    EX_LOOP,
+    EX_MATCH,
+    EX_RANGE,
+    EX_RETURN,
+    EX_STRUCT,
+    EX_TRY,
+    PAT_BIND,
+    PAT_TUPLE,
+    STMT_LET,
+};
 use @vesper/check-collect::{name_is, name_text};
-use self::pact_ast::{INSTANCE_INFIX, ITEM_FN, ITEM_IMPL, InstancePlan, impl_at, impl_method_name};
+use self::pact_ast::{GENERATED_PREFIX, INSTANCE_INFIX, ITEM_FN, ITEM_IMPL, MODEL_PREFIX, impl_at};
 
-const EX_STRUCT: u8 = 4;
-const EX_INDEX: u8 = 8;
-const EX_TRY: u8 = 9;
-const EX_ASSIGN: u8 = 12;
-const EX_MATCH: u8 = 14;
-const EX_CLOSURE: u8 = 15;
-const EX_HANDLE: u8 = 16;
-const EX_LOOP: u8 = 17;
-const EX_FOR: u8 = 18;
-const EX_RANGE: u8 = 19;
-const EX_BREAK: u8 = 20;
-const EX_RETURN: u8 = 21;
-const STMT_LET: u8 = 1;
-const PAT_BIND: u8 = 2;
-const PAT_TUPLE: u8 = 4;
 const PAIR_WORDS: u64 = 2;
 
 const BTREE_BASE: Str = "CacheBTree";
@@ -87,6 +90,24 @@ const NO_SLOT: u32 = 4294967295;
 const ORDERED: u8 = 1;
 const HASHED: u8 = 2;
 
+// The conformances a function calls, as bits.
+const USES_ORD: u32 = 1;
+const USES_HASH: u32 = 2;
+const USES_EQ: u32 = 4;
+// Ends a trait's name and a model's name in a conformance function's name.
+const TRAIT_END: u8 = 46;
+const NAME_END: u8 = 36;
+
+// How far a function's body has been walked.
+const ACTIVE: u32 = 1;
+const DONE: u32 = 2;
+
+// The brands of a collection: its order or hash, and its equality.
+copy struct Brands {
+    first: u32,
+    second: u32,
+}
+
 pub copy struct BrandConflict {
     start: u32,
     end: u32,
@@ -96,51 +117,56 @@ pub copy struct BrandConflict {
 }
 
 struct Flow {
-    // Union-find over values, and the brand of each class.
+    // Union-find over values, and the brands of each class.
     parent: ChunkSeq[u32],
     brand: ChunkSeq[u32],
-    // The bindings in scope and their values.
+    equality: ChunkSeq[u32],
+    // The bindings in scope and their values; those below `base` belong to
+    // other functions.
     names: ChunkSeq[u32],
     values: ChunkSeq[u32],
-    // By name symbol: the function item's node plus one, and the origin of an
-    // instance plus one.
+    base: u64,
+    // By name symbol: the function item's node plus one.
     functions: ChunkSeq[u32],
-    origins: ChunkSeq[u32],
     // By function node: where its parameters' values and then its result's
     // start in `signature_values`, plus one.
     signatures: ChunkSeq[u32],
     signature_values: ChunkSeq[u32],
-    // The function being walked, and the value it or a closure returns.
+    // By function node: `ACTIVE` or `DONE`, and the conformances it calls.
+    states: ChunkSeq[u32],
+    evidence: ChunkSeq[u32],
+    // The function being walked, the value it or a closure returns, the
+    // conformances it calls, and whether it has a report.
     name: u32,
     result: u32,
+    used: u32,
+    reported: bool,
     conflicts: ChunkSeq[BrandConflict],
 }
 
 // The collection values that reach two brands, at most one for each function.
-// `a` is the module of the instances `plan` made.
-pub fn brand_conflicts(in a: Ast, in plan: InstancePlan) -> ChunkSeq[BrandConflict] {
+// `a` is a monomorphized module.
+pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
     let mut flow = Flow {
         parent: ChunkSeq::new[u32](),
         brand: ChunkSeq::new[u32](),
+        equality: ChunkSeq::new[u32](),
         names: ChunkSeq::new[u32](),
         values: ChunkSeq::new[u32](),
+        base: 0,
         functions: ChunkSeq::new[u32](),
-        origins: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
         signature_values: ChunkSeq::new[u32](),
+        states: ChunkSeq::new[u32](),
+        evidence: ChunkSeq::new[u32](),
         name: none(),
         result: NO_SLOT,
+        used: 0,
+        reported: false,
         conflicts: ChunkSeq::new[BrandConflict](),
     };
     if !has_model(in a) {
         return flow.conflicts;
-    }
-    for i in 0..plan.clone_name.len() {
-        let name = plan.clone_name.try_get(i).unwrap_or(none());
-        let origin = plan.clone_origin.try_get(i).unwrap_or(none());
-        if name != none() && origin != none() {
-            record(inout flow.origins, name, origin +% 1);
-        }
     }
     for i in 0..a.m_items.len() {
         let item = item_of(in a, i);
@@ -148,14 +174,10 @@ pub fn brand_conflicts(in a: Ast, in plan: InstancePlan) -> ChunkSeq[BrandConfli
             record(inout flow.functions, fn_node_at(in a, item.node).name, item.node +% 1);
         }
     }
-    // Instances follow the functions that call them, so walking backwards
-    // brands a constructor before the code that uses what it returns.
-    let mut at = a.m_items.len();
-    while at > 0 {
-        at = at -% 1;
-        let item = item_of(in a, at);
+    for i in 0..a.m_items.len() {
+        let item = item_of(in a, i);
         if item.kind == ITEM_FN {
-            check_function(inout flow, in a, item.node);
+            analyze(inout flow, in a, item.node);
         } else if item.kind == ITEM_IMPL {
             let methods = impl_at(in a, item.node).methods;
             for m in 0..list_len(in a, methods) {
@@ -171,12 +193,14 @@ pub fn brand_conflicts(in a: Ast, in plan: InstancePlan) -> ChunkSeq[BrandConfli
 pub fn model_trait(in a: Ast, model: u32) -> Str {
     for i in 0..a.confs.len() {
         if let Option::Some(conf) = a.confs.at(i) {
-            if conf.model == model && orders(in a, conf, HASHED) {
-                let hashes = match a.trait_refs.get(idx_from_raw[TraitRefNode](conf.trait_ref)) {
-                    Option::Some(r) => names_type(in a, r.name, in HASH_TRAIT),
-                    Option::None => false,
-                };
-                return if hashes { HASH_TRAIT } else { EQ_TRAIT };
+            if conf.model == model {
+                let bit = conformance_bit(in a, model);
+                if bit == USES_HASH {
+                    return HASH_TRAIT;
+                }
+                if bit == USES_EQ {
+                    return EQ_TRAIT;
+                }
             }
         }
     }
@@ -213,23 +237,65 @@ fn has_model(in a: Ast) -> bool {
     false
 }
 
-fn check_function(inout flow: Flow, in a: Ast, node: u32) {
-    let f = fn_node_at(in a, node);
-    if f.body == none() {
+// Walks the function `node` once, when first reached: its callees are walked
+// before the calls to them relate any values.
+fn analyze(inout flow: Flow, in a: Ast, node: u32) {
+    if recorded(in flow.states.as_slice(), node) != 0 {
         return;
     }
-    let origin = recorded(in flow.origins.as_slice(), f.name);
-    let first = signature(inout flow, in a, node, origin);
-    flow.name = f.name;
-    flow.names.clear();
-    flow.values.clear();
-    let count = list_len(in a, f.params);
-    for i in 0..count {
-        flow.names.push(param_at(in a, list_at(in a, f.params, i)).name);
-        flow.values.push(signature_value(in flow, first +% i));
+    record(inout flow.states, node, ACTIVE);
+    let f = fn_node_at(in a, node);
+    if f.body != none() {
+        let first = signature(inout flow, in a, node);
+        let caller = flow.name;
+        let result = flow.result;
+        let used = flow.used;
+        let reported = flow.reported;
+        let base = flow.base;
+        flow.name = f.name;
+        flow.used = 0;
+        flow.reported = false;
+        flow.base = flow.names.len();
+        let count = list_len(in a, f.params);
+        for i in 0..count {
+            flow.names.push(param_at(in a, list_at(in a, f.params, i)).name);
+            flow.values.push(signature_value(in flow, first +% i));
+        }
+        flow.result = signature_value(in flow, first +% count);
+        check_body(inout flow, in a, f.body);
+        brand_receiver(inout flow, in a, node, first);
+        record(inout flow.evidence, node, flow.used);
+        flow.names.truncate(flow.base);
+        flow.values.truncate(flow.base);
+        flow.name = caller;
+        flow.result = result;
+        flow.used = used;
+        flow.reported = reported;
+        flow.base = base;
     }
-    flow.result = signature_value(in flow, first +% count);
-    check_body(inout flow, in a, f.body);
+    record(inout flow.states, node, DONE);
+}
+
+// A method takes its map's brands from its instance when it calls the
+// conformance they come from: one that only reads positions leaves them alone.
+fn brand_receiver(inout flow: Flow, in a: Ast, node: u32, first: u64) {
+    let f = fn_node_at(in a, node);
+    if list_len(in a, f.params) == 0 {
+        return;
+    }
+    let receiver = param_at(in a, list_at(in a, f.params, 0));
+    if !name_is(in a, receiver.name, in RECEIVER) {
+        return;
+    }
+    let kind = collection_kind_of_type(in a, receiver.ty);
+    if kind == 0 {
+        return;
+    }
+    let key = list_at(in a, type_at(in a, receiver.ty).b, 0);
+    let brands = instance_brands(in a, f.name, kind, key, flow.used);
+    let value = slot_of(inout flow, brands);
+    let at = expr_at(in a, f.body);
+    join(inout flow, signature_value(in flow, first), value, at.start, at.end);
 }
 
 // A method left in its impl has no instance name: only its body is followed.
@@ -239,21 +305,16 @@ fn check_method(inout flow: Flow, in a: Ast, node: u32) {
         return;
     }
     flow.name = f.name;
-    flow.names.clear();
-    flow.values.clear();
+    flow.base = flow.names.len();
     flow.result = NO_SLOT;
+    flow.reported = false;
     check_body(inout flow, in a, f.body);
 }
 
 fn check_body(inout flow: Flow, in a: Ast, body: u32) {
-    let before = flow.conflicts.len();
     let value = walk(inout flow, in a, body);
     let at = expr_at(in a, body);
     join(inout flow, flow.result, value, at.start, at.end);
-    // One report for each function: later ones follow from the first.
-    if flow.conflicts.len() > before {
-        flow.conflicts.truncate(before +% 1);
-    }
 }
 
 fn signature_value(in flow: Flow, at: u64) -> u32 {
@@ -261,12 +322,10 @@ fn signature_value(in flow: Flow, at: u64) -> u32 {
 }
 
 // Where the values of the function `node` start in `signature_values`.
-// `origin` is what `origins` records for its name.
 fn signature(
-    inout flow.{brand, parent, signature_values, signatures}: Flow,
+    inout flow.{brand, equality, parent, signature_values, signatures}: Flow,
     in a: Ast,
     node: u32,
-    origin: u32,
 ) -> u64 {
     let known = recorded(in flow.signatures.as_slice(), node);
     if known != 0 {
@@ -274,82 +333,65 @@ fn signature(
     }
     let f = fn_node_at(in a, node);
     let first = flow.signature_values.len();
-    let count = list_len(in a, f.params);
-    for i in 0..count {
+    for i in 0..list_len(in a, f.params) {
         let p = param_at(in a, list_at(in a, f.params, i));
-        let value = position_value(inout flow, in a, f, p.ty, i, origin);
+        let value = position_value(inout flow, in a, f, p.ty);
         flow.signature_values.push(value);
     }
-    let value = position_value(inout flow, in a, f, f.result, count, origin);
+    let value = position_value(inout flow, in a, f, f.result);
     flow.signature_values.push(value);
     record(inout flow.signatures, node, wrapping_u32(first) +% 1);
     first
 }
 
-// The value of the parameter `position` of `f`, or of its result at the
-// position past them: `NO_SLOT` when `ty` is no keyed collection.
+// The value of a parameter or result of `f` with the type `ty`: `NO_SLOT` when
+// it can hold no keyed collection. A type parameter of an unbounded generic
+// function can hold one of any brand.
 fn position_value(
-    inout flow.{parent, brand}: Flow,
+    inout flow.{brand, equality, parent}: Flow,
     in a: Ast,
     f: FnNode,
     ty: u32,
-    position: u64,
-    origin: u32,
 ) -> u32 {
-    let kind = collection_kind_of_type(in a, ty);
-    if kind == 0 {
+    if collection_kind_of_type(in a, ty) == 0 && !is_type_parameter(in a, f, ty) {
         return NO_SLOT;
     }
-    let written = written_brand(in a, ty);
-    if written != UNBRANDED {
-        return new_slot(inout flow, written);
+    new_slot(inout flow, written_brands(in a, ty))
+}
+
+fn is_type_parameter(in a: Ast, f: FnNode, ty: u32) -> bool {
+    if ty == none() {
+        return false;
     }
-    if origin == 0 {
-        return new_slot(inout flow, UNBRANDED);
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return false;
     }
-    if position == 0 && position < list_len(in a, f.params) {
-        let receiver = param_at(in a, list_at(in a, f.params, 0)).name;
-        if name_is(in a, receiver, in RECEIVER) {
-            // A method that takes only the map leaves its order alone. One
-            // that takes more uses it, as its instance names it.
-            if list_len(in a, f.params) == 1 {
-                return NO_SLOT;
-            }
-            let key = list_at(in a, type_at(in a, ty).b, 0);
-            return new_slot(inout flow, instance_brand(in a, f.name, kind, key));
-        }
-    }
-    // A type parameter instantiated with a collection is shared by values of
-    // any brand.
-    let source = written_function(in a, origin -% 1);
-    if source != none() {
-        let g = fn_node_at(in a, source);
-        let declared = if position < list_len(in a, g.params) {
-            param_at(in a, list_at(in a, g.params, position)).ty
-        } else {
-            g.result
-        };
-        if type_at(in a, declared).kind != TYPE_INFER
-            && collection_kind_of_type(in a, declared) == 0
+    for i in 0..list_len(in a, f.generics) {
+        if let Option::Some(g) = a.generics
+            .get(idx_from_raw[GenericNode](list_at(in a, f.generics, i)))
         {
-            return NO_SLOT;
+            if !g.row && g.name == node.a {
+                return true;
+            }
         }
     }
-    new_slot(inout flow, UNBRANDED)
+    false
 }
 
-// A value of brand `brand`, or no tracked value when it has none.
-fn slot_of(inout flow.{parent, brand}: Flow, brand: u32) -> u32 {
-    if brand == UNBRANDED {
+// A value of the brands `brands`, or no tracked value when it has none.
+fn slot_of(inout flow.{brand, equality, parent}: Flow, brands: Brands) -> u32 {
+    if brands.first == UNBRANDED && brands.second == UNBRANDED {
         return NO_SLOT;
     }
-    new_slot(inout flow, brand)
+    new_slot(inout flow, brands)
 }
 
-fn new_slot(inout flow.{parent, brand}: Flow, value: u32) -> u32 {
+fn new_slot(inout flow.{brand, equality, parent}: Flow, brands: Brands) -> u32 {
     let id = wrapping_u32(flow.parent.len());
     flow.parent.push(id);
-    flow.brand.push(value);
+    flow.brand.push(brands.first);
+    flow.equality.push(brands.second);
     id
 }
 
@@ -367,10 +409,21 @@ fn root(inout flow.{parent}: Flow, slot: u32) -> u32 {
     at
 }
 
+fn brands_of(in flow: Flow, class: u32) -> Brands {
+    Brands {
+        first: flow.brand.try_get(widen_u64(class)).unwrap_or(UNBRANDED),
+        second: flow.equality.try_get(widen_u64(class)).unwrap_or(UNBRANDED),
+    }
+}
+
+fn differ(want: u32, have: u32) -> bool {
+    want != UNBRANDED && have != UNBRANDED && want != have
+}
+
 // Makes `found` the same value as `expected`, recording a conflict when their
 // brands differ; the joined value.
 fn join(
-    inout flow.{brand, conflicts, parent}: Flow,
+    inout flow.{brand, conflicts, equality, parent, reported}: Flow,
     expected: u32,
     found: u32,
     start: u32,
@@ -387,16 +440,36 @@ fn join(
     if left == right {
         return left;
     }
-    let want = flow.brand.try_get(widen_u64(left)).unwrap_or(UNBRANDED);
-    let have = flow.brand.try_get(widen_u64(right)).unwrap_or(UNBRANDED);
-    if want != UNBRANDED && have != UNBRANDED && want != have {
-        flow.conflicts
-            .push(BrandConflict { start, end, expected: model_of(want), found: model_of(have) });
+    let want = Brands {
+        first: flow.brand.try_get(widen_u64(left)).unwrap_or(UNBRANDED),
+        second: flow.equality.try_get(widen_u64(left)).unwrap_or(UNBRANDED),
+    };
+    let have = Brands {
+        first: flow.brand.try_get(widen_u64(right)).unwrap_or(UNBRANDED),
+        second: flow.equality.try_get(widen_u64(right)).unwrap_or(UNBRANDED),
+    };
+    let ordered = differ(want.first, have.first);
+    if ordered || differ(want.second, have.second) {
+        // One report for each function: later ones follow from the first.
+        if !flow.reported {
+            let expected = if ordered { want.first } else { want.second };
+            let found = if ordered { have.first } else { have.second };
+            flow.conflicts.push(BrandConflict {
+                start,
+                end,
+                expected: model_of(expected),
+                found: model_of(found),
+            });
+            flow.reported = true;
+        }
         return left;
     }
     let _ = flow.parent.try_set(widen_u64(right), left);
-    if want == UNBRANDED {
-        let _ = flow.brand.try_set(widen_u64(left), have);
+    if want.first == UNBRANDED {
+        let _ = flow.brand.try_set(widen_u64(left), have.first);
+    }
+    if want.second == UNBRANDED {
+        let _ = flow.equality.try_set(widen_u64(left), have.second);
     }
     left
 }
@@ -407,35 +480,6 @@ fn model_of(brand: u32) -> u32 {
     } else {
         brand -% MODEL_BASE
     }
-}
-
-// The function or inherent method of `a` whose instances are named after
-// `origin`, or `none()`. A bounded one has left the module's items, so every
-// item is searched.
-fn written_function(in a: Ast, origin: u32) -> u32 {
-    let wanted = name_text(in a, origin);
-    for i in 0..item_count(in a) {
-        let item = item_at(in a, i);
-        if item.kind == ITEM_FN {
-            if fn_node_at(in a, item.node).name == origin {
-                return item.node;
-            }
-        } else if item.kind == ITEM_IMPL {
-            let imp = impl_at(in a, item.node);
-            let head = type_at(in a, imp.ty);
-            if head.kind != TYPE_NAMED {
-                continue;
-            }
-            for m in 0..list_len(in a, imp.methods) {
-                let node = list_at(in a, imp.methods, m);
-                let text = impl_method_name(in a, head.a, fn_node_at(in a, node).name);
-                if text.as_bytes() == wanted.as_bytes() {
-                    return node;
-                }
-            }
-        }
-    }
-    none()
 }
 
 // Whether `name` is `target`, on its own or at the end of a module path.
@@ -488,35 +532,106 @@ fn collection_kind_of_type(in a: Ast, ty: u32) -> u8 {
     collection_kind(in a, node.a)
 }
 
-// The brand a collection type writes as its third argument.
-fn written_brand(in a: Ast, ty: u32) -> u32 {
+// The brands a collection type writes as its third argument.
+fn written_brands(in a: Ast, ty: u32) -> Brands {
     let node = type_at(in a, ty);
     if list_len(in a, node.b) != BRANDED_ARITY {
-        return UNBRANDED;
+        return Brands { first: UNBRANDED, second: UNBRANDED };
     }
-    let brand = type_at(in a, list_at(in a, node.b, BRAND_ARG));
-    if brand.kind == TYPE_NAMED && is_model(in a, brand.a) {
-        return brand.a +% MODEL_BASE;
+    let written = type_at(in a, list_at(in a, node.b, BRAND_ARG));
+    if written.kind == TYPE_NAMED && is_model(in a, written.a) {
+        let brand = written.a +% MODEL_BASE;
+        if conformance_bit(in a, written.a) == USES_EQ {
+            return Brands { first: UNBRANDED, second: brand };
+        }
+        return Brands { first: brand, second: UNBRANDED };
     }
-    CANONICAL
+    let second = if collection_kind(in a, node.a) == HASHED {
+        CANONICAL
+    } else {
+        UNBRANDED
+    };
+    Brands { first: CANONICAL, second: second }
 }
 
-// The brand the instance `name` gives a collection of `kind` with keys of the
-// type `key`, `none()` when unknown.
-fn instance_brand(in a: Ast, name: u32, kind: u8, key: u32) -> u32 {
-    let key_name = if key == none() {
-        none()
+// The bit of the trait named `name`, or none.
+fn trait_bit(in a: Ast, name: u32) -> u32 {
+    if names_type(in a, name, in ORD_TRAIT) {
+        USES_ORD
+    } else if names_type(in a, name, in HASH_TRAIT) {
+        USES_HASH
+    } else if names_type(in a, name, in EQ_TRAIT) {
+        USES_EQ
     } else {
-        let node = type_at(in a, key);
-        if node.kind == TYPE_NAMED {
-            node.a
-        } else {
-            none()
-        }
-    };
+        0
+    }
+}
+
+// The bit of the trait the model `model` conforms to.
+fn conformance_bit(in a: Ast, model: u32) -> u32 {
     for i in 0..a.confs.len() {
         if let Option::Some(conf) = a.confs.at(i) {
-            if conf.model == none() || !orders(in a, conf, kind) {
+            if conf.model == model {
+                if let Option::Some(r) = a.trait_refs
+                    .get(idx_from_raw[TraitRefNode](conf.trait_ref))
+                {
+                    return trait_bit(in a, r.name);
+                }
+            }
+        }
+    }
+    0
+}
+
+// Whether `text` holds `part` at `from`, followed by the byte `end`.
+fn spells(in text: Slice[u8], from: u64, in part: Slice[u8], end: u8) -> bool {
+    for i in 0..part.len() {
+        if text.try_get(from +% i) != part.try_get(i) {
+            return false;
+        }
+    }
+    text.try_get(from +% part.len()) == Option::Some(end)
+}
+
+// The bit of the conformance the function named `name` implements:
+// `model$Name$method` or `impl$Trait.Type$method`.
+fn called_bit(in a: Ast, name: u32) -> u32 {
+    let text = name_text(in a, name);
+    let bytes = text.as_bytes();
+    let model = MODEL_PREFIX.as_bytes();
+    let generated = GENERATED_PREFIX.as_bytes();
+    if bytes.len() > model.len() && bytes[0..model.len()].eq(in model) {
+        for i in 0..a.confs.len() {
+            if let Option::Some(conf) = a.confs.at(i) {
+                if conf.model != none() {
+                    let written = name_text(in a, conf.model);
+                    if spells(in bytes, model.len(), in written.as_bytes(), NAME_END) {
+                        return conformance_bit(in a, conf.model);
+                    }
+                }
+            }
+        }
+    } else if bytes.len() > generated.len() && bytes[0..generated.len()].eq(in generated) {
+        let from = generated.len();
+        if spells(in bytes, from, in ORD_TRAIT.as_bytes(), TRAIT_END) {
+            return USES_ORD;
+        }
+        if spells(in bytes, from, in HASH_TRAIT.as_bytes(), TRAIT_END) {
+            return USES_HASH;
+        }
+        if spells(in bytes, from, in EQ_TRAIT.as_bytes(), TRAIT_END) {
+            return USES_EQ;
+        }
+    }
+    0
+}
+
+// The model of the trait `bit` that the instance `name` was made with for keys
+// of the type `key_name`, or the canonical conformance.
+fn selected_brand(in a: Ast, name: u32, bit: u32, key_name: u32) -> u32 {
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            if conf.model == none() || conformance_bit(in a, conf.model) != bit {
                 continue;
             }
             let target = type_at(in a, conf.self_ty);
@@ -531,16 +646,31 @@ fn instance_brand(in a: Ast, name: u32, kind: u8, key: u32) -> u32 {
     CANONICAL
 }
 
-// Whether `conf` is of a trait that lays out a collection of `kind`.
-fn orders(in a: Ast, in conf: ConfNode, kind: u8) -> bool {
-    let Option::Some(reference) = a.trait_refs
-        .get(idx_from_raw[TraitRefNode](conf.trait_ref)) else {
-        return false;
+// The brands the instance `name` gives a collection of `kind` with keys of the
+// type `key` (`none()` when unknown), for the conformances in `used`.
+fn instance_brands(in a: Ast, name: u32, kind: u8, key: u32, used: u32) -> Brands {
+    let key_name = if key == none() {
+        none()
+    } else {
+        let node = type_at(in a, key);
+        if node.kind == TYPE_NAMED {
+            node.a
+        } else {
+            none()
+        }
     };
-    if kind == ORDERED {
-        return names_type(in a, reference.name, in ORD_TRAIT);
-    }
-    names_type(in a, reference.name, in HASH_TRAIT) || names_type(in a, reference.name, in EQ_TRAIT)
+    let order = if kind == ORDERED { USES_ORD } else { USES_HASH };
+    let first = if (used & order) != 0 {
+        selected_brand(in a, name, order, key_name)
+    } else {
+        UNBRANDED
+    };
+    let second = if kind == HASHED && (used & USES_EQ) != 0 {
+        selected_brand(in a, name, USES_EQ, key_name)
+    } else {
+        UNBRANDED
+    };
+    Brands { first: first, second: second }
 }
 
 fn is_model(in a: Ast, sym: u32) -> bool {
@@ -598,7 +728,7 @@ fn selected(in a: Ast, name: u32, model: u32) -> bool {
 
 fn lookup(in flow: Flow, name: u32) -> u32 {
     let mut at = flow.names.len();
-    while at > 0 {
+    while at > flow.base {
         at = at -% 1;
         if flow.names.try_get(at) == Option::Some(name) {
             return flow.values.try_get(at).unwrap_or(NO_SLOT);
@@ -681,7 +811,14 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         }
         let kind = collection_kind(in a, n.a);
         if kind != 0 {
-            return new_slot(inout flow, instance_brand(in a, flow.name, kind, none()));
+            let brands = instance_brands(
+                in a,
+                flow.name,
+                kind,
+                none(),
+                USES_ORD | USES_HASH | USES_EQ,
+            );
+            return new_slot(inout flow, brands);
         }
     } else if k == EX_FIELD || k == EX_TRY || k == EX_BREAK {
         let _ = walk(inout flow, in a, n.a);
@@ -705,6 +842,25 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     } else if k == EX_HANDLE {
         let _ = walk(inout flow, in a, n.c);
         let _ = walk(inout flow, in a, n.d);
+        for i in 0..list_len(in a, n.e) {
+            let Option::Some(clause) = a.clauses
+                .get(idx_from_raw[ClauseNode](list_at(in a, n.e, i))) else {
+                continue;
+            };
+            let mark = flow.names.len();
+            if n.b != none() {
+                shadow(inout flow, in a, n.b);
+            }
+            for p in 0..list_len(in a, clause.pats) {
+                shadow(inout flow, in a, list_at(in a, clause.pats, p));
+            }
+            let outer = flow.result;
+            flow.result = NO_SLOT;
+            let _ = walk(inout flow, in a, clause.body);
+            flow.result = outer;
+            flow.names.truncate(mark);
+            flow.values.truncate(mark);
+        }
     }
     NO_SLOT
 }
@@ -716,9 +872,8 @@ fn walk_statement(inout flow: Flow, in a: Ast, id: u32) {
         return;
     }
     if collection_kind_of_type(in a, statement.ty) != 0 {
-        let brand = written_brand(in a, statement.ty);
-        if brand != UNBRANDED {
-            let annotated = new_slot(inout flow, brand);
+        let annotated = slot_of(inout flow, written_brands(in a, statement.ty));
+        if annotated != NO_SLOT {
             let at = expr_at(in a, statement.value);
             value = join(inout flow, annotated, value, at.start, at.end);
         }
@@ -754,6 +909,7 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     let callee = expr_at(in a, n.a);
     let mut target = 0;
     if callee.kind == EX_NAME && lookup(in flow, callee.a) == NO_SLOT {
+        flow.used = flow.used | called_bit(in a, callee.a);
         target = recorded(in flow.functions.as_slice(), callee.a);
     }
     if target == 0 {
@@ -763,10 +919,15 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         }
         return NO_SLOT;
     }
-    let f = fn_node_at(in a, target -% 1);
-    let origin = recorded(in flow.origins.as_slice(), f.name);
-    let first = signature(inout flow, in a, target -% 1, origin);
+    let node = target -% 1;
+    let f = fn_node_at(in a, node);
     let count = list_len(in a, f.params);
+    let mut values = ChunkSeq::new[u32]();
+    values.resize(count, NO_SLOT);
+    let mut starts = ChunkSeq::new[u32]();
+    starts.resize(count, n.start);
+    let mut ends = ChunkSeq::new[u32]();
+    ends.resize(count, n.end);
     for i in 0..list_len(in a, n.c) {
         let argument = arg_at(in a, list_at(in a, n.c, i));
         let value = walk(inout flow, in a, argument.expr);
@@ -774,7 +935,66 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
             continue;
         }
         let at = expr_at(in a, argument.expr);
-        let _ = join(inout flow, signature_value(in flow, first +% i), value, at.start, at.end);
+        let _ = values.try_set(i, value);
+        let _ = starts.try_set(i, at.start);
+        let _ = ends.try_set(i, at.end);
     }
-    signature_value(in flow, first +% count)
+    analyze(inout flow, in a, node);
+    flow.used = flow.used | recorded(in flow.evidence.as_slice(), node);
+    let first = signature(inout flow, in a, node);
+    // A recursive call shares the values of the body being walked.
+    if recorded(in flow.states.as_slice(), node) == ACTIVE {
+        for i in 0..count {
+            let start = starts.try_get(i).unwrap_or(n.start);
+            let end = ends.try_get(i).unwrap_or(n.end);
+            let value = values.try_get(i).unwrap_or(NO_SLOT);
+            let _ = join(inout flow, signature_value(in flow, first +% i), value, start, end);
+        }
+        return signature_value(in flow, first +% count);
+    }
+    let result = if signature_value(in flow, first +% count) == NO_SLOT {
+        NO_SLOT
+    } else {
+        new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED })
+    };
+    values.push(result);
+    starts.push(n.start);
+    ends.push(n.end);
+    relate(inout flow, first, in values, in starts, in ends);
+    result
+}
+
+// Relates the values of one call, each with its span, as the body whose
+// signature values start at `first` relates its own: a branded position brands
+// its value, and positions of one class take values of one class.
+fn relate(
+    inout flow: Flow,
+    first: u64,
+    in values: ChunkSeq[u32],
+    in starts: ChunkSeq[u32],
+    in ends: ChunkSeq[u32],
+) {
+    for i in 0..values.len() {
+        let slot = signature_value(in flow, first +% i);
+        if slot == NO_SLOT {
+            continue;
+        }
+        let class = root(inout flow, slot);
+        let value = values.try_get(i).unwrap_or(NO_SLOT);
+        let start = starts.try_get(i).unwrap_or(0);
+        let end = ends.try_get(i).unwrap_or(0);
+        let brands = brands_of(in flow, class);
+        let expected = slot_of(inout flow, brands);
+        let _ = join(inout flow, expected, value, start, end);
+        let mut at = i;
+        while at > 0 {
+            at = at -% 1;
+            let earlier = signature_value(in flow, first +% at);
+            let other = values.try_get(at).unwrap_or(NO_SLOT);
+            if earlier != NO_SLOT && other != NO_SLOT && root(inout flow, earlier) == class {
+                let _ = join(inout flow, other, value, start, end);
+                break;
+            }
+        }
+    }
 }
