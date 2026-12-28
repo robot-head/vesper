@@ -676,6 +676,147 @@ fn nomatch_ok() -> bool {
     }
 }
 
+// The codes and the helper a relocated instruction is checked for.
+const CODE_LDX_DW: u8 = 121;
+const CODE_LDX_W: u8 = 97;
+const CODE_CALL: u8 = 133;
+const POISON_HELPER: i32 = 195896080;
+const WIDE_COUNTER: u64 = 8;
+const NARROW_COUNTER: u64 = 4;
+const DATA_BIT_OFFSET: u64 = 32;
+const FLEX_DECLARED: u64 = 4;
+const FLEX_ELEMENT: u64 = 2;
+
+// A kernel whose `struct stats` is one `count` of `size` bytes: no `extra`.
+fn stats_kernel(size: u64, signed: bool) -> Btf eff [Fail[BtfError]] {
+    let mut b = btf_builder();
+    let counter = b.int("counter", size, signed);
+    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    names.push(b.str("count"));
+    types.push(counter);
+    offsets.push(0);
+    bits.push(0);
+    let name = b.str("stats");
+    b.aggregate(name, false, false, size, in names, in types, in offsets, in bits);
+    let blob = b.finish();
+    btf_load(in blob.as_slice())
+}
+
+// Loads `count`, which the program knows as an unsigned 8 bytes.
+fn count_program() -> Program eff [Fail[AsmError], Fail[CoreError]] {
+    let mut t = local_types();
+    let long = t.int("counter", WIDE_COUNTER, false);
+    let stats = t.structure("stats", WIDE_COUNTER);
+    t.member(stats, "count", long, 0);
+    let mut a = asm_new();
+    a.core_ldx(Size::DW, R0, R1, in t.spec_field(CoreReloc::FieldByteOffset, stats, "count"));
+    a.exit();
+    a.finish("count", ProgramType::Kprobe)
+}
+
+// `if the field exists { return s->extra; } return 0;`
+fn guarded_program() -> Program eff [Fail[AsmError], Fail[CoreError]] {
+    let mut t = local_types();
+    let long = t.int("counter", WIDE_COUNTER, false);
+    let stats = t.structure("stats", WIDE_COUNTER +% WIDE_COUNTER);
+    t.member(stats, "count", long, 0);
+    t.member(stats, "extra", long, WIDE_COUNTER);
+    let mut a = asm_new();
+    let absent = a.label();
+    a.core(R2, in t.spec_field(CoreReloc::FieldExists, stats, "extra"));
+    a.mov64(R0, Operand::Imm(0));
+    a.jmp(JmpOp::Eq, R2, Operand::Imm(0), absent);
+    a.core_ldx(Size::DW, R0, R1, in t.spec_field(CoreReloc::FieldByteOffset, stats, "extra"));
+    a.bind(absent);
+    a.exit();
+    a.finish("guarded", ProgramType::Kprobe)
+}
+
+fn slot_of(in p: Program, slot: u64) -> RawInsn {
+    let none = RawInsn { code: 0, dst: 0, src: 0, off: 0, imm: 0 };
+    p.base.insns.as_slice().try_get(slot).unwrap_or(none)
+}
+
+// A kernel whose `struct packet` ends in a flexible `data`.
+fn packet_kernel() -> Btf eff [Fail[BtfError]] {
+    let mut b = btf_builder();
+    let word = b.int("int", NARROW_COUNTER, false);
+    let byte = b.int("byte", 1, false);
+    let data = b.array(byte, word, 0);
+    let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut types: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    names.push(b.str("length"));
+    names.push(b.str("data"));
+    types.push(word);
+    types.push(data);
+    offsets.push(0);
+    offsets.push(DATA_BIT_OFFSET);
+    bits.push(0);
+    bits.push(0);
+    let name = b.str("packet");
+    b.aggregate(name, false, false, NARROW_COUNTER, in names, in types, in offsets, in bits);
+    let blob = b.finish();
+    btf_load(in blob.as_slice())
+}
+
+// The byte offset of an element of the flexible array.
+fn flexible_offset() -> u64 eff [Fail[CoreError], Fail[BtfError]] {
+    let mut t = local_types();
+    let byte = t.int("byte", 1, false);
+    let word = t.int("int", NARROW_COUNTER, false);
+    let data = t.array(byte, FLEX_DECLARED);
+    let packet = t.structure("packet", NARROW_COUNTER +% FLEX_DECLARED);
+    t.member(packet, "length", word, 0);
+    t.member(packet, "data", data, NARROW_COUNTER);
+    let spec = t.spec_field(CoreReloc::FieldByteOffset, packet, "data.2");
+    spec.target_value(in packet_kernel())
+}
+
+// A load takes the size of the kernel's field, and one that cannot, or whose
+// field the kernel does not have, is replaced without refusing the program.
+fn check_field_widths() -> bool eff [Fail[AsmError], Fail[CoreError], Fail[BtfError]] {
+    let count = count_program();
+    let wide = stats_kernel(WIDE_COUNTER, false);
+    let narrow = stats_kernel(NARROW_COUNTER, false);
+    let signed = stats_kernel(NARROW_COUNTER, true);
+    let same_size = core_apply(in count, in wide);
+    let narrowed = core_apply(in count, in narrow);
+    let refused = core_apply(in count, in signed);
+    let guarded = core_apply(in guarded_program(), in wide);
+    let poisoned = slot_of(in guarded, 3);
+    slot_of(in same_size, 0).code == CODE_LDX_DW
+        && slot_of(in narrowed, 0).code == CODE_LDX_W
+        && slot_of(in refused, 0).code == CODE_CALL
+        && slot_of(in refused, 0).imm == POISON_HELPER
+        && poisoned.code == CODE_CALL
+        && poisoned.imm == POISON_HELPER
+        && flexible_offset() == NARROW_COUNTER +% FLEX_ELEMENT
+}
+
+fn field_widths_ok() -> bool {
+    handle Fail[AsmError] in {
+        handle Fail[CoreError] in {
+            handle Fail[BtfError] in {
+                check_field_widths()
+            } with {
+                return v => v,
+                raise(e, _) => false,
+            }
+        } with {
+            return v => v,
+            raise(e, _) => false,
+        }
+    } with {
+        return v => v,
+        raise(e, _) => false,
+    }
+}
+
 fn mov(dst: u8, v: i32) -> Insn {
     Insn::Alu { wide: true, op: AluOp::Mov, dst, src: Operand::Imm(v) }
 }
@@ -933,6 +1074,10 @@ test {
     fn test_programs() -> bool { programs_ok() }
 
     fn test_target() -> bool { target_ok() }
+
+    fn test_field_widths() -> bool {
+        field_widths_ok()
+    }
 
     fn test_core_errors() -> bool {
         check_core_errors() && nomatch_ok() && check_local_cycles()

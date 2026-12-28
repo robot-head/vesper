@@ -24,7 +24,7 @@
 use self::btf::{BtfKind, sext32};
 use self::btf_ext::wd;
 use self::common::signed;
-use self::insn::{BpfClass, BpfSrc};
+use self::insn::{BpfClass, BpfSize, BpfSrc};
 use self::verifier::udiv;
 
 // Local type tree tags (see above).
@@ -434,6 +434,40 @@ fn find_member(
     (false, 0, 0, 0)
 }
 
+// Whether the member `find_member` finds is the last of the struct `id`, so
+// that an array of no elements there is a flexible one, of any index.
+fn is_last_member(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    id: u64,
+    in ltext: Slice[u8],
+    loff: u64,
+    llen: u64,
+    depth: u64,
+) -> bool {
+    let t = skip_mods(in tab, in idx, id);
+    let n = tf(in tab, in idx, t, 6);
+    if depth > MAX_MATCH_DEPTH || n == 0 {
+        return false;
+    }
+    let mname = te(in tab, in idx, t, 4, n -% 1, 0);
+    if name_is(in ltext, loff, llen, in strs, mname) {
+        return true;
+    }
+    slen(in strs, mname) == 0
+        && is_last_member(
+            in tab,
+            in idx,
+            in strs,
+            te(in tab, in idx, t, 4, n -% 1, 1),
+            in ltext,
+            loff,
+            llen,
+            depth +% 1,
+        )
+}
+
 fn wrapping_u32_add(a: u64, b: u64) -> u64 {
     (a +% b) & U32_MAX
 }
@@ -729,7 +763,8 @@ pub fn local_value(
     CORE_OK
 }
 
-// `CoreSpec::target_field` for candidate `cand`.
+// `CoreSpec::target_field` for candidate `cand`. `shape` is the shape of the
+// field found (`access_code`).
 fn target_field(
     kind: u64,
     in lt: Slice[u64],
@@ -741,6 +776,7 @@ fn target_field(
     cand: u64,
     inout r#out: u64,
     inout bad: u64,
+    inout shape: u64,
 ) -> u64 {
     let na = access.len();
     if na == 0 {
@@ -754,6 +790,8 @@ fn target_field(
     let mut width: u64 = 0;
     let mut local: u64 = 0;
     let mut cur = cand;
+    // Whether the step before took the last member of a struct.
+    let mut last = false;
     for j in 1..na {
         let i = wd(in access, j);
         let tag = ltag(in lt, local);
@@ -776,6 +814,16 @@ fn target_field(
             if !f {
                 return NO_VALUE;
             }
+            last = is_last_member(
+                in tab,
+                in idx,
+                in strs,
+                cur,
+                in ltext,
+                wd(in lt, m),
+                wd(in lt, m +% 1),
+                0,
+            );
             let child = m +% 6;
             if !kind_compatible(in lt, child, in tab, in idx, ty) {
                 return NO_VALUE;
@@ -790,9 +838,11 @@ fn target_field(
                 return NO_VALUE;
             }
             let telem = tf(in tab, in idx, t, 2);
-            if i >= tf(in tab, in idx, t, 4) {
+            let length = tf(in tab, in idx, t, 4);
+            if i >= length && !(length == 0 && last) {
                 return NO_VALUE;
             }
+            last = false;
             let (eok, es) = size_of(in tab, in idx, telem, 0);
             if !eok {
                 return NO_VALUE;
@@ -818,7 +868,157 @@ fn target_field(
     } else {
         false
     };
+    let class = if k == BtfKind::Ptr {
+        SHAPE_POINTER
+    } else if k == BtfKind::Int && !signed {
+        SHAPE_UNSIGNED
+    } else {
+        SHAPE_OTHER
+    };
+    shape = field_shape(bits, width, size, class);
     field_value(kind, bits, width, size, signed, inout r#out)
+}
+
+// The shape of a field: the bytes a load of it reads and whether that number
+// may change between the program's type and the kernel's. `NO_SHAPE` for an
+// access that is not a field a load can read.
+pub const NO_SHAPE: u64 = 0;
+const SHAPE_CLASSES: u64 = 4;
+const SHAPE_OTHER: u64 = 1;
+const SHAPE_UNSIGNED: u64 = 2;
+const SHAPE_POINTER: u64 = 3;
+
+fn field_shape(bits: u64, width: u64, size: u64, class: u64) -> u64 {
+    let mut bytes: u64 = 0;
+    if field_value(CoreReloc::FieldByteSize, bits, width, size, false, inout bytes) != CORE_OK
+        || bytes == 0
+        || bytes > U32_MAX
+    {
+        return NO_SHAPE;
+    }
+    bytes *% SHAPE_CLASSES +% class
+}
+
+// The shape the program's type gives the field `access` names.
+pub fn local_shape(in lt: Slice[u64], in access: Slice[u64]) -> u64 {
+    let mut bad: u64 = 0;
+    let (code, bits, width, node) = local_field(in lt, in access, inout bad);
+    if code != CORE_OK {
+        return NO_SHAPE;
+    }
+    let tag = ltag(in lt, node);
+    let class = if tag == LocalTag::Ptr {
+        SHAPE_POINTER
+    } else if tag == LocalTag::Int && !lsigned(in lt, node) {
+        SHAPE_UNSIGNED
+    } else {
+        SHAPE_OTHER
+    };
+    field_shape(bits, width, lsize(in lt, node), class)
+}
+
+// The shape the first of `cands` that has the field gives it.
+pub fn target_shape(
+    in lt: Slice[u64],
+    in ltext: Slice[u8],
+    in access: Slice[u64],
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    in cands: Slice[u64],
+) -> u64 {
+    for c in 0..cands.len() {
+        let mut value: u64 = 0;
+        let mut bad: u64 = 0;
+        let mut shape = NO_SHAPE;
+        let code = target_field(
+            CoreReloc::FieldByteOffset,
+            in lt,
+            in ltext,
+            in access,
+            in tab,
+            in idx,
+            in strs,
+            wd(in cands, c),
+            inout value,
+            inout bad,
+            inout shape,
+        );
+        if code == CORE_OK {
+            return shape;
+        }
+    }
+    NO_SHAPE
+}
+
+// The code of the load or store `code` of a field that has the shape `local`
+// in the program and `target` on the kernel: `code` when the size is the same,
+// the code of the kernel's size for an unsigned integer or a pointer, and
+// `None` when the access cannot be adjusted.
+pub fn access_code(code: u64, local: u64, target: u64) -> Option[u64] {
+    if local == NO_SHAPE || target == NO_SHAPE {
+        return Option::Some(code);
+    }
+    let local_bytes = udiv(local, SHAPE_CLASSES);
+    let target_bytes = udiv(target, SHAPE_CLASSES);
+    if local_bytes == target_bytes {
+        return Option::Some(code);
+    }
+    let class = umod(local, SHAPE_CLASSES);
+    if class != umod(target, SHAPE_CLASSES) || class == SHAPE_OTHER {
+        return Option::None;
+    }
+    let size_mask = widen_u64(BpfSize::Mask);
+    if insn_access_bytes(code) != local_bytes {
+        return Option::None;
+    }
+    let rest = code -% (code & size_mask);
+    if target_bytes == 1 {
+        Option::Some(rest | widen_u64(BpfSize::B))
+    } else if target_bytes == 2 {
+        Option::Some(rest | widen_u64(BpfSize::H))
+    } else if target_bytes == 4 {
+        Option::Some(rest | widen_u64(BpfSize::W))
+    } else if target_bytes == 8 {
+        Option::Some(rest | widen_u64(BpfSize::Dw))
+    } else {
+        Option::None
+    }
+}
+
+// The bytes a load or store with the code `code` moves.
+fn insn_access_bytes(code: u64) -> u64 {
+    let size = code & widen_u64(BpfSize::Mask);
+    if size == widen_u64(BpfSize::B) {
+        1
+    } else if size == widen_u64(BpfSize::H) {
+        2
+    } else if size == widen_u64(BpfSize::W) {
+        4
+    } else {
+        8
+    }
+}
+
+// An instruction that a relocation the kernel's types do not satisfy is
+// replaced with, as libbpf does: a call of a helper that does not exist. The
+// kernel accepts the program when it cannot be reached.
+pub const POISON_CODE: u64 = 133;
+pub const POISON_HELPER: u64 = 195896080;
+
+// What a relocation with no candidate on the kernel becomes.
+pub const UNRESOLVED_ZERO: u64 = 0;
+pub const UNRESOLVED_POISON: u64 = 1;
+
+// What the relocation of `kind` becomes when `combine` answers
+// `CORE_NO_MATCH`: the id or size of a type the kernel does not have is zero,
+// and a field or enumerator it does not have poisons the instruction.
+pub fn unresolved(kind: u64) -> u64 {
+    if kind == CoreReloc::TypeIdTarget || kind == CoreReloc::TypeSize {
+        UNRESOLVED_ZERO
+    } else {
+        UNRESOLVED_POISON
+    }
 }
 
 // `CoreSpec::candidates` after the by-name lookup: the ids at or above
@@ -906,6 +1106,7 @@ pub fn values_over(
                 }
             }
         } else {
+            let mut shape = NO_SHAPE;
             code = target_field(
                 kind,
                 in lt,
@@ -917,6 +1118,7 @@ pub fn values_over(
                 id,
                 inout v,
                 inout bad,
+                inout shape,
             );
         }
         if code == CORE_OK {

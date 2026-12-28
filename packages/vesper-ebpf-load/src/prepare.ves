@@ -23,6 +23,7 @@ use @vesper/ebpf::core::{
     CORE_OK,
     CoreReloc,
     NO_LOCAL_ID,
+    NO_SHAPE,
     PATCH_BAD_INSN,
     PATCH_IMM,
     PATCH_NEXT_IMM,
@@ -30,16 +31,23 @@ use @vesper/ebpf::core::{
     PATCH_OK,
     PATCH_PAST_END,
     PATCH_VALUE,
+    POISON_CODE,
+    POISON_HELPER,
     RESULT_STATUS,
+    UNRESOLVED_ZERO,
     VALUES_CODE,
     VALUES_DETAIL,
     VALUES_FAILED,
+    access_code,
     combine,
     filter_candidates,
+    local_shape,
     local_value,
     patch_insn,
+    target_shape,
     tf,
     tkind,
+    unresolved,
     values_over,
 };
 use @vesper/ebpf::insn::{BpfClass, PseudoCall, RawInsn};
@@ -103,6 +111,9 @@ pub struct Prepared {
     pub status: u64,
     pub message: ChunkSeq[u8],
     pub insns: ChunkSeq[RawInsn],
+    // What to say beside the kernel's refusal of a program that holds
+    // instructions a relocation replaced.
+    pub notes: ChunkSeq[u8],
 }
 
 struct HostRead {
@@ -424,7 +435,7 @@ fn fail_str(inout p.{message, status}: Prepared, s: Str) {
 // ------------------------------------------------------- CO-RE
 
 // `core::patch` of `value` (the local value `expected`) into `slot`.
-fn patch(inout p: Prepared, slot: u64, expected: u64, value: u64) {
+fn patch(inout p.{insns, message, status}: Prepared, slot: u64, expected: u64, value: u64) {
     let n = p.insns.len();
     let i = match p.insns.try_get(slot) {
         Option::Some(x) => x,
@@ -493,6 +504,64 @@ fn patch(inout p: Prepared, slot: u64, expected: u64, value: u64) {
     fail(inout p, sink m);
 }
 
+// Replaces the instruction at `slot`, both halves of an `LD_IMM64`, with a
+// call the kernel refuses if it can be reached (libbpf's poisoned
+// relocation).
+fn poison_relocation(inout p.{insns, notes}: Prepared, slot: u64, in r: Relo) {
+    let Option::Some(found) = p.insns.try_get(slot) else {
+        return;
+    };
+    let call = RawInsn {
+        code: wrapping_u8(POISON_CODE),
+        dst: 0,
+        src: 0,
+        off: 0,
+        imm: wrapping_i32(POISON_HELPER),
+    };
+    let wide = (found.code & CLASS_MASK) == BpfClass::Ld;
+    let _first = p.insns.try_set(slot, call);
+    if wide {
+        let _second = p.insns.try_set(slot +% 1, call);
+    }
+    put(inout p.notes, "\nCO-RE: instruction ");
+    put_u64(inout p.notes, slot);
+    put(inout p.notes, " was replaced, the kernel's types do not satisfy ");
+    put_describe(inout p.notes, in r);
+}
+
+// Gives the load or store at `slot` the size of the kernel's field, or
+// replaces it when the size cannot change.
+fn resize_relocation(
+    inout p.{insns, notes}: Prepared,
+    slot: u64,
+    local: u64,
+    target: u64,
+    in r: Relo,
+) {
+    let Option::Some(i) = p.insns.try_get(slot) else {
+        return;
+    };
+    let class = i.code & CLASS_MASK;
+    if class != BpfClass::Ldx && class != BpfClass::St && class != BpfClass::Stx {
+        return;
+    }
+    match access_code(widen_u64(i.code), local, target) {
+        Option::Some(code) => {
+            let _a = p.insns.try_set(
+                slot,
+                RawInsn {
+                    code: wrapping_u8(code),
+                    dst: i.dst,
+                    src: i.src,
+                    off: i.off,
+                    imm: i.imm,
+                },
+            );
+        },
+        Option::None => poison_relocation(inout p, slot, in r),
+    }
+}
+
 fn with_imm(i: RawInsn, v: u64) -> RawInsn {
     RawInsn { code: i.code, dst: i.dst, src: i.src, off: i.off, imm: wrapping_i32(v & U32_MAX) }
 }
@@ -542,6 +611,8 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
             return;
         }
         let mut value: u64 = 0;
+        // The field's size on the kernel, for a load or store of it.
+        let mut kernel = NO_SHAPE;
         if kind == CoreReloc::TypeIdLocal {
             value = local;
         } else {
@@ -611,6 +682,17 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
                         return;
                     }
                     found.extend(in mw[1..mw.len()]);
+                    if kind == CoreReloc::FieldByteOffset && kernel == NO_SHAPE {
+                        kernel = target_shape(
+                            in lt.as_slice(),
+                            in strs,
+                            in r.access.as_slice(),
+                            in mt.tab.as_slice(),
+                            in mt.idx.as_slice(),
+                            in mt.strs.as_slice(),
+                            in mcands.as_slice(),
+                        );
+                    }
                 }
             } else {
                 let w = values_over(
@@ -635,9 +717,25 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
                     return;
                 }
                 found.extend(in w[1..w.len()]);
+                if kind == CoreReloc::FieldByteOffset {
+                    kernel = target_shape(
+                        in lt.as_slice(),
+                        in strs,
+                        in r.access.as_slice(),
+                        in t.tab.as_slice(),
+                        in t.idx.as_slice(),
+                        in t.strs.as_slice(),
+                        in cands.as_slice(),
+                    );
+                }
             }
             let ccode = combine(kind, in found.as_slice(), inout value);
-            if ccode != CORE_OK {
+            if ccode == CORE_NO_MATCH && unresolved(kind) == UNRESOLVED_ZERO {
+                value = 0;
+            } else if ccode == CORE_NO_MATCH {
+                poison_relocation(inout p, slot, in r);
+                continue;
+            } else if ccode != CORE_OK {
                 fail(inout p, core_error(in r, ccode, 0));
                 return;
             }
@@ -646,6 +744,15 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
         if p.status != PREPARED {
             return;
         }
+        if kind == CoreReloc::FieldByteOffset {
+            resize_relocation(
+                inout p,
+                slot,
+                local_shape(in lt.as_slice(), in r.access.as_slice()),
+                kernel,
+                in r,
+            );
+        }
     }
 }
 
@@ -653,7 +760,7 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
 
 // `btf::resolve_kfuncs`: each kfunc call's immediate becomes the id of the
 // first `FUNC` of that name in vmlinux.
-fn resolve_kfuncs(in prog: Prog, in t: BtfTable, inout p: Prepared) {
+fn resolve_kfuncs(in prog: Prog, in t: BtfTable, inout p.{insns, message, status}: Prepared) {
     for k in 0..prog.kfunc_count() {
         let slot = prog.kfunc_word(k, KF_WORD_SLOT);
         let name = prog.pool[
@@ -717,6 +824,7 @@ fn prepare_inner(in prog: Prog, apply_core_relos: bool) -> Prepared eff [Ffi[Std
         status: PREPARED,
         message: ChunkSeq::new[u8](),
         insns: ChunkSeq::with_capacity[RawInsn](prog.insns.len()),
+        notes: ChunkSeq::new[u8](),
     };
     p.insns.extend(in prog.insns.as_slice());
     let needs_core = apply_core_relos && prog.core_count != 0;
