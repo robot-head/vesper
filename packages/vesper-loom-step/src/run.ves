@@ -41,6 +41,11 @@ pub const STAGING_SUFFIX: Str = ".staging";
 // Printed before the guest's error diagnostics.
 const GUEST_FAILED: Str = "GuestFailed: ";
 const DIAGNOSTIC_SEPARATOR: Str = "; ";
+// The most of a failed guest's standard error that is repeated.
+const MAX_REASON_BYTES: u64 = 4096;
+const SPACE: u8 = 32;
+const DELETE: u8 = 127;
+const UNPRINTABLE: u8 = 63;
 const PREFIX: Str = "vesper-loom-step: ";
 pub const USAGE: Str = "usage: vesper-loom-step serve\n       vesper-loom-step run --cache DIR --request FILE --out DIR\n       vesper-loom-step --component FILE --entry NAME --out DIR [--input GUEST=HOST]... [--fuel N] [--max-output-bytes N] [-- ARG...]";
 const NEWLINE: u8 = 10;
@@ -201,7 +206,7 @@ fn add_message(inout r#out: ChunkSeq[u8], in diagnostic: Diagnostic) {
     r#out.extend(in diagnostic.message.as_slice());
 }
 
-pub fn guest_failure(in diagnostics: Slice[Diagnostic]) -> ChunkSeq[u8] {
+pub fn guest_failure(in diagnostics: Slice[Diagnostic], in said: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out = bytes_of(GUEST_FAILED);
     for i in 0..diagnostics.len() {
         if i != 0 {
@@ -212,7 +217,31 @@ pub fn guest_failure(in diagnostics: Slice[Diagnostic]) -> ChunkSeq[u8] {
             Option::None => {},
         }
     }
+    add_guest_stderr(inout r#out, in said, !diagnostics.is_empty());
     r#out
+}
+
+// What the guest wrote on standard error, without control bytes: it comes from
+// a plugin and goes to a terminal.
+fn add_guest_stderr(inout r#out: ChunkSeq[u8], in said: Slice[u8], after_text: bool) {
+    let mut end = if said.len() > MAX_REASON_BYTES {
+        MAX_REASON_BYTES
+    } else {
+        said.len()
+    };
+    while end != 0 && said.try_get(end -% 1).unwrap_or(0) == NEWLINE {
+        end = end -% 1;
+    }
+    if end != 0 && after_text {
+        r#out.push(NEWLINE);
+    }
+    for byte in said[0..end] {
+        if (byte < SPACE && byte != NEWLINE) || byte == DELETE {
+            r#out.push(UNPRINTABLE);
+        } else {
+            r#out.push(byte);
+        }
+    }
 }
 
 fn copy_mount(in mount: InputMount) -> InputMount {
@@ -250,7 +279,10 @@ fn step(in component: Slice[u8], in request: Request, in scratch: Slice[u8]) -> 
         Result::Ok(report) => if report.ok {
             ChunkSeq::new[u8]()
         } else {
-            guest_failure(in report.outcome.diagnostics.as_slice())
+            guest_failure(
+                in report.outcome.diagnostics.as_slice(),
+                in report.usage.stderr.as_slice(),
+            )
         },
         Result::Err(failure) => copy_of(in failure.detail.as_slice()),
     }
