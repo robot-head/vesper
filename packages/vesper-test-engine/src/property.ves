@@ -1,6 +1,6 @@
 // Parameterized property tests (`TestMode::Property`) of `vesper test`,
 // driving @vesper/crucible (`Rng`, `source_draw`, `Shrinker`) over
-// @vesper/run (`evaluate_args`).
+// @vesper/run. Pins precede generated and coverage-guided inputs.
 
 use @vesper-std/bytes::push_u64_le;
 use @vesper-std/sugar::guard;
@@ -18,15 +18,34 @@ use @vesper/run::{
     OUT_OF_FUEL,
     RUN_DECLINED,
     RUN_OK,
+    RunOutput,
+    STOP_DECLINED,
     Val,
     bool_val,
+    entry_draw_types,
     entry_param_types,
     evaluate_args,
     int_val,
+    push_argument,
+    task_begin,
+    task_nodes,
+    task_path,
+    task_result,
+    task_return_branch,
+    task_start,
+    task_symbolic,
 };
 use @vesper/run-input::{checked_ir_bytes, entry_code_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
+use super::concolic::{
+    PropertySearch,
+    RETURN_SITE,
+    explore_property,
+    property_search,
+    searching,
+    suggested,
+};
 use super::evaluate::ERR_PREFIX;
 use super::tests::{
     PIN_ARG_WORDS,
@@ -49,7 +68,7 @@ use super::verdicts::{
 };
 
 pub const DEFAULT_PROPERTY_CASES: u64 = 64;
-pub const DEFAULT_PROPERTY_SEED: u64 = 0x00c0ffee;
+pub use @vesper/test-runner::discover::DEFAULT_PROPERTY_SEED;
 pub const DEFAULT_SHRINK_MAX_RUNS: u64 = 20000;
 
 const SPLITMIX_INC: u64 = 0x9e3779b97f4a7c15;
@@ -137,8 +156,8 @@ pub fn contains_bytes(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
-fn collect_carriers(in bytes: Slice[u8]) -> Option[ChunkSeq[Carrier]] {
-    guard let Option::Some(kinds) = entry_param_types(in bytes) else {
+fn collect_carriers(in args: Option[ChunkSeq[u8]]) -> Option[ChunkSeq[Carrier]] {
+    guard let Option::Some(kinds) = args else {
         return Option::None;
     };
     let mut carriers: ChunkSeq[Carrier] = ChunkSeq::new[Carrier]();
@@ -227,6 +246,31 @@ pub fn rng_below_inclusive(inout r: Rng, max_inclusive: u64) -> u64 {
     }
 }
 
+// A fresh draw over a wide range takes one of the edges one time in
+// `EDGE_ODDS` each: 0, the maximum, or a small value.
+const EDGE_ODDS: u64 = 8;
+const EDGE_ZERO: u64 = 0;
+const EDGE_MAXIMUM: u64 = 1;
+const EDGE_SMALL: u64 = 2;
+const SMALL_VALUE_MAX: u64 = 16;
+
+// A fresh choice in `0..=max`, weighted toward the edges of a wide range.
+pub fn fresh(inout rng: Rng, max: u64) -> u64 {
+    if max <= SMALL_VALUE_MAX {
+        return rng_below_inclusive(inout rng, max);
+    }
+    let edge = rng_below_inclusive(inout rng, EDGE_ODDS -% 1);
+    if edge == EDGE_ZERO {
+        0
+    } else if edge == EDGE_MAXIMUM {
+        max
+    } else if edge == EDGE_SMALL {
+        rng_below_inclusive(inout rng, SMALL_VALUE_MAX)
+    } else {
+        rng_below_inclusive(inout rng, max)
+    }
+}
+
 fn draw_step(
     inout rng: Rng,
     in replay: Slice[u64],
@@ -239,7 +283,7 @@ fn draw_step(
         let raw_v = replay.try_get(pos).unwrap_or(0);
         if raw_v < max { raw_v } else { max }
     } else if random {
-        rng_below_inclusive(inout rng, max)
+        fresh(inout rng, max)
     } else {
         return Option::None;
     };
@@ -259,13 +303,7 @@ fn draw_args(
     let mut tape: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..carriers.len() {
         let c = carriers.try_get(i).unwrap_or(Carrier::PropBool);
-        let max = match c {
-            Carrier::PropU32 => U32_MAX,
-            Carrier::PropU16 => U16_MAX,
-            Carrier::PropU8 => U8_MAX,
-            Carrier::PropBool => BOOL_MAX,
-            _ => U64_MAX,
-        };
+        let max = carrier_mask(c);
         guard let Option::Some(v) = draw_step(inout rng, in replay, random, max, inout tape) else {
             return DrawnArgs {
                 ok: false,
@@ -343,7 +381,10 @@ enum EvalCase {
 }
 
 fn eval_case(in bytes: Slice[u8], in entry: Str, in args: Slice[Val]) -> EvalCase {
-    let ans = evaluate_args(in bytes, in args);
+    judge(sink evaluate_args(in bytes, in args), in entry)
+}
+
+fn judge(sink ans: RunOutput, in entry: Str) -> EvalCase {
     if ans.status == RUN_DECLINED {
         return EvalCase::CaseDeclined(ans.message);
     }
@@ -582,6 +623,29 @@ fn pin_tape(in carriers: Slice[Carrier], in pins: Slice[u8], pin: u64) -> Option
     Option::Some(tape)
 }
 
+// Arbitrary for each scalar consumes exactly the same choice as draw_args.
+// Prepare those choices for the wrapper that draws the pinned arguments.
+pub struct ScalarPin {
+    pub choices: ChunkSeq[u64],
+    pub display: ChunkSeq[u8],
+}
+
+pub fn scalar_pins(in bytes: Slice[u8], in pins: Slice[u8]) -> Option[ChunkSeq[ScalarPin]] {
+    let carriers = collect_carriers(in entry_draw_types(in bytes))?;
+    let mut rows = ChunkSeq::new[ScalarPin]();
+    for index in 0..pins.try_read_u64_le(0)? {
+        let choices = pin_tape(in carriers.as_slice(), in pins, index)?;
+        let drawn = draw_args(in carriers.as_slice(), 0, in choices.as_slice(), false);
+        if !drawn.ok {
+            return Option::None;
+        }
+        let mut display = ChunkSeq::new[u8]();
+        format_args_tuple(inout display, in carriers.as_slice(), in drawn.raw.as_slice());
+        rows.push(ScalarPin { choices, display });
+    }
+    Option::Some(rows)
+}
+
 const UNDRAWN_PARAMETER: Str = "a parameter of a type that the runner does not draw";
 const UNFIT_PIN: Str = "a pinned case that does not fit the parameters";
 
@@ -591,10 +655,97 @@ fn cannot_run(in why: Str) -> PropertyResult {
     PropertyResult::PropertyDeclined(reason)
 }
 
+// The solver works on the bits seen in the evaluated argument, whereas
+// the shrinking and replay formats use zigzag choices for signed values.
+fn carrier_mask(c: Carrier) -> u64 {
+    match c {
+        Carrier::PropI8 | Carrier::PropU8 => U8_MAX,
+        Carrier::PropI16 | Carrier::PropU16 => U16_MAX,
+        Carrier::PropI32 | Carrier::PropU32 => U32_MAX,
+        Carrier::PropBool => BOOL_MAX,
+        _ => U64_MAX,
+    }
+}
+
+fn carrier_bounds(in carriers: Slice[Carrier]) -> ChunkSeq[u64] {
+    let mut bounds = ChunkSeq::with_capacity[u64](carriers.len());
+    for c in carriers {
+        bounds.push(carrier_mask(c));
+    }
+    bounds
+}
+
+fn to_choices(in carriers: Slice[Carrier], in bits: Slice[u64]) -> ChunkSeq[u64] {
+    let mut replay = ChunkSeq::new[u64]();
+    for i in 0..bits.len() {
+        let c = carriers.try_get(i).unwrap_or(Carrier::PropBool);
+        let mask = carrier_mask(c);
+        let word = bits.try_get(i).unwrap_or(0) & mask;
+        let negative = zigzag_carrier(c) && word > (mask >> 1);
+        let magnitude = if negative { (0 -% word) & mask } else { word };
+        replay.push(pin_word(c, negative, magnitude));
+    }
+    replay
+}
+
+// Keep ownership of the judgement in the selected arm. The native
+// drop planner needs to see which payload moves out of each variant.
+fn generated_case(
+    in bytes: Slice[u8],
+    in entry: Str,
+    in drawn: DrawnArgs,
+    in bounds: Slice[u64],
+    inout tracker: PropertySearch,
+    guided: bool,
+) -> EvalCase {
+    if !guided {
+        return eval_case(in bytes, in entry, in drawn.vals.as_slice());
+    }
+    let mut machine = task_begin(in bytes, in "".as_bytes());
+    for i in 0..drawn.vals.len() {
+        if let Option::Some(arg) = drawn.vals.try_get(i) {
+            let symbolic = task_symbolic(inout machine, i, arg);
+            push_argument(inout machine, symbolic);
+        }
+    }
+    let status = task_start(inout machine);
+    if status == STOP_DECLINED {
+        return EvalCase::CaseDeclined(machine.message);
+    }
+    let answer = task_result(inout machine);
+    match judge(sink answer, in entry) {
+        EvalCase::CasePass => {
+            task_return_branch(inout machine, RETURN_SITE);
+            let empty = ChunkSeq::new[u64]();
+            explore_property(
+                inout tracker,
+                in task_nodes(in machine).as_slice(),
+                in task_path(in machine).as_slice(),
+                in drawn.raw.as_slice(),
+                in bounds,
+                in empty.as_slice(),
+            );
+            EvalCase::CasePass
+        },
+        EvalCase::CaseFail(message) => EvalCase::CaseFail(message),
+        EvalCase::CaseDeclined(why) => EvalCase::CaseDeclined(why),
+        EvalCase::CaseFuel => EvalCase::CaseFuel,
+    }
+}
+
+fn tape_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for word in words {
+        push_u64_le(inout bytes, word);
+    }
+    bytes
+}
+
 pub fn run_property(
     inout l: L,
     in entry: Str,
     cases_n: u64,
+    seed: u64,
     fuel: u64,
     in pins: Slice[u8],
     in cache: VerdictCache,
@@ -604,7 +755,9 @@ pub fn run_property(
         Result::Ok(b) => b,
         Result::Err(answer) => return PropertyResult::PropertyDeclined(answer.message),
     };
-    guard let Option::Some(carriers) = collect_carriers(in bytes.as_slice()) else {
+    guard let Option::Some(carriers) = collect_carriers(
+        in entry_param_types(in bytes.as_slice())
+    ) else {
         return cannot_run(in UNDRAWN_PARAMETER);
     };
     // The verdict of the same program, declarations, count, fuel and pins.
@@ -613,6 +766,7 @@ pub fn run_property(
         let mut key = key_new(VERDICT_PROPERTY);
         put_part(inout key, in entry.as_bytes());
         put_number(inout key, cases_n);
+        put_number(inout key, seed);
         put_number(inout key, fuel);
         put_part(inout key, in pins);
         let code = entry_code_bytes(inout l, in entry);
@@ -650,8 +804,8 @@ pub fn run_property(
                     message,
                     false,
                     ChunkSeq::new[u8](),
-                    ChunkSeq::new[u8](),
-                    false,
+                    tape_bytes(in tape.as_slice()),
+                    true,
                 );
             },
             EvalCase::CaseFail(failure) => {
@@ -664,25 +818,36 @@ pub fn run_property(
                     message,
                     false,
                     ChunkSeq::new[u8](),
-                    ChunkSeq::new[u8](),
-                    false,
+                    tape_bytes(in tape.as_slice()),
+                    true,
                 );
             },
             _ => {},
         };
     }
-    let empty_replay: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut rng = Rng { word: DEFAULT_PROPERTY_SEED };
+    let mut tracker = property_search();
+    let bounds = carrier_bounds(in carriers.as_slice());
+    let mut rng = Rng { word: seed };
     let mut generated_run: u64 = 0;
     let mut discarded: u64 = 0;
 
-    for _ in 0..total_cases {
+    for i in 0..total_cases {
         let case_seed = rng_next(inout rng);
-        let drawn = draw_args(in carriers.as_slice(), case_seed, in empty_replay.as_slice(), true);
+        let next = suggested(inout tracker);
+        let replay = to_choices(in carriers.as_slice(), in next.values.as_slice());
+        let drawn = draw_args(in carriers.as_slice(), case_seed, in replay.as_slice(), true);
         if !drawn.ok {
             continue;
         }
-        match eval_case(in bytes.as_slice(), in entry, in drawn.vals.as_slice()) {
+        let guided = i +% 1 < total_cases && searching(in tracker);
+        match generated_case(
+            in bytes.as_slice(),
+            in entry,
+            in drawn,
+            in bounds.as_slice(),
+            inout tracker,
+            guided,
+        ) {
             EvalCase::CaseDeclined(why) => return PropertyResult::PropertyDeclined(why),
             EvalCase::CaseFuel => {
                 discarded = discarded +% 1;
@@ -714,11 +879,14 @@ pub fn run_property(
                 push_str(inout message, in ")");
 
                 // The shrunk draw tape: the words that rebuild the counterexample.
-                let mut tape_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                for w in 0..best_tape.len() {
-                    push_u64_le(inout tape_bytes, best_tape.try_get(w).unwrap_or(0));
-                }
-                return PropertyResult::PropertyDone(false, message, true, pin, tape_bytes, true);
+                return PropertyResult::PropertyDone(
+                    false,
+                    message,
+                    true,
+                    pin,
+                    tape_bytes(in best_tape.as_slice()),
+                    true,
+                );
             },
         };
     }

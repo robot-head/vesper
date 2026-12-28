@@ -4,6 +4,7 @@
 // program that each test's entry runs on (`run_tests_on_world`).
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/bytes::ascii::{NEWLINE, SPACE};
 use @vesper/ast::{
     ALIAS_PLAIN,
     Ast,
@@ -44,14 +45,14 @@ use @vesper/forge-engine::policy::checked_regions;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, has_pattern_rest, read_ast};
 use @vesper/place-ir-lower::lower::{L, expand_pattern_rests, l_new, lower_all};
-use @vesper/run::{RUN_DECLINED, RUN_OK, RunOutput};
-use @vesper/run-host::jit_host_new;
-use @vesper/run-input::{FOREIGN_PREFIX, calls_prefixed, checked_ir_bytes, run_checked};
+use @vesper/run::{RUN_DECLINED, RUN_OK, RunOutput, evaluate_test};
+use @vesper/run-host::checked_test_host;
+use @vesper/run-input::{FOREIGN_PREFIX, calls_prefixed, checked_ir_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/sugar::driver::ForgeRegion;
-use @vesper/test-runner::expect_error::verify_expect_error;
+use @vesper/test-runner::expect_error::{OUTCOME_MATCHED, mismatch_reason, verify_expect_error};
+use @vesper/test-runner::source::function_of;
 use @vesper/test-runner::words::{put_flag, put_text, put_word};
-use super::tests::function_name;
 
 // The first word of the lowering input when it was produced
 // (`PRODUCED` of @vesper/check-lower-input).
@@ -200,40 +201,67 @@ fn is_listed(in list: Slice[u64], value: u64) -> bool {
     false
 }
 
-// The parse of `text` without the module items at the indices of `drop`
-// (the `expect_error` functions, `without_negative_tests`), except the item
-// `keep`, whose name replaces any function of the same name
-// (`check_isolated_item` registers or replaces its function).
-pub fn parse_without(in text: Str, in drop: Slice[u64], keep: u64) -> Ast {
-    let mut a = parse_tests(in text);
-    if drop.is_empty() {
-        return a;
-    }
-    let kept_name = if keep == ITEM_NONE {
-        ChunkSeq::new[u8]()
-    } else {
-        function_name(in a, keep)
-    };
-    let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..a.m_items.len() {
-        let id = a.m_items.try_get(i).unwrap_or(0);
-        if i == keep {
-            items.push(id);
-            continue;
-        }
-        if is_listed(in drop, i) {
-            continue;
-        }
-        if !kept_name.is_empty() {
-            let name = function_name(in a, i);
-            if same_text(in name.as_slice(), in kept_name.as_slice()) {
-                continue;
+// Clear precisely the declaration's span, including its attributes. A test
+// block can start on the same line as an item, and its neighbours must
+// survive. Keep every original byte offset for primary and related spans.
+pub fn without_items(in source: Slice[u8], in a: Ast, in drop: Slice[u64]) -> ChunkSeq[u8] {
+    let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in source);
+    for i in drop {
+        if let Option::Some(f) = function_of(in a, i) {
+            for pos in widen_u64(f.start)..widen_u64(f.end) {
+                if source.try_get(pos) != Option::Some(NEWLINE) {
+                    let _ = kept.try_set(pos, SPACE);
+                }
             }
         }
-        items.push(id);
     }
-    a.m_items = items;
-    a
+    kept
+}
+
+// A negative item shadows any declaration of the same name in its
+// own module. The package loader has already qualified those names.
+pub fn omitted_items(in parsed: Ast, in drop: Slice[u64], keep: u64) -> ChunkSeq[u64] {
+    let mut remove = ChunkSeq::new[u64]();
+    for i in drop {
+        if i != keep {
+            remove.push(i);
+        }
+    }
+    if keep != ITEM_NONE {
+        if let Option::Some(selected) = function_of(in parsed, keep) {
+            for i in 0..parsed.m_items.len() {
+                if i != keep && !is_listed(in drop, i) {
+                    if let Option::Some(other) = function_of(in parsed, i) {
+                        if other.name == selected.name {
+                            remove.push(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    remove
+}
+
+// Filtering m_items alone leaves the dropped declarations' types in the
+// shared type arena. Lower a fresh module so an unresolved name cannot
+// poison another test's check.
+pub fn parse_without(in text: Str, in drop: Slice[u64], keep: u64) -> Ast {
+    let parsed = parse_tests(in text);
+    if drop.is_empty() {
+        return parsed;
+    }
+    let remove = omitted_items(in parsed, in drop, keep);
+    if remove.is_empty() {
+        return parsed;
+    }
+    // Every removed span is delimited by tokens and replaced with ASCII.
+    let source = without_items(in text.as_bytes(), in parsed, in remove.as_slice());
+    match String::from_utf8(in source.as_slice()) {
+        Option::Some(clean) => parse_tests(in clean.as_str()),
+        Option::None => parsed,
+    }
 }
 
 fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -483,8 +511,12 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
 }
 
 // `evaluate_outcome` of the run of `entry`.
-pub fn run_test(in text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
-    let answer = run_checked(in text, inout l, in entry, fuel);
+pub fn run_test(in _text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
+    let bindings = empty_bindings();
+    let answer = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
+        Result::Ok(bytes) => evaluate_test(in bytes.as_slice()),
+        Result::Err(problem) => RunOutput { status: problem.status, message: problem.message },
+    };
     outcome_of(sink answer)
 }
 
@@ -493,7 +525,7 @@ const EFFECT_SEPARATOR: Str = "::";
 // How the host stops a run that calls a library it was not given.
 const UNBOUND_LIBRARY: Str = "Codegen: no imported library for an effect";
 // What a test that reaches such a call reports.
-const NEEDS_BUILD: Str = "it calls a statically linked library, which only `vesper build` links";
+const NEEDS_BUILD: Str = "this test calls a static library or assembly routine that requires `vesper build`";
 
 // `run_test` for a package with `.vsys` libraries: the evaluator stops at
 // each library operation and the host calls the library. Only the libraries
@@ -523,8 +555,8 @@ pub fn run_test_host(
         prefix.extend(in library.name.as_slice());
         prefix.extend(in EFFECT_SEPARATOR.as_bytes());
         if calls_prefixed(in l, in prefix.as_slice()) {
-            // Object-provided libraries are linked by `vesper build` only
-            // (`jit_object_error`), so the host is not given one.
+            // Leave native-only operations unbound. Only a test actually
+            // calling one of them needs its own executable.
             if library.statically {
                 object_calls = true;
                 continue;
@@ -545,7 +577,7 @@ pub fn run_test_host(
         Result::Err(_problem) =>
             return Outcome::TestDeclined(text_of(in "a program the host does not encode")),
     };
-    let mut host = jit_host_new();
+    let mut host = checked_test_host();
     // What a library prints goes to stderr under `--json`, so stdout stays
     // the report.
     let answer = if json {
@@ -578,7 +610,7 @@ fn foreign_effects(in l: L) -> ChunkSeq[u32] {
 // How a `bool` test that returned false says so.
 pub const RETURNED_FALSE_MESSAGE: Str = "assertion failed: test returned false";
 
-fn outcome_of(sink answer: RunOutput) -> Outcome {
+pub fn outcome_of(sink answer: RunOutput) -> Outcome {
     if answer.status == RUN_DECLINED {
         return Outcome::TestDeclined(answer.message);
     }
@@ -604,11 +636,11 @@ fn outcome_of(sink answer: RunOutput) -> Outcome {
 pub enum Negative {
     // The expectation was met: the message, `matched CODE`.
     NegativeMatched(ChunkSeq[u8]),
+    NegativeMismatch(ChunkSeq[u8]),
     // The Vesper checker does not answer the isolated function.
     NegativeDeclined,
 }
 
-const BYTE_SPACE: u8 = 32;
 const FLAG_SET: u64 = 1;
 // In `push_diag_fields`' layout, after a diagnostic's code and message: the
 // span's start and end, the related count (`DIAGNOSTIC_SPAN_BYTES` in all
@@ -617,8 +649,6 @@ const SPAN_END_OFFSET: u64 = 8;
 const RELATED_COUNT_OFFSET: u64 = 16;
 const DIAGNOSTIC_SPAN_BYTES: u64 = 24;
 const LABEL_TEXT_OFFSET: u64 = 16;
-// `verify_expect_error`'s first outcome word.
-const OUTCOME_MATCHED: u64 = 0;
 // `verify_expect_error` answers the status word, then the outcome.
 const RESULT_STATUS: u64 = 0;
 const RESULT_OUTCOME: u64 = 1;
@@ -673,7 +703,7 @@ fn verify_input(
             let rel_end = read_word(in fields, at +% SPAN_END_OFFSET);
             let mut label = read_text(in fields, at +% LABEL_TEXT_OFFSET);
             at = at +% (DIAGNOSTIC_SPAN_BYTES +% label.len());
-            label.push(BYTE_SPACE);
+            label.push(SPACE);
             let (label_from, label_to) = span_bounds(text.len(), rel_start, rel_end);
             label.extend(in text[label_from..label_to]);
             put_text(inout input, in label.as_slice());
@@ -713,19 +743,46 @@ pub fn run_negative(
             CheckedFields::Declined(_) => return Negative::NegativeDeclined,
         }
     };
-    let input = verify_input(in text.as_bytes(), in spec, count, in fields.as_slice());
+    check_expectation(in text, in spec, count, in fields.as_slice())
+}
+
+// A declined item is a failed capability check for this case. It must
+// neither satisfy an expectation nor discard its siblings' outcomes.
+pub fn unsupported_expectation(in spec: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    push_text(inout message, in "Unsupported: checker cannot verify expected ");
+    message.extend(in read_text(in spec, 0).as_slice());
+    message
+}
+
+pub fn check_expectation(
+    in text: Str,
+    in spec: Slice[u8],
+    count: u64,
+    in fields: Slice[u8],
+) -> Negative {
+    let input = verify_input(in text.as_bytes(), in spec, count, in fields);
     let words = verify_expect_error(in input.as_slice());
-    // The status word, then the outcome. A failed expectation is a
-    // declined, as a rule the checker does not cover
-    // is, rather than reported
-    // as a failure.
     let status = words.try_get(RESULT_STATUS).unwrap_or(RESULT_MISSING);
     let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
-    if status != STATUS_OK || outcome != OUTCOME_MATCHED {
+    if status != STATUS_OK {
         return Negative::NegativeDeclined;
     }
     let spec_code = read_text(in spec, 0);
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if outcome != OUTCOME_MATCHED {
+        push_text(inout message, in "expected ");
+        message.extend(in spec_code.as_slice());
+        push_text(inout message, in ", ");
+        push_text(inout message, in mismatch_reason(outcome));
+        if count != 0 {
+            let code = read_text(in fields, WORD_BYTES);
+            push_text(inout message, in " (first diagnostic ");
+            message.extend(in code.as_slice());
+            push_text(inout message, in ")");
+        }
+        return Negative::NegativeMismatch(message);
+    }
     push_text(inout message, in "matched ");
     message.extend(in spec_code.as_slice());
     Negative::NegativeMatched(message)

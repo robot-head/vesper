@@ -1,30 +1,63 @@
-// Deterministic SimPulse + DPOR fault-profile tests (`TestMode::SimPulse`) of
-// `vesper test`, matching `run_simpulse_test_on_world` in src/anvil_sim.rs over
-// @vesper/run (`evaluate_args`).
+// Deterministic SimPulse executions over checked IR. The test is one
+// fiber and the fault injector is a second, single-step fiber. Only an
+// observation of the fault's resource conflicts with that step.
 
 use @vesper-std/sugar::guard;
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/run::{
     K_BOOL,
     K_I64,
     K_U64,
-    RUN_DECLINED,
-    RUN_OK,
+    M,
+    STOP_CALL,
+    STOP_DECLINED,
     Val,
     bool_val,
     entry_param_types,
-    evaluate_args,
     int_val,
+    name_of,
+    observe_tests,
+    push_argument,
+    resume_operation,
+    task_begin,
+    task_continue,
+    task_start,
+    task_test_result,
+    unit,
 };
 use @vesper/run-input::checked_ir_bytes;
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
+use @vesper/test-runner::virtual_io::{Devices, crash, devices, flush, read, receive, send, write};
+use super::evaluate::{Outcome, outcome_of};
 
 const DEFAULT_SIM_SCHEDULES: u64 = 16;
 const DEFAULT_SIM_FUEL: u64 = 100000;
 const CLOCK_SKEW_BASE_NS: u64 = 1000000;
 const CLOCK_SKEW_MOD_NS: u64 = 500000;
-const DPOR_TWO_FIBER_EXECS: u64 = 3;
+const NEVER: u64 = 18446744073709551615;
+const NS_PER_MILLISECOND: u64 = 1000000;
+const VIRTUAL_EFFECTS: Str = "Clock\0Scope\0Net\0Storage\0Disk";
+const CLOCK: Str = "Clock";
+const CLOCK_NOW: Str = "now";
+const CLOCK_NOW_NS: Str = "now_ns";
+const CLOCK_READ: Str = "read";
+const CLOCK_SLEEP: Str = "sleep_ns";
+const SCOPE: Str = "Scope";
+const YIELD: Str = "yield_now";
+const NET: Str = "Net";
+const PARTITIONED: Str = "partitioned";
+const STORAGE: Str = "Storage";
+const TORN_SECTOR: Str = "torn_sector";
+const DISK: Str = "Disk";
+const SEND: Str = "send";
+const RECV: Str = "recv";
+const WRITE: Str = "write";
+const FLUSH: Str = "flush";
+const CRASH: Str = "crash";
+const READ: Str = "read";
+const SLEEP: Str = "sleep";
 
 const FAULT_NONE: u64 = 0;
 const FAULT_TORN_WAL: u64 = 1;
@@ -114,9 +147,146 @@ fn build_sim_args(
 }
 
 enum ExecStep {
-    SimExecOk,
+    SimExecOk(u64),
     SimExecFail(ChunkSeq[u8]),
     SimExecDeclined,
+}
+
+struct Schedule {
+    profile: u64,
+    position: u64,
+    observations: u64,
+    now_ns: u64,
+    skew_ns: u64,
+    link_rng: u64,
+}
+
+fn injected(inout s.{position, observations}: Schedule) -> bool {
+    let active = s.position <= s.observations;
+    s.observations = s.observations +% 1;
+    active
+}
+
+fn operation(in m: M, in name: Str) -> bool {
+    m.foreign_op == name_of(in m, in name.as_bytes())
+}
+
+fn argument(in machine: M, index: u64) -> Option[u64] {
+    let value = machine.arg_vals.try_get(index)?;
+    if value.tag != K_U64 {
+        return Option::None;
+    }
+    Option::Some(value.payload)
+}
+
+fn scalar(value: u64) -> Option[Val] {
+    Option::Some(int_val(K_U64, widen_i128(value)))
+}
+
+// The network fault conflicts with sends and receives. A disk fault
+// conflicts with a flush, not with writes into the volatile cache.
+fn device_operation(
+    in machine: M,
+    inout s.{position, observations, now_ns, profile, link_rng}: Schedule,
+    inout io: Devices,
+) -> Option[Val] {
+    let effect = machine.foreign_effect;
+    let argc = machine.arg_vals.len();
+    if effect == name_of(in machine, in NET.as_bytes()) {
+        if argc == 0 && operation(in machine, in PARTITIONED) {
+            return Option::Some(bool_val(s.profile == FAULT_NET_PART && injected(inout s)));
+        }
+        if argc != 2 {
+            return Option::None;
+        }
+        let port = argument(in machine, 0)?;
+        let payload = argument(in machine, 1)?;
+        let blocked = s.profile == FAULT_NET_PART && injected(inout s);
+        if operation(in machine, in SEND) {
+            let draw = splitmix_next(inout s.link_rng);
+            let accepted = send(inout io, port, payload, s.now_ns, draw, blocked)?;
+            return scalar(accepted);
+        }
+        if operation(in machine, in RECV) {
+            let received = receive(inout io, inout s.now_ns, port, payload, blocked)?;
+            return scalar(received);
+        }
+    }
+    if effect == name_of(in machine, in STORAGE.as_bytes())
+        || effect == name_of(in machine, in DISK.as_bytes())
+    {
+        if argc == 0 && operation(in machine, in TORN_SECTOR) {
+            return Option::Some(bool_val(s.profile == FAULT_TORN_WAL && injected(inout s)));
+        }
+        if argc == 0 && operation(in machine, in FLUSH) {
+            let torn = s.profile == FAULT_TORN_WAL && injected(inout s);
+            return scalar(flush(inout io, torn));
+        }
+        if argc == 0 && operation(in machine, in CRASH) {
+            crash(inout io);
+            return Option::Some(unit());
+        }
+        if argc == 1 && operation(in machine, in READ) {
+            let address = argument(in machine, 0)?;
+            return scalar(read(in io, address));
+        }
+        if argc == 2 && operation(in machine, in WRITE) {
+            let address = argument(in machine, 0)?;
+            let value = argument(in machine, 1)?;
+            return scalar(write(inout io, address, value));
+        }
+    }
+    Option::None
+}
+
+fn virtual_operation(
+    in machine: M,
+    inout s.{position, observations, now_ns, profile, skew_ns, link_rng}: Schedule,
+    inout io: Devices,
+) -> Option[Val] {
+    let effect = machine.foreign_effect;
+    let argc = machine.arg_vals.len();
+    if effect == name_of(in machine, in CLOCK.as_bytes()) {
+        let sleep = operation(in machine, in SLEEP);
+        if argc == 1 && (sleep || operation(in machine, in CLOCK_SLEEP)) {
+            let duration = argument(in machine, 0)?;
+            if duration > NEVER -% s.now_ns {
+                return Option::None;
+            }
+            s.now_ns = s.now_ns +% duration;
+            if sleep {
+                return scalar(s.now_ns);
+            }
+            return Option::Some(unit());
+        }
+        let millis = operation(in machine, in CLOCK_NOW);
+        if argc == 0
+            && (millis
+                || operation(in machine, in CLOCK_NOW_NS)
+                || operation(in machine, in CLOCK_READ))
+        {
+            let mut now = s.now_ns;
+            if s.profile == FAULT_CLOCK_SKEW && injected(inout s) {
+                now = now +% s.skew_ns;
+                if now < s.now_ns {
+                    return Option::None;
+                }
+            }
+            let value = if millis {
+                now / NS_PER_MILLISECOND
+            } else {
+                now
+            };
+            return Option::Some(int_val(K_U64, widen_i128(value)));
+        }
+    }
+    if argc == 0
+        && effect == name_of(in machine, in SCOPE.as_bytes())
+        && operation(in machine, in YIELD)
+    {
+        return Option::Some(unit());
+    }
+    device_operation(in machine, inout s, inout io)
 }
 
 fn run_one_exec(
@@ -125,36 +295,124 @@ fn run_one_exec(
     in param_kinds: Slice[u8],
     seed: u64,
     profile: u64,
-    fault_injected: bool,
-    clock_skew_ns: u64,
+    position: u64,
 ) -> ExecStep {
     if !sim_args_supported(in param_kinds) {
         return ExecStep::SimExecDeclined;
     }
-    let args = build_sim_args(in param_kinds, seed, fault_injected, clock_skew_ns);
-    let ans = evaluate_args(in ir_bytes, in args.as_slice());
-    if ans.status == RUN_DECLINED {
+    let skew = if profile == FAULT_CLOCK_SKEW {
+        CLOCK_SKEW_BASE_NS +% (seed % CLOCK_SKEW_MOD_NS)
+    } else {
+        0
+    };
+    let mut schedule = Schedule {
+        profile,
+        position,
+        observations: 0,
+        now_ns: 0,
+        skew_ns: skew,
+        link_rng: seed,
+    };
+    let mut io = devices();
+    // All injected arguments are sampled together at the call boundary.
+    let mut reads_fault = false;
+    for i in 0..param_kinds.len() {
+        if param_kinds.try_get(i) == Option::Some(K_BOOL)
+            || (i != 0 && profile == FAULT_CLOCK_SKEW)
+        {
+            reads_fault = true;
+        }
+    }
+    let active = profile != FAULT_NONE && reads_fault && injected(inout schedule);
+    let args = build_sim_args(in param_kinds, seed, active, if active { skew } else { 0 });
+    let mut machine = task_begin(in ir_bytes, in VIRTUAL_EFFECTS.as_bytes());
+    observe_tests(inout machine);
+    for argument in args {
+        push_argument(inout machine, argument);
+    }
+    let mut status = task_start(inout machine);
+    while status == STOP_CALL {
+        guard let Option::Some(reply) = virtual_operation(
+            in machine,
+            inout schedule,
+            inout io,
+        ) else {
+            let mut msg = ChunkSeq::new[u8]();
+            push_str(inout msg, in "unsupported SimPulse operation or virtual time overflow");
+            return ExecStep::SimExecFail(msg);
+        };
+        resume_operation(inout machine, reply);
+        status = task_continue(inout machine);
+    }
+    if status == STOP_DECLINED {
         return ExecStep::SimExecDeclined;
     }
-    if ans.status != RUN_OK {
-        return ExecStep::SimExecFail(ans.message);
+    let ans = task_test_result(inout machine);
+    match outcome_of(sink ans) {
+        Outcome::TestDeclined(_) => ExecStep::SimExecDeclined,
+        Outcome::TestNotRun(msg) => ExecStep::SimExecFail(msg),
+        Outcome::TestEnded(passed, _, why) => {
+            if passed {
+                return ExecStep::SimExecOk(schedule.observations);
+            }
+            let mut msg = ChunkSeq::new[u8]();
+            push_str(inout msg, in "SimPulse test '");
+            push_str(inout msg, in entry);
+            push_str(inout msg, in "' failed: ");
+            msg.extend(in why.as_slice());
+            ExecStep::SimExecFail(msg)
+        },
     }
-    if same_bytes(in ans.message.as_slice(), in "false".as_bytes()) {
-        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        push_str(inout msg, in "SimPulse test '");
-        push_str(inout msg, in entry);
-        push_str(inout msg, in "' returned false under ");
-        push_str(inout msg, in profile_name(profile));
-        push_str(inout msg, in " (injected=");
-        if fault_injected {
-            push_str(inout msg, in "true");
-        } else {
-            push_str(inout msg, in "false");
+}
+
+// A one-shot fault commutes with every step up to the next observation.
+// Start with the fault after all steps. The fault-free execution identifies
+// exactly the earlier prefixes to backtrack to. After injection there is
+// no second fault to reorder. Each counter increment is a completed run.
+fn explore_dpor(
+    in ir: Slice[u8],
+    in entry: Str,
+    in kinds: Slice[u8],
+    seed: u64,
+    profile: u64,
+) -> ExecStep {
+    let mut position = NEVER;
+    let mut completed: u64 = 0;
+    loop {
+        let mark = stage2_heap_mark();
+        let observed = match run_one_exec(in ir, in entry, in kinds, seed, profile, position) {
+            ExecStep::SimExecOk(n) => n,
+            ExecStep::SimExecDeclined => return ExecStep::SimExecDeclined,
+            ExecStep::SimExecFail(message) => {
+                let mut failure = message;
+                push_str(inout failure, in " under ");
+                push_str(inout failure, in profile_name(profile));
+                push_str(inout failure, in " (seed=");
+                push_decimal(inout failure, seed);
+                if position == NEVER {
+                    push_str(inout failure, in ", injected=false)");
+                } else {
+                    push_str(inout failure, in ", injected=true, observation=");
+                    push_decimal(inout failure, position);
+                    push_str(inout failure, in ")");
+                }
+                return ExecStep::SimExecFail(failure);
+            },
+        };
+        if mark != 0 {
+            stage2_heap_reset(mark);
         }
-        push_str(inout msg, in ")");
-        return ExecStep::SimExecFail(msg);
+        completed = completed +% 1;
+        let before = if position == NEVER {
+            observed
+        } else {
+            position
+        };
+        if before == 0 {
+            return ExecStep::SimExecOk(completed);
+        }
+        position = before -% 1;
     }
-    ExecStep::SimExecOk
 }
 
 fn parse_fault_profile(in custom: Slice[u8]) -> u64 {
@@ -223,41 +481,16 @@ pub fn run_simpulse(
         } else {
             splitmix_next(inout rng)
         };
-        match run_one_exec(
+        match explore_dpor(
             in ir_bytes.as_slice(),
             in entry,
             in param_kinds.as_slice(),
             round_seed,
             profile,
-            false,
-            0,
         ) {
             ExecStep::SimExecDeclined => return SimPulseResult::SimPulseDeclined,
             ExecStep::SimExecFail(msg) => return SimPulseResult::SimPulseDone(false, msg),
-            ExecStep::SimExecOk => {},
-        };
-        if profile == FAULT_NONE {
-            total_execs = total_execs +% 1;
-        } else {
-            let skew = if profile == FAULT_CLOCK_SKEW {
-                CLOCK_SKEW_BASE_NS +% (round_seed % CLOCK_SKEW_MOD_NS)
-            } else {
-                0
-            };
-            match run_one_exec(
-                in ir_bytes.as_slice(),
-                in entry,
-                in param_kinds.as_slice(),
-                round_seed,
-                profile,
-                true,
-                skew,
-            ) {
-                ExecStep::SimExecDeclined => return SimPulseResult::SimPulseDeclined,
-                ExecStep::SimExecFail(msg) => return SimPulseResult::SimPulseDone(false, msg),
-                ExecStep::SimExecOk => {},
-            };
-            total_execs = total_execs +% DPOR_TWO_FIBER_EXECS;
+            ExecStep::SimExecOk(count) => total_execs = total_execs +% count,
         }
     }
     let mut ok_msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
