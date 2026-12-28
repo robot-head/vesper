@@ -119,56 +119,146 @@ fn emitted(in region: ForgeRegion) -> Ast {
     lower_source(in text.as_str()).ast
 }
 
-fn same_type(in a: Ast, i: u32, in b: Ast, j: u32, depth: u64) -> bool {
+// Whether type `i` of the emitted row is type `j` of the module. A type
+// parameter of the called function is the type `vars` has for it.
+fn called_type_matches(
+    in row: Ast,
+    i: u32,
+    in a: Ast,
+    j: u32,
+    in types: Types,
+    in names: Names,
+    in vars: Vars,
+    depth: u64,
+) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
-    let x = type_at(in a, i);
-    let y = type_at(in b, j);
-    if x.kind != y.kind {
+    let expected = type_at(in row, i);
+    let actual = type_at(in a, j);
+    if actual.kind == TYPE_NAMED && list_len(in a, actual.b) == 0 {
+        let bound = vars.get(names.lookup(in name_text(in a, actual.a).as_bytes()));
+        if bound != none() {
+            return argument_matches(in row, i, in types, in names, bound, depth);
+        }
+    }
+    if expected.kind != actual.kind {
         return false;
     }
-    if x.kind == TYPE_NAMED {
-        if !bytes_equal(in name_text(in a, x.a).as_bytes(), in name_text(in b, y.a).as_bytes()) {
+    if expected.kind == TYPE_NAMED {
+        if !bytes_equal(
+            in name_text(in row, expected.a).as_bytes(),
+            in name_text(in a, actual.a).as_bytes(),
+        ) {
             return false;
         }
-        return same_args(in a, x.b, in b, y.b, depth +% 1);
+        return called_args_match(
+            in row,
+            expected.b,
+            in a,
+            actual.b,
+            in types,
+            in names,
+            in vars,
+            depth +% 1,
+        );
     }
-    x.kind == TYPE_TUPLE && same_args(in a, x.a, in b, y.a, depth +% 1)
+    expected.kind == TYPE_TUPLE
+        && called_args_match(
+            in row,
+            expected.a,
+            in a,
+            actual.a,
+            in types,
+            in names,
+            in vars,
+            depth +% 1,
+        )
 }
 
-fn same_args(in a: Ast, xs: u32, in b: Ast, ys: u32, depth: u64) -> bool {
-    let n = list_len(in a, xs);
-    if n != list_len(in b, ys) {
+fn called_args_match(
+    in row: Ast,
+    xs: u32,
+    in a: Ast,
+    ys: u32,
+    in types: Types,
+    in names: Names,
+    in vars: Vars,
+    depth: u64,
+) -> bool {
+    let n = list_len(in row, xs);
+    if n != list_len(in a, ys) {
         return false;
     }
     for i in 0..n {
-        if !same_type(in a, list_at(in a, xs, i), in b, list_at(in b, ys, i), depth) {
+        if !called_type_matches(
+            in row,
+            list_at(in row, xs, i),
+            in a,
+            list_at(in a, ys, i),
+            in types,
+            in names,
+            in vars,
+            depth,
+        ) {
             return false;
         }
     }
     true
 }
 
-fn permits(
+// Whether the row `allowed` has the effect `actual` that a called function
+// declares, at the type arguments `vars` of the call.
+fn permits_called(
     in allowed: Ast,
-    in name: Slice[u8],
-    in actual: Ast,
-    label: u32,
-    args: u32,
-    in implicit: Str,
+    in a: Ast,
+    actual: EffectNode,
+    in types: Types,
+    in names: Names,
+    in vars: Vars,
 ) -> bool {
+    let name = name_text(in a, actual.name);
     for k in 0..allowed.effect_nodes.len() {
         if let Option::Some(e) = allowed.effect_nodes.at(k) {
-            if !bytes_equal(in name_text(in allowed, e.name).as_bytes(), in name) {
+            if !bytes_equal(in name_text(in allowed, e.name).as_bytes(), in name.as_bytes()) {
                 continue;
             }
             if e.label != none()
-                && (label == none()
+                && (actual.label == none()
                     || !bytes_equal(
                         in name_text(in allowed, e.label).as_bytes(),
-                        in name_text(in actual, label).as_bytes(),
+                        in name_text(in a, actual.label).as_bytes(),
                     ))
+            {
+                continue;
+            }
+            if list_len(in allowed, e.args) == 0
+                || actual.args != none()
+                    && called_args_match(
+                        in allowed,
+                        e.args,
+                        in a,
+                        actual.args,
+                        in types,
+                        in names,
+                        in vars,
+                        ROOT_LEVEL,
+                    )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the row `allowed` has the effect `name` with no argument, or with the
+// one argument `implicit` when that is not empty.
+fn permits(in allowed: Ast, in name: Slice[u8], in implicit: Str) -> bool {
+    for k in 0..allowed.effect_nodes.len() {
+        if let Option::Some(e) = allowed.effect_nodes.at(k) {
+            if e.label != none()
+                || !bytes_equal(in name_text(in allowed, e.name).as_bytes(), in name)
             {
                 continue;
             }
@@ -176,20 +266,16 @@ fn permits(
             if arity == 0 {
                 return true;
             }
-            if !implicit.is_empty() {
-                if arity == 1 {
-                    let ty = type_at(in allowed, list_at(in allowed, e.args, 0));
-                    if ty.kind == TYPE_NAMED
-                        && bytes_equal(
-                            in name_text(in allowed, ty.a).as_bytes(),
-                            in implicit.as_bytes(),
-                        )
-                    {
-                        return true;
-                    }
+            if !implicit.is_empty() && arity == 1 {
+                let ty = type_at(in allowed, list_at(in allowed, e.args, 0));
+                if ty.kind == TYPE_NAMED
+                    && bytes_equal(
+                        in name_text(in allowed, ty.a).as_bytes(),
+                        in implicit.as_bytes(),
+                    )
+                {
+                    return true;
                 }
-            } else if args != none() && same_args(in allowed, e.args, in actual, args, ROOT_LEVEL) {
-                return true;
             }
         }
     }
@@ -201,14 +287,14 @@ fn require_effect(
     in region: ForgeRegion,
     in allowed: Ast,
     in name: Slice[u8],
-    in actual: Ast,
-    label: u32,
-    args: u32,
     in implicit: Str,
 ) {
-    if permits(in allowed, in name, in actual, label, args, in implicit) {
-        return;
+    if !permits(in allowed, in name, in implicit) {
+        refuse_effect(inout issues, in region, in name);
     }
+}
+
+fn refuse_effect(inout issues: PolicyErrors, in region: ForgeRegion, in name: Slice[u8]) {
     let mut msg = ChunkSeq::new[u8]();
     msg.extend(in "sugar rule introduces effect '".as_bytes());
     msg.extend(in name);
@@ -332,17 +418,10 @@ fn call_effects(
                 for j in 0..list_len(in a, row.instances) {
                     let id = list_at(in a, row.instances, j);
                     if let Option::Some(e) = a.effect_nodes.get(idx_from_raw[EffectNode](id)) {
-                        let name = name_text(in a, e.name);
-                        require_effect(
-                            inout issues,
-                            in region,
-                            in allowed,
-                            in name.as_bytes(),
-                            in a,
-                            e.label,
-                            e.args,
-                            in "",
-                        );
+                        if !permits_called(in allowed, in a, e, in types, in names, in vars) {
+                            let name = name_text(in a, e.name);
+                            refuse_effect(inout issues, in region, in name.as_bytes());
+                        }
                     }
                 }
             }
@@ -375,16 +454,7 @@ fn call_effects(
                 {
                     return;
                 }
-                require_effect(
-                    inout issues,
-                    in region,
-                    in allowed,
-                    in name.as_bytes(),
-                    in a,
-                    none(),
-                    none(),
-                    in "",
-                );
+                require_effect(inout issues, in region, in allowed, in name.as_bytes(), in "");
                 return;
             }
         }
@@ -846,9 +916,6 @@ fn check_region(
                 in region,
                 in allowed,
                 in FAIL_NAME.as_bytes(),
-                in ast,
-                none(),
-                none(),
                 in NAME_OVERFLOW,
             );
         }
@@ -858,9 +925,6 @@ fn check_region(
                 in region,
                 in allowed,
                 in FAIL_NAME.as_bytes(),
-                in ast,
-                none(),
-                none(),
                 in NAME_RUNTIME,
             );
         }
