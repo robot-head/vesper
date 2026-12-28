@@ -22,9 +22,9 @@ use @vesper/export-build::calls_input::{
     calls_wire_len,
     mark_emit_entry,
     put_calls_wire,
-    stage2_entry_calls_input,
-    stage2_entry_calls_input_lowered,
     stage2_entry_calls_input_with_optimizers,
+    stage2_verified_entry_calls_input,
+    stage2_verified_entry_calls_input_lowered,
 };
 use @vesper/export-build::native_request::append_windows_stack_probes;
 pub use @vesper/native-lib::{BuildStats, build_stats};
@@ -116,6 +116,9 @@ const SOURCE_LOCATIONS: u64 = 1;
 // `vesper build` optimizes unless `--no-opt` is given; a schema program's
 // request (`lowered_request_step`) is the optimized build's.
 const OPTIMIZE: bool = true;
+// The requested-verifier set of a request no `--verify*` flag asked for:
+// the program's own capabilities still pick its verifiers.
+const NO_VERIFIERS: u64 = 0;
 // The export of the entry, before those of the functions assembly names.
 const ONE_EXPORT: u64 = 1;
 
@@ -209,16 +212,21 @@ fn request_step(
     keep_clif: bool,
     emit: bool,
     optimize: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
     inout region_entry: bool,
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
-    let mut calls = stage2_entry_calls_input(
+    let mut calls = stage2_verified_entry_calls_input(
         in root,
         in os.as_slice(),
         in triple,
         in entry,
         optimize,
         profile,
+        in root,
+        verifiers,
+        in policy,
     );
     profile_heap(profile, in "park_native_request");
     region_entry = calls.region_entry;
@@ -313,6 +321,35 @@ pub fn park_request_optimized(
         false,
         false,
         optimize,
+        NO_VERIFIERS,
+        in "".as_bytes(),
+        inout region_entry,
+    )
+}
+
+// `park_request_optimized` for a build that asks for verifiers
+// (`--verify*`, as the bit set `verifiers`) or gives a `--verify-policy`
+// (`policy`, its text): the object is made only when they pass.
+pub fn park_request_verified(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    optimize: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
+    inout region_entry: bool,
+) -> u64 eff [Ffi[StdFs]] {
+    park_request_kept(
+        in root,
+        in triple,
+        in ENTRY.as_bytes(),
+        in object,
+        false,
+        false,
+        false,
+        optimize,
+        verifiers,
+        in policy,
         inout region_entry,
     )
 }
@@ -338,6 +375,8 @@ pub fn park_request_emit(
         false,
         true,
         optimize,
+        NO_VERIFIERS,
+        in "".as_bytes(),
         inout region_entry,
     )
 }
@@ -363,6 +402,8 @@ pub fn park_request_clif(
         true,
         true,
         optimize,
+        NO_VERIFIERS,
+        in "".as_bytes(),
         inout region_entry,
     )
 }
@@ -383,6 +424,8 @@ pub fn park_request_profiled(
         false,
         false,
         OPTIMIZE,
+        NO_VERIFIERS,
+        in "".as_bytes(),
         inout region_entry,
     )
 }
@@ -396,6 +439,8 @@ fn park_request_kept(
     keep_clif: bool,
     emit: bool,
     optimize: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
     inout region_entry: bool,
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
@@ -408,6 +453,8 @@ fn park_request_kept(
         keep_clif,
         emit,
         optimize,
+        verifiers,
+        in policy,
         inout region_entry,
     );
     profile_heap(profile, in "request_before_heap_reset");
@@ -426,7 +473,14 @@ pub fn park_lowered_request(
     in triple: Slice[u8],
     in object: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
-    park_lowered_request_optimized(sink program, in triple, in object, OPTIMIZE)
+    park_lowered_request_optimized(
+        sink program,
+        in triple,
+        in object,
+        OPTIMIZE,
+        NO_VERIFIERS,
+        in "".as_bytes(),
+    )
 }
 
 pub fn park_lowered_request_optimized(
@@ -434,9 +488,18 @@ pub fn park_lowered_request_optimized(
     in triple: Slice[u8],
     in object: Slice[u8],
     optimized: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
-    let reason = lowered_request_step(sink program, in triple, in object, optimized);
+    let reason = lowered_request_step(
+        sink program,
+        in triple,
+        in object,
+        optimized,
+        verifiers,
+        in policy,
+    );
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
     }
@@ -448,14 +511,18 @@ fn lowered_request_step(
     in triple: Slice[u8],
     in object: Slice[u8],
     optimized: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
     let mut lowered = program;
-    let calls = stage2_entry_calls_input_lowered(
+    let calls = stage2_verified_entry_calls_input_lowered(
         inout lowered,
         in os.as_slice(),
         in ENTRY.as_bytes(),
         optimized,
+        verifiers,
+        in policy,
     );
     // The already-lowered path has no package graph to plan a link from.
     if !calls.libraries.is_empty() {
