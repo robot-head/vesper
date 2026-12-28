@@ -1,7 +1,8 @@
 # backend-diff
 
 Writes random valid Vesper programs and compares what `vesper run`, the native
-executable and the Wasm component answer. It is run by hand and is not a CI job.
+executable and the Wasm component answer, or what the executables for x86-64,
+AArch64 and RISC-V Linux answer. It is run by hand and is not a CI job.
 
 A program's `main` returns a `u64`. `vesper run` and Wasmtime give the whole
 value and an executable gives its low byte as the exit status.
@@ -20,6 +21,13 @@ vesper build tools/backend-diff -o /tmp/backend-diff
 executable runs under it, and an invalid access or a leak is a finding. One
 process uses one core; run several with different `OUT` directories and seed
 ranges to use more.
+
+`cross VESPER OUT FIRST COUNT` compares `vesper run`, the native executable and
+the AArch64 and RISC-V Linux executables, and needs no Wasmtime. It runs on an
+x86-64 Linux machine with `aarch64-linux-gnu-gcc`, `riscv64-linux-gnu-gcc`,
+their C libraries under `/usr/aarch64-linux-gnu` and `/usr/riscv64-linux-gnu`,
+and `qemu-aarch64-static` and `qemu-riscv64-static` in `/usr/bin`. A cross build
+that declines a program the native build accepts is a finding.
 
 `print SEED` writes the program of a seed to standard output. A seed always
 gives the same program for the same build of the tool.
