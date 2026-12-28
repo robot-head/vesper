@@ -22,18 +22,6 @@ use @vesper/cli-commands::verification_store::test_verdict_dir;
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/loom-sources::manifest::declares_codegen;
 
-// How the engine's refusal begins when it does not run the tests.
-const TEST_UNAVAILABLE: Str = "`vesper test` is not available yet";
-// Added to that refusal for a package directory with `[[codegen]]` steps,
-// whose generated modules only `check` and `build` mount.
-const CODEGEN_UNTESTED: Str = "\nvesper: `vesper test` does not run a package's [[codegen]] steps yet; `vesper check` and `vesper build` do";
-
-// Whether `text` begins with `prefix`.
-fn begins_with(in text: Slice[u8], in prefix: Str) -> bool {
-    let n = prefix.as_bytes().len();
-    text.len() >= n && eq(in text[0..n], in prefix)
-}
-
 // Whether `path` is a package directory whose manifest has `[[codegen]]`.
 fn codegen_package(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let manifest = join(in path, in "Loom.toml".as_bytes(), os() == os_windows());
@@ -50,6 +38,8 @@ fn codegen_package(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // verdict cache (absent under `--no-cache` or without a home directory).
 const CACHE_DIR_OPTION: Str = "--cache-dir";
 
+// The byte an option starts with.
+const OPTION_DASH: u8 = 45;
 const LEFT_BRACE: u8 = 123;
 const RIGHT_BRACE: u8 = 125;
 const LINE_FEED: u8 = 10;
@@ -237,6 +227,48 @@ fn run_doctest_cli(in args: Args, n: u64, has_json: bool) -> i64
 
 pub fn run_test(in args: Args) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+    run_test_with(in args, in "".as_bytes())
+}
+
+// The package directory with `[[codegen]]` steps that `args` tests, whose
+// generated modules the caller hands to `run_test_with`.
+pub fn codegen_test_package(in args: Args) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let n = args_count(in args);
+    if any_help(in args, n) || any_flag(in args, n, in "--doc") {
+        return Option::None;
+    }
+    let mut i: u64 = 1;
+    while i < n {
+        let arg_buf = arg(in args, i);
+        let arg_text = arg_buf.as_slice();
+        if takes_value(in arg_text) {
+            i = i +% 1;
+        } else if !arg_text.is_empty() && byte_at(in arg_text, 0) != OPTION_DASH {
+            if !codegen_package(in arg_text) {
+                return Option::None;
+            }
+            return Option::Some(arg_buf);
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+// Whether `vesper test` takes a value after the option `name`.
+fn takes_value(in name: Slice[u8]) -> bool {
+    eq(in name, in "--mutate-dependency")
+        || eq(in name, in "--link-search")
+        || eq(in name, in "--engines")
+        || eq(in name, in "--filter")
+        || eq(in name, in "--max-mutants")
+        || eq(in name, in "--mutant-offset")
+        || eq(in name, in "--fuel")
+}
+
+// `vesper test` with `engine_options`, packed options the engine takes after
+// the user's own.
+pub fn run_test_with(in args: Args, in engine_options: Slice[u8]) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
     let n = args_count(in args);
     if any_help(in args, n) {
         print_test_help();
@@ -247,7 +279,6 @@ pub fn run_test(in args: Args) -> i64
         return run_doctest_cli(in args, n, has_json);
     }
     let mut has_path = false;
-    let mut path_at: u64 = 0;
     let mut mutate = false;
     let mut has_mutate_dep = false;
     let mut optimize = true;
@@ -364,9 +395,8 @@ pub fn run_test(in args: Args) -> i64
             if parsed == 0 {
                 return fail_test(has_json, in "--fuel must be positive".as_bytes());
             }
-        } else if (arg_text.is_empty() || byte_at(in arg_text, 0) != 45) && !has_path {
+        } else if (arg_text.is_empty() || byte_at(in arg_text, 0) != OPTION_DASH) && !has_path {
             has_path = true;
-            path_at = i;
         } else {
             return fail_usage(has_json);
         }
@@ -405,15 +435,10 @@ pub fn run_test(in args: Args) -> i64
             packed.push(0);
         }
     }
-    let mut err = test_run(in packed.as_slice());
+    packed.extend(in engine_options);
+    let err = test_run(in packed.as_slice());
     if err.is_empty() {
         return 0;
-    }
-    let target = arg(in args, path_at);
-    if begins_with(in err.as_slice(), in TEST_UNAVAILABLE)
-        && codegen_package(in target.as_slice())
-    {
-        err.extend(in CODEGEN_UNTESTED.as_bytes());
     }
     fail(in err.as_slice())
 }

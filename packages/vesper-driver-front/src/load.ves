@@ -1441,10 +1441,14 @@ fn add_module(
     let (ss, se) = keep(inout l, in first);
     l.segs.push(ss);
     l.segs.push(se);
-    if !second.is_empty() {
-        let (ns, ne) = keep(inout l, in second);
+    // `second` may itself be a path of several segments.
+    let mut start: u64 = 0;
+    while start < second.len() {
+        let end = segment_end(in second, start);
+        let (ns, ne) = keep(inout l, in second[start..end]);
         l.segs.push(ns);
         l.segs.push(ne);
+        start = end +% MODULE_SEPARATOR.len();
     }
     let (ds, de) = keep(inout l, in shown_file);
     let (ts, te) = keep(inout l, in text);
@@ -1467,6 +1471,68 @@ fn add_module(
     l.mods.push(nf);
     l.mods.push(first_seg);
     l.mods.push((l.segs.len() / RANGE) -% first_seg);
+}
+
+// An overlay whose path starts with this prefix is a module a `[[codegen]]`
+// step generated: the rest of the path is its module path, such as
+// `gen::rpc`, and it is added to the root package.
+pub const GENERATED_OVERLAY_PREFIX: Str = "$generated/";
+const SOURCE_SUFFIX: Str = ".ves";
+
+// The index of the separator that ends the segment of `path` at `start`, or
+// the length of `path`.
+fn segment_end(in path: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    while at < path.len() {
+        let after = at +% MODULE_SEPARATOR.len();
+        if after <= path.len() && eq(in path[at..after], in MODULE_SEPARATOR.as_bytes()) {
+            return at;
+        }
+        at = at +% 1;
+    }
+    at
+}
+
+// The generated modules among the overlays, as modules of the root package.
+fn add_generated_modules(inout l: Ld) {
+    let mut paths = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    let width = GENERATED_OVERLAY_PREFIX.len();
+    for i in 0..l.overlays.len() {
+        if let Option::Some(edit) = l.overlays.try_get(i) {
+            let path = edit.path.as_slice();
+            if path.len() > width && eq(in path[0..width], in GENERATED_OVERLAY_PREFIX.as_bytes()) {
+                paths.push(copy(in path, 0, path.len()));
+                texts.push(copy(in edit.text.as_slice(), 0, edit.text.len()));
+            }
+        }
+    }
+    for i in 0..paths.len() {
+        if let Option::Some(path) = paths.try_get(i) {
+            if let Option::Some(text) = texts.try_get(i) {
+                let module = path[width..path.len()];
+                let end = segment_end(in module, 0);
+                let after = end +% MODULE_SEPARATOR.len();
+                let rest = if after < module.len() {
+                    after
+                } else {
+                    module.len()
+                };
+                let mut shown = ChunkSeq::new[u8]();
+                shown.extend(in path.as_slice());
+                shown.extend(in SOURCE_SUFFIX.as_bytes());
+                add_module(
+                    inout l,
+                    ROOT_PACKAGE,
+                    in module[0..end],
+                    in module[rest..module.len()],
+                    in shown.as_slice(),
+                    in text.as_slice(),
+                    false,
+                );
+            }
+        }
+    }
 }
 
 // `[embed]` (§11.3): each entry names a constant of the package's module
@@ -2848,6 +2914,9 @@ fn package_with_buffers(
         if l.failed {
             return 0;
         }
+    }
+    if index == ROOT_PACKAGE {
+        add_generated_modules(inout l);
     }
     let end_module = l.mods.len() / MODULE;
     // `[package] vsys`, which is refused, then `[package] vasm`.

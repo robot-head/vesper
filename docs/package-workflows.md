@@ -181,10 +181,12 @@ It needs Linux and [`runsc`](https://gvisor.dev/docs/user_guide/install/), found
 
 ## Generating protocol modules
 
-`vesper check DIR` and a native `vesper build DIR -o PROGRAM` run the root package's
-`[[codegen]]` steps before resolving imports of the generated modules. The package
-declares which generator it needs. The build host supplies the locked version and
-the admitted component. Packages without steps need no build context.
+`vesper check DIR`, a native `vesper build DIR -o PROGRAM`, `vesper run DIR` and
+`vesper test DIR` run the root package's `[[codegen]]` steps before resolving
+imports of the generated modules. The package declares which generator it needs.
+The build host supplies the locked version and the admitted component. Packages
+without steps need no build context. `vesper test` runs the steps only for the
+package directory, not for a file inside it, and `vesper lint` does not run them.
 
 ### Declare the inputs and the generated module
 
