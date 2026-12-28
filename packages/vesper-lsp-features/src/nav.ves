@@ -83,9 +83,9 @@ pub const ERR_INVALID_LIMITS: u64 = 13;
 
 // `SymbolKind` numbers the index gives its declarations.
 const KIND_FUNCTION: u8 = 12;
-const KIND_ENUM: u8 = 10;
-const KIND_STRUCT: u8 = 23;
-const KIND_INTERFACE: u8 = 11;
+pub const KIND_ENUM: u8 = 10;
+pub const KIND_STRUCT: u8 = 23;
+pub const KIND_INTERFACE: u8 = 11;
 const KIND_METHOD: u8 = 6;
 const KIND_CLASS: u8 = 2;
 
@@ -170,6 +170,15 @@ pub struct Ix {
     env_start: ChunkSeq[u32],
     env_end: ChunkSeq[u32],
     env_param: ChunkSeq[u32],
+    // Every binding, in preorder: the span of its name, the span of the value a
+    // `let` gives it (empty for the others), the function node that holds it,
+    // and the parameter node + 1 (0 for a pattern binding).
+    bind_start: ChunkSeq[u32],
+    bind_end: ChunkSeq[u32],
+    bind_value_start: ChunkSeq[u32],
+    bind_value_end: ChunkSeq[u32],
+    bind_fn: ChunkSeq[u32],
+    bind_param: ChunkSeq[u32],
     // The function whose body `expr` walks.
     cur_fn: u32,
     // `Budget.left`.
@@ -550,14 +559,15 @@ fn item(inout index: Ix, it: ItemNode) -> bool {
             declaration(inout index, conf.model, conf.start, conf.end, KIND_CLASS, NONE)
         }
     } else if it.kind == ITEM_IMPL {
-        // Methods are not bare globals: their calls have no target.
+        // Methods are not bare globals: their calls have no target. Their
+        // bodies are indexed like a function's.
         let impl_node = impl_at(in index.ast, it.node);
         for i in 0..list_len(in index.ast, impl_node.methods) {
             if !function_decl(
                 inout index,
                 list_at(in index.ast, impl_node.methods, i),
                 KIND_METHOD,
-                false,
+                true,
             ) {
                 return false;
             }
@@ -577,6 +587,12 @@ fn bind_param(inout index: Ix, name: u32, start: u32, end: u32, param: u32) -> b
     index.env_start.push(hi(name_sel));
     index.env_end.push(lo(name_sel));
     index.env_param.push(param);
+    index.bind_start.push(hi(name_sel));
+    index.bind_end.push(lo(name_sel));
+    index.bind_value_start.push(0);
+    index.bind_value_end.push(0);
+    index.bind_fn.push(index.cur_fn);
+    index.bind_param.push(param);
     true
 }
 
@@ -699,6 +715,13 @@ fn expr(inout index: Ix, expr_id: u32, depth: u64, resolve: bool) -> bool {
                 }
                 if !pattern(inout index, stmt.pat, child_depth) {
                     return false;
+                }
+                // A name bound alone has the type of the value.
+                if pat_at(in index.ast, stmt.pat).kind == P_BIND {
+                    let value = expr_at(in index.ast, stmt.value);
+                    let last = index.bind_start.len() -% 1;
+                    index.bind_value_start.try_set(last, value.start);
+                    index.bind_value_end.try_set(last, value.end);
                 }
             } else if !expr(inout index, stmt.value, child_depth, resolve) {
                 return false;
@@ -867,6 +890,12 @@ fn empty_ix(sink src: String, max_work: usize) -> Ix {
         node_fn: ChunkSeq::new[u32](),
         node_param: ChunkSeq::new[u32](),
         env_param: ChunkSeq::new[u32](),
+        bind_start: ChunkSeq::new[u32](),
+        bind_end: ChunkSeq::new[u32](),
+        bind_value_start: ChunkSeq::new[u32](),
+        bind_value_end: ChunkSeq::new[u32](),
+        bind_fn: ChunkSeq::new[u32](),
+        bind_param: ChunkSeq::new[u32](),
         cur_fn: NONE,
         left: MAX_NODES,
         err: ERR_NONE,
@@ -926,6 +955,12 @@ pub fn reindex(inout index: Ix) {
     index.node_target_end.clear();
     index.node_fn.clear();
     index.node_param.clear();
+    index.bind_start.clear();
+    index.bind_end.clear();
+    index.bind_value_start.clear();
+    index.bind_value_end.clear();
+    index.bind_fn.clear();
+    index.bind_param.clear();
     truncate_env(inout index, 0);
     index.left = MAX_NODES;
     index.err = ERR_NONE;

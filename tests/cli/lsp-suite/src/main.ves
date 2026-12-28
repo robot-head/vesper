@@ -1,6 +1,12 @@
 // Open a buffer with an error in a file of a package's `tests/` directory.
 // `vesper lsp` checks such a file as a consumer of its package, publishes the
 // error and stays up.
+//
+// Hover a `let` name and a callee, and go to the declaration of a struct
+// literal's type, of a field, of a method and of a field read through `self`.
+//
+// In a package, go to a type, a field and a method declared in another module
+// and in a path dependency.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -12,6 +18,7 @@ use @vesper-test/blackbox::{
     end_input,
     finish,
     prepare,
+    read_frame_timeout,
     start_piped,
     write_frame,
 };
@@ -33,6 +40,37 @@ const OPEN_TAIL: Str = "\",\"text\":\"fn main() -> i64 { missing_name() }\\n\"}}
 const STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
 const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
 const UNKNOWN_NAME: Str = "\"code\":\"E0201\"";
+// A buffer with a struct, a function that reads it and a `let` that builds it,
+// and requests at the `let` name, at the callee and at the literal's type.
+const NAV_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:nav\",\"text\":\"copy struct Point {\\n    x: i64,\\n}\\nfn area(p: Point) -> i64 {\\n    p.x\\n}\\nfn main() -> i64 {\\n    let origin = Point { x: 1 };\\n    area(origin)\\n}\\nimpl Point {\\n    fn norm(self) -> i64 {\\n        self.x\\n    }\\n}\\nfn twice(q: Point) -> i64 {\\n    q.norm()\\n}\\n\"}}}";
+const HOVER_BINDING: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":7,\"character\":8}}}";
+const HOVER_CALLEE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"id\":3,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":8,\"character\":4}}}";
+const TYPE_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":4,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":7,\"character\":17}}}";
+const FIELD_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":5,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":4,\"character\":6}}}";
+const METHOD_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":6,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":16,\"character\":6}}}";
+const SELF_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":7,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":12,\"character\":13}}}";
+const BINDING_TYPE: Str = "\"value\":\"type: Point";
+const CALLEE_SIGNATURE: Str = "\"value\":\"fn area(";
+const DECLARED_AT: Str = "\"start\":{\"character\":12,\"line\":0}";
+const FIELD_AT: Str = "\"start\":{\"character\":4,\"line\":1}";
+const METHOD_AT: Str = "\"start\":{\"character\":7,\"line\":11}";
+// An app package with a module of its own and a path dependency, and requests
+// for what the app's root module takes from them.
+const GEO_MANIFEST: Str = "[package]\nname = \"@test/geo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const APP_MANIFEST: Str = "[package]\nname = \"@test/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@test/geo\" = { version = \"0.1.0\", path = \"../geo\" }\n";
+const GEO_LIBRARY: Str = "pub copy struct Dot {\n    pub x: i64,\n}\n\nimpl Dot {\n    pub fn twice(self) -> i64 {\n        self.x +% self.x\n    }\n}\n";
+const SHAPES: Str = "pub copy struct Point {\n    pub x: i64,\n}\n\nimpl Point {\n    pub fn norm(self) -> i64 {\n        self.x\n    }\n}\n";
+const APP_LIBRARY: Str = "use self::shapes::Point;\nuse @test/geo::Dot;\n\npub fn run(p: Point, d: Dot) -> i64 {\n    p.x +% p.norm() +% d.x +% d.twice()\n}\n";
+const APP_OPEN_TAIL: Str = "\",\"text\":\"use self::shapes::Point;\\nuse @test/geo::Dot;\\n\\npub fn run(p: Point, d: Dot) -> i64 {\\n    p.x +% p.norm() +% d.x +% d.twice()\\n}\\n\"}}}";
+const DEFINITION_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file://";
+const IMPORTED_AT: Str = "\"},\"position\":{\"line\":3,\"character\":14}},\"id\":2}";
+const IMPORTED_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":6}},\"id\":3}";
+const IMPORTED_METHOD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":13}},\"id\":4}";
+const DEPENDENCY_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":25}},\"id\":5}";
+const DEPENDENCY_METHOD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":32}},\"id\":6}";
+const TYPE_IN_MODULE: Str = "\"start\":{\"character\":16,\"line\":0}},\"uri\":\"file://";
+const FIELD_IN_MODULE: Str = "\"start\":{\"character\":8,\"line\":1}},\"uri\":\"file://";
+const METHOD_IN_MODULE: Str = "\"start\":{\"character\":11,\"line\":5}},\"uri\":\"file://";
 const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
 
 fn contains(in data: Slice[u8], in needle: Str) -> bool {
@@ -111,6 +149,176 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
     true
 }
 
+// Sends `request` and reads frames until one holds `wanted`.
+fn answers(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in request: Str,
+    in wanted: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    if write_frame(inout proc, in request.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in wanted) {
+            return true;
+        }
+    }
+}
+
+fn navigation_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in NAV_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in HOVER_BINDING, in BINDING_TYPE)
+        && answers(inout proc, in HOVER_CALLEE, in CALLEE_SIGNATURE)
+        && answers(inout proc, in TYPE_DEFINITION, in DECLARED_AT)
+        && answers(inout proc, in FIELD_DEFINITION, in FIELD_AT)
+        && answers(inout proc, in METHOD_DEFINITION, in METHOD_AT)
+        && answers(inout proc, in SELF_DEFINITION, in FIELD_AT)
+        && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn navigation_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let answered = navigation_requests(inout proc);
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// Asks for the definition at `position` of the open file `file`, and reads
+// frames until one holds the location `start` in the file `home`.
+fn declares(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in file: Str,
+    in position: Str,
+    in start: Str,
+    in home: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in DEFINITION_HEAD);
+    request.push_str(in file);
+    request.push_str(in position);
+    let mut wanted = String::new();
+    wanted.push_str(in start);
+    wanted.push_str(in home);
+    wanted.push_str(in "\"}");
+    answers(inout proc, in request.as_str(), in wanted.as_str())
+}
+
+fn workspace_requests(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in dir: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let app = under(in dir, in "app/src/lib.ves");
+    let shapes = under(in dir, in "app/src/shapes.ves");
+    let geo = under(in dir, in "geo/src/lib.ves");
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in app.as_str());
+    opened.push_str(in APP_OPEN_TAIL);
+    write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in IMPORTED_AT,
+            in TYPE_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in IMPORTED_FIELD_AT,
+            in FIELD_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in IMPORTED_METHOD_AT,
+            in METHOD_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in DEPENDENCY_FIELD_AT,
+            in FIELD_IN_MODULE,
+            in geo.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in DEPENDENCY_METHOD_AT,
+            in METHOD_IN_MODULE,
+            in geo.as_str(),
+        )
+        && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+// Definition across the modules of a package and into its path dependency.
+fn workspace_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let root = under(in dir, in "workspace");
+    create_dir_all(in under(in root.as_str(), in "app/src").as_str());
+    create_dir_all(in under(in root.as_str(), in "geo/src").as_str());
+    put(in root.as_str(), in "app/Loom.toml", in APP_MANIFEST);
+    put(in root.as_str(), in "app/src/lib.ves", in APP_LIBRARY);
+    put(in root.as_str(), in "app/src/shapes.ves", in SHAPES);
+    put(in root.as_str(), in "geo/Loom.toml", in GEO_MANIFEST);
+    put(in root.as_str(), in "geo/src/lib.ves", in GEO_LIBRARY);
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in root.as_str(), limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let answered = workspace_requests(inout proc, in root.as_str());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let Option::Some(default_cli) = var(in COMPILER) else {
         return 1;
@@ -123,6 +331,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let dir = path(in scratch);
     let pass = handle Fail[IoError] in {
         session(in cli.as_str(), in dir.as_str())
+            && navigation_session(in cli.as_str(), in dir.as_str())
+            && workspace_session(in cli.as_str(), in dir.as_str())
     } with {
         return ok => ok,
         raise(_, _) => false,
