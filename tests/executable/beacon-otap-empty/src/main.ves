@@ -1,0 +1,154 @@
+// An empty OTAP value is received as empty, and is sent on as empty. The exit status is the
+// number of the first check that fails.
+
+use @vesper/beacon-arrow-export::otap::{Encoder, Signal, default_config, encode, encoder};
+use @vesper/beacon-arrow-export::plan::Reason;
+use @vesper/beacon-arrow-otap::{Decoder, decode, decoder_new, default_limits};
+use @vesper/beacon-arrow-otap::model::{
+    ArrowPayload,
+    BatchArrowRecords,
+    Decoded,
+    VALUE_EMPTY,
+    VALUE_STR,
+};
+use self::data::{BODY_LOGS, EMPTY_TYPE, LOGS, NO_COLUMN};
+
+const LOGS_PAYLOAD: u64 = 30;
+const LOG_ATTRS_PAYLOAD: u64 = 31;
+// Hexadecimal text is two digits a byte, `0` to `9` and then `a` to `f`.
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const HEX_DIGIT_BITS: u8 = 4;
+const DIGIT_ZERO: u8 = 48;
+const LETTER_A: u8 = 97;
+const LETTER_A_VALUE: u8 = 10;
+// No value kind has this code.
+const NO_KIND: u64 = 0;
+
+fn nibble(c: u8) -> u8 {
+    if c >= LETTER_A {
+        c -% LETTER_A +% LETTER_A_VALUE
+    } else {
+        c -% DIGIT_ZERO
+    }
+}
+
+fn payload(in id: Str, kind: u64, in hex: Str) -> ArrowPayload {
+    let digits = hex.as_bytes();
+    let mut record = ChunkSeq::new[u8]();
+    for i in 0..digits.len() / HEX_DIGITS_PER_BYTE {
+        let at = i *% HEX_DIGITS_PER_BYTE;
+        let high = nibble(digits.try_get(at).unwrap_or(DIGIT_ZERO));
+        let low = nibble(digits.try_get(at +% 1).unwrap_or(DIGIT_ZERO));
+        record.push((high << HEX_DIGIT_BITS) | low);
+    }
+    let mut schema_id = ChunkSeq::new[u8]();
+    schema_id.extend(in id.as_bytes());
+    ArrowPayload { schema_id, kind, record }
+}
+
+fn batch(sink logs: ArrowPayload) -> BatchArrowRecords {
+    let mut payloads = ChunkSeq::new[ArrowPayload]();
+    payloads.push(sink logs);
+    BatchArrowRecords { batch_id: 0, headers: ChunkSeq::new[u8](), payloads }
+}
+
+fn with_attributes(in attributes: Str) -> BatchArrowRecords {
+    let mut records = batch(payload(in "logs", LOGS_PAYLOAD, in LOGS));
+    records.payloads.push(payload(in "attrs", LOG_ATTRS_PAYLOAD, in attributes));
+    records
+}
+
+fn attribute_kind(in d: Decoded, i: u64) -> u64 {
+    let value = match d.attributes.try_get(i) {
+        Option::Some(a) => a.value,
+        Option::None => return NO_KIND,
+    };
+    match d.nodes.try_get(value) {
+        Option::Some(node) => node.kind,
+        Option::None => NO_KIND,
+    }
+}
+
+// Two logs, with a string attribute and then an empty one.
+fn second_is_empty(in d: Decoded) -> bool {
+    d.logs.len() == 2
+        && d.attributes.len() == 2
+        && attribute_kind(in d, 0) == VALUE_STR
+        && attribute_kind(in d, 1) == VALUE_EMPTY
+}
+
+// Decode, encode and decode again: the empty attribute survives both.
+fn round_trip(in attributes: Str) -> u64 {
+    let mut receiver = decoder_new(default_limits());
+    let decoded = match decode(inout receiver, in with_attributes(in attributes)) {
+        Result::Ok(d) => d,
+        Result::Err(_) => return 1,
+    };
+    if !second_is_empty(in decoded) {
+        return 2;
+    }
+    let mut sender = encoder(default_config());
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let outcome = encode(inout sender, Signal::Logs, in decoded, inout made);
+    if let Reason::Encoded = outcome.reason {} else {
+        return 3;
+    }
+    let mut again = decoder_new(default_limits());
+    let mut checked: u64 = 0;
+    for i in 0..made.len() {
+        match made.try_get_mut(i) {
+            Option::Some(records) => {
+                match decode(inout again, in records) {
+                    Result::Ok(d) => {
+                        if !second_is_empty(in d) {
+                            return 4;
+                        }
+                        checked = checked +% 1;
+                    },
+                    Result::Err(_) => return 5,
+                }
+            },
+            Option::None => return 6,
+        }
+    }
+    if checked == 0 { 7 } else { 0 }
+}
+
+// A body whose value column is not sent is an empty body.
+fn empty_bodies() -> u64 {
+    let mut receiver = decoder_new(default_limits());
+    let records = batch(payload(in "logs", LOGS_PAYLOAD, in BODY_LOGS));
+    let decoded = match decode(inout receiver, in records) {
+        Result::Ok(d) => d,
+        Result::Err(_) => return 1,
+    };
+    for i in 0..2 {
+        let body = match decoded.logs.try_get(i) {
+            Option::Some(log) => log.body,
+            Option::None => return 2,
+        };
+        match decoded.nodes.try_get(body.unwrap_or(decoded.nodes.len())) {
+            Option::Some(node) => if node.kind != VALUE_EMPTY {
+                return 3;
+            },
+            Option::None => return 4,
+        }
+    }
+    0
+}
+
+pub fn main() -> u64 {
+    let typed = round_trip(in EMPTY_TYPE);
+    if typed != 0 {
+        return 10 +% typed;
+    }
+    let absent = round_trip(in NO_COLUMN);
+    if absent != 0 {
+        return 20 +% absent;
+    }
+    let bodies = empty_bodies();
+    if bodies != 0 {
+        return 30 +% bodies;
+    }
+    0
+}

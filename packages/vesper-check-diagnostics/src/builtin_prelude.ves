@@ -40,7 +40,12 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/ast::lower::lower_source;
-use @vesper/ast::wire_views::{names_wire_view, wire_view_items};
+use @vesper/ast::wire_views::{
+    names_wire_view,
+    names_xdp_context,
+    wire_view_items,
+    xdp_context_items,
+};
 use @vesper/check-collect::{
     CoreTraitScope,
     bound_core_bytes,
@@ -72,6 +77,16 @@ use @vesper/check-collect::codes::{
     T_TUPLE,
 };
 use @vesper/check-collect::trace::{declares_telemetrable_trait, names_telemetrable};
+use @vesper/check-pact::builtin_traits::{
+    EQ_STEP,
+    EQ_STEP_END,
+    HASH_START,
+    HASH_STEP,
+    HASH_STEP_END,
+    NESTED_FIELD_LIMIT,
+    ORD_STEP,
+    ORD_STEP_END,
+};
 use self::type_alias::{AliasExpansion, expand_type_aliases};
 
 // The traits (`builtin_traits::TRAITS`), by `trait_index`.
@@ -1669,6 +1684,28 @@ fn put_access(inout text: String, in a: Ast, receiver: Str, field: u32) {
     put_name(inout text, in a, field);
 }
 
+// One statement for each field of a wide struct: `before`, the field of `self`
+// (and with `both` that of `other`), `after`.
+fn put_steps(
+    inout text: String,
+    in a: Ast,
+    fields: u32,
+    in before: Str,
+    in after: Str,
+    both: bool,
+) {
+    for i in 0..list_len(in a, fields) {
+        let field = field_at(in a, list_at(in a, fields, i)).name;
+        text.push_str(before);
+        put_access(inout text, in a, "self", field);
+        if both {
+            text.push_str(in ", ");
+            put_access(inout text, in a, "other", field);
+        }
+        text.push_str(after);
+    }
+}
+
 // The source of one derived conformance (`builtin_traits::conformance` with
 // `Access::Fields`), a line of its own.
 fn put_derived(inout text: String, in a: Ast, d: Derived) {
@@ -1683,12 +1720,19 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
     put_struct_type(inout text, in a, adt);
     put_wheres(inout text, in a, adt, d.which);
     text.push_str(in " { ");
+    let wide = count > NESTED_FIELD_LIMIT;
     if d.which == TRAIT_EQ {
         text.push_str(in "fn eq(in self, in other: ");
         put_struct_type(inout text, in a, adt);
         text.push_str(in ") -> bool { ");
+        let nested = if wide {
+            put_steps(inout text, in a, fields, EQ_STEP, EQ_STEP_END, true);
+            0
+        } else {
+            count
+        };
         // `if Eq::eq(l, r) { <rest> } else { false }`, first field outermost.
-        for i in 0..count {
+        for i in 0..nested {
             text.push_str(in "if Eq::eq(");
             put_access(inout text, in a, "self", field_at(in a, list_at(in a, fields, i)).name);
             text.push_str(in ", ");
@@ -1696,7 +1740,7 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
             text.push_str(in ") { ");
         }
         text.push_str(in "true");
-        for _ in 0..count {
+        for _ in 0..nested {
             text.push_str(in " } else { false }");
         }
         text.push_str(in " }");
@@ -1704,6 +1748,12 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
         text.push_str(in "fn cmp(in self, in other: ");
         put_struct_type(inout text, in a, adt);
         text.push_str(in ") -> Ordering { ");
+        let count = if wide {
+            put_steps(inout text, in a, fields, ORD_STEP, ORD_STEP_END, true);
+            0
+        } else {
+            count
+        };
         // `match Ord::cmp(l, r) { Equal => <rest>, unequal => unequal }`, the
         // last field alone.
         if count == 0 {
@@ -1729,6 +1779,14 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
         text.push_str(in " }");
     } else {
         text.push_str(in "fn hash(in self) -> u64 { ");
+        if wide {
+            text.push_str(in HASH_START);
+            text.push_str(in HASH_OFFSET);
+            text.push_str(in "; ");
+            put_steps(inout text, in a, fields, HASH_STEP, HASH_STEP_END, false);
+            text.push_str(in "hash } }\n");
+            return;
+        }
         for _ in 0..count {
             text.push_str(in HASH_MIX);
             text.push_str(in "(");
@@ -1834,6 +1892,7 @@ pub fn builtins_of(in source: Str) -> Builtins {
         // Before the derived conformances, which `lowered_injection` finds
         // at the end.
         text.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
+        text.push_str(in xdp_context_items(in source.as_bytes(), in a).as_str());
         let tail = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
         text.push_str(in tail.as_str());
         text.push_str(in stream_prelude_items(in a).as_str());
@@ -1957,12 +2016,14 @@ pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     };
     if builtin {
         tail.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
+        tail.push_str(in xdp_context_items(in source.as_bytes(), in a).as_str());
         let rest = derived_items(in source, in a, in derivation.derived.as_slice(), inout spans);
         tail.push_str(in rest.as_str());
     }
     tail.push_str(in stream_prelude_items(in a).as_str());
     if !builtin {
         tail.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
+        tail.push_str(in xdp_context_items(in source.as_bytes(), in a).as_str());
     }
     if telemetry {
         tail.push_str(in telemetrable_prelude());
@@ -1993,6 +2054,7 @@ fn may_name_implicit(in source: Str) -> bool {
     may_name_telemetrable(in source)
         || may_name_stream_prelude(in source)
         || names_wire_view(in source.as_bytes())
+        || names_xdp_context(in source.as_bytes())
 }
 
 // The declarations `a` gets by naming them: the streaming prelude's
@@ -2003,6 +2065,7 @@ fn may_name_implicit(in source: Str) -> bool {
 fn implicit_items(in source: Str, in a: Ast) -> String {
     let mut items = stream_prelude_items(in a);
     items.push_str(in wire_view_items(in source.as_bytes(), in a, in CONSTRUCTOR_MARK).as_str());
+    items.push_str(in xdp_context_items(in source.as_bytes(), in a).as_str());
     if names_telemetrable(in a) && !declares_telemetrable_trait(in a) {
         items.push_str(in telemetrable_prelude());
     }

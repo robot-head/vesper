@@ -137,6 +137,7 @@ use @vesper/flux-wire::kafka_api::{
     resp_create_topic,
     resp_delete_records,
     resp_fetch,
+    resp_fetch_throttle,
     resp_header,
     resp_list_offsets,
     resp_offset_fetch,
@@ -207,13 +208,14 @@ pub struct Channel {
     plain: bool,
 }
 
-fn flush(inout channel.{client.outgoing, socket}: Channel) eff [Ffi[PulseSys], Fail[SocketError]] {
+fn flush(inout channel.{client.outgoing, socket}: Channel)
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Fail[SocketError]] {
     let records = tls_drain(inout channel.client);
     socket_write(inout channel.socket, in records.as_slice());
 }
 
 fn receive(inout channel.{client, plain, socket}: Channel) -> ChunkSeq[u8]
-    eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     if channel.plain {
         return socket_read(inout channel.socket, READ_CHUNK);
     }
@@ -228,7 +230,7 @@ fn receive(inout channel.{client, plain, socket}: Channel) -> ChunkSeq[u8]
 }
 
 fn handshake(inout channel.{client, plain, socket}: Channel)
-    eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     flush(inout channel);
     loop {
         if tls_connected(in channel.client) {
@@ -245,7 +247,8 @@ fn exchange(
     inout channel.{client, plain, socket}: Channel,
     in request: Slice[u8],
     max_response: u64,
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+) -> ChunkSeq[u8]
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     let correlation = kafka_request_id(in request);
     if channel.plain {
         socket_write(inout channel.socket, in request);
@@ -699,7 +702,7 @@ pub fn stream_attach(
     in alpn: Slice[u8],
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8],
-) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
     let mut unused = trust_store_new(false);
     attach_policy(
         fd,
@@ -722,7 +725,7 @@ fn attach_policy(
     in pinned_public: Slice[u8],
     inout trust: TrustStore,
     now: Option[u64],
-) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
     let mut socket = handle Fail[SocketError] in {
         socket_attach(fd, timeout_ms)
     } with {
@@ -2019,7 +2022,8 @@ fn drive_transport(
     op: Operation,
     in request: Slice[u8],
     max_response: u64,
-) -> Result[ChunkSeq[u8], ChannelError] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError]] {
+) -> Result[ChunkSeq[u8], ChannelError]
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError]] {
     handle Fail[SocketError] in {
         if op == Operation::ChannelHandshake {
             if !channel.plain {
@@ -2413,20 +2417,36 @@ fn one_group_join(
         in group.as_slice(),
         node,
     );
-    handle Fail[KwErr] in {
-        let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
-        let reply = coordinator_exchange(
-            inout cluster,
-            inout routes,
-            GROUP_COORDINATOR,
-            in group.as_slice(),
-            node,
-            in frame.as_slice(),
-        );
-        group_join_reply(inout member, in reply.as_slice())
+    let joined: Result[bool, ChannelError] = handle Fail[ChannelError] in {
+        handle Fail[KwErr] in {
+            let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
+            let reply = coordinator_exchange(
+                inout cluster,
+                inout routes,
+                GROUP_COORDINATOR,
+                in group.as_slice(),
+                node,
+                in frame.as_slice(),
+            );
+            group_join_reply(inout member, in reply.as_slice())
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+        }
     } with {
-        return value => value,
-        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    // Only the join may wait for the whole rebalance. A failed exchange has
+    // closed the link, and the next one dials with the request timeout.
+    let at = cluster_link(in cluster, node);
+    let request_timeout = cluster.timeout_ms;
+    if let Option::Some(link) = cluster.links.try_get_mut(at) {
+        channel_set_timeout(inout link.channel, request_timeout);
+    }
+    match joined {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(error),
     }
 }
 
@@ -3585,7 +3605,8 @@ fn fetched(in body: Slice[u8], partition: i64, max_decoded: u64, committed: bool
 }
 
 // The records of `partition` from `offset`, at most `max_bytes` of reply and
-// `max_decoded` bytes of decompressed batch.
+// about `max_decoded` bytes of decoded records; the reply's later batches are
+// left for the next fetch.
 pub fn cluster_fetch(
     inout cluster: Cluster,
     inout routes: Client,
@@ -3617,8 +3638,27 @@ pub fn cluster_fetch(
             raise(error, _) => Result::Err(error),
         };
         match result {
-            Result::Ok(body) =>
-                return fetched(in body.as_slice(), partition, max_decoded, committed),
+            Result::Ok(body) => {
+                // A throttled reply holds nothing: ask again once its time has
+                // passed, within `retry_ms`.
+                let spent = now_ms() -% start;
+                match resp_fetch_throttle(in body.as_slice()) {
+                    Option::Some(wait) if spent < retry_ms => {
+                        let left = retry_ms -% spent;
+                        let slept: Result[(), SocketError] = handle Fail[SocketError] in {
+                            tcp_sleep_ms(if wait < left { wait } else { left })
+                        } with {
+                            return value => Result::Ok(value),
+                            raise(error, _) => Result::Err(error),
+                        };
+                        match slept {
+                            Result::Ok(_) => (),
+                            Result::Err(error) => Fail::raise(lifted(error)),
+                        }
+                    },
+                    _ => return fetched(in body.as_slice(), partition, max_decoded, committed),
+                }
+            },
             Result::Err(failure) => {
                 delay = cluster_backoff(
                     inout cluster,

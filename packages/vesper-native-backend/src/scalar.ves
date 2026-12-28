@@ -10,6 +10,7 @@ use self::dwarf::{
     frame_events,
     system_v_program,
 };
+use self::packed::{emit_mask_bits, emit_pair, is_mask_bits, is_pair};
 use self::x86_64::{
     ADC_RM_R64,
     ADD_RM_R64,
@@ -938,6 +939,7 @@ fn has_no_result(op: u64) -> bool {
         || op == FLOAT_STORE32
         || op == FLOAT_STORE64
         || op == VECTOR_STORE
+        || is_pair(op)
         || is_cfg_record(op)
 }
 
@@ -1413,6 +1415,7 @@ fn reads_right(in record: Record, paired: bool) -> bool {
         || is_atomic_cas(op)
         || consumes_carry(op)
         || is_store(op)
+        || is_pair(op)
         || (is_branch_return(op) && paired && record.left != TRAP_VALUE)
 }
 
@@ -1438,6 +1441,7 @@ fn is_fused_float(op: u64) -> bool {
 
 fn reads_third(op: u64) -> bool {
     op == SELECT
+        || is_pair(op)
         || op == FLOAT_SELECT
         || is_fused_float(op)
         || consumes_carry(op)
@@ -1638,6 +1642,7 @@ pub fn valid_float_operands(
             || (reads_right(in record, paired)
                 && float_value(in words, arguments, record.right) != float_right(record.op))
             || ((record.op == SELECT
+                || is_pair(record.op)
                 || extra_is_float
                 || consumes_carry(record.op)
                 || is_atomic_cas(record.op))
@@ -1658,7 +1663,7 @@ fn valid_vector_operands(in words: Slice[u64], arguments: u64, count: u64, paire
             || (reads_right(in record, paired)
                 && vector_value(in words, arguments, record.right)
                     != (vector_binary || record.op == VECTOR_STORE))
-            || ((record.op == FLOAT_SELECT || is_fused_float(record.op))
+            || ((record.op == FLOAT_SELECT || is_fused_float(record.op) || is_pair(record.op))
                 && vector_value(in words, arguments, record.extra)
                     != is_vector_float_fma(record.op))
         {
@@ -2125,6 +2130,8 @@ fn find_last_reads(
                 && !cas
                 && !atomic_retry
                 && !is_power_division(record.op)
+                && !is_pair(record.op)
+                && !is_mask_bits(record.op)
                 && !is_vector_operation(record.op))
                 || (windows_abi && (tail_call || record.op == CALL_FLOAT32))
                 || (tail_call
@@ -2235,6 +2242,21 @@ fn find_last_reads(
                     frame.temporary_registers = frame.temporary_registers
                         | register_bit(THIRD_SCRATCH);
                 }
+            }
+            if is_mask_bits(record.op) {
+                if record.right != 0 || record.extra != 0 {
+                    return Option::None;
+                }
+                frame.floating = true;
+                frame.temporary_registers = frame.temporary_registers | register_bit(LEFT_SCRATCH);
+            }
+            if is_pair(record.op) {
+                // Two operands, a destination and one volatile vector scratch.
+                frame.floating = true;
+                frame.temporary_registers = frame.temporary_registers
+                    | register_bit(LEFT_SCRATCH)
+                    | register_bit(RIGHT_SCRATCH)
+                    | register_bit(THIRD_SCRATCH);
             }
             if is_vector_operation(record.op) {
                 let valid = match record.op {
@@ -5280,7 +5302,8 @@ fn encode_block_pass(
         };
         let conditional = record.op == SELECT || record.op == FLOAT_SELECT;
         let fma = is_fused_float(record.op);
-        let third = if conditional || fma {
+        let packed = is_pair(record.op);
+        let third = if conditional || fma || packed {
             let location = assigned(in allocation.locations.as_slice(), record.extra);
             materialize_width(
                 inout output,
@@ -5301,7 +5324,20 @@ fn encode_block_pass(
         } else {
             UNASSIGNED
         };
+        if packed {
+            emit(inout output, in Instruction::Move(LEFT_SCRATCH, left));
+            emit(inout output, in Instruction::Move(RIGHT_SCRATCH, right));
+            emit(inout output, in Instruction::Move(THIRD_SCRATCH, third));
+            emit_pair(inout output, record.op, windows_abi);
+            continue;
+        }
         let home = assigned(in allocation.locations.as_slice(), value);
+        if is_mask_bits(record.op) {
+            emit(inout output, in Instruction::Move(LEFT_SCRATCH, left));
+            emit_mask_bits(inout output, record.op, windows_abi);
+            save_result(inout output, in home, LEFT_SCRATCH);
+            continue;
+        }
         if is_atomic_rmw(record.op) {
             emit_atomic(inout output, in record, in home, left, right, result_live);
             continue;

@@ -3,9 +3,7 @@
    declarations, so membership in the validation trace requires the original
    declaration, not just another declaration of the same name.
 
-   The typed-source checks in tests/fixtures/self_host/validator_steps.rs
-   (at the rust-compiler-final tag)
-   compare each recursive step to the equations below. The checker input
+   No check compares the equations below with the package. The checker input
    is a fixed byte provider which returns EOF outside its source bounds.
 -/
 import Init.Data.List.Lex

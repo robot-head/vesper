@@ -2,8 +2,8 @@
 // own. The package is copied to a scratch directory (a source file is written
 // as the one module of a package there), the test block holding the test is
 // opened into its module, and a `main` that runs the one test is added. A
-// test that calls a statically linked library is built by `vesper build`,
-// which links it. A test of a module with `dyn` objects runs under `vesper
+// test that calls a statically linked library or a `.vasm` routine is built
+// by `vesper build`, which links it. A test of a module with `dyn` objects runs under `vesper
 // run`, whose Stage 2 lowering has the objects' vtables, with its failures
 // handled; one that performs another effect is built. Both run under a time limit.
 
@@ -42,6 +42,7 @@ use @vesper-std/process::{
 use @vesper/cli-commands::SINGLE_PACKAGE_MANIFEST;
 use @vesper/driver-front::host::{NOT_YET, RUN_DECLINED_PREFIX};
 use self::evaluate::{Outcome, RETURNED_FALSE_MESSAGE};
+use self::negative::{NegativeFile, blanked_text};
 
 const SCRATCH_VARIABLE: Str = "TMPDIR";
 const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
@@ -700,6 +701,7 @@ fn ended(passed: bool, in said: Str, checked: bool) -> Outcome {
 fn build_and_run(
     in scratch: Slice[u8],
     in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
@@ -711,6 +713,14 @@ fn build_and_run(
     let text = read_path(in manifest.as_slice());
     let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
     write_path(in manifest.as_slice(), in rooted.as_slice());
+    // The `expect_error` functions would fail the build.
+    for i in 0..negative_sources.len() {
+        if let Option::Some(file) = negative_sources.try_get(i) {
+            let blanked = blanked_text(in file, in "".as_bytes());
+            let module = join(in copy.as_slice(), in file.display.as_slice());
+            write_path(in module.as_slice(), in blanked.as_slice());
+        }
+    }
     harness_and_run(in scratch, in copy.as_slice(), in display, in name, run_fuel)
 }
 
@@ -881,24 +891,30 @@ fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
 
 // Run test `name`, declared in the source `display` of the package at
 // `root`, as a natively built program.
-pub fn run_native(in root: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Outcome
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in display, in name, Option::None)
+pub fn run_native(
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in name: Slice[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    test_of_package(in root, in negative_sources, in display, in name, Option::None)
 }
 
 // Run test `name` of the source `display` of the package at `root`, whose
 // module writes `dyn` objects, with `fuel`.
 pub fn run_objects_test(
     in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],
     in name: Slice[u8],
     fuel: u64,
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in display, in name, Option::Some(fuel))
+    test_of_package(in root, in negative_sources, in display, in name, Option::Some(fuel))
 }
 
 fn test_of_package(
     in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
@@ -907,7 +923,14 @@ fn test_of_package(
         return not_run(in NO_SCRATCH);
     };
     let outcome = handle Fail[IoError] in {
-        build_and_run(in scratch.as_slice(), in root, in display, in name, run_fuel)
+        build_and_run(
+            in scratch.as_slice(),
+            in root,
+            in negative_sources,
+            in display,
+            in name,
+            run_fuel,
+        )
     } with {
         return v => v,
         raise(_e, _k) => not_run(in NO_COPY),

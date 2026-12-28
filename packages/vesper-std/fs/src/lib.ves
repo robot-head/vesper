@@ -2,8 +2,10 @@
 // and macOS (sys/os.vsys and src/sys.ves). Every
 // operation performs `Ffi[StdFs]` and raises `Fail[IoError]` when the OS
 // refuses it. Files are descriptors inside this package: each public
-// function opens and closes its own, so none escapes and every path
-// closes it exactly once.
+// function opens and closes its own, so none escapes. The exception is a
+// `Reader`, which holds its descriptor until `close_reader` or a failed
+// read: one that is dropped otherwise keeps it open. It is not `linear`,
+// since `read_chunk` raises `Fail` while the caller holds it.
 //
 // Paths are `in Str` in the public API and bytes underneath (`*_path`
 // variants take an `in Slice[u8]`): on Unix any bytes but NUL, on Windows
@@ -313,15 +315,17 @@ fn push_hex(inout r#out: ChunkSeq[u8], n: u64) {
 // Replace the file at `path` with `data` atomically: write a temporary
 // file in the same directory, flush it to storage, rename it over `path`
 // and flush the directory. Readers see the old contents or the new ones,
-// never a mix; on failure the temporary file is removed and `path` is
-// unchanged.
+// never a mix. A failure up to the rename removes the temporary file and
+// leaves `path` unchanged; a failure to flush the directory, after it, means
+// `path` is replaced but the replacement may not survive a crash. The new
+// file takes the permissions of the file it replaces.
 pub fn replace(in path: Str, in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     replace_path(in path.as_bytes(), in data);
 }
 
 pub fn replace_path(in path: Slice[u8], in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let mut staged = false;
-    replace_path_inner(in path, in data, in "".as_bytes(), inout staged, true);
+    replace_path_inner(in path, in data, in "".as_bytes(), inout staged, true, true);
 }
 
 // The compiler's atomic writer flushes the file before publishing it.
@@ -332,12 +336,23 @@ pub fn replace_compiler_output(
     in temporary: Slice[u8],
     inout staged: bool,
 ) eff [Ffi[StdFs], Fail[IoError]] {
-    replace_path_inner(in path, in data, in temporary, inout staged, false);
+    replace_path_inner(in path, in data, in temporary, inout staged, false, false);
 }
 
 const TEMP_PREFIX: Str = ".vst-";
 const TEMP_SUFFIX: Str = ".tmp";
 const MAX_TEMP_COUNTER: u64 = 4294967295;
+
+// Give the open file `fd` the permissions of the file at `path`, when there is
+// one: 0, or 1 with `err` set.
+fn take_mode(in path: Slice[u8], fd: i32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let mut missing: u64 = 0;
+    let found = os_metadata(in path, false, inout missing);
+    if missing != 0 || found.kind != kind_file() {
+        return 0;
+    }
+    os_set_file_perm(fd, found.mode, inout err)
+}
 
 fn replace_path_inner(
     in path: Slice[u8],
@@ -345,6 +360,7 @@ fn replace_path_inner(
     in temporary: Slice[u8],
     inout staged: bool,
     sync_parent: bool,
+    keep_mode: bool,
 ) eff [Ffi[StdFs], Fail[IoError]] {
     staged = false;
     // The temporary file goes beside `path`, under a short name of its own
@@ -376,7 +392,14 @@ fn replace_path_inner(
         n = n +% 1;
     }
     staged = true;
-    let failed = os_write(fd, in data, inout err);
+    let mut failed: u32 = 0;
+    if keep_mode {
+        // Before the contents are written, so a private file stays private.
+        failed = take_mode(in path, fd, inout err);
+    }
+    if failed == 0 {
+        failed = os_write(fd, in data, inout err);
+    }
     if failed == 0 {
         let s = os_sync(fd, inout err);
     }

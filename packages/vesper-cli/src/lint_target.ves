@@ -1,0 +1,131 @@
+// `vesper lint --target <triple>` first runs `vesper check --target` over the
+// package: a target the check refuses is not linted, and one it cannot check
+// yet is never reported as passed.
+use @vesper-std/fs::{IoError, canonicalize_path, is_dir_path, is_file_path, read_path};
+use @vesper-std/sugar::guard;
+use @vesper/cli-commands::{Ascii, PrintFailed, join, parent, print_panic};
+use @vesper/cli-engine-commands::lint::{refuse_targeted_lint, targeted_lint};
+use @vesper/cli-platform::native_effect;
+use @vesper/driver::Args;
+use @vesper/driver-front::{print, stderr_stream};
+use @vesper/stage2::loader::{lint_override_dir, lint_override_fragment};
+use super::front::{TargetCheck, check_target};
+
+native_effect NativeTerminal {
+    Ffi[StdTerminal]
+}
+
+const MANIFEST_NAME: Str = "Loom.toml";
+const CURRENT_DIRECTORY: Str = ".";
+// A Stage 2 override `<name>` below `stage2-override` may be scoped.
+const MAX_OVERRIDE_NAME_COMPONENTS: u64 = 2;
+
+const UNCHECKED_TYPES: Str = "vesper: lint: the types for this target were not checked, so the result is partial\n";
+
+// How a `lint` goes on after the check of its target.
+pub enum LintGate {
+    // The check refused the package: the exit status.
+    LintRefused(u64),
+    // The check passed, or the lint has no target, or there is no package the
+    // check could read, which `lint` reports itself.
+    LintChecked,
+    // The checker cannot answer for the package.
+    LintUnchecked,
+}
+
+pub fn lint_target_gate(in args: Args) -> LintGate
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        NativeTerminal,
+        Ffi[RunHost],
+        Ffi[CodegenProgress]
+    ] {
+    guard let Option::Some(request) = targeted_lint(in args) else {
+        return LintGate::LintChecked;
+    };
+    guard let Option::Some(directory) = package_directory(in request.path.as_slice()) else {
+        return LintGate::LintChecked;
+    };
+    match check_target(in directory.as_slice(), in request.target.as_slice()) {
+        TargetCheck::TargetPassed => LintGate::LintChecked,
+        TargetCheck::TargetRefused => {
+            let code = handle Fail[PrintFailed] in {
+                refuse_targeted_lint(request.json)
+            } with {
+                return v => v,
+                raise(failure, _) => print_panic(failure),
+            };
+            LintGate::LintRefused(wrapping_u64(code))
+        },
+        TargetCheck::TargetDeclined => {
+            print(stderr_stream(), in UNCHECKED_TYPES.as_bytes());
+            LintGate::LintUnchecked
+        },
+    }
+}
+
+// The directory of the package that holds `path`, or the current directory
+// without one: the nearest at or above it with a package's `Loom.toml`.
+fn package_directory(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut named = ChunkSeq::new[u8]();
+    if path.is_empty() {
+        named.extend(in CURRENT_DIRECTORY.as_bytes());
+    } else {
+        named.extend(in path);
+    }
+    let found = handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in named.as_slice()))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    let mut directory = found?;
+    // A Windows canonical path starts with `\` or a drive letter and `:`.
+    let windows = directory.try_get(0) == Option::Some(Ascii::Backslash)
+        || directory.try_get(1) == Option::Some(Ascii::Colon);
+    let mut none = false;
+    if !is_dir_path(in directory.as_slice()) {
+        directory = parent(in directory.as_slice(), windows, inout none);
+    }
+    loop {
+        if none {
+            return Option::None;
+        }
+        let manifest = join(in directory.as_slice(), in MANIFEST_NAME.as_bytes(), windows);
+        if is_file_path(in manifest.as_slice())
+            && !is_override_fragment(in directory.as_slice(), in manifest.as_slice(), windows)
+        {
+            return Option::Some(directory);
+        }
+        directory = parent(in directory.as_slice(), windows, inout none);
+    }
+}
+
+// Whether `manifest`, in `directory`, is a `stage2-override/<name>/Loom.toml`:
+// Stage 2 reads it as more dependencies of the package above, and lint resolves
+// it to that package.
+fn is_override_fragment(in directory: Slice[u8], in manifest: Slice[u8], windows: bool) -> bool
+    eff [Ffi[StdFs]] {
+    let mut none = false;
+    let mut base = parent(in directory, windows, inout none);
+    for _ in 0..MAX_OVERRIDE_NAME_COMPONENTS {
+        let root = parent(in base.as_slice(), windows, inout none);
+        if none {
+            return false;
+        }
+        let expected = lint_override_dir(in root.as_slice());
+        if expected.as_slice().eq(in base.as_slice()) {
+            return handle Fail[IoError] in {
+                let text = read_path(in manifest);
+                lint_override_fragment(in text.as_slice())
+            } with {
+                return v => v,
+                raise(_e, _) => false,
+            };
+        }
+        base = root;
+    }
+    false
+}
