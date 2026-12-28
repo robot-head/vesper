@@ -20,7 +20,14 @@ use @vesper-std/fs::{
     same_file,
     symlink_metadata_path,
 };
-use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use @vesper-std/fs::walk::{
+    entry_count,
+    entry_end,
+    entry_kind,
+    entry_start,
+    list_dir_path,
+    walk_path,
+};
 use @vesper/cli-commands::{
     PrintFailed,
     blake3_hex,
@@ -64,6 +71,8 @@ use @vesper/lint-engine::preflight::{preflight_verdict, standalone_graph_budget}
 use @vesper/lint-engine::sources::lint_path;
 use @vesper/lsp-session::{
     Answer,
+    PackageReferences,
+    ReferencesSelection,
     append_action,
     checked_package_params,
     joined_uri,
@@ -72,6 +81,11 @@ use @vesper/lsp-session::{
     open_text,
     package_action_request,
     package_notification,
+    package_references_answer,
+    package_references_module,
+    package_references_new,
+    package_references_reexport,
+    package_references_request,
     parent_uri_len,
     publish_diagnostics,
     publish_sys_module,
@@ -82,7 +96,7 @@ use @vesper/lsp-session::{
     sys_import_site,
     sys_module_request,
 };
-use @vesper/lsp::uri::{LOCAL_URI, local_uri_path};
+use @vesper/lsp::uri::{LOCAL_URI, local_uri_path, push_local_uri};
 use @vesper/stage2::{lint_override_dir, lint_override_fragment};
 use @vesper/test-engine::run_unit_tests;
 use @vesper/vsys::module_parse::reads_as_sys_module;
@@ -2417,6 +2431,138 @@ fn sys_import_definition(
     )
 }
 
+// The directory of a package's modules.
+const MODULE_DIR: Str = "src";
+// The most modules one search for references reads.
+const MAX_REFERENCE_MODULES: u64 = 4096;
+
+// The text of module `path`: what the editor holds when it is open, else the
+// file. None when it cannot be read.
+fn module_text(in path: Slice[u8], in uri: Slice[u8], in docs: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    if let Option::Some(open) = open_text(in docs, in uri) {
+        return Option::Some(open);
+    }
+    let Result::Ok(file) = read_lint_file(in path, false) else {
+        return Option::None;
+    };
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in file.bytes.as_slice());
+    Option::Some(text)
+}
+
+// Offers every module under `sources` to the search, first for re-exports
+// and then for uses.
+fn search_modules(
+    inout job: PackageReferences,
+    in sources: Slice[u8],
+    windows: bool,
+    in current: Slice[u8],
+    in selection: ReferencesSelection,
+    in docs: Slice[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let listed = handle Fail[IoError] in {
+        Option::Some(walk_path(in sources))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(entries) = listed else {
+        return false;
+    };
+    let suffix = ".ves".as_bytes();
+    let mut held = false;
+    for pass in 0..2 {
+        let mut read: u64 = 0;
+        for i in 0..entry_count(in entries) {
+            let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+            if entry_kind(in entries, i) != kind_file()
+                || name.len() <= suffix.len()
+                || !same(in name[name.len() -% suffix.len()..name.len()], in suffix)
+                || read >= MAX_REFERENCE_MODULES
+            {
+                continue;
+            }
+            read = read +% 1;
+            let path = join(in sources, in name, windows);
+            let mut uri = ChunkSeq::new[u8]();
+            let mut text = ChunkSeq::new[u8]();
+            if path.as_slice().eq(in current) {
+                held = true;
+                uri.extend(in selection.uri.as_slice());
+                text.extend(in selection.text.as_slice());
+            } else {
+                push_local_uri(inout uri, in path.as_slice());
+                let Option::Some(found) = module_text(
+                    in path.as_slice(),
+                    in uri.as_slice(),
+                    in docs,
+                ) else {
+                    continue;
+                };
+                text.extend(in found.as_slice());
+            }
+            if pass == 0 {
+                package_references_reexport(inout job, in path.as_slice(), in text.as_slice());
+            } else {
+                package_references_module(
+                    inout job,
+                    in uri.as_slice(),
+                    in path.as_slice(),
+                    in text.as_slice(),
+                );
+            }
+        }
+    }
+    held
+}
+
+// The uses of a package item across the modules under the package's `src`,
+// written to `r#out`. False leaves the request to the session, which answers
+// from the document alone: a local, or a document that is none of them.
+fn package_references(
+    in root: Slice[u8],
+    in path: Slice[u8],
+    windows: bool,
+    in selection: ReferencesSelection,
+    in docs: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(found) = package_references_new(in selection) else {
+        return false;
+    };
+    let mut job = found;
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let package = handle Fail[IoError] in {
+        canonicalize_path(in root)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if file.is_empty() || package.is_empty() {
+        return false;
+    }
+    let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
+    let held = search_modules(
+        inout job,
+        in sources.as_slice(),
+        windows,
+        in file.as_slice(),
+        in selection,
+        in docs,
+    );
+    if !held {
+        return false;
+    }
+    package_references_answer(in job, inout r#out);
+    true
+}
+
 pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (u64, ChunkSeq[u8])
     eff [Ffi[StdFs]] {
     let mut result = ChunkSeq::new[u8]();
@@ -2434,6 +2580,27 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
             inout result,
         );
         return (Answer::AnsResult, result);
+    }
+    if let Option::Some(selection) = package_references_request(in body, in docs) {
+        if let Option::Some(path) = local_uri_path(in selection.uri.as_slice()) {
+            let windows = path.try_get(1) == Option::Some(COLON);
+            if let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) {
+                if !manifest.is_empty() {
+                    let mut no_parent = false;
+                    let root = parent(in manifest.as_slice(), windows, inout no_parent);
+                    if package_references(
+                        in root.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection,
+                        in docs,
+                        inout result,
+                    ) {
+                        return (Answer::AnsResult, result);
+                    }
+                }
+            }
+        }
     }
     if let Option::Some(selection) = package_action_request(in body, in docs, flags) {
         let prefix = LOCAL_URI.as_bytes();
