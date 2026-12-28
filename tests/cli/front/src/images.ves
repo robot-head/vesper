@@ -1,0 +1,162 @@
+// `vesper build` for the bare-metal targets, on programs written in the scratch
+// directory: an image is an ELF file, and a program that one cannot hold is
+// refused with its reason. Booting an image takes QEMU, which the replay does
+// not need.
+use @vesper-std/fs::{IoError, create_dir_all, write};
+
+use self::run::{Context, file_bytes, problem, remove_if_there, spawn};
+use self::text::{contains, join, join3, owned};
+
+const SCRATCH_DIRECTORY: Str = "images";
+const SOURCE_SUFFIX: Str = ".ves";
+const IMAGE_SUFFIX: Str = ".elf";
+const RISCV: Str = "riscv64imac-unknown-none-elf";
+const AARCH64: Str = "aarch64-unknown-none";
+const BUILT: Str = "built ";
+const ELF_MAGIC: Str = "\x7fELF";
+
+// Arithmetic on narrow and signed integers, which the RISC-V code generator
+// lowers separately from `u64`.
+const SCALARS: Str = "fn mix(a: u8, b: u32, c: i32) -> u64 {\n    let x = wrapping_add(a, 200u8);\n    let y = wrapping_mul(b, 100000);\n    let z = wrapping_sub(c, 7);\n    let low: u64 = if z < 0 { 1 } else { 2 };\n    let high: u64 = if y > 5u32 { 100 } else { 200 };\n    wrapping_add(wrapping_add(low, high), widen_u64(x))\n}\nfn main() -> u64 { mix(100u8, 70000u32, 3i32) }\n";
+// A string literal, whose address the AArch64 object loads through a global
+// offset table that the linker replaces.
+const STRINGS: Str = "fn pick(i: u64) -> Str { if i == 0 { \"hello\" } else { \"bye\" } }\nfn main() -> u64 { pick(0).len() }\n";
+// A frame larger than one RISC-V `addi` can allocate.
+const WIDE_FRAME: Str = "fn main() -> u64 {\n    let a = [3u64; 300];\n    let mut total: u64 = 0;\n    for i in 0..300 {\n        total = wrapping_add(total, a[i]);\n    }\n    total\n}\n";
+const FLOATS: Str = "fn scale(a: f64) -> f64 { a * 2.5 }\nfn main() -> bool { scale(2.0) > 4.0 }\n";
+const HEAP: Str = "fn main() -> u64 {\n    let mut values = ChunkSeq::new[u64]();\n    values.push(1);\n    values.len()\n}\n";
+const RECURSION: Str = "fn count(n: u64) -> u64 { if n == 0 { 0 } else { count(wrapping_sub(n, 1)) } }\nfn main() -> u64 { count(10) }\n";
+const DEEP: Str = "fn main() -> u64 {\n    let a = [3u64; 4000];\n    let mut total: u64 = 0;\n    for i in 0..4000 {\n        total = wrapping_add(total, a[i]);\n    }\n    total\n}\n";
+const PARAMETERS: Str = "fn main(count: u64) -> u64 { count }\n";
+
+struct Case {
+    name: Str,
+    source: Str,
+    target: Str,
+    // Whether the build writes an image. `needle` is in what it prints.
+    builds: bool,
+    needle: Str,
+}
+
+fn under(in directory: Str, in relative: Str) -> String {
+    join3(in directory, in "/", in relative)
+}
+
+fn image_case(inout context: Context, in directory: Str, in case: Case)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let stem = join3(in case.name, in "-", in case.target);
+    let source = under(in directory, in join(in stem.as_str(), in SOURCE_SUFFIX).as_str());
+    let image = under(in directory, in join(in stem.as_str(), in IMAGE_SUFFIX).as_str());
+    write(in source.as_str(), in case.source.as_bytes());
+    remove_if_there(in image.as_str());
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in "build"));
+    args.push(owned(in source.as_str()));
+    args.push(owned(in "--target"));
+    args.push(owned(in case.target));
+    args.push(owned(in "-o"));
+    args.push(owned(in image.as_str()));
+    match spawn(
+        in context.vesper.as_str(),
+        in directory,
+        in context.scratch.as_str(),
+        in args,
+        in ChunkSeq::new[String](),
+    ) {
+        Option::Some(answer) => {
+            let found = contains(in answer.stdout.as_slice(), in case.needle.as_bytes())
+                || contains(in answer.stderr.as_slice(), in case.needle.as_bytes());
+            let written = match file_bytes(in image.as_str()) {
+                Option::Some(bytes) => contains(in bytes.as_slice(), in ELF_MAGIC.as_bytes()),
+                Option::None => false,
+            };
+            if !found || (answer.code == 0) != case.builds || written != case.builds {
+                problem(
+                    inout context,
+                    in join3(in "image build of ", in stem.as_str(), in ": unexpected answer")
+                        .as_str(),
+                );
+            }
+        },
+        Option::None => problem(
+            inout context,
+            in join(in "cannot run `vesper build` on ", in source.as_str()).as_str(),
+        ),
+    }
+}
+
+// The cases both targets answer alike.
+fn push_common(inout cases: ChunkSeq[Case], target: Str) {
+    cases.push(Case { name: "scalars", source: SCALARS, target, builds: true, needle: BUILT });
+    cases.push(Case { name: "strings", source: STRINGS, target, builds: true, needle: BUILT });
+    cases.push(Case {
+        name: "wide-frame",
+        source: WIDE_FRAME,
+        target,
+        builds: true,
+        needle: BUILT,
+    });
+    cases.push(Case {
+        name: "recursion",
+        source: RECURSION,
+        target,
+        builds: false,
+        needle: "is recursive",
+    });
+    cases.push(Case {
+        name: "deep",
+        source: DEEP,
+        target,
+        builds: false,
+        needle: "bytes of stack",
+    });
+    cases.push(Case {
+        name: "parameters",
+        source: PARAMETERS,
+        target,
+        builds: false,
+        needle: "takes no parameters",
+    });
+}
+
+pub fn check_images(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
+    create_dir_all(in directory.as_str());
+    let mut cases = ChunkSeq::new[Case]();
+    push_common(inout cases, RISCV);
+    push_common(inout cases, AARCH64);
+    cases.push(Case {
+        name: "floats",
+        source: FLOATS,
+        target: AARCH64,
+        builds: true,
+        needle: BUILT,
+    });
+    cases.push(Case {
+        name: "floats",
+        source: FLOATS,
+        target: RISCV,
+        builds: false,
+        needle: "no floating-point unit",
+    });
+    cases.push(Case {
+        name: "heap",
+        source: HEAP,
+        target: RISCV,
+        builds: false,
+        needle: "has no heap",
+    });
+    cases.push(Case {
+        name: "heap",
+        source: HEAP,
+        target: AARCH64,
+        builds: false,
+        needle: "no libc, allocator",
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            image_case(inout context, in directory.as_str(), in case);
+        }
+    }
+}
