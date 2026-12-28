@@ -11,6 +11,9 @@ use @vesper/loom-tuf::{
     store_create,
     store_load,
     store_open,
+    store_resume,
+    store_turn,
+    store_turn_end,
 };
 use @vesper-std/fs::sys::os_list;
 use @vesper/ffi::c_str;
@@ -229,6 +232,68 @@ fn lock_tests(inout report: Report, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[Tuf
     check_text(inout report, in "open after close", in third.as_slice(), in "<opened>");
 }
 
+// What taking the turn at `directory` answers: "<taken>" and ends it,
+// "<held>", or the error.
+fn turn_message(in directory: Slice[u8], wait: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_turn(in directory, wait) {
+        Result::Ok(Option::Some(turn)) => {
+            store_turn_end(turn);
+            bytes_of(in "<taken>")
+        },
+        Result::Ok(Option::None) => bytes_of(in "<held>"),
+        Result::Err(error) => error.message,
+    }
+}
+
+// Turns are one at a time, also before the store is there.
+fn turn_tests(inout report: Report, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[TufSys]] {
+    let directory = path_of(in root, in "turns");
+    match store_turn(in directory.as_slice(), false) {
+        Result::Ok(Option::Some(turn)) => {
+            let second = turn_message(in directory.as_slice(), false);
+            check_text(inout report, in "a held turn", in second.as_slice(), in "<held>");
+            store_turn_end(turn);
+        },
+        _ => check(inout report, false, in "the first turn is taken"),
+    }
+    let third = turn_message(in directory.as_slice(), true);
+    check_text(inout report, in "a turn after the first", in third.as_slice(), in "<taken>");
+}
+
+fn resume_message(in directory: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[TufSys]] {
+    match store_resume(in directory) {
+        Result::Ok(store) => {
+            let mut held = store;
+            store_close(inout held);
+            bytes_of(in "<resumed>")
+        },
+        Result::Err(error) => error.message,
+    }
+}
+
+// A first use that stopped before its commit is taken up again, and no other.
+fn resume_tests(inout report: Report, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[TufSys]] {
+    let directory = path_of(in root, in "resume");
+    let made = create_message(in directory.as_slice());
+    check_text(inout report, in "a store left uncommitted", in made.as_slice(), in "<created>");
+    check(
+        inout report,
+        !can_open(in directory.as_slice()),
+        in "open refuses a store with no state",
+    );
+    let resumed = resume_message(in directory.as_slice());
+    check_text(inout report, in "it is resumed", in resumed.as_slice(), in "<resumed>");
+    let used = path_of(in root, in "resume-used");
+    check(inout report, committed(in used.as_slice()), in "resume store committed");
+    let refused = resume_message(in used.as_slice());
+    check_text(
+        inout report,
+        in "a committed store is not resumed",
+        in refused.as_slice(),
+        in "checkpoint store: the store holds state already",
+    );
+}
+
 // The staging file of a writer that died is removed when the store opens.
 fn stale_tests(inout report: Report, in root: Slice[u8]) eff [Ffi[StdFs], Ffi[TufSys]] {
     let directory = path_of(in root, in "stale");
@@ -412,6 +477,8 @@ pub fn store_tests(inout report: Report) eff [Ffi[StdFs], Ffi[TufSys], Ffi[Crypt
     long_checkpoint(inout report);
     let root = scratch(SCRATCH_NUMBER);
     lock_tests(inout report, in root.as_slice());
+    resume_tests(inout report, in root.as_slice());
+    turn_tests(inout report, in root.as_slice());
     missing_tests(inout report, in root.as_slice());
     stale_tests(inout report, in root.as_slice());
     commit_tests(inout report, in root.as_slice());

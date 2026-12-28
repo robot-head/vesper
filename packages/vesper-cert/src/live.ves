@@ -83,28 +83,41 @@ fn start(in input: ChunkSeq[u64], in offsets: ChunkSeq[u64]) -> Option[Replay] {
     Option::Some(result)
 }
 
-// The active database is compacted for each inference, so deleted clauses
-// cannot appear as hints or as RAT target clauses.
+// The clauses one inference reads, copied out of the replay, so a deleted
+// clause cannot appear as a hint or as a RAT target. A RAT inference reads
+// every live clause; a RUP inference reads only the ones its hints name, so
+// its cost does not grow with the clauses it leaves alone.
 struct Database {
     literals: ChunkSeq[u64],
     offsets: ChunkSeq[u64],
     ids: ChunkSeq[u64],
 }
 
-fn database(in replay: Replay) -> Database {
+fn empty_database() -> Database {
     let mut r#out = Database {
         literals: ChunkSeq::new[u64](),
         offsets: ChunkSeq::new[u64](),
         ids: ChunkSeq::new[u64](),
     };
     r#out.offsets.push(0);
+    r#out
+}
+
+fn copy_clause(inout out_db: Database, in replay: Replay, i: u64) {
+    let end = at(in replay.offsets.as_slice(), i +% 1);
+    for j in at(in replay.offsets.as_slice(), i)..end {
+        out_db.literals.push(at(in replay.literals.as_slice(), j));
+    }
+    out_db.offsets.push(out_db.literals.len());
+    out_db.ids.push(at(in replay.ids.as_slice(), i));
+}
+
+// Every live clause, in order.
+fn database(in replay: Replay) -> Database {
+    let mut r#out = empty_database();
     for i in 0..replay.ids.len() {
         if replay.active.try_get(i).unwrap_or(false) {
-            for j in at(in replay.offsets.as_slice(), i)..at(in replay.offsets.as_slice(), i +% 1) {
-                r#out.literals.push(at(in replay.literals.as_slice(), j));
-            }
-            r#out.offsets.push(r#out.literals.len());
-            r#out.ids.push(at(in replay.ids.as_slice(), i));
+            copy_clause(inout r#out, in replay, i);
         }
     }
     r#out
@@ -120,6 +133,22 @@ fn indices(in ids: ChunkSeq[u64], in refs: ChunkSeq[u64]) -> Option[ChunkSeq[u64
         result.push(index);
     }
     Option::Some(result)
+}
+
+// The clauses that `refs` names, in that order, each of which must be live.
+fn named(in replay: Replay, in refs: ChunkSeq[u64]) -> Option[Database] {
+    let Option::Some(positions) = indices(in replay.ids, in refs) else {
+        return Option::None;
+    };
+    let mut r#out = empty_database();
+    for i in 0..positions.len() {
+        let position = at(in positions.as_slice(), i);
+        if !replay.active.try_get(position).unwrap_or(false) {
+            return Option::None;
+        }
+        copy_clause(inout r#out, in replay, position);
+    }
+    Option::Some(r#out)
 }
 
 fn delete(inout replay.{active, complete, ids}: Replay, in ids: ChunkSeq[u64]) -> bool {
@@ -167,10 +196,13 @@ fn add_rup(
     ) {
         return false;
     }
-    let db = database(in replay);
-    let Option::Some(refs) = indices(in db.ids, in hints) else {
+    let Option::Some(db) = named(in replay, in hints) else {
         return false;
     };
+    let mut refs = ChunkSeq::new[u64]();
+    for i in 0..db.ids.len() {
+        refs.push(i);
+    }
     if !check_rup(in db.literals, in db.offsets, in clause, in refs) {
         return false;
     }
@@ -249,8 +281,7 @@ fn unit_prefix(
     in candidate: ChunkSeq[u64],
     in hints: ChunkSeq[u64],
 ) -> bool {
-    let db = database(in replay);
-    let Option::Some(refs) = indices(in db.ids, in hints) else {
+    let Option::Some(db) = named(in replay, in hints) else {
         return false;
     };
     assigned.clear();
@@ -264,8 +295,7 @@ fn unit_prefix(
             assigned.push(assumption);
         }
     }
-    for i in 0..refs.len() {
-        let index = at(in refs.as_slice(), i);
+    for index in 0..db.ids.len() {
         let mut unit: u64 = 0;
         for j in at(in db.offsets.as_slice(), index)..at(in db.offsets.as_slice(), index +% 1) {
             let lit = at(in db.literals.as_slice(), j);

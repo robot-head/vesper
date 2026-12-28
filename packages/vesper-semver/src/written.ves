@@ -1,0 +1,1827 @@
+// Render clients for the canonical written signatures emitted by
+// @vesper/check-collect. A signature is untrusted text. Read only known
+// productions, never copy an unrestricted fragment into a program.
+// Failure to print an example has no bearing on compatibility.
+use self::check::Mode;
+use self::contract::{CONTENDED, LIFO, PINNED};
+use self::util::{put, sb};
+use self::witness::{
+    COMMA,
+    MAX_PATH,
+    MAX_SOURCE,
+    PROBE,
+    RAW,
+    SCOPE_SEPARATOR,
+    TYPE_BOUND,
+    arg,
+    digit,
+    identifier,
+    letter,
+    mode,
+    namespace,
+    separate,
+    separator,
+    spelled_path,
+};
+
+const UPPER: Str = "[$effect_grade_bounded[";
+const EXACT: Str = "[$effect_grade_equality[";
+const PLUS: Str = " + ";
+const ANNOTATION: Str = " @ ";
+const GRADE_FACTOR: Str = " * x";
+const GRADE_LENGTH: Str = ".len()";
+const STOP_GRADE: Str = "]]";
+pub const BINDING: Str = ": ";
+const DEFINITION: Str = " = ";
+const CONFORMANCE: Str = "impl";
+pub const FOR_TYPE: Str = " for ";
+const CAPABILITY: Str = "capability$[";
+const DYNAMIC: Str = "dyn[";
+const CONSTRAINT: Str = " where ";
+const MODE_BOUND: Str = ": mod ";
+const DEFAULT_AXES: u64 = PINNED | CONTENDED;
+const GENERATOR: Str = "gen ";
+const LINEAR_GENERATOR: Str = "linear ";
+const ROW_BINDER: Str = "row linear";
+const ROW_ARGUMENT: Str = "row eff [ | ";
+const TRAIT: Str = "trait";
+const EMPTY_ROW: Str = " eff []";
+const YIELDS: Str = " yields ";
+pub const ARROW: Str = " -> ";
+const TAIL: Str = " | $";
+pub const EFFECTS: Str = " eff ";
+pub const TRAIT_BODY: Str = " { ";
+pub const END_BODY: Str = " }";
+pub const NEXT_ITEM: Str = "; ";
+pub const ENUM: Str = " enum";
+const STRUCT: Str = " struct";
+pub const OPEN_ENUM: Str = "open ";
+const EXAMPLE: Str = "SemverClient";
+const SHAPE: Str = "[][";
+const PRODUCT: Str = "*[";
+const FIRST_ROW_DEFAULT: Str = "[$0: row linear =";
+const FIRST_ROW_USE: Str = " eff [ | $0]";
+
+pub const NO_ALLOC: Str = " !Alloc";
+
+pub fn take_bytes(in t: Slice[u8], inout p: u64, in token: Slice[u8]) -> bool {
+    let end = p +% token.len();
+    if end > t.len() || !t[p..end].eq(in token) {
+        return false;
+    }
+    p = end;
+    true
+}
+
+pub fn take(in t: Slice[u8], inout p: u64, in token: Str) -> bool {
+    take_bytes(in t, inout p, in token.as_bytes())
+}
+
+fn spell(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    let start = p;
+    while letter(sb(in t, p)) || digit(sb(in t, p)) {
+        p = p +% 1;
+    }
+    if !identifier(in t[start..p]) {
+        return false;
+    }
+    o.extend(in t[start..p]);
+    true
+}
+
+fn digits(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    let start = p;
+    while digit(sb(in t, p)) {
+        p = p +% 1;
+    }
+    if p == start {
+        return false;
+    }
+    o.extend(in t[start..p]);
+    true
+}
+
+fn token(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    if take(in t, inout p, in "$") {
+        o.push(b'T');
+        return digits(inout o, in t, inout p);
+    }
+    spell(inout o, in t, inout p)
+}
+
+fn list(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64, in end: Str) -> bool {
+    if !take(in t, inout p, end) {
+        loop {
+            if !ty(inout o, in t, inout p, depth +% 1) {
+                return false;
+            }
+            if take(in t, inout p, end) {
+                break;
+            }
+            if !take(in t, inout p, in COMMA) {
+                return false;
+            }
+            put(inout o, in COMMA);
+        }
+    }
+    put(inout o, end);
+    true
+}
+
+// A callback's effect row is nested inside its type. Its parameter
+// modes and result are part of the caller's old assumptions as well.
+fn callback(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if take(in t, inout p, in "copy") {
+        put(inout o, in "copy ");
+    } else if take(in t, inout p, in "linear") {
+        put(inout o, in "linear ");
+    } else if !take(in t, inout p, in "affine") {
+        return false;
+    }
+    if !take(in t, inout p, in "(") {
+        return false;
+    }
+    put(inout o, in "fn(");
+    let mut count = 0u64;
+    if !take(in t, inout p, in ")") {
+        loop {
+            separate(inout o, count);
+            let mode = pass(in t, inout p);
+            if count >= TYPE_BOUND || mode.is_empty() {
+                return false;
+            }
+            put(inout o, in mode);
+            if !ty(inout o, in t, inout p, depth +% 1) {
+                return false;
+            }
+            if take(in t, inout p, in ")") {
+                break;
+            }
+            if !take(in t, inout p, in COMMA) {
+                return false;
+            }
+            count = count +% 1;
+        }
+    }
+    put(inout o, in ") -> ");
+    take(in t, inout p, in ARROW)
+        && ty(inout o, in t, inout p, depth +% 1)
+        && effects(inout o, in t, inout p, depth +% 1)
+}
+
+// The normalized tensor shape is a list of products, with both
+// multiplication and the shape itself written as type constructors.
+fn dimension(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if depth >= TYPE_BOUND || o.len() >= MAX_SOURCE {
+        return false;
+    }
+    if take(in t, inout p, in PRODUCT) {
+        if !dimension(inout o, in t, inout p, depth +% 1) || !take(in t, inout p, in COMMA) {
+            return false;
+        }
+        put(inout o, in " * ");
+        return dimension(inout o, in t, inout p, depth +% 1) && take(in t, inout p, in "]");
+    }
+    digits(inout o, in t, inout p) || token(inout o, in t, inout p)
+}
+
+// Accept only the ordered sum produced by the checked signature writer.
+// In particular a length may only follow an argument number.
+fn cost(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    if !digits(inout o, in t, inout p) {
+        return false;
+    }
+    let mut count = 0u64;
+    while take(in t, inout p, in PLUS) {
+        count = count +% 1;
+        put(inout o, in PLUS);
+        if count > TYPE_BOUND
+            || !digits(inout o, in t, inout p)
+            || !take(in t, inout p, in GRADE_FACTOR)
+        {
+            return false;
+        }
+        put(inout o, in GRADE_FACTOR);
+        if !digits(inout o, in t, inout p) {
+            return false;
+        }
+        if take(in t, inout p, in GRADE_LENGTH) {
+            put(inout o, in GRADE_LENGTH);
+        }
+    }
+    true
+}
+
+fn grade(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, bounded: bool) -> bool {
+    put(inout o, if bounded { " @ <= " } else { " @ == " });
+    if bounded && take(in t, inout p, in "(") {
+        o.push(b'(');
+        if !cost(inout o, in t, inout p) || !take(in t, inout p, in COMMA) {
+            return false;
+        }
+        put(inout o, in COMMA);
+        if !cost(inout o, in t, inout p) || !take(in t, inout p, in ")") {
+            return false;
+        }
+        o.push(b')');
+    } else if !cost(inout o, in t, inout p) {
+        return false;
+    }
+    take(in t, inout p, in STOP_GRADE)
+}
+
+// Read only a scoped package ID, zero or more module names and one
+// type or trait. Keep the path qualified so two modules can both export
+// a Point. An arbitrary signature fragment never becomes caller source.
+pub fn qualified_end(in t: Slice[u8], start: u64) -> Option[u64] {
+    if sb(in t, start) != b'@' {
+        return Option::None;
+    }
+    let mut p = start +% 1;
+    loop {
+        let c = sb(in t, p);
+        if !letter(c) && !digit(c) && c != b'/' && c != b'-' {
+            break;
+        }
+        p = p +% 1;
+    }
+    if !namespace(in t[start..p]) {
+        return Option::None;
+    }
+    while take(in t, inout p, in "::") {
+        let word = p;
+        while letter(sb(in t, p)) || digit(sb(in t, p)) {
+            p = p +% 1;
+        }
+        if p -% start > MAX_PATH || !identifier(in t[word..p]) {
+            return Option::None;
+        }
+        if sb(in t, word) >= b'A' && sb(in t, word) <= b'Z' {
+            return Option::Some(p);
+        }
+    }
+    Option::None
+}
+
+fn ty(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if !bare_type(inout o, in t, inout p, depth) {
+        return false;
+    }
+    annotation(inout o, in t, inout p).is_some()
+}
+
+enum Axis: _ {
+    Usage,
+    Portability,
+    Contention,
+    Order,
+}
+
+// Return the portability and contention axes a type argument can
+// still have at this occurrence. Multiple uses must all admit it.
+fn annotation(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> Option[u64] {
+    let mut allowed = DEFAULT_AXES;
+    if !take(in t, inout p, in ANNOTATION) {
+        return Option::Some(allowed);
+    }
+    // One token per axis, in the canonical order emitted by put_axes.
+    put(inout o, in ANNOTATION);
+    for axis in [Axis::Usage, Axis::Portability, Axis::Contention, Axis::Order] {
+        let start = p;
+        let matched = if axis == Axis::Usage {
+            take(in t, inout p, in "copy")
+                || take(in t, inout p, in "affine")
+                || take(in t, inout p, in "linear")
+        } else if axis == Axis::Portability {
+            if take(in t, inout p, in "portable") {
+                allowed = allowed & CONTENDED;
+                true
+            } else {
+                take(in t, inout p, in "pinned")
+            }
+        } else if axis == Axis::Contention {
+            if take(in t, inout p, in "uncontended") {
+                allowed = allowed & PINNED;
+                true
+            } else {
+                take(in t, inout p, in "contended")
+            }
+        } else {
+            take(in t, inout p, in "unordered") || take(in t, inout p, in "lifo")
+        };
+        if matched {
+            o.extend(in t[start..p]);
+            if !take(in t, inout p, in PLUS) {
+                return Option::Some(allowed);
+            }
+            put(inout o, in PLUS);
+        }
+    }
+    Option::None
+}
+
+fn bare_type(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if depth >= TYPE_BOUND || o.len() >= MAX_SOURCE {
+        return false;
+    }
+    if take(in t, inout p, in ROW_ARGUMENT) {
+        if take(in t, inout p, in "$") {
+            put(inout o, in "eff r");
+            if !digits(inout o, in t, inout p) {
+                return false;
+            }
+        } else if !spell(inout o, in t, inout p) {
+            return false;
+        }
+        return take(in t, inout p, in "]");
+    }
+    if take(in t, inout p, in DYNAMIC) {
+        put(inout o, in "dyn ");
+        return ty(inout o, in t, inout p, depth +% 1) && take(in t, inout p, in "]");
+    }
+    if take(in t, inout p, in SHAPE) {
+        o.push(b'[');
+        for i in 0..TYPE_BOUND {
+            separate(inout o, i);
+            if !dimension(inout o, in t, inout p, depth +% 1) {
+                return false;
+            }
+            if take(in t, inout p, in "]") {
+                o.push(b']');
+                return true;
+            }
+            if !take(in t, inout p, in COMMA) {
+                return false;
+            }
+        }
+        return false;
+    }
+    if take(in t, inout p, in "fn ") {
+        return callback(inout o, in t, inout p, depth);
+    }
+    if take(in t, inout p, in "(") {
+        o.push(b'(');
+        return list(inout o, in t, inout p, depth, in ")");
+    }
+    if sb(in t, p) == b'@' {
+        let Option::Some(end) = qualified_end(in t, p) else {
+            return false;
+        };
+        spelled_path(inout o, in t[p..end]);
+        p = end;
+    } else if !token(inout o, in t, inout p) {
+        return false;
+    }
+    let bounded = take(in t, inout p, in UPPER);
+    if bounded || take(in t, inout p, in EXACT) {
+        return grade(inout o, in t, inout p, bounded);
+    }
+    if take(in t, inout p, in "[") {
+        o.push(b'[');
+        return list(inout o, in t, inout p, depth, in "]");
+    }
+    true
+}
+
+fn effects(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, depth: u64) -> bool {
+    if !take(in t, inout p, in EFFECTS) {
+        return false;
+    }
+    if !take(in t, inout p, in "?") {
+        if !take(in t, inout p, in "[") {
+            return false;
+        }
+        put(inout o, in " eff [");
+        let mut start = true;
+        while !take(in t, inout p, in "]") {
+            if take(in t, inout p, in TAIL) {
+                if !start {
+                    put(inout o, in COMMA);
+                }
+                o.push(b'r');
+                if !digits(inout o, in t, inout p) || !take(in t, inout p, in "]") {
+                    return false;
+                }
+                break;
+            }
+            if !start {
+                if !take(in t, inout p, in COMMA) {
+                    return false;
+                }
+                put(inout o, in COMMA);
+            }
+            // A named effect instance introduces a label in this row.
+            let mut label = p;
+            let mark = o.len();
+            if spell(inout o, in t, inout label) && take(in t, inout label, in BINDING) {
+                put(inout o, in BINDING);
+                p = label;
+            } else {
+                o.truncate(mark);
+            }
+            if !ty(inout o, in t, inout p, depth +% 1) {
+                return false;
+            }
+            start = false;
+        }
+        o.push(b']');
+    }
+    let _ = take(in t, inout p, in NO_ALLOC);
+    true
+}
+
+fn bounds(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64) -> bool {
+    if !take(in t, inout p, in CONSTRAINT) {
+        return true;
+    }
+    put(inout o, in CONSTRAINT);
+    for i in 0..TYPE_BOUND {
+        separate(inout o, i);
+        if !token(inout o, in t, inout p) || !take(in t, inout p, in BINDING) {
+            return false;
+        }
+        put(inout o, in BINDING);
+        if !ty(inout o, in t, inout p, 0) {
+            return false;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return true;
+        }
+    }
+    false
+}
+
+const DECIMAL_BASE: u64 = 10;
+
+// Dimension and row arguments are inferred from the positions where
+// the declaration uses them. A concrete primitive is not valid there.
+pub fn abstract_arguments(in t: Slice[u8]) -> bool {
+    t.len() <= MAX_SOURCE && (contains(in t, in SHAPE) || contains(in t, in ROW_BINDER))
+}
+
+// The caller uses the positions of declared binders. Check every
+// digit against the small binder count before multiplying again.
+fn position(in t: Slice[u8], inout p: u64, limit: u64) -> Option[u64] {
+    if !take(in t, inout p, in "$") || !digit(sb(in t, p)) {
+        return Option::None;
+    }
+    let mut index = 0u64;
+    while digit(sb(in t, p)) {
+        index = index *% DECIMAL_BASE +% widen_u64(sb(in t, p) -% b'0');
+        if index >= limit {
+            return Option::None;
+        }
+        p = p +% 1;
+    }
+    Option::Some(index)
+}
+
+// A default may be an empty row. Store each end separately to
+// distinguish an omitted pure row from a missing entry.
+pub fn default_range(in ends: Slice[u64], k: u64) -> Option[(u64, u64)] {
+    let end = ends.try_get(k)?;
+    let start = if k == 0 { 0 } else { ends.try_get(k -% 1)? };
+    Option::Some((start, end))
+}
+
+// Render one declaration default after the earlier arguments have
+// been chosen. A positional reference must point backwards. Keep
+// explicit binders symbolic and inline only those the client omits.
+// Reparse the result as a complete type or effect row before using it.
+pub fn default_value(
+    inout o: ChunkSeq[u8],
+    in raw: Slice[u8],
+    row: bool,
+    first: u64,
+    in ends: Slice[u64],
+) -> bool {
+    if raw.is_empty() || raw.len() > MAX_SOURCE {
+        return false;
+    }
+    let mut expanded = ChunkSeq::new[u8]();
+    if row {
+        // The stored default starts at "eff". The signature grammar
+        // also consumes the separating space before that keyword.
+        expanded.push(b' ');
+    }
+    let mut p = 0u64;
+    while p < raw.len() && expanded.len() < MAX_SOURCE {
+        let start = p;
+        if sb(in raw, p) == b'$' && digit(sb(in raw, p +% 1)) {
+            let Option::Some(index) = position(in raw, inout p, first +% ends.len()) else {
+                return false;
+            };
+            if index < first {
+                expanded.extend(in raw[start..p]);
+            } else {
+                let Option::Some((from, to)) = default_range(in ends, index -% first) else {
+                    return false;
+                };
+                if from > to || to > o.len() {
+                    return false;
+                }
+                expanded.extend(in o[from..to]);
+            }
+        } else {
+            expanded.push(sb(in raw, p));
+            p = p +% 1;
+        }
+    }
+    if p != raw.len() || expanded.len() > MAX_SOURCE {
+        return false;
+    }
+    p = 0;
+    if !row {
+        return ty(inout o, in expanded.as_slice(), inout p, 0)
+            && p == expanded.len()
+            && o.len() <= MAX_SOURCE;
+    }
+    let mut checked = ChunkSeq::new[u8]();
+    if !effects(inout checked, in expanded.as_slice(), inout p, 0)
+        || p != expanded.len()
+        || checked.len() > MAX_SOURCE
+        || checked.len() < EMPTY_ROW.len()
+    {
+        return false;
+    }
+    // The enclosing function supplies its own brackets and may have
+    // other capabilities. Preserve only the entries inside this row.
+    let start = EFFECTS.len() +% 1;
+    o.extend(in checked[start..checked.len() -% 1]);
+    true
+}
+
+// Write the declaration and application of the same positional binders.
+fn generic(
+    inout o: ChunkSeq[u8],
+    inout args: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+) -> Option[u64] {
+    if !take(in t, inout p, in "[") {
+        return Option::Some(0);
+    }
+    o.push(b'[');
+    args.push(b'[');
+    for i in 0..TYPE_BOUND {
+        separate(inout o, i);
+        separate(inout args, i);
+        let start = o.len();
+        if position(in t, inout p, TYPE_BOUND) != Option::Some(i)
+            || !take(in t, inout p, in BINDING)
+        {
+            return Option::None;
+        }
+        o.push(b'T');
+        self::util::put_u64(inout o, i);
+        if take(in t, inout p, in ROW_BINDER) {
+            let _ = o.try_set(start, b'r');
+            put(inout args, in "eff [");
+            args.extend(in o[start..o.len()]);
+            args.push(b']');
+            put(inout o, in ": eff");
+        } else {
+            args.extend(in o[start..o.len()]);
+            put(inout o, in MODE_BOUND);
+            if !spell(inout o, in t, inout p) {
+                return Option::None;
+            }
+        }
+        if take(in t, inout p, in "]") {
+            o.push(b']');
+            args.push(b']');
+            return Option::Some(i +% 1);
+        }
+        if !take(in t, inout p, in COMMA) {
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+fn pass(in t: Slice[u8], inout p: u64) -> Str {
+    if take(in t, inout p, in "in ") {
+        "in "
+    } else if take(in t, inout p, in "sink ") {
+        "sink "
+    } else if take(in t, inout p, in "inout ") {
+        "inout "
+    } else if take(in t, inout p, in "out ") {
+        "out "
+    } else if take(in t, inout p, in "escrow ") {
+        "escrow "
+    } else {
+        ""
+    }
+}
+
+// Lend the caller's whole place to the witness, then pass precisely
+// the old projection to the library. Branch-specific modes belong only
+// on the branches and a shared branch needs no explicit prefix.
+fn argument(
+    inout args: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+    index: u64,
+    in mode: Str,
+) -> bool {
+    if !take(in t, inout p, in ".{") {
+        put(inout args, in mode);
+        arg(inout args, index);
+        return true;
+    }
+    let mut peek = p;
+    let mixed = !pass(in t, inout peek).is_empty();
+    if !mixed {
+        put(inout args, in mode);
+    }
+    arg(inout args, index);
+    put(inout args, in ".{");
+    for i in 0..TYPE_BOUND {
+        separate(inout args, i);
+        if mixed {
+            let branch = pass(in t, inout p);
+            if branch.is_empty() {
+                return false;
+            }
+            if !branch.as_bytes().eq(in "in ".as_bytes()) {
+                put(inout args, in branch);
+            }
+        }
+        if !spell(inout args, in t, inout p) {
+            return false;
+        }
+        while take(in t, inout p, in ".") {
+            args.push(b'.');
+            if !spell(inout args, in t, inout p) {
+                return false;
+            }
+        }
+        if take(in t, inout p, in "}") {
+            args.push(b'}');
+            return true;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return false;
+        }
+    }
+    false
+}
+
+fn parameters(
+    inout o: ChunkSeq[u8],
+    inout args: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+) -> bool {
+    if !take(in t, inout p, in "(") {
+        return false;
+    }
+    o.push(b'(');
+    args.push(b'(');
+    if !take(in t, inout p, in ")") {
+        let mut i = 0u64;
+        loop {
+            separate(inout o, i);
+            separate(inout args, i);
+            let mode = pass(in t, inout p);
+            if mode.is_empty() || i >= TYPE_BOUND {
+                return false;
+            }
+            put(inout o, in mode);
+            if take(in t, inout p, in "self: _") {
+                put(inout o, in "self");
+            } else {
+                if (!take(in t, inout p, in "_") && !take(in t, inout p, in "self"))
+                    || !argument(inout args, in t, inout p, i, in mode)
+                    || !take(in t, inout p, in BINDING)
+                {
+                    return false;
+                }
+                arg(inout o, i);
+                put(inout o, in BINDING);
+                if !ty(inout o, in t, inout p, 0) {
+                    return false;
+                }
+            }
+            if take(in t, inout p, in ")") {
+                break;
+            }
+            if !take(in t, inout p, in COMMA) {
+                return false;
+            }
+            i = i +% 1;
+        }
+    }
+    o.push(b')');
+    args.push(b')');
+    true
+}
+
+// Keep the fragments owned until the whole signature has been recognized.
+struct Parts {
+    args: ChunkSeq[u8],
+    result: ChunkSeq[u8],
+    members: ChunkSeq[u8],
+    body: ChunkSeq[u8],
+}
+
+fn parts() -> Parts {
+    Parts {
+        args: ChunkSeq::new[u8](),
+        result: ChunkSeq::new[u8](),
+        members: ChunkSeq::new[u8](),
+        body: ChunkSeq::new[u8](),
+    }
+}
+
+fn contains(in t: Slice[u8], in part: Str) -> bool {
+    for i in 0..t.len() {
+        let mut at = i;
+        if take(in t, inout at, in part) {
+            return true;
+        }
+    }
+    false
+}
+
+// A receiver on a generator with no binders may specialize its owner.
+// Bare arguments then have to name actual types in the interface. An
+// archive that drops the impl binders can otherwise present a free T as
+// a concrete type. Leave qualified and nested type expressions intact.
+pub fn receiver_argument(in t: Slice[u8], inout p: u64) -> Option[(u64, u64)] {
+    if p == 0 {
+        if !take(in t, inout p, in GENERATOR) {
+            return Option::None;
+        }
+        let _ = take(in t, inout p, in LINEAR_GENERATOR);
+        if !take(in t, inout p, in "(")
+            || pass(in t, inout p).is_empty()
+            || !take(in t, inout p, in "self: ")
+        {
+            return Option::None;
+        }
+        while letter(sb(in t, p)) || digit(sb(in t, p)) {
+            p = p +% 1;
+        }
+        if !take(in t, inout p, in "[") {
+            return Option::None;
+        }
+    } else if !take(in t, inout p, in COMMA) {
+        return Option::None;
+    }
+    let start = p;
+    while letter(sb(in t, p)) || digit(sb(in t, p)) {
+        p = p +% 1;
+    }
+    if p > start && (sb(in t, p) == b']' || sb(in t, p) == b',') {
+        return Option::Some((start, p));
+    }
+    Option::None
+}
+
+// Two archived signatures can both spell a missing yield type as
+// `_` even when their bodies infer different types.
+pub fn unresolved_yield(in t: Slice[u8]) -> bool {
+    let mut start = 0u64;
+    if !take(in t, inout start, in GENERATOR) {
+        return false;
+    }
+    for i in start..t.len() {
+        let mut p = i;
+        if take(in t, inout p, in YIELDS)
+            && take(in t, inout p, in "_")
+            && (p == t.len() || sb(in t, p) == b' ')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// A removed function only needs a reference when its name can be
+// resolved without inferring a type bound or supplying a receiver.
+pub fn by_name(in t: Slice[u8]) -> bool {
+    if t.len() > MAX_SOURCE || contains(in t, in CONSTRAINT) {
+        return false;
+    }
+    let mut p = 0u64;
+    if take(in t, inout p, in GENERATOR) {
+        let _ = take(in t, inout p, in LINEAR_GENERATOR);
+        return take(in t, inout p, in "(");
+    }
+    take(in t, inout p, in "fn")
+        && (take(in t, inout p, in "(") || contains(in t, in ROW_BINDER))
+        && !contains(in t, in DYNAMIC)
+}
+
+copy enum Invocation {
+    InvokeFunction,
+    IterateGenerator,
+    PollGenerator,
+    LinearDelegate,
+}
+
+fn function(
+    inout o: ChunkSeq[u8],
+    inout a.{args, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+    invocation: Invocation,
+) -> bool {
+    // Delegation transfers a linear item directly to the consumer.
+    // A single poll also checks an open row and its yielded type.
+    let generator = invocation != Invocation::InvokeFunction;
+    let iterates = invocation == Invocation::IterateGenerator;
+    let poll = invocation == Invocation::PollGenerator;
+    if invocation == Invocation::LinearDelegate {
+        put(inout o, in LINEAR_GENERATOR);
+        put(inout o, in GENERATOR);
+    }
+    put(inout o, in PROBE);
+    if generic(inout o, inout a.args, in t, inout p).is_none()
+        || !parameters(inout o, inout a.args, in t, inout p)
+        || !take(in t, inout p, if generator { YIELDS } else { ARROW })
+        || !ty(inout a.result, in t, inout p, 0)
+    {
+        return false;
+    }
+    if !iterates && !poll {
+        put(inout o, in ARROW);
+        o.extend(in a.result.as_slice());
+    }
+    // An empty normalized row alone makes no heap-free promise. Like
+    // the structured caller, omit it when the wrapper can allocate.
+    let row = o.len();
+    let start = p;
+    if !effects(inout o, in t, inout p, 0) {
+        return false;
+    }
+    if t[start..p].eq(in EMPTY_ROW.as_bytes()) {
+        o.truncate(row);
+    }
+    if !bounds(inout o, in t, inout p) {
+        return false;
+    }
+    let unit = a.result.as_slice().eq(in "()".as_bytes());
+    put(inout o, in " {\n    ");
+    if iterates {
+        put(inout o, in "for item in ");
+    } else if poll {
+        put(inout o, in "let mut stream = ");
+    } else if generator {
+        put(inout o, in "yield from ");
+    } else if !unit {
+        put(inout o, in "let observed = ");
+    }
+    o.extend(in name);
+    o.extend(in a.args.as_slice());
+    if iterates {
+        put(inout o, in " {\n        let expected: ");
+        o.extend(in a.result.as_slice());
+        put(inout o, in " = item;\n    }\n}");
+    } else if poll {
+        put(inout o, in ";\n    let expected: Option[");
+        o.extend(in a.result.as_slice());
+        put(inout o, in "] = stream.next();\n}");
+    } else if generator || unit {
+        put(inout o, in ";\n}");
+    } else {
+        put(inout o, in ";\n    observed\n}");
+    }
+    true
+}
+
+// Read type-only positional binders and their modal constraints.
+// The emitter sorts the clauses, so each names its own binder.
+fn mode_parameters(in t: Slice[u8], inout p: u64) -> Option[ChunkSeq[u64]] {
+    if !take(in t, inout p, in "[") {
+        return Option::None;
+    }
+    let mut modes = ChunkSeq::new[u64]();
+    loop {
+        let i = modes.len();
+        if position(in t, inout p, TYPE_BOUND) != Option::Some(i)
+            || !take(in t, inout p, in BINDING)
+        {
+            return Option::None;
+        }
+        let usage = if take(in t, inout p, in mode(Mode::Copy)) {
+            Mode::Copy
+        } else if take(in t, inout p, in mode(Mode::Affine)) {
+            Mode::Affine
+        } else if take(in t, inout p, in mode(Mode::Linear)) {
+            Mode::Linear
+        } else {
+            return Option::None;
+        };
+        modes.push(usage | DEFAULT_AXES);
+        if take(in t, inout p, in "]") {
+            break;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return Option::None;
+        }
+    }
+    Option::Some(modes)
+}
+
+fn mode_constraints(inout modes: ChunkSeq[u64], in t: Slice[u8], inout p: u64) -> bool {
+    if take(in t, inout p, in CONSTRAINT) {
+        loop {
+            let Option::Some(i) = position(in t, inout p, modes.len()) else {
+                return false;
+            };
+            if !take(in t, inout p, in MODE_BOUND) {
+                return false;
+            }
+            let value = modes.try_get(i).unwrap_or(0);
+            let changed = if take(in t, inout p, in "portable") {
+                value ^ (value & PINNED)
+            } else if take(in t, inout p, in "uncontended") {
+                value ^ (value & CONTENDED)
+            } else if take(in t, inout p, in "lifo") {
+                value | LIFO
+            } else if take(in t, inout p, in "pinned")
+                || take(in t, inout p, in "contended")
+                || take(in t, inout p, in "unordered")
+            {
+                value
+            } else {
+                return false;
+            };
+            let _ = modes.try_set(i, changed);
+            if !take(in t, inout p, in COMMA) {
+                break;
+            }
+        }
+    }
+    true
+}
+
+// None of the method text enters the generated trait demand.
+pub fn trait_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    let mut p = 0u64;
+    if t.len() > MAX_SOURCE || !take(in t, inout p, in TRAIT) {
+        return Option::None;
+    }
+    let mut modes = mode_parameters(in t, inout p)?;
+    if !mode_constraints(inout modes, in t, inout p) || !take(in t, inout p, in TRAIT_BODY) {
+        return Option::None;
+    }
+    Option::Some(modes)
+}
+
+// Rebuilding an enum from a match can hide a stricter variant field.
+// For enums and constrained records try an old concrete instantiation.
+// A plain record has a more direct example in construct_record below.
+fn field_modes(in t: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    if t.len() > MAX_SOURCE || abstract_arguments(in t) || contains(in t, in "fn(") {
+        return Option::None;
+    }
+    let mut p = 0u64;
+    let _ = take(in t, inout p, in OPEN_ENUM);
+    let mut scratch = ChunkSeq::new[u8]();
+    if !spell(inout scratch, in t, inout p)
+        || (!take(in t, inout p, in ENUM)
+            && !(take(in t, inout p, in STRUCT) && contains(in t, in CONSTRAINT)))
+    {
+        return Option::None;
+    }
+    let mut modes = mode_parameters(in t, inout p)?;
+    if !take(in t, inout p, in TRAIT_BODY) {
+        return Option::None;
+    }
+    while p < t.len() {
+        if take(in t, inout p, in END_BODY) {
+            if !mode_constraints(inout modes, in t, inout p) || p != t.len() {
+                return Option::None;
+            }
+            return Option::Some(modes);
+        }
+        if sb(in t, p) != b'$' {
+            p = p +% 1;
+            continue;
+        }
+        let i = position(in t, inout p, modes.len())?;
+        let allowed = annotation(inout scratch, in t, inout p)?;
+        let current = modes.try_get(i)?;
+        let _ = modes.try_set(i, current & allowed);
+    }
+    Option::None
+}
+
+pub fn field_demand(
+    inout o: ChunkSeq[u8],
+    in old: Slice[u8],
+    in new: Slice[u8],
+    in name: Slice[u8],
+) -> bool {
+    let Option::Some(before) = field_modes(in old) else {
+        return false;
+    };
+    let Option::Some(after) = field_modes(in new) else {
+        return false;
+    };
+    if before.len() != after.len() || !identifier(in name) {
+        return false;
+    }
+    for i in 0..before.len() {
+        let a = before.try_get(i).unwrap_or(0);
+        let b = after.try_get(i).unwrap_or(0);
+        let lost = a & (a ^ b) & DEFAULT_AXES;
+        if lost == 0 {
+            continue;
+        }
+        put(inout o, in PROBE);
+        put(inout o, in "(in item: ");
+        o.extend(in name);
+        o.push(b'[');
+        for k in 0..before.len() {
+            separate(inout o, k);
+            put(inout o, in "u64");
+            if i == k {
+                put(
+                    inout o,
+                    if (lost & PINNED) != 0 {
+                        " @ pinned"
+                    } else {
+                        " @ contended"
+                    },
+                );
+            }
+        }
+        put(inout o, in "]) {}");
+        return true;
+    }
+    false
+}
+
+// A bound keeps a use of the trait even when its associated types
+// prevent a complete downstream implementation from being printed.
+pub fn trait_use(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut p = 0u64;
+    if !identifier(in name) || !take(in t, inout p, in TRAIT) {
+        return false;
+    }
+    put(inout o, in PROBE);
+    put(inout o, in "[T: ");
+    o.extend(in name);
+    if take(in t, inout p, in "[") {
+        o.push(b'[');
+        for i in 0..TYPE_BOUND {
+            separate(inout o, i);
+            let mut ignored = ChunkSeq::new[u8]();
+            if !take(in t, inout p, in "$")
+                || !digits(inout ignored, in t, inout p)
+                || !take(in t, inout p, in BINDING)
+            {
+                return false;
+            }
+            if take(in t, inout p, in ROW_BINDER) {
+                put(inout o, in "eff []");
+            } else if spell(inout ignored, in t, inout p) {
+                put(inout o, in "u64");
+            } else {
+                return false;
+            }
+            if !take(in t, inout p, in COMMA) {
+                break;
+            }
+        }
+        if !take(in t, inout p, in "]") {
+            return false;
+        }
+        o.push(b']');
+    }
+    put(inout o, in "](in item: T) {}");
+    take(in t, inout p, in TRAIT_BODY)
+}
+
+// A downstream implementation must supply every method, including when
+// the new library supplies a conflicting conformance for every type.
+fn implement(
+    inout o: ChunkSeq[u8],
+    inout a.{args, body, members, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    // The implementer omits the default row argument and declares
+    // methods with the original row. Changing that default can make the
+    // same implementation exceed the new bound.
+    if take(in t, inout p, in FIRST_ROW_DEFAULT)
+        && (!effects(inout a.members, in t, inout p, 0)
+            || a.members.is_empty()
+            || !take(in t, inout p, in "]"))
+    {
+        return false;
+    }
+    if !take(in t, inout p, in TRAIT_BODY) {
+        return false;
+    }
+    put(inout o, in "struct ");
+    put(inout o, in EXAMPLE);
+    put(inout o, in TRAIT_BODY);
+    let mut i = 0u64;
+    if !take(in t, inout p, in END_BODY) {
+        loop {
+            if i >= TYPE_BOUND || !take(in t, inout p, in "fn ") {
+                return false;
+            }
+            put(inout a.body, in "    fn ");
+            if !spell(inout a.body, in t, inout p)
+                || !parameters(inout a.body, inout a.args, in t, inout p)
+                || !take(in t, inout p, in ARROW)
+            {
+                return false;
+            }
+            a.result.truncate(0);
+            if !ty(inout a.result, in t, inout p, 0) {
+                return false;
+            }
+            put(inout a.body, in ARROW);
+            a.body.extend(in a.result.as_slice());
+            if !a.members.is_empty() && take(in t, inout p, in FIRST_ROW_USE) {
+                a.body.extend(in a.members.as_slice());
+            } else if !effects(inout a.body, in t, inout p, 0) {
+                return false;
+            }
+            separate(inout o, i);
+            arg(inout o, i);
+            put(inout o, in BINDING);
+            o.extend(in a.result.as_slice());
+            put(inout a.body, in " { self.");
+            arg(inout a.body, i);
+            put(inout a.body, in " }\n");
+            if take(in t, inout p, in END_BODY) {
+                break;
+            }
+            if !take(in t, inout p, in NEXT_ITEM) {
+                return false;
+            }
+            i = i +% 1;
+        }
+    }
+    put(inout o, in " }\nimpl ");
+    o.extend(in name);
+    put(inout o, in FOR_TYPE);
+    put(inout o, in EXAMPLE);
+    put(inout o, in " {\n");
+    o.extend(in a.body.as_slice());
+    o.push(b'}');
+    true
+}
+
+// A caller can depend on the existence of the old conformance without
+// ever calling its methods directly.
+fn conforms(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, in selected: Slice[u8]) -> bool {
+    put(inout o, in "fn semver_require[T: ");
+    if !ty(inout o, in t, inout p, 0) || !take(in t, inout p, in FOR_TYPE) {
+        return false;
+    }
+    put(inout o, in "](in value: T) {}\n");
+    put(inout o, in PROBE);
+    put(inout o, in "(in item: ");
+    if !ty(inout o, in t, inout p, 0) || !take(in t, inout p, in TRAIT_BODY) {
+        return false;
+    }
+    put(inout o, in ") {\n    ");
+    if !selected.is_empty() {
+        put(inout o, in "use model ");
+        o.extend(in selected);
+        put(inout o, in ";\n    ");
+    }
+    put(inout o, in "semver_require(in item);\n}");
+    true
+}
+
+// Instantiate an unconditional generic impl with a copyable type.
+// Deriving Ord for Pair[T], for example, can require T: Ord even when
+// the impl has no explicit where clause. Only the type parser in
+// conforms writes the resulting trait and subject into caller source.
+fn conformance(
+    inout o: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+    in selected: Slice[u8],
+) -> bool {
+    if take(in t, inout p, in " ") {
+        return conforms(inout o, in t, inout p, in selected);
+    }
+    // Validate the binder list with the same parser as a generic
+    // function. Only its arity survives specialization.
+    let mark = o.len();
+    let mut instance = ChunkSeq::new[u8]();
+    let arity = generic(inout o, inout instance, in t, inout p);
+    o.truncate(mark);
+    let Option::Some(count) = arity else {
+        return false;
+    };
+    if count == 0 || !take(in t, inout p, in " ") || contains(in t, in ROW_BINDER) {
+        return false;
+    }
+    instance.clear();
+    while p < t.len() && instance.len() < MAX_SOURCE {
+        if take(in t, inout p, in TRAIT_BODY) {
+            put(inout instance, in TRAIT_BODY);
+            let mut pos = 0u64;
+            return conforms(inout o, in instance.as_slice(), inout pos, in selected);
+        }
+        if sb(in t, p) == b'$' {
+            if position(in t, inout p, count).is_none() {
+                return false;
+            }
+            put(inout instance, in "u64");
+        } else {
+            instance.push(sb(in t, p));
+            p = p +% 1;
+        }
+    }
+    false
+}
+
+// A named conformance must be in scope at the call that requires it.
+pub fn conformance_use(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut p = 0u64;
+    t.len() <= MAX_SOURCE
+        && (name.is_empty() || identifier(in name))
+        && take(in t, inout p, in CONFORMANCE)
+        && conformance(inout o, in t, inout p, in name)
+        && o.len() <= MAX_SOURCE
+}
+
+fn members(
+    inout a.{members, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    named: bool,
+    in end: Str,
+) -> bool {
+    if take(in t, inout p, end) {
+        return true;
+    }
+    for i in 0..TYPE_BOUND {
+        separate(inout a.members, i);
+        if named {
+            if !spell(inout a.members, in t, inout p) || !take(in t, inout p, in BINDING) {
+                return false;
+            }
+        } else {
+            arg(inout a.members, i);
+        }
+        a.result.truncate(0);
+        if !ty(inout a.result, in t, inout p, 0) {
+            return false;
+        }
+        if take(in t, inout p, end) {
+            return true;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return false;
+        }
+    }
+    false
+}
+
+fn alternatives(
+    inout a.{body, members, result}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+    extensible: bool,
+) -> bool {
+    put(inout a.body, in "    match original {\n");
+    for i in 0..TYPE_BOUND {
+        a.members.truncate(0);
+        a.members.extend(in name);
+        put(inout a.members, in "::");
+        if !spell(inout a.members, in t, inout p) {
+            return false;
+        }
+        if take(in t, inout p, in "{") {
+            put(inout a.members, in TRAIT_BODY);
+            if !members(inout a, in t, inout p, true, in "}") {
+                return false;
+            }
+            put(inout a.members, in END_BODY);
+        } else if !take(in t, inout p, in "()") {
+            if !take(in t, inout p, in "(") {
+                return false;
+            }
+            a.members.push(b'(');
+            if !members(inout a, in t, inout p, false, in ")") {
+                return false;
+            }
+            a.members.push(b')');
+        }
+        put(inout a.body, in "        ");
+        a.body.extend(in a.members.as_slice());
+        put(inout a.body, in " => ");
+        a.body.extend(in a.members.as_slice());
+        put(inout a.body, in ",\n");
+        if take(in t, inout p, in END_BODY) {
+            if extensible {
+                put(inout a.body, in "        other => other,\n");
+            }
+            put(inout a.body, in "    }\n");
+            return true;
+        }
+        if !take(in t, inout p, in NEXT_ITEM) {
+            return false;
+        }
+    }
+    false
+}
+
+// A client can supply the old field types directly. Taking apart an
+// existing record would only test values the library already admits.
+fn construct_record(
+    inout o: ChunkSeq[u8],
+    inout a.{args, members}: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    o.push(b'(');
+    for i in 0..TYPE_BOUND {
+        separate(inout o, i);
+        separate(inout a.members, i);
+        if !spell(inout a.members, in t, inout p) || !take(in t, inout p, in BINDING) {
+            return false;
+        }
+        put(inout a.members, in BINDING);
+        arg(inout a.members, i);
+        put(inout o, in "sink ");
+        arg(inout o, i);
+        put(inout o, in BINDING);
+        if !ty(inout o, in t, inout p, 0) {
+            return false;
+        }
+        if take(in t, inout p, in END_BODY) {
+            o.push(b')');
+            put(inout o, in ARROW);
+            o.extend(in name);
+            o.extend(in a.args.as_slice());
+            if !bounds(inout o, in t, inout p) {
+                return false;
+            }
+            put(inout o, in " {\n    ");
+            o.extend(in name);
+            put(inout o, in TRAIT_BODY);
+            o.extend(in a.members.as_slice());
+            put(inout o, in " }\n}");
+            return true;
+        }
+        if !take(in t, inout p, in COMMA) {
+            return false;
+        }
+    }
+    false
+}
+
+fn nominal(
+    inout o: ChunkSeq[u8],
+    inout a: Parts,
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    let extensible = take(in t, inout p, in OPEN_ENUM);
+    if !spell(inout a.result, in t, inout p) {
+        return false;
+    }
+    let variants = take(in t, inout p, in ENUM);
+    if !variants && !take(in t, inout p, in STRUCT) {
+        return false;
+    }
+    put(inout o, in PROBE);
+    if generic(inout o, inout a.args, in t, inout p).is_none()
+        || !take(in t, inout p, in TRAIT_BODY)
+    {
+        return false;
+    }
+    if !variants && contains(in t, in ANNOTATION) {
+        return construct_record(inout o, inout a, in t, inout p, in name);
+    }
+    put(inout o, in "(sink original: ");
+    o.extend(in name);
+    o.extend(in a.args.as_slice());
+    put(inout o, in ") -> ");
+    o.extend(in name);
+    o.extend(in a.args.as_slice());
+    if variants {
+        if !alternatives(inout a, in t, inout p, in name, extensible) {
+            return false;
+        }
+    } else {
+        a.members.extend(in name);
+        put(inout a.members, in TRAIT_BODY);
+        if !members(inout a, in t, inout p, true, in END_BODY) {
+            return false;
+        }
+        put(inout a.members, in END_BODY);
+        put(inout a.body, in "    let ");
+        a.body.extend(in a.members.as_slice());
+        put(inout a.body, in " = original;\n    ");
+        a.body.extend(in a.members.as_slice());
+        a.body.push(b'\n');
+    }
+    if !bounds(inout o, in t, inout p) {
+        return false;
+    }
+    put(inout o, in " {\n");
+    o.extend(in a.body.as_slice());
+    o.push(b'}');
+    true
+}
+
+// A client can substitute a transparent alias for its expanded type.
+// Positional binders are already in the type syntax read by `ty`.
+fn alias_use(
+    inout o: ChunkSeq[u8],
+    inout args: ChunkSeq[u8],
+    in t: Slice[u8],
+    inout p: u64,
+    in name: Slice[u8],
+) -> bool {
+    if take(in t, inout p, in "[") {
+        args.push(b'[');
+        if !list(inout args, in t, inout p, 0, in "]") {
+            return false;
+        }
+    }
+    if !take(in t, inout p, in DEFINITION) {
+        return false;
+    }
+    if args.is_empty() && take(in t, inout p, in CAPABILITY) {
+        // A capability names a foreign module. Only its public alias
+        // belongs in a downstream declaration.
+        let mut module = ChunkSeq::new[u8]();
+        if !spell(inout module, in t, inout p) || !take(in t, inout p, in "]") {
+            return false;
+        }
+        put(inout o, in "pub capability ");
+        put(inout o, in EXAMPLE);
+        put(inout o, in DEFINITION);
+        o.extend(in name);
+        o.push(b';');
+        return true;
+    }
+    put(inout o, in PROBE);
+    o.extend(in args.as_slice());
+    put(inout o, in "(sink original: ");
+    o.extend(in name);
+    o.extend(in args.as_slice());
+    put(inout o, in ") -> ");
+    if !ty(inout o, in t, inout p, 0) {
+        return false;
+    }
+    put(inout o, in " { original }");
+    true
+}
+
+// A folded value supports a stronger use than reading its type. The
+// two Boolean arms cover the domain only with the old constant. For an
+// integer, ask the checker to prove the same literal equality at the use.
+fn constant_use(inout o: ChunkSeq[u8], in t: Slice[u8], inout p: u64, in name: Slice[u8]) -> bool {
+    let end = separator(in name, 0);
+    if !identifier(in name[0..end])
+        || (end < name.len() && !identifier(in name[end +% SCOPE_SEPARATOR..name.len()]))
+    {
+        return false;
+    }
+    let mut result = ChunkSeq::new[u8]();
+    let untyped = take(in t, inout p, in "_");
+    if !untyped && !ty(inout result, in t, inout p, 0) {
+        return false;
+    }
+    put(inout o, in PROBE);
+    if p == t.len() && !untyped {
+        put(inout o, in "() -> ");
+        o.extend(in result.as_slice());
+    } else {
+        if !take(in t, inout p, in DEFINITION) {
+            return false;
+        }
+        if result.as_slice().eq(in "bool".as_bytes()) {
+            let yes = take(in t, inout p, in "true");
+            if !yes && !take(in t, inout p, in "false") {
+                return false;
+            }
+            put(inout o, in "(x: bool) -> bool { match x { ");
+            o.extend(in name);
+            put(inout o, in " => true, ");
+            put(inout o, if yes { "false" } else { "true" });
+            put(inout o, in " => false, } }");
+            return true;
+        }
+        let negative = take(in t, inout p, in "-");
+        if untyped {
+            put(inout result, if negative { "i64" } else { "u64" });
+        }
+        put(inout o, in "() -> { value: ");
+        o.extend(in result.as_slice());
+        put(inout o, in " | value == ");
+        if negative {
+            o.push(b'-');
+        }
+        if !digits(inout o, in t, inout p) {
+            return false;
+        }
+        put(inout o, in " }");
+    }
+    put(inout o, in " { ");
+    o.extend(in name);
+    put(inout o, in " }");
+    true
+}
+
+fn callable_name(in name: Slice[u8]) -> bool {
+    let end = separator(in name, 0);
+    let start = if end == name.len() {
+        0
+    } else {
+        if !identifier(in name[0..end]) {
+            return false;
+        }
+        end +% SCOPE_SEPARATOR
+    };
+    let mut next = start;
+    let _ = take(in name, inout next, in RAW);
+    identifier(in name[next..name.len()])
+}
+
+pub fn render(inout o: ChunkSeq[u8], in t: Slice[u8], in name: Slice[u8]) -> bool {
+    if t.is_empty() || t.len() > MAX_SOURCE {
+        return false;
+    }
+    let mut p = 0u64;
+    if take(in t, inout p, in "const ") {
+        return constant_use(inout o, in t, inout p, in name)
+            && p == t.len()
+            && o.len() <= MAX_SOURCE;
+    }
+    if !identifier(in name) {
+        let mut head = 0u64;
+        if (!take(in t, inout head, in "fn") && !take(in t, inout head, in GENERATOR))
+            || !callable_name(in name)
+        {
+            return false;
+        }
+    }
+    let mut a = parts();
+    if take(in t, inout p, in CONFORMANCE) {
+        return conformance(inout o, in t, inout p, in "".as_bytes());
+    }
+    let ok = if take(in t, inout p, in "type") {
+        alias_use(inout o, inout a.args, in t, inout p, in name)
+    } else if take(in t, inout p, in "fn") {
+        function(inout o, inout a, in t, inout p, in name, Invocation::InvokeFunction)
+    } else if take(in t, inout p, in GENERATOR) {
+        let invocation = if take(in t, inout p, in LINEAR_GENERATOR) {
+            Invocation::LinearDelegate
+        } else if contains(in t, in ROW_BINDER) {
+            Invocation::PollGenerator
+        } else {
+            Invocation::IterateGenerator
+        };
+        function(inout o, inout a, in t, inout p, in name, invocation)
+    } else if take(in t, inout p, in TRAIT) {
+        implement(inout o, inout a, in t, inout p, in name)
+    } else {
+        let _ = take(in t, inout p, in "wire ");
+        nominal(inout o, inout a, in t, inout p, in name)
+    };
+    ok && p == t.len() && o.len() <= MAX_SOURCE
+}
+
+test {
+    fn test_instantiation_respects_all_occurrences_of_a_binder() -> bool {
+        let mut o = ChunkSeq::new[u8]();
+        let old = "affine enum[$0: linear, $1: linear] { One($0 @ pinned); Two($1 @ pinned + contended) }";
+        let new = "affine enum[$0: linear, $1: linear] { One($0 @ pinned); Two($1 @ portable + contended) }";
+        if !field_demand(inout o, in old.as_bytes(), in new.as_bytes(), in "Slot".as_bytes())
+            || !o.as_slice()
+                .eq(in "fn semver_witness(in item: Slot[u64, u64 @ pinned]) {}".as_bytes())
+        {
+            return false;
+        }
+        o.clear();
+        let limited = "affine enum[$0: linear] { One($0 @ portable); Two($0 @ pinned) }";
+        let both = "affine enum[$0: linear] { One($0 @ portable); Two($0 @ portable) }";
+        !field_demand(inout o, in limited.as_bytes(), in both.as_bytes(), in "Slot".as_bytes())
+            && !field_demand(inout o, in new.as_bytes(), in old.as_bytes(), in "Slot".as_bytes())
+            && o.is_empty()
+    }
+
+    fn test_record_constructor_preserves_field_modes() -> bool {
+        let mut o = ChunkSeq::new[u8]();
+        if !render(
+            inout o,
+            in "affine struct[$0: linear] { next: $0 @ pinned, prior: u64 @ pinned + contended }"
+                .as_bytes(),
+            in "Slot".as_bytes(),
+        )
+            || !o.as_slice()
+                .eq(
+                    in "fn semver_witness[T0: mod linear](sink x0: T0 @ pinned, sink x1: u64 @ pinned + contended) -> Slot[T0] {\n    Slot { next: x0, prior: x1 }\n}"
+                        .as_bytes()
+                )
+        {
+            return false;
+        }
+        for invalid in [
+            "affine struct { next: u64 @ other }",
+            "affine struct { next: u64 @ pinned + pinned }",
+            "affine struct { next: u64 @ portable + pinned }",
+            "affine struct { next: u64 @ affine + linear }",
+            "affine struct { next: u64 @ pinned) {} }",
+        ] {
+            o.clear();
+            if render(inout o, in invalid.as_bytes(), in "Slot".as_bytes()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn rejects_trait_modes(in signature: Str) -> bool {
+        match trait_modes(in signature.as_bytes()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_trait_mode_bounds_keep_their_positions() -> bool {
+        let Option::Some(modes) = trait_modes(
+            in "trait[$0: linear, $1: copy] where $0: mod portable, $1: mod uncontended { }"
+                .as_bytes()
+        ) else {
+            return false;
+        };
+        modes.try_get(0) == Option::Some(Mode::Linear | CONTENDED)
+            && modes.try_get(1) == Option::Some(Mode::Copy | PINNED)
+            && rejects_trait_modes(in "trait[$0: linear] where $1: mod pinned { }")
+            && rejects_trait_modes(in "trait[$0: copy] where $0: mod unknown { }")
+            && rejects_trait_modes(in "trait[$0: copy] where $0: mod pinned] {} { }")
+    }
+
+    fn test_omitted_arguments_expand_only_earlier_defaults() -> bool {
+        let mut pool = ChunkSeq::new[u8]();
+        let mut ends = ChunkSeq::new[u64]();
+        if default_value(inout pool, in "$0".as_bytes(), false, 0, in ends.as_slice())
+            || !default_value(inout pool, in "u64".as_bytes(), false, 0, in ends.as_slice())
+        {
+            return false;
+        }
+        ends.push(pool.len());
+        if !default_value(inout pool, in "eff []".as_bytes(), true, 0, in ends.as_slice()) {
+            return false;
+        }
+        ends.push(pool.len());
+        default_range(in ends.as_slice(), 1) == Option::Some((pool.len(), pool.len()))
+            && default_value(
+                inout pool,
+                in "eff [Fail[$0]]".as_bytes(),
+                true,
+                0,
+                in ends.as_slice(),
+            )
+            && pool.as_slice().eq(in "u64Fail[u64]".as_bytes())
+            && !default_value(inout pool, in "eff []; x".as_bytes(), true, 0, in ends.as_slice())
+            && !default_value(inout pool, in "u64; x".as_bytes(), false, 0, in ends.as_slice())
+    }
+
+    fn test_shapes_and_rows_need_arguments_of_their_own_kind() -> bool {
+        abstract_arguments(in "copy struct[$0: linear] { values: Tensor[F32, [][$0]] }".as_bytes())
+            && abstract_arguments(in "affine struct[$0: row linear] { }".as_bytes())
+            && !abstract_arguments(in "copy struct[$0: linear] { lo: $0 } where $0: Ord".as_bytes())
+    }
+
+    fn test_signature_is_data() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        !render(
+            inout code,
+            in "fn() -> u64 eff []\nfn injected() {}".as_bytes(),
+            in "load".as_bytes(),
+        )
+            && !render(
+                inout code,
+                in "fn() -> u64 eff []".as_bytes(),
+                in "load() {} //".as_bytes(),
+            )
+            && !render(
+                inout code,
+                in "fn() -> u64 eff [Fuel[$effect_grade_bounded[1;]]]".as_bytes(),
+                in "load".as_bytes(),
+            )
+    }
+
+    fn test_constants_and_aliases_read_complete_declarations() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        if !render(inout code, in "type[$0] = ($0, $0)".as_bytes(), in "Pair".as_bytes())
+            || !code.as_slice()
+                .eq(
+                    in "fn semver_witness[T0](sink original: Pair[T0]) -> (T0, T0) { original }"
+                        .as_bytes()
+                )
+        {
+            return false;
+        }
+        code.clear();
+        render(inout code, in "const u8 = 2".as_bytes(), in "State::Done".as_bytes())
+            && code.as_slice()
+                .eq(
+                    in "fn semver_witness() -> { value: u8 | value == 2 } { State::Done }"
+                        .as_bytes()
+                )
+            && !render(inout code, in "const u8 = 2;".as_bytes(), in "END".as_bytes())
+            && !render(inout code, in "const u8 = 2".as_bytes(), in "State::Done()".as_bytes())
+            && !render(inout code, in "type = u64 {}".as_bytes(), in "Id".as_bytes())
+    }
+
+    fn test_fully_qualified_conformance_paths_stay_distinct() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        if !conformance_use(
+            inout code,
+            in "impl @demo/traits::right::Read[u64] for @demo/traits::left::Point {  }".as_bytes(),
+            in "Chosen".as_bytes(),
+        )
+            || !contains(in code.as_slice(), in "T: @demo/traits::right::Read[u64]")
+            || !contains(in code.as_slice(), in "in item: @demo/traits::left::Point")
+            || !contains(in code.as_slice(), in "use model Chosen;")
+        {
+            return false;
+        }
+        code.clear();
+        !conformance_use(
+            inout code,
+            in "impl @demo/traits::right::Read for @demo/traits::left::Point; fn extra() {  }"
+                .as_bytes(),
+            in "".as_bytes(),
+        )
+            && !conformance_use(
+                inout code,
+                in "impl @demo/traits::right::Read for @demo/traits::bad!::Point {  }".as_bytes(),
+                in "".as_bytes(),
+            )
+    }
+
+    fn test_conformances_and_capability_aliases_keep_only_source_names() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        if !render(
+            inout code,
+            in "impl[$0: linear] Ord for Pair[$0] {  }".as_bytes(),
+            in "Ord".as_bytes(),
+        )
+            || !contains(in code.as_slice(), in "in item: Pair[u64]")
+        {
+            return false;
+        }
+        code.clear();
+        render(inout code, in "type = capability$[os]".as_bytes(), in "Fs".as_bytes())
+            && code.as_slice().eq(in "pub capability SemverClient = Fs;".as_bytes())
+            && !render(inout code, in "type = capability$[os];".as_bytes(), in "Fs".as_bytes())
+            && !render(
+                inout code,
+                in "impl[$0: copy] Ord for Pair[$0]; fn injected() { }".as_bytes(),
+                in "Ord".as_bytes(),
+            )
+    }
+
+    fn test_projection_and_shape_tokens_are_checked() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        !render(
+            inout code,
+            in "fn(inout _.{in x, inout y()}: State) -> () eff []".as_bytes(),
+            in "apply".as_bytes(),
+        )
+            && !render(
+                inout code,
+                in "fn(in _: Tensor[F32, [][*[4, 1;]]]) -> () eff []".as_bytes(),
+                in "apply".as_bytes(),
+            )
+            && !render(
+                inout code,
+                in "trait[$0: row linear = eff [Log()]] { }".as_bytes(),
+                in "Source".as_bytes(),
+            )
+    }
+
+    fn test_effect_argument_in_callback() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        render(
+            inout code,
+            in "fn[$0: row linear](sink _: fn affine() -> i64 eff [ | $0]) -> i64 eff [ | $0]"
+                .as_bytes(),
+            in "apply".as_bytes(),
+        )
+            && code.as_slice()
+                .eq(
+                    in "fn semver_witness[r0: eff](sink x0: fn() -> i64 eff [r0]) -> i64 eff [r0] {\n    let observed = apply[eff [r0]](sink x0);\n    observed\n}"
+                        .as_bytes(),
+                )
+    }
+}

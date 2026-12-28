@@ -1,0 +1,549 @@
+// Vesper's native ABI uses eight-byte slots. Check every declaration,
+// including the short arms of an enum, before comparing either interface.
+// A nominal reference uses the declared size. A separate dependency check
+// rules out cycles consisting entirely of by-value references.
+use @vesper/codegen-export::iface::{RESULT_ARGS, VIEW_WORDS};
+use @vesper/codegen-export::text::WORD_BYTES;
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    Node,
+    OBJECT,
+    entries,
+    entry_key,
+    entry_value,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    same_string,
+    str_is,
+    string_span,
+    u64_value,
+};
+
+pub const TYPES: Str = "types";
+pub const FUNCTIONS: Str = "functions";
+pub const CONSTANTS: Str = "constants";
+pub const NAME: Str = "name";
+pub const SYMBOL: Str = "symbol";
+const KIND: Str = "kind";
+const WORDS: Str = "words";
+const VARIANTS: Str = "variants";
+const ENUM: Str = "enum";
+const FIELDS: Str = "fields";
+const OFFSET: Str = "offset";
+pub const PARAMS: Str = "params";
+const TY: Str = "ty";
+const RESULT: Str = "result";
+const RESULT_WORDS: Str = "result_words";
+const RESULT_POINTER: Str = "result_pointer";
+const ERRORS: Str = "errors";
+const FAIL_RECORD_WORDS: Str = "fail_record_words";
+const POINTER: Str = "pointer";
+const PASS: Str = "pass";
+const IN_MODE: Str = "in";
+const INOUT_MODE: Str = "inout";
+const SINK_MODE: Str = "sink";
+const IN_PLACE: Str = "in_place";
+const RESULT_IN_PLACE: Str = "result_in_place";
+const CALLING_CONVENTION: Str = "calling_convention";
+pub const RUNTIME: Str = "runtime";
+pub const DROP: Str = "drop_symbol";
+const FOREIGN: Str = "foreign";
+const HANDLER: Str = "handler";
+const SYMBOLS: Str = "symbols";
+const ALIGNMENT: Str = "alignment";
+const SIZE: Str = "size";
+const SCALAR: Str = "scalar";
+const TUPLE: Str = "tuple";
+const NAMED: Str = "named";
+const SEQ: Str = "seq";
+const SLICE: Str = "slice";
+const BOX: Str = "box";
+const STR_KIND: Str = "str";
+const OBJECT_KIND: Str = "object";
+const CALLBACK: Str = "callback";
+const EXTERNAL: Str = "extern";
+const ELEM: Str = "elem";
+const INNER: Str = "inner";
+const OWNED: Str = "owned";
+const ARGS: Str = "args";
+const ELEMENTS: Str = "items";
+const OPTION: Str = "Option";
+const RESULT_TYPE: Str = "Result";
+const ATOMIC: Str = "Atomic";
+const OVERFLOW: Str = "ArithOverflow";
+const RUNTIME_ERROR: Str = "RuntimeError";
+const MAX_WORDS: u64 = 18446744073709551615 / WORD_BYTES;
+const WIDE_WORDS: u64 = 2;
+const TAG_WORDS: u64 = 1;
+const FAIL_HEADER_WORDS: u64 = 1;
+
+pub fn nonempty(in d: Doc, id: Node) -> bool {
+    let (a, b) = string_span(in d, id);
+    a < b
+}
+
+pub fn lookup(in a: Doc, key: Node, in b: Doc, map: Node) -> Node {
+    for j in 0..entries(in b, map) {
+        if same_string(in a, key, in b, entry_key(in b, map, j)) {
+            return entry_value(in b, map, j);
+        }
+    }
+    Option::None
+}
+
+pub fn find(in a: Doc, key: Node, in b: Doc, list: Node, in label: Str) -> Node {
+    for j in 0..items(in b, list) {
+        let row = item(in b, list, j);
+        if same_string(in a, key, in b, field(in b, row, in label)) {
+            return row;
+        }
+    }
+    Option::None
+}
+
+fn named_rows(in d: Doc, list: Node, in label: Str) -> bool {
+    if kind(in d, list) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in d, list) {
+        let row = item(in d, list, i);
+        let key = field(in d, row, in label);
+        if !nonempty(in d, key) || find(in d, key, in d, list, in label) != row {
+            return false;
+        }
+    }
+    true
+}
+
+fn is(in d: Doc, id: Node, in spelling: Str) -> bool {
+    str_is(in d, id, in spelling.as_bytes())
+}
+
+fn scalar_width(in d: Doc, name: Node) -> u64 {
+    if is(in d, name, in "i128") || is(in d, name, in "u128") {
+        return WIDE_WORDS;
+    }
+    if is(in d, name, in "u8")
+        || is(in d, name, in "i8")
+        || is(in d, name, in "u16")
+        || is(in d, name, in "i16")
+        || is(in d, name, in "u32")
+        || is(in d, name, in "i32")
+        || is(in d, name, in "u64")
+        || is(in d, name, in "i64")
+        || is(in d, name, in "usize")
+        || is(in d, name, in "isize")
+        || is(in d, name, in "f32")
+        || is(in d, name, in "f64")
+        || is(in d, name, in "bool")
+        || is(in d, name, in "Unit")
+    {
+        return 1;
+    }
+    0
+}
+
+fn count(in d: Doc, row: Node) -> u64 {
+    u64_value(in d, field(in d, row, in WORDS)).unwrap_or(0)
+}
+
+copy struct Edge {
+    parent: Node,
+    child: Node,
+}
+
+// Zero denotes invalid evidence. Sums are checked in word units before
+// conversion to bytes. The JSON reader bounds structural recursion.
+fn width(in d: Doc, types: Node, node: Node, parent: Node, inout edges: ChunkSeq[Edge]) -> u64 {
+    let k = field(in d, node, in KIND);
+    let name = field(in d, node, in NAME);
+    if is(in d, k, in SCALAR) {
+        return scalar_width(in d, name);
+    }
+    if is(in d, k, in TUPLE) {
+        let children = field(in d, node, in ELEMENTS);
+        if kind(in d, children) != ARRAY {
+            return 0;
+        }
+        let mut total = 0u64;
+        for i in 0..items(in d, children) {
+            let child = width(in d, types, item(in d, children, i), parent, inout edges);
+            if child == 0 || child > MAX_WORDS -% total {
+                return 0;
+            }
+            total = total +% child;
+        }
+        return if total == 0 { 1 } else { total };
+    }
+    if is(in d, k, in STR_KIND) && kind(in d, field(in d, node, in OWNED)) == BOOL {
+        return VIEW_WORDS;
+    }
+    if is(in d, k, in SEQ) || is(in d, k, in SLICE) || is(in d, k, in BOX) {
+        let key = if is(in d, k, in BOX) { INNER } else { ELEM };
+        if width(in d, types, field(in d, node, in key), Option::None, inout edges) == 0 {
+            return 0;
+        }
+        return if is(in d, k, in SLICE) { VIEW_WORDS } else { 1 };
+    }
+    if !nonempty(in d, name) {
+        return 0;
+    }
+    if is(in d, k, in OBJECT_KIND) || is(in d, k, in CALLBACK) || is(in d, k, in EXTERNAL) {
+        return 1;
+    }
+    let args = field(in d, node, in ARGS);
+    if !is(in d, k, in NAMED) || kind(in d, args) != ARRAY {
+        return 0;
+    }
+    let n = items(in d, args);
+    if is(in d, name, in ATOMIC) && n == 1 {
+        let cell = item(in d, args, 0);
+        if is(in d, field(in d, cell, in KIND), in SCALAR)
+            && width(in d, types, cell, parent, inout edges) == 1
+        {
+            return 1;
+        }
+        return 0;
+    }
+    if (is(in d, name, in OPTION) && n == 1)
+        || (is(in d, name, in RESULT_TYPE) && n == RESULT_ARGS)
+    {
+        let mut largest = 0u64;
+        for i in 0..n {
+            let size = width(in d, types, item(in d, args, i), parent, inout edges);
+            if size == 0 || size > MAX_WORDS -% TAG_WORDS {
+                return 0;
+            }
+            if size > largest {
+                largest = size;
+            }
+        }
+        return TAG_WORDS +% largest;
+    }
+    if n != 0 {
+        return 0;
+    }
+    if is(in d, name, in OVERFLOW) || is(in d, name, in RUNTIME_ERROR) {
+        return 1;
+    }
+    let row = lookup(in d, name, in d, types);
+    if parent != Option::None {
+        edges.push(Edge { parent, child: row });
+    }
+    let size = count(in d, row);
+    if size > MAX_WORDS { 0 } else { size }
+}
+
+fn valid_type(in d: Doc, types: Node, index: u64, inout edges: ChunkSeq[Edge]) -> bool {
+    let name = entry_key(in d, types, index);
+    let row = entry_value(in d, types, index);
+    let variants = field(in d, row, in VARIANTS);
+    let tag = field(in d, row, in ENUM);
+    let size = count(in d, row);
+    if !nonempty(in d, name)
+        || !same_string(in d, name, in d, field(in d, row, in NAME))
+        || !named_rows(in d, variants, in NAME)
+        || items(in d, variants) == 0
+        || kind(in d, tag) != BOOL
+        || size == 0
+        || size > MAX_WORDS
+    {
+        return false;
+    }
+    let align = field(in d, row, in ALIGNMENT);
+    let bytes = field(in d, row, in SIZE);
+    if (align != Option::None && u64_value(in d, align) != Option::Some(WORD_BYTES))
+        || (bytes != Option::None && u64_value(in d, bytes) != Option::Some(size *% WORD_BYTES))
+    {
+        return false;
+    }
+    let mut largest = 1u64;
+    for v in 0..items(in d, variants) {
+        let variant = item(in d, variants, v);
+        if !is_true(in d, tag)
+            && (v != 0 || !same_string(in d, name, in d, field(in d, variant, in NAME)))
+        {
+            return false;
+        }
+        let fields = field(in d, variant, in FIELDS);
+        if !named_rows(in d, fields, in NAME) {
+            return false;
+        }
+        let mut cursor = if is_true(in d, tag) { TAG_WORDS } else { 0 };
+        for j in 0..items(in d, fields) {
+            let f = item(in d, fields, j);
+            let length = width(in d, types, field(in d, f, in TY), row, inout edges);
+            if length == 0
+                || length > size -% cursor
+                || u64_value(in d, field(in d, f, in OFFSET)) != Option::Some(cursor)
+            {
+                return false;
+            }
+            cursor = cursor +% length;
+        }
+        if cursor > largest {
+            largest = cursor;
+        }
+    }
+    largest == size
+}
+
+// Remove leaves until no by-value edge remains. A stuck graph contains
+// a cycle, even when the corresponding size equations have a solution.
+fn acyclic(inout edges: ChunkSeq[Edge]) -> bool {
+    while !edges.is_empty() {
+        let mut keep = 0u64;
+        for i in 0..edges.len() {
+            let Option::Some(edge) = edges.try_get(i) else {
+                return false;
+            };
+            for j in 0..edges.len() {
+                let Option::Some(next) = edges.try_get(j) else {
+                    return false;
+                };
+                if edge.child == next.parent {
+                    let _ = edges.try_set(keep, edge);
+                    keep = keep +% 1;
+                    break;
+                }
+            }
+        }
+        if keep == edges.len() {
+            return false;
+        }
+        edges.truncate(keep);
+    }
+    true
+}
+
+fn passing(
+    in d: Doc,
+    types: Node,
+    ty: Node,
+    pointer: Node,
+    mutable: bool,
+    inout edges: ChunkSeq[Edge],
+) -> u64 {
+    let words = width(in d, types, ty, Option::None, inout edges);
+    if words == 0 || kind(in d, pointer) != BOOL {
+        return 0;
+    }
+    let k = field(in d, ty, in KIND);
+    let aggregate = is(in d, k, in NAMED)
+        && lookup(in d, field(in d, ty, in NAME), in d, types) != Option::None;
+    let tuple = is(in d, k, in TUPLE);
+    let by_ref = mutable
+        || words > 1
+        || aggregate
+        || (tuple && items(in d, field(in d, ty, in ELEMENTS)) > 0);
+    if (by_ref || tuple || is(in d, k, in SCALAR) || is(in d, k, in BOX) || is(in d, k, in SEQ))
+        && by_ref != is_true(in d, pointer)
+    {
+        return 0;
+    }
+    words
+}
+
+fn valid_placement(in d: Doc, flag: Node, pointer: Node) -> bool {
+    flag == Option::None
+        || (kind(in d, flag) == BOOL && (!is_true(in d, flag) || is_true(in d, pointer)))
+}
+
+fn valid_convention(in d: Doc, row: Node) -> bool {
+    let name = field(in d, row, in CALLING_CONVENTION);
+    name == Option::None || nonempty(in d, name)
+}
+
+// A function names its foreign libraries by the name in the top-level table.
+fn valid_imports(in d: Doc, libraries: Node) -> bool {
+    if libraries == Option::None {
+        return true;
+    }
+    if !named_rows(in d, libraries, in NAME) {
+        return false;
+    }
+    for i in 0..items(in d, libraries) {
+        let lib = item(in d, libraries, i);
+        let names = field(in d, lib, in SYMBOLS);
+        if !nonempty(in d, field(in d, lib, in HANDLER)) || kind(in d, names) != ARRAY {
+            return false;
+        }
+        for j in 0..items(in d, names) {
+            if !nonempty(in d, item(in d, names, j)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn valid_function(
+    in d: Doc,
+    types: Node,
+    libraries: Node,
+    f: Node,
+    inout edges: ChunkSeq[Edge],
+) -> bool {
+    let params = field(in d, f, in PARAMS);
+    let errors = field(in d, f, in ERRORS);
+    let imports = field(in d, f, in FOREIGN);
+    if !nonempty(in d, field(in d, f, in NAME))
+        || !valid_convention(in d, f)
+        || !valid_placement(
+            in d,
+            field(in d, f, in RESULT_IN_PLACE),
+            field(in d, f, in RESULT_POINTER),
+        )
+        || kind(in d, params) != ARRAY
+        || kind(in d, errors) != ARRAY
+        || (imports != Option::None && kind(in d, imports) != ARRAY)
+    {
+        return false;
+    }
+    for i in 0..items(in d, imports) {
+        if find(in d, item(in d, imports, i), in d, libraries, in NAME) == Option::None {
+            return false;
+        }
+    }
+    for i in 0..items(in d, params) {
+        let p = item(in d, params, i);
+        // ABI 1 omits the default pass. Other spellings must be understood
+        // before deciding whether the argument needs a writable pointer.
+        let pass = field(in d, p, in PASS);
+        let mutable = is(in d, pass, in INOUT_MODE);
+        if !nonempty(in d, field(in d, p, in NAME))
+            || (pass != Option::None
+                && !mutable
+                && !is(in d, pass, in IN_MODE)
+                && !is(in d, pass, in SINK_MODE))
+            || !valid_placement(in d, field(in d, p, in IN_PLACE), field(in d, p, in POINTER))
+            || passing(
+                in d,
+                types,
+                field(in d, p, in TY),
+                field(in d, p, in POINTER),
+                mutable,
+                inout edges,
+            )
+                == 0
+        {
+            return false;
+        }
+    }
+    let result = passing(
+        in d,
+        types,
+        field(in d, f, in RESULT),
+        field(in d, f, in RESULT_POINTER),
+        false,
+        inout edges,
+    );
+    if result == 0 || u64_value(in d, field(in d, f, in RESULT_WORDS)) != Option::Some(result) {
+        return false;
+    }
+    let mut largest = 0u64;
+    for i in 0..items(in d, errors) {
+        let size = width(in d, types, item(in d, errors, i), Option::None, inout edges);
+        if size == 0 || size > MAX_WORDS -% FAIL_HEADER_WORDS {
+            return false;
+        }
+        if size > largest {
+            largest = size;
+        }
+    }
+    let failure = field(in d, f, in FAIL_RECORD_WORDS);
+    if largest == 0 {
+        return failure == Option::None;
+    }
+    u64_value(in d, failure) == Option::Some(FAIL_HEADER_WORDS +% largest)
+}
+
+// Getters, functions, runtime calls and destructors share one link namespace.
+fn unique_helper(in d: Doc, top: Node, name: Node) -> bool {
+    if !nonempty(in d, name)
+        || find(in d, name, in d, field(in d, top, in FUNCTIONS), in SYMBOL) != Option::None
+        || find(in d, name, in d, field(in d, top, in CONSTANTS), in SYMBOL) != Option::None
+    {
+        return false;
+    }
+    let runtime = field(in d, top, in RUNTIME);
+    let types = field(in d, top, in TYPES);
+    let mut count = 0u64;
+    for i in 0..entries(in d, runtime) {
+        if same_string(in d, name, in d, entry_value(in d, runtime, i)) {
+            count = count +% 1;
+        }
+    }
+    for i in 0..entries(in d, types) {
+        let drop = field(in d, entry_value(in d, types, i), in DROP);
+        if same_string(in d, name, in d, drop) {
+            count = count +% 1;
+        }
+    }
+    count == 1
+}
+
+pub fn valid_layouts(in d: Doc, top: Node) -> bool {
+    let types = field(in d, top, in TYPES);
+    let functions = field(in d, top, in FUNCTIONS);
+    let constants = field(in d, top, in CONSTANTS);
+    let runtime = field(in d, top, in RUNTIME);
+    let libraries = field(in d, top, in FOREIGN);
+    if kind(in d, types) != OBJECT
+        || !named_rows(in d, functions, in SYMBOL)
+        || (constants != Option::None && !named_rows(in d, constants, in SYMBOL))
+        || (runtime != Option::None && kind(in d, runtime) != OBJECT)
+        || !valid_convention(in d, top)
+        || !valid_imports(in d, libraries)
+    {
+        return false;
+    }
+    for i in 0..entries(in d, runtime) {
+        if !unique_helper(in d, top, entry_value(in d, runtime, i)) {
+            return false;
+        }
+    }
+    let mut edges = ChunkSeq::new[Edge]();
+    for i in 0..entries(in d, types) {
+        let drop = field(in d, entry_value(in d, types, i), in DROP);
+        if (drop != Option::None && !unique_helper(in d, top, drop))
+            || !valid_type(in d, types, i, inout edges)
+        {
+            return false;
+        }
+    }
+    if !acyclic(inout edges) {
+        return false;
+    }
+    for i in 0..items(in d, functions) {
+        let f = item(in d, functions, i);
+        if !valid_function(in d, types, libraries, f, inout edges) {
+            return false;
+        }
+    }
+    for i in 0..items(in d, constants) {
+        let c = item(in d, constants, i);
+        let words = passing(
+            in d,
+            types,
+            field(in d, c, in TY),
+            field(in d, c, in POINTER),
+            false,
+            inout edges,
+        );
+        if !nonempty(in d, field(in d, c, in NAME))
+            || words == 0
+            || count(in d, c) != words
+            || !valid_placement(in d, field(in d, c, in IN_PLACE), field(in d, c, in POINTER))
+            || find(in d, field(in d, c, in SYMBOL), in d, functions, in SYMBOL) != Option::None
+        {
+            return false;
+        }
+    }
+    true
+}

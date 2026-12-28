@@ -19,6 +19,7 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     GenericNode,
+    LIT_BOOL,
     LIT_INT,
     OUT_RECEIVER_MARKER,
     PARAM_INDEX_RANGE_NAME,
@@ -43,10 +44,12 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
+use @vesper/ast::try_option::child_exprs;
 use @vesper/check-collect::name_text;
 use @vesper/check-data::names::{OUTPUT_PROBE, OUT_INITIALIZE, OUT_STORAGE, PULSE_ARMS, PULSE_SCOPE};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
+use self::fission::FAIL_EFFECT;
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use self::projections::overlaps;
 
@@ -160,9 +163,13 @@ pub enum Destinations {
     OutShadow(u32, u32, u32),
     // Local storage whose type Rust's out-storage schema rejects (`storable`).
     OutUnstorable,
+    // A body reaches outside the interval its `in` or `inout` parameter selects.
+    OutSelector(u32),
     OutChecked(Ast),
 }
 
+const LOGICAL_AND: Str = "&&";
+const LOGICAL_OR: Str = "||";
 const TRY: u8 = 9;
 const ASSIGN: u8 = 12;
 const CLOSURE: u8 = 15;
@@ -368,6 +375,163 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
         picked.push(index);
     }
     true
+}
+
+// An integer literal's value, or `NO_EXTENT` for any other expression.
+fn literal_value(in a: Ast, id: u32) -> u64 {
+    let e = expr_at(in a, id);
+    if e.kind != EX_LITERAL {
+        return NO_EXTENT;
+    }
+    let lit = lit_at(in a, e.a);
+    if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+        return lit.bits;
+    }
+    NO_EXTENT
+}
+
+fn holds(in items: Slice[u64], item: u64) -> bool {
+    for held in items {
+        if held == item {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `e` is `name.len()` of the parameter `name`, whose receiver is then
+// written to `receiver`.
+fn length_read(in a: Ast, e: ExprNode, name: u32, inout receiver: u32) -> bool {
+    if e.kind != EX_CALL || list_len(in a, e.c) != 0 {
+        return false;
+    }
+    let method = expr_at(in a, e.a);
+    if method.kind != EX_FIELD || !named(in a, method.b, LENGTH) {
+        return false;
+    }
+    let base = expr_at(in a, method.a);
+    receiver = method.a;
+    base.kind == EX_NAME && base.a == name
+}
+
+// Whether every element the index `id` of the parameter `name` reaches is one
+// of `picked`: a literal, or an interval between literals, where an omitted end
+// is the parameter's whole length.
+fn index_selected(in a: Ast, id: u32, name: u32, len: u64, in picked: ChunkSeq[u64]) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_BINARY || !named(in a, e.a, HALF_OPEN) {
+        return holds(in picked.as_slice(), literal_value(in a, id));
+    }
+    let low = literal_value(in a, e.b);
+    let mut receiver: u32 = 0;
+    let high = if length_read(in a, expr_at(in a, e.c), name, inout receiver) {
+        len
+    } else {
+        literal_value(in a, e.c)
+    };
+    if low == NO_EXTENT || high == NO_EXTENT || low > high || high > len {
+        return false;
+    }
+    for k in low..high {
+        if !holds(in picked.as_slice(), k) {
+            return false;
+        }
+    }
+    true
+}
+
+// The first use of the parameter `name` in `body` that reaches outside
+// `picked`: anything but its length and an index or interval within them.
+fn use_outside(
+    in a: Ast,
+    body: ExprNode,
+    name: u32,
+    len: u64,
+    in picked: ChunkSeq[u64],
+) -> Option[u32] {
+    let mut approved = ChunkSeq::new[u64]();
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.start < body.start || e.end > body.end {
+            continue;
+        }
+        let mut receiver: u32 = 0;
+        if length_read(in a, e, name, inout receiver) {
+            approved.push(widen_u64(receiver));
+        } else if e.kind == INDEX {
+            let base = expr_at(in a, e.a);
+            if base.kind == EX_NAME
+                && base.a == name
+                && index_selected(in a, e.b, name, len, in picked)
+            {
+                approved.push(widen_u64(e.a));
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_NAME
+            && e.a == name
+            && e.start >= body.start
+            && e.end <= body.end
+            && !holds(in approved.as_slice(), i)
+        {
+            return Option::Some(n32(i));
+        }
+    }
+    Option::None
+}
+
+// The `in` and `inout` parameters with a selector, whose bodies stay within
+// it: they are listed in `narrowed`, to take their array's type.
+fn selected_parameters(in a: Ast, inout narrowed: ChunkSeq[u64]) -> Option[Destinations] {
+    for i in 0..a.fns.len() {
+        let Option::Some(f) = a.fns.at(i) else {
+            continue;
+        };
+        for k in 0..list_len(in a, f.params) {
+            let at = list_at(in a, f.params, k);
+            let Option::Some(p) = a.params.get(idx_from_raw[ParamNode](at)) else {
+                continue;
+            };
+            if p.pass == TyPass::Out || !selector_type(in a, p.ty) {
+                continue;
+            }
+            let mut picked = ChunkSeq::new[u64]();
+            if f.body == none()
+                || list_len(in a, p.projections) != 0
+                || !select_indices(in a, p.ty, inout picked)
+            {
+                return Option::Some(Destinations::OutUnsupported);
+            }
+            let array = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
+            let body = expr_at(in a, f.body);
+            if let Option::Some(site) = use_outside(
+                in a,
+                body,
+                p.name,
+                array_len(in a, array),
+                in picked,
+            ) {
+                return Option::Some(Destinations::OutSelector(site));
+            }
+            narrowed.push(widen_u64(at));
+        }
+    }
+    Option::None
+}
+
+// Gives each parameter in `narrowed` its array's type: the selector only
+// narrowed what the body may reach, which is checked.
+fn widen_selected(in a: Ast, inout lowered.{params}: Ast, in narrowed: Slice[u64]) {
+    for listed in narrowed {
+        let at = n32(listed);
+        if let Option::Some(p) = a.params.get(idx_from_raw[ParamNode](at)) {
+            let mut param = p;
+            param.ty = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
+            lowered.params.set(idx_from_raw[ParamNode](at), param);
+        }
+    }
 }
 
 // The indices an `out` argument of `callee` at `slot` initializes, when that
@@ -1241,7 +1405,7 @@ fn owns_linear(in tree: Layout, in writes: Writes) -> bool {
 
 // An effect row is abortable if any installed capability can discard
 // its continuation. An open row has no guarantee of linear resumption.
-fn abortable(in a: Ast, effects: u32) -> bool {
+fn abortable(in a: Ast, effects: u32, in handled: ChunkSeq[u32]) -> bool {
     if effects == none() {
         return false;
     }
@@ -1267,7 +1431,7 @@ fn abortable(in a: Ast, effects: u32) -> bool {
                 }
             }
         }
-        if !linear {
+        if !linear && !holds_name(in handled, e.name) {
             return true;
         }
     }
@@ -1279,17 +1443,28 @@ copy struct Exit {
     never: bool,
 }
 
-fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
+fn holds_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for known in names.as_slice() {
+        if known == name {
+            return true;
+        }
+    }
+    false
+}
+
+// How a call of `callee` can leave the expression around it, whose own handlers
+// handle the effects `handled`.
+fn call_exit(in a: Ast, callee: ExprNode, in handled: ChunkSeq[u32]) -> Exit {
     if callee.kind == EX_NAME {
         if named(in a, callee.a, RAISE) {
-            return Exit { abortable: true, never: true };
+            return Exit { abortable: !holds_fail(in a, in handled), never: true };
         }
         for k in 0..a.fns.len() {
             if let Option::Some(f) = a.fns.at(k) {
                 if f.name == callee.a && f.body != none() {
                     let ret = type_name(in a, f.result);
                     return Exit {
-                        abortable: abortable(in a, f.effects),
+                        abortable: abortable(in a, f.effects, in handled),
                         never: ret != none() && named(in a, ret, NEVER_TYPE),
                     };
                 }
@@ -1306,7 +1481,7 @@ fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
                         if named(in a, callee.a, path.as_str()) {
                             let ret = type_name(in a, op.result);
                             return Exit {
-                                abortable: !decl.linear,
+                                abortable: !decl.linear && !holds_name(in handled, decl.name),
                                 never: ret != none() && named(in a, ret, NEVER_TYPE),
                             };
                         }
@@ -1323,7 +1498,7 @@ fn raises_fail(in a: Ast, e: ExprNode) -> bool {
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if f.body != none() && f.start <= e.start && e.end <= f.end {
-                return abortable(in a, f.effects);
+                return abortable(in a, f.effects, in ChunkSeq::new[u32]());
             }
         }
     }
@@ -1350,15 +1525,16 @@ fn mentions(in a: Ast, id: u32, root: u32) -> bool {
 fn walk_loop(
     in a: Ast,
     in tree: Layout,
-    e: ExprNode,
+    id: u32,
     state: Flow,
     inout writes: Writes,
     depth: u64,
 ) -> Option[Flow] {
+    let e = expr_at(in a, id);
     let body = if e.kind == LOOP { e.a } else { e.c };
     let root = tree.names.try_get(0).unwrap_or(none());
     if !mentions(in a, body, root) && (e.kind == LOOP || !mentions(in a, e.b, root)) {
-        return Option::Some(state);
+        return walk_unwritten(in a, in tree, id, state, inout writes);
     }
     let width = writes.initialized.len();
     let mark = writes.breaks.len();
@@ -1452,6 +1628,196 @@ fn walk_loop(
     Option::Some(result)
 }
 
+// Records the state at the `break` `e` as a candidate state after its loop.
+fn record_break(
+    e: ExprNode,
+    state: Flow,
+    inout writes.{break_bits, breaks}: Writes,
+    in initialized: ChunkSeq[u8],
+) -> Option[u32] {
+    if e.a != none() {
+        return Option::None;
+    }
+    writes.breaks.push(state);
+    writes.break_bits.extend(in initialized.as_slice());
+    Option::Some(e.start)
+}
+
+// Whether the failing path of the `?` `id` leaves the function with nothing to
+// report about the destination.
+fn try_leaves_whole(
+    in a: Ast,
+    in tree: Layout,
+    id: u32,
+    state: Flow,
+    inout writes: Writes,
+) -> bool {
+    if raises_fail(in a, expr_at(in a, id)) {
+        // `?` may unwind past the destination: a linear part already
+        // written would be abandoned. Other parts are dropped with the
+        // frame.
+        if owns_linear(in tree, in writes) {
+            writes.unwind = id;
+            return false;
+        }
+    } else if state.written != tree.leaves {
+        // Without a `Fail` row the failing path is an ordinary return.
+        writes.incomplete = id;
+        return false;
+    }
+    true
+}
+
+// An expression that `walk_unwritten` has yet to look at: whether a loop of its
+// own takes a `break` in it, and the innermost of its own handlers around it: one
+// more than its place in the walk's list, or 0.
+copy struct Unwritten {
+    id: u32,
+    looped: bool,
+    handler: u64,
+}
+
+// An effect that a handler in the expression handles, and the next handler around
+// that one, as in `Unwritten`.
+copy struct Handled {
+    effect: u32,
+    around: u64,
+}
+
+// The exits in expression `id`, which writes no part of the destination: a write
+// in it is one that `unexpected` finds. Every way out of it leaves the
+// destination as `state` has it. A closure's exits are its own.
+fn walk_unwritten(
+    in a: Ast,
+    in tree: Layout,
+    id: u32,
+    state: Flow,
+    inout writes: Writes,
+) -> Option[Flow] {
+    let mut pending = ChunkSeq::new[Unwritten]();
+    pending.push(Unwritten { id, looped: false, handler: 0 });
+    let mut handlers = ChunkSeq::new[Handled]();
+    let mut handled = ChunkSeq::new[u32]();
+    let mut kids = ChunkSeq::new[u32]();
+    while let Option::Some(at) = pending.pop() {
+        if at.id == none() {
+            continue;
+        }
+        writes.steps = writes.steps +% 1;
+        if writes.steps > STEP_LIMIT {
+            return Option::None;
+        }
+        let e = expr_at(in a, at.id);
+        let mut inner = at;
+        if e.kind == CLOSURE {
+            continue;
+        } else if e.kind == LOOP || e.kind == FOR_LOOP {
+            inner.looped = true;
+        } else if e.kind == BREAK {
+            if !at.looped {
+                record_break(e, state, inout writes, in writes.initialized)?;
+            }
+        } else if e.kind == CONTINUE {
+            if !at.looped {
+                return Option::None;
+            }
+        } else if e.kind == TRY {
+            handled_effects(in handlers.as_slice(), at.handler, inout handled);
+            if !holds_fail(in a, in handled)
+                && !try_leaves_whole(in a, in tree, at.id, state, inout writes)
+            {
+                return Option::None;
+            }
+        } else if e.kind == RETURN {
+            if state.written != tree.leaves {
+                writes.incomplete = at.id;
+                return Option::None;
+            }
+            writes.approved.push(at.id);
+        } else if e.kind == EX_CALL {
+            handled_effects(in handlers.as_slice(), at.handler, inout handled);
+            let exit = call_exit(in a, expr_at(in a, e.a), in handled);
+            if exit.abortable && owns_linear(in tree, in writes) {
+                writes.unwind = at.id;
+                return Option::None;
+            }
+        }
+        kids.clear();
+        child_exprs(in a, e, inout kids);
+        let dead = dead_operand(in a, e);
+        for i in 0..kids.len() {
+            let child = kids.try_get(i).unwrap_or(none());
+            if child == dead {
+                continue;
+            }
+            let mut next = inner;
+            next.id = child;
+            if e.kind == HANDLE && child == e.d {
+                let effect = handled_effect(in a, e);
+                if effect != none() {
+                    handlers.push(Handled { effect, around: at.handler });
+                    next.handler = handlers.len();
+                }
+            }
+            pending.push(next);
+        }
+    }
+    Option::Some(state)
+}
+
+// The effects that the handlers from `innermost` outwards handle.
+fn handled_effects(in handlers: Slice[Handled], innermost: u64, inout handled: ChunkSeq[u32]) {
+    handled.clear();
+    let mut at = innermost;
+    while at != 0 {
+        let Option::Some(one) = handlers.try_get(at -% 1) else {
+            return;
+        };
+        handled.push(one.effect);
+        at = one.around;
+    }
+}
+
+// The right operand of `e` that never runs, for `false && b` and `true || b`, or
+// none.
+fn dead_operand(in a: Ast, e: ExprNode) -> u32 {
+    if e.kind != EX_BINARY {
+        return none();
+    }
+    let left = expr_at(in a, e.b);
+    if left.kind != EX_LITERAL {
+        return none();
+    }
+    let literal = lit_at(in a, left.a);
+    if literal.kind == LIT_BOOL
+        && ((literal.bits == 0 && named(in a, e.a, LOGICAL_AND))
+            || (literal.bits != 0 && named(in a, e.a, LOGICAL_OR)))
+    {
+        e.c
+    } else {
+        none()
+    }
+}
+
+// The effect that the `handle` `e` handles whole, or none. Another instance of an
+// effect with arguments may run past the handler, except of `Fail`.
+fn handled_effect(in a: Ast, e: ExprNode) -> u32 {
+    match a.effect_nodes.get(idx_from_raw[EffectNode](e.a)) {
+        Option::Some(effect) if list_len(in a, effect.args) == 0
+            || named(in a, effect.name, FAIL_EFFECT) => effect.name,
+        _ => none(),
+    }
+}
+
+fn holds_fail(in a: Ast, in effects: ChunkSeq[u32]) -> bool {
+    for name in effects.as_slice() {
+        if named(in a, name, FAIL_EFFECT) {
+            return true;
+        }
+    }
+    false
+}
+
 fn walk(
     in a: Ast,
     in tree: Layout,
@@ -1471,17 +1837,10 @@ fn walk(
     let next = depth +% 1;
     let mut result = state;
     if e.kind == LOOP || e.kind == FOR_LOOP {
-        return walk_loop(in a, in tree, e, state, inout writes, next);
+        return walk_loop(in a, in tree, id, state, inout writes, next);
     }
     if e.kind == BREAK {
-        // The state at a `break` is a candidate state after its loop.
-        if e.a != none() {
-            return Option::None;
-        }
-        let mut snapshot = ChunkSeq::new[u8]();
-        snapshot.extend(in writes.initialized.as_slice());
-        writes.breaks.push(state);
-        writes.break_bits.extend(in snapshot.as_slice());
+        record_break(e, state, inout writes, in writes.initialized)?;
         result.live = false;
         return Option::Some(result);
     }
@@ -1557,20 +1916,7 @@ fn walk(
     }
     if e.kind == TRY {
         result = walk(in a, in tree, e.a, result, inout writes, next)?;
-        if !result.live {
-            return Option::Some(result);
-        }
-        if raises_fail(in a, e) {
-            // `?` may unwind past the destination: a linear part already
-            // written would be abandoned. Other parts are dropped with the
-            // frame.
-            if owns_linear(in tree, in writes) {
-                writes.unwind = id;
-                return Option::None;
-            }
-        } else if result.written != tree.leaves {
-            // Without a `Fail` row the failing path is an ordinary return.
-            writes.incomplete = id;
+        if result.live && !try_leaves_whole(in a, in tree, id, result, inout writes) {
             return Option::None;
         }
         return Option::Some(result);
@@ -1588,6 +1934,7 @@ fn walk(
         if !result.live {
             return Option::Some(result);
         }
+        result = walk_unwritten(in a, in tree, e.b, result, inout writes)?;
         let op = name_text(in a, e.a);
         let bytes = op.as_bytes();
         if !bytes.eq(in "=".as_bytes()) {
@@ -1598,8 +1945,11 @@ fn walk(
             return Option::None;
         }
         result.written = result.written +% n;
-    } else if e.kind == EX_CALL {
+    } else if e.kind != EX_CALL {
+        return walk_unwritten(in a, in tree, id, state, inout writes);
+    } else {
         let callee = expr_at(in a, e.a);
+        result = walk_unwritten(in a, in tree, e.a, result, inout writes)?;
         // Check ordinary arguments before recording any write by the
         // callee. A return or an abort can bypass that write entirely.
         for i in 0..list_len(in a, e.c) {
@@ -1617,7 +1967,7 @@ fn walk(
                 }
             }
         }
-        let exit = call_exit(in a, callee);
+        let exit = call_exit(in a, callee, in ChunkSeq::new[u32]());
         if exit.abortable && owns_linear(in tree, in writes) {
             writes.unwind = id;
             return Option::None;
@@ -2365,6 +2715,10 @@ pub fn destinations(in a: Ast) -> Destinations {
 }
 
 pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> Destinations {
+    let mut narrowed = ChunkSeq::new[u64]();
+    if let Option::Some(problem) = selected_parameters(in a, inout narrowed) {
+        return problem;
+    }
     let mut count: u64 = 0;
     for i in 0..a.params.len() {
         if let Option::Some(p) = a.params.at(i) {
@@ -2413,7 +2767,12 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
         if !calls_match(in a, in formals, actuals, in proven, inout occupied) {
             return Destinations::OutUnsupported;
         }
-        return Destinations::OutAbsent;
+        if narrowed.is_empty() {
+            return Destinations::OutAbsent;
+        }
+        let mut widened = ast_clone_in_heap(in a);
+        widen_selected(in a, inout widened, in narrowed.as_slice());
+        return Destinations::OutChecked(widened);
     }
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
@@ -2539,6 +2898,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             }
         }
     }
+    widen_selected(in a, inout lowered, in narrowed.as_slice());
     storage.clear();
     lowered.list_spare = storage;
     Destinations::OutChecked(lowered)

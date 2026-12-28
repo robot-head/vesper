@@ -4,6 +4,7 @@ use @vesper/prism-response-wire::{
     NO_CONTENT,
     RESET_CONTENT,
     UPGRADE_REQUIRED,
+    assemble_chunked_head,
     assemble_fixed,
     carries_length,
     final_status,
@@ -37,17 +38,17 @@ pub copy struct ResponseLimits {
 pub copy enum ResponseContext {
     Ordinary,
     Head,
-    Connect,
+    ConnectMethod,
 }
 
 pub copy enum ConnectionPolicy {
     KeepAlive,
-    Close,
+    CloseAfter,
 }
 
 pub copy enum ResponseError {
     UnsupportedStatus,
-    UnsupportedConnect,
+    UnsupportedConnectResponse,
     ResponseUpgrade,
     ResponseTransferCoding,
     ReservedHeader,
@@ -183,7 +184,7 @@ pub fn response_plan_new(
     let head = match context {
         ResponseContext::Ordinary => false,
         ResponseContext::Head => true,
-        ResponseContext::Connect => Fail::raise(ResponseError::UnsupportedConnect),
+        ResponseContext::ConnectMethod => Fail::raise(ResponseError::UnsupportedConnectResponse),
     };
     if body_forbidden(status) && representation_length != 0 {
         Fail::raise(ResponseError::BodyForbidden);
@@ -193,7 +194,7 @@ pub fn response_plan_new(
     }
     let close = match connection {
         ConnectionPolicy::KeepAlive => false,
-        ConnectionPolicy::Close => true,
+        ConnectionPolicy::CloseAfter => true,
     };
     let head_length = plan_head_length(status, close, representation_length);
     let header_count: u64 = if carries_length(status) { 2 } else { 1 };
@@ -301,6 +302,23 @@ pub fn response_plan_finish(in p: ResponsePlan, in body: Slice[u8]) -> ChunkSeq[
     assemble_fixed(p.status, p.head, p.close, in p.fields.as_slice(), in body, capacity)
 }
 
+// The head of a response whose body follows in chunks. The plan was made for
+// an empty body, and its status has to be one that carries a body.
+pub fn response_plan_finish_chunked(in p: ResponsePlan) -> ChunkSeq[u8] eff [Fail[ResponseError]] {
+    if body_forbidden(p.status) {
+        Fail::raise(ResponseError::BodyForbidden);
+    }
+    let head = assemble_chunked_head(p.status, p.close, in p.fields.as_slice());
+    if head.len() > p.limits.max_head_bytes {
+        Fail::raise(ResponseError::ResponseHeadLimit);
+    }
+    // The chunks that follow are not counted: their length is not known.
+    if head.len() > p.limits.max_total_bytes {
+        Fail::raise(ResponseError::TotalLimit);
+    }
+    head
+}
+
 test {
     use @vesper/prism-response-wire::{FixedReplyLimits, FixedReplyMedia, encode_fixed_reply};
 
@@ -328,7 +346,7 @@ test {
         let wire = match encode_fixed_reply(
             status,
             context == ResponseContext::Head,
-            connection == ConnectionPolicy::Close,
+            connection == ConnectionPolicy::CloseAfter,
             media,
             in body.as_bytes(),
             wire_limits,
@@ -368,7 +386,7 @@ test {
             && matches_wire(
                 409,
                 ResponseContext::Head,
-                ConnectionPolicy::Close,
+                ConnectionPolicy::CloseAfter,
                 FixedReplyMedia::FixedReplyProblemJson,
                 "application/problem+json",
                 "{}", // json-literal-allow: exact HEAD representation length fixture
@@ -386,7 +404,7 @@ test {
             && matches_wire(
                 205,
                 ResponseContext::Ordinary,
-                ConnectionPolicy::Close,
+                ConnectionPolicy::CloseAfter,
                 FixedReplyMedia::FixedReplyNoMedia,
                 "",
                 "",
@@ -395,7 +413,7 @@ test {
             && matches_wire(
                 304,
                 ResponseContext::Ordinary,
-                ConnectionPolicy::Close,
+                ConnectionPolicy::CloseAfter,
                 FixedReplyMedia::FixedReplyNoMedia,
                 "",
                 "",
