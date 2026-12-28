@@ -64,7 +64,11 @@ use @vesper/lint-engine::preflight::{preflight_verdict, standalone_graph_budget}
 use @vesper/lint-engine::sources::lint_path;
 use @vesper/lsp-session::{
     Answer,
+    PROJECT_FOUND,
+    PROJECT_NEEDS,
+    Project,
     checked_package_params,
+    definition_site,
     joined_uri,
     manifest_dependency_path,
     manifest_sys_path,
@@ -72,6 +76,13 @@ use @vesper/lsp-session::{
     package_action_request,
     package_notification,
     parent_uri_len,
+    project_add,
+    project_definition,
+    project_missing,
+    project_need_dependency,
+    project_need_directory,
+    project_need_module,
+    project_new,
     publish_diagnostics,
     publish_sys_module,
     publish_unanalyzed,
@@ -2415,6 +2426,124 @@ fn sys_import_definition(
     )
 }
 
+// The most modules one definition request loads.
+const MAX_PROJECT_MODULES: u64 = 64;
+// Where a package keeps its modules, and the files of its root module.
+const MODULE_PREFIX: Str = "src/";
+const MODULE_SUFFIX: Str = ".ves";
+const LIBRARY_ROOT: Str = "src/lib.ves";
+const PROGRAM_ROOT: Str = "src/main.ves";
+
+// A module read for a definition request.
+struct ProjectModule {
+    uri: ChunkSeq[u8],
+    directory: ChunkSeq[u8],
+    text: ChunkSeq[u8],
+}
+
+// The module in `file`, relative to the package in `directory`, as the editor
+// holds it or else as the file is.
+fn project_file(
+    in directory: Slice[u8],
+    in file: Slice[u8],
+    in docs: Slice[u8],
+) -> Option[ProjectModule] eff [Ffi[StdFs]] {
+    let uri = joined_uri(in directory, in file)?;
+    let text = match open_text(in docs, in uri.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => {
+            let path = local_uri_path(in uri.as_slice())?;
+            let Result::Ok(opened) = read_lint_file(in path.as_slice(), false) else {
+                return Option::None;
+            };
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in opened.bytes.as_slice());
+            text
+        },
+    };
+    let mut held = ChunkSeq::new[u8]();
+    held.extend(in directory);
+    Option::Some(ProjectModule { uri, directory: held, text })
+}
+
+// The module `project` stopped at: of the asking module's package, or of one
+// of its path dependencies.
+fn needed_module(in project: Project, in docs: Slice[u8]) -> Option[ProjectModule]
+    eff [Ffi[StdFs]] {
+    let mut directory = project_need_directory(in project);
+    let dependency = project_need_dependency(in project);
+    if !dependency.is_empty() {
+        let package = editor_package(in directory.as_slice())?;
+        let path = manifest_dependency_path(
+            in package.manifest.as_slice(),
+            in dependency.as_slice(),
+        )?;
+        directory = joined_uri(in directory.as_slice(), in path.as_slice())?;
+    }
+    let module = project_need_module(in project);
+    if module.is_empty() {
+        let library = project_file(in directory.as_slice(), in LIBRARY_ROOT.as_bytes(), in docs);
+        if let Option::Some(found) = library {
+            return Option::Some(found);
+        }
+        return project_file(in directory.as_slice(), in PROGRAM_ROOT.as_bytes(), in docs);
+    }
+    // `a::b` is `src/a/b.ves`.
+    let mut file = ChunkSeq::new[u8]();
+    file.extend(in MODULE_PREFIX.as_bytes());
+    for i in 0..module.len() {
+        let byte = module.try_get(i).unwrap_or(0);
+        if byte != COLON {
+            file.push(byte);
+        } else if module.try_get(i +% 1) == Option::Some(COLON) {
+            file.push(SLASH);
+        }
+    }
+    file.extend(in MODULE_SUFFIX.as_bytes());
+    project_file(in directory.as_slice(), in file.as_slice(), in docs)
+}
+
+// `textDocument/definition` in a document of a package, of a name the sources
+// of the package and of its path dependencies declare: an imported name,
+// `Type::member`, a field or a method. False leaves the request to the session,
+// as every document outside a package is.
+fn sys_project_definition(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(site) = definition_site(in body, in docs) else {
+        return false;
+    };
+    let Option::Some(package) = package_holding(in site.uri.as_slice()) else {
+        return false;
+    };
+    let mut project = project_new(
+        in site.uri.as_slice(),
+        in package.directory.as_slice(),
+        in site.text.as_slice(),
+    );
+    for _ in 0..MAX_PROJECT_MODULES {
+        let outcome = project_definition(inout project, site.position, inout result);
+        if outcome == PROJECT_FOUND {
+            return true;
+        }
+        if outcome != PROJECT_NEEDS {
+            return false;
+        }
+        match needed_module(in project, in docs) {
+            Option::Some(module) => project_add(
+                inout project,
+                in module.uri.as_slice(),
+                in module.directory.as_slice(),
+                in module.text.as_slice(),
+            ),
+            Option::None => project_missing(inout project),
+        }
+    }
+    false
+}
+
 pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (u64, ChunkSeq[u8])
     eff [Ffi[StdFs]] {
     let mut result = ChunkSeq::new[u8]();
@@ -2481,6 +2610,9 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
     let sys = sys_module_request(in body, in docs, flags, in triple, inout result);
     if sys != Answer::AnsDeclined {
         return (sys, result);
+    }
+    if sys_project_definition(in body, in docs, inout result) {
+        return (Answer::AnsResult, result);
     }
     let mut record = ChunkSeq::new[u8]();
     let answer = session_request(

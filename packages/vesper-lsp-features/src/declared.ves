@@ -1,10 +1,9 @@
-// The declaration that a name in a document refers to, past what the lexical
-// index resolves. The syntax alone tells a binding or item at its own
-// declaration, a type, a variant of `Enum::Variant`, and a field of a struct
-// literal or pattern (`declared_at`). The field or method of `value.name`
-// takes the receiver's type, from the checker's facts (`member_declaration`).
+// The declaration that a name in a document refers to, where the syntax alone
+// tells: a binding or item at its own declaration, a type, a variant of
+// `Enum::Variant`, and a field of a struct literal or pattern. Which field or
+// method `value.name` refers to takes the receiver's type, which
+// `receiver_type` reads from the checker's facts.
 use @vesper/front::kinds::{
-    k_arrow,
     k_colon,
     k_colon_colon,
     k_comma,
@@ -21,23 +20,11 @@ use @vesper/front::kinds::{
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
 use self::hover::{Facts, binding_at, binding_type, recorded_type, type_name};
-use self::nav::{
-    Ix,
-    KIND_ENUM,
-    KIND_FUNCTION,
-    KIND_INTERFACE,
-    KIND_STRUCT,
-    node_target,
-    u32_at,
-    u8_at,
-    w,
-};
+use self::nav::{Ix, KIND_ENUM, KIND_INTERFACE, KIND_STRUCT, node_target, u32_at, u8_at, w};
 
 const NONE: u64 = 18446744073709551615;
 // An expression the checker gave no type.
 const NO_TYPE: u32 = 4294967295;
-// The most `.` steps followed to find a receiver's type.
-const MAX_CHAIN: u64 = 16;
 
 // The significant tokens of the document.
 struct Words {
@@ -181,6 +168,74 @@ fn brace_around(in words: Words, at: u64) -> u64 {
     NONE
 }
 
+// The token that holds the byte `at`, or NONE.
+fn token_at(in words: Words, at: u64) -> u64 {
+    for k in 0..words.kinds.len() {
+        if start_at(in words, k) <= at && at < end_at(in words, k) {
+            return k;
+        }
+    }
+    NONE
+}
+
+// The token of the name at the byte `at` when it follows a `.`, as a field or
+// method does, or NONE.
+fn member_token(in words: Words, at: u64) -> u64 {
+    let i = token_at(in words, at);
+    if i == NONE
+        || i < 2
+        || !name_kind(kind_at(in words, i))
+        || kind_at(in words, i -% 1) != k_dot()
+    {
+        NONE
+    } else {
+        i
+    }
+}
+
+// Whether the name at the byte `at` follows a `.`.
+pub fn member_cursor(in index: Ix, at: u64) -> bool {
+    let words = words(in index.src.as_bytes());
+    member_token(in words, at) != NONE
+}
+
+// The name of the type the checker gave the receiver of `value.name` at the
+// byte `at`, appended to `r#out`: false when it recorded no nominal type.
+pub fn receiver_type(in index: Ix, in facts: Facts, at: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    let words = words(in index.src.as_bytes());
+    let i = member_token(in words, at);
+    if i == NONE {
+        return false;
+    }
+    // The longest expression that ends where the receiver does.
+    let end = end_at(in words, i -% 2);
+    let mut start = NONE;
+    let mut node = NONE;
+    for n in 0..index.node_start.len() {
+        if w(u32_at(in index.node_end, n)) == end && w(u32_at(in index.node_start, n)) < start {
+            node = n;
+            start = w(u32_at(in index.node_start, n));
+        }
+    }
+    if node == NONE {
+        return false;
+    }
+    let mut ty = recorded_type(in facts, start, end);
+    if ty == NO_TYPE {
+        // A name used only as a field's receiver has its binding's type.
+        let target = u32_at(in index.node_target_start, node);
+        let bound = if target == 0 {
+            0
+        } else {
+            binding_at(in index, w(target -% 1))
+        };
+        if bound != 0 {
+            ty = binding_type(in index, in facts, bound -% 1);
+        }
+    }
+    ty != NO_TYPE && type_name(in facts, ty, inout r#out)
+}
+
 // The declaration that the name at the byte `at` refers to, as its span
 // `start << 32 | end` plus 1, or 0 when the syntax does not tell.
 pub fn declared_at(in index: Ix, at: u64) -> u64 {
@@ -242,372 +297,6 @@ pub fn declared_at(in index: Ix, at: u64) -> u64 {
         return 0;
     }
     spanned(w(u32_at(in index.decl_sel_start, found)), w(u32_at(in index.decl_sel_end, found)))
-}
-
-fn spelled(in text: Slice[u8], in words: Words, i: u64, in word: Str) -> bool {
-    let start = start_at(in words, i);
-    let end = end_at(in words, i);
-    start < end && end <= text.len() && text[start..end].eq(in word.as_bytes())
-}
-
-// The token that holds the byte `at`, or NONE.
-fn token_at(in words: Words, at: u64) -> u64 {
-    for k in 0..words.kinds.len() {
-        if start_at(in words, k) <= at && at < end_at(in words, k) {
-            return k;
-        }
-    }
-    NONE
-}
-
-fn opens(kind: u8) -> bool {
-    kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket()
-}
-
-fn closes(kind: u8) -> bool {
-    kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket()
-}
-
-// The token that closes the brace, bracket or parenthesis at `open`, or NONE.
-fn closing(in words: Words, open: u64) -> u64 {
-    let mut depth: u64 = 0;
-    for i in open..words.kinds.len() {
-        let kind = kind_at(in words, i);
-        if opens(kind) {
-            depth = depth +% 1;
-        } else if closes(kind) {
-            depth = depth -% 1;
-            if depth == 0 {
-                return i;
-            }
-        }
-    }
-    NONE
-}
-
-// The `(` that the `)` at `close` closes, or NONE.
-fn opening(in words: Words, close: u64) -> u64 {
-    let mut depth: u64 = 0;
-    let mut i = close +% 1;
-    while i > 0 {
-        i = i -% 1;
-        let kind = kind_at(in words, i);
-        if closes(kind) {
-            depth = depth +% 1;
-        } else if opens(kind) {
-            depth = depth -% 1;
-            if depth == 0 {
-                return i;
-            }
-        }
-    }
-    NONE
-}
-
-// The struct or enum declaration named `name`, as its index, or NONE.
-fn type_declared(in index: Ix, in text: Slice[u8], in name: Slice[u8]) -> u64 {
-    for d in 0..index.decl_sel_start.len() {
-        let kind = u8_at(in index.decl_kind, d);
-        let start = w(u32_at(in index.decl_sel_start, d));
-        let end = w(u32_at(in index.decl_sel_end, d));
-        if (kind == KIND_STRUCT || kind == KIND_ENUM)
-            && start < end
-            && end <= text.len()
-            && text[start..end].eq(in name)
-        {
-            return d;
-        }
-    }
-    NONE
-}
-
-// The struct or enum that the checker's type `ty` names, or NONE.
-fn owner_of_type(in index: Ix, in facts: Facts, in text: Slice[u8], ty: u32) -> u64 {
-    let mut name = ChunkSeq::new[u8]();
-    if ty == NO_TYPE || !type_name(in facts, ty, inout name) {
-        return NONE;
-    }
-    type_declared(in index, in text, in name.as_slice())
-}
-
-// The struct or enum that the type written at the token `at` names, or NONE.
-fn owner_written(in index: Ix, in text: Slice[u8], in words: Words, at: u64) -> u64 {
-    let start = start_at(in words, at);
-    let end = end_at(in words, at);
-    if kind_at(in words, at) != k_upper() || start >= end || end > text.len() {
-        return NONE;
-    }
-    type_declared(in index, in text, in text[start..end])
-}
-
-// The `{` of the first `impl` block at or after the token `from`, or NONE. The
-// token that names the block's type is written to `target`.
-fn impl_block(in text: Slice[u8], in words: Words, from: u64, inout target: u64) -> u64 {
-    for i in from..words.kinds.len() {
-        if !spelled(in text, in words, i, in "impl") {
-            continue;
-        }
-        let mut at = i +% 1;
-        if kind_at(in words, at) == k_l_bracket() {
-            let close = closing(in words, at);
-            if close == NONE {
-                return NONE;
-            }
-            at = close +% 1;
-        }
-        target = at;
-        while at < words.kinds.len() && kind_at(in words, at) != k_l_brace() {
-            // `impl Interface for Type`.
-            if spelled(in text, in words, at, in "for") {
-                target = at +% 1;
-            }
-            at = at +% 1;
-        }
-        return if at < words.kinds.len() { at } else { NONE };
-    }
-    NONE
-}
-
-// The struct or enum of the `impl` block around the token `at`, or NONE.
-fn owner_around(in index: Ix, in text: Slice[u8], in words: Words, at: u64) -> u64 {
-    let mut from: u64 = 0;
-    loop {
-        let mut target: u64 = 0;
-        let open = impl_block(in text, in words, from, inout target);
-        if open == NONE || open > at {
-            return NONE;
-        }
-        let close = closing(in words, open);
-        if close == NONE {
-            return NONE;
-        }
-        if at < close {
-            return owner_written(in index, in text, in words, target);
-        }
-        from = close +% 1;
-    }
-}
-
-// The method spelled by the token `i` in an `impl` block of the declaration
-// `d`, or 0.
-fn method(in index: Ix, in text: Slice[u8], in words: Words, i: u64, d: u64) -> u64 {
-    let mut from: u64 = 0;
-    loop {
-        let mut target: u64 = 0;
-        let open = impl_block(in text, in words, from, inout target);
-        if open == NONE {
-            return 0;
-        }
-        let close = closing(in words, open);
-        if close == NONE {
-            return 0;
-        }
-        from = close +% 1;
-        if owner_written(in index, in text, in words, target) != d {
-            continue;
-        }
-        for at in (open +% 1)..close {
-            if spelled(in text, in words, at, in "fn")
-                && same(
-                    in text,
-                    start_at(in words, i),
-                    end_at(in words, i),
-                    start_at(in words, at +% 1),
-                    end_at(in words, at +% 1),
-                )
-            {
-                return spanned(start_at(in words, at +% 1), end_at(in words, at +% 1));
-            }
-        }
-    }
-}
-
-// The token that declares the member answered as `found`, or NONE.
-fn declaring_token(in words: Words, found: u64) -> u64 {
-    if found == 0 {
-        return NONE;
-    }
-    token_at(in words, wrapping_shr_u64(found -% 1, 32))
-}
-
-// The struct or enum that a variant pattern gives the binding at the token
-// `at`: the payload at its place in `Enum::Variant(..)`, or NONE.
-fn owner_of_payload(in index: Ix, in text: Slice[u8], in words: Words, at: u64) -> u64 {
-    let mut open = at;
-    let mut place: u64 = 0;
-    while open > 0 && kind_at(in words, open) != k_l_paren() {
-        if kind_at(in words, open) == k_comma() {
-            place = place +% 1;
-        }
-        open = open -% 1;
-    }
-    // `Enum :: Variant (`.
-    if open < 3 || kind_at(in words, open -% 2) != k_colon_colon() {
-        return NONE;
-    }
-    let owner = item_named(in index, in text, in words, open -% 3, KIND_ENUM, KIND_ENUM);
-    if owner == NONE {
-        return NONE;
-    }
-    let variant = member(in index, in text, in words, open -% 1, owner, false);
-    let declared = declaring_token(in words, variant);
-    if declared == NONE || kind_at(in words, declared +% 1) != k_l_paren() {
-        return NONE;
-    }
-    let close = closing(in words, declared +% 1);
-    let mut payload = declared +% 2;
-    let mut skipped: u64 = 0;
-    while skipped < place && payload < close {
-        if kind_at(in words, payload) == k_comma() {
-            skipped = skipped +% 1;
-        }
-        payload = payload +% 1;
-    }
-    owner_written(in index, in text, in words, payload)
-}
-
-// The struct or enum written after `->` in the declaration of the function `d`,
-// or NONE.
-fn owner_returned(in index: Ix, in text: Slice[u8], in words: Words, d: u64) -> u64 {
-    let from = w(u32_at(in index.decl_sel_end, d));
-    for at in 0..words.kinds.len() {
-        if start_at(in words, at) >= from && kind_at(in words, at) == k_l_paren() {
-            let close = closing(in words, at);
-            if close == NONE || kind_at(in words, close +% 1) != k_arrow() {
-                return NONE;
-            }
-            return owner_written(in index, in text, in words, close +% 2);
-        }
-    }
-    NONE
-}
-
-// The struct or enum that is the type of the expression ending at the token
-// `last`, or NONE.
-fn owner_of(
-    in index: Ix,
-    in facts: Facts,
-    in text: Slice[u8],
-    in words: Words,
-    last: u64,
-    depth: u64,
-) -> u64 {
-    if depth > MAX_CHAIN {
-        return NONE;
-    }
-    // The longest expression the checker typed that ends where this one does.
-    let end = end_at(in words, last);
-    let mut node = NONE;
-    let mut start = NONE;
-    for n in 0..index.node_start.len() {
-        if w(u32_at(in index.node_end, n)) == end && w(u32_at(in index.node_start, n)) < start {
-            node = n;
-            start = w(u32_at(in index.node_start, n));
-        }
-    }
-    if node != NONE {
-        let found = owner_of_type(in index, in facts, in text, recorded_type(in facts, start, end));
-        if found != NONE {
-            return found;
-        }
-    }
-    if kind_at(in words, last) == k_r_paren() {
-        let open = opening(in words, last);
-        if open == NONE || open == 0 {
-            return NONE;
-        }
-        // A call of a function of the document, or else parentheses.
-        let callee = item_named(
-            in index,
-            in text,
-            in words,
-            open -% 1,
-            KIND_FUNCTION,
-            KIND_FUNCTION,
-        );
-        if callee == NONE {
-            return owner_of(in index, in facts, in text, in words, last -% 1, depth +% 1);
-        }
-        return owner_returned(in index, in text, in words, callee);
-    }
-    if spelled(in text, in words, last, in "self") {
-        return owner_around(in index, in text, in words, last);
-    }
-    if !name_kind(kind_at(in words, last)) {
-        return NONE;
-    }
-    if last >= 2 && kind_at(in words, last -% 1) == k_dot() {
-        // A field has the type its struct declares.
-        let owner = owner_of(in index, in facts, in text, in words, last -% 2, depth +% 1);
-        if owner == NONE {
-            return NONE;
-        }
-        let field = member(in index, in text, in words, last, owner, true);
-        let declared = declaring_token(in words, field);
-        if declared == NONE {
-            return NONE;
-        }
-        return owner_written(in index, in text, in words, declared +% 2);
-    }
-    // A name: the type of its binding, or what its pattern declares.
-    if node == NONE {
-        return NONE;
-    }
-    let target = u32_at(in index.node_target_start, node);
-    if target == 0 {
-        return NONE;
-    }
-    let bound = binding_at(in index, w(target -% 1));
-    if bound == 0 {
-        return NONE;
-    }
-    let ty = binding_type(in index, in facts, bound -% 1);
-    let found = owner_of_type(in index, in facts, in text, ty);
-    if found != NONE {
-        return found;
-    }
-    let declared = token_at(in words, w(target -% 1));
-    if declared == NONE {
-        NONE
-    } else {
-        owner_of_payload(in index, in text, in words, declared)
-    }
-}
-
-// Whether the name at the byte `at` follows a `.`, as a field or method does.
-pub fn member_cursor(in index: Ix, at: u64) -> bool {
-    let words = words(in index.src.as_bytes());
-    let i = token_at(in words, at);
-    i != NONE && i >= 2 && name_kind(kind_at(in words, i)) && kind_at(in words, i -% 1) == k_dot()
-}
-
-// The declaration of the field or method that `value.name` at the byte `at`
-// refers to, as the span of its declared name `start << 32 | end` plus 1, or 0
-// when the document does not declare the receiver's type or the member.
-pub fn member_declaration(in index: Ix, in facts: Facts, at: u64) -> u64 {
-    let text = index.src.as_bytes();
-    let words = words(in text);
-    let i = token_at(in words, at);
-    if i == NONE
-        || i < 2
-        || !name_kind(kind_at(in words, i))
-        || kind_at(in words, i -% 1) != k_dot()
-    {
-        return 0;
-    }
-    let owner = owner_of(in index, in facts, in text, in words, i -% 2, 0);
-    if owner == NONE {
-        return 0;
-    }
-    // `value.name(..)` calls a method; `value.name` reads a field.
-    let next = kind_at(in words, i +% 1);
-    if next == k_l_paren() || next == k_l_bracket() {
-        let found = method(in index, in text, in words, i, owner);
-        if found != 0 {
-            return found;
-        }
-    }
-    member(in index, in text, in words, i, owner, true)
 }
 
 // The declaration the name at the byte `at` refers to: what the lexical index
