@@ -1,0 +1,492 @@
+// Declaration reader. Keep function bodies as token spans until a caller
+// requests a concrete instantiation. No production parser or IR is linked.
+use self::catalog::{
+    Catalog,
+    Constant,
+    Function,
+    List,
+    Slot,
+    TypeDecl,
+    ALIAS,
+    INPUT,
+    INOUT,
+    MOVE,
+    RECORD,
+    VALUE,
+    VARIANTS,
+    UNKNOWN,
+    empty,
+    slot,
+};
+use self::lex::{Lex, Span};
+use self::text::copy_text;
+
+pub fn mode(in l: Lex, inout c: Span) -> u8 {
+    if l.eat(inout c, in "inout") {
+        return INOUT;
+    }
+    if l.eat(inout c, in "in") {
+        return INPUT;
+    }
+    if l.eat(inout c, in "sink") {
+        return MOVE;
+    }
+    VALUE
+}
+
+pub fn path(inout l: Lex, inout c: Span) -> u64 {
+    if !l.eat(inout c, in "@") {
+        return l.name(inout c);
+    }
+    let mut base = copy_text(in "@");
+    loop {
+        if !l.more(c) || l.head(c, in "::") || l.head(c, in ";") || l.head(c, in "as") {
+            break;
+        }
+        let name = l.word(inout c);
+        l.n.append_name(inout base, name);
+    }
+    l.n.sym(in base.as_str())
+}
+
+fn use_path(inout db: Catalog, base: u64, prefix: u64, inout c: Span) {
+    let mut full = prefix;
+    if !db.lex.head(c, in "{") {
+        if prefix != 0 {
+            let name = db.lex.name(inout c);
+            full = db.lex.n.join(prefix, name);
+        } else if db.lex.head(c, in "@") {
+            full = path(inout db.lex, inout c);
+        } else if db.lex.eat(inout c, in "self") {
+            full = db.package(base);
+        } else if db.lex.eat(inout c, in "super") {
+            full = db.lex.n.scope(base);
+        } else {
+            db.lex.reject(c, in "expected a module import");
+            return;
+        }
+        loop {
+            if !db.lex.eat(inout c, in "::") || db.lex.head(c, in "{") {
+                break;
+            }
+            let part = db.lex.name(inout c);
+            full = db.lex.n.join(full, part);
+        }
+    }
+    if db.lex.head(c, in "{") {
+        let mut g = db.lex.group(inout c);
+        loop {
+            if !db.lex.more(g) {
+                break;
+            }
+            use_path(inout db, base, full, inout g);
+            db.lex.comma(inout g);
+        }
+        return;
+    }
+    let name = if db.lex.eat(inout c, in "as") {
+        db.lex.name(inout c)
+    } else {
+        db.lex.n.simple(full)
+    };
+    let local = db.lex.n.join(base, name);
+    db.aliases.insert(local, full);
+}
+
+fn variables(inout l: Lex, inout c: Span, inout keys: ChunkSeq[u64]) {
+    if !l.head(c, in "[") {
+        return;
+    }
+    let mut g = l.group(inout c);
+    loop {
+        if !l.more(g) {
+            break;
+        }
+        let name = l.name(inout g);
+        if !l.head(g, in ":") || !l.at(g, 1, in "eff") {
+            keys.push(name);
+        }
+        l.skip(inout g, in ",", in "");
+        l.comma(inout g);
+    }
+}
+
+fn effects(inout l: Lex, inout c: Span) {
+    if l.eat(inout c, in "eff") {
+        l.group(inout c);
+    }
+}
+
+fn arguments(inout db: Catalog, group: Span, inout values: ChunkSeq[u64]) {
+    let mut g = group;
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        let m = mode(in db.lex, inout g);
+        let t = read_type(inout db, inout g);
+        if m == INOUT {
+            values.push(db.one(in "inout", t));
+        } else if m == INPUT {
+            values.push(db.one(in "in", t));
+        } else {
+            values.push(t);
+        }
+        db.lex.comma(inout g);
+    }
+}
+
+pub fn type_list(inout db: Catalog, inout c: Span) -> List {
+    let g = db.lex.group(inout c);
+    let mut values = ChunkSeq::new[u64]();
+    arguments(inout db, g, inout values);
+    db.list(in values)
+}
+
+fn result_type(inout db: Catalog, inout c: Span) -> u64 {
+    if db.lex.eat(inout c, in "->") {
+        read_type(inout db, inout c)
+    } else {
+        db.tuple(empty())
+    }
+}
+
+pub fn read_type(inout db: Catalog, inout c: Span) -> u64 {
+    db.lex.eat(inout c, in "ghost");
+    if db.lex.head(c, in "(") {
+        let args = type_list(inout db, inout c);
+        return db.tuple(args);
+    }
+    if db.lex.head(c, in "[") {
+        let mut g = db.lex.group(inout c);
+        let element = read_type(inout db, inout g);
+        db.lex.expect(inout g, in ";");
+        let size = db.lex.word(inout g);
+        if db.lex.more(g) {
+            db.lex.reject(g, in "invalid array length");
+        }
+        let head = db.lex.n.one(in "array$", size);
+        let args = db.single(element);
+        return db.apply(head, args);
+    }
+    if db.lex.eat(inout c, in "fn") {
+        if db.lex.eat(inout c, in "@") {
+            db.lex.name(inout c);
+        }
+        let g = db.lex.group(inout c);
+        let mut params = ChunkSeq::new[u64]();
+        arguments(inout db, g, inout params);
+        params.push(result_type(inout db, inout c));
+        effects(inout db.lex, inout c);
+        let head = db.lex.n.sym(in "fn");
+        let args = db.list(in params);
+        return db.apply(head, args);
+    }
+    let mut name = path(inout db.lex, inout c);
+    loop {
+        if !db.lex.eat(inout c, in "::") {
+            break;
+        }
+        let part = db.lex.name(inout c);
+        name = db.lex.n.join(name, part);
+    }
+    if db.lex.head(c, in "[") {
+        let args = type_list(inout db, inout c);
+        return db.apply(name, args);
+    }
+    name
+}
+
+fn attributes(inout l: Lex, inout c: Span) {
+    loop {
+        if !l.eat(inout c, in "@") {
+            break;
+        }
+        l.name(inout c);
+        if l.head(c, in "(") {
+            l.group(inout c);
+        }
+    }
+}
+
+fn failure_types(inout db: Catalog, inout c: Span) -> List {
+    if !db.lex.eat(inout c, in "eff") {
+        return empty();
+    }
+    let mut row = db.lex.group(inout c);
+    let mut errors = ChunkSeq::new[u64]();
+    loop {
+        if !db.lex.more(row) {
+            break;
+        }
+        if db.lex.head(row, in "Fail") && db.lex.at(row, 1, in "[") {
+            let effect_type = read_type(inout db, inout row);
+            errors.push(db.arg(effect_type, 0));
+        }
+        db.lex.skip(inout row, in ",", in "");
+        db.lex.comma(inout row);
+    }
+    db.list(in errors)
+}
+
+fn function(inout db: Catalog, owner: u64, receiver: u64, generics: List, inout c: Span) {
+    let name = db.lex.name(inout c);
+    let mut variables_here = ChunkSeq::new[u64]();
+    db.copy_ids(generics, inout variables_here);
+    variables(inout db.lex, inout c, inout variables_here);
+    let params = db.list(in variables_here);
+    let mut args = ChunkSeq::new[Slot]();
+    let mut g = db.lex.group(inout c);
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        attributes(inout db.lex, inout g);
+        if !db.lex.at(g, 1, in ":") {
+            db.lex.eat(inout g, in "ghost");
+        }
+        let m = mode(in db.lex, inout g);
+        let key = db.lex.name(inout g);
+        if db.lex.eat(inout g, in ".") {
+            db.lex.group(inout g);
+        }
+        let t = if db.lex.n.eq(key, in "self") && !db.lex.head(g, in ":") {
+            if receiver == 0 {
+                db.lex.reject(g, in "self outside a method");
+            }
+            receiver
+        } else {
+            db.lex.expect(inout g, in ":");
+            read_type(inout db, inout g)
+        };
+        args.push(Slot { name: key, ty: t, mode: m });
+        db.lex.comma(inout g);
+    }
+    let result = result_type(inout db, inout c);
+    let failures = failure_types(inout db, inout c);
+    db.lex.skip(inout c, in "{", in ";");
+    if db.lex.eat(inout c, in ";") {
+        return;
+    }
+    let body = db.lex.group(inout c);
+    let mut scope = owner;
+    if receiver != 0 {
+        let head = db.head(receiver);
+        scope = db.resolve(owner, head);
+    }
+    let full = db.lex.n.join(scope, name);
+    let parameters = db.fields(in args);
+    if db.funcs.contains_key(full) {
+        db.fail(in "duplicate function", full);
+        return;
+    }
+    db.funcs.insert(full, Function { owner, params, args: parameters, result, failures, body });
+}
+
+fn fields(inout db: Catalog, group: Span) -> List {
+    let mut g = group;
+    let mut rows = ChunkSeq::new[Slot]();
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        attributes(inout db.lex, inout g);
+        db.lex.eat(inout g, in "pub");
+        let name = db.lex.name(inout g);
+        db.lex.expect(inout g, in ":");
+        let t = read_type(inout db, inout g);
+        rows.push(slot(name, t));
+        db.lex.comma(inout g);
+    }
+    db.fields(in rows)
+}
+
+fn constant(
+    inout db.{constants, lex}: Catalog,
+    owner: u64,
+    key: u64,
+    ty: u64,
+    inout c: Span,
+    in end: Str,
+) {
+    let mut value = c;
+    db.lex.skip(inout c, in end, in "");
+    value.end = c.pos;
+    if db.constants.contains_key(key) {
+        db.fail(in "duplicate constant", key);
+        return;
+    }
+    db.constants.insert(key, Constant { owner, ty, value });
+}
+
+fn enum_body(
+    inout db: Catalog,
+    owner: u64,
+    name: u64,
+    params: List,
+    tag: u64,
+    group: Span,
+) -> TypeDecl {
+    let mut g = group;
+    let mut variants = ChunkSeq::new[Slot]();
+    let mut number: u64 = 0;
+    let fallback = if tag == 0 {
+        db.lex.n.sym(in UNKNOWN)
+    } else {
+        tag
+    };
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        let key = db.lex.name(inout g);
+        let full = db.lex.n.join(name, key);
+        if db.lex.eat(inout g, in "=") {
+            constant(inout db, owner, full, fallback, inout g, in ",");
+        } else if tag != 0 {
+            db.numbers.insert(full, slot(number, tag));
+            number = number +% 1;
+        } else {
+            let mut args = empty();
+            if db.lex.head(g, in "(") {
+                args = type_list(inout db, inout g);
+            } else if db.lex.head(g, in "{") {
+                let record = db.lex.group(inout g);
+                let cases = fields(inout db, record);
+                let mut types = ChunkSeq::new[u64]();
+                let mut labels = ChunkSeq::new[u64]();
+                for i in 0..cases.len {
+                    let f = db.field(cases, i);
+                    labels.push(f.name);
+                    types.push(f.ty);
+                }
+                let keys = db.list(in labels);
+                db.labels.insert(full, keys);
+                args = db.list(in types);
+            }
+            variants.push(slot(key, db.tuple(args)));
+        }
+        db.lex.comma(inout g);
+    }
+    if variants.is_empty() {
+        return TypeDecl { params, kind: ALIAS, fields: empty(), target: fallback };
+    }
+    let cases = db.fields(in variants);
+    TypeDecl { params, kind: VARIANTS, fields: cases, target: 0 }
+}
+
+fn data(inout db: Catalog, owner: u64, kind: u64, inout c: Span) {
+    let key = db.lex.name(inout c);
+    let name = db.lex.n.join(owner, key);
+    let mut keys = ChunkSeq::new[u64]();
+    variables(inout db.lex, inout c, inout keys);
+    let params = db.list(in keys);
+    let tag = if db.lex.eat(inout c, in ":") {
+        read_type(inout db, inout c)
+    } else {
+        0
+    };
+    let alias = db.lex.n.eq(kind, in "type");
+    if alias {
+        db.lex.expect(inout c, in "=");
+    }
+    let mut g = db.lex.group(inout c);
+    let definition = if alias {
+        db.lex.name(inout g);
+        db.lex.expect(inout g, in ":");
+        let target = read_type(inout db, inout g);
+        db.lex.expect(inout g, in "|");
+        db.lex.expect(inout c, in ";");
+        TypeDecl { params, kind: ALIAS, fields: empty(), target }
+    } else if db.lex.n.eq(kind, in "struct") {
+        let rows = fields(inout db, g);
+        TypeDecl { params, kind: RECORD, fields: rows, target: 0 }
+    } else {
+        enum_body(inout db, owner, name, params, tag, g)
+    };
+    if db.types.contains_key(name) {
+        db.fail(in "duplicate type", name);
+        return;
+    }
+    db.types.insert(name, definition);
+}
+
+fn modifier(in l: Lex, c: Span) -> bool {
+    l.head(c, in "pub")
+        || l.head(c, in "copy")
+        || l.head(c, in "linear")
+        || l.head(c, in "affine")
+        || l.head(c, in "ghost")
+        || l.head(c, in "+")
+        || l.head(c, in "lifo")
+}
+
+fn declarations(inout db: Catalog, owner: u64, receiver: u64, params: List, source: Span) {
+    let mut c = source;
+    loop {
+        if !db.lex.more(c) {
+            break;
+        }
+        attributes(inout db.lex, inout c);
+        loop {
+            if !modifier(in db.lex, c) {
+                break;
+            }
+            c.pos = c.pos +% 1;
+        }
+        let kind = db.lex.word(inout c);
+        if db.lex.n.eq(kind, in "use") {
+            use_path(inout db, owner, 0, inout c);
+            db.lex.expect(inout c, in ";");
+        } else if db.lex.n.eq(kind, in "fn") {
+            function(inout db, owner, receiver, params, inout c);
+        } else if db.lex.n.eq(kind, in "const") {
+            let name = db.lex.name(inout c);
+            let key = db.lex.n.join(owner, name);
+            db.lex.expect(inout c, in ":");
+            let t = read_type(inout db, inout c);
+            db.lex.expect(inout c, in "=");
+            constant(inout db, owner, key, t, inout c, in ";");
+            db.lex.expect(inout c, in ";");
+        } else if db.lex.n.eq(kind, in "struct")
+            || db.lex.n.eq(kind, in "enum")
+            || db.lex.n.eq(kind, in "type")
+        {
+            data(inout db, owner, kind, inout c);
+        } else if db.lex.n.eq(kind, in "impl") {
+            let mut keys = ChunkSeq::new[u64]();
+            variables(inout db.lex, inout c, inout keys);
+            let mut t = read_type(inout db, inout c);
+            if db.lex.eat(inout c, in "for") {
+                t = read_type(inout db, inout c);
+            }
+            db.lex.skip(inout c, in "{", in "");
+            let body = db.lex.group(inout c);
+            let vars = db.list(in keys);
+            declarations(inout db, owner, t, vars, body);
+        } else if db.lex.n.eq(kind, in "test")
+            || db.lex.n.eq(kind, in "prop")
+            || db.lex.n.eq(kind, in "model")
+            || db.lex.n.eq(kind, in "sugar")
+            || db.lex.n.eq(kind, in "trait")
+            || db.lex.n.eq(kind, in "effect")
+        {
+            db.lex.skip(inout c, in "{", in ";");
+            if !db.lex.eat(inout c, in ";") {
+                db.lex.group(inout c);
+            }
+        } else if !db.lex.n.eq(kind, in ";") {
+            db.lex.reject(c, in "unsupported declaration");
+        }
+    }
+}
+
+pub fn read_module(inout db: Catalog, owner: u64, file: u64, in source: Str) {
+    if db.modules.contains_key(owner) {
+        db.fail(in "duplicate module", owner);
+        return;
+    }
+    db.modules.insert(owner, file);
+    let body = db.lex.scan(file, in source);
+    declarations(inout db, owner, 0, empty(), body);
+}

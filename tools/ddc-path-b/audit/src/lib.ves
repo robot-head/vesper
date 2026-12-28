@@ -1,0 +1,345 @@
+// Chapter 10's evidence gate. The tool that builds the files and the
+// library that measures them have separate dependency graphs. There is
+// no compiler dependency and no signing function in this package.
+use @vesper-std/sugar::guard;
+use @vesper-std/fmt::text::push_u64;
+use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_bytes, digest_hex};
+use @vesper/loom-trust::{Bundle, Identity, Policy, verify};
+use @vesper/rewrite-cert::{CertError, verify_rewrite_certificate_chain};
+use self::proofs::{Model, ProofFiles, measure_proofs};
+pub use self::source::{Sources, source_merkle};
+
+pub const MIN_DDC_OPERATORS: u64 = 3;
+pub const REPORT_BYTES: u64 = 64;
+const COMPILER: Str = "@vesper/stage2";
+const VERSION: Str = "0.1.0";
+const TARGET: Str = "wasm32-wasip2";
+const CONTRACT: Str = "vesper:loom-sandbox/native-ddc@1";
+const SOURCE_TREE: Str = "b3v1:source:tree:";
+const ARTIFACT_BLOB: Str = "b3v1:artifact:blob:";
+const ARTIFACT_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 artifact blob";
+const DERIVATION: Str = "drv:b3v1:";
+const HARDWARE_CONTEXT: Str = "vesper.ddc.attested-build.v1";
+const TEST_CONTEXT: Str = "vesper.ddc.simulated-build.v1";
+const MAX_RECIPE: u64 = 4194304;
+
+pub copy enum Platform {
+    Tdx,
+    SevSnp,
+}
+
+pub copy enum Profile {
+    TestEvidence,
+    Hardware,
+}
+
+pub copy enum AuditError {
+    InvalidSourceTree,
+    InvalidLeanInterface,
+    MissingBuildInputs,
+    StageFixedPointDivergence,
+    DdcCrossCompilerMismatch,
+    InvalidLock,
+    RejectedRewrite(CertError),
+    WrongReportData,
+    InvalidSignatures,
+    InsufficientOperators,
+}
+
+pub fn reason_text(error: AuditError) -> Str {
+    match error {
+        AuditError::InvalidSourceTree => "invalid source tree",
+        AuditError::InvalidLeanInterface => "invalid Lean interface, theorem list or axiom report",
+        AuditError::MissingBuildInputs => "missing compiler, recipe or independent build",
+        AuditError::StageFixedPointDivergence => "StageFixedPointDivergence",
+        AuditError::DdcCrossCompilerMismatch => "DdcCrossCompilerMismatch",
+        AuditError::InvalidLock => "the supplied lock differs from the computed lock",
+        AuditError::RejectedRewrite(_) => "invalid VRWC v2 rewrite chain",
+        AuditError::WrongReportData => "report data differs from the expected image and derivation",
+        AuditError::InvalidSignatures => "builder identity, signature, time or policy mismatch",
+        AuditError::InsufficientOperators => "too few distinct Lila operators",
+    }
+}
+
+pub fn platform_name(platform: Platform) -> Str {
+    match platform {
+        Platform::Tdx => "TDX",
+        Platform::SevSnp => "SEV-SNP"
+    }
+}
+
+pub fn copy_text(in s: Str) -> String {
+    let mut t = String::new();
+    t.push_str(in s);
+    t
+}
+
+pub fn prefixed(in prefix: Str, digest: Digest) -> String {
+    let mut s = copy_text(in prefix);
+    digest_hex(digest, inout s);
+    s
+}
+
+// Hash each candidate independently, and check the actual bytes even
+// after their digests match. No textual representation or host cache is
+// used for either comparison.
+pub fn compare_stages(
+    in stage2: Slice[u8],
+    in stage3: Slice[u8],
+    in independent: Slice[u8],
+) -> Result[Digest, AuditError] {
+    if stage2.is_empty() || stage3.is_empty() || independent.is_empty() {
+        return Result::Err(AuditError::MissingBuildInputs);
+    }
+    let fixed = blake3(in stage3);
+    if blake3(in stage2) != fixed || !stage2.eq(in stage3) {
+        return Result::Err(AuditError::StageFixedPointDivergence);
+    }
+    if blake3(in independent) != fixed || !independent.eq(in stage3) {
+        return Result::Err(AuditError::DdcCrossCompilerMismatch);
+    }
+    Result::Ok(fixed)
+}
+
+// One measurement serves all the module-local certificates of the build.
+// Keep the constructor private so callers must supply the comparison bytes.
+pub struct Comparison {
+    sources: Sources,
+    spec: Digest,
+    proofs: Digest,
+    recipe: Digest,
+    native: Digest,
+    fixed: Digest,
+    artifact: Digest,
+}
+
+pub fn measure(
+    in image: Slice[u8],
+    in bootstrap: ProofFiles,
+    in witness: ProofFiles,
+    in recipe: Slice[u8],
+    in stage1_b: Slice[u8],
+    in stage2_a: Slice[u8],
+    in stage3_a: Slice[u8],
+    in stage2_b: Slice[u8],
+) -> Result[Comparison, AuditError] {
+    if recipe.is_empty() || recipe.len() > MAX_RECIPE || stage1_b.is_empty() {
+        return Result::Err(AuditError::MissingBuildInputs);
+    }
+    guard let Option::Some(sources) = source_merkle(in image) else {
+        return Result::Err(AuditError::InvalidSourceTree);
+    };
+    let mut models = ChunkSeq::new[u8]();
+    guard let Option::Some(spec) = measure_proofs(
+        Model::Bootstrap,
+        in bootstrap,
+        inout models,
+    ) else {
+        return Result::Err(AuditError::InvalidLeanInterface);
+    };
+    if measure_proofs(Model::Witness, in witness, inout models).is_none() {
+        return Result::Err(AuditError::InvalidLeanInterface);
+    }
+    let fixed = compare_stages(in stage2_a, in stage3_a, in stage2_b)?;
+    Result::Ok(Comparison {
+        sources,
+        spec,
+        proofs: blake3(in models.as_slice()),
+        recipe: blake3(in recipe),
+        native: blake3(in stage1_b),
+        fixed,
+        artifact: blake3_derive_key(in ARTIFACT_CONTEXT, in stage3_a),
+    })
+}
+
+impl Comparison {
+    pub fn fixed_point(in self) -> Digest {
+        self.fixed
+    }
+
+    pub fn source_root(in self) -> Digest {
+        self.sources.root
+    }
+
+    pub fn file_count(in self) -> u64 {
+        self.sources.members.len()
+    }
+
+    pub fn file(in self, i: u64) -> Option[self::source::File] {
+        self.sources.members.try_get(i)
+    }
+
+    pub fn native_hash(in self) -> Digest {
+        self.native
+    }
+
+    pub fn recipe_hash(in self) -> Digest {
+        self.recipe
+    }
+
+    pub fn proof_hash(in self) -> Digest {
+        self.proofs
+    }
+
+    pub fn spec_hash(in self) -> Digest {
+        self.spec
+    }
+}
+
+// This profile pins the Stage 2 package, two permitted axioms, three
+// operators and the report requirement. Exact matching also rejects
+// duplicate TOML keys, an altered policy and unrecognized fields.
+pub fn canonical_lock(in c: Comparison, profile: Profile) -> String {
+    let mut s = match profile {
+        Profile::TestEvidence => copy_text(in "# Test evidence only. No hardware attestation.\n"),
+        Profile::Hardware => copy_text(
+            in "# bootstrap/stage3_ddc.lock — Pinned Hermetic Fixed-Point & Diverse Double-Compile Anchor\n"
+        ),
+    };
+    s.push_str(in "[bootstrap]\n");
+    s.push_str(in "compiler_package     = \"");
+    s.push_str(in COMPILER);
+    s.push_str(in "\"\nversion              = \"");
+    s.push_str(in VERSION);
+    s.push_str(in "\"\nsource_merkle_blake3 = \"blake3:");
+    digest_hex(c.sources.root, inout s);
+    s.push_str(in "\"\nlean_spec_mif        = \"mif:blake3:");
+    digest_hex(c.spec, inout s);
+    s.push_str(
+        in "\"\nallowed_lean_axioms  = [\"propext\", \"Quot.sound\"]\n[fixed_point_quorum]\n"
+    );
+    s.push_str(in "path_a_stage2_blake3      = \"blake3:");
+    digest_hex(c.fixed, inout s);
+    s.push_str(in "\"\npath_a_stage3_blake3      = \"blake3:");
+    digest_hex(c.fixed, inout s);
+    s.push_str(in "\"\npath_b_lean_compcert_ddc  = \"blake3:");
+    digest_hex(c.fixed, inout s);
+    s.push_str(in "\"\nlila_builder_signatures   = ");
+    push_u64(inout s, MIN_DDC_OPERATORS);
+    s.push_str(in "\naegis_tdx_snp_attested    = ");
+    match profile {
+        Profile::TestEvidence => s.push_str(in "false\n"),
+        Profile::Hardware => s.push_str(in "true\n"),
+    }
+    s
+}
+
+pub struct Binding {
+    pub identity: Identity,
+    pub report_data: ChunkSeq[u8],
+}
+
+// Only fixed-size digests enter the transcript. An otherwise valid chain
+// from a different program or platform changes the signed identity too.
+pub fn ddc_binding(
+    in c: Comparison,
+    in lock: Slice[u8],
+    in certificates: Slice[u8],
+    platform: Platform,
+    profile: Profile,
+) -> Result[Binding, AuditError] {
+    let expected = canonical_lock(in c, profile);
+    if !lock.eq(in expected.as_bytes()) {
+        return Result::Err(AuditError::InvalidLock);
+    }
+    if let Result::Err(e) = verify_rewrite_certificate_chain(in certificates) {
+        return Result::Err(AuditError::RejectedRewrite(e));
+    }
+    let mut transcript = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in lock), inout transcript);
+    digest_bytes(c.recipe, inout transcript);
+    digest_bytes(c.native, inout transcript);
+    digest_bytes(c.proofs, inout transcript);
+    digest_bytes(blake3(in platform_name(platform).as_bytes()), inout transcript);
+    digest_bytes(blake3(in certificates), inout transcript);
+    let context = match profile {
+        Profile::TestEvidence => TEST_CONTEXT,
+        Profile::Hardware => HARDWARE_CONTEXT
+    };
+    let commitment = blake3_derive_key(in context, in transcript.as_slice());
+    let mut report_data = ChunkSeq::with_capacity[u8](REPORT_BYTES);
+    digest_bytes(c.fixed, inout report_data);
+    digest_bytes(commitment, inout report_data);
+    let identity = Identity {
+        package: copy_text(in COMPILER),
+        version: copy_text(in VERSION),
+        source_tree: prefixed(in SOURCE_TREE, c.sources.root),
+        derivation: prefixed(in DERIVATION, commitment),
+        target: copy_text(in TARGET),
+        builder_blake3: prefixed(in "", c.fixed),
+        sandbox_contract: copy_text(in CONTRACT),
+        output: prefixed(in ARTIFACT_BLOB, c.artifact),
+    };
+    Result::Ok(Binding { identity, report_data })
+}
+
+pub copy struct AuditReport {
+    pub fixed_point: Digest,
+    pub keys: u64,
+    pub operators: u64,
+    pub platform: Platform,
+    pub profile: Profile,
+}
+
+// Compare report data only. The production caller must authenticate its
+// quote, collateral, measurements, clock and operator registry separately.
+// Test evidence always has a distinct derivation, including when the same
+// image bytes are used on both paths.
+pub fn audit_ddc_bootstrap_quorum(
+    in c: Comparison,
+    in lock: Slice[u8],
+    in certificates: Slice[u8],
+    platform: Platform,
+    profile: Profile,
+    in report_data: Slice[u8],
+    in statements: Bundle,
+    in policy: Policy,
+    now: u64,
+) -> Result[AuditReport, AuditError] eff [Ffi[Crypto]] {
+    let binding = ddc_binding(in c, in lock, in certificates, platform, profile)?;
+    if !report_data.eq(in binding.report_data.as_slice()) {
+        return Result::Err(AuditError::WrongReportData);
+    }
+    let r = verify(in binding.identity, in statements, in policy, now);
+    // Loom independently rejects repeated public keys or key IDs, checks
+    // each signature and counts every operator ID at most once.
+    if !r.accepted {
+        return Result::Err(AuditError::InvalidSignatures);
+    }
+    let operators = r.verified_operators.len();
+    if operators < MIN_DDC_OPERATORS || operators < policy.minimum_operators {
+        return Result::Err(AuditError::InsufficientOperators);
+    }
+    Result::Ok(AuditReport {
+        fixed_point: c.fixed,
+        keys: r.verified_keys.len(),
+        operators,
+        platform,
+        profile,
+    })
+}
+
+test {
+    fn test_comparison_order() -> bool {
+        let x = "same".as_bytes();
+        let y = "different".as_bytes();
+        if let Result::Err(e) = compare_stages(in x, in y, in x) {
+            if e != AuditError::StageFixedPointDivergence {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if let Result::Err(e) = compare_stages(in x, in x, in y) {
+            if e != AuditError::DdcCrossCompilerMismatch {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        match compare_stages(in x, in x, in x) {
+            Result::Ok(hash) => hash == blake3(in x),
+            Result::Err(_) => false,
+        }
+    }
+}

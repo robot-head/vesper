@@ -1,0 +1,687 @@
+// Pratt parser for the source subset used by Stage 2. Postfix operations
+// bind before binary operators. A condition ends before its opening brace.
+use self::catalog::{Catalog, List, Slot, empty, slot};
+use @vesper-std/bytes::ascii::{APOSTROPHE, QUOTE, UPPER_A, UPPER_Z};
+use self::items::{mode, path, read_type, type_list};
+use self::lex::{Lex, Span};
+use self::text::{begins, char_at};
+use self::tree::{
+    ALL,
+    ARM,
+    ARRAY,
+    ATOM,
+    BINARY,
+    BIND,
+    BITS,
+    BLOCK,
+    CALL,
+    CAST,
+    CLOSURE,
+    CONDITION,
+    CONSTRUCTOR,
+    DEFER,
+    EITHER,
+    EXIT,
+    FIELD,
+    FOR,
+    FORMAT,
+    GUARD,
+    HANDLE,
+    IF,
+    INDEX,
+    MATCH,
+    Node,
+    PRODUCT,
+    PROPAGATE,
+    RECORD_VALUE,
+    REPEAT,
+    Tree,
+    UNARY,
+    WHILE,
+    syntax,
+};
+
+const ASSIGNMENT: u8 = 1;
+const RANGE: u8 = 2;
+const OR: u8 = 3;
+const AND: u8 = 4;
+const COMPARE: u8 = 5;
+const BIT_OR: u8 = 6;
+const XOR: u8 = 7;
+const BIT_AND: u8 = 8;
+const SHIFT: u8 = 9;
+const ADD: u8 = 10;
+const MULTIPLY: u8 = 11;
+const PREFIX: u8 = 13;
+
+fn precedence(in l: Lex, c: Span) -> u8 {
+    if l.head(c, in "=")
+        || l.head(c, in "+=")
+        || l.head(c, in "-=")
+        || l.head(c, in "*=")
+        || l.head(c, in "/=")
+        || l.head(c, in "&=")
+        || l.head(c, in "|=")
+        || l.head(c, in "^=")
+    {
+        return ASSIGNMENT;
+    }
+    if l.head(c, in "..") || l.head(c, in "..=") {
+        return RANGE;
+    }
+    if l.head(c, in "||") {
+        return OR;
+    }
+    if l.head(c, in "&&") {
+        return AND;
+    }
+    if l.head(c, in "==")
+        || l.head(c, in "!=")
+        || l.head(c, in "<")
+        || l.head(c, in ">")
+        || l.head(c, in "<=")
+        || l.head(c, in ">=")
+    {
+        return COMPARE;
+    }
+    if l.head(c, in "|") {
+        return BIT_OR;
+    }
+    if l.head(c, in "^") {
+        return XOR;
+    }
+    if l.head(c, in "&") {
+        return BIT_AND;
+    }
+    if l.head(c, in "<<") || l.head(c, in ">>") || l.head(c, in "<<%") || l.head(c, in ">>%") {
+        return SHIFT;
+    }
+    if l.head(c, in "+")
+        || l.head(c, in "-")
+        || l.head(c, in "+%")
+        || l.head(c, in "-%")
+        || l.head(c, in "+|")
+        || l.head(c, in "-|")
+    {
+        return ADD;
+    }
+    if l.head(c, in "*")
+        || l.head(c, in "/")
+        || l.head(c, in "%")
+        || l.head(c, in "*%")
+        || l.head(c, in "*|")
+    {
+        return MULTIPLY;
+    }
+    0
+}
+
+fn upper(in l: Lex, id: u64) -> bool {
+    let key = l.n.text(id);
+    let b = char_at(in key.as_str(), 0);
+    b >= UPPER_A && b <= UPPER_Z
+}
+
+fn atom(inout l: Lex, inout c: Span) -> u64 {
+    let raw = l.n.text(l.peek(c));
+    let first = char_at(in raw.as_str(), 0);
+    if first == QUOTE
+        || first == APOSTROPHE
+        || begins(in raw.as_str(), in "b'")
+        || begins(in raw.as_str(), in "b\"")
+    {
+        return l.word(inout c);
+    }
+    let mut key = path(inout l, inout c);
+    loop {
+        if !l.eat(inout c, in "::") {
+            break;
+        }
+        let name = l.name(inout c);
+        key = l.n.join(key, name);
+    }
+    key
+}
+
+fn children(inout db: Catalog, inout t: Tree, group: Span, patterns: bool) -> List {
+    let mut g = group;
+    let mut ids = ChunkSeq::new[u64]();
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        let id = if patterns {
+            pattern(inout db, inout t, inout g)
+        } else {
+            expression(inout db, inout t, inout g)
+        };
+        ids.push(id);
+        db.lex.comma(inout g);
+    }
+    db.list(in ids)
+}
+
+fn record(inout db: Catalog, inout t: Tree, group: Span, patterns: bool) -> List {
+    let mut g = group;
+    let mut pairs = ChunkSeq::new[Slot]();
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        let pos = g.pos;
+        if db.lex.eat(inout g, in "..") {
+            if !patterns {
+                let rest = db.lex.n.sym(in "..");
+                let expr = expression(inout db, inout t, inout g);
+                pairs.push(slot(rest, expr));
+            }
+            db.lex.comma(inout g);
+            if db.lex.more(g) {
+                db.lex.reject(g, in "fields after record remainder");
+            }
+            break;
+        }
+        let key = db.lex.name(inout g);
+        let v = if !db.lex.eat(inout g, in ":") {
+            t.atom(pos, key)
+        } else if patterns {
+            pattern(inout db, inout t, inout g)
+        } else {
+            expression(inout db, inout t, inout g)
+        };
+        pairs.push(slot(key, v));
+        db.lex.comma(inout g);
+    }
+    db.fields(in pairs)
+}
+
+fn single_pattern(inout db: Catalog, inout t: Tree, inout c: Span) -> u64 {
+    let pos = c.pos;
+    db.lex.eat(inout c, in "mut");
+    if db.lex.head(c, in "(") {
+        let g = db.lex.group(inout c);
+        let items = children(inout db, inout t, g, true);
+        return t.children(pos, PRODUCT, 0, items);
+    }
+    let neg = db.lex.eat(inout c, in "-");
+    let mut key = atom(inout db.lex, inout c);
+    if neg {
+        key = db.lex.n.one(in "-$", key);
+    }
+    if db.lex.head(c, in "(") {
+        let g = db.lex.group(inout c);
+        let items = children(inout db, inout t, g, true);
+        return t.children(pos, CONSTRUCTOR, key, items);
+    }
+    if db.lex.head(c, in "{") && upper(in db.lex, key) {
+        let g = db.lex.group(inout c);
+        let fields = record(inout db, inout t, g, true);
+        return t.children(pos, RECORD_VALUE, key, fields);
+    }
+    t.atom(pos, key)
+}
+
+fn pattern(inout db: Catalog, inout t: Tree, inout c: Span) -> u64 {
+    let pos = c.pos;
+    let first = single_pattern(inout db, inout t, inout c);
+    if !db.lex.head(c, in "|") {
+        return first;
+    }
+    let mut ids = ChunkSeq::new[u64]();
+    ids.push(first);
+    loop {
+        if !db.lex.eat(inout c, in "|") {
+            break;
+        }
+        ids.push(single_pattern(inout db, inout t, inout c));
+    }
+    let items = db.list(in ids);
+    t.children(pos, EITHER, 0, items)
+}
+
+fn arms(inout db: Catalog, inout t: Tree, inout c: Span) -> List {
+    let mut g = db.lex.group(inout c);
+    let mut ids = ChunkSeq::new[u64]();
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        let pos = g.pos;
+        let p = if db.lex.eat(inout g, in "return") {
+            let name = db.lex.n.sym(in "return");
+            let value = pattern(inout db, inout t, inout g);
+            let items = db.single(value);
+            t.children(pos, CONSTRUCTOR, name, items)
+        } else {
+            pattern(inout db, inout t, inout g)
+        };
+        let test = if db.lex.eat(inout g, in "if") {
+            expression(inout db, inout t, inout g)
+        } else {
+            0
+        };
+        db.lex.expect(inout g, in "=>");
+        let v = expression(inout db, inout t, inout g);
+        let kind = t.kind(v);
+        if kind == BLOCK || kind == IF || kind == MATCH {
+            db.lex.eat(inout g, in ",");
+        } else {
+            db.lex.comma(inout g);
+        }
+        ids.push(t.add(pos, ARM, 0, p, test, v, empty()));
+    }
+    db.list(in ids)
+}
+
+fn condition(inout db: Catalog, inout t: Tree, inout c: Span) -> u64 {
+    let pos = c.pos;
+    let mut p: u64 = 0;
+    if db.lex.eat(inout c, in "let") {
+        p = pattern(inout db, inout t, inout c);
+        db.lex.expect(inout c, in "=");
+    }
+    let test = binary(inout db, inout t, inout c, ASSIGNMENT, false);
+    t.form(pos, CONDITION, 0, p, test)
+}
+
+fn args(inout db: Catalog, inout t: Tree, inout c: Span) -> List {
+    let mut g = db.lex.group(inout c);
+    let mut values = ChunkSeq::new[Slot]();
+    loop {
+        if !db.lex.more(g) {
+            break;
+        }
+        if db.lex.head(g, in "ghost")
+            && (db.lex.at(g, 1, in "in")
+                || db.lex.at(g, 1, in "inout")
+                || db.lex.at(g, 1, in "sink"))
+        {
+            g.pos = g.pos +% 1;
+        }
+        let m = mode(in db.lex, inout g);
+        let id = expression(inout db, inout t, inout g);
+        values.push(Slot { name: id, ty: 0, mode: m });
+        db.lex.comma(inout g);
+    }
+    db.fields(in values)
+}
+
+fn braced(inout db: Catalog, inout t: Tree, inout c: Span) -> u64 {
+    let g = db.lex.group(inout c);
+    block(inout db, inout t, g)
+}
+
+fn primary(inout db: Catalog, inout t: Tree, inout c: Span, records: bool) -> u64 {
+    let pos = c.pos;
+    let head = db.lex.peek(c);
+    if db.lex.head(c, in "if") || (db.lex.head(c, in "when") && db.lex.at(c, 1, in "let")) {
+        c.pos = c.pos +% 1;
+        let cond = condition(inout db, inout t, inout c);
+        let yes = braced(inout db, inout t, inout c);
+        let no = if db.lex.eat(inout c, in "else") {
+            primary(inout db, inout t, inout c, true)
+        } else {
+            0
+        };
+        return t.add(pos, IF, 0, cond, yes, no, empty());
+    }
+    if db.lex.eat(inout c, in "for") {
+        let p = pattern(inout db, inout t, inout c);
+        db.lex.expect(inout c, in "in");
+        mode(in db.lex, inout c);
+        let it = binary(inout db, inout t, inout c, ASSIGNMENT, false);
+        let body = braced(inout db, inout t, inout c);
+        return t.add(pos, FOR, 0, p, it, body, empty());
+    }
+    if db.lex.head(c, in "while") || db.lex.head(c, in "loop") {
+        c.pos = c.pos +% 1;
+        let cond = if db.lex.n.eq(head, in "while") {
+            condition(inout db, inout t, inout c)
+        } else {
+            0
+        };
+        let body = braced(inout db, inout t, inout c);
+        return t.form(pos, WHILE, 0, cond, body);
+    }
+    if db.lex.eat(inout c, in "match") {
+        mode(in db.lex, inout c);
+        let test = binary(inout db, inout t, inout c, ASSIGNMENT, false);
+        let cases = arms(inout db, inout t, inout c);
+        return t.add(pos, MATCH, 0, test, 0, 0, cases);
+    }
+    if db.lex.head(c, in "return") || db.lex.head(c, in "break") || db.lex.head(c, in "continue") {
+        c.pos = c.pos +% 1;
+        let arg = if !db.lex.more(c) || db.lex.head(c, in ",") || db.lex.head(c, in ";") {
+            0
+        } else {
+            expression(inout db, inout t, inout c)
+        };
+        return t.form(pos, EXIT, head, arg, 0);
+    }
+    if db.lex.head(c, in "handle")
+        && (db.lex.at(c, 1, in "Fail")
+            || db.lex.at(c, 1, in "Cancel")
+            || db.lex.at(c, 1, in "Allocation"))
+    {
+        c.pos = c.pos +% 1;
+        let effect_type = read_type(inout db, inout c);
+        if db.lex.eat(inout c, in "state") {
+            db.lex.name(inout c);
+            db.lex.expect(inout c, in "=");
+            expression(inout db, inout t, inout c);
+        }
+        db.lex.expect(inout c, in "in");
+        let body = braced(inout db, inout t, inout c);
+        db.lex.expect(inout c, in "with");
+        let cases = arms(inout db, inout t, inout c);
+        return t.add(pos, HANDLE, effect_type, body, 0, 0, cases);
+    }
+    if db.lex.head(c, in "fmt") && db.lex.at(c, 1, in "{") {
+        c.pos = c.pos +% 1;
+        let mut g = db.lex.group(inout c);
+        let mut target: u64 = 0;
+        if !db.lex.eat(inout g, in "new") {
+            db.lex.expect(inout g, in "inout");
+            target = expression(inout db, inout t, inout g);
+        }
+        db.lex.expect(inout g, in ";");
+        let values = children(inout db, inout t, g, false);
+        return t.add(pos, FORMAT, 0, target, 0, 0, values);
+    }
+    if db.lex.head(c, in "{") {
+        return braced(inout db, inout t, inout c);
+    }
+    if db.lex.head(c, in "(") {
+        let g = db.lex.group(inout c);
+        let parts = children(inout db, inout t, g, false);
+        if parts.len == 1 && !db.lex.at(g, g.end -% g.pos -% 1, in ",") {
+            return db.get(parts, 0);
+        }
+        return t.children(pos, PRODUCT, 0, parts);
+    }
+    if db.lex.head(c, in "[") {
+        let mut g = db.lex.group(inout c);
+        let mut probe = g;
+        db.lex.skip(inout probe, in ";", in "");
+        if db.lex.more(probe) {
+            let v = expression(inout db, inout t, inout g);
+            db.lex.expect(inout g, in ";");
+            let count = db.lex.name(inout g);
+            if db.lex.more(g) {
+                db.lex.reject(g, in "nonconstant array length");
+            }
+            return t.form(pos, REPEAT, count, v, 0);
+        }
+        let values = children(inout db, inout t, g, false);
+        return t.children(pos, ARRAY, 0, values);
+    }
+    if db.lex.head(c, in "all") && db.lex.at(c, 1, in "{") && db.lex.at(c, 2, in "{") {
+        c.pos = c.pos +% 1;
+        let mut g = db.lex.group(inout c);
+        let body = braced(inout db, inout t, inout g);
+        db.lex.expect(inout g, in "|");
+        let p = pattern(inout db, inout t, inout g);
+        db.lex.expect(inout g, in "in");
+        let it = expression(inout db, inout t, inout g);
+        return t.add(pos, ALL, 0, p, it, body, empty());
+    }
+    if db.lex.head(c, in "bits") && db.lex.at(c, 1, in "{") && db.lex.at(c, 2, in "from") {
+        c.pos = c.pos +% 1;
+        let mut g = db.lex.group(inout c);
+        db.lex.expect(inout g, in "from");
+        let v = expression(inout db, inout t, inout g);
+        db.lex.expect(inout g, in ";");
+        db.lex.expect(inout g, in "offset");
+        let offset = expression(inout db, inout t, inout g);
+        db.lex.expect(inout g, in ",");
+        db.lex.expect(inout g, in "width");
+        let width = expression(inout db, inout t, inout g);
+        if db.lex.more(g) {
+            db.lex.reject(g, in "unexpected bit field");
+        }
+        return t.add(pos, BITS, 0, v, offset, width, empty());
+    }
+    if db.lex.head(c, in "ghost") {
+        let mut next = c;
+        next.pos = next.pos +% 1;
+        if upper(in db.lex, db.lex.peek(next)) {
+            c.pos = next.pos;
+            return primary(inout db, inout t, inout c, records);
+        }
+    }
+    if db.lex.head(c, in "|") || db.lex.head(c, in "||") {
+        c.pos = c.pos +% 1;
+        let mut params = ChunkSeq::new[Slot]();
+        if db.lex.n.eq(head, in "|") {
+            loop {
+                if !db.lex.more(c) || db.lex.head(c, in "|") {
+                    break;
+                }
+                let m = mode(in db.lex, inout c);
+                let name = db.lex.name(inout c);
+                let ty = if db.lex.eat(inout c, in ":") {
+                    read_type(inout db, inout c)
+                } else {
+                    0
+                };
+                params.push(Slot { name, ty, mode: m });
+                if !db.lex.head(c, in "|") {
+                    db.lex.expect(inout c, in ",");
+                }
+            }
+            db.lex.expect(inout c, in "|");
+        }
+        let id = expression(inout db, inout t, inout c);
+        let inputs = db.fields(in params);
+        return t.add(pos, CLOSURE, 0, id, 0, 0, inputs);
+    }
+    if db.lex.head(c, in "!") || db.lex.head(c, in "-") || db.lex.head(c, in "~") {
+        c.pos = c.pos +% 1;
+        let v = binary(inout db, inout t, inout c, PREFIX, records);
+        return t.form(pos, UNARY, head, v, 0);
+    }
+    let name = atom(inout db.lex, inout c);
+    if records && db.lex.head(c, in "{") {
+        let simple = db.lex.n.simple(name);
+        if upper(in db.lex, simple) {
+            let g = db.lex.group(inout c);
+            let fields = record(inout db, inout t, g, false);
+            return t.children(pos, RECORD_VALUE, name, fields);
+        }
+    }
+    t.atom(pos, name)
+}
+
+fn binary(inout db: Catalog, inout t: Tree, inout c: Span, minimum: u8, records: bool) -> u64 {
+    if !db.lex.more(c) {
+        db.lex.reject(c, in "expected an expression");
+        return 0;
+    }
+    let pos = c.pos;
+    let mut left = primary(inout db, inout t, inout c, records);
+    loop {
+        let kind = t.kind(left);
+        if !db.lex.more(c) || kind == WHILE || kind == FOR {
+            break;
+        }
+        if (kind == IF || kind == MATCH || kind == HANDLE)
+            && db.lex.follows(c, in "}")
+            && (db.lex.head(c, in "(") || db.lex.head(c, in "["))
+        {
+            break;
+        }
+        if db.lex.eat(inout c, in ".") {
+            if db.lex.head(c, in "{") {
+                db.lex.group(inout c);
+                continue;
+            }
+            let key = db.lex.name(inout c);
+            left = t.form(pos, FIELD, key, left, 0);
+        } else if minimum < PREFIX
+            && (db.lex.head(c, in ":>") || (db.lex.head(c, in "as") && db.lex.at(c, 1, in "%")))
+        {
+            if !db.lex.eat(inout c, in ":>") {
+                c.pos = c.pos +% 2;
+            }
+            let ty = read_type(inout db, inout c);
+            left = t.form(pos, CAST, ty, left, 0);
+        } else if db.lex.eat(inout c, in "?") {
+            left = t.form(pos, PROPAGATE, 0, left, 0);
+        } else if db.lex.head(c, in "(") {
+            let values = args(inout db, inout t, inout c);
+            left = t.add(pos, CALL, 0, left, 0, 0, values);
+        } else if db.lex.head(c, in "[") {
+            let mut probe = c;
+            let mut g = db.lex.group(inout probe);
+            if db.lex.head(probe, in "(") {
+                let types = type_list(inout db, inout c);
+                let values = args(inout db, inout t, inout c);
+                left = t.add(pos, CALL, 0, left, types.at, types.len, values);
+            } else {
+                c.pos = probe.pos;
+                let range = db.lex.eat(inout g, in "..");
+                let mut index = expression(inout db, inout t, inout g);
+                if range {
+                    let zero = t.atom(pos, db.lex.n.sym(in "0"));
+                    let op = db.lex.n.sym(in "..");
+                    index = t.form(pos, BINARY, op, zero, index);
+                }
+                if db.lex.more(g) {
+                    db.lex.reject(g, in "invalid index");
+                }
+                left = t.form(pos, INDEX, 0, left, index);
+            }
+        } else {
+            let p = precedence(in db.lex, c);
+            if p < minimum {
+                break;
+            }
+            let op = db.lex.word(inout c);
+            let right = if db.lex.n.eq(op, in "..") && !db.lex.more(c) {
+                t.atom(pos, 0)
+            } else {
+                binary(inout db, inout t, inout c, p +% 1, records)
+            };
+            left = t.form(pos, BINARY, op, left, right);
+        }
+    }
+    left
+}
+
+pub fn expression(inout db: Catalog, inout t: Tree, inout c: Span) -> u64 {
+    binary(inout db, inout t, inout c, ASSIGNMENT, true)
+}
+
+// A local variable named guard also occurs in the compiler. The following
+// token distinguishes its uses from the statement keyword.
+fn starts_guard(in l: Lex, c: Span) -> bool {
+    l.head(c, in "guard")
+        && c.pos +% 1 < c.end
+        && !l.at(c, 1, in "(")
+        && !l.at(c, 1, in ".")
+        && !l.at(c, 1, in "=")
+        && !l.at(c, 1, in ";")
+        && !l.at(c, 1, in "!=")
+        && !l.at(c, 1, in "==")
+        && !l.at(c, 1, in ">")
+        && !l.at(c, 1, in "<")
+        && !l.at(c, 1, in "&&")
+        && !l.at(c, 1, in "||")
+}
+
+fn self_terminating(kind: u8) -> bool {
+    kind == BLOCK
+        || kind == MATCH
+        || kind == IF
+        || kind == FOR
+        || kind == WHILE
+        || kind == HANDLE
+        || kind == FORMAT
+}
+
+pub fn block(inout db: Catalog, inout t: Tree, group: Span) -> u64 {
+    let mut c = group;
+    let mut statements = ChunkSeq::new[u64]();
+    let mut tail: u64 = 0;
+    loop {
+        if !db.lex.more(c) {
+            break;
+        }
+        if db.lex.eat(inout c, in ";") {
+            continue;
+        }
+        if db.lex.head(c, in "@") && db.lex.at(c, 1, in "allow") {
+            c.pos = c.pos +% 2;
+            db.lex.group(inout c);
+            continue;
+        }
+        if db.lex.head(c, in "use") && db.lex.at(c, 1, in "model") {
+            c.pos = c.pos +% 2;
+            db.lex.name(inout c);
+            db.lex.expect(inout c, in ";");
+            continue;
+        }
+        let pos = c.pos;
+        let guarded = starts_guard(in db.lex, c);
+        if guarded {
+            c.pos = c.pos +% 1;
+        }
+        if db.lex.eat(inout c, in "let") {
+            if db.lex.head(c, in "ghost") && db.lex.at(c, 1, in "mut") {
+                c.pos = c.pos +% 1;
+            }
+            let pat = pattern(inout db, inout t, inout c);
+            let ty = if db.lex.eat(inout c, in ":") {
+                read_type(inout db, inout c)
+            } else {
+                0
+            };
+            db.lex.expect(inout c, in "=");
+            let value = expression(inout db, inout t, inout c);
+            let other = if db.lex.eat(inout c, in "else") {
+                braced(inout db, inout t, inout c)
+            } else {
+                0
+            };
+            if guarded && other == 0 {
+                db.lex.reject(c, in "guard without else");
+            }
+            db.lex.expect(inout c, in ";");
+            statements.push(t.add(pos, BIND, ty, pat, value, other, empty()));
+        } else if guarded {
+            let test = binary(inout db, inout t, inout c, ASSIGNMENT, false);
+            db.lex.expect(inout c, in "else");
+            let other = braced(inout db, inout t, inout c);
+            statements.push(t.form(pos, GUARD, 0, test, other));
+            db.lex.eat(inout c, in ";");
+        } else if db.lex.head(c, in "defer") && db.lex.at(c, 1, in "{") {
+            c.pos = c.pos +% 1;
+            let action = braced(inout db, inout t, inout c);
+            statements.push(t.form(pos, DEFER, 0, action, 0));
+        } else {
+            let id = expression(inout db, inout t, inout c);
+            if !db.lex.more(c) {
+                tail = id;
+                break;
+            }
+            if !db.lex.eat(inout c, in ";") && !self_terminating(t.kind(id)) {
+                db.lex.reject(c, in "expected a semicolon");
+            }
+            statements.push(id);
+        }
+    }
+    let rows = db.list(in statements);
+    t.add(group.pos, BLOCK, 0, tail, 0, 0, rows)
+}
+
+pub fn parse_all(inout db: Catalog) {
+    for i in 0..db.funcs.len() {
+        if !db.lex.good() {
+            break;
+        }
+        if let Option::Some((_, f)) = db.funcs.entry_at(i) {
+            let mut t = syntax();
+            block(inout db, inout t, f.body);
+        }
+    }
+}

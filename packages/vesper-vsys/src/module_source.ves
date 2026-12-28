@@ -2,13 +2,17 @@
 // the module `sys::<name>` of the package that registers it: the types of its
 // `enum`, `flags` and `c struct` declarations, one `pub const` per constant and
 // one `pub fn` per function.
+use self::{Library, encode_or_refuse, mounted_library};
+use self::lexer::VsysError;
+use self::messages::render_message;
 use self::module_error::ModuleError;
 use self::module_ir::{SysLinkKind, SysModuleIr, SysName, SysTypeKind, const_at, type_at};
 use self::module_library::{
+    library_domains,
     library_imports,
     library_interface,
     library_kind,
-    library_source,
+    library_of,
     put_imports,
     put_integer,
     put_wrappers,
@@ -27,11 +31,13 @@ fn put_name(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, name: SysName) {
 }
 
 // What a package loader mounts for one module: the source of `sys::<name>`,
-// and the foreign library its functions call, empty when it declares none. A
-// `wasm_import` module also has the interface it imports and its functions.
+// and the foreign library its functions call (`mounted_library`), empty when it
+// declares none, or why that library is refused. A `wasm_import` module also
+// has the interface it imports and its functions.
 pub struct SysMount {
     pub declarations: ChunkSeq[u8],
     pub library: ChunkSeq[u8],
+    pub refusal: ChunkSeq[u8],
     pub link: SysLinkKind,
     pub interface: ChunkSeq[u8],
     pub imports: ChunkSeq[SysImport],
@@ -47,7 +53,8 @@ pub fn mount_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> 
     } else {
         name.extend(in ir.arena[ir.capability.start..ir.capability.end]);
     }
-    let library = library_source(in ir, in name.as_slice(), target);
+    let mut refusal = ChunkSeq::new[u8]();
+    let library = mounted_of(in ir, in name.as_slice(), target, inout refusal);
     let link = library_kind(in ir);
     let mut declarations: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_imports(inout declarations, in ir);
@@ -57,7 +64,49 @@ pub fn mount_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> 
     put_tables(inout declarations, in ir, in name.as_slice());
     let interface = library_interface(in ir);
     let imports = library_imports(in ir);
-    SysMount { declarations, library, link, interface, imports }
+    SysMount { declarations, library, refusal, link, interface, imports }
+}
+
+// The library of a module's declarations, or why it is not one.
+enum MountAttempt {
+    MountMade(Option[Library]),
+    MountUnmade(VsysError),
+}
+
+fn attempt(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> MountAttempt
+    eff [Fail[ModuleError]] {
+    handle Fail[VsysError] in {
+        MountAttempt::MountMade(library_of(in ir, in module, target))
+    } with {
+        return v => v,
+        raise(error, _) => MountAttempt::MountUnmade(error),
+    }
+}
+
+// The mounted library of the module, empty when it declares none; `refusal` is
+// why one that it declares is refused.
+fn mounted_of(
+    in ir: SysModuleIr,
+    in module: Slice[u8],
+    target: SysTarget,
+    inout refusal: ChunkSeq[u8],
+) -> ChunkSeq[u8] eff [Fail[ModuleError]] {
+    let library = match attempt(in ir, in module, target) {
+        MountAttempt::MountMade(library) => library,
+        MountAttempt::MountUnmade(error) => {
+            refusal.extend(in render_message(error, in "".as_bytes()).as_slice());
+            Option::None
+        },
+    };
+    let Option::Some(found) = library else {
+        return ChunkSeq::new[u8]();
+    };
+    let bytes = encode_or_refuse(sink found, inout refusal);
+    if !refusal.is_empty() {
+        return ChunkSeq::new[u8]();
+    }
+    let domains = library_domains(in ir, in module);
+    mounted_library(in domains.as_slice(), in bytes.as_slice())
 }
 
 // The source text of the module's constants.

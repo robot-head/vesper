@@ -1,20 +1,8 @@
-// @vesper/rewrite-cert: replays `VRWC\x01` Stage 4 rewrite-certificate chains
-// (manuscript §10.1, §10.5). The package links no compiler package, so a check
-// depends only on the certificate's bytes.
-//
-// A chain is the magic `VRWC`, a version byte, a little-endian `u16` step count
-// and that many steps. A step belongs to one of three domains:
-// 1. a bounded integer equation over `u8`, `u32`, `u64` or `i64`, matched
-//    against a fixed rule catalogue with range and totality side conditions;
-// 2. a trace of destination-hole blocks: each hole is filled once, with its own
-//    sort, by a value from no deeper block than the hole, a constructor's child
-//    holes have their parent's age, and a block ends with every hole of its age
-//    filled;
-// 3. an effect-handler refinement: state fusion needs a linear resumption, and
-//    an abortive hop may discard no live linear resource.
-//
-// Terms are written in preorder, so a producer calls the `push_*` functions in
-// the order the checker reads.
+// @vesper/rewrite-cert replays VRWC without depending on the optimizer.
+// Version 1 carries prefix trees, destination traces and handler steps.
+// Version 2 adds source sites, equality DAGs, region and SIMD checks.
+// The stage audit requires v2. Both formats share the scalar semantics,
+// the destination machine and the handler refinement rules.
 
 use @vesper-std/bytes::{
     push_u16_le,
@@ -26,6 +14,8 @@ use @vesper-std/bytes::{
 };
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 
+pub use self::dag::{IntegerProof, Proof, ProofKind, Substitution, TermWire, integer_proof};
+use self::dag::{MAX_PROOFS, MAX_TERMS, check_integer};
 pub const MAX_CERT_BYTES: u64 = 1048576;
 pub const MAX_STEPS: u16 = 4096;
 pub const MAX_TERM_DEPTH: u64 = 64;
@@ -176,6 +166,18 @@ pub copy enum CertReason {
     CertTruncatedLiveCount,
     CertAbandonedResource,
     CertUnknownHandlerOp,
+    CertTruncatedStep,
+    CertMissingSite,
+    CertDagLimit,
+    CertDagDepth,
+    CertDagIndex,
+    CertPremise,
+    CertContext,
+    CertSubstitution,
+    CertGuard,
+    CertConclusion,
+    CertRegion,
+    CertSimd,
 }
 
 // Why a chain is refused, and the zero-based step that refused it. A trailing
@@ -196,7 +198,7 @@ pub fn cert_error_reason(e: CertError) -> CertReason {
 pub fn cert_reason_text(reason: CertReason) -> Str {
     match reason {
         CertReason::CertTooLarge => "certificate bundle exceeds 1 MiB size ceiling",
-        CertReason::CertHeader => "missing or malformed VRWCv1 certificate header",
+        CertReason::CertHeader => "missing or malformed VRWC certificate header",
         CertReason::CertCountRange => "certificate step count must be in 1..=4096",
         CertReason::CertStepTag => "truncated certificate step tag",
         CertReason::CertUnknownDomain => "unknown certificate domain tag",
@@ -258,6 +260,18 @@ pub fn cert_reason_text(reason: CertReason) -> Str {
         CertReason::CertAbandonedResource =>
             "abortive handler discard abandons live linear frame resource",
         CertReason::CertUnknownHandlerOp => "unknown handler refinement opcode",
+        CertReason::CertTruncatedStep => "truncated rewrite step",
+        CertReason::CertMissingSite => "missing source site",
+        CertReason::CertDagLimit => "invalid term or proof count",
+        CertReason::CertDagDepth => "rewrite DAG too deep",
+        CertReason::CertDagIndex => "term outside the DAG or forward child edge",
+        CertReason::CertPremise => "equality premise must be an earlier proof",
+        CertReason::CertContext => "invalid equality or congruence path",
+        CertReason::CertSubstitution => "invalid rule substitution",
+        CertReason::CertGuard => "missing or invalid totality proof",
+        CertReason::CertConclusion => "conclusion does not connect input to output",
+        CertReason::CertRegion => "invalid or overflowing graded region allocation",
+        CertReason::CertSimd => "SIMD map changes a lane, operation or iteration bound",
     }
 }
 
@@ -298,7 +312,7 @@ fn op_of(byte: u8) -> Option[ArithOp] {
 }
 
 // The wire number of a rule.
-fn rule_byte(rule: IntRule) -> u8 {
+pub fn rule_byte(rule: IntRule) -> u8 {
     match rule {
         IntRule::AddZero => 1,
         IntRule::ZeroAdd => 2,
@@ -434,7 +448,7 @@ fn add_term(inout arena: ChunkSeq[Term], term: Term) -> u64 {
     id
 }
 
-fn term_at(in arena: ChunkSeq[Term], id: u64) -> Term {
+fn term_at(in arena: Slice[Term], id: u64) -> Term {
     arena.try_get(id).unwrap_or(leaf_term(TERM_VAR, 0, 0))
 }
 
@@ -494,8 +508,8 @@ fn read_term(
 }
 
 fn terms_equal(in arena: ChunkSeq[Term], a: u64, b: u64) -> bool {
-    let x = term_at(in arena, a);
-    let y = term_at(in arena, b);
+    let x = term_at(in arena.as_slice(), a);
+    let y = term_at(in arena.as_slice(), b);
     if x.tag != y.tag {
         return false;
     }
@@ -509,7 +523,7 @@ fn terms_equal(in arena: ChunkSeq[Term], a: u64, b: u64) -> bool {
 }
 
 fn is_const(in arena: ChunkSeq[Term], id: u64, value: i128) -> bool {
-    let t = term_at(in arena, id);
+    let t = term_at(in arena.as_slice(), id);
     t.tag == TERM_CONST && t.value == value
 }
 
@@ -517,7 +531,7 @@ fn is_binary(t: Term, tag: u8, op: ArithOp) -> bool {
     t.tag == tag && t.op == op
 }
 
-fn fits(width: IntWidth, value: i128) -> bool {
+pub fn fits(width: IntWidth, value: i128) -> bool {
     match width {
         IntWidth::CertU8 => value >= 0 && value <= U8_MAX,
         IntWidth::CertU32 => value >= 0 && value <= U32_MAX,
@@ -527,7 +541,7 @@ fn fits(width: IntWidth, value: i128) -> bool {
 }
 
 fn constants_fit(in arena: ChunkSeq[Term], id: u64, width: IntWidth) -> bool {
-    let t = term_at(in arena, id);
+    let t = term_at(in arena.as_slice(), id);
     if t.tag == TERM_CONST {
         return fits(width, t.value);
     }
@@ -540,7 +554,7 @@ fn constants_fit(in arena: ChunkSeq[Term], id: u64, width: IntWidth) -> bool {
 // Whether a term can never abort: constants, variables and wrapping arithmetic
 // over such terms. Checked arithmetic may raise `Fail[ArithOverflow]`.
 fn is_total(in arena: ChunkSeq[Term], id: u64, width: IntWidth) -> bool {
-    let t = term_at(in arena, id);
+    let t = term_at(in arena.as_slice(), id);
     if t.tag == TERM_CONST {
         return fits(width, t.value);
     }
@@ -551,7 +565,7 @@ fn is_total(in arena: ChunkSeq[Term], id: u64, width: IntWidth) -> bool {
 }
 
 // The exact result of checked arithmetic, or `None` where it overflows.
-fn eval_checked(width: IntWidth, op: ArithOp, a: i128, b: i128) -> Option[i128] {
+pub fn eval_checked(width: IntWidth, op: ArithOp, a: i128, b: i128) -> Option[i128] {
     if !fits(width, a) || !fits(width, b) {
         return Option::None;
     }
@@ -572,7 +586,7 @@ fn eval_checked(width: IntWidth, op: ArithOp, a: i128, b: i128) -> Option[i128] 
 
 // The result of wrapping arithmetic. The low 64 bits of a sum, difference or
 // product depend only on the low 64 bits of the operands.
-fn eval_wrapping(width: IntWidth, op: ArithOp, a: i128, b: i128) -> Option[i128] {
+pub fn eval_wrapping(width: IntWidth, op: ArithOp, a: i128, b: i128) -> Option[i128] {
     if !fits(width, a) || !fits(width, b) {
         return Option::None;
     }
@@ -596,9 +610,9 @@ fn folds_to(in arena: ChunkSeq[Term], l: Term, rhs: u64, width: IntWidth, tag: u
     if l.tag != tag {
         return false;
     }
-    let a = term_at(in arena, l.lhs);
-    let b = term_at(in arena, l.rhs);
-    let r = term_at(in arena, rhs);
+    let a = term_at(in arena.as_slice(), l.lhs);
+    let b = term_at(in arena.as_slice(), l.rhs);
+    let r = term_at(in arena.as_slice(), rhs);
     if a.tag != TERM_CONST || b.tag != TERM_CONST || r.tag != TERM_CONST {
         return false;
     }
@@ -635,8 +649,8 @@ fn reassociates(in arena: ChunkSeq[Term], l: Term, r: Term, op: ArithOp) -> bool
     if !is_binary(l, TERM_WRAPPING, op) || !is_binary(r, TERM_WRAPPING, op) {
         return false;
     }
-    let ab = term_at(in arena, l.lhs);
-    let bc = term_at(in arena, r.rhs);
+    let ab = term_at(in arena.as_slice(), l.lhs);
+    let bc = term_at(in arena.as_slice(), r.rhs);
     is_binary(ab, TERM_WRAPPING, op)
         && is_binary(bc, TERM_WRAPPING, op)
         && terms_equal(in arena, ab.lhs, r.lhs)
@@ -680,8 +694,8 @@ fn equation_fault(
     if !constants_fit(in arena, lhs, width) || !constants_fit(in arena, rhs, width) {
         return Option::Some(CertReason::CertConstRange);
     }
-    let l = term_at(in arena, lhs);
-    let r = term_at(in arena, rhs);
+    let l = term_at(in arena.as_slice(), lhs);
+    let r = term_at(in arena.as_slice(), rhs);
     let zero_result = is_const(in arena, rhs, 0);
     match rule {
         IntRule::AddZero => holds(
@@ -741,7 +755,7 @@ fn equation_fault(
         IntRule::WMulAssoc => holds(reassociates(in arena, l, r, ArithOp::CertMul)),
         // `(x +% y) -% y => x`.
         IntRule::WAddCancelTotal => {
-            let sum = term_at(in arena, l.lhs);
+            let sum = term_at(in arena.as_slice(), l.lhs);
             discards(
                 in arena,
                 is_binary(l, TERM_WRAPPING, ArithOp::CertSub)
@@ -1045,6 +1059,11 @@ fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason]
         if let Option::Some(reason) = fault {
             return Option::Some(reason);
         }
+        // Every created hole needs a distinct fill or give-up op. This
+        // bounds allocation even for a trace of large constructors.
+        if holes.table.len() > widen_u64(count) {
+            return Option::Some(CertReason::CertUnfilledClose);
+        }
         done = done +% 1;
     }
     if let Option::Some(_) = holes.blocks.try_get(0) {
@@ -1055,40 +1074,52 @@ fn destination_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason]
 
 // ---------------------------------------------------------------- handlers
 
-fn handler_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason] {
+fn read_handler(
+    in cert: Slice[u8],
+    inout at: Cursor,
+    site: u32,
+) -> Result[RewriteStepWire, CertReason] {
     let tag = match read_byte(in cert, inout at) {
         Option::Some(b) => b,
-        Option::None => return Option::Some(CertReason::CertTruncatedHandlerOp),
+        Option::None => return Result::Err(CertReason::CertTruncatedHandlerOp),
     };
     if tag == HANDLER_TAIL_LINEAR_FUSE {
         let linear = match read_byte(in cert, inout at) {
             Option::Some(b) => b,
-            Option::None => return Option::Some(CertReason::CertTruncatedLinearFlag),
+            Option::None => return Result::Err(CertReason::CertTruncatedLinearFlag),
         };
-        if let Option::None = read_short(in cert, inout at) {
-            return Option::Some(CertReason::CertTruncatedStateWords);
-        }
+        let words = match read_short(in cert, inout at) {
+            Option::Some(v) => v,
+            Option::None => return Result::Err(CertReason::CertTruncatedStateWords),
+        };
         if linear != FLAG_SET {
-            return Option::Some(CertReason::CertFusionNotLinear);
+            return Result::Err(CertReason::CertFusionNotLinear);
         }
-        return Option::None;
+        return Result::Ok(RewriteStepWire::WireTailFuse(site, true, words));
     }
     if tag == HANDLER_ABORTIVE_HOPPER {
         let live = match read_word(in cert, inout at) {
             Option::Some(v) => v,
-            Option::None => return Option::Some(CertReason::CertTruncatedLiveCount),
+            Option::None => return Result::Err(CertReason::CertTruncatedLiveCount),
         };
         if live != 0 {
-            return Option::Some(CertReason::CertAbandonedResource);
+            return Result::Err(CertReason::CertAbandonedResource);
         }
-        return Option::None;
+        return Result::Ok(RewriteStepWire::WireAbort(site, live));
     }
-    Option::Some(CertReason::CertUnknownHandlerOp)
+    Result::Err(CertReason::CertUnknownHandlerOp)
+}
+
+fn handler_fault(in cert: Slice[u8], inout at: Cursor) -> Option[CertReason] {
+    match read_handler(in cert, inout at, 0) {
+        Result::Ok(_) => Option::None,
+        Result::Err(reason) => Option::Some(reason),
+    }
 }
 
 // ---------------------------------------------------------------- chains
 
-fn has_header(in cert: Slice[u8]) -> bool {
+fn has_header(in cert: Slice[u8], version: u8) -> bool {
     if cert.len() < HEADER_BYTES {
         return false;
     }
@@ -1100,7 +1131,7 @@ fn has_header(in cert: Slice[u8]) -> bool {
         }
         i = i +% 1;
     }
-    cert.try_get(i) == Option::Some(WIRE_VERSION)
+    cert.try_get(i) == Option::Some(version)
 }
 
 fn refuse(step: u64, reason: CertReason) -> Result[(), CertError] {
@@ -1113,7 +1144,10 @@ pub fn verify_certificates(in cert: Slice[u8]) -> Result[(), CertError] {
     if cert.len() > MAX_CERT_BYTES {
         return refuse(0, CertReason::CertTooLarge);
     }
-    if !has_header(in cert) {
+    if has_header(in cert, DAG_VERSION) {
+        return verify_rewrite_certificate_chain(in cert);
+    }
+    if !has_header(in cert, WIRE_VERSION) {
         return refuse(0, CertReason::CertHeader);
     }
     // The header check leaves room for the step count.
@@ -1259,6 +1293,540 @@ pub fn push_abortive_hopper(inout r#out: ChunkSeq[u8], live_linear_resources: u3
     r#out.push(STEP_HANDLER);
     r#out.push(HANDLER_ABORTIVE_HOPPER);
     push_u32_le(inout r#out, live_linear_resources);
+}
+
+// ---------------------------------------------------------------- VRWC v2
+
+pub const DAG_VERSION: u8 = 2;
+const STEP_REGION: u8 = 4;
+const STEP_SIMD: u8 = 5;
+const NO_SITE: u32 = 4294967295;
+const NO_GUARD: u16 = 65535;
+const REFL: u8 = 0;
+const APPLY: u8 = 1;
+const CONGRUENCE: u8 = 2;
+const SYMMETRY: u8 = 3;
+const TRANSITIVITY: u8 = 4;
+const TWO_BINDINGS: u8 = 2;
+const THREE_BINDINGS: u8 = 3;
+const V128_BYTES: u64 = 16;
+const COUNT_OFFSET: u64 = HEADER_BYTES -% U16_BYTES;
+
+pub copy struct Request {
+    pub size: u64,
+    pub alignment: u64,
+}
+
+pub struct RegionProof {
+    pub base: u64,
+    pub used: u64,
+    pub capacity: u64,
+    pub grade: u64,
+    pub requests: ChunkSeq[Request],
+}
+
+pub copy struct Lane {
+    pub left: u8,
+    pub right: u8,
+}
+
+pub struct SimdProof {
+    pub width: IntWidth,
+    pub scalar: ArithOp,
+    pub vector: ArithOp,
+    pub remaining: u64,
+    pub lanes: ChunkSeq[Lane],
+}
+
+// The first field of every step locates it in the input tree. A destination
+// carries the operation count and the exact body written by push_open_block,
+// push_fill_ctor, push_fill_leaf and the other destination operations.
+pub enum RewriteStepWire {
+    WireInteger(u32, IntegerProof),
+    WireDestination(u32, u16, ChunkSeq[u8]),
+    WireTailFuse(u32, bool, u16),
+    WireAbort(u32, u32),
+    WireAllocate(u32, RegionProof),
+    WireVectorize(u32, SimdProof),
+}
+
+impl Cursor {
+    fn byte(inout self, in bytes: Slice[u8]) -> Result[u8, CertReason] {
+        match read_byte(in bytes, inout self) {
+            Option::Some(n) => Result::Ok(n),
+            Option::None => Result::Err(CertReason::CertTruncatedStep),
+        }
+    }
+
+    fn index(inout self, in bytes: Slice[u8]) -> Result[u16, CertReason] {
+        match read_short(in bytes, inout self) {
+            Option::Some(n) => Result::Ok(n),
+            Option::None => Result::Err(CertReason::CertTruncatedStep),
+        }
+    }
+
+    fn word(inout self, in bytes: Slice[u8]) -> Result[u32, CertReason] {
+        match read_word(in bytes, inout self) {
+            Option::Some(n) => Result::Ok(n),
+            Option::None => Result::Err(CertReason::CertTruncatedStep),
+        }
+    }
+
+    fn long(inout self, in bytes: Slice[u8]) -> Result[u64, CertReason] {
+        match read_long(in bytes, inout self) {
+            Option::Some(n) => Result::Ok(n),
+            Option::None => Result::Err(CertReason::CertTruncatedStep),
+        }
+    }
+
+    fn width(inout self, in bytes: Slice[u8]) -> Result[IntWidth, CertReason] {
+        match width_of(self.byte(in bytes)?) {
+            Option::Some(w) => Result::Ok(w),
+            Option::None => Result::Err(CertReason::CertWidth),
+        }
+    }
+
+    fn op(inout self, in bytes: Slice[u8]) -> Result[ArithOp, CertReason] {
+        match op_of(self.byte(in bytes)?) {
+            Option::Some(op) => Result::Ok(op),
+            Option::None => Result::Err(CertReason::CertRule),
+        }
+    }
+
+    fn dag_term(inout self, in bytes: Slice[u8]) -> Result[TermWire, CertReason] {
+        let tag = self.byte(in bytes)?;
+        if tag == TERM_CONST {
+            let lo = widen_u128(self.long(in bytes)?);
+            let hi = widen_u128(self.long(in bytes)?);
+            return Result::Ok(TermWire::WireConst(wrapping_i128(
+                lo | wrapping_shl_u128(hi, U64_BITS)
+            )));
+        }
+        if tag == TERM_VAR {
+            return Result::Ok(TermWire::WireInput(self.word(in bytes)?));
+        }
+        if tag != TERM_CHECKED && tag != TERM_WRAPPING {
+            return Result::Err(CertReason::CertLhsTerm);
+        }
+        let op = self.op(in bytes)?;
+        let a = self.index(in bytes)?;
+        let b = self.index(in bytes)?;
+        if tag == TERM_CHECKED {
+            Result::Ok(TermWire::WireChecked(op, a, b))
+        } else {
+            Result::Ok(TermWire::WireWrapping(op, a, b))
+        }
+    }
+
+    fn application(inout self, in bytes: Slice[u8]) -> Result[ProofKind, CertReason] {
+        let rule = self.byte(in bytes)?;
+        let count = self.byte(in bytes)?;
+        if count == 0 || count > THREE_BINDINGS {
+            return Result::Err(CertReason::CertSubstitution);
+        }
+        let x = self.index(in bytes)?;
+        let subst = if count == 1 {
+            Substitution::WireOne(x)
+        } else {
+            let y = self.index(in bytes)?;
+            if count == TWO_BINDINGS {
+                Substitution::WireTwo(x, y)
+            } else {
+                Substitution::WireThree(x, y, self.index(in bytes)?)
+            }
+        };
+        let premise = self.index(in bytes)?;
+        let guard = if premise == NO_GUARD {
+            Option::None
+        } else {
+            Option::Some(premise)
+        };
+        Result::Ok(ProofKind::WireApply(rule, subst, guard))
+    }
+
+    fn proof(inout self, in bytes: Slice[u8]) -> Result[Proof, CertReason] {
+        let tag = self.byte(in bytes)?;
+        let from = self.index(in bytes)?;
+        let to = self.index(in bytes)?;
+        let kind = if tag == REFL {
+            ProofKind::WireRefl
+        } else if tag == APPLY {
+            self.application(in bytes)?
+        } else if tag == SYMMETRY {
+            ProofKind::WireSymmetry(self.index(in bytes)?)
+        } else if tag == CONGRUENCE || tag == TRANSITIVITY {
+            let a = self.index(in bytes)?;
+            let b = self.index(in bytes)?;
+            if tag == CONGRUENCE {
+                ProofKind::WireCongruence(a, b)
+            } else {
+                ProofKind::WireTransitivity(a, b)
+            }
+        } else {
+            return Result::Err(CertReason::CertContext);
+        };
+        Result::Ok(Proof { from, to, kind })
+    }
+
+    fn integer(inout self, in bytes: Slice[u8]) -> Result[IntegerProof, CertReason] {
+        let width = self.width(in bytes)?;
+        let n = widen_u64(self.index(in bytes)?);
+        let m = widen_u64(self.index(in bytes)?);
+        if n == 0 || n > MAX_TERMS || m == 0 || m > MAX_PROOFS {
+            return Result::Err(CertReason::CertDagLimit);
+        }
+        let input = self.index(in bytes)?;
+        let output = self.index(in bytes)?;
+        let conclusion = self.index(in bytes)?;
+        let mut p = integer_proof(width, input, output, conclusion);
+        for i in 0..n {
+            p.terms.push(self.dag_term(in bytes)?);
+        }
+        for i in 0..m {
+            p.proofs.push(self.proof(in bytes)?);
+        }
+        check_integer(in p)?;
+        Result::Ok(sink p)
+    }
+}
+
+fn read_region(in cert: Slice[u8], inout at: Cursor) -> Result[RegionProof, CertReason] {
+    let base = at.long(in cert)?;
+    let used = at.long(in cert)?;
+    let capacity = at.long(in cert)?;
+    let grade = at.long(in cert)?;
+    let count = at.index(in cert)?;
+    if count == 0
+        || checked_add_u64(base, capacity).is_none()
+        || used > capacity
+        || grade > capacity -% used
+    {
+        return Result::Err(CertReason::CertRegion);
+    }
+    // Induction invariant: charged <= grade <= capacity - used. The
+    // checked address limit covers the additions even at the last byte.
+    let mut charged: u64 = 0;
+    let mut requests = ChunkSeq::new[Request]();
+    for i in 0..widen_u64(count) {
+        let size = at.long(in cert)?;
+        let alignment = at.long(in cert)?;
+        if alignment == 0 || (alignment & (alignment -% 1)) != 0 {
+            return Result::Err(CertReason::CertRegion);
+        }
+        let address = base +% used +% charged;
+        let padding = (0 -% address) & (alignment -% 1);
+        let available = grade -% charged;
+        if padding > available || size > available -% padding {
+            return Result::Err(CertReason::CertRegion);
+        }
+        charged = charged +% padding +% size;
+        requests.push(Request { size, alignment });
+    }
+    Result::Ok(RegionProof { base, used, capacity, grade, requests })
+}
+
+// Each side reads the same lane of its own vector. The scalar tail, if
+// any, begins after a full v128 and remains outside this transformation.
+fn read_simd(in cert: Slice[u8], inout at: Cursor) -> Result[SimdProof, CertReason] {
+    let width = at.width(in cert)?;
+    let scalar = at.op(in cert)?;
+    let vector = at.op(in cert)?;
+    let remaining = at.long(in cert)?;
+    let count = widen_u64(at.byte(in cert)?);
+    let bytes = match width {
+        IntWidth::CertU8 => 1,
+        IntWidth::CertU32 => U32_BYTES,
+        IntWidth::CertU64 | IntWidth::CertI64 => U64_BYTES,
+    };
+    if scalar != vector || count *% bytes != V128_BYTES || count > remaining {
+        return Result::Err(CertReason::CertSimd);
+    }
+    let mut lanes = ChunkSeq::new[Lane]();
+    for i in 0..count {
+        let left = at.byte(in cert)?;
+        let right = at.byte(in cert)?;
+        if widen_u64(left) != i || left != right {
+            return Result::Err(CertReason::CertSimd);
+        }
+        lanes.push(Lane { left, right });
+    }
+    Result::Ok(SimdProof { width, scalar, vector, remaining, lanes })
+}
+
+fn read_step(in cert: Slice[u8], inout at: Cursor) -> Result[RewriteStepWire, CertReason] {
+    let tag = at.byte(in cert)?;
+    let site = at.word(in cert)?;
+    if site == NO_SITE {
+        return Result::Err(CertReason::CertMissingSite);
+    }
+    if tag == STEP_INT {
+        let p = at.integer(in cert)?;
+        return Result::Ok(RewriteStepWire::WireInteger(site, sink p));
+    }
+    if tag == STEP_FIP_HOLE {
+        let start = at.pos;
+        if let Option::Some(reason) = destination_fault(in cert, inout at) {
+            return Result::Err(reason);
+        }
+        let count = read_u16_le(in cert, start).unwrap_or(0);
+        let mut trace = ChunkSeq::new[u8]();
+        trace.extend(in cert[(start +% U16_BYTES)..at.pos]);
+        return Result::Ok(RewriteStepWire::WireDestination(site, count, sink trace));
+    }
+    if tag == STEP_HANDLER {
+        return read_handler(in cert, inout at, site);
+    }
+    if tag == STEP_REGION {
+        let r = read_region(in cert, inout at)?;
+        return Result::Ok(RewriteStepWire::WireAllocate(site, sink r));
+    }
+    if tag == STEP_SIMD {
+        let v = read_simd(in cert, inout at)?;
+        return Result::Ok(RewriteStepWire::WireVectorize(site, sink v));
+    }
+    Result::Err(CertReason::CertUnknownDomain)
+}
+
+pub struct RewriteReader {
+    at: Cursor,
+    count: u64,
+    step: u64,
+}
+
+pub fn rewrite_reader(in cert: Slice[u8]) -> Result[RewriteReader, CertError] {
+    if cert.len() > MAX_CERT_BYTES {
+        return Result::Err(CertError { step: 0, reason: CertReason::CertTooLarge });
+    }
+    if !has_header(in cert, DAG_VERSION) {
+        return Result::Err(CertError { step: 0, reason: CertReason::CertHeader });
+    }
+    let count = read_u16_le(in cert, COUNT_OFFSET).unwrap_or(0);
+    if count == 0 || count > MAX_STEPS {
+        return Result::Err(CertError { step: 0, reason: CertReason::CertCountRange });
+    }
+    Result::Ok(RewriteReader { at: Cursor { pos: HEADER_BYTES }, count: widen_u64(count), step: 0 })
+}
+
+impl RewriteReader {
+    pub fn len(in self) -> u64 {
+        self.count
+    }
+
+    // Supply the same byte slice for every call. A failure leaves the
+    // reader at the beginning of the refused step.
+    pub fn next(
+        inout self.{at, count, step},
+        in cert: Slice[u8],
+    ) -> Result[RewriteStepWire, CertError] {
+        let step = self.step;
+        if step >= self.count {
+            return Result::Err(CertError { step, reason: CertReason::CertCountRange });
+        }
+        let mut at = Cursor { pos: self.at.pos };
+        let row = match read_step(in cert, inout at) {
+            Result::Ok(s) => s,
+            Result::Err(reason) => return Result::Err(CertError { step, reason }),
+        };
+        if step +% 1 == self.count && at.pos != cert.len() {
+            return Result::Err(CertError { step: self.count, reason: CertReason::CertTrailing });
+        }
+        self.at.pos = at.pos;
+        self.step = step +% 1;
+        Result::Ok(sink row)
+    }
+}
+
+pub fn verify_rewrite_certificate_chain(in cert: Slice[u8]) -> Result[(), CertError] {
+    let mut reader = rewrite_reader(in cert)?;
+    let count = reader.len();
+    for i in 0..count {
+        reader.next(in cert)?;
+    }
+    Result::Ok(())
+}
+
+pub fn decode_chain(in cert: Slice[u8]) -> Result[ChunkSeq[RewriteStepWire], CertError] {
+    let mut reader = rewrite_reader(in cert)?;
+    let count = reader.len();
+    let mut steps = ChunkSeq::with_capacity[RewriteStepWire](count);
+    for i in 0..count {
+        let row = reader.next(in cert)?;
+        steps.push(sink row);
+    }
+    Result::Ok(sink steps)
+}
+
+fn put_indices(inout bytes: ChunkSeq[u8], left: u16, right: u16) {
+    push_u16_le(inout bytes, left);
+    push_u16_le(inout bytes, right);
+}
+
+fn put_proof(inout bytes: ChunkSeq[u8], row: Proof) -> Result[(), CertReason] {
+    let tag = match row.kind {
+        ProofKind::WireRefl => REFL,
+        ProofKind::WireApply(_, _, _) => APPLY,
+        ProofKind::WireCongruence(_, _) => CONGRUENCE,
+        ProofKind::WireSymmetry(_) => SYMMETRY,
+        ProofKind::WireTransitivity(_, _) => TRANSITIVITY,
+    };
+    bytes.push(tag);
+    put_indices(inout bytes, row.from, row.to);
+    match row.kind {
+        ProofKind::WireRefl => {},
+        ProofKind::WireApply(rule, subst, guard) => {
+            bytes.push(rule);
+            match subst {
+                Substitution::WireOne(x) => {
+                    bytes.push(1);
+                    push_u16_le(inout bytes, x);
+                },
+                Substitution::WireTwo(x, y) => {
+                    bytes.push(TWO_BINDINGS);
+                    put_indices(inout bytes, x, y);
+                },
+                Substitution::WireThree(x, y, z) => {
+                    bytes.push(THREE_BINDINGS);
+                    put_indices(inout bytes, x, y);
+                    push_u16_le(inout bytes, z);
+                },
+            }
+            if guard == Option::Some(NO_GUARD) {
+                return Result::Err(CertReason::CertGuard);
+            }
+            push_u16_le(inout bytes, guard.unwrap_or(NO_GUARD));
+        },
+        ProofKind::WireSymmetry(i) => push_u16_le(inout bytes, i),
+        ProofKind::WireCongruence(i, j) | ProofKind::WireTransitivity(i, j) => {
+            put_indices(inout bytes, i, j);
+        },
+    }
+    Result::Ok(())
+}
+
+fn put_integer(inout bytes: ChunkSeq[u8], in p: IntegerProof) -> Result[(), CertReason] {
+    if p.terms.len() > MAX_TERMS || p.proofs.len() > MAX_PROOFS {
+        return Result::Err(CertReason::CertDagLimit);
+    }
+    bytes.push(width_byte(p.width));
+    push_u16_le(inout bytes, wrapping_u16(p.terms.len()));
+    push_u16_le(inout bytes, wrapping_u16(p.proofs.len()));
+    put_indices(inout bytes, p.input, p.output);
+    push_u16_le(inout bytes, p.conclusion);
+    for t in p.terms.as_slice() {
+        match t {
+            TermWire::WireConst(n) => push_const(inout bytes, n),
+            TermWire::WireInput(id) => push_var(inout bytes, id),
+            TermWire::WireChecked(op, a, b) => {
+                push_checked(inout bytes, op);
+                put_indices(inout bytes, a, b);
+            },
+            TermWire::WireWrapping(op, a, b) => {
+                push_wrapping(inout bytes, op);
+                put_indices(inout bytes, a, b);
+            },
+        }
+    }
+    for row in p.proofs.as_slice() {
+        put_proof(inout bytes, row)?;
+    }
+    Result::Ok(())
+}
+
+fn step_header(inout bytes: ChunkSeq[u8], tag: u8, site: u32) {
+    bytes.push(tag);
+    push_u32_le(inout bytes, site);
+}
+
+fn put_step(inout bytes: ChunkSeq[u8], in step: RewriteStepWire) -> Result[(), CertReason] {
+    match step {
+        RewriteStepWire::WireInteger(site, p) => {
+            step_header(inout bytes, STEP_INT, site);
+            put_integer(inout bytes, in p)?;
+        },
+        RewriteStepWire::WireDestination(site, count, trace) => {
+            if trace.len() > MAX_CERT_BYTES {
+                return Result::Err(CertReason::CertTooLarge);
+            }
+            step_header(inout bytes, STEP_FIP_HOLE, site);
+            push_u16_le(inout bytes, count);
+            bytes.extend(in trace.as_slice());
+        },
+        RewriteStepWire::WireTailFuse(site, linear, words) => {
+            step_header(inout bytes, STEP_HANDLER, site);
+            bytes.push(HANDLER_TAIL_LINEAR_FUSE);
+            bytes.push(if linear { FLAG_SET } else { FLAG_CLEAR });
+            push_u16_le(inout bytes, words);
+        },
+        RewriteStepWire::WireAbort(site, live) => {
+            step_header(inout bytes, STEP_HANDLER, site);
+            bytes.push(HANDLER_ABORTIVE_HOPPER);
+            push_u32_le(inout bytes, live);
+        },
+        RewriteStepWire::WireAllocate(site, r) => {
+            let n = r.requests.len();
+            if n > widen_u64(u16::MAX) {
+                return Result::Err(CertReason::CertRegion);
+            }
+            step_header(inout bytes, STEP_REGION, site);
+            push_u64_le(inout bytes, r.base);
+            push_u64_le(inout bytes, r.used);
+            push_u64_le(inout bytes, r.capacity);
+            push_u64_le(inout bytes, r.grade);
+            push_u16_le(inout bytes, wrapping_u16(n));
+            for req in r.requests.as_slice() {
+                push_u64_le(inout bytes, req.size);
+                push_u64_le(inout bytes, req.alignment);
+            }
+        },
+        RewriteStepWire::WireVectorize(site, v) => {
+            let n = v.lanes.len();
+            if n > V128_BYTES {
+                return Result::Err(CertReason::CertSimd);
+            }
+            step_header(inout bytes, STEP_SIMD, site);
+            bytes.push(width_byte(v.width));
+            bytes.push(op_byte(v.scalar));
+            bytes.push(op_byte(v.vector));
+            push_u64_le(inout bytes, v.remaining);
+            bytes.push(wrapping_u8(n));
+            for lane in v.lanes.as_slice() {
+                bytes.push(lane.left);
+                bytes.push(lane.right);
+            }
+        },
+    }
+    Result::Ok(())
+}
+
+// Replay exactly the bytes emitted at each step boundary. A malformed
+// destination trace cannot supply or consume bytes of an adjacent step.
+// An error returns only its position and reason, never a partial chain.
+pub fn encode_chain(in rows: ChunkSeq[RewriteStepWire]) -> Result[ChunkSeq[u8], CertError] {
+    if rows.is_empty() || rows.len() > widen_u64(MAX_STEPS) {
+        return Result::Err(CertError { step: 0, reason: CertReason::CertCountRange });
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in MAGIC.as_bytes());
+    bytes.push(DAG_VERSION);
+    push_u16_le(inout bytes, wrapping_u16(rows.len()));
+    let mut step: u64 = 0;
+    for row in rows {
+        let mut at = Cursor { pos: bytes.len() };
+        if let Result::Err(reason) = put_step(inout bytes, in row) {
+            return Result::Err(CertError { step, reason });
+        }
+        if bytes.len() > MAX_CERT_BYTES {
+            return Result::Err(CertError { step, reason: CertReason::CertTooLarge });
+        }
+        if let Result::Err(reason) = read_step(in bytes.as_slice(), inout at) {
+            return Result::Err(CertError { step, reason });
+        }
+        if at.pos != bytes.len() {
+            return Result::Err(CertError { step, reason: CertReason::CertTrailing });
+        }
+        step = step +% 1;
+    }
+    Result::Ok(sink bytes)
 }
 
 test {
@@ -1526,6 +2094,86 @@ test {
             && refused(in cert_new(0), 0, CertReason::CertCountRange)
             && refused(in trailing, 1, CertReason::CertTrailing)
             && refused(in short, 1, CertReason::CertStepTag)
+    }
+
+    fn chain_fault(in bytes: ChunkSeq[u8], index: u64, reason: CertReason) -> bool {
+        match verify_rewrite_certificate_chain(in bytes.as_slice()) {
+            Result::Err(e) => cert_error_step(e) == index && cert_error_reason(e) == reason,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_stage_gate_requires_a_bounded_v2_chain() -> bool {
+        let mut old = cert_new(1);
+        push_tail_fuse(inout old, true, 1);
+        if !accepted(in old) || !chain_fault(in old, 0, CertReason::CertHeader) {
+            return false;
+        }
+        let mut bytes = cert_new(0);
+        bytes.try_set(MAGIC.len(), DAG_VERSION);
+        if !chain_fault(in bytes, 0, CertReason::CertCountRange) {
+            return false;
+        }
+        bytes.try_write_u16_le(COUNT_OFFSET, MAX_STEPS +% 1);
+        if !chain_fault(in bytes, 0, CertReason::CertCountRange) {
+            return false;
+        }
+        bytes.resize(MAX_CERT_BYTES +% 1, 0);
+        chain_fault(in bytes, 0, CertReason::CertTooLarge)
+    }
+
+    fn test_raw_step_header_and_linearity() -> bool {
+        let mut bytes = cert_new(1);
+        bytes.try_set(MAGIC.len(), DAG_VERSION);
+        step_header(inout bytes, u8::MAX, 7);
+        if !chain_fault(in bytes, 0, CertReason::CertUnknownDomain) {
+            return false;
+        }
+        bytes.try_set(HEADER_BYTES, STEP_HANDLER);
+        bytes.try_write_u32_le(HEADER_BYTES +% 1, NO_SITE);
+        if !chain_fault(in bytes, 0, CertReason::CertMissingSite) {
+            return false;
+        }
+        bytes.try_write_u32_le(HEADER_BYTES +% 1, 7);
+        bytes.push(HANDLER_TAIL_LINEAR_FUSE);
+        let flag = bytes.len();
+        bytes.push(u8::MAX);
+        push_u16_le(inout bytes, 1);
+        if !chain_fault(in bytes, 0, CertReason::CertFusionNotLinear) {
+            return false;
+        }
+        bytes.try_set(flag, FLAG_SET);
+        accepted(in bytes)
+    }
+
+    fn test_rejected_step_does_not_advance_the_reader() -> bool {
+        let mut bytes = cert_new(2);
+        bytes.try_set(MAGIC.len(), DAG_VERSION);
+        step_header(inout bytes, STEP_HANDLER, 3);
+        bytes.push(HANDLER_ABORTIVE_HOPPER);
+        push_u32_le(inout bytes, 0);
+        step_header(inout bytes, STEP_HANDLER, 4);
+        bytes.push(HANDLER_ABORTIVE_HOPPER);
+        push_u32_le(inout bytes, 1);
+        let mut reader = match rewrite_reader(in bytes.as_slice()) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false,
+        };
+        if let Result::Err(_) = reader.next(in bytes.as_slice()) {
+            return false;
+        }
+        for _ in 0..2 {
+            match reader.next(in bytes.as_slice()) {
+                Result::Ok(_) => return false,
+                Result::Err(e) =>
+                    if cert_error_step(e) != 1
+                        || cert_error_reason(e) != CertReason::CertAbandonedResource
+                {
+                    return false;
+                },
+            }
+        }
+        true
     }
 
     // A term nested `depth` checked additions deep on the left.
