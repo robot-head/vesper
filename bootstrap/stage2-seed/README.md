@@ -49,6 +49,20 @@ aspect bootstrap stage2 -- refresh-seed
 The task runs the same chain under the pinned Wasmtime CLI and replaces
 `stage2.wasm` with B. Commit the refreshed seed in its own pull request.
 
+A seed that rebuilds itself may still carry a change that no source shows, so
+the current seed must build the new one:
+
+```sh
+aspect bootstrap stage2 -- check-seed ../refresh   # a checkout of the pull request
+```
+
+Run it from a checkout of `main`. It runs the refresh chain from `main`'s seed
+over the sources in the other checkout, without running any of its tasks, and
+fails unless the result is the seed committed there. The `Stage 2 seed`
+workflow does the same on GitHub, and `CI gate` waits for it
+([the CI gate](../../docs/ci-platforms.md#the-ci-gate)). Refresh the seed again
+when the pull request's compiler sources change.
+
 ## Seed heap
 
 A compiler's heap size is fixed when it is built. A seed built with the

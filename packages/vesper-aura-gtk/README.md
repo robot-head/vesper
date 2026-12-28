@@ -42,6 +42,12 @@ leaves the native tree untouched. `audit` reads the tree back through GTK's own
 accessors and compares it with the expected tree, including layouts, grid
 cells, CSS classes and virtual list row counts.
 
+An input's `Value` is controlled. After the app receives a Changed event, the
+next render writes its `Value` to the entry, so the app can clear the field or
+refuse an edit. Text equal to what the entry holds is not written, and a write
+keeps the cursor's place. A field without a Changed subscription keeps what the
+user typed until the app renders a different `Value`.
+
 Programmatic `Value` updates block the entry's `changed` registration, so only
 user edits are routed. Signals queued for a handler that was disconnected
 before the drain are counted as stale and never delivered. The window's close

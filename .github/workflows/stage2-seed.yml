@@ -1,0 +1,106 @@
+name: Stage 2 seed
+# Checks that main's Stage 2 seed builds the seed a commit changes to, from the
+# commit's own sources, and posts the "Stage 2 seed" status that CI gate waits
+# for (.aspect/ci-gate.axl). Start it by hand on main, because a pull request's
+# own runs use the workflows of that pull request.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact 40-character SHA of the pull request's newest commit
+        required: true
+        type: string
+
+permissions:
+  # The approval job reads the ci-approval environment's rules.
+  actions: read
+  contents: read
+
+concurrency:
+  group: stage2-seed-${{ inputs.sha }}
+  cancel-in-progress: true
+
+jobs:
+  approval:
+    name: Approval
+    uses: ./.github/workflows/ci-approval.yml
+
+  check:
+    name: Rebuild the seed with main's seed
+    needs: approval
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Main's compiler reads these sources; none of their tasks run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.sha }}
+          path: target/seed-source
+          persist-credentials: false
+      - uses: ./.github/actions/aspect
+      - run: aspect ci prepare-runner
+      - run: aspect ci install-wasmtime
+      - run: aspect bootstrap stage2 -- check-seed target/seed-source
+        env:
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+
+  report:
+    name: Post the result on the commit
+    needs: check
+    if: always() && needs.check.result != 'skipped' && needs.check.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .aspect
+            .github/actions/aspect
+      - uses: ./.github/actions/aspect
+      - run: aspect ci report-stage2-seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ inputs.sha }}
+          RESULT: ${{ needs.check.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  gate:
+    name: Sum up CI for the commit
+    needs: report
+    if: always() && needs.report.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # In turn with the runs of ci-gate.yml for the commit, so that one which
+    # read the statuses before the result was posted cannot post after this.
+    concurrency:
+      group: ci-gate-${{ inputs.sha }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .aspect
+            .github/actions/aspect
+      - uses: ./.github/actions/aspect
+      - run: aspect ci gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ inputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

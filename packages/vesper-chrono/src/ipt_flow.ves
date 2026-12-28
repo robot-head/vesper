@@ -514,7 +514,11 @@ fn direct(
         return Option::Some(next_ip);
     }
     let kind = if insn.flow == FLOW_CALL {
-        call_push(inout w, next_ip);
+        // The processor keeps no return address for a call to the next
+        // instruction, so none is expected back.
+        if insn.target != next_ip {
+            call_push(inout w, next_ip);
+        }
         BranchKind::DirectCall
     } else if insn.flow == FLOW_UNCOND {
         BranchKind::DirectJump
@@ -763,4 +767,60 @@ pub fn reconstruct_pt(
         stopped_at: w.stopped_at,
         branches: w.branches,
     })
+}
+
+test {
+    use self::ete_flow::{default_flow_limits, single_code_image};
+    use self::ipt::decode_packets;
+
+    const BASE: u64 = 0x1000;
+    const CODE_BYTES: u64 = 23;
+    const NOP: u8 = 0x90;
+    const INNER_AT: u64 = 0x10;
+    const AFTER_OUTER_CALL: u64 = 0x1005;
+
+    // Where the compressed return of the trace goes: a call from 0x1000 to
+    // 0x1010, which calls the next instruction, pops and returns.
+    fn test_zero_length_call_leaves_no_return_address() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        code.resize(CODE_BYTES, NOP);
+        // call 0x1010
+        let outer: [u8; 5] = [0xe8, 0x0b, 0, 0, 0];
+        // call 0x1015; pop rax; ret
+        let inner: [u8; 7] = [0xe8, 0, 0, 0, 0, 0x58, 0xc3];
+        for i in 0..5 {
+            code.try_set(i, outer[i]);
+        }
+        for i in 0..7 {
+            code.try_set(INNER_AT +% i, inner[i]);
+        }
+        let image = single_code_image(BASE, inout code);
+        let mut trace = ChunkSeq::new[u8]();
+        for _ in 0..8 {
+            trace.push(0x02);
+            trace.push(0x82);
+        }
+        // PSBEND, MODE.Exec for 64-bit, TIP.PGE at the base, one taken TNT
+        // bit and PAD.
+        let rest: [u8; 11] = [0x02, 0x23, 0x99, 0x01, 0x51, 0x00, 0x10, 0x00, 0x00, 0x06, 0x00];
+        for i in 0..11 {
+            trace.push(rest[i]);
+        }
+        let mut returned: u64 = 0;
+        if let Result::Ok(packets) = decode_packets(in trace.as_slice()) {
+            let limits = default_flow_limits();
+            if let Result::Ok(flow) = reconstruct_pt(in packets.as_slice(), in image, in limits) {
+                for i in 0..flow.branches.len() {
+                    if let Option::Some(b) = flow.branches.try_get(i) {
+                        if let BranchKind::Return {
+                            compressed: _
+                        } = b.kind {
+                            returned = b.to.unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        returned == AFTER_OUTER_CALL
+    }
 }
