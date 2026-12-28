@@ -10360,7 +10360,7 @@ Every Prism request allocates from a `Region::scoped(64.kib(), ...)` `VirtualAre
 
 Prism parses HTTP headers and JSON structural indices via *Vesper Vector* (`eff [Isa[P]]` across `AVX-512`, `Arm SVE2`, `RISC-V RVV`, and `NEON`), casts HTTP/2 and RFC 6455 WebSocket headers in `O(1)` via *Vesper Bridge* `wire struct` views over Domain-1 `io_uring` buffers, and isolates foreign C TLS libraries in 1.5 ns via Intel MPK and Arm POE.
 
-Prism's `@route` and `@derive(JsonSliceDecode, OpenApiSchema)` macros run inside *Vesper Forge*'s fuel-metered Wasmtime sandbox in under 50 microseconds (`macro_emits_effects = []`). Because effects are empty, a compromised serialization macro cannot invoke `Net` or `Storage`. Lean 4 extraction (`packages/vesper-lean-extract`) translates route handlers into `EffM` definitions to prove _Paralegal_-class (OSDI 2025) authorization and privacy invariants in three tactic lines.
+Routes are data: a program registers each method and path pattern, such as `/v1/orgs/:org_id/events`, in the radix router of `@vesper/prism-router` and parses the captured segments itself. A request decoder is an ordinary function, since `@derive` writes only `Eq`, `Ord`, `Hash` and `Arbitrary` conformances (#link(<ch-6-3>)[Section 7.3]). Lean 4 extraction (`packages/vesper-lean-extract`) translates route handlers into `EffM` definitions to prove _Paralegal_-class (OSDI 2025) authorization and privacy invariants in three tactic lines.
 
 === 36.2 Typestate Linear Protocol Obligations and Disconnect Cancel Safety
 <ch-33-2>
@@ -10409,21 +10409,19 @@ copy struct OrgWriteGrant {
     actor_id: u64,
 }
 
-// 2. WASI wasm32-wasip2 derive macro (emits_effects = []):
-// Generates zero-copy Region arena JSON decoder + OpenAPI 3.1 schema in under 50us!
-@derive(JsonSliceDecode, OpenApiSchema)
+// 2. The request body, borrowed from the request's region. `decode_ingest_event`
+// is an ordinary function that reads these fields from the JSON body.
 copy struct IngestEventReq[r: Region] {
     topic: RegionStr[r],
     crc32: u32,
     payload: RegionSlice[r, u8],
 }
 
-// 3. Unary JSON Ingestion Route:
+// 3. Unary JSON Ingestion Route, `POST /v1/orgs/:org_id/events`:
 // - Request memory comes from the Region, not the global heap.
 // - inout shard.{rate_buckets, metrics} mutates core-local state without Arc/Mutex.
 // - sink res: Responder[HeadersPending] is linear: every branch MUST discharge `res`
 //   (via `res.json`, `res.problem`, or `res.abort_on_peer_reset`) without unguarded `?` (E0402)!
-@route("POST /v1/orgs/{org_id:u64}/events")
 fn ingest_event[P: IsaProfile](
     org_id: u64,
     in req_raw: HttpRequestView,
@@ -10451,7 +10449,7 @@ fn ingest_event[P: IsaProfile](
     };
 
     // Safe SIMD JSON parse into the 64 KiB per-request VirtualArena (`req`):
-    let Ok(body) = Json::try_parse_simd[P, IngestEventReq[req]](in req, in req_raw.body()) else {
+    let Ok(body) = decode_ingest_event[P](in req, in req_raw.body()) else {
         return res.problem(400, "malformed JSON request payload");
     };
 
@@ -10474,8 +10472,8 @@ fn ingest_event[P: IsaProfile](
     }
 }
 
-// 4. Typestate Protocol Upgrade: HTTP Responder -> linear struct WsSession
-@route("GET /v1/orgs/{org_id:u64}/tail")
+// 4. Typestate Protocol Upgrade, `GET /v1/orgs/:org_id/tail`:
+// HTTP Responder -> linear struct WsSession
 fn live_event_tail(
     org_id: u64,
     in req_raw: HttpRequestView,
@@ -10495,7 +10493,24 @@ fn live_event_tail(
     }
 }
 
-// 5. Per-Core io_uring Listener Mounting Region Arena & Lexical Auth Middleware:
+// 5. The route table. `api_dispatch` resolves a request in it, parses the
+// captured `org_id`, and calls the handler of the matched route.
+fn api_routes() -> Router eff [Fail[RouteFault]] {
+    let mut routes = router_new(default_router_limits());
+    let _ = router_insert(
+        inout routes,
+        in "POST".as_bytes(),
+        in "/v1/orgs/:org_id/events".as_bytes(),
+    );
+    let _ = router_insert(
+        inout routes,
+        in "GET".as_bytes(),
+        in "/v1/orgs/:org_id/tail".as_bytes(),
+    );
+    routes
+}
+
+// 6. Per-Core io_uring Listener Mounting Region Arena & Lexical Auth Middleware:
 fn serve_shard(
     inout shard.{rate_buckets, metrics}: WorkerShard,
     in jwt_keys: JwtKeyRing,
@@ -10504,7 +10519,7 @@ fn serve_shard(
     Prism::listen_uring(in cfg.bind_addr, |in raw_req, sink responder| {
         Region::scoped(64.kib(), |cap req| {
             handle Auth in {
-                ApiRouter::dispatch[Avx2](
+                api_dispatch[Avx2](
                     in raw_req,
                     inout shard.{rate_buckets, metrics},
                     in cfg,
@@ -10581,7 +10596,7 @@ A handler asks about its client and its time through the response it holds. `res
 
 `@vesper/prism-h3-server` (`packages/vesper-prism-h3-server`) answers HTTP/3 with the same kind of handler, on Linux. `h3_listen` takes a UDP port, a DER ECDSA P-256 certificate and its private key, and `h3_step` takes one turn for all the connections that share the port; a program that also serves TCP calls `server_step` and `h3_step` in one loop. The handler receives each whole request and answers it with a whole response. A streamed body or a WebSocket upgrade is answered 501, `res.abort_on_peer_reset()` resets the request's stream with `H3_REQUEST_CANCELLED`, and `res.peer_stream_reset()` is always false. A response that closes the connection sends `GOAWAY`, and a packet that does not authenticate is dropped without ending its connection. `max_connections`, `idle_ms`, `deadline_ms` and the request body limit of `ServerConfig` apply, and `handshake_ms` bounds a handshake. A program that uses the package links the `vesper_warp_keys` and `vesper_crypto_sys` libraries.
 
-`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams. The `Cancel` effect, per-request `Region` arenas and the `@route` effect-row auditor are not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
+`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams. The `Cancel` effect and per-request `Region` arenas are not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
 
 
 == 37. Vesper Chorus: Choreographic Consensus and Zero-Copy RDMA
