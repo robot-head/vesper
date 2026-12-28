@@ -8,6 +8,9 @@
 //
 // Complete a member of a struct value, where an enum has a variant of the
 // struct's name. `vesper lsp` offers the struct's field.
+//
+// Edit only the comments of a checked package buffer. `vesper lsp` answers with
+// the check's diagnostic, moved, without waiting for another check.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -55,6 +58,13 @@ const FIELDS_COMPLETION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/c
 const FIELD_LABEL: Str = "\"label\":\"metrics\"";
 const FIELD_KIND: Str = "\"kind\":5";
 const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
+// The package buffer, then the same with a comment line above and one after the
+// unknown name, which a check reads alike.
+const LAYOUT_TAIL: Str = "\",\"text\":\"fn main() -> i64 {\\n    missing_name()\\n}\\n\"}}}";
+const CHANGE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":2,\"uri\":\"file://";
+const CHANGE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"// about\\nfn main() -> i64 {\\n    missing_name() // why\\n}\\n\"}]}}";
+const CHANGED_VERSION: Str = "\"version\":2";
+const MOVED_START: Str = "\"start\":{\"character\":4,\"line\":2}";
 
 fn contains(in data: Slice[u8], in needle: Str) -> bool {
     let wanted = needle.as_bytes();
@@ -253,6 +263,79 @@ fn field_session(in cli: Str, in dir: Str) -> bool
     answered
 }
 
+// Waits for the check of a package buffer, then edits only its comments: the
+// first answer to the edit still holds the diagnostic, where it moved.
+fn layout_requests(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in file: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in file);
+    opened.push_str(in LAYOUT_TAIL);
+    let mut changed = String::new();
+    changed.push_str(in CHANGE_HEAD);
+    changed.push_str(in file);
+    changed.push_str(in CHANGE_TAIL);
+    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in UNKNOWN_NAME) {
+            break;
+        }
+    }
+    if write_frame(inout proc, in changed.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in CHANGED_VERSION) {
+            if !contains(in frame.as_slice(), in UNKNOWN_NAME)
+                || !contains(in frame.as_slice(), in MOVED_START)
+            {
+                return false;
+            }
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn layout_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let package = under(in dir, in "layout");
+    create_dir_all(in under(in package.as_str(), in "src").as_str());
+    put(in package.as_str(), in "Loom.toml", in MANIFEST);
+    put(in package.as_str(), in "src/main.ves", in SUITE);
+    let mut proc = match server(in cli, in package.as_str()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = layout_requests(
+        inout proc,
+        in under(in package.as_str(), in "src/main.ves").as_str(),
+    );
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let Option::Some(default_cli) = var(in COMPILER) else {
         return 1;
@@ -267,6 +350,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         session(in cli.as_str(), in dir.as_str())
             && large_session(in cli.as_str(), in dir.as_str())
             && field_session(in cli.as_str(), in dir.as_str())
+            && layout_session(in cli.as_str(), in dir.as_str())
     } with {
         return ok => ok,
         raise(_, _) => false,
