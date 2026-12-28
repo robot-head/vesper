@@ -72,19 +72,23 @@ export function inferIntType(a, b) {
 // The failure types and variants the runtime itself raises.
 export const RUNTIME_ERROR = 'RuntimeError';
 const DIVISION_BY_ZERO = 'DivisionByZero';
+const ARITH_OVERFLOW = 'ArithOverflow';
+const OVERFLOW = 'Overflow';
+const SHIFT_OPS = new Set(['<<', '>>', '<<%']);
 
 const failure = (enumName, variant) =>
   new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName, variant, shape: 'unit', fields: {} }]);
 
 export function evalIntBinOp(op, a, b) {
-  const ty = inferIntType(a, b);
+  // A shift has the type of its left operand, whatever the count's type.
+  const ty = SHIFT_OPS.has(op) ? inferIntType(a) : inferIntType(a, b);
   const lv = BigInt(a.val);
   const rv = BigInt(b.val);
   const { min, max, bits } = intBounds(ty);
 
   const check = res => {
     if (res < min || res > max) {
-      throw failure('ArithOverflow', 'Overflow');
+      throw failure(ARITH_OVERFLOW, OVERFLOW);
     }
     return mkInt(res, ty);
   };
@@ -112,7 +116,7 @@ export function evalIntBinOp(op, a, b) {
     // A count of the type's width or more raises, except for the wrapping shift.
     case '<<':
     case '>>':
-      if (rv < 0n || rv >= bits) throw failure('ArithOverflow', 'Overflow');
+      if (rv < 0n || rv >= bits) throw failure(ARITH_OVERFLOW, OVERFLOW);
       return mkInt(wrapInt(op === '<<' ? lv << rv : lv >> rv, ty), ty);
     case '<<%': return mkInt(wrapInt(lv << (rv & (bits - 1n)), ty), ty);
     case '==': return mkBool(lv === rv);
@@ -157,7 +161,7 @@ export function evalCast(op, val, targetTy) {
     const { min, max } = intBounds(targetTy);
     if (op === 'as?') {
       if (big < min || big > max) {
-        throw failure('ArithOverflow', 'Overflow');
+        throw failure(ARITH_OVERFLOW, OVERFLOW);
       }
       return mkInt(big, targetTy);
     }
@@ -343,6 +347,19 @@ export function formatOutput(v, heap = null) {
   }
 }
 
+// The escapes of Rust's `{:?}`, which the compiler prints strings with.
+const SHORT_ESCAPES = { '\0': '\\0', '\t': '\\t', '\n': '\\n', '\r': '\\r', '\\': '\\\\', '"': '\\"' };
+const UNPRINTABLE = /^[\p{C}\p{Z}\p{Grapheme_Extend}]$/u;
+
+function debugString(text) {
+  const escaped = Array.from(text, ch => {
+    if (Object.hasOwn(SHORT_ESCAPES, ch)) return SHORT_ESCAPES[ch];
+    if (ch === ' ' || !UNPRINTABLE.test(ch)) return ch;
+    return `\\u{${ch.codePointAt(0).toString(16)}}`;
+  }).join('');
+  return `"${escaped}"`;
+}
+
 // A value as the compiler's `run` prints it, or null where the debugger does
 // not know that form, so that the two are not compared.
 export function compilerDisplay(v, heap = null) {
@@ -357,7 +374,7 @@ export function compilerDisplay(v, heap = null) {
     case 'unit': return formatOutput(v);
     // A character literal is a `u32`, printed as its number.
     case 'char': return String(v.val);
-    case 'str': return JSON.stringify(v.val);
+    case 'str': return debugString(v.val);
     case 'float': return Number.isFinite(v.val) ? compilerFloat(v.val, v.ty) : formatOutput(v);
     case 'ghost': return compilerDisplay(v.inner, heap);
     case 'tuple': {

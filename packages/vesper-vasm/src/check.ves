@@ -47,7 +47,9 @@ const LOCATION_POR: u64 = 71;
 const LOCATIONS: u64 = 72;
 // Not a register: whether the stack's alignment on entry is known.
 const LOCATION_ALIGNED: u64 = 72;
-const REGISTER_CELLS: u64 = 73;
+// Not a register: whether the x86-64 return address is as `call` left it.
+const LOCATION_RETURN: u64 = 73;
+const REGISTER_CELLS: u64 = 74;
 // Stored slots a routine's state keeps at once.
 const SLOTS: u64 = 64;
 const STRIDE: u64 = REGISTER_CELLS + SLOTS;
@@ -547,6 +549,7 @@ fn fresh(inout state: ChunkSeq[Cell], aligned: bool) {
     for location in 0..LOCATIONS {
         put(inout state, location, entry_value(location));
     }
+    put(inout state, LOCATION_RETURN, entry_value(LOCATION_RETURN));
     if aligned {
         put(inout state, LOCATION_ALIGNED, entry_value(LOCATION_ALIGNED));
     }
@@ -582,6 +585,13 @@ fn store(inout state: ChunkSeq[Cell], arch: u64, base: Cell, offset: u64, bits: 
     let root = base.reg;
     let address = base.at +% offset;
     let bytes = bits / BYTE_BITS;
+    // `call` leaves the return address in the eight bytes at the entry `rsp`.
+    let mut return_slot = unknown();
+    return_slot.root = X86_RSP;
+    return_slot.bytes = X86_RETURN_ADDRESS;
+    if arch == ARCH_X86_64 && overlaps(return_slot, root, address, bytes) {
+        put(inout state, LOCATION_RETURN, unknown());
+    }
     let mut free = NOT_FOUND;
     for i in REGISTER_CELLS..STRIDE {
         let mut cell = get(in state.as_slice(), i);
@@ -1068,10 +1078,9 @@ fn exit(in state: Slice[Cell], routine: Routine, target: Set, return_address: Ce
         ignored = union(ignored, only(A64_LR));
     }
     let listed = union(routine.outputs, routine.clobbers);
-    let preserved = union(
-        routine.preserves,
-        without(callee_saved(routine.target), routine.outputs),
-    );
+    // Every routine has a contract Vesper code can call as a C function, so
+    // the registers the ABI preserves are never outputs.
+    let preserved = union(routine.preserves, callee_saved(routine.target));
     if routine.frame == FRAME_SWITCH {
         let lost = unswitched(in state, arch, preserved);
         if !is_empty(lost) {
@@ -1101,6 +1110,11 @@ fn exit(in state: Slice[Cell], routine: Routine, target: Set, return_address: Ce
     }
     if arch == ARCH_AARCH64 && !same_cell(return_address, entry_value(A64_LR)) {
         return stops(FINDING_RETURN, only(A64_LR));
+    }
+    if arch == ARCH_X86_64
+        && !same_cell(get(in state, LOCATION_RETURN), entry_value(LOCATION_RETURN))
+    {
+        return stops(FINDING_RETURN, only(stack));
     }
     stops(FINDING_NONE, none)
 }

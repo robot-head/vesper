@@ -24,6 +24,7 @@ use self::sys::pulse_sys::{
     SocketTransfer,
     WsaAcceptFn,
     WsaAddrOpFn,
+    WsaCleanupFn,
     WsaCloseFn,
     WsaFreeAddrInfoFn,
     WsaGetAddrInfoFn,
@@ -50,6 +51,7 @@ use self::sys::pulse_sys::{
     resolve_socket_transfer,
     resolve_wsa_accept,
     resolve_wsa_addr_op,
+    resolve_wsa_cleanup,
     resolve_wsa_close,
     resolve_wsa_freeaddrinfo,
     resolve_wsa_get_last_error,
@@ -72,6 +74,8 @@ pub const SOCK_DGRAM_WIN: i32 = 2;
 pub const IPPROTO_TCP_WIN: i32 = 6;
 pub const SOL_SOCKET_WIN: i32 = 65535;
 pub const SO_REUSEADDR_WIN: i32 = 4;
+// `~SO_REUSEADDR`: no other socket may bind the listener's address.
+pub const SO_EXCLUSIVEADDRUSE_WIN: i32 = -5;
 pub const SO_ERROR_WIN: i32 = 4103;
 pub const TCP_NODELAY_WIN: i32 = 1;
 pub const FIONBIO_CMD: i32 = -2147195266;
@@ -89,6 +93,8 @@ const WSADATA_BYTES: u64 = 416;
 const HEAP_ZERO_MEMORY: u32 = 8;
 const AI_ADDR_OFFSET_WIN: u64 = 32;
 const AI_NEXT_OFFSET_WIN: u64 = 40;
+// `ai_addrlen`, a `size_t`.
+const AI_ADDRLEN_OFFSET_WIN: u64 = 16;
 const HINTS_BYTES_WIN: u64 = 48;
 const WORD_BYTES: u64 = 8;
 
@@ -116,6 +122,7 @@ pub copy struct WsaApi {
     pub fn_poll: WsaPollFn,
     pub fn_last_error: WsaLastError,
     pub fn_getaddrinfo: WsaGetAddrInfoFn,
+    pub fn_cleanup: WsaCleanupFn,
     pub fn_freeaddrinfo: WsaFreeAddrInfoFn,
 }
 
@@ -148,6 +155,7 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
         Result::Err(e) => return Result::Err(map_win32_code(os_err_code(e))),
     };
     let n_startup = cstr_lit(in "WSAStartup")?;
+    let n_cleanup = cstr_lit(in "WSACleanup")?;
     let n_socket = cstr_lit(in "socket")?;
     let n_bind = cstr_lit(in "bind")?;
     let n_connect = cstr_lit(in "connect")?;
@@ -171,6 +179,7 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
 
     let (
         Result::Ok(Option::Some(fn_startup)),
+        Result::Ok(Option::Some(fn_cleanup)),
         Result::Ok(Option::Some(fn_socket)),
         Result::Ok(Option::Some(fn_bind)),
         Result::Ok(Option::Some(fn_connect)),
@@ -193,6 +202,7 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
         Result::Ok(Option::Some(fn_freeaddrinfo)),
     ) = (
         resolve_wsa_startup(module, in n_startup),
+        resolve_wsa_cleanup(module, in n_cleanup),
         resolve_wsa_socket(module, in n_socket),
         resolve_wsa_addr_op(module, in n_bind),
         resolve_wsa_addr_op(module, in n_connect),
@@ -253,13 +263,43 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
         fn_last_error,
         fn_getaddrinfo,
         fn_freeaddrinfo,
+        fn_cleanup,
     })
 }
 
 pub fn unload_wsa_api(in api: WsaApi) eff [HostPulse] {
     if api.module != 0 {
+        let _ = api.fn_cleanup.call();
         let _ = free_library(api.module);
     }
+}
+
+// `sockaddr_in` and `sockaddr_in6`: the port, big-endian, and the addresses.
+const SA_PORT_AT: u64 = 2;
+const SA_V4_ADDR_AT: u64 = 4;
+const SA_V6_ADDR_AT: u64 = 8;
+const SA_V6_ADDR_END: u64 = 24;
+// `sockaddr_in6`: the flow information and the interface's scope id, each a
+// little-endian u32, on either side of the address.
+const FLOWINFO_AT: u64 = 4;
+const SCOPE_ID_AT: u64 = 24;
+const U32_BYTES: u64 = 4;
+const BITS_PER_BYTE: u32 = 8;
+
+fn put_le_u32(inout buf: ChunkSeq[u8], at: u64, value: u32) {
+    for i in 0..U32_BYTES {
+        let shift = wrapping_u32(i) *% BITS_PER_BYTE;
+        let _ = buf.try_set(at +% i, wrapping_u8(wrapping_shr_u32(value, shift)));
+    }
+}
+
+fn get_le_u32(in buf: Slice[u8], at: u64) -> u32 {
+    let mut value: u32 = 0;
+    for i in 0..U32_BYTES {
+        let shift = wrapping_u32(i) *% BITS_PER_BYTE;
+        value = value | wrapping_shl_u32(widen_u32(buf.try_get(at +% i).unwrap_or(0)), shift);
+    }
+    value
 }
 
 pub fn pack_sockaddr_bytes(addr: SocketAddr) -> (ChunkSeq[u8], i32) {
@@ -267,22 +307,24 @@ pub fn pack_sockaddr_bytes(addr: SocketAddr) -> (ChunkSeq[u8], i32) {
     buf.resize(SOCKADDR_BUF_BYTES, 0);
     let port_hi = wrapping_u8(wrapping_shr_u16(addr.port, SHIFT_8) & BYTE_MASK_U16);
     let port_lo = wrapping_u8(addr.port & BYTE_MASK_U16);
-    let _ = buf.try_set(2, port_hi);
-    let _ = buf.try_set(3, port_lo);
+    let _ = buf.try_set(SA_PORT_AT, port_hi);
+    let _ = buf.try_set(SA_PORT_AT +% 1, port_lo);
     if addr.family == addr_family_v6() {
         let _ = buf.try_set(0, wrapping_u8(AF_INET6_WIN));
         let octets = socket_addr_v6_octets(addr);
-        for i in 0..16 {
-            let _ = buf.try_set(8 +% i, octets.try_get(i).unwrap_or(0));
+        for i in 0..(SA_V6_ADDR_END -% SA_V6_ADDR_AT) {
+            let _ = buf.try_set(SA_V6_ADDR_AT +% i, octets.try_get(i).unwrap_or(0));
         }
+        put_le_u32(inout buf, FLOWINFO_AT, addr.flowinfo);
+        put_le_u32(inout buf, SCOPE_ID_AT, addr.scope_id);
         return (buf, SOCKADDR_V6_LEN);
     }
     let _ = buf.try_set(0, wrapping_u8(AF_INET_WIN));
     let (a, b, c, d) = socket_addr_v4_octets(addr);
-    let _ = buf.try_set(4, a);
-    let _ = buf.try_set(5, b);
-    let _ = buf.try_set(6, c);
-    let _ = buf.try_set(7, d);
+    let _ = buf.try_set(SA_V4_ADDR_AT, a);
+    let _ = buf.try_set(SA_V4_ADDR_AT +% 1, b);
+    let _ = buf.try_set(SA_V4_ADDR_AT +% 2, c);
+    let _ = buf.try_set(SA_V4_ADDR_AT +% 3, d);
     (buf, SOCKADDR_V4_LEN)
 }
 
@@ -291,23 +333,28 @@ pub fn unpack_sockaddr_bytes(in buf: Slice[u8], port_override: Option[u16]) -> O
         widen_u16(buf.try_get(0).unwrap_or(0))
             | wrapping_shl_u16(widen_u16(buf.try_get(1).unwrap_or(0)), SHIFT_8),
     );
-    let raw_port = wrapping_shl_u16(widen_u16(buf.try_get(2).unwrap_or(0)), SHIFT_8)
-        | widen_u16(buf.try_get(3).unwrap_or(0));
+    let raw_port = wrapping_shl_u16(widen_u16(buf.try_get(SA_PORT_AT).unwrap_or(0)), SHIFT_8)
+        | widen_u16(buf.try_get(SA_PORT_AT +% 1).unwrap_or(0));
     let port = match port_override {
         Option::Some(p) => p,
         Option::None => raw_port,
     };
     if fam == AF_INET_WIN {
         return Option::Some(socket_addr_v4(
-            buf.try_get(4).unwrap_or(0),
-            buf.try_get(5).unwrap_or(0),
-            buf.try_get(6).unwrap_or(0),
-            buf.try_get(7).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 1).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 2).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 3).unwrap_or(0),
             port,
         ));
     }
     if fam == AF_INET6_WIN {
-        return socket_addr_from_v6_slice(in buf[8..24], port, 0, 0);
+        return socket_addr_from_v6_slice(
+            in buf[(SA_V6_ADDR_AT)..(SA_V6_ADDR_END)],
+            port,
+            get_le_u32(in buf, FLOWINFO_AT),
+            get_le_u32(in buf, SCOPE_ID_AT),
+        );
     }
     Option::None
 }
@@ -359,7 +406,16 @@ pub fn wsa_resolve(
         let mut addr_ptr: u64 = 0;
         get_word(inout addr_ptr, cur +% AI_ADDR_OFFSET_WIN, WORD_BYTES);
         if addr_ptr != 0 {
-            get_bytes(inout raw_addr.as_slice_mut(), addr_ptr, SOCKADDR_BUF_BYTES);
+            // The resolver allocates only `ai_addrlen` bytes: a `sockaddr_in` is
+            // shorter.
+            let mut addr_len: u64 = 0;
+            get_word(inout addr_len, cur +% AI_ADDRLEN_OFFSET_WIN, WORD_BYTES);
+            let taken = if addr_len < SOCKADDR_BUF_BYTES {
+                addr_len
+            } else {
+                SOCKADDR_BUF_BYTES
+            };
+            get_bytes(inout raw_addr.as_slice_mut(), addr_ptr, taken);
             if let Option::Some(decoded) = unpack_sockaddr_bytes(
                 in raw_addr.as_slice(),
                 Option::Some(port),

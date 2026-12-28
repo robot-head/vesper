@@ -440,18 +440,28 @@ struct Ctl {
     questions: ChunkSeq[u64],
     crosses_loop: bool,
     question_in_handler: bool,
-    question_forbidden: bool,
     fail_spans: ChunkSeq[u64],
     fail_types: ChunkSeq[u8],
 }
 
 // A `ctl.questions` row: a `?` record's words over the whole operator, then
-// whether it is inside a loop or a handled block.
+// whether it is inside a loop or a handled block, and whether it is inside a
+// handler clause or a region.
 const QUESTION_INSIDE: u64 = TRY_WORDS;
-const QUESTION_WORDS: u64 = TRY_WORDS + 1;
+const QUESTION_FORBIDDEN: u64 = TRY_WORDS + 1;
+const QUESTION_WORDS: u64 = TRY_WORDS + 2;
 const QUESTION_MARK: u8 = 63;
 // The length of the `!?` operator.
 const REQUIRE_SOME_LEN: u64 = 2;
+const BANG_MARK: u8 = 33;
+
+// Whether the operand of a `?` row is a `v !?`: the lowered operand of
+// `v !? e` ends with the operator, whatever `e` ends with.
+fn requires_some(in body: ChunkSeq[u8], operand_end: u64) -> bool {
+    operand_end >= REQUIRE_SOME_LEN
+        && b8(in body, sub(operand_end, REQUIRE_SOME_LEN)) == BANG_MARK
+        && b8(in body, sub(operand_end, 1)) == QUESTION_MARK
+}
 
 fn j_n(in ctl: Ctl) -> u64 {
     ctl.jumps.len() / JUMP_WORDS
@@ -660,7 +670,7 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
                 sub(end, 1),
             );
             let mut whole_end = end;
-            if b8(in body, sub(end, 1)) != QUESTION_MARK {
+            if requires_some(in body, operand_end) {
                 let (_, whole) = grouped(in body, in toks, operand_end, end);
                 whole_end = whole;
             }
@@ -678,9 +688,13 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
             if enclosed(in handlers, start, end) {
                 ctl.question_in_handler = true;
             }
-            if enclosed(in forbidden, start, end) {
-                ctl.question_forbidden = true;
-            }
+            ctl.questions.push(
+                if enclosed(in forbidden, start, end) {
+                    1
+                } else {
+                    0
+                }
+            );
         }
         try_row = add(try_row, TRY_WORDS);
     }
@@ -751,7 +765,6 @@ pub fn recover_scope_jumps(
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
         question_in_handler: false,
-        question_forbidden: false,
         fail_spans: ChunkSeq::new[u64](),
         fail_types: ChunkSeq::new[u8](),
     };
@@ -1344,17 +1357,8 @@ fn place_root(in ast: Ast, expr: u32) -> u32 {
     if node.kind == EX_NAME { node.a } else { none() }
 }
 
-// The names that code of `body` before `before` binds or assigns a value that
-// may hold a raising function, added to `held`.
-fn hold_bound(
-    in ast: Ast,
-    body: u32,
-    before: u64,
-    inout held: ChunkSeq[u32],
-    inout words: ChunkSeq[ChunkSeq[u64]],
-) {
-    let mut loud = ChunkSeq::new[u32]();
-    let mut quiet = ChunkSeq::new[u32]();
+// The names of the module's functions that declare `Fail`, and of the rest.
+fn item_functions(in ast: Ast, inout loud: ChunkSeq[u32], inout quiet: ChunkSeq[u32]) {
     for item_index in 0..ast.m_items.len() {
         let item = item_of(in ast, item_index);
         if item.kind == ITEM_FN {
@@ -1366,6 +1370,68 @@ fn hold_bound(
             }
         }
     }
+}
+
+// Whether the use of `name` at `at` reads a `let` whose value cannot raise,
+// which hides a raising function of the same name. A name that is assigned
+// anywhere in `body` is never taken to be hidden.
+fn hidden_by_let(
+    in ast: Ast,
+    body: u32,
+    name: u32,
+    at: u64,
+    in held: ChunkSeq[u32],
+    inout words: ChunkSeq[ChunkSeq[u64]],
+) -> bool {
+    let mut loud = ChunkSeq::new[u32]();
+    let mut quiet = ChunkSeq::new[u32]();
+    item_functions(in ast, inout loud, inout quiet);
+    let order = post_order(in ast, body, inout words);
+    // The end of the nearest binding's value so far.
+    let mut nearest: u64 = 0;
+    let mut plain = false;
+    for order_index in 0..order.len() {
+        let node = expr_at(in ast, order.try_get(order_index).unwrap_or(none()));
+        if node.kind == EX_ASSIGN && place_root(in ast, node.b) == name {
+            return false;
+        }
+        if node.kind != EX_BLOCK || widen_u64(node.start) > at || widen_u64(node.end) <= at {
+            continue;
+        }
+        for i in 0..list_len(in ast, node.a) {
+            let stmt = stmt_of(in ast, list_at(in ast, node.a, i));
+            if stmt.pat == none() || stmt.value == none() {
+                continue;
+            }
+            let value_end = widen_u64(expr_at(in ast, stmt.value).end);
+            if value_end > at || value_end < nearest {
+                continue;
+            }
+            let mut binds = ChunkSeq::new[u32]();
+            add_binds(in ast, stmt.pat, inout binds);
+            if !sym_in(in binds.as_slice(), name) {
+                continue;
+            }
+            nearest = value_end;
+            plain = !may_raise(in ast, stmt.ty)
+                && !holds_raising(in ast, stmt.value, in held, in loud, in quiet, inout words);
+        }
+    }
+    plain
+}
+
+// The names that code of `body` before `before` binds or assigns a value that
+// may hold a raising function, added to `held`.
+fn hold_bound(
+    in ast: Ast,
+    body: u32,
+    before: u64,
+    inout held: ChunkSeq[u32],
+    inout words: ChunkSeq[ChunkSeq[u64]],
+) {
+    let mut loud = ChunkSeq::new[u32]();
+    let mut quiet = ChunkSeq::new[u32]();
+    item_functions(in ast, inout loud, inout quiet);
     let order = post_order(in ast, body, inout words);
     loop {
         let count = held.len();
@@ -1728,6 +1794,15 @@ fn ambient(
                     widen_u64(expr_node.start),
                     widen_u64(expr_node.end),
                 )
+                || !sym_in(in held.as_slice(), expr_node.a)
+                || hidden_by_let(
+                    in ast,
+                    func.body,
+                    expr_node.a,
+                    widen_u64(expr_node.start),
+                    in held,
+                    inout amb.scratch.words,
+                )
             {
                 continue;
             }
@@ -1737,12 +1812,10 @@ fn ambient(
                         .as_bytes()
                 );
             }
-            if sym_in(in held.as_slice(), expr_node.a) {
-                return sc_err(
-                    in "exit-aware scope cannot run its cleanup when a function value bound before it may raise; bind it inside the scope"
-                        .as_bytes()
-                );
-            }
+            return sc_err(
+                in "exit-aware scope cannot run its cleanup when a function value bound before it may raise; bind it inside the scope"
+                    .as_bytes()
+            );
         }
     }
     return_vector[u32](inout amb.scratch.ids, sink raising);
@@ -2283,7 +2356,6 @@ pub fn lower(
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
         question_in_handler: false,
-        question_forbidden: false,
         fail_spans: ChunkSeq::new[u64](),
         fail_types: ChunkSeq::new[u8](),
     };
@@ -2350,8 +2422,12 @@ pub fn lower(
         }
         question = add(question, QUESTION_WORDS);
     }
-    if !returning.is_empty() && ctl.question_forbidden {
-        return sc_err(in "invalid control transfer across a handler or region boundary".as_bytes());
+    for row in 0..returning.len() {
+        if w64(in ctl.questions, add(w64(in returning, row), QUESTION_FORBIDDEN)) != 0 {
+            return sc_err(
+                in "invalid control transfer across a handler or region boundary".as_bytes()
+            );
+        }
     }
     // Only a `return` or `?` inside a loop or handled block goes through an
     // effect; elsewhere it leaves by `break` like any other exit.
@@ -2631,8 +2707,7 @@ pub fn lower(
         push_change(inout edits, inout pool, start, start, in open, false);
         // `v?` ends with its `?`; `v !? e` is an operand that ends with `!?`
         // and the error it returns.
-        let required = b8(in body, sub(w64(in ctl.questions, add(question, TRY_END)), 1))
-            != QUESTION_MARK;
+        let required = requires_some(in body, operand_end);
         let mut close = ChunkSeq::new[u8]();
         cat(inout close, in ") { ");
         if option_try || required {

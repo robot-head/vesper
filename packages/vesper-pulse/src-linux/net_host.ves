@@ -26,8 +26,10 @@ use @vesper-std/io::{
     tcp_listener_from_token,
     tcp_stream_consume,
     tcp_stream_from_token,
+    timed_out,
     udp_socket_consume,
     udp_socket_from_token,
+    would_block,
 };
 use self::HostPulse;
 use self::storage_host::{map_linux_errno, os_err_code};
@@ -35,6 +37,7 @@ use self::sys::pulse_sys::{
     AF_INET,
     AF_INET6,
     AI_ADDR_AT,
+    CLOCK_MONOTONIC,
     EAGAIN_ERR,
     EINPROGRESS_ERR,
     EINTR_ERR,
@@ -52,9 +55,11 @@ use self::sys::pulse_sys::{
     SO_ERROR,
     SO_REUSEADDR,
     TCP_NODELAY,
+    Timespec,
     accept4,
     bind,
     c_close,
+    clock_gettime,
     connect,
     freeaddrinfo,
     get_bytes,
@@ -205,33 +210,70 @@ fn read_le_u64(in bytes: Slice[u8], start: u64) -> u64 {
     word
 }
 
-fn decode_addr_at(ptr: u64, port_override: u16) -> Option[SocketAddr] eff [HostPulse] {
+// Where `sockaddr_in` and `sockaddr_in6` keep their addresses.
+const SA_V4_ADDR_AT: u64 = 4;
+const SA_V6_ADDR_AT: u64 = 8;
+const SA_V6_ADDR_END: u64 = 24;
+// `sockaddr_in6`: the flow information and the interface's scope id, on either
+// side of the address.
+const SA_FLOWINFO_AT: u64 = 4;
+const SA_SCOPE_ID_AT: u64 = 24;
+// `ai_addrlen` of `struct addrinfo`, a `socklen_t`.
+const AI_ADDRLEN_AT: u64 = 16;
+const SOCKLEN_MASK: u64 = 4294967295;
+
+fn decode_addr_at(ptr: u64, addr_len: u64, port_override: u16) -> Option[SocketAddr]
+    eff [HostPulse] {
     if ptr == 0 {
         return Option::None;
     }
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(widen_u64(SOCKADDR_V6_LEN), 0);
-    get_bytes(ptr, inout buf.as_slice_mut());
+    // The resolver allocates only `addr_len` bytes: a `sockaddr_in` is shorter.
+    let taken = if addr_len < widen_u64(SOCKADDR_V6_LEN) {
+        addr_len
+    } else {
+        widen_u64(SOCKADDR_V6_LEN)
+    };
+    get_bytes(ptr, inout buf[(0)..(taken)]);
     let fam = widen_i32(
         widen_u16(buf.try_get(0).unwrap_or(0))
             | wrapping_shl_u16(widen_u16(buf.try_get(1).unwrap_or(0)), SHIFT_8),
     );
     if fam == AF_INET {
         return Option::Some(socket_addr_v4(
-            buf.try_get(4).unwrap_or(0),
-            buf.try_get(5).unwrap_or(0),
-            buf.try_get(6).unwrap_or(0),
-            buf.try_get(7).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 1).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 2).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 3).unwrap_or(0),
             port_override,
         ));
     }
     if fam == AF_INET6 {
-        return socket_addr_from_v6_slice(in buf[8..24], port_override, 0, 0);
+        return socket_addr_from_v6_slice(
+            in buf[(SA_V6_ADDR_AT)..(SA_V6_ADDR_END)],
+            port_override,
+            wrapping_u32(read_le_u64(in buf.as_slice(), SA_FLOWINFO_AT)),
+            wrapping_u32(read_le_u64(in buf.as_slice(), SA_SCOPE_ID_AT)),
+        );
     }
     Option::None
 }
 
-fn wait_fd_ready(fd: i32, events: u16) -> Result[Unit, IoError] eff [HostPulse, Async] {
+const MS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MS: u64 = 1000000;
+
+fn monotonic_ms() -> u64 eff [HostPulse] {
+    let mut now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let _ = clock_gettime(CLOCK_MONOTONIC, inout now);
+    wrapping_u64(now.tv_sec) *% MS_PER_SECOND +% wrapping_u64(now.tv_nsec) / NANOS_PER_MS
+}
+
+// Yields until `fd` is ready, or fails with `timed_out` once `limit`
+// milliseconds have passed.
+fn wait_fd_ready_within(fd: i32, events: u16, limit: Option[u64]) -> Result[Unit, IoError]
+    eff [HostPulse, Async] {
+    let start = monotonic_ms();
     loop {
         Async::yield_now();
         let mut pfd = PulsePollFd { fd, events, revents: 0 };
@@ -248,13 +290,24 @@ fn wait_fd_ready(fd: i32, events: u16) -> Result[Unit, IoError] eff [HostPulse, 
                 }
             },
         }
+        if let Option::Some(ms) = limit {
+            if monotonic_ms() -% start >= ms {
+                return Result::Err(io_error(timed_out(), 0));
+            }
+        }
     }
+}
+
+fn wait_fd_ready(fd: i32, events: u16) -> Result[Unit, IoError] eff [HostPulse, Async] {
+    wait_fd_ready_within(fd, events, Option::None)
 }
 
 struct PulseNetTable {
     listeners: ChunkSeq[i32],
     streams: ChunkSeq[i32],
     udps: ChunkSeq[i32],
+    // Whether each UDP socket answers `would_block` instead of waiting.
+    udp_nonblocking: ChunkSeq[bool],
 }
 
 fn net_table_new() -> PulseNetTable {
@@ -262,6 +315,7 @@ fn net_table_new() -> PulseNetTable {
         listeners: ChunkSeq::new[i32](),
         streams: ChunkSeq::new[i32](),
         udps: ChunkSeq::new[i32](),
+        udp_nonblocking: ChunkSeq::new[bool](),
     }
 }
 
@@ -272,7 +326,7 @@ fn close_fd_quiet(fd: i32) eff [HostPulse] {
 }
 
 fn net_table_close_all(sink table: PulseNetTable) eff [HostPulse] {
-    let PulseNetTable { listeners, streams, udps } = table;
+    let PulseNetTable { listeners, streams, udps, udp_nonblocking: _nonblocking } = table;
     for i in 0..listeners.len() {
         close_fd_quiet(listeners.try_get(i).unwrap_or(CLOSED_FD));
     }
@@ -292,8 +346,9 @@ fn host_resolve(in host: Str, port: u16) -> Result[ChunkSeq[SocketAddr], IoError
         return Result::Err(io_error(invalid_input(), 0));
     };
     let hints = PulseAddrHints {
-        w0: wrapping_shl_u64(widen_u64(wrapping_u32(SOCK_STREAM)), 32),
-        w1: 0,
+        w0: 0,
+        // `ai_socktype`, in the low half: `ai_flags` and `ai_family` stay 0.
+        w1: widen_u64(wrapping_u32(SOCK_STREAM)),
         w2: 0,
         w3: 0,
         w4: 0,
@@ -311,7 +366,8 @@ fn host_resolve(in host: Str, port: u16) -> Result[ChunkSeq[SocketAddr], IoError
     while cur != 0 {
         get_bytes(cur, inout node_bytes.as_slice_mut());
         let addr_ptr = read_le_u64(in node_bytes.as_slice(), AI_ADDR_AT);
-        if let Option::Some(decoded) = decode_addr_at(addr_ptr, port) {
+        let addr_len = read_le_u64(in node_bytes.as_slice(), AI_ADDRLEN_AT) & SOCKLEN_MASK;
+        if let Option::Some(decoded) = decode_addr_at(addr_ptr, addr_len, port) {
             out_addrs.push(decoded);
         }
         cur = read_le_u64(in node_bytes.as_slice(), AI_NEXT_AT);
@@ -423,8 +479,11 @@ fn host_tcp_accept(
     }
 }
 
-fn host_tcp_connect(inout table: PulseNetTable, addr: SocketAddr) -> Result[TcpStream, IoError]
-    eff [HostPulse, Async] {
+fn host_tcp_connect(
+    inout table: PulseNetTable,
+    addr: SocketAddr,
+    limit: Option[u64],
+) -> Result[TcpStream, IoError] eff [HostPulse, Async] {
     let fd = match open_nb_socket(addr, SOCK_STREAM) {
         Result::Ok(fd) => fd,
         Result::Err(e) => return Result::Err(e),
@@ -444,7 +503,7 @@ fn host_tcp_connect(inout table: PulseNetTable, addr: SocketAddr) -> Result[TcpS
             }
         },
     }
-    match wait_fd_ready(fd, POLLOUT_EV) {
+    match wait_fd_ready_within(fd, POLLOUT_EV, limit) {
         Result::Ok(_) => {},
         Result::Err(we) => {
             close_fd_quiet(fd);
@@ -504,6 +563,11 @@ fn host_socket_write(fd: i32, in src: Slice[u8]) -> Result[u64, IoError] eff [Ho
     if src.is_empty() {
         return Result::Ok(0);
     }
+    socket_send(fd, in src)
+}
+
+// One `send`, of no bytes too: a datagram may be empty.
+fn socket_send(fd: i32, in src: Slice[u8]) -> Result[u64, IoError] eff [HostPulse, Async] {
     loop {
         match send(fd, in src, MSG_NOSIGNAL_DONTWAIT) {
             Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
@@ -535,6 +599,7 @@ fn host_udp_bind(inout table: PulseNetTable, addr: SocketAddr) -> Result[UdpSock
         Result::Ok(_) => {
             let token = table.udps.len();
             table.udps.push(fd);
+            table.udp_nonblocking.push(false);
             Result::Ok(udp_socket_from_token(token))
         },
         Result::Err(e) => {
@@ -629,7 +694,7 @@ fn poll_fd_timeout(fd: i32, events: u16, timeout_ms: i64) -> Result[bool, IoErro
 }
 
 fn host_udp_recv_datagram(fd: i32, inout dst: Slice[u8]) -> Result[(u64, bool, SocketAddr), IoError]
-    eff [HostPulse] {
+    eff [HostPulse, Async] {
     if fd < 0 {
         return Result::Err(io_error(invalid_input(), 0));
     }
@@ -647,6 +712,12 @@ fn host_udp_recv_datagram(fd: i32, inout dst: Slice[u8]) -> Result[(u64, bool, S
                 if code == EINTR_ERR {
                     continue;
                 }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(fd, POLLIN_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
+                }
                 return Result::Err(map_linux_errno(code));
             },
         }
@@ -659,6 +730,17 @@ fn resolve_named(in host: Slice[u8], port: u16) -> Result[ChunkSeq[SocketAddr], 
     match String::from_utf8(in host) {
         Option::Some(name) => host_resolve(in name.as_str(), port),
         Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+// Whether a nonblocking socket has nothing to receive.
+fn nothing_waits(in table: PulseNetTable, sock: u64, fd: i32) -> bool eff [HostPulse] {
+    if !table.udp_nonblocking.try_get(sock).unwrap_or(false) {
+        return false;
+    }
+    match poll_fd_timeout(fd, POLLIN_EV, 0) {
+        Result::Ok(ready) => !ready,
+        Result::Err(_) => false,
     }
 }
 
@@ -708,9 +790,9 @@ pub fn with_pulse_net[T: mod affine, e: eff](
             let _ = next.listeners.try_set(slot, CLOSED_FD);
             resume((), sink next)
         },
-        tcp_connect_timeout(addr, _ms, table, resume) => {
+        tcp_connect_timeout(addr, ms, table, resume) => {
             let mut next = table;
-            let res = host_tcp_connect(inout next, addr);
+            let res = host_tcp_connect(inout next, addr, Option::Some(ms));
             resume(sink res, sink next)
         },
         tcp_listener_poll_readable(listener, ms, table, resume) => {
@@ -727,7 +809,7 @@ pub fn with_pulse_net[T: mod affine, e: eff](
         },
         tcp_connect(addr, table, resume) => {
             let mut next = table;
-            let res = host_tcp_connect(inout next, addr);
+            let res = host_tcp_connect(inout next, addr, Option::None);
             resume(sink res, sink next)
         },
         tcp_stream_local_addr(stream, table, resume) => {
@@ -811,27 +893,53 @@ pub fn with_pulse_net[T: mod affine, e: eff](
             let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
             resume(host_udp_send_to(fd, in src.as_slice(), target), sink table)
         },
-        udp_set_nonblocking(_sock, _nb, table, resume) => resume(Result::Ok(()), sink table),
+        udp_set_nonblocking(sock, nonblocking, table, resume) => {
+            let mut next = table;
+            let _ = next.udp_nonblocking.try_set(sock, nonblocking);
+            resume(Result::Ok(()), sink next)
+        },
         udp_recv_datagram(sock, max, table, resume) => {
             let mut buf = read_buffer(max);
             let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
-            let res = host_udp_recv_datagram(fd, inout buf.as_slice_mut());
+            let res = if nothing_waits(in table, sock, fd) {
+                Result::Err(io_error(would_block(), 0))
+            } else {
+                host_udp_recv_datagram(fd, inout buf.as_slice_mut())
+            };
             resume(sink read_filled_datagram(sink buf, res), sink table)
         },
         udp_recv_from(sock, max, table, resume) => {
             let mut buf = read_buffer(max);
             let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
-            let res = host_udp_recv_from(fd, inout buf.as_slice_mut());
+            let res = if nothing_waits(in table, sock, fd) {
+                Result::Err(io_error(would_block(), 0))
+            } else {
+                host_udp_recv_from(fd, inout buf.as_slice_mut())
+            };
             resume(sink read_filled_from(sink buf, res), sink table)
         },
         udp_send(sock, src, table, resume) => {
             let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
-            resume(host_socket_write(fd, in src.as_slice()), sink table)
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                socket_send(fd, in src.as_slice())
+            };
+            resume(res, sink table)
         },
         udp_recv(sock, max, table, resume) => {
             let mut buf = read_buffer(max);
             let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
-            let res = host_socket_read(fd, inout buf.as_slice_mut());
+            let res = if nothing_waits(in table, sock, fd) {
+                Result::Err(io_error(would_block(), 0))
+            } else {
+                // A datagram is taken even into an empty buffer, which a
+                // stream read would answer without receiving.
+                match host_udp_recv_from(fd, inout buf.as_slice_mut()) {
+                    Result::Ok((n, _)) => Result::Ok(n),
+                    Result::Err(e) => Result::Err(e),
+                }
+            };
             resume(sink read_filled(sink buf, res), sink table)
         },
         udp_close(sock, table, resume) => {

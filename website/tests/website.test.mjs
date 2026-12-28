@@ -718,6 +718,7 @@ test('debugger scopes, types and fails like the compiler', () => {
     ['fn main() -> u64 { let mut h: u64 = 1; for k in 0..50 { h = h *% 31; } h }', '15480328025988079041'],
     ['fn main() -> i64 { handle Fail[RuntimeError] in { handle Fail[ArithOverflow] in { let z = 0; 1 / z } with { return v => v, raise(e, _) => -1 } } with { return v => v, raise(e, _) => -2 } }', '-2'],
     ['fn f(v: u16, c: u64) -> u16 { handle Fail[ArithOverflow] in { v << c } with { return r => r, raise(_e, _) => 7 } } fn main() -> u64 { widen_u64(f(1, 16)) }', '7'],
+    ['fn main() -> i64 { let c: u8 = 8; handle Fail[ArithOverflow] in { 1 << c } with { return r => r, raise(_e, _) => 7 } }', '256'],
     ['fn f(x: f32) -> bool { x + 1.0 == x } fn main() -> bool { let b: f32 = 16777216.0; f(b) }', 'true'],
     ['fn half(x: i64) -> Result[i64, i64] { if x == 0 { Err(42) } else { Ok(x) } } fn main() -> i64 { handle Fail[i64] in { half(0)? } with { return v => v, raise(e, _) => e } }', '42'],
     ['fn main() -> i64 { let x = 1; let f = { let x = 2; || x }; f() }', '2'],
@@ -735,6 +736,7 @@ test('debugger scopes, types and fails like the compiler', () => {
   const displays = [
     ['struct P { z: i64, a: i64 } fn main() -> (P, Box[i64]) { (P { z: 1, a: 2 }, Box::new(4)) }', '(P { a: 2, z: 1 }, Box(4))'],
     ['fn main() -> ChunkSeq[i64] { ChunkSeq::new[i64]() }', '<ChunkSeq len=0>'],
+    ['fn main() -> Str { "a\\0b\\u{1}\\u{a0}é\\x27\\"" }', '"a\\0b\\u{1}\\u{a0}é\'\\""'],
   ];
   for (const [program, printed] of displays) {
     assert(sameResult(traceProgram(program).comparable, printed), program);
