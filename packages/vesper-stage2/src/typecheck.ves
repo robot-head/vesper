@@ -2856,12 +2856,21 @@ fn check_sugar_call_row(
         types,
         names,
         pulse_child,
-        timer_scope
+        timer_scope,
+        world.k
     }: Tc,
     e: Ex,
     actual: u32,
 ) {
-    if codegen_effect_denied(in tc.sugar, in tc.names, in tc.types, e.s0, e.s1, actual) {
+    if codegen_effect_denied(
+        in tc.sugar,
+        in tc.names,
+        in tc.types,
+        tc.world.k,
+        e.s0,
+        e.s1,
+        actual,
+    ) {
         note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
     }
     if tc.sugar.policies.regions.is_empty() {
@@ -2874,6 +2883,7 @@ fn check_sugar_call_row(
     let denied = scoped_effect_failure(
         in tc.names,
         in tc.types,
+        tc.world.k,
         in tc.sugar,
         site,
         actual,
@@ -2913,7 +2923,7 @@ fn check_stream_row(
         sugar_violation,
         timer_scope,
         types,
-        world.k.region
+        world.k
     }: Tc,
     e: Ex,
     effects: u32,
@@ -5253,6 +5263,7 @@ fn check_fn_call_with_buffers(
                     in tc.sugar,
                     in tc.names,
                     in tc.types,
+                    tc.world.k,
                     e.s0,
                     e.s1,
                     call_row,
@@ -5667,15 +5678,50 @@ pub fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
                 constrain_literals(inout tc, in a, a.match_body(e, i), target);
             }
         }
+    } else if e.kind == X_LOOP {
+        let mut values = take_vector[u64](inout tc.types.work.words);
+        let mut children = take_vector[u64](inout tc.types.work.words);
+        loop_break_values(in a, e.a, inout values, inout children);
+        return_vector[u64](inout tc.types.work.words, sink children);
+        for i in 0..values.len() {
+            constrain_literals(inout tc, in a, u64_at(in values, i), target);
+        }
+        return_vector[u64](inout tc.types.work.words, sink values);
+    } else if e.kind == X_HANDLE && is_int_ty(in tc, target) && is_int_lit_expr(in tc, in a, eid) {
+        if let Option::Some(h) = a.hds.try_get(e.a) {
+            constrain_handler(inout tc, in a, h, target);
+        }
     }
-    // A block, `if` or `match` whose branches settled to `target` takes it
-    // too (`refine_annotation` of its compatible joined type).
+    // A block, `if`, `match`, loop or handler whose branches settled to
+    // `target` takes it too (`refine_annotation` of its compatible joined
+    // type).
     if !tc.lit_probe
-        && (e.kind == X_BLOCK || e.kind == X_IF || e.kind == X_MATCH)
+        && (e.kind == X_BLOCK
+            || e.kind == X_IF
+            || e.kind == X_MATCH
+            || e.kind == X_LOOP
+            || e.kind == X_HANDLE)
         && (tc.types.kind(target) == TyKind::Tuple || is_int_ty(in tc, target))
         && branches_settled(in tc, in a, e, target)
     {
         retype_span(inout tc, e.s0, e.s1, target);
+    }
+}
+
+// Gives the integer literals that the clauses of the handler `h` end in the
+// kind `target`. A return clause that passes its binding on takes it from the
+// binding, which is open.
+fn constrain_handler(inout tc: Tc, in a: Ast, h: Hd, target: u32) {
+    for index in 0..(h.op_count +% 1) {
+        if let Option::Some(clause) = a.cls.try_get(h.return_clause +% index) {
+            constrain_literals(inout tc, in a, clause.body, target);
+        }
+    }
+    if tc.lit_probe {
+        let returned = literal_return(in tc, in a, h);
+        if returned != NONE64 && passes_binding(in a, returned, a.clause(h.return_clause).body) {
+            note_lit_use(inout tc, returned, target);
+        }
     }
 }
 
@@ -5717,8 +5763,9 @@ fn contextual_callable_type(inout tc: Tc, in a: Ast, id: u64, target: u32, actua
     if settled == NONE32 { actual } else { settled }
 }
 
-// Whether each branch of the block, `if` or `match` `e` (its tail, both
-// arms, every arm) has `target`'s type or diverges.
+// Whether each branch of the block, `if`, `match`, loop or handler `e` (its
+// tail, both arms, every arm, every `break` value, every clause) has `target`'s
+// type or diverges.
 fn branches_settled(in tc: Tc, in a: Ast, e: Ex, target: u32) -> bool {
     if e.kind == X_BLOCK {
         return e.b != NONE64 && branch_settled(in tc, in a, e.b, target);
@@ -5727,6 +5774,28 @@ fn branches_settled(in tc: Tc, in a: Ast, e: Ex, target: u32) -> bool {
         return e.c != NONE64
             && branch_settled(in tc, in a, e.b, target)
             && branch_settled(in tc, in a, e.c, target);
+    }
+    if e.kind == X_LOOP {
+        let mut values = ChunkSeq::new[u64]();
+        let mut children = ChunkSeq::new[u64]();
+        loop_break_values(in a, e.a, inout values, inout children);
+        for value in values {
+            if !branch_settled(in tc, in a, value, target) {
+                return false;
+            }
+        }
+        return !values.is_empty();
+    }
+    if e.kind == X_HANDLE {
+        let Option::Some(h) = a.hds.try_get(e.a) else {
+            return false;
+        };
+        for index in 0..(h.op_count +% 1) {
+            if !branch_settled(in tc, in a, a.clause(h.return_clause +% index).body, target) {
+                return false;
+            }
+        }
+        return true;
     }
     for i in 0..e.n {
         let body = u64_at(in a.xs, e.b +% ((i *% 2) +% 1));
