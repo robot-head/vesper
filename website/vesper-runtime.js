@@ -69,6 +69,10 @@ export function inferIntType(a, b) {
   return a?.ty || b?.ty || 'i64';
 }
 
+// The failure types and variants the runtime itself raises.
+export const RUNTIME_ERROR = 'RuntimeError';
+const DIVISION_BY_ZERO = 'DivisionByZero';
+
 const failure = (enumName, variant) =>
   new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName, variant, shape: 'unit', fields: {} }]);
 
@@ -90,11 +94,11 @@ export function evalIntBinOp(op, a, b) {
     case '-': return check(lv - rv);
     case '*': return check(lv * rv);
     case '/':
-      if (rv === 0n) throw failure('RuntimeError', 'DivisionByZero');
+      if (rv === 0n) throw failure(RUNTIME_ERROR, DIVISION_BY_ZERO);
       if (min !== 0n && lv === min && rv === -1n) return check(max + 1n);
       return mkInt(lv / rv, ty);
     case '%':
-      if (rv === 0n) throw failure('RuntimeError', 'DivisionByZero');
+      if (rv === 0n) throw failure(RUNTIME_ERROR, DIVISION_BY_ZERO);
       return mkInt(lv % rv, ty);
     case '+%': return mkInt(wrapInt(lv + rv, ty), ty);
     case '-%': return mkInt(wrapInt(lv - rv, ty), ty);
@@ -251,13 +255,46 @@ export function valuesEqual(a, b) {
   return a.heapId !== undefined ? a.heapId === b.heapId : false;
 }
 
-export function formatOutput(v, heap = null) {
+// The most significant digits a binary32 needs to read back as itself.
+const F32_ROUND_TRIP_DIGITS = 9;
+
+function withoutExponent(text) {
+  const match = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
+  if (!match) return text;
+  const [, sign, lead, rest = '', power] = match;
+  const digits = lead + rest;
+  const point = 1 + Number(power);
+  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+  return sign + digits + '0'.repeat(point - digits.length);
+}
+
+// A finite float as the compiler prints it: the shortest decimal that reads
+// back as the same value at its width, written without an exponent.
+function compilerFloat(val, ty) {
+  if (Object.is(val, -0)) return '-0';
+  let text = String(val);
+  if (ty === 'f32') {
+    for (let digits = 1; digits <= F32_ROUND_TRIP_DIGITS; digits++) {
+      const short = Number(val.toPrecision(digits));
+      if (Math.fround(short) === val) {
+        text = String(short);
+        break;
+      }
+    }
+  }
+  return withoutExponent(text);
+}
+
+// With `asCompiler`, floats are written as the compiler writes them.
+export function formatOutput(v, heap = null, asCompiler = false) {
   if (!v || typeof v !== 'object') return String(v ?? '()');
+  const show = item => formatOutput(item, heap, asCompiler);
   switch (v.tag) {
     case 'int': return String(v.val);
     case 'float': {
       if (Number.isNaN(v.val)) return 'NaN';
       if (!Number.isFinite(v.val)) return v.val > 0 ? 'inf' : '-inf';
+      if (asCompiler) return compilerFloat(v.val, v.ty);
       if (Number.isInteger(v.val)) return Object.is(v.val, -0) ? '-0.0' : `${v.val}.0`;
       return String(v.val);
     }
@@ -268,41 +305,41 @@ export function formatOutput(v, heap = null) {
     case 'unit': return '()';
     case 'uninit': return 'uninit';
     case 'moved': return '<moved>';
-    case 'ghost': return formatOutput(v.inner, heap);
-    case 'tuple': return `(${v.items.map(x => formatOutput(x, heap)).join(', ')})`;
-    case 'array': return `[${v.items.map(x => formatOutput(x, heap)).join(', ')}]`;
+    case 'ghost': return show(v.inner);
+    case 'tuple': return `(${v.items.map(x => show(x)).join(', ')})`;
+    case 'array': return `[${v.items.map(x => show(x)).join(', ')}]`;
     case 'box': {
       const cell = heap?.get(v.heapId);
-      return cell ? `Box(${formatOutput(cell.value, heap)})` : `Box#${v.heapId}`;
+      return cell ? `Box(${show(cell.value)})` : `Box#${v.heapId}`;
     }
     case 'seq': {
       const cell = heap?.get(v.heapId);
-      return cell ? `[${cell.items.map(x => formatOutput(x, heap)).join(', ')}]` : `Seq#${v.heapId}`;
+      return cell ? `[${cell.items.map(x => show(x)).join(', ')}]` : `Seq#${v.heapId}`;
     }
     case 'slice': {
       const arr = v.getItems ? v.getItems() : (v.items || []);
-      return `&[${arr.slice(v.start, v.end).map(x => formatOutput(x, heap)).join(', ')}]`;
+      return `&[${arr.slice(v.start, v.end).map(x => show(x)).join(', ')}]`;
     }
     case 'atomic':
     case 'shared': {
       const cell = heap?.get(v.heapId);
-      return cell ? `${v.tag === 'atomic' ? 'Atomic' : 'Shared'}(${formatOutput(cell.value, heap)})` : `${v.tag}#${v.heapId}`;
+      return cell ? `${v.tag === 'atomic' ? 'Atomic' : 'Shared'}(${show(cell.value)})` : `${v.tag}#${v.heapId}`;
     }
     case 'region_handle': return `${v.regionName || 'r'}:${v.kind}@+0x${(v.offset || 0).toString(16)}`;
     case 'closure': return `<fn(${(v.params || []).map(p => p.name).join(', ')})>`;
     case 'struct': {
       if (v.isQuotient) return `${v.name} ⟨quotient repr hidden⟩`;
-      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${formatOutput(fv, heap)}`);
+      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${show(fv)}`);
       return parts.length ? `${v.name} { ${parts.join(', ')} }` : v.name;
     }
     case 'enum': {
       const prefix = v.enumName ? `${v.enumName}::${v.variant}` : v.variant;
       if (v.shape === 'unit') return prefix;
       if (v.shape === 'tuple') {
-        const vals = Object.keys(v.fields || {}).sort((a, b) => Number(a) - Number(b)).map(k => formatOutput(v.fields[k], heap));
+        const vals = Object.keys(v.fields || {}).sort((a, b) => Number(a) - Number(b)).map(k => show(v.fields[k]));
         return `${prefix}(${vals.join(', ')})`;
       }
-      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${formatOutput(fv, heap)}`);
+      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${show(fv)}`);
       return `${prefix} { ${parts.join(', ')} }`;
     }
     default: return String(v.val ?? v.tag);

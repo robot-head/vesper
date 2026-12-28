@@ -708,10 +708,14 @@ test('debugger scopes, types and fails like the compiler', () => {
     ['fn main() -> i64 { let mut x = 1; let f = || x; x = 5; f() }', '1'],
     ['fn main() -> i64 { let x = 1; let f = || x; let x = 2; f() +% x *% 100 }', '201'],
     ['fn main() -> i64 { handle Fail[Option[i64]] in { Fail::raise(Option::Some(1)) } with { return v => v, raise(e, _) => 42 } }', '42'],
+    ['enum Problem { Bad } type Alias = Problem; type Again = Alias; fn main() -> i64 { handle Fail[Again] in { Fail::raise(Problem::Bad) } with { return v => v, raise(e, _) => 42 } }', '42'],
   ];
   for (const [program, expected] of cases) {
     assert.equal(traceProgram(program).output, expected, program);
   }
+  // Floats compare as the compiler writes them.
+  const floats = 'fn main() -> (f64, f64, f32, f64, f64) { (1.0, -0.0, 0.1f32, 1000000000000.0 * 1000000000000.0, 0.0000001) }';
+  assert(sameResult(traceProgram(floats).comparable, '(1, -0, 0.1, 1000000000000000000000000, 0.0000001)'));
   assert(sameResult('Some(1)', 'Option::Some(1)'));
   assert(!sameResult('"a b"', '"ab"'));
   assert(!sameResult('"Foo::Bar"', '"Bar"'));

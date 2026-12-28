@@ -3,7 +3,7 @@
 import { parseVesper } from './vesper-parse.js';
 import {
   INT_SPECS, wrapInt, coerceValue, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
-  EffectSignal, evalIntBinOp, evalFloatBinOp, evalCast,
+  EffectSignal, RUNTIME_ERROR, evalIntBinOp, evalFloatBinOp, evalCast,
   someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput,
 } from './vesper-runtime.js';
 import {
@@ -94,6 +94,7 @@ export class Tracer {
 
     this.structs = new Map();
     this.enums = new Map();
+    this.typeAliases = new Map();
     this.quotients = new Map();
     this.methods = new Map();
     this.traits = new Map();
@@ -1018,7 +1019,7 @@ export class Tracer {
           return (idx >= 0 && idx < items.length) ? someVal(deepCloneValue(items[idx])) : noneVal();
         }
         if (idx < 0 || idx >= items.length) {
-          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: 'RuntimeError', variant: 'BoundsCheck', shape: 'unit', fields: {} }], null, expr.line);
+          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: RUNTIME_ERROR, variant: 'BoundsCheck', shape: 'unit', fields: {} }], null, expr.line);
         }
         return deepCloneValue(items[idx]);
       }
@@ -1448,11 +1449,23 @@ export class Tracer {
     }
   }
 
+  // The enum a handler's failure type names: without module path or type
+  // arguments, and through transparent aliases.
+  failTypeName(type) {
+    const head = spelled => spelled.split('[')[0].split('::').pop();
+    const seen = new Set();
+    let name = head(type);
+    while (this.typeAliases.has(name) && !seen.has(name)) {
+      seen.add(name);
+      name = head(this.typeAliases.get(name));
+    }
+    return name;
+  }
+
   // `Fail[E]` handles only an `E`, where the raised value names its type.
   handlesFailure(handler, raised) {
     if (raised?.tag !== 'enum' || !handler.failTypes.length) return true;
-    // A handler names the type with its arguments, a value only the enum.
-    return handler.failTypes.some(type => type.split('[')[0].split('::').pop() === raised.enumName);
+    return handler.failTypes.some(type => this.failTypeName(type) === raised.enumName);
   }
 
   matchesHandler(handler, effectName, opName, label, args = []) {
@@ -1660,6 +1673,7 @@ export function traceProgram(source, options = {}) {
       throw runErr;
     }
     const output = formatOutput(resultVal, tracer.heap);
+    const comparable = formatOutput(resultVal, tracer.heap, true);
 
     const finalFrame = tracer.createFrame(entry.fn.name, entry.fn.line);
     tracer.defineBinding(finalFrame, 'return', resultVal, { ty: entry.fn.retType });
@@ -1677,6 +1691,7 @@ export function traceProgram(source, options = {}) {
       expansionSites: ast.expansionSites || [],
       steps: tracer.steps,
       output,
+      comparable,
     };
   } catch (err) {
     return {

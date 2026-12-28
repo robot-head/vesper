@@ -195,7 +195,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
         if (!res.ok && res.output) {
           compilerDiag = res.output;
           if (isOpen) render();
-        } else if (res.ok && trace.entry === 'main' && !sameResult(trace.output, res.output)) {
+        } else if (res.ok && trace.entry === 'main' && !sameResult(trace.comparable, res.output)) {
           compilerValue = res.output;
           if (isOpen) render();
         }
