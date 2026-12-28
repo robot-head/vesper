@@ -20,11 +20,15 @@ use @vesper/ast::{
     ImplNode,
     ItemNode,
     TYPE_NAMED,
+    ast_clone_in_heap,
     list_at,
     list_len,
+    lower_wire_fields,
     none,
     type_at,
 };
+use @vesper/ast::lower::lower_source;
+use @vesper/ast::wire_views::{XDP_CONTEXT_NAME, XDP_VIEW_METHOD, xdp_context_items};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::TyKind;
@@ -32,8 +36,9 @@ use @vesper/check-data::util::{inc32, n32, w};
 use @vesper/check-data::world::set_by_symbol;
 use @vesper/check-lower-input::lowered_of;
 use @vesper/ebpf-backend::ebpf_backend_build_lowered;
-use @vesper/ebpf-backend::extra::{Extra, XEff, XFn, XOp, XParam};
+use @vesper/ebpf-backend::extra::{Extra, XEff, XFn, XOp, XParam, XWire, XWireField};
 use @vesper/place-ir-lower::lower::L;
+use self::wires::add_wires;
 
 // `ItemNode.kind` of the module items the spans come from.
 const ITEM_ADT: u8 = 1;
@@ -251,6 +256,10 @@ fn extra_of(
         ops: ChunkSeq::new[XOp](),
         op_params: ChunkSeq::new[u32](),
         decl_by_name: ChunkSeq::new[u32](),
+        packet_ctx: 0,
+        view_method: 0,
+        wires: ChunkSeq::new[XWire](),
+        wire_fields: ChunkSeq::new[XWireField](),
     };
     extra.source.extend(in source.as_bytes());
     for i in 0..l.ctx.world.adts.len() {
@@ -362,10 +371,62 @@ pub fn ebpf_build_source(
     inout tail: ChunkSeq[u8],
     inout code: u64,
 ) -> u64 {
-    let mut l = match lowered_of(in source, in a, inout code) {
+    let items = xdp_context_items(in source.as_bytes(), in a);
+    if items.is_empty() {
+        return build_module(
+            in source,
+            in a,
+            in entry,
+            in file,
+            false,
+            inout object,
+            inout tail,
+            inout code,
+        );
+    }
+    // The XDP context's declarations go after the source, so its spans stay.
+    let mut text = String::new();
+    text.push_str(in source);
+    text.push_str(in "\n");
+    text.push_str(in items.as_str());
+    let declared = lower_source(in text.as_str()).ast;
+    build_module(
+        in text.as_str(),
+        in declared,
+        in entry,
+        in file,
+        true,
+        inout object,
+        inout tail,
+        inout code,
+    )
+}
+
+// Builds the module `a` of `source`; `context` when it declares the XDP
+// context.
+fn build_module(
+    in source: Str,
+    in a: Ast,
+    in entry: Str,
+    in file: Str,
+    context: bool,
+    inout object: ChunkSeq[u8],
+    inout tail: ChunkSeq[u8],
+    inout code: u64,
+) -> u64 {
+    // The typed world takes each `wire struct` as the plain struct of its
+    // values; the backend reads the layouts from `a`.
+    let mut values = ast_clone_in_heap(in a);
+    lower_wire_fields(inout values);
+    let mut l = match lowered_of(in source, in values, inout code) {
         Option::Some(l) => l,
         Option::None => return 1,
     };
-    let extra = extra_of(inout l, in a, in source, in entry, in file);
+    let mut extra = extra_of(inout l, in a, in source, in entry, in file);
+    add_wires(inout extra, inout l.ctx.names, in a);
+    if context {
+        extra.packet_ctx = l.ctx.names.intern(in XDP_CONTEXT_NAME.as_bytes());
+        extra.view_method = l.ctx.names.intern(in XDP_VIEW_METHOD.as_bytes());
+    }
     ebpf_backend_build_lowered(inout l.ctx, in l.program, in extra, inout object, inout tail)
 }

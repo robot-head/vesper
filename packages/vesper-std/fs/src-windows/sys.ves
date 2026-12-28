@@ -1,7 +1,7 @@
 // @vesper-std/fs::sys (Windows): the descriptor operations of src/sys.ves over
 // Win32 `kernel32` (the module `os` of sys/os.vsys), for code that is one
-// source on every operating system. A descriptor is the file's handle, whose
-// value fits in 32 bits. Errors come back through `err` as the error word: the
+// source on every operating system. A descriptor holds the full
+// Win32 handle. Errors come back through `err` as the error word: the
 // `IoError` kind in the low 8 bits and the Win32 error number in the high 32.
 //
 // Where Windows differs from the C library: a directory cannot be synced, so
@@ -130,8 +130,45 @@ fn wide_text_of(in units: Slice[u16], inout err: u64) -> Option[CWStr] {
 // ---------------------------------------------------------------------------
 // Files.
 
-fn handle_of(fd: i32) -> u64 {
-    widen_u64(wrapping_u32(fd))
+// Storage for an open descriptor in cross-platform records.
+pub copy struct FileDescriptor {
+    pub raw: u64,
+}
+
+pub fn invalid_fd() -> u64 {
+    os::INVALID_HANDLE_VALUE
+}
+
+// The next slice passed to Win32 must fit its DWORD byte count. Bound the
+// remaining length before adding so even a final short slice cannot wrap.
+pub fn io_chunk_end(at: u64, end: u64) -> u64 {
+    if end -% at > IO_CHUNK_BYTES {
+        at +% IO_CHUNK_BYTES
+    } else {
+        end
+    }
+}
+
+test {
+    fn test_file_handles_keep_the_high_word() -> bool {
+        let handle: u64 = 0x1234ffffffff;
+        let mut err: u64 = 1;
+        let fd = open_result(Result::Ok(handle), inout err);
+        if fd != handle || fd == invalid_fd() || err != 0 {
+            return false;
+        }
+        let failed = open_result(Result::Err(OsError { code: 5 }), inout err);
+        failed == invalid_fd() && os_word_error(err).os == 5
+    }
+
+    fn test_io_chunk_end() -> bool {
+        let four_gib: u64 = 4294967296;
+        let last: u64 = 18446744073709551615;
+        io_chunk_end(0, four_gib) == IO_CHUNK_BYTES
+            && io_chunk_end(four_gib, four_gib +% IO_CHUNK_BYTES +% 1) == four_gib +% IO_CHUNK_BYTES
+            && io_chunk_end(last -% 1, last) == last
+            && io_chunk_end(1, 1) == 1
+    }
 }
 
 fn open_raw(
@@ -140,48 +177,68 @@ fn open_raw(
     disposition: u32,
     attributes: u32,
     inout err: u64,
-) -> i32 eff [Ffi[StdFs]] {
+) -> u64 eff [Ffi[StdFs]] {
     let units = match wide_of(in path, inout err) {
         Option::Some(units) => units,
-        Option::None => return -1,
+        Option::None => return invalid_fd(),
     };
     let file = match wide_text_of(in units.as_slice(), inout err) {
         Option::Some(file) => file,
-        Option::None => return -1,
+        Option::None => return invalid_fd(),
     };
-    match os::create_file_w(in file, access, os::FILE_SHARE_ALL, 0, disposition, attributes, 0) {
+    let opened = os::create_file_w(
+        in file,
+        access,
+        os::FILE_SHARE_ALL,
+        0,
+        disposition,
+        attributes,
+        0,
+    );
+    open_result(opened, inout err)
+}
+
+fn open_result(opened: Result[u64, OsError], inout err: u64) -> u64 {
+    match opened {
         Result::Ok(h) => {
             err = 0;
-            wrapping_i32(h)
+            h
         },
         Result::Err(e) => {
             err = os_error_word(code_of(e));
-            -1
+            invalid_fd()
         },
     }
 }
 
-// Open `path` in `mode` (0 read, 1 write and truncate, 2 create, 3 append):
-// its descriptor, or -1 with `err` set.
-pub fn os_open(in path: Slice[u8], mode: u32, inout err: u64) -> i32 eff [Ffi[StdFs]] {
-    let (access, disposition) = match mode {
-        0 => (os::GENERIC_READ, os::OPEN_EXISTING),
-        1 => (os::GENERIC_WRITE, os::CREATE_ALWAYS),
-        2 => (os::GENERIC_WRITE, os::CREATE_NEW),
-        _ => (os::FILE_APPEND_DATA, os::OPEN_ALWAYS),
+pub const MODE_READ: u32 = 0;
+pub const MODE_TRUNCATE: u32 = 1;
+pub const MODE_CREATE_NEW: u32 = 2;
+pub const MODE_APPEND: u32 = 3;
+
+// Open `path` in `mode`: its descriptor, or `invalid_fd()` with `err` set.
+pub fn os_open(in path: Slice[u8], mode: u32, inout err: u64) -> u64 eff [Ffi[StdFs]] {
+    let (access, disposition) = if mode == MODE_READ {
+        (os::GENERIC_READ, os::OPEN_EXISTING)
+    } else if mode == MODE_TRUNCATE {
+        (os::GENERIC_WRITE, os::CREATE_ALWAYS)
+    } else if mode == MODE_CREATE_NEW {
+        (os::GENERIC_WRITE, os::CREATE_NEW)
+    } else {
+        (os::FILE_APPEND_DATA, os::OPEN_ALWAYS)
     };
     open_raw(in path, access, disposition, os::FILE_ATTRIBUTE_NORMAL, inout err)
 }
 
 // Open `path` for reading without following a final symbolic link or other
 // reparse point, which opens as itself and is then no regular file.
-pub fn os_open_nofollow(in path: Slice[u8], inout err: u64) -> i32 eff [Ffi[StdFs]] {
+pub fn os_open_nofollow(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
     let flags = os::FILE_FLAG_OPEN_REPARSE_POINT | os::FILE_FLAG_BACKUP_SEMANTICS;
     open_raw(in path, os::GENERIC_READ, os::OPEN_EXISTING, flags, inout err)
 }
 
 // Create a new file at `path`, open for reading and writing.
-pub fn os_create_private(in path: Slice[u8], inout err: u64) -> i32 eff [Ffi[StdFs]] {
+pub fn os_create_private(in path: Slice[u8], inout err: u64) -> u64 eff [Ffi[StdFs]] {
     open_raw(
         in path,
         os::GENERIC_READ | os::GENERIC_WRITE,
@@ -192,12 +249,12 @@ pub fn os_create_private(in path: Slice[u8], inout err: u64) -> i32 eff [Ffi[Std
 }
 
 // Close a descriptor `open` returned.
-pub fn os_close(fd: i32) eff [Ffi[StdFs]] {
-    let _ = os::close_handle(handle_of(fd));
+pub fn os_close(fd: u64) eff [Ffi[StdFs]] {
+    let _ = os::close_handle(fd);
 }
 
 // Fill `buf[at..]`, stopping early only at end of file: the bytes read.
-pub fn os_read(fd: i32, inout buf: ChunkSeq[u8], at: u64, inout err: u64) -> u64 eff [Ffi[StdFs]] {
+pub fn os_read(fd: u64, inout buf: ChunkSeq[u8], at: u64, inout err: u64) -> u64 eff [Ffi[StdFs]] {
     let end = buf.len();
     let mut done = at;
     err = 0;
@@ -205,13 +262,9 @@ pub fn os_read(fd: i32, inout buf: ChunkSeq[u8], at: u64, inout err: u64) -> u64
         if done >= end {
             break;
         }
-        let step_end = if end -% done > IO_CHUNK_BYTES {
-            done +% IO_CHUNK_BYTES
-        } else {
-            end
-        };
+        let step_end = io_chunk_end(done, end);
         let mut got: u32 = 0;
-        match os::read_file(handle_of(fd), inout buf[done..step_end], inout got, 0) {
+        match os::read_file(fd, inout buf[done..step_end], inout got, 0) {
             Result::Ok(_) => {
                 if got == 0 {
                     break;
@@ -231,20 +284,16 @@ pub fn os_read(fd: i32, inout buf: ChunkSeq[u8], at: u64, inout err: u64) -> u64
 }
 
 // Write all of `data`: 0, or 1 with `err` set.
-pub fn os_write(fd: i32, in data: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+pub fn os_write(fd: u64, in data: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
     let end = data.len();
     let mut done: u64 = 0;
     loop {
         if done >= end {
             break;
         }
-        let step_end = if end -% done > IO_CHUNK_BYTES {
-            done +% IO_CHUNK_BYTES
-        } else {
-            end
-        };
+        let step_end = io_chunk_end(done, end);
         let mut wrote: u32 = 0;
-        match os::write_file(handle_of(fd), in data[done..step_end], inout wrote, 0) {
+        match os::write_file(fd, in data[done..step_end], inout wrote, 0) {
             Result::Ok(_) => {
                 if wrote == 0 {
                     err = WORD_WRITE_ZERO;
@@ -263,14 +312,14 @@ pub fn os_write(fd: i32, in data: Slice[u8], inout err: u64) -> u32 eff [Ffi[Std
 }
 
 // Flush the file's data and metadata to storage.
-pub fn os_sync(fd: i32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    status(os::flush_file_buffers(handle_of(fd)), inout err)
+pub fn os_sync(fd: u64, inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    status(os::flush_file_buffers(fd), inout err)
 }
 
 // What identifies the open file `fd`, with `err` set on failure.
-pub fn os_file_id(fd: i32, inout err: u64) -> FileId eff [Ffi[StdFs]] {
+pub fn os_file_id(fd: u64, inout err: u64) -> FileId eff [Ffi[StdFs]] {
     let mut info = os::Win32HandleInfo::zeroed();
-    let failed = status(os::get_file_information_by_handle(handle_of(fd), inout info), inout err);
+    let failed = status(os::get_file_information_by_handle(fd, inout info), inout err);
     let irregular = os::FILE_ATTRIBUTE_DIRECTORY | os::FILE_ATTRIBUTE_REPARSE_POINT;
     FileId {
         regular: failed == 0 && (info.dwFileAttributes & irregular) == 0,
@@ -286,10 +335,10 @@ pub fn os_file_id(fd: i32, inout err: u64) -> FileId eff [Ffi[StdFs]] {
 }
 
 // The length of the open file `fd` (0 when it cannot be read).
-pub fn os_file_len(fd: i32) -> u64 eff [Ffi[StdFs]] {
+pub fn os_file_len(fd: u64) -> u64 eff [Ffi[StdFs]] {
     let mut size: i64 = 0;
-    match os::get_file_size_ex(handle_of(fd), inout size) {
-        Result::Ok(_) => wrapping_u64(size),
+    match os::get_file_size_ex(fd, inout size) {
+        Result::Ok(_) => if size > 0 { wrapping_u64(size) } else { 0 },
         Result::Err(_) => 0,
     }
 }

@@ -3,13 +3,14 @@
 // copies C back into it and `get*` read the image. `release` frees the C block.
 
 use @vesper/ffi::{CStr, c_str};
+use self::error::{Desc, Kind, VkError, fail_with, host_memory_error};
 use self::sys::libc::{bcopy, calloc, free, memcpy};
 
-// `name` as a C string. No entry point or library name holds a NUL.
-pub fn c_name(name: Str) -> CStr {
+// Reject an embedded NUL before passing the name to a loader.
+pub fn c_name(name: Str) -> CStr eff [Fail[VkError]] {
     match c_str(in name.as_bytes()) {
         Option::Some(text) => text,
-        Option::None => loop {},
+        Option::None => fail_with(Kind::InvalidDesc, Desc::Name, 0),
     }
 }
 
@@ -27,10 +28,37 @@ const WORD_BYTE_1: u64 = 1;
 const WORD_BYTE_2: u64 = 2;
 const WORD_BYTE_3: u64 = 3;
 
-pub fn block_new(bytes: u64) -> Block eff [Ffi[LibC]] {
+// Even an empty image has a non-null base for zero-length C copies.
+pub fn try_block_new(bytes: u64) -> Option[Block] eff [Ffi[LibC]] {
+    let capacity = if bytes == 0 { 1 } else { bytes };
+    block_from_allocation(calloc(capacity, 1), bytes)
+}
+
+fn block_from_allocation(base: u64, bytes: u64) -> Option[Block] {
+    if base == 0 {
+        return Option::None;
+    }
     let mut image: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](bytes);
     image.resize(bytes, 0);
-    Block { base: calloc(bytes, 1), image }
+    Option::Some(Block { base, image })
+}
+
+pub fn block_new(bytes: u64) -> Block eff [Ffi[LibC], Fail[VkError]] {
+    match try_block_new(bytes) {
+        Option::Some(block) => block,
+        Option::None => Fail::raise(host_memory_error()),
+    }
+}
+
+// The first block stays live on success. Release it if the second allocation fails.
+pub fn block_or_release(bytes: u64, in first: Block) -> Block eff [Ffi[LibC], Fail[VkError]] {
+    match try_block_new(bytes) {
+        Option::Some(block) => block,
+        Option::None => {
+            release(in first);
+            Fail::raise(host_memory_error())
+        },
+    }
 }
 
 pub fn addr(in b: Block, offset: u64) -> u64 {
@@ -98,4 +126,23 @@ pub fn c_string(in b: Block, at: u64, max: u64) -> ChunkSeq[u8]
         r#out.push(byte);
     }
     r#out
+}
+
+test {
+    fn test_null_allocation_rejected_before_image_resize() -> bool {
+        match block_from_allocation(0, 18446744073709551615) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_c_name_rejects_interior_nul() -> bool {
+        handle Fail[VkError] in {
+            let _ = c_name("bad\0name");
+            false
+        } with {
+            return answer => answer,
+            raise(e, _) => e.kind == Kind::InvalidDesc && e.detail == Desc::Name,
+        }
+    }
 }

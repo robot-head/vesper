@@ -44,6 +44,7 @@ use @vesper/quarry-pool::{
     page_id_of,
     read_record,
     resident_count,
+    restore as pool_restore,
     unpin_aborted,
     unpin_clean,
     unpin_dirty,
@@ -102,8 +103,9 @@ pub affine struct Db {
     // before images the entries name.
     pub t_undo: ChunkSeq[ChunkSeq[u64]],
     pub t_undo_bytes: ChunkSeq[ChunkSeq[u8]],
-    // Rollback slack: bytes a page uses now minus the bytes it would use
-    // after rolling the transaction back (a signed word).
+    // Rollback slack, by transaction and page: the bytes the page would use at
+    // the fullest point of rolling the transaction back, less the bytes it uses
+    // now.
     pub s_txn: ChunkSeq[u64],
     pub s_page: ChunkSeq[u64],
     pub s_value: ChunkSeq[u64],
@@ -528,7 +530,13 @@ pub fn log_and_apply(
                 return Result::Err(fail_pin(inout db, sink pin, pool_error(page_failure(e))));
             },
         }
-        match pool_update(in db.pool, inout pin, set_slot, in image) {
+        let written = if spec.kind == REC_CLR {
+            let vacant = tombstone_image();
+            pool_restore(in db.pool, inout pin, set_slot, in image, in vacant.as_slice())
+        } else {
+            pool_update(in db.pool, inout pin, set_slot, in image)
+        };
+        match written {
             Result::Ok(_) => {},
             Result::Err(f) => return Result::Err(fail_pin(inout db, sink pin, pool_error(f))),
         }
@@ -729,20 +737,33 @@ pub fn slack_get(in db: Db, txn: u64, page: u64) -> u64 {
     0
 }
 
-// `slack[page] += delta` (a signed word).
-pub fn slack_add(inout db.{s_page, s_txn, s_value}: Db, txn: u64, page: u64, delta: u64) {
+// Records that `txn` replaced `old` bytes of a record on `page` with `new`
+// bytes: the slack grows by what the change frees and shrinks by what it takes,
+// down to none. An insert replaces the tombstone that undoing it leaves.
+pub fn slack_replace(
+    inout db.{s_page, s_txn, s_value}: Db,
+    txn: u64,
+    page: u64,
+    old: u64,
+    new: u64,
+) {
     let mut i: u64 = 0;
     while i < db.s_txn.len() {
         if db.s_txn.try_get(i).unwrap_or(0) == txn && db.s_page.try_get(i).unwrap_or(0) == page {
             let value = db.s_value.try_get(i).unwrap_or(0);
-            db.s_value.try_set(i, value +% delta);
+            db.s_value.try_set(i, slack_after(value, old, new));
             return;
         }
         i = i +% 1;
     }
     db.s_txn.push(txn);
     db.s_page.push(page);
-    db.s_value.push(delta);
+    db.s_value.push(slack_after(0, old, new));
+}
+
+fn slack_after(slack: u64, old: u64, new: u64) -> u64 {
+    let room = slack +% old;
+    if room > new { room -% new } else { 0 }
 }
 
 pub fn slack_drop(inout db.{s_page, s_txn, s_value}: Db, txn: u64) {

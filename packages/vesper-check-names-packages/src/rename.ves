@@ -9,6 +9,7 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
+    ARRAY_TYPE,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
     ArgNode,
@@ -776,7 +777,7 @@ fn resolve_array_type(
         ast.pool.push(element);
     }
     let list = ast.lists.alloc(ListRef { first, len: n32(length) }).raw();
-    let updated = TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 };
+    let updated = TypeNode { kind: TYPE_TUPLE, a: list, b: ARRAY_TYPE, c: 0, d: 0 };
     ast.types.set(idx_from_raw[TypeNode](ty_id), updated);
 }
 
@@ -975,22 +976,46 @@ fn substitute_capability(
     ast.effect_nodes.set(idx_from_raw[EffectNode](effect_id), node);
 }
 
+// The built-in capabilities an effect row names. The checker and the backend
+// verifiers find them by these names.
+const CONST_TIME_CAPABILITY: Str = "ConstTime";
+const REALTIME_CAPABILITY: Str = "Realtime";
+const DET_FLOAT_CAPABILITY: Str = "DetFloat";
+const CONST_DENORM_CAPABILITY: Str = "ConstDenorm";
+
+fn is_builtin_capability(in loader: St, name: u32) -> bool {
+    let symbol = symbol_from_id(name);
+    loader.interner.symbol_eq(symbol, in CONST_TIME_CAPABILITY)
+        || loader.interner.symbol_eq(symbol, in REALTIME_CAPABILITY)
+        || loader.interner.symbol_eq(symbol, in DET_FLOAT_CAPABILITY)
+        || loader.interner.symbol_eq(symbol, in CONST_DENORM_CAPABILITY)
+}
+
 fn one_effect(inout loader: St, inout ast: Ast, effect_id: u32, start: u32, end: u32) {
     if effect_id == ast_none() {
         return;
     }
     let mut node = effect_at(in ast, effect_id);
     let name = tr(inout loader, in ast, node.name);
-    if definition(in loader, start, end) == none() && !has(in loader.types, name) {
+    // A capability keeps its name, whatever else the module binds under it:
+    // a type named `ConstTime` must not take the rules off `eff [ConstTime]`.
+    let capability = is_builtin_capability(in loader, name);
+    if !capability && definition(in loader, start, end) == none() && !has(in loader.types, name) {
         let module = capability_of(in loader, name);
         if module != ast_none() {
             substitute_capability(inout loader, inout ast, effect_id, module, start, end);
             return;
         }
     }
-    if !has(in loader.types, name) || definition(in loader, start, end) != none() {
+    if !capability && (!has(in loader.types, name) || definition(in loader, start, end) != none()) {
         let new_name = type_name(inout loader, name, start, end);
         if new_name != name {
+            // A path such as `self::Fs` or `@acme/disk::Fs`, or the name of a sugar's own
+            // module.
+            if let Option::Some(module) = loader.capability_names.get(new_name) {
+                substitute_capability(inout loader, inout ast, effect_id, module, start, end);
+                return;
+            }
             node.name = back(inout loader, inout ast, new_name);
             ast.effect_nodes.set(idx_from_raw[EffectNode](effect_id), node);
         }

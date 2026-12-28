@@ -54,6 +54,7 @@ use @vesper/codegen-calls::instances::{
     cmp_names,
     concrete,
     discover_roots,
+    fail_only,
     inline_expanded,
     instance_key,
     ivars_new,
@@ -78,6 +79,7 @@ use @vesper/codegen-scalar::refusals::{
 use @vesper/codegen-scalar::views::graph_views;
 use @vesper/lanes::map as lanes_map;
 use @vesper/place-ir::{Op, Program, Tag, put_names, put_names_after, put_types, read_program_sized};
+use self::declare::{first_task, push_roots};
 use super::OK;
 use super::facts::{
     Abis,
@@ -410,33 +412,12 @@ pub fn instance_plans_parsed(
     let mut r#out = empty_instance_plans(expected);
     let k = syms_new(inout c.names, in c.world);
     let facts = program_facts(in c.names, in calls, in p);
-    let mut first = calls.tasks.len();
-    for ti in 0..calls.tasks.len() {
-        // An executable's entry task, as `declare_executable` picks it.
-        let t = calls.task(ti);
-        let wanted = if executable {
-            !t.library && !t.more_roots
-        } else {
-            t.library
-        };
-        if wanted {
-            first = ti;
-            break;
-        }
-    }
+    let first = first_task(in calls, executable);
     if first == calls.tasks.len() {
         return r#out;
     }
     let mut roots: ChunkSeq[u32] = take_vector[u32](inout c.types.work.ids);
-    roots.push(calls.task(first).entry);
-    let mut tj = inc(first);
-    loop {
-        if tj >= calls.tasks.len() || !calls.task(tj).more_roots {
-            break;
-        }
-        roots.push(calls.task(tj).entry);
-        tj = inc(tj);
-    }
+    push_roots(in calls, first, inout roots);
     let found = discover_roots(
         inout c.types,
         inout c.names,
@@ -552,9 +533,8 @@ pub fn instance_plans_parsed(
             let inst = found.inst(at);
             let vars = found.vars_of(inst);
             let fi = graph_index(in rows_by_name, inst.name);
-            // A graph that calls a generic function the walk expands in its
-            // caller is planned from a program of its own (#7172), whether or
-            // not it has type arguments itself.
+            // A caller can need specialized callees even when it has no
+            // type arguments of its own.
             let mut mini = mini_new();
             let mut inlined = false;
             if fi != NO_INSTANCE_PLAN
@@ -1919,10 +1899,24 @@ pub fn main_from_input(
     keep_two(sink r#out, sink why, planned_from)
 }
 
-// `a` and `b` kept below `from` and everything above it freed: copied to
-// the heap's top, then, once the copies are known to fit between `from`
-// and the top, back down to `from`. Copies that do not fit stay where
-// they are; outside Stage 2's heap nothing is freed.
+// Check the payloads in words without overflowing their sum or byte count.
+fn payloads_fit(a: u64, b: u64, bytes: u64) -> bool {
+    let words = bytes / WORD_BYTES;
+    a <= words && b <= words -% a
+}
+
+test {
+    fn test_compaction_budget() -> bool {
+        payloads_fit(0, 0, 0)
+            && payloads_fit(1, 2, 24)
+            && !payloads_fit(1, 2, 23)
+            && !payloads_fit(4, 0, 24)
+            && !payloads_fit(18446744073709551615, 1, 24)
+    }
+}
+
+// Copy the two outputs above the scratch, then down to `from` if the
+// complete allocations (including headers and padding) fit there.
 fn keep_two(
     sink a: ChunkSeq[u64],
     sink b: ChunkSeq[u64],
@@ -1932,11 +1926,16 @@ fn keep_two(
     if from == NO_HEAP_MARK || top < from {
         return (a, b);
     }
+    if !payloads_fit(a.len(), b.len(), top -% from) {
+        return (a, b);
+    }
     let high_a = dup_u64s(in a);
     let high_b = dup_u64s(in b);
     let need = stage2_heap_mark() -% top;
     if need > (top -% from) {
-        return (high_a, high_b);
+        // The originals still live below `top`. Drop only the trial copies.
+        stage2_heap_reset(top);
+        return (a, b);
     }
     stage2_heap_reset(from);
     (dup_u64s(in high_a), dup_u64s(in high_b))
@@ -1978,15 +1977,12 @@ fn put_pool_and_paths(inout o: ChunkSeq[u64], in p: Program) {
     }
 }
 
-// ----- inlined generic callees (#7172) -------------------------------------
+// ----- specialized callees -------------------------------------------------
 //
-// A graph that calls a generic function the walk expands in its caller
-// (`inline_expanded`: a function value parameter, or a `Fail` row) is planned
-// from a program of its own, as `native.rs`'s `inline_instance_program` lends
-// it to the body hook: the callee's instance (its graph with every type
-// substituted and its bounds cleared, named by `mono::instance_name`) stands
-// where the generic callee does, and the graph's call names it. The program
-// holds the direct callees' graphs as they are beside them.
+// A caller needs concrete signatures for the generic functions it expands
+// and for direct calls whose failure record depends on a type or row
+// argument. Its plan uses a local program with those calls renamed to
+// their instances. A direct callee's body still has its own plan.
 
 // The most graphs one such program holds (`MAX_INLINE_DEPTH` bounds Rust's
 // recursion; a polymorphic recursion here ends in a decline instead).
@@ -2032,9 +2028,17 @@ const NONE_WORD: u64 = 18446744073709551615;
 // The word of a call that names no capability.
 const NO_CAPABILITY: u64 = 0;
 
+// Direct instances contribute a substituted signature. Only the
+// graphs expanded in the caller need their own calls scanned here.
+enum InstanceKind: _ {
+    Original = 0,
+    Specialized = 1,
+    Direct = 2,
+}
+
 // The graphs of the program one function is planned from: `src[g]` is the
-// walk program's graph `g` is made from, `instance[g]` whether its types are
-// substituted by the type arguments `vkeys`/`vtys[vstart[g]..+vcount[g]]`,
+// walk program's graph `g` is made from, `instance[g]` its InstanceKind,
+// `vkeys`/`vtys[vstart[g]..+vcount[g]]` the arguments to substitute,
 // `key[g]` its facts key, and `rwords[rstart[g]..+rcount[g] * 2]` the calls
 // of it that name another graph than the walk program's (instruction, name).
 // Graph 0 is the function itself.
@@ -2130,9 +2134,8 @@ fn mini_find(in m: Mini, name: u32) -> u64 {
     NONE_WORD
 }
 
-// Whether `fi` calls a function that may be expanded in it: a generic one,
-// or one that takes a function value. A cheap superset, so that most
-// functions never build a program of their own.
+// A call can live in the body or clauses of a handler, or inside a
+// closure. Scan these nested graphs before ruling out specialization.
 fn inline_candidate(
     in c: Ctx,
     in p: Program,
@@ -2145,6 +2148,9 @@ fn inline_candidate(
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
             let inst = p.inst(ii);
+            if inst.op == Op::Handle || inst.op == Op::Closure {
+                return true;
+            }
             if inst.op != Op::Call {
                 continue;
             }
@@ -2179,7 +2185,11 @@ fn mini_nested(inout m: Mini, in c: Ctx, in p: Program, fi: u64, g: u64) {
     let vars = mini_ivars(in m, in c.names, g);
     let held = mini_find(in m, name);
     if held == NONE_WORD {
-        let instance: u8 = if vars.len() == 0 { 0 } else { 1 };
+        let instance: u8 = if vars.len() == 0 {
+            InstanceKind::Original
+        } else {
+            InstanceKind::Specialized
+        };
         let ok = mini_add(inout m, fi, name, name, instance, in vars);
         return;
     }
@@ -2196,10 +2206,8 @@ fn mini_nested(inout m: Mini, in c: Ctx, in p: Program, fi: u64, g: u64) {
     }
 }
 
-// The calls of graph `g` to generic callees the walk expands in its caller,
-// renamed to their instances (added to `m` with their own calls scanned
-// after), and to generic-free ones (added as they are, their calls scanned
-// too): `rewrite_inline_calls`.
+// Rename generic calls that need a concrete signature. Enqueue the
+// bodies of the functions the walk expands in this caller.
 fn mini_scan(
     inout m: Mini,
     inout c: Ctx,
@@ -2236,7 +2244,7 @@ fn mini_scan(
                         && mini_find(in m, name) == NONE_WORD
                     {
                         let none = ivars_new();
-                        let ok = mini_add(inout m, x, name, name, 0, in none);
+                        let ok = mini_add(inout m, x, name, name, InstanceKind::Original, in none);
                     }
                 }
                 continue;
@@ -2271,9 +2279,15 @@ fn mini_scan(
             let worker = info.generic_count != 0
                 && c.types.row(info.row).tail != 0
                 && c.names.spells(callee, in WORKER_LOOP.as_bytes());
+            // The caller must pass the same failure record that the
+            // callee's concrete ABI declares, including an inferred row.
+            let direct = info.generic_count != 0
+                && conc.row != info.row
+                && fail_only(inout c.types, in c.names, in c.world, k, in conc);
             // A generic function that runs its function values from records is
             // called, not expanded.
             if !worker
+                && !direct
                 && ((info.generic_count != 0
                     && value_taking(inout c.types, in c.world, in calls, in conc))
                     || !inline_expanded(inout c.types, in c.names, in c.world, k, in conc))
@@ -2287,7 +2301,14 @@ fn mini_scan(
             if info.generic_count == 0 {
                 if mini_find(in m, callee) == NONE_WORD {
                     let none = ivars_new();
-                    let ok = mini_add(inout m, row, callee, callee, 0, in none);
+                    let ok = mini_add(
+                        inout m,
+                        row,
+                        callee,
+                        callee,
+                        InstanceKind::Original,
+                        in none,
+                    );
                 }
                 continue;
             }
@@ -2295,7 +2316,12 @@ fn mini_scan(
             let name = c.names.intern(in text.as_slice());
             if mini_find(in m, name) == NONE_WORD {
                 let key = instance_key(inout c.names, in c.types, callee, in inner);
-                let ok = mini_add(inout m, row, name, key, 1, in inner);
+                let mode: u8 = if direct {
+                    InstanceKind::Direct
+                } else {
+                    InstanceKind::Specialized
+                };
+                let ok = mini_add(inout m, row, name, key, mode, in inner);
             }
             m.rwords.push(ii);
             m.rwords.push(widen_u64(name));
@@ -2333,7 +2359,7 @@ fn mini_callees(inout m: Mini, in p: Program, in calls: Calls, in rows_by_name: 
                     continue;
                 }
                 let none = ivars_new();
-                let ok = mini_add(inout m, row, callee, callee, 0, in none);
+                let ok = mini_add(inout m, row, callee, callee, InstanceKind::Original, in none);
             }
         }
     }
@@ -2352,13 +2378,15 @@ fn mini_build(
     key: u32,
 ) -> Mini {
     let mut m = mini_new();
-    let root = mini_add(inout m, fi, NO_NAME, key, 1, in vars);
+    let root = mini_add(inout m, fi, NO_NAME, key, InstanceKind::Specialized, in vars);
     let mut g: u64 = 0;
     loop {
         if g >= m.src.len() || m.failed {
             break;
         }
-        mini_scan(inout m, inout c, in p, in calls, k, in rows_by_name, g);
+        if m.instance.try_get(g) != Option::Some(InstanceKind::Direct) {
+            mini_scan(inout m, inout c, in p, in calls, k, in rows_by_name, g);
+        }
         g = inc(g);
     }
     if m.failed || !m.changed {
@@ -2429,7 +2457,7 @@ fn mini_input_none(row: u64) -> MiniInput {
 
 // What `mini_input` adds to `c`: the substituted types of the program's
 // graphs (the words it writes are dropped).
-fn mini_prepare(inout c: Ctx, in p: Program, in m: Mini) {
+fn mini_prepare(inout c.{names, types}: Ctx, in p: Program, in m: Mini) {
     let mut words: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
     let no_bound = bound_none();
     for g in 0..m.src.len() {
@@ -2442,7 +2470,7 @@ fn mini_prepare(inout c: Ctx, in p: Program, in m: Mini) {
             u64_at(in m.src, g),
             u32_at(in m.name, g),
             in vars,
-            u64_of8(in m.instance.as_slice(), g) != 0,
+            u64_of8(in m.instance.as_slice(), g) != InstanceKind::Original,
             in renames,
             in no_bound,
         );
@@ -2503,7 +2531,7 @@ fn mini_input(
             from,
             u32_at(in m.name, g),
             in vars,
-            u64_of8(in m.instance.as_slice(), g) != 0,
+            u64_of8(in m.instance.as_slice(), g) != InstanceKind::Original,
             in renames,
             in no_bound,
         );

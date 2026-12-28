@@ -2,15 +2,33 @@
 // texts, and written back in the canonical form (an object's members in key
 // order, an enum as its name or `{name: payload}`).
 //
-// A value whose answer needs a float's shortest printing is declined: this
-// document model has no float reader. That is a mismatch message that shows
-// a fraction, an exponent or a magnitude past `i64`, and, when the canonical
-// form is written (`print`), an `f64` that is not an integer of at most 2^53.
+// An `f64` is converted from its decimal text. A mismatch message that would
+// show a fraction, an exponent or a magnitude past `i64` is declined.
 use @vesper/tool-kit::{take_vector, return_vector};
 use @vesper/json-doc::json::{ARRAY, BOOL, Doc, NULL, NUMBER, OBJECT, STRING, put_string, put_u64};
-use @vesper/json-doc::raw::{NONE, field, is_true, item, items, kind, put_str_of, str_is, u64_value};
+use @vesper/json-doc::raw::{
+    NONE,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    put_str_of,
+    str_is,
+    u64_value,
+};
+use @vesper/serde::json_float::json_f64;
 use @vesper/tool-kit::same;
-use self::jsonval::{member_count, member_key, member_value, members, negative_value, put_display};
+use self::jsonval::{
+    float_bits_of,
+    member_count,
+    member_key,
+    member_value,
+    members,
+    negative_value,
+    put_display,
+};
+use self::validate::put_text;
 use self::world::{
     Types,
     add_name,
@@ -36,8 +54,6 @@ pub const DECLINED: u64 = 2;
 
 // `sim_valid_value_depth`: the deepest value nesting a scenario may have.
 const MAX_DEPTH: u64 = 64;
-// The largest integer an `f64` holds exactly, which prints as `N.0`.
-const FLOAT_EXACT: u64 = 9007199254740992;
 // The largest values of `u8` and `u32`.
 const U8_MAX: u64 = 255;
 const U64_MAX: u64 = 18446744073709551615;
@@ -101,10 +117,6 @@ const FLOAT_INTEGER_EXPONENT: u64 = 1075;
 const RANGE_FROM: u64 = 0;
 const RANGE_TO: u64 = 1;
 
-fn put_text(inout message: ChunkSeq[u8], in text: Str) {
-    message.extend(in text.as_bytes());
-}
-
 // `expected a value of type T, found J`, or a decline when J cannot be shown.
 fn mismatch(inout error: ChunkSeq[u8], in t: Types, ty: u64, in s: Doc, node: u64) -> u64 {
     let mark = error.len();
@@ -133,7 +145,7 @@ fn signed_value(in s: Doc, node: u64) -> Option[i64] {
 }
 
 // The name of the named type `ty`, as bytes.
-fn type_name_of(in t: Types, ty: u64) -> ChunkSeq[u8] {
+pub fn type_name_of(in t: Types, ty: u64) -> ChunkSeq[u8] {
     let mut to: u64 = 0;
     let from = name_range(in t, ty, inout to);
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -142,7 +154,7 @@ fn type_name_of(in t: Types, ty: u64) -> ChunkSeq[u8] {
 }
 
 // Whether `name` is the text `expected`.
-fn is_name(in name: ChunkSeq[u8], in expected: Str) -> bool {
+pub fn is_name(in name: ChunkSeq[u8], in expected: Str) -> bool {
     same(in name.as_slice(), in expected.as_bytes())
 }
 
@@ -352,44 +364,26 @@ fn decode_with_buffers(
         if k != NUMBER {
             return mismatch(inout error, in t, ty, in s, node);
         }
-        // Any number is an `f64`; only writing one needs its shortest printing.
-        match u64_value(in s, node) {
-            Option::Some(n) => {
-                if (print || wired) && n > FLOAT_EXACT {
-                    return DECLINED;
-                }
-                put_u64(inout encoded, n);
-                encoded.push(DOT);
-                encoded.push(ZERO);
-                put_text(inout wire, in WIRE_FLOAT_OPEN);
-                put_u64(inout wire, float_bits(false, n));
-                put_text(inout wire, in WIRE_CLOSE);
-                return DECODED;
+        // Any number is an `f64`, converted from its decimal text.
+        let converted = match u64_value(in s, node) {
+            Option::Some(n) => Option::Some(to_bits_f64(nearest_f64(n))),
+            Option::None => match negative_value(in s, node) {
+                Option::Some(n) => Option::Some(
+                    to_bits_f64(nearest_f64(0 -% wrapping_u64(n))) | FLOAT_SIGN,
+                ),
+                Option::None => float_bits_of(in s, node),
             },
-            Option::None => {},
-        }
-        match negative_value(in s, node) {
-            Option::Some(n) => {
-                let magnitude = 0 -% wrapping_u64(n);
-                if (print || wired) && magnitude > FLOAT_EXACT {
-                    return DECLINED;
-                }
-                encoded.push(MINUS);
-                put_u64(inout encoded, magnitude);
-                encoded.push(DOT);
-                encoded.push(ZERO);
-                put_text(inout wire, in WIRE_FLOAT_OPEN);
-                put_u64(inout wire, float_bits(true, magnitude));
-                put_text(inout wire, in WIRE_CLOSE);
-                return DECODED;
-            },
-            Option::None => {
-                if print || wired {
-                    return DECLINED;
-                }
-                return DECODED;
-            },
-        }
+        };
+        // A valid number whose bits the reader cannot decide.
+        let Option::Some(bits) = converted else {
+            return DECLINED;
+        };
+        let printed = json_f64(bits);
+        encoded.extend(in printed.as_slice());
+        put_text(inout wire, in WIRE_FLOAT_OPEN);
+        put_u64(inout wire, bits);
+        put_text(inout wire, in WIRE_CLOSE);
+        return DECODED;
     }
     if is_name(in name, in TYPE_BOOL) {
         if k != BOOL {
