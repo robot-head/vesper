@@ -10,7 +10,9 @@ name: Linux checks
 # CI gate (ci-gate.yml) sums this workflow's run up, so the ruleset needs no
 # entry per job. Main is checked by a scheduled run every two hours, not by a
 # run per merge. A newer push cancels the older run for the same pull
-# request. Drafts do not run; marking one ready does.
+# request. On main a newer scheduled run replaces one still waiting for
+# approval, and an approved run is left to finish. Drafts do not run; marking
+# one ready does.
 
 on:
   pull_request:
@@ -26,10 +28,11 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: linux-checks-${{ github.event.pull_request.number || github.ref }}
-  # Only a newer push cancels an older pull request run. A scheduled main run
-  # must never cancel the previous one still queued behind a saturated runner
-  # pool, or main never finishes a run and has no baseline to compare with.
+  # A scheduled run has a group of its own. In a shared group a run waiting for
+  # approval holds the group, so later runs cancel each other behind it and
+  # main never finishes one.
+  group: linux-checks-${{ github.event.pull_request.number || github.run_id }}
+  # Only a newer push cancels an older pull request run.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # aspect ci bazel-tests runs only the targets a pull request's changes can
@@ -42,6 +45,12 @@ jobs:
   approval:
     name: Approval
     if: ${{ !github.event.pull_request.draft }}
+    # One run of a pull request or of main waits for approval at a time: the
+    # newest. Only this job is in the group, so a run that was approved is not
+    # cancelled by the next one.
+    concurrency:
+      group: linux-checks-approval-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     uses: ./.github/workflows/ci-approval.yml
 
   merge-gate:
@@ -227,6 +236,7 @@ jobs:
       - run: aspect acceptance test-serde-lean-models
       - run: aspect acceptance test-resonance-realtime
       - run: aspect acceptance test-lint
+      - run: aspect ci check-packages
       - run: aspect acceptance test-nexus-ring-alloc
       - run: aspect acceptance test-chrono-record-alloc
       - run: aspect acceptance test-warp-alloc
@@ -238,6 +248,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
       - run: aspect acceptance test-wasmtime-bindings
+      - run: aspect ci test-verified-encodings
+        env:
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
       - run: aspect ci test-port-abi
       - run: aspect ci check-port-object-closure
       - run: aspect acceptance test-fusion-model

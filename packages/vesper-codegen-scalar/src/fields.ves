@@ -56,9 +56,12 @@ const NO_SCALAR_TYPE: u64 = 0;
 // No type or layout (`layout_of` of a type it cannot lay out).
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
-// How deep a drop tree nests sequences before the plan gives up (a type
-// that owns itself through a sequence has no finite tree).
-const MAX_DROP_TREE_DEPTH: u64 = 8;
+// How deep a drop tree nests sequences and boxes, and how many words it
+// holds, before the plan gives up. A type that owns itself is a release
+// function, so only a type with no end of instances (polymorphic recursion)
+// or a very wide one reaches either limit.
+const MAX_DROP_TREE_DEPTH: u64 = 64;
+const MAX_DROP_TREE_WORDS: u64 = 1048576;
 // A sequence element that is itself a sequence is its eight-byte handle.
 const SEQ_HANDLE_STRIDE: u64 = 8;
 // The words of a product node with no fields: its tag and count.
@@ -209,7 +212,7 @@ impl Gen {
     // Reject embedded boxes, missing strides and types that own themselves through
     // sequences deeper than `MAX_DROP_TREE_DEPTH` (the walk keeps those).
     fn body_seq_node(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
-        if self.drop_depth >= MAX_DROP_TREE_DEPTH {
+        if self.drop_depth >= MAX_DROP_TREE_DEPTH || r#out.len() >= MAX_DROP_TREE_WORDS {
             return false;
         }
         self.drop_depth = add(self.drop_depth, 1);
@@ -323,7 +326,7 @@ impl Gen {
 
     // The release of a box block holding a `payload` and of what that owns.
     fn body_block_tree(inout self, payload: u32, inout r#out: ChunkSeq[u64]) -> bool {
-        if self.drop_depth >= MAX_DROP_TREE_DEPTH {
+        if self.drop_depth >= MAX_DROP_TREE_DEPTH || r#out.len() >= MAX_DROP_TREE_WORDS {
             return false;
         }
         let handle = self.is_box(payload)
@@ -378,19 +381,31 @@ impl Gen {
 
     // The tree of a struct or enum. A type met again inside its own tree
     // becomes a call of its release function (`NODE_RECUR`), and the outer
-    // tree becomes that function (`NODE_OUTLINE`).
+    // tree becomes that function (`NODE_OUTLINE`). So does every type on the
+    // way to such a call, and each is written once: a later place in the same
+    // tree calls its function. Without that, types that own one another
+    // would be written once for each path between them.
     fn body_adt_tree(inout self, d: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let owned = if self.owned_boxes { OWNED_BOXES_KEY } else { 0 };
         let only = if self.boxes_only { BOXES_ONLY_KEY } else { 0 };
         let key = self.body_display_hash(d) ^ owned ^ only;
+        if self.drop_open.is_empty() {
+            self.drop_outlined.truncate(0);
+        }
         for k in 0..self.drop_open.len() {
             if u64_at(in self.drop_open, k) == key {
                 self.drop_recurred.push(key);
-                r#out.push(NODE_RECUR);
-                r#out.push(key);
+                self.body_release_call(key, inout r#out);
                 return true;
             }
         }
+        for k in 0..self.drop_outlined.len() {
+            if u64_at(in self.drop_outlined, k) == key {
+                self.body_release_call(key, inout r#out);
+                return true;
+            }
+        }
+        let calls = self.drop_calls;
         let start = r#out.len();
         self.drop_open.push(key);
         let ok = self.body_adt_fields_tree(d, inout r#out);
@@ -407,7 +422,8 @@ impl Gen {
             }
         }
         self.drop_recurred.truncate(kept);
-        if ok && recurred {
+        if ok && (recurred || self.drop_calls != calls) {
+            self.drop_outlined.push(key);
             let mut tree = self.take_words();
             tree.extend(r#out.as_slice()[start..r#out.len()]);
             r#out.truncate(start);
@@ -417,6 +433,13 @@ impl Gen {
             self.recycle_words(sink tree);
         }
         ok
+    }
+
+    // A call of the release function `key` names.
+    fn body_release_call(inout self, key: u64, inout r#out: ChunkSeq[u64]) {
+        self.drop_calls = add(self.drop_calls, 1);
+        r#out.push(NODE_RECUR);
+        r#out.push(key);
     }
 
     fn body_adt_fields_tree(inout self, d: u32, inout r#out: ChunkSeq[u64]) -> bool {

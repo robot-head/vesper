@@ -30,7 +30,7 @@ use @vesper/prism-connection::{
     connection_core_submit,
     connection_limits_valid,
 };
-use @vesper/prism-decoder::{Error, Limits, decoder_error_status};
+use @vesper/prism-decoder::{Error, Limits, decoder_core_allow_upgrade, decoder_error_status};
 use @vesper/prism-response::{ResponseContext, ResponseError, ResponseLimits};
 use self::decoder::{
     Decoder,
@@ -53,7 +53,7 @@ use self::records::{
     records_push,
     records_without,
 };
-use self::response::{Encoded, Response, response_encode, response_new};
+use self::response::{Encoded, Response, response_encode, response_encode_chunked, response_new};
 
 // The written prefix of the wire queue is dropped once it holds at least this
 // many responses and outnumbers the queued ones.
@@ -76,6 +76,12 @@ pub copy struct RequestId {
     sequence: u64,
 }
 
+// The name of a request taken from a connection this module does not run,
+// such as an HTTP/2 stream.
+pub fn request_id(connection: u64, sequence: u64) -> RequestId {
+    RequestId { connection, sequence }
+}
+
 pub copy enum ConnectionError {
     ConnectionLimitsInvalid,
     ConnectionDecoder(Error),
@@ -92,7 +98,7 @@ pub enum RequestEvent {
     RequestNoMore,
     RequestBlocked,
     RequestIssued(Inbound),
-    RequestFailed(Error),
+    RequestUndecodable(Error),
 }
 
 pub struct Inbound {
@@ -195,12 +201,19 @@ pub fn connection_receive(
     );
     match intake {
         Intake::Ended => Result::Err(ConnectionError::ConnectionInputEnded),
-        Intake::Discard => Result::Ok(bytes.len()),
+        Intake::DiscardInput => Result::Ok(bytes.len()),
         Intake::Accept(accepted) => match decoder_push(inout c.decoder, in bytes[0..accepted]) {
             Option::Some(error) => Result::Err(ConnectionError::ConnectionDecoder(error)),
             Option::None => Result::Ok(accepted),
         },
     }
+}
+
+// Decode requests that ask to upgrade like any other, instead of refusing
+// them with 501, for a server that switches protocols itself or ignores the
+// ask.
+pub fn connection_allow_upgrade(inout c.{decoder.core.allow_upgrade}: Connection) {
+    decoder_core_allow_upgrade(inout c.decoder.core);
 }
 
 // The peer sent its last byte. Complete queued requests can still be issued.
@@ -250,7 +263,7 @@ fn apply_one(inout c.{abandoned, ready, wire}: Connection, action: Action) {
             let present = take_ready(inout c, sequence, inout bytes);
             records_push(inout c.abandoned, present, sequence, in bytes.as_slice());
         },
-        Action::Discard { sequence } => {
+        Action::DiscardResponse { sequence } => {
             take_ready(inout c, sequence, inout bytes);
         },
     }
@@ -276,7 +289,7 @@ fn refuse(
     }
     let plan = connection_core_record_failure(inout c.core, sequence, generated, length);
     apply(inout c, in plan.as_slice());
-    RequestEvent::RequestFailed(error)
+    RequestEvent::RequestUndecodable(error)
 }
 
 // Issue at most one request, taking one decoder step. A decoder failure is
@@ -286,12 +299,12 @@ pub fn connection_poll(
 ) -> RequestEvent {
     match connection_core_poll(inout c.core) {
         Gate::GateFailed => match c.failure {
-            Option::Some(error) => RequestEvent::RequestFailed(error),
+            Option::Some(error) => RequestEvent::RequestUndecodable(error),
             Option::None => RequestEvent::RequestNoMore,
         },
         Gate::NoMore => RequestEvent::RequestNoMore,
         Gate::Backpressure => RequestEvent::RequestBlocked,
-        Gate::Decode => match decoder_next(inout c.decoder) {
+        Gate::DecodeNext => match decoder_next(inout c.decoder) {
             NextRequest::RequestDecoded(request) => {
                 let sequence = connection_core_issue(
                     inout c.core,
@@ -319,6 +332,26 @@ pub fn connection_submit(
     id: RequestId,
     in response: Response,
 ) -> Option[SubmitError] {
+    submit(inout c, id, in response, false)
+}
+
+// Answer request `id` with the head of a response whose body follows in
+// chunks. The caller sends the chunks after the pending output, and issues no
+// further request until the last one has left.
+pub fn connection_submit_head(
+    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    id: RequestId,
+    in response: Response,
+) -> Option[SubmitError] {
+    submit(inout c, id, in response, true)
+}
+
+fn submit(
+    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    id: RequestId,
+    in response: Response,
+    chunked: bool,
+) -> Option[SubmitError] {
     match connection_core_check(in c.core, id.connection, id.sequence) {
         Check::Refuse(refusal) => Option::Some(SubmitError::SubmitRefused(refusal)),
         Check::Accept { head, close } => {
@@ -328,7 +361,12 @@ pub fn connection_submit(
                 ResponseContext::Ordinary
             };
             let closing = response.close || close;
-            match response_encode(in response, context, closing, c.limits.response) {
+            let encoded = if chunked {
+                response_encode_chunked(in response, context, closing, c.limits.response)
+            } else {
+                response_encode(in response, context, closing, c.limits.response)
+            };
+            match encoded {
                 Encoded::EncodeRefused(refused) =>
                     Option::Some(SubmitError::SubmitUnencodable(refused)),
                 Encoded::EncodedBytes(bytes) => {
@@ -432,7 +470,7 @@ pub fn connection_shutdown(sink c: Connection) -> Shutdown {
     for i in 0..owners.len() {
         match owners.try_get(i) {
             Option::Some(owner) => match owner {
-                Owner::Blocked(sequence) => match records_find(in c.ready, sequence) {
+                Owner::OwnerBlocked(sequence) => match records_find(in c.ready, sequence) {
                     Option::Some(at) => {
                         let bytes = record_bytes(in c.ready, at);
                         records_push(inout blocked, true, sequence, in bytes.as_slice());

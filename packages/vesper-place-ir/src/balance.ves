@@ -21,7 +21,7 @@ use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyMode, TyPass, Types};
 use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u64_at, w};
 use @vesper/check-data::world::{Bounds, World, bounds_new, mode_of};
-use super::{BlockRow, FnRow, InstRow, Program};
+use super::{BlockRow, FnRow, InstRow, Program, program_new};
 use super::codes::{Op, Pat, Tag, Term};
 
 pub const LINEAR_IR_BALANCE_CODE: Str = "E0414";
@@ -626,8 +626,13 @@ fn argument_tokens(in t: Tracker, inout b: Body, in p: Program, pos: u64) {
     }
     for i in 0..n {
         let at = add(inc(pos), i *% ARG_WORDS);
-        if p.op(at) == widen_u64(TyPass::Out) && p.path(p.op(add(at, ARG_PATH_AT))).n == 0 {
-            bind(inout b, name_slot(in t.named.as_slice(), p.op(add(at, ARG_ROOT_AT))));
+        // The root word is the name plus one, or 0 for an argument with no place.
+        let root = p.op(add(at, ARG_ROOT_AT));
+        if p.op(at) == widen_u64(TyPass::Out)
+            && root != 0
+            && p.path(p.op(add(at, ARG_PATH_AT))).n == 0
+        {
+            bind(inout b, name_slot(in t.named.as_slice(), root -% 1));
         }
     }
 }
@@ -1100,5 +1105,44 @@ test {
             _ => false,
         };
         borrow_ok && rebound_ok && dropped_caught && borrow_after_move_caught
+    }
+
+    // The root word of an argument is its name plus one, so an `out` argument
+    // of the name in slot 0 binds slot 0.
+    fn test_an_out_argument_binds_the_place_it_names() -> bool {
+        let name: u64 = 1;
+        let mut p = program_new();
+        p.put(1, Tag::Raw);
+        p.put(widen_u64(TyPass::Out), Tag::Raw);
+        p.put(0, Tag::Value);
+        p.put(name +% 1, Tag::OptName);
+        let no_path = ChunkSeq::new[u32]();
+        let path = p.add_path(in no_path);
+        p.put(path, Tag::Path);
+        let mut named = ChunkSeq::new[u32]();
+        named.push(NONE);
+        named.push(0);
+        named.push(NONE);
+        let tracker = Tracker { modes: ChunkSeq::new[u8](), named, assign: 0, raise: 0 };
+        let mut body = Body {
+            blocks: ChunkSeq::new[LinearCfgBlock](),
+            succs: ChunkSeq::new[u64](),
+            ops: ChunkSeq::new[SemLinearOp](),
+            valued: ChunkSeq::new[u32](),
+            slots: 1,
+            entry: ChunkSeq::new[u32](),
+            exit: ChunkSeq::new[u32](),
+        };
+        argument_tokens(in tracker, inout body, in p, 0);
+        if body.ops.len() != 1 {
+            return false;
+        }
+        let Option::Some(first) = body.ops.try_get(0) else {
+            return false;
+        };
+        match first {
+            SemLinearOp::SemBindLinear(slot) => slot == 0,
+            _ => false,
+        }
     }
 }

@@ -216,6 +216,10 @@ const UNKNOWN_HANDLE: Str = "region handle does not belong to this region";
 const SLOT_ALIGN: u64 = 8;
 // A slice or slot arena stores a length and a pointer to its entry table.
 const TABLE_HEADER_WORDS: u64 = 2;
+// The Wasm backend keeps a table's entries out of line, which grows its
+// header by one word. Every engine charges that word, so `used()` answers the
+// same number in each.
+const TABLE_TAIL_BYTES: u64 = SLOT_ALIGN;
 // The book's slot kind of a byte allocation (`KIND_BYTES` in the crate).
 const KIND_BYTES: u64 = 0;
 // The address the book is given for a block's chunk: the machine keeps no
@@ -720,6 +724,13 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
     let records = if product { 1 } else { count };
     let payload = site_word(in machine, add(at, EC_PAYLOAD));
     let base = machine.rboxes.len();
+    // A generic function's site has no layout. The type it was called at
+    // gives one; a value alone does not say what `Option::None` holds.
+    let declared = if payload == 0 && !product {
+        declared_layout_size(inout machine, element)
+    } else {
+        NONE64
+    };
     for i in 0..records {
         let value = if product {
             let start = machine.kids.len();
@@ -731,10 +742,12 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
         } else {
             val_at(in machine.arg_vals, i)
         };
-        let size = if payload == 0 {
-            value_layout_size(inout machine, value)
-        } else {
+        let size = if payload != 0 {
             payload -% 1
+        } else if declared != NONE64 {
+            declared
+        } else {
+            value_layout_size(inout machine, value)
         };
         if size == NONE64 {
             return unit();
@@ -754,7 +767,7 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
         }
     }
     let raw = if collection {
-        let bytes = add(TABLE_HEADER_WORDS, records) *% SLOT_ALIGN;
+        let bytes = inc(records) *% SLOT_ALIGN +% TABLE_TAIL_BYTES;
         allocate_record(inout machine, inout book, id, unit(), bytes, false, base, count)
     } else {
         base
@@ -975,6 +988,23 @@ fn sequence_element(inout machine: M, declared: u32) -> u32 {
         }
     }
     element
+}
+
+// The layout size of `declared` at the types of the calls on the stack, or
+// NONE64 when they do not give it a layout.
+fn declared_layout_size(inout machine: M, declared: u32) -> u64 {
+    let element = sequence_element(inout machine, declared);
+    let l = layout_of(
+        inout machine.layouts,
+        inout machine.ctx.types,
+        inout machine.ctx.names,
+        in machine.ctx.world,
+        element,
+    );
+    match machine.layouts.nodes.try_get(w(l)) {
+        Option::Some(node) => w(node.size),
+        Option::None => NONE64,
+    }
 }
 
 fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty: u32) -> Val {

@@ -58,15 +58,17 @@ use @vesper/ast::{
     pat_at,
     symbol_eq,
     type_at,
-    wire_integer_carrier,
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::wire_consts::{WIRE_CONST, WIRE_CONST_CARRIER};
-use @vesper/check-data::util::{add, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{add, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/preludes::tensor_source;
 use self::state::{St, dim_exp_at, dim_node, dim_var_at, put};
+use @vesper/ast::wire::carrier;
 use self::codes::{
+    CLAUSE_SEPARATOR,
     ELAB_DIMS,
+    ELAB_METHOD,
     ELAB_REMOVED,
     ELAB_SHAPE,
     EX_ASSIGN,
@@ -104,6 +106,7 @@ use self::codes::{
     NONE64,
     PAIR,
     PASS_IN,
+    PATH_SEPARATOR,
     PAT_BIND,
     PAT_CONSTRUCTOR,
     PAT_TUPLE,
@@ -127,12 +130,12 @@ use self::kinds::{
     fieldn,
     fnn,
     genericn,
-    is_wire_integer,
     item_at,
     nm,
     paramn,
     stmtn,
     variantn,
+    wire_integer,
 };
 
 // Synthetic spans start this far past the module's last span (`1 << 20` in
@@ -352,10 +355,9 @@ fn copy_type(inout c: Copier, in src: Ast, in st: St, in cx: Cx, t: u32) -> u32 
                 let sym = name(inout c, in src, n.a);
                 return named_type(inout c, sym, 0);
             }
-            if arg_count == 0 && is_wire_integer(in st, key) {
-                let carrier = wire_integer_carrier(in src, n.a);
-                if !carrier.is_empty() {
-                    let sym = intern_text(inout c, in carrier);
+            if arg_count == 0 {
+                if let Option::Some(t) = wire_integer(in st, key) {
+                    let sym = intern_text(inout c, in carrier(t));
                     return named_type(inout c, sym, 0);
                 }
             }
@@ -536,10 +538,32 @@ fn copy_param(
         .raw()
 }
 
-fn copy_clause(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+fn copy_clause(
+    inout c: Copier,
+    in src: Ast,
+    in st: St,
+    in cx: Cx,
+    id: u32,
+    effect: u32,
+    row: u32,
+) -> u32 {
     let n = clausen(in src, id);
     let sym = name(inout c, in src, n.name);
-    let pats = copy_pats(inout c, in src, n.pats);
+    let mut pats = copy_pats(inout c, in src, n.pats);
+    if row != NONE {
+        let bound = dim_bindings(inout c, in st, in cx, effect, n.name, row, id);
+        if !bound.is_empty() {
+            let mark = c.ast.list_mark();
+            for i in 0..bound.len() {
+                c.ast.list_word(u32_at(in bound, i));
+            }
+            for i in 0..list_len(in c.ast, pats) {
+                let word = list_at(in c.ast, pats, i);
+                c.ast.list_word(word);
+            }
+            pats = c.ast.finish_list(mark);
+        }
+    }
     let body = copy_expr(inout c, in src, in st, in cx, n.body);
     c.ast.clauses.alloc(ClauseNode { name: sym, pats, body }).raw()
 }
@@ -755,6 +779,73 @@ fn dims_value(
     syn_expr(inout c, EX_STRUCT, span, struct_name, fields, 0)
 }
 
+// The signature row of the operation `op` of `effect`, or NONE when the
+// shape checker has none for it.
+fn operation_row(in src: Ast, in cx: Cx, effect: u32, op: u32) -> u32 {
+    for i in 0..src.m_items.len() {
+        let item = item_at(in src, i);
+        if item.kind != ITEM_EFFECT || effdecln(in src, item.node).name != effect {
+            continue;
+        }
+        let ops = effdecln(in src, item.node).ops;
+        for k in 0..list_len(in src, ops) {
+            let fn_id = list_at(in src, ops, k);
+            if fnn(in src, fn_id).name == op {
+                return at32(in cx.op_fn_rows, fn_id);
+            }
+        }
+    }
+    NONE
+}
+
+// One binding for each dimension of the operation `op` of `effect` (signature
+// `row`), named as the checker's dimension `Effect::op::N#clause`.
+fn dim_bindings(
+    inout c.{ast.names, ast.pats, next, orig_ends, orig_starts, syn_starts}: Copier,
+    in st: St,
+    in cx: Cx,
+    effect: u32,
+    op: u32,
+    row: u32,
+    clause: u32,
+) -> ChunkSeq[u32] {
+    let mut bound = ChunkSeq::new[u32]();
+    let generics_start = w(u32_at(in cx.sig_generic_starts, w(row)));
+    for k in 0..w(u32_at(in cx.sig_generic_counts, w(row))) {
+        if u8_at(in cx.sig_generic_kinds, add(generics_start, k)) != KD_DIM {
+            continue;
+        }
+        let mut text = ChunkSeq::new[u8]();
+        put(inout text, in DIM_PARAM_PREFIX);
+        st.names.write(nm(in st, effect), inout text);
+        put(inout text, in PATH_SEPARATOR);
+        st.names.write(nm(in st, op), inout text);
+        put(inout text, in PATH_SEPARATOR);
+        st.names.write(u32_at(in cx.sig_generic_names, add(generics_start, k)), inout text);
+        put(inout text, in CLAUSE_SEPARATOR);
+        push_decimal(inout text, widen_u64(clause));
+        let spelled = match String::from_utf8(in text.as_slice()) {
+            Option::Some(s) => s,
+            Option::None => String::new(),
+        };
+        let binding = c.ast.names.intern(in spelled.as_str()).id();
+        let span = syn_span(inout c, 0, 0);
+        bound.push(
+            c.ast.pats
+                .alloc(PatNode {
+                    kind: PAT_BIND,
+                    start: span,
+                    end: span +% wrapping_u32(SPAN_WIDTH),
+                    a: binding,
+                    b: 0,
+                    c: 0,
+                })
+                .raw()
+        );
+    }
+    bound
+}
+
 // The call `n` (at `elab_idx` of the call elaborations, or none).
 fn copy_call(
     inout c: Copier,
@@ -780,7 +871,44 @@ fn copy_call(
     let types_mark = c.ast.list_mark();
     let args_mark = c.pending_params.len();
     let type_count = list_len(in src, n.b);
-    if kind == ELAB_DIMS {
+    if kind == ELAB_METHOD {
+        let record_start = w(u32_at(in cx.elab_dims_starts, idx));
+        let record_len = w(u32_at(in cx.elab_dims_lens, idx));
+        let sig = u32_at(in cx.elab_dims, record_start);
+        // Spelled type arguments may leave out the block's generics.
+        let generic_count = w(u32_at(in cx.sig_generic_counts, w(sig)));
+        let outer = w(u32_at(in cx.row_outers, w(sig)));
+        let first_typed = if add(type_count, outer) == generic_count {
+            outer
+        } else {
+            0
+        };
+        let generics_start = w(u32_at(in cx.sig_generic_starts, w(sig)));
+        for i in 0..type_count {
+            let at = add(add(generics_start, first_typed), i);
+            if add(first_typed, i) >= generic_count
+                || u8_at(in cx.sig_generic_kinds, at) == KD_TYPE
+            {
+                let type_word = copy_type(inout c, in src, in st, in cx, list_at(in src, n.b, i));
+                c.ast.list_word(type_word);
+            }
+        }
+        for i in 0..list_len(in src, n.c) {
+            let arg_word = copy_arg(inout c, in src, in st, in cx, list_at(in src, n.c, i));
+            c.pending_params.push(arg_word);
+        }
+        let passed = if at32(in cx.row_needs, sig) == NONE {
+            1
+        } else {
+            record_len
+        };
+        for i in 1..passed {
+            let dim = u32_at(in cx.elab_dims, add(record_start, i));
+            let value = dim_expr(inout c, in st, dim, start, end);
+            let arg_word = plain_arg(inout c, value);
+            c.pending_params.push(arg_word);
+        }
+    } else if kind == ELAB_DIMS {
         let dims_start = w(u32_at(in cx.elab_dims_starts, idx));
         let dims_len = w(u32_at(in cx.elab_dims_lens, idx));
         for i in 0..dims_len {
@@ -869,6 +997,8 @@ fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 
         row.a = name(inout c, in src, n.a);
     } else if n.kind == EX_TUPLE {
         row.a = copy_exprs(inout c, in src, in st, in cx, n.a);
+        // The mark that tells an array literal from a tuple.
+        row.b = n.b;
     } else if n.kind == EX_STRUCT {
         row.a = name(inout c, in src, n.a);
         let words_mark = c.ast.list_mark();
@@ -954,8 +1084,23 @@ fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 
         }
         row.d = copy_expr(inout c, in src, in st, in cx, n.d);
         let ids_mark = c.ast.list_mark();
+        let handled = effectn(in src, n.a).name;
         for i in 0..list_len(in src, n.e) {
-            let id_word = copy_clause(inout c, in src, in st, in cx, list_at(in src, n.e, i));
+            // Clause 0 is the `return` clause, which handles no operation.
+            let row = if i == 0 {
+                NONE
+            } else {
+                operation_row(in src, in cx, handled, clausen(in src, list_at(in src, n.e, i)).name)
+            };
+            let id_word = copy_clause(
+                inout c,
+                in src,
+                in st,
+                in cx,
+                list_at(in src, n.e, i),
+                handled,
+                row,
+            );
             c.ast.list_word(id_word);
         }
         row.e = c.ast.finish_list(ids_mark);
@@ -1042,18 +1187,88 @@ fn copy_adt(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 
         .raw()
 }
 
+// A `$dim_N: u64` parameter for each dimension generic of the signature `row`.
+fn push_hidden_params(
+    inout c.{
+        ast.names,
+        ast.params,
+        ast.types,
+        next,
+        orig_ends,
+        orig_starts,
+        pending_params,
+        syn_starts
+    }: Copier,
+    in st: St,
+    in cx: Cx,
+    row: u32,
+    n: FnNode,
+) {
+    let generics_start = w(u32_at(in cx.sig_generic_starts, w(row)));
+    for k in 0..w(u32_at(in cx.sig_generic_counts, w(row))) {
+        if u8_at(in cx.sig_generic_kinds, add(generics_start, k)) != KD_DIM {
+            continue;
+        }
+        let span = syn_span(inout c, widen_u64(n.start), widen_u64(n.end));
+        let param_name = dim_param_name(
+            inout c,
+            in st,
+            u32_at(in cx.sig_generic_names, add(generics_start, k)),
+        );
+        let ty_name = intern_text(inout c, in DIM_TYPE);
+        let ty = named_type(inout c, ty_name, 0);
+        let param_word = c.ast.params
+            .alloc(ParamNode {
+                name: param_name,
+                pass: PASS_IN,
+                projections: 0,
+                projection_passes: 0,
+                ty,
+                start: span,
+                end: span +% wrapping_u32(SPAN_WIDTH),
+            })
+            .raw();
+        c.pending_params.push(param_word);
+    }
+}
+
 // `Lower::function`: tensor-only generics dropped, a leading `$dim_N: u64` per
 // dimension generic, erased types and body. A function with no signature is
 // copied as it is.
 fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
-    let n = fnn(in src, id);
     let row = if c.erase {
-        at32(in cx.sig_rows, nm(in st, n.name))
+        at32(in cx.sig_rows, nm(in st, fnn(in src, id).name))
     } else {
         NONE
     };
+    copy_signed(inout c, in src, in st, in cx, id, row, HiddenDims::Leading, false)
+}
+
+// Where the hidden dimension parameters of a signature go: before a
+// function's own parameters, after a method's (`self` stays first), and
+// nowhere for an effect operation or a conformance's method, whose callers
+// pass none.
+copy enum HiddenDims {
+    Leading,
+    Trailing,
+    Unpassed,
+}
+
+// `copy_function` by the signature `row`. Without one the function is copied
+// as it is, unless `erase_unsigned`, which still erases its types.
+fn copy_signed(
+    inout c: Copier,
+    in src: Ast,
+    in st: St,
+    in cx: Cx,
+    id: u32,
+    row: u32,
+    hidden: HiddenDims,
+    erase_unsigned: bool,
+) -> u32 {
+    let n = fnn(in src, id);
     let kept_erase = c.erase;
-    if row == NONE {
+    if row == NONE && !erase_unsigned {
         c.erase = false;
     }
     let sym = name(inout c, in src, n.name);
@@ -1082,30 +1297,8 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
                 c.ast.list_word(generic_word);
             }
         }
-        for k in 0..generic_count {
-            if u8_at(in cx.sig_generic_kinds, add(generics_start, k)) != KD_DIM {
-                continue;
-            }
-            let span = syn_span(inout c, widen_u64(n.start), widen_u64(n.end));
-            let param_name = dim_param_name(
-                inout c,
-                in st,
-                u32_at(in cx.sig_generic_names, add(generics_start, k)),
-            );
-            let ty_name = intern_text(inout c, in DIM_TYPE);
-            let ty = named_type(inout c, ty_name, 0);
-            let param_word = c.ast.params
-                .alloc(ParamNode {
-                    name: param_name,
-                    pass: PASS_IN,
-                    projections: 0,
-                    projection_passes: 0,
-                    ty,
-                    start: span,
-                    end: span +% wrapping_u32(SPAN_WIDTH),
-                })
-                .raw();
-            c.pending_params.push(param_word);
+        if let HiddenDims::Leading = hidden {
+            push_hidden_params(inout c, in st, in cx, row, n);
         }
     } else {
         for i in 0..list_len(in src, n.generics) {
@@ -1123,6 +1316,11 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
             true,
         );
         c.pending_params.push(param_word);
+    }
+    if row != NONE {
+        if let HiddenDims::Trailing = hidden {
+            push_hidden_params(inout c, in st, in cx, row, n);
+        }
     }
     let generic_list = c.ast.finish_list(generics_mark);
     let param_list = finish_params(inout c, params_mark);
@@ -1145,7 +1343,8 @@ fn copy_function(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) ->
         .raw()
 }
 
-// An effect declaration of the prelude, copied as it is.
+// An effect declaration, copied as it is but for the operations that take
+// types with dimension parameters, which are erased.
 fn copy_effect_decl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
     let n = effdecln(in src, id);
     let sym = name(inout c, in src, n.name);
@@ -1157,7 +1356,24 @@ fn copy_effect_decl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
     let generic_list = c.ast.finish_list(generics_mark);
     let ops_mark = c.ast.list_mark();
     for i in 0..list_len(in src, n.ops) {
-        let op_word = copy_function(inout c, in src, in st, in cx, list_at(in src, n.ops, i));
+        let op = list_at(in src, n.ops, i);
+        let row = if c.erase {
+            at32(in cx.op_fn_rows, op)
+        } else {
+            NONE
+        };
+        // An operation takes its dimensions as hidden parameters, which its
+        // handler clauses bind.
+        let op_word = copy_signed(
+            inout c,
+            in src,
+            in st,
+            in cx,
+            op,
+            row,
+            HiddenDims::Leading,
+            false,
+        );
         c.ast.list_word(op_word);
     }
     let op_list = c.ast.finish_list(ops_mark);
@@ -1194,6 +1410,26 @@ fn copy_generics(
     c.ast.finish_list(ids_mark)
 }
 
+// The generics of an `impl` block or conformance, without those its target
+// uses as dimensions or dtypes (only a module with dimensioned types marks any).
+fn copy_block_generics(
+    inout c.{ast.generics, ast.list_spare, ast.lists, ast.names, ast.pool, names}: Copier,
+    in src: Ast,
+    in cx: Cx,
+    list: u32,
+) -> u32 {
+    let ids_mark = c.ast.list_mark();
+    for i in 0..list_len(in src, list) {
+        let id = list_at(in src, list, i);
+        if at32(in cx.dropped_generics, id) != NONE {
+            continue;
+        }
+        let id_word = copy_generic(inout c, in src, id);
+        c.ast.list_word(id_word);
+    }
+    c.ast.finish_list(ids_mark)
+}
+
 fn copy_trait_ref(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
     let n = src.trait_refs.get_or(
         idx_from_raw[TraitRefNode](id),
@@ -1213,10 +1449,25 @@ fn copy_trait_ref(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -
         .raw()
 }
 
+// The methods of a block. In a module with dimensioned types (`c.erase`),
+// their types are erased, and each is lowered by its own signature where it
+// has one.
 fn copy_methods(inout c: Copier, in src: Ast, in st: St, in cx: Cx, list: u32) -> u32 {
     let ids_mark = c.ast.list_mark();
     for i in 0..list_len(in src, list) {
-        let id_word = copy_function(inout c, in src, in st, in cx, list_at(in src, list, i));
+        let id = list_at(in src, list, i);
+        let row = if c.erase {
+            at32(in cx.method_fn_rows, id)
+        } else {
+            NONE
+        };
+        let hidden = if at32(in cx.row_needs, row) != NONE {
+            HiddenDims::Trailing
+        } else {
+            HiddenDims::Unpassed
+        };
+        let erase = c.erase;
+        let id_word = copy_signed(inout c, in src, in st, in cx, id, row, hidden, erase);
         c.ast.list_word(id_word);
     }
     c.ast.finish_list(ids_mark)
@@ -1226,7 +1477,7 @@ fn copy_impl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32
     let n = src.impls
         .get_or(idx_from_raw[ImplNode](id), ImplNode { ty: none(), generics: 0, methods: 0 });
     let ty = copy_type(inout c, in src, in st, in cx, n.ty);
-    let generics = copy_generics(inout c, in src, n.generics);
+    let generics = copy_block_generics(inout c, in src, in cx, n.generics);
     let methods = copy_methods(inout c, in src, in st, in cx, n.methods);
     c.ast.impls.alloc(ImplNode { ty, generics, methods }).raw()
 }
@@ -1295,7 +1546,7 @@ fn copy_conformance(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
         },
     );
     let model = name(inout c, in src, n.model);
-    let generics = copy_generics(inout c, in src, n.generics);
+    let generics = copy_block_generics(inout c, in src, in cx, n.generics);
     let trait_ref = copy_trait_ref(inout c, in src, in st, in cx, n.trait_ref);
     let self_ty = copy_type(inout c, in src, in st, in cx, n.self_ty);
     let wheres_mark = c.ast.list_mark();
@@ -1438,7 +1689,7 @@ fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
             || item.kind == ITEM_CONFORMANCE
         {
             let kept_erase = c.erase;
-            c.erase = false;
+            c.erase = c.erase && cx.dim_module;
             let copied = if item.kind == ITEM_IMPL {
                 copy_impl(inout c, in src, in st, in cx, item.node)
             } else if item.kind == ITEM_TRAIT {
@@ -1458,7 +1709,7 @@ fn copy_items(inout c: Copier, in src: Ast, in st: St, in cx: Cx) {
 }
 
 // The end of the last item of `src`.
-fn max_end(in src: Ast) -> u64 {
+pub fn max_end(in src: Ast) -> u64 {
     let mut latest: u64 = 0;
     for i in 0..src.m_items.len() {
         let item = item_at(in src, i);

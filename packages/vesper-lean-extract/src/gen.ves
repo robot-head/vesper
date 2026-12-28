@@ -168,7 +168,9 @@ use self::cfg::{conversion_opcode, effectful_arrow, is_generator_next, machine_i
 use self::emit::{
     BYTE_STRING_PATTERN_REFUSAL,
     BYTE_STRING_REFUSAL,
+    LITERAL_HIGH_AT,
     LOOP_REFUSAL,
+    SIGN_BIT,
     X,
     adt_of,
     f32_bits,
@@ -510,6 +512,9 @@ pub struct G {
     // whether `pat` writes the pattern of a range test, and the names the
     // test binds
     testing_ranges: bool,
+    // Set while the pattern of a `let` is built: the arm that runs it has already
+    // matched, so its number patterns are wildcards.
+    binding: bool,
     ranges: ChunkSeq[RangeBind],
     // Spare rename lists for the range tests.
     spare_renames: ChunkSeq[ChunkSeq[Rename]],
@@ -556,6 +561,7 @@ pub fn gen_new() -> G {
         inout_ranges: ChunkSeq::new[InoutRange](),
         elements: ChunkSeq::new[ElementPlace](),
         testing_ranges: false,
+        binding: false,
         ranges: ChunkSeq::new[RangeBind](),
         spare_renames: ChunkSeq::new[ChunkSeq[Rename]](),
         params_start: 0,
@@ -1554,7 +1560,7 @@ fn nat_u128_t(inout builder: B, hi: u64, lo: u64) -> T {
 // words (kind, lo, hi).
 fn literal(inout builder: B, in types: Types, kind: u64, lo: u64, hi: u64, sym: u32, ty: u32) -> T {
     if kind == L_INT {
-        if wrapping_shr_u64(hi, 63) != 0 {
+        if wrapping_shr_u64(hi, SIGN_BIT) != 0 {
             let neg_lo = (lo ^ 18446744073709551615) +% 1;
             let mut neg_hi = hi ^ 18446744073709551615;
             if neg_lo == 0 {
@@ -2090,10 +2096,13 @@ fn pat(
         );
     }
     let kind = ctx.ast.pkind(pat_id);
-    if kind == PK_WILD || (kind == PK_BIND && gen.testing_ranges) {
+    if kind == PK_WILD
+        || (kind == PK_BIND && gen.testing_ranges)
+        || (kind == PK_LITERAL && gen.binding)
+    {
         return p_wild(inout builder);
     }
-    if kind == PK_RANGE {
+    if kind == PK_RANGE || negative_number(in ctx.ast, pat_id) {
         if !gen.testing_ranges {
             return p_wild(inout builder);
         }
@@ -2239,6 +2248,14 @@ fn pat(
 }
 
 // Whether pattern `pat_id` is a range or holds one.
+// Whether `pat_id` is a negative number, which Lean's `Int` patterns do not
+// match on a signed machine word: the arm tests it as the range that holds it.
+fn negative_number(in ast: Ast, pat_id: u64) -> bool {
+    ast.pkind(pat_id) == PK_LITERAL
+        && ast.px(pat_id, 0) == L_INT
+        && wrapping_shr_u64(ast.px(pat_id, LITERAL_HIGH_AT), SIGN_BIT) != 0
+}
+
 fn holds_range(in ast: Ast, pat_id: u64) -> bool {
     if ast.is_box(pat_id) {
         return holds_range(in ast, ast.px(pat_id, 4));
@@ -2257,7 +2274,7 @@ fn holds_range(in ast: Ast, pat_id: u64) -> bool {
             }
         }
     }
-    kind == PK_RANGE
+    kind == PK_RANGE || negative_number(in ast, pat_id)
 }
 
 // The literal that pattern `pat_id` matches, as a term.
@@ -2313,9 +2330,18 @@ fn range_tests(
                 Option::Some(entry) => entry,
                 Option::None => RangeBind { name: NONE32, pattern: 0 },
             };
-            let first_id = ctx.ast.px(range.pattern, 0);
-            let last_id = ctx.ast.px(range.pattern, 1);
-            let inclusive = ctx.ast.px(range.pattern, 2) != 0;
+            let single = negative_number(in ctx.ast, range.pattern);
+            let first_id = if single {
+                range.pattern
+            } else {
+                ctx.ast.px(range.pattern, 0)
+            };
+            let last_id = if single {
+                range.pattern
+            } else {
+                ctx.ast.px(range.pattern, 1)
+            };
+            let inclusive = single || ctx.ast.px(range.pattern, 2) != 0;
             let bound_value = sref(inout builder, range.name);
             let first = pattern_literal(inout builder, in types, in ctx, first_id);
             let last = pattern_literal(inout builder, in types, in ctx, last_id);
@@ -2410,7 +2436,9 @@ fn bind_pattern(
         return;
     }
     let mut renames: ChunkSeq[Rename] = ChunkSeq::new[Rename]();
+    gen.binding = true;
     let pattern = pat(inout builder, in types, in ctx, inout gen, pat_id, inout renames);
+    gen.binding = false;
     let_pattern(inout builder, inout r#out, pattern, value);
     declare_renamed(
         inout builder,

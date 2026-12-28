@@ -9,7 +9,7 @@ leaves the native tree untouched. If the host disagrees during replay, the
 session is poisoned.
 
 `swift/AuraSwiftHost.swift` is the Swift 6 slot host bound through
-`swiftui-macos.vsys`. Each widget and each bound slot is an `@Observable`
+`sys/swift_host.vsys`. Each widget and each bound slot is an `@Observable`
 object. A `SetSlot` writes one value in place, and SwiftUI re-evaluates only
 the views that read it; no `AnyView` tree is rebuilt.
 
@@ -19,6 +19,10 @@ the views that read it; no `AnyView` tree is rebuilt.
 | Text | `Text` | text | – | – |
 | Button | `Button` | label | – | Click, Focused |
 | Input | `TextField` | placeholder and accessibility label | text | Changed, Focused |
+
+An input's `Value` is controlled: after the app receives a Changed event, the
+next render writes its `Value`, so the app can clear the field or refuse an
+edit. `next_event` takes the host `inout` to record that.
 
 `Enabled` maps to `.disabled`, `Visible` hides the view, and `Width` sets
 `.frame(width:)`.

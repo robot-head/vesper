@@ -23,9 +23,13 @@ use self::resumption::{
     quic_tls_issue_ticket,
     quic_tls_store_ticket,
     ticket_close,
+    usable_lifetime,
 };
 use self::space::SpaceError;
 use self::wire::{HEADER_LEN, NEW_SESSION_TICKET, U24_MAX, WireError, message_len};
+
+// The bytes of a NewSessionTicket's lifetime, which follow its header.
+const LIFETIME_LEN: u64 = 4;
 
 pub struct PostHandshake {
     enabled: bool,
@@ -84,8 +88,25 @@ fn scan(inout post.{complete, bytes}: PostHandshake) eff [Fail[SpaceError]] {
         if size > post.bytes.len() -% post.complete {
             return;
         }
-        post.complete = post.complete +% size;
+        match post.bytes.as_slice().try_read_u32_be(post.complete +% HEADER_LEN) {
+            // Kept, it would stand before every later ticket.
+            Option::Some(lifetime) if size >= HEADER_LEN +% LIFETIME_LEN
+                && !usable_lifetime(widen_u64(lifetime)) => discard(inout post, size),
+            _ => {
+                post.complete = post.complete +% size;
+            },
+        }
     }
+}
+
+// Take the message of `size` bytes at `complete` out of the buffer.
+fn discard(inout post.{bytes, complete}: PostHandshake, size: u64) {
+    let end = post.bytes.len() -% size;
+    for i in post.complete..end {
+        let b = post.bytes.try_get(i +% size).unwrap_or(0);
+        post.bytes.try_set(i, b);
+    }
+    post.bytes.truncate(end);
 }
 
 fn collect(

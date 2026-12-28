@@ -67,11 +67,21 @@ const ARM_RET: u64 = 0xd65f03c0;
 const FRAME_BYTES: u64 = 160;
 const LINK_SLOT: u64 = 16;
 
-// The encoder probes a frame one page at a time: up to this many pages with
-// one store per page, past it with a loop (STACK_PROBE_UNROLL_LIMIT in
-// packages/vesper-native-backend/src/x86_64.ves).
-const UNROLLED_PROBE_LIMIT: u64 = 8;
+// A System V prologue moves RSP down one page at a time over a frame of more
+// than a page, then back; a Win64 prologue stores below RSP instead, one
+// store per page up to STACK_PROBE_UNROLL_LIMIT in
+// packages/vesper-native-backend/src/x86_64.ves.
+const LONG_WALK_PAGES: u64 = 16;
 const PROBE_INTERVAL: u64 = 4096;
+// `mov r11, rsp` and `mov rsp, r11`, three bytes each.
+const HOLD_RSP: u64 = 0xe38949;
+const RESTORE_RSP: u64 = 0xdc894c;
+const MOVE_BYTES: u64 = 3;
+// `sub rsp, 4096` and then `mov [rsp], rax`.
+const SUB_PAGE: u64 = 0x00001000ec8148;
+const SUB_PAGE_BYTES: u64 = 7;
+const STORE_AT_RSP: u64 = 0x24048948;
+const X86_R11: u64 = 11;
 // `mov [rsp - disp32], rax` and `sub rsp, imm32`, without their immediates.
 const STORE_RAX_BELOW_RSP: u64 = 0x24848948;
 const STORE_RAX_BYTES: u64 = 4;
@@ -252,6 +262,17 @@ fn x86_cfa_at(in frame: Slice[u8], pc: u64, offset: u64) -> bool {
     }
 }
 
+/// Whether the row at `pc` reads the entry frame from the register that holds
+/// RSP during a probe.
+fn x86_held_at(in frame: Slice[u8], pc: u64) -> bool {
+    match row_at(in frame, 0, pc) {
+        Option::Some(found) =>
+            cfa_register(in found.row) == X86_R11
+                && cfa_offset(in found.row) == RETURN_ADDRESS_BYTES,
+        Option::None => false,
+    }
+}
+
 fn absolute_addresses(inout report: ChunkSeq[u8]) {
     let mut program = ChunkSeq::new[u8]();
     // advance_loc 4, def_cfa_offset 16.
@@ -355,34 +376,45 @@ fn unrolled_allocation(in code: Slice[u8], pages: u64) -> (u64, u64) {
     (at +% SUB_RSP_BYTES +% IMMEDIATE_BYTES, allocation)
 }
 
-/// The immediate of the `sub rsp` that follows the probe loop.
-fn looped_allocation(in code: Slice[u8]) -> u64 {
-    let mut at = 0u64;
-    while at +% SUB_RSP_BYTES <= code.len() {
-        if number(in code, at, SUB_RSP_BYTES) == SUB_RSP {
-            return number(in code, at +% SUB_RSP_BYTES, IMMEDIATE_BYTES);
+/// The offset of the first `bytes`-byte `pattern` of `code` at or past `from`,
+/// or its length.
+fn bytes_at(in code: Slice[u8], from: u64, pattern: u64, bytes: u64) -> u64 {
+    let mut at = from;
+    while at +% bytes <= code.len() decreases code.len() -% at {
+        if number(in code, at, bytes) == pattern {
+            return at;
         }
         at = at +% 1;
     }
-    0
+    code.len()
 }
 
-/// Whether the frame of `pages` pages is probed, and its call site unwinds
-/// past the whole allocation.
+/// Whether the frame of `pages` pages is probed with RSP at each page, its
+/// prologue rows follow the register that holds the CFA, and its call site
+/// unwinds past the whole allocation.
 fn probed_frame(pages: u64) -> bool {
     let words = frame_tape(pages *% PROBE_INTERVAL);
     let packet = x86_64_system_v_function(in words.as_slice());
     let code = packet_code(in packet.as_slice());
-    let allocation = if pages <= UNROLLED_PROBE_LIMIT {
-        let (_committed, allocation) = unrolled_allocation(in code.as_slice(), pages);
-        allocation
-    } else {
-        looped_allocation(in code.as_slice())
-    };
+    let frame = frame_of(in packet.as_slice(), false);
+    let step = bytes_at(in code.as_slice(), MOVE_BYTES, SUB_PAGE, SUB_PAGE_BYTES);
+    let back = bytes_at(in code.as_slice(), step, RESTORE_RSP, MOVE_BYTES);
+    let reserve = back +% MOVE_BYTES;
+    if number(in code.as_slice(), 0, MOVE_BYTES) != HOLD_RSP
+        || step >= code.len()
+        || number(in code.as_slice(), step +% SUB_PAGE_BYTES, STORE_RAX_BYTES) != STORE_AT_RSP
+        || number(in code.as_slice(), reserve, SUB_RSP_BYTES) != SUB_RSP
+    {
+        return false;
+    }
+    let allocation = number(in code.as_slice(), reserve +% SUB_RSP_BYTES, IMMEDIATE_BYTES);
     let calls = packet_calls(in packet.as_slice());
     let call_at = number(in calls.as_slice(), 0, WORD_BYTES);
-    let frame = frame_of(in packet.as_slice(), false);
     allocation >= pages *% PROBE_INTERVAL
+        && x86_cfa_at(in frame.as_slice(), TEXT_BASE, RETURN_ADDRESS_BYTES)
+        && x86_held_at(in frame.as_slice(), TEXT_BASE +% step)
+        && x86_held_at(in frame.as_slice(), TEXT_BASE +% back)
+        && x86_cfa_at(in frame.as_slice(), TEXT_BASE +% reserve, RETURN_ADDRESS_BYTES)
         && x86_cfa_at(
             in frame.as_slice(),
             TEXT_BASE +% call_at +% INSTRUCTION,
@@ -393,9 +425,7 @@ fn probed_frame(pages: u64) -> bool {
 fn stack_probes(inout report: ChunkSeq[u8]) {
     check(inout report, in "probed-frame-1-page", probed_frame(1));
     check(inout report, in "probed-frame-2-pages", probed_frame(2));
-    check(inout report, in "probed-frame-unrolled-limit", probed_frame(UNROLLED_PROBE_LIMIT));
-    check(inout report, in "probed-frame-first-loop", probed_frame(UNROLLED_PROBE_LIMIT +% 1));
-    check(inout report, in "probed-frame-loop", probed_frame(2 *% UNROLLED_PROBE_LIMIT));
+    check(inout report, in "probed-frame-long-walk", probed_frame(LONG_WALK_PAGES));
     let invalid = frame_tape(TOO_LARGE_FRAME);
     let declined = x86_64_system_v_function(in invalid.as_slice());
     check(inout report, in "frame-past-2-gib-declines", declined.is_empty());

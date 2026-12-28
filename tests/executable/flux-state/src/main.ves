@@ -24,6 +24,8 @@ use @vesper/flux-engine::{
     cdc_policy,
     checkpoint,
     circuit_builder,
+    default_checkpoint_limits,
+    default_limits,
     encode_cdc_record,
     equijoin,
     executor,
@@ -46,6 +48,13 @@ use @vesper/flux-engine::{
 const WORD_BYTES: u64 = 8;
 const BYTE_VALUES: u64 = 256;
 const MAX_STATUS: u64 = 255;
+// The exit status when a join whose sides multiply past `max_product` is not
+// checkpointed and restored.
+const UNCHECKPOINTABLE_STATUS: u64 = 254;
+// Rows a side of that join, fed one row a tick so that no tick passes the
+// limit, and the limit they pass together.
+const JOIN_SIDE: u64 = 3;
+const JOIN_PRODUCT: u64 = 4;
 // The operator kinds of a case.
 const FILTER: u8 = 0;
 const MAP: u8 = 1;
@@ -489,6 +498,53 @@ fn answer(in case: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]] {
     }
 }
 
+fn join_executor() -> Executor eff [Fail[FluxError]] {
+    let base = default_limits();
+    let limits = Limits {
+        max_columns: base.max_columns,
+        max_input_entries: base.max_input_entries,
+        max_rows: base.max_rows,
+        max_nodes: base.max_nodes,
+        max_depth: base.max_depth,
+        max_work: base.max_work,
+        max_product: JOIN_PRODUCT,
+        max_output: base.max_output,
+    };
+    let mut b = circuit_builder(ORIGIN, limits);
+    let left = input(inout b, 1);
+    let right = input(inout b, 1);
+    let joined = equijoin(inout b, left, right, 0, 0);
+    let circuit = finish(in b, joined);
+    executor(sink circuit)
+}
+
+// The ticks of a join succeed, so the state they build can be written out and
+// read back, although its sides multiply past the limit on one tick's join.
+fn large_join_state_is_kept() -> bool eff [Ffi[Blake3]] {
+    handle Fail[FluxError] in {
+        let mut e = join_executor();
+        for key in 0..JOIN_SIDE {
+            let mut deltas = zsets_new();
+            for _ in 0..INPUTS {
+                let mut cells = ChunkSeq::new[i64]();
+                cells.push(wrapping_i64(key));
+                cells.push(1);
+                let row = ZSet { width: 1, cells };
+                zsets_push(inout deltas, in row);
+            }
+            let _ = tick(inout e, in deltas);
+        }
+        let image = checkpoint(in e, default_checkpoint_limits());
+        let mut restored = join_executor();
+        restore_checkpoint(inout restored, in image.as_slice(), default_checkpoint_limits());
+        let view = materialized(in restored);
+        ticks(in restored) == JOIN_SIDE && zset_len(in view) == JOIN_SIDE
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
 // The number of the first case answered differently, or zero.
 fn replay() -> u64 eff [Ffi[Blake3]] {
     let text = include_str("data/state.golden").as_bytes();
@@ -512,6 +568,9 @@ fn replay() -> u64 eff [Ffi[Blake3]] {
 // The exit status of the first mismatch: its case number, capped so that it
 // never wraps to a passing zero.
 pub fn main() -> u64 eff [Ffi[Blake3]] {
+    if !large_join_state_is_kept() {
+        return UNCHECKPOINTABLE_STATUS;
+    }
     let failed = replay();
     if failed > MAX_STATUS {
         MAX_STATUS

@@ -47,9 +47,11 @@ fails the run when the environment requires no reviewer.
   run fails it. GitHub fails a run that waits 30 days.
 - Merging without CI takes the administrator bypass of the `main` ruleset
   (`gh pr merge --admin`).
-- A newer push to a pull request cancels its waiting runs. On main, a waiting
-  run holds its workflow's concurrency group, where there is one, so later
-  runs queue behind it; cancel it to test a newer commit.
+- A newer push to a pull request cancels its waiting runs. A newer scheduled
+  Linux checks run on main replaces one still waiting for approval, and an
+  approved run is left to finish. In the other workflows a waiting run on main
+  holds the concurrency group, where there is one, so later runs queue behind
+  it; cancel it to test a newer commit.
 - `CI gate` needs no approval, because it only reports. Release validation,
   which is dispatched by hand, asks for approval where it calls Platforms.
 
@@ -65,7 +67,6 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | Job | What it runs |
 | --- | --- |
 | Test all targets | Build-file sync check, Cranelift dependency checks, `aspect ci check-sh7-compiler`, and every Bazel test except the tags the other jobs own |
-| Self-host differentials | Tests tagged `self_host` |
 | Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, `aspect acceptance test-stage2-fixed-point`, `aspect acceptance test-stage2-runner --seed` and `aspect acceptance test-native-objects` |
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
@@ -144,8 +145,10 @@ Platforms runs on pushes to main, nightly, on merge queue groups and by
 dispatch. Pull requests do not trigger it directly: once
 `Native and acceptance scripts` passes and no other Linux job has failed,
 `Dispatch native checks` starts Platforms on the branch with `pull_request` set, and the macOS
-and Windows jobs report on the pull request head. Never start Platforms by
-hand (`AGENTS.md`); leave hand dispatches to a maintainer.
+and Windows jobs report on the pull request head. When another Linux job has
+failed, or GitHub refuses the dispatch, `Dispatch native checks` fails too, so
+rerunning the failed jobs starts Platforms. Never start Platforms by hand
+(`AGENTS.md`); leave hand dispatches to a maintainer.
 
 | Job | What it does |
 | --- | --- |
@@ -201,12 +204,27 @@ request, and posts `CI gate` on the commit:
   `pull_request` or `push` event, and for Platforms runs dispatched for it.
   Only the newest run of each workflow counts, so a rerun replaces a cancelled
   run.
+- For a pull request of this repository that ran Linux checks, it stays pending
+  until Platforms has started. A pull request from a fork starts none.
 - It fails as soon as any of them fails, stays pending while any is
   unfinished, waiting for approval or skipped as a whole (Linux checks on a
   draft), and passes when all have passed. Its description names the checks it
   is waiting for or that failed.
 
+The runs of a pull request use its own copy of the workflows, so the gate,
+which runs from main, adds two rules:
+
+- A pull request from a fork that changes `.github/` or `.aspect/` stays
+  pending. A maintainer reads the change, then merges with the administrator
+  bypass or opens a pull request with the same commits from a branch of this
+  repository.
+- A pull request that changes the Stage 2 seed waits for a `Stage 2 seed`
+  status on its newest commit. Start the `Stage 2 seed` workflow on main with
+  that SHA: main's seed must build the new one from the commit's sources
+  ([Refreshing the seed](../bootstrap/stage2-seed/README.md#refreshing-the-seed)).
+
 `workflow_run` in `ci-gate.yml` must name every workflow it follows. Add a new
 workflow with a `pull_request` or `push` trigger to that list;
 `aspect ci tests workflows` fails until you do. Release validation requires
-`CI gate` on the candidate SHA.
+`CI gate` on the candidate SHA and a passing scheduled Linux checks run at
+that SHA.

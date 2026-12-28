@@ -21,6 +21,7 @@ use @vesper/pulse-pool::{
     pool_destroy,
     pool_hold_open,
     pool_new,
+    pool_parked,
     pool_prepare,
     pool_settle,
     pool_spawn,
@@ -33,7 +34,13 @@ use @vesper/pulse-pool::{
     pool_worker_close,
 };
 use @vesper/pulse::iocp_driver::{IocpPipe, iocp_pipe_write, iocp_wake_pipe};
-use self::sys::pool_threads::{INFINITE, close_handle, create_thread, sleep, wait_for_single_object};
+use self::sys::pool_threads::{
+    INFINITE,
+    close_handle,
+    create_thread,
+    switch_to_thread,
+    wait_for_single_object,
+};
 
 // The thread attributes: the defaults.
 const NO_ATTRIBUTES: u64 = 0;
@@ -45,7 +52,9 @@ const KIND_COMPUTE: u64 = 3;
 const WORKER_LOOP: u64 = 0;
 const WORKER_OS: u64 = 1;
 const RING_ENTRIES: u32 = 64;
-const IDLE_PAUSE_MS: u32 = 120;
+// How many times a waiter yields its processor before it gives up: seconds of
+// waiting for something that takes microseconds.
+const WAIT_YIELDS: u64 = 10000000;
 const CANCELLER_YIELDS: u64 = 4;
 const CHILD_YIELDS: u64 = 2;
 /// What `CreateThread` returns when it starts no thread.
@@ -226,6 +235,16 @@ fn mock() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
     held
 }
 
+/// Waits until `workers` workers are parked with nothing to run.
+fn await_parked(pool: Pool, workers: u64) eff [Ffi[PoolSys], Ffi[PoolThreads]] {
+    for _ in 0..WAIT_YIELDS {
+        if pool_parked(pool) == workers {
+            break;
+        }
+        let _ = switch_to_thread();
+    }
+}
+
 /// Workers parked in their drivers take fibers spawned from outside.
 fn parked_workers_wake() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
     let pool = match pool_new(config_of(4, true)) {
@@ -235,7 +254,7 @@ fn parked_workers_wake() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThrea
     pool_hold_open(pool);
     let threads = start(pool, 4, WORKER_OS, Option::None);
     let _ = pool_wait_started(pool);
-    sleep(IDLE_PAUSE_MS);
+    await_parked(pool, 4);
     for t in 0..64 {
         let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_COMPUTE, t, t % 3));
     }

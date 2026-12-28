@@ -164,7 +164,7 @@ impl TcpOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
     /// Fewer than 20 bytes.
-    Truncated,
+    SegmentTruncated,
     /// Data offset below 5 or beyond the segment.
     BadDataOffset,
     /// An option with an invalid length, a duplicated singleton option or an
@@ -176,7 +176,7 @@ pub enum WireError {
     /// Options would exceed 40 bytes.
     OptionsTooLong,
     /// Output buffer too small.
-    BufferTooSmall,
+    HeaderBufferTooSmall,
     /// Segment longer than the 16-bit (IPv4) or 32-bit (IPv6) pseudo-header
     /// length field can describe.
     TooLong,
@@ -187,11 +187,11 @@ pub enum WireError {
 impl core::fmt::Display for WireError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            WireError::Truncated => f.write_str("segment shorter than the TCP header"),
+            WireError::SegmentTruncated => f.write_str("segment shorter than the TCP header"),
             WireError::BadDataOffset => f.write_str("invalid TCP data offset"),
             WireError::MalformedOption { kind } => write!(f, "malformed TCP option kind {kind}"),
             WireError::OptionsTooLong => f.write_str("TCP options exceed 40 bytes"),
-            WireError::BufferTooSmall => f.write_str("output buffer too small"),
+            WireError::HeaderBufferTooSmall => f.write_str("output buffer too small"),
             WireError::TooLong => f.write_str("segment too long for the pseudo-header"),
             WireError::BadChecksum => f.write_str("TCP checksum mismatch"),
         }

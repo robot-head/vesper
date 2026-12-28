@@ -1,0 +1,139 @@
+// An event and a metric with an empty name, and a ring record whose times and
+// count are past what a signed column holds, all encode to OTAP. The exit
+// status is zero, or the number of the first check that failed.
+use @vesper/beacon::{RingState, SpanContext, SpanRow, SpanSchema, empty_row};
+use @vesper/beacon-arrow-export::otap::{Signal, default_config, encode, encoder};
+use @vesper/beacon-arrow-export::plan::Reason;
+use @vesper/beacon-arrow-otap::model::{BatchArrowRecords, Decoded};
+use @vesper/beacon-arrow-telemetry::{
+    Measure,
+    SpanKind,
+    add_event,
+    add_gauge,
+    add_resource,
+    add_scope,
+    add_span,
+    telemetry,
+};
+use @vesper/beacon-arrow-telemetry::ring::ring_batch;
+use @vesper/beacon-arrow-telemetry::value::{AttributeError, Vocabulary, attributes};
+
+const PAST_SIGNED: u64 = 18446744073709551615;
+const COUNT_ATTRIBUTE: u8 = 1;
+const RECORD_SLOTS: u64 = 1;
+
+copy enum Name {
+    Empty,
+    Unit,
+}
+
+impl Vocabulary for Name {
+    fn word(in self) -> Str {
+        match self {
+            Name::Empty => "",
+            Name::Unit => "ms",
+        }
+    }
+}
+
+fn record() -> SpanRow {
+    let mut row = empty_row();
+    row.context = SpanContext { trace_hi: 1, trace_lo: 2, span_id: 3, trace_flags: 1 };
+    row.schema = SpanSchema::Request;
+    row
+}
+
+fn encodes(signal: Signal, in d: Decoded) -> bool {
+    let mut under = encoder(default_config());
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let error = encode(inout under, signal, in d, inout made);
+    if let Reason::Encoded = error.reason {
+        true
+    } else {
+        false
+    }
+}
+
+fn empty_names() -> i32 eff [Fail[AttributeError]] {
+    let mut traces = telemetry(0);
+    let none = attributes();
+    let resource = add_resource(inout traces, in none, 0);
+    let scope = add_scope(inout traces, in none, 0);
+    add_span(inout traces, resource, scope, record(), SpanKind::KindServer, in none);
+    if !add_event(inout traces, in Name::Empty, 1, in none, 0)
+        || !encodes(Signal::Traces, in traces.data)
+    {
+        return 1;
+    }
+    let mut metrics = telemetry(0);
+    let resource = add_resource(inout metrics, in none, 0);
+    let scope = add_scope(inout metrics, in none, 0);
+    add_gauge(
+        inout metrics,
+        resource,
+        scope,
+        in Name::Empty,
+        in Name::Unit,
+        in Name::Empty,
+        1,
+        Measure::Whole { whole: 1 },
+    );
+    if !encodes(Signal::Metrics, in metrics.data) {
+        return 2;
+    }
+    0
+}
+
+// The ring batch of one record, or `check` if it is refused.
+fn ring_takes(row: SpanRow, check: i32) -> i32 eff [Fail[AttributeError]] {
+    let mut records = ChunkSeq::new[SpanRow]();
+    records.resize(RECORD_SLOTS, row);
+    let mut under = encoder(default_config());
+    let mut made = ChunkSeq::new[BatchArrowRecords]();
+    let mut count: u64 = 0;
+    let error = ring_batch(
+        inout under,
+        in records.as_slice(),
+        RingState { head: 0, len: RECORD_SLOTS },
+        RECORD_SLOTS,
+        inout count,
+        inout made,
+    );
+    if let Reason::Encoded = error.reason {
+        0
+    } else {
+        check
+    }
+}
+
+fn checks() -> i32 eff [Fail[AttributeError]] {
+    let named = empty_names();
+    if named != 0 {
+        return named;
+    }
+    let mut late = record();
+    late.start_unix_ns = PAST_SIGNED;
+    let mut long = record();
+    long.duration_ns = PAST_SIGNED;
+    let mut many = record();
+    many.attribute = COUNT_ATTRIBUTE;
+    many.attribute_value = PAST_SIGNED;
+    let first = ring_takes(late, 3);
+    if first != 0 {
+        return first;
+    }
+    let second = ring_takes(long, 4);
+    if second != 0 {
+        return second;
+    }
+    ring_takes(many, 5)
+}
+
+fn main() -> i32 {
+    handle Fail[AttributeError] in {
+        checks()
+    } with {
+        return v => v,
+        raise(_, _) => 6,
+    }
+}

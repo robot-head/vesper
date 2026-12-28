@@ -9,6 +9,7 @@ use @vesper/ast::{
     none,
     type_at,
 };
+use @vesper/check-collect::{is_scalar_text, name_text};
 use @vesper/front::parse::{
     MODE_CONTENDED_BIT,
     MODE_LIFO_BIT,
@@ -18,7 +19,7 @@ use @vesper/front::parse::{
     MODE_UNORDERED_BIT,
 };
 use self::ghost::PAIR_WORDS;
-use self::index_binders::{generic_name, index_type};
+use self::index_binders::{CallBinders, generic_name, index_type};
 use self::index_equal::index_equal;
 use self::modal_graph::{adt_generics, facts};
 use self::modal_rows::{occurrence_key, occurrence_window};
@@ -87,11 +88,15 @@ pub fn mentions(in a: Ast, ty: u32, name: u32) -> bool {
 }
 
 pub fn abstract_bits(in a: Ast, f: FnNode, ty: u32) -> u64 {
+    binder_bits(in a, f.name, f.generics, ty)
+}
+
+pub fn binder_bits(in a: Ast, owner: u32, generics: u32, ty: u32) -> u64 {
     let mut bits: u64 = 0;
-    for i in 0..list_len(in a, f.generics) {
-        let name = generic_name(in a, f.generics, i);
-        if index_type(in a, f.name, name) == none() && mentions(in a, ty, name) {
-            let mask = bound(in a, f.name, name);
+    for i in 0..list_len(in a, generics) {
+        let name = generic_name(in a, generics, i);
+        if index_type(in a, owner, name) == none() && mentions(in a, ty, name) {
+            let mask = bound(in a, owner, name);
             bits = bits | generic_restrictions(mask, modal_bits());
         }
     }
@@ -99,21 +104,49 @@ pub fn abstract_bits(in a: Ast, f: FnNode, ty: u32) -> u64 {
 }
 
 pub fn requirements(in a: Ast, in g: ChunkSeq[u64], f: FnNode, ty: u32) -> u64 {
+    call_requirements(in a, in g, f.name, CallBinders { outer: none(), inner: f.generics }, ty)
+}
+
+pub fn call_requirements(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    owner: u32,
+    binders: CallBinders,
+    ty: u32,
+) -> u64 {
     let mut need = annotation(in a, ty);
     let mut generic = false;
-    for i in 0..list_len(in a, f.generics) {
-        let name = generic_name(in a, f.generics, i);
-        if index_type(in a, f.name, name) == none() && mentions(in a, ty, name) {
-            need = need | bound(in a, f.name, name);
+    for i in 0..binders.len(in a) {
+        let name = binders.name(in a, i);
+        if index_type(in a, owner, name) != none() {
+            continue;
+        }
+        if mentions(in a, ty, name) {
+            need = need | bound(in a, owner, name);
             generic = true;
-        } else if index_type(in a, f.name, name) == none() && signature_mentions(in a, ty, name) {
+        } else if signature_mentions(in a, ty, name) {
             generic = true;
         }
     }
     if concrete_requirement(generic, ty, none(), type_at(in a, ty).kind, TYPE_INFER) {
-        need = need | defaults(facts(in a, in g, ty));
+        let mut concrete = defaults(facts(in a, in g, ty));
+        // A scalar crosses contention ([K-Prim]): a read from a shared place
+        // is a copy, so the value need not be uncontended.
+        if scalar(in a, ty) {
+            concrete = concrete ^ (concrete & MODE_UNCONTENDED_BIT);
+        }
+        need = need | concrete;
     }
     need
+}
+
+fn scalar(in a: Ast, ty: u32) -> bool {
+    let t = type_at(in a, base_type(in a, ty));
+    if t.kind != TYPE_NAMED || list_len(in a, t.b) != 0 {
+        return false;
+    }
+    let text = name_text(in a, t.a);
+    is_scalar_text(in text.as_str())
 }
 
 // A function type whose parameters or result name a type parameter is as
@@ -140,6 +173,24 @@ pub fn compatible(
     f: FnNode,
     args: u32,
 ) -> bool {
+    call_compatible(
+        in a,
+        in g,
+        want,
+        actual,
+        CallBinders { outer: none(), inner: f.generics },
+        args,
+    )
+}
+
+pub fn call_compatible(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    want: u32,
+    actual: u32,
+    binders: CallBinders,
+    args: u32,
+) -> bool {
     let l = type_at(in a, base_type(in a, want));
     let r = type_at(in a, base_type(in a, actual));
     if l.kind != TYPE_NAMED || r.kind != TYPE_NAMED || l.a != r.a {
@@ -156,10 +207,10 @@ pub fn compatible(
         if index_type(in a, l.a, generic_name(in a, params, i)) != none()
             || (l.a == symbol(in a, SLICE_NAME) && i == 1)
         {
-            if !index_equal(in a, x, y, f, args) {
+            if !index_equal(in a, x, y, binders, args) {
                 return false;
             }
-        } else if !compatible(in a, in g, x, y, f, args) {
+        } else if !call_compatible(in a, in g, x, y, binders, args) {
             return false;
         }
     }

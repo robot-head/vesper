@@ -14,6 +14,8 @@ This file models two pure algorithms of `packages/vesper-kinetic` over `Nat`:
   instead of proving it, and the theorems below hold for either choice.) The
   Vesper `colorer_color` visits constraints in its sorted order and takes the
   lowest free bit of the two bodies' colour masks, which is the same choice.
+  A constraint that finds all 64 bits taken gets a layer of its own, which
+  the model does not describe (a layer of one constraint aliases nothing).
 * `colorAllSets cs` is the same greedy colouring of constraints given as
   lists of bodies of any length: the k-body batches of the solvers (ground
   contacts touch one body, contacts and joints two, soft-body tetrahedral

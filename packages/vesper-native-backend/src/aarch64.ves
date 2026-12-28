@@ -2513,7 +2513,30 @@ fn emit_float_predicate(inout r#out: ChunkSeq[u8], predicate: u64, dest: u32) {
     }
 }
 
-fn emit_float_alu(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs: u32, rhs: u32) {
+// Whether the last four bytes of `bytes` are `instruction`.
+fn ends_with_instruction(in bytes: Slice[u8], instruction: u32) -> bool {
+    let length = bytes.len();
+    if length < INSTRUCTION_BYTES {
+        return false;
+    }
+    for i in 0..INSTRUCTION_BYTES {
+        let byte = wrapping_u8(wrapping_shr_u32(instruction, wrapping_u32(i *% BYTE_BITS)));
+        if bytes.try_get(length -% INSTRUCTION_BYTES +% i) != Option::Some(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+// `straight` is whether no label lies between this record and the one before.
+fn emit_float_alu(
+    inout r#out: ChunkSeq[u8],
+    in r: Record,
+    dest: u32,
+    lhs: u32,
+    rhs: u32,
+    straight: bool,
+) {
     // Keep the bits in the ordinary allocator. The FP temporaries never live
     // across an instruction boundary, spill, or call.
     let compare = is_float_compare(r.op);
@@ -2525,7 +2548,12 @@ fn emit_float_alu(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs: u32, 
     let precision = if double { FP_DOUBLE } else { 0 };
     let move_width = if double { FP_DOUBLE | REG64 } else { 0 };
     let to_fp = FMOV_FROM_GP | move_width;
-    push32(inout r#out, to_fp | sh(lhs, RN_SHIFT) | FP_LEFT);
+    // The operation before may have just moved this value out of the left
+    // FP temporary, which then still holds it.
+    let result_move = FMOV_TO_GP | move_width | sh(FP_LEFT, RN_SHIFT) | lhs;
+    if !(straight && ends_with_instruction(in r#out.as_slice(), result_move)) {
+        push32(inout r#out, to_fp | sh(lhs, RN_SHIFT) | FP_LEFT);
+    }
     let unary = match r.op {
         FLOAT_SQRT => FSQRT,
         FLOAT_CEIL => FRINTP,
@@ -2584,6 +2612,7 @@ fn emit_float_instruction(
     lhs: u32,
     rhs: u32,
     third: u32,
+    straight: bool,
 ) {
     if r.op == FLOAT_ARGUMENT {
         let width = if r.extra == QWORD_BITS {
@@ -2632,7 +2661,7 @@ fn emit_float_instruction(
     } else if is_float_fma(r.op) {
         emit_fma(inout r#out, r.op, dest, lhs, rhs, third);
     } else {
-        emit_float_alu(inout r#out, in r, dest, lhs, rhs);
+        emit_float_alu(inout r#out, in r, dest, lhs, rhs, straight);
     }
 }
 
@@ -2859,6 +2888,16 @@ fn alu_needs_mask(in words: Slice[u64], arguments: u64, in r: Record) -> bool {
     }
 }
 
+// `dest = lhs << count` in the register size of a `width`-bit value.
+fn shift_left_immediate(inout r#out: ChunkSeq[u8], dest: u32, lhs: u32, count: u64, width: u64) {
+    let (op, register_mask) = if width > DWORD_BITS {
+        (UBFM, SHIFT_MASK)
+    } else {
+        (UBFM & ~BITFIELD64, DWORD_BITS - 1)
+    };
+    bitfield(inout r#out, op, dest, lhs, (0 -% count) & register_mask, register_mask -% count);
+}
+
 fn emit_instruction(
     inout r#out: ChunkSeq[u8],
     in words: Slice[u64],
@@ -2868,6 +2907,7 @@ fn emit_instruction(
     lhs: u32,
     rhs: u32,
     third: u32,
+    straight: bool,
 ) {
     if r.op == CONSTANT {
         immediate(inout r#out, dest, r.left);
@@ -2878,7 +2918,7 @@ fn emit_instruction(
     } else if r.op == VECTOR_HIGH_BITS {
         vector_high_bits(inout r#out, dest, lhs, r.extra);
     } else if float_opcode(r.op) {
-        emit_float_instruction(inout r#out, in r, dest, lhs, rhs, third);
+        emit_float_instruction(inout r#out, in r, dest, lhs, rhs, third, straight);
     } else if r.op >= LEADING_ZEROS && r.op <= LEADING_SIGN_BITS {
         emit_bit_operation(inout r#out, in r, dest, lhs);
     } else if r.op >= ROTATE_RIGHT && r.op <= ROTATE_LEFT_REGISTER {
@@ -2998,7 +3038,17 @@ fn emit_instruction(
                     },
                     Option::None => (),
                 }
-            } else if r.op != MUL_IMMEDIATE {
+            } else if r.op == MUL_IMMEDIATE {
+                if signed > 0 && (wrapping_u64(signed) & (wrapping_u64(signed) -% 1)) == 0 {
+                    // A shift by the exponent, such as an element's size.
+                    let count = trailing_zeros_u64(wrapping_u64(signed));
+                    shift_left_immediate(inout r#out, dest, lhs, widen_u64(count), r.extra);
+                    if r.extra < DWORD_BITS && alu_needs_mask(in words, arguments, in r) {
+                        normalize(inout r#out, dest, r.extra);
+                    }
+                    return;
+                }
+            } else {
                 match bitmask_immediate(low_bits(wrapping_u64(signed), r.extra)) {
                     Option::Some(encoded) => {
                         let op = match r.op {
@@ -4507,6 +4557,8 @@ fn encode_pass(
     let mut used: u32 = 0;
     let mut vector_used: u32 = 0;
     let mut flags_for_next: Option[u32] = Option::None;
+    // The offset of the latest label, which a jump may reach.
+    let mut labeled_at: u64 = NO_VALUE;
     let mut branches = ChunkSeq::new[Branch]();
     let mut labels = ChunkSeq::new[Label]();
     let mut fixups = ChunkSeq::new[LabelBranch]();
@@ -4681,6 +4733,7 @@ fn encode_pass(
                 r.left,
                 Label { address: r#out.len(), block: r.op == BLOCK_LABEL },
             );
+            labeled_at = r#out.len();
             work.locations.push(UNASSIGNED);
             continue;
         }
@@ -5265,8 +5318,17 @@ fn encode_pass(
                     rrr(inout r#out, CSEL | sh(cc, CONDITION_SHIFT), dest, rhs, third);
                     flags_for_next = Option::None;
                 },
-                Option::None =>
-                    emit_instruction(inout r#out, in words, args, in r, dest, lhs, rhs, third),
+                Option::None => emit_instruction(
+                    inout r#out,
+                    in words,
+                    args,
+                    in r,
+                    dest,
+                    lhs,
+                    rhs,
+                    third,
+                    labeled_at != r#out.len(),
+                ),
             };
         }
         if assigned >= SPILL_BASE {

@@ -10,6 +10,9 @@ use self::codes::{DIGIT_NINE, DIGIT_ZERO, NEWLINE, QUOTE, UNDERSCORE};
 const SLASH: u8 = 47;
 const STAR: u8 = 42;
 const BACKSLASH: u8 = 92;
+const APOSTROPHE: u8 = 39;
+const HASH: u8 = 35;
+const RAW_PREFIX: u8 = 114;
 
 // The kinds, one bit of a mask each; those from `FIRST_WIDE` are 128 bits.
 const KIND_COUNT: u64 = 8;
@@ -95,8 +98,50 @@ fn after_block_comment(in source: Slice[u8], from: u64) -> u64 {
     pos
 }
 
-// The kinds `source` names outside its comments and string literals, as a
-// mask for `scalar_trait_items`.
+// The position after the string or character literal whose opening `quote` is
+// at `from`; an unclosed one ends with its line.
+fn after_quoted(in source: Slice[u8], from: u64, quote: u8) -> u64 {
+    let mut pos = from +% 1;
+    while pos < source.len() {
+        let b = byte_at(in source, pos);
+        if b == quote || b == NEWLINE {
+            break;
+        }
+        pos = pos +% if b == BACKSLASH { 2 } else { 1 };
+    }
+    pos +% 1
+}
+
+// The position after the raw string whose `r` ends just before `from`, or
+// `from` if none starts there. It has no escapes and ends at a quote followed
+// by as many `#` as opened it.
+fn after_raw_string(in source: Slice[u8], from: u64) -> u64 {
+    let mut pos = from;
+    while byte_at(in source, pos) == HASH {
+        pos = pos +% 1;
+    }
+    if byte_at(in source, pos) != QUOTE {
+        return from;
+    }
+    let hashes = pos -% from;
+    pos = pos +% 1;
+    while pos < source.len() {
+        if byte_at(in source, pos) == QUOTE {
+            let mut closing: u64 = 0;
+            while closing < hashes && byte_at(in source, pos +% closing +% 1) == HASH {
+                closing = closing +% 1;
+            }
+            if closing == hashes {
+                return pos +% hashes +% 1;
+            }
+        }
+        pos = pos +% 1;
+    }
+    pos
+}
+
+// The kinds `source` names outside its comments and its string and character
+// literals, as a mask for `scalar_trait_items`.
 pub fn named_scalar_kinds(in source: Slice[u8]) -> u64 {
     let mut mask: u64 = 0;
     let mut pos: u64 = 0;
@@ -108,22 +153,17 @@ pub fn named_scalar_kinds(in source: Slice[u8]) -> u64 {
             }
         } else if b == SLASH && byte_at(in source, pos +% 1) == STAR {
             pos = after_block_comment(in source, pos);
-        } else if b == QUOTE {
-            pos = pos +% 1;
-            while pos < source.len() && byte_at(in source, pos) != QUOTE {
-                pos = pos +% if byte_at(in source, pos) == BACKSLASH {
-                    2
-                } else {
-                    1
-                };
-            }
-            pos = pos +% 1;
+        } else if b == QUOTE || b == APOSTROPHE {
+            pos = after_quoted(in source, pos, b);
         } else if is_word_byte(b) {
             let start = pos;
             while pos < source.len() && is_word_byte(byte_at(in source, pos)) {
                 pos = pos +% 1;
             }
             mask = mask | word_kinds(in source, start, pos);
+            if pos == start +% 1 && b == RAW_PREFIX {
+                pos = after_raw_string(in source, pos);
+            }
         } else {
             pos = pos +% 1;
         }

@@ -5,11 +5,11 @@
 // as whoever depends on the release reads it. The caller names the program
 // that confines the compiler; without one, the compiler runs with the
 // caller's own rights.
-use self::confine::compiler_command;
+use self::confine::{CHECKOUT_CATALOG, INSTALLED_CATALOG, compiler_command};
 use @vesper-std/fs::{IoError, create_dir_all_path, remove_dir_all, write_path};
-use @vesper-std/process::{arg_bytes, output, success};
+use @vesper-std/process::{arg_bytes, capture_limit, output, success};
 use @vesper-std/sugar::ensure;
-use @vesper/loom-publish::{PublishError, TestRegistry, archive_path, file, publish};
+use @vesper/loom-publish::{PublishError, TestRegistry, publish, release_archive};
 use @vesper/loom-sources::{SOURCES_DIRECTORY, digest_of, source_archive, source_tree};
 use @vesper/loom-vpkg::{Files, VpkgError, decode, file_count, path_end, path_start, unpack_into};
 use @vesper/tool-kit::EXIT_UNCONFINED;
@@ -23,6 +23,9 @@ const EMIT_COMMAND: Str = "emit";
 const EMIT_FLAG: Str = "--emit";
 const EMIT_INTERFACE: Str = "interface";
 const AS_PUBLISHED_FLAG: Str = "--as-published";
+// The most kept of each of the compiler's output streams, which come from
+// compiling a stranger's package.
+const MAX_COMPILER_OUTPUT: u64 = 4194304;
 
 pub copy enum ReplayError {
     // The registry refuses the upload.
@@ -52,7 +55,23 @@ fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
-// Refuses an upload that brings its own copy of what the replay writes.
+// Whether the upload's file at `path` is in `catalog`, a directory the
+// standard library is found in, written with a leading `/`.
+fn in_catalog(in path: Slice[u8], in catalog: Str) -> bool {
+    let wanted = catalog.as_bytes();
+    if path.len() < wanted.len() {
+        return false;
+    }
+    for i in 1..wanted.len() {
+        if path.try_get(i -% 1).unwrap_or(0) != wanted.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    path.try_get(wanted.len() -% 1).unwrap_or(0) == b'/'
+}
+
+// Refuses an upload that brings its own copy of what the replay writes, or of
+// the standard library, which the compiler would take in place of its own.
 fn refuse_reserved(in archive: Slice[u8]) eff [Fail[ReplayError]] {
     let mut files = ChunkSeq::new[Files]();
     handle Fail[VpkgError] in {
@@ -65,11 +84,14 @@ fn refuse_reserved(in archive: Slice[u8]) eff [Fail[ReplayError]] {
         Option::Some(found) => found,
         Option::None => Fail::raise(ReplayError::UploadRefused(PublishError::UploadNotArchive)),
     };
-    let reserved = WORKSPACE_DIRECTORY.as_bytes();
+    let workspace = WORKSPACE_DIRECTORY.as_bytes();
     for i in 0..file_count(in found) {
         let path = found.paths[path_start(in found, i)..path_end(in found, i)];
-        let inside = path.len() >= reserved.len() && path[0..reserved.len()].eq(in reserved);
-        if inside {
+        let kept = path.len() >= workspace.len() && path[0..workspace.len()].eq(in workspace);
+        if kept
+            || in_catalog(in path, in CHECKOUT_CATALOG)
+            || in_catalog(in path, in INSTALLED_CATALOG)
+        {
             Fail::raise(ReplayError::ReservedEntry);
         }
     }
@@ -122,8 +144,7 @@ fn place(in registry: TestRegistry, in root: Slice[u8], in pick: Pick)
         Option::Some(digest) => digest,
         Option::None => Fail::raise(ReplayError::DependencyUnresolved),
     };
-    let served = archive_path(in pick.source_id.as_slice());
-    let archive = file(in registry, in served.as_slice());
+    let archive = release_archive(in registry, in pick.source_id.as_slice());
     let tree = source_tree(in root, in digest.as_slice());
     // The directory `tree` is made in, whose name is the digest's first digits.
     let shard = tree.as_slice()[0..tree.len() -% digest.len() -% 1];
@@ -162,6 +183,7 @@ fn compiler_answer(
     }
     arg_bytes(inout c, in AS_PUBLISHED_FLAG.as_bytes());
     arg_bytes(inout c, in root);
+    capture_limit(inout c, MAX_COMPILER_OUTPUT);
     let mut answer = ChunkSeq::new[u8]();
     let mut ran = false;
     let mut passed = false;
@@ -173,7 +195,8 @@ fn compiler_answer(
         started = confine.is_empty()
             || !finished.status.exited
             || wrapping_u64(finished.status.code) != EXIT_UNCONFINED;
-        passed = success(finished.status);
+        // An answer that fills the limit may have been cut off.
+        passed = success(finished.status) && finished.stdout.len() < MAX_COMPILER_OUTPUT;
         if passed {
             answer.extend(in finished.stdout.as_slice());
         } else {

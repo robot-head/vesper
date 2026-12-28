@@ -1,9 +1,9 @@
 // The errors `vesper lint FILE` ends with before it analyzes anything
 // (#6616, slice 4), as src/tooling/lint.rs `checked_source` reports them, in
 // its order: the lexical preflight, the parse, the surface the facts cover,
-// then the checker. Each error is the `Debug` text of Rust's diagnostic list,
-// so a source that is refused is answered byte for byte; a source the
-// engine cannot tell is left to the analysis, which declines it.
+// then the checker. Each diagnostic is one line, `file:line:column: code:
+// message`, with its labels and help indented under it. A source the engine
+// cannot tell is left to the analysis, which declines it.
 use @vesper/ast::lower::{lower_source};
 use @vesper-std/sugar::guard;
 use @vesper/check-diagnostics::CheckedFields;
@@ -13,6 +13,7 @@ use @vesper/front::Diags;
 use @vesper/front::diag::{diagnostic_number, diags_new};
 use @vesper/front::lex::lex_raw;
 use @vesper/sugar::driver::{expand_module, imports_none};
+use self::positions::{DECIMAL_BASE, DIGIT_ZERO, Lines, NEWLINE, lines_of, put_number, put_position};
 use self::preflight::{
     SOURCE_LIMIT,
     TYPE_NESTING_LIMIT,
@@ -44,48 +45,57 @@ fn refused_with(sink error: ChunkSeq[u8]) -> Refusal {
     Refusal { found: true, error }
 }
 
-const PREFIX_SYNTAX: Str = "syntax errors: ";
-const PREFIX_CHECK: Str = "check errors: ";
-const LIST_OPEN: u8 = 91;
-const LIST_CLOSE: u8 = 93;
-const LIST_SEPARATOR: Str = ", ";
-const ROW_OPEN: Str = "Diagnostic { code: ";
-const ROW_MESSAGE: Str = ", message: ";
-const ROW_SPAN: Str = ", span: ";
-const ROW_RELATED: Str = ", related: [";
-const ROW_HELP_NONE: Str = "], help: None }";
-const ROW_HELP_SOME: Str = "], help: Some(";
-const ROW_HELP_CLOSE: Str = ") }";
-const LABEL_OPEN: Str = "DiagnosticLabel { span: ";
-const LABEL_MESSAGE: Str = ", message: ";
-const LABEL_CLOSE: Str = " }";
-const RANGE: Str = "..";
+const PREFIX_SYNTAX: Str = "syntax errors:";
+const PREFIX_LEXICAL: Str = "lexical errors:";
+const PREFIX_CHECK: Str = "check errors:";
+const ROW_INDENT: Str = "\n  ";
+const NOTE_INDENT: Str = "\n    ";
+const FIELD_SEPARATOR: Str = ": ";
+const NOTE: Str = "note: ";
+const HELP: Str = "help: ";
+const EXPANDED: Str = " in the source after sugar expansion";
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
-const NEWLINE: u8 = 10;
 const CARRIAGE_RETURN: u8 = 13;
 const TAB: u8 = 9;
 const NUL: u8 = 0;
 const DELETE: u8 = 127;
 const FIRST_PRINTABLE: u8 = 32;
 const LETTER_E: u8 = 69;
-const DIGIT_ZERO: u8 = 48;
 const CODE_DIGITS: u64 = 4;
-const DECIMAL_BASE: u64 = 10;
 const HEX_DIGITS: Str = "0123456789abcdef";
 const HEX_BASE: u64 = 16;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 
-fn put(inout o: ChunkSeq[u8], in text: Str) {
-    o.extend(in text.as_bytes());
+// The file a diagnostic points into: its name, and its lines.
+struct Place {
+    name: ChunkSeq[u8],
+    source: ChunkSeq[u8],
+    lines: Lines,
 }
 
-fn put_number(inout o: ChunkSeq[u8], n: u64) {
-    if n >= DECIMAL_BASE {
-        put_number(inout o, n / DECIMAL_BASE);
+fn place_of(in name: Slice[u8], in bytes: Slice[u8]) -> Place {
+    let mut owned_name = ChunkSeq::new[u8]();
+    owned_name.extend(in name);
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in bytes);
+    let lines = lines_of(in bytes);
+    Place { name: owned_name, source, lines }
+}
+
+// `file:line:column: `, or `line:column: ` without a file name.
+fn put_at(inout o: ChunkSeq[u8], in place: Place, offset: u64) {
+    if !place.name.is_empty() {
+        o.extend(in place.name.as_slice());
+        put(inout o, in ":");
     }
-    o.push(DIGIT_ZERO +% wrapping_u8(n % DECIMAL_BASE));
+    put_position(inout o, in place.lines, in place.source.as_slice(), offset);
+    put(inout o, in FIELD_SEPARATOR);
+}
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
 }
 
 fn put_hex(inout o: ChunkSeq[u8], n: u64) {
@@ -96,38 +106,29 @@ fn put_hex(inout o: ChunkSeq[u8], n: u64) {
     o.push(digits.try_get(n % HEX_BASE).unwrap_or(DIGIT_ZERO));
 }
 
-// The bytes `from..to` of `text` as Rust's `{:?}` writes a `str`: quoted,
-// with `"` and `\` escaped, the line, return, tab and nul controls by name
-// and the other controls as `\u{..}`.
-fn put_debug_text(inout o: ChunkSeq[u8], in text: Slice[u8], from: u64, to: u64) {
-    o.push(QUOTE);
+// The bytes `from..to` of `text`, with control characters escaped so a
+// message stays on its line and cannot drive a terminal.
+fn put_plain(inout o: ChunkSeq[u8], in text: Slice[u8], from: u64, to: u64) {
     for i in from..to {
         let c = text.try_get(i).unwrap_or(NUL);
-        if c == QUOTE || c == BACKSLASH {
-            o.push(BACKSLASH);
-            o.push(c);
-        } else if c == NEWLINE {
+        if c == NEWLINE {
             put(inout o, in "\\n");
         } else if c == CARRIAGE_RETURN {
             put(inout o, in "\\r");
         } else if c == TAB {
             put(inout o, in "\\t");
-        } else if c == NUL {
-            put(inout o, in "\\0");
         } else if c < FIRST_PRINTABLE || c == DELETE {
             put(inout o, in "\\u{");
             put_hex(inout o, widen_u64(c));
-            o.push(125);
+            put(inout o, in "}");
         } else {
             o.push(c);
         }
     }
-    o.push(QUOTE);
 }
 
-// `{code:?}` of a code `E` and four digits.
+// A code: `E` and four digits.
 fn put_code(inout o: ChunkSeq[u8], code: u64) {
-    o.push(QUOTE);
     o.push(LETTER_E);
     let mut digits = 1;
     let mut bound = DECIMAL_BASE;
@@ -141,61 +142,43 @@ fn put_code(inout o: ChunkSeq[u8], code: u64) {
         o.push(DIGIT_ZERO);
     }
     put_number(inout o, code);
-    o.push(QUOTE);
 }
 
 // Front-end labels follow their owning diagnostic in source order. Keep
 // one cursor across the rows so each label is rendered exactly once.
-pub fn put_diags(inout o: ChunkSeq[u8], in d: Diags) {
-    o.push(LIST_OPEN);
+fn put_diags(inout o: ChunkSeq[u8], in d: Diags, in place: Place) {
     let text = d.text.as_slice();
     let mut next_label: u64 = 0;
     let n = d.code.len();
     for i in 0..n {
-        if i > 0 {
-            put(inout o, in LIST_SEPARATOR);
-        }
-        put(inout o, in ROW_OPEN);
+        put(inout o, in ROW_INDENT);
+        put_at(inout o, in place, widen_u64(d.start.try_get(i).unwrap_or(0)));
         put_code(inout o, diagnostic_number(d.code.try_get(i).unwrap_or(0)));
-        put(inout o, in ROW_MESSAGE);
+        put(inout o, in FIELD_SEPARATOR);
         let from = widen_u64(d.at.try_get(i).unwrap_or(0));
         let to = match d.at.try_get(i +% 1) {
             Option::Some(next) => widen_u64(next),
             Option::None => d.text.len(),
         };
-        put_debug_text(inout o, in text, from, to);
-        put(inout o, in ROW_SPAN);
-        put_number(inout o, widen_u64(d.start.try_get(i).unwrap_or(0)));
-        put(inout o, in RANGE);
-        put_number(inout o, widen_u64(d.end.try_get(i).unwrap_or(0)));
-        put(inout o, in ROW_RELATED);
-        let first = next_label;
-        for index in first..d.labels.len() {
+        put_plain(inout o, in text, from, to);
+        for index in next_label..d.labels.len() {
             let Option::Some(label) = d.labels.try_get(index) else {
                 break;
             };
             if widen_u64(label.diagnostic) != i {
                 break;
             }
-            if index != first {
-                put(inout o, in LIST_SEPARATOR);
-            }
             next_label = index +% 1;
             let end = match d.labels.try_get(next_label) {
                 Option::Some(next) => widen_u64(next.at),
                 Option::None => d.label_text.len(),
             };
-            put(inout o, in LABEL_OPEN);
-            put_number(inout o, widen_u64(label.start));
-            put(inout o, in RANGE);
-            put_number(inout o, widen_u64(label.end));
-            put(inout o, in LABEL_MESSAGE);
-            put_debug_text(inout o, in d.label_text.as_slice(), widen_u64(label.at), end);
-            put(inout o, in LABEL_CLOSE);
+            put(inout o, in NOTE_INDENT);
+            put_at(inout o, in place, widen_u64(label.start));
+            put(inout o, in NOTE);
+            put_plain(inout o, in d.label_text.as_slice(), widen_u64(label.at), end);
         }
-        put(inout o, in ROW_HELP_NONE);
     }
-    o.push(LIST_CLOSE);
 }
 
 fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
@@ -211,70 +194,57 @@ fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
     value
 }
 
-// A text of `push_diag_fields`' bytes (its length, then the bytes) as a
-// `Debug` string; `pos` moves past it.
+// A text of `push_diag_fields`' bytes (its length, then the bytes);
+// `pos` moves past it.
 fn put_field_text(inout o: ChunkSeq[u8], in f: Slice[u8], inout pos: u64) {
     let len = read_word(in f, inout pos);
     let from = pos;
     pos = pos +% len;
-    put_debug_text(inout o, in f, from, pos);
+    put_plain(inout o, in f, from, pos);
 }
 
-// `{:?}` of the checker's diagnostics from `push_diag_fields`' layout: the
-// count, then per diagnostic the code, message, span, related labels
-// (span and text) and help.
-fn put_checked(inout o: ChunkSeq[u8], count: u64, in f: Slice[u8]) {
-    o.push(LIST_OPEN);
+// The checker's diagnostics from `push_diag_fields`' layout: the count, then
+// per diagnostic the code, message, span, related labels (span and text) and
+// help.
+fn put_checked(inout o: ChunkSeq[u8], count: u64, in f: Slice[u8], in place: Place) {
     let mut pos: u64 = WORD_BYTES;
-    for i in 0..count {
-        if i > 0 {
-            put(inout o, in LIST_SEPARATOR);
-        }
-        put(inout o, in ROW_OPEN);
-        put_field_text(inout o, in f, inout pos);
-        put(inout o, in ROW_MESSAGE);
-        put_field_text(inout o, in f, inout pos);
+    for _i in 0..count {
+        let mut code = ChunkSeq::new[u8]();
+        put_field_text(inout code, in f, inout pos);
+        let mut message = ChunkSeq::new[u8]();
+        put_field_text(inout message, in f, inout pos);
         let start = read_word(in f, inout pos);
-        let end = read_word(in f, inout pos);
-        put(inout o, in ROW_SPAN);
-        put_number(inout o, start);
-        put(inout o, in RANGE);
-        put_number(inout o, end);
-        put(inout o, in ROW_RELATED);
+        let _end = read_word(in f, inout pos);
+        put(inout o, in ROW_INDENT);
+        put_at(inout o, in place, start);
+        o.extend(in code.as_slice());
+        put(inout o, in FIELD_SEPARATOR);
+        o.extend(in message.as_slice());
         let related = read_word(in f, inout pos);
-        for r in 0..related {
-            if r > 0 {
-                put(inout o, in LIST_SEPARATOR);
-            }
+        for _r in 0..related {
             let label_start = read_word(in f, inout pos);
-            let label_end = read_word(in f, inout pos);
-            put(inout o, in LABEL_OPEN);
-            put_number(inout o, label_start);
-            put(inout o, in RANGE);
-            put_number(inout o, label_end);
-            put(inout o, in LABEL_MESSAGE);
+            let _label_end = read_word(in f, inout pos);
+            put(inout o, in NOTE_INDENT);
+            put_at(inout o, in place, label_start);
+            put(inout o, in NOTE);
             put_field_text(inout o, in f, inout pos);
-            put(inout o, in LABEL_CLOSE);
         }
         if read_word(in f, inout pos) != 0 {
-            put(inout o, in ROW_HELP_SOME);
+            put(inout o, in NOTE_INDENT);
+            put(inout o, in HELP);
             put_field_text(inout o, in f, inout pos);
-            put(inout o, in ROW_HELP_CLOSE);
-        } else {
-            put(inout o, in ROW_HELP_NONE);
         }
     }
-    o.push(LIST_CLOSE);
 }
 
 // Render the preflight's refusal before checking or editing the source.
-fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
+fn preflight_error(verdict: u64, in bytes: Slice[u8], in name: Slice[u8]) -> Refusal {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if verdict == VERDICT_LEXICAL {
         let mut d = diags_new();
         let _t = lex_raw(in bytes, inout d);
-        put(inout error, in "lexical errors: ");
-        put_diags(inout error, in d);
+        put(inout error, in PREFIX_LEXICAL);
+        put_diags(inout error, in d, in place_of(in name, in bytes));
         return refused_with(sink error);
     }
     if verdict == VERDICT_BYTES {
@@ -304,8 +274,9 @@ fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
     refused_with(sink error)
 }
 
-pub fn lint_preflight_refusal(in bytes: Slice[u8]) -> Refusal {
-    preflight_error(package_verdict(in bytes), in bytes)
+// `name` is the file's name in the diagnostics, empty for none.
+pub fn lint_preflight_refusal(in bytes: Slice[u8], in name: Slice[u8]) -> Refusal {
+    preflight_error(package_verdict(in bytes), in bytes, in name)
 }
 
 // Whether `text` holds `needle`.
@@ -333,34 +304,39 @@ fn has_text(in text: Slice[u8], in needle: Str) -> bool {
 // the source is refused by the preflight, the parser or the checker. A
 // source none of them refuses, or that the engine cannot decide, is not
 // found.
-pub fn lint_refusal(in bytes: Slice[u8]) -> Refusal {
-    source_refusal(in bytes, true)
+pub fn lint_refusal(in bytes: Slice[u8], in name: Slice[u8]) -> Refusal {
+    source_refusal(in bytes, in name, false)
 }
 
-fn source_refusal(in bytes: Slice[u8], allow_expansion: bool) -> Refusal {
+// `expanded` says that `bytes` is the source after sugar expansion, whose
+// positions are not the file's.
+fn source_refusal(in bytes: Slice[u8], in name: Slice[u8], expanded: bool) -> Refusal {
     guard let Option::Some(text) = String::from_utf8(in bytes) else {
         return none_found();
     };
     let verdict = preflight_verdict(in bytes);
     if verdict != VERDICT_ADMITTED {
-        return preflight_error(verdict, in bytes);
+        return preflight_error(verdict, in bytes, in name);
     }
     let lowered = lower_source(in text.as_str());
     if !lowered.p.d.code.is_empty() {
         // Local declarations use surface syntax. Check the same expansion
         // as analyze_pass, once, before rejecting it as malformed core.
-        if allow_expansion && has_text(in bytes, in "sugar") {
+        if !expanded && has_text(in bytes, in "sugar") {
             let mut source = ChunkSeq::new[u8]();
             source.extend(in bytes);
-            if let Result::Ok(expanded) = expand_module(in source, in imports_none()) {
-                if !expanded.source.as_slice().eq(in bytes) {
-                    return source_refusal(in expanded.source.as_slice(), false);
+            if let Result::Ok(output) = expand_module(in source, in imports_none()) {
+                if !output.source.as_slice().eq(in bytes) {
+                    return source_refusal(in output.source.as_slice(), in name, true);
                 }
             }
         }
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout error, in PREFIX_SYNTAX);
-        put_diags(inout error, in lowered.p.d);
+        if expanded {
+            put(inout error, in EXPANDED);
+        }
+        put_diags(inout error, in lowered.p.d, in place_of(in name, in bytes));
         return refused_with(sink error);
     }
     // An unmodeled surface still goes through the compiler's checker.
@@ -379,7 +355,10 @@ fn source_refusal(in bytes: Slice[u8], allow_expansion: bool) -> Refusal {
             }
             let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put(inout error, in PREFIX_CHECK);
-            put_checked(inout error, count, in fields.as_slice());
+            if expanded {
+                put(inout error, in EXPANDED);
+            }
+            put_checked(inout error, count, in fields.as_slice(), in place_of(in name, in bytes));
             refused_with(sink error)
         },
         CheckedFields::Declined(_) => none_found(),
@@ -429,20 +408,35 @@ test {
         let growing = "affine enum Chain[T] { End(T), Link(Box[Chain[Box[T]]]), lazy Later(x: T) => Chain::End(x), }";
         let named = "affine struct Box[T] { value: T } affine enum Chain { End(u64), Link(Box[Chain]), lazy Later(x: u64) => Chain::End(x), }";
         let recursion = "recursive nominal expansion";
-        !lint_refusal(in stream.as_bytes()).found
-            && has_text(in lint_refusal(in direct.as_bytes()).error.as_slice(), in recursion)
-            && has_text(in lint_refusal(in growing.as_bytes()).error.as_slice(), in recursion)
-            && has_text(in lint_refusal(in named.as_bytes()).error.as_slice(), in recursion)
+        !lint_refusal(in stream.as_bytes(), in "".as_bytes()).found
+            && has_text(
+                in lint_refusal(in direct.as_bytes(), in "".as_bytes()).error.as_slice(),
+                in recursion,
+            )
+            && has_text(
+                in lint_refusal(in growing.as_bytes(), in "".as_bytes()).error.as_slice(),
+                in recursion,
+            )
+            && has_text(
+                in lint_refusal(in named.as_bytes(), in "".as_bytes()).error.as_slice(),
+                in recursion,
+            )
+    }
+
+    fn test_a_refusal_names_the_file_line_and_column() -> bool {
+        let source = "fn main() -> u64 {\n    let x: u64 = true;\n    x\n}\n";
+        let refusal = lint_refusal(in source.as_bytes(), in "bad.ves".as_bytes());
+        let wanted = "check errors:\n  bad.ves:2:18: E0200: expected u64, found bool";
+        refusal.found && refusal.error.as_slice().eq(in wanted.as_bytes())
     }
 
     fn test_generator_refusals_report_full_diagnostic_numbers() -> bool {
         let borrow = "gen fn repeat(inout value: i64) -> i64 { yield value; }";
         let loan = "gen fn drain(sink input: ChunkSeq[u64]) -> u64 { let mut xs: ChunkSeq[u64] = input; for x in xs { yield x; xs.push(x); } }";
-        let captured = lint_refusal(in borrow.as_bytes());
-        let suspended = lint_refusal(in loan.as_bytes());
+        let captured = lint_refusal(in borrow.as_bytes(), in "".as_bytes());
+        let suspended = lint_refusal(in loan.as_bytes(), in "".as_bytes());
         captured.found
             && has_text(in captured.error.as_slice(), in "E0320")
-            && has_text(in captured.error.as_slice(), in "related: []")
             && suspended.found
             && has_text(in suspended.error.as_slice(), in "E0301")
             && has_text(

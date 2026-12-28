@@ -1,11 +1,13 @@
 //! Hosted single-file object emission with Stage 2's native entry lowering.
 //! Select the lowering before making a request or writing an object. Package
-//! ABIs, target features, freestanding ISAs and CLIF use the module emitter.
+//! ABIs, SIMD profiles, target features, freestanding ISAs and CLIF use
+//! the module emitter.
 use @vesper-std/sugar::guard;
-use @vesper/ast::{Ast, TYPE_FUNCTION, none};
+use @vesper/ast::{Ast, EX_NAME, TYPE_FUNCTION, none};
 use @vesper/ast::lower::{HANDLER_EXPR_KIND, lower_source};
+use @vesper/ast::simd::SUPPORTED;
 use @vesper/check-collect::{declined, name_is};
-use @vesper/check-collect::regions::needs_region;
+use @vesper/check-diagnostics::profiles::has_simd_bound;
 use @vesper/driver::{Options, has, slot_target_features};
 use @vesper/driver-front::{error, write_atomic_output};
 use @vesper/driver-front::host::HostSession;
@@ -21,10 +23,33 @@ const CONST_TIME: Str = "ConstTime";
 const DET_FLOAT: Str = "DetFloat";
 const FAILURE: Str = "Fail";
 
+// A generated dispatch ladder and a handwritten ISA guard both contain
+// Isa::supported. A quoted example interns the name too.
+fn profile_guard(in a: Ast) -> bool {
+    let Option::Some(probe) = a.names.lookup(in SUPPORTED) else {
+        return false;
+    };
+    for i in 0..a.exprs.len() {
+        if let Option::Some(e) = a.exprs.at(i) {
+            if e.kind == EX_NAME && e.a == probe.id() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // The entry lowerer keeps trait elaboration, effect substitutions and
 // lifted handler bodies together. A plain unlabelled Fail can stay on
 // the module ABI unless its enclosing function must be realtime bounded.
 fn needs_entry(in source: Str, in a: Ast) -> bool {
+    // Profile kernels can take function arguments or handle effects.
+    // Specialize them with the module emitter, as for a package. The
+    // entry lowerer assumes a fixed baseline on x86 and does not
+    // implement the runtime dispatch ladder.
+    if has_simd_bound(in a) || profile_guard(in a) {
+        return false;
+    }
     if declined(in source, in a) || a.effect_decls.len() != 0 {
         return true;
     }
@@ -82,6 +107,9 @@ pub fn names_verified_effect(in source: Slice[u8]) -> bool {
     false
 }
 
+// The exit status of the entry lowerer's object, or none when the program
+// does not need that lowerer. It takes a small part of the language: a
+// program it cannot lower leaves its message in `refusal`.
 pub fn emit_hosted_entry(
     inout s: HostSession,
     in o: Options,
@@ -90,6 +118,7 @@ pub fn emit_hosted_entry(
     in scratch: Slice[u8],
     in entry: Str,
     in missing: Str,
+    inout refusal: ChunkSeq[u8],
 ) -> Option[i64] eff [Ffi[StdFs]] {
     if o.verifiers != 0 || has(in o, slot_target_features()) {
         return Option::None;
@@ -116,7 +145,8 @@ pub fn emit_hosted_entry(
         return Option::Some(error(in ENTRY_FAILED.as_bytes()));
     };
     let mut bytes = ChunkSeq::new[u8]();
-    let status = match String::from_utf8(in root.as_slice()) {
+    let mut status: Option[i64] = Option::None;
+    match String::from_utf8(in root.as_slice()) {
         Option::Some(dir) => {
             let (code, size) = entry_object(
                 in dir.as_str(),
@@ -126,26 +156,20 @@ pub fn emit_hosted_entry(
                 inout bytes,
             );
             if code == 0 && size != 0 && size == bytes.len() {
-                Option::Some(write_atomic_output(inout s, in o, in bytes.as_slice()))
+                status = Option::Some(write_atomic_output(inout s, in o, in bytes.as_slice()));
             } else {
                 let sidecar = beside(in root.as_slice(), in DIAGNOSTIC_SUFFIX);
                 let message = parked_text(in sidecar.as_slice());
                 remove_quietly(in sidecar.as_slice(), false);
-                // A checked region may need the module emitter's owner
-                // layout, for instance a boxed record holding a sequence.
-                // Only a backend refusal can select that path. Keep all
-                // source diagnostics and output failures on this path.
-                if code == NATIVE_UNSUPPORTED && needs_region(in parsed.ast) {
-                    Option::None
-                } else if message.is_empty() {
-                    Option::Some(error(in ENTRY_FAILED.as_bytes()))
+                if message.is_empty() {
+                    refusal.extend(in ENTRY_FAILED.as_bytes());
                 } else {
-                    Option::Some(error(in message.as_slice()))
+                    refusal.extend(in message.as_slice());
                 }
             }
         },
-        Option::None => Option::Some(error(in ENTRY_FAILED.as_bytes())),
-    };
+        Option::None => refusal.extend(in ENTRY_FAILED.as_bytes()),
+    }
     package_remove(in root.as_slice());
     status
 }

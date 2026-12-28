@@ -24,6 +24,21 @@ listens on the machine alone. The `loom-local` service starts once its programs
 are copied in and the registry is made ([Starting the registry](#starting-the-registry)).
 The root key is not part of this configuration; it is kept offline.
 
+## Limits
+
+`loom-local` takes one request at a time, so Caddy holds each request in memory
+until the whole of it has come. To keep that bounded:
+
+- only an upload that carries a token may be large, up to 4 MiB; other requests
+  may be 64 KiB, and only `GET`, `HEAD` and the registry's own `POST` and `PUT`
+  paths are answered;
+- a client has 10 seconds to send a request's headers and 60 to send its body;
+- one address may hold 32 connections at once ([`web-limits.nft`](web-limits.nft)),
+  and Caddy speaks HTTP/1.1, so that is also its requests at once;
+- Caddy may use 512 MiB of memory and is started again if it dies
+  ([`caddy-limits.conf`](caddy-limits.conf)); `loom-local` and the compiler it
+  runs may use 1300 MiB.
+
 ## Cost
 
 About US$20 a month at list prices, most of it the machine, its disks and its
@@ -57,14 +72,19 @@ Terraform records what it created in `deploy/registry/terraform.tfstate`, which
 is not committed. Keep that file: without it Terraform does not know the
 resources are its own.
 
-`cloud-init.yaml` runs at a machine's first boot, so a change to it reaches the
-server only when the machine is replaced:
+`cloud-init.yaml` runs at a machine's first boot, so a change to it or to a file
+it carries reaches the server only when the machine is replaced, or when the
+file is copied there by hand:
 
 ```powershell
 terraform -chdir=deploy/registry apply "-replace=google_compute_instance.server"
 ```
 
-The data disk stays and is attached to the new machine.
+The data disk stays and is attached to the new machine, with the registry and
+the standard library catalog on it. The programs are on the boot disk, so copy
+them to the new machine's `/opt/loom` again as under
+[Starting the registry](#starting-the-registry), leave out `init`, and start the
+service with `sudo systemctl start loom-local`.
 
 ## SSH
 
@@ -87,6 +107,11 @@ vesper build packages/vesper-tool-gvisor -o vesper-gvisor
 
 Copy them to the machine with `gcloud compute scp --tunnel-through-iap`, and
 install them in `/opt/loom` as root, readable and executable by all.
+
+A release may depend on `@vesper-std` packages, which the compiler finds above
+the registry. Copy `packages/vesper-std` to `/var/lib/loom/share/vesper/std` and
+`packages/vesper-ffi` to `/var/lib/loom/share/vesper/vesper-ffi`, both from the
+commit the compiler is built from and owned by root.
 
 Then make the registry, as the service's account. `<ring>` is the `key_ring`
 output:

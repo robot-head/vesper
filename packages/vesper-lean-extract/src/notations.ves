@@ -54,6 +54,36 @@ const TK_BACKTICK: u8 = 2;
 const TK_PUNCT: u8 = 3;
 const TK_STR: u8 = 4;
 
+// The precedence of a `term` hole that a comparison operator follows.
+const TERM_ABOVE_COMPARISON: Str = ":51";
+
+// A guard's failing branch. `raise` answers `Empty`, so its bind closes the
+// branch at the type of the rest.
+const RAISE_BRANCH: Str = " else («Effect_Fail».«raise» $";
+const RAISE_BRANCH_END: Str = " >>= «Empty».«elim»))\n";
+
+// The tokens of a guard template and where its three hole names sit.
+// Where each token of the guard template stands after its `if`, and how many
+// tokens it has.
+const GUARD_COND_SIGIL: u64 = 1;
+const GUARD_COND: u64 = 2;
+const GUARD_THEN_OPEN: u64 = 3;
+const GUARD_REST_SIGIL: u64 = 4;
+const GUARD_REST_SPLICE: u64 = 5;
+const GUARD_REST: u64 = 6;
+const GUARD_THEN_CLOSE: u64 = 7;
+const GUARD_ELSE: u64 = 8;
+const GUARD_ELSE_OPEN: u64 = 9;
+const GUARD_FAIL: u64 = 10;
+const GUARD_PATH: u64 = 11;
+const GUARD_RAISE: u64 = 12;
+const GUARD_CALL_OPEN: u64 = 13;
+const GUARD_ERROR_SIGIL: u64 = 14;
+const GUARD_ERROR: u64 = 15;
+const GUARD_CALL_CLOSE: u64 = 16;
+const GUARD_ELSE_CLOSE: u64 = 17;
+const GUARD_TOKENS: u64 = 18;
+
 const PREC_LOGICAL_OR: u64 = 30;
 const PREC_LOGICAL_AND: u64 = 35;
 const PREC_COMPARISON: u64 = 50;
@@ -603,9 +633,90 @@ fn emit_syntax_line(
             put_str(inout r#out, in "term,*");
         } else {
             put_str(inout r#out, in "term");
+            put_str(inout r#out, in term_precedence(in src, in items, inc(i)));
         }
     }
     put_str(inout r#out, in " : term\n");
+}
+
+// A `term` hole takes as much as it can parse, so the hole before another
+// hole stops at an atom, and the hole before a comparison operator stops
+// below comparisons.
+fn term_precedence(in src: Slice[u8], in items: ChunkSeq[PatItem], next: u64) -> Str {
+    let it = items.try_get(next).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
+    if it.kind == PAT_ITEM_HOLE {
+        return ":max";
+    }
+    if slice_eq(in src, it.start, it.end, in "==")
+        || slice_eq(in src, it.start, it.end, in "!=")
+        || slice_eq(in src, it.start, it.end, in "<")
+        || slice_eq(in src, it.start, it.end, in "<=")
+        || slice_eq(in src, it.start, it.end, in ">")
+        || slice_eq(in src, it.start, it.end, in ">=")
+        || slice_eq(in src, it.start, it.end, in "=")
+    {
+        return TERM_ABOVE_COMPARISON;
+    }
+    ""
+}
+
+// The guard template `if $c { $..rest } else { Fail::raise($e) }`, under any
+// sugar name: the holes it names for the condition, the rest and the error.
+struct Guard {
+    cond: Tok,
+    rest: Tok,
+    error: Tok,
+}
+
+fn guard_template(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Tok],
+    t_start: u64,
+    t_end: u64,
+) -> Option[Guard] {
+    let mut lo = t_start;
+    let mut hi = t_end;
+    if lo < hi && tok_is(in src, in toks, lo, in "{") && tok_is(in src, in toks, hi -% 1, in "}") {
+        lo = inc(lo);
+        hi = hi -% 1;
+    }
+    if add(lo, GUARD_TOKENS) != hi {
+        return Option::None;
+    }
+    let matched = tok_is(in src, in toks, lo, in "if")
+        && tok_is(in src, in toks, add(lo, GUARD_COND_SIGIL), in "$")
+        && tok_is(in src, in toks, add(lo, GUARD_THEN_OPEN), in "{")
+        && tok_is(in src, in toks, add(lo, GUARD_REST_SIGIL), in "$")
+        && tok_is(in src, in toks, add(lo, GUARD_REST_SPLICE), in "..")
+        && tok_is(in src, in toks, add(lo, GUARD_THEN_CLOSE), in "}")
+        && tok_is(in src, in toks, add(lo, GUARD_ELSE), in "else")
+        && tok_is(in src, in toks, add(lo, GUARD_ELSE_OPEN), in "{")
+        && tok_is(in src, in toks, add(lo, GUARD_FAIL), in "Fail")
+        && tok_is(in src, in toks, add(lo, GUARD_PATH), in "::")
+        && tok_is(in src, in toks, add(lo, GUARD_RAISE), in "raise")
+        && tok_is(in src, in toks, add(lo, GUARD_CALL_OPEN), in "(")
+        && tok_is(in src, in toks, add(lo, GUARD_ERROR_SIGIL), in "$")
+        && tok_is(in src, in toks, add(lo, GUARD_CALL_CLOSE), in ")")
+        && tok_is(in src, in toks, add(lo, GUARD_ELSE_CLOSE), in "}");
+    if !matched {
+        return Option::None;
+    }
+    let none = Tok { kind: 0, start: 0, end: 0 };
+    Option::Some(Guard {
+        cond: toks.try_get(add(lo, GUARD_COND)).unwrap_or(none),
+        rest: toks.try_get(add(lo, GUARD_REST)).unwrap_or(none),
+        error: toks.try_get(add(lo, GUARD_ERROR)).unwrap_or(none),
+    })
+}
+
+fn put_guard(inout r#out: ChunkSeq[u8], in src: Slice[u8], in guarded: Guard) {
+    put_str(inout r#out, in "`(if $");
+    put_slice(inout r#out, in src, guarded.cond.start, guarded.cond.end);
+    put_str(inout r#out, in " then $");
+    put_slice(inout r#out, in src, guarded.rest.start, guarded.rest.end);
+    put_str(inout r#out, in RAISE_BRANCH);
+    put_slice(inout r#out, in src, guarded.error.start, guarded.error.end);
+    put_str(inout r#out, in RAISE_BRANCH_END);
 }
 
 fn emit_macro_lhs(
@@ -830,6 +941,11 @@ fn emit_one_rule(
         }
     }
 
+    if let Option::Some(guarded) = guard_template(in src, in toks, tmpl_start, tmpl_end) {
+        put_guard(inout r#out, in src, in guarded);
+        return;
+    }
+
     let mut holes = ChunkSeq::new[PatItem]();
     for k in 0..items.len() {
         let it = items.try_get(k).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
@@ -849,9 +965,9 @@ fn emit_one_rule(
         put_slice(inout r#out, in src, cond.start, cond.end);
         put_str(inout r#out, in " then $");
         put_slice(inout r#out, in src, rest.start, rest.end);
-        put_str(inout r#out, in " else «Effect_Fail».«raise» $");
+        put_str(inout r#out, in RAISE_BRANCH);
         put_slice(inout r#out, in src, err.start, err.end);
-        put_str(inout r#out, in ")\n");
+        put_str(inout r#out, in RAISE_BRANCH_END);
         return;
     }
 
@@ -861,9 +977,9 @@ fn emit_one_rule(
         let rest = holes.try_get(2).unwrap_or(PatItem { kind: 0, hole_kind: 0, start: 0, end: 0 });
         put_str(inout r#out, in "`(have _ : $");
         put_slice(inout r#out, in src, cond.start, cond.end);
-        put_str(inout r#out, in " := by exact $");
+        put_str(inout r#out, in " := (by exact $");
         put_slice(inout r#out, in src, lemma.start, lemma.end);
-        put_str(inout r#out, in "; $");
+        put_str(inout r#out, in "); $");
         put_slice(inout r#out, in src, rest.start, rest.end);
         put_str(inout r#out, in ")\n");
         return;
@@ -878,9 +994,9 @@ fn emit_one_rule(
         put_slice(inout r#out, in src, mid.start, mid.end);
         put_str(inout r#out, in "; have _ : $");
         put_slice(inout r#out, in src, lhs.start, lhs.end);
-        put_str(inout r#out, in " = __mid := by decide; have _ : __mid <= $");
+        put_str(inout r#out, in " = __mid := (by decide); have _ : __mid <= $");
         put_slice(inout r#out, in src, bound.start, bound.end);
-        put_str(inout r#out, in " := by decide; $");
+        put_str(inout r#out, in " := (by decide); $");
         put_slice(inout r#out, in src, rest.start, rest.end);
         put_str(inout r#out, in ")\n");
         return;
@@ -899,22 +1015,22 @@ fn emit_one_rule(
             put_slice(inout r#out, in src, cond.start, cond.end);
             put_str(inout r#out, in " then have _ : $");
             put_slice(inout r#out, in src, inv.start, inv.end);
-            put_str(inout r#out, in " := by decide; let _ := $");
+            put_str(inout r#out, in " := (by decide); let _ := $");
             put_slice(inout r#out, in src, body_hole.start, body_hole.end);
             put_str(inout r#out, in "; match __fuel with | 0 => () | __next + 1 => have _ : $");
             put_slice(inout r#out, in src, variant.start, variant.end);
             put_str(
                 inout r#out,
-                in " < __fuel + 1 := by decide; __vesper_while __next else have _ : $",
+                in " < __fuel + 1 := (by decide); __vesper_while __next else have _ : $",
             );
             put_slice(inout r#out, in src, inv.start, inv.end);
-            put_str(inout r#out, in " := by decide; (); __vesper_while $");
+            put_str(inout r#out, in " := (by decide); (); __vesper_while $");
             put_slice(inout r#out, in src, variant.start, variant.end);
             put_str(inout r#out, in ")\n");
         } else {
             put_str(inout r#out, in "`(have _ : $");
             put_slice(inout r#out, in src, inv.start, inv.end);
-            put_str(inout r#out, in " := by decide; if $");
+            put_str(inout r#out, in " := (by decide); if $");
             put_slice(inout r#out, in src, cond.start, cond.end);
             put_str(inout r#out, in " then do let _ := $");
             put_slice(inout r#out, in src, body_hole.start, body_hole.end);
@@ -1174,6 +1290,31 @@ pub fn attach_notations_import(
     r#out
 }
 
+// The module a source file's definitions extract to, named for the file:
+// `«stem».Funs`. Empty when the path has no file name.
+pub fn notations_funs_import(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    for i in 0..path.len() {
+        let b = path.try_get(i).unwrap_or(0);
+        if b == BYTE_SLASH || b == BYTE_BACKSLASH {
+            start = i +% 1;
+        }
+    }
+    let mut end = path.len();
+    for i in start..path.len() {
+        if path.try_get(i).unwrap_or(0) == BYTE_DOT {
+            end = i;
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    if end > start {
+        r#out.extend(in "«".as_bytes());
+        r#out.extend(in path[start..end]);
+        r#out.extend(in "».Funs".as_bytes());
+    }
+    r#out
+}
+
 pub fn extract_notations_lean(in source: Str) -> Option[ChunkSeq[u8]] {
     let bytes = extract_notations_bytes(in source.as_bytes());
     if bytes.is_empty() {
@@ -1227,6 +1368,17 @@ test {
         contains_str(in left.as_slice(), in "choose") && left.as_slice().eq(in right.as_slice())
     }
 
+    fn test_guard_templates_and_operator_holes_synthesize_lean() -> bool {
+        let src = "@lean_notation\npub sugar ensure_ok: stmt emits eff [Fail] {\n    rule (ensure_ok $cond:expr else $err:expr; $..rest:stmts) => {\n        if $cond {\n            $..rest\n        } else {\n            Fail::raise($err)\n        }\n    }\n}\n@lean_notation\npub sugar chain: stmt {\n    rule (chain $lhs:expr == $rhs:expr $body:block) => {\n        check($lhs, $rhs);\n        $body\n    }\n}\n";
+        let bytes = extract_notations_bytes(in src.as_bytes());
+        let s = bytes.as_slice();
+        contains_str(
+            in s,
+            in "`(if $cond then $rest else («Effect_Fail».«raise» $err >>= «Empty».«elim»))",
+        )
+            && contains_str(in s, in "syntax \"chain\" term:51 \"==\" term:max term : term")
+    }
+
     fn test_direct_app_and_pipeline_and_ensure_synthesize_notations_lean() -> bool {
         let src = "@lean_notation\npub sugar ct_if: expr emits eff [ConstTime] {\n    rule (ct_if $mask:expr $then_b:block else $else_b:block) => {\n        {\n            let t = $then_b;\n            let f = $else_b;\n            @vesper-vault/secret::ct_select($mask, t, f)\n        }\n    }\n}\n@lean_notation\npub sugar pipe_try: infix(`|?>`, pipeline, left) emits eff [Fail] {\n    rule ($lhs:expr |?> $callee:ident($..args:args)) => {\n        {\n            let piped = $lhs?;\n            $callee(piped, $..args)\n        }\n    }\n}\n@lean_notation\npub sugar ensure: stmt emits eff [Fail] {\n    rule (ensure $cond:expr else $err:expr; $..rest:stmts) => {\n        if $cond { $..rest } else { let failure = $err; Fail::raise(failure) }\n    }\n}\n@lean_notation\npub sugar blend_ident: infix(`.+`, additive, left) {\n    rule ($lhs:expr .+ $rhs:ident) => {\n        combine($lhs, $rhs)\n    }\n}\n@lean_notation\npub sugar add_try: infix(`.?`, additive, left) {\n    rule ($a:expr .? $b:expr) => {\n        add($a?, $b)\n    }\n}\n";
         let bytes = extract_notations_bytes_with_import(
@@ -1241,7 +1393,10 @@ test {
             && contains_str(in s, in "`(«ct_select» $mask $then_b $else_b)")
             && contains_str(in s, in "syntax:55 term \"|?>\" ident \"(\" term,* \")\" : term")
             && contains_str(in s, in ">>= fun __piped => $callee __piped $args*")
-            && contains_str(in s, in "if $cond then $rest else «Effect_Fail».«raise» $err")
+            && contains_str(
+                in s,
+                in "if $cond then $rest else («Effect_Fail».«raise» $err >>= «Empty».«elim»)",
+            )
             && contains_str(in s, in "@[app_unexpander «combine»]")
             && !contains_str(in s, in "let __piped := $lhs; $rhs __piped")
             && !contains_str(in s, in ">>= fun __piped => $b __piped")

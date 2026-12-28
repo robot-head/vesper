@@ -29,6 +29,7 @@ use @vesper/ast::{
     pat_at,
 };
 use @vesper/ast::lower::{HANDLER_EXPR_KIND, receiver_marker};
+use @vesper/check-data::id_slots::id_at;
 use @vesper/check-data::names::{
     CHECKED_INDEX,
     CHECKED_INDEX_MUT,
@@ -39,6 +40,7 @@ use @vesper/check-data::names::{
     OR_PATTERN,
     PATTERN_REST,
     STRUCT_BASE,
+    WIRE_ACCESS,
 };
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{
@@ -149,7 +151,7 @@ use self::traits::{
     split_last_colon,
     thunk_at,
 };
-use self::type_aliases::{Aliases, alias_path, alias_type_or_mark};
+use self::type_aliases::{Aliases, alias_constructor, alias_path, alias_type_or_mark};
 use self::typecheck::{CLOSURE_LET_BOUND, CLOSURE_MODE_FLAGS};
 use self::vector_operand::{VECTOR_PREDICATED_ARGS, VECTOR_SHAPE_ARGS};
 
@@ -910,7 +912,8 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
         return idx;
     }
     // Pat::Constructor (kind 5)
-    let cname = sym(inout lc, in ast, mod_idx, p.a);
+    let written = sym(inout lc, in ast, mod_idx, p.a);
+    let cname = alias_constructor(in lc.aliases, in lc.types, inout lc.names, written);
     let n = list_len(in ast, p.b) / PATTERN_FIELD_WORDS;
     let mut pairs = take_vector[u64](inout lc.types.work.words);
     for i in 0..n {
@@ -1572,7 +1575,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         return idx;
     }
     if e.kind == 4 {
-        let sname = sym(inout lc, in ast, mod_idx, e.a);
+        let written = sym(inout lc, in ast, mod_idx, e.a);
+        let sname = alias_constructor(in lc.aliases, in lc.types, inout lc.names, written);
         let n = list_len(in ast, e.b) / STRUCT_FIELD_WORDS;
         let mut pairs = take_vector[u64](inout lc.types.work.words);
         for i in 0..n {
@@ -1829,7 +1833,11 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: pass,
             n: 0,
             m: 0,
-            x: 0,
+            x: if e.d == WIRE_ACCESS {
+                w(WIRE_ACCESS)
+            } else {
+                0
+            },
         });
         return idx;
     }
@@ -2703,6 +2711,22 @@ pub fn lower_functions(
                 lc.traits.invalid_profile = true;
             }
         }
+        // SimdElem is a closed set of scalar types. Validate even an
+        // instance that forwards the lane without doing any arithmetic.
+        if f.inst != 0 {
+            for bound in lc.traits.lane_bounds.as_slice() {
+                if bound.owner == origin {
+                    let ty = lc.inst_vars.get(bound.param);
+                    if ty == NONE32
+                        || lc.types.kind(ty) != TyKind::Named
+                        || lc.types.arity(ty) != 0
+                        || lc.world.k.elem_bits(lc.types.name(ty)) == 0
+                    {
+                        lc.traits.invalid_profile = true;
+                    }
+                }
+            }
+        }
         lc.inst_off = wrapping_shl_u64(mods.len() +% widen_u64(f.inst), SOURCE_OFFSET_BITS);
         let pa = lc.ir.pms.len();
         for pi in 0..w(f.pn) {
@@ -2744,7 +2768,12 @@ pub fn lower_functions(
         for gi in 0..w(f.gn) {
             match decls.generics.try_get(w(f.ga) +% gi) {
                 Option::Some(gn) => {
-                    lc.ir.gens.push(Gn { name: gn.name, bound: gn.bound, is_row: gn.row });
+                    let default_ty = match id_at(in lc.traits.fn_defaults, w(f.ga) +% gi) {
+                        Option::Some(ty) => profile_type(inout lc, ty),
+                        Option::None => NONE32,
+                    };
+                    lc.ir.gens
+                        .push(Gn { name: gn.name, bound: gn.bound, is_row: gn.row, default_ty });
                 },
                 Option::None => {},
             }
