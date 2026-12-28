@@ -3657,7 +3657,7 @@ impl Gen {
         let made = widen_u64(i.dest);
         let owns = self.body_sunk_value(self.program.function(self.fi), made);
         let lends = self.body_lent_value(self.program.function(self.fi), made);
-        let kept = self.body_keeps(self.fi, made, 0);
+        let kept = self.body_keeps(self.fi, made, 0, false);
         for k in 0..captured {
             let name = u64_at(in ch.params, k);
             let mut outer = NONE64;
@@ -4379,7 +4379,9 @@ impl Gen {
             let pass = u64_at(in ch.ppass, k);
             let pty = n32(u64_at(in ch.pty, k));
             if k < captured && !self.body_scalar_type(pty) {
-                if !kept {
+                // The record takes only what the closure moved out of its
+                // frame where it was made.
+                if !kept || !self.body_moves_captures(fi) {
                     return false;
                 }
                 let name = u64_at(in ch.params, k);
@@ -4479,6 +4481,15 @@ impl Gen {
         planned
     }
 
+    // Whether the closure whose graph is `graph` moves what it captures into a
+    // record C keeps.
+    fn body_moves_captures(inout self, graph: u64) -> bool {
+        let Option::Some((owner, made, _)) = self.closure_of_graph(graph) else {
+            return false;
+        };
+        self.body_keeps(owner, made, 0, false)
+    }
+
     // Whether the frame being planned owns local `name`, of type `t`, so a
     // record may take it and free it: it is not a capture, a borrowed
     // parameter or a name bound from a borrow.
@@ -4555,16 +4566,23 @@ impl Gen {
     }
 
     // Whether C keeps the value `v` of graph `fi` as a callback's context,
-    // followed through the functions it is passed on to.
-    fn body_keeps(inout self, fi: u64, v: u64, depth: u64) -> bool {
+    // followed through the functions it is passed on to, and gets it however
+    // the graph runs: nothing between the value and the call that takes it, or
+    // from a function's start with `entry`, can leave or skip that call.
+    fn body_keeps(inout self, fi: u64, v: u64, depth: u64, entry: bool) -> bool {
         if depth >= INLINE_CALL_DEPTH || fi >= self.program.fn_count() {
             return false;
         }
         let f = self.program.function(fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
+            let mut since: u64 = if entry && bi == 0 { 0 } else { NONE64 };
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
+                if !entry && widen_u64(i.dest) == v {
+                    since = inc(ii);
+                    continue;
+                }
                 if i.op != Op::Call {
                     continue;
                 }
@@ -4573,6 +4591,9 @@ impl Gen {
                     let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
                     if self.program.op(inc(at)) != v {
                         continue;
+                    }
+                    if since == NONE64 || !self.body_runs_on(row.i0, since, ii) {
+                        return false;
                     }
                     if self.foreign.row(name).is_some() {
                         return self.body_kept_argument(name, k);
@@ -4601,13 +4622,34 @@ impl Gen {
                 let i = self.program.inst(add(row.i0, ii));
                 if i.op == Op::Read
                     && self.program.op(i.a) == name
-                    && self.body_keeps(fi, widen_u64(i.dest), depth)
+                    && self.body_keeps(fi, widen_u64(i.dest), depth, true)
                 {
                     return true;
                 }
             }
         }
         false
+    }
+
+    // Whether the instructions `from..to` of the block at `first` run on to
+    // the next: none can fail, return or branch.
+    fn body_runs_on(in self, first: u64, from: u64, to: u64) -> bool {
+        for ii in from..to {
+            let op = self.program.inst(add(first, ii)).op;
+            if !(op == Op::Const
+                || op == Op::Unit
+                || op == Op::Read
+                || op == Op::Bind
+                || op == Op::Tuple
+                || op == Op::Data
+                || op == Op::Project
+                || op == Op::Closure
+                || op == Op::ScopeEnd)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     // The record of the function named `name`, whose header is `ch`: its code
@@ -12062,7 +12104,7 @@ impl Gen {
                     }
                     // A record C keeps takes its captures out of their slots,
                     // which the call leaves empty (`body_closure`).
-                    if self.body_keeps(self.fi, widen_u64(i.dest), 0) {
+                    if self.body_keeps(self.fi, widen_u64(i.dest), 0, false) {
                         taken.clear();
                     }
                     for k in 0..taken.len() {
