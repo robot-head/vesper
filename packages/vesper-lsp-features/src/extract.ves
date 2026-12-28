@@ -19,6 +19,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/front::Tokens;
 use @vesper/front::kinds::{
     k_arrow,
+    k_at,
     k_colon,
     k_comma,
     k_eq,
@@ -126,11 +127,25 @@ const INDENT: u64 = 4;
 
 const SPACE: u8 = 32;
 const NEWLINE: u8 = 10;
+// The bits that mark a byte as one inside a UTF-8 character, and their value.
+pub const UTF8_CONTINUATION_MASK: u8 = 192;
+pub const UTF8_CONTINUATION: u8 = 128;
+const UNDERSCORE: u8 = 95;
+const SEMICOLON: u8 = 59;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const COMMA: u8 = 44;
+const DOT: u8 = 46;
+const DASH: u8 = 45;
+const SLASH: u8 = 47;
+const COLON: u8 = 58;
+const AT: u8 = 64;
 const SELF_WORD: Str = "self";
 const SELF_TYPE_WORD: Str = "Self";
 const RECEIVER_NAME: Str = "this";
 const FUNCTION_NAME: Str = "extracted";
 const UNIT_TYPE: Str = "()";
+const COPY_WORD: Str = "copy";
 
 // A span of the source in bytes, empty when absent.
 pub copy struct Text {
@@ -213,6 +228,11 @@ pub struct Plan {
     self_types: ChunkSeq[Text],
     // Lines of these string literals keep their indent.
     strings: ChunkSeq[Text],
+    // The wanted types of values the selection binds and keeps to itself,
+    // which the new function would drop early.
+    drops: ChunkSeq[u64],
+    // The names the document declares `copy`.
+    copy_names: ChunkSeq[Text],
 }
 
 fn plan_new() -> Plan {
@@ -242,6 +262,8 @@ fn plan_new() -> Plan {
         self_uses: ChunkSeq::new[Text](),
         self_types: ChunkSeq::new[Text](),
         strings: ChunkSeq::new[Text](),
+        drops: ChunkSeq::new[u64](),
+        copy_names: ChunkSeq::new[Text](),
     }
 }
 
@@ -596,7 +618,7 @@ fn place_root(in ast: Ast, id: u32, inout path: ChunkSeq[u8], depth: u64) -> u32
         return NONE;
     }
     if !path.is_empty() {
-        path.push(46);
+        path.push(DOT);
     }
     put_symbol(inout path, in ast, node.b);
     root
@@ -851,7 +873,7 @@ fn call(inout w: Walk, inout plan: Plan, id: u32, depth: u64) {
             }
             for n in 0..list_len(in w.ast, names) {
                 if !path.is_empty() {
-                    path.push(46);
+                    path.push(DOT);
                 }
                 put_symbol(inout path, in w.ast, list_at(in w.ast, names, n));
             }
@@ -1128,6 +1150,70 @@ fn frame_of(in ast: Ast, first: u64, last: u64) -> Option[Frame] {
         }
     }
     Option::None
+}
+
+// The start of the token that opens the parenthesis closed by token `i`.
+fn matching_open(in t: Tokens, i: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut at = i;
+    while at != NOWHERE {
+        let kind = kind_of(in t, at);
+        if closes(kind) {
+            depth = depth +% 1;
+        } else if opens(kind) {
+            depth = depth -| 1;
+            if depth == 0 {
+                return at;
+            }
+        }
+        at = prev_token(in t, at);
+    }
+    NOWHERE
+}
+
+fn token_is(in src: Slice[u8], in t: Tokens, i: u64, in want: Str) -> bool {
+    src[start_of(in t, i)..token_end(in t, i)].eq(in want.as_bytes())
+}
+
+// Whether the function `start..end` reads its body under a scope of its own,
+// which code moved out of it would lose: a `use` (of a model, say) or an
+// attribute other than `@allow`, on the function or inside it.
+fn scoped(in src: Slice[u8], in t: Tokens, start: u64, end: u64) -> bool {
+    let mut i = next_token(in t, start);
+    while i < t.kind.len() && start_of(in t, i) < end {
+        if token_is(in src, in t, i, in "use") {
+            return true;
+        }
+        if kind_of(in t, i) == k_at()
+            && !token_is(in src, in t, next_token(in t, token_end(in t, i)), in "allow")
+        {
+            return true;
+        }
+        i = next_token(in t, token_end(in t, i));
+    }
+    // The attributes before `pub` and `fn`.
+    let mut at = prev_token(in t, next_token(in t, start));
+    while at != NOWHERE {
+        if token_is(in src, in t, at, in "pub") {
+            at = prev_token(in t, at);
+            continue;
+        }
+        if kind_of(in t, at) == k_r_paren() {
+            at = prev_token(in t, matching_open(in t, at));
+            if at == NOWHERE {
+                return false;
+            }
+        }
+        let sign = prev_token(in t, at);
+        if sign == NOWHERE || kind_of(in t, sign) != k_at() {
+            return false;
+        }
+        if !token_is(in src, in t, at, in "allow") {
+            return true;
+        }
+        at = prev_token(in t, sign);
+    }
+    false
 }
 
 fn word_is(in w: Walk, word: Text, in want: Str) -> bool {
@@ -1437,6 +1523,70 @@ fn interface(
     true
 }
 
+// Whether statement `i` of the matched block binds names that all leave the
+// new function, so that none of its value stays behind.
+fn all_returned(in w: Walk, in bindings: Slice[Binding], i: u64) -> bool {
+    let mut bound: u64 = 0;
+    for id in 0..bindings.len() {
+        let Option::Some(binding) = bindings.try_get(id) else {
+            continue;
+        };
+        if binding.block == w.block && widen_u64(binding.statement) == i {
+            if (binding.used & USED_AFTER) == 0 {
+                return false;
+            }
+            bound = bound +% 1;
+        }
+    }
+    bound != 0
+}
+
+// Wants the type of every value a selected `let` keeps to itself. Its owner
+// would be dropped when the new function returns, not where its scope ended.
+fn dropped_values(in w: Walk, inout plan.{bindings, drops, wants}: Plan) {
+    let node = expr_at(in w.ast, w.block);
+    for i in w.from..list_len(in w.ast, node.a) {
+        if i > w.to {
+            break;
+        }
+        let stmt = stmt_at(in w.ast, list_at(in w.ast, node.a, i));
+        if stmt.kind != S_LET || all_returned(in w, in plan.bindings.as_slice(), i) {
+            continue;
+        }
+        let value = expr_at(in w.ast, stmt.value);
+        if value.kind == E_LITERAL {
+            continue;
+        }
+        plan.drops.push(plan.wants.len());
+        plan.wants.push(Text { start: widen_u64(value.start), end: widen_u64(value.end) });
+    }
+}
+
+// The names after `copy struct` and `copy enum`, whose values drop nothing.
+fn copy_names(in src: Slice[u8], in t: Tokens, inout plan.{copy_names}: Plan) {
+    let mut i = next_token(in t, 0);
+    loop {
+        // The end-of-file token is empty.
+        if i >= t.kind.len() || start_of(in t, i) >= src.len() {
+            return;
+        }
+        let end = token_end(in t, i);
+        if src[start_of(in t, i)..end].eq(in COPY_WORD.as_bytes()) {
+            // `copy struct Name`.
+            let kind = next_token(in t, end);
+            if kind < t.kind.len() {
+                let name = next_token(in t, token_end(in t, kind));
+                if name < t.kind.len() {
+                    plan.copy_names.push(
+                        Text { start: start_of(in t, name), end: token_end(in t, name) },
+                    );
+                }
+            }
+        }
+        i = next_token(in t, end);
+    }
+}
+
 // The plan for extracting the bytes `first..last` of `text`, or None when
 // they are not statements or a value of one function that can move.
 pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
@@ -1468,6 +1618,9 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
     }
     let frame = frame_of(in ast, begin, finish)?;
     let node = fn_at(in ast, frame.function);
+    if scoped(in src, in tokens, widen_u64(node.start), widen_u64(node.end)) {
+        return Option::None;
+    }
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in src);
     let mut w = Walk {
@@ -1553,6 +1706,10 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
     if !interface(in w, in plan.bindings.as_slice(), inout plan) {
         return Option::None;
     }
+    if w.block != NONE && plan.statements {
+        dropped_values(in w, inout plan);
+    }
+    copy_names(in src, in w.tokens, inout plan);
     plan.moved_indent = indent_at(in src, plan.replace.start);
     let replace = plan.replace;
     literals(in src, in w.tokens, replace, inout plan);
@@ -1633,6 +1790,37 @@ pub struct Render {
     insert_at: u64,
 }
 
+// Wanted type `i`, empty when the checker answered none.
+pub fn type_of(in types: Types, i: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    let span = text_at(in types.spans.as_slice(), i);
+    text.extend(in types.pool.as_slice()[span.start..span.end]);
+    text
+}
+
+pub fn types_len(in types: Types) -> u64 {
+    types.spans.len()
+}
+
+// Replaces wanted type `i` with `shown`, its spelling with module paths, each
+// cut to its last segment: the name the module that imports it writes.
+pub fn types_show(inout types: Types, i: u64, in shown: Slice[u8]) {
+    let start = types.pool.len();
+    let mut path = start;
+    for at in 0..shown.len() {
+        let byte = byte_at(in shown, at);
+        if byte == COLON && byte_at(in shown, at +% 1) == COLON {
+            types.pool.truncate(path);
+        } else if byte != COLON {
+            types.pool.push(byte);
+            if !is_word_byte(byte) && byte != AT && byte != SLASH && byte != DASH && byte != DOT {
+                path = types.pool.len();
+            }
+        }
+    }
+    let _ = types.spans.try_set(i, Text { start, end: types.pool.len() });
+}
+
 pub fn extract_wants(in plan: Plan) -> u64 {
     plan.wants.len()
 }
@@ -1694,21 +1882,71 @@ fn has_word(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
+// The highest number a fresh name tries.
+const FRESH_NAME_TRIES: u64 = 64;
+// What the temporary of a returned `mut` binding adds to its name.
+const TEMPORARY_SUFFIX: Str = "_value";
+
 // `base`, or `base_2`, `base_3`, ... : the first the source never spells.
-fn fresh_name(in src: Slice[u8], in base: Str) -> ChunkSeq[u8] {
+fn fresh_name(in src: Slice[u8], in base: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut name = ChunkSeq::new[u8]();
-    put(inout name, in base);
+    name.extend(in base);
     let mut n: u64 = 2;
     loop {
-        if !has_word(in src, in name.as_slice()) || n > 64 {
-            return name;
+        if !has_word(in src, in name.as_slice()) {
+            return Option::Some(name);
+        }
+        if n > FRESH_NAME_TRIES {
+            return Option::None;
         }
         name.truncate(0);
-        put(inout name, in base);
-        name.push(95);
+        name.extend(in base);
+        name.push(UNDERSCORE);
         put_u64(inout name, n);
         n = n +% 1;
     }
+}
+
+// Types whose values run no destructor, or hold nothing but memory.
+const PLAIN_TYPES: Str = "char Str String ChunkSeq Slice Vec Option Result integer literal";
+// What the checker prints for a number it has not settled.
+pub const OPEN_LITERAL: Str = "integer literal";
+
+// Whether every name in the type `ty` is one whose values drop nothing that
+// can be observed. Anything else may own a resource.
+fn plain_type(in src: Slice[u8], in plan: Plan, in ty: Slice[u8]) -> bool {
+    if ty.is_empty() {
+        return false;
+    }
+    let mut from: u64 = 0;
+    for at in 0..(ty.len() +% 1) {
+        if at < ty.len() && is_word_byte(byte_at(in ty, at)) {
+            continue;
+        }
+        if at > from {
+            let word = ty[from..at];
+            let mut known = scalar_type(in word) || has_word(in PLAIN_TYPES.as_bytes(), in word);
+            for i in 0..plan.copy_names.len() {
+                let name = text_at(in plan.copy_names.as_slice(), i);
+                known = known || src[name.start..name.end].eq(in word);
+            }
+            if !known {
+                return false;
+            }
+        }
+        from = at +% 1;
+    }
+    true
+}
+
+// Whether wanted type `i` is that of a value the new function would drop.
+pub fn extract_drops(in plan: Plan, i: u64) -> bool {
+    for k in 0..plan.drops.len() {
+        if plan.drops.try_get(k) == Option::Some(i) {
+            return true;
+        }
+    }
+    false
 }
 
 // The types passed by value, with no passing mode.
@@ -1761,7 +1999,7 @@ fn put_type(
 fn path_holds(in outer: Slice[u8], in inner: Slice[u8]) -> bool {
     outer.len() < inner.len()
         && inner[0..outer.len()].eq(in outer)
-        && byte_at(in inner, outer.len()) == 46
+        && byte_at(in inner, outer.len()) == DOT
 }
 
 fn path_text(in plan: Plan, i: u64) -> Text {
@@ -1950,7 +2188,7 @@ fn put_indent(inout r#out: ChunkSeq[u8], n: u64) {
 fn columns(in text: Slice[u8]) -> u64 {
     let mut n: u64 = 0;
     for i in 0..text.len() {
-        if (byte_at(in text, i) & 192) != 128 {
+        if (byte_at(in text, i) & UTF8_CONTINUATION_MASK) != UTF8_CONTINUATION {
             n = n +% 1;
         }
     }
@@ -1972,7 +2210,7 @@ fn put_list(
         width = width +% ((ends.len() -% 1) *% 2);
     }
     r#out.extend(in head);
-    r#out.push(40);
+    r#out.push(OPEN_PAREN);
     let split = width > LINE_WIDTH && !ends.is_empty();
     let mut start: u64 = 0;
     for i in 0..ends.len() {
@@ -1985,7 +2223,7 @@ fn put_list(
         }
         r#out.extend(in items.as_slice()[start..end]);
         if split {
-            r#out.push(44);
+            r#out.push(COMMA);
         }
         start = end;
     }
@@ -1993,7 +2231,7 @@ fn put_list(
         r#out.push(NEWLINE);
         put_indent(inout r#out, indent);
     }
-    r#out.push(41);
+    r#out.push(CLOSE_PAREN);
     r#out.extend(in tail);
 }
 
@@ -2116,8 +2354,15 @@ pub fn extract_render(
     in keep: ChunkSeq[bool],
 ) -> Option[Render] {
     let src = text.as_bytes();
-    let name = fresh_name(in src, in FUNCTION_NAME);
-    let this_name = fresh_name(in src, in RECEIVER_NAME);
+    for k in 0..plan.drops.len() {
+        let i = plan.drops.try_get(k).unwrap_or(NOWHERE);
+        let kept = type_of(in types, i);
+        if !plain_type(in src, in plan, in kept.as_slice()) {
+            return Option::None;
+        }
+    }
+    let name = fresh_name(in src, in FUNCTION_NAME.as_bytes())?;
+    let this_name = fresh_name(in src, in RECEIVER_NAME.as_bytes())?;
     let mut params = ChunkSeq::new[u8]();
     let mut param_ends = ChunkSeq::new[u64]();
     let mut args = ChunkSeq::new[u8]();
@@ -2168,9 +2413,10 @@ pub fn extract_render(
         returned.extend(in word);
         if binding.mutable && count > 1 {
             // A tuple pattern binds no `mut` name.
-            let mut temporary = ChunkSeq::new[u8]();
-            temporary.extend(in word);
-            put(inout temporary, in "_value");
+            let mut base = ChunkSeq::new[u8]();
+            base.extend(in word);
+            put(inout base, in TEMPORARY_SUFFIX);
+            let temporary = fresh_name(in src, in base.as_slice())?;
             receive.extend(in temporary.as_slice());
             rebind.push(NEWLINE);
             put_indent(inout rebind, indent);
@@ -2178,7 +2424,7 @@ pub fn extract_render(
             rebind.extend(in word);
             put(inout rebind, in " = ");
             rebind.extend(in temporary.as_slice());
-            rebind.push(59);
+            rebind.push(SEMICOLON);
         } else {
             if binding.mutable {
                 put(inout receive, in "mut ");
@@ -2233,9 +2479,9 @@ pub fn extract_render(
     if !result.is_empty() {
         put(inout after, in " -> ");
         if count > 1 {
-            after.push(40);
+            after.push(OPEN_PAREN);
             after.extend(in result.as_slice());
-            after.push(41);
+            after.push(CLOSE_PAREN);
         } else {
             after.extend(in result.as_slice());
         }
@@ -2247,15 +2493,15 @@ pub fn extract_render(
     let mut body = ChunkSeq::new[u8]();
     put_moved(inout body, in src, in plan, in this_name.as_slice(), outer +% INDENT);
     if count > 0 {
-        if byte_at(in body.as_slice(), body.len() -% 1) != 59 {
-            body.push(59);
+        if byte_at(in body.as_slice(), body.len() -% 1) != SEMICOLON {
+            body.push(SEMICOLON);
         }
         body.push(NEWLINE);
         put_indent(inout body, outer +% INDENT);
         if count > 1 {
-            body.push(40);
+            body.push(OPEN_PAREN);
             body.extend(in returned.as_slice());
-            body.push(41);
+            body.push(CLOSE_PAREN);
         } else {
             body.extend(in returned.as_slice());
         }
@@ -2334,11 +2580,69 @@ test {
         renders(in text, 59, 69, SHAPE_PROJECTED, in want)
     }
 
+    fn plans(in text: Str, first: u64, last: u64) -> bool {
+        match extract_plan(in text, first, last) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    // A temporary must not take a name the function already spells.
+    fn test_temporaries_are_fresh() -> bool {
+        let text = "fn f() -> u64 {\n    let x_value: u64 = 100;\n    let mut x: u64 = 1;\n    let y: u64 = 2;\n    x +% y +% x_value\n}\n";
+        match extract_plan(in text, 48, 87) {
+            Option::Some(plan) => {
+                let types = types_new();
+                let keep = ChunkSeq::new[bool]();
+                let shape = SHAPE_PROJECTED;
+                match extract_render(in text, in plan, in types, shape, false, in keep) {
+                    Option::Some(found) =>
+                        has_word(in found.text.as_slice(), in "x_value_2".as_bytes()),
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    // Moved code would lose the function's own `use` and attributes.
+    fn test_scoped_functions_have_no_plan() -> bool {
+        !plans(in "fn f(a: u64) -> u64 {\n    use model M;\n    a +% 1\n}\n", 43, 49)
+            && !plans(in "@fip\nfn f(a: u64) -> u64 {\n    a +% 1\n}\n", 31, 37)
+            && !plans(in "@fip\npub fn f(a: u64) -> u64 {\n    a +% 1\n}\n", 35, 41)
+            && plans(in "@allow(x)\nfn f(a: u64) -> u64 {\n    a +% 1\n}\n", 36, 42)
+    }
+
     fn test_selection_that_returns_has_no_plan() -> bool {
         let text = "fn f(a: u64) -> u64 {\n    return a;\n}\n";
         match extract_plan(in text, 26, 35) {
             Option::Some(_) => false,
             Option::None => true,
         }
+    }
+
+    // A value the new function would drop early must be known to drop nothing.
+    fn test_values_left_behind_drop_nothing() -> bool {
+        let text = "copy struct C {a: u64}\nfn f() -> u64 {\n    let t = open();\n    let n = t.a;\n    n\n}\n";
+        let src = text.as_bytes();
+        match extract_plan(in text, 43, 75) {
+            Option::Some(plan) =>
+                plan.drops.len() == 1
+                    && plain_type(in src, in plan, in "ChunkSeq[u8]".as_bytes())
+                    && plain_type(in src, in plan, in "Option[C]".as_bytes())
+                    && plain_type(in src, in plan, in "integer literal".as_bytes())
+                    && !plain_type(in src, in plan, in "Probe".as_bytes())
+                    && !plain_type(in src, in plan, in "ChunkSeq[Probe]".as_bytes())
+                    && !plain_type(in src, in plan, in "fn(u64) -> u64".as_bytes())
+                    && !plain_type(in src, in plan, in "".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_types_are_shown_without_module_paths() -> bool {
+        let mut types = types_new();
+        types_push(inout types, in "u64".as_bytes());
+        types_show(inout types, 0, in "ChunkSeq[@a/b-c::d.e::Stats]".as_bytes());
+        type_of(in types, 0).as_slice().eq(in "ChunkSeq[Stats]".as_bytes())
     }
 }
