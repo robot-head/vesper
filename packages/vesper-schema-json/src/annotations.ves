@@ -5,7 +5,44 @@ use self::{JsonBudget, decoded_string, parsed};
 const ROOT: u64 = 0;
 const SPACE: u8 = 32;
 const COMMA: u8 = 44;
+const NEWLINE: u8 = 10;
 const EXTENSION_PREFIX: Str = "x-";
+
+// The annotation keywords.
+const DESCRIPTION: Str = "description";
+const TITLE: Str = "title";
+const EXAMPLE: Str = "example";
+const EXAMPLES: Str = "examples";
+const DEPRECATED: Str = "deprecated";
+const EXTERNAL_DOCS: Str = "externalDocs";
+const COMMENT: Str = "$comment";
+
+// Keywords whose value holds schemas.
+const PROPERTIES: Str = "properties";
+const PATTERN_PROPERTIES: Str = "patternProperties";
+const DEFINITIONS: Str = "$defs";
+const ITEMS: Str = "items";
+const ADDITIONAL_PROPERTIES: Str = "additionalProperties";
+const NOT: Str = "not";
+const ALL_OF: Str = "allOf";
+const ANY_OF: Str = "anyOf";
+const ONE_OF: Str = "oneOf";
+const PREFIX_ITEMS: Str = "prefixItems";
+
+// Members of a document that hold schemas, and maps whose keys are names the
+// author chose.
+const SCHEMA_KEY: Str = "schema";
+const PAYLOAD: Str = "payload";
+const SCHEMAS: Str = "schemas";
+const COMPONENTS_KEY: Str = "components";
+const PATHS: Str = "paths";
+const CHANNELS: Str = "channels";
+const OPERATIONS: Str = "operations";
+const MESSAGES: Str = "messages";
+const RESPONSES: Str = "responses";
+const PARAMETERS: Str = "parameters";
+const HEADERS: Str = "headers";
+const CONTENT: Str = "content";
 
 // What the walk expects at a value.
 const DOCUMENT: u8 = 0;
@@ -13,33 +50,40 @@ const SCHEMA: u8 = 1;
 const SCHEMA_MAP: u8 = 2;
 const SCHEMA_LIST: u8 = 3;
 const DATA: u8 = 4;
+const NAME_MAP: u8 = 5;
+const COMPONENTS: u8 = 6;
+
+fn is(in key: Slice[u8], in word: Str) -> bool {
+    key.eq(in word.as_bytes())
+}
 
 // Keywords that describe a schema and never constrain a value.
 fn is_annotation(in key: Slice[u8]) -> bool {
-    key.eq(in "description".as_bytes())
-        || key.eq(in "title".as_bytes())
-        || key.eq(in "example".as_bytes())
-        || key.eq(in "examples".as_bytes())
-        || key.eq(in "deprecated".as_bytes())
-        || key.eq(in "externalDocs".as_bytes())
-        || key.eq(in "$comment".as_bytes())
+    is(in key, in DESCRIPTION)
+        || is(in key, in TITLE)
+        || is(in key, in EXAMPLE)
+        || is(in key, in EXAMPLES)
+        || is(in key, in DEPRECATED)
+        || is(in key, in EXTERNAL_DOCS)
+        || is(in key, in COMMENT)
 }
 
 fn schema_member(in key: Slice[u8]) -> u8 {
-    if key.eq(in "properties".as_bytes())
-        || key.eq(in "patternProperties".as_bytes())
-        || key.eq(in "$defs".as_bytes())
+    if is(in key, in PROPERTIES)
+        || is(in key, in PATTERN_PROPERTIES)
+        || is(in key, in DEFINITIONS)
     {
         SCHEMA_MAP
-    } else if key.eq(in "items".as_bytes())
-        || key.eq(in "additionalProperties".as_bytes())
-        || key.eq(in "not".as_bytes())
-    {
+    } else if is(in key, in ITEMS)
+        || is(in key, in ADDITIONAL_PROPERTIES)
+        || is(in key, in NOT)
+        // A multi-format schema object holds its schema under `schema`.
+    || is(in key, in SCHEMA_KEY) {
         SCHEMA
-    } else if key.eq(in "allOf".as_bytes())
-        || key.eq(in "anyOf".as_bytes())
-        || key.eq(in "oneOf".as_bytes())
-        || key.eq(in "prefixItems".as_bytes())
+    } else if is(in key, in ALL_OF)
+        || is(in key, in ANY_OF)
+        || is(in key, in ONE_OF)
+        || is(in key, in PREFIX_ITEMS)
     {
         SCHEMA_LIST
     } else {
@@ -49,17 +93,52 @@ fn schema_member(in key: Slice[u8]) -> u8 {
 
 // Outside a schema: where the schemas of an OpenAPI or AsyncAPI document are.
 fn document_member(in key: Slice[u8]) -> u8 {
-    if key.eq(in "schema".as_bytes()) || key.eq(in "payload".as_bytes()) {
+    if is(in key, in SCHEMA_KEY) || is(in key, in PAYLOAD) {
         SCHEMA
-    } else if key.eq(in "schemas".as_bytes()) {
+    } else if is(in key, in SCHEMAS) {
         SCHEMA_MAP
-    } else if key.eq(in "example".as_bytes())
-        || key.eq(in "examples".as_bytes())
-        || begins_extension(in key)
+    } else if is(in key, in COMPONENTS_KEY) {
+        COMPONENTS
+    } else if is(in key, in PATHS)
+        || is(in key, in CHANNELS)
+        || is(in key, in OPERATIONS)
+        || is(in key, in MESSAGES)
+        || is(in key, in RESPONSES)
+        || is(in key, in PARAMETERS)
+        || is(in key, in HEADERS)
+        || is(in key, in CONTENT)
     {
+        NAME_MAP
+    } else if is(in key, in EXAMPLE) || is(in key, in EXAMPLES) || begins_extension(in key) {
         DATA
     } else {
         DOCUMENT
+    }
+}
+
+// The maps of `components`: each is keyed by the author's names.
+fn component_map(in key: Slice[u8]) -> u8 {
+    if is(in key, in SCHEMAS) {
+        SCHEMA_MAP
+    } else if is(in key, in EXAMPLES) || begins_extension(in key) {
+        DATA
+    } else {
+        NAME_MAP
+    }
+}
+
+// What a member named `key` holds, in a value the walk expects to be `role`.
+fn member_role(role: u8, in key: Slice[u8]) -> u8 {
+    if role == SCHEMA_MAP {
+        SCHEMA
+    } else if role == SCHEMA {
+        schema_member(in key)
+    } else if role == COMPONENTS {
+        component_map(in key)
+    } else if role == NAME_MAP {
+        DOCUMENT
+    } else {
+        document_member(in key)
     }
 }
 
@@ -68,9 +147,13 @@ fn begins_extension(in key: Slice[u8]) -> bool {
     key.len() >= prefix.len() && key[0..prefix.len()].eq(in prefix)
 }
 
+// Write spaces over a member, keeping its line breaks so that source maps
+// still count the same lines.
 fn blank(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
     for at in start..end {
-        let _ = bytes.try_set(at, SPACE);
+        if bytes.try_get(at) != Option::Some(NEWLINE) {
+            let _ = bytes.try_set(at, SPACE);
+        }
     }
 }
 
@@ -119,7 +202,7 @@ pub fn blank_annotations(in input: Slice[u8], budget: JsonBudget) -> Option[Chun
         let value = tok(in doc.tokens, index);
         match value.kind {
             Kind::Array => {
-                if role == SCHEMA_LIST || role == DOCUMENT {
+                if role == SCHEMA_LIST || role == DOCUMENT || role == NAME_MAP {
                     let item_role = if role == SCHEMA_LIST {
                         SCHEMA
                     } else {
@@ -137,7 +220,7 @@ pub fn blank_annotations(in input: Slice[u8], budget: JsonBudget) -> Option[Chun
                 }
             },
             Kind::Object => {
-                if role == SCHEMA || role == SCHEMA_MAP || role == DOCUMENT {
+                if role != DATA && role != SCHEMA_LIST {
                     let mut kept = false;
                     let mut previous_end: u64 = 0;
                     let mut key = index +% 1;
@@ -157,15 +240,8 @@ pub fn blank_annotations(in input: Slice[u8], budget: JsonBudget) -> Option[Chun
                             blank(inout output, key_start, child_end);
                         } else {
                             kept = true;
-                            let child_role = if role == SCHEMA_MAP {
-                                SCHEMA
-                            } else if role == SCHEMA {
-                                schema_member(in name.as_slice())
-                            } else {
-                                document_member(in name.as_slice())
-                            };
                             pending.push(child);
-                            expected.push(child_role);
+                            expected.push(member_role(role, in name.as_slice()));
                         }
                         previous_end = child_end;
                         key = tok(in doc.tokens, child).next;
@@ -222,6 +298,19 @@ test {
 
     fn test_a_schema_of_annotations_becomes_empty() -> bool {
         blanks_to(in "{\"schema\":{\"title\":\"a\",\"description\":\"b\"}}", in "{\"schema\":{}}")
+    }
+
+    fn test_line_breaks_stay_where_they_are() -> bool {
+        let output = blanked(in "{\"schema\":{\"examples\":[1,\n2],\n\"type\":\"b\"}}");
+        let expected = "{\"schema\":{              \n   \n\"type\":\"b\"}}";
+        output.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_component_names_do_not_hide_their_schemas() -> bool {
+        blanks_to(
+            in "{\"components\":{\"messages\":{\"example\":{\"payload\":{\"title\":\"a\"}},\"x-event\":{\"payload\":{\"schemaFormat\":\"f\",\"schema\":{\"title\":\"b\"}}}}}}",
+            in "{\"components\":{\"messages\":{\"example\":{\"payload\":{}},\"x-event\":{\"payload\":{\"schemaFormat\":\"f\",\"schema\":{}}}}}}",
+        )
     }
 
     fn test_property_names_and_data_values_are_kept() -> bool {
