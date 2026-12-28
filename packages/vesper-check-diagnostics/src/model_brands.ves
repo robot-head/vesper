@@ -146,10 +146,10 @@ struct Flow {
     // The methods left in their inherent impls, and the type of each.
     methods: ChunkSeq[u32],
     heads: ChunkSeq[u32],
-    // By a closure's value, where the count of its parameters and then their
-    // values start in `closure_values`, plus one.
+    // By a closure's value: where its parameters' values and then its result's
+    // start in `signature_values`, plus one, and the count of its parameters.
     closures: ChunkSeq[u32],
-    closure_values: ChunkSeq[u32],
+    arities: ChunkSeq[u32],
     // By function node: where its parameters' values and then its result's
     // start in `signature_values`, plus one.
     signatures: ChunkSeq[u32],
@@ -182,7 +182,7 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         methods: ChunkSeq::new[u32](),
         heads: ChunkSeq::new[u32](),
         closures: ChunkSeq::new[u32](),
-        closure_values: ChunkSeq::new[u32](),
+        arities: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
         signature_values: ChunkSeq::new[u32](),
         states: ChunkSeq::new[u32](),
@@ -871,8 +871,8 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     NO_SLOT
 }
 
-// A closure's value is the value it returns; its parameters' values are kept
-// for the calls to it.
+// A closure's value is the value it returns. Its parameters' values and its
+// result's are its signature, kept for the calls to it.
 fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     let n = expr_at(in a, e);
     let outer = flow.result;
@@ -882,8 +882,9 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     flow.result = result;
     flow.broken = NO_SLOT;
     let count = list_len(in a, n.a);
-    record(inout flow.closures, result, wrapping_u32(flow.closure_values.len()) +% 1);
-    flow.closure_values.push(wrapping_u32(count));
+    let first = wrapping_u32(flow.signature_values.len());
+    record(inout flow.closures, result, first +% 1);
+    record(inout flow.arities, result, wrapping_u32(count));
     for i in 0..count {
         let p = param_at(in a, list_at(in a, n.a, i));
         let brands = if collection_kind_of_type(in a, p.ty) != 0 {
@@ -894,8 +895,9 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         let value = new_slot(inout flow, brands);
         flow.names.push(p.name);
         flow.values.push(value);
-        flow.closure_values.push(value);
+        flow.signature_values.push(value);
     }
+    flow.signature_values.push(result);
     let value = walk(inout flow, in a, n.e);
     let _ = join(inout flow, result, value, n.start, n.end);
     flow.names.truncate(mark);
@@ -905,16 +907,18 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     result
 }
 
-// A call of a local value: a closure relates its arguments and result.
+// A call of a local value: a closure relates the values of each call apart
+// from every other, as its body relates its own.
 fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
     let n = expr_at(in a, e);
     let known = recorded(in flow.closures.as_slice(), value);
-    let start = widen_u64(known) -% 1;
-    let count = if known == 0 {
-        0
-    } else {
-        widen_u64(flow.closure_values.try_get(start).unwrap_or(0))
-    };
+    let count = widen_u64(recorded(in flow.arities.as_slice(), value));
+    let mut values = ChunkSeq::new[u32]();
+    values.resize(count, NO_SLOT);
+    let mut starts = ChunkSeq::new[u32]();
+    starts.resize(count, n.start);
+    let mut ends = ChunkSeq::new[u32]();
+    ends.resize(count, n.end);
     for i in 0..list_len(in a, n.c) {
         let argument = arg_at(in a, list_at(in a, n.c, i));
         let found = walk(inout flow, in a, argument.expr);
@@ -922,10 +926,42 @@ fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
             continue;
         }
         let at = expr_at(in a, argument.expr);
-        let parameter = flow.closure_values.try_get(start +% 1 +% i).unwrap_or(NO_SLOT);
-        let _ = join(inout flow, parameter, found, at.start, at.end);
+        let _ = values.try_set(i, found);
+        let _ = starts.try_set(i, at.start);
+        let _ = ends.try_set(i, at.end);
     }
-    if known == 0 { NO_SLOT } else { value }
+    if known == 0 {
+        return NO_SLOT;
+    }
+    let first = widen_u64(known -% 1);
+    let result = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+    values.push(result);
+    starts.push(n.start);
+    ends.push(n.end);
+    relate(inout flow, first, values.as_slice(), starts.as_slice(), ends.as_slice());
+    // What the closure captures stays one value across its calls.
+    for i in 0..values.len() {
+        let slot = signature_value(in flow, first +% i);
+        if captures(inout flow, slot, value) {
+            let start = starts.try_get(i).unwrap_or(n.start);
+            let end = ends.try_get(i).unwrap_or(n.end);
+            let found = values.try_get(i).unwrap_or(NO_SLOT);
+            let _ = join(inout flow, slot, found, start, end);
+        }
+    }
+    result
+}
+
+// Whether the value `slot` of the closure `closure` is one with a value older
+// than the closure.
+fn captures(inout flow.{parent}: Flow, slot: u32, closure: u32) -> bool {
+    let class = root(inout flow, slot);
+    for older in 0..closure {
+        if root(inout flow, older) == class {
+            return true;
+        }
+    }
+    false
 }
 
 // `swap(a, b)` and `replace(place, value)` exchange their operands' values;
@@ -1116,7 +1152,7 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     values.push(result);
     starts.push(n.start);
     ends.push(n.end);
-    relate(inout flow, first, in values, in starts, in ends);
+    relate(inout flow, first, values.as_slice(), starts.as_slice(), ends.as_slice());
     result
 }
 
@@ -1205,13 +1241,7 @@ fn method_target(in flow: Flow, in a: Ast, name: u32, arguments: u64) -> u32 {
 // Relates the values of one call, each with its span, as the body whose
 // signature values start at `first` relates its own: a branded position brands
 // its value, and positions of one class take values of one class.
-fn relate(
-    inout flow: Flow,
-    first: u64,
-    in values: ChunkSeq[u32],
-    in starts: ChunkSeq[u32],
-    in ends: ChunkSeq[u32],
-) {
+fn relate(inout flow: Flow, first: u64, values: Slice[u32], starts: Slice[u32], ends: Slice[u32]) {
     for i in 0..values.len() {
         let slot = signature_value(in flow, first +% i);
         if slot == NO_SLOT {
