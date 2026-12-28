@@ -52,14 +52,17 @@ use self::{
     TypeNode,
     VariantNode,
     WhereNode,
+    arg_at,
     ast_new,
     expr_at,
     list_at,
     list_len,
     lit_at,
     none,
+    param_at,
     pat_at,
     type_at,
+    type_name,
 };
 use self::generator_graph::{
     BranchContext,
@@ -145,6 +148,9 @@ use self::lower::{
     w,
 };
 use self::merge::copy_function_into;
+use self::resource_grades::{ends, starts};
+use self::simd::register_type;
+use self::simd_stack::scalar_result;
 
 pub const GENERATOR_KEYWORD_NODE: u32 = 229;
 pub const GENERATOR_BODY: Str = "$generator_body_result";
@@ -177,6 +183,7 @@ const GENERATOR_FAIL_EFFECT: Str = "Fail";
 const GENERATOR_RAISE_OPERATION: Str = "raise";
 const GENERATOR_RAISE_PATH: Str = "Fail::raise";
 const GENERATOR_LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
+const REGISTER_ACROSS_YIELD: Str = "a generator frame cannot retain a VVec or VMask register value across a yield";
 const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
 const GENERATOR_METHOD_FRAME_PREFIX: Str = "_generator_frame_method_";
 // What every lowered frame's name starts with.
@@ -585,6 +592,7 @@ pub fn inline_generator(inout l: L) -> u32 {
             // A shared borrow can only supply a snapshot.
             if capture.ty == none()
                 || generator_view_type(in l.ast, capture.ty)
+                || register_type(in l.ast, capture.ty)
                 || (capture.borrowed && !generator_copy_capture(in l.ast, generics, capture.ty))
                 || generator_local_mode(in l.ast, generics, capture.ty) == NO_AST_MODE
             {
@@ -759,6 +767,17 @@ fn lower_generator(
         for i in 0..list_len(in l.ast, constructor.params) {
             let id_param = list_at(in l.ast, constructor.params, i);
             if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id_param)) {
+                if register_type(in l.ast, param.ty) {
+                    reject_generator_borrow(
+                        inout l,
+                        id,
+                        constructor,
+                        w(param.start),
+                        w(param.end),
+                        in "a generator frame cannot capture VVec or VMask register values",
+                    );
+                    return false;
+                }
                 if param.pass == TyPass::Inout
                     || param.projections != 0
                     || generator_view_type(in l.ast, param.ty)
@@ -997,8 +1016,20 @@ fn lower_generator(
     );
     let mut structured = supported
         && (steps.len() != inc(expected) || (!scalar_dispatch && flat_returns != returns));
+    if let Option::Some(register) = suspended_binding(in l, in steps, true) {
+        let pattern = pat_at(in l.ast, register);
+        reject_generator_borrow(
+            inout l,
+            id,
+            constructor,
+            w(pattern.start),
+            w(pattern.end),
+            in REGISTER_ACROSS_YIELD,
+        );
+        return false;
+    }
     if !structured && !flat && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE {
-        if let Option::Some(view) = suspended_view_binding(in l, in steps) {
+        if let Option::Some(view) = suspended_binding(in l, in steps, false) {
             let pattern = pat_at(in l.ast, view);
             reject_generator_borrow(
                 inout l,
@@ -1214,6 +1245,33 @@ fn lower_generator(
         );
         return false;
     }
+    // Structured control flow can create additional slots when a branch
+    // or loop suspends. Check the actual frame layout after planning too.
+    for local in locals.as_slice() {
+        if register_type(in l.ast, local.slot) {
+            // The planner gives each live slot a fresh symbol. Point to
+            // the read of that slot, since its pattern is synthetic.
+            let mut from = start;
+            let mut until = w(constructor.end);
+            for i in body_range.first..body_range.end {
+                let read = ex(in l, n32(i));
+                if read.kind == EX_NAME && read.a == local.name && read.end <= constructor.end {
+                    from = w(read.start);
+                    until = w(read.end);
+                    break;
+                }
+            }
+            reject_generator_borrow(
+                inout l,
+                id,
+                constructor,
+                from,
+                until,
+                in REGISTER_ACROSS_YIELD,
+            );
+            return false;
+        }
+    }
     if !ordinary_controls.is_empty() {
         lower_generator_returns(inout l, in ordinary_controls);
     }
@@ -1399,16 +1457,204 @@ fn generator_view_type(in ast: Ast, id: u32) -> bool {
     false
 }
 
-fn suspended_view_binding(in l: L, in steps: ChunkSeq[GeneratorStep]) -> Option[u32] {
+copy struct RegisterLocal {
+    pattern: u32,
+    register: bool,
+}
+
+// A copy-polymorphic function can forward a register by value. Before
+// type inference, follow a bare result parameter to the type supplied at
+// this call or to the caller's matching operand.
+fn register_result(
+    in l: L,
+    f: FnNode,
+    call: ExprNode,
+    inout locals: ChunkSeq[RegisterLocal],
+) -> bool {
+    if register_type(in l.ast, f.result) {
+        return true;
+    }
+    let result = type_name(in l.ast, f.result);
+    if result == none() {
+        return false;
+    }
+    for i in 0..list_len(in l.ast, f.generics) {
+        let gi = list_at(in l.ast, f.generics, i);
+        let Option::Some(g) = l.ast.generics.get(idx_from_raw[GenericNode](gi)) else {
+            continue;
+        };
+        if g.row || g.name != result {
+            continue;
+        }
+        if i < list_len(in l.ast, call.b) {
+            return register_type(in l.ast, list_at(in l.ast, call.b, i));
+        }
+        for j in 0..list_len(in l.ast, f.params) {
+            let formal = param_at(in l.ast, list_at(in l.ast, f.params, j));
+            if j < list_len(in l.ast, call.c) && type_name(in l.ast, formal.ty) == result {
+                let actual = arg_at(in l.ast, list_at(in l.ast, call.c, j));
+                if register_expression(in l, actual.expr, inout locals) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Before coroutine conversion there is no inferred type for a register
+// temporary. Follow copies, qualified constructors and method chains up to
+// a scalar result, respecting a later shadowing let.
+fn register_expression(in l: L, id: u32, inout locals: ChunkSeq[RegisterLocal]) -> bool {
+    if id == none() {
+        return false;
+    }
+    if register_type(in l.ast, generator_expr_type(in l, id)) {
+        return true;
+    }
+    let init = ex(in l, id);
+    if init.kind == EX_NAME {
+        let mut i = locals.len();
+        while i != 0 {
+            i = i -% 1;
+            if let Option::Some(local) = locals.try_get(i) {
+                if pat_at(in l.ast, local.pattern).a == init.a {
+                    return local.register;
+                }
+            }
+        }
+        return false;
+    }
+    if init.kind == EX_IF {
+        return register_expression(in l, init.b, inout locals)
+            || register_expression(in l, init.c, inout locals);
+    }
+    if init.kind == EX_BLOCK {
+        let scope = locals.len();
+        for i in 0..list_len(in l.ast, init.a) {
+            let s = generator_statement(in l, list_at(in l.ast, init.a, i));
+            if s.kind == STMT_LET {
+                register_bindings(in l, s.pat, s.ty, s.value, inout locals);
+            }
+        }
+        let result = register_expression(in l, init.b, inout locals);
+        locals.truncate(scope);
+        return result;
+    }
+    if init.kind == EX_MATCH {
+        for i in 0..(list_len(in l.ast, init.b) >> 1) {
+            let arm = list_at(in l.ast, init.b, inc(i << 1));
+            if register_expression(in l, arm, inout locals) {
+                return true;
+            }
+        }
+    }
+    if init.kind == EX_TUPLE {
+        for i in 0..list_len(in l.ast, init.a) {
+            if register_expression(in l, list_at(in l.ast, init.a, i), inout locals) {
+                return true;
+            }
+        }
+    }
+    if init.kind != EX_CALL {
+        return false;
+    }
+    let callee = ex(in l, init.a);
+    if callee.kind != EX_NAME && callee.kind != EX_FIELD {
+        return false;
+    }
+    let name = if callee.kind == EX_NAME {
+        callee.a
+    } else {
+        callee.b
+    };
+    let mut text = String::new();
+    let _ = l.ast.names.resolve_into(symbol_from_id(name), inout text);
+    if callee.kind == EX_FIELD {
+        return !scalar_result(in text.as_str())
+            && register_expression(in l, callee.a, inout locals);
+    }
+    if starts(in text.as_str(), in "VVec::")
+        || starts(in text.as_str(), in "VMask::")
+        || ends(in text.as_str(), in "::active_mask")
+    {
+        return !scalar_result(in text.as_str()) && !ends(in text.as_str(), in "::store_masked");
+    }
+    for i in 0..l.ast.fns.len() {
+        if let Option::Some(f) = l.ast.fns.at(i) {
+            if f.name == name {
+                return register_result(in l, f, init, inout locals);
+            }
+        }
+    }
+    false
+}
+
+// Pair destructured bindings with the matching tuple elements. A
+// neighbouring scalar may cross a yield even if the vector cannot.
+fn register_bindings(
+    in l: L,
+    pat: u32,
+    ty: u32,
+    value: u32,
+    inout locals: ChunkSeq[RegisterLocal],
+) {
+    let pattern = pat_at(in l.ast, pat);
+    if pattern.kind == PAT_BIND {
+        let register = register_type(in l.ast, ty)
+            || register_type(in l.ast, generator_binding_type(in l, pat))
+            || register_expression(in l, value, inout locals);
+        locals.push(RegisterLocal { pattern: pat, register });
+    } else if pattern.kind == PAT_TUPLE {
+        let t = type_at(in l.ast, ty);
+        let init = ex(in l, value);
+        for i in 0..pattern_child_count(in l.ast, pat) {
+            let child_ty = if t.kind == TYPE_TUPLE && i < list_len(in l.ast, t.a) {
+                list_at(in l.ast, t.a, i)
+            } else {
+                none()
+            };
+            let child_value = if init.kind == EX_TUPLE && i < list_len(in l.ast, init.a) {
+                list_at(in l.ast, init.a, i)
+            } else {
+                none()
+            };
+            register_bindings(
+                in l,
+                pattern_child(in l.ast, pat, i),
+                child_ty,
+                child_value,
+                inout locals,
+            );
+        }
+    }
+}
+
+fn suspended_binding(in l: L, in steps: ChunkSeq[GeneratorStep], register: bool) -> Option[u32] {
+    let mut locals = ChunkSeq::new[RegisterLocal]();
     for i in 0..steps.len() {
         if let Option::Some(step) = steps.try_get(i) {
             for j in 0..step.statements.len() {
                 let stmt = generator_statement(in l, u32_at(in step.statements, j));
-                if stmt.kind == STMT_LET && generator_view_type(in l.ast, stmt.ty) {
-                    let pattern = pat_at(in l.ast, stmt.pat);
-                    if pattern.kind != PAT_BIND {
+                if stmt.kind != STMT_LET {
+                    continue;
+                }
+                let first = locals.len();
+                if register {
+                    register_bindings(in l, stmt.pat, stmt.ty, stmt.value, inout locals);
+                } else if generator_view_type(in l.ast, stmt.ty)
+                    && pat_at(in l.ast, stmt.pat).kind == PAT_BIND
+                {
+                    locals.push(RegisterLocal { pattern: stmt.pat, register: true });
+                }
+                for index in first..locals.len() {
+                    let Option::Some(local) = locals.try_get(index) else {
+                        continue;
+                    };
+                    if !local.register {
                         continue;
                     }
+                    let pattern = pat_at(in l.ast, local.pattern);
                     let mut shadowed = false;
                     for k in inc(j)..step.statements.len() {
                         let later = generator_statement(in l, u32_at(in step.statements, k));
@@ -1420,7 +1666,7 @@ fn suspended_view_binding(in l: L, in steps: ChunkSeq[GeneratorStep]) -> Option[
                     if !shadowed
                         && generator_steps_use(in l, in steps.as_slice(), inc(i), pattern.a)
                     {
-                        return Option::Some(stmt.pat);
+                        return Option::Some(local.pattern);
                     }
                 }
             }
@@ -1450,7 +1696,7 @@ fn generator_steps_use(in l: L, in steps: Slice[GeneratorStep], begin: u64, name
 }
 
 fn generator_binds_name(in l: L, stmt: StmtNode, name: u32) -> bool {
-    stmt.kind == STMT_LET && binding_matches(in l.ast, stmt.pat, name, false)
+    stmt.kind == STMT_LET && binding_matches(in l.ast, stmt.pat, name, true)
 }
 
 // Follow use sites that do not introduce another lexical scope. Calls and
@@ -1467,6 +1713,30 @@ fn direct_generator_use(in l: L, id: u32, name: u32) -> bool {
         return direct_generator_use(in l, node.a, name);
     }
     if node.kind == EX_UNARY {
+        return direct_generator_use(in l, node.b, name);
+    }
+    if node.kind == EX_BINARY || node.kind == EX_IF {
+        return (node.kind == EX_IF && direct_generator_use(in l, node.a, name))
+            || direct_generator_use(in l, node.b, name)
+            || direct_generator_use(in l, node.c, name);
+    }
+    if node.kind == EX_TUPLE {
+        for i in 0..list_len(in l.ast, node.a) {
+            if direct_generator_use(in l, list_at(in l.ast, node.a, i), name) {
+                return true;
+            }
+        }
+    }
+    if node.kind == EX_BLOCK {
+        for i in 0..list_len(in l.ast, node.a) {
+            let stmt = generator_statement(in l, list_at(in l.ast, node.a, i));
+            if direct_generator_use(in l, stmt.value, name) {
+                return true;
+            }
+            if generator_binds_name(in l, stmt, name) {
+                return false;
+            }
+        }
         return direct_generator_use(in l, node.b, name);
     }
     if node.kind == EX_CALL {
@@ -7574,6 +7844,7 @@ fn generator_number_spans(inout l: L, id: u32, origin: FnNode, inout next: u64) 
 // ---------------------------------------------------------------- deferred shells
 
 const GENERATOR_UNSUPPORTED_MESSAGE: Str = "E0002 this standalone generator requires supported affine suspension points";
+pub const GENERATOR_BORROW_CODE: Str = "E0320";
 const GENERATOR_INFER_MESSAGE: Str = "E0200 cannot infer a common generator item type; add a result type to the generator";
 pub const SHELL_MODE_FIELD: u64 = 0;
 const SHELL_FIRST_FIELD: u64 = 1;
@@ -7749,13 +8020,26 @@ fn load_oracle(inout l: L, in oracle: GeneratorOracle) {
 // Lower every deferred shell of `ast` with the types the probe pass found.
 // The failure text is empty when every shell lowered.
 pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
-    lower_shell_set(sink ast, in oracle, false)
+    let (lowered, failure, borrow) = lower_shell_set(sink ast, in oracle, false);
+    if borrow.is_none() {
+        return (lowered, failure);
+    }
+    let mut detail = ChunkSeq::new[u8]();
+    detail.extend(in GENERATOR_BORROW_CODE.as_bytes());
+    detail.extend(in " ".as_bytes());
+    detail.extend(in failure.as_slice());
+    (lowered, detail)
 }
 
 // `lower_deferred_generators` of only the shells that call no other waiting
 // one. The probe pass types a call of a shell as the item it yields, so a
 // shell calling one is left for a later pass over the lowered module.
-pub fn lower_ready_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
+// A borrow violation also carries its source span. This is the first
+// point at which the types of inferred register slots can be known.
+pub fn lower_ready_generators(
+    sink ast: Ast,
+    in oracle: GeneratorOracle,
+) -> (Ast, ChunkSeq[u8], Option[(u32, u32)]) {
     lower_shell_set(sink ast, in oracle, true)
 }
 
@@ -7819,7 +8103,7 @@ fn lower_shell_set(
     sink ast: Ast,
     in oracle: GeneratorOracle,
     only_ready: bool,
-) -> (Ast, ChunkSeq[u8]) {
+) -> (Ast, ChunkSeq[u8], Option[(u32, u32)]) {
     let shells = generator_shells(in ast);
     let ready = if only_ready {
         ready_shells(in ast, in shells)
@@ -7834,7 +8118,7 @@ fn lower_shell_set(
     if !inline_push_shells(inout l, in shells) {
         failure.extend(in GENERATOR_PUSH_MESSAGE.as_bytes());
         let lowered = replace(inout l.ast, sink ast_new());
-        return (lowered, failure);
+        return (lowered, failure, Option::None);
     }
     for i in 0..shells.len() {
         let shell = match shells.try_get(i) {
@@ -7872,21 +8156,26 @@ fn lower_shell_set(
             method,
             false,
         ) {
-            let infer = l.p.d.code.len() > diagnostics
-                && match l.p.d.code.try_get(l.p.d.code.len() -% 1)
-            {
-                Option::Some(code) => code == GENERATOR_INFER_CODE,
-                Option::None => false,
+            let code = if l.p.d.code.len() > diagnostics {
+                l.p.d.code.try_get(l.p.d.code.len() -% 1).unwrap_or(0)
+            } else {
+                0
             };
-            failure.extend(
-                in (
-                    if infer {
-                        GENERATOR_INFER_MESSAGE
-                    } else {
-                        GENERATOR_UNSUPPORTED_MESSAGE
-                    }
-                ).as_bytes()
-            );
+            if code == GENERATOR_BORROW_DIAG {
+                let last = l.p.d.code.len() -% 1;
+                let start = u32_at(in l.p.d.start, last);
+                let end = u32_at(in l.p.d.end, last);
+                let at = w(u32_at(in l.p.d.at, last));
+                failure.extend(in l.p.d.text.as_slice()[at..l.p.d.text.len()]);
+                let lowered = replace(inout l.ast, sink ast_new());
+                return (lowered, failure, Option::Some((start, end)));
+            }
+            let message = if code == GENERATOR_INFER_CODE {
+                GENERATOR_INFER_MESSAGE
+            } else {
+                GENERATOR_UNSUPPORTED_MESSAGE
+            };
+            failure.extend(in message.as_bytes());
             break;
         }
         // The state type, `next` and the conformances join the module's items.
@@ -7896,7 +8185,7 @@ fn lower_shell_set(
         l.extra.truncate(0);
     }
     let lowered = replace(inout l.ast, sink ast_new());
-    (lowered, failure)
+    (lowered, failure, Option::None)
 }
 
 // Whether function `id` is a method of an impl.

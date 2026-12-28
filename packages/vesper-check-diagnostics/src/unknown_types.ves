@@ -17,6 +17,7 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     AdtNode,
     Ast,
+    EX_CALL,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
@@ -41,6 +42,7 @@ use @vesper/ast::{
     list_len,
     none,
 };
+use @vesper/ast::simd::vector_lane_bits;
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-collect::codes::I_FN;
 use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_effect};
@@ -103,7 +105,7 @@ pub const FINDING_VECTOR: u8 = 5;
 pub const FINDING_ISA_ENTRY: u8 = 6;
 
 // `vector::is_vector_spelling` and `vector::type_error` of a type: no
-// vector spelling, a valid shape, a lane type that is none of the six
+// vector spelling, a valid shape, an unsupported lane type
 // (`{n} lanes must be ...`) or a shape that is not 128, 256 or 512 bits.
 pub const VECTOR_NONE: u8 = 0;
 pub const VECTOR_VALID: u8 = 1;
@@ -120,15 +122,6 @@ pub const VECTOR_BITS_256: u64 = 256;
 pub const VECTOR_BITS_512: u64 = 512;
 pub const MAX_LANE_COUNT: u64 = 65535;
 const LANE_DECIMAL: u64 = 10;
-const LANE_U8: Str = "u8";
-const LANE_U32: Str = "u32";
-const LANE_F32: Str = "f32";
-const LANE_U64: Str = "u64";
-const LANE_I64: Str = "i64";
-const LANE_F64: Str = "f64";
-const BITS_8: u64 = 8;
-const BITS_32: u64 = 32;
-const BITS_64: u64 = 64;
 
 pub copy struct TypeFinding {
     kind: u8,
@@ -318,23 +311,6 @@ pub fn invalid_isa_entries(in a: Ast) -> u64 {
     invalid
 }
 
-// The bits of a lane type (`Elem::bits`), or 0 for a name that is none of the
-// six.
-fn lane_bits(in a: Ast, sym: u32) -> u64 {
-    if name_is(in a, sym, LANE_U8) {
-        BITS_8
-    } else if name_is(in a, sym, LANE_U32) || name_is(in a, sym, LANE_F32) {
-        BITS_32
-    } else if name_is(in a, sym, LANE_U64)
-        || name_is(in a, sym, LANE_I64)
-        || name_is(in a, sym, LANE_F64)
-    {
-        BITS_64
-    } else {
-        0
-    }
-}
-
 pub fn profile_spelling(in a: Ast, name: u32) -> bool {
     name_is(in a, name, PROFILE_VECTOR_TYPE) || name_is(in a, name, PROFILE_MASK_TYPE)
 }
@@ -357,13 +333,12 @@ pub fn vector_status(in a: Ast, t: u32) -> u8 {
             && (name_is(in a, p.a, PROFILE_BASELINE128)
                 || name_is(in a, p.a, PROFILE_AVX2)
                 || name_is(in a, p.a, PROFILE_AVX512)
-                || ((name_is(in a, p.a, PROFILE_SVE2) || name_is(in a, p.a, PROFILE_RVV1))
-                    && lane.a != none()
-                    && name_is(in a, lane.a, LANE_U8)))
+                || name_is(in a, p.a, PROFILE_SVE2)
+                || name_is(in a, p.a, PROFILE_RVV1))
             && lane.kind == TYPE_NAMED
             && lane.a != none()
             && list_len(in a, lane.b) == 0
-            && lane_bits(in a, lane.a) != 0
+            && vector_lane_bits(in a, lane.a) != 0
         {
             return VECTOR_VALID;
         }
@@ -401,7 +376,7 @@ pub fn vector_status(in a: Ast, t: u32) -> u8 {
     if lane.kind != TYPE_NAMED || lane.a == none() || list_len(in a, lane.b) != 0 {
         return VECTOR_BAD_LANE;
     }
-    let bits = lane_bits(in a, lane.a);
+    let bits = vector_lane_bits(in a, lane.a);
     if bits == 0 {
         return VECTOR_BAD_LANE;
     }
@@ -1604,4 +1579,186 @@ pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
         }
     }
     Option::None
+}
+
+// Effects that need no declaration in scope. The process heap provides
+// `Alloc`. The preludes declare `Region` and `Trace`, each only in a module
+// whose code asks for it.
+const ALLOC_EFFECT: Str = "Alloc";
+const REGION_PRELUDE_EFFECT: Str = "Region";
+const TRACE_PRELUDE_EFFECT: Str = "Trace";
+// The built-in capability effects.
+const CONST_TIME_CAPABILITY: Str = "ConstTime";
+const REALTIME_CAPABILITY: Str = "Realtime";
+const DET_FLOAT_CAPABILITY: Str = "DetFloat";
+const CONST_DENORM_CAPABILITY: Str = "ConstDenorm";
+const ISA_CAPABILITY: Str = "Isa";
+// The capability heads of foreign libraries. A library whose `.vsys` is not
+// loaded declares no effect for them.
+const FOREIGN_HEAD: Str = "Ffi";
+const UNSAFE_FOREIGN_HEAD: Str = "UnsafeFfi";
+
+fn undeclared_effect(in a: Ast, name: u32) -> bool {
+    name_is(in a, name, ALLOC_EFFECT)
+        || name_is(in a, name, REGION_PRELUDE_EFFECT)
+        || name_is(in a, name, TRACE_PRELUDE_EFFECT)
+        || name_is(in a, name, CONST_TIME_CAPABILITY)
+        || name_is(in a, name, REALTIME_CAPABILITY)
+        || name_is(in a, name, DET_FLOAT_CAPABILITY)
+        || name_is(in a, name, CONST_DENORM_CAPABILITY)
+        || name_is(in a, name, ISA_CAPABILITY)
+        || name_is(in a, name, FOREIGN_HEAD)
+        || name_is(in a, name, UNSAFE_FOREIGN_HEAD)
+}
+
+// An effect name (an AST symbol) that no declaration in scope holds, and the
+// range of the item that writes it.
+pub copy struct UnknownEffect {
+    name: u32,
+    start: u64,
+    end: u64,
+}
+
+fn known_effect(in a: Ast, in ck: Ck, name: u32) -> bool {
+    if name == none() || name_is(in a, name, ROW_VAR_EFFECT_NAME) || undeclared_effect(in a, name) {
+        return true;
+    }
+    let known = ck_name(in a, in ck, name);
+    known != NONE32 && effect_decl(in ck, known).name != NONE32
+}
+
+// The unknown effects of the rows written in the type `t`, at `start..end`.
+fn unknown_in_type(
+    in a: Ast,
+    in ck: Ck,
+    t: u32,
+    start: u32,
+    end: u32,
+    inout found: ChunkSeq[UnknownEffect],
+) {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_NAMED {
+        unknown_in_types(in a, in ck, n.b, start, end, inout found);
+    } else if n.kind == TYPE_TUPLE {
+        unknown_in_types(in a, in ck, n.a, start, end, inout found);
+    } else if n.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, n.a) / FUNCTION_PARAM_WORDS) {
+            let at = (i *% FUNCTION_PARAM_WORDS) +% FUNCTION_PARAM_TYPE;
+            unknown_in_type(in a, in ck, list_at(in a, n.a, at), start, end, inout found);
+        }
+        unknown_in_type(in a, in ck, n.b, start, end, inout found);
+        unknown_in_row(in a, in ck, n.c, start, end, inout found);
+    } else if n.kind == TYPE_ROW {
+        unknown_in_row(in a, in ck, n.a, start, end, inout found);
+    }
+}
+
+fn unknown_in_types(
+    in a: Ast,
+    in ck: Ck,
+    list: u32,
+    start: u32,
+    end: u32,
+    inout found: ChunkSeq[UnknownEffect],
+) {
+    for i in 0..list_len(in a, list) {
+        unknown_in_type(in a, in ck, list_at(in a, list, i), start, end, inout found);
+    }
+}
+
+// The unknown effects of the row `e`. An unknown effect's arguments are never
+// read, and neither are those of an `Isa` entry.
+fn unknown_in_row(
+    in a: Ast,
+    in ck: Ck,
+    e: u32,
+    start: u32,
+    end: u32,
+    inout found: ChunkSeq[UnknownEffect],
+) {
+    let row = effects_at(in a, e);
+    for i in 0..list_len(in a, row.instances) {
+        let inst = effect_at(in a, list_at(in a, row.instances, i));
+        if is_isa_entry(in a, inst) {
+            continue;
+        }
+        if known_effect(in a, in ck, inst.name) {
+            unknown_in_types(in a, in ck, inst.args, start, end, inout found);
+        } else {
+            found.push(UnknownEffect {
+                name: inst.name,
+                start: widen_u64(start),
+                end: widen_u64(end),
+            });
+        }
+    }
+}
+
+// Every unknown effect the rows of `a` write: those of functions, operations
+// and closures, and those of the function types inside any written type.
+pub fn unknown_effects_written(in a: Ast, in ck: Ck) -> ChunkSeq[UnknownEffect] {
+    let mut found = ChunkSeq::new[UnknownEffect]();
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, wrapping_u32(i));
+        unknown_in_row(in a, in ck, f.effects, f.start, f.end, inout found);
+        unknown_in_type(in a, in ck, f.result, f.start, f.end, inout found);
+        for p in 0..list_len(in a, f.params) {
+            let param = param_node(in a, list_at(in a, f.params, p));
+            unknown_in_type(in a, in ck, param.ty, param.start, param.end, inout found);
+        }
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        for v in 0..list_len(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, v));
+            for f in 0..list_len(in a, variant.fields) {
+                let field = field_node(in a, list_at(in a, variant.fields, f));
+                unknown_in_type(in a, in ck, field.ty, adt.start, adt.end, inout found);
+            }
+        }
+    }
+    for i in 0..a.stmts.len() {
+        let st = stmt_node(in a, wrapping_u32(i));
+        if st.kind == STMT_LET {
+            let value = expr_at(in a, st.value);
+            unknown_in_type(in a, in ck, st.ty, value.start, value.end, inout found);
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_CLOSURE {
+            unknown_in_type(in a, in ck, e.c, e.start, e.end, inout found);
+            unknown_in_row(in a, in ck, e.d, e.start, e.end, inout found);
+            for p in 0..list_len(in a, e.a) {
+                let param = param_node(in a, list_at(in a, e.a, p));
+                unknown_in_type(in a, in ck, param.ty, param.start, param.end, inout found);
+            }
+        } else if e.kind == EX_HANDLE {
+            // Core typing reports the handled effect itself.
+            let effect = effect_at(in a, e.a);
+            if !is_isa_entry(in a, effect) {
+                unknown_in_types(in a, in ck, effect.args, e.start, e.end, inout found);
+            }
+        } else if e.kind == EX_CALL {
+            unknown_in_types(in a, in ck, e.b, e.start, e.end, inout found);
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+    // An isolated test parse drops other functions but keeps their nodes.
+    let dropped = dropped_functions(in a);
+    let mut kept = ChunkSeq::new[UnknownEffect]();
+    for i in 0..found.len() {
+        let site = found.try_get(i).unwrap_or(UnknownEffect { name: 0, start: 0, end: 0 });
+        if !in_a_dropped_function(
+            in a,
+            in dropped.as_slice(),
+            wrapping_u32(site.start),
+            wrapping_u32(site.end),
+        ) {
+            kept.push(site);
+        }
+    }
+    kept
 }

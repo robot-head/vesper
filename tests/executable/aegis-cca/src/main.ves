@@ -22,7 +22,7 @@ use @vesper/aegis::corim_verify::{
     verify_cca_with_corim,
     verify_cca_with_corim_options,
 };
-use @vesper/aegis::error::AttestError;
+use @vesper/aegis::error::{AttestError, parse_error_reason};
 
 const REPO_VARIABLE: Str = "VESPER_REPO";
 const DATA_DIRECTORY: Str = "/tests/executable/aegis-cca/data/";
@@ -55,6 +55,14 @@ const TFRMM_SW_COMPONENTS: u64 = 4;
 const E2E_SW_COMPONENTS: u64 = 13;
 const GOOD_SW_COMPONENTS: u64 = 4;
 const LARGE_CORIM: u64 = 307200;
+const MAX_HEADER_ENTRIES: u8 = 64;
+const FIRST_HEADER_LABEL: u8 = 100;
+// COSE_Sign1 with the protected header {1: -7}, up to the entry count of the unprotected header.
+const SIGN1_PREFIX_HEX: Str = "d28443a10126b8";
+// An empty payload and an empty signature.
+const SIGN1_SUFFIX_HEX: Str = "4040";
+const CBOR_UINT8: u8 = 24;
+const MALFORMED_SIGN1: Str = "malformed tagged COSE_Sign1";
 
 const PLATFORM_VALID: Str = "corim-cca-platform-valid.cbor";
 const REALM_VALID: Str = "corim-cca-realm-valid.cbor";
@@ -747,6 +755,46 @@ fn signed_corim(inout failures: u64, in repo: String) eff [Ffi[StdFs], Ffi[Crypt
     }
 }
 
+// A signed CoRIM whose unprotected header has `entries` distinct labels.
+fn wide_header(entries: u8) -> ChunkSeq[u8] {
+    let mut bytes = from_hex(SIGN1_PREFIX_HEX);
+    bytes.push(entries);
+    for i in 0..entries {
+        bytes.push(CBOR_UINT8);
+        bytes.push(FIRST_HEADER_LABEL +% i);
+        bytes.push(0);
+    }
+    let suffix = from_hex(SIGN1_SUFFIX_HEX);
+    bytes.extend(in suffix.as_slice());
+    bytes
+}
+
+fn refused_as_too_wide(in bytes: ChunkSeq[u8], in key: EcPublicKey) -> bool eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        corim_verify_signed(in bytes.as_slice(), in key, NOW);
+        false
+    } with {
+        return v => v,
+        raise(e, k) => match e {
+            AttestError::AeParse(p) =>
+                parse_error_reason(p).as_bytes().eq(in MALFORMED_SIGN1.as_bytes()),
+            _ => false,
+        }
+    }
+}
+
+fn header_limits(inout failures: u64) eff [Ffi[StdFs], Ffi[Crypto]] {
+    match signer_key() {
+        Option::Some(key) => {
+            let widest = wide_header(MAX_HEADER_ENTRIES);
+            let too_wide = wide_header(MAX_HEADER_ENTRIES +% 1);
+            check(inout failures, !refused_as_too_wide(in widest, in key), "widest header");
+            check(inout failures, refused_as_too_wide(in too_wide, in key), "header too wide");
+        }
+        Option::None => check(inout failures, false, "signer key"),
+    }
+}
+
 fn parser_limits(inout failures: u64, in repo: String) eff [Ffi[StdFs]] {
     let mut tagged: ChunkSeq[u8] = ChunkSeq::new[u8]();
     tagged.push(217);
@@ -776,6 +824,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Crypto]] {
     end_to_end(inout failures, in repo);
     signed_corim(inout failures, in repo);
     parser_limits(inout failures, in repo);
+    header_limits(inout failures);
     if failures == 0 {
         EXIT_PASSED
     } else {

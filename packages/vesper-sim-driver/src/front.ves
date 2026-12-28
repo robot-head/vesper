@@ -1,10 +1,7 @@
 // The front of the `vesper-sim` commands: the errors, the file reads and the
 // load of the checked program through @vesper/sim-host, shared by the
 // sessions (lib.ves) and `--sim` (fibers.ves).
-use @vesper/front::Tokens;
 use @vesper-std/fs::{IoError, write_stderr};
-use @vesper/front::diag::diags_new;
-use @vesper/front::lex::{lex_raw, token_count, token_kind, token_start, trivia_kind};
 use @vesper/json-doc::json::{ARRAY, STRING, failed, parse};
 use @vesper/json-doc::raw::{NONE, field, item, items, kind, put_str_of, root};
 use @vesper/sim-host::{SimHost, SimStep, handle_line};
@@ -20,6 +17,8 @@ pub const UNEXPECTED_LOAD_REPLY: Str = "unexpected sim-host load reply ";
 pub const NOT_YET: Str = "the session of this command is not ported to Vesper yet (#8268)";
 pub const LOAD_REQUEST_OPEN: Str = "{\"load\":{\"source\":";
 pub const LOAD_REQUEST_CLOSE: Str = "}}";
+// `LOAD_REQUEST_CLOSE` of a load that asks for the `test { }` blocks' functions.
+const LOAD_TESTS_CLOSE: Str = ",\"tests\":true}}";
 pub const REJECTED_MEMBER: Str = "rejected";
 pub const LOADED_MEMBER: Str = "loaded";
 pub const LINE_FEED: u8 = 10;
@@ -68,109 +67,10 @@ pub fn read_text(
     true
 }
 
-// The word that opens a `test { }` block.
-const TEST_WORD: Str = "test";
-const OPEN_BRACE: u8 = 123;
-const CLOSE_BRACE: u8 = 125;
-const CLOSE_PAREN: u8 = 41;
-const SEMICOLON: u8 = 59;
-const SPACE: u8 = 32;
-const UNDERSCORE: u8 = 95;
-fn is_word_byte(byte: u8) -> bool {
-    byte == UNDERSCORE
-        || (byte >= 48 && byte <= 57)
-        || (byte >= 65 && byte <= 90)
-        || (byte >= 97 && byte <= 122)
-}
-
-// The first byte of the token `i`, or a space past the last one.
-fn first_byte(in source: Slice[u8], in tokens: Tokens, i: u64) -> u8 {
-    if i >= token_count(in tokens) {
-        return SPACE;
-    }
-    source.try_get(token_start(in tokens, i)).unwrap_or(SPACE)
-}
-
-// Whether the token `i` is the word `test`.
-fn is_test_word(in source: Slice[u8], in tokens: Tokens, i: u64) -> bool {
-    let word = TEST_WORD.as_bytes();
-    let start = token_start(in tokens, i);
-    for k in 0..word.len() {
-        if source.try_get(start +% k).unwrap_or(SPACE) != word.try_get(k).unwrap_or(0) {
-            return false;
-        }
-    }
-    !is_word_byte(source.try_get(start +% word.len()).unwrap_or(SPACE))
-}
-
-// The first token from `i` that is not whitespace or a comment.
-fn past_trivia(in tokens: Tokens, i: u64) -> u64 {
-    for at in i..token_count(in tokens) {
-        if !trivia_kind(token_kind(in tokens, at)) {
-            return at;
-        }
-    }
-    token_count(in tokens)
-}
-
-// The offsets of the head and closing brace bytes of each top-level `test { }`
-// block of `text`, none when it has no such block.
-fn test_block_bytes(in text: Slice[u8]) -> ChunkSeq[u64] {
-    let mut bytes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut diagnostics = diags_new();
-    let tokens = lex_raw(in text, inout diagnostics);
-    let mut depth: u64 = 0;
-    let mut inside = false;
-    // The first byte of the last token that is not whitespace or a comment.
-    let mut previous: u8 = SEMICOLON;
-    for i in 0..token_count(in tokens) {
-        if trivia_kind(token_kind(in tokens, i)) {
-            continue;
-        }
-        let first = first_byte(in text, in tokens, i);
-        // A block is an item: nothing, or another item's end, comes before it.
-        let item_start = previous == SEMICOLON
-            || previous == CLOSE_BRACE
-            || previous == CLOSE_PAREN;
-        previous = first;
-        if first == OPEN_BRACE {
-            depth = depth +% 1;
-        } else if first == CLOSE_BRACE && depth > 0 {
-            depth = depth -% 1;
-            if inside && depth == 0 {
-                bytes.push(token_start(in tokens, i));
-                inside = false;
-            }
-        } else if depth == 0 && item_start && is_test_word(in text, in tokens, i) {
-            let open = past_trivia(in tokens, i +% 1);
-            if first_byte(in text, in tokens, open) == OPEN_BRACE {
-                let head = token_start(in tokens, i);
-                for k in 0..TEST_WORD.as_bytes().len() {
-                    bytes.push(head +% k);
-                }
-                bytes.push(token_start(in tokens, open));
-                inside = true;
-            }
-        }
-    }
-    bytes
-}
-
-// Blanks the head and the closing brace of each top-level `test { }` block, so
-// that its functions are functions of the file and `--sim` can run them.
-// Offsets and lines are kept. True when the file has such a block.
-pub fn open_test_blocks(inout source: ChunkSeq[u8]) -> bool {
-    let bytes = test_block_bytes(in source.as_slice());
-    for k in 0..bytes.len() {
-        let at = bytes.try_get(k).unwrap_or(0);
-        let _ = source.try_set(at, SPACE);
-    }
-    !bytes.is_empty()
-}
-
 // `CheckedProgram::new`: the program's rejection text, or empty when it loads.
 pub fn load_program(
     in source: Slice[u8],
+    tests: bool,
     inout host: SimHost,
     inout reply_out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
@@ -178,7 +78,12 @@ pub fn load_program(
     let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
     request.extend(in LOAD_REQUEST_OPEN.as_bytes());
     json_string(inout request, in source);
-    request.extend(in LOAD_REQUEST_CLOSE.as_bytes());
+    let close = if tests {
+        LOAD_TESTS_CLOSE
+    } else {
+        LOAD_REQUEST_CLOSE
+    };
+    request.extend(in close.as_bytes());
     match handle_line(inout host, in request.as_slice()) {
         SimStep::SimReply(reply) => {
             let doc = parse(in reply.as_slice());

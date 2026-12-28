@@ -54,6 +54,20 @@ const X_NORMAL: u64 = 0;
 const X_RETURN: u64 = 1;
 const X_BREAK: u64 = 2;
 const X_CONTINUE: u64 = 3;
+// The words of a jump record: its exit kind, its span, then the span of its
+// value (`NONE` without one).
+const JUMP_EXIT: u64 = 0;
+const JUMP_START: u64 = 1;
+const JUMP_END: u64 = 2;
+const JUMP_VALUE: u64 = 3;
+const JUMP_VALUE_END: u64 = 4;
+const JUMP_WORDS: u64 = 5;
+// The words of a `?` record: its span, then its operand's.
+const TRY_START: u64 = 0;
+const TRY_END: u64 = 1;
+const TRY_OPERAND: u64 = 2;
+const TRY_OPERAND_END: u64 = 3;
+const TRY_WORDS: u64 = 4;
 const MAX_REVERSE_SCOPE_EXITS: u64 = 128;
 const MAX_REVERSE_SCOPE_JUMP_KINDS: u64 = 3;
 
@@ -418,11 +432,56 @@ struct Ctl {
 }
 
 fn j_n(in ctl: Ctl) -> u64 {
-    ctl.jumps.len() / 5
+    ctl.jumps.len() / JUMP_WORDS
 }
 
 fn j_at(in ctl: Ctl, jump: u64, field: u64) -> u64 {
-    w64(in ctl.jumps, add(jump *% 5, field))
+    w64(in ctl.jumps, add(jump *% JUMP_WORDS, field))
+}
+
+// The first of `toks` that starts at or after `offset`.
+fn token_from(in toks: ChunkSeq[u64], offset: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < sp_n(in toks.as_slice()) && sp_s(in toks, i) < offset {
+        i = inc(i);
+    }
+    i
+}
+
+// The AST drops grouping parentheses, so an operand's span can start after
+// its `(` or end before its `)`. The span `start..end` of `body`, widened
+// until the parentheses it holds are matched.
+fn grouped(in body: ChunkSeq[u8], in toks: ChunkSeq[u64], start: u64, end: u64) -> (u64, u64) {
+    let count = sp_n(in toks.as_slice());
+    let mut first = token_from(in toks, start);
+    let mut after = first;
+    let mut open: u64 = 0;
+    let mut closed: u64 = 0;
+    while after < count && sp_e(in toks, after) <= end {
+        if word_is(in body, in toks, after, in "(".as_bytes()) {
+            open = inc(open);
+        } else if word_is(in body, in toks, after, in ")".as_bytes()) {
+            if open > 0 {
+                open = sub(open, 1);
+            } else {
+                closed = inc(closed);
+            }
+        }
+        after = inc(after);
+    }
+    let mut low = start;
+    let mut high = end;
+    while closed > 0 && first > 0 && word_is(in body, in toks, sub(first, 1), in "(".as_bytes()) {
+        first = sub(first, 1);
+        low = sp_s(in toks, first);
+        closed = sub(closed, 1);
+    }
+    while open > 0 && after < count && word_is(in body, in toks, after, in ")".as_bytes()) {
+        high = sp_e(in toks, after);
+        after = inc(after);
+        open = sub(open, 1);
+    }
+    (low, high)
 }
 
 fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
@@ -438,6 +497,11 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
         return sc_err(in "expand nested surface forms before capturing a scope".as_bytes());
     }
     let ast = lowered.ast;
+    let mut toks = take_vector[u64](inout ctl.scratch.words);
+    let lexed = significant(in body, inout toks);
+    if lexed.failed {
+        return lexed;
+    }
     let item = item_of(in ast, 0);
     if ast.m_items.is_empty() || item.kind != 2 {
         return sc_err(in "invalid scope body".as_bytes());
@@ -510,24 +574,37 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
         if row >= jump_rows.len() {
             break;
         }
-        let exit = w64(in jump_rows, row);
-        let start = w64(in jump_rows, inc(row));
-        let end = w64(in jump_rows, add(row, 2));
+        let exit = w64(in jump_rows, add(row, JUMP_EXIT));
+        let start = w64(in jump_rows, add(row, JUMP_START));
+        let end = w64(in jump_rows, add(row, JUMP_END));
         let keep = !enclosed(in closures, start, end)
             && (exit == X_RETURN || !enclosed(in loops, start, end));
         if keep {
-            for k in 0..5 {
-                ctl.jumps.push(w64(in jump_rows, add(row, k)));
+            // A jump's value is what follows its keyword.
+            let mut value = w64(in jump_rows, add(row, JUMP_VALUE));
+            let mut value_end = w64(in jump_rows, add(row, JUMP_VALUE_END));
+            let mut jump_end = end;
+            if value != NONE {
+                value = sp_s(in toks, inc(token_from(in toks, start)));
+                let (_, whole) = grouped(in body, in toks, value, end);
+                jump_end = whole;
+                let (_, closed) = grouped(in body, in toks, value, value_end);
+                value_end = closed;
             }
+            ctl.jumps.push(exit);
+            ctl.jumps.push(start);
+            ctl.jumps.push(jump_end);
+            ctl.jumps.push(value);
+            ctl.jumps.push(value_end);
         }
-        row = add(row, 5);
+        row = add(row, JUMP_WORDS);
     }
     return_vector[u64](inout ctl.scratch.words, sink jump_rows);
     for jump in 0..j_n(in ctl) {
-        let start = j_at(in ctl, jump, 1);
-        let end = j_at(in ctl, jump, 2);
+        let start = j_at(in ctl, jump, JUMP_START);
+        let end = j_at(in ctl, jump, JUMP_END);
         if enclosed(in forbidden, start, end)
-            || j_at(in ctl, jump, 0) != X_RETURN && enclosed(in handlers, start, end)
+            || j_at(in ctl, jump, JUMP_EXIT) != X_RETURN && enclosed(in handlers, start, end)
         {
             return sc_err(
                 in "invalid control transfer across a handler or region boundary".as_bytes()
@@ -540,24 +617,33 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
         if try_row >= tries.len() {
             break;
         }
-        let start = w64(in tries, try_row);
-        let end = w64(in tries, inc(try_row));
+        let start = w64(in tries, add(try_row, TRY_START));
+        let end = w64(in tries, add(try_row, TRY_END));
         if !enclosed(in closures, start, end) {
-            for k in 0..4 {
-                ctl.questions.push(w64(in tries, add(try_row, k)));
-            }
+            let operand_end = w64(in tries, add(try_row, TRY_OPERAND_END));
+            let (operand, _) = grouped(
+                in body,
+                in toks,
+                w64(in tries, add(try_row, TRY_OPERAND)),
+                sub(end, 1),
+            );
+            ctl.questions.push(start);
+            ctl.questions.push(end);
+            ctl.questions.push(operand);
+            ctl.questions.push(operand_end);
             if enclosed(in handlers, start, end) {
                 ctl.question_in_handler = true;
             }
         }
-        try_row = add(try_row, 4);
+        try_row = add(try_row, TRY_WORDS);
     }
     return_vector[u64](inout ctl.scratch.words, sink closures);
     return_vector[u64](inout ctl.scratch.words, sink tries);
+    return_vector[u64](inout ctl.scratch.words, sink toks);
     for jump in 0..j_n(in ctl) {
-        let start = j_at(in ctl, jump, 1);
-        let end = j_at(in ctl, jump, 2);
-        if j_at(in ctl, jump, 0) == X_RETURN
+        let start = j_at(in ctl, jump, JUMP_START);
+        let end = j_at(in ctl, jump, JUMP_END);
+        if j_at(in ctl, jump, JUMP_EXIT) == X_RETURN
             && (enclosed(in handlers, start, end) || enclosed(in loops, start, end))
         {
             ctl.crosses_loop = true;
@@ -1823,7 +1909,7 @@ pub fn lower(
     let mut kinds = take_vector[u64](inout rendered.scratch.words);
     kinds.push(X_NORMAL);
     for j in 0..j_n(in ctl) {
-        let exit = j_at(in ctl, j, 0);
+        let exit = j_at(in ctl, j, JUMP_EXIT);
         if !(relay_return && exit == X_RETURN) && exit_known(in kinds, exit) == NONE {
             kinds.push(exit);
         }
@@ -2004,7 +2090,7 @@ pub fn lower(
     let mut hash = take_vector[u8](inout rendered.scratch.bytes);
     hash.push(35);
     for j in 0..j_n(in ctl) {
-        let exit = j_at(in ctl, j, 0);
+        let exit = j_at(in ctl, j, JUMP_EXIT);
         let mut left = take_vector[u8](inout rendered.scratch.bytes);
         let mut right = take_vector[u8](inout rendered.scratch.bytes);
         if relay_return && exit == X_RETURN {
@@ -2028,9 +2114,9 @@ pub fn lower(
                 }
             }
         }
-        let jump_start = add(body_start, j_at(in ctl, j, 1));
-        let jump_end = add(body_start, j_at(in ctl, j, 2));
-        let jump_value = j_at(in ctl, j, 3);
+        let jump_start = add(body_start, j_at(in ctl, j, JUMP_START));
+        let jump_end = add(body_start, j_at(in ctl, j, JUMP_END));
+        let jump_value = j_at(in ctl, j, JUMP_VALUE);
         if jump_value != NONE {
             push_change(
                 inout edits,
@@ -2058,8 +2144,8 @@ pub fn lower(
             if question >= ctl.questions.len() {
                 break;
             }
-            let whole_end = w64(in ctl.questions, inc(question));
-            let operand_start = w64(in ctl.questions, add(question, 2));
+            let whole_end = w64(in ctl.questions, add(question, TRY_END));
+            let operand_start = w64(in ctl.questions, add(question, TRY_OPERAND));
             let start = add(body_start, operand_start);
             let mut open = ChunkSeq::new[u8]();
             cat(inout open, in "(match (");
@@ -2074,13 +2160,13 @@ pub fn lower(
             cat_seq(inout close, in label);
             cat(inout close, in ".leave(Option::None), })");
             push_change(inout edits, inout pool, question_mark, inc(question_mark), in close, true);
-            question = add(question, 4);
+            question = add(question, TRY_WORDS);
         }
     }
     push_change(inout edits, inout pool, body_end, body_end, in foot, false);
     let mut valued_break = false;
     for j in 0..j_n(in ctl) {
-        if j_at(in ctl, j, 0) == X_BREAK && j_at(in ctl, j, 3) != NONE {
+        if j_at(in ctl, j, JUMP_EXIT) == X_BREAK && j_at(in ctl, j, JUMP_VALUE) != NONE {
             valued_break = true;
         }
     }

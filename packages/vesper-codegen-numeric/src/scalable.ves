@@ -10,6 +10,7 @@ use @vesper/cranelift-native::api::{
     Builder,
     FuncId,
     Module,
+    Ty,
     Value,
     arch_aarch64,
     arch_riscv64,
@@ -39,6 +40,7 @@ use @vesper/cranelift-native::api::{
     ins_load,
     ins_popcnt,
     ins_select,
+    ins_sextend,
     ins_store,
     ins_trapz,
     ins_udiv,
@@ -47,6 +49,7 @@ use @vesper/cranelift-native::api::{
     ins_umin,
     ins_ushr,
     isa_triple_arch,
+    isa_profile_enabled,
     isa_triple_linux,
     linkage_import,
     linkage_local,
@@ -57,6 +60,7 @@ use @vesper/cranelift-native::api::{
     trap_user,
     ty_f32,
     ty_f64,
+    ty_i16,
     ty_i32,
     ty_i64,
     ty_i8,
@@ -77,6 +81,7 @@ use @vesper/simd-code::{
     sve_code,
 };
 use @vesper/simd-code::lanes::{
+    HALF_LANE_BYTES,
     Lane,
     OP_ABS,
     OP_ADD,
@@ -189,13 +194,14 @@ const WORD_BYTES: u64 = 8;
 const WORD_BITS: u64 = 64;
 const F32_BYTES: u64 = 4;
 const ALL_ONES: i64 = -1;
-// Every fourth and every eighth bit of a mask word: the lanes of an SVE
-// predicate of four-byte and of eight-byte lanes.
+// An SVE predicate has one significant bit per lane, spaced by byte width.
+const HALF_LANE_BITS: i64 = 0x5555555555555555;
 const WORD_LANE_BITS: i64 = 0x1111111111111111;
 const WIDE_LANE_BITS: i64 = 0x0101010101010101;
 // The `vtype` of an RVV register group of one register, tail and mask
-// undisturbed: e8, e32 and e64. The SVE functions ignore it.
+// undisturbed: e8, e16, e32 and e64. The SVE functions ignore it.
 const RVV_VTYPE_E8: i64 = 0x00;
+const RVV_VTYPE_E16: i64 = 0x08;
 const RVV_VTYPE_E32: i64 = 0x10;
 const RVV_VTYPE_E64: i64 = 0x18;
 // The trap of code that no run reaches: a scalable operation in an object for a
@@ -328,7 +334,7 @@ fn function_name(isa: u64, in suffix: Str) -> ChunkSeq[u8] {
 
 // Declare the local function `name` of `params` integer arguments and define it
 // as `code`.
-fn define_code(
+pub fn define_code(
     inout module.{config.cc, raw}: Module,
     in name: ChunkSeq[u8],
     params: u64,
@@ -404,7 +410,7 @@ fn bytes_function(inout module: Module, isa: u64) -> FuncId {
     }
 }
 
-fn call_function(
+pub fn call_function(
     inout builder.{raw}: Builder,
     in module: Module,
     function: FuncId,
@@ -423,7 +429,9 @@ fn call_lane(
     sink args: ChunkSeq[u32],
 ) -> Value {
     let width = lane_width(unit);
-    let vtype = if width == F32_BYTES {
+    let vtype = if width == HALF_LANE_BYTES {
+        RVV_VTYPE_E16
+    } else if width == F32_BYTES {
         RVV_VTYPE_E32
     } else if width == WORD_BYTES {
         RVV_VTYPE_E64
@@ -448,14 +456,24 @@ fn iconst(inout builder.{raw}: Builder, value: i64) -> Value {
 }
 
 // The integer register that holds a scalar of the lane type.
-fn raw_bits(inout builder.{raw}: Builder, unit: Unit, value: Value) -> Value {
-    if !elem_is_float(unit.elem) {
+pub fn raw_bits(inout builder.{raw}: Builder, elem: u32, value: Value) -> Value {
+    if !elem_is_float(elem) {
         value
-    } else if lane_width(unit) == F32_BYTES {
+    } else if widen_u64(elem_bits(elem)) / BYTE_BITS == F32_BYTES {
         let bits = ins_bitcast(inout builder, ty_i32(), value);
         ins_uextend(inout builder, ty_i64(), bits)
     } else {
         ins_bitcast(inout builder, ty_i64(), value)
+    }
+}
+
+fn narrow_integer(width: u64) -> Ty {
+    if width == F32_BYTES {
+        ty_i32()
+    } else if width == HALF_LANE_BYTES {
+        ty_i16()
+    } else {
+        ty_i8()
     }
 }
 
@@ -471,6 +489,9 @@ fn lane_scalar(inout builder.{raw}: Builder, unit: Unit, bits: Value) -> Value {
         }
     } else if lane_width(unit) == WORD_BYTES {
         bits
+    } else if elem_is_signed(unit.elem) {
+        let narrow = ins_ireduce(inout builder, narrow_integer(lane_width(unit)), bits);
+        ins_sextend(inout builder, ty_i64(), narrow)
     } else {
         ins_band_imm(inout builder, bits, wrapping_i64(elem_mask(unit.elem)))
     }
@@ -511,6 +532,8 @@ fn prefix_word(inout builder.{raw}: Builder, unit: Unit, count: Value, i: u64) -
     let below = ins_select(inout builder, full, ones, part);
     if stride == 1 {
         below
+    } else if stride == HALF_LANE_BYTES {
+        ins_band_imm(inout builder, below, HALF_LANE_BITS)
     } else if stride == F32_BYTES {
         ins_band_imm(inout builder, below, WORD_LANE_BITS)
     } else {
@@ -679,15 +702,19 @@ fn mask_count(inout builder.{raw}: Builder, unit: Unit, bits: Value) -> Value {
     total
 }
 
-// Bit `i` of the result is lane `i` of the mask. The checker allows this only
-// for a type of at most 64 lanes.
+// Pack only the low word. A shift by 64 would wrap into bit zero.
 fn mask_bits(inout builder.{raw}: Builder, unit: Unit, bits: Value) -> Value {
     let stride = mask_stride(unit);
     if stride == 1 {
         return load_word(inout builder, bits, 0);
     }
     let mut total = iconst(inout builder, 0);
-    for i in 0..unit.capacity {
+    let lanes = if unit.capacity > WORD_BITS {
+        WORD_BITS
+    } else {
+        unit.capacity
+    };
+    for i in 0..lanes {
         let at = i *% stride;
         let word = load_word(inout builder, bits, at / WORD_BITS);
         let from = iconst(inout builder, wrapping_i64(at % WORD_BITS));
@@ -728,7 +755,7 @@ fn from_lanes(
     let made = vector_slot(inout builder, in module, unit);
     for i in 0..unit.capacity {
         let value = value_of_word(request.try_get(first +% i).unwrap_or(0));
-        let bits = raw_bits(inout builder, unit, value);
+        let bits = raw_bits(inout builder, unit.elem, value);
         store_lane(inout builder, unit, made, i, bits);
     }
     made
@@ -767,12 +794,7 @@ fn load_lane(inout builder.{raw}: Builder, unit: Unit, vector: Value, i: u64) ->
     if width == WORD_BYTES {
         return ins_load(inout builder, ty_i64(), PLAIN, vector, offset);
     }
-    let ty = if width == F32_BYTES {
-        ty_i32()
-    } else {
-        ty_i8()
-    };
-    let lane = ins_load(inout builder, ty, PLAIN, vector, offset);
+    let lane = ins_load(inout builder, narrow_integer(width), PLAIN, vector, offset);
     ins_uextend(inout builder, ty_i64(), lane)
 }
 
@@ -782,12 +804,7 @@ fn store_lane(inout builder.{raw}: Builder, unit: Unit, vector: Value, i: u64, b
     let lane = if width == WORD_BYTES {
         bits
     } else {
-        let ty = if width == F32_BYTES {
-            ty_i32()
-        } else {
-            ty_i8()
-        };
-        ins_ireduce(inout builder, ty, bits)
+        ins_ireduce(inout builder, narrow_integer(width), bits)
     };
     ins_store(inout builder, PLAIN, lane, vector, wrapping_i32((i *% width)));
 }
@@ -973,7 +990,7 @@ pub fn scalable_lane_op(
     }
     let lanes = register_lanes(inout builder, inout module, unit);
     let result = if family == I_SPLAT {
-        let bits = raw_bits(inout builder, unit, a);
+        let bits = raw_bits(inout builder, unit.elem, a);
         splat(inout builder, inout module, unit, bits, lanes)
     } else if family == I_ACTIVE {
         active_mask(inout builder, in module, unit, a, b, lanes)
@@ -1039,7 +1056,7 @@ pub fn scalable_lane_op(
         // lanes is never read.
         let copied = Unit { isa, elem: elem_bits_elem(elem), capacity };
         let made = pair(inout builder, inout module, copied, OP_OR, lanes, a, a);
-        let bits = raw_bits(inout builder, unit, b);
+        let bits = raw_bits(inout builder, unit.elem, b);
         store_lane(inout builder, unit, made, index, bits);
         made
     } else if family == I_SHUFFLE {
@@ -1095,7 +1112,7 @@ pub fn scalable_slice_io(
         let _ = call_lane(inout builder, inout module, unit, OP_STORE_MASKED, sink args);
         iconst(inout builder, 0)
     } else {
-        let fill = raw_bits(inout builder, unit, payload);
+        let fill = raw_bits(inout builder, unit.elem, payload);
         let made = vector_slot(inout builder, in module, unit);
         let args = vals5(start, active, fill, lanes, made);
         let _ = call_lane(inout builder, inout module, unit, OP_LOAD_MASKED, sink args);
@@ -1121,7 +1138,12 @@ fn getauxval(inout builder.{raw}: Builder, inout module: Module, kind: u64) -> V
 }
 
 // 1 when the capability word `kind` has `bit`, else 0.
-fn capability(inout builder.{raw}: Builder, inout module: Module, kind: u64, bit: u64) -> Value {
+pub fn capability(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    kind: u64,
+    bit: u64,
+) -> Value {
     let word = getauxval(inout builder, inout module, kind);
     let held = ins_band_imm(inout builder, word, wrapping_i64(bit));
     let flag = ins_icmp_imm(inout builder, cc_ne(), held, 0);
@@ -1143,6 +1165,9 @@ pub fn scalable_supported(
     } else {
         SCALABLE_SVE2
     };
+    if isa_profile_enabled(in module, profile) {
+        return Option::Some(iconst(inout builder, 1));
+    }
     if !has_isa(in module, isa) || !isa_triple_linux(in module) {
         return Option::Some(iconst(inout builder, 0));
     }

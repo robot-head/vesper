@@ -22,8 +22,7 @@ Three crates are no oracles; the others build on them:
 | `fiber-abi` | the stack-switching and unwinding runtime the fiber prototypes run on |
 | `machine-prototype` | the Vesper machine encoders as a Rust binding, and the machine-code fiber prototype built from them |
 
-The workspace takes nothing from `crates/`. `machine-prototype` uses `port-abi` and `port-harness`
-from `tools/warp-oracles`.
+`machine-prototype` uses `crates/vesper-port-abi` and `tools/warp-oracles/port-harness`.
 
 ## Run
 

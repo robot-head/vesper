@@ -15,7 +15,7 @@
 // debounce timers the engine armed.
 use @vesper-std/sugar::guard;
 use @vesper-std/fs::{IoError, error_text, unsupported};
-use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
+use @vesper-std/process::{ProcChild, read_wait, stdin_handle, stdout_handle, write_all};
 use @vesper/driver-engines::{
     lsp_engine_deadline,
     lsp_engine_error_text,
@@ -85,6 +85,7 @@ use @vesper/lsp-proof-run::source_documents::{
     text_by_uri,
 };
 use @vesper/lsp::commands::{
+    SESSION_CODE_ACTIONS,
     SESSION_LENS_REFRESH,
     gate_execute_command,
     get,
@@ -105,11 +106,12 @@ use self::package_check::{
     PackageChecks,
     advance,
     package_checks,
+    release_running,
     route_change,
     route_close,
-    stop,
     wait_millis,
 };
+use self::quick_fix::{record_published, with_quick_fixes};
 use self::schema::{
     SchemaViews,
     blocks_edits,
@@ -296,6 +298,9 @@ struct Server {
     // Standalone diagnostics stay authoritative unless the live provider
     // proves the exact open integration suite clean in its package.
     pending_publish: ChunkSeq[u8],
+    // The params last published for each document, as records by URI, which
+    // the quick fixes read (quick_fix.ves).
+    published: ChunkSeq[u8],
     // The checks of the packages that hold open documents (package_check.ves).
     packages: PackageChecks,
     // The proof ledger's records, which `vesper.proofAudit` commands added
@@ -700,7 +705,12 @@ fn write_body(inout s.{error, r#out}: Server, limits: Plimits, in json_body: Sli
 }
 
 // A textDocument/publishDiagnostics notification.
-fn publish(inout s.{error, r#out}: Server, limits: Plimits, in params: Slice[u8]) -> Next {
+fn publish(
+    inout s.{error, r#out, published}: Server,
+    limits: Plimits,
+    in params: Slice[u8],
+) -> Next {
+    record_published(inout s.published, in params);
     if !header(inout s.r#out, PUBLISH_PREFIX.len() +% params.len() +% 1, limits) {
         return fail(inout s, in "LSP OutputLimit");
     }
@@ -824,15 +834,20 @@ fn session_answer(
         // The live loop answers these, with the filesystem to read.
         if s.client.chunk != 0
             && (method_is(in s.method.as_slice(), in "textDocument/codeAction")
-                || method_is(in s.method.as_slice(), in "textDocument/definition"))
+                || method_is(in s.method.as_slice(), in "textDocument/completion")
+                || method_is(in s.method.as_slice(), in "textDocument/definition")
+                || method_is(in s.method.as_slice(), in "textDocument/references")
+                || method_is(in s.method.as_slice(), in "textDocument/rename"))
         {
             s.pending_action = Option::Some(env);
             return Next::NextGo;
         }
         let docs = if method_is(in s.method.as_slice(), in "textDocument/formatting")
             || method_is(in s.method.as_slice(), in "textDocument/rangeFormatting")
+            || method_is(in s.method.as_slice(), in "textDocument/prepareRename")
         {
-            // Formatting reads the 1 MiB documents and no recovery record.
+            // Formatting and renaming read the 1 MiB documents and no
+            // recovery record.
             let no_book = ChunkSeq::new[u8]();
             pack_documents(in s.formatting_docs, in no_book.as_slice())
         } else {
@@ -1113,7 +1128,8 @@ fn native_document(
         packages.enabled,
         packages.closed_uri,
         packages.noted_uri,
-        packages.noted_params
+        packages.noted_params,
+        published
     }: Server,
     in doc: Doc,
     in body: Slice[u8],
@@ -1281,7 +1297,8 @@ fn frame(
         packages.closed_uri,
         packages.enabled,
         packages.noted_params,
-        packages.noted_uri
+        packages.noted_uri,
+        published
     }: Server,
     inout doc: Doc,
     in body: Slice[u8],
@@ -1409,6 +1426,11 @@ fn frame(
                 if blocks_edits(in schema, in uri.as_slice(), in s.method.as_slice())
                     || blocks_edits(in s.dynamic_views, in uri.as_slice(), in s.method.as_slice())
                 {
+                    if method_is(in s.method.as_slice(), in "textDocument/prepareRename")
+                        || method_is(in s.method.as_slice(), in "textDocument/rename")
+                    {
+                        return answer_null(inout s, in doc, in body, env, limits);
+                    }
                     let mut words = ChunkSeq::new[u64]();
                     let mut pool = ChunkSeq::new[u8]();
                     array_result(in doc, in body, env, 0, inout words, inout pool);
@@ -1673,6 +1695,7 @@ fn serve_stream(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
+        published: ChunkSeq::new[u8](),
         packages: package_checks(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
@@ -1732,6 +1755,7 @@ fn fill(
         client.ticks,
         packages
     }: Server,
+    in running: ChunkSeq[ProcChild],
     inout pending: ChunkSeq[u8],
 ) -> Fill eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
     if s.client.ticks && !s.client.ticked {
@@ -1742,7 +1766,7 @@ fn fill(
     let deadline = if s.client.ticks {
         0
     } else if s.client.native {
-        wait_millis(in s.packages)
+        wait_millis(in s.packages, in running)
     } else {
         lsp_engine_deadline()
     };
@@ -1830,6 +1854,7 @@ fn serve_live_with_views(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
+        published: ChunkSeq::new[u8](),
         packages: package_checks(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
@@ -1841,6 +1866,8 @@ fn serve_live_with_views(
         client,
     };
     s.packages.enabled = client.checks_packages;
+    // The package check in progress, if any.
+    let mut running = ChunkSeq::new[ProcChild]();
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
     let mut start: u64 = 0;
     let mut ended = false;
@@ -1850,7 +1877,7 @@ fn serve_live_with_views(
         if s.packages.enabled {
             s.packages.flags = s.publication;
             let mut outbox = ChunkSeq::new[u8]();
-            advance(inout s.packages, in s.snapshots, inout outbox);
+            advance(inout s.packages, inout running, in s.snapshots, inout outbox);
             match send_outbox(inout s, limits, in outbox.as_slice()) {
                 Next::NextGo => {}
                 _ => {
@@ -1874,7 +1901,7 @@ fn serve_live_with_views(
             },
         };
         if partial && !ended {
-            match fill(inout s, inout pending) {
+            match fill(inout s, in running, inout pending) {
                 Fill::FillMore => {}
                 Fill::FillEnd => ended = true,
                 Fill::FillTick => match tick(inout s) {
@@ -1940,7 +1967,7 @@ fn serve_live_with_views(
             next = finish_benchmark(inout s, limits);
         }
         if !s.packages.noted_uri.is_empty() || !s.packages.closed_uri.is_empty() {
-            let routed = route_packages(inout s, limits);
+            let routed = route_packages(inout s, inout running, limits);
             match routed {
                 Next::NextGo => {}
                 _ => next = routed,
@@ -1965,13 +1992,34 @@ fn serve_live_with_views(
         }
         if let Option::Some(env) = s.pending_action {
             s.pending_action = Option::None;
-            let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
+            // A search of sources reads the 1 MiB documents, as it does files.
+            let docs = if method_is(in s.method.as_slice(), in "textDocument/references")
+                || method_is(in s.method.as_slice(), in "textDocument/rename")
+            {
+                let no_book = ChunkSeq::new[u8]();
+                pack_documents(in s.formatting_docs, in no_book.as_slice())
+            } else {
+                pack_documents(in s.snapshots, in s.mirrors.as_slice())
+            };
             let (outcome, result) = lsp_live_request(
                 in pending[from..end],
                 in docs.as_slice(),
                 s.publication,
             );
-            next = if outcome == SESSION_RESULT {
+            let mut fixed = ChunkSeq::new[u8]();
+            let has_fixes = method_is(in s.method.as_slice(), in "textDocument/codeAction")
+                && (s.publication & SESSION_CODE_ACTIONS) != 0
+                && with_quick_fixes(
+                    in pending[from..end],
+                    in s.published.as_slice(),
+                    in s.snapshots,
+                    outcome == SESSION_RESULT,
+                    in result.as_slice(),
+                    inout fixed,
+                );
+            next = if has_fixes {
+                answer_json_result(inout s, env, limits, in fixed.as_slice())
+            } else if outcome == SESSION_RESULT {
                 answer_json_result(inout s, env, limits, in result.as_slice())
             } else if outcome == SESSION_ERROR {
                 answer_json_error(inout s, env, limits, in result.as_slice())
@@ -1998,7 +2046,7 @@ fn serve_live_with_views(
             start = 0;
         }
     }
-    stop(inout s.packages);
+    release_running(sink running);
     let _flushed = flush(inout s);
     error.extend(in s.error[0..s.error.len()]);
     ok
@@ -2015,20 +2063,23 @@ fn route_packages(
         packages.closed_uri,
         packages.declined,
         packages.due,
+        packages.loose,
         packages.noted_params,
         packages.noted_uri,
         packages.queue,
         packages.reported,
-        packages.running,
         packages.running_input,
         packages.running_root,
+        packages.settled,
         packages.shown,
-        packages.unparsed
+        packages.unparsed,
+        published
     }: Server,
+    inout running: ChunkSeq[ProcChild],
     limits: Plimits,
 ) -> Next eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut outbox = ChunkSeq::new[u8]();
-    route_close(inout s.packages, in s.snapshots, inout outbox);
+    route_close(inout s.packages, inout running, in s.snapshots, inout outbox);
     let waits = !s.pending_publish.is_empty();
     if waits {
         s.packages.noted_params.clear();
@@ -2036,7 +2087,14 @@ fn route_packages(
     }
     let parse_failed = ends_with(in s.packages.noted_params.as_slice(), in PARSE_PARAMS_END);
     let passed = ends_with(in s.packages.noted_params.as_slice(), in CHECKED_PARAMS_END);
-    let held = route_change(inout s.packages, in s.snapshots, parse_failed, passed, inout outbox);
+    let held = route_change(
+        inout s.packages,
+        inout running,
+        in s.snapshots,
+        parse_failed,
+        passed,
+        inout outbox,
+    );
     if held {
         s.pending_publish.clear();
     } else if !waits && !s.packages.noted_params.is_empty() {
@@ -2052,7 +2110,11 @@ fn route_packages(
 }
 
 // The notifications of an outbox. One past the client's size limit is dropped.
-fn send_outbox(inout s.{error, r#out}: Server, limits: Plimits, in outbox: Slice[u8]) -> Next {
+fn send_outbox(
+    inout s.{error, r#out, published}: Server,
+    limits: Plimits,
+    in outbox: Slice[u8],
+) -> Next {
     let mut at: u64 = 0;
     let mut uri = ChunkSeq::new[u8]();
     let mut params = ChunkSeq::new[u8]();

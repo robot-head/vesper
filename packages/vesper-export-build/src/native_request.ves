@@ -13,7 +13,8 @@ use @vesper/codegen-export::native::{NativeExports, native_exports};
 use @vesper/stage2::Lowered;
 use @vesper/stage2::loader::PackageGraph;
 use @vesper/vasm::ASSEMBLY_TRAILER;
-use self::target_os;
+use @vesper/vasm::bindings::Imports;
+use self::{EXTERN_SYMBOL_PREFIX, target_os};
 use self::calls_input::{
     CALLS_FEATURES,
     CALLS_FRONT_END,
@@ -22,6 +23,7 @@ use self::calls_input::{
     CALLS_UNOPT_HANDLER,
     CallsInput,
     calls_wire_len,
+    extern_refusal,
     put_calls_wire,
     stage2_calls_input_discovered,
     stage2_calls_input_tensor,
@@ -248,10 +250,49 @@ fn request_of(
     q
 }
 
+// Tests may have no executable main. Use the library call-graph selector,
+// exporting precisely the functions named in the checked assembly files.
+pub fn assembly_exports(
+    inout program: Lowered,
+    in triple: Slice[u8],
+    in imports: Imports,
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let roots = imports.roots(in "".as_bytes());
+    let reason = extern_refusal(in program, in roots.as_slice());
+    if !reason.is_empty() {
+        return Result::Err(reason);
+    }
+    let os = target_os(in triple);
+    let calls = stage2_library_calls_input_lowered(
+        inout program,
+        in os.as_slice(),
+        in roots.as_slice(),
+        false,
+    );
+    if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
+        return Result::Err(calls.err);
+    }
+    let mut exports = ChunkSeq::new[u8]();
+    put_word(inout exports, imports.functions.len());
+    for i in 0..imports.functions.len() {
+        if let Option::Some(function) = imports.functions.try_get(i) {
+            let mut symbol = ChunkSeq::new[u8]();
+            symbol.extend(in EXTERN_SYMBOL_PREFIX.as_bytes());
+            symbol.extend(in function.as_slice());
+            put_bytes(inout exports, in function.as_slice());
+            put_bytes(inout exports, in symbol.as_slice());
+        }
+    }
+    let mut wide = ChunkSeq::new[u8]();
+    put_word(inout wide, 0);
+    let plan = NativeExports { roots, exports, wide, v2: false };
+    Result::Ok(request_of(in triple, in plan, in "".as_bytes(), in calls, false))
+}
+
 // `words` appended to the file `path` as little-endian words, a chunk at a
-// time: the wire is hundreds of MiB for a compiler-sized library, and a
+// time: the wire is hundreds of MiB for a compiler-sized program, and a
 // request buffer holding it would be a second copy on Stage 2's heap.
-fn append_words(in path: Slice[u8], in words: ChunkSeq[u64]) eff [Ffi[StdFs], Fail[IoError]] {
+pub fn append_words(in path: Slice[u8], in words: ChunkSeq[u64]) eff [Ffi[StdFs], Fail[IoError]] {
     let view = words.as_slice();
     let mut buf: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](WIRE_CHUNK_WORDS *% WORD_BYTES);
     let mut from: u64 = 0;

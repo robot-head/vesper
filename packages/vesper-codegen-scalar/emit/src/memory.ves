@@ -12,6 +12,7 @@ use @vesper/cranelift-native::api::{
     ins_atomic_load,
     ins_atomic_rmw,
     ins_atomic_store,
+    ins_iadd_imm,
     ins_iconst,
     ins_ireduce,
     ins_uextend,
@@ -28,6 +29,7 @@ use @vesper/vsys::module_memory::{
     ADD_64,
     AND_32,
     AND_64,
+    COM_RELEASE,
     LINK_INTO,
     LINK_PAIR,
     LINK_RAW,
@@ -39,6 +41,7 @@ use @vesper/vsys::module_memory::{
     LOAD_8,
     OR_32,
     OR_64,
+    RELEASE_SLOT,
     STORE_16,
     STORE_32,
     STORE_64,
@@ -49,6 +52,7 @@ use @vesper/vsys::module_memory::{
     SWAP_64,
     UNVIEW,
     VIEW,
+    VTABLE_SLOT_BYTES,
     XCHG_32,
     XCHG_64,
     XOR_32,
@@ -77,6 +81,9 @@ pub copy enum MemoryAccess {
     MaRelease,
     // A two-word handle of the two arguments; answers the first.
     MaPair,
+    // The release of a COM object: a call of the method its table holds in the
+    // release slot, which `release_method` reads.
+    MaComRelease,
 }
 
 pub fn memory_access(in name: Slice[u8]) -> MemoryAccess {
@@ -136,6 +143,8 @@ pub fn memory_access(in name: Slice[u8]) -> MemoryAccess {
         MemoryAccess::MaPair
     } else if name.eq(in UNVIEW.as_bytes()) {
         MemoryAccess::MaRelease
+    } else if name.eq(in COM_RELEASE.as_bytes()) {
+        MemoryAccess::MaComRelease
     } else {
         MemoryAccess::MaNone
     }
@@ -177,8 +186,19 @@ pub fn emit_memory_access(inout b.{raw}: Builder, access: MemoryAccess, args: Sl
             ins_atomic_rmw(inout b, op, ty_i64(), mem_trusted(), address, first)
         },
         MemoryAccess::MaFirst | MemoryAccess::MaPair => address,
-        MemoryAccess::MaRelease | MemoryAccess::MaNone => ins_iconst(inout b, ty_i64(), 0),
+        // `MaComRelease` is a call, which `body` emits.
+        MemoryAccess::MaRelease | MemoryAccess::MaComRelease | MemoryAccess::MaNone =>
+            ins_iconst(inout b, ty_i64(), 0),
     }
+}
+
+// The address of the method in the release slot of the COM object at `object`,
+// whose first word is the address of its method table.
+pub fn release_method(inout b.{raw}: Builder, object: Value) -> Value {
+    let table = ins_atomic_load(inout b, ty_i64(), mem_trusted(), object);
+    let offset = wrapping_i64(RELEASE_SLOT *% VTABLE_SLOT_BYTES);
+    let slot = ins_iadd_imm(inout b, table, offset);
+    ins_atomic_load(inout b, ty_i64(), mem_trusted(), slot)
 }
 
 // A load of a cell narrower than a word, widened.
