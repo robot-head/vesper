@@ -2582,11 +2582,64 @@ fn add_part(inout modules.{pool, ends}: Modules, in bytes: Slice[u8]) {
     modules.ends.push(modules.pool.len());
 }
 
+// The directory of the editor's `path` that is the directory `package`, by the
+// name the editor gave it. `package` itself when none of them resolves to it.
+fn editor_root(in path: Slice[u8], in package: Slice[u8], windows: bool) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let mut none = false;
+    let mut directory = parent(in path, windows, inout none);
+    for _ in 0..MAX_ANCESTORS {
+        if none || directory.is_empty() {
+            break;
+        }
+        let real = handle Fail[IoError] in {
+            canonicalize_path(in directory.as_slice())
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[u8](),
+        };
+        if same(in real.as_slice(), in package) {
+            return directory;
+        }
+        directory = parent(in directory.as_slice(), windows, inout none);
+    }
+    let mut named = ChunkSeq::new[u8]();
+    named.extend(in package);
+    named
+}
+
+// An editor opens files by the path it was given, which may go through a link,
+// and the walks here follow real paths. `path`, found below `real`, as it is
+// named below `shown`: the URI an open document is looked up and answered by.
+fn rebased(in path: Slice[u8], in real: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
+    let mut named = ChunkSeq::new[u8]();
+    named.extend(in shown);
+    named.extend(in path[real.len()..path.len()]);
+    named
+}
+
+// The repository `top` as the editor names it, where `shown` is its name for
+// the package at `package`, below `top`. `top` itself when the editor's path
+// does not end as the real one does.
+fn shown_top(in top: Slice[u8], in package: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
+    let below = package[top.len()..package.len()];
+    let mut named = ChunkSeq::new[u8]();
+    if shown.len() >= below.len()
+        && same(in shown[(shown.len() -% below.len())..shown.len()], in below)
+    {
+        named.extend(in shown[0..(shown.len() -% below.len())]);
+    } else {
+        named.extend(in top);
+    }
+    named
+}
+
 // Every module under `sources`, the request's own document as the request
 // holds it. None when the directory cannot be listed.
 @allow(demote_alloc_to_region)
 fn load_modules(
     in sources: Slice[u8],
+    in shown: Slice[u8],
     windows: bool,
     in current: Slice[u8],
     in selection: ReferencesSelection,
@@ -2618,7 +2671,10 @@ fn load_modules(
             uri.extend(in selection.uri.as_slice());
             text.extend(in selection.text.as_slice());
         } else {
-            push_local_uri(inout uri, in path.as_slice());
+            push_local_uri(
+                inout uri,
+                in rebased(in path.as_slice(), in sources, in shown).as_slice(),
+            );
             let read_text = module_text(in path.as_slice(), in uri.as_slice(), in docs);
             match read_text {
                 Option::Some(found) => text.extend(in found.as_slice()),
@@ -2839,6 +2895,7 @@ fn search_repository(
     in job: PackageRename,
     inout found: RenameFound,
     in top: Slice[u8],
+    in shown: Slice[u8],
     in sources: Slice[u8],
     in import: Slice[u8],
     windows: bool,
@@ -2857,7 +2914,7 @@ fn search_repository(
         let path = paths.as_slice()[from..to];
         from = to;
         let mut uri = ChunkSeq::new[u8]();
-        push_local_uri(inout uri, in path);
+        push_local_uri(inout uri, in rebased(in path, in top, in shown).as_slice());
         let Option::Some(text) = module_text(in path, in uri.as_slice(), in docs) else {
             package_rename_unread(inout found, in path);
             return;
@@ -2870,6 +2927,7 @@ fn search_repository(
 fn search_repository_members(
     inout job: MemberSearch,
     in top: Slice[u8],
+    in shown: Slice[u8],
     in sources: Slice[u8],
     in import: Slice[u8],
     windows: bool,
@@ -2888,7 +2946,7 @@ fn search_repository_members(
         let path = paths.as_slice()[from..to];
         from = to;
         let mut uri = ChunkSeq::new[u8]();
-        push_local_uri(inout uri, in path);
+        push_local_uri(inout uri, in rebased(in path, in top, in shown).as_slice());
         let Option::Some(text) = module_text(in path, in uri.as_slice(), in docs) else {
             member_search_unread(inout job, in path);
             return;
@@ -3017,8 +3075,11 @@ fn package_members(
     if !is_dir_path(in sources.as_slice()) {
         return Option::None;
     }
+    let held = editor_root(in path, in package.as_slice(), windows);
+    let named = join(in held.as_slice(), in MODULE_DIR.as_bytes(), windows);
     let loaded = load_modules(
         in sources.as_slice(),
+        in named.as_slice(),
         windows,
         in file.as_slice(),
         in selection,
@@ -3061,9 +3122,11 @@ fn package_members(
         if import.is_empty() {
             member_search_unnamed(inout job);
         } else if !top.is_empty() {
+            let shown = shown_top(in top.as_slice(), in package.as_slice(), in held.as_slice());
             search_repository_members(
                 inout job,
                 in top.as_slice(),
+                in shown.as_slice(),
                 in sources.as_slice(),
                 in import.as_slice(),
                 windows,
@@ -3186,8 +3249,11 @@ fn package_rename(
     if !is_dir_path(in sources.as_slice()) {
         return Option::None;
     }
+    let held = editor_root(in path, in package.as_slice(), windows);
+    let named = join(in held.as_slice(), in MODULE_DIR.as_bytes(), windows);
     let loaded = load_modules(
         in sources.as_slice(),
+        in named.as_slice(),
         windows,
         in file.as_slice(),
         in selection.at,
@@ -3210,10 +3276,12 @@ fn package_rename(
         if import.is_empty() {
             package_rename_unnamed(inout found);
         } else if !top.is_empty() {
+            let shown = shown_top(in top.as_slice(), in package.as_slice(), in held.as_slice());
             search_repository(
                 in job,
                 inout found,
                 in top.as_slice(),
+                in shown.as_slice(),
                 in sources.as_slice(),
                 in import.as_slice(),
                 windows,
@@ -3255,8 +3323,11 @@ fn package_references(
         return false;
     }
     let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
+    let held = editor_root(in path, in package.as_slice(), windows);
+    let named = join(in held.as_slice(), in MODULE_DIR.as_bytes(), windows);
     let loaded = load_modules(
         in sources.as_slice(),
+        in named.as_slice(),
         windows,
         in file.as_slice(),
         in selection,
