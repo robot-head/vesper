@@ -465,12 +465,18 @@ fn win_sock_write(in api: WsaApi, sock: u64, in src: Slice[u8]) -> Result[u64, I
     if src.is_empty() {
         return Result::Ok(0);
     }
+    win_send(in api, sock, in src)
+}
+
+// One `send`, of no bytes too: a datagram may be empty.
+fn win_send(in api: WsaApi, sock: u64, in src: Slice[u8]) -> Result[u64, IoError]
+    eff [HostPulse, Async] {
     let step = if src.len() > MAX_TRANSFER_CHUNK {
         MAX_TRANSFER_CHUNK
     } else {
         src.len()
     };
-    let buf_ptr = alloc_zeroed(step)?;
+    let buf_ptr = alloc_zeroed(if step == 0 { 1 } else { step })?;
     put_bytes(buf_ptr, in src[0..step]);
     loop {
         let rc = api.fn_send.call(sock, buf_ptr, wrapping_i32(step), 0);
@@ -571,6 +577,11 @@ fn win_udp_send_to(
     }
 }
 
+// No UDP datagram is longer.
+const MAX_DATAGRAM_BYTES: u64 = 65535;
+
+// The next datagram: what of it fits in `dst`, then its whole length and its
+// sender.
 fn win_udp_recv_from(
     in api: WsaApi,
     sock: u64,
@@ -579,12 +590,8 @@ fn win_udp_recv_from(
     if sock == INVALID_SOCKET_WIN {
         return Result::Err(io_error(invalid_input(), 0));
     }
-    let step = if dst.len() > MAX_TRANSFER_CHUNK {
-        MAX_TRANSFER_CHUNK
-    } else {
-        dst.len()
-    };
-    let buf_ptr = alloc_zeroed(if step == 0 { 1 } else { step })?;
+    // A short buffer fails with `WSAEMSGSIZE`, so take the datagram whole.
+    let buf_ptr = alloc_zeroed(MAX_DATAGRAM_BYTES)?;
     let addr_ptr = match alloc_zeroed(SOCKADDR_BUF_BYTES) {
         Result::Ok(p) => p,
         Result::Err(e) => {
@@ -603,11 +610,13 @@ fn win_udp_recv_from(
     loop {
         let init_len = wrapping_u32(SOCKADDR_V6_LEN);
         put_half(len_ptr, in init_len, INT_BYTES);
-        let rc = api.fn_recvfrom.call(sock, buf_ptr, wrapping_i32(step), 0, addr_ptr, len_ptr);
+        let rc = api.fn_recvfrom
+            .call(sock, buf_ptr, wrapping_i32(MAX_DATAGRAM_BYTES), 0, addr_ptr, len_ptr);
         if rc >= 0 {
             let count = wrapping_u64(rc);
-            if count > 0 && step > 0 {
-                get_bytes(inout dst[0..count], buf_ptr, count);
+            let kept = if count < dst.len() { count } else { dst.len() };
+            if kept > 0 {
+                get_bytes(inout dst[0..kept], buf_ptr, kept);
             }
             let mut raw = ChunkSeq::new[u8]();
             raw.resize(SOCKADDR_BUF_BYTES, 0);
@@ -938,7 +947,11 @@ pub fn with_pulse_net[T: mod affine, e: eff](
         udp_send(sock, src, table, resume) => {
             let s = table.udps.try_get(sock).unwrap_or(INVALID_SOCKET_WIN);
             let res = match table.wsa {
-                Option::Some(ref_api) => win_sock_write(in ref_api, s, in src.as_slice()),
+                Option::Some(ref_api) => if s == INVALID_SOCKET_WIN {
+                    Result::Err(io_error(invalid_input(), 0))
+                } else {
+                    win_send(in ref_api, s, in src.as_slice())
+                },
                 Option::None => Result::Err(io_error(invalid_input(), 0)),
             };
             resume(res, sink table)
@@ -950,7 +963,10 @@ pub fn with_pulse_net[T: mod affine, e: eff](
                 Option::Some(ref_api) => if nothing_waits(in table, sock, in ref_api, s) {
                     Result::Err(io_error(would_block(), 0))
                 } else {
-                    win_sock_read(in ref_api, s, inout buf.as_slice_mut())
+                    match win_udp_recv_from(in ref_api, s, inout buf.as_slice_mut()) {
+                        Result::Ok((n, _)) => Result::Ok(n),
+                        Result::Err(e) => Result::Err(e),
+                    }
                 },
                 Option::None => Result::Err(io_error(invalid_input(), 0)),
             };

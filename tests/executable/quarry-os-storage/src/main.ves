@@ -1,0 +1,92 @@
+// The Storage host handler of quarry-os: a direct file reads short at its end,
+// and a truncation without write access is refused. The exit status is the
+// number of the check that does not hold, or 0.
+use @vesper-std/io::{
+    IoError,
+    Storage,
+    StorageFile,
+    storage_length,
+    storage_open,
+    storage_open_direct_rw,
+    storage_open_rw_create,
+    storage_read_at,
+    storage_write_all_at,
+};
+use @vesper/quarry-os::{HostStorage, with_quarry_storage};
+
+const PROBE_PATH: Str = "/tmp/vesper-quarry-storage-probe";
+const CHECK_DIRECT: u64 = 1;
+const CHECK_TRUNCATE: u64 = 2;
+// One block, the unit of a direct transfer.
+const BLOCK_BYTES: u64 = 4096;
+
+// Two blocks asked of a one-block file, then a block at its end.
+fn short_reads(inout file: StorageFile) -> u64 eff [Storage, Fail[IoError]] {
+    let mut block = ChunkSeq::new[u8]();
+    block.resize(BLOCK_BYTES, 7);
+    storage_write_all_at(inout file, 0, in block.as_slice());
+    let mut two = ChunkSeq::new[u8]();
+    two.resize(BLOCK_BYTES *% 2, 0);
+    let whole = storage_read_at(inout file, 0, inout two.as_slice_mut());
+    let past = storage_read_at(inout file, BLOCK_BYTES, inout two.as_slice_mut());
+    match (whole, past) {
+        (Result::Ok(got), Result::Ok(none)) => if got == BLOCK_BYTES && none == 0 {
+            0
+        } else {
+            CHECK_DIRECT
+        },
+        _ => CHECK_DIRECT,
+    }
+}
+
+fn direct() -> u64 eff [Storage] {
+    match storage_open(in PROBE_PATH.as_bytes(), storage_open_direct_rw(true)) {
+        Result::Ok(opened) => {
+            let mut file = opened;
+            let verdict = handle Fail[IoError] in {
+                short_reads(inout file)
+            } with {
+                return verdict => verdict,
+                raise(_, _) => CHECK_DIRECT,
+            };
+            let _ = Storage::close(sink file);
+            verdict
+        },
+        // A file system without direct I/O refuses the open.
+        Result::Err(_) => 0,
+    }
+}
+
+fn read_only_truncate() -> u64 eff [Storage] {
+    let mut flags = storage_open_rw_create();
+    flags.write = false;
+    flags.create = false;
+    flags.truncate = true;
+    match storage_open(in PROBE_PATH.as_bytes(), flags) {
+        Result::Err(_) => {},
+        Result::Ok(opened) => {
+            let _ = Storage::close(sink opened);
+            return CHECK_TRUNCATE;
+        },
+    }
+    match storage_open(in PROBE_PATH.as_bytes(), storage_open_rw_create()) {
+        Result::Ok(opened) => {
+            let mut file = opened;
+            let verdict = match storage_length(in file) {
+                Result::Ok(n) => if n == 0 { CHECK_TRUNCATE } else { 0 },
+                Result::Err(_) => CHECK_TRUNCATE,
+            };
+            let _ = Storage::close(sink file);
+            verdict
+        },
+        Result::Err(_) => CHECK_TRUNCATE,
+    }
+}
+
+pub fn main() -> u64 eff [HostStorage] {
+    let verdict = with_quarry_storage(|| direct());
+    if verdict != 0 {
+        return verdict;
+    }
+    with_quarry_storage(|| read_only_truncate())
+}
