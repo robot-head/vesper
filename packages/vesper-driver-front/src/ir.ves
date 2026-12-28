@@ -22,6 +22,7 @@ use @vesper/check-data::names::Names;
 use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/ir-opt-policy::screen::screen_program;
 use @vesper/ir-opt::forward::forward_program_kept;
+use @vesper/ir-opt::simd::optimize_vectors;
 use @vesper/ir-opt::view::type_classes;
 use @vesper/library-ir::tokens::thread_tokens;
 use @vesper/place-ir::{FnRow, json_program, read_json_extras};
@@ -58,13 +59,24 @@ pub const WHOLE_PROGRAM: u64 = 18446744073709551615;
 
 // `emit_ir_json` of the Pact front end's module, whose text continues past the
 // `source_len` bytes of source with generated declarations: of the built-in
-// trait prelude's functions, only those the others reach are printed. A module
-// with ISA kernels is `IrStatus::Skipped`, since that front end does not
-// specialize them.
+// trait prelude's functions, only those the others reach are printed.
+// Specialized ISA kernels are user functions, including their copies.
 pub fn emit_ir_json_of_source(
     in input: Slice[u8],
     optimize: bool,
     source_len: u64,
+) -> (u64, ChunkSeq[u8]) {
+    // A bare lowering stream has no @fip annotations.
+    emit_checked_ir_json(in input, optimize, source_len, true)
+}
+
+// The host can rule out @fip reuse in a checked SIMD module even when
+// a dependency brings the Box prelude into scope.
+pub fn emit_checked_ir_json(
+    in input: Slice[u8],
+    optimize: bool,
+    source_len: u64,
+    needs_reuse: bool,
 ) -> (u64, ChunkSeq[u8]) {
     let mut r = Reader { pos: 0 };
     let ctx = read_ctx(inout r, in input);
@@ -82,15 +94,16 @@ pub fn emit_ir_json_of_source(
         return (IrStatus::Skipped, r#out);
     }
     if optimize {
-        let status = optimize_program(inout l);
+        let status = if needs_reuse {
+            optimize_program(inout l)
+        } else {
+            optimize_for_evaluation(inout l)
+        };
         if status != IrStatus::Ok {
             return (status, r#out);
         }
     }
     if source_len != WHOLE_PROGRAM {
-        if has_isa_kernel(in l) {
-            return (IrStatus::Skipped, r#out);
-        }
         drop_unused_prelude(inout l, source_len);
     }
     json_program(in l.program, in l.ctx.types, in l.ctx.names, in extras, inout r#out);
@@ -104,9 +117,9 @@ pub fn optimize_program(inout l.{ctx.names, ctx.types, program, ctx.world.box_ac
     optimize_for_evaluation(inout l)
 }
 
-// Value forwarding and token threading do not require allocation facts.
-// The evaluator always constructs the boxed value itself. Only native IR
-// and its JSON representation need the session's @fip reuse decisions.
+// Value forwarding, SIMD rewrites and token threading do not require
+// allocation facts. These passes suffice for the evaluator and for IR
+// emission when the checked SIMD module has no @fip functions.
 pub fn optimize_for_evaluation(inout l.{program, ctx.names, ctx.types}: L) -> u64 {
     let cls = type_classes(in l.ctx.types, in l.ctx.names);
     let (keep, kept) = screen_program(in l.program, in l.ctx.names, in cls);
@@ -128,13 +141,11 @@ pub fn optimize_for_evaluation(inout l.{program, ctx.names, ctx.types}: L) -> u6
             return IrStatus::Optimizer;
         }
     }
+    let _ = optimize_vectors(inout l.program, inout l.ctx.names);
     thread_tokens(inout l.program, in l.ctx.names);
     IrStatus::Ok
 }
 
-// How the lowered name of an ISA kernel's specialization joins the kernel and
-// the profile.
-const ISA_SEPARATOR: Str = "$isa$";
 // The names of the built-in trait prelude's functions: a helper's prefix, and
 // for a conformance's method its trait's prefix, a built-in type, then `$`.
 const PRELUDE_HELPER_PREFIX: Str = "vesper_builtin_";
@@ -184,18 +195,6 @@ fn prelude_name(in name: Slice[u8]) -> bool {
             end = inc(end);
         }
         return builtin_type(in name[prefix.len()..end]);
-    }
-    false
-}
-
-fn has_isa_kernel(in l: L) -> bool {
-    for i in 0..l.program.fn_count() {
-        let name = name_bytes(in l.ctx.names, l.program.function(i).name);
-        for at in 0..name.len() {
-            if matches_at(in name.as_slice(), at, in ISA_SEPARATOR) {
-                return true;
-            }
-        }
     }
     false
 }

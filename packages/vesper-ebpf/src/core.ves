@@ -24,7 +24,7 @@
 use self::btf::{BtfKind, sext32};
 use self::btf_ext::wd;
 use self::common::signed;
-use self::insn::{BpfClass, BpfSrc};
+use self::insn::{BpfClass, BpfSize, BpfSrc};
 use self::verifier::udiv;
 
 // Local type tree tags (see above).
@@ -94,6 +94,19 @@ const PTR_SIZE: u64 = 8;
 const MAX_MOD_CHAIN: u64 = 64;
 const MAX_SIZE_DEPTH: u64 = 64;
 const MAX_MATCH_DEPTH: u64 = 32;
+// The word of a BTF record that counts its members or enumerators, and the
+// words of one member: name, type, bit offset and bitfield size.
+const RECORD_COUNT: u64 = 6;
+const MEMBER_WORDS: u64 = 4;
+const MEMBER_NAME: u64 = 0;
+const MEMBER_TYPE: u64 = 1;
+const MEMBER_OFFSET: u64 = 2;
+const MEMBER_BITS: u64 = 3;
+// The bytes that a load or a store of each size moves.
+const ACCESS_BYTE: u64 = 1;
+const ACCESS_HALF: u64 = 2;
+const ACCESS_WORD: u64 = 4;
+const ACCESS_DOUBLE: u64 = 8;
 
 // `essential_name` cuts at the first `___` (a flavor suffix).
 const ASCII_UNDERSCORE: u64 = 95;
@@ -406,12 +419,12 @@ fn find_member(
     if k != BtfKind::Struct && k != BtfKind::Union {
         return (false, 0, 0, 0);
     }
-    let n = tf(in tab, in idx, t, 6);
+    let n = tf(in tab, in idx, t, RECORD_COUNT);
     for i in 0..n {
-        let mname = te(in tab, in idx, t, 4, i, 0);
-        let mty = te(in tab, in idx, t, 4, i, 1);
-        let moff = te(in tab, in idx, t, 4, i, 2);
-        let mbf = te(in tab, in idx, t, 4, i, 3);
+        let mname = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_NAME);
+        let mty = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_TYPE);
+        let moff = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_OFFSET);
+        let mbf = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_BITS);
         if name_is(in ltext, loff, llen, in strs, mname) {
             return (true, mty, moff, mbf);
         }
@@ -432,6 +445,40 @@ fn find_member(
         }
     }
     (false, 0, 0, 0)
+}
+
+// Whether the member `find_member` finds is the last of the struct `id`, so
+// that an array of no elements there is a flexible one, of any index.
+fn is_last_member(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    id: u64,
+    in ltext: Slice[u8],
+    loff: u64,
+    llen: u64,
+    depth: u64,
+) -> bool {
+    let t = skip_mods(in tab, in idx, id);
+    let n = tf(in tab, in idx, t, RECORD_COUNT);
+    if depth > MAX_MATCH_DEPTH || n == 0 {
+        return false;
+    }
+    let mname = te(in tab, in idx, t, MEMBER_WORDS, n -% 1, MEMBER_NAME);
+    if name_is(in ltext, loff, llen, in strs, mname) {
+        return true;
+    }
+    slen(in strs, mname) == 0
+        && is_last_member(
+            in tab,
+            in idx,
+            in strs,
+            te(in tab, in idx, t, MEMBER_WORDS, n -% 1, MEMBER_TYPE),
+            in ltext,
+            loff,
+            llen,
+            depth +% 1,
+        )
 }
 
 fn wrapping_u32_add(a: u64, b: u64) -> u64 {
@@ -477,7 +524,7 @@ pub fn types_match(
             return false;
         }
         let n = wd(in lt, p +% 5);
-        let tn = tf(in tab, in idx, tid, 6);
+        let tn = tf(in tab, in idx, tid, RECORD_COUNT);
         if wd(in lt, p +% 3) != tf(in tab, in idx, tid, 2) || n > tn {
             return false;
         }
@@ -543,7 +590,7 @@ pub fn types_match(
         return true;
     }
     let n = wd(in lt, p +% 5);
-    let tn = tf(in tab, in idx, tid, 6);
+    let tn = tf(in tab, in idx, tid, RECORD_COUNT);
     if n > tn {
         return false;
     }
@@ -555,7 +602,13 @@ pub fn types_match(
         let mut any = false;
         for j in 0..tn {
             if !any
-                && names_match(in ltext, mo, ml, in strs, te(in tab, in idx, tid, 4, j, 0))
+                && names_match(
+                    in ltext,
+                    mo,
+                    ml,
+                    in strs,
+                    te(in tab, in idx, tid, MEMBER_WORDS, j, MEMBER_NAME),
+                )
                 && types_match(
                     in lt,
                     in ltext,
@@ -563,7 +616,7 @@ pub fn types_match(
                     in tab,
                     in idx,
                     in strs,
-                    te(in tab, in idx, tid, 4, j, 1),
+                    te(in tab, in idx, tid, MEMBER_WORDS, j, MEMBER_TYPE),
                     false,
                     d1,
                 )
@@ -729,7 +782,8 @@ pub fn local_value(
     CORE_OK
 }
 
-// `CoreSpec::target_field` for candidate `cand`.
+// `CoreSpec::target_field` for candidate `cand`. `shape` is the shape of the
+// field found (`access_code`).
 fn target_field(
     kind: u64,
     in lt: Slice[u64],
@@ -741,6 +795,7 @@ fn target_field(
     cand: u64,
     inout r#out: u64,
     inout bad: u64,
+    inout shape: u64,
 ) -> u64 {
     let na = access.len();
     if na == 0 {
@@ -754,6 +809,8 @@ fn target_field(
     let mut width: u64 = 0;
     let mut local: u64 = 0;
     let mut cur = cand;
+    // Whether the step before took the last member of a struct.
+    let mut last = false;
     for j in 1..na {
         let i = wd(in access, j);
         let tag = ltag(in lt, local);
@@ -776,6 +833,16 @@ fn target_field(
             if !f {
                 return NO_VALUE;
             }
+            last = is_last_member(
+                in tab,
+                in idx,
+                in strs,
+                cur,
+                in ltext,
+                wd(in lt, m),
+                wd(in lt, m +% 1),
+                0,
+            );
             let child = m +% 6;
             if !kind_compatible(in lt, child, in tab, in idx, ty) {
                 return NO_VALUE;
@@ -790,9 +857,11 @@ fn target_field(
                 return NO_VALUE;
             }
             let telem = tf(in tab, in idx, t, 2);
-            if i >= tf(in tab, in idx, t, 4) {
+            let length = tf(in tab, in idx, t, 4);
+            if i >= length && !(length == 0 && last) {
                 return NO_VALUE;
             }
+            last = false;
             let (eok, es) = size_of(in tab, in idx, telem, 0);
             if !eok {
                 return NO_VALUE;
@@ -818,7 +887,172 @@ fn target_field(
     } else {
         false
     };
+    let class = if k == BtfKind::Ptr {
+        SHAPE_POINTER
+    } else if k == BtfKind::Int && !signed {
+        SHAPE_UNSIGNED
+    } else {
+        SHAPE_OTHER
+    };
+    shape = field_shape(bits, width, size, class);
     field_value(kind, bits, width, size, signed, inout r#out)
+}
+
+// The shape of a field: the bytes a load of it reads and whether that number
+// may change between the program's type and the kernel's. `NO_SHAPE` for an
+// access that is not a field a load can read.
+pub const NO_SHAPE: u64 = 0;
+// The candidates that have the field give it different shapes.
+pub const MIXED_SHAPE: u64 = 1;
+const SHAPE_CLASSES: u64 = 4;
+const SHAPE_OTHER: u64 = 1;
+const SHAPE_UNSIGNED: u64 = 2;
+const SHAPE_POINTER: u64 = 3;
+
+fn field_shape(bits: u64, width: u64, size: u64, class: u64) -> u64 {
+    let mut bytes: u64 = 0;
+    if field_value(CoreReloc::FieldByteSize, bits, width, size, false, inout bytes) != CORE_OK
+        || bytes == 0
+        || bytes > U32_MAX
+    {
+        return NO_SHAPE;
+    }
+    bytes *% SHAPE_CLASSES +% class
+}
+
+// The shape the program's type gives the field `access` names.
+pub fn local_shape(in lt: Slice[u64], in access: Slice[u64]) -> u64 {
+    let mut bad: u64 = 0;
+    let (code, bits, width, node) = local_field(in lt, in access, inout bad);
+    if code != CORE_OK {
+        return NO_SHAPE;
+    }
+    let tag = ltag(in lt, node);
+    let class = if tag == LocalTag::Ptr {
+        SHAPE_POINTER
+    } else if tag == LocalTag::Int && !lsigned(in lt, node) {
+        SHAPE_UNSIGNED
+    } else {
+        SHAPE_OTHER
+    };
+    field_shape(bits, width, lsize(in lt, node), class)
+}
+
+// The shape of a field two candidates give the shapes `a` and `b`, either of
+// which may be `NO_SHAPE` for a candidate without the field.
+pub fn agreed_shape(a: u64, b: u64) -> u64 {
+    if a == NO_SHAPE {
+        b
+    } else if b == NO_SHAPE || a == b {
+        a
+    } else {
+        MIXED_SHAPE
+    }
+}
+
+// The shape the candidates of `cands` that have the field give it.
+pub fn target_shape(
+    in lt: Slice[u64],
+    in ltext: Slice[u8],
+    in access: Slice[u64],
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    in cands: Slice[u64],
+) -> u64 {
+    let mut agreed = NO_SHAPE;
+    for c in 0..cands.len() {
+        let mut value: u64 = 0;
+        let mut bad: u64 = 0;
+        let mut shape = NO_SHAPE;
+        let code = target_field(
+            CoreReloc::FieldByteOffset,
+            in lt,
+            in ltext,
+            in access,
+            in tab,
+            in idx,
+            in strs,
+            wd(in cands, c),
+            inout value,
+            inout bad,
+            inout shape,
+        );
+        if code == CORE_OK {
+            agreed = agreed_shape(agreed, shape);
+        }
+    }
+    agreed
+}
+
+// The code of the load or store `code` of a field that has the shape `local`
+// in the program and `target` on the kernel: `code` when the size is the same,
+// the code of the kernel's size for an unsigned integer or a pointer, and
+// `None` when the access cannot be adjusted.
+pub fn access_code(code: u64, local: u64, target: u64) -> Option[u64] {
+    if local == NO_SHAPE || target == NO_SHAPE {
+        return Option::Some(code);
+    }
+    let local_bytes = udiv(local, SHAPE_CLASSES);
+    let target_bytes = udiv(target, SHAPE_CLASSES);
+    if local_bytes == target_bytes {
+        return Option::Some(code);
+    }
+    let class = umod(local, SHAPE_CLASSES);
+    if class != umod(target, SHAPE_CLASSES) || class == SHAPE_OTHER {
+        return Option::None;
+    }
+    let size_mask = widen_u64(BpfSize::Mask);
+    if insn_access_bytes(code) != local_bytes {
+        return Option::None;
+    }
+    let rest = code -% (code & size_mask);
+    if target_bytes == ACCESS_BYTE {
+        Option::Some(rest | widen_u64(BpfSize::B))
+    } else if target_bytes == ACCESS_HALF {
+        Option::Some(rest | widen_u64(BpfSize::H))
+    } else if target_bytes == ACCESS_WORD {
+        Option::Some(rest | widen_u64(BpfSize::W))
+    } else if target_bytes == ACCESS_DOUBLE {
+        Option::Some(rest | widen_u64(BpfSize::Dw))
+    } else {
+        Option::None
+    }
+}
+
+// The bytes a load or store with the code `code` moves.
+fn insn_access_bytes(code: u64) -> u64 {
+    let size = code & widen_u64(BpfSize::Mask);
+    if size == widen_u64(BpfSize::B) {
+        ACCESS_BYTE
+    } else if size == widen_u64(BpfSize::H) {
+        ACCESS_HALF
+    } else if size == widen_u64(BpfSize::W) {
+        ACCESS_WORD
+    } else {
+        ACCESS_DOUBLE
+    }
+}
+
+// An instruction that a relocation the kernel's types do not satisfy is
+// replaced with, as libbpf does: a call of a helper that does not exist. The
+// kernel accepts the program when it cannot be reached.
+pub const POISON_CODE: u64 = 133;
+pub const POISON_HELPER: u64 = 195896080;
+
+// What a relocation with no candidate on the kernel becomes.
+pub const UNRESOLVED_ZERO: u64 = 0;
+pub const UNRESOLVED_POISON: u64 = 1;
+
+// What the relocation of `kind` becomes when `combine` answers
+// `CORE_NO_MATCH`: the id or size of a type the kernel does not have is zero,
+// and a field or enumerator it does not have poisons the instruction.
+pub fn unresolved(kind: u64) -> u64 {
+    if kind == CoreReloc::TypeIdTarget || kind == CoreReloc::TypeSize {
+        UNRESOLVED_ZERO
+    } else {
+        UNRESOLVED_POISON
+    }
 }
 
 // `CoreSpec::candidates` after the by-name lookup: the ids at or above
@@ -889,7 +1123,7 @@ pub fn values_over(
                     let at = 6 +% i *% 3;
                     let wo = wd(in lt, at);
                     let wl = wd(in lt, at +% 1);
-                    let tn = tf(in tab, in idx, id, 6);
+                    let tn = tf(in tab, in idx, id, RECORD_COUNT);
                     code = NO_VALUE;
                     for j in 0..tn {
                         if code == NO_VALUE
@@ -906,6 +1140,7 @@ pub fn values_over(
                 }
             }
         } else {
+            let mut shape = NO_SHAPE;
             code = target_field(
                 kind,
                 in lt,
@@ -917,6 +1152,7 @@ pub fn values_over(
                 id,
                 inout v,
                 inout bad,
+                inout shape,
             );
         }
         if code == CORE_OK {

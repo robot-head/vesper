@@ -1,0 +1,162 @@
+// Retain the source checker's word semantics. In particular checked
+// overflow, division by zero and short-circuit evaluation affect whether
+// the complete predicate holds, even under a logical negation.
+use @vesper/sundance::refine::{TermList, list_get, list_push, term_list};
+use @vesper/sundance::terms::{
+    Context,
+    KIND_BOOL,
+    KIND_SIGNED,
+    KIND_UNSIGNED,
+    MAX_QUERY_GATES,
+    Op as Binary,
+    Term,
+    binary,
+    bit_not,
+    boolean,
+    holds,
+    ite,
+    lit_and,
+    logical_not,
+    negate,
+    term,
+    truth,
+    wide_constant,
+};
+use @vesper/sundance::word_proof::opposite;
+use self::word_term::{BIT, Node, Op, Program, Sort};
+
+pub fn kind(sort: Sort) -> u64 {
+    if sort.width == BIT {
+        KIND_BOOL
+    } else if sort.signed {
+        KIND_SIGNED
+    } else {
+        KIND_UNSIGNED
+    }
+}
+
+fn literal(in ctx: Context, n: Node) -> Option[Term] {
+    if n.sort.width == BIT {
+        return Option::Some(boolean(in ctx, n.left != 0));
+    }
+    let minus = n.right != 0 && n.left != 0;
+    let low = if minus { 0 -% n.left } else { n.left };
+    let high: u64 = if minus { 0 -% 1 } else { 0 };
+    wide_constant(in ctx, kind(n.sort), n.sort.width, low, high)
+}
+
+fn operation(op: u64) -> Option[Binary] {
+    Option::Some(match op {
+        Op::And => Binary::TermAnd,
+        Op::Or => Binary::TermOr,
+        Op::Eq => Binary::TermEq,
+        Op::Ne => Binary::TermNe,
+        Op::Lt => Binary::TermLt,
+        Op::Le => Binary::TermLe,
+        Op::Gt => Binary::TermGt,
+        Op::Ge => Binary::TermGe,
+        Op::Mask => Binary::TermBitAnd,
+        Op::Union => Binary::TermBitOr,
+        Op::Xor => Binary::TermBitXor,
+        Op::Add => Binary::TermAdd,
+        Op::Sub => Binary::TermSub,
+        Op::Mul => Binary::TermMul,
+        Op::Div => Binary::TermDiv,
+        Op::Rem => Binary::TermRem,
+        Op::WrapAdd => Binary::TermWrapAdd,
+        Op::WrapSub => Binary::TermWrapSub,
+        Op::WrapMul => Binary::TermWrapMul,
+        _ => return Option::None,
+    })
+}
+
+// All integer widths are powers of two. A wrapping shift consumes just
+// the count bits below that width. Signed right shifts extend the sign.
+fn shift(inout ctx.{falsity, g}: Context, left: bool, in x: Term, in count: Term) -> Option[Term] {
+    let width = x.bits.len();
+    let fill = if !left && x.kind == KIND_SIGNED {
+        x.bits.try_get(width -% 1)?
+    } else {
+        ctx.falsity
+    };
+    let defined = lit_and(inout ctx, x.defined, count.defined)?;
+    let mut bits = ChunkSeq::new[u64]();
+    bits.extend(in x.bits.as_slice());
+    let mut value = term(x.kind, sink bits, defined);
+    let mut step = 1;
+    let mut index = 0;
+    while step < width {
+        let choice = count.bits.try_get(index)?;
+        let mut moved = ChunkSeq::new[u64]();
+        for bit in 0..width {
+            let from = if left { bit -% step } else { bit +% step };
+            moved.push(value.bits.try_get(from).unwrap_or(fill));
+        }
+        let next = term(x.kind, sink moved, defined);
+        value = ite(inout ctx, choice, in next, in value)?;
+        index = index +% 1;
+        step = step +% step;
+    }
+    Option::Some(value)
+}
+
+fn saturate(inout ctx: Context, add: bool, in x: Term, in y: Term) -> Option[Term] {
+    let op = if add {
+        Binary::TermAdd
+    } else {
+        Binary::TermSub
+    };
+    let result = binary(inout ctx, op, in x, in y)?;
+    // A signed overflow saturates toward the sign of the left operand.
+    // An unsigned sum saturates at MAX and a difference at zero.
+    let top = x.bits.len() -% 1;
+    let mut limit = ChunkSeq::new[u64]();
+    if x.kind == KIND_SIGNED {
+        let sign = x.bits.try_get(top)?;
+        limit.resize(top, opposite(sign));
+        limit.push(sign);
+    } else {
+        limit.resize(x.bits.len(), if add { truth(in ctx) } else { ctx.falsity });
+    }
+    let defined = lit_and(inout ctx, x.defined, y.defined)?;
+    let bound = term(x.kind, sink limit, defined);
+    ite(inout ctx, result.defined, in result, in bound)
+}
+
+fn apply(inout ctx: Context, in columns: TermList, in values: TermList, n: Node) -> Option[Term] {
+    if n.op == Op::Column {
+        return list_get(in columns, n.left);
+    }
+    if n.op == Op::Literal {
+        return literal(in ctx, n);
+    }
+    let x = list_get(in values, n.left)?;
+    match n.op {
+        Op::Not => return logical_not(in x),
+        Op::Complement => return bit_not(in x),
+        Op::Negate => return negate(inout ctx, in x),
+        _ => {},
+    }
+    let y = list_get(in values, n.right)?;
+    if n.op == Op::ShiftLeft || n.op == Op::ShiftRight {
+        return shift(inout ctx, n.op == Op::ShiftLeft, in x, in y);
+    }
+    if n.op == Op::SaturateAdd || n.op == Op::SaturateSub {
+        return saturate(inout ctx, n.op == Op::SaturateAdd, in x, in y);
+    }
+    let op = operation(n.op)?;
+    binary(inout ctx, op, in x, in y)
+}
+
+pub fn circuit(inout ctx: Context, in columns: TermList, in program: Program) -> Option[u64] {
+    let mut values = term_list();
+    for n in program.nodes {
+        let value = apply(inout ctx, in columns, in values, n)?;
+        if ctx.g.left.len() > MAX_QUERY_GATES {
+            return Option::None;
+        }
+        list_push(inout values, in value);
+    }
+    let result = list_get(in values, program.nodes.len() -% 1)?;
+    holds(inout ctx, in result)
+}

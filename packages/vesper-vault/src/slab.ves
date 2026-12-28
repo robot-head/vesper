@@ -1,0 +1,254 @@
+// Module slab of @vesper/vault: many keys of one size in one mapping (§30.1).
+// A `SecretSlab` is locked in RAM and left out of core dumps like a
+// `SecretSlot`. `slab_insert` moves a key in and gives a linear `SlabKey`,
+// which names its place. `Vault::shred_slot` zeroes that place and uses up the
+// key; `Vault::shred_slab` zeroes and unmaps the whole slab. A key that is not
+// shredded is a compile error, and shredding it takes the slab, so a slab
+// cannot be shredded away while the program still has to shred its keys.
+use @vesper/crypto::{
+    CryptoError,
+    PAGES_FAIL_LEN,
+    Pages,
+    PagesInfo,
+    Protection,
+    pages_all_zero,
+    pages_free,
+    pages_info,
+    pages_new,
+    pages_read,
+    pages_wipe,
+    pages_write,
+    random,
+    wipe,
+};
+use @vesper/vault-cpu::{scrub_registers, scrub_stack};
+use self::secret::{SecU64, load_sec_u64le};
+use self::slot::{LockPolicy, ShredReceipt, SlotError, SlotProtection, fail_kind};
+
+const WORD_BYTES: u64 = 8;
+// Bytes of a slab's random identifier.
+const SLAB_ID_LEN: u64 = 8;
+const U64_MAX: u64 = 18446744073709551615;
+// A place in a slab: whether a key is in it.
+const PLACE_FREE: u8 = 0;
+const PLACE_TAKEN: u8 = 1;
+
+pub linear struct SecretSlab {
+    pages: Pages,
+    slot_bytes: u64,
+    id: u64,
+    places: ChunkSeq[u8],
+}
+
+// One key in a slab: the slab that holds it and its place there.
+pub linear struct SlabKey {
+    slab: u64,
+    place: u64,
+}
+
+// A random number that tells one slab's keys from another's.
+fn slab_id() -> Option[u64] eff [Ffi[Crypto]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(SLAB_ID_LEN, 0);
+    let drawn = handle Fail[CryptoError] in {
+        random(inout bytes.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    };
+    if !drawn {
+        return Option::None;
+    }
+    bytes.as_slice().try_read_u64_le(0)
+}
+
+// A zero-filled slab of `places` keys of `slot_bytes` bytes each.
+pub fn slab_new(places: u64, slot_bytes: u64, policy: LockPolicy) -> Result[SecretSlab, SlotError]
+    eff [Ffi[Crypto]] {
+    if places == 0 || slot_bytes == 0 {
+        return Result::Err[SecretSlab, SlotError](SlotError::SlotZeroSize);
+    }
+    if places > U64_MAX / slot_bytes {
+        return Result::Err[SecretSlab, SlotError](SlotError::SlotMapFailed);
+    }
+    let Option::Some(id) = slab_id() else {
+        return Result::Err[SecretSlab, SlotError](SlotError::SlotAccessFailed);
+    };
+    let mut record = ChunkSeq::new[u8]();
+    record.resize(PAGES_FAIL_LEN, 0);
+    let require = match policy {
+        LockPolicy::RequireLock => true,
+        LockPolicy::BestEffort => false,
+    };
+    match pages_new(places *% slot_bytes, require, inout record.as_slice_mut()) {
+        Option::Some(pages) => {
+            let mut taken = ChunkSeq::new[u8]();
+            taken.resize(places, PLACE_FREE);
+            Result::Ok[SecretSlab, SlotError](SecretSlab { pages, slot_bytes, id, places: taken })
+        },
+        Option::None => Result::Err[SecretSlab, SlotError](fail_kind(in record.as_slice())),
+    }
+}
+
+// The first free place, or `None` when every place is taken.
+fn free_place(in places: Slice[u8]) -> Option[u64] {
+    for i in 0..places.len() {
+        if places.try_get(i).unwrap_or(PLACE_TAKEN) == PLACE_FREE {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// Writes `src` at `offset` of `pages`; false when the write is refused.
+fn put(inout pages: Pages, offset: u64, in src: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        pages_write(inout pages, offset, in src);
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+fn take(in pages: Pages, offset: u64, inout dest: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        pages_read(in pages, offset, inout dest);
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+// Moves the key in `src`, of the slab's key size, into a free place and
+// zeroizes `src`. `src` is zeroized on every failure too.
+pub fn slab_insert(
+    inout slab.{pages, slot_bytes, id, places}: SecretSlab,
+    inout src: Slice[u8],
+) -> Result[SlabKey, SlotError] eff [Ffi[Crypto]] {
+    if src.len() != slab.slot_bytes {
+        wipe(inout src);
+        return Result::Err[SlabKey, SlotError](SlotError::SlotSizeMismatch);
+    }
+    let Option::Some(place) = free_place(in slab.places.as_slice()) else {
+        wipe(inout src);
+        return Result::Err[SlabKey, SlotError](SlotError::SlotSlabFull);
+    };
+    let wrote = put(inout slab.pages, place *% slab.slot_bytes, in src);
+    wipe(inout src);
+    if !wrote {
+        return Result::Err[SlabKey, SlotError](SlotError::SlotAccessFailed);
+    }
+    let _marked = slab.places.try_set(place, PLACE_TAKEN);
+    Result::Ok[SlabKey, SlotError](SlabKey { slab: slab.id, place })
+}
+
+// Where the first byte of `key` is, or `None` for a key of another slab.
+fn offset_of(in slab.{slot_bytes, id, places}: SecretSlab, in key: SlabKey) -> Option[u64] {
+    if key.slab != slab.id || slab.places.try_get(key.place).unwrap_or(PLACE_FREE) != PLACE_TAKEN {
+        return Option::None;
+    }
+    Option::Some(key.place *% slab.slot_bytes)
+}
+
+// Copies the key's first bytes out; false when `dest` is longer than the key or
+// the key is another slab's. The copy is the caller's to wipe.
+pub fn slab_read(in slab: SecretSlab, in key: SlabKey, inout dest: Slice[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    if dest.len() > slab.slot_bytes {
+        return false;
+    }
+    let Option::Some(at) = offset_of(in slab, in key) else {
+        return false;
+    };
+    take(in slab.pages, at, inout dest)
+}
+
+// The little-endian word at `offset` of the key, as a secret. It passes through
+// a buffer that is wiped before it is dropped.
+pub fn slab_load_sec_u64le(in slab: SecretSlab, in key: SlabKey, offset: u64) -> Option[SecU64]
+    eff [Ffi[Crypto]] {
+    if offset > slab.slot_bytes || slab.slot_bytes -% offset < WORD_BYTES {
+        return Option::None;
+    }
+    let Option::Some(at) = offset_of(in slab, in key) else {
+        return Option::None;
+    };
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(WORD_BYTES, 0);
+    let value = if take(in slab.pages, at +% offset, inout buf.as_slice_mut()) {
+        load_sec_u64le(in buf.as_slice(), 0)
+    } else {
+        Option::None
+    };
+    wipe(inout buf.as_slice_mut());
+    value
+}
+
+pub fn slab_key_bytes(in slab: SecretSlab) -> u64 {
+    slab.slot_bytes
+}
+
+pub fn slab_protection(in slab: SecretSlab) -> SlotProtection eff [Ffi[Crypto]] {
+    SlotProtection {
+        mlock_applied: pages_info(in slab.pages, PagesInfo::Mlock) == Protection::Applied,
+        dontdump_applied: pages_info(in slab.pages, PagesInfo::Dontdump) == Protection::Applied,
+        page_aligned: pages_info(in slab.pages, PagesInfo::PageAligned) != 0,
+        mapped_bytes: pages_info(in slab.pages, PagesInfo::MappedLen),
+    }
+}
+
+fn all_zero(in bytes: Slice[u8]) -> bool {
+    let mut seen: u8 = 0;
+    for i in 0..bytes.len() {
+        seen = seen | bytes.try_get(i).unwrap_or(PLACE_TAKEN);
+    }
+    seen == 0
+}
+
+// Zeroes one key's place and reads it back.
+pub fn zero_place(
+    inout slab.{pages, slot_bytes, id, places}: SecretSlab,
+    in key: SlabKey,
+) -> ShredReceipt eff [Ffi[Crypto], Ffi[Cpu]] {
+    let Option::Some(at) = offset_of(in slab, in key) else {
+        return ShredReceipt { wiped_bytes: 0, verified_zero: false };
+    };
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(slab.slot_bytes, 0);
+    let wrote = put(inout slab.pages, at, in zeros.as_slice());
+    // The read-back overwrites bytes that are not already zero.
+    let mut back = ChunkSeq::new[u8]();
+    back.resize(slab.slot_bytes, PLACE_TAKEN);
+    let read = take(in slab.pages, at, inout back.as_slice_mut());
+    let verified_zero = wrote && read && all_zero(in back.as_slice());
+    if verified_zero {
+        let _freed = slab.places.try_set(key.place, PLACE_FREE);
+    }
+    scrub_stack();
+    scrub_registers();
+    ShredReceipt { wiped_bytes: slab.slot_bytes, verified_zero }
+}
+
+// Zero-fills the whole mapping with volatile stores and a fence, reads it back,
+// unmaps it, then zeroes the stack below the call and the caller-saved
+// registers.
+pub fn wipe_slab(sink slab: SecretSlab) -> ShredReceipt eff [Ffi[Crypto], Ffi[Cpu]] {
+    let SecretSlab { pages, slot_bytes: _, id: _, places: _ } = slab;
+    let mut pages = pages;
+    let wiped = handle Fail[CryptoError] in {
+        pages_wipe(inout pages);
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    };
+    let mapped_bytes = pages_info(in pages, PagesInfo::MappedLen);
+    let verified_zero = wiped && pages_all_zero(in pages);
+    pages_free(sink pages);
+    scrub_stack();
+    scrub_registers();
+    ShredReceipt { wiped_bytes: mapped_bytes, verified_zero }
+}

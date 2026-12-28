@@ -1,0 +1,178 @@
+// Unsigned widen, four-lane sum, and dot products. The two inputs
+// are always bytes, including on x86 where VPDPBUSD takes signed RHS
+// bytes. The hardware helper performs the bias correction there.
+use @vesper/cranelift-native::api::{
+    Builder,
+    FuncId,
+    Module,
+    Value,
+    arch_aarch64,
+    arch_x86_64,
+    cc_ne,
+    create_block,
+    has_byte_dot_lowering,
+    ins_brif0,
+    ins_iadd,
+    ins_iadd_imm,
+    ins_icmp_imm,
+    ins_iconst,
+    ins_imul,
+    ins_ireduce,
+    ins_jump0,
+    ins_store,
+    ins_uload8,
+    ins_uload16,
+    ins_uload32,
+    isa_triple_arch,
+    isa_triple_linux,
+    isa_windows_fastcall,
+    module_get_function,
+    switch_to_block,
+    ty_i16,
+    ty_i32,
+    ty_i64,
+};
+use @vesper/cranelift-native::codes::MemFlag;
+use @vesper/simd-code::{AT_HWCAP, HWCAP_ASIMDDP};
+use @vesper/simd-code::neon::neon_dot_code;
+use @vesper/simd-code::x86::x86_dot_code;
+use super::rt::vals4;
+use super::scalable::{call_function, capability, define_code};
+use super::shapes::{C_DOT, C_DOT_ADD, C_SUM_QUADS, C_WIDEN_U16};
+use super::vector::vx_alloc;
+use super::x86::vnni_supported;
+
+const NAME: Str = "vesper$simd$unsigned_dot";
+const PARAMS: u64 = 4;
+pub const DOT_GROUP_LANES: u64 = 4;
+const CHUNK_BYTES: u64 = 16;
+const HALF_BYTES: u64 = 2;
+const WORD_BYTES: u64 = 4;
+
+fn dot_function(inout m: Module) -> FuncId {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in NAME.as_bytes());
+    match module_get_function(in m, name.as_slice()) {
+        Option::Some(f) => f,
+        Option::None => {
+            let code = if isa_triple_arch(in m) == arch_x86_64() {
+                x86_dot_code(isa_windows_fastcall(in m))
+            } else {
+                neon_dot_code()
+            };
+            define_code(inout m, in name, PARAMS, in code)
+        },
+    }
+}
+
+fn supported(inout b.{raw}: Builder, inout m: Module) -> Option[Value] {
+    let arch = isa_triple_arch(in m);
+    if arch == arch_x86_64() {
+        vnni_supported(inout b, inout m)
+    } else if arch == arch_aarch64() && isa_triple_linux(in m) {
+        Option::Some(capability(inout b, inout m, AT_HWCAP, HWCAP_ASIMDDP))
+    } else {
+        Option::None
+    }
+}
+
+fn hardware(
+    inout b.{raw}: Builder,
+    inout m: Module,
+    lanes: u64,
+    left: Value,
+    right: Value,
+    acc: Value,
+    dest: Value,
+) {
+    let code = dot_function(inout m);
+    for i in 0..(lanes / CHUNK_BYTES) {
+        let offset = wrapping_i64(i *% CHUNK_BYTES);
+        let x = ins_iadd_imm(inout b, left, offset);
+        let y = ins_iadd_imm(inout b, right, offset);
+        let z = ins_iadd_imm(inout b, acc, offset);
+        let dst = ins_iadd_imm(inout b, dest, offset);
+        let args = vals4(x, y, z, dst);
+        let _ = call_function(inout b, in m, code, in args);
+    }
+}
+
+fn portable(
+    inout b.{raw}: Builder,
+    op: u32,
+    lanes: u64,
+    left: Value,
+    right: Value,
+    acc: Value,
+    dest: Value,
+) {
+    let flags = MemFlag::LittleEndian;
+    for i in 0..(lanes / DOT_GROUP_LANES) {
+        let at = wrapping_i32(i *% WORD_BYTES);
+        let mut sum = if op == C_DOT_ADD {
+            ins_uload32(inout b, flags, acc, at)
+        } else {
+            ins_iconst(inout b, ty_i64(), 0)
+        };
+        for j in 0..DOT_GROUP_LANES {
+            let k = i *% DOT_GROUP_LANES +% j;
+            let product = if op == C_SUM_QUADS {
+                ins_uload16(inout b, ty_i64(), flags, left, wrapping_i32(k *% HALF_BYTES))
+            } else {
+                let x = ins_uload8(inout b, ty_i64(), flags, left, wrapping_i32(k));
+                let y = ins_uload8(inout b, ty_i64(), flags, right, wrapping_i32(k));
+                ins_imul(inout b, x, y)
+            };
+            sum = ins_iadd(inout b, sum, product);
+        }
+        let result = ins_ireduce(inout b, ty_i32(), sum);
+        ins_store(inout b, flags, result, dest, at);
+    }
+}
+
+pub fn unsigned_lanes(
+    inout b.{raw}: Builder,
+    inout m: Module,
+    op: u32,
+    lanes: u64,
+    left: Value,
+    right: Value,
+    acc: Value,
+) -> Value {
+    if op == C_WIDEN_U16 {
+        let size = wrapping_u32(lanes *% HALF_BYTES);
+        let dest = vx_alloc(inout b, in m, size, false);
+        for i in 0..lanes {
+            let x = ins_uload8(inout b, ty_i64(), MemFlag::LittleEndian, left, wrapping_i32(i));
+            let half = ins_ireduce(inout b, ty_i16(), x);
+            ins_store(inout b, MemFlag::LittleEndian, half, dest, wrapping_i32(i *% HALF_BYTES));
+        }
+        return dest;
+    }
+    let size = wrapping_u32(lanes / DOT_GROUP_LANES *% WORD_BYTES);
+    let dest = vx_alloc(inout b, in m, size, op == C_DOT);
+    if op == C_DOT || op == C_DOT_ADD {
+        let initial = if op == C_DOT { dest } else { acc };
+        if has_byte_dot_lowering(in m) {
+            hardware(inout b, inout m, lanes, left, right, initial, dest);
+            return dest;
+        }
+        if let Option::Some(flag) = supported(inout b, inout m) {
+            let yes = create_block(inout b);
+            let no = create_block(inout b);
+            let done = create_block(inout b);
+            let use_dot = ins_icmp_imm(inout b, cc_ne(), flag, 0);
+            ins_brif0(inout b, use_dot, yes, no);
+            switch_to_block(inout b, yes);
+            hardware(inout b, inout m, lanes, left, right, initial, dest);
+            ins_jump0(inout b, done);
+            switch_to_block(inout b, no);
+            portable(inout b, op, lanes, left, right, acc, dest);
+            ins_jump0(inout b, done);
+            switch_to_block(inout b, done);
+            return dest;
+        }
+    }
+    portable(inout b, op, lanes, left, right, acc, dest);
+    dest
+}
