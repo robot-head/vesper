@@ -539,12 +539,60 @@ pub fn create(in old: Mounted, inout p.{fault, ops, m, prev}: Prepared, max: u64
     true
 }
 
-// Attach and reorder children: moves for retained edges, inserts for new.
+// Marks the entries of `at` that form its longest increasing subsequence. Of
+// two of one length, the one that ends later is marked.
+fn longest_increasing(in at: ChunkSeq[u64], inout marked: ChunkSeq[bool]) {
+    let n = at.len();
+    marked.clear();
+    marked.resize(n, false);
+    // `ends[l]` is the entry holding the smallest value that ends a run of
+    // length `l + 1`; `before[k]` is the entry ahead of `k` in its run, or `n`.
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut before: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..n {
+        let value = seq_u64(in at, k);
+        let mut low: u64 = 0;
+        let mut high = ends.len();
+        while low < high {
+            let middle = add(low, (high -% low) / 2);
+            if seq_u64(in at, seq_u64(in ends, middle)) < value {
+                low = inc(middle);
+            } else {
+                high = middle;
+            }
+        }
+        before.push(
+            if low == 0 {
+                n
+            } else {
+                seq_u64(in ends, dec(low))
+            }
+        );
+        if low == ends.len() {
+            ends.push(k);
+        } else {
+            let _ = ends.try_set(low, k);
+        }
+    }
+    if ends.is_empty() {
+        return;
+    }
+    let mut k = seq_u64(in ends, dec(ends.len()));
+    while k < n {
+        let _ = marked.try_set(k, true);
+        k = seq_u64(in before, k);
+    }
+}
+
+// Attach and reorder children: inserts for new edges, and moves for the fewest
+// retained ones that have to change places.
 pub fn attach(
     inout p.{fault, ops, cur, cur_len, cur_start, m.kids, m.kidx, m.nodes}: Prepared,
     max: u64,
 ) -> bool {
     let mut work: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut stays: ChunkSeq[bool] = ChunkSeq::new[bool]();
     for nj in 0..p.m.nodes.len() {
         let node = mnode(in p.m.nodes, nj);
         work.clear();
@@ -552,24 +600,45 @@ pub fn attach(
         for j in 0..seq_u64(in p.cur_len, nj) {
             work.push(seq_u64(in p.cur, add(start, j)));
         }
+        // Where the retained children are now, in their new order.
+        at.clear();
+        for index in 0..node.ccount {
+            if let Option::Some(now) = position(
+                in work,
+                seq_u64(in p.m.kids, add(node.cstart, index)),
+            ) {
+                at.push(now);
+            }
+        }
+        longest_increasing(in at, inout stays);
+        let mut retained: u64 = 0;
+        // The place after the child placed last.
+        let mut next: u64 = 0;
         for index in 0..node.ccount {
             let child = seq_u64(in p.m.kids, add(node.cstart, index));
-            let here = index < work.len() && seq_u64(in work, index) == child;
-            if !here {
-                let child_id = mnode(in p.m.nodes, seq_u64(in p.m.kidx, add(node.cstart, index)))
-                    .id;
-                if let Option::Some(from) = position(in work, child) {
-                    if !emit(inout p, max, op(OpTag::MoveChild, node.id, child_id, from, index)) {
+            let child_id = mnode(in p.m.nodes, seq_u64(in p.m.kidx, add(node.cstart, index))).id;
+            if let Option::Some(from) = position(in work, child) {
+                let mut to = from;
+                if stays.try_get(retained) != Option::Some(true) {
+                    // The child leaves its place first, so a later place is one
+                    // lower by then.
+                    to = if from < next { dec(next) } else { next };
+                }
+                retained = inc(retained);
+                if to != from {
+                    if !emit(inout p, max, op(OpTag::MoveChild, node.id, child_id, from, to)) {
                         return false;
                     }
                     remove_at(inout work, from);
-                    insert_at(inout work, index, child);
-                } else {
-                    if !emit(inout p, max, op(OpTag::InsertChild, node.id, child_id, index, 0)) {
-                        return false;
-                    }
-                    insert_at(inout work, index, child);
+                    insert_at(inout work, to, child);
                 }
+                next = inc(to);
+            } else {
+                if !emit(inout p, max, op(OpTag::InsertChild, node.id, child_id, next, 0)) {
+                    return false;
+                }
+                insert_at(inout work, next, child);
+                next = inc(next);
             }
         }
     }
