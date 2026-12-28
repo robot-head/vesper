@@ -519,7 +519,8 @@ pub copy struct Sl {
 // Write-back link for an `inout` slice view over a fixed-size array (`T_TUPLE`):
 // writes to sequence `seq` propagate to `cell` at path `arr_back_segs[seg_start..]`
 // plus element index `base_lo + view.start + i`. `holder` says where `cell`
-// is, as `clos_holders` does for a written capture.
+// is, as `clos_holders` does for a written capture, and `len` is the length of
+// the view the link was made for.
 pub copy struct ArrBack {
     seq: u64,
     cell: u64,
@@ -527,6 +528,7 @@ pub copy struct ArrBack {
     seg_start: u64,
     seg_count: u64,
     base_lo: u64,
+    len: u64,
 }
 
 // A string (`Value::String`, also a view): bytes `str_bytes[at..at + len]`,
@@ -1105,6 +1107,8 @@ const CONT_INDEX_MASK: u64 = 4294967295;
 // the serial, from 1, of the continuation whose snapshot has them.
 const HOLDER_STACK: u64 = 0;
 const HOLDER_DROPPED: u64 = 18446744073709551615;
+// How many of the newest array slice links a new one is compared with.
+const LINK_REUSE_WINDOW: u64 = 64;
 
 pub fn site_word(in machine: M, at: u64) -> u64 {
     u64_at(in machine.sites, at)
@@ -7669,30 +7673,90 @@ pub fn item(in machine: M, view: Sl, i: u64) -> Val {
 pub fn set_item(inout machine: M, view: Sl, i: u64, value: Val) {
     let at = add(add(sq_at(in machine, view.seq).at, view.start), i);
     let ok = machine.seq_items.try_set(at, value);
-    let mut bi = machine.arr_backs.len();
-    while bi != 0 {
-        bi = bi -% 1;
-        match machine.arr_backs.try_get(bi) {
-            Option::Some(back) => {
-                if back.seq == view.seq {
-                    let mut saved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                    swap(inout saved_path, inout machine.path);
-                    for si in 0..back.seg_count {
-                        machine.path
-                            .push(u32_at(in machine.arr_back_segs, add(back.seg_start, si)));
-                    }
-                    let elem_idx = add(add(back.base_lo, view.start), i);
-                    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                    push_decimal(inout text, elem_idx);
-                    machine.path.push(machine.ctx.names.intern(in text[0..text.len()]));
-                    write_path(inout machine, back.cell, value);
-                    swap(inout saved_path, inout machine.path);
-                    break;
-                }
-            },
-            Option::None => {},
+    if let Option::Some(back) = arr_back_of(in machine, view.seq) {
+        let mut saved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        swap(inout saved_path, inout machine.path);
+        for si in 0..back.seg_count {
+            machine.path.push(u32_at(in machine.arr_back_segs, add(back.seg_start, si)));
+        }
+        let elem_idx = add(add(back.base_lo, view.start), i);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_decimal(inout text, elem_idx);
+        machine.path.push(machine.ctx.names.intern(in text[0..text.len()]));
+        write_path(inout machine, back.cell, value);
+        swap(inout saved_path, inout machine.path);
+    }
+}
+
+// Whether two array slice links keep the same path.
+fn same_path(in segs: ChunkSeq[u32], lhs: ArrBack, rhs: ArrBack) -> bool {
+    if lhs.seg_count != rhs.seg_count {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..lhs.seg_count {
+        if u32_at(in segs, add(lhs.seg_start, i)) != u32_at(in segs, add(rhs.seg_start, i)) {
+            same = false;
         }
     }
+    same
+}
+
+// Removes the newest link that writes back to the place of `back`, and answers
+// where its path is kept. Two exclusive borrows of one place cannot be live
+// together, so a new one ends the earlier: without this a loop that lends the
+// same slice leaves a link for each turn, which every handler exit reads. A
+// link a continuation holds stays.
+fn retire_link(
+    inout machine.{arr_backs}: M,
+    in segs: ChunkSeq[u32],
+    back: ArrBack,
+) -> Option[u64] {
+    let count = machine.arr_backs.len();
+    let mut at = count;
+    while at != 0 && count -% at < LINK_REUSE_WINDOW {
+        at = at -% 1;
+        guard let Option::Some(earlier) = machine.arr_backs.try_get(at) else {
+            return Option::None;
+        };
+        if earlier.cell == back.cell
+            && earlier.base_lo == back.base_lo
+            && earlier.len == back.len
+            && (earlier.holder == HOLDER_STACK || earlier.holder == HOLDER_DROPPED)
+            && same_path(in segs, earlier, back)
+        {
+            for i in inc(at)..count {
+                if let Option::Some(later) = machine.arr_backs.try_get(i) {
+                    let ok = machine.arr_backs.try_set(i -% 1, later);
+                }
+            }
+            machine.arr_backs.truncate(count -% 1);
+            return Option::Some(earlier.seg_start);
+        }
+    }
+    Option::None
+}
+
+// The write-back link of sequence `seq`. A view over an array adds its link
+// as it makes its sequence, so the links are in sequence order.
+fn arr_back_of(in machine: M, seq: u64) -> Option[ArrBack] {
+    let mut lo: u64 = 0;
+    let mut hi = machine.arr_backs.len();
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) >> 1);
+        guard let Option::Some(back) = machine.arr_backs.try_get(mid) else {
+            return Option::None;
+        };
+        if back.seq == seq {
+            return Option::Some(back);
+        }
+        if back.seq < seq {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Option::None
 }
 
 // Room for `extra` more elements of sequence `id`, moving it to the end of
@@ -8321,14 +8385,24 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
                             for j in 0..path_row.n {
                                 machine.arr_back_segs.push(machine.program.path_name(path, j));
                             }
-                            machine.arr_backs.push(ArrBack {
+                            let mut back = ArrBack {
                                 seq: sid,
                                 cell: env_entry.cell,
                                 holder: HOLDER_STACK,
                                 seg_start,
                                 seg_count: (machine.arr_back_segs.len() -% seg_start),
                                 base_lo: lo,
-                            });
+                                len: (hi -% lo),
+                            };
+                            if let Option::Some(earlier) = retire_link(
+                                inout machine,
+                                in machine.arr_back_segs,
+                                back,
+                            ) {
+                                machine.arr_back_segs.truncate(seg_start);
+                                back.seg_start = earlier;
+                            }
+                            machine.arr_backs.push(back);
                         }
                     }
                 }
