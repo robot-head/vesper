@@ -1,0 +1,156 @@
+// Standalone auditor. Decoding proves each local equality and side condition.
+// Re-encoding is an additional check on the compiler's wire representation.
+use @vesper/rewrite-cert::{
+    CertError,
+    IntWidth,
+    MAX_CERT_BYTES,
+    ProofKind,
+    RewriteStepWire,
+    Substitution,
+    cert_error_reason,
+    cert_error_step,
+    cert_reason_text,
+    decode_chain,
+    encode_chain,
+    verify_rewrite_certificate_chain,
+};
+use @vesper-std/fs::{IoError, error_text, read_path_limit};
+use @vesper/tool-kit::{argument, argument_count, arguments, print, push_decimal, report_error};
+
+fn field(inout msg: ChunkSeq[u8], in label: Str, n: u64) {
+    msg.extend(in label.as_bytes());
+    push_decimal(inout msg, n);
+}
+
+fn explain(e: CertError) -> u64 eff [Ffi[StdFs]] {
+    let mut msg = ChunkSeq::new[u8]();
+    field(inout msg, in "refused at step ", cert_error_step(e));
+    msg.extend(in "  ".as_bytes());
+    msg.extend(in cert_reason_text(cert_error_reason(e)).as_bytes());
+    report_error(in msg.as_slice());
+    1
+}
+
+fn width_name(w: IntWidth) -> Str {
+    match w {
+        IntWidth::CertU8 => " u8",
+        IntWidth::CertU32 => " u32",
+        IntWidth::CertU64 => " u64",
+        IntWidth::CertI64 => " i64",
+    }
+}
+
+fn pair(inout msg: ChunkSeq[u8], in label: Str, left: u16, right: u16) {
+    field(inout msg, in label, widen_u64(left));
+    field(inout msg, in ",", widen_u64(right));
+}
+
+fn proof(inout msg: ChunkSeq[u8], kind: ProofKind) {
+    match kind {
+        ProofKind::WireRefl => msg.extend(in " refl".as_bytes()),
+        ProofKind::WireSymmetry(a) => field(inout msg, in " sym ", widen_u64(a)),
+        ProofKind::WireCongruence(a, b) => pair(inout msg, in " congr ", a, b),
+        ProofKind::WireTransitivity(a, b) => pair(inout msg, in " trans ", a, b),
+        ProofKind::WireApply(rule, subst, guard) => {
+            field(inout msg, in " rule ", widen_u64(rule));
+            match subst {
+                Substitution::WireOne(x) => field(inout msg, in " ", widen_u64(x)),
+                Substitution::WireTwo(x, y) => pair(inout msg, in " ", x, y),
+                Substitution::WireThree(x, y, z) => {
+                    pair(inout msg, in " ", x, y);
+                    field(inout msg, in ",", widen_u64(z));
+                },
+            }
+            if let Option::Some(p) = guard {
+                field(inout msg, in " guard ", widen_u64(p));
+            }
+        },
+    }
+}
+
+fn display(inout msg: ChunkSeq[u8], in row: RewriteStepWire) {
+    match row {
+        RewriteStepWire::WireInteger(site, p) => {
+            field(inout msg, in "integer ", widen_u64(site));
+            msg.extend(in width_name(p.width).as_bytes());
+            field(inout msg, in " ", widen_u64(p.input));
+            field(inout msg, in " -> ", widen_u64(p.output));
+            field(inout msg, in " by ", widen_u64(p.conclusion));
+            for r in p.proofs.as_slice() {
+                field(inout msg, in "\n  ", widen_u64(r.from));
+                field(inout msg, in " = ", widen_u64(r.to));
+                proof(inout msg, r.kind);
+            }
+        },
+        RewriteStepWire::WireDestination(site, count, _) => {
+            field(inout msg, in "destination ", widen_u64(site));
+            field(inout msg, in " ops ", widen_u64(count));
+        },
+        RewriteStepWire::WireTailFuse(site, _, words) => {
+            field(inout msg, in "tail ", widen_u64(site));
+            field(inout msg, in " words ", widen_u64(words));
+        },
+        RewriteStepWire::WireAbort(site, _) => field(inout msg, in "abort ", widen_u64(site)),
+        RewriteStepWire::WireAllocate(site, region) => {
+            field(inout msg, in "region ", widen_u64(site));
+            field(inout msg, in " base ", region.base);
+            field(inout msg, in " used ", region.used);
+            field(inout msg, in " capacity ", region.capacity);
+            field(inout msg, in " grade ", region.grade);
+            for r in region.requests.as_slice() {
+                field(inout msg, in " size ", r.size);
+                field(inout msg, in " alignment ", r.alignment);
+            }
+        },
+        RewriteStepWire::WireVectorize(site, map) => {
+            field(inout msg, in "simd ", widen_u64(site));
+            msg.extend(in width_name(map.width).as_bytes());
+            field(inout msg, in " lanes ", map.lanes.len());
+            field(inout msg, in " remaining ", map.remaining);
+        },
+    }
+    msg.extend(in "\n".as_bytes());
+}
+
+fn replay(in bytes: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    if let Result::Err(e) = verify_rewrite_certificate_chain(in bytes) {
+        return explain(e);
+    }
+    let rows = match decode_chain(in bytes) {
+        Result::Err(e) => return explain(e),
+        Result::Ok(steps) => steps,
+    };
+    let encoded = match encode_chain(in rows) {
+        Result::Err(e) => return explain(e),
+        Result::Ok(b) => b,
+    };
+    if !bytes.eq(in encoded.as_slice()) {
+        report_error(in "inconsistent rewrite encoding".as_bytes());
+        return 1;
+    }
+    let mut msg = ChunkSeq::new[u8]();
+    for row in rows {
+        display(inout msg, in row);
+    }
+    if print(in msg.as_slice()) { 0 } else { 1 }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let args = arguments();
+    if argument_count(in args) != 1 {
+        report_error(in "usage: replay FILE.vrwc".as_bytes());
+        return 1;
+    }
+    let path = argument(in args, 0);
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path.as_slice(), MAX_CERT_BYTES +% 1);
+        replay(in bytes.as_slice())
+    } with {
+        return result => result,
+        raise(e, _) => {
+            let msg = error_text(e);
+            report_error(in msg.as_slice());
+            1
+        },
+    }
+}

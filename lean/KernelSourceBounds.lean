@@ -8,38 +8,48 @@ import KernelReceipt.RUP
     No copy of the implementation or generated Lean is stored here. -/
 namespace Vesper.Kernel.SourceBounds
 
+-- `UInt64.toNat_sub_of_le` and `omega` rest on `Classical.choice`, which the
+-- axiom guard below excludes.
+private theorem toNat_sub_within (a b : UInt64) (h : b ≤ a) :
+    (a - b).toNat = a.toNat - b.toNat := by
+  have le : b.toNat ≤ a.toNat := UInt64.le_iff_toNat_le.mp h
+  have wrap : 2^64 - b.toNat + a.toNat = a.toNat - b.toNat + 2^64 := by
+    rw [Nat.add_comm, ← Nat.add_sub_assoc (Nat.le_of_lt b.toNat_lt), Nat.add_comm,
+      Nat.add_sub_assoc le, Nat.add_comm]
+  rw [UInt64.toNat_sub, wrap, Nat.add_mod_right]
+  exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.sub_le _ _) a.toNat_lt)
+
 theorem checked_payload_end_exact (len start size : UInt64) :
     (Vesper.checked_payload_end len start size).map UInt64.toNat =
       (if start.toNat + size.toNat ≤ len.toNat then some (start.toNat + size.toNat) else none) := by
   by_cases enough : start ≤ len
-  · have init := UInt64.toNat_sub_of_le len start enough
-    have startInRange : ¬ len < start := by
-      simpa [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] using enough
+  · have init := toNat_sub_within len start enough
+    have le : start.toNat ≤ len.toNat := UInt64.le_iff_toNat_le.mp enough
+    have startInRange : ¬ len < start := fun lt =>
+      Nat.not_lt.mpr le (UInt64.lt_iff_toNat_lt.mp lt)
     by_cases fits : size ≤ len - start
     · have inRange : start.toNat + size.toNat ≤ len.toNat := by
-        have := UInt64.le_iff_toNat_le.mp fits
-        have := UInt64.le_iff_toNat_le.mp enough
-        omega
+        rw [Nat.add_comm]
+        exact Nat.add_le_of_le_sub le (init ▸ UInt64.le_iff_toNat_le.mp fits)
       have noWrap : start.toNat + size.toNat < 2^64 :=
         Nat.lt_of_le_of_lt inRange len.toNat_lt
-      have sizeInRange : ¬ len - start < size := by
-        simpa [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] using fits
+      have sizeInRange : ¬ len - start < size := fun lt =>
+        Nat.not_lt.mpr (UInt64.le_iff_toNat_le.mp fits) (UInt64.lt_iff_toNat_lt.mp lt)
       simp [Vesper.checked_payload_end, startInRange, sizeInRange,
         inRange, UInt64.toNat_add, Nat.mod_eq_of_lt noWrap]
-    · have past : len - start < size := by
-        simpa [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] using fits
-      have noFit : ¬ start.toNat + size.toNat ≤ len.toNat := by
-        have := UInt64.lt_iff_toNat_lt.mp past
-        omega
+    · have past : len - start < size :=
+        UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_le (mt UInt64.le_iff_toNat_le.mpr fits))
+      have noFit : ¬ start.toNat + size.toNat ≤ len.toNat := fun sum => by
+        rw [Nat.add_comm] at sum
+        exact Nat.not_lt.mpr (Nat.le_sub_of_add_le sum) (init ▸ UInt64.lt_iff_toNat_lt.mp past)
       simp [Vesper.checked_payload_end, startInRange, past, noFit]
-  · have past : len < start := by
-      simpa [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le] using enough
-    have noFit : ¬ start.toNat + size.toNat ≤ len.toNat := by
-      have := UInt64.lt_iff_toNat_lt.mp past
-      omega
+  · have past : len < start :=
+      UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_le (mt UInt64.le_iff_toNat_le.mpr enough))
+    have noFit : ¬ start.toNat + size.toNat ≤ len.toNat := fun sum =>
+      Nat.not_lt.mpr (Nat.le_trans (Nat.le_add_right _ _) sum) (UInt64.lt_iff_toNat_lt.mp past)
     simp [Vesper.checked_payload_end, past, noFit]
 
-/-- info: 'Vesper.Kernel.SourceBounds.checked_payload_end_exact' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Vesper.Kernel.SourceBounds.checked_payload_end_exact' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms checked_payload_end_exact
 

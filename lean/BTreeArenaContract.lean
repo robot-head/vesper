@@ -970,6 +970,7 @@ private theorem edits_fit {cmp : K → K → Ordering}
         omega
       rw [edits]
       rw [show BTreeArenaRoutes.build f left right sep = w from rfl]
+      dsimp only
       split
       · intro v mem
         obtain rfl := List.mem_singleton.mp mem

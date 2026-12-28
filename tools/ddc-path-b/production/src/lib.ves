@@ -1,0 +1,189 @@
+// Production only. The test writer has no dependency on this package.
+// Authenticate the report with Aegis before passing any bytes to the DDC
+// gate. Expected measurements, collateral floors, registry, release lock
+// and time are relying-party inputs, independent of the evidence bundle.
+use @vesper/aegis::amd_collateral::{SnpCollateral, SnpTcbBaseline, check_snp_crl_floor};
+use @vesper/aegis::claim_types::{SHA384_LEN, TcbStatus};
+use @vesper/aegis::error::AttestError;
+use @vesper/aegis::intel_collateral::{TdxCollateralFloor, check_collateral_floor};
+use @vesper/aegis::intel_policy::TCB_UP_TO_DATE;
+use @vesper/aegis::intel_verify::{TdxCollateral, verify_tdx_collateral};
+use @vesper/aegis::quote_view::{TD_ATTRIBUTE_DEBUG, TD_MR_LEN, TD_REPORT_DATA_LEN};
+use @vesper/aegis::roots::{AmdProduct, amd_ark, intel_sgx_root_ca, pinned_trust_root};
+use @vesper/aegis::snp_report::SNP_POLICY_DEBUG;
+use @vesper/aegis::snp_verify::verify_snp_collateral;
+use @vesper/ddc-audit::{
+    AuditError,
+    AuditReport,
+    Comparison,
+    Platform,
+    Profile,
+    audit_ddc_bootstrap_quorum,
+};
+use @vesper/loom-trust::{Bundle, Policy};
+
+const NS_PER_SECOND: u64 = 1000000000;
+
+pub struct TdxPins {
+    pub mr_td: ChunkSeq[u8],
+    pub rtmr0: ChunkSeq[u8],
+    pub rtmr1: ChunkSeq[u8],
+    pub rtmr2: ChunkSeq[u8],
+    pub rtmr3: ChunkSeq[u8],
+    pub floor: TdxCollateralFloor,
+}
+
+pub struct SnpPins {
+    pub product: AmdProduct,
+    pub launch: ChunkSeq[u8],
+    pub vmpl: u32,
+    pub baseline: SnpTcbBaseline,
+    pub crl_floor: u64,
+}
+
+pub enum HardwarePolicy {
+    Intel(TdxPins),
+    Amd(SnpPins),
+}
+
+pub enum HardwareEvidence {
+    TdxQuote(ChunkSeq[u8], TdxCollateral),
+    SnpReport(ChunkSeq[u8], SnpCollateral),
+}
+
+pub copy enum ReleaseError {
+    WrongPlatform,
+    StalePlatform,
+    DebugEnabled,
+    MeasurementMismatch,
+    Quorum(AuditError),
+}
+
+fn matches(in bytes: Slice[u8], offset: u64, in pin: Slice[u8]) -> bool {
+    pin.len() == TD_MR_LEN
+        && offset <= bytes.len()
+        && TD_MR_LEN <= bytes.len() -% offset
+        && bytes[offset..(offset +% TD_MR_LEN)].eq(in pin)
+}
+
+fn intel(
+    in bytes: Slice[u8],
+    in collateral: TdxCollateral,
+    in pins: TdxPins,
+    now_ns: u64,
+) -> Result[ChunkSeq[u8], ReleaseError] eff [Ffi[Crypto], Fail[AttestError]] {
+    let root = pinned_trust_root(intel_sgx_root_ca());
+    let check = verify_tdx_collateral(in bytes, in collateral, in root, now_ns);
+    check_collateral_floor(in check.tcb_info, in check.qe_identity, pins.floor);
+    if check.evaluation.status != TCB_UP_TO_DATE || check.current.status != TCB_UP_TO_DATE {
+        return Result::Err(ReleaseError::StalePlatform);
+    }
+    let q = check.quote;
+    if (q.td_attributes & TD_ATTRIBUTE_DEBUG) != 0 {
+        return Result::Err(ReleaseError::DebugEnabled);
+    }
+    if !matches(in bytes, q.mr_td, in pins.mr_td.as_slice())
+        || !matches(in bytes, q.rtmr0, in pins.rtmr0.as_slice())
+        || !matches(in bytes, q.rtmr1, in pins.rtmr1.as_slice())
+        || !matches(in bytes, q.rtmr2, in pins.rtmr2.as_slice())
+        || !matches(in bytes, q.rtmr3, in pins.rtmr3.as_slice())
+    {
+        return Result::Err(ReleaseError::MeasurementMismatch);
+    }
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in bytes[q.report_data..(q.report_data +% TD_REPORT_DATA_LEN)]);
+    Result::Ok(sink data)
+}
+
+fn amd(
+    in bytes: Slice[u8],
+    sink collateral: SnpCollateral,
+    in pins: SnpPins,
+    now_ns: u64,
+) -> Result[ChunkSeq[u8], ReleaseError] eff [Ffi[Crypto], Fail[AttestError]] {
+    if pins.product != collateral.product {
+        return Result::Err(ReleaseError::WrongPlatform);
+    }
+    let root = pinned_trust_root(amd_ark(pins.product));
+    let check = verify_snp_collateral(
+        in bytes,
+        sink collateral,
+        in root,
+        now_ns,
+        Option::Some(pins.baseline),
+    );
+    check_snp_crl_floor(check.crl_this_update, Option::Some(pins.crl_floor));
+    if !check.revocation_checked || check.status != Option::Some(TcbStatus::TcbUpToDate) {
+        return Result::Err(ReleaseError::StalePlatform);
+    }
+    if (check.report.policy & SNP_POLICY_DEBUG) != 0 {
+        return Result::Err(ReleaseError::DebugEnabled);
+    }
+    if check.report.vmpl != pins.vmpl
+        || pins.launch.len() != SHA384_LEN
+        || !check.report.measurement.as_slice().eq(in pins.launch.as_slice())
+    {
+        return Result::Err(ReleaseError::MeasurementMismatch);
+    }
+    Result::Ok(sink check.report.report_data)
+}
+
+// Aegis uses Unix nanoseconds. Lila validity intervals use Unix seconds.
+// Neither bytes from the simulator nor a bare report-data field are a
+// HardwareEvidence. A failed quote verification propagates AttestError.
+pub fn audit_ddc_release(
+    in build: Comparison,
+    in pinned_lock: Slice[u8],
+    in certificates: Slice[u8],
+    in pins: HardwarePolicy,
+    sink evidence: HardwareEvidence,
+    in statements: Bundle,
+    in registry: Policy,
+    now_ns: u64,
+) -> Result[AuditReport, ReleaseError] eff [Ffi[Crypto], Fail[AttestError]] {
+    let (platform, data) = match evidence {
+        HardwareEvidence::TdxQuote(bytes, collateral) => match pins {
+            HardwarePolicy::Intel(p) => {
+                let field = intel(in bytes.as_slice(), in collateral, in p, now_ns)?;
+                (Platform::Tdx, field)
+            },
+            _ => return Result::Err(ReleaseError::WrongPlatform),
+        },
+        HardwareEvidence::SnpReport(bytes, collateral) => match pins {
+            HardwarePolicy::Amd(p) => {
+                let field = amd(in bytes.as_slice(), sink collateral, in p, now_ns)?;
+                (Platform::SevSnp, field)
+            },
+            _ => return Result::Err(ReleaseError::WrongPlatform),
+        },
+    };
+    match audit_ddc_bootstrap_quorum(
+        in build,
+        in pinned_lock,
+        in certificates,
+        platform,
+        Profile::Hardware,
+        in data.as_slice(),
+        in statements,
+        in registry,
+        now_ns / NS_PER_SECOND,
+    ) {
+        Result::Ok(r) => Result::Ok(r),
+        Result::Err(e) => Result::Err(ReleaseError::Quorum(e)),
+    }
+}
+
+test {
+    fn test_measurements_have_an_exact_width_and_offset() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(TD_MR_LEN +% 1, 1);
+        bytes.try_set(0, 0);
+        let mut pin = ChunkSeq::new[u8]();
+        pin.resize(TD_MR_LEN, 1);
+        matches(in bytes.as_slice(), 1, in pin.as_slice())
+            && !matches(in bytes.as_slice(), 0, in pin.as_slice())
+            && !matches(in bytes.as_slice(), 2, in pin.as_slice())
+            && !matches(in bytes.as_slice(), u64::MAX, in pin.as_slice())
+            && !matches(in bytes.as_slice(), 0, in pin[0..1])
+    }
+}
