@@ -49,7 +49,7 @@ const TAB: u8 = 9;
 const NO_DECLINE: u64 = 0;
 // The view input's empty counts after the diagnostics: cursors,
 // binding and member queries, capability ceiling flag and entries.
-const NO_QUERY_WORDS: u64 = 5;
+const NO_NAME_QUERY_WORDS: u64 = 3;
 const DIAGNOSTIC_WORDS: u64 = 2;
 const NULL_ROW: Str = "null";
 pub const OBLIGATIONS_NONE: u64 = 0;
@@ -183,6 +183,38 @@ pub fn read_position(
     true
 }
 
+// A package's capability ceiling: the entries of its `capability_ceiling`,
+// white space removed, each ending in `CEILING_END`. A request without one
+// flags no candidate.
+pub struct Ceiling {
+    pub set: bool,
+    pub entries: ChunkSeq[u8],
+}
+
+pub const CEILING_END: u8 = 0;
+
+pub fn no_ceiling() -> Ceiling {
+    Ceiling { set: false, entries: ChunkSeq::new[u8]() }
+}
+
+// The ceiling's words: whether there is one, the entry count, then each
+// entry's offset and length in the names blob, which holds the entries from
+// `base` on.
+fn put_ceiling(inout o: ChunkSeq[u8], in ceiling: Ceiling, base: u64) {
+    put_word(inout o, if ceiling.set { 1 } else { 0 });
+    let mut spans = ChunkSeq::new[u64]();
+    let mut start: u64 = 0;
+    for i in 0..ceiling.entries.len() {
+        if ceiling.entries.as_slice().try_get(i) == Option::Some(CEILING_END) {
+            spans.push(base +% start);
+            spans.push(i -% start);
+            start = i +% 1;
+        }
+    }
+    put_word(inout o, spans.len() / 2);
+    put_words(inout o, in spans.as_slice());
+}
+
 // The input of the request layer for one request over the document `uri`
 // with text `text`, on the checker part `lens` and a view of `status`
 // (`view_text` is the text the facts were checked on).
@@ -198,25 +230,28 @@ fn request_input(
     kind: u64,
     in positions: Slice[u64],
     in diagnostics: ChunkSeq[u64],
+    in ceiling: Ceiling,
 ) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     put_words(inout o, in lens.prefix.as_slice());
     put_word(inout o, status);
     // The repaired regions, then the diagnostics' spans (those of the repaired
     // text, which the regions absorb), no cursors, binding or member queries,
-    // no capability ceiling.
+    // then the capability ceiling.
     put_word(inout o, regions.len() / REGION_WORDS);
     put_words(inout o, in regions);
     put_word(inout o, diagnostics.len() / DIAGNOSTIC_WORDS);
     put_words(inout o, in diagnostics);
-    for _ in 0..NO_QUERY_WORDS {
+    for _ in 0..NO_NAME_QUERY_WORDS {
         put_word(inout o, 0);
     }
+    put_ceiling(inout o, in ceiling, lens.names.len());
     put_word(inout o, view_text.len());
-    put_word(inout o, lens.names.len());
+    put_word(inout o, lens.names.len() +% ceiling.entries.len());
     put_word(inout o, 1);
     o.extend(in view_text);
     o.extend(in lens.names.as_slice());
+    o.extend(in ceiling.entries.as_slice());
     put_index_limits(inout o);
     put_word(inout o, uri.len());
     put_word(inout o, text.len());
@@ -340,6 +375,7 @@ fn lens_answer(
     found: Found,
     kind: u64,
     in positions: Slice[u64],
+    in ceiling: Ceiling,
     inout result: ChunkSeq[u8],
 ) -> u64 {
     let text_end = found.text_at +% found.text_len;
@@ -357,6 +393,7 @@ fn lens_answer(
         kind,
         in positions,
         in ChunkSeq::new[u64](),
+        in no_ceiling(),
     );
     let mut unavailable = false;
     let rows = lens_requests_bytes(in first.as_slice());
@@ -450,18 +487,21 @@ fn lens_answer(
         kind,
         in positions,
         in ChunkSeq::new[u64](),
+        in ceiling,
     );
     let mut again = false;
     let more = lens_requests_bytes(in second.as_slice());
     answer_of(in more.as_slice(), kind, inout again, inout result)
 }
 
-// `textDocument/completion`.
+// `textDocument/completion`, flagging the candidates whose effects exceed
+// `ceiling`.
 pub fn completion_result(
     in doc: Doc,
     in body: Slice[u8],
     params: u64,
     in docs: Slice[u8],
+    in ceiling: Ceiling,
     inout result: ChunkSeq[u8],
 ) -> u64 {
     let mut uri = ChunkSeq::new[u8]();
@@ -488,6 +528,7 @@ pub fn completion_result(
         found,
         KIND_COMPLETION,
         in positions[0..2],
+        in ceiling,
         inout result,
     )
 }
@@ -556,7 +597,15 @@ pub fn inlay_result(
     if !found.ok {
         return invalid_params(inout result, in "document URI is not open".as_bytes());
     }
-    lens_answer(in uri.as_slice(), in docs, found, KIND_INLAY, in positions[0..4], inout result)
+    lens_answer(
+        in uri.as_slice(),
+        in docs,
+        found,
+        KIND_INLAY,
+        in positions[0..4],
+        in no_ceiling(),
+        inout result,
+    )
 }
 
 // The poison notices and the Lens metadata of a parse-damaged document
@@ -676,6 +725,7 @@ fn poison_rows(
         KIND_HOVER,
         in positions[0..2],
         in diagnostics,
+        in no_ceiling(),
     );
     let rows = lens_requests_bytes(in input.as_slice());
     let dump = rows.as_slice();
@@ -773,6 +823,7 @@ pub fn obligation_text_view(
         KIND_HOVER,
         in positions[0..2],
         in ChunkSeq::new[u64](),
+        in no_ceiling(),
     );
     let rows = lens_requests_bytes(in input.as_slice());
     let dump = rows.as_slice();

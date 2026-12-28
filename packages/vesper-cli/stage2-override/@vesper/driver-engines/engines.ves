@@ -21,6 +21,7 @@ use @vesper-std/fs::{
     symlink_metadata_path,
 };
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use @vesper-std/toml::parse as parse_toml;
 use @vesper/cli-commands::{
     PrintFailed,
     blake3_hex,
@@ -64,7 +65,11 @@ use @vesper/lint-engine::preflight::{preflight_verdict, standalone_graph_budget}
 use @vesper/lint-engine::sources::lint_path;
 use @vesper/lsp-session::{
     Answer,
+    CEILING_END,
+    Ceiling,
+    ceiling_completion,
     checked_package_params,
+    completion_uri,
     joined_uri,
     manifest_dependency_path,
     manifest_sys_path,
@@ -1844,6 +1849,10 @@ const BACKSLASH: u8 = 92;
 const COLON: u8 = 58;
 const DASH: u8 = 45;
 const DOT: u8 = 46;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
 const MANIFEST_NAME: Str = "Loom.toml";
 const LINT_STAGE_PREFIX: Str = ".vesper-lint-";
 const MAX_LINT_PATH_BYTES: u64 = 1048576;
@@ -2482,6 +2491,14 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
     if sys != Answer::AnsDeclined {
         return (sys, result);
     }
+    // A completion in a package flags what its capability ceiling rules out.
+    if let Option::Some(uri) = completion_uri(in body) {
+        let ceiling = package_ceiling(in uri.as_slice());
+        if ceiling.set {
+            let answer = ceiling_completion(in body, in docs, in ceiling, inout result);
+            return (answer, result);
+        }
+    }
     let mut record = ChunkSeq::new[u8]();
     let answer = session_request(
         in body,
@@ -2493,6 +2510,61 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
         inout record,
     );
     (answer, result)
+}
+
+// The `capability_ceiling` of the package that holds the document `uri`, unset
+// when no manifest above it has a readable one.
+fn package_ceiling(in uri: Slice[u8]) -> Ceiling eff [Ffi[StdFs]] {
+    let mut ceiling = Ceiling { set: false, entries: ChunkSeq::new[u8]() };
+    let Option::Some(path) = local_uri_path(in uri) else {
+        return ceiling;
+    };
+    let windows = path.as_slice().try_get(1) == Option::Some(COLON);
+    let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) else {
+        return ceiling;
+    };
+    if manifest.is_empty() {
+        return ceiling;
+    }
+    let Result::Ok(source) = read_lint_file(in manifest.as_slice(), true) else {
+        return ceiling;
+    };
+    add_ceiling(inout ceiling, in source.bytes.as_slice());
+    ceiling
+}
+
+// Read `package.capability_ceiling` of the manifest text `source`.
+fn add_ceiling(inout ceiling: Ceiling, in source: Slice[u8]) {
+    if String::from_utf8(in source).is_none() {
+        return;
+    }
+    let doc = parse_toml(in source);
+    let Option::Some(root) = doc.root_id() else {
+        return;
+    };
+    let Option::Some(package) = doc.field(root, in "package") else {
+        return;
+    };
+    let Option::Some(listed) = doc.field(package, in "capability_ceiling") else {
+        return;
+    };
+    let Option::Some(entries) = doc.array_values(listed) else {
+        return;
+    };
+    ceiling.set = true;
+    for id in entries.as_slice() {
+        if let Option::Some(name) = doc.string_bytes(id) {
+            // The ranking compares entries with effects rendered without
+            // white space.
+            for i in 0..name.len() {
+                let byte = name.as_slice().try_get(i).unwrap_or(CEILING_END);
+                if byte != SPACE && byte != TAB && byte != LINE_FEED && byte != CARRIAGE_RETURN {
+                    ceiling.entries.push(byte);
+                }
+            }
+            ceiling.entries.push(CEILING_END);
+        }
+    }
 }
 
 // The Vesper session's request seam: the answer to the
