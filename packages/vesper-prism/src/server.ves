@@ -50,6 +50,7 @@ use @vesper/prism-http1::response::{
 use @vesper/prism-http1::routing::{ParsedRequest, Parsing, parsed_request};
 use @vesper/prism-http2::HTTP2_CLIENT_PREFACE;
 use @vesper/prism-http2::connection::{
+    HTTP2_CANCEL,
     HTTP2_INTERNAL_ERROR,
     Http2Connection,
     Http2Request,
@@ -106,6 +107,7 @@ use self::responder::{
     HeadersPending,
     Responder,
     ResponseSent,
+    SentKind,
     StreamingBody,
     responder_new,
     response_sent_take,
@@ -119,6 +121,7 @@ const MAX_CONNECTIONS: u64 = 1024;
 const MAX_STREAMS: u64 = 100;
 const REQUEST_MS: u64 = 30000;
 const IDLE_MS: u64 = 60000;
+const DEADLINE_MS: u64 = 30000;
 // How long a closed connection is read and discarded, so that the peer gets
 // the last response rather than a reset.
 const LINGER_MS: u64 = 2000;
@@ -157,6 +160,9 @@ pub copy struct ServerConfig {
     pub idle_ms: u64,
     // The longest WebSocket message a peer may send, fragments joined.
     pub max_message_bytes: u64,
+    // `Responder::deadline_passed` answers true this long after the turn that
+    // called the handler began. 0 is never.
+    pub deadline_ms: u64,
 }
 
 pub fn server_config() -> ServerConfig {
@@ -168,6 +174,7 @@ pub fn server_config() -> ServerConfig {
         request_ms: REQUEST_MS,
         idle_ms: IDLE_MS,
         max_message_bytes: MAX_MESSAGE_BYTES,
+        deadline_ms: DEADLINE_MS,
     }
 }
 
@@ -247,6 +254,15 @@ copy struct Body {
     phase: BodyPhase,
     // The last call wrote something, so there may be more to ask for.
     fed: bool,
+}
+
+// When a handler called in the turn that began at `now` is out of time.
+fn expiry(config: ServerConfig, now: u64) -> u64 {
+    if config.deadline_ms == 0 {
+        0
+    } else {
+        now +% config.deadline_ms
+    }
 }
 
 // What a program's handlers take beyond whole responses.
@@ -1156,6 +1172,8 @@ fn h2_serve[S, e: eff](
             config,
             takes,
             client.id,
+            client.fd,
+            now,
         );
         for body in opened {
             client.bodies.push(body);
@@ -1185,6 +1203,8 @@ fn h2_answer[S, e: eff](
     config: ServerConfig,
     takes: Takes,
     client: u64,
+    peer: i32,
+    now: u64,
 ) -> u64 eff [e] {
     let mut answered: u64 = 0;
     while h2_has_room(in h2, config) {
@@ -1198,6 +1218,8 @@ fn h2_answer[S, e: eff](
                     config,
                     takes,
                     client,
+                    peer,
+                    now,
                 );
                 if let Option::Some(body) = streamed {
                     bodies.push(body);
@@ -1232,15 +1254,21 @@ fn h2_stream[S, e: eff](
     config: ServerConfig,
     takes: Takes,
     client: u64,
+    peer: i32,
+    now: u64,
 ) -> Option[Body] eff [e] {
     let stream = request.stream;
     match parsed_request(sink h2_request(sink request), config.target) {
         Parsing::ParsedWell(parsed) => {
             let head = parsed.request.head.is_head;
             let id = request_id(client, widen_u64(stream));
-            let sent = handler(inout state, in parsed, sink responder_new(id));
-            let (_, response, upgrade, streamed) = response_sent_take(sink sent);
-            if !upgrade.is_empty() || (streamed && !takes.bodies) {
+            let responder = responder_new(id, peer, expiry(config, now));
+            let sent = handler(inout state, in parsed, sink responder);
+            let (_, response, upgrade, kind) = response_sent_take(sink sent);
+            let streamed = kind == SentKind::SentStreamed;
+            if kind == SentKind::SentAborted {
+                http2_reset(inout h2, stream, HTTP2_CANCEL);
+            } else if !upgrade.is_empty() || (streamed && !takes.bodies) {
                 h2_refuse(inout h2, stream, NOT_IMPLEMENTED);
             } else if streamed {
                 let started = h2_start(
@@ -1475,7 +1503,7 @@ fn client_answer[S, e: eff](
                     inout state,
                     handler,
                     sink inbound,
-                    config.target,
+                    config,
                     takes,
                     now,
                 );
@@ -1491,6 +1519,7 @@ fn request_answer[S, e: eff](
     inout client.{
         bodies,
         dead,
+        fd,
         http,
         input,
         socket.heard_ms,
@@ -1503,16 +1532,21 @@ fn request_answer[S, e: eff](
         e
     ],
     sink inbound: Inbound,
-    limits: TargetLimits,
+    config: ServerConfig,
     takes: Takes,
     now: u64,
 ) eff [e] {
     let Inbound { id, request } = inbound;
-    match parsed_request(sink request, limits) {
+    match parsed_request(sink request, config.target) {
         Parsing::ParsedWell(parsed) => {
             let head = parsed.request.head.is_head;
-            let sent = handler(inout state, in parsed, sink responder_new(id));
-            let (answered, response, upgrade, streamed) = response_sent_take(sink sent);
+            let responder = responder_new(id, client.fd, expiry(config, now));
+            let sent = handler(inout state, in parsed, sink responder);
+            let (answered, response, upgrade, kind) = response_sent_take(sink sent);
+            if kind == SentKind::SentAborted {
+                client.dead = true;
+                return;
+            }
             if !upgrade.is_empty() {
                 client_upgrade(
                     inout client,
@@ -1524,7 +1558,7 @@ fn request_answer[S, e: eff](
                 );
                 return;
             }
-            if streamed {
+            if kind == SentKind::SentStreamed {
                 if takes.bodies {
                     client_stream(inout client, answered, in response, head);
                 } else {
