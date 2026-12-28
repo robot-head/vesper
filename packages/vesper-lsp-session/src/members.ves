@@ -58,7 +58,7 @@ use @vesper/lsp-features::refs::{
     spells,
     token_at,
 };
-use @vesper/lsp-features::rename::{rename_name_problem, rename_put_edits};
+use @vesper/lsp-features::rename::{rename_name_problem, rename_put_edits, rename_reaches};
 use @vesper/span::Position;
 use self::answer::Answer;
 use self::project::{
@@ -123,6 +123,7 @@ pub struct MemberSearch {
     key: ChunkSeq[u8],
     module: u64,
     start: u64,
+    end: u64,
     owner_start: u64,
     owner: ChunkSeq[u8],
     kind: u64,
@@ -232,6 +233,7 @@ pub fn member_search_new(
         key: ChunkSeq::new[u8](),
         module: NO_MODULE,
         start: 0,
+        end: 0,
         owner_start: 0,
         owner: ChunkSeq::new[u8](),
         kind: 0,
@@ -684,6 +686,7 @@ fn plan_module(inout job: MemberSearch, module: u64) {
 fn take_target(
     inout job.{
         callable,
+        end,
         kind,
         module,
         owner,
@@ -707,6 +710,7 @@ fn take_target(
     };
     job.module = module;
     job.start = token_start_of(in scan, i);
+    job.end = at_u64(in scan.end.as_slice(), i);
     job.kind = member.kind;
     job.callable = member.callable;
     job.owner_start = token_start_of(in scan, member.owner);
@@ -821,25 +825,11 @@ fn target_variant(inout job: MemberSearch) -> bool {
 fn plan(inout job: MemberSearch) {
     job.planned = true;
     if job.module != NO_MODULE {
-        let (from, to) = part(in job, job.module, TEXT_PART);
-        let mut end = job.start;
-        while end < to -% from && names(job.pool.try_get(from +% end).unwrap_or(0)) {
-            end = end +% 1;
-        }
-        hit(inout job, job.module, job.start, end);
+        hit(inout job, job.module, job.start, job.end);
     }
     for module in 0..module_count(in job) {
         plan_module(inout job, module);
     }
-}
-
-fn names(byte: u8) -> bool {
-    (byte >= b'a' && byte <= b'z')
-        || (byte >= b'A' && byte <= b'Z')
-        || (byte >= b'0' && byte <= b'9')
-        || byte == b'_'
-        || byte == b'#'
-        || byte >= 128
 }
 
 // Every module has been added: finds the declaration, or plans the query that
@@ -1030,16 +1020,22 @@ pub fn member_search_name(in job: MemberSearch) -> ChunkSeq[u8] {
     name
 }
 
-// A module outside the package, read for uses when it holds `import`, the
-// package's name followed by `::`.
+// A module outside the package, read for uses when a path of it goes through
+// `package`, the last part of the package's name.
 pub fn member_search_outside(
     inout job: MemberSearch,
     in key: Slice[u8],
     in uri: Slice[u8],
     in text: Slice[u8],
-    in import: Slice[u8],
+    in package: Slice[u8],
 ) {
-    if !holds(in text, in import) || !holds(in text, in job.name.as_slice()) {
+    if !holds(in text, in package) || !holds(in text, in job.name.as_slice()) {
+        return;
+    }
+    let Option::Some(scan) = scan_of(in text, in key) else {
+        return;
+    };
+    if !rename_reaches(in scan, in text, in package) {
         return;
     }
     add_module(inout job, in key, in uri, in text, true);
