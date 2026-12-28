@@ -3,7 +3,7 @@
 // by $VESPER with the fixtures of the repository named by $VESPER_REPO (see @vesper-test/live).
 use @vesper-std/env::{var};
 use @vesper-test/blackbox::Captured;
-use @vesper-test/blackbox::scratch::{close, open, path};
+use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
 use @vesper-test/live::{
     after_marker,
     build_tool,
@@ -28,6 +28,13 @@ const NO_INPUT: Str = "";
 const TEST_COUNT: u64 = 9;
 
 const FIXTURES: Str = "/tests/fixtures/sim_fibers/";
+// A test block may read ghost values.
+const GHOST_FILE: Str = "ghost_block.ves";
+const GHOST_BLOCK: Str = "fn made() -> ghost u64 {\n    7\n}\n\ntest {\n    fn test_reads_ghost() -> bool {\n        let ghost value = made();\n        value == 7\n    }\n}\n";
+// A test block that is never closed.
+const OPEN_FILE: Str = "open_block.ves";
+const OPEN_BLOCK: Str = "test {\n    fn test_true() -> bool { true }\n";
+const SYNTAX_CODE: Str = "E0002";
 const SEED: Str = "42";
 const CANCEL: Str = "cancel.ves";
 const REPLAY_MARKER: Str = "--replay ";
@@ -299,10 +306,20 @@ fn disjoint_children(in compiler: Str, in dir: Str, in repo: Str) -> bool
         && check(says(in missing, in "unknown fiber 'not_a_function'"), in "unknown fiber")
 }
 
-// The functions of a `test { }` block are explored, and a block without one is not passed over
-// for `main`.
-fn test_blocks(in compiler: Str, in dir: Str, in repo: Str) -> bool
+// The functions of a `test { }` block are explored as test functions, and a block without one is
+// not passed over for `main`.
+fn test_blocks(in compiler: Str, in scratch: ScratchDir, in repo: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let location = path(in scratch);
+    let dir = location.as_str();
+    let ghost = write_file(in scratch, in GHOST_FILE, in GHOST_BLOCK.as_bytes());
+    let open_block = write_file(in scratch, in OPEN_FILE, in OPEN_BLOCK.as_bytes());
+    let (ghost_file, open_file) = match (ghost, open_block) {
+        (Result::Ok(ghost_file), Result::Ok(open_file)) => (ghost_file, open_file),
+        _ => return check(false, in "the block sources are written"),
+    };
+    let (ghost_ok, ghost_said) = simulate(in compiler, in dir, in ghost_file.as_str(), in "");
+    let (open_ok, open_said) = simulate(in compiler, in dir, in open_file.as_str(), in "");
     let file = fixture(in repo, in "test_block.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "");
     let helpers = fixture(in repo, in "test_block_helpers.ves");
@@ -312,11 +329,17 @@ fn test_blocks(in compiler: Str, in dir: Str, in repo: Str) -> bool
         && check(says(in text, in "test_true"), in "the other test runs")
         && check(!helpers_ok, in "a block with nothing to run fails")
         && check(says(in said, in "no function to run"), in "it says why")
+        && check(ghost_ok, in "a block may read ghost values")
+        && check(says(in ghost_said, in "test_reads_ghost"), in "the ghost-reading test runs")
+        && check(!open_ok, in "a block that is never closed is refused")
+        && check(says(in open_said, in SYNTAX_CODE), in "as a syntax error")
 }
 
 // The test numbered `which` in `d`.
-fn run_test(in compiler: Str, in repo: Str, in d: Str, which: u64) -> bool
+fn run_test(in compiler: Str, in repo: Str, in scratch: ScratchDir, which: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let location = path(in scratch);
+    let d = location.as_str();
     if which == 0 {
         lost_updates(in compiler, in d, in repo)
     } else if which == 1 {
@@ -332,7 +355,7 @@ fn run_test(in compiler: Str, in repo: Str, in d: Str, which: u64) -> bool
     } else if which == 6 {
         live_shadow(in compiler, in d, in repo)
     } else if which == 7 {
-        test_blocks(in compiler, in d, in repo)
+        test_blocks(in compiler, in scratch, in repo)
     } else {
         disjoint_children(in compiler, in d, in repo)
     }
@@ -357,7 +380,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         in "the fuzz tool builds",
     );
     for which in 0..TEST_COUNT {
-        passed = passed && run_test(in compiler.as_str(), in repo.as_str(), dir.as_str(), which);
+        passed = passed && run_test(in compiler.as_str(), in repo.as_str(), in scratch, which);
     }
     let _ = close(sink scratch);
     if passed { EXIT_PASSED } else { EXIT_FAILED }
