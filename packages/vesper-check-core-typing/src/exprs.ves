@@ -679,6 +679,7 @@ pub copy struct PatX {
 
 const FN_SIG_EFFECTFUL: u64 = 1;
 const FN_SIG_CONSTANT: u64 = 2;
+const FN_SIG_PRIVATE: u64 = 4;
 
 pub copy struct FnSig {
     name: u32,
@@ -698,6 +699,8 @@ pub copy struct FnSig {
     effect: u32,
     // The row's tail symbol + 1, or 0 (closed).
     row_tail: u32,
+    // A method declared without `pub`, private to its package.
+    private: bool,
 }
 
 // A handler clause: the operation name (the return clause's is ignored),
@@ -1546,6 +1549,7 @@ fn fn_sig_rows_clone(in rows: Slice[FnSig]) -> ChunkSeq[FnSig] {
                     inst_count: r.inst_count,
                     effect: r.effect,
                     row_tail: r.row_tail,
+                    private: r.private,
                 }),
             Option::None => {},
         }
@@ -2269,6 +2273,7 @@ impl Ck {
                 inst_count: 0,
                 effect: NONE32,
                 row_tail: 0,
+                private: false,
             },
         }
     }
@@ -2902,6 +2907,7 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             inst_count: 0,
             effect: NONE32,
             row_tail: 0,
+            private: false,
         };
         read_row(inout reader, in bytes, inout ck, inout sig);
         ex.a = n32(ck.fns.len());
@@ -3035,6 +3041,7 @@ fn read_sig(
         inst_count: 0,
         effect: NONE32,
         row_tail: 0,
+        private: false,
     }
 }
 
@@ -3101,6 +3108,7 @@ pub fn read_fns(
         let sig_flags = reader.word(in bytes);
         sig.effectful = (sig_flags & FN_SIG_EFFECTFUL) != 0;
         sig.constant = (sig_flags & FN_SIG_CONSTANT) != 0;
+        sig.private = (sig_flags & FN_SIG_PRIVATE) != 0;
         read_row(inout reader, in bytes, inout ck, inout sig);
         sig.inferred = tyw(in ck.ctx, reader.word(in bytes));
         let id = n32(ck.fns.len());
@@ -10422,7 +10430,8 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         inst_start: 0,
         inst_count: 0,
         effect: NONE32,
-        row_tail: 0
+        row_tail: 0,
+        private: false,
     };
     ck.value_callee = true;
     let result = apply(inout ck, sig, ex, NONE32, expected);
@@ -12054,6 +12063,29 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
     apply_specialized(inout ck, sig, ex, receiver, expected, NONE32)
 }
 
+// Whether the function `name` belongs to a dependency other than the package
+// of the function being checked. A dependency's names start `@scope/name::`;
+// the root package's and the preludes' do not.
+fn of_another_package(in ck: Ck, name: u32) -> bool {
+    let mut owned = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout owned);
+    if owned.is_empty() || u8_at(in owned, 0) != AT_SIGN {
+        return false;
+    }
+    let mut caller = ChunkSeq::new[u8]();
+    ck.ctx.names.write(ck.fsig(ck.current).name, inout caller);
+    for i in 0..owned.len() {
+        let c = u8_at(in owned, i);
+        if i >= caller.len() || u8_at(in caller, i) != c {
+            return true;
+        }
+        if c == COLON {
+            return false;
+        }
+    }
+    false
+}
+
 fn apply_specialized(
     inout ck: Ck,
     sig: FnSig,
@@ -12064,6 +12096,17 @@ fn apply_specialized(
 ) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
+    if sig.private && of_another_package(in ck, sig.name) {
+        fail(
+            inout ck,
+            "E0112 '$n' is private to its package",
+            w(sig.name),
+            0,
+            0,
+            ex.start,
+            ex.end,
+        );
+    }
     let generics = fn_generics(in ck, sig);
     let mut vars = vars_new();
     let bound_specialized = is_bound_specialized_stub(in ck.ctx.names, sig.name);
