@@ -52,7 +52,7 @@ pub enum State {
     /// Peer's FIN received, waiting for the local close.
     CloseWait,
     /// FINs crossed (simultaneous close), waiting for ACK of ours.
-    Closing,
+    SimultaneousClose,
     /// Peer closed first; our FIN sent, waiting for its ACK.
     LastAck,
     /// Waiting 2·MSL before reuse.
@@ -186,7 +186,7 @@ pub enum CloseReason {
     /// RST received in SYN-SENT/active SYN-RECEIVED.
     Refused,
     /// Retransmission limit reached.
-    TimedOut,
+    RetransmitTimeout,
     /// Local abort.
     Aborted,
 }
@@ -195,7 +195,7 @@ pub enum CloseReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Reached ESTABLISHED.
-    Connected,
+    ConnectionOpened,
     /// The peer's FIN was received in order: no more data will arrive.
     PeerFinished,
     /// The connection reached CLOSED.

@@ -52,6 +52,7 @@ use self::{
 };
 use @vesper/ffi::c_wstr;
 use self::sys::{
+    invalid_fd,
     os_close,
     os_create_private,
     os_file_id,
@@ -65,8 +66,6 @@ use self::sys::{
 use self::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 
 use self::sys::os as os;
-
-const CLOSED_FD: i32 = -1;
 
 const OPEN_MODE_READ: u32 = 0;
 const OPEN_MODE_TRUNCATE: u32 = 1;
@@ -189,16 +188,16 @@ struct HostDirSlot {
 }
 
 struct HostFsTable {
-    reader_fds: ChunkSeq[i32],
-    writer_fds: ChunkSeq[i32],
+    reader_fds: ChunkSeq[u64],
+    writer_fds: ChunkSeq[u64],
     writer_paths: ChunkSeq[ChunkSeq[u8]],
     dirs: ChunkSeq[HostDirSlot],
 }
 
 fn host_table_new() -> HostFsTable {
     HostFsTable {
-        reader_fds: ChunkSeq::new[i32](),
-        writer_fds: ChunkSeq::new[i32](),
+        reader_fds: ChunkSeq::new[u64](),
+        writer_fds: ChunkSeq::new[u64](),
         writer_paths: ChunkSeq::new[ChunkSeq[u8]](),
         dirs: ChunkSeq::new[HostDirSlot](),
     }
@@ -207,14 +206,14 @@ fn host_table_new() -> HostFsTable {
 fn host_table_close_remaining(sink table: HostFsTable) eff [HostFs] {
     let HostFsTable { reader_fds, writer_fds, writer_paths: _, dirs: _ } = table;
     for i in 0..reader_fds.len() {
-        let fd = reader_fds.try_get(i).unwrap_or(CLOSED_FD);
-        if fd >= 0 {
+        let fd = reader_fds.try_get(i).unwrap_or(invalid_fd());
+        if fd != invalid_fd() {
             os_close(fd);
         }
     }
     for i in 0..writer_fds.len() {
-        let fd = writer_fds.try_get(i).unwrap_or(CLOSED_FD);
-        if fd >= 0 {
+        let fd = writer_fds.try_get(i).unwrap_or(invalid_fd());
+        if fd != invalid_fd() {
             os_close(fd);
         }
     }
@@ -226,7 +225,7 @@ fn host_open_reader_nofollow(
 ) -> Result[FileReader, EffIoError] eff [HostFs] {
     let mut err: u64 = 0;
     let fd = os_open_nofollow(in path, inout err);
-    if fd < 0 {
+    if fd == invalid_fd() {
         return Result::Err(map_word(err));
     }
     let token = table.reader_fds.len();
@@ -236,8 +235,8 @@ fn host_open_reader_nofollow(
 
 fn host_reader_file_id(in table: HostFsTable, slot: u64) -> Result[IoFileId, EffIoError]
     eff [HostFs] {
-    let fd = table.reader_fds.try_get(slot).unwrap_or(CLOSED_FD);
-    if fd < 0 {
+    let fd = table.reader_fds.try_get(slot).unwrap_or(invalid_fd());
+    if fd == invalid_fd() {
         return Result::Err(io_error(eff_invalid_input(), 0));
     }
     let mut err: u64 = 0;
@@ -262,7 +261,7 @@ fn host_open_reader(inout table: HostFsTable, in path: Slice[u8]) -> Result[File
     eff [HostFs] {
     let mut err: u64 = 0;
     let fd = os_open(in path, OPEN_MODE_READ, inout err);
-    if fd < 0 {
+    if fd == invalid_fd() {
         return Result::Err(map_word(err));
     }
     let token = table.reader_fds.len();
@@ -275,8 +274,8 @@ fn host_read_chunk(
     slot: u64,
     max: u64,
 ) -> Result[ChunkSeq[u8], EffIoError] eff [HostFs] {
-    let fd = table.reader_fds.try_get(slot).unwrap_or(CLOSED_FD);
-    if fd < 0 {
+    let fd = table.reader_fds.try_get(slot).unwrap_or(invalid_fd());
+    if fd == invalid_fd() {
         return Result::Err(io_error(eff_invalid_input(), 0));
     }
     if max == 0 {
@@ -288,7 +287,7 @@ fn host_read_chunk(
     let got = os_read(fd, inout scratch, 0, inout err);
     if err != 0 {
         os_close(fd);
-        let _ = table.reader_fds.try_set(slot, CLOSED_FD);
+        let _ = table.reader_fds.try_set(slot, invalid_fd());
         return Result::Err(map_word(err));
     }
     scratch.truncate(if got < max { got } else { max });
@@ -297,10 +296,10 @@ fn host_read_chunk(
 
 fn host_close_reader(inout table: HostFsTable, sink reader: FileReader) eff [HostFs] {
     let slot = file_reader_consume(sink reader);
-    let fd = table.reader_fds.try_get(slot).unwrap_or(CLOSED_FD);
-    if fd >= 0 {
+    let fd = table.reader_fds.try_get(slot).unwrap_or(invalid_fd());
+    if fd != invalid_fd() {
         os_close(fd);
-        let _ = table.reader_fds.try_set(slot, CLOSED_FD);
+        let _ = table.reader_fds.try_set(slot, invalid_fd());
     }
 }
 
@@ -316,7 +315,7 @@ fn host_open_writer(
         WriteOpenMode::OpenCreateNew => os_open(in path, OPEN_MODE_CREATE_NEW, inout err),
         WriteOpenMode::OpenCreatePrivate => os_create_private(in path, inout err),
     };
-    if fd < 0 {
+    if fd == invalid_fd() {
         return Result::Err(map_word(err));
     }
     let token = table.writer_fds.len();
@@ -329,8 +328,8 @@ fn host_open_writer(
 
 fn host_write_all(in table: HostFsTable, slot: u64, in src: Slice[u8]) -> Result[Unit, EffIoError]
     eff [HostFs] {
-    let fd = table.writer_fds.try_get(slot).unwrap_or(CLOSED_FD);
-    if fd < 0 {
+    let fd = table.writer_fds.try_get(slot).unwrap_or(invalid_fd());
+    if fd == invalid_fd() {
         return Result::Err(io_error(eff_invalid_input(), 0));
     }
     let mut err: u64 = 0;
@@ -342,7 +341,7 @@ fn host_write_all(in table: HostFsTable, slot: u64, in src: Slice[u8]) -> Result
 
 fn host_set_writer_perm(in table: HostFsTable, slot_id: u64, perm: u32) -> Result[Unit, EffIoError]
     eff [HostFs] {
-    if table.writer_fds.try_get(slot_id).unwrap_or(CLOSED_FD) < 0 {
+    if table.writer_fds.try_get(slot_id).unwrap_or(invalid_fd()) == invalid_fd() {
         return Result::Err(io_error(eff_invalid_input(), 0));
     }
     let wide = match table.writer_paths.try_get(slot_id) {
@@ -375,8 +374,8 @@ fn host_set_writer_perm(in table: HostFsTable, slot_id: u64, perm: u32) -> Resul
 }
 
 fn host_sync_writer(in table: HostFsTable, slot: u64) -> Result[Unit, EffIoError] eff [HostFs] {
-    let fd = table.writer_fds.try_get(slot).unwrap_or(CLOSED_FD);
-    if fd < 0 {
+    let fd = table.writer_fds.try_get(slot).unwrap_or(invalid_fd());
+    if fd == invalid_fd() {
         return Result::Err(io_error(eff_invalid_input(), 0));
     }
     let mut err: u64 = 0;
@@ -389,12 +388,12 @@ fn host_sync_writer(in table: HostFsTable, slot: u64) -> Result[Unit, EffIoError
 fn host_close_writer(inout table: HostFsTable, sink writer: FileWriter) -> Result[Unit, EffIoError]
     eff [HostFs] {
     let slot = file_writer_consume(sink writer);
-    let fd = table.writer_fds.try_get(slot).unwrap_or(CLOSED_FD);
-    if fd < 0 {
+    let fd = table.writer_fds.try_get(slot).unwrap_or(invalid_fd());
+    if fd == invalid_fd() {
         return Result::Err(io_error(eff_invalid_input(), 0));
     }
     os_close(fd);
-    let _ = table.writer_fds.try_set(slot, CLOSED_FD);
+    let _ = table.writer_fds.try_set(slot, invalid_fd());
     Result::Ok(())
 }
 

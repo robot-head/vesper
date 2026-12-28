@@ -4,12 +4,12 @@
 
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
-use @vesper/check-data::names::Names;
+use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{EffNode, RowNode, TyKind, TyMode, TyPass, TypeNode, Types};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/serde::json_float::json_f64;
-use self::{Program, read_program};
-use self::codes::{Lit, Op, Pat, PoolKind, Term, drop_kind};
+use self::{Program, program_new, read_program};
+use self::codes::{Lit, Op, Pat, PoolKind, Tag, Term, drop_kind};
 use self::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
 
 // Indentation width of `serde_json::to_string_pretty`: two spaces per level.
@@ -147,6 +147,11 @@ const CH_MINUS: u8 = 45;
 const CH_ZERO: u8 = 48;
 const CH_NINE: u8 = 57;
 const CH_LBRACKET: u8 = 91;
+// UTF-8 up to U+00FF: one byte below `ASCII_END`, else a lead and a tail.
+const ASCII_END: u64 = 128;
+const UTF8_PAIR_LEAD_MASK: u64 = 31;
+const UTF8_TAIL_BITS: u64 = 6;
+const UTF8_TAIL_MASK: u64 = 63;
 const CH_BACKSLASH: u8 = 92;
 const CH_RBRACKET: u8 = 93;
 const CH_UPPER_A: u8 = 65;
@@ -312,6 +317,36 @@ fn json_sym(inout o: ChunkSeq[u8], in names: Names, sym: u32) {
     let a = names.start(sym);
     let e = names.end(sym);
     json_bytes(inout o, in names.text[a..e]);
+}
+
+// The name of a byte string holds each byte as the scalar of its value, so a
+// byte above ASCII takes two bytes of UTF-8 in it.
+fn json_byte_array(inout o: ChunkSeq[u8], in names: Names, sym: u32, depth: u64) {
+    let start = names.start(sym);
+    let finish = names.end(sym);
+    if start == finish {
+        put(inout o, "[]");
+        return;
+    }
+    o.push(CH_LBRACKET);
+    let mut at = start;
+    while at < finish {
+        if at != start {
+            o.push(CH_COMMA);
+        }
+        let lead = widen_u64(u8_at(in names.text, at));
+        at = inc(at);
+        let mut value = lead;
+        if lead >= ASCII_END {
+            let tail = widen_u64(u8_at(in names.text, at));
+            at = inc(at);
+            value = ((lead & UTF8_PAIR_LEAD_MASK) << UTF8_TAIL_BITS) | (tail & UTF8_TAIL_MASK);
+        }
+        newline_indent(inout o, inc(depth));
+        push_decimal(inout o, value);
+    }
+    newline_indent(inout o, depth);
+    o.push(CH_RBRACKET);
 }
 
 fn json_opt_sym(inout o: ChunkSeq[u8], in names: Names, opt_sym: u64) {
@@ -487,6 +522,10 @@ fn json_pass(inout o: ChunkSeq[u8], pass: u8) {
         put(inout o, "\"In\"");
     } else if pass == TyPass::Inout {
         put(inout o, "\"Inout\"");
+    } else if pass == TyPass::Out {
+        put(inout o, "\"Out\"");
+    } else if pass == TyPass::Escrow {
+        put(inout o, "\"Escrow\"");
     } else {
         put(inout o, "\"Sink\"");
     }
@@ -752,8 +791,14 @@ fn json_literal(
         json_field_key(inout o, inner, "WideInt");
         push_u128(inout o, lo, hi);
     } else {
-        json_field_key(inout o, inner, "String");
-        json_sym(inout o, in names, n32(lo));
+        // Text and bytes may hold the same bytes; the key tells them apart.
+        if kind == Lit::ByteString {
+            json_field_key(inout o, inner, "ByteString");
+            json_byte_array(inout o, in names, n32(lo), inner);
+        } else {
+            json_field_key(inout o, inner, "String");
+            json_sym(inout o, in names, n32(lo));
+        }
     }
     newline_indent(inout o, depth);
     o.push(CH_RBRACE);
@@ -1209,7 +1254,8 @@ fn json_quoted_raw(inout o: ChunkSeq[u8], in ident: Slice[u8]) {
     o.push(CH_QUOTE);
 }
 
-// Formats `Shape { elem: <E>, lanes: <L> }` into JSON.
+// Preserve the numeric lane count when a scalable profile follows it.
+const SCALABLE_FIELD: Str = ", scalable: ";
 fn json_shape_debug(inout o: ChunkSeq[u8], in s: Slice[u8], depth: u64) {
     let pfx = "Shape { elem: ".as_bytes();
     let sfx = " }".as_bytes();
@@ -1226,7 +1272,15 @@ fn json_shape_debug(inout o: ChunkSeq[u8], in s: Slice[u8], depth: u64) {
     o.push(CH_COMMA);
     o.push(CH_LF);
     json_field_key(inout o, inner, "lanes");
-    o.extend(in lanes);
+    let delimiter = SCALABLE_FIELD.as_bytes();
+    let end = find_subslice(in lanes, in delimiter);
+    o.extend(in lanes[0..end]);
+    if end < lanes.len() {
+        o.push(CH_COMMA);
+        o.push(CH_LF);
+        json_field_key(inout o, inner, "scalable");
+        json_quoted_raw(inout o, in lanes[add(end, delimiter.len())..lanes.len()]);
+    }
     newline_indent(inout o, depth);
     o.push(CH_RBRACE);
 }
@@ -1893,6 +1947,10 @@ fn json_op(
         put(inout o, "\"Unit\"");
         return;
     }
+    if opcode == Op::ScopeEnd {
+        put(inout o, "\"ScopeEnd\"");
+        return;
+    }
     if opcode == Op::Loop {
         put(inout o, "\"Loop\"");
         return;
@@ -2452,7 +2510,7 @@ fn json_block(
 // ----- trailer (`@fip` reuse slots and `Box` drops) -----------------------------
 
 fn drop_words(in p: Program, at: u64) -> u64 {
-    let kind = p.op(at);
+    let kind = drop_kind(p.op(at));
     if kind == DropCode::Value {
         DROP_VALUE_WORDS
     } else {
@@ -3119,4 +3177,21 @@ pub fn place_ir_json_bytes(in b: Slice[u8]) -> ChunkSeq[u8] {
 pub fn place_ir_json(in input: Str) -> ChunkSeq[u64] {
     let o = place_ir_json_bytes(in input.as_bytes());
     pack_text(in o)
+}
+
+test {
+    fn test_a_byte_string_prints_apart_from_text() -> bool {
+        let mut names = names_new();
+        let sym = names.intern(in "ab".as_bytes());
+        let mut p = program_new();
+        p.put(Lit::ByteString, Tag::Raw);
+        p.put(widen_u64(sym), Tag::Name);
+        p.put(0, Tag::Raw);
+        let extras = json_extras_new();
+        let mut printed = ChunkSeq::new[u8]();
+        json_literal(inout printed, in p, in names, in extras, 0, 0);
+        let expected = "{\n  \"ByteString\": [\n    97,\n    98\n  ]\n}"
+            .as_bytes(); // json-literal-allow: the serde form of the literal
+        printed.as_slice().eq(in expected)
+    }
 }

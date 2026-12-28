@@ -3,7 +3,7 @@ BeforeAll {
     $script:Script = Get-ScriptUnderTest 'test-port-abi.ps1'
     $script:ToolRoot = (Resolve-Path (Join-Path $WindowsScripts '../..')).Path
     $script:Variables = @(
-        'PLATFORM_WORKSPACE', 'VESPER_PORT_COMPILER', 'CARGO_TARGET_DIR'
+        'PLATFORM_WORKSPACE', 'VESPER_PORT_COMPILER'
     )
 
     # A workspace holding the given plan, or none when $Plan is null.
@@ -15,14 +15,6 @@ BeforeAll {
             [IO.File]::WriteAllText((Join-Path $workspace 'scripts/port-abi-plan.json'), $json)
         }
         return $workspace
-    }
-
-    function New-Compiler([string]$Workspace, [string]$Target = 'target') {
-        $directory = Join-Path $Workspace "$Target/debug"
-        [void][IO.Directory]::CreateDirectory($directory)
-        $compiler = Join-Path $directory 'vesper.exe'
-        [IO.File]::WriteAllText($compiler, '')
-        return $compiler
     }
 
     # Cargo prints $Fake.Log and exits with $Fake.Status for its arguments,
@@ -71,13 +63,13 @@ Describe 'test-port-abi.ps1' {
         Reset-FakeTool
     }
 
-    It 'builds the compiler and runs every check of the plan' {
+    It 'runs every check of the plan with the given compiler' {
         $workspace = New-Workspace @(
             @{ checks = @(@{ args = @('-p', 'pilot') }, $script:Divergent) }
             @{ checks = @(@{ args = @('-p', 'build', '--', '--quiet') }) }
         )
         $env:PLATFORM_WORKSPACE = $workspace
-        $compiler = New-Compiler $workspace
+        $env:VESPER_PORT_COMPILER = 'given'
         $Fake.Status[$script:DivergentKey] = 101
         $Fake.Log[$script:DivergentKey] = @('test bytes ... FAILED', 'test gcd ... ok', 'error: leaked memory')
         $Fake.Log['test --locked -p pilot'] = 'pilot tests pass'
@@ -85,13 +77,12 @@ Describe 'test-port-abi.ps1' {
         $result.Failure | Should -BeNullOrEmpty
         $result.ExitCode | Should -Be 0
         Get-CargoArgument | Should -Be @(
-            'build --locked --bin vesper',
             'test --locked -p pilot',
             $script:DivergentKey,
             'test --locked -p build -- --quiet'
         )
         (Get-FakeCall cargo)[0].Location | Should -Be $workspace
-        $Fake.Compilers | Should -Be @('', $compiler, $compiler, $compiler)
+        $Fake.Compilers | Should -Be @('given', 'given', 'given')
         $result.Output | Should -Be @(
             'pilot tests pass',
             'Detected divergent pilot port',
@@ -99,38 +90,24 @@ Describe 'test-port-abi.ps1' {
         )
     }
 
-    It 'finds the compiler in CARGO_TARGET_DIR' {
-        $workspace = New-Workspace @(@{ checks = @(@{ args = @('-p', 'pilot') }) })
-        $env:PLATFORM_WORKSPACE = $workspace
-        $env:CARGO_TARGET_DIR = 'out'
-        $compiler = New-Compiler $workspace 'out'
+    It 'refuses to run without a compiler to test' {
+        $env:PLATFORM_WORKSPACE = New-Workspace @(@{ checks = @(@{ args = @('-p', 'pilot') }) })
         $result = Invoke-ScriptUnderTest $script:Script
         $result.Failure | Should -BeNullOrEmpty
-        $Fake.Compilers[1] | Should -Be $compiler
+        $result.ExitCode | Should -Be 2
+        $result.Errors.Trim() | Should -BeExactly 'Set VESPER_PORT_COMPILER to the vesper.exe whose export ABI to test.'
+        Get-CargoArgument | Should -BeNullOrEmpty
     }
 
-    It 'uses the given compiler without building one' {
-        $env:PLATFORM_WORKSPACE = New-Workspace @(@{ checks = @(@{ args = @('-p', 'pilot') }) })
+    It 'stops at a plan it cannot read' {
+        $workspace = New-Workspace $null
+        [IO.File]::WriteAllText((Join-Path $workspace 'scripts/port-abi-plan.json'), '{')
+        $env:PLATFORM_WORKSPACE = $workspace
         $env:VESPER_PORT_COMPILER = 'given'
         $result = Invoke-ScriptUnderTest $script:Script
-        $result.Failure | Should -BeNullOrEmpty
-        Get-CargoArgument | Should -Be @('test --locked -p pilot')
-    }
-
-    It 'stops with the status of a failed build' {
-        $env:PLATFORM_WORKSPACE = New-Workspace @(@{ checks = @(@{ args = @('-p', 'pilot') }) })
-        $Fake.Status['build --locked --bin vesper'] = 101
-        $result = Invoke-ScriptUnderTest $script:Script
-        $result.Failure | Should -BeNullOrEmpty
-        $result.ExitCode | Should -Be 101
-        Get-CargoArgument | Should -Be @('build --locked --bin vesper')
-    }
-
-    It 'stops when the build leaves no compiler' {
-        $env:PLATFORM_WORKSPACE = New-Workspace @(@{ checks = @(@{ args = @('-p', 'pilot') }) })
-        $result = Invoke-ScriptUnderTest $script:Script
-        $result.Failure.Message | Should -BeLike '*Cannot find path*'
+        $result.Failure | Should -Not -BeNullOrEmpty
         $result.Output | Should -BeNullOrEmpty
+        Get-CargoArgument | Should -BeNullOrEmpty
     }
 
     It 'stops with the status of a failed check' {
@@ -188,14 +165,18 @@ Describe 'test-port-abi.ps1' {
     }
 
     It 'works in the checkout the script sits in without a platform workspace' {
-        $Fake.Status['build --locked --bin vesper'] = 1
+        $env:VESPER_PORT_COMPILER = 'given'
+        $plan = Get-Content -Raw -LiteralPath (Join-Path $script:ToolRoot 'scripts/port-abi-plan.json') | ConvertFrom-Json
+        $first = (@('test', '--locked') + @($plan.checks)[0].args) -join ' '
+        $Fake.Status[$first] = 1
         $result = Invoke-ScriptUnderTest $script:Script
         $result.ExitCode | Should -Be 1
         (Get-FakeCall cargo)[0].Location | Should -Be $script:ToolRoot
     }
 
     It 'leaves a failing cargo to its exit status' {
-        $env:PLATFORM_WORKSPACE = New-Workspace @()
+        $env:PLATFORM_WORKSPACE = New-Workspace @(@{ checks = @(@{ args = @('-p', 'pilot') }) })
+        $env:VESPER_PORT_COMPILER = 'given'
         Reset-FakeTool
         $bin = Join-Path $TestDrive 'bin'
         $null = New-FailingExecutable $bin 'cargo'

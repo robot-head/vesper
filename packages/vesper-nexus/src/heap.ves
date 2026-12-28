@@ -8,6 +8,8 @@ use self::float::{SIGN32, SIGN64};
 
 const MAX_OBJECTS: u64 = 4096;
 const MAX_CELLS: u64 = 131072;
+// A handle holds its slot's generation in 31 bits.
+const SLOT_GENERATIONS: u64 = SIGN32;
 
 pub copy struct Object {
     token: u64,
@@ -21,7 +23,8 @@ pub struct Heap {
     objects: ChunkSeq[Object],
     cells: ChunkSeq[u64],
     free: ChunkSeq[u64],
-    generation: u64,
+    // The next generation of each slot. A slot that has used its last one is retired.
+    generations: ChunkSeq[u64],
 }
 
 pub struct Marks {
@@ -34,8 +37,17 @@ pub fn empty_heap() -> Heap {
         objects: ChunkSeq::new[Object](),
         cells: ChunkSeq::new[u64](),
         free: ChunkSeq::new[u64](),
-        generation: 0,
+        generations: ChunkSeq::new[u64](),
     }
+}
+
+// Empties the heap for the next instance. Generations go too, or each slot
+// of the new one would take the generation after the last one's.
+pub fn clear(inout heap: Heap) {
+    heap.objects.clear();
+    heap.cells.clear();
+    heap.free.clear();
+    heap.generations.clear();
 }
 
 pub fn full(in heap: Heap, count: u64) -> bool {
@@ -56,17 +68,19 @@ pub fn object(in heap: Heap, token: u64) -> Object eff [Fail[u64]] {
 }
 
 pub fn allocate(inout heap: Heap, kind: u8, reference: u8, count: u64) -> Object eff [Fail[u64]] {
-    if heap.generation >= SIGN32 || full(in heap, count) {
+    if full(in heap, count) {
         return Fail::raise(RESOURCE);
     }
     let slot = heap.free.pop().unwrap_or(heap.objects.len());
-    let token = SIGN64 | wrapping_shl_u64(heap.generation, wrapping_u32(WORD_BITS)) | slot;
-    heap.generation = heap.generation +% 1;
+    let generation = heap.generations.try_get(slot).unwrap_or(0);
+    let token = SIGN64 | wrapping_shl_u64(generation, wrapping_u32(WORD_BITS)) | slot;
     let item = Object { token, base: heap.cells.len(), count, kind, reference };
     if slot == heap.objects.len() {
         heap.objects.push(item);
+        heap.generations.push(generation +% 1);
     } else {
         heap.objects.try_set(slot, item);
+        heap.generations.try_set(slot, generation +% 1);
     }
     for i in 0..count {
         heap.cells.push(0);
@@ -104,7 +118,7 @@ pub fn roots(in heap: Heap, in values: Slice[u64], inout seen: Marks) {
     }
 }
 
-pub fn compact(inout heap.{objects, cells, free}: Heap, inout seen: Marks) {
+pub fn compact(inout heap.{objects, cells, free, generations}: Heap, inout seen: Marks) {
     while seen.queue.len() > 0 {
         let slot = seen.queue.pop().unwrap_or(MAX_OBJECTS);
         if let Option::Some(item) = heap.objects.try_get(slot) {
@@ -126,10 +140,56 @@ pub fn compact(inout heap.{objects, cells, free}: Heap, inout seen: Marks) {
                 item.base = base;
             } else {
                 item.token = 0;
-                heap.free.push(slot);
+                if heap.generations.try_get(slot).unwrap_or(0) < SLOT_GENERATIONS {
+                    heap.free.push(slot);
+                }
             }
             heap.objects.try_set(slot, item);
         }
     }
     swap(inout heap.cells, inout cells);
+}
+
+test {
+    fn exhaustion() -> bool eff [Fail[u64]] {
+        let mut heap = empty_heap();
+        let first = allocate(inout heap, 0, 0, 1);
+        heap.generations.try_set(first.token & U32_MAX_U64, SLOT_GENERATIONS -% 1);
+        let mut seen = marks(in heap);
+        compact(inout heap, inout seen);
+        let last = allocate(inout heap, 0, 0, 1);
+        let mut again = marks(in heap);
+        compact(inout heap, inout again);
+        let next = allocate(inout heap, 0, 0, 1);
+        last.token & U32_MAX_U64 == first.token & U32_MAX_U64
+            && next.token & U32_MAX_U64 != last.token & U32_MAX_U64
+    }
+
+    fn reused() -> bool eff [Fail[u64]] {
+        let mut heap = empty_heap();
+        let first = allocate(inout heap, 0, 0, 1);
+        clear(inout heap);
+        let again = allocate(inout heap, 0, 0, 1);
+        again.token == first.token && heap.generations.len() == 1
+    }
+
+    @test
+    fn test_a_cleared_heap_starts_its_slots_again() -> bool {
+        handle Fail[u64] in {
+            reused()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    @test
+    fn test_an_exhausted_slot_is_retired_and_the_others_still_allocate() -> bool {
+        handle Fail[u64] in {
+            exhaustion()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
 }

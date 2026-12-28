@@ -79,21 +79,6 @@ uint32_t vesper_sync_park_wait(uint64_t key, uint32_t expected_epoch, uint64_t t
     }
 }
 
-uint32_t vesper_sync_park_wake_one(uint64_t key) {
-    struct vesper_sync_bucket *bucket = &g_vesper_sync_buckets[vesper_sync_bucket_index(key)];
-    atomic_fetch_add_explicit(&bucket->epoch, 1u, memory_order_seq_cst);
-    long rc = syscall(
-        SYS_futex,
-        (uint32_t *)&bucket->epoch,
-        FUTEX_WAKE_PRIVATE,
-        1,
-        NULL,
-        NULL,
-        0
-    );
-    return rc > 0 ? (uint32_t)rc : 0u;
-}
-
 uint32_t vesper_sync_park_wake_all(uint64_t key) {
     struct vesper_sync_bucket *bucket = &g_vesper_sync_buckets[vesper_sync_bucket_index(key)];
     atomic_fetch_add_explicit(&bucket->epoch, 1u, memory_order_seq_cst);
@@ -107,6 +92,13 @@ uint32_t vesper_sync_park_wake_all(uint64_t key) {
         0
     );
     return rc > 0 ? (uint32_t)rc : 0u;
+}
+
+// Keys share buckets, and the system picks which sleeper of a bucket to wake,
+// which may be one that waits on another key. Waking them all cannot miss the
+// waiter of `key`, and every waiter checks its own state again.
+uint32_t vesper_sync_park_wake_one(uint64_t key) {
+    return vesper_sync_park_wake_all(key);
 }
 
 void vesper_sync_spin_hint(void) {

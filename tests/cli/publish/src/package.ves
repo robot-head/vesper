@@ -5,7 +5,19 @@ use @vesper-std/bytes::views::find;
 use @vesper-std/fs::{IoError, create_dir_all, exists, write};
 use @vesper-test/blackbox::Completion;
 use @vesper/json-doc::json::{is_true, root, unique_field};
-use self::project::{Project, exited, join, manifest, matches, put, refused, report, run, stored};
+use self::project::{
+    Project,
+    exited,
+    foreign_manifest,
+    join,
+    manifest,
+    matches,
+    put,
+    refused,
+    report,
+    run,
+    stored,
+};
 
 const VERSION: Str = "0.1.0";
 const PACKAGE: Str = "@test/package";
@@ -19,6 +31,17 @@ const DEPENDENCY_MANIFEST: Str = "dep/Loom.toml";
 const DEPENDENCY_PACKAGE: Str = "[package]\nname = \"@test/dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\n";
 const DEPENDENCY_LIBRARY: Str = "dep/src/lib.ves";
 const PAIR: Str = "pub struct Pair { pub a: i64 }\n";
+// Signatures that name the types std/core builds in.
+const CORE_TYPES: Str = "pub fn some(n: u64) -> Option[u64] { Option::Some(n) }\npub fn ok(n: u64) -> Result[u64, u64] { Result::Ok(n) }\n";
+// `CORE_TYPES` with another type returned.
+const CORE_CHANGED: Str = "pub fn some(n: u64) -> Result[u64, u64] { Result::Ok(n) }\npub fn ok(n: u64) -> Result[u64, u64] { Result::Ok(n) }\n";
+// The interface of `CORE_TYPES` with nothing under `external_types`, as a
+// registry may hold it.
+const UNLISTED: Str = "{\"schema_version\":1,\"semantics_version\":2,\"exports\":{\"@test/package::fn::ok\":{\"declaration\":\"function\",\"signature\":{\"generics\":[],\"mode\":\"copy\",\"parameters\":[{\"pass\":\"in\",\"ty\":{\"kind\":\"primitive\",\"name\":\"u64\"},\"projection\":{\"selection\":\"all\"}}],\"result\":{\"kind\":\"named\",\"name\":\"std/core::type::Result\",\"arguments\":[{\"kind\":\"primitive\",\"name\":\"u64\"},{\"kind\":\"primitive\",\"name\":\"u64\"}]},\"result_mode\":\"copy\",\"effects\":{\"capabilities\":[],\"row_variables\":[],\"heap_free\":true}}},\"@test/package::fn::some\":{\"declaration\":\"function\",\"signature\":{\"generics\":[],\"mode\":\"copy\",\"parameters\":[{\"pass\":\"in\",\"ty\":{\"kind\":\"primitive\",\"name\":\"u64\"},\"projection\":{\"selection\":\"all\"}}],\"result\":{\"kind\":\"named\",\"name\":\"std/core::type::Option\",\"arguments\":[{\"kind\":\"primitive\",\"name\":\"u64\"}]},\"result_mode\":\"copy\",\"effects\":{\"capabilities\":[],\"row_variables\":[],\"heap_free\":true}}}},\"external_types\":{}}";
+// `DOUBLE` kept private, so the interface holds `CORE_TYPES` alone.
+const PRIVATE_DOUBLE: Str = "fn double(x: i64) -> i64 { x +% x }\n";
+// A core type as the interface names it.
+const OPTION: Str = "std/core::type::Option";
 // A dependency's type as the interface names it.
 const EXTERNAL: Str = "@test/dep::type::Pair";
 const MODULE: Str = "src/util.ves";
@@ -55,13 +78,13 @@ const LOOSENED: Str = "pub fn add(x: u64) -> u64 { x +% 1 }\n";
 const HEAP_FREE: Str = "\"heap_free\": true";
 // Declarations the schema cannot describe: a bounded type, a named enum
 // payload and a function type with a row.
-const ONCE: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+pub const ONCE: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
 // `ONCE` with another function, which a minor release may add.
 const ADDED: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\npub fn extra() -> u64 { 0 }\n";
 // `ONCE` with a conformance for every type, which clashes with a caller's own.
-const BLANKET: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\nimpl[T] Named for T { fn id(in self) -> u64 { 0 } }\n";
+pub const BLANKET: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\nimpl[T] Named for T { fn id(in self) -> u64 { 0 } }\n";
 // `ONCE` with a second field in the bounded type.
-const GROWN: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T, pub n: u64 }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+pub const GROWN: Str = "pub trait Named { fn id(in self) -> u64; }\npub struct Boxed[T: Named] { pub item: T, pub n: u64 }\npub enum Shape { Square { side: u64 }, Dot }\npub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
 const MINOR: Str = "0.2.0";
 // A generator that borrows a parameter, which the Stage 2 typer checks.
 const BORROWING: Str = "pub struct Grid { pub n: u64 }\npub gen fn cells(in grid: Grid) -> u64 { let n = grid.n; yield n; }\n";
@@ -86,9 +109,8 @@ const TYPECHECK: Str = "typecheck_error";
 const REJECTED: Str = "semver_rejected";
 
 fn packed(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    let doc = match report(in p, in PUBLISH, true) {
-        Option::Some(value) => value,
-        Option::None => return false,
+    let Option::Some(doc) = report(in p, in PUBLISH, true) else {
+        return false;
     };
     let top = root(in doc);
     let cas = unique_field(in doc, top, in "cas");
@@ -236,7 +258,7 @@ fn library_dependency(in p: Project) -> String {
 // A package that reaches a `.vsys` library exports its interface.
 fn native(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let dependency = library_dependency(in p);
-    manifest(in p, in VERSION, in ENVIRONMENT, in dependency.as_str());
+    foreign_manifest(in p, in VERSION, in ENVIRONMENT, in dependency.as_str());
     put(in p, in LIBRARY, in NATIVE);
     match run(in p, in INTERFACE) {
         Option::Some(output) =>
@@ -320,6 +342,31 @@ fn released(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]
     refused(in p, in UPGRADE, in REJECTED)
 }
 
+// A release may follow one whose interface names a core type, whether or not
+// that interface lists it, and a change of the type is still major.
+fn builtins(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    // Minor, since an exporter that lists the types adds entries the held
+    // interface does not have.
+    manifest(in p, in MINOR, in "", in "");
+    put(in p, in MODULE, in PRIVATE_DOUBLE);
+    put(in p, in LIBRARY, in CORE_TYPES);
+    put(in p, in BASELINE, in UNLISTED);
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    manifest(in p, in PATCH, in "", in "");
+    if !baselined(in p, in OPTION) {
+        return false;
+    }
+    match report(in p, in UPGRADE, true) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    put(in p, in LIBRARY, in CORE_CHANGED);
+    refused(in p, in UPGRADE, in REJECTED)
+}
+
 pub fn directory(in p: Project) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     manifest(in p, in VERSION, in "", in DEPENDENCIES);
@@ -350,6 +397,7 @@ pub fn directory(in p: Project) -> bool
         || !signed(in p)
         || !native(in p)
         || !sugared(in p)
+        || !builtins(in p)
     {
         return false;
     }

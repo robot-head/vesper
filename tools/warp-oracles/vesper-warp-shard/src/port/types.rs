@@ -34,16 +34,16 @@ pub enum CoreFault {
     ZeroCapacity,
     CapacityTooLarge(u64),
     CidLength(u64),
-    Full,
+    TableFull,
     DuplicateCid,
     PacketNumberRange(u64),
-    Stale,
+    StaleSlot,
 }
 
 /// Why a batch was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreBatchFault {
-    TooLong(u64),
+    BatchTooLong(u64),
     StaleHandle(u64),
     PacketNumberRange { index: u64, pn: u64 },
     BytesInFlightUnderflow(u64),

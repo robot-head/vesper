@@ -18,8 +18,8 @@
 //
 // A state (`St`) is two flat sequences. `rs` holds 76 entries per frame:
 // the 11 registers, the 64 stack slots and the callback argument. `ws`
-// holds an 8-word header (frames, next_id, preempt, rcu, cb_entry, refs,
-// packet ranges, irq flags), 17 words per frame (subprog, return pc or
+// holds a 9-word header (frames, next_id, preempt, rcu, cb_entry, refs,
+// packet ranges, irq flags, callback re-entries), 17 words per frame (subprog, return pc or
 // NONE, has callback, callback pc, the 11 link ids, wide_regs,
 // wide_slots), then the references (id, kind, acquired_at, frame), the
 // packet ranges (id, range) sorted by id and the irq flag ids. Explored
@@ -45,6 +45,7 @@ use self::insn::{
     Size,
     decode_all,
 };
+use self::interp::{gw, size_bytes, slots_of};
 use self::program::ProgramType;
 use self::scalar::{
     Scalar,
@@ -88,7 +89,10 @@ const MAX_BPF_REG: u64 = 11;
 const STACK_SLOTS: u64 = 64;
 const CBARG: u64 = 75;
 const FRAME_RS: u64 = 76;
-const WS_HEADER: u64 = 8;
+const WS_HEADER: u64 = 9;
+// The header word that counts how often a callback has been re-entered on
+// this path, the kernel's `callback_unroll_depth`.
+const WS_CALLBACK_DEPTH: u64 = 8;
 const FRAME_WS: u64 = 17;
 // A Bytes slot mask with all eight bytes initialised.
 const ALL_BYTES: u64 = 255;
@@ -239,20 +243,6 @@ pub struct V {
 // Words, messages and failures.
 
 fn none() -> u64 { umax() }
-
-fn gw(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-fn gb(in s: Slice[bool], i: u64) -> bool {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => false,
-    }
-}
 
 fn gr(in s: Slice[R], i: u64) -> R {
     match s.try_get(i) {
@@ -514,7 +504,7 @@ fn is_unknown(s: Scalar) -> bool {
     scalar_eq(s, scalar_unknown())
 }
 
-fn is_const(s: Scalar) -> bool {
+pub fn is_const(s: Scalar) -> bool {
     s.umin == s.umax
 }
 
@@ -526,15 +516,6 @@ fn bit(i: u64) -> u64 {
     shl(1, i)
 }
 
-fn size_bytes(s: Size) -> u64 {
-    match s {
-        Size::B => 1,
-        Size::H => 2,
-        Size::W => 4,
-        Size::DW => 8,
-    }
-}
-
 fn is_w(s: Size) -> bool {
     match s {
         Size::W => true,
@@ -542,17 +523,10 @@ fn is_w(s: Size) -> bool {
     }
 }
 
-fn is_dw(s: Size) -> bool {
+pub fn is_dw(s: Size) -> bool {
     match s {
         Size::DW => true,
         _ => false,
-    }
-}
-
-fn slots_of(i: Insn) -> u64 {
-    match i {
-        Insn::LdImm64 { dst, imm } => 2,
-        _ => 1,
     }
 }
 
@@ -871,8 +845,8 @@ fn initial_state(inout st: St) {
     st.rs.clear();
     st.ws.clear();
     st.low.clear();
-    let eight: u64 = 8;
-    for i in 0..eight {
+    let header: u64 = WS_HEADER;
+    for i in 0..header {
         st.ws.push(0);
     }
     push_frame(inout st, 0, none());
@@ -1310,7 +1284,7 @@ fn words(n: u64, x: u64) -> ChunkSeq[u64] {
     s
 }
 
-fn udiv(a: u64, b: u64) -> u64 {
+pub fn udiv(a: u64, b: u64) -> u64 {
     if b == 0 {
         return 0;
     }
@@ -3098,7 +3072,11 @@ fn helper(inout v: V, inout st: St, pc: u64, id: i32) eff [Fail[VErr]] {
             let s = scalar_arg(inout v, in st, pc, 4);
         },
         84 => {
-            ctx_arg(inout v, in st, pc, "r1 must be the xdp_md context");
+            let wanted = match v.ptype {
+                ProgramType::SchedCls => "r1 must be the __sk_buff context",
+                _ => "r1 must be the xdp_md context",
+            };
+            ctx_arg(inout v, in st, pc, wanted);
             let size = const_arg(inout v, in st, pc, 3);
             if size != SOCK_TUPLE_IPV4 && size != SOCK_TUPLE_IPV6 {
                 begin(inout v, "call.arg_type");
@@ -3331,6 +3309,8 @@ fn exit(inout v: V, inout st: St, inout alt: St, pc: u64) -> Step eff [Fail[VErr
         // another iteration, or back to the caller with r0 = the iteration
         // count
         copy_state(inout alt, in st);
+        let unrolled = ww(in alt, WS_CALLBACK_DEPTH);
+        setw(inout alt, WS_CALLBACK_DEPTH, unrolled +% 1);
         let entry = sq(in v.sub_start.as_slice(), callee_sub);
         enter_callback(inout v, inout alt, pc, entry, ret_pc, cb_pc, cb_arg);
         setr(inout st, s_reg(caller, 0), r_unknown());
@@ -3796,6 +3776,14 @@ fn includes_rec(inout v: V, rid: u64, in cur: St) -> bool {
     )
 }
 
+// Whether `cur` and record `rid` sit at the same count of callback
+// re-entries. The same state in a later iteration of a `bpf_loop` callback is
+// not an infinite loop: the helper bounds how often it runs.
+fn rec_same_callback_depth(in v: V, rid: u64, in cur: St) -> bool {
+    let c = sq(in v.rec_ws.as_slice(), rid);
+    sq(in v.pws.as_slice(), (c +% WS_CALLBACK_DEPTH)) == ww(in cur, WS_CALLBACK_DEPTH)
+}
+
 // `v.cpk` holds `cur` packed.
 fn rec_iter_depths_differ(in v: V, rid: u64, in cur: St) -> bool {
     let a = sq(in v.rec_rs.as_slice(), rid);
@@ -3882,7 +3870,10 @@ fn checkpoint(inout v: V, inout st: St, pc: u64, parent: u64) -> (bool, u64) eff
             }
             // the same state again, but an iterator advanced in between: a
             // bounded loop, not an infinite one
-            if includes_rec(inout v, rid, in st) && !rec_iter_depths_differ(in v, rid, in st) {
+            if includes_rec(inout v, rid, in st)
+                && !rec_iter_depths_differ(in v, rid, in st)
+                && rec_same_callback_depth(in v, rid, in st)
+            {
                 fail(
                     inout v,
                     pc,

@@ -8,7 +8,12 @@
 // bits as the reference evaluator does.
 
 use @vesper/check-data::util::{add, inc, u8_at};
+use @vesper/check-data::world::DOT_GROUP_LANES;
 use @vesper/place-ir::vector::{
+    CONVERT_DOT,
+    CONVERT_DOT_ADD,
+    CONVERT_SUM_QUADS,
+    CONVERT_WIDEN_U16,
     FAMILY_ACTIVE,
     FAMILY_CONVERT,
     FAMILY_IN_BOUNDS,
@@ -16,8 +21,10 @@ use @vesper/place-ir::vector::{
     FAMILY_REDUCE,
     FAMILY_SHUFFLE,
     FAMILY_SPLAT,
+    elem_signed,
+    elem_width,
 };
-use self::arith::{K_I32, K_I64, K_U32, K_U64, K_U8};
+use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, wrap};
 use self::machine::{
     F32_CANONICAL_NAN,
     F64_CANONICAL_NAN,
@@ -123,6 +130,10 @@ pub const VE_U64: u64 = 2;
 pub const VE_I64: u64 = 3;
 pub const VE_F32: u64 = 4;
 pub const VE_F64: u64 = 5;
+pub const VE_I8: u64 = 6;
+pub const VE_U16: u64 = 7;
+pub const VE_I16: u64 = 8;
+pub const VE_I32: u64 = 9;
 
 // A vector site's words after its instruction and kind.
 const VS_CODE: u64 = 2;
@@ -139,6 +150,7 @@ const SIO_LANES: u64 = 3;
 const SIO_FLAGS: u64 = 4;
 pub const SIO_STORE: u64 = 1;
 pub const SIO_MASKED: u64 = 2;
+pub const SIO_BYTES: u64 = 4;
 const PREDICATED_OPERANDS: u64 = 4;
 const MASK_OR_VALUE: u64 = 2;
 const PREDICATED_VALUE: u64 = 3;
@@ -191,6 +203,10 @@ pub fn converted_elem(family: u64, op: u64, elem: u64) -> u64 {
         if elem == VE_F32 { VE_U32 } else { VE_U64 }
     } else if op == VCV_FROM_BITS {
         if elem == VE_U32 { VE_F32 } else { VE_F64 }
+    } else if op == CONVERT_WIDEN_U16 {
+        VE_U16
+    } else if op == CONVERT_SUM_QUADS || op == CONVERT_DOT || op == CONVERT_DOT_ADD {
+        VE_U32
     } else if op == VCV_WIDEN {
         VE_F64
     } else {
@@ -201,10 +217,8 @@ pub fn converted_elem(family: u64, op: u64, elem: u64) -> u64 {
 pub const U32_MASK: u64 = 4294967295;
 pub const U8_MASK: u64 = 255;
 const U64_ALL: u64 = 18446744073709551615;
-const U8_BITS: u64 = 8;
-const U32_BITS: u64 = 32;
+const BYTE_BITS: u64 = 8;
 const U64_BITS: u64 = 64;
-const SIGN_BIT: u64 = 9223372036854775808;
 const F64_SIGN: u64 = 9223372036854775808;
 
 fn is_float(elem: u64) -> bool {
@@ -212,23 +226,15 @@ fn is_float(elem: u64) -> bool {
 }
 
 fn elem_mask(elem: u64) -> u64 {
-    if elem == VE_U8 {
-        return U8_MASK;
-    }
-    if elem == VE_U32 || elem == VE_F32 {
-        return U32_MASK;
-    }
-    U64_ALL
+    wrapping_shr_u64(U64_ALL, wrapping_u32(U64_BITS -% elem_bits(elem)))
 }
 
 fn elem_bits(elem: u64) -> u64 {
-    if elem == VE_U8 {
-        return U8_BITS;
-    }
-    if elem == VE_U32 || elem == VE_F32 {
-        return U32_BITS;
-    }
-    U64_BITS
+    elem_width(elem) *% BYTE_BITS
+}
+
+fn sign_bit(elem: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(elem_bits(elem) -% 1))
 }
 
 // The lane value of raw `bits`.
@@ -239,16 +245,17 @@ fn lane_val(elem: u64, bits: u64) -> Val {
     if elem == VE_F32 {
         return Val { tag: T_F32, payload: bits & U32_MASK, sym: 0 };
     }
-    if elem == VE_I64 {
-        return Val { tag: K_I64, payload: bits, sym: 0 };
-    }
-    if elem == VE_U8 {
-        return Val { tag: K_U8, payload: bits & U8_MASK, sym: 0 };
-    }
-    if elem == VE_U32 {
-        return Val { tag: K_U32, payload: bits & U32_MASK, sym: 0 };
-    }
-    Val { tag: K_U64, payload: bits, sym: 0 }
+    let tag = match elem {
+        VE_U8 => K_U8,
+        VE_U16 => K_U16,
+        VE_U32 => K_U32,
+        VE_I8 => K_I8,
+        VE_I16 => K_I16,
+        VE_I32 => K_I32,
+        VE_I64 => K_I64,
+        _ => K_U64,
+    };
+    Val { tag, payload: wrap(tag, widen_i128(bits)), sym: 0 }
 }
 
 // The raw bits of a lane value (`raw`).
@@ -375,8 +382,9 @@ fn float_of(elem: u64, bits: u64) -> f64 {
 }
 
 fn less(elem: u64, a: u64, b: u64) -> bool {
-    if elem == VE_I64 {
-        return wrapping_i64(a) < wrapping_i64(b);
+    if elem_signed(elem) {
+        let sign = sign_bit(elem);
+        return (a ^ sign) < (b ^ sign);
     }
     a < b
 }
@@ -449,6 +457,18 @@ fn binary(op: u64, elem: u64, a: u64, b: u64) -> u64 {
     }
     if op == VB_XOR {
         return a ^ b;
+    }
+    if elem_signed(elem) {
+        // Subtraction overflows for opposite signs, addition for equal
+        // signs. In either case the sign of the left lane selects the bound.
+        let sign = sign_bit(elem);
+        let sub = op == VB_SAT_SUB;
+        let result = if sub { a -% b } else { a +% b };
+        let differs = ((a ^ b) & sign) != 0;
+        if differs == sub && ((a ^ result) & sign) != 0 {
+            return if (a & sign) == 0 { sign -% 1 } else { sign };
+        }
+        return result & m;
     }
     if op == VB_SAT_ADD {
         return if a > (m -% b) { m } else { a +% b };
@@ -546,7 +566,10 @@ fn mul_add(elem: u64, a: u64, b: u64, c: u64) -> u64 {
     if elem == VE_F32 {
         return fma_bits(a, b, c, F32_FRACTION_BITS, F32_EXPONENT_BITS);
     }
-    fma_bits(a, b, c, F64_FRACTION_BITS, F64_EXPONENT_BITS)
+    if elem == VE_F64 {
+        return fma_bits(a, b, c, F64_FRACTION_BITS, F64_EXPONENT_BITS);
+    }
+    ((a *% b) +% c) & elem_mask(elem)
 }
 
 fn shift(op: u64, elem: u64, a: u64, k: u64) -> u64 {
@@ -555,18 +578,28 @@ fn shift(op: u64, elem: u64, a: u64, k: u64) -> u64 {
         return wrapping_shl_u64(a, by) & elem_mask(elem);
     }
     let shifted = wrapping_shr_u64(a, by);
-    if elem == VE_I64 && (a & SIGN_BIT) != 0 && k > 0 {
-        // An arithmetic shift fills with the sign.
-        return shifted | wrapping_shl_u64(U64_ALL, wrapping_u32(U64_BITS -% k));
+    if elem_signed(elem) && (a & sign_bit(elem)) != 0 && k > 0 {
+        let fill = wrapping_shl_u64(U64_ALL, wrapping_u32(elem_bits(elem) -% k));
+        return (shifted | fill) & elem_mask(elem);
     }
     shifted
+}
+
+pub fn converted_lanes(code: u64, op: u64, lanes: u64) -> u64 {
+    if code == VI_CONVERT
+        && (op == CONVERT_SUM_QUADS || op == CONVERT_DOT || op == CONVERT_DOT_ADD)
+    {
+        lanes / DOT_GROUP_LANES
+    } else {
+        lanes
+    }
 }
 
 fn convert(op: u64, a: u64) -> u64 {
     if op == VCV_WIDEN {
         return to_bits_f64(widen_f64(f32_bits_val(a)));
     }
-    if op == VCV_TO_BITS || op == VCV_FROM_BITS {
+    if op == VCV_TO_BITS || op == VCV_FROM_BITS || op == CONVERT_WIDEN_U16 {
         return a;
     }
     bits_of_f32(nearest_f32(from_bits_f64(a)))
@@ -626,6 +659,32 @@ pub fn vector_op(inout machine: M, at: u64) -> Val {
             } else {
                 push_kid(inout machine, 0, bool_val(compare(sub, elem, x, y)));
             }
+        }
+        return make(inout machine, T_TUPLE, 0, kid_start);
+    }
+    if code == VI_CONVERT
+        && (sub == CONVERT_SUM_QUADS || sub == CONVERT_DOT || sub == CONVERT_DOT_ADD)
+    {
+        let groups = site_word(in machine, add(at, VS_OUT_LANES));
+        let a = lanes_of(inout machine, elem, n, arg0);
+        let b = if sub == CONVERT_SUM_QUADS {
+            ChunkSeq::new[u64]()
+        } else {
+            lanes_of(inout machine, elem, n, arg1)
+        };
+        let c = if sub == CONVERT_DOT_ADD {
+            lanes_of(inout machine, out_elem, groups, arg2)
+        } else {
+            ChunkSeq::new[u64]()
+        };
+        for i in 0..groups {
+            let mut sum = c.try_get(i).unwrap_or(0);
+            for j in 0..DOT_GROUP_LANES {
+                let k = i *% DOT_GROUP_LANES +% j;
+                let product = at_lane(in a.as_slice(), k) *% b.try_get(k).unwrap_or(1);
+                sum = sum +% product;
+            }
+            push_lane(inout machine, out_elem, sum & U32_MASK);
         }
         return make(inout machine, T_TUPLE, 0, kid_start);
     }
@@ -716,7 +775,9 @@ pub fn vector_op(inout machine: M, at: u64) -> Val {
         for i in 0..n {
             if at_lane(in a.as_slice(), i) != 0 {
                 count = inc(count);
-                bits = bits | wrapping_shl_u64(1, wrapping_u32(i));
+                if i < U64_BITS {
+                    bits = bits | wrapping_shl_u64(1, wrapping_u32(i));
+                }
             }
         }
         if code == VI_MASK_COUNT {
@@ -822,7 +883,10 @@ pub fn vector_io(inout machine: M, at: u64, inout oob: bool) -> Val {
     if machine.failed {
         return unit();
     }
-    if !masked && !(start <= view.len && n <= (view.len -% start)) {
+    let bytes = (flags & SIO_BYTES) != 0;
+    let stride = if bytes { elem_width(elem) } else { 1 };
+    // Check the entire range before reading a byte or mutating the slice.
+    if !masked && !(start <= view.len && n *% stride <= (view.len -% start)) {
         oob = true;
         return unit();
     }
@@ -866,7 +930,16 @@ pub fn vector_io(inout machine: M, at: u64, inout oob: bool) -> Val {
     };
     let kid_start = machine.kids.len();
     for i in 0..n {
-        let bits = if in_range(start, view.len, i)
+        let bits = if bytes {
+            let base = add(start, i *% stride);
+            let mut packed: u64 = 0;
+            for byte in 0..stride {
+                let x = item(in machine, view, add(base, byte));
+                packed = packed
+                    | wrapping_shl_u64(x.payload & U8_MASK, wrapping_u32(byte *% BYTE_BITS));
+            }
+            packed
+        } else if in_range(start, view.len, i)
             && (!predicated || at_lane(in predicate.as_slice(), i) != 0)
         {
             raw(inout machine, elem, item(in machine, view, add(start, i)))

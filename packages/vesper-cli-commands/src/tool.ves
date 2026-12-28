@@ -6,7 +6,7 @@
 // both run it.
 use @vesper-std/sugar::guard;
 use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
-use @vesper-std/fs::{IoError, canonicalize_path, is_executable_path, not_found};
+use @vesper-std/fs::{IoError, canonicalize_path, is_executable_path, is_file_path, not_found};
 use @vesper-std/process::{
     arg_bytes as proc_arg,
     command_path,
@@ -40,12 +40,19 @@ use super::schema_semver::{
 
 // A child killed by a signal exits with SIGNAL_EXIT_BASE plus the signal.
 const SIGNAL_EXIT_BASE: i64 = 128;
+// A package's lockfile, which `build --tee` measures.
+const PACKAGE_LOCK: Str = "/Loom.lock";
 // Names this executable to every tool it runs, so a tool that asks the
 // compiler (`vesper tool-facts`) asks this one.
 const COMPILER_ENV: Str = "VESPER_COMPILER";
 const SIM_OPTION: Str = "--sim";
 const SIM_TOOL: Str = "sim";
 const REFUTE_TOOL: Str = "refute";
+const REGISTRY_TOOL: Str = "registry";
+// `vesper publish` sends its release to a registry when one of these names it.
+const PUBLISH_COMMAND: Str = "publish";
+const REGISTRY_OPTION: Str = "--registry";
+const URL_OPTION: Str = "--url";
 
 pub fn sim_requested(in args: Args) -> bool {
     has_arg(in args, in SIM_OPTION)
@@ -105,6 +112,15 @@ pub fn tool(in command: Slice[u8]) -> bool {
         || eq(in command, in "simd")
         || eq(in command, in "top")
         || eq(in command, in "traceparent")
+}
+
+// The commands one `vesper-registry` binary serves; it takes the command as its
+// first argument.
+pub fn registry_command(in command: Slice[u8]) -> bool {
+    eq(in command, in "add")
+        || eq(in command, in "login")
+        || eq(in command, in "owner")
+        || eq(in command, in "yank")
 }
 
 // A name an external `vesper-<name>` may have: nonempty ASCII letters,
@@ -269,18 +285,25 @@ pub fn has_arg(in args: Args, in needle: Str) -> bool {
 
 // `missing`: a known tool whose binary is not there.
 pub fn missing(in subcommand: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    missing_from(in subcommand, in subcommand)
+}
+
+// The command `subcommand`, which the `vesper-<name>` binary serves, when that
+// binary is not there.
+fn missing_from(in subcommand: Slice[u8], in name: Slice[u8]) -> i64
+    eff [Ffi[StdFs], Fail[PrintFailed]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in "`vesper ".as_bytes());
     message.extend(in subcommand);
     message.extend(in "` is provided by the `vesper-".as_bytes());
-    message.extend(in subcommand);
+    message.extend(in name);
     message.extend(
         in "` tool, which was not found next to the vesper executable or on PATH; in the Vesper repository, build it with `bazel build //:shipped_tool_"
             .as_bytes()
     );
-    message.extend(in subcommand);
+    message.extend(in name);
     message.extend(in "` and install bazel-bin/shipped/vesper-".as_bytes());
-    message.extend(in subcommand);
+    message.extend(in name);
     message.extend(in " beside vesper".as_bytes());
     fail(in message.as_slice())
 }
@@ -290,9 +313,15 @@ pub fn missing(in subcommand: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFaile
 // killed it, or 1.
 pub fn run_tool(in binary: Slice[u8], in args: Args) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
+    run_from(in binary, in args, 1)
+}
+
+// `run_tool` with the arguments from the one at `first`.
+fn run_from(in binary: Slice[u8], in args: Args, first: u64) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     let mut command = command_path(in binary);
     let n = args_count(in args);
-    for i in 1..n {
+    for i in first..n {
         let arg_buf = arg(in args, i);
         proc_arg(inout command, in arg_buf.as_slice());
     }
@@ -329,18 +358,20 @@ pub fn run_tool(in binary: Slice[u8], in args: Args) -> i64
 }
 
 // `vesper build --tee`'s measurement:
-// `vesper-tee measure <path>` with the CLI's standard streams; 0,
-// or 1 once its error is printed.
-pub fn measure_tee(in path: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+// `vesper-tee measure <path> [<root>/Loom.lock]` with the CLI's standard
+// streams; 0, or 1 once its error is printed. `root` is the directory of the
+// built package, or empty for a build of no package.
+pub fn measure_tee(in path: Slice[u8], in root: Slice[u8]) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     handle Fail[PrintFailed] in {
-        tee_measure(in path)
+        tee_measure(in path, in root)
     } with {
         return v => v,
         raise(failure, _) => print_failed(failure),
     }
 }
 
-fn tee_measure(in path: Slice[u8]) -> i64
+fn tee_measure(in path: Slice[u8], in root: Slice[u8]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     let binary = locate(in "tee".as_bytes());
     if binary.is_empty() {
@@ -349,6 +380,14 @@ fn tee_measure(in path: Slice[u8]) -> i64
     let mut command = command_path(in binary.as_slice());
     proc_arg(inout command, in "measure".as_bytes());
     proc_arg(inout command, in path);
+    if !root.is_empty() {
+        let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        lock.extend(in root);
+        lock.extend(in PACKAGE_LOCK.as_bytes());
+        if is_file_path(in lock.as_slice()) {
+            proc_arg(inout command, in lock.as_slice());
+        }
+    }
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => return spawn_failed(in binary.as_slice(), e),
@@ -424,6 +463,15 @@ pub fn run_tool_command(in args: Args) -> i64
             },
             SemverInvocation::InterfaceOnly => {},
         }
+    }
+    let uploads = eq(in command_name, in PUBLISH_COMMAND)
+        && (has_arg(in args, in REGISTRY_OPTION) || has_arg(in args, in URL_OPTION));
+    if uploads || registry_command(in command_name) {
+        let found = locate(in REGISTRY_TOOL.as_bytes());
+        if found.is_empty() {
+            return missing_from(in command_name, in REGISTRY_TOOL.as_bytes());
+        }
+        return run_from(in found.as_slice(), in args, 0);
     }
     if !tool(in command_name) {
         // Unknown commands keep the compiler's error unless a tool exists.
