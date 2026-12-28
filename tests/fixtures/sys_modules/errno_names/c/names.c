@@ -14,6 +14,13 @@ int fail_word(int word) {
     return -1;
 }
 
+int fail_both(int first, int second) {
+    (void)first;
+    (void)second;
+    errno = EPERM;
+    return -1;
+}
+
 int fail_open(int raw) {
     (void)raw;
     errno = EPERM;
