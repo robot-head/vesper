@@ -1,0 +1,161 @@
+// Virtio queue passes of @vesper/aether-kvm. A pass holds at most
+// `MAX_TRANSFER` bytes. The exit status is 0 when every check holds, else:
+// 1 when two 600 KiB reads posted together are not both served, 2 when the
+// disk's advertised request limits do not fit one pass, and 3 when a single
+// request larger than a pass is served.
+use self::sys::ram::{load, mmap, store};
+use @vesper/aether-kvm::MAX_TRANSFER;
+use @vesper/aether-kvm::disk::disk_new;
+use @vesper/aether-kvm::nic::{default_network, nic_new};
+use @vesper/aether-kvm::socket::{default_socket, socket_new};
+use @vesper/aether-kvm::tx::{Backends, QueueKind, initial_cursor, transmit};
+use @vesper/aether-mmio::MmioQueue;
+
+const RAM_BYTES: u64 = 16777216;
+const PROT_READ_WRITE: i32 = 3;
+const MAP_PRIVATE_ANONYMOUS: i32 = 34;
+
+// The split queue's areas and the requests' buffers, as guest addresses.
+const QUEUE_SIZE: u16 = 256;
+const DESC: u64 = 0x1000;
+const AVAIL: u64 = 0x2000;
+const USED: u64 = 0x3000;
+const HEADERS: u64 = 0x4000;
+const STATUS: u64 = 0x5000;
+const DATA: u64 = 0x100000;
+const DATA_STRIDE: u64 = 0x200000;
+
+const DESCRIPTOR_BYTES: u64 = 16;
+const HEADER_BYTES: u64 = 16;
+const STATUS_BYTES: u64 = 1;
+const RING_HEADER: u64 = 4;
+const INDEX_OFFSET: u64 = 2;
+const DESCRIPTOR_NEXT: u64 = 1;
+const DESCRIPTOR_WRITE: u64 = 2;
+const CHAIN_DESCRIPTORS: u64 = 3;
+
+const FEATURES_VERSION_1: u64 = 4294967296;
+const BLK_F_SIZE_MAX: u64 = 2;
+const BLK_F_SEG_MAX: u64 = 4;
+const CONFIG_SIZE_MAX: u64 = 8;
+const CONFIG_SEG_MAX: u64 = 12;
+
+const DISK_BYTES: u64 = 4194304;
+const DISK_FILL: u8 = 7;
+const STATUS_UNSERVED: u64 = 255;
+// Two of these exceed one pass; each fits one.
+const HALF_READ: u64 = 614400;
+const OVERSIZED_READ: u64 = 1049088;
+
+const TOGETHER_FAILED: u64 = 1;
+const LIMITS_UNSAFE: u64 = 2;
+const OVERSIZED_SERVED: u64 = 3;
+
+fn put(at: u64, value: u64, bytes: u64) eff [Ffi[Ram]] {
+    let v = value;
+    let _ = store(at, in v, bytes);
+}
+
+fn peek(at: u64, bytes: u64) -> u64 eff [Ffi[Ram]] {
+    let mut v: u64 = 0;
+    let _ = load(inout v, at, bytes);
+    v
+}
+
+fn descriptor(base: u64, i: u64, gpa: u64, len: u64, flags: u64, next: u64) eff [Ffi[Ram]] {
+    let at = base +% DESC +% i *% DESCRIPTOR_BYTES;
+    put(at, gpa, 8);
+    put(at +% 8, len, 4);
+    put(at +% 12, flags, 2);
+    put(at +% 14, next, 2);
+}
+
+// Posts request `k`, a read of `size` bytes from sector 0.
+fn post(base: u64, k: u64, size: u64) eff [Ffi[Ram]] {
+    let d = k *% CHAIN_DESCRIPTORS;
+    let header = HEADERS +% k *% HEADER_BYTES;
+    put(base +% header, 0, 8);
+    put(base +% header +% 8, 0, 8);
+    put(base +% STATUS +% k, STATUS_UNSERVED, STATUS_BYTES);
+    descriptor(base, d, header, HEADER_BYTES, DESCRIPTOR_NEXT, d +% 1);
+    let flags = DESCRIPTOR_NEXT | DESCRIPTOR_WRITE;
+    descriptor(base, d +% 1, DATA +% k *% DATA_STRIDE, size, flags, d +% 2);
+    descriptor(base, d +% 2, STATUS +% k, STATUS_BYTES, DESCRIPTOR_WRITE, 0);
+    put(base +% AVAIL +% RING_HEADER +% k *% 2, d, 2);
+    put(base +% AVAIL +% INDEX_OFFSET, k +% 1, 2);
+}
+
+fn served(base: u64, k: u64, size: u64) -> bool eff [Ffi[Ram]] {
+    peek(base +% STATUS +% k, STATUS_BYTES) == 0
+        && peek(base +% DATA +% k *% DATA_STRIDE +% size -% 1, 1) == widen_u64(DISK_FILL)
+}
+
+// Posts `count` reads of `size` bytes, notifies once, and answers whether
+// every one was served.
+fn notified_once(count: u64, size: u64) -> bool eff [Ffi[KvmHost], Ffi[Ram]] {
+    let base = mmap(0, RAM_BYTES, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0);
+    let q = MmioQueue {
+        max: QUEUE_SIZE,
+        num: QUEUE_SIZE,
+        ready: true,
+        desc: DESC,
+        driver: AVAIL,
+        device: USED,
+    };
+    let mut image = ChunkSeq::new[u8]();
+    image.resize(DISK_BYTES, DISK_FILL);
+    let mut backends = Backends {
+        disk: disk_new(sink image, false, 1, in "x".as_bytes()),
+        nic: nic_new(default_network()),
+        socket: socket_new(default_socket()),
+    };
+    for k in 0..count {
+        post(base, k, size);
+    }
+    let mut output = ChunkSeq::new[u8]();
+    match transmit(
+        base,
+        RAM_BYTES,
+        q,
+        0,
+        initial_cursor(),
+        FEATURES_VERSION_1,
+        inout output,
+        inout backends,
+        QueueKind::DiskIo,
+    ) {
+        Option::Some((done, _, _)) => {
+            let mut all = done == count && peek(base +% USED +% INDEX_OFFSET, 2) == count;
+            for k in 0..count {
+                all = all && served(base, k, size);
+            }
+            all
+        },
+        Option::None => false,
+    }
+}
+
+// Whether the largest request the disk advertises fits one pass.
+fn limits_fit() -> bool {
+    let mut image = ChunkSeq::new[u8]();
+    image.resize(DISK_BYTES, DISK_FILL);
+    let disk = disk_new(sink image, false, 1, in "x".as_bytes());
+    let wanted = BLK_F_SIZE_MAX | BLK_F_SEG_MAX;
+    let size_max = disk.config.try_read_u32_le(CONFIG_SIZE_MAX).unwrap_or(0);
+    let seg_max = disk.config.try_read_u32_le(CONFIG_SEG_MAX).unwrap_or(0);
+    let largest = widen_u64(size_max) *% widen_u64(seg_max) +% HEADER_BYTES +% STATUS_BYTES;
+    (disk.offered & wanted) == wanted && size_max != 0 && seg_max != 0 && largest <= MAX_TRANSFER
+}
+
+fn main() -> u64 eff [Ffi[KvmHost], Ffi[Ram]] {
+    if !notified_once(2, HALF_READ) {
+        return TOGETHER_FAILED;
+    }
+    if !limits_fit() {
+        return LIMITS_UNSAFE;
+    }
+    if notified_once(1, OVERSIZED_READ) {
+        return OVERSIZED_SERVED;
+    }
+    0
+}
