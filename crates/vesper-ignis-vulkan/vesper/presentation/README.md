@@ -14,6 +14,8 @@ How rendered images leave the Ignis Vulkan backend, written in Vesper on top of 
 
 The window, swapchain, sync fd, waiter and DMA-BUF frame are linear values, each released by its consuming function. The device must outlive them.
 
+A swapchain does not follow its surface. When a present reports `suboptimal`, or fails with `PresentKind::OutOfDate`, destroy the swapchain and make a new one. A present that fails after acquiring an image leaves the swapchain out of date.
+
 `sys/ignis_wsi.vsys` is generated from `vk.xml`:
 
 ```
