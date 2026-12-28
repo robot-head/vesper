@@ -692,6 +692,22 @@ test('debugger traces every runnable listing to its documented output and inspec
   assert(inspectedCount >= 20, `Expected >= 20 inspected declaration listings, got ${inspectedCount}`);
 });
 
+test('debugger stops a long loop at its step budget', () => {
+  const trace = traceProgram('fn main() -> u64 { for i in 0..100000000 { } 7 }');
+  assert.equal(trace.ok, false);
+  assert.match(trace.error, /budget exceeded/);
+});
+
+test('the caret stays after the same token when formatting adds a comma', () => {
+  const typed = 'struct P { x: i64, y: i64 }\nfn main() -> i64 { 1 }\n';
+  const formatted = 'struct P {\n    x: i64,\n    y: i64,\n}\nfn main() -> i64 {\n    1\n}\n';
+  const at = formattedOffset(typed, formatted, typed.indexOf('1 }') + 1);
+  assert.equal(at, formatted.indexOf('1\n') + 1);
+  // And when joining a list drops it.
+  const joined = formattedOffset(formatted, typed, formatted.indexOf('1\n') + 1);
+  assert.equal(joined, typed.indexOf('1 }') + 1);
+});
+
 test('memory inspector tracks linear moves, disjoint projections, @fip reuse, lazy WHNF, regions, and handlers', () => {
   const findListing = (page, name) => listings(page).find(x => x.name === name).program;
 
