@@ -2554,7 +2554,7 @@ unsafe extern "C" {
     fn vesper_warp_lifecycle_choose_preferred(has_v4: i64, has_v6: i64, current_is_v6: i64) -> i64;
     fn vesper_warp_lifecycle_cids_active_local(table_retired: i64, local_count: i64) -> i64;
     fn vesper_warp_lifecycle_cids_add_peer_check(seqs: *mut u64, cids_match: *mut u64, new_seq: i64, retire_prior_to: i64, limit: i64, max_slots: i64) -> i64;
-    fn vesper_warp_lifecycle_cids_spare_peer(seqs: *mut u64, active_peer_seq: i64) -> i64;
+    fn vesper_warp_lifecycle_cids_spare_peer(result: *mut u64, seqs: *mut u64, active_peer_seq: *mut u64) -> i64;
     fn vesper_warp_lifecycle_encode_addr(family: i64, ip: *mut u64, port: i64, dst: *mut u64) -> i64;
     fn vesper_warp_packet_short_plain(result: *mut u64, scratch: *mut u64, rx: *mut u64, ranges: *mut u64, with_ack: i64, now_ns: i64, exponent: i64, app: *mut u64, pn: i64, largest_acked: *mut u64, dcid: *mut u64, dcid_len: i64, key_phase: i64, max_datagram: i64, fail: *mut u64) -> i64;
     fn vesper_warp_pn_decode(largest: *mut u64, truncated: i64, nbits: i64, fail: *mut u64) -> i64;
@@ -3183,12 +3183,15 @@ pub fn lifecycle_cids_add_peer_check(seqs: &[u64], cids_match: &[bool], new_seq:
 }
 
 /// Calls `lifecycle_cids_spare_peer` of the Vesper library `warp` (`vesper_warp_lifecycle_cids_spare_peer`).
-pub fn lifecycle_cids_spare_peer(seqs: &[u64], active_peer_seq: u64) -> u64 {
+pub fn lifecycle_cids_spare_peer(seqs: &[Option<u64>], active_peer_seq: Option<u64>) -> Option<u64> {
+    let mut result = [0u64; 2];
+    let mut arg_active_peer_seq = [0u64; <Option<u64> as Abi>::WORDS];
+    Abi::put(&active_peer_seq, &mut arg_active_peer_seq);
     // SAFETY: `vesper_warp_lifecycle_cids_spare_peer` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice(seqs, |view_seqs| unsafe { vesper_warp_lifecycle_cids_spare_peer(view_seqs, active_peer_seq as i64) });
-    raw as u64
+    let raw = vesper_port_abi::with_slice(seqs, |view_seqs| unsafe { vesper_warp_lifecycle_cids_spare_peer(result.as_mut_ptr(), view_seqs, arg_active_peer_seq.as_mut_ptr()) });
+    <Option<u64> as Abi>::get(&result[0..])
 }
 
 /// Calls `lifecycle_encode_addr` of the Vesper library `warp` (`vesper_warp_lifecycle_encode_addr`).

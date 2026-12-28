@@ -1,4 +1,4 @@
-"""Reject new scripts, embedded workflow or configuration logic and paths Windows cannot check out."""
+"""Check automation, GitHub Action pins and Windows checkout compatibility."""
 
 load("./lib/process.axl", "capture", "command", "scratch_dir")
 
@@ -20,6 +20,18 @@ _WINDOWS_PORTS = ["COM", "LPT"]
 _WINDOWS_PORT_NUMBERS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
 _WINDOWS_FORBIDDEN_CHARACTERS = ["<", ">", ":", "\"", "\\", "|", "?", "*"]
 _FIRST_PRINTABLE_CODE = 32
+_GIT_SHA_LENGTH = 40
+_HEX_DIGITS = "0123456789abcdef"
+
+def full_git_commit(revision):
+    return len(revision) == _GIT_SHA_LENGTH and all([digit in _HEX_DIGITS for digit in revision.lower().elems()])
+
+def pinned_action(reference):
+    """Local actions and workflows share the checkout. Remote ones need a full commit."""
+    if reference.startswith("./"):
+        return True
+    source, separator, revision = reference.partition("@")
+    return bool(source and separator) and full_git_commit(revision)
 
 def _windows_name_reason(name):
     stem = name.split(".")[0].rstrip(" ").upper()
@@ -244,6 +256,9 @@ def _structured_violations(data, workflow, budget):
                     continue
             pending.extend([(item, key) for item in node])
         elif type(node) == "string":
+            if workflow and key == "uses" and not pinned_action(node):
+                _record(out, "pin external actions and reusable workflows to a full commit SHA", node)
+                continue
             if not node.strip():
                 continue
             if workflow and key == "script":
@@ -394,12 +409,12 @@ def _run(ctx):
         ctx.std.io.stderr.write("Rename these paths: a Windows checkout cannot create them.\n")
     if failures or unportable:
         return 1
-    ctx.std.io.stdout.write("No new scripts or inline automation logic, and every path checks out on Windows\n")
+    ctx.std.io.stdout.write("Automation and GitHub Action pins passed, and every path checks out on Windows\n")
     return 0
 
 check_automation_policy = task(
     kind = "check-automation-policy", group = ["ci"],
-    summary = "Reject new scripts, inline automation logic and paths Windows cannot check out",
+    summary = "Check automation, GitHub Action pins and Windows paths",
     implementation = _run, args = {"tool_args": args.trailing_var_args(description = _USAGE)},
 )
 
@@ -431,6 +446,8 @@ def _test(ctx):
     _fixture_blob(ctx, root, ".github/workflows/demo.yml", """jobs:
   build:
     steps:
+      - uses: ./.github/actions/local
+      - uses: owner/action@0123456789abcdef0123456789abcdef01234567
       - run: export LEGACY=1
       - run: exit 1
       - run: aspect ci fixtures
@@ -471,6 +488,15 @@ def _test(ctx):
     _fixture_blob(ctx, root, "package.json", '{"scripts":{"build":"node -p 42"}}')
     _fixture_blob(ctx, root, "Dockerfile", "FROM scratch\nRUN echo one > generated\n")
     _fixture_blob(ctx, root, "buildbuddy.yaml", "actions: [{steps: [{run: 'echo " + "$" + "(git rev-parse HEAD)'}]}]")
+    _fixture_blob(ctx, root, ".github/workflows/unpinned.yml", """jobs:
+  reusable:
+    uses: owner/repo/.github/workflows/build.yml@main
+  test:
+    steps:
+      - uses: owner/action@abcdef0
+      - uses: owner/action@zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+      - uses: owner/action
+""")
     _fixture_blob(ctx, root, ".github/actions/nested/action.yml", """
 runs:
   using: composite
@@ -499,7 +525,7 @@ runs:
         "tools/no extension": 1, "tools/no shebang": 1, "tools/python text": 1,
         "tools/plain wrapper": 1, "tools/entrypoint.dat": 1, "tools/powershell": 1, "scripts/lint.conf": 1,
         "task.toml": 1, "portable.toml": 1, "container.yml": 1, "package.json": 1, "Dockerfile": 1,
-        "buildbuddy.yaml": 1, ".github/actions/nested/action.yml": 7,
+        "buildbuddy.yaml": 1, ".github/actions/nested/action.yml": 8, ".github/workflows/unpinned.yml": 4,
     }
     actual = {}
     for path, _, _ in found:
