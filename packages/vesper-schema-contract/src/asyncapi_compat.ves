@@ -21,6 +21,16 @@ const TOPIC_KEY: Str = "topic";
 const PARTITIONS_KEY: Str = "partitions";
 const REPLICAS_KEY: Str = "replicas";
 const VERSION_KEY: Str = "bindingVersion";
+const INFO_KEY: Str = "info";
+const CHANNELS_KEY: Str = "channels";
+const OPERATIONS_KEY: Str = "operations";
+const COMPONENTS_KEY: Str = "components";
+const ADDRESS_KEY: Str = "address";
+const SUMMARY_KEY: Str = "summary";
+const DESCRIPTION_KEY: Str = "description";
+const TITLE_KEY: Str = "title";
+const TAGS_KEY: Str = "tags";
+const EXTERNAL_DOCS_KEY: Str = "externalDocs";
 const CONFIGURATION_KEY: Str = "topicConfiguration";
 const CLEANUP_KEY: Str = "cleanup.policy";
 const RETENTION_MS_KEY: Str = "retention.ms";
@@ -60,6 +70,442 @@ copy struct KafkaBinding {
     replicas: Option[u64],
     version: Option[SourceRange],
     configuration: Option[TopicConfiguration],
+}
+
+// Accept a candidate which keeps everything the baseline declares. Existing
+// channels, operations and components may be joined by new ones, but not
+// removed or changed; their summaries, descriptions, titles, tags and external
+// documentation may differ, as may `info`. Messages and payload schemas are
+// compared as written, so an equivalent rewrite is refused too. Channel Kafka
+// bindings are compared by `preserves_kafka_channel_bindings`.
+pub fn preserves_asyncapi_contract(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    budget: JsonBudget,
+    max_channels: u64,
+) -> bool {
+    if !preserves_kafka_channel_bindings(in baseline, in candidate, budget, max_channels) {
+        return false;
+    }
+    let mut old = doc_new();
+    let mut new = doc_new();
+    if !parsed(inout old, in baseline, parser_limits(budget))
+        || !parsed(inout new, in candidate, parser_limits(budget))
+    {
+        return false;
+    }
+    let mut work = budget.max_work;
+    preserves_document(in old, in baseline, in new, in candidate, budget, inout work)
+}
+
+// Whether a top-level section holds named declarations that may be added to.
+fn grows(in name: Slice[u8]) -> bool {
+    name.eq(in CHANNELS_KEY.as_bytes())
+        || name.eq(in OPERATIONS_KEY.as_bytes())
+        || name.eq(in COMPONENTS_KEY.as_bytes())
+}
+
+fn annotation(in name: Slice[u8]) -> bool {
+    name.eq(in SUMMARY_KEY.as_bytes())
+        || name.eq(in DESCRIPTION_KEY.as_bytes())
+        || name.eq(in TITLE_KEY.as_bytes())
+        || name.eq(in TAGS_KEY.as_bytes())
+        || name.eq(in EXTERNAL_DOCS_KEY.as_bytes())
+}
+
+// The value of the member `name` of the object at `index`. The outer option is
+// `None` when the lookup runs out of work or `index` is not an object.
+fn member(
+    in doc: Doc,
+    in input: Slice[u8],
+    index: u64,
+    in name: Slice[u8],
+    budget: JsonBudget,
+) -> Option[Option[u64]] {
+    if tok(in doc.tokens, index).kind != Kind::Object {
+        return Option::None;
+    }
+    let (checked, found) = lookup_checked(in doc, in input, index, in name, budget.max_work);
+    if checked {
+        Option::Some(found)
+    } else {
+        Option::None
+    }
+}
+
+fn preserves_document(
+    in old: Doc,
+    in baseline: Slice[u8],
+    in new: Doc,
+    in candidate: Slice[u8],
+    budget: JsonBudget,
+    inout work: u64,
+) -> bool {
+    let end = tok(in old.tokens, ROOT).next;
+    let mut key = ROOT +% 1;
+    while key < end {
+        guard let Option::Some(name) = decoded_string(in old, in baseline, key) else {
+            return false;
+        };
+        let value = key +% 1;
+        key = tok(in old.tokens, value).next;
+        if name.as_slice().eq(in INFO_KEY.as_bytes()) {
+            continue;
+        }
+        guard let Option::Some(Option::Some(next)) = member(
+            in new,
+            in candidate,
+            ROOT,
+            in name.as_slice(),
+            budget,
+        ) else {
+            return false;
+        };
+        let kept = if name.as_slice().eq(in CHANNELS_KEY.as_bytes()) {
+            keeps_declarations(
+                in old,
+                in baseline,
+                value,
+                in new,
+                in candidate,
+                next,
+                true,
+                budget,
+                inout work,
+            )
+        } else if name.as_slice().eq(in OPERATIONS_KEY.as_bytes()) {
+            keeps_declarations(
+                in old,
+                in baseline,
+                value,
+                in new,
+                in candidate,
+                next,
+                false,
+                budget,
+                inout work,
+            )
+        } else if name.as_slice().eq(in COMPONENTS_KEY.as_bytes()) {
+            keeps_components(
+                in old,
+                in baseline,
+                value,
+                in new,
+                in candidate,
+                next,
+                budget,
+                inout work,
+            )
+        } else {
+            same_value(in old, in baseline, value, in new, in candidate, next, budget, inout work)
+        };
+        if !kept {
+            return false;
+        }
+    }
+    // A new setting, such as a default content type, changes what the existing
+    // declarations mean.
+    let end = tok(in new.tokens, ROOT).next;
+    let mut key = ROOT +% 1;
+    while key < end {
+        guard let Option::Some(name) = decoded_string(in new, in candidate, key) else {
+            return false;
+        };
+        key = tok(in new.tokens, key +% 1).next;
+        if name.as_slice().eq(in INFO_KEY.as_bytes()) || grows(in name.as_slice()) {
+            continue;
+        }
+        match member(in old, in baseline, ROOT, in name.as_slice(), budget) {
+            Option::Some(Option::Some(_)) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+// Every channel or operation of the baseline must be present and unchanged.
+// A channel's address and bindings have their own audit.
+fn keeps_declarations(
+    in old: Doc,
+    in baseline: Slice[u8],
+    section: u64,
+    in new: Doc,
+    in candidate: Slice[u8],
+    replacement: u64,
+    channel: bool,
+    budget: JsonBudget,
+    inout work: u64,
+) -> bool {
+    let object = tok(in old.tokens, section);
+    if object.kind != Kind::Object {
+        return false;
+    }
+    let mut key = section +% 1;
+    while key < object.next {
+        guard let Option::Some(name) = decoded_string(in old, in baseline, key) else {
+            return false;
+        };
+        let value = key +% 1;
+        key = tok(in old.tokens, value).next;
+        guard let Option::Some(Option::Some(next)) = member(
+            in new,
+            in candidate,
+            replacement,
+            in name.as_slice(),
+            budget,
+        ) else {
+            return false;
+        };
+        if !covers_declaration(
+            in old,
+            in baseline,
+            value,
+            in new,
+            in candidate,
+            next,
+            channel,
+            budget,
+            inout work,
+        )
+            || !covers_declaration(
+                in new,
+                in candidate,
+                next,
+                in old,
+                in baseline,
+                value,
+                channel,
+                budget,
+                inout work,
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether each compared member of one declaration is in the other with the
+// same value.
+fn covers_declaration(
+    in left: Doc,
+    in left_input: Slice[u8],
+    a: u64,
+    in right: Doc,
+    in right_input: Slice[u8],
+    b: u64,
+    channel: bool,
+    budget: JsonBudget,
+    inout work: u64,
+) -> bool {
+    let object = tok(in left.tokens, a);
+    if object.kind != Kind::Object {
+        return false;
+    }
+    let mut key = a +% 1;
+    while key < object.next {
+        guard let Option::Some(name) = decoded_string(in left, in left_input, key) else {
+            return false;
+        };
+        let value = key +% 1;
+        key = tok(in left.tokens, value).next;
+        if annotation(in name.as_slice())
+            || channel
+                && (name.as_slice().eq(in ADDRESS_KEY.as_bytes())
+                    || name.as_slice().eq(in BINDINGS_KEY.as_bytes()))
+        {
+            continue;
+        }
+        guard let Option::Some(Option::Some(other)) = member(
+            in right,
+            in right_input,
+            b,
+            in name.as_slice(),
+            budget,
+        ) else {
+            return false;
+        };
+        if !same_value(
+            in left,
+            in left_input,
+            value,
+            in right,
+            in right_input,
+            other,
+            budget,
+            inout work,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn keeps_components(
+    in old: Doc,
+    in baseline: Slice[u8],
+    section: u64,
+    in new: Doc,
+    in candidate: Slice[u8],
+    replacement: u64,
+    budget: JsonBudget,
+    inout work: u64,
+) -> bool {
+    let components = tok(in old.tokens, section);
+    if components.kind != Kind::Object {
+        return false;
+    }
+    let mut key = section +% 1;
+    while key < components.next {
+        guard let Option::Some(kind) = decoded_string(in old, in baseline, key) else {
+            return false;
+        };
+        let group = key +% 1;
+        let entries = tok(in old.tokens, group);
+        key = entries.next;
+        guard let Option::Some(Option::Some(next_group)) = member(
+            in new,
+            in candidate,
+            replacement,
+            in kind.as_slice(),
+            budget,
+        ) else {
+            return false;
+        };
+        if entries.kind != Kind::Object {
+            return false;
+        }
+        let mut entry = group +% 1;
+        while entry < entries.next {
+            guard let Option::Some(name) = decoded_string(in old, in baseline, entry) else {
+                return false;
+            };
+            let value = entry +% 1;
+            entry = tok(in old.tokens, value).next;
+            guard let Option::Some(Option::Some(next)) = member(
+                in new,
+                in candidate,
+                next_group,
+                in name.as_slice(),
+                budget,
+            ) else {
+                return false;
+            };
+            if !same_value(
+                in old,
+                in baseline,
+                value,
+                in new,
+                in candidate,
+                next,
+                budget,
+                inout work,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether two JSON values are equal: object members in any order, array
+// elements in order, strings after decoding and other values as written.
+// The parser bounds the depth and refuses duplicate member names.
+fn same_value(
+    in left: Doc,
+    in left_input: Slice[u8],
+    a: u64,
+    in right: Doc,
+    in right_input: Slice[u8],
+    b: u64,
+    budget: JsonBudget,
+    inout work: u64,
+) -> bool {
+    if work == 0 {
+        return false;
+    }
+    work = work -% 1;
+    let x = tok(in left.tokens, a);
+    let y = tok(in right.tokens, b);
+    if x.kind != y.kind {
+        return false;
+    }
+    match x.kind {
+        Kind::Object => {
+            let mut count: u64 = 0;
+            let mut key = a +% 1;
+            while key < x.next {
+                guard let Option::Some(name) = decoded_string(in left, in left_input, key) else {
+                    return false;
+                };
+                let value = key +% 1;
+                key = tok(in left.tokens, value).next;
+                count = count +% 1;
+                guard let Option::Some(Option::Some(other)) = member(
+                    in right,
+                    in right_input,
+                    b,
+                    in name.as_slice(),
+                    budget,
+                ) else {
+                    return false;
+                };
+                if !same_value(
+                    in left,
+                    in left_input,
+                    value,
+                    in right,
+                    in right_input,
+                    other,
+                    budget,
+                    inout work,
+                ) {
+                    return false;
+                }
+            }
+            let mut other = b +% 1;
+            while other < y.next {
+                if count == 0 {
+                    return false;
+                }
+                count = count -% 1;
+                other = tok(in right.tokens, other +% 1).next;
+            }
+            count == 0
+        },
+        Kind::Array => {
+            let mut first = a +% 1;
+            let mut second = b +% 1;
+            while first < x.next && second < y.next {
+                if !same_value(
+                    in left,
+                    in left_input,
+                    first,
+                    in right,
+                    in right_input,
+                    second,
+                    budget,
+                    inout work,
+                ) {
+                    return false;
+                }
+                first = tok(in left.tokens, first).next;
+                second = tok(in right.tokens, second).next;
+            }
+            first >= x.next && second >= y.next
+        },
+        Kind::String =>
+            match (
+                decoded_string(in left, in left_input, a),
+                decoded_string(in right, in right_input, b),
+            )
+        {
+            (Option::Some(first), Option::Some(second)) =>
+                first.as_slice().eq(in second.as_slice()),
+            _ => false,
+        },
+        _ => left_input[x.start..x.end].eq(in right_input[y.start..y.end]),
+    }
 }
 
 // Preserve channel identity and address and require identical inline Kafka
@@ -601,6 +1047,162 @@ test {
             return result => result,
             raise(_, _) => false,
         }
+    }
+
+    fn test_contract_audit_accepts_additions_and_new_annotations() -> bool {
+        handle Fail[Error] in {
+            let old = contract(in integer_payload(), in send_operation());
+            let extended = bytes(
+                in json {
+                    "info": {
+                        "title": "renamed"
+                    },
+                    "asyncapi": "3.0.0",
+                    "channels": {
+                        "audit": {
+                            "address": "audit"
+                        },
+                        "events": {
+                            "summary": "every event",
+                            "messages": {
+                                "created": {
+                                    "payload": integer_payload()
+                                }
+                            },
+                            "address": "events"
+                        }
+                    },
+                    "operations": {
+                        "publish": send_operation(),
+                        "replay": send_operation()
+                    },
+                    "components": {
+                        "schemas": {
+                            "Id": integer_payload()
+                        }
+                    }
+                }
+            );
+            preserves_asyncapi_contract(in old.as_slice(), in extended.as_slice(), budget(), 4)
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_contract_audit_rejects_changed_and_removed_declarations() -> bool {
+        handle Fail[Error] in {
+            let old = contract(in integer_payload(), in send_operation());
+            let string_payload = json {
+                "type": "string"
+            };
+            let changed_payload = contract(in string_payload, in send_operation());
+            let receive = json {
+                "action": "receive"
+            };
+            let changed_action = contract(in integer_payload(), in receive);
+            let removed = bytes(
+                in json {
+                    "asyncapi": "3.0.0",
+                    "channels": {
+                        "events": {
+                            "address": "events"
+                        }
+                    },
+                    "operations": {
+                        "publish": send_operation()
+                    }
+                }
+            );
+            let defaulted = bytes(
+                in json {
+                    "asyncapi": "3.0.0",
+                    "defaultContentType": "application/cbor",
+                    "channels": {
+                        "events": {
+                            "address": "events",
+                            "messages": {
+                                "created": {
+                                    "payload": integer_payload()
+                                }
+                            }
+                        }
+                    },
+                    "operations": {
+                        "publish": send_operation()
+                    }
+                }
+            );
+            !preserves_asyncapi_contract(
+                in old.as_slice(),
+                in changed_payload.as_slice(),
+                budget(),
+                4,
+            )
+                && !preserves_asyncapi_contract(
+                    in old.as_slice(),
+                    in changed_action.as_slice(),
+                    budget(),
+                    4,
+                )
+                && !preserves_asyncapi_contract(
+                    in old.as_slice(),
+                    in removed.as_slice(),
+                    budget(),
+                    4,
+                )
+                && !preserves_asyncapi_contract(
+                    in old.as_slice(),
+                    in defaulted.as_slice(),
+                    budget(),
+                    4,
+                )
+        } with {
+            return result => result,
+            raise(_, _) => false,
+        }
+    }
+
+    fn integer_payload() -> Value eff [Fail[Error]] {
+        json {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "id": {
+                    "type": "integer"
+                }
+            }
+        }
+    }
+
+    fn send_operation() -> Value eff [Fail[Error]] {
+        json {
+            "action": "send",
+            "channel": {
+                "$ref": "#/channels/events"
+            }
+        }
+    }
+
+    fn contract(in payload: Value, in operation: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        bytes(
+            in json {
+                "asyncapi": "3.0.0",
+                "channels": {
+                    "events": {
+                        "address": "events",
+                        "messages": {
+                            "created": {
+                                "payload": payload
+                            }
+                        }
+                    }
+                },
+                "operations": {
+                    "publish": operation
+                }
+            }
+        )
     }
 
     fn document(in kafka: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
