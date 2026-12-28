@@ -122,7 +122,8 @@ projection (`inout stats.{hits, total}`), the modes follow how the selection
 uses each value, and the new function declares the effects the checker asks
 for. An action is offered only when the checker accepts both the document and
 the edited source; a selection that returns, breaks or uses `?` out of itself
-has none.
+has none. Neither does a selection in a function with a `use` of its own or an
+attribute other than `@allow`, which can change what the moved code means.
 
 A document in a package is checked together with the package, which takes as
 long as two package checks or more, so it gets the action only for a request

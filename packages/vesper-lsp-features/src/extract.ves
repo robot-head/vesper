@@ -19,6 +19,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/front::Tokens;
 use @vesper/front::kinds::{
     k_arrow,
+    k_at,
     k_colon,
     k_comma,
     k_eq,
@@ -126,6 +127,12 @@ const INDENT: u64 = 4;
 
 const SPACE: u8 = 32;
 const NEWLINE: u8 = 10;
+const UNDERSCORE: u8 = 95;
+const SEMICOLON: u8 = 59;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const COMMA: u8 = 44;
+const DOT: u8 = 46;
 const SELF_WORD: Str = "self";
 const SELF_TYPE_WORD: Str = "Self";
 const RECEIVER_NAME: Str = "this";
@@ -596,7 +603,7 @@ fn place_root(in ast: Ast, id: u32, inout path: ChunkSeq[u8], depth: u64) -> u32
         return NONE;
     }
     if !path.is_empty() {
-        path.push(46);
+        path.push(DOT);
     }
     put_symbol(inout path, in ast, node.b);
     root
@@ -851,7 +858,7 @@ fn call(inout w: Walk, inout plan: Plan, id: u32, depth: u64) {
             }
             for n in 0..list_len(in w.ast, names) {
                 if !path.is_empty() {
-                    path.push(46);
+                    path.push(DOT);
                 }
                 put_symbol(inout path, in w.ast, list_at(in w.ast, names, n));
             }
@@ -1128,6 +1135,70 @@ fn frame_of(in ast: Ast, first: u64, last: u64) -> Option[Frame] {
         }
     }
     Option::None
+}
+
+// The start of the token that opens the parenthesis closed by token `i`.
+fn matching_open(in t: Tokens, i: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut at = i;
+    while at != NOWHERE {
+        let kind = kind_of(in t, at);
+        if closes(kind) {
+            depth = depth +% 1;
+        } else if opens(kind) {
+            depth = depth -| 1;
+            if depth == 0 {
+                return at;
+            }
+        }
+        at = prev_token(in t, at);
+    }
+    NOWHERE
+}
+
+fn token_is(in src: Slice[u8], in t: Tokens, i: u64, in want: Str) -> bool {
+    src[start_of(in t, i)..token_end(in t, i)].eq(in want.as_bytes())
+}
+
+// Whether the function `start..end` reads its body under a scope of its own,
+// which code moved out of it would lose: a `use` (of a model, say) or an
+// attribute other than `@allow`, on the function or inside it.
+fn scoped(in src: Slice[u8], in t: Tokens, start: u64, end: u64) -> bool {
+    let mut i = next_token(in t, start);
+    while i < t.kind.len() && start_of(in t, i) < end {
+        if token_is(in src, in t, i, in "use") {
+            return true;
+        }
+        if kind_of(in t, i) == k_at()
+            && !token_is(in src, in t, next_token(in t, token_end(in t, i)), in "allow")
+        {
+            return true;
+        }
+        i = next_token(in t, token_end(in t, i));
+    }
+    // The attributes before `pub` and `fn`.
+    let mut at = prev_token(in t, next_token(in t, start));
+    while at != NOWHERE {
+        if token_is(in src, in t, at, in "pub") {
+            at = prev_token(in t, at);
+            continue;
+        }
+        if kind_of(in t, at) == k_r_paren() {
+            at = prev_token(in t, matching_open(in t, at));
+            if at == NOWHERE {
+                return false;
+            }
+        }
+        let sign = prev_token(in t, at);
+        if sign == NOWHERE || kind_of(in t, sign) != k_at() {
+            return false;
+        }
+        if !token_is(in src, in t, at, in "allow") {
+            return true;
+        }
+        at = prev_token(in t, sign);
+    }
+    false
 }
 
 fn word_is(in w: Walk, word: Text, in want: Str) -> bool {
@@ -1468,6 +1539,9 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
     }
     let frame = frame_of(in ast, begin, finish)?;
     let node = fn_at(in ast, frame.function);
+    if scoped(in src, in tokens, widen_u64(node.start), widen_u64(node.end)) {
+        return Option::None;
+    }
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in src);
     let mut w = Walk {
@@ -1694,18 +1768,26 @@ fn has_word(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
+// The highest number a fresh name tries.
+const FRESH_NAME_TRIES: u64 = 64;
+// What the temporary of a returned `mut` binding adds to its name.
+const TEMPORARY_SUFFIX: Str = "_value";
+
 // `base`, or `base_2`, `base_3`, ... : the first the source never spells.
-fn fresh_name(in src: Slice[u8], in base: Str) -> ChunkSeq[u8] {
+fn fresh_name(in src: Slice[u8], in base: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut name = ChunkSeq::new[u8]();
-    put(inout name, in base);
+    name.extend(in base);
     let mut n: u64 = 2;
     loop {
-        if !has_word(in src, in name.as_slice()) || n > 64 {
-            return name;
+        if !has_word(in src, in name.as_slice()) {
+            return Option::Some(name);
+        }
+        if n > FRESH_NAME_TRIES {
+            return Option::None;
         }
         name.truncate(0);
-        put(inout name, in base);
-        name.push(95);
+        name.extend(in base);
+        name.push(UNDERSCORE);
         put_u64(inout name, n);
         n = n +% 1;
     }
@@ -1761,7 +1843,7 @@ fn put_type(
 fn path_holds(in outer: Slice[u8], in inner: Slice[u8]) -> bool {
     outer.len() < inner.len()
         && inner[0..outer.len()].eq(in outer)
-        && byte_at(in inner, outer.len()) == 46
+        && byte_at(in inner, outer.len()) == DOT
 }
 
 fn path_text(in plan: Plan, i: u64) -> Text {
@@ -1972,7 +2054,7 @@ fn put_list(
         width = width +% ((ends.len() -% 1) *% 2);
     }
     r#out.extend(in head);
-    r#out.push(40);
+    r#out.push(OPEN_PAREN);
     let split = width > LINE_WIDTH && !ends.is_empty();
     let mut start: u64 = 0;
     for i in 0..ends.len() {
@@ -1985,7 +2067,7 @@ fn put_list(
         }
         r#out.extend(in items.as_slice()[start..end]);
         if split {
-            r#out.push(44);
+            r#out.push(COMMA);
         }
         start = end;
     }
@@ -1993,7 +2075,7 @@ fn put_list(
         r#out.push(NEWLINE);
         put_indent(inout r#out, indent);
     }
-    r#out.push(41);
+    r#out.push(CLOSE_PAREN);
     r#out.extend(in tail);
 }
 
@@ -2116,8 +2198,8 @@ pub fn extract_render(
     in keep: ChunkSeq[bool],
 ) -> Option[Render] {
     let src = text.as_bytes();
-    let name = fresh_name(in src, in FUNCTION_NAME);
-    let this_name = fresh_name(in src, in RECEIVER_NAME);
+    let name = fresh_name(in src, in FUNCTION_NAME.as_bytes())?;
+    let this_name = fresh_name(in src, in RECEIVER_NAME.as_bytes())?;
     let mut params = ChunkSeq::new[u8]();
     let mut param_ends = ChunkSeq::new[u64]();
     let mut args = ChunkSeq::new[u8]();
@@ -2168,9 +2250,10 @@ pub fn extract_render(
         returned.extend(in word);
         if binding.mutable && count > 1 {
             // A tuple pattern binds no `mut` name.
-            let mut temporary = ChunkSeq::new[u8]();
-            temporary.extend(in word);
-            put(inout temporary, in "_value");
+            let mut base = ChunkSeq::new[u8]();
+            base.extend(in word);
+            put(inout base, in TEMPORARY_SUFFIX);
+            let temporary = fresh_name(in src, in base.as_slice())?;
             receive.extend(in temporary.as_slice());
             rebind.push(NEWLINE);
             put_indent(inout rebind, indent);
@@ -2178,7 +2261,7 @@ pub fn extract_render(
             rebind.extend(in word);
             put(inout rebind, in " = ");
             rebind.extend(in temporary.as_slice());
-            rebind.push(59);
+            rebind.push(SEMICOLON);
         } else {
             if binding.mutable {
                 put(inout receive, in "mut ");
@@ -2233,9 +2316,9 @@ pub fn extract_render(
     if !result.is_empty() {
         put(inout after, in " -> ");
         if count > 1 {
-            after.push(40);
+            after.push(OPEN_PAREN);
             after.extend(in result.as_slice());
-            after.push(41);
+            after.push(CLOSE_PAREN);
         } else {
             after.extend(in result.as_slice());
         }
@@ -2247,15 +2330,15 @@ pub fn extract_render(
     let mut body = ChunkSeq::new[u8]();
     put_moved(inout body, in src, in plan, in this_name.as_slice(), outer +% INDENT);
     if count > 0 {
-        if byte_at(in body.as_slice(), body.len() -% 1) != 59 {
-            body.push(59);
+        if byte_at(in body.as_slice(), body.len() -% 1) != SEMICOLON {
+            body.push(SEMICOLON);
         }
         body.push(NEWLINE);
         put_indent(inout body, outer +% INDENT);
         if count > 1 {
-            body.push(40);
+            body.push(OPEN_PAREN);
             body.extend(in returned.as_slice());
-            body.push(41);
+            body.push(CLOSE_PAREN);
         } else {
             body.extend(in returned.as_slice());
         }
@@ -2332,6 +2415,39 @@ test {
         let text = "struct S { a: u64, b: u64, c: u64 }\nfn f(inout s: S) {\n    s.a = s.b;\n}\n";
         let want = "struct S { a: u64, b: u64, c: u64 }\nfn f(inout s: S) {\n    extracted(s.{inout a, in b});\n}\n\nfn extracted(s.{inout a, in b}: S) {\n    s.a = s.b;\n}\n";
         renders(in text, 59, 69, SHAPE_PROJECTED, in want)
+    }
+
+    fn plans(in text: Str, first: u64, last: u64) -> bool {
+        match extract_plan(in text, first, last) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    // A temporary must not take a name the function already spells.
+    fn test_temporaries_are_fresh() -> bool {
+        let text = "fn f() -> u64 {\n    let x_value: u64 = 100;\n    let mut x: u64 = 1;\n    let y: u64 = 2;\n    x +% y +% x_value\n}\n";
+        match extract_plan(in text, 48, 87) {
+            Option::Some(plan) => {
+                let types = types_new();
+                let keep = ChunkSeq::new[bool]();
+                let shape = SHAPE_PROJECTED;
+                match extract_render(in text, in plan, in types, shape, false, in keep) {
+                    Option::Some(found) =>
+                        has_word(in found.text.as_slice(), in "x_value_2".as_bytes()),
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    // Moved code would lose the function's own `use` and attributes.
+    fn test_scoped_functions_have_no_plan() -> bool {
+        !plans(in "fn f(a: u64) -> u64 {\n    use model M;\n    a +% 1\n}\n", 43, 49)
+            && !plans(in "@fip\nfn f(a: u64) -> u64 {\n    a +% 1\n}\n", 31, 37)
+            && !plans(in "@fip\npub fn f(a: u64) -> u64 {\n    a +% 1\n}\n", 35, 41)
+            && plans(in "@allow(x)\nfn f(a: u64) -> u64 {\n    a +% 1\n}\n", 36, 42)
     }
 
     fn test_selection_that_returns_has_no_plan() -> bool {
