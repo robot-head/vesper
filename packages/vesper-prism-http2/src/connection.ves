@@ -76,6 +76,10 @@ const OUTPUT_TARGET: u64 = 65536;
 // The sent prefix of `output` is dropped once it is this long.
 const COMPACT_AT: u64 = 65536;
 const PRIORITY_FIELD_BYTES: u64 = 5;
+// A dynamic table size update to zero (RFC 7541 section 6.3).
+const EMPTY_TABLE_UPDATE: u8 = 0x20;
+// Each field of a request: its name's length, its value's and its start.
+const FIELD_SPAN_WORDS: u64 = 3;
 const CONTENT_TOO_LARGE: u64 = 413;
 const CLIENT_STREAM_PARITY: u32 = 2;
 
@@ -89,15 +93,29 @@ pub copy struct Http2Limits {
     pub max_buffered_bytes: u64,
 }
 
-// A whole request. Field `i` is `spans[3i]` bytes of name and `spans[3i + 1]`
-// of value from `spans[3i + 2]` in `bytes`; `parts` names the pseudo-headers,
-// which come first.
+// A whole request. `http2_field` reads its fields from `bytes`; `parts` names
+// the pseudo-headers, which come first.
 pub struct Http2Request {
     pub stream: u32,
     pub bytes: ChunkSeq[u8],
     pub spans: ChunkSeq[u64],
     pub parts: RequestParts,
     pub body: ChunkSeq[u8],
+}
+
+pub fn http2_field_count(in request: Http2Request) -> u64 {
+    request.spans.len() / FIELD_SPAN_WORDS
+}
+
+// Field `i` of `request`: its name is `bytes[lo..mid]` and its value
+// `bytes[mid..hi]`.
+pub fn http2_field(in request: Http2Request, i: u64) -> (u64, u64, u64) {
+    let at = i *% FIELD_SPAN_WORDS;
+    let name = request.spans.try_get(at).unwrap_or(0);
+    let value = request.spans.try_get(at +% 1).unwrap_or(0);
+    let lo = request.spans.try_get(at +% 2).unwrap_or(0);
+    let mid = lo +% name;
+    (lo, mid, mid +% value)
 }
 
 struct Stream {
@@ -148,6 +166,11 @@ pub struct Http2Connection {
     failed: bool,
     // The peer sent GOAWAY.
     peer_leaving: bool,
+    // Our own GOAWAY without an error, and the last stream it lets finish.
+    shut: bool,
+    shut_at: u32,
+    // Whether a header block has told the peer that we use no table.
+    table_dropped: bool,
     pub output: ChunkSeq[u8],
     pub sent: u64,
 }
@@ -185,6 +208,9 @@ pub fn http2_connection(limits: Http2Limits) -> Http2Connection {
         buffered: 0,
         failed: false,
         peer_leaving: false,
+        shut: false,
+        shut_at: 0,
+        table_dropped: false,
         output: greeting,
         sent: 0,
     }
@@ -217,17 +243,55 @@ pub fn http2_open_streams(in c: Http2Connection) -> u64 {
 
 // Whether no more requests can come and none is being answered.
 pub fn http2_finished(in c: Http2Connection) -> bool {
-    c.failed || (c.peer_leaving && c.streams.is_empty())
+    c.failed || ((c.peer_leaving || c.shut) && c.streams.is_empty())
 }
 
-fn goaway(inout c.{highest, output}: Http2Connection, code: u64) {
+// Whether part of a request has arrived and the rest has not.
+pub fn http2_receiving(in c: Http2Connection) -> bool {
+    if c.failed {
+        return false;
+    }
+    if c.block_stream != 0
+        || !c.input.is_empty()
+        || c.preface < HTTP2_CLIENT_PREFACE.as_bytes().len()
+    {
+        return true;
+    }
+    for i in 0..c.streams.len() {
+        if let Option::Some(stream) = c.streams.try_get(i) {
+            if !stream.ended {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The bytes held to be sent: unsent output and the response bodies the peer's
+// windows have not let through.
+pub fn http2_retained_bytes(in c: Http2Connection) -> u64 {
+    let mut total = c.output.len() -% c.sent;
+    for i in 0..c.streams.len() {
+        if let Option::Some(stream) = c.streams.try_get(i) {
+            total = total +% (stream.pending.len() -% stream.framed);
+        }
+    }
+    total
+}
+
+// A later GOAWAY may not raise the last stream an earlier one named.
+fn goaway(inout c.{highest, output, shut, shut_at}: Http2Connection, code: u64) {
+    let last = if c.shut { c.shut_at } else { c.highest };
     append_http2_frame_header(inout c.output, 0, HTTP2_GOAWAY_BYTES, HTTP2_GOAWAY_FRAME, 0);
-    append_http2_number(inout c.output, widen_u64(c.highest), HTTP2_STREAM_ID_BYTES);
+    append_http2_number(inout c.output, widen_u64(last), HTTP2_STREAM_ID_BYTES);
     append_http2_number(inout c.output, code, HTTP2_ERROR_CODE_BYTES);
 }
 
 // A connection error: say why and read no more.
-fn fail(inout c.{buffered, failed, highest, input, output, streams}: Http2Connection, code: u64) {
+fn fail(
+    inout c.{buffered, failed, highest, input, output, shut, shut_at, streams}: Http2Connection,
+    code: u64,
+) {
     if c.failed {
         return;
     }
@@ -238,10 +302,12 @@ fn fail(inout c.{buffered, failed, highest, input, output, streams}: Http2Connec
     c.buffered = 0;
 }
 
-// Say that no further stream will be handled.
-pub fn http2_shutdown(inout c.{failed, highest, output}: Http2Connection) {
-    if !c.failed {
+// Say that no stream opened from now on will be handled.
+pub fn http2_shutdown(inout c.{failed, highest, output, shut, shut_at}: Http2Connection) {
+    if !c.failed && !c.shut {
         goaway(inout c, HTTP2_NO_ERROR);
+        c.shut = true;
+        c.shut_at = c.highest;
     }
 }
 
@@ -303,16 +369,34 @@ fn write_headers(inout r#out: ChunkSeq[u8], id: u32, in block: Slice[u8], frame:
     }
 }
 
+// Queue a response's header block. The first one starts by resizing our HPACK
+// table to nothing, which a peer that lowered its limit requires (RFC 7541
+// section 4.2).
+fn queue_headers(
+    inout c.{output, peer_frame, table_dropped}: Http2Connection,
+    id: u32,
+    in block: Slice[u8],
+    ends: bool,
+) {
+    let mut whole = ChunkSeq::new[u8]();
+    if !c.table_dropped {
+        whole.push(EMPTY_TABLE_UPDATE);
+        c.table_dropped = true;
+    }
+    whole.extend(in block);
+    write_headers(inout c.output, id, in whole.as_slice(), c.peer_frame, ends);
+}
+
 // Answer a body over the limit with 413 and stop the upload.
 fn too_large(
-    inout c.{buffered, output, peer_frame, streams}: Http2Connection,
+    inout c.{buffered, output, peer_frame, streams, table_dropped}: Http2Connection,
     id: u32,
     ended: bool,
 ) {
     let mut block = ChunkSeq::new[u8]();
     hpack_write_status(inout block, CONTENT_TOO_LARGE);
     hpack_write_field(inout block, in "content-length".as_bytes(), in "0".as_bytes());
-    write_headers(inout c.output, id, in block.as_slice(), c.peer_frame, true);
+    queue_headers(inout c, id, in block.as_slice(), true);
     if !ended {
         reset(inout c.output, id, HTTP2_NO_ERROR);
     }
@@ -349,13 +433,15 @@ fn open(
         output,
         peer_frame,
         peer_window,
-        streams
+        shut,
+        streams,
+        table_dropped
     }: Http2Connection,
     id: u32,
     sink block: HpackHeaderBlock,
     ends: bool,
 ) {
-    if c.streams.len() >= c.limits.max_streams {
+    if c.shut || c.streams.len() >= c.limits.max_streams {
         reset(inout c.output, id, HTTP2_REFUSED_STREAM);
         return;
     }
@@ -406,24 +492,24 @@ fn trailers(
     in block: HpackHeaderBlock,
     ends: bool,
 ) {
-    let Option::Some(stream) = c.streams.try_get(i) else {
-        return;
+    let (id, ended, length, received) = match c.streams.try_get(i) {
+        Option::Some(stream) =>
+            (stream.id, stream.ended, stream.parts.content_length, stream.received),
+        Option::None => return,
     };
-    let id = stream.id;
-    if stream.ended {
+    if ended {
         abort(inout c, id, HTTP2_STREAM_CLOSED);
         return;
     }
     let spans = spans_of(in block);
     let refused = h3_check_trailers(in block.bytes.as_slice(), in spans.as_slice());
-    if !ends
-        || refused != Option::None
-        || !length_matches(stream.parts.content_length, stream.received)
-    {
+    if !ends || refused != Option::None || !length_matches(length, received) {
         abort(inout c, id, HTTP2_PROTOCOL_ERROR);
         return;
     }
-    c.streams[i].ended = true;
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        open.ended = true;
+    }
 }
 
 // The header block is whole.
@@ -446,7 +532,10 @@ fn complete(
         output,
         peer_frame,
         peer_window,
-        streams
+        shut,
+        shut_at,
+        streams,
+        table_dropped
     }: Http2Connection,
 ) {
     let id = c.block_stream;
@@ -496,7 +585,10 @@ fn fragment(
         output,
         peer_frame,
         peer_window,
-        streams
+        shut,
+        shut_at,
+        streams,
+        table_dropped
     }: Http2Connection,
     in part: Slice[u8],
     last: bool,
@@ -535,7 +627,10 @@ fn headers_frame(
         output,
         peer_frame,
         peer_window,
-        streams
+        shut,
+        shut_at,
+        streams,
+        table_dropped
     }: Http2Connection,
     f: Http2Frame,
     in bytes: Slice[u8],
@@ -581,15 +676,16 @@ fn data_frame(inout c: Http2Connection, f: Http2Frame, in bytes: Slice[u8]) {
     let Option::Some(i) = find(in c.streams.as_slice(), f.stream_id) else {
         return;
     };
-    let Option::Some(stream) = c.streams.try_get(i) else {
-        return;
+    let (ended, had, declared) = match c.streams.try_get(i) {
+        Option::Some(stream) => (stream.ended, stream.received, stream.parts.content_length),
+        Option::None => return,
     };
-    if stream.ended {
+    if ended {
         abort(inout c, f.stream_id, HTTP2_STREAM_CLOSED);
         return;
     }
     let n = end -% start;
-    let received = stream.received +% n;
+    let received = had +% n;
     let ends = (f.flags & HTTP2_END_STREAM) != 0;
     if received > c.limits.max_body_bytes {
         too_large(inout c, f.stream_id, ends);
@@ -599,14 +695,16 @@ fn data_frame(inout c: Http2Connection, f: Http2Frame, in bytes: Slice[u8]) {
         abort(inout c, f.stream_id, HTTP2_ENHANCE_YOUR_CALM);
         return;
     }
-    if ends && !length_matches(stream.parts.content_length, received) {
+    if ends && !length_matches(declared, received) {
         abort(inout c, f.stream_id, HTTP2_PROTOCOL_ERROR);
         return;
     }
     c.buffered = c.buffered +% n;
-    c.streams[i].received = received;
-    c.streams[i].ended = ends;
-    c.streams[i].body.extend(in bytes[start..end]);
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        open.received = received;
+        open.ended = ends;
+        open.body.extend(in bytes[start..end]);
+    }
     if !ends && length > 0 {
         append_http2_window_update(inout c.output, f.stream_id, length);
     }
@@ -621,6 +719,8 @@ fn apply(
         output,
         peer_frame,
         peer_window,
+        shut,
+        shut_at,
         streams
     }: Http2Connection,
     id: u64,
@@ -643,12 +743,15 @@ fn apply(
         }
         let change = wrapping_i64(value) -% wrapping_i64(c.peer_window);
         c.peer_window = value;
+        let mut over = false;
         for i in 0..c.streams.len() {
-            c.streams[i].credit = c.streams[i].credit +% change;
-            if c.streams[i].credit > wrapping_i64(HTTP2_MAX_WINDOW) {
-                fail(inout c, HTTP2_FLOW_CONTROL_ERROR);
-                return;
+            if let Option::Some(open) = c.streams.try_get_mut(i) {
+                open.credit = open.credit +% change;
+                over = over || open.credit > wrapping_i64(HTTP2_MAX_WINDOW);
             }
+        }
+        if over {
+            fail(inout c, HTTP2_FLOW_CONTROL_ERROR);
         }
     }
 }
@@ -664,6 +767,8 @@ fn settings_frame(
         output,
         peer_frame,
         peer_window,
+        shut,
+        shut_at,
         streams
     }: Http2Connection,
     f: Http2Frame,
@@ -722,10 +827,14 @@ fn window_update_frame(inout c: Http2Connection, f: Http2Frame, in payload: Slic
     let Option::Some(i) = find(in c.streams.as_slice(), f.stream_id) else {
         return;
     };
-    c.streams[i].credit = c.streams[i].credit +% wrapping_i64(n);
+    let mut over = false;
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        open.credit = open.credit +% wrapping_i64(n);
+        over = open.credit > most;
+    }
     if n == 0 {
         abort(inout c, f.stream_id, HTTP2_PROTOCOL_ERROR);
-    } else if c.streams[i].credit > most {
+    } else if over {
         abort(inout c, f.stream_id, HTTP2_FLOW_CONTROL_ERROR);
     }
 }
@@ -858,18 +967,19 @@ pub fn http2_next_request(inout c.{buffered, streams}: Http2Connection) -> Optio
     let Option::Some(i) = oldest else {
         return Option::None;
     };
-    let Option::Some(stream) = c.streams.try_get(i) else {
-        return Option::None;
+    let (id, parts) = match c.streams.try_get(i) {
+        Option::Some(stream) => (stream.id, stream.parts),
+        Option::None => return Option::None,
     };
-    let id = stream.id;
-    let parts = stream.parts;
     let mut bytes = ChunkSeq::new[u8]();
     let mut spans = ChunkSeq::new[u64]();
     let mut body = ChunkSeq::new[u8]();
-    swap(inout bytes, inout c.streams[i].bytes);
-    swap(inout spans, inout c.streams[i].spans);
-    swap(inout body, inout c.streams[i].body);
-    c.streams[i].issued = true;
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        swap(inout bytes, inout open.bytes);
+        swap(inout spans, inout open.spans);
+        swap(inout body, inout open.body);
+        open.issued = true;
+    }
     let request = Http2Request { stream: id, bytes, spans, parts, body };
     c.buffered = c.buffered -% request.body.len();
     Option::Some(request)
@@ -878,7 +988,16 @@ pub fn http2_next_request(inout c.{buffered, streams}: Http2Connection) -> Optio
 // Answer stream `id` with `block`, the HPACK fields of the response, and
 // `body`. False if the stream is gone or already answered.
 pub fn http2_respond(
-    inout c.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
+    inout c.{
+        buffered,
+        credit,
+        failed,
+        output,
+        peer_frame,
+        sent,
+        streams,
+        table_dropped
+    }: Http2Connection,
     id: u32,
     in block: Slice[u8],
     in body: Slice[u8],
@@ -886,18 +1005,21 @@ pub fn http2_respond(
     let Option::Some(i) = find(in c.streams.as_slice(), id) else {
         return false;
     };
-    let Option::Some(stream) = c.streams.try_get(i) else {
-        return false;
+    let answered = match c.streams.try_get(i) {
+        Option::Some(stream) => stream.answered,
+        Option::None => return false,
     };
-    if stream.answered {
+    if answered {
         return false;
     }
-    write_headers(inout c.output, id, in block, c.peer_frame, body.is_empty());
+    queue_headers(inout c, id, in block, body.is_empty());
     if body.is_empty() {
         remove(inout c, i);
     } else {
-        c.streams[i].answered = true;
-        c.streams[i].pending.extend(in body);
+        if let Option::Some(open) = c.streams.try_get_mut(i) {
+            open.answered = true;
+            open.pending.extend(in body);
+        }
         http2_flush(inout c);
     }
     true
@@ -916,14 +1038,14 @@ pub fn http2_reset(
 
 // Frame the next part of the body of stream `i`, and answer whether any fit.
 fn frame_body(inout c.{credit, output, peer_frame, streams}: Http2Connection, i: u64) -> bool {
-    let Option::Some(stream) = c.streams.try_get(i) else {
-        return false;
+    let (answered, allowed, length, from, id) = match c.streams.try_get(i) {
+        Option::Some(stream) =>
+            (stream.answered, stream.credit, stream.pending.len(), stream.framed, stream.id),
+        Option::None => return false,
     };
-    if !stream.answered || c.credit <= 0 || stream.credit <= 0 {
+    if !answered || c.credit <= 0 || allowed <= 0 {
         return false;
     }
-    let length = stream.pending.len();
-    let from = stream.framed;
     let mut n = length -% from;
     if n > c.peer_frame {
         n = c.peer_frame;
@@ -931,16 +1053,17 @@ fn frame_body(inout c.{credit, output, peer_frame, streams}: Http2Connection, i:
     if wrapping_i64(n) > c.credit {
         n = wrapping_u64(c.credit);
     }
-    if wrapping_i64(n) > stream.credit {
-        n = wrapping_u64(stream.credit);
+    if wrapping_i64(n) > allowed {
+        n = wrapping_u64(allowed);
     }
     let to = from +% n;
     let flags: u8 = if to == length { HTTP2_END_STREAM } else { 0 };
-    let id = stream.id;
     append_http2_frame_header(inout c.output, id, n, HTTP2_DATA_FRAME, flags);
-    c.output.extend(in c.streams[i].pending[from..to]);
-    c.streams[i].framed = to;
-    c.streams[i].credit = c.streams[i].credit -% wrapping_i64(n);
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        c.output.extend(in open.pending[from..to]);
+        open.framed = to;
+        open.credit = open.credit -% wrapping_i64(n);
+    }
     c.credit = c.credit -% wrapping_i64(n);
     true
 }
