@@ -1,0 +1,662 @@
+// Properties of the attestation parsers: whatever bytes a platform, a
+// certificate authority or a collateral service sends are parsed or refused,
+// and the spans a certificate parser reports are inside the certificate.
+test {
+    use self::AErr;
+    use self::amd_collateral::parse_amd_cert_extensions;
+    use self::roots::AmdProduct;
+    use self::cbor::decode_whole_at;
+    use self::cca_verify::parse_token;
+    use self::chain::{crl_this_update, parse_spki_ec, pem_certificates};
+    use self::corim_read::corim_from_bytes;
+    use self::der_cert::{parse_crl_this_update, parse_raw_cert, parse_spki_key_bits};
+    use self::error::AttestError;
+    use self::intel_collateral::{
+        parse_pck_extensions,
+        qe_identity_parse,
+        sgx_tcb_info_parse,
+        tdx_tcb_info_parse,
+    };
+    use self::pem::{decode_pem_certificates, decode_pem_public_key};
+    use self::quote_view::tdx_quote_parse;
+    use self::snp_report::{parse_snp_etcb, parse_snp_report, snp_encode};
+    use self::quote_view::{
+        ATTESTATION_KEY_LEN,
+        QE_REPORT_LEN,
+        QUOTE_HEADER_LEN,
+        QUOTE_SIG_LEN,
+        QUOTE_TAIL_EXACT,
+        QUOTE_TAIL_PADDED,
+        QUOTE_TAIL_PREFIX,
+    };
+    use self::tdx::{
+        TDX_BODY_LEN,
+        TDX_BODY_TD15_EX_LEN,
+        TDX_BODY_TD15_LEN,
+        TDX_BODY_TYPE_TD10,
+        TDX_BODY_TYPE_TD15,
+        TDX_BODY_TYPE_TD15_EX,
+        TDX_QUOTE_VERSION_5,
+    };
+
+    // Sample collateral, cut down to two TCB levels.
+    fn qe_identity() -> Str {
+        "{\"id\":\"TD_QE\",\"version\":2,\"issueDate\":\"2025-06-19T10:32:27Z\",\"nextUpdate\":\"2025-07-19T10:32:27Z\",\"tcbEvaluationDataNumber\":17,\"miscselect\":\"00000000\",\"miscselectMask\":\"FFFFFFFF\",\"attributes\":\"11000000000000000000000000000000\",\"attributesMask\":\"FBFFFFFFFFFFFFFF0000000000000000\",\"mrsigner\":\"DC9E2A7C6F948F17474E34A7FC43ED030F7C1563F1BABDDF6340C82E0E54A8C5\",\"isvprodid\":2,\"tcbLevels\":[{\"tcb\":{\"isvsvn\":4},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"UpToDate\"}]}"
+    }
+
+    fn tdx_tcb_info() -> Str {
+        "{\"id\":\"TDX\",\"version\":3,\"issueDate\":\"2025-06-19T10:16:03Z\",\"nextUpdate\":\"2025-07-19T10:16:03Z\",\"fmspc\":\"B0C06F000000\",\"pceId\":\"0000\",\"tcbType\":0,\"tcbEvaluationDataNumber\":17,\"tdxModule\":{\"mrsigner\":\"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"attributes\":\"0000000000000000\",\"attributesMask\":\"FFFFFFFFFFFFFFFF\"},\"tdxModuleIdentities\":[{\"id\":\"TDX_03\",\"mrsigner\":\"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"attributes\":\"0000000000000000\",\"attributesMask\":\"FFFFFFFFFFFFFFFF\",\"tcbLevels\":[{\"tcb\":{\"isvsvn\":3},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"UpToDate\"}]}],\"tcbLevels\":[{\"tcb\":{\"sgxtcbcomponents\":[{\"svn\":2,\"category\":\"BIOS\",\"type\":\"Early Microcode Update\"},{\"svn\":2,\"category\":\"OS/VMM\",\"type\":\"SGX Late Microcode Update\"},{\"svn\":2,\"category\":\"OS/VMM\",\"type\":\"TXT SINIT\"},{\"svn\":2,\"category\":\"BIOS\"},{\"svn\":3,\"category\":\"BIOS\"},{\"svn\":1,\"category\":\"BIOS\"},{\"svn\":0},{\"svn\":5,\"category\":\"OS/VMM\",\"type\":\"SEAMLDR ACM\"},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}],\"pcesvn\":11,\"tdxtcbcomponents\":[{\"svn\":5,\"category\":\"OS/VMM\",\"type\":\"TDX Module\"},{\"svn\":0,\"category\":\"OS/VMM\",\"type\":\"TDX Module\"},{\"svn\":2,\"category\":\"OS/VMM\",\"type\":\"TDX Late Microcode Update\"},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}]},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"UpToDate\"},{\"tcb\":{\"sgxtcbcomponents\":[{\"svn\":2,\"category\":\"BIOS\",\"type\":\"Early Microcode Update\"},{\"svn\":2,\"category\":\"OS/VMM\",\"type\":\"SGX Late Microcode Update\"},{\"svn\":2,\"category\":\"OS/VMM\",\"type\":\"TXT SINIT\"},{\"svn\":2,\"category\":\"BIOS\"},{\"svn\":3,\"category\":\"BIOS\"},{\"svn\":1,\"category\":\"BIOS\"},{\"svn\":0},{\"svn\":5,\"category\":\"OS/VMM\",\"type\":\"SEAMLDR ACM\"},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}],\"pcesvn\":5,\"tdxtcbcomponents\":[{\"svn\":5,\"category\":\"OS/VMM\",\"type\":\"TDX Module\"},{\"svn\":0,\"category\":\"OS/VMM\",\"type\":\"TDX Module\"},{\"svn\":2,\"category\":\"OS/VMM\",\"type\":\"TDX Late Microcode Update\"},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}]},\"tcbDate\":\"2018-01-04T00:00:00Z\",\"tcbStatus\":\"OutOfDate\",\"advisoryIDs\":[\"INTEL-SA-00106\",\"INTEL-SA-00115\"]}]}"
+    }
+
+    fn sgx_tcb_info() -> Str {
+        "{\"id\":\"SGX\",\"version\":3,\"issueDate\":\"2025-06-19T10:56:11Z\",\"nextUpdate\":\"2025-07-19T10:56:11Z\",\"fmspc\":\"00A067110000\",\"pceId\":\"0000\",\"tcbType\":0,\"tcbEvaluationDataNumber\":17,\"tcbLevels\":[{\"tcb\":{\"sgxtcbcomponents\":[{\"svn\":11},{\"svn\":11},{\"svn\":2},{\"svn\":2},{\"svn\":255},{\"svn\":1},{\"svn\":12},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}],\"pcesvn\":13},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"SWHardeningNeeded\",\"advisoryIDs\":[\"INTEL-SA-00615\"]},{\"tcb\":{\"sgxtcbcomponents\":[{\"svn\":11},{\"svn\":11},{\"svn\":2},{\"svn\":2},{\"svn\":255},{\"svn\":1},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}],\"pcesvn\":13},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"ConfigurationAndSWHardeningNeeded\",\"advisoryIDs\":[\"INTEL-SA-00289\",\"INTEL-SA-00615\"]}]}"
+    }
+
+    // The offset words of `parse_raw_cert`: a (start, end) pair per part.
+    const CERT_WORDS: u64 = 14;
+    const SPKI_WORDS: u64 = 2;
+    // Room for the certificates of a drawn PEM and their (start, end) pairs.
+    const DER_ROOM: u64 = 8192;
+    const SPAN_WORDS: u64 = 16;
+    // The longest run a splice copies.
+    const MAX_SPLICE: u64 = 48;
+    // CBOR nodes and nesting stack for a drawn item.
+    const NODE_WORDS: u64 = 4096;
+    const STACK_WORDS: u64 = 256;
+
+    const LETTER_A: u8 = 97;
+    const DIGIT_ZERO: u8 = 48;
+    const DECIMAL_DIGITS: u8 = 10;
+    const NIBBLE_BASE: u8 = 16;
+    const WORD_BYTES: u64 = 4;
+    const SHORT_BYTES: u64 = 2;
+    const BYTE_BITS: u64 = 8;
+
+    // The header of a TDX quote, and the certification data types.
+    const QUOTE_VERSION_4: u64 = 4;
+    const ATT_KEY_ECDSA_P256: u64 = 2;
+    const TEE_TYPE_TDX: u64 = 129;
+    const CERT_PCK_CHAIN: u64 = 5;
+    const CERT_QE_REPORT: u64 = 6;
+
+    // CBOR heads: the major types, the arguments that fit in the head, and the
+    // head of a tag with a two-byte number.
+    const MAJOR_BYTES: u8 = 2;
+    const MAJOR_TEXT: u8 = 3;
+    const MAJOR_ARRAY: u8 = 4;
+    const MAJOR_MAP: u8 = 5;
+    const MAJORS: u8 = 8;
+    const MAJOR_STEP: u8 = 32;
+    const HEAD_ARGUMENTS: u8 = 24;
+    const TWO_BYTE_TAG: u8 = 217;
+    const CORIM_TAG: u16 = 501;
+    const CCA_TOKEN_TAG: u16 = 399;
+    // Arrays and maps stay short, so that drawn items fill them.
+    const MAX_ENTRIES: u8 = 8;
+
+    @derive(Arbitrary)
+    copy enum PemSample {
+        MilanChain,
+        IntelRoot,
+        TurinRoot,
+    }
+
+    @derive(Arbitrary)
+    copy enum CertSample {
+        Vcek,
+        FromPem(PemSample),
+    }
+
+    @derive(Arbitrary)
+    copy enum CertReader {
+        Pck,
+        AmdMilan,
+        AmdTurin,
+        Spki,
+        Crl,
+    }
+
+    @derive(Arbitrary)
+    copy enum ReportSample {
+        Milan,
+        Genoa,
+        Turin,
+        Vlek,
+    }
+
+    @derive(Arbitrary)
+    copy enum Collateral {
+        QeIdentity,
+        TdxTcb,
+        SgxTcb,
+    }
+
+    // A quote's version, and in version 5 its body.
+    @derive(Arbitrary)
+    copy enum Layout {
+        V4,
+        Td10,
+        Td15,
+        Td15Ex,
+    }
+
+    @derive(Arbitrary)
+    copy enum Tail {
+        Exact,
+        Padded,
+        Prefix,
+    }
+
+    @derive(Arbitrary)
+    copy enum Wrapper {
+        Corim,
+        CcaToken,
+        Bare,
+    }
+
+    @derive(Arbitrary)
+    copy enum Damage {
+        // Overwrite the byte at a position.
+        Write(u16, u8),
+        // Overwrite a little-endian word there.
+        Word(u16, u32),
+        // Keep only the bytes before a position.
+        Cut(u16),
+        // Append a byte.
+        Extend(u8),
+        // Copy a run from one position over another, or insert it there.
+        Splice(u16, u16, u8, bool),
+    }
+
+    fn modulo(a: u64, b: u64) -> u64 {
+        if b == 0 {
+            return 0;
+        }
+        handle Fail[RuntimeError] in {
+            a % b
+        } with {
+            return value => value,
+            raise(_error, _) => 0,
+        }
+    }
+
+    fn damage(inout bytes: ChunkSeq[u8], in edits: ChunkSeq[Damage]) {
+        for i in 0..edits.len() {
+            match edits.try_get(i).unwrap_or(Damage::Extend(0)) {
+                Damage::Write(at, byte) => {
+                    let spot = modulo(widen_u64(at), bytes.len());
+                    let _ = bytes.try_set(spot, byte);
+                },
+                Damage::Word(at, word) => {
+                    let spot = modulo(widen_u64(at), bytes.len());
+                    for n in 0..WORD_BYTES {
+                        let shift = wrapping_u32(n *% BYTE_BITS);
+                        let _ = bytes.try_set(
+                            spot +% n,
+                            wrapping_u8(wrapping_shr_u32(word, shift)),
+                        );
+                    }
+                },
+                Damage::Cut(at) => {
+                    let spot = modulo(widen_u64(at), bytes.len() +% 1);
+                    bytes.truncate(spot);
+                },
+                Damage::Extend(byte) => bytes.push(byte),
+                Damage::Splice(from, to, length, insert) => {
+                    let from = modulo(widen_u64(from), bytes.len());
+                    let to = modulo(widen_u64(to), bytes.len() +% 1);
+                    let mut run = ChunkSeq::new[u8]();
+                    for n in 0..modulo(widen_u64(length), MAX_SPLICE) {
+                        if from +% n < bytes.len() {
+                            run.push(bytes.try_get(from +% n).unwrap_or(0));
+                        }
+                    }
+                    let mut spliced = ChunkSeq::new[u8]();
+                    spliced.extend(in bytes.as_slice()[0..to]);
+                    spliced.extend(in run.as_slice());
+                    let mut rest = if insert { to } else { to +% run.len() };
+                    if rest > bytes.len() {
+                        rest = bytes.len();
+                    }
+                    spliced.extend(in bytes.as_slice()[rest..bytes.len()]);
+                    bytes.clear();
+                    bytes.extend(in spliced.as_slice());
+                },
+            }
+        }
+    }
+
+    fn hex_nibble(c: u8) -> u8 {
+        if c >= LETTER_A {
+            c -% LETTER_A +% DECIMAL_DIGITS
+        } else {
+            c -% DIGIT_ZERO
+        }
+    }
+
+    fn decode_hex(in text: Str) -> ChunkSeq[u8] {
+        let b = text.as_bytes();
+        let mut o = ChunkSeq::new[u8]();
+        for i in 0..b.len() / 2 {
+            let hi = hex_nibble(b.try_get(2 *% i).unwrap_or(0));
+            let lo = hex_nibble(b.try_get(2 *% i +% 1).unwrap_or(0));
+            o.push(hi *% NIBBLE_BASE +% lo);
+        }
+        o
+    }
+
+    fn copied(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+        let mut o = ChunkSeq::new[u8]();
+        o.extend(in bytes);
+        o
+    }
+
+    fn text_bytes(in text: Str) -> ChunkSeq[u8] {
+        let view = text.as_bytes();
+        copied(in view)
+    }
+
+    fn pem_text(sample: PemSample) -> ChunkSeq[u8] {
+        match sample {
+            PemSample::MilanChain => {
+                text_bytes(in include_str("data/snp/virtee_milan_cert_chain.pem"))
+            },
+            PemSample::IntelRoot => text_bytes(in include_str("roots/intel_sgx_root_ca.pem")),
+            PemSample::TurinRoot => text_bytes(in include_str("roots/turin_ark.pem")),
+        }
+    }
+
+    // A certificate in DER: a VCEK, or the first certificate of a PEM text.
+    fn certificate(sample: CertSample) -> ChunkSeq[u8] {
+        match sample {
+            CertSample::Vcek => decode_hex(include_str("data/snp/oak_milan_vcek.hex")),
+            CertSample::FromPem(pem) => first_certificate(pem),
+        }
+    }
+
+    fn first_certificate(sample: PemSample) -> ChunkSeq[u8] {
+        let pem = pem_text(sample);
+        let mut der = ChunkSeq::new[u8]();
+        der.resize(DER_ROOM, 0);
+        let mut spans = ChunkSeq::new[u64]();
+        spans.resize(SPAN_WORDS, 0);
+        let _ = decode_pem_certificates(
+            in pem.as_slice(),
+            inout der.as_slice_mut(),
+            inout spans.as_slice_mut(),
+        );
+        let start = spans.try_get(0).unwrap_or(0);
+        let end = spans.try_get(1).unwrap_or(0);
+        copied(in der.as_slice()[start..end])
+    }
+
+    fn inside(start: u64, end: u64, total: u64) -> bool {
+        start <= end && end <= total
+    }
+
+    // Runs a parser that refuses with `Fail`; a refusal counts as handled.
+    fn certificate_reader(reader: CertReader, in der: Slice[u8]) -> bool {
+        handle Fail[AttestError] in {
+            match reader {
+                CertReader::Pck => {
+                    let _ = parse_pck_extensions(in der);
+                },
+                CertReader::AmdMilan => {
+                    let _ = parse_amd_cert_extensions(in der, AmdProduct::ProductMilan);
+                },
+                CertReader::AmdTurin => {
+                    let _ = parse_amd_cert_extensions(in der, AmdProduct::ProductTurin);
+                },
+                CertReader::Spki => {
+                    let _ = parse_spki_ec(in der);
+                },
+                CertReader::Crl => {
+                    let _ = crl_this_update(in der);
+                },
+            }
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_damaged_certificates_are_parsed_or_refused(
+        sample: CertSample,
+        in edits: ChunkSeq[Damage],
+        reader: CertReader,
+    ) -> bool {
+        let mut der = certificate(sample);
+        damage(inout der, in edits);
+        let total = der.len();
+        let mut parts = ChunkSeq::new[u64]();
+        parts.resize(CERT_WORDS, 0);
+        let mut sound = true;
+        if parse_raw_cert(in der.as_slice(), inout parts.as_slice_mut()) == 0 {
+            for i in 0..CERT_WORDS / 2 {
+                let start = parts.try_get(2 *% i).unwrap_or(0);
+                let end = parts.try_get(2 *% i +% 1).unwrap_or(0);
+                sound = sound && inside(start, end, total);
+            }
+        }
+        let mut bits = ChunkSeq::new[u64]();
+        bits.resize(SPKI_WORDS, 0);
+        if parse_spki_key_bits(in der.as_slice(), inout bits.as_slice_mut()) == 0 {
+            let start = bits.try_get(0).unwrap_or(0);
+            sound = sound && inside(start, bits.try_get(1).unwrap_or(0), total);
+        }
+        let _ = parse_crl_this_update(in der.as_slice());
+        sound && certificate_reader(reader, in der.as_slice())
+    }
+
+    @fuzz_prop
+    fn prop_damaged_pem_is_decoded_or_refused(
+        sample: PemSample,
+        in edits: ChunkSeq[Damage],
+    ) -> bool {
+        let mut pem = pem_text(sample);
+        damage(inout pem, in edits);
+        let mut der = ChunkSeq::new[u8]();
+        der.resize(DER_ROOM, 0);
+        let mut spans = ChunkSeq::new[u64]();
+        spans.resize(SPAN_WORDS, 0);
+        let _ = decode_pem_certificates(
+            in pem.as_slice(),
+            inout der.as_slice_mut(),
+            inout spans.as_slice_mut(),
+        );
+        let _ = decode_pem_public_key(in pem.as_slice(), inout der.as_slice_mut());
+        handle Fail[AttestError] in {
+            let _ = pem_certificates(in pem.as_slice());
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        }
+    }
+
+    // An accepted report holds nothing that writing it out again loses.
+    fn report_reads_back(in bytes: Slice[u8]) -> bool {
+        handle Fail[AttestError] in {
+            let report = parse_snp_report(in bytes);
+            let again = snp_encode(in report);
+            again.as_slice().eq(in bytes)
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        }
+    }
+
+    fn snp_report_bytes(sample: ReportSample) -> ChunkSeq[u8] {
+        match sample {
+            ReportSample::Milan => decode_hex(include_str("data/snp/oak_milan_report.hex")),
+            ReportSample::Genoa => decode_hex(include_str("data/snp/oak_genoa_report.hex")),
+            ReportSample::Turin => decode_hex(include_str("data/snp/oak_turin_report.hex")),
+            ReportSample::Vlek => decode_hex(include_str("data/snp/trustee_vlek_report.hex")),
+        }
+    }
+
+    @fuzz_prop
+    fn prop_damaged_snp_reports_are_parsed_or_refused(
+        sample: ReportSample,
+        in edits: ChunkSeq[Damage],
+    ) -> bool {
+        let mut report = snp_report_bytes(sample);
+        damage(inout report, in edits);
+        let etcb = handle Fail[AttestError] in {
+            let _ = parse_snp_etcb(in report.as_slice());
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        };
+        etcb && report_reads_back(in report.as_slice())
+    }
+
+    fn put_le(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
+        for i in 0..width {
+            bytes.push(wrapping_u8(wrapping_shr_u64(value, wrapping_u32(i *% 8))));
+        }
+    }
+
+    fn put_zeros(inout bytes: ChunkSeq[u8], count: u64) {
+        for _ in 0..count {
+            bytes.push(0);
+        }
+    }
+
+    // The bytes of the authentication data and of the PEM chain are zeros.
+    fn quote(layout: Layout, auth_draw: u8, chain: u8) -> ChunkSeq[u8] {
+        let mut version = TDX_QUOTE_VERSION_5;
+        let mut body_type = TDX_BODY_TYPE_TD10;
+        let mut body_length = TDX_BODY_LEN;
+        match layout {
+            Layout::V4 => {
+                version = QUOTE_VERSION_4;
+            },
+            Layout::Td10 => {},
+            Layout::Td15 => {
+                body_type = TDX_BODY_TYPE_TD15;
+                body_length = TDX_BODY_TD15_LEN;
+            },
+            Layout::Td15Ex => {
+                body_type = TDX_BODY_TYPE_TD15_EX;
+                body_length = TDX_BODY_TD15_EX_LEN;
+            },
+        }
+        let mut q = ChunkSeq::new[u8]();
+        put_le(inout q, version, SHORT_BYTES);
+        put_le(inout q, ATT_KEY_ECDSA_P256, SHORT_BYTES);
+        put_le(inout q, TEE_TYPE_TDX, WORD_BYTES);
+        put_zeros(inout q, QUOTE_HEADER_LEN -% q.len());
+        if version == TDX_QUOTE_VERSION_5 {
+            put_le(inout q, body_type, SHORT_BYTES);
+            put_le(inout q, body_length, WORD_BYTES);
+        }
+        put_zeros(inout q, body_length);
+
+        // Certification data: the QE report and its signature, the
+        // authentication data and the PEM chain, each with its length.
+        let auth_length = widen_u64(auth_draw);
+        let chain_length = widen_u64(chain);
+        let mut qe_length = QE_REPORT_LEN +% QUOTE_SIG_LEN;
+        qe_length = qe_length +% SHORT_BYTES;
+        qe_length = qe_length +% auth_length;
+        qe_length = qe_length +% SHORT_BYTES;
+        qe_length = qe_length +% WORD_BYTES;
+        qe_length = qe_length +% chain_length;
+        let mut signed_length = QUOTE_SIG_LEN +% ATTESTATION_KEY_LEN;
+        signed_length = signed_length +% SHORT_BYTES;
+        signed_length = signed_length +% WORD_BYTES;
+        signed_length = signed_length +% qe_length;
+
+        put_le(inout q, signed_length, WORD_BYTES);
+        put_zeros(inout q, QUOTE_SIG_LEN +% ATTESTATION_KEY_LEN);
+        put_le(inout q, CERT_QE_REPORT, SHORT_BYTES);
+        put_le(inout q, qe_length, WORD_BYTES);
+        put_zeros(inout q, QE_REPORT_LEN +% QUOTE_SIG_LEN);
+        put_le(inout q, auth_length, SHORT_BYTES);
+        put_zeros(inout q, auth_length);
+        put_le(inout q, CERT_PCK_CHAIN, SHORT_BYTES);
+        put_le(inout q, chain_length, WORD_BYTES);
+        put_zeros(inout q, chain_length);
+        q
+    }
+
+    fn tail_mode(tail: Tail) -> u64 {
+        match tail {
+            Tail::Exact => QUOTE_TAIL_EXACT,
+            Tail::Padded => QUOTE_TAIL_PADDED,
+            Tail::Prefix => QUOTE_TAIL_PREFIX,
+        }
+    }
+
+    // Whether the quote was accepted; `refused` is what a refusal reports.
+    fn quote_parses(in q: Slice[u8], tail: Tail, refused: bool) -> bool {
+        handle Fail[AttestError] in {
+            let _ = tdx_quote_parse(in q, tail_mode(tail));
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => refused,
+        }
+    }
+
+    // The damaged quotes start from ones the parser takes.
+    @fuzz_prop
+    fn prop_whole_tdx_quotes_are_accepted(layout: Layout, auth_draw: u8, chain: u8) -> bool {
+        let q = quote(layout, auth_draw, chain);
+        quote_parses(in q.as_slice(), Tail::Exact, false)
+    }
+
+    @fuzz_prop
+    fn prop_damaged_tdx_quotes_are_parsed_or_refused(
+        layout: Layout,
+        auth_draw: u8,
+        chain: u8,
+        in edits: ChunkSeq[Damage],
+        tail: Tail,
+    ) -> bool {
+        let mut q = quote(layout, auth_draw, chain);
+        damage(inout q, in edits);
+        quote_parses(in q.as_slice(), tail, true)
+    }
+
+    fn sample_json(sample: Collateral) -> Str {
+        match sample {
+            Collateral::QeIdentity => qe_identity(),
+            Collateral::TdxTcb => tdx_tcb_info(),
+            Collateral::SgxTcb => sgx_tcb_info(),
+        }
+    }
+
+    // Whether the collateral was accepted; `refused` is what a refusal reports.
+    fn collateral_parses(sample: Collateral, in json: Slice[u8], refused: bool) -> bool {
+        handle Fail[AttestError] in {
+            match sample {
+                Collateral::QeIdentity => {
+                    let id = text_bytes(in "TD_QE");
+                    let _ = qe_identity_parse(in json, in id.as_slice());
+                },
+                Collateral::TdxTcb => {
+                    let _ = tdx_tcb_info_parse(in json);
+                },
+                Collateral::SgxTcb => {
+                    let _ = sgx_tcb_info_parse(in json);
+                },
+            }
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => refused,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_whole_collateral_is_accepted(sample: Collateral) -> bool {
+        let json = text_bytes(in sample_json(sample));
+        collateral_parses(sample, in json.as_slice(), false)
+    }
+
+    @fuzz_prop
+    fn prop_damaged_collateral_is_parsed_or_refused(
+        sample: Collateral,
+        in edits: ChunkSeq[Damage],
+    ) -> bool {
+        let mut json = text_bytes(in sample_json(sample));
+        damage(inout json, in edits);
+        collateral_parses(sample, in json.as_slice(), true)
+    }
+
+    // One CBOR head of a drawn kind, with a short argument.
+    @derive(Arbitrary)
+    copy enum Item {
+        // Major type and argument below 24, in one byte.
+        Head(u8, u8),
+        // A byte string and its bytes.
+        Bytes(u8),
+        // A text string and its letters.
+        Text(u8),
+        Array(u8),
+        Map(u8),
+        Tag(u16),
+        Any(u8),
+    }
+
+    fn put_head(inout bytes: ChunkSeq[u8], major: u8, argument: u8) {
+        bytes.push(major *% MAJOR_STEP +% argument % HEAD_ARGUMENTS);
+    }
+
+    fn put_tag(inout bytes: ChunkSeq[u8], number: u16) {
+        bytes.push(TWO_BYTE_TAG);
+        bytes.push(wrapping_u8(number >> 8));
+        bytes.push(wrapping_u8(number));
+    }
+
+    fn put_byte_string(inout bytes: ChunkSeq[u8], length: u8) {
+        put_head(inout bytes, MAJOR_BYTES, length);
+        put_zeros(inout bytes, widen_u64(length % HEAD_ARGUMENTS));
+    }
+
+    fn put_item(inout bytes: ChunkSeq[u8], item: Item) {
+        match item {
+            Item::Head(major, argument) => put_head(inout bytes, major % MAJORS, argument),
+            Item::Bytes(n) => put_byte_string(inout bytes, n),
+            Item::Text(n) => {
+                put_head(inout bytes, MAJOR_TEXT, n);
+                for _ in 0..n % HEAD_ARGUMENTS {
+                    bytes.push(LETTER_A);
+                }
+            },
+            Item::Array(n) => put_head(inout bytes, MAJOR_ARRAY, n % MAX_ENTRIES),
+            Item::Map(n) => put_head(inout bytes, MAJOR_MAP, n % MAX_ENTRIES),
+            Item::Tag(number) => put_tag(inout bytes, number),
+            Item::Any(byte) => bytes.push(byte),
+        }
+    }
+
+    // Runs the CBOR readers on `bytes`; a refusal counts as handled.
+    fn cbor_reads(in bytes: Slice[u8]) -> bool {
+        let decoded = handle Fail[AErr] in {
+            let mut nodes = ChunkSeq::new[u64]();
+            nodes.resize(NODE_WORDS, 0);
+            let mut stack = ChunkSeq::new[u64]();
+            stack.resize(STACK_WORDS, 0);
+            decode_whole_at(in bytes, 0, 0, inout nodes.as_slice_mut(), inout stack.as_slice_mut());
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        };
+        let corim = handle Fail[AErr] in {
+            let _ = corim_from_bytes(in bytes);
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        };
+        let token = handle Fail[AttestError] in {
+            let _ = parse_token(in bytes);
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        };
+        decoded && corim && token
+    }
+
+    @fuzz_prop
+    fn prop_drawn_cbor_is_read_or_refused(wrapper: Wrapper, in items: ChunkSeq[Item]) -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        match wrapper {
+            Wrapper::Corim => put_tag(inout bytes, CORIM_TAG),
+            Wrapper::CcaToken => put_tag(inout bytes, CCA_TOKEN_TAG),
+            Wrapper::Bare => {},
+        }
+        for i in 0..items.len() {
+            put_item(inout bytes, items.try_get(i).unwrap_or(Item::Any(0)));
+        }
+        cbor_reads(in bytes.as_slice())
+    }
+}

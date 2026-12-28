@@ -1,0 +1,420 @@
+// Properties of the fetch decoder: the records of a well-formed reply read
+// back, and whatever a broker sends is decoded or refused, with every offset
+// it reports inside the bytes it reports them for.
+test {
+    use @vesper/flux-compression::CompressionError;
+    use @vesper/flux-compression::gzip::gzip_encode;
+    use @vesper/flux-compression::lz4::encode_frame;
+    use @vesper/flux-compression::snappy::encode_xerial;
+    use @vesper/flux-compression::zstd::zstd_encode;
+    use @vesper/flux-records::batch_frame;
+    use @vesper/flux-records::kafka_wire::encode_records;
+    use @vesper/flux-wire::KwErr;
+    use @vesper/flux-wire::kafka_api::{p16, p32, p64, p8};
+    use self::records::decode_fetch;
+
+    const PARTITION: i64 = 3;
+    const BASE_TIME: i64 = 1000;
+    const MAX_DECODED: u64 = 65536;
+    // The words of a decoded record and of a decoded header.
+    const RECORD_WORDS: u64 = 7;
+    const KEY_AT: u64 = 2;
+    const VALUE_AT: u64 = 4;
+    const HEADERS_AT: u64 = 6;
+    const HEADER_WORDS: u64 = 4;
+    const HEADER_VALUE_AT: u64 = 2;
+    // The batch attribute of each compression codec.
+    const ATTRIBUTE_NONE: i64 = 0;
+    const ATTRIBUTE_GZIP: i64 = 1;
+    const ATTRIBUTE_SNAPPY: i64 = 2;
+    const ATTRIBUTE_LZ4: i64 = 3;
+    const ATTRIBUTE_ZSTD: i64 = 4;
+    // The words `encode_records` takes per record.
+    const META_WORDS: u64 = 4;
+    // Drawn record counts below this stay near the records that are there.
+    const HALF_OF_DRAWS: u16 = 32768;
+    const WORD_BYTES: u64 = 4;
+    const BYTE_BITS: u64 = 8;
+    const MAX_RECORDS: u64 = 12;
+    const MAX_HEADERS: u64 = 6;
+    // Drawn field lengths are below this; a length of -1 is no field.
+    const MAX_FIELD: u64 = 16;
+    const NEAR_COUNT: u64 = 16;
+    const LETTER_A: u64 = 97;
+    const LETTERS: u64 = 26;
+    // Room for the longest drawn batch of records.
+    const ENCODED_ROOM: u64 = 4096;
+
+    @derive(Arbitrary)
+    copy enum Codec {
+        Plain,
+        Gzip,
+        Snappy,
+        Lz4,
+        Zstd,
+    }
+
+    fn attribute(codec: Codec) -> i64 {
+        match codec {
+            Codec::Plain => ATTRIBUTE_NONE,
+            Codec::Gzip => ATTRIBUTE_GZIP,
+            Codec::Snappy => ATTRIBUTE_SNAPPY,
+            Codec::Lz4 => ATTRIBUTE_LZ4,
+            Codec::Zstd => ATTRIBUTE_ZSTD,
+        }
+    }
+
+    @derive(Arbitrary)
+    copy struct Rec {
+        time: u16,
+        key: u8,
+        value: u8,
+        headers: u8,
+    }
+
+    @derive(Arbitrary)
+    copy enum Damage {
+        // Overwrite the byte at a position.
+        Write(u16, u8),
+        // Overwrite a big-endian word there.
+        Word(u16, u32),
+        // Keep only the bytes before a position.
+        Cut(u16),
+        // Append a byte.
+        Extend(u8),
+    }
+
+    fn modulo(a: u64, b: u64) -> u64 {
+        if b == 0 {
+            return 0;
+        }
+        handle Fail[RuntimeError] in {
+            a % b
+        } with {
+            return value => value,
+            raise(_error, _) => 0,
+        }
+    }
+
+    fn damage(inout bytes: ChunkSeq[u8], in edits: ChunkSeq[Damage]) {
+        for i in 0..edits.len() {
+            match edits.try_get(i).unwrap_or(Damage::Extend(0)) {
+                Damage::Write(at, byte) => {
+                    let spot = modulo(widen_u64(at), bytes.len());
+                    let _ = bytes.try_set(spot, byte);
+                },
+                Damage::Word(at, word) => {
+                    let spot = modulo(widen_u64(at), bytes.len());
+                    for n in 0..WORD_BYTES {
+                        let shift = wrapping_u32((WORD_BYTES -% 1 -% n) *% BYTE_BITS);
+                        let _ = bytes.try_set(
+                            spot +% n,
+                            wrapping_u8(wrapping_shr_u32(word, shift)),
+                        );
+                    }
+                },
+                Damage::Cut(at) => {
+                    let spot = modulo(widen_u64(at), bytes.len() +% 1);
+                    bytes.truncate(spot);
+                },
+                Damage::Extend(byte) => bytes.push(byte),
+            }
+        }
+    }
+
+    // A drawn field's length: -1 for none.
+    fn field(draw: u8) -> i64 {
+        wrapping_i64(modulo(widen_u64(draw), MAX_FIELD +% 1)) -% 1
+    }
+
+    fn text(inout data: ChunkSeq[u8], length: i64) {
+        if length > 0 {
+            for _ in 0..wrapping_u64(length) {
+                data.push(wrapping_u8(LETTER_A +% modulo(data.len(), LETTERS)));
+            }
+        }
+    }
+
+    // Encodes the drawn records, filling `meta`, `lengths` and `data` with
+    // what was asked for.
+    fn encoded(
+        in recs: ChunkSeq[Rec],
+        inout meta: ChunkSeq[i64],
+        inout lengths: ChunkSeq[i64],
+        inout data: ChunkSeq[u8],
+        inout payload: ChunkSeq[u8],
+    ) {
+        let mut count = recs.len();
+        if count > MAX_RECORDS {
+            count = MAX_RECORDS;
+        }
+        for i in 0..count {
+            let rec = recs.try_get(i).unwrap_or(Rec { time: 0, key: 0, value: 0, headers: 0 });
+            let key = field(rec.key);
+            let value = field(rec.value);
+            let headers = modulo(widen_u64(rec.headers), MAX_HEADERS);
+            meta.push(BASE_TIME +% wrapping_i64(widen_u64(rec.time)));
+            meta.push(key);
+            meta.push(value);
+            meta.push(wrapping_i64(headers));
+            text(inout data, key);
+            text(inout data, value);
+            for h in 0..headers {
+                // A header has a name; its value may be none.
+                let name = wrapping_i64(h);
+                let held = field(wrapping_u8(widen_u64(rec.value) +% h));
+                lengths.push(name);
+                lengths.push(held);
+                text(inout data, name);
+                text(inout data, held);
+            }
+        }
+        payload.resize(ENCODED_ROOM, 0);
+        let written = encode_records(
+            in data.as_slice(),
+            in meta.as_slice(),
+            in lengths.as_slice(),
+            count,
+            BASE_TIME,
+            inout payload.as_slice_mut(),
+        );
+        payload.truncate(if written > ENCODED_ROOM { 0 } else { written });
+    }
+
+    fn compressed(codec: Codec, in data: Slice[u8]) -> ChunkSeq[u8] {
+        match codec {
+            Codec::Plain => {
+                let mut same = ChunkSeq::new[u8]();
+                same.extend(in data);
+                same
+            },
+            Codec::Gzip => gzip_encode(in data),
+            Codec::Snappy => encode_xerial(in data),
+            Codec::Lz4 => encode_frame(in data),
+            Codec::Zstd => handle Fail[CompressionError] in {
+                zstd_encode(in data)
+            } with {
+                return value => value,
+                raise(_error, _) => ChunkSeq::new[u8](),
+            },
+        }
+    }
+
+    // One batch around `body`; empty if framing refuses it.
+    fn framed(in body: Slice[u8], attributes: i64, count: i64, producer: i64) -> ChunkSeq[u8] {
+        handle Fail[KwErr] in {
+            batch_frame(in body, attributes, count, BASE_TIME, BASE_TIME, producer, 0, 0)
+        } with {
+            return value => value,
+            raise(_error, _) => ChunkSeq::new[u8](),
+        }
+    }
+
+    // A Fetch v11 reply holding `batches` for `PARTITION`, with one aborted
+    // transaction per entry of `aborted`.
+    fn reply_of(in batches: Slice[u8], in aborted: ChunkSeq[u8]) -> ChunkSeq[u8] {
+        let mut reply = ChunkSeq::new[u8]();
+        p32(inout reply, 0);
+        p16(inout reply, 0);
+        p32(inout reply, 0);
+        p32(inout reply, 1);
+        p16(inout reply, 1);
+        p8(inout reply, wrapping_i64(LETTER_A));
+        p32(inout reply, 1);
+        p32(inout reply, PARTITION);
+        p16(inout reply, 0);
+        p64(inout reply, 0);
+        p64(inout reply, 0);
+        p64(inout reply, 0);
+        p32(inout reply, wrapping_i64(aborted.len()));
+        for i in 0..aborted.len() {
+            let drawn = wrapping_i64(widen_u64(aborted.try_get(i).unwrap_or(0)));
+            p64(inout reply, drawn & 3);
+            p64(inout reply, drawn >> 2);
+        }
+        p32(inout reply, -1);
+        p32(inout reply, wrapping_i64(batches.len()));
+        reply.extend(in batches);
+        reply
+    }
+
+    fn within(off: u64, len: u64, total: u64) -> bool {
+        off <= total && len <= total -% off
+    }
+
+    // Decodes `reply` and reports whether every span it hands back is inside
+    // its payload. A refusal reports true.
+    fn sound(in reply: Slice[u8], committed: bool, limit: u64) -> bool {
+        handle Fail[KwErr] in {
+            let empty = ChunkSeq::new[u8]();
+            let found = decode_fetch(in reply, PARTITION, limit, committed, in empty.as_slice());
+            let total = found.payload.len();
+            let mut inside = modulo(found.records.len(), RECORD_WORDS) == 0
+                && modulo(found.headers.len(), HEADER_WORDS) == 0;
+            let mut row: u64 = 0;
+            while row < found.records.len() {
+                for field_at in 0..2 {
+                    let at = row +% if field_at == 0 { KEY_AT } else { VALUE_AT };
+                    let off = found.records.try_get(at).unwrap_or(0);
+                    let len = found.records.try_get(at +% 1).unwrap_or(0);
+                    if len >= 0 {
+                        inside = inside && within(wrapping_u64(off), wrapping_u64(len), total);
+                    }
+                }
+                row = row +% RECORD_WORDS;
+            }
+            let mut at: u64 = 0;
+            while at < found.headers.len() {
+                let off = found.headers.try_get(at).unwrap_or(0);
+                let len = found.headers.try_get(at +% 1).unwrap_or(0);
+                inside = inside && within(off, len, total);
+                at = at +% HEADER_WORDS;
+            }
+            inside
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_fetched_records_read_back(in recs: ChunkSeq[Rec], codec: Codec) -> bool {
+        let mut meta = ChunkSeq::new[i64]();
+        let mut lengths = ChunkSeq::new[i64]();
+        let mut data = ChunkSeq::new[u8]();
+        let mut payload = ChunkSeq::new[u8]();
+        encoded(in recs, inout meta, inout lengths, inout data, inout payload);
+        let count = meta.len() / META_WORDS;
+        if count == 0 {
+            return true;
+        }
+        let body = compressed(codec, in payload.as_slice());
+        let batch = framed(in body.as_slice(), attribute(codec), wrapping_i64(count), -1);
+        let none = ChunkSeq::new[u8]();
+        let reply = reply_of(in batch.as_slice(), in none);
+        handle Fail[KwErr] in {
+            let found = decode_fetch(
+                in reply.as_slice(),
+                PARTITION,
+                MAX_DECODED,
+                false,
+                in none.as_slice(),
+            );
+            let mut same = found.has_end
+                && found.end == wrapping_i64(count)
+                && found.records.len() == count *% RECORD_WORDS;
+            let mut src: u64 = 0;
+            let mut header: u64 = 0;
+            for i in 0..count {
+                let row = i *% RECORD_WORDS;
+                let m = i *% META_WORDS;
+                same = same && found.records.try_get(row) == Option::Some(wrapping_i64(i));
+                same = same && found.records.try_get(row +% 1) == meta.try_get(m);
+                for field_at in 0..2 {
+                    let at = row +% if field_at == 0 { KEY_AT } else { VALUE_AT };
+                    let len = meta.try_get(m +% 1 +% field_at).unwrap_or(0);
+                    same = same && found.records.try_get(at +% 1) == Option::Some(len);
+                    if len > 0 && same {
+                        let off = wrapping_u64(found.records.try_get(at).unwrap_or(0));
+                        let len = wrapping_u64(len);
+                        same = found.payload
+                            .as_slice()[off..off +% len]
+                            .eq(in data.as_slice()[src..src +% len]);
+                        src = src +% len;
+                    }
+                }
+                let headers = wrapping_u64(meta.try_get(m +% 3).unwrap_or(0));
+                same = same
+                    && found.records.try_get(row +% HEADERS_AT)
+                        == Option::Some(wrapping_i64(headers));
+                for _ in 0..headers {
+                    for side in 0..2 {
+                        let at = header *% HEADER_WORDS +% side *% HEADER_VALUE_AT;
+                        let want = lengths.try_get(header *% 2 +% side).unwrap_or(0);
+                        if want > 0 && same {
+                            let off = found.headers.try_get(at).unwrap_or(0);
+                            let len = wrapping_u64(want);
+                            same = found.headers.try_get(at +% 1) == Option::Some(len)
+                                && found.payload
+                                    .as_slice()[off..off +% len]
+                                    .eq(in data.as_slice()[src..src +% len]);
+                            src = src +% len;
+                        }
+                    }
+                    header = header +% 1;
+                }
+            }
+            same && found.headers.len() == header *% HEADER_WORDS
+        } with {
+            return value => value,
+            raise(_error, _) => false,
+        }
+    }
+
+    // A batch with a good checksum around damaged records, under drawn
+    // attributes and a drawn record count.
+    @fuzz_prop
+    fn prop_damaged_batches_are_decoded_or_refused(
+        in recs: ChunkSeq[Rec],
+        in edits: ChunkSeq[Damage],
+        attributes: u8,
+        count: u16,
+        in aborted: ChunkSeq[u8],
+        committed: bool,
+        limit: u16,
+    ) -> bool {
+        let mut meta = ChunkSeq::new[i64]();
+        let mut lengths = ChunkSeq::new[i64]();
+        let mut data = ChunkSeq::new[u8]();
+        let mut payload = ChunkSeq::new[u8]();
+        encoded(in recs, inout meta, inout lengths, inout data, inout payload);
+        damage(inout payload, in edits);
+        let count = if count < HALF_OF_DRAWS {
+            modulo(widen_u64(count), NEAR_COUNT)
+        } else {
+            widen_u64(count)
+        };
+        let mut batches = framed(
+            in payload.as_slice(),
+            wrapping_i64(widen_u64(attributes)),
+            wrapping_i64(count),
+            1,
+        );
+        // Twice, so that a fetch walks past a batch.
+        let again = framed(
+            in payload.as_slice(),
+            wrapping_i64(widen_u64(attributes)),
+            wrapping_i64(count),
+            2,
+        );
+        batches.extend(in again.as_slice());
+        let reply = reply_of(in batches.as_slice(), in aborted);
+        sound(in reply.as_slice(), committed, widen_u64(limit))
+    }
+
+    // Damage anywhere in a reply, its lengths and batch headers included.
+    @fuzz_prop
+    fn prop_damaged_replies_are_decoded_or_refused(
+        in recs: ChunkSeq[Rec],
+        codec: Codec,
+        in edits: ChunkSeq[Damage],
+        committed: bool,
+    ) -> bool {
+        let mut meta = ChunkSeq::new[i64]();
+        let mut lengths = ChunkSeq::new[i64]();
+        let mut data = ChunkSeq::new[u8]();
+        let mut payload = ChunkSeq::new[u8]();
+        encoded(in recs, inout meta, inout lengths, inout data, inout payload);
+        let body = compressed(codec, in payload.as_slice());
+        let batch = framed(
+            in body.as_slice(),
+            attribute(codec),
+            wrapping_i64(meta.len() / META_WORDS),
+            -1,
+        );
+        let none = ChunkSeq::new[u8]();
+        let mut reply = reply_of(in batch.as_slice(), in none);
+        damage(inout reply, in edits);
+        sound(in reply.as_slice(), committed, MAX_DECODED)
+    }
+}
