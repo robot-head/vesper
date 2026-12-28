@@ -146,6 +146,7 @@ use @vesper/check-diagnostics::{
     checked_graph_markers,
     checked_markers_deferred,
     compact_words,
+    elaborate_aliased,
     element_group_lowering_module,
     hole_refusal,
     injected_answers,
@@ -220,7 +221,6 @@ use @vesper/check-diagnostics::trace::{
     merge_diags,
     trace_rows,
 };
-use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-effects::check_effects_bytes;
 use @vesper/check-fip::check_fip_bytes;
 use @vesper/check-loops-atomics::{AtomicsSplit, check_atomics_bytes, check_atomics_split_bytes};
@@ -320,7 +320,7 @@ pub use self::lint_surface::{
     lint_surface_verdict,
 };
 use self::markers::{markers_text, with_marker_rows};
-use self::post::{mentions_any, post_new};
+use self::post::{mentions_any, post_new, remapped_fields};
 use self::regions::{
     regions_adt_mismatch,
     regions_as_written,
@@ -3128,7 +3128,7 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
     let direct = match telemetry_injected_module(in source) {
         Option::Some(m) => post_checks_injected(in m),
         Option::None => match lowered_standalone(in source) {
-            ShellLowering::Lowered(a) => match elaborate_module(in a) {
+            ShellLowering::Lowered(a) => match elaborate_aliased(in a) {
                 TensorStage::TensorLowered(lowered) => lowered_post_checks(in source, in lowered),
                 TensorStage::NoTensors => post_checks_of(in source, in a),
                 TensorStage::TensorRefused => post_checks_of(in source, in a),
@@ -3151,12 +3151,14 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
 
 // The post-checks of a tensor module are `check_core`'s on the module
 // `tensor_types` lowers it to, their diagnostics pointed back at the source.
-// Only a clean answer is carried over here: a diagnostic is Rust's to report.
 fn lowered_post_checks(in source: Str, in lowered: Elaborated) -> CheckedFields {
     match post_checks_of(in source, in lowered.ast) {
         CheckedFields::Fields(count, bytes) => {
             if count != 0 {
-                return post_declined(REASON_TENSOR);
+                return CheckedFields::Fields(
+                    count,
+                    remapped_fields(in bytes.as_slice(), in lowered),
+                );
             }
             CheckedFields::Fields(count, bytes)
         },
@@ -3803,7 +3805,10 @@ fn checked_all_expanded(in source: Str) -> CheckedFields {
             let a = lower_source(in source).ast;
             world_after(in source, in a, count, in bytes, sink why)
         },
-        DeferredFields::CleanModule(m) => post_checks_source(in source, sink m),
+        DeferredFields::CleanModule(m) => {
+            let a = lower_source(in source).ast;
+            post_checks_source(in source, in a, sink m)
+        },
     };
     if may_have_untyped_enum(in source) {
         let more = with_member_rows(in lower_source(in source).ast, sink fields);
@@ -3894,12 +3899,45 @@ fn graph_before_markers(
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, in bytes, sink why)
         },
-        DeferredFields::CleanModule(m) => post_module_for_graph(sink m, inout retry),
+        DeferredFields::CleanModule(m) =>
+            post_module_of_source(in source, in a, sink m, inout retry),
     };
     if !markers.is_empty() {
         retry = false;
     }
     graph_member_rows(in a, sink fields, inout retry)
+}
+
+// `post_module_for_graph` of the module typed from `a`, `source` being the text
+// its spans index. A tensor module's rows index the lowered module, so when it
+// reports any, its post-checks run again on a lowering of `a` that maps them
+// back to the source.
+fn post_module_of_source(
+    in source: Str,
+    in a: Ast,
+    sink m: InjectedModule,
+    inout retry: bool,
+) -> CheckedFields {
+    let tensor = m.tensor;
+    let fields = post_module_for_graph(sink m, inout retry);
+    match fields {
+        CheckedFields::Declined(reason) => {
+            if tensor {
+                if let TensorStage::TensorLowered(lowered) = elaborate_aliased(in a) {
+                    if let CheckedFields::Fields(count, bytes) = lowered_post_checks(
+                        in source,
+                        in lowered,
+                    ) {
+                        if count != 0 {
+                            return CheckedFields::Fields(count, bytes);
+                        }
+                    }
+                }
+            }
+            CheckedFields::Declined(reason)
+        },
+        CheckedFields::Fields(count, bytes) => CheckedFields::Fields(count, bytes),
+    }
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
@@ -3913,8 +3951,9 @@ pub fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
 // The post-checks of `source`'s module. A generator frame's own slot found
 // moved is either a move the generator's plain form reports, or a gap of the
 // generator lowering.
-fn post_checks_source(in source: Str, sink module: InjectedModule) -> CheckedFields {
-    let checked = post_checks_module(sink module);
+fn post_checks_source(in source: Str, in a: Ast, sink module: InjectedModule) -> CheckedFields {
+    let mut retry = false;
+    let checked = post_module_of_source(in source, in a, sink module, inout retry);
     if !reports_frame_move(in checked) {
         return checked;
     }
@@ -4751,7 +4790,7 @@ fn optimizer_types_kind(
             _ => return Option::None,
         }
     }
-    match elaborate_module(in ast) {
+    match elaborate_aliased(in ast) {
         TensorStage::TensorLowered(lowered) => {
             let mut t = match typed_of(in source, in lowered.ast, inout code) {
                 Option::Some(t) => t,
@@ -4953,15 +4992,7 @@ fn expression_type_rows_plain(
     // `tensor_types` lowers it, as the package check types it. The module's own
     // expressions keep their spans.
     if uses_tensor_types(in a) {
-        // The lowering takes no type aliases, so a module that has some, a
-        // package graph's included, is lowered with them expanded.
-        if a.type_aliases.len() != 0 {
-            if let AliasExpansion::AliasExpanded(expanded) = expand_type_aliases(in a) {
-                if let TensorStage::TensorLowered(low) = elaborate_module(in expanded) {
-                    return expression_type_rows_typed(in source, in low.ast, in spans, inout why);
-                }
-            }
-        } else if let TensorStage::TensorLowered(low) = elaborate_module(in a) {
+        if let TensorStage::TensorLowered(low) = elaborate_aliased(in a) {
             return expression_type_rows_typed(in source, in low.ast, in spans, inout why);
         }
     }
@@ -5342,7 +5373,7 @@ pub fn tensor_diagnostics_lines(in found: TensorDiagnostics, in path: Slice[u8])
 // `tensor_types::check` of the module `a` as far as the Vesper chain follows
 // it, for the module the CLI lowers (after the AST optimizer, when it ran).
 pub fn tensor_module_of(in a: Ast) -> TensorModule {
-    match elaborate_module(in a) {
+    match elaborate_aliased(in a) {
         TensorStage::NoTensors => TensorModule::NotTensor,
         TensorStage::TensorRefused => TensorModule::TensorUnsupported,
         TensorStage::TensorDiagnosed(found) => TensorModule::TensorInvalid(found),

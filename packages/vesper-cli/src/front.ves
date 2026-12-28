@@ -67,7 +67,6 @@ use @vesper/driver-front::{
     step_with,
     text,
     value,
-    warn_unchecked_package,
     world_decls,
     write_output,
 };
@@ -866,7 +865,7 @@ fn retry_loaded_package(in s: HostSession, in o: Options, code: i64, inout error
     if typed != 0 {
         return typed;
     }
-    // `run` retries only a package with `dyn` objects.
+    // A `run` the typer accepts runs on the package compiler.
     if o.command == cmd_run() {
         return run_objects(in s, in o);
     }
@@ -1037,30 +1036,32 @@ fn typer_accepts(
     }
 }
 
-// The check of a package with `.vsys` libraries that needs the Stage 2 front,
-// before `vesper build`, `run` or `jit` (`BuildCheck::BuildNeedsStage2`): the
-// exit code when it reports errors. A package it declines too goes on with the
-// warning, which gives `why`.
-pub fn check_package_with_stage2(in args: Args, in why: Slice[u8]) -> Option[i64] eff [Ffi[StdFs]] {
+// The typer's answer before `vesper build`, `run` or `jit`
+// (`BuildCheck::BuildNeedsTyper`): the exit code when it does not accept the
+// package, after its diagnostics or the checker's decline `why`.
+pub fn check_package_with_typer(in args: Args, in why: Slice[u8], libraries: bool) -> Option[i64]
+    eff [Ffi[StdFs]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
-        return Option::None;
+        return Option::Some(error(in why));
     }
     let o = p.options;
-    let running = o.command == cmd_run() || o.command == cmd_jit();
     let path = value(in o, slot_input());
     let target = value(in o, slot_target());
     guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
-        warn_unchecked_package(running, in why);
-        return Option::None;
+        return Option::Some(error(in why));
     };
     let mark = stage2_heap_mark();
-    let mut found: Option[i64] = Option::None;
-    match stage2_front(in path.as_slice(), in os.as_slice(), in target.as_slice(), true) {
-        Stage2Front::Stage2Errors(errors) => found = Option::Some(error(in errors.as_slice())),
-        Stage2Front::Stage2Declined => warn_unchecked_package(running, in why),
-        Stage2Front::Stage2Clean => (),
-    }
+    let found = match stage2_front(
+        in path.as_slice(),
+        in os.as_slice(),
+        in target.as_slice(),
+        libraries,
+    ) {
+        Stage2Front::Stage2Errors(errors) => Option::Some(error(in errors.as_slice())),
+        Stage2Front::Stage2Declined => Option::Some(error(in why)),
+        Stage2Front::Stage2Clean => Option::None,
+    };
     stage2_heap_reset(mark);
     found
 }
@@ -1176,9 +1177,7 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
         FrontEnd::FrontChecked(source, held) => if stage2_wasm && held {
             build_progress(inout ui, Event::BuildVizCodegen);
             park_build_frame(inout ui);
-            // Only use the standalone encoder after a successful
-            // check. The package path runs the full Stage 2 checker.
-            match build_wasm(in o, in source.as_slice(), !stats.checked) {
+            match build_wasm(in o, in source.as_slice(), stats.package_compiler) {
                 Option::Some(code) => code,
                 Option::None => error(in BACKEND_NOT_YET.as_bytes()),
             }
