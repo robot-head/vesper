@@ -104,6 +104,7 @@ use self::codes::{
     NONE64,
     PAIR,
     PASS_IN,
+    PATH_SEPARATOR,
     PAT_BIND,
     PAT_CONSTRUCTOR,
     PAT_TUPLE,
@@ -536,10 +537,32 @@ fn copy_param(
         .raw()
 }
 
-fn copy_clause(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32) -> u32 {
+fn copy_clause(
+    inout c: Copier,
+    in src: Ast,
+    in st: St,
+    in cx: Cx,
+    id: u32,
+    effect: u32,
+    row: u32,
+) -> u32 {
     let n = clausen(in src, id);
     let sym = name(inout c, in src, n.name);
-    let pats = copy_pats(inout c, in src, n.pats);
+    let mut pats = copy_pats(inout c, in src, n.pats);
+    if row != NONE {
+        let bound = dim_bindings(inout c, in st, in cx, effect, n.name, row);
+        if !bound.is_empty() {
+            let mark = c.ast.list_mark();
+            for i in 0..bound.len() {
+                c.ast.list_word(u32_at(in bound, i));
+            }
+            for i in 0..list_len(in c.ast, pats) {
+                let word = list_at(in c.ast, pats, i);
+                c.ast.list_word(word);
+            }
+            pats = c.ast.finish_list(mark);
+        }
+    }
     let body = copy_expr(inout c, in src, in st, in cx, n.body);
     c.ast.clauses.alloc(ClauseNode { name: sym, pats, body }).raw()
 }
@@ -755,6 +778,70 @@ fn dims_value(
     syn_expr(inout c, EX_STRUCT, span, struct_name, fields, 0)
 }
 
+// The signature row of the operation `op` of `effect`, or NONE when the
+// shape checker has none for it.
+fn operation_row(in src: Ast, in cx: Cx, effect: u32, op: u32) -> u32 {
+    for i in 0..src.m_items.len() {
+        let item = item_at(in src, i);
+        if item.kind != ITEM_EFFECT || effdecln(in src, item.node).name != effect {
+            continue;
+        }
+        let ops = effdecln(in src, item.node).ops;
+        for k in 0..list_len(in src, ops) {
+            let fn_id = list_at(in src, ops, k);
+            if fnn(in src, fn_id).name == op {
+                return at32(in cx.op_fn_rows, fn_id);
+            }
+        }
+    }
+    NONE
+}
+
+// One binding for each dimension of the operation `op` of `effect` (signature
+// `row`), named as the checker's dimension `Effect::op::N`.
+fn dim_bindings(
+    inout c.{ast.names, ast.pats, next, orig_ends, orig_starts, syn_starts}: Copier,
+    in st: St,
+    in cx: Cx,
+    effect: u32,
+    op: u32,
+    row: u32,
+) -> ChunkSeq[u32] {
+    let mut bound = ChunkSeq::new[u32]();
+    let generics_start = w(u32_at(in cx.sig_generic_starts, w(row)));
+    for k in 0..w(u32_at(in cx.sig_generic_counts, w(row))) {
+        if u8_at(in cx.sig_generic_kinds, add(generics_start, k)) != KD_DIM {
+            continue;
+        }
+        let mut text = ChunkSeq::new[u8]();
+        put(inout text, in DIM_PARAM_PREFIX);
+        st.names.write(nm(in st, effect), inout text);
+        put(inout text, in PATH_SEPARATOR);
+        st.names.write(nm(in st, op), inout text);
+        put(inout text, in PATH_SEPARATOR);
+        st.names.write(u32_at(in cx.sig_generic_names, add(generics_start, k)), inout text);
+        let spelled = match String::from_utf8(in text.as_slice()) {
+            Option::Some(s) => s,
+            Option::None => String::new(),
+        };
+        let binding = c.ast.names.intern(in spelled.as_str()).id();
+        let span = syn_span(inout c, 0, 0);
+        bound.push(
+            c.ast.pats
+                .alloc(PatNode {
+                    kind: PAT_BIND,
+                    start: span,
+                    end: span +% wrapping_u32(SPAN_WIDTH),
+                    a: binding,
+                    b: 0,
+                    c: 0,
+                })
+                .raw()
+        );
+    }
+    bound
+}
+
 // The call `n` (at `elab_idx` of the call elaborations, or none).
 fn copy_call(
     inout c: Copier,
@@ -954,8 +1041,23 @@ fn copy_expr(inout c: Copier, in src: Ast, in st: St, in cx: Cx, e: u32) -> u32 
         }
         row.d = copy_expr(inout c, in src, in st, in cx, n.d);
         let ids_mark = c.ast.list_mark();
+        let handled = effectn(in src, n.a).name;
         for i in 0..list_len(in src, n.e) {
-            let id_word = copy_clause(inout c, in src, in st, in cx, list_at(in src, n.e, i));
+            // Clause 0 is the `return` clause, which handles no operation.
+            let row = if i == 0 {
+                NONE
+            } else {
+                operation_row(in src, in cx, handled, clausen(in src, list_at(in src, n.e, i)).name)
+            };
+            let id_word = copy_clause(
+                inout c,
+                in src,
+                in st,
+                in cx,
+                list_at(in src, n.e, i),
+                handled,
+                row,
+            );
             c.ast.list_word(id_word);
         }
         row.e = c.ast.finish_list(ids_mark);
@@ -1178,7 +1280,9 @@ fn copy_effect_decl(inout c: Copier, in src: Ast, in st: St, in cx: Cx, id: u32)
         } else {
             NONE
         };
-        let op_word = copy_signed(inout c, in src, in st, in cx, op, row, false);
+        // An operation takes its dimensions as hidden parameters, which its
+        // handler clauses bind.
+        let op_word = copy_signed(inout c, in src, in st, in cx, op, row, true);
         c.ast.list_word(op_word);
     }
     let op_list = c.ast.finish_list(ops_mark);

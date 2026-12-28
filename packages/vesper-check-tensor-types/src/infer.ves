@@ -1,7 +1,7 @@
 // Shape inference and the static tensor rules (src/tensor_types/infer.rs):
 // signatures, obligations, the body checker and `analyze`.
 
-use @vesper/ast::{Ast, PatNode, expr_at, list_at, list_len, lit_at, pat_at, type_at};
+use @vesper/ast::{Ast, ITEM_CONSTANT, PatNode, expr_at, list_at, list_len, lit_at, pat_at, type_at};
 use @vesper/check-data::names::OR_PATTERN;
 use @vesper/check-data::util::{
     add,
@@ -58,6 +58,7 @@ use self::kinds::{
     collect_kinds,
     collect_row_kinds,
     confn,
+    declares_shaped_adt,
     diag_truncate_to,
     effdecln,
     effectn,
@@ -188,6 +189,7 @@ use self::codes::{
     OB_EVEN,
     OB_FAILED,
     PAIR,
+    PATH_SEPARATOR,
     PATH_SEPARATOR_LEN,
     PAT_BIND,
     PAT_CONSTRUCTOR,
@@ -484,8 +486,7 @@ fn set_scope_from(
     }
 }
 
-// The separator of `Effect::op`.
-const PATH_SEPARATOR: Str = "::";
+const DIM_IN_EFFECT_ARG: Str = "an effect's type argument may not take a type with dimension parameters; name the type in the operation instead";
 const DIM_IN_IMPL: Str = "impl blocks may not take a type with dimension parameters; use top-level functions";
 
 // `signature`: adds the function's signature, or pushes its diagnostic.
@@ -597,6 +598,14 @@ fn signature_as(
     if func.effects != NONE {
         let row = effectsn(in ast, func.effects);
         for i in 0..list_len(in ast, row.instances) {
+            refuse_dim_argument(
+                inout state,
+                in ctx,
+                in ast,
+                list_at(in ast, row.instances, i),
+                start,
+                end,
+            );
             let effect = effectn(in ast, list_at(in ast, row.instances, i));
             if nm(in state, effect.name) == state.kv_pool_name
                 && list_len(in ast, effect.args) > 0
@@ -1978,10 +1987,6 @@ fn apply(
             require(inout state, inout ctx, ob, start, end);
         }
     }
-    // An operation's dimensions are erased: it takes no hidden parameter.
-    if at32(in ctx.op_rows, name) != NONE {
-        dims.clear();
-    }
     elab_insert(inout ctx, start, end, ELAB_DIMS, in dims);
     return_vector[u32](inout state.vectors.ids, sink dims);
     let r#out = sub_ty_or(inout state, in subst, result, state.unknown);
@@ -3187,6 +3192,10 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         if local_ty != NONE {
             return local_ty;
         }
+        let constant_ty = at32(in ctx.const_tys, name);
+        if constant_ty != NONE {
+            return constant_ty;
+        }
         return function_value(inout state, in ctx, name, start, end);
     }
     if kind == EX_TUPLE {
@@ -3415,6 +3424,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         return checked;
     }
     if kind == EX_HANDLE {
+        refuse_dim_argument(inout state, in ctx, in ast, node.a, start, end);
         let handled_effect = effectn(in ast, node.a);
         let effect_name = nm(in state, handled_effect.name);
         if effect_name == state.tensor_name || effect_name == state.kv_pool_name {
@@ -3428,9 +3438,11 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             finish_diag(inout state, C_HANDLER, start, end, message_start);
         }
         ctx.env_marks.push(ctx.env_names.len());
+        // The type of the handler's state, or NONE for a stateless handler.
+        let mut state_ty = NONE;
         if node.b != NONE {
-            let bound_ty = expr(inout state, inout ctx, in ast, node.c, NONE);
-            pattern(inout state, inout ctx, in ast, node.b, bound_ty);
+            state_ty = expr(inout state, inout ctx, in ast, node.c, NONE);
+            pattern(inout state, inout ctx, in ast, node.b, state_ty);
         }
         let body_ty = expr(inout state, inout ctx, in ast, node.d, NONE);
         for i in 0..list_len(in ast, node.e) {
@@ -3441,10 +3453,12 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             if i != 0 {
                 op_name = operation_name(inout state, effect_name, nm(in state, clause.name));
             }
-            let declared = clause_types(inout state, in ctx, op_name);
+            let declared = clause_types(inout state, in ctx, op_name, state_ty);
             for j in 0..list_len(in ast, clause.pats) {
                 let mut pat_ty = state.unknown;
-                if i == 0 {
+                if i == 0 && j == 1 && state_ty != NONE {
+                    pat_ty = state_ty;
+                } else if i == 0 {
                     pat_ty = body_ty;
                 } else if j < declared.len() {
                     pat_ty = u32_at(in declared, j);
@@ -3574,10 +3588,11 @@ fn single_item(item: u32) -> ChunkSeq[u32] {
 }
 
 // The types a clause of operation `op_name` binds: its parameters, then the
-// continuation, which takes the operation's result. The operation's generics
-// stand for themselves, apart from the caller's. Empty for a clause without a
-// declared signature.
-fn clause_types(inout state: St, in ctx: Cx, op_name: u32) -> ChunkSeq[u32] {
+// handler's state (of type `state_ty`, unless NONE), then the continuation,
+// which takes the operation's result and the next state. The operation's
+// generics stand for themselves, apart from the caller's. Empty for a clause
+// without a declared signature.
+fn clause_types(inout state: St, in ctx: Cx, op_name: u32, state_ty: u32) -> ChunkSeq[u32] {
     let mut r#out = ChunkSeq::new[u32]();
     let mut row = NONE;
     if op_name != NONE {
@@ -3609,9 +3624,109 @@ fn clause_types(inout state: St, in ctx: Cx, op_name: u32) -> ChunkSeq[u32] {
     }
     let declared = u32_at(in ctx.sig_results, widen_u64(row));
     let result = sub_ty_or(inout state, in subst, declared, state.unknown);
-    let taken = single_item(result);
+    let mut taken = single_item(result);
+    if state_ty != NONE {
+        r#out.push(state_ty);
+        taken.push(state_ty);
+    }
     r#out.push(mk_ty(inout state, T_FN, 0, state.unknown, in taken));
     r#out
+}
+
+// Refuses the effect instance `effect_id` when a type argument of it has
+// dimensions: the operations' types would not carry them.
+fn refuse_dim_argument(
+    inout state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    effect_id: u32,
+    start: u64,
+    end: u64,
+) {
+    let effect = effectn(in ast, effect_id);
+    for i in 0..list_len(in ast, effect.args) {
+        if mentions_dim_adt(in state, in ctx, in ast, list_at(in ast, effect.args, i)) {
+            err_s(inout state, C_UNSUPPORTED, start, end, in DIM_IN_EFFECT_ARG);
+            return;
+        }
+    }
+}
+
+// Records the declared type of each constant, so values and functions can name
+// them in any order.
+fn constant_types(inout state: St, inout ctx: Cx, in ast: Ast) {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_CONSTANT {
+            continue;
+        }
+        let Option::Some(constant) = ast.constants.try_get(widen_u64(item.node)) else {
+            continue;
+        };
+        if constant.ty == NONE || !mentions_dim_adt(in state, in ctx, in ast, constant.ty) {
+            continue;
+        }
+        ctx.scope_names.clear();
+        ctx.scope_kinds.clear();
+        let ty = scope_ty(inout state, in ctx, in ast, constant.ty);
+        if ty == NONE {
+            let code = err_code(in state);
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in "constant '");
+            state.names.write(nm(in state, constant.name), inout state.diag_text);
+            put(inout state.diag_text, in "': ");
+            state.diag_text.extend(in state.err.as_slice());
+            finish_diag(
+                inout state,
+                code,
+                widen_u64(constant.start),
+                widen_u64(constant.end),
+                message_start,
+            );
+            continue;
+        }
+        set32(inout ctx.const_tys, nm(in state, constant.name), ty);
+    }
+}
+
+// Checks each constant's value against its declared type.
+fn check_constants(inout state: St, inout ctx: Cx, in ast: Ast) {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_CONSTANT {
+            continue;
+        }
+        let Option::Some(constant) = ast.constants.try_get(widen_u64(item.node)) else {
+            continue;
+        };
+        ctx.current_sig = NONE;
+        ctx.body_obs.clear();
+        ctx.fresh_count = 0;
+        ctx.env_names.clear();
+        ctx.env_tys.clear();
+        ctx.env_marks.clear();
+        ctx.env_marks.push(0);
+        ctx.scope_names.clear();
+        ctx.scope_kinds.clear();
+        let declared = at32(in ctx.const_tys, nm(in state, constant.name));
+        let value_ty = expr(inout state, inout ctx, in ast, constant.initializer, declared);
+        if declared != NONE {
+            let mut context = take_vector[u8](inout state.vectors.bytes);
+            put(inout context, in "value of '");
+            state.names.write(nm(in state, constant.name), inout context);
+            context.push(APOSTROPHE);
+            expect(
+                inout state,
+                in ctx,
+                declared,
+                value_ty,
+                widen_u64(expr_at(in ast, constant.initializer).start),
+                widen_u64(expr_at(in ast, constant.initializer).end),
+                in context,
+            );
+            return_vector[u8](inout state.vectors.bytes, sink context);
+        }
+    }
 }
 
 // `infer::analyze` up to the elaboration: the tensor diagnostics in `state`,
@@ -3730,6 +3845,11 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
         }
     }
     adt_infos(inout state, inout ctx, in ast);
+    // Whether constants can hold, or call functions of, dimensioned types.
+    let shaped = declares_shaped_adt(in state, in ctx, in ast);
+    if shaped {
+        constant_types(inout state, inout ctx, in ast);
+    }
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
         if item.kind == ITEM_FN {
@@ -3752,6 +3872,9 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
     for round in 0..inc(PRECONDITION_ROUNDS) {
         diag_truncate_to(inout state, base);
         elab_clear(inout ctx);
+        if shaped {
+            check_constants(inout state, inout ctx, in ast);
+        }
         let mut changed = false;
         for i in 0..fns.len() {
             let fn_id = u32_at(in fns, i);
