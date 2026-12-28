@@ -1013,13 +1013,15 @@ fn conf_covers(
 
 // The conformance whose generated function implements `method` for
 // receiver type `recv` (of trait `trait_name`, or of any trait when it is
-// NONE32): (the function, the conformance index), or (NONE32, NONE64).
+// NONE32, applied as `trait_type` unless that is NONE32): (the function, the
+// conformance index), or (NONE32, NONE64).
 // The canonical conformance wins; a named model counts only for typing
 // (`select_conf` picks one where a `use model` is in scope).
 pub fn resolve_conf(
     in tr: TraitInfo,
     inout types: Types,
     trait_name: u32,
+    trait_type: u32,
     method: u32,
     recv: u32,
 ) -> (u32, u64) {
@@ -1030,7 +1032,7 @@ pub fn resolve_conf(
             if canonical != (pass == 0) {
                 continue;
             }
-            if conf_covers(in tr, inout types, ci, trait_name, NONE32, method, recv) {
+            if conf_covers(in tr, inout types, ci, trait_name, trait_type, method, recv) {
                 return (conf_fn(in tr, ci, method), ci);
             }
         }
@@ -3046,7 +3048,19 @@ fn visit_stream_pact(
     );
 }
 
-fn carried_stream_evidence(
+// The trait application of the bound that `call` goes through, under `vars`;
+// NONE32 when it names no bound.
+fn bound_application(inout types: Types, call: TraitCall, in vars: Vars) -> u32 {
+    if call.stream_bound == NONE32 {
+        return NONE32;
+    }
+    substitute(inout types, call.stream_bound, in vars)
+}
+
+// The evidence instance `ctx` carries for the bound the call `call` in a
+// generic function names: its receiver's type parameter and the trait
+// application of that parameter's bound.
+fn bound_evidence(
     in p: Planner,
     in tr: TraitInfo,
     inout types: Types,
@@ -3056,11 +3070,7 @@ fn carried_stream_evidence(
     in vars: Vars,
 ) -> Evidence {
     let param = types.name(call.recv);
-    let application = if call.stream_bound == NONE32 {
-        NONE32
-    } else {
-        substitute(inout types, call.stream_bound, in vars)
-    };
+    let application = bound_application(inout types, call, in vars);
     instance_evidence(in p, in tr, inout types, ctx, call.trait_name, application, param, receiver)
 }
 
@@ -3133,15 +3143,7 @@ fn visit(
                 continue;
             }
             if names.spells(c.method, in STREAM_NEXT.as_bytes()) {
-                let carried = carried_stream_evidence(
-                    in p,
-                    in tr,
-                    inout types,
-                    ctx,
-                    c,
-                    recv,
-                    in vars,
-                );
+                let carried = bound_evidence(in p, in tr, inout types, ctx, c, recv, in vars);
                 if carried.poll != NONE32 {
                     let origin = conf_fn(in tr, carried.conf, c.method);
                     push_rename(
@@ -3157,7 +3159,14 @@ fn visit(
                     continue;
                 }
             }
-            let selected = evidence(in p, in tr, inout types, ctx, c.trait_name, recv, c.s0);
+            // Two parameters can be bounded by one trait and take one type,
+            // so the parameter and its bound's application pick the evidence.
+            let own = bound_evidence(in p, in tr, inout types, ctx, c, recv, in vars);
+            let selected = if own.conf != NONE64 {
+                own
+            } else {
+                evidence(in p, in tr, inout types, ctx, c.trait_name, recv, c.s0)
+            };
             let conf = selected.conf;
             let target = conf_fn(in tr, conf, c.method);
             if target == NONE32 {
@@ -3166,15 +3175,8 @@ fn visit(
             let cr = conf_at(in tr, conf);
             if cr.gn > 0 && needs_instance(in tr, target) {
                 let mut hv = vars_new();
-                let _ok = bind_type_parameters(
-                    inout types,
-                    cr.self_ty,
-                    recv,
-                    in tr.conf_gens,
-                    w(cr.g0),
-                    w(cr.gn),
-                    inout hv,
-                );
+                let application = bound_application(inout types, c, in vars);
+                let _ = bind_conf_vars(in tr, inout types, conf, application, recv, inout hv);
                 let evs = match callee_evidence(
                     in p,
                     in tr,
@@ -3350,11 +3352,17 @@ fn dyn_vtable(
     let t0 = p.plan.thunks.len();
     for k in 0..w(t.mn) {
         let m = u32_at(in tr.methods, w(t.m0) +% k);
+        // A type can implement a trait once per argument list.
+        let application = if types.arity(inner) == 0 {
+            NONE32
+        } else {
+            inner
+        };
         let (generated, conf) = if is_stream_trait(in names, trait_name) {
             let conf = select_conf_application(in tr, inout types, trait_name, inner, m, ty, site);
             (conf_fn(in tr, conf, m), conf)
         } else {
-            resolve_conf(in tr, inout types, trait_name, m, ty)
+            resolve_conf(in tr, inout types, trait_name, application, m, ty)
         };
         if generated == NONE32 {
             return Result::Ok(());
@@ -3362,15 +3370,7 @@ fn dyn_vtable(
         let cr = conf_at(in tr, conf);
         let target = if cr.gn > 0 && needs_instance(in tr, generated) {
             let mut hv = vars_new();
-            let _ok = bind_type_parameters(
-                inout types,
-                cr.self_ty,
-                ty,
-                in tr.conf_gens,
-                w(cr.g0),
-                w(cr.gn),
-                inout hv,
-            );
+            let _ = bind_conf_vars(in tr, inout types, conf, application, ty, inout hv);
             let evs = match callee_evidence(
                 in p,
                 in tr,

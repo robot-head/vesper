@@ -101,6 +101,7 @@ use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower, decline_name};
+use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
 use @vesper/vsys::facts::descriptor_facts;
@@ -138,7 +139,7 @@ use @vesper/ast::wire_views::{names_wire_view, wire_view_items};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/check-data::util::copy_seq;
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
-use @vesper/forge-engine::policy::checked_regions;
+use @vesper/forge-engine::policy::{checked_regions, package_policy, timer_declaration};
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
@@ -170,6 +171,7 @@ use super::{
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::{interface_projections, marked_interface};
 use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
+use super::orphans::{PackageFiles, first_orphan, package_files};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
@@ -762,6 +764,8 @@ const SUGAR_PLACE_SPAN_WORDS: u64 = 2;
 const SUGAR_PASS_BASE: u64 = 1;
 const SUGAR_NO_EMITS: u64 = 0;
 const SUGAR_SPAN_WORDS: u64 = 4;
+// The module that stands for the row of a sugar without `emits`.
+const NO_EMITS_ROW: Str = "fn row() {}";
 
 // Whether the session's module holds a generator (`has_generator`); a
 // source that does not parse or is not text counts as one, so it declines.
@@ -3289,6 +3293,7 @@ fn check_package(
         graph,
         include_tests,
         retry_package_check,
+        sugar,
         typer_check
     }: HostSession
 ) -> i64 {
@@ -3297,7 +3302,180 @@ fn check_package(
     }
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     let capped = capped_ranges(in s.graph.as_slice());
-    check_joined_package(inout s, in joined.as_slice(), in capped)
+    let answer = check_joined_package(inout s, in joined.as_slice(), in capped);
+    if answer == PASS_DONE && s.count == 0 {
+        check_package_rules(inout s, sink joined);
+    }
+    answer
+}
+
+// The rules that hold between the packages and files of a graph whose check is
+// clean: where an implementation may stand, and what a sugar may do at its use.
+fn check_package_rules(
+    inout s.{count, fields, merged, graph, sugar}: HostSession,
+    sink joined: ChunkSeq[u8],
+) {
+    let found = match s.merged.try_get(0) {
+        Option::Some(merged) => package_rule_errors(
+            in merged,
+            in s.graph.as_slice(),
+            in s.sugar.as_slice(),
+            sink joined,
+        ),
+        Option::None => Option::None,
+    };
+    if let Option::Some((count, fields)) = found {
+        s.count = count;
+        s.fields = fields;
+    }
+}
+
+// The number of errors of those rules and their fields, or None.
+fn package_rule_errors(
+    in merged: Ast,
+    in graph: Slice[u8],
+    in sugar: Slice[u8],
+    sink joined: ChunkSeq[u8],
+) -> Option[(u64, ChunkSeq[u8])] {
+    let files = graph_package_files(in graph);
+    if let Option::Some(orphan) = first_orphan(in merged, in files) {
+        let fields = diagnostic_fields(
+            in orphan.code.as_bytes(),
+            in orphan.message.as_slice(),
+            orphan.start,
+            orphan.end,
+            false,
+            in "".as_bytes(),
+        );
+        return Option::Some((ONE_DIAGNOSTIC, fields));
+    }
+    if sugar.is_empty() {
+        return Option::None;
+    }
+    let text = String::from_utf8(in joined.as_slice())?;
+    let (regions, rows) = package_regions(in sugar);
+    let timer = match timer_declaration(in merged) {
+        Option::Some(at) => module_texts(in graph, at),
+        Option::None => ChunkSeq::new[ForgeRange](),
+    };
+    let errors = package_policy(
+        in text.as_str(),
+        in merged,
+        in regions,
+        in rows,
+        in timer.as_slice(),
+    )?;
+    Option::Some((errors.count, errors.fields))
+}
+
+// A file of the joined source: its bytes there, and its display in the stream
+// of `GraphText::DiagnosticFiles`.
+copy struct DisplayedText {
+    start: u64,
+    end: u64,
+    display_start: u64,
+    display_end: u64,
+}
+
+// The texts of the file that holds the byte `at` of the joined source. A file
+// whose sugar the loader expanded has two under one display: as expanded and
+// as written.
+fn module_texts(in graph: Slice[u8], at: u64) -> ChunkSeq[ForgeRange] {
+    let stream = graph_text(in graph, GraphText::DiagnosticFiles);
+    let bytes = stream.as_slice();
+    let mut files: ChunkSeq[DisplayedText] = ChunkSeq::new[DisplayedText]();
+    let mut pos: u64 = 0;
+    let mut home: Option[DisplayedText] = Option::None;
+    let count = read_word(in bytes, inout pos);
+    for _ in 0..count {
+        let start = read_word(in bytes, inout pos);
+        let display = read_word(in bytes, inout pos);
+        let display_start = pos;
+        pos = pos +% display;
+        let length = read_word(in bytes, inout pos);
+        pos = pos +% length;
+        let file = DisplayedText {
+            start,
+            end: start +% length,
+            display_start,
+            display_end: display_start +% display,
+        };
+        if at >= file.start && at < file.end {
+            home = Option::Some(file);
+        }
+        files.push(file);
+    }
+    let mut texts: ChunkSeq[ForgeRange] = ChunkSeq::new[ForgeRange]();
+    if let Option::Some(own) = home {
+        for file in files {
+            if bytes[file.display_start..file.display_end].eq(
+                in bytes[own.display_start..own.display_end],
+            ) {
+                texts.push(ForgeRange { start: file.start, end: file.end, pass: 0 });
+            }
+        }
+    }
+    texts
+}
+
+// The sugar regions the session keeps (`assembled_sugar`), and the `emits` row
+// of each: a module whose only function has the row.
+fn package_regions(in sugar: Slice[u8]) -> (ChunkSeq[ForgeRegion], ChunkSeq[Ast]) {
+    let mut regions: ChunkSeq[ForgeRegion] = ChunkSeq::new[ForgeRegion]();
+    let mut rows: ChunkSeq[Ast] = ChunkSeq::new[Ast]();
+    let mut r = word_reader();
+    let count = r.word(in sugar);
+    for _ in 0..count {
+        let span = region_range(inout r, in sugar);
+        let mut holes: ChunkSeq[ForgeRange] = ChunkSeq::new[ForgeRange]();
+        let hole_count = r.word(in sugar);
+        for _ in 0..hole_count {
+            holes.push(region_range(inout r, in sugar));
+        }
+        let mut places: ChunkSeq[ForgeRange] = ChunkSeq::new[ForgeRange]();
+        let place_count = r.word(in sugar);
+        for _ in 0..place_count {
+            let mut place = region_range(inout r, in sugar);
+            place.pass = r.word(in sugar) +% SUGAR_PASS_BASE;
+            places.push(place);
+        }
+        if r.word(in sugar) == SUGAR_NO_EMITS {
+            rows.push(lower_source(in NO_EMITS_ROW).ast);
+        } else {
+            rows.push(read_ast_words(inout r, in sugar));
+        }
+        let call = region_range(inout r, in sugar);
+        let rule = region_range(inout r, in sugar);
+        regions.push(
+            ForgeRegion { span, holes, places, emits: ChunkSeq::new[u8](), call, rule },
+        );
+    }
+    (regions, rows)
+}
+
+fn region_range(inout r: WordReader, in bytes: Slice[u8]) -> ForgeRange {
+    let start = r.word(in bytes);
+    let end = r.word(in bytes);
+    ForgeRange { start, end, pass: 0 }
+}
+
+// The files the graph's modules name, with their packages.
+fn graph_package_files(in graph: Slice[u8]) -> PackageFiles {
+    let bytes = graph_text(in graph, GraphText::PackageRanges);
+    let mut files = package_files();
+    let mut file: u64 = 0;
+    while file +% PACKAGE_RANGE_WORDS <= bytes.len() / WORD_BYTES {
+        let package = word_at(in bytes.as_slice(), file);
+        if package != NO_PACKAGE {
+            files.push(
+                package,
+                word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD),
+                word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD),
+            );
+        }
+        file = file +% PACKAGE_RANGE_WORDS;
+    }
+    files
 }
 
 fn check_joined_package(
